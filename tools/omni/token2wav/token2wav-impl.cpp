@@ -27,6 +27,9 @@ typedef void (*ggml_backend_cuda_set_disable_graph_t)(ggml_backend_t backend, bo
 #endif
 #include <vector>
 #include "ggml-cpu.h"
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
 #endif
@@ -5088,86 +5091,92 @@ namespace omni {
 namespace vocoder {
 namespace hifigan2 {
 namespace {
-// False-sharing-free, zero-pad_ext multi-threaded 1D im2col CPU kernel.
-// Stock ggml_compute_forward_im2col partitions across input channels (`iic = ith; iic < IC; iic += nth`)
-// inside the `iow` outer loop, causing 4 cores to write 6-22 bytes apart into the same 64B cache line
-// ~37M times per 1s CausalHiFT chunk. Here we partition contiguous output rows `[r0, r1)` across threads
-// (zero cross-core cache-line sharing), handle asymmetric `(pad_left, pad_right)` without allocating a
-// padded intermediate tensor, and pre-cast `x` to F16 once via SIMD `ggml_cast` when weights are F16.
-template <typename T>
-static void hg_im2col_1d_cpu_typed(struct ggml_tensor *       dst,
-                                   const struct ggml_tensor * src,
-                                   int32_t                    KW,
-                                   int32_t                    s0,
-                                   int32_t                    pad_left,
-                                   int32_t                    d0,
-                                   int                        ith,
-                                   int                        nth) {
-    const int64_t IW         = src->ne[0];
-    const int64_t IC         = src->ne[1];
-    const int64_t N          = src->ne[2];
-    const int64_t OW         = dst->ne[1];
-    const int64_t total_rows = N * OW;
-    if (IW <= 0 || IC <= 0 || OW <= 0 || total_rows <= 0 || nth <= 0) {
-        return;
-    }
-    const int64_t r0 = (total_rows * ith) / nth;
-    const int64_t r1 = (total_rows * (ith + 1)) / nth;
-    if (r0 >= r1) {
-        return;
-    }
+// Keep contiguous output rows on the same worker. For interior tiles, reuse each input
+// channel across several adjacent windows before moving on to the next channel.
+template <typename T, int Kernel = 0>
+static void hg_im2col_1d_cpu_typed(ggml_tensor * dst, const ggml_tensor * src,
+                                   int kernel, int stride, int pad_left, int dilation, int ith, int nth) {
+    const int kw = Kernel ? Kernel : kernel;
+    const int64_t iw = src->ne[0];
+    const int64_t channels = src->ne[1];
+    const int64_t ow = dst->ne[1];
+    const int64_t rows = src->ne[2] * ow;
+    const int64_t end = rows * (ith + 1) / nth;
+    const int64_t row_size = channels * kw;
+    const int64_t span = int64_t(kw - 1) * dilation;
 
-    const char * src_base = static_cast<const char *>(src->data);
-    T *          dst_base = static_cast<T *>(dst->data);
-    const size_t nb1      = src->nb[1];
-    const size_t nb2      = src->nb[2];
-    const int64_t row_stride = IC * (int64_t) KW;
-    const int64_t span_minus1 = (int64_t) (KW - 1) * (int64_t) d0;
+    const char * input = static_cast<const char *>(src->data);
+    auto * output = static_cast<T *>(dst->data);
 
-    for (int64_t r = r0; r < r1; ++r) {
-        const int64_t in       = r / OW;
-        const int64_t iow      = r % OW;
-        const int64_t base_iiw = iow * (int64_t) s0 - (int64_t) pad_left;
-        const char *  src_n    = src_base + (size_t) in * nb2;
-        T *           dst_row  = dst_base + r * row_stride;
+    for (int64_t row = rows * ith / nth; row < end;) {
+        const int64_t frame = row % ow;
+        const int64_t start = frame * stride - pad_left;
+        const char * batch = input + (row / ow) * src->nb[2];
+        T * out = output + row * row_size;
 
-        if (d0 == 1 && base_iiw >= 0 && base_iiw + KW <= IW) {
-            for (int64_t iic = 0; iic < IC; ++iic) {
-                const T * src_ic = reinterpret_cast<const T *>(src_n + (size_t) iic * nb1);
-                std::memcpy(dst_row + iic * KW, src_ic + base_iiw, (size_t) KW * sizeof(T));
-            }
-        } else if (base_iiw >= 0 && base_iiw + span_minus1 < IW) {
-            for (int64_t iic = 0; iic < IC; ++iic) {
-                const T * src_ic = reinterpret_cast<const T *>(src_n + (size_t) iic * nb1) + base_iiw;
-                T *       dst_ic = dst_row + iic * KW;
-                for (int32_t ikw = 0; ikw < KW; ++ikw) {
-                    dst_ic[ikw] = src_ic[(int64_t) ikw * d0];
+        constexpr int tile = 4;
+        if (Kernel && stride == 1 && start >= 0 && start + span + tile <= iw &&
+            frame + tile <= ow && row + tile <= end) {
+            for (int64_t c = 0; c < channels; ++c) {
+                const T * in = reinterpret_cast<const T *>(batch + c * src->nb[1]) + start;
+                T * col = out + c * kw;
+                if (dilation == 1) {
+                    for (int t = 0; t < tile; ++t) {
+                        std::memcpy(col + t * row_size, in + t, kw * sizeof(T));
+                    }
+                } else {
+                    for (int k = 0; k < kw; ++k) {
+                        for (int t = 0; t < tile; ++t) {
+                            col[t * row_size + k] = in[t + k * dilation];
+                        }
+                    }
                 }
             }
-        } else {
-            for (int64_t iic = 0; iic < IC; ++iic) {
-                const T * src_ic = reinterpret_cast<const T *>(src_n + (size_t) iic * nb1);
-                T *       dst_ic = dst_row + iic * KW;
-                for (int32_t ikw = 0; ikw < KW; ++ikw) {
-                    const int64_t iiw = base_iiw + (int64_t) ikw * d0;
-                    dst_ic[ikw]       = (iiw >= 0 && iiw < IW) ? src_ic[iiw] : static_cast<T>(0);
-                }
-            }
+            row += tile;
+            continue;
         }
+
+        // Padding is shared by all channels. Clamp the tap range before forming an input pointer.
+        const int first = start < 0 ? std::min<int64_t>(kw, (-start + dilation - 1) / dilation) : 0;
+        const int last = start < iw ? std::min<int64_t>(kw, (iw - 1 - start) / dilation + 1) : first;
+        for (int64_t c = 0; c < channels; ++c) {
+            const T * in = reinterpret_cast<const T *>(batch + c * src->nb[1]);
+            T * col = out + c * kw;
+            std::fill(col, col + first, T{});
+            if (dilation == 1 && last > first) {
+                std::memcpy(col + first, in + (start + first), (last - first) * sizeof(T));
+            } else {
+                for (int k = first; k < last; ++k) {
+                    col[k] = in[start + int64_t(k) * dilation];
+                }
+            }
+            std::fill(col + last, col + kw, T{});
+        }
+        ++row;
     }
 }
 
-static void hg_im2col_1d_cpu_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
-    const struct ggml_tensor * src = dst->src[0];
-    const uintptr_t            u   = reinterpret_cast<uintptr_t>(userdata);
-    const int32_t              KW  = (int32_t) (u & 0xFFu);
-    const int32_t              s0  = (int32_t) ((u >> 8) & 0xFFu);
-    const int32_t              p_l = (int32_t) ((u >> 16) & 0xFFu);
-    const int32_t              d0  = (int32_t) ((u >> 24) & 0xFFu);
+template <typename T>
+static void hg_im2col_1d_cpu_dispatch(ggml_tensor * dst, const ggml_tensor * src,
+                                      int kw, int stride, int pad_left, int dilation, int ith, int nth) {
+    switch (kw) {
+        case 3:  hg_im2col_1d_cpu_typed<T, 3>(dst, src, kw, stride, pad_left, dilation, ith, nth); break;
+        case 7:  hg_im2col_1d_cpu_typed<T, 7>(dst, src, kw, stride, pad_left, dilation, ith, nth); break;
+        case 11: hg_im2col_1d_cpu_typed<T, 11>(dst, src, kw, stride, pad_left, dilation, ith, nth); break;
+        default: hg_im2col_1d_cpu_typed<T>(dst, src, kw, stride, pad_left, dilation, ith, nth); break;
+    }
+}
+
+static void hg_im2col_1d_cpu_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const uintptr_t u = reinterpret_cast<uintptr_t>(userdata);
+    const int kw = u & 0xFFu;
+    const int stride = (u >> 8) & 0xFFu;
+    const int pad_left = (u >> 16) & 0xFFu;
+    const int dilation = (u >> 24) & 0xFFu;
     if (dst->type == GGML_TYPE_F16) {
-        hg_im2col_1d_cpu_typed<ggml_fp16_t>(dst, src, KW, s0, p_l, d0, ith, nth);
+        hg_im2col_1d_cpu_dispatch<ggml_fp16_t>(dst, dst->src[0], kw, stride, pad_left, dilation, ith, nth);
     } else {
-        hg_im2col_1d_cpu_typed<float>(dst, src, KW, s0, p_l, d0, ith, nth);
+        hg_im2col_1d_cpu_dispatch<float>(dst, dst->src[0], kw, stride, pad_left, dilation, ith, nth);
     }
 }
 
@@ -5179,7 +5188,8 @@ static ggml_tensor * hg_build_conv1d_1d(ggml_context * ctx,
                                         int            pad_left,
                                         int            pad_right,
                                         int            dilation,
-                                        bool           use_cpu_custom_ops) {
+                                        bool           use_cpu_custom_ops,
+                                        ggml_tensor *  snake_alpha = nullptr) {
     if (!ctx || !x_tcb || !w_kic_oc || !b_oc || stride <= 0 || dilation <= 0 || pad_left < 0 || pad_right < 0) {
         return nullptr;
     }
@@ -5204,7 +5214,16 @@ static ggml_tensor * hg_build_conv1d_1d(ggml_context * ctx,
 
     ggml_tensor * im2col = nullptr;
     int64_t       OW     = 0;
-    if (use_cpu_custom_ops && K >= 1 && K <= 255 && stride <= 255 && pad_left <= 255 && dilation <= 255) {
+    const bool cpu_im2col = use_cpu_custom_ops && K >= 1 && K <= 255 &&
+                            stride <= 255 && pad_left <= 255 && dilation <= 255;
+    if (snake_alpha) {
+        const bool fuse_cast = cpu_im2col && w_kic_oc->type == GGML_TYPE_F16;
+        x_tcb = hg2_snake::hg_snake_build_graph(ctx, x_tcb, snake_alpha, use_cpu_custom_ops, fuse_cast);
+        if (!x_tcb) {
+            return nullptr;
+        }
+    }
+    if (cpu_im2col) {
         const int64_t eff_in = IW + (int64_t) pad_left + (int64_t) pad_right;
         const int64_t k_span = (int64_t) dilation * (K - 1) + 1;
         if (eff_in < k_span) {
@@ -5212,7 +5231,7 @@ static ggml_tensor * hg_build_conv1d_1d(ggml_context * ctx,
         }
         OW = (eff_in - k_span) / (int64_t) stride + 1;
         ggml_tensor * x_c   = ggml_is_contiguous(x_tcb) ? x_tcb : ggml_cont(ctx, x_tcb);
-        ggml_tensor * x_src = (w_kic_oc->type == GGML_TYPE_F16) ? ggml_cast(ctx, x_c, GGML_TYPE_F16) : x_c;
+        ggml_tensor * x_src = x_c->type == w_kic_oc->type ? x_c : ggml_cast(ctx, x_c, w_kic_oc->type);
         ggml_tensor * args[1] = { x_src };
         const uintptr_t packed = (uintptr_t) ((uint32_t) (K & 0xFF) |
                                               ((uint32_t) (stride & 0xFF) << 8) |
@@ -6303,7 +6322,8 @@ namespace hifigan2 {
 static ggml_tensor * hg_resblock_conv1d_f32(ggml_context *                          ctx,
                                              ggml_tensor *                           x_tcb,
                                              const hg2_resblock::hg2_resblock_conv & c,
-                                             bool                                    use_cpu_custom_ops) {
+                                             bool                                    use_cpu_custom_ops,
+                                             ggml_tensor *                           snake_alpha) {
     if (!ctx || !x_tcb || !c.weight_kic_oc || !c.bias_oc) {
         return nullptr;
     }
@@ -6315,7 +6335,7 @@ static ggml_tensor * hg_resblock_conv1d_f32(ggml_context *                      
     const int pad_left  = c.padding;
     const int pad_right = c.is_causal ? 0 : c.padding;
     return hg_build_conv1d_1d(ctx, x_tcb, c.weight_kic_oc, c.bias_oc, 1, pad_left, pad_right, c.dilation,
-                              use_cpu_custom_ops);
+                              use_cpu_custom_ops, snake_alpha);
 }
 // 构建残差块计算
 ggml_tensor * hg2_resblock::hg_resblock_build_graph(ggml_context * ctx,
@@ -6344,19 +6364,11 @@ ggml_tensor * hg2_resblock::hg_resblock_build_graph(ggml_context * ctx,
             LOG_ERROR( "hg2_resblock_build_graph: missing Snake alpha at idx=%zu\n", i);
             return nullptr;
         }
-        ggml_tensor * xt = hg2_snake::hg_snake_build_graph(ctx, x, a1, use_cpu_custom_ops);
+        ggml_tensor * xt = hg_resblock_conv1d_f32(ctx, x, convs1[i], use_cpu_custom_ops, a1);
         if (!xt) {
             return nullptr;
         }
-        xt = hg_resblock_conv1d_f32(ctx, xt, convs1[i], use_cpu_custom_ops);
-        if (!xt) {
-            return nullptr;
-        }
-        xt = hg2_snake::hg_snake_build_graph(ctx, xt, a2, use_cpu_custom_ops);
-        if (!xt) {
-            return nullptr;
-        }
-        xt = hg_resblock_conv1d_f32(ctx, xt, convs2[i], use_cpu_custom_ops);
+        xt = hg_resblock_conv1d_f32(ctx, xt, convs2[i], use_cpu_custom_ops, a2);
         if (!xt) {
             return nullptr;
         }
@@ -6557,54 +6569,46 @@ namespace omni {
 namespace vocoder {
 namespace hifigan2 {
 namespace {
-// Single-pass multi-threaded CPU Snake kernel: y[t, c, b] = x + sin^2(alpha[c] * x) / (alpha[c] + 1e-9f).
-// Replaces 7 separate full-buffer ggml ops (repeat, mul, sin, sqr, scale_bias, div, add) across 144 Snake
-// layers per CausalHiFT chunk, eliminating 864 thread barriers and 5x intermediate memory traffic.
-static void hg_snake_cpu_op_f32(struct ggml_tensor *       dst,
-                                const struct ggml_tensor * x,
-                                const struct ggml_tensor * alpha,
-                                int                        ith,
-                                int                        nth,
-                                void *                     userdata) {
-    (void) userdata;
-    const int64_t T          = x->ne[0];
-    const int64_t C          = x->ne[1];
-    const int64_t B          = x->ne[2];
-    const int64_t total_rows = C * B;
-    if (T <= 0 || total_rows <= 0 || nth <= 0) {
-        return;
+static void hg_snake_store_f16(const float * input, ggml_fp16_t * output, int64_t count) {
+    int64_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (; i + 4 <= count; i += 4) {
+        const float16x4_t half = vcvt_f16_f32(vld1q_f32(input + i));
+        vst1_u16(output + i, vreinterpret_u16_f16(half));
     }
-    const int64_t r0 = (total_rows * ith) / nth;
-    const int64_t r1 = (total_rows * (ith + 1)) / nth;
-    if (r0 >= r1) {
-        return;
-    }
-    const char * x_base       = static_cast<const char *>(x->data);
-    const char * a_base       = static_cast<const char *>(alpha->data);
-    char *       d_base       = static_cast<char *>(dst->data);
-    const bool   x_row_contig = (x->nb[0] == sizeof(float));
-    const bool   d_row_contig = (dst->nb[0] == sizeof(float));
+#endif
+    ggml_cpu_fp32_to_fp16(input + i, output + i, count - i);
+}
 
-    for (int64_t r = r0; r < r1; ++r) {
-        const int64_t c     = r % C;
-        const int64_t b     = r / C;
-        const float   a_val = *reinterpret_cast<const float *>(a_base + (size_t) c * alpha->nb[0]);
-        const float   inv_a = 1.0f / (a_val + 1e-9f);
-        if (x_row_contig && d_row_contig) {
-            const float * xp = reinterpret_cast<const float *>(x_base + (size_t) c * x->nb[1] + (size_t) b * x->nb[2]);
-            float *       dp = reinterpret_cast<float *>(d_base + (size_t) c * dst->nb[1] + (size_t) b * dst->nb[2]);
-            for (int64_t t = 0; t < T; ++t) {
-                const float v = xp[t];
-                const float s = std::sin(a_val * v);
-                dp[t]         = v + (s * s) * inv_a;
-            }
+// The CPU F16 convolution packs half-precision input windows. Convert the Snake
+// output in small blocks so the graph need not materialize an F32 activation.
+static void hg_snake_cpu_op(ggml_tensor * dst, int ith, int nth, void *) {
+    const ggml_tensor * x = dst->src[0];
+    const auto * alpha = static_cast<const float *>(dst->src[1]->data);
+    const auto * input = static_cast<const float *>(x->data);
+    const int64_t time = x->ne[0];
+    const int64_t channels = x->ne[1];
+    const int64_t rows = ggml_nrows(x);
+
+    for (int64_t row = rows * ith / nth; row < rows * (ith + 1) / nth; ++row) {
+        const float a = alpha[row % channels];
+        const float inv_a = 1.0f / (a + 1e-9f);
+        const float * in = input + row * time;
+        const auto activate = [=](float v) {
+            const float sin_ax = std::sin(a * v);
+            return v + (sin_ax * sin_ax) * inv_a;
+        };
+        if (dst->type == GGML_TYPE_F32) {
+            auto * out = static_cast<float *>(dst->data) + row * time;
+            std::transform(in, in + time, out, activate);
         } else {
-            const char * x_row = x_base + (size_t) c * x->nb[1] + (size_t) b * x->nb[2];
-            char *       d_row = d_base + (size_t) c * dst->nb[1] + (size_t) b * dst->nb[2];
-            for (int64_t t = 0; t < T; ++t) {
-                const float v = *reinterpret_cast<const float *>(x_row + (size_t) t * x->nb[0]);
-                const float s = std::sin(a_val * v);
-                *reinterpret_cast<float *>(d_row + (size_t) t * dst->nb[0]) = v + (s * s) * inv_a;
+            auto * out = static_cast<ggml_fp16_t *>(dst->data) + row * time;
+            constexpr int64_t block_size = 64;
+            float block[block_size];
+            for (int64_t t = 0; t < time; t += block_size) {
+                const int64_t count = std::min(block_size, time - t);
+                std::transform(in + t, in + t + count, block, activate);
+                hg_snake_store_f16(block, out + t, count);
             }
         }
     }
@@ -6615,7 +6619,8 @@ static void hg_snake_cpu_op_f32(struct ggml_tensor *       dst,
 ggml_tensor * hg2_snake::hg_snake_build_graph(ggml_context * ctx,
                                               ggml_tensor *  x_tcb,
                                               ggml_tensor *  alpha_c,
-                                              bool           use_cpu_custom_ops) {
+                                              bool           use_cpu_custom_ops,
+                                              bool           fuse_f16_cast) {
     if (!ctx || !x_tcb || !alpha_c) {
         return nullptr;
     }
@@ -6630,9 +6635,13 @@ ggml_tensor * hg2_snake::hg_snake_build_graph(ggml_context * ctx,
         return nullptr;
     }
     if (use_cpu_custom_ops) {
-        ggml_tensor * x_c = ggml_is_contiguous(x_tcb) ? x_tcb : ggml_cont(ctx, x_tcb);
-        ggml_tensor * y   = ggml_map_custom2(ctx, x_c, alpha_c, hg_snake_cpu_op_f32, GGML_N_TASKS_MAX, nullptr);
-        ggml_set_name(y, "hg2.snake.y_tcb");
+        ggml_tensor * x = ggml_is_contiguous(x_tcb) ? x_tcb : ggml_cont(ctx, x_tcb);
+        ggml_tensor * alpha = ggml_is_contiguous(alpha_c) ? alpha_c : ggml_cont(ctx, alpha_c);
+        ggml_tensor * args[] = {x, alpha};
+        const ggml_type type = fuse_f16_cast ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        ggml_tensor * y = ggml_custom_4d(ctx, type, x->ne[0], x->ne[1], x->ne[2], x->ne[3],
+                                        args, 2, hg_snake_cpu_op, GGML_N_TASKS_MAX, nullptr);
+        ggml_set_name(y, fuse_f16_cast ? "hg2.snake.f16" : "hg2.snake.y_tcb");
         return y;
     }
     ggml_tensor * alpha_1cb = ggml_reshape_3d(ctx, alpha_c, 1, C, 1);

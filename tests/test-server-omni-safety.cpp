@@ -11,6 +11,7 @@
 //   5. create_http_server() top-level exception & 404 safety over real loopback HTTP.
 
 #include "omni.h"
+#include "ggml-cpu.h"
 #include "token2wav/token2wav-impl.h"
 #include "voxcpm2/voxcpm2_wav.h"
 #include "omni_ws_sync.h"
@@ -1266,6 +1267,168 @@ static void test_short_t2w_vocoder_seam() {
     CHECK(first.size() + Token2Wav::emitted_samples(next.size(), true) == first_samples + next_samples);
 }
 
+static void test_hift_snake_cast() {
+    using omni::vocoder::hifigan2::hg2_snake;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({2 * 1024 * 1024, nullptr, false}), ggml_free);
+    CHECK(ctx != nullptr);
+    if (!ctx) {
+        return;
+    }
+    constexpr int time = 67;
+    constexpr int channels = 3;
+    auto * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, channels, time, 2);
+    auto * input = static_cast<float *>(x->data);
+    for (int64_t i = 0; i < ggml_nelements(x); ++i) {
+        input[i] = 64.0f * std::sin(float(i) * 0.2f);
+    }
+    auto * view = ggml_permute(ctx.get(), x, 1, 0, 2, 3);
+    auto * alpha = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, channels);
+    const float slopes[channels] = {0.0f, 1e-8f, -1.25f};
+    std::memcpy(alpha->data, slopes, sizeof(slopes));
+
+    auto * snake_f32 = hg2_snake::hg_snake_build_graph(ctx.get(), view, alpha, true);
+    auto * fused = hg2_snake::hg_snake_build_graph(ctx.get(), view, alpha, true, true);
+    CHECK(snake_f32 != nullptr && fused != nullptr && fused->type == GGML_TYPE_F16);
+    if (!snake_f32 || !fused || fused->type != GGML_TYPE_F16) {
+        return;
+    }
+    auto * separate = ggml_cast(ctx.get(), snake_f32, GGML_TYPE_F16);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, separate);
+    ggml_build_forward_expand(graph, fused);
+    for (int threads : {1, 4}) {
+        const auto status = ggml_graph_compute_with_ctx(ctx.get(), graph, threads);
+        CHECK(status == GGML_STATUS_SUCCESS);
+        if (status != GGML_STATUS_SUCCESS) {
+            return;
+        }
+        CHECK(std::memcmp(separate->data, fused->data, ggml_nbytes(fused)) == 0);
+        const auto * result = static_cast<const ggml_fp16_t *>(fused->data);
+        for (int b = 0; b < 2; ++b) {
+            for (int t = 0; t < time; ++t) {
+                CHECK(result[b * channels * time + t] == ggml_fp32_to_fp16(input[(b * time + t) * channels]));
+            }
+        }
+    }
+}
+
+static void test_causal_hift_pcm() {
+    using namespace omni::vocoder::hifigan2;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
+        ggml_init({32 * 1024 * 1024, nullptr, false}), ggml_free);
+    CHECK(context != nullptr);
+    if (!context) {
+        return;
+    }
+    auto * ctx = context.get();
+    const auto weight = [ctx](int64_t kernel, int64_t in, int64_t out) {
+        auto * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kernel, in, out);
+        auto * data = static_cast<ggml_fp16_t *>(w->data);
+        for (int64_t i = 0; i < ggml_nelements(w); ++i) {
+            data[i] = ggml_fp32_to_fp16(float(i % 17 - 8) / float(32 * kernel * in));
+        }
+        return w;
+    };
+    const auto bias = [ctx](int64_t channels, float value = 0.015625f) {
+        auto * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels);
+        auto * data = static_cast<float *>(b->data);
+        std::fill_n(data, channels, value);
+        return b;
+    };
+    const auto block = [&](hg2_resblock & rb, int channels, int kernel) {
+        for (const int dilation : {1, 3, 5}) {
+            rb.convs1.push_back({weight(kernel, channels, channels), bias(channels),
+                                 kernel, dilation, (kernel - 1) * dilation, true});
+            rb.convs2.push_back({weight(kernel, channels, channels), bias(channels),
+                                 kernel, 1, kernel - 1, true});
+            rb.activations1_alpha.push_back(bias(channels, dilation == 3 ? 0.0f : 0.75f));
+            rb.activations2_alpha.push_back(bias(channels, 0.5f));
+        }
+    };
+
+    hg2_hift_generator gen;
+    gen.is_causal = true;
+    CHECK(gen.dsp.hg_stft16_params_init(ctx));
+    gen.conv_pre_weight = weight(5, 80, 9);
+    gen.conv_pre_bias = bias(9);
+    gen.up0_weight = weight(16, 9, 7);
+    gen.up0_bias = bias(7);
+    gen.up1_weight = weight(10, 7, 5);
+    gen.up1_bias = bias(5);
+    gen.up2_weight = weight(6, 5, 3);
+    gen.up2_bias = bias(3);
+    gen.source_down0_weight = weight(16, 18, 7);
+    gen.source_down0_bias = bias(7);
+    gen.source_down1_weight = weight(4, 18, 5);
+    gen.source_down1_bias = bias(5);
+    gen.source_down2_weight = weight(1, 18, 3);
+    gen.source_down2_bias = bias(3);
+    block(gen.source_rb0, 7, 7);
+    block(gen.source_rb1, 5, 7);
+    block(gen.source_rb2, 3, 11);
+    gen.resblocks.resize(9);
+    int index = 0;
+    for (const int channels : {7, 5, 3}) {
+        for (const int kernel : {3, 7, 11}) {
+            block(gen.resblocks[index++], channels, kernel);
+        }
+    }
+    gen.conv_post_weight = weight(7, 3, 18);
+    gen.conv_post_bias = bias(18);
+
+    constexpr int frames = 3;
+    auto * mel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 80, frames);
+    auto * source = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, frames * gen.HG2_SAMPLES_PER_MEL);
+    for (auto * input : {mel, source}) {
+        auto * data = static_cast<float *>(input->data);
+        for (int64_t i = 0; i < ggml_nelements(input); ++i) {
+            data[i] = 0.125f * std::sin(float(i) * 0.0625f);
+        }
+    }
+
+    ggml_tensor * reference = nullptr;
+    CHECK(gen.build_graph_decode(ctx, mel, source, &reference));
+    gen.use_cpu_custom_ops = true;
+    ggml_tensor * optimized = nullptr;
+    CHECK(gen.build_graph_decode(ctx, mel, source, &optimized));
+    if (!reference || !optimized) {
+        return;
+    }
+    CHECK(reference->ne[0] == source->ne[0]);
+    CHECK(optimized->ne[0] == reference->ne[0]);
+    if (optimized->ne[0] != reference->ne[0]) {
+        return;
+    }
+
+    auto * graph = ggml_new_graph_custom(ctx, 8192, false);
+    ggml_build_forward_expand(graph, reference);
+    ggml_build_forward_expand(graph, optimized);
+    const auto * expected = static_cast<const float *>(reference->data);
+    const auto * actual = static_cast<const float *>(optimized->data);
+    std::vector<float> single_thread;
+    for (int threads : {1, 4}) {
+        const auto status = ggml_graph_compute_with_ctx(ctx, graph, threads);
+        CHECK(status == GGML_STATUS_SUCCESS);
+        if (status != GGML_STATUS_SUCCESS) {
+            return;
+        }
+        float max_error = 0.0f;
+        for (int64_t i = 0; i < optimized->ne[0]; ++i) {
+            CHECK(std::isfinite(expected[i]));
+            CHECK(std::isfinite(actual[i]));
+            CHECK(std::abs(actual[i]) <= gen.audio_limit);
+            max_error = std::max(max_error, std::abs(actual[i] - expected[i]));
+        }
+        CHECK_MSG(max_error < 1e-5f, std::to_string(max_error));
+        if (single_thread.empty()) {
+            single_thread.assign(actual, actual + optimized->ne[0]);
+        } else {
+            CHECK(std::equal(single_thread.begin(), single_thread.end(), actual));
+        }
+    }
+}
+
 int main() {
     test_vocoder_windowed_frames();
     test_vocoder_stft_roundtrip();
@@ -1282,6 +1445,8 @@ int main() {
     test_http_server_exception_handler();
     test_stream_early_exit_and_disconnect_no_deadlock();
     test_session_uninitialized_window_blocks_omni_init();
+    test_hift_snake_cast();
+    test_causal_hift_pcm();
 
     const int failures = g_failures.load(std::memory_order_relaxed);
     if (failures != 0) {

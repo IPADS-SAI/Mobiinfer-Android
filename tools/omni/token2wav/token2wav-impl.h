@@ -1857,7 +1857,8 @@ struct hg2_snake {
     static ggml_tensor * hg_snake_build_graph(ggml_context * ctx,
                                               ggml_tensor *  x_tcb,
                                               ggml_tensor *  alpha_c,
-                                              bool           use_cpu_custom_ops = false);
+                                              bool           use_cpu_custom_ops = false,
+                                              bool           fuse_f16_cast = false);
 };
 }  // namespace hifigan2
 }  // namespace vocoder
