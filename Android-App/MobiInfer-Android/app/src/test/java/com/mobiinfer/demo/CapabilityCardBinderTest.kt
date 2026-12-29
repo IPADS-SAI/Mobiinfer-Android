@@ -189,7 +189,7 @@ class CapabilityCardBinderTest {
     fun sanitizationStripsPathsSerialsUrisAndSecretsFromCapabilityCardFields() {
         val maliciousHex = BackendCapability(
             status = CapabilityStatus.FAILED,
-            reasonCode = "err /data/user/0/com.mobiinfer.demo/files/tier1.json serialno=ABC123456 192.168.1.42",
+            reasonCode = "err /data/user/0/com.mobiinfer.demo/files/tier1.json serialno=ABC123456 192.0.2.42",
             smokeOps = listOf("ADD_F32_64x64", "/data/local/tmp/evil", "content://secret/path"),
             failedOps = listOf("BAD_OP_1", "Bearer sk-secret-token"),
         )
@@ -213,7 +213,7 @@ class CapabilityCardBinderTest {
 
         assertFalse(ui.hexagon.reasonCode.contains("/data/"))
         assertFalse(ui.hexagon.reasonCode.contains("ABC123456"))
-        assertFalse(ui.hexagon.reasonCode.contains("192.168.1.42"))
+        assertFalse(ui.hexagon.reasonCode.contains("192.0.2.42"))
         assertEquals(listOf("ADD_F32_64x64"), ui.hexagon.smokeOps)
         assertEquals(listOf("BAD_OP_1"), ui.hexagon.failedOps)
         assertEquals(listOf("RMS_NORM_F32_64"), ui.vulkan.smokeOps)
