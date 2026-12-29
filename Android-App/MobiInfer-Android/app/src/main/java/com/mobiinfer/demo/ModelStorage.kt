@@ -1641,7 +1641,7 @@ object ModelStorage {
     fun ensureDigestCacheLoaded(context: Context) {
         if (digestCacheStore != null) return
         val appContext = context.applicationContext ?: context
-        appContext.cacheDir?.let(::reapOmniSidecarViewsOnce)
+        appContext.cacheDir?.let(::reapAbandonedOmniSidecarViews)
         val prefs = appContext.getSharedPreferences(DIGEST_CACHE_PREFS_NAME, Context.MODE_PRIVATE)
         attachDigestCacheStore(SharedPrefsDigestCachePersistence(prefs))
     }

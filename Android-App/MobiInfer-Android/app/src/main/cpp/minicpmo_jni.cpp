@@ -1058,7 +1058,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             // Enable async pipeline so stream_prefill supports audio+vision+text and duplex mode.
             ctx->async = true;
             handle->ctx = ctx;
-            handle->active_draft = !p.speculative.draft.mparams.path.empty();
+            handle->active_draft = ctx->ctx_spec != nullptr && ctx->ctx_dft != nullptr;
 
             // Resolve JVM callback handle for streaming 24 kHz PCM chunks back to Kotlin.
             if (env->GetJavaVM(&handle->jvm) == JNI_OK && thiz != nullptr) {
