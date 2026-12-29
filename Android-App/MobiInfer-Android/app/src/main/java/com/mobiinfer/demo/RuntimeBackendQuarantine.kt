@@ -129,6 +129,12 @@ class RuntimeBackendQuarantine(
         records.remove(backend) != null
     }
 
+    internal fun clearIfUnchanged(record: QuarantineRecord): Boolean = synchronized(lock) {
+        if (records[record.backend] !== record) return@synchronized false
+        records.remove(record.backend)
+        true
+    }
+
     fun clearAll() = synchronized(lock) {
         records.clear()
     }

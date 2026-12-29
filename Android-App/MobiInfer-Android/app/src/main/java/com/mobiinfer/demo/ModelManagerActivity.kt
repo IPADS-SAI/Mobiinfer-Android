@@ -12,6 +12,7 @@ import android.util.Log
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -35,6 +36,7 @@ import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
+import com.mobiinfer.demo.capability.CompatibilityVerdict
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +75,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private lateinit var agentToolsController: AgentToolsSettingsController
 
     private val pendingDownloads = linkedMapOf<String, RuntimeBackend>()
+    private val pendingDownloadWarnings = mutableMapOf<String, CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm>()
     private val downloadPreflightInProgress = hashSetOf<String>()
     private var refreshStatesJob: Job? = null
     private val residualAdapterJobs = HashMap<String, Job>()
@@ -86,8 +89,13 @@ class ModelManagerActivity : AppCompatActivity() {
     }
     private var orphanedStorageDialog: AlertDialog? = null
     private var downloadStopDialog: AlertDialog? = null
+    private var compatibilityDialog: AlertDialog? = null
     private var latestOrphanedDirs: List<ModelStorage.OrphanedModelDir> = emptyList()
     private var orphanedCleanupInProgress = false
+    private val reprobeController = CapabilityCardBinder.ReprobeController()
+    private var reprobeJob: Job? = null
+    private var staticCapabilityFallback: DeviceCapabilityProfile? = null
+    private var capabilityDetailsExpanded = false
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
@@ -99,8 +107,12 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private val downloadNotificationPrompt = DownloadNotificationPrompt(this) { proceed ->
         val downloads = pendingDownloads.toList()
+        val acceptedWarnings = pendingDownloadWarnings.toMap()
         pendingDownloads.clear()
-        if (proceed) downloads.forEach { (id, backend) -> ModelDownloadService.start(this, id, backend) }
+        pendingDownloadWarnings.clear()
+        if (proceed) downloads.forEach { (id, backend) ->
+            startAuthorizedDownload(id, backend, acceptedWarnings[id])
+        }
     }
 
     private var localApiNotificationPrompted = false
@@ -221,6 +233,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
             }
         }
+        setupDeviceCapabilityCard()
         setupModelList()
         ModelImportController(this, ::refreshStates)
         setupOrphanedModelStorage()
@@ -355,6 +368,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 LlamaEngine.activeBackendFlow.collect {
                     updateBackendSubtitle(toolbar)
                     updateImageModeAvailability()
+                    renderDeviceCapabilityCard()
                     setupModelList()
                     updateMemoryBudgetVisibility()
                     refreshStates()
@@ -366,11 +380,276 @@ class ModelManagerActivity : AppCompatActivity() {
                 LlamaEngine.backendProbedFlow.collect {
                     updateBackendSubtitle(toolbar)
                     updateImageModeAvailability()
+                    renderDeviceCapabilityCard()
                     setupModelList()
                     updateMemoryBudgetVisibility()
                     refreshStates()
                 }
             }
+        }
+    }
+
+    private fun effectiveRuntimeCapabilities(): RuntimeCapabilities? =
+        CapabilityCardBinder.effectiveRuntime(
+            baseRuntime = LlamaEngine.runtimeCapabilities,
+            latestProfile = reprobeController.latestProfile ?: CapabilityProbeCoordinator.cachedProfile(),
+        )
+
+    private fun evaluateModelCompatibility(model: ModelInfo): CompatibilityVerdict =
+        RuntimeModelCompatibility.evaluate(
+            model = model,
+            runtime = effectiveRuntimeCapabilities(),
+            probed = LlamaEngine.isBackendProbed(),
+            sdkInt = Build.VERSION.SDK_INT,
+            abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty(),
+        )
+
+    private fun setupDeviceCapabilityCard() {
+        val header = findViewById<View>(R.id.row_capability_header)
+        val panel = findViewById<View>(R.id.panel_capability_details)
+        val arrow = findViewById<View>(R.id.iv_capability_expand_arrow)
+        val toggleButton = findViewById<MaterialButton>(R.id.btn_capability_toggle_details)
+        val reprobeButton = findViewById<MaterialButton>(R.id.btn_capability_reprobe)
+
+        fun applyExpanded(animated: Boolean) {
+            panel.isVisible = capabilityDetailsExpanded
+            toggleButton.setText(
+                if (capabilityDetailsExpanded) R.string.capability_card_hide_details
+                else R.string.capability_card_show_details
+            )
+            val targetRotation = if (capabilityDetailsExpanded) 180f else 0f
+            if (animated) {
+                arrow.animate().rotation(targetRotation).setDuration(180L).start()
+            } else {
+                arrow.rotation = targetRotation
+            }
+        }
+
+        val toggleDetails = View.OnClickListener {
+            capabilityDetailsExpanded = !capabilityDetailsExpanded
+            applyExpanded(animated = true)
+        }
+        header.setOnClickListener(toggleDetails)
+        toggleButton.setOnClickListener(toggleDetails)
+        reprobeButton.setOnClickListener { onReprobeCapabilitiesClicked() }
+
+        applyExpanded(animated = false)
+        renderDeviceCapabilityCard()
+
+        if (LlamaEngine.runtimeCapabilities?.profile == null &&
+            CapabilityProbeCoordinator.cachedProfile() == null
+        ) {
+            lifecycleScope.launch {
+                val fallback = runCatchingNonCancellation {
+                    withContext(Dispatchers.IO) { DeviceCapabilityProfile.staticFor(applicationContext) }
+                }.getOrNull()
+                if (fallback != null && !isDestroyed && !isFinishing) {
+                    staticCapabilityFallback = fallback
+                    renderDeviceCapabilityCard()
+                }
+            }
+        }
+    }
+
+    private fun renderDeviceCapabilityCard() {
+        if (isDestroyed || isFinishing) return
+        val ui = CapabilityCardBinder.buildCardModel(
+            probed = LlamaEngine.isBackendProbed(),
+            runtime = effectiveRuntimeCapabilities(),
+            latestProfile = reprobeController.latestProfile ?: CapabilityProbeCoordinator.cachedProfile(),
+            staticFallback = staticCapabilityFallback,
+            quarantine = RuntimeBackendQuarantine.shared,
+            reprobeState = reprobeController.state,
+        )
+
+        val ramLabel = getString(CapabilityCardBinder.ramTierLabelRes(ui.ramTier))
+        val vmemLabel = getString(CapabilityCardBinder.vmemTierLabelRes(ui.vmemTier))
+        val hexShort = formatHexagonShortSummary(ui.hexagon)
+        val vkShort = getString(CapabilityCardBinder.backendStatusLabelRes(ui.vulkan.status))
+
+        findViewById<TextView>(R.id.tv_capability_summary).text = getString(
+            R.string.capability_card_summary_format,
+            ramLabel,
+            vmemLabel,
+            hexShort,
+            vkShort,
+        )
+
+        val badge = findViewById<TextView>(R.id.tv_capability_status_badge)
+        badge.setText(ui.badgeRes)
+        val (badgeBgRes, badgeTextRes) = when (ui.overallTone) {
+            CapabilityCardBinder.CardTone.READY ->
+                R.color.state_success_container to R.color.on_state_success_container
+            CapabilityCardBinder.CardTone.PROBING ->
+                R.color.primary_container to R.color.on_primary_container
+            CapabilityCardBinder.CardTone.LIMITED ->
+                R.color.secondary_container to R.color.on_secondary_container
+            CapabilityCardBinder.CardTone.WARNING ->
+                R.color.state_warning_container to R.color.on_state_warning_container
+            CapabilityCardBinder.CardTone.ERROR ->
+                R.color.error_container to R.color.on_error_container
+        }
+        ViewCompat.setBackgroundTintList(badge, ColorStateList.valueOf(getColor(badgeBgRes)))
+        badge.setTextColor(getColor(badgeTextRes))
+
+        findViewById<View>(R.id.banner_capability_hyperos).isVisible = ui.hyperOsDmaBufCapped
+
+        val quarantineBanner = findViewById<View>(R.id.banner_capability_quarantine)
+        quarantineBanner.isVisible = ui.hasSessionQuarantine
+        if (ui.hasSessionQuarantine) {
+            val formattedEntries = ui.quarantinedBackends.joinToString(", ") { entry ->
+                val backendName = getString(CapabilityCardBinder.quarantineBackendLabelRes(entry.backend))
+                "$backendName (${entry.reasonCode})"
+            }
+            findViewById<TextView>(R.id.tv_capability_quarantine_notice).text = getString(
+                R.string.capability_quarantine_notice,
+                formattedEntries,
+            )
+        }
+
+        val reprobeStatusView = findViewById<TextView>(R.id.tv_capability_reprobe_status)
+        when (val reprobe = ui.reprobeState) {
+            CapabilityCardBinder.ReprobeState.Idle -> {
+                reprobeStatusView.isVisible = false
+            }
+            CapabilityCardBinder.ReprobeState.Probing -> {
+                reprobeStatusView.isVisible = true
+                reprobeStatusView.setTextColor(getColor(R.color.primary))
+                reprobeStatusView.setText(R.string.capability_reprobe_in_progress)
+            }
+            is CapabilityCardBinder.ReprobeState.Succeeded -> {
+                reprobeStatusView.isVisible = true
+                if (reprobe.restartRequired) {
+                    reprobeStatusView.setTextColor(getColor(R.color.primary))
+                    reprobeStatusView.setText(R.string.capability_reprobe_done_restart)
+                } else {
+                    reprobeStatusView.setTextColor(getColor(R.color.state_success))
+                    reprobeStatusView.text = if (reprobe.durationMs > 0L) {
+                        getString(R.string.capability_reprobe_done_ms, reprobe.durationMs)
+                    } else {
+                        getString(R.string.capability_reprobe_done)
+                    }
+                }
+            }
+            is CapabilityCardBinder.ReprobeState.ConservativeFallback -> {
+                reprobeStatusView.isVisible = true
+                reprobeStatusView.setTextColor(getColor(R.color.state_warning))
+                reprobeStatusView.setText(
+                    if (reprobe.hasTimeout && !reprobe.hasFailure) R.string.capability_reprobe_timeout_fallback
+                    else R.string.capability_reprobe_partial_fallback
+                )
+            }
+            CapabilityCardBinder.ReprobeState.Failed -> {
+                reprobeStatusView.isVisible = true
+                reprobeStatusView.setTextColor(getColor(R.color.error))
+                reprobeStatusView.setText(R.string.capability_reprobe_failed_fallback)
+            }
+        }
+
+        findViewById<TextView>(R.id.tv_capability_memory_detail).text = getString(
+            R.string.capability_detail_memory_format,
+            ramLabel,
+            vmemLabel,
+        )
+        findViewById<TextView>(R.id.tv_capability_hexagon_detail).text =
+            formatHexagonDetail(ui.hexagon)
+        findViewById<TextView>(R.id.tv_capability_vulkan_detail).text =
+            formatVulkanDetail(ui.vulkan)
+
+        val reprobeBtn = findViewById<MaterialButton>(R.id.btn_capability_reprobe)
+        reprobeBtn.isEnabled = ui.reprobeButtonEnabled
+        reprobeBtn.setText(
+            if (ui.reprobeButtonBusy) R.string.capability_reprobe_busy_action
+            else R.string.capability_reprobe_action
+        )
+        findViewById<ProgressBar>(R.id.progress_capability_reprobe).isVisible = ui.reprobeButtonBusy
+    }
+
+    private fun formatHexagonShortSummary(hex: CapabilityCardBinder.HexagonSummary): String {
+        val statusLabel = getString(CapabilityCardBinder.backendStatusLabelRes(hex.status))
+        val archTag = CapabilityCardBinder.formatHexagonArchTag(hex)
+        return if (archTag != null) "$statusLabel ($archTag)" else statusLabel
+    }
+
+    private fun formatHexagonDetail(hex: CapabilityCardBinder.HexagonSummary): String {
+        val parts = ArrayList<String>(4)
+        parts.add(getString(CapabilityCardBinder.backendStatusLabelRes(hex.status)))
+        CapabilityCardBinder.formatHexagonArchTag(hex)?.let { tag ->
+            parts.add(getString(R.string.capability_detail_skel_format, tag))
+        }
+        formatSmokeSummary(hex.smokeOps, hex.failedOps, hex.reasonCode)?.let(parts::add)
+        return parts.joinToString(" · ")
+    }
+
+    private fun formatVulkanDetail(vk: CapabilityCardBinder.VulkanSummary): String {
+        val parts = ArrayList<String>(3)
+        parts.add(getString(CapabilityCardBinder.backendStatusLabelRes(vk.status)))
+        formatSmokeSummary(vk.smokeOps, vk.failedOps, vk.reasonCode)?.let(parts::add)
+        return parts.joinToString(" · ")
+    }
+
+    private fun formatSmokeSummary(
+        smokeOps: List<String>,
+        failedOps: List<String>,
+        reasonCode: String,
+    ): String? {
+        val segments = ArrayList<String>(3)
+        if (smokeOps.isNotEmpty()) {
+            segments.add(getString(R.string.capability_detail_smoke_passed, smokeOps.joinToString(", ")))
+        }
+        if (failedOps.isNotEmpty()) {
+            segments.add(getString(R.string.capability_detail_smoke_failed, failedOps.joinToString(", ")))
+        }
+        if (reasonCode.isNotEmpty()) {
+            segments.add(getString(R.string.capability_detail_reason_code, reasonCode))
+        }
+        return if (segments.isEmpty()) null else segments.joinToString(" · ")
+    }
+
+    private fun onReprobeCapabilitiesClicked() {
+        if (isDestroyed || isFinishing) return
+        if (reprobeJob?.isActive == true) return
+        val isMediaTek = LlamaEngine.isMediaTekDevice()
+        val allowedMask = CapabilityCardBinder.manualReprobeAllowedMask(isMediaTek)
+        val quarantine = RuntimeBackendQuarantine.shared
+        val quarantineAtStart = quarantine.activeRecords()
+        reprobeJob = lifecycleScope.launch {
+            reprobeController.runManualReprobe(
+                allowedMask = allowedMask,
+                baseRuntimeProvider = { LlamaEngine.runtimeCapabilities },
+                clearPersistentCache = {
+                    withContext(Dispatchers.IO) {
+                        CapabilityCardBinder.clearPersistentProbeCache(applicationContext.noBackupFilesDir)
+                    }
+                },
+                onBackendRevalidated = { backend ->
+                    val runtimeBackend = when (backend) {
+                        ProbeBackend.HEXAGON -> RuntimeBackendQuarantine.Backend.HEXAGON
+                        ProbeBackend.VULKAN -> RuntimeBackendQuarantine.Backend.VULKAN
+                    }
+                    quarantineAtStart[runtimeBackend]?.let(quarantine::clearIfUnchanged)
+                },
+                runProbe = { mask ->
+                    CapabilityProbeCoordinator.ensureProfile(
+                        context = applicationContext,
+                        allowed = mask,
+                        force = true,
+                        hexagonUnsupportedByPolicy = isMediaTek,
+                    )
+                },
+                onStateUpdated = { state, _ ->
+                    if (!isDestroyed && !isFinishing) {
+                        renderDeviceCapabilityCard()
+                        if (state !is CapabilityCardBinder.ReprobeState.Probing) {
+                            refreshImageToolSwitch()
+                            if (::modelAdapter.isInitialized) {
+                                modelAdapter.refreshCompatibility()
+                            }
+                            refreshStates()
+                        }
+                    }
+                },
+            )
         }
     }
 
@@ -1177,10 +1456,56 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.model_retired_incomplete_toast, Toast.LENGTH_SHORT).show()
             return
         }
-        if (!model.checkActivation(this)) {
-            modelAdapter.updateSelection(previous.id)
-            return
+        val verdict = evaluateModelCompatibility(model)
+        when (val gate = CapabilityCardBinder.evaluateActionGate(verdict)) {
+            is CapabilityCardBinder.ActionGateDecision.HardBlock -> {
+                modelAdapter.updateSelection(previous.id)
+                showCompatibilityBlockedDialog(model, gate.reasonResIds)
+                return
+            }
+            is CapabilityCardBinder.ActionGateDecision.PendingBlock -> {
+                modelAdapter.updateSelection(previous.id)
+                Toast.makeText(this, gate.reasonResIds.first(), Toast.LENGTH_LONG).show()
+                return
+            }
+            is CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm -> {
+                modelAdapter.updateSelection(previous.id)
+                showCompatibilityWarningDialog(
+                    model = model,
+                    action = CapabilityCardBinder.ActionType.ACTIVATE,
+                    severity = gate.severity,
+                    reasonResIds = gate.reasonResIds,
+                ) {
+                    if (isDestroyed || isFinishing) return@showCompatibilityWarningDialog
+                    if (localApiController.isBusy || diagnosticsAndBenchmarkCoordinator.isBenchmarkRunning) {
+                        Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
+                        return@showCompatibilityWarningDialog
+                    }
+                    when (val rechecked = CapabilityCardBinder.evaluateActionGate(evaluateModelCompatibility(model))) {
+                        is CapabilityCardBinder.ActionGateDecision.HardBlock -> {
+                            showCompatibilityBlockedDialog(model, rechecked.reasonResIds)
+                            return@showCompatibilityWarningDialog
+                        }
+                        is CapabilityCardBinder.ActionGateDecision.PendingBlock -> {
+                            Toast.makeText(this, rechecked.reasonResIds.first(), Toast.LENGTH_LONG).show()
+                            return@showCompatibilityWarningDialog
+                        }
+                        else -> Unit
+                    }
+                    val currentPrevious = LlamaEngine.getSelectedModel(this)
+                    if (commitModelSelection(model, currentPrevious)) {
+                        modelAdapter.updateSelection(model.id)
+                    }
+                }
+                return
+            }
+            CapabilityCardBinder.ActionGateDecision.Allow -> {
+                commitModelSelection(model, previous)
+            }
         }
+    }
+
+    private fun commitModelSelection(model: ModelInfo, previous: ModelInfo): Boolean {
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
             ImageIdleReleaseController.onModelSelectionChanged(model.id)
@@ -1189,7 +1514,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 localApiController.refresh()
             }
         } else if (!LlamaEngine.confirmFallbackSelection(this, model.id)) {
-            return
+            return false
         }
         updateMemoryBudgetVisibility()
         refreshImageScale()
@@ -1202,6 +1527,63 @@ class ModelManagerActivity : AppCompatActivity() {
             getString(R.string.model_not_downloaded_hint)
         }
         Toast.makeText(this, notice, Toast.LENGTH_SHORT).show()
+        return true
+    }
+
+    private fun formatCompatibilityReasons(reasonResIds: List<Int>): String =
+        reasonResIds.joinToString("\n") { resId -> "• ${getString(resId)}" }
+
+    private fun showCompatibilityBlockedDialog(model: ModelInfo, reasonResIds: List<Int>) {
+        if (isDestroyed || isFinishing) return
+        val modelName = ModelFamilyGroup.localizedDisplayName(this, model)
+        compatibilityDialog?.dismiss()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.compat_dialog_blocked_title)
+            .setMessage(
+                getString(
+                    R.string.compat_dialog_blocked_message,
+                    modelName,
+                    formatCompatibilityReasons(reasonResIds),
+                )
+            )
+            .setPositiveButton(android.R.string.ok, null)
+            .create()
+        dialog.setOnDismissListener {
+            if (compatibilityDialog === dialog) compatibilityDialog = null
+        }
+        compatibilityDialog = dialog
+        dialog.show()
+    }
+
+    private fun showCompatibilityWarningDialog(
+        model: ModelInfo,
+        action: CapabilityCardBinder.ActionType,
+        severity: CapabilityCardBinder.WarningSeverity,
+        reasonResIds: List<Int>,
+        onConfirm: () -> Unit,
+    ) {
+        if (isDestroyed || isFinishing) return
+        val modelName = ModelFamilyGroup.localizedDisplayName(this, model)
+        compatibilityDialog?.dismiss()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(CapabilityCardBinder.softWarningTitleRes(severity))
+            .setMessage(
+                getString(
+                    R.string.compat_dialog_warning_message,
+                    modelName,
+                    formatCompatibilityReasons(reasonResIds),
+                )
+            )
+            .setPositiveButton(CapabilityCardBinder.softWarningConfirmButtonRes(action)) { _, _ ->
+                onConfirm()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        dialog.setOnDismissListener {
+            if (compatibilityDialog === dialog) compatibilityDialog = null
+        }
+        compatibilityDialog = dialog
+        dialog.show()
     }
 
     private fun setupOrphanedModelStorage() {
@@ -1342,6 +1724,7 @@ class ModelManagerActivity : AppCompatActivity() {
             onResume = { model -> requestDownload(model) },
             onDelete = { model -> confirmDelete(model) },
             onToggleUncensored = ::onToggleModelUncensored,
+            compatibilityProvider = ::evaluateModelCompatibility,
         )
         modelAdapter.setActiveBackend(if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null)
         modelAdapter.setResidualAdapterStates(residualAdapterStates)
@@ -1373,6 +1756,7 @@ class ModelManagerActivity : AppCompatActivity() {
             onResume = { model -> requestDownload(model) },
             onDelete = { model -> confirmDelete(model) },
             onToggleUncensored = ::onToggleModelUncensored,
+            compatibilityProvider = ::evaluateModelCompatibility,
         )
         modelAdapter.setActiveBackend(if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null)
         modelAdapter.setResidualAdapterStates(residualAdapterStates)
@@ -1859,28 +2243,32 @@ class ModelManagerActivity : AppCompatActivity() {
                 LlamaEngine.awaitBackendProbed()
                 val backend = LlamaEngine.getActiveBackend()
                 val resolved = ModelInfo.findModelFor(model.id, backend) ?: return@launch
-                val (exists, hasUpdate) = withContext(Dispatchers.IO) {
-                    LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
-                        LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
-                }
                 if (isDestroyed || isFinishing) return@launch
-                if (exists && !hasUpdate) {
-                    Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
-                    return@launch
+
+                when (val gate = CapabilityCardBinder.evaluateActionGate(evaluateModelCompatibility(resolved))) {
+                    is CapabilityCardBinder.ActionGateDecision.HardBlock -> {
+                        showCompatibilityBlockedDialog(resolved, gate.reasonResIds)
+                        return@launch
+                    }
+                    is CapabilityCardBinder.ActionGateDecision.PendingBlock -> {
+                        Toast.makeText(this@ModelManagerActivity, gate.reasonResIds.first(), Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    is CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm -> {
+                        showCompatibilityWarningDialog(
+                            model = resolved,
+                            action = CapabilityCardBinder.ActionType.DOWNLOAD,
+                            severity = gate.severity,
+                            reasonResIds = gate.reasonResIds,
+                        ) {
+                            proceedDownloadAfterConfirmation(resolved, backend, gate)
+                        }
+                        return@launch
+                    }
+                    CapabilityCardBinder.ActionGateDecision.Allow -> Unit
                 }
 
-                val spaceDecision = withContext(Dispatchers.IO) {
-                    StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
-                }
-                if (isDestroyed || isFinishing) return@launch
-                if (!spaceDecision.hasEnoughSpace) {
-                    showInsufficientStorageDialog(resolved.displayName, spaceDecision)
-                    return@launch
-                }
-
-                val requestPermission = pendingDownloads.isEmpty()
-                pendingDownloads[resolved.id] = backend
-                if (requestPermission) downloadNotificationPrompt.request()
+                enqueueDownloadAfterSpaceCheck(resolved, backend)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1897,6 +2285,118 @@ class ModelManagerActivity : AppCompatActivity() {
             } finally {
                 downloadPreflightInProgress.remove(model.id)
             }
+        }
+    }
+
+    private fun proceedDownloadAfterConfirmation(
+        resolved: ModelInfo,
+        expectedBackend: RuntimeBackend,
+        acceptedWarning: CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm,
+    ) {
+        if (isDestroyed || isFinishing) return
+        if (ModelDownloadController.isRunning(resolved.id) ||
+            resolved.id in pendingDownloads ||
+            !downloadPreflightInProgress.add(resolved.id)
+        ) return
+        lifecycleScope.launch {
+            try {
+                val activeBackend = LlamaEngine.getActiveBackend()
+                if (activeBackend != expectedBackend) {
+                    Toast.makeText(this@ModelManagerActivity, R.string.model_activation_variant, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                when (val rechecked = CapabilityCardBinder.evaluateActionGate(evaluateModelCompatibility(resolved))) {
+                    is CapabilityCardBinder.ActionGateDecision.HardBlock -> {
+                        showCompatibilityBlockedDialog(resolved, rechecked.reasonResIds)
+                        return@launch
+                    }
+                    is CapabilityCardBinder.ActionGateDecision.PendingBlock -> {
+                        Toast.makeText(this@ModelManagerActivity, rechecked.reasonResIds.first(), Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    else -> Unit
+                }
+                enqueueDownloadAfterSpaceCheck(resolved, expectedBackend, acceptedWarning)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Confirmed download preflight failed for ${resolved.id}", e)
+                if (!isDestroyed && !isFinishing) {
+                    val msg = AppErrorFormatter.formatThrowable(
+                        context = this@ModelManagerActivity,
+                        throwable = e,
+                        fallbackRes = R.string.error_backend_preflight_failed,
+                        includeDetail = false,
+                    )
+                    Toast.makeText(this@ModelManagerActivity, msg, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                downloadPreflightInProgress.remove(resolved.id)
+            }
+        }
+    }
+
+    private suspend fun enqueueDownloadAfterSpaceCheck(
+        resolved: ModelInfo,
+        backend: RuntimeBackend,
+        acceptedWarning: CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm? = null,
+    ) {
+        val (exists, hasUpdate) = withContext(Dispatchers.IO) {
+            LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
+                LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
+        }
+        if (isDestroyed || isFinishing) return
+        if (exists && !hasUpdate) {
+            Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val spaceDecision = withContext(Dispatchers.IO) {
+            StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
+        }
+        if (isDestroyed || isFinishing) return
+        if (!spaceDecision.hasEnoughSpace) {
+            showInsufficientStorageDialog(resolved.displayName, spaceDecision)
+            return
+        }
+
+        val requestPermission = pendingDownloads.isEmpty()
+        pendingDownloads[resolved.id] = backend
+        if (acceptedWarning != null) pendingDownloadWarnings[resolved.id] = acceptedWarning
+        if (requestPermission) downloadNotificationPrompt.request()
+    }
+
+    private fun startAuthorizedDownload(
+        id: String,
+        expectedBackend: RuntimeBackend,
+        acceptedWarning: CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm?,
+    ) {
+        if (isDestroyed || isFinishing || ModelDownloadController.isRunning(id)) return
+        val backend = LlamaEngine.getActiveBackend()
+        if (backend != expectedBackend) {
+            Toast.makeText(this, R.string.model_activation_variant, Toast.LENGTH_LONG).show()
+            return
+        }
+        val current = ModelInfo.findModelFor(id, backend) ?: return
+        if (current.isLocal || current.retired) return
+        when (val gate = CapabilityCardBinder.evaluateActionGate(evaluateModelCompatibility(current))) {
+            is CapabilityCardBinder.ActionGateDecision.HardBlock ->
+                showCompatibilityBlockedDialog(current, gate.reasonResIds)
+            is CapabilityCardBinder.ActionGateDecision.PendingBlock ->
+                Toast.makeText(this, gate.reasonResIds.first(), Toast.LENGTH_LONG).show()
+            is CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm -> {
+                if (gate == acceptedWarning) {
+                    ModelDownloadService.start(this, id, backend)
+                } else {
+                    showCompatibilityWarningDialog(
+                        model = current,
+                        action = CapabilityCardBinder.ActionType.DOWNLOAD,
+                        severity = gate.severity,
+                        reasonResIds = gate.reasonResIds,
+                    ) { startAuthorizedDownload(id, expectedBackend, gate) }
+                }
+            }
+            CapabilityCardBinder.ActionGateDecision.Allow -> ModelDownloadService.start(this, id, backend)
         }
     }
 
@@ -2068,6 +2568,7 @@ class ModelManagerActivity : AppCompatActivity() {
         ImageLocalApiController.refreshForegroundService(applicationContext)
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
+        renderDeviceCapabilityCard()
         updateMemoryBudgetVisibility()
         refreshImageScale()
         refreshImageParameters()
@@ -2091,6 +2592,8 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        reprobeJob?.cancel()
+        reprobeJob = null
         for (job in residualAdapterJobs.values) {
             job.cancel()
         }
@@ -2100,6 +2603,8 @@ class ModelManagerActivity : AppCompatActivity() {
         orphanedStorageDialog = null
         downloadStopDialog?.dismiss()
         downloadStopDialog = null
+        compatibilityDialog?.dismiss()
+        compatibilityDialog = null
         if (::localApiController.isInitialized) {
             localApiController.dismissDialogs()
         }

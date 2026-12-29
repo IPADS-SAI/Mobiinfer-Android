@@ -87,6 +87,12 @@
                 </com.google.android.material.button.MaterialButtonToggleGroup>
             </FrameLayout>
 
+            <include
+                android:id="@+id/card_device_capability"
+                layout="@layout/view_device_capability_card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content" />
+
             <!-- ========================== SECTION 1: MODELS ========================== -->
             <TextView
                 android:layout_width="wrap_content"

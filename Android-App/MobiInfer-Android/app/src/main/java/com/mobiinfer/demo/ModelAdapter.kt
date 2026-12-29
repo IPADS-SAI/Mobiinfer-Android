@@ -18,6 +18,7 @@ import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.mobiinfer.demo.capability.CompatibilityVerdict
 
 enum class ModelRowState { NOT_DOWNLOADED, DOWNLOADING, PAUSED, READY, UPDATE_AVAILABLE }
 
@@ -43,6 +44,7 @@ class ModelAdapter(
     private val onResume: (ModelInfo) -> Unit,
     private val onDelete: (ModelInfo) -> Unit,
     private val onToggleUncensored: (ModelInfo, Boolean) -> Unit = { _, _ -> },
+    private val compatibilityProvider: (ModelInfo) -> CompatibilityVerdict = { it.currentCompatibility() },
 ) : RecyclerView.Adapter<ModelAdapter.ViewHolder>() {
 
     companion object {
@@ -200,8 +202,17 @@ class ModelAdapter(
             holder.tvBackendBadge.visibility = View.GONE
         }
         val description = activeTier.getDescription(ctx)
-        val notice = activeTier.currentCompatibility().notice()
-        holder.tvDesc.text = if (notice == null) description else "${ctx.getString(notice)}\n$description"
+        val verdict = compatibilityProvider(activeTier)
+        val compatUi = CapabilityCardBinder.buildRowCompatibility(verdict)
+        val compatLine = compatUi?.let { uiModel ->
+            ctx.getString(
+                R.string.compat_row_notice_format,
+                ctx.getString(uiModel.badgeRes),
+                ctx.getString(uiModel.detailRes),
+            )
+        }
+        holder.tvDesc.maxLines = if (compatLine != null) 3 else 2
+        holder.tvDesc.text = if (compatLine == null) description else "$compatLine\n$description"
 
         val pillState = ModelCardUncensoredState.resolveVisualState(
             model = activeTier,
@@ -342,10 +353,21 @@ class ModelAdapter(
             holder.tvState.text = ctx.getString(R.string.status_downloading)
         }
 
+        holder.btnDownload.alpha = if (compatUi?.hardBlocked == true) 0.55f else 1f
+
         holder.itemView.setOnClickListener {
             val clickedPos = holder.bindingAdapterPosition
             if (clickedPos == RecyclerView.NO_POSITION) return@setOnClickListener
-            if (!shouldCommitSelectionOnClick(activeTier, ui.state)) {
+            val actionGate = CapabilityCardBinder.evaluateActionGate(compatibilityProvider(activeTier))
+            val canSelect = shouldCommitSelectionOnClick(activeTier, ui.state)
+            if (canSelect &&
+                activeTier.id == currentSelectedId &&
+                !LlamaEngine.isTemporaryBackendFallback() &&
+                actionGate !is CapabilityCardBinder.ActionGateDecision.HardBlock
+            ) {
+                return@setOnClickListener
+            }
+            if (!canSelect || actionGate !is CapabilityCardBinder.ActionGateDecision.Allow) {
                 onModelSelected(activeTier)
                 return@setOnClickListener
             }
@@ -915,6 +937,10 @@ class ModelAdapter(
     fun setStates(newStates: Map<String, ModelRowUi>) {
         states.clear()
         states.putAll(newStates)
+        notifyDataSetChanged()
+    }
+
+    fun refreshCompatibility() {
         notifyDataSetChanged()
     }
 
