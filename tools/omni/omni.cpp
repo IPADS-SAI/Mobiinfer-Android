@@ -46,6 +46,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <deque>
 #include <filesystem>
 #include <future>
 #include <type_traits>
@@ -4997,6 +4998,7 @@ struct DuplexPipeline {
 
     std::thread llm_thread;
     std::queue<std::unique_ptr<DuplexPrefillPacket>> prefill_queue;
+    std::deque<OmniDuplexFrameTag> legacy_frames;
     std::mutex llm_mtx;
     std::condition_variable llm_cv;
     static constexpr int PREFILL_CAP = 32;
@@ -13525,6 +13527,10 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                     dup->in_flight_prefill.fetch_sub(n_dropped);
                     dup->in_flight_cv.notify_all();
                 }
+                while (!dup->legacy_frames.empty() &&
+                       !omni_audio_current(ctx_omni, dup->legacy_frames.front().generation)) {
+                    dup->legacy_frames.pop_front();
+                }
                 if (dup->pending_decode && !omni_audio_current(ctx_omni, dup->pending_decode->generation)) {
                     dup->pending_decode->done.store(true);
                     dup->pending_decode->ok.store(false);
@@ -13563,7 +13569,7 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
         // Wait for the oldest admitted frame to finish both encoders.
         bool prefill_ok = !ctx_omni->system_snapshot_restore_failed &&
                           omni_audio_current(ctx_omni, decode_req->generation);
-        if (prefill_ok && (decode_req->frame_id >= 0 || dup->in_flight_prefill.load() > 0)) {
+        if (prefill_ok && decode_req->frame_id >= 0) {
             std::unique_ptr<DuplexPrefillPacket> packet;
             const auto wait_start = std::chrono::steady_clock::now();
             {
@@ -13584,13 +13590,12 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                 if (!ctx_omni->break_event.load() && omni_audio_current(ctx_omni, decode_req->generation) &&
                     !dup->prefill_queue.empty()) {
                     const auto & front = *dup->prefill_queue.front();
-                    if (front.generation == decode_req->generation &&
-                        (decode_req->frame_id < 0 || front.index == decode_req->frame_id)) {
+                    if (front.generation == decode_req->generation && front.index == decode_req->frame_id) {
                         packet = std::move(dup->prefill_queue.front());
                         dup->prefill_queue.pop();
                     }
                 }
-                if (!packet && decode_req->frame_id >= 0) {
+                if (!packet) {
                     prefill_ok = false;
                 }
             }
@@ -13696,6 +13701,9 @@ static bool duplex_prefill(omni_context * ctx_omni,
         if (!dup->running.load() || !omni_audio_current(ctx_omni, frame->generation)) {
             return false;
         }
+        if (!tag) {
+            dup->legacy_frames.push_back({index, frame->generation});
+        }
         ++dup->in_flight_prefill;
     }
 
@@ -13745,6 +13753,14 @@ static bool duplex_decode(omni_context * ctx_omni,
             dup->llm_exited.load(std::memory_order_acquire) ||
             ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
             return false;
+        }
+        if (req.frame_id < 0 && !dup->legacy_frames.empty()) {
+            const auto & admitted = dup->legacy_frames.front();
+            if (admitted.generation != req.generation) {
+                return false;
+            }
+            req.frame_id = admitted.frame_id;
+            dup->legacy_frames.pop_front();
         }
         dup->pending_decode = &req;
     }
@@ -14182,7 +14198,8 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
     //   test-duplex.cpp）行为与老 stream_decode 一致。
     if (ctx_omni->duplex_mode && ctx_omni->async
         && ctx_omni->system_prompt_initialized && ctx_omni->duplex != nullptr) {
-        return duplex_decode(ctx_omni, debug_dir, round_idx, generate_audio, frame);
+        const OmniDuplexFrameTag legacy{-1, audio_generation};
+        return duplex_decode(ctx_omni, debug_dir, round_idx, generate_audio, frame ? frame : &legacy);
     }
 
     // NOTE: 不再自动归档旧输出目录，因为这会导致同一 session 中每轮对话的输出被移走
