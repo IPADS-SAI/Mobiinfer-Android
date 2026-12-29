@@ -123,9 +123,6 @@ ViT merger and produces 64 tokens. The scale-factor-2 projector omits that
 merger and produces 256 tokens. The GGUF controls the scale. The C++ prefill
 path reads the resulting grid and token count from the vision encoder.
 For live video, `max_slice_nums=1` limits the frame to the overview tile.
-For C++ GGUF duplex speech, `OMNI_T2W_FIRST_CHUNK_TOKENS` sets the first window of each speaking turn, including its three lookahead tokens. The default is 16 (13 + 3). Use a value from 16 to 28, where 28 selects the standard 25 + 3 window from the start. Invalid values use 16. Later streaming windows use 25 + 3.
-
-Set `OMNI_T2W_NT=2` to opt into the two-step ODE profile with a matching `token2wav-gguf/prompt_cache-nt2.gguf`. If the two-step cache is unavailable or fails validation, the engine tries `prompt_cache-nt3.gguf` and then `prompt_cache.gguf` before the other installed defaults. `OMNI_T2W_PROMPT_CACHE` takes precedence for explicit profile and voice selections.
 
 ### 2.3 One-Command Full Bundle Conversion (`convert_o55.sh`)
 
@@ -439,12 +436,17 @@ In **Model Manager**, select an installed MiniCPM-o 5.5 bundle to open the voice
 
 The voice screen opens in Transcribe mode and loads the audio encoder and language model. When you submit a recording in Voice reply mode, the app first releases the transcription engine, then starts the reply engine with the bundle's TTS components and Token2Wav prompt cache. Repeated turns in the same mode reuse the engine. Audio processing stays on the phone. Temporary recordings and generated WAV files are removed when the voice session closes.
 
-Set `OMNI_PARALLEL_INIT=1` to opt into parallel reply-engine startup when the
-target and draft use Hexagon, the audio encoder and Token2Mel use Vulkan, and
-TTS and HiFT use the CPU. With a bundled Token2Wav prompt cache, HiFT loads on
-the CPU lane while Vulkan prepares Token2Mel. If split loading fails, Omni
-retries through the standard Token2Wav loader. An unset value or `0` selects
-serial startup.
+Omni starts the reply engine on three parallel lanes by default when the
+target and draft use HTP0, the audio encoder and Token2Mel use Vulkan, and
+TTS and HiFT use the CPU. With a compatible prompt cache, the CPU lane
+loads HiFT while the Vulkan lane prepares Token2Mel. Omni retries through
+the standard Token2Wav loader if split loading fails. Set
+`OMNI_PARALLEL_INIT=0` to select serial startup.
+
+For C++ GGUF duplex speech, `OMNI_T2W_FIRST_CHUNK_TOKENS` sets the first window of each speaking turn, including its three lookahead tokens. The default is 16 (13 + 3). Use a value from 16 to 28, where 28 selects the standard 25 + 3 window from the start. Invalid values use 16. Later streaming windows use 25 + 3.
+
+Set `OMNI_T2W_NT=2` to opt into the two-step ODE profile with a matching `token2wav-gguf/prompt_cache-nt2.gguf`. If the two-step cache is unavailable or fails validation, the engine tries `prompt_cache-nt3.gguf` and then `prompt_cache.gguf` before the other installed defaults. `OMNI_T2W_PROMPT_CACHE` takes precedence for explicit profile and voice selections.
+
 
 ### 5.1 Architecture & Hardware Isolation on Snapdragon
 

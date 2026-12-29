@@ -1446,6 +1446,7 @@ internal class OmniVoiceSession {
                                 return@synchronized null
                             }
                             if (!res.ok) {
+                                nativeFailed.set(true)
                                 if (remainingLocal == 0) modelSpeakingTurnActive.set(false)
                                 return@synchronized null
                             }
@@ -1463,10 +1464,7 @@ internal class OmniVoiceSession {
                         val inFlight = res.inFlight.coerceAtLeast(0)
                         lastKnownInFlight.set(inFlight)
                         val submittedVisionGen = submittedVisionGenerations.remove(res.userSeq)
-                        if (!res.ok) {
-                            nativeFailed.set(true)
-                            continue
-                        }
+                        if (!res.ok) continue
 
                         val latencyMs = computeFrameInferenceMs(res)
                         lastLatencyMs.set(latencyMs)
