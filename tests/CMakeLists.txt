@@ -494,8 +494,15 @@ if (TARGET gguf-model-data)
     target_compile_definitions(export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
 
-# Dense request/slot lifecycle; no model or backend is required.
 find_package(Threads REQUIRED)
+
+add_executable(test-omni-async-pipeline test-omni-async-pipeline.cpp)
+target_compile_features(test-omni-async-pipeline PRIVATE cxx_std_17)
+target_link_libraries(test-omni-async-pipeline PRIVATE Threads::Threads)
+llama_test(test-omni-async-pipeline)
+set_tests_properties(test-omni-async-pipeline PROPERTIES TIMEOUT 30)
+
+# Dense request/slot lifecycle; no model or backend is required.
 add_executable(test-vulkan-pipeline test-vulkan-pipeline.cpp)
 target_link_libraries(test-vulkan-pipeline PRIVATE Threads::Threads)
 llama_test(test-vulkan-pipeline)
