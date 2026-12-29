@@ -2294,6 +2294,18 @@ static void test_dflash_injection_lifecycle(
         release();
         CHECK(!slot.prompt_cacheable);
         CHECK(max_pos(draft.get()) == -1);
+
+        // Direct caller of common_speculative_finish() after a target rollback must
+        // clear stale pending_inject rather than letting begin()/finish() flush it later.
+        start(11);
+        append(4, 23);
+        CHECK(max_pos(draft.get()) == 3);
+        common_context_seq_rm(target.get(), slot.id, -1, -1);
+        CHECK(!common_speculative_finish(spec.get(), slot.id));
+        common_speculative_begin(spec.get(), slot.id, {11, 12, 13, 14});
+        CHECK(max_pos(draft.get()) == 3);
+        CHECK(common_speculative_finish(spec.get(), slot.id));
+        CHECK(max_pos(draft.get()) == 3);
     }
 }
 
