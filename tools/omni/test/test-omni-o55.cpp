@@ -623,10 +623,28 @@ static int test_voice_vision_upgrade() {
         CHECK(voice->n_past == 42);
     }
 
+    constexpr uint64_t mib = 1024 * 1024;
+    const auto minimum_available = 800 * mib + fs::file_size(path);
+    {
+        auto resident = voice_context();
+        unsigned reads = 0;
+        CHECK(!omni_enable_vision_with_memory_probe(resident.get(), path, [&] {
+            ++reads;
+            return minimum_available - 1;
+        }));
+        CHECK(reads == 1 && !omni_vision_loaded(resident.get()));
+
+        reads = 0;
+        CHECK(omni_enable_vision_with_memory_probe(resident.get(), path, [&] {
+            return ++reads == 1 ? 1491 * mib : 600 * mib;
+        }));
+        CHECK(reads == 2 && omni_vision_loaded(resident.get()) && resident->n_past == 42);
+    }
+
     auto voice = voice_context();
     unsigned probes = 0;
     const auto drops_after_staging = [&]() -> uint64_t {
-        return ++probes == 1 ? 4ULL * 1024 * 1024 * 1024 : 0;
+        return ++probes == 1 ? minimum_available : 600 * mib - 1;
     };
     CHECK(!omni_enable_vision_with_memory_probe(voice.get(), path, drops_after_staging));
     CHECK(probes == 2);
@@ -1753,6 +1771,8 @@ static int test_duplex_htp_kv_config() {
     auto long_context = base;
     long_context.n_ctx = 8192;
     CHECK(!omni_duplex_htp_context_params(long_context, nullptr).kv_paged_explicit);
+
+    CHECK(!omni_duplex_htp_context_params(base, nullptr, true).kv_paged_explicit);
 
     auto explicit_paging = base;
     explicit_paging.kv_paged = explicit_paging.kv_paged_explicit = true;

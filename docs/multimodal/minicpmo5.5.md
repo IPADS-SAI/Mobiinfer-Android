@@ -432,7 +432,7 @@ For HTTP-only orchestration, use the default voice reference. To provide custom 
 
 Android uses `com.mobiinfer.demo.OmniEngine`, backed by `app/src/main/cpp/minicpmo_jni.cpp`.
 
-In **Model Manager**, select an installed MiniCPM-o 5.5 bundle to open the voice screen. Allow microphone access, choose **Transcribe** or **Voice reply**, then hold the record button while speaking and release it to submit. Transcribe displays the text in the spoken language. Voice reply displays the answer and plays synthesized speech. Each recording starts a new turn in a turn-based voice session. Stop any exposed Local API session before opening the voice screen.
+On a fresh v0.5.16 install, open **Model Management → Duplex**, select **Crown HQ3** or **Crown HQ4**, and tap **Download**. Tap **Call** for live duplex audio and video or **Hold-to-talk** to open the turn-based voice screen. The Android build uses AGP 9.1.1 and the Gradle 9.3.1 wrapper. Allow microphone access, choose **Transcribe** or **Voice reply**, then hold the record button while speaking and release it to submit. Transcribe displays the text in the spoken language. Voice reply displays the answer and plays synthesized speech. Each recording starts a new turn in a turn-based voice session. Stop any exposed Local API session before opening the voice screen.
 
 The voice screen opens in Transcribe mode and loads the audio encoder and language model. When you submit a recording in Voice reply mode, the app first releases the transcription engine, then starts the reply engine with the bundle's TTS components and Token2Wav prompt cache. Repeated turns in the same mode reuse the engine. Audio processing stays on the phone. Temporary recordings and generated WAV files are removed when the voice session closes.
 
@@ -456,12 +456,20 @@ Set `OMNI_T2W_NT=2` to opt into the two-step ODE profile with a matching `token2
   - **SigLIP VPM and Whisper APM** automatically skip `HTP*` devices and execute on mobile Vulkan GPU / ARM CPU.
   - **20L Llama TTS and the CausalHiFT vocoder** normally run on ARM CPU. JNI requests Vulkan for Token2Mel, which can fall back to CPU.
 - **Catalog Entries (`ModelInfo.kt`)**:
+  - `minicpm-o-5_5-iq3-nl-g16` — *Crown HQ3 (IQ3_NL_G16, NPU)* (~26.8 GB)
+  - `minicpm-o-5_5-iq4-nl` — *Crown HQ4 (IQ4_NL, NPU)* (~30.8 GB)
   - `minicpm-o-5_5-q3k` — *MiniCPM-o 5.5 35B-A3B (Q3_K Compact, NPU)* (`~21.5 GB`)
   - `minicpm-o-5_5-q40` — *MiniCPM-o 5.5 35B-A3B (Q4_0, NPU)* (`~26.5 GB`)
 
 Place the Hexagon LES bundle directory (Section 3.2) under the app's model storage root (`<app_files_dir>/models/minicpm-o-5_5-q3k/`).
 
-#### Full-duplex CPU budgets
+#### Full-duplex runtime settings
+
+- `OMNI_KV_TYPE=f16` or `q8_0` overrides the standalone Hexagon duplex target’s KV precision. Short Q8_0 contexts reserve resident KV by default. An explicit paging configuration takes precedence.
+- `LLAMA_MOE_LIVE_UNION_INDEXED=1` enables indexed live-union MoE admission by default. Set it to `0` to use the scanning path.
+- `GGML_VK_PIPELINE_CACHE_DIR` sets the Vulkan pipeline cache directory. `GGML_VK_PIPELINE_CACHE_BUILD` adds a build identifier to its key. Android supplies both at startup.
+
+##### CPU budgets
 
 When a full-duplex speech context starts on Android, Omni reads the calling thread's allowed CPU mask and each allowed CPU's `cpufreq/cpuinfo_max_freq` from sysfs. With at least six usable CPUs and complete frequency data, it gives CPU TTS decode and batch work and the CPU CausalHiFT vocoder separate ggml pools. Each pool assigns one thread per selected CPU, including the graph caller. It leaves both fastest cores free when they form a two-core prime tier. Otherwise, it leaves one core at each end of the frequency ranking free. Both pools stay on the fastest remaining tier when it can supply at least one core per stage. FastRPC and Android audio, UI, and camera threads remain under their existing scheduling policies.
 

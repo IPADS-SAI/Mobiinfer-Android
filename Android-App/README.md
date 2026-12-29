@@ -62,7 +62,13 @@ Pre-built APKs are published in the [Releases](https://github.com/IPADS-SAI/Mobi
 
 Full step-by-step (including manual sideloading, CLI usage, performance figures, and troubleshooting) is in **[../DEPLOY.md](../DEPLOY.md)**.
 
-### MiniCPM-o 5.5 duplex KV cache
+### MiniCPM-o 5.5 duplex calls in v0.5.16
+
+On a fresh install, open **Model Management → Duplex**, select **Crown HQ3** or **Crown HQ4**, and tap **Download**. After the download, tap **Call** for a live duplex session or **Hold-to-talk** for turn-based voice. Grant microphone access and allow camera access if you want live video.
+
+See the [duplex runtime settings](../docs/multimodal/minicpmo5.5.md#full-duplex-runtime-settings) for startup, speech, and Vulkan cache controls.
+
+#### Duplex KV cache
 
 A standalone Hexagon duplex session uses the app's KV precision preference, with Q8_0 as the default.
 Set `OMNI_KV_TYPE=f16` or `OMNI_KV_TYPE=q8_0` in the process environment before starting a
@@ -113,7 +119,7 @@ See **[../docs/peer-trust-and-identity.md](../docs/peer-trust-and-identity.md)**
 
 ## Build from source
 
-Requirements: Android Studio (Giraffe+), Android SDK + NDK `27.0.12077973`, CMake `4.1.2` (SDK), Python 3.9+, and the Hexagon SDK (`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`).
+Requirements include Android Studio with AGP `9.1.1` support, the Gradle `9.3.1` wrapper, Android SDK + NDK `27.0.12077973`, CMake `4.1.2` (SDK), Python 3.9+, and the Hexagon SDK (`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`).
 
 The first APK build downloads three pinned Linux Terminal inputs. See [Linux Terminal build and offline cache](MobiInfer-Android/tools/linux-shell/README.md) for versions, notices and offline setup.
 

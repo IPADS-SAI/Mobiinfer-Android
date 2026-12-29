@@ -11,6 +11,7 @@
 
 #include "llama.h"
 #include "src/llama-ext.h"
+#include "src/llama-kv-config.h"
 #include "src/llama-thread-affinity.h"
 #include "common/common.h"
 #include "common/sampling.h"
@@ -4837,7 +4838,8 @@ static llama_model * llama_init_tts(common_params * params, const std::string & 
     return model;
 }
 
-llama_context_params omni_duplex_htp_context_params(llama_context_params params, const char * kv_override) {
+llama_context_params omni_duplex_htp_context_params(llama_context_params params, const char * kv_override,
+                                                   bool paging_env_selected) {
     if (kv_override && *kv_override) {
         const std::string_view value(kv_override);
         if (value == "f16") {
@@ -4853,7 +4855,7 @@ llama_context_params omni_duplex_htp_context_params(llama_context_params params,
     // Keep the backing stable during duplex turns unless the caller selected paging.
     if (params.n_ctx > 0 && params.n_ctx <= 4096 &&
             params.type_k == GGML_TYPE_Q8_0 && params.type_v == GGML_TYPE_Q8_0 &&
-            !params.kv_paged_explicit) {
+            !params.kv_paged_explicit && !paging_env_selected) {
         params.kv_paged = false;
         params.kv_paged_explicit = true;
     }
@@ -5119,10 +5121,11 @@ bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string 
             return false;
         }
 
-        // Retain the Android call's 800 MiB emergency floor. Budget another
-        // 700 MiB for the encoder's graph, backend buffers and upload scratch.
-        constexpr uint64_t runtime_floor = 800 * 1024ULL * 1024;
-        constexpr uint64_t staging_reserve = runtime_floor + 700 * 1024ULL * 1024;
+        // The live target and any validated speculative draft are already
+        // accounted for by MemAvailable. Allow 200 MiB for staging above
+        // the 600 MiB floor required after the encoder is loaded.
+        constexpr uint64_t runtime_floor = 600 * 1024ULL * 1024;
+        constexpr uint64_t staging_reserve = 800 * 1024ULL * 1024;
         const uint64_t available = available_bytes();
         if (available < staging_reserve ||
                 model_size > available - staging_reserve) {
@@ -5133,8 +5136,11 @@ bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string 
         double htp_ms = 0;
         double gpu_ms = 0;
         auto staged = omni_load_vision(ctx, path, htp_ms, gpu_ms);
-        if (!staged || vision_n_mmproj_embd(staged.get()) != ctx->llm_n_embd ||
-                available_bytes() < runtime_floor) {
+        if (!staged || vision_n_mmproj_embd(staged.get()) != ctx->llm_n_embd) {
+            return false;
+        }
+        if (available_bytes() < runtime_floor) {
+            LOG_WRN("%s: insufficient memory after vision staging\n", __func__);
             return false;
         }
 
@@ -5429,14 +5435,6 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     const auto htp0 = ggml_backend_dev_by_name("HTP0");
     const auto vulkan0 = ggml_backend_dev_by_name("Vulkan0");
     const bool borrowed = existing_model && existing_ctx;
-    const bool standalone_duplex_htp = duplex_mode && !borrowed && htp0 &&
-        params->n_gpu_layers != 0 && !params->no_kv_offload &&
-        params->split_mode != LLAMA_SPLIT_MODE_TENSOR &&
-        params->devices.size() >= 2 && params->devices.front() == htp0 && params->devices.back() == nullptr &&
-        std::all_of(params->devices.begin(), params->devices.end() - 1, [&](ggml_backend_dev_t dev) {
-            return dev && ggml_backend_dev_backend_reg(dev) == ggml_backend_dev_backend_reg(htp0);
-        });
-    const auto duplex_kv_override = standalone_duplex_htp ? omni_init_env("OMNI_KV_TYPE") : std::nullopt;
     const auto model_on_htp0 = [&](const llama_model * loaded) {
         return loaded && llama_model_n_devices(loaded) == 1 && llama_model_get_device(loaded, 0) == htp0;
     };
@@ -5561,9 +5559,12 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             llama_context_params ctx_params = common_context_params_to_llama(*params);
             ctx_params.n_ctx                = params->n_ctx;
 
-            if (standalone_duplex_htp) {
+            if (duplex_mode && !params->no_kv_offload &&
+                params->split_mode != LLAMA_SPLIT_MODE_TENSOR && model_on_htp0(ctx_omni->model)) {
+                const auto kv_override = omni_init_env("OMNI_KV_TYPE");
+                const auto kv_runtime = llama_kv_runtime_config::from_env();
                 ctx_params = omni_duplex_htp_context_params(
-                    ctx_params, duplex_kv_override ? duplex_kv_override->c_str() : nullptr);
+                    ctx_params, kv_override ? kv_override->c_str() : nullptr, kv_runtime.kv_paged >= 0);
                 LOG_INF("omni_init: standalone duplex HTP target KV K=%s V=%s n_ctx=%u paging=%s\n",
                     ggml_type_name(ctx_params.type_k), ggml_type_name(ctx_params.type_v), ctx_params.n_ctx,
                     ctx_params.kv_paged_explicit ? (ctx_params.kv_paged ? "on" : "off") : "runtime default");

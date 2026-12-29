@@ -109,8 +109,6 @@ private:
 constexpr int32_t kVideoBorrowHeadroomMb = 2600;
 constexpr int32_t kDsparkHeadroomMb = 320;
 constexpr int64_t kVideoStandaloneHtpMinMb = 5000;
-constexpr int64_t kVideoReserveMb = 5400;
-constexpr int64_t kVideoWideProfileMb = 2340;
 
 struct MiniCpmOHandle {
     // Declared first so env_guard outlives ctx/params and restores process env last.
@@ -120,7 +118,6 @@ struct MiniCpmOHandle {
     struct omni_context *          ctx = nullptr;
     bool                           borrowed_from_llama_engine = false;
     bool                           standalone_htp = false;
-    bool                           active_draft = false;
     std::string                    work_dir;
     std::vector<std::string>       temp_files;
 
@@ -1023,7 +1020,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             // Enable async pipeline so stream_prefill supports audio+vision+text and duplex mode.
             ctx->async = true;
             handle->ctx = ctx;
-            handle->active_draft = ctx->ctx_spec != nullptr && ctx->ctx_dft != nullptr;
 
             // Resolve JVM callback handle for streaming 24 kHz PCM chunks back to Kotlin.
             if (env->GetJavaVM(&handle->jvm) == JNI_OK && thiz != nullptr) {
@@ -1080,18 +1076,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeEnableVision(
                 LOG_E("nativeEnableVision: Hexagon shared-memory quarantine blocks vision attachment");
                 return JNI_FALSE;
             }
-            int64_t required_mb = 0;
-            if (h->borrowed_from_llama_engine) {
-                required_mb = kVideoBorrowHeadroomMb + (h->active_draft ? kDsparkHeadroomMb : 0);
-            } else if (h->standalone_htp) {
-                required_mb = h->active_draft ? kVideoReserveMb + kVideoWideProfileMb + kDsparkHeadroomMb
-                                             : kVideoStandaloneHtpMinMb;
-            }
-            if (required_mb > 0 && readProcMemAvailableMb() < required_mb) {
-                LOG_W("nativeEnableVision: active LLM profile requires %lld MiB for video",
-                      static_cast<long long>(required_mb));
-                return JNI_FALSE;
-            }
+            // The target and draft are already resident. The native upgrade checks
+            // the selected vision encoder against the live context and budgets its allocation.
             const std::string path = jni_guard::jstring_to_std_string(env, visionPath);
             return omni_enable_vision(h->ctx, path) ? JNI_TRUE : JNI_FALSE;
         },

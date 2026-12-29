@@ -10239,7 +10239,11 @@ void Token2Mel::reset_stream() {
             return;
         }
     }
-    clear_stream_state_();
+    // A failed upload can be retried on the next reset using the same baseline.
+    runner_.reset_stream();
+    cache_in_.clear();
+    spk_bc_.clear();
+    stream_started_ = false;
 }
 
 bool Token2MelSession::init_from_prompt_bundle(const std::string & encoder_gguf,

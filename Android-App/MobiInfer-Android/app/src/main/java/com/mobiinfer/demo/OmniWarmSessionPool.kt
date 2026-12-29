@@ -9,6 +9,9 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+private const val WARM_SESSION_FLOOR_MIB = 1_200L
+private const val WARM_SESSION_TAG = "OmniWarmSessionPool"
+
 internal data class WarmSessionKey(
     val modelId: String,
     val voicePresetId: String,
@@ -29,6 +32,7 @@ internal class OmniWarmSessionPool<T : Any>(
     private val nowMs: () -> Long,
     private val evictFn: (T) -> Unit,
     private val ttlMs: Long = 60_000L,
+    private val log: (String) -> Unit = {},
 ) {
     /**
      * Register a callback for at least [delayMs] in the future without running it inline
@@ -70,9 +74,17 @@ internal class OmniWarmSessionPool<T : Any>(
         thermalLevel: Int,
     ): Boolean {
         val replaced = synchronized(lock) {
-            if (memAvailableMiB < MIN_ADMISSION_MIB || !appInForeground || !inForeground ||
-                hot || thermalLevel >= HOT_LEVEL || key != activeKey
-            ) return false
+            val reason = when {
+                memAvailableMiB < WARM_SESSION_FLOOR_MIB -> "memory"
+                !appInForeground || !inForeground -> "background"
+                hot || thermalLevel >= HOT_LEVEL -> "thermal"
+                key != activeKey -> "config"
+                else -> null
+            }
+            if (reason != null) {
+                log("park rejected reason=$reason availableMiB=$memAvailableMiB")
+                return false
+            }
 
             val next = Entry(handle, key, nowMs())
             val timerToken = next.timerToken
@@ -81,24 +93,34 @@ internal class OmniWarmSessionPool<T : Any>(
             entry = next
             previous
         }
-        dispose(replaced)
+        dispose(replaced, "replaced")
+        log("park availableMiB=$memAvailableMiB ttlMs=$ttlMs")
         return true
     }
 
     /** A different requested key drops the old idle session. Check TTL even if its timer lags. */
     fun acquireMatching(key: WarmSessionKey): T? {
-        val expiredOrMismatched: Boolean
+        val reason: String?
         val taken = synchronized(lock) {
-            val current = entry ?: return null
-            expiredOrMismatched = current.key != key || nowMs() - current.admittedAtMs >= ttlMs
+            val current = entry ?: run {
+                log("miss reason=empty")
+                return null
+            }
+            reason = when {
+                current.key != key -> "config"
+                nowMs() - current.admittedAtMs >= ttlMs -> "ttl"
+                else -> null
+            }
             entry = null
             current
         }
-        if (expiredOrMismatched) {
-            dispose(taken)
+        if (reason != null) {
+            dispose(taken, reason)
+            log("miss reason=$reason")
             return null
         }
         taken.timer.cancel()
+        log("hit ageMs=${nowMs() - taken.admittedAtMs}")
         return taken.handle
     }
 
@@ -107,7 +129,7 @@ internal class OmniWarmSessionPool<T : Any>(
             activeKey = key
             if (entry?.key != key) detachLocked() else null
         }
-        dispose(stale)
+        dispose(stale, "config")
     }
 
     fun onAppForeground() {
@@ -119,11 +141,11 @@ internal class OmniWarmSessionPool<T : Any>(
             inForeground = false
             detachLocked()
         }
-        dispose(idle)
+        dispose(idle, "background")
     }
 
     fun onMemoryAvailable(memAvailableMiB: Long) {
-        if (memAvailableMiB < MIN_RETAIN_MIB) evictAll()
+        if (memAvailableMiB < WARM_SESSION_FLOOR_MIB) evictAll("memory availableMiB=$memAvailableMiB")
     }
 
     fun onThermalLevelChanged(thermalLevel: Int) {
@@ -131,24 +153,24 @@ internal class OmniWarmSessionPool<T : Any>(
             hot = thermalLevel >= HOT_LEVEL
             if (hot) detachLocked() else null
         }
-        dispose(idle)
+        dispose(idle, "thermal")
     }
 
-    fun onTrimMemory() = evictAll()
+    fun onTrimMemory() = evictAll("trim-memory")
 
-    fun onLowMemory() = evictAll()
+    fun onLowMemory() = evictAll("low-memory")
 
-    fun reclaimForLlm() = evictAll()
+    fun reclaimForLlm() = evictAll("chat-load")
 
-    fun evictAll() {
-        dispose(synchronized(lock) { detachLocked() })
+    fun evictAll(reason: String = "explicit") {
+        dispose(synchronized(lock) { detachLocked() }, reason)
     }
 
     private fun expire(timerToken: Any) {
         val expired = synchronized(lock) {
             if (entry?.timerToken === timerToken) detachLocked() else null
         }
-        dispose(expired)
+        dispose(expired, "ttl")
     }
 
     // Detaching is the once-guard shared by all eviction triggers and acquisition.
@@ -159,15 +181,14 @@ internal class OmniWarmSessionPool<T : Any>(
     }
 
     // The detaching thread owns disposal. Native callers can re-enter the pool from evictFn.
-    private fun dispose(detached: Entry<T>?) {
+    private fun dispose(detached: Entry<T>?, reason: String) {
         if (detached == null) return
+        log("evict reason=$reason ageMs=${nowMs() - detached.admittedAtMs}")
         detached.timer.cancel()
         evictFn(detached.handle)
     }
 
     private companion object {
-        const val MIN_ADMISSION_MIB = 4_096L
-        const val MIN_RETAIN_MIB = 3_584L
         const val HOT_LEVEL = 4
     }
 }
@@ -224,6 +245,7 @@ internal object OmniWarmSessions {
                 OmniWarmSessionPool.TimerHandle { future.cancel(false) }
             },
             nowMs = SystemClock::elapsedRealtime,
+            log = { Log.i(WARM_SESSION_TAG, it) },
             evictFn = { engine: OmniEngine ->
                 stopMemoryWatch()
                 disposal.enqueue {
@@ -240,18 +262,21 @@ internal object OmniWarmSessions {
 
     fun begin(key: WarmSessionKey): Pair<Long, OmniEngine?> = synchronized(lock) {
         pool.onConfigChanged(key)
-        if (!inForeground || readProcMemAvailableMiB() < 4_096L || thermalLevel >= 4) pool.evictAll()
+        pool.onMemoryAvailable(readProcMemAvailableMiB())
         val engine = pool.acquireMatching(key)
         stopMemoryWatch()
         generation to engine
     }
 
     fun offer(engine: OmniEngine, key: WarmSessionKey, startedAt: Long): Boolean = synchronized(lock) {
-        if (startedAt != generation || !inForeground || thermalLevel >= 4) return false
+        if (startedAt != generation) {
+            Log.i(WARM_SESSION_TAG, "park rejected reason=invalidated")
+            return false
+        }
         if (!pool.offer(engine, key, readProcMemAvailableMiB(), inForeground, thermalLevel)) return false
         memoryWatch = timer.scheduleWithFixedDelay({
             synchronized(lock) {
-                if (readProcMemAvailableMiB() < 4_096L) pool.evictAll()
+                pool.onMemoryAvailable(readProcMemAvailableMiB())
             }
         }, 1L, 1L, TimeUnit.SECONDS)
         true

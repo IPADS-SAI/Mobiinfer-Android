@@ -886,7 +886,8 @@ struct omni_embed * omni_audio_embed_make_with_filename(struct audition_ctx * ct
 // omni main
 //
 // Resolve target KV settings for a new duplex HTP context.
-llama_context_params omni_duplex_htp_context_params(llama_context_params params, const char * kv_override);
+llama_context_params omni_duplex_htp_context_params(llama_context_params params, const char * kv_override,
+                                                   bool paging_env_selected = false);
 llama_context_params omni_tts_context_params(llama_context_params params);
 // -1 when no Vulkan override was supplied.
 int32_t omni_tts_vulkan_layers();

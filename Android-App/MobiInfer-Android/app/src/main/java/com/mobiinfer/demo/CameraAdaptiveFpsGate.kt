@@ -30,6 +30,7 @@ internal class CameraAdaptiveFpsGate(
     private var lastAcceptedMs = -1L
     private var staticStreak = 0
     private var staticCadence = false
+    private var thermalThrottled = false
     private var forcePending = false
     private var acceptedFrames = 0L
     private var skippedFrames = 0L
@@ -52,6 +53,7 @@ internal class CameraAdaptiveFpsGate(
         require(capturedAtMs >= 0L)
         if (capturedAtMs <= lastSampleMs) return false
 
+        thermalThrottled = thermalLevel >= 4
         val hasPrevious = lastSampleMs >= 0L
         val moving = hasPrevious && hasMotion(luma)
         luma.copyInto(previous)
@@ -68,7 +70,7 @@ internal class CameraAdaptiveFpsGate(
             if (staticStreak >= requiredStaticFrames) staticCadence = true
         }
 
-        if (wake || lastAcceptedMs < 0L || capturedAtMs - lastAcceptedMs >= intervalMs()) {
+        if ((wake && !thermalThrottled) || lastAcceptedMs < 0L || capturedAtMs - lastAcceptedMs >= intervalMs()) {
             lastAcceptedMs = capturedAtMs
             acceptedFrames++
             return true
@@ -110,6 +112,7 @@ internal class CameraAdaptiveFpsGate(
         staticStreak = 0
         staticCadence = false
         forcePending = false
+        thermalThrottled = false
         acceptedFrames = 0L
         skippedFrames = 0L
     }
@@ -118,5 +121,8 @@ internal class CameraAdaptiveFpsGate(
     fun snapshot(): Stats =
         Stats(intervalMs(), staticStreak, forcePending, acceptedFrames, skippedFrames)
 
-    private fun intervalMs(): Long = if (staticCadence) staticIntervalMs else minIntervalMs
+    private fun intervalMs(): Long {
+        val sceneInterval = if (staticCadence) staticIntervalMs else minIntervalMs
+        return if (thermalThrottled) maxOf(sceneInterval, 3_000L) else sceneInterval
+    }
 }

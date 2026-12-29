@@ -100,16 +100,20 @@ class CameraAdaptiveFpsAndWarmPoolTest {
     }
 
     @Test
-    fun thermalLevelFourStepsDownAfterTwoStaticComparisons() {
+    fun thermalLevelFourLimitsMovingAndForcedFramesToThreeSeconds() {
         val gate = CameraAdaptiveFpsGate()
         val frame = ByteArray(256)
         assertTrue(gate.shouldSubmitFrame(frame, 0L, thermalLevel = 4))
-        assertFalse(gate.shouldSubmitFrame(frame, 100L, thermalLevel = 4))
-        assertEquals(1_000L, gate.snapshot().intervalMs)
-        assertFalse(gate.shouldSubmitFrame(frame, 200L, thermalLevel = 4))
+        frame.fill(32)
+        assertFalse(gate.shouldSubmitFrame(frame, 1_000L, thermalLevel = 4))
+        gate.forceNextFrame()
+        frame.fill(64)
+        assertFalse(gate.shouldSubmitFrame(frame, 2_999L, thermalLevel = 5))
         assertEquals(3_000L, gate.snapshot().intervalMs)
-        frame.fill(16)
-        assertTrue(gate.shouldSubmitFrame(frame, 201L, thermalLevel = 4))
+        frame.fill(96)
+        assertTrue(gate.shouldSubmitFrame(frame, 3_000L, thermalLevel = 4))
+        frame.fill(128.toByte())
+        assertTrue(gate.shouldSubmitFrame(frame, 4_000L, thermalLevel = 3))
         assertEquals(1_000L, gate.snapshot().intervalMs)
     }
 
@@ -151,7 +155,7 @@ class CameraAdaptiveFpsAndWarmPoolTest {
     @Test
     fun rejectsAdmissionBelowFloorInBackgroundWhileHotOrForAnyKeyMismatch() {
         val h = PoolHarness()
-        assertFalse(h.offer(memAvailableMiB = 4_095L))
+        assertFalse(h.offer(memAvailableMiB = 1_199L))
         assertFalse(h.offer(appInForeground = false))
         assertFalse(h.offer(thermalLevel = 4))
         for (key in changedKeys()) assertFalse(h.offer(key))
@@ -236,13 +240,13 @@ class CameraAdaptiveFpsAndWarmPoolTest {
     }
 
     @Test
-    fun memoryRetentionFloorHasHysteresisAndThermalEventsBlockAdmissionUntilCool() {
+    fun residentFloorAndThermalEventsBlockAdmissionUntilCool() {
         val h = PoolHarness()
         assertTrue(h.offer())
-        h.pool.onMemoryAvailable(3_584L)
+        h.pool.onMemoryAvailable(1_200L)
         h.pool.onThermalLevelChanged(3)
         assertTrue(h.evicted.isEmpty())
-        h.pool.onMemoryAvailable(3_583L)
+        h.pool.onMemoryAvailable(1_199L)
         assertEquals(listOf(h.handle), h.evicted)
         val next = Any()
         assertTrue(h.offer(handle = next))
@@ -278,7 +282,7 @@ class CameraAdaptiveFpsAndWarmPoolTest {
             { it.pool.onAppBackground() },
             { it.pool.onLowMemory() },
             { it.pool.onTrimMemory() },
-            { it.pool.onMemoryAvailable(3_583L) },
+            { it.pool.onMemoryAvailable(1_199L) },
             { it.pool.onThermalLevelChanged(4) },
             { it.pool.onConfigChanged(null) },
             { it.pool.reclaimForLlm() },
@@ -362,7 +366,7 @@ class CameraAdaptiveFpsAndWarmPoolTest {
         try {
             pool.onAppForeground()
             pool.onConfigChanged(DEFAULT_KEY)
-            assertTrue(pool.offer(Any(), DEFAULT_KEY, 4_096, true, 0))
+            assertTrue(pool.offer(Any(), DEFAULT_KEY, 1_200, true, 0))
             pool.onAppBackground()
             assertTrue(enteredClose.await(5, TimeUnit.SECONDS))
             assertNull(pool.acquireMatching(DEFAULT_KEY))
@@ -504,7 +508,7 @@ class CameraAdaptiveFpsAndWarmPoolTest {
         fun offer(
             key: WarmSessionKey = this.key,
             handle: Any = this.handle,
-            memAvailableMiB: Long = 4_096L,
+            memAvailableMiB: Long = 1_200L,
             appInForeground: Boolean = true,
             thermalLevel: Int = 0,
         ): Boolean = pool.offer(handle, key, memAvailableMiB, appInForeground, thermalLevel)
