@@ -19,10 +19,8 @@ import kotlinx.coroutines.launch
  *    background `TRIM_MEMORY_BACKGROUND` / `TRIM_MEMORY_COMPLETE` /
  *    `onLowMemory()`. Foreground `onTrimMemory()` / `onLowMemory()` never force
  *    full unload so [MoeMemoryPressure] foreground dynamic shrink stays intact.
- * 3. **Thermal critical pre-emptive unload**: immediate generation cancel +
- *    clean HTP unload when thermal status reaches `THERMAL_STATUS_CRITICAL`
- *    (or `EMERGENCY` / `SHUTDOWN`), deduplicated per thermal episode with a
- *    one-shot user notice flag for foreground or next-return display.
+ * 3. **Thermal diagnostics**: warn only by default (#820). Keep the pre-emptive
+ *    unload policy available for explicit testing while investigating vendor thresholds.
  *
  * Locking invariant:
  * - [lock] guards ONLY fast in-memory state transitions and is NEVER held while
@@ -43,6 +41,8 @@ internal class HtpLifecycleDefenseController(
     private val startGuardService: () -> Boolean,
     private val stopGuardService: () -> Unit,
     private val onThermalNoticeTriggered: (UnloadReason) -> Unit = {},
+    private val thermalUnloadEnabled: Boolean = DEFAULT_THERMAL_UNLOAD_ENABLED,
+    private val warnThermal: (String) -> Unit,
     private val log: (String) -> Unit = {},
 ) {
 
@@ -406,16 +406,15 @@ internal class HtpLifecycleDefenseController(
         return true
     }
 
-    /**
-     * Handles `PowerManager.OnThermalStatusChangedListener` updates (API 29+).
-     * Cancels active generation and cleanly unloads HTP when status reaches
-     * `THERMAL_STATUS_CRITICAL` (or higher), deduplicated until thermal status
-     * cools below critical.
-     *
-     * @return `true` when a thermal unload was triggered, `false` otherwise.
-     */
+    /** Returns true only when this callback dispatched a model unload. */
     fun onThermalStatusChanged(status: Int): Boolean {
-        if (!isThermalUnloadRequired(status)) {
+        if (!thermalUnloadEnabled) {
+            if (status >= THERMAL_STATUS_CRITICAL) {
+                warnThermal("thermal status=$status (>= CRITICAL): log only, skipping cancellation and HTP unload")
+            }
+            return false
+        }
+        if (status < THERMAL_STATUS_CRITICAL) {
             synchronized(lock) {
                 thermalUnloadLatched = false
             }
@@ -716,7 +715,8 @@ internal class HtpLifecycleDefenseController(
         const val THERMAL_STATUS_EMERGENCY = 5
         const val THERMAL_STATUS_SHUTDOWN = 6
 
-        fun isThermalUnloadRequired(status: Int): Boolean = status >= THERMAL_STATUS_CRITICAL
+        // Temporary app-level bypass for #820. Android thermal mitigation remains active.
+        const val DEFAULT_THERMAL_UNLOAD_ENABLED = false
 
         /**
          * Pure reload-continuity helper: returns `true` when `MainActivity`
