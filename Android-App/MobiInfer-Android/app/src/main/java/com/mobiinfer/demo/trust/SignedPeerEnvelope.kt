@@ -59,9 +59,11 @@ data class PeerA2aPayload(
         private const val MAX_METADATA_ENTRIES = 16
 
         fun fromJsonBytes(bytes: ByteArray): PeerA2aPayload {
-            val parsed = LocalServerChatClient.MinimalJson.parse(
-                bytes.toString(StandardCharsets.UTF_8),
-            ) as? Map<*, *> ?: throw GeneralSecurityException("Decrypted A2A payload is not a JSON object")
+            val parsed = try {
+                LocalServerChatClient.MinimalJson.parse(bytes.toString(StandardCharsets.UTF_8)) as? Map<*, *>
+            } catch (e: IllegalArgumentException) {
+                throw GeneralSecurityException("Malformed A2A payload JSON", e)
+            } ?: throw GeneralSecurityException("Decrypted A2A payload is not a JSON object")
 
             val kind = PayloadKind.fromWireName(parsed["kind"] as? String)
                 ?: throw GeneralSecurityException("Invalid A2A payload kind")
@@ -111,8 +113,9 @@ class ReplayWindowGuard(
     }
 
     fun isWithinClockWindow(timestampMs: Long, nowMs: Long): Boolean {
-        val delta = if (timestampMs >= nowMs) timestampMs - nowMs else nowMs - timestampMs
-        return delta <= maxClockSkewMs
+        if (timestampMs <= 0L || nowMs <= 0L) return false
+        val delta = maxOf(timestampMs, nowMs) - minOf(timestampMs, nowMs)
+        return delta in 0L..maxClockSkewMs
     }
 
     fun isSeen(senderDid: String, nonce: String, nowMs: Long): Boolean = synchronized(lock) {
@@ -122,15 +125,17 @@ class ReplayWindowGuard(
 
     /**
      * Atomically records `(senderDid, nonce)` after cryptographic verification.
-     * Returns `false` if a concurrent request already recorded the same nonce.
+     * Returns `false` for an invalid clock or a previously recorded nonce.
      */
     fun recordVerifiedNonce(senderDid: String, nonce: String, nowMs: Long): Boolean = synchronized(lock) {
+        if (nowMs <= 0L) return false
         pruneExpiredLocked(nowMs)
         val key = cacheKey(senderDid, nonce)
         if (seenNonces.containsKey(key)) {
             return false
         }
-        seenNonces[key] = nowMs + (maxClockSkewMs * 2L)
+        val retentionMs = maxClockSkewMs * 2L
+        seenNonces[key] = if (Long.MAX_VALUE - nowMs < retentionMs) Long.MAX_VALUE else nowMs + retentionMs
         true
     }
 
@@ -154,7 +159,7 @@ class ReplayWindowGuard(
 }
 
 /**
- * Signed, replay-protected, and forward-secret end-to-end encrypted (E2EE) wire
+ * Signed, replay-protected, end-to-end encrypted (E2EE) wire
  * envelope for MobiInfer peer-to-peer agent communication over untrusted LANs.
  *
  * Cryptographic construction:
@@ -311,7 +316,8 @@ object PeerEnvelopeCodec {
      * Strictly verifies and decrypts an inbound [rawJson] envelope using
      * Verify-Before-Decrypt order:
      * Size Limit -> Schema -> Recipient Match -> Clock Skew -> Trust & Scope ->
-     * Replay Pre-Check -> Pinned ECDSA Signature -> Atomic Nonce Commit -> ECDH/AES-GCM Decrypt.
+     * Replay Pre-Check -> Pinned ECDSA Signature -> Atomic Nonce Commit ->
+     * Ephemeral Key Validation -> ECDH/AES-GCM Decrypt.
      */
     fun open(
         rawJson: String,
@@ -348,8 +354,10 @@ object PeerEnvelopeCodec {
         }
 
         val ephemeralSpki = AgentCrypto.base64Decode(envelope.ephemeralPubKeyBase64)
-        val ephemeralPub = AgentCrypto.decodeP256PublicKey(ephemeralSpki)
         val iv = AgentCrypto.base64Decode(envelope.ivBase64)
+        if (ephemeralSpki.size !in AgentCrypto.P256_SPKI_BYTES || iv.size != AgentCrypto.GCM_IV_BYTES) {
+            throw GeneralSecurityException("Invalid ephemeral key or IV length")
+        }
         val ciphertext = AgentCrypto.base64Decode(envelope.ciphertextBase64)
         val signature = AgentCrypto.base64Decode(envelope.signatureBase64)
 
@@ -380,6 +388,8 @@ object PeerEnvelopeCodec {
             throw GeneralSecurityException("Concurrent replay of envelope nonce rejected")
         }
 
+        // Only let the EC provider parse an authenticated peer's ephemeral key.
+        val ephemeralPub = AgentCrypto.decodeP256PublicKey(ephemeralSpki)
         val sharedSecret = recipient.deriveEcdhSecret(ephemeralPub)
         val aesKey = try {
             val hkdfInfo = buildHkdfInfo(

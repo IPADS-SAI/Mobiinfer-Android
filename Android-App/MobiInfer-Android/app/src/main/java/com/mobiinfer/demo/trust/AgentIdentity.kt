@@ -21,10 +21,14 @@ import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.SecureRandom
 import java.security.Signature
+import java.security.interfaces.ECPrivateKey
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECFieldFp
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.security.spec.ECPoint
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
-import java.util.Base64
 import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
@@ -33,6 +37,7 @@ import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.io.encoding.Base64
 
 /**
  * Capability scopes a peer agent may be granted during explicit user pairing.
@@ -115,10 +120,9 @@ data class AgentIdentityCard(
         }
         val signBytes = AgentCrypto.base64Decode(signingPublicKeyBase64)
         val encBytes = AgentCrypto.base64Decode(encryptionPublicKeyBase64)
-        // Parse through EC KeyFactory to guarantee valid X.509 SPKI curve points.
         val signPub = AgentCrypto.decodeP256PublicKey(signBytes)
         val encPub = AgentCrypto.decodeP256PublicKey(encBytes)
-        if (signBytes.contentEquals(encBytes)) {
+        if (signBytes.contentEquals(encBytes) || signPub.encoded.contentEquals(encPub.encoded)) {
             throw GeneralSecurityException("Signing and encryption keys must be distinct keypairs")
         }
         val expectedDid = computeDid(signPub.encoded, encPub.encoded)
@@ -219,8 +223,13 @@ object AgentCrypto {
     const val GCM_IV_BYTES = 12
     const val GCM_TAG_BITS = 128
     const val AES_256_KEY_BYTES = 32
-    private const val MAX_P256_SPKI_BYTES = 160
-    private const val MIN_P256_SPKI_BYTES = 64
+    internal val P256_SPKI_BYTES = 64..160
+
+    // EC AlgorithmParameters requires API 26. A named-curve key also exposes the
+    // provider's exact parameters on API 24–25, without relying on peer input.
+    private val p256Params: ECParameterSpec by lazy {
+        (generateP256KeyPair().public as ECPublicKey).params
+    }
 
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
@@ -235,16 +244,37 @@ object AgentCrypto {
         return kpg.generateKeyPair()
     }
 
+    private fun requireCanonicalP256Params(spec: ECParameterSpec) {
+        val expected = p256Params
+        if (spec.curve != expected.curve || spec.generator != expected.generator ||
+            spec.order != expected.order || spec.cofactor != expected.cofactor
+        ) {
+            throw GeneralSecurityException("Expected secp256r1 parameters")
+        }
+    }
+
     fun decodeP256PublicKey(spkiBytes: ByteArray): PublicKey {
-        if (spkiBytes.size !in MIN_P256_SPKI_BYTES..MAX_P256_SPKI_BYTES) {
+        if (spkiBytes.size !in P256_SPKI_BYTES) {
             throw GeneralSecurityException("Invalid P-256 SPKI length: ${spkiBytes.size}")
         }
         val kf = KeyFactory.getInstance(EC_ALGORITHM)
         val pub = kf.generatePublic(X509EncodedKeySpec(spkiBytes))
-        val ecPub = pub as? java.security.interfaces.ECPublicKey
+        val ecPub = pub as? ECPublicKey
             ?: throw GeneralSecurityException("Decoded key is not an ECPublicKey")
-        if (ecPub.params.curve.field.fieldSize != 256) {
-            throw GeneralSecurityException("Rejected non-P256 EC key (fieldSize=${ecPub.params.curve.field.fieldSize})")
+        requireCanonicalP256Params(ecPub.params)
+        // KeyFactory implementations vary in whether they validate the point.
+        val point = ecPub.w
+        if (point == ECPoint.POINT_INFINITY) {
+            throw GeneralSecurityException("P-256 point at infinity")
+        }
+        val curve = p256Params.curve
+        val p = (curve.field as ECFieldFp).p
+        val x = point.affineX
+        val y = point.affineY
+        if (x.signum() < 0 || x >= p || y.signum() < 0 || y >= p ||
+            (y * y).mod(p) != (x * x * x + curve.a * x + curve.b).mod(p)
+        ) {
+            throw GeneralSecurityException("Invalid P-256 public point")
         }
         return ecPub
     }
@@ -252,10 +282,12 @@ object AgentCrypto {
     fun decodeP256PrivateKey(pkcs8Bytes: ByteArray): PrivateKey {
         val kf = KeyFactory.getInstance(EC_ALGORITHM)
         val priv = kf.generatePrivate(PKCS8EncodedKeySpec(pkcs8Bytes))
-        val ecPriv = priv as? java.security.interfaces.ECPrivateKey
+        val ecPriv = priv as? ECPrivateKey
             ?: throw GeneralSecurityException("Decoded key is not an ECPrivateKey")
-        if (ecPriv.params.curve.field.fieldSize != 256) {
-            throw GeneralSecurityException("Rejected non-P256 EC private key")
+        requireCanonicalP256Params(ecPriv.params)
+        val scalar = ecPriv.s
+        if (scalar.signum() <= 0 || scalar >= p256Params.order) {
+            throw GeneralSecurityException("Invalid P-256 private scalar")
         }
         return ecPriv
     }
@@ -435,15 +467,20 @@ object AgentCrypto {
         return groups.joinToString("-")
     }
 
-    fun base64Encode(bytes: ByteArray): String =
-        Base64.getEncoder().encodeToString(bytes)
+    fun base64Encode(bytes: ByteArray): String = Base64.Default.encode(bytes)
 
-    fun base64Decode(encoded: String): ByteArray =
-        try {
-            Base64.getDecoder().decode(encoded.trim())
+    fun base64Decode(encoded: String): ByteArray {
+        val clean = encoded.trim()
+        if (clean.length % 4 != 0) {
+            throw GeneralSecurityException("Invalid Base64 length: ${clean.length}")
+        }
+        return try {
+            // Kotlin's RFC 4648 decoder requires standard padding and zero pad bits.
+            Base64.Default.decode(clean)
         } catch (e: IllegalArgumentException) {
             throw GeneralSecurityException("Invalid Base64 encoding", e)
         }
+    }
 
     fun toLowerHex(bytes: ByteArray, byteCount: Int = bytes.size): String {
         val n = minOf(bytes.size, byteCount)
@@ -611,7 +648,7 @@ class AgentIdentityStore(
     private val random: SecureRandom = SecureRandom(),
 ) {
     constructor(context: Context) : this(
-        noBackupDir = { context.noBackupFilesDir },
+        noBackupDir = context.applicationContext.let { app -> { app.noBackupFilesDir } },
         wrappingKey = AndroidKeystoreTrustWrappingKey(DEFAULT_KEYSTORE_ALIAS),
     )
 

@@ -1,7 +1,10 @@
 package com.mobiinfer.demo.trust
 
 import com.mobiinfer.demo.tools.AgentToolsProtocol
+import com.mobiinfer.demo.tools.SsrfGuard
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -13,15 +16,15 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -51,6 +54,8 @@ class PeerA2aLocalServer(
         wrappedPrompt: String,
     ) -> String,
     private val socketTimeoutMs: Int = DEFAULT_SOCKET_TIMEOUT_MS,
+    private val handlerTimeoutMs: Long = DEFAULT_HANDLER_TIMEOUT_MS,
+    private val nanoClock: () -> Long = System::nanoTime,
 ) : Closeable {
 
     init {
@@ -60,6 +65,10 @@ class PeerA2aLocalServer(
         require(requestedPort == 0 || requestedPort in MIN_USER_PORT..MAX_PORT) {
             "Invalid PeerA2aLocalServer port: $requestedPort"
         }
+        require(requestedPort !in SsrfGuard.ALWAYS_BLOCKED_LOCAL_PORTS) {
+            "Port $requestedPort is reserved by MobiInfer Local API"
+        }
+        require(handlerTimeoutMs > 0L) { "handlerTimeoutMs must be positive" }
         require(socketTimeoutMs in 500..60_000) {
             "socketTimeoutMs out of bounds: $socketTimeoutMs"
         }
@@ -73,58 +82,22 @@ class PeerA2aLocalServer(
         val lastStatusCode: Int,
     )
 
-    private val running = AtomicBoolean(false)
     private val totalRequests = AtomicLong(0L)
     private val totalAuthorizedA2a = AtomicLong(0L)
     private val totalForbidden = AtomicLong(0L)
     private val totalBusyDeferred = AtomicLong(0L)
     private val lastStatusCode = AtomicInteger(0)
 
-    private val clientsLock = Any()
-    private val activeClients = LinkedHashSet<Socket>()
+    // Publish the listener and all of its resources together. A restart cannot
+    // inherit queued clients or workers from an earlier bind.
+    private val lifecycleLock = Any()
 
     @Volatile
-    private var serverSocket: ServerSocket? = null
+    private var listener: Listener? = null
 
-    @Volatile
-    private var acceptThread: Thread? = null
-
-    @Volatile
-    private var workerPool: ExecutorService? = null
-
-    val boundPort: Int
-        get() = serverSocket?.localPort ?: 0
-
-    val isRunning: Boolean
-        get() = running.get() && serverSocket?.isClosed == false
-
-    fun stats(): Stats = Stats(
-        totalRequests = totalRequests.get(),
-        totalAuthorizedA2a = totalAuthorizedA2a.get(),
-        totalForbidden = totalForbidden.get(),
-        totalBusyDeferred = totalBusyDeferred.get(),
-        lastStatusCode = lastStatusCode.get(),
-    )
-
-    @Synchronized
-    fun start(): Int {
-        if (!running.compareAndSet(false, true)) {
-            return boundPort
-        }
-        val server = ServerSocket()
-        try {
-            server.reuseAddress = true
-            server.bind(InetSocketAddress(InetAddress.getByName(bindHost), requestedPort), SOCKET_BACKLOG)
-        } catch (e: IOException) {
-            running.set(false)
-            try {
-                server.close()
-            } catch (_: IOException) {
-            }
-            throw e
-        }
-
-        val workerIndex = AtomicInteger(1)
+    private inner class Listener(val server: ServerSocket) {
+        val clients = mutableSetOf<Socket>()
+        private val workerIndex = AtomicInteger(1)
         val pool = ThreadPoolExecutor(
             WORKER_THREADS,
             WORKER_THREADS,
@@ -137,211 +110,214 @@ class PeerA2aLocalServer(
                 }
             },
         )
+        val writeTimeouts = ScheduledThreadPoolExecutor(1, ThreadFactory { r ->
+            Thread(r, "mobi-peer-a2a-write-timeouts").apply { isDaemon = true }
+        }).apply { removeOnCancelPolicy = true }
+        val acceptor = Thread({ acceptLoop(this) }, "mobi-peer-a2a-accept").apply { isDaemon = true }
+    }
 
-        serverSocket = server
-        workerPool = pool
+    val boundPort: Int
+        get() = listener?.server?.localPort ?: 0
 
-        val acceptor = Thread({ acceptLoop(server, pool) }, "mobi-peer-a2a-accept").apply {
-            isDaemon = true
-            start()
+    val isRunning: Boolean
+        get() = listener?.server?.isClosed == false
+
+    fun stats(): Stats = Stats(
+        totalRequests = totalRequests.get(),
+        totalAuthorizedA2a = totalAuthorizedA2a.get(),
+        totalForbidden = totalForbidden.get(),
+        totalBusyDeferred = totalBusyDeferred.get(),
+        lastStatusCode = lastStatusCode.get(),
+    )
+
+    fun start(): Int = synchronized(lifecycleLock) {
+        listener?.let { return it.server.localPort }
+
+        val server = ServerSocket()
+        try {
+            server.reuseAddress = true
+            server.bind(InetSocketAddress(InetAddress.getByName(bindHost), requestedPort), SOCKET_BACKLOG)
+            val next = Listener(server)
+            listener = next
+            next.acceptor.start()
+            server.localPort
+        } catch (e: Exception) {
+            listener = null
+            closeQuietly(server)
+            throw e
         }
-        acceptThread = acceptor
-        return server.localPort
     }
 
     override fun close() {
-        val wasRunning = running.getAndSet(false)
-        val srv = serverSocket
-        serverSocket = null
+        val stopped = synchronized(lifecycleLock) {
+            val current = listener ?: return
+            listener = null
+            // Release the port before a concurrent start can try to bind it.
+            closeQuietly(current.server)
+            current
+        }
+
+        val pending = synchronized(stopped.clients) {
+            stopped.clients.toList().also { stopped.clients.clear() }
+        }
+        pending.forEach(::closeQuietly)
+        stopped.pool.shutdownNow()
+        stopped.writeTimeouts.shutdownNow()
         try {
-            srv?.close()
-        } catch (_: IOException) {
-        }
-
-        val socketsSnapshot = synchronized(clientsLock) {
-            val copy = activeClients.toList()
-            activeClients.clear()
-            copy
-        }
-        for (client in socketsSnapshot) {
-            try {
-                client.close()
-            } catch (_: IOException) {
-            }
-        }
-
-        val pool = workerPool
-        workerPool = null
-        pool?.shutdownNow()
-
-        val acceptor = acceptThread
-        acceptThread = null
-        if (wasRunning && acceptor != null && acceptor !== Thread.currentThread()) {
-            try {
-                acceptor.join(1_000L)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
+            stopped.pool.awaitTermination(1_000L, TimeUnit.MILLISECONDS)
+            stopped.writeTimeouts.awaitTermination(1_000L, TimeUnit.MILLISECONDS)
+            stopped.acceptor.join(1_000L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 
-    private fun acceptLoop(server: ServerSocket, pool: ExecutorService) {
-        while (running.get() && !server.isClosed) {
+    private fun acceptLoop(active: Listener) {
+        while (!active.server.isClosed) {
             val client = try {
-                server.accept()
+                active.server.accept()
             } catch (_: SocketException) {
                 break
             } catch (_: IOException) {
-                if (!running.get()) break
+                if (active.server.isClosed) break
                 continue
             }
 
-            if (!running.get()) {
-                closeSocketQuietly(client)
+            val registered = synchronized(active.clients) {
+                listener === active && active.clients.add(client)
+            }
+            if (!registered) {
+                closeQuietly(client)
                 break
             }
 
-            synchronized(clientsLock) {
-                activeClients.add(client)
-            }
-
             try {
-                pool.execute {
+                active.pool.execute {
                     try {
-                        handleClient(client)
+                        handleClient(client, active.writeTimeouts)
                     } finally {
-                        synchronized(clientsLock) {
-                            activeClients.remove(client)
-                        }
-                        closeSocketQuietly(client)
+                        closeQuietly(client)
+                        synchronized(active.clients) { active.clients.remove(client) }
                     }
                 }
             } catch (_: RejectedExecutionException) {
-                synchronized(clientsLock) {
-                    activeClients.remove(client)
-                }
-                try {
-                    client.soTimeout = 1_000
-                    writeJsonResponse(
-                        out = client.getOutputStream(),
-                        statusCode = 503,
-                        reasonPhrase = "Service Unavailable",
-                        jsonBody = """{"error":"peer_queue_full"}""",
-                        extraHeaders = mapOf("Retry-After" to "5"),
-                    )
-                } catch (_: IOException) {
-                } finally {
-                    closeSocketQuietly(client)
-                }
+                // A full queue must never make the accept thread block on a write.
+                closeQuietly(client)
+                synchronized(active.clients) { active.clients.remove(client) }
             }
         }
     }
 
-    private fun handleClient(socket: Socket) {
+    private data class HttpResponse(
+        val statusCode: Int,
+        val reasonPhrase: String,
+        val jsonBody: String,
+        val retryAfterSeconds: Int? = null,
+    )
+
+    private fun handleClient(socket: Socket, writeTimeouts: ScheduledThreadPoolExecutor) {
         totalRequests.incrementAndGet()
-        try {
-            socket.soTimeout = socketTimeoutMs
+        val request = try {
             socket.tcpNoDelay = true
-            val input = BufferedInputStream(socket.getInputStream())
-            val output = socket.getOutputStream()
-
-            val parsedReq = readHttpRequest(input)
-            if (parsedReq == null) {
-                respondError(output, 400, "Bad Request", "malformed_http_request")
-                return
-            }
-
-            when {
-                parsedReq.method == "GET" && parsedReq.path == PATH_HEALTH -> {
-                    val body = AgentToolsProtocol.serializeJsonValue(
-                        linkedMapOf(
-                            "status" to "ok",
-                            "protocol" to SignedPeerEnvelope.PROTOCOL_VERSION,
-                        )
-                    )
-                    lastStatusCode.set(200)
-                    writeJsonResponse(output, 200, "OK", body)
-                }
-
-                parsedReq.method == "GET" && parsedReq.path == PATH_IDENTITY -> {
-                    val cardMap = identityProvider().card.toMap()
-                    val body = AgentToolsProtocol.serializeJsonValue(cardMap)
-                    lastStatusCode.set(200)
-                    writeJsonResponse(output, 200, "OK", body)
-                }
-
-                parsedReq.method == "POST" && parsedReq.path == PeerEndpointGuard.A2A_HTTP_PATH -> {
-                    val outcome = runBlocking {
-                        communicator.receiveInboundEnvelope(
-                            rawEnvelopeJson = parsedReq.bodyUtf8,
-                            localAgentHandler = localAgentHandler,
-                        )
-                    }
-                    when (outcome) {
-                        is PeerAgentCommunicator.InboundHttpResult.Ok -> {
-                            totalAuthorizedA2a.incrementAndGet()
-                            lastStatusCode.set(200)
-                            writeJsonResponse(output, 200, "OK", outcome.responseEnvelopeJson)
-                        }
-                        is PeerAgentCommunicator.InboundHttpResult.Busy -> {
-                            totalBusyDeferred.incrementAndGet()
-                            lastStatusCode.set(503)
-                            val errJson = AgentToolsProtocol.serializeJsonValue(
-                                linkedMapOf(
-                                    "error" to "peer_busy",
-                                    "message" to outcome.reason,
-                                )
-                            )
-                            writeJsonResponse(
-                                out = output,
-                                statusCode = 503,
-                                reasonPhrase = "Service Unavailable",
-                                jsonBody = errJson,
-                                extraHeaders = mapOf("Retry-After" to outcome.retryAfterSeconds.toString()),
-                            )
-                        }
-                        is PeerAgentCommunicator.InboundHttpResult.Forbidden -> {
-                            totalForbidden.incrementAndGet()
-                            lastStatusCode.set(403)
-                            val errJson = AgentToolsProtocol.serializeJsonValue(
-                                linkedMapOf(
-                                    "error" to "unauthorized_peer_envelope",
-                                )
-                            )
-                            writeJsonResponse(output, 403, "Forbidden", errJson)
-                        }
-                    }
-                }
-
-                parsedReq.path == PATH_HEALTH ||
-                    parsedReq.path == PATH_IDENTITY ||
-                    parsedReq.path == PeerEndpointGuard.A2A_HTTP_PATH -> {
-                    respondError(output, 405, "Method Not Allowed", "method_not_allowed")
-                }
-
-                else -> {
-                    respondError(output, 404, "Not Found", "not_found")
-                }
-            }
+            val deadlineNanos = nanoClock() + TimeUnit.MILLISECONDS.toNanos(socketTimeoutMs.toLong())
+            readHttpRequest(BufferedInputStream(socket.getInputStream()), socket, deadlineNanos)
+        } catch (_: SocketTimeoutException) {
+            return respond(socket, writeTimeouts, HttpResponse(408, "Request Timeout", """{"error":"request_timeout"}"""))
         } catch (_: PayloadTooLargeException) {
-            try {
-                respondError(socket.getOutputStream(), 413, "Payload Too Large", "payload_too_large")
-            } catch (_: IOException) {
-            }
+            return respond(socket, writeTimeouts, HttpResponse(413, "Payload Too Large", """{"error":"payload_too_large"}"""))
         } catch (_: IOException) {
-            // Client disconnected or timed out.
+            return
+        }
+
+        if (socket.isClosed) return
+        val response = try {
+            if (request == null) {
+                HttpResponse(400, "Bad Request", """{"error":"malformed_http_request"}""")
+            } else {
+                dispatch(request)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return
+        } catch (_: CancellationException) {
+            return
+        } catch (_: Exception) {
+            HttpResponse(500, "Internal Server Error", """{"error":"internal_error"}""")
+        }
+        respond(socket, writeTimeouts, response)
+    }
+
+    private fun respond(socket: Socket, writeTimeouts: ScheduledThreadPoolExecutor, response: HttpResponse) {
+        if (socket.isClosed) return
+        lastStatusCode.set(response.statusCode)
+        // SO_TIMEOUT limits reads only. Close a stalled writer independently.
+        val timeoutMs = if (response.statusCode == 408) 1_000L else socketTimeoutMs.toLong()
+        try {
+            val timeout = writeTimeouts.schedule({ closeQuietly(socket) }, timeoutMs, TimeUnit.MILLISECONDS)
+            try {
+                writeJsonResponse(socket.getOutputStream(), response)
+            } finally {
+                timeout.cancel(false)
+            }
+        } catch (_: RejectedExecutionException) {
+            // The listener is shutting down.
+        } catch (_: IOException) {
+            // The client disconnected or the write timed out.
         }
     }
 
-    private fun respondError(
-        out: OutputStream,
-        code: Int,
-        phrase: String,
-        errorKey: String,
-    ) {
-        lastStatusCode.set(code)
-        val body = """{"error":"$errorKey"}"""
-        writeJsonResponse(out, code, phrase, body)
+    private fun dispatch(request: ParsedHttpRequest): HttpResponse = when (request.path) {
+        PATH_HEALTH -> if (request.method == "GET") {
+            val body = AgentToolsProtocol.serializeJsonValue(
+                linkedMapOf(
+                    "status" to "ok",
+                    "protocol" to SignedPeerEnvelope.PROTOCOL_VERSION,
+                )
+            )
+            HttpResponse(200, "OK", body)
+        } else {
+            METHOD_NOT_ALLOWED
+        }
+        PATH_IDENTITY -> if (request.method == "GET") {
+            HttpResponse(200, "OK", AgentToolsProtocol.serializeJsonValue(identityProvider().card.toMap()))
+        } else {
+            METHOD_NOT_ALLOWED
+        }
+        PeerEndpointGuard.A2A_HTTP_PATH -> if (request.method == "POST") {
+            handleEnvelope(request.bodyUtf8)
+        } else {
+            METHOD_NOT_ALLOWED
+        }
+        else -> HttpResponse(404, "Not Found", """{"error":"not_found"}""")
+    }
+
+    private fun handleEnvelope(body: String): HttpResponse {
+        val outcome = runBlocking {
+            withTimeoutOrNull(handlerTimeoutMs) {
+                communicator.receiveInboundEnvelope(body, localAgentHandler)
+            }
+        }
+        return when (outcome) {
+            null -> {
+                totalBusyDeferred.incrementAndGet()
+                HttpResponse(503, "Service Unavailable", """{"error":"handler_timeout"}""", retryAfterSeconds = 5)
+            }
+            is PeerAgentCommunicator.InboundHttpResult.Ok -> {
+                totalAuthorizedA2a.incrementAndGet()
+                HttpResponse(200, "OK", outcome.responseEnvelopeJson)
+            }
+            is PeerAgentCommunicator.InboundHttpResult.Busy -> {
+                totalBusyDeferred.incrementAndGet()
+                val error = AgentToolsProtocol.serializeJsonValue(
+                    linkedMapOf("error" to "peer_busy", "message" to outcome.reason)
+                )
+                HttpResponse(503, "Service Unavailable", error, outcome.retryAfterSeconds)
+            }
+            is PeerAgentCommunicator.InboundHttpResult.Forbidden -> {
+                totalForbidden.incrementAndGet()
+                HttpResponse(403, "Forbidden", """{"error":"unauthorized_peer_envelope"}""")
+            }
+        }
     }
 
     private class PayloadTooLargeException : IOException("Payload exceeds limit")
@@ -349,14 +325,25 @@ class PeerA2aLocalServer(
     private data class ParsedHttpRequest(
         val method: String,
         val path: String,
-        val headers: Map<String, String>,
         val bodyUtf8: String,
     )
 
-    private fun readHttpRequest(input: InputStream): ParsedHttpRequest? {
+    private fun readHttpRequest(input: InputStream, socket: Socket, deadlineNanos: Long): ParsedHttpRequest? {
+        var lastTimeoutMs = 0
+        fun enforceDeadline() {
+            val remainingNanos = deadlineNanos - nanoClock()
+            if (remainingNanos <= 0L) throw SocketTimeoutException("Request read deadline exceeded")
+            val remainingMs = ((remainingNanos + 999_999L) / 1_000_000L).toInt()
+            if (remainingMs != lastTimeoutMs) {
+                socket.soTimeout = remainingMs
+                lastTimeoutMs = remainingMs
+            }
+        }
+
         val headerBuf = ByteArrayOutputStream(1_024)
         var state = 0 // 0, 1(\r), 2(\r\n), 3(\r\n\r)
         while (headerBuf.size() < MAX_HEADER_BYTES) {
+            enforceDeadline()
             val b = input.read()
             if (b < 0) return null
             headerBuf.write(b)
@@ -381,66 +368,54 @@ class PeerA2aLocalServer(
         val rawTarget = parts[1]
         val path = rawTarget.substringBefore('?').ifEmpty { "/" }
 
-        val headers = LinkedHashMap<String, String>()
+        var declaredLength: Int? = null
         for (i in 1 until lines.size) {
             val line = lines[i]
             if (line.isEmpty()) break
             val colon = line.indexOf(':')
             if (colon <= 0) return null
-            val key = line.substring(0, colon).trim().lowercase(Locale.ROOT)
-            val value = line.substring(colon + 1).trim()
-            headers[key] = value
+            when (line.substring(0, colon).trim().lowercase(Locale.ROOT)) {
+                "transfer-encoding" -> return null
+                "content-length" -> {
+                    if (declaredLength != null) return null
+                    val raw = line.substring(colon + 1).trim(' ', '\t')
+                    if (raw.isEmpty() || !raw.all { it in '0'..'9' }) return null
+                    declaredLength = raw.toIntOrNull() ?: return null
+                }
+            }
         }
 
-        // Reject Transfer-Encoding (e.g. chunked smuggling); require explicit Content-Length for POST.
-        if (headers.containsKey("transfer-encoding")) {
-            return null
-        }
-
-        val contentLength = if (method == "POST") {
-            val rawLen = headers["content-length"] ?: return null
-            val len = rawLen.toIntOrNull() ?: return null
-            if (len < 0) return null
-            if (len > MAX_BODY_BYTES) throw PayloadTooLargeException()
-            len
-        } else {
-            val optLen = headers["content-length"]?.toIntOrNull() ?: 0
-            if (optLen !in 0..MAX_HEADER_BYTES) return null
-            optLen
-        }
+        val contentLength = declaredLength ?: if (method == "POST") return null else 0
+        if (method != "POST" && contentLength > MAX_HEADER_BYTES) return null
+        if (contentLength > MAX_BODY_BYTES) throw PayloadTooLargeException()
 
         val bodyBytes = ByteArray(contentLength)
         var offset = 0
         while (offset < contentLength) {
+            enforceDeadline()
             val n = input.read(bodyBytes, offset, contentLength - offset)
             if (n < 0) return null
             offset += n
         }
 
+        enforceDeadline()
         return ParsedHttpRequest(
             method = method,
             path = path,
-            headers = headers,
             bodyUtf8 = bodyBytes.toString(StandardCharsets.UTF_8),
         )
     }
 
-    private fun writeJsonResponse(
-        out: OutputStream,
-        statusCode: Int,
-        reasonPhrase: String,
-        jsonBody: String,
-        extraHeaders: Map<String, String> = emptyMap(),
-    ) {
-        val bodyBytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
+    private fun writeJsonResponse(out: OutputStream, response: HttpResponse) {
+        val bodyBytes = response.jsonBody.toByteArray(StandardCharsets.UTF_8)
         val sb = StringBuilder(256)
-        sb.append("HTTP/1.1 ").append(statusCode).append(' ').append(reasonPhrase).append("\r\n")
+        sb.append("HTTP/1.1 ").append(response.statusCode).append(' ').append(response.reasonPhrase).append("\r\n")
         sb.append("Content-Type: application/json; charset=utf-8\r\n")
         sb.append("Content-Length: ").append(bodyBytes.size).append("\r\n")
         sb.append("Connection: close\r\n")
         sb.append("Cache-Control: no-store\r\n")
-        for ((k, v) in extraHeaders) {
-            sb.append(k).append(": ").append(v).append("\r\n")
+        response.retryAfterSeconds?.let {
+            sb.append("Retry-After: ").append(it).append("\r\n")
         }
         sb.append("\r\n")
         out.write(sb.toString().toByteArray(StandardCharsets.ISO_8859_1))
@@ -448,7 +423,7 @@ class PeerA2aLocalServer(
         out.flush()
     }
 
-    private fun closeSocketQuietly(socket: Socket) {
+    private fun closeQuietly(socket: Closeable) {
         try {
             socket.close()
         } catch (_: IOException) {
@@ -464,6 +439,8 @@ class PeerA2aLocalServer(
         const val PATH_HEALTH: String = "/health"
         const val PATH_IDENTITY: String = "/v1/mobi/identity"
 
+        private val METHOD_NOT_ALLOWED = HttpResponse(405, "Method Not Allowed", """{"error":"method_not_allowed"}""")
+        private const val DEFAULT_HANDLER_TIMEOUT_MS = 30_000L
         private const val WORKER_THREADS: Int = 2
         private const val SOCKET_BACKLOG: Int = 8
         private const val DEFAULT_SOCKET_TIMEOUT_MS: Int = 15_000

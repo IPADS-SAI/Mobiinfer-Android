@@ -138,7 +138,7 @@ class AgentToolsEngine(
             fingerprint = "$fingerprint;${LinuxShellTool.NAME}"
         }
         if (peerAgentToolProvider() != null) {
-            val peersTag = trustedPeersProvider().joinToString(",") { (_, did) -> did }
+            val peersTag = AgentToolsProtocol.peerPromptSummary(trustedPeersProvider())
             fingerprint = "$fingerprint;${AskPeerAgentTool.TOOL_NAME}:$peersTag"
         }
         return fingerprint

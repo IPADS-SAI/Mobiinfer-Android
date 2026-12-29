@@ -3,6 +3,8 @@ package com.mobiinfer.demo.trust
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
+import androidx.annotation.ChecksSdkIntAtLeast
 import com.mobiinfer.demo.LocalNetworkAddress
 import java.util.Locale
 
@@ -183,10 +185,11 @@ class PeerBandwidthGate(
             null
         }
         val key = peerDid.trim().lowercase(Locale.ROOT)
-        val now = clockMs()
         synchronized(telemetryLock) {
-            val prev = peerSamples[key]
-            val next = if (prev == null || (now - prev.updatedAtMs) > policy.sampleStalenessMs) {
+            val now = clockMs()
+            if (now <= 0L) return
+            val prev = peerSamples[key]?.takeIf { it.isFresh(now) }
+            val next = if (prev == null) {
                 PeerTelemetrySample(
                     ewmaThroughputKbps = observedKbps ?: Double.NaN,
                     ewmaRttMs = rttMs.toDouble(),
@@ -385,11 +388,13 @@ class PeerBandwidthGate(
         )
     }
 
+    private fun PeerTelemetrySample.isFresh(now: Long): Boolean =
+        updatedAtMs > 0L && now >= updatedAtMs && now - updatedAtMs <= policy.sampleStalenessMs
+
     private fun lookupFreshSample(peerDid: String): PeerTelemetrySample? {
-        val now = clockMs()
         val key = peerDid.trim().lowercase(Locale.ROOT)
         return synchronized(telemetryLock) {
-            peerSamples[key]?.takeIf { (now - it.updatedAtMs) <= policy.sampleStalenessMs }
+            peerSamples[key]?.takeIf { it.isFresh(clockMs()) }
         }
     }
 
@@ -404,6 +409,18 @@ class PeerBandwidthGate(
         private const val EWMA_ALPHA: Double = 0.35
         private const val MAX_TRACKED_PEERS: Int = 64
         private const val MIN_BYTES_FOR_THROUGHPUT_SAMPLE: Long = 2_048L
+
+        @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.P, lambda = 2)
+        internal fun resolveIsRoaming(
+            sdkInt: Int,
+            transport: PeerTransportKind,
+            hasNotRoamingCapability: () -> Boolean?,
+            legacyCellularRoaming: () -> Boolean,
+        ): Boolean = if (sdkInt >= Build.VERSION_CODES.P) {
+            hasNotRoamingCapability() == false
+        } else {
+            transport == PeerTransportKind.CELLULAR && legacyCellularRoaming()
+        }
 
         /**
          * Production Android [NetworkQualitySnapshot] probe combining
@@ -449,9 +466,15 @@ class PeerBandwidthGate(
                         transport == PeerTransportKind.TAILSCALE -> false
                     else -> cm?.isActiveNetworkMetered ?: true
                 }
-                val isRoaming = caps?.let {
-                    !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
-                } ?: false
+                val isRoaming = resolveIsRoaming(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    transport = transport,
+                    hasNotRoamingCapability = { caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) },
+                    legacyCellularRoaming = {
+                        @Suppress("DEPRECATION")
+                        cm?.activeNetworkInfo?.isRoaming == true
+                    },
+                )
 
                 val downKbps = caps?.linkDownstreamBandwidthKbps?.takeIf { it > 0 }
                     ?: fallbackDownstreamKbps(transport)

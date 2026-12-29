@@ -3,7 +3,6 @@ package com.mobiinfer.demo.trust
 import com.mobiinfer.demo.LocalNetworkAddress
 import com.mobiinfer.demo.LocalServerChatClient
 import com.mobiinfer.demo.runCatchingNonCancellation
-import com.mobiinfer.demo.tools.AgentToolsProtocol
 import com.mobiinfer.demo.tools.McpToolClassifier
 import com.mobiinfer.demo.tools.SourceCitation
 import com.mobiinfer.demo.tools.SsrfGuard
@@ -11,13 +10,13 @@ import com.mobiinfer.demo.tools.ToolCallRequest
 import com.mobiinfer.demo.tools.ToolExecutionContext
 import com.mobiinfer.demo.tools.ToolExecutionResult
 import com.mobiinfer.demo.tools.ToolHandler
+import com.mobiinfer.demo.tools.ToolOrchestrator
 import com.mobiinfer.demo.tools.UntrustedContentEnvelope
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -27,12 +26,14 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
+import java.net.URISyntaxException
 import java.net.URL
 import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
@@ -51,11 +52,11 @@ import kotlin.coroutines.EmptyCoroutineContext
  * - Permits RFC 1918 LAN (`10/8`, `172.16/12`, `192.168/16`) and Tailscale CGNAT
  *   (`100.64/10`) IPs **ONLY** when `(scheme, host, port)` is explicitly pinned
  *   on an authorized [TrustedPeerRecord] in [PeerTrustStore].
- * - Unconditionally blocks loopback (`127/8`, `::1`), cloud metadata / link-local
+ * - Blocks reserved Local API ports, loopback (`127/8`, `::1`), cloud metadata / link-local
  *   (`169.254/16`, `fe80::/10`), multicast, broadcast, unspecified `0.0.0.0`,
  *   and MobiInfer's own local listener `(selfHost, selfPort)` pairs.
- * - Resolves DNS once via injectable [SsrfGuard.DnsResolver] and returns a pinned
- *   IP-literal [URL] so `HttpURLConnection` performs zero second DNS lookup.
+ * - Resolves DNS once via injectable [SsrfGuard.DnsResolver] and pins the
+ *   address used by [SocketPeerWireTransport].
  */
 object PeerEndpointGuard {
 
@@ -75,6 +76,9 @@ object PeerEndpointGuard {
         selfEndpoints: Set<Pair<String, Int>> = emptySet(),
         allowLoopbackForTesting: Boolean = false,
     ): ValidatedPeerTarget {
+        if (candidate.port in SsrfGuard.ALWAYS_BLOCKED_LOCAL_PORTS) {
+            throw GeneralSecurityException("Port ${candidate.port} is reserved by MobiInfer Local API")
+        }
         val matchesPinned = peer.endpoints.any { pinned ->
             pinned.normalizedScheme == candidate.normalizedScheme &&
                 pinned.normalizedHost == candidate.normalizedHost &&
@@ -85,6 +89,14 @@ object PeerEndpointGuard {
                 "Endpoint ${candidate.baseUrl} is not pinned for trusted peer ${peer.did}",
             )
         }
+
+        val localHosts = selfEndpoints.mapNotNull { (host, port) ->
+            if (port == candidate.port) ToolOrchestrator.normalizeHost(host) else null
+        }
+        if (candidate.normalizedHost in localHosts) {
+            throw GeneralSecurityException("Refusing peer connection to local MobiInfer listener")
+        }
+        val localAddresses = localHosts.mapNotNullTo(mutableSetOf(), ::parseIpLiteral)
 
         val resolved = try {
             dnsResolver.resolveAll(candidate.normalizedHost)
@@ -98,9 +110,8 @@ object PeerEndpointGuard {
         for (addr in resolved) {
             validatePeerAddressBytes(
                 bytes = addr.address,
-                scheme = candidate.normalizedScheme,
-                port = candidate.port,
-                selfEndpoints = selfEndpoints,
+                candidate = candidate,
+                localAddresses = localAddresses,
                 allowLoopbackForTesting = allowLoopbackForTesting,
             )
         }
@@ -124,22 +135,54 @@ object PeerEndpointGuard {
         )
     }
 
+    // Never send a listener hostname to DNS. Bracketed URI syntax validates
+    // the entire IPv6 literal before asking InetAddress for its numeric form.
+    private fun parseIpLiteral(host: String): InetAddress? {
+        if (':' in host) {
+            return try {
+                URI("http://[$host]/")
+                InetAddress.getByName(host)
+            } catch (_: URISyntaxException) {
+                null
+            } catch (_: UnknownHostException) {
+                null
+            }
+        }
+        val octets = host.split('.')
+        if (octets.size != 4) return null
+        val bytes = ByteArray(4) { i ->
+            val part = octets[i]
+            if (!part.all { it in '0'..'9' }) return null
+            val value = part.toIntOrNull()?.takeIf { it in 0..255 } ?: return null
+            value.toByte()
+        }
+        return InetAddress.getByAddress(bytes)
+    }
+
     private fun validatePeerAddressBytes(
         bytes: ByteArray,
-        scheme: String,
-        port: Int,
-        selfEndpoints: Set<Pair<String, Int>>,
+        candidate: PeerEndpoint,
+        localAddresses: Set<InetAddress>,
         allowLoopbackForTesting: Boolean,
     ) {
+        // getByAddress also canonicalizes IPv4-mapped IPv6 for the self check.
+        if (InetAddress.getByAddress(bytes) in localAddresses) {
+            throw GeneralSecurityException("Refusing peer connection to local MobiInfer listener")
+        }
+        val scheme = candidate.normalizedScheme
         when (bytes.size) {
             4 -> {
+                // A resolver can collapse ::ffff:a.b.c.d into a four-byte address.
+                // Apply the same public-HTTPS rule as for native 16-byte results.
+                if (':' in candidate.normalizedHost &&
+                    (scheme != "https" || SsrfGuard.classifyUnsafeIpBytes(bytes) != null)
+                ) {
+                    throw GeneralSecurityException("Mapped IPv6 peer address must be public HTTPS")
+                }
                 val b0 = bytes[0].toInt() and 0xFF
                 val b1 = bytes[1].toInt() and 0xFF
                 val dotted = "$b0.$b1.${bytes[2].toInt() and 0xFF}.${bytes[3].toInt() and 0xFF}"
-                if ((dotted to port) in selfEndpoints) {
-                    throw GeneralSecurityException("Refusing peer connection to local MobiInfer listener $dotted:$port")
-                }
-                if (b0 == 127 && allowLoopbackForTesting && port !in SsrfGuard.ALWAYS_BLOCKED_LOCAL_PORTS) {
+                if (b0 == 127 && allowLoopbackForTesting) {
                     return
                 }
                 val isForbiddenAlways = b0 == 0 ||
@@ -173,7 +216,8 @@ object PeerEndpointGuard {
                 if (isUnspecified || isLinkLocal || isMulticast) {
                     throw GeneralSecurityException("Forbidden IPv6 range for peer agent transport")
                 }
-                // Allow IPv6 ULA (fc00::/7, used by Tailscale/local mesh) or global IPv6 over https.
+                // Only ULA may use HTTP. SsrfGuard also checks embedded IPv4
+                // for mapped, translated, NAT64 and 6to4 addresses.
                 val isUla = (b0 and 0xFE) == 0xFC
                 val isGlobal = SsrfGuard.classifyUnsafeIpBytes(bytes) == null
                 if (!isUla && !(isGlobal && scheme == "https")) {
@@ -187,9 +231,8 @@ object PeerEndpointGuard {
 
 /**
  * Pluggable transport interface for delivering a sealed [SignedPeerEnvelope]
- * to a [PeerEndpointGuard.ValidatedPeerTarget]. Defaults to zero-redirect,
- * IP-pinned `HttpURLConnection`, and supports deterministic in-memory transport
- * in JVM unit tests.
+ * to a [PeerEndpointGuard.ValidatedPeerTarget]. Defaults to an IP-pinned
+ * socket with redirects disabled and supports in-memory transport in tests.
  */
 fun interface PeerWireTransport {
     @Throws(IOException::class)
@@ -213,8 +256,8 @@ fun interface PeerWireTransport {
  * 1. Android's global `network_security_config.xml` rightly blocks cleartext
  *    `HttpURLConnection` calls to non-loopback hosts so ordinary HTTP clients
  *    can never leak plaintext. Because [PeerAgentCommunicator] ONLY transmits
- *    authenticated, forward-secret AES-256-GCM + ECDSA [SignedPeerEnvelope]
- *    ciphertexts, a dedicated IP-pinned [Socket] works across Android 8-16 on
+ *    authenticated AES-256-GCM + ECDSA [SignedPeerEnvelope] ciphertexts,
+ *    a dedicated IP-pinned [Socket] works on
  *    Wi-Fi LAN (`192.168.x.x`) and Tailscale (`100.64.x.x`) while keeping
  *    `network_security_config.xml` 100% locked down (`cleartextTrafficPermitted="false"`).
  * 2. Guarantees zero second DNS lookup (connects straight to [PeerEndpointGuard.ValidatedPeerTarget.pinnedAddress]),
@@ -238,19 +281,7 @@ class SocketPeerWireTransport(
     ): PeerWireTransport.WireResponse = withContext(ioDispatcher) {
         currentCoroutineContext().ensureActive()
         val bodyBytes = envelopeJson.toByteArray(StandardCharsets.UTF_8)
-        val rawSocket = plainSocketFactory()
-        var activeSocket: Socket = rawSocket
-
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                ioDispatcher.dispatch(EmptyCoroutineContext) {
-                    closeSocketQuietly(activeSocket)
-                    closeSocketQuietly(rawSocket)
-                }
-            }
-        }
-
-        try {
+        withCancellableSocket { rawSocket, activeSocket ->
             rawSocket.tcpNoDelay = true
             rawSocket.soTimeout = timeoutMs
             rawSocket.connect(InetSocketAddress(target.pinnedAddress, target.endpoint.port), timeoutMs)
@@ -263,19 +294,26 @@ class SocketPeerWireTransport(
                     target.endpoint.port,
                     true,
                 ) as SSLSocket
+                activeSocket.set(ssl)
+                ensureActive()
                 ssl.soTimeout = timeoutMs
                 val params: SSLParameters = ssl.sslParameters
-                if (!hostForTls.contains(':') && hostForTls.any { it !in '0'..'9' && it != '.' }) {
-                    params.serverNames = listOf(SNIHostName(hostForTls))
+                params.serverNames = if (SsrfGuard.isSniEligibleHostname(hostForTls)) {
+                    listOf(SNIHostName(hostForTls))
+                } else {
+                    emptyList()
+                }
+                if (hostnameVerifier === HttpsURLConnection.getDefaultHostnameVerifier()) {
+                    params.endpointIdentificationAlgorithm = "HTTPS"
                 }
                 ssl.sslParameters = params
                 ssl.startHandshake()
                 if (!hostnameVerifier.verify(hostForTls, ssl.session)) {
                     throw SSLException("TLS hostname verification failed for peer '$hostForTls'")
                 }
-                activeSocket = ssl
             }
 
+            ensureActive()
             val reqHeaders = buildString(256) {
                 append("POST ").append(PeerEndpointGuard.A2A_HTTP_PATH).append(" HTTP/1.1\r\n")
                 append("Host: ").append(target.hostHeader).append("\r\n")
@@ -287,17 +325,37 @@ class SocketPeerWireTransport(
                 append("\r\n")
             }
 
-            val out = activeSocket.getOutputStream()
+            val socket = activeSocket.get()
+            val out = socket.getOutputStream()
             out.write(reqHeaders.toByteArray(StandardCharsets.ISO_8859_1))
             out.write(bodyBytes)
             out.flush()
 
-            readHttpResponse(BufferedInputStream(activeSocket.getInputStream()), maxResponseBytes)
-        } catch (ce: CancellationException) {
-            throw ce
+            readHttpResponse(BufferedInputStream(socket.getInputStream()), maxResponseBytes)
+        }
+    }
+
+    private suspend fun withCancellableSocket(
+        exchange: (Socket, AtomicReference<Socket>) -> PeerWireTransport.WireResponse,
+    ): PeerWireTransport.WireResponse {
+        val rawSocket = plainSocketFactory()
+        val activeSocket = AtomicReference(rawSocket)
+        try {
+            // Job completion waits for blocked I/O. A cancellation handler runs
+            // as soon as cancellation starts, including during startHandshake.
+            return suspendCancellableCoroutine { cont ->
+                cont.invokeOnCancellation {
+                    Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                        closeSocketQuietly(rawSocket)
+                        closeSocketQuietly(activeSocket.get())
+                    }
+                }
+                if (cont.isActive) {
+                    cont.resumeWith(runCatchingNonCancellation { exchange(rawSocket, activeSocket) })
+                }
+            }
         } finally {
-            cancelHandle?.dispose()
-            closeSocketQuietly(activeSocket)
+            closeSocketQuietly(activeSocket.get())
             closeSocketQuietly(rawSocket)
         }
     }
@@ -345,14 +403,18 @@ class SocketPeerWireTransport(
             val colon = line.indexOf(':')
             if (colon <= 0) continue
             val name = line.substring(0, colon).trim().lowercase(Locale.ROOT)
-            val value = line.substring(colon + 1).trim()
+            val value = line.substring(colon + 1).trim(' ', '\t')
             if (name == "transfer-encoding") {
                 throw IOException("Transfer-Encoding not permitted on peer A2A responses")
             }
             if (name == "content-length") {
+                if (contentLength != null) throw IOException("Duplicate Content-Length header from peer")
+                if (value.isEmpty() || !value.all { it in '0'..'9' }) {
+                    throw IOException("Invalid Content-Length from peer")
+                }
                 val parsed = value.toIntOrNull()
                     ?: throw IOException("Invalid Content-Length from peer")
-                if (parsed < 0 || parsed > maxResponseBytes) {
+                if (parsed > maxResponseBytes) {
                     throw IOException("Peer Content-Length ($parsed) exceeds budget ($maxResponseBytes)")
                 }
                 contentLength = parsed
@@ -511,7 +573,7 @@ class PeerAgentCommunicator(
                             allowLoopbackForTesting = allowLoopbackForTesting,
                         )
                     }.getOrElse { e ->
-                        lastError = e.message ?: e.javaClass.simpleName
+                        lastError = "Endpoint validation failed (${e.javaClass.simpleName})"
                         continue
                     }
 
@@ -525,26 +587,18 @@ class PeerAgentCommunicator(
                         )
                     }
                     val wireResp = attempt.getOrElse { err ->
-                        lastError = err.message ?: err.javaClass.simpleName
+                        lastError = "Transport failed (${err.javaClass.simpleName})"
                         continue
                     }
                     val rttMs = (clockMs() - startMs).coerceAtLeast(1L)
 
                     if (wireResp.statusCode == 503) {
-                        return SendOutcome.Failed("Peer agent '${peer.displayName}' is currently busy or throttled (HTTP 503)")
+                        return SendOutcome.Failed("Peer agent is currently busy or throttled (HTTP 503)")
                     }
                     if (wireResp.statusCode !in 200..299) {
                         lastError = "HTTP ${wireResp.statusCode}"
                         continue
                     }
-
-                    val respBytes = wireResp.body.toByteArray(StandardCharsets.UTF_8).size.toLong()
-                    bandwidthGate.recordTransferSample(
-                        peerDid = peer.did,
-                        bytesTransferred = envelopeBytes.toLong() + respBytes,
-                        transferDurationMs = rttMs,
-                        rttMs = rttMs,
-                    )
 
                     val verifiedReply = try {
                         PeerEnvelopeCodec.open(
@@ -555,16 +609,37 @@ class PeerAgentCommunicator(
                             nowMs = clockMs(),
                             maxEnvelopeBytes = gate.maxEnvelopeBytes,
                         )
-                    } catch (e: GeneralSecurityException) {
-                        return SendOutcome.Failed("Peer response failed cryptographic verification: ${e.message}")
+                    } catch (_: GeneralSecurityException) {
+                        return SendOutcome.Failed("Peer response failed cryptographic verification")
                     }
 
-                    // Bind reply strictly to the queried peer DID and correlation contextId.
+                    // Only authenticated replies to this request may affect the bandwidth gate.
                     if (!AgentCrypto.constantTimeEqualsUtf8(verifiedReply.sender.did, peer.did)) {
                         return SendOutcome.Failed("Peer response DID mismatch (expected ${peer.did})")
                     }
                     if (verifiedReply.envelope.contextId != contextId) {
                         return SendOutcome.Failed("Peer response context_id mismatch (possible cross-session replay)")
+                    }
+                    if (verifiedReply.envelope.traceId != traceId) {
+                        return SendOutcome.Failed("Peer response trace_id mismatch")
+                    }
+                    if (verifiedReply.envelope.scope != scope) {
+                        return SendOutcome.Failed("Peer response scope mismatch")
+                    }
+                    val kind = verifiedReply.payload.kind
+                    if (kind != expectedReplyKind(scope) && kind != PeerA2aPayload.PayloadKind.ERROR) {
+                        return SendOutcome.Failed("Unexpected peer payload kind: ${kind.wireName}")
+                    }
+
+                    val respBytes = wireResp.body.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                    bandwidthGate.recordTransferSample(
+                        peerDid = peer.did,
+                        bytesTransferred = envelopeBytes.toLong() + respBytes,
+                        transferDurationMs = rttMs,
+                        rttMs = rttMs,
+                    )
+                    if (kind == PeerA2aPayload.PayloadKind.ERROR) {
+                        return SendOutcome.Failed("Peer agent returned an error response")
                     }
 
                     val wrapped = UntrustedContentEnvelope.wrap(
@@ -579,7 +654,7 @@ class PeerAgentCommunicator(
                         rttMs = rttMs,
                     )
                 }
-                return SendOutcome.Failed("Peer '${peer.displayName}' unreachable ($lastError)")
+                return SendOutcome.Failed("Peer ${peer.did} unreachable ($lastError)")
             }
         }
     }
@@ -603,8 +678,11 @@ class PeerAgentCommunicator(
                 replayGuard = replayGuard,
                 nowMs = clockMs(),
             )
-        } catch (e: GeneralSecurityException) {
-            return InboundHttpResult.Forbidden(e.message ?: "Unauthorized peer envelope")
+        } catch (_: GeneralSecurityException) {
+            return InboundHttpResult.Forbidden("Unauthorized peer envelope")
+        }
+        if (verified.payload.kind != PeerA2aPayload.PayloadKind.QUERY) {
+            return InboundHttpResult.Forbidden("Inbound A2A request must have kind='query'")
         }
 
         when (val readiness = bandwidthGate.evaluateInboundReadiness(verified.envelope.scope)) {
@@ -623,11 +701,7 @@ class PeerAgentCommunicator(
                     recipientCard = verified.sender.card,
                     scope = verified.envelope.scope,
                     payload = PeerA2aPayload(
-                        kind = if (verified.envelope.scope == PeerCapabilityScope.PING_STATUS) {
-                            PeerA2aPayload.PayloadKind.STATUS
-                        } else {
-                            PeerA2aPayload.PayloadKind.REPLY
-                        },
+                        kind = expectedReplyKind(verified.envelope.scope),
                         text = replyText,
                     ),
                     traceId = verified.envelope.traceId,
@@ -639,6 +713,13 @@ class PeerAgentCommunicator(
             }
         }
     }
+
+    private fun expectedReplyKind(scope: PeerCapabilityScope): PeerA2aPayload.PayloadKind =
+        if (scope == PeerCapabilityScope.PING_STATUS) {
+            PeerA2aPayload.PayloadKind.STATUS
+        } else {
+            PeerA2aPayload.PayloadKind.REPLY
+        }
 
     private fun rankPeerEndpoints(
         endpoints: List<PeerEndpoint>,

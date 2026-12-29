@@ -2,8 +2,10 @@ package com.mobiinfer.demo.trust
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import com.mobiinfer.demo.LocalServerChatClient
 import com.mobiinfer.demo.tools.AgentToolsProtocol
+import com.mobiinfer.demo.tools.SsrfGuard
 import com.mobiinfer.demo.tools.UntrustedContentEnvelope
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -292,7 +294,7 @@ object PeerAgentsPrefsStore {
     fun load(preferences: SharedPreferences): PeerAgentsConfig {
         val rawPort = preferences.getInt(KEY_LISTEN_PORT, PeerA2aLocalServer.DEFAULT_PORT)
         val validPort = if (rawPort in PeerA2aLocalServer.MIN_USER_PORT..PeerA2aLocalServer.MAX_PORT &&
-            rawPort !in RESERVED_PORTS
+            rawPort !in SsrfGuard.ALWAYS_BLOCKED_LOCAL_PORTS
         ) {
             rawPort
         } else {
@@ -312,17 +314,15 @@ object PeerAgentsPrefsStore {
     fun save(preferences: SharedPreferences, config: PeerAgentsConfig) {
         require(
             config.listenPort in PeerA2aLocalServer.MIN_USER_PORT..PeerA2aLocalServer.MAX_PORT &&
-                config.listenPort !in RESERVED_PORTS
+                config.listenPort !in SsrfGuard.ALWAYS_BLOCKED_LOCAL_PORTS
         ) {
             "Peer A2A port ${config.listenPort} is out of range or reserved"
         }
-        preferences.edit()
-            .putBoolean(KEY_ENABLED, config.enabled)
-            .putBoolean(KEY_LAN_LISTENING_ENABLED, config.lanListeningEnabled)
-            .putInt(KEY_LISTEN_PORT, config.listenPort)
-            .putBoolean(KEY_ALLOW_METERED, config.allowMeteredNetwork)
-            .apply()
+        preferences.edit {
+            putBoolean(KEY_ENABLED, config.enabled)
+            putBoolean(KEY_LAN_LISTENING_ENABLED, config.lanListeningEnabled)
+            putInt(KEY_LISTEN_PORT, config.listenPort)
+            putBoolean(KEY_ALLOW_METERED, config.allowMeteredNetwork)
+        }
     }
-
-    private val RESERVED_PORTS = setOf(8080, 8081)
 }

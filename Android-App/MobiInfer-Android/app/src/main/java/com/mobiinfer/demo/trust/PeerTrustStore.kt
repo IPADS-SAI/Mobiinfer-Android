@@ -128,6 +128,22 @@ data class SignedPairingInvite(
         if (schemaVersion != SCHEMA_VERSION) {
             throw GeneralSecurityException("Unsupported pairing invite schemaVersion=$schemaVersion")
         }
+        if (nowMs <= 0L || issuedAtMs <= 0L || expiresAtMs <= issuedAtMs) {
+            throw GeneralSecurityException("Invalid pairing invite timestamps")
+        }
+        if (maxAllowedTtlMs !in 1L..MAX_ALLOWED_TTL_MS || clockSkewToleranceMs !in 0L..MAX_ALLOWED_TTL_MS) {
+            throw GeneralSecurityException("Invalid pairing invite verification window")
+        }
+        // Subtract ordered, positive timestamps so neither TTL nor skew can wrap.
+        if (expiresAtMs - issuedAtMs > maxAllowedTtlMs) {
+            throw GeneralSecurityException("Pairing invite TTL out of allowed range")
+        }
+        if (issuedAtMs > nowMs && issuedAtMs - nowMs > clockSkewToleranceMs) {
+            throw GeneralSecurityException("Pairing invite issuedAtMs is too far in the future")
+        }
+        if (nowMs > expiresAtMs && nowMs - expiresAtMs > clockSkewToleranceMs) {
+            throw GeneralSecurityException("Pairing invite has expired")
+        }
         issuerCard.verifySelfConsistency()
         if (localDid != null && AgentCrypto.constantTimeEqualsUtf8(issuerCard.did, localDid)) {
             throw GeneralSecurityException("Refusing self-pairing invite for local DID $localDid")
@@ -140,16 +156,6 @@ data class SignedPairingInvite(
         }
         if (grantedScopes.isEmpty()) {
             throw GeneralSecurityException("Pairing invite grants zero capability scopes")
-        }
-        val ttl = expiresAtMs - issuedAtMs
-        if (ttl !in 1L..maxAllowedTtlMs) {
-            throw GeneralSecurityException("Pairing invite TTL out of allowed range: ${ttl}ms")
-        }
-        if (nowMs < issuedAtMs - clockSkewToleranceMs) {
-            throw GeneralSecurityException("Pairing invite issuedAtMs is too far in the future")
-        }
-        if (nowMs > expiresAtMs + clockSkewToleranceMs) {
-            throw GeneralSecurityException("Pairing invite has expired")
         }
 
         val transcript = signingTranscript(
@@ -204,7 +210,9 @@ data class SignedPairingInvite(
                 "endpoints must contain 1..$MAX_ENDPOINTS_PER_PEER entries"
             }
             require(grantedScopes.isNotEmpty()) { "grantedScopes must not be empty" }
+            require(nowMs > 0L) { "nowMs must be positive" }
             require(ttlMs in 1L..MAX_ALLOWED_TTL_MS) { "ttlMs out of allowed range" }
+            require(Long.MAX_VALUE - nowMs >= ttlMs) { "Invite expiration overflows Long" }
 
             val deduplicatedEndpoints = endpoints.distinctBy { "${it.normalizedScheme}://${it.normalizedHost}:${it.port}" }
             val nonce = UntrustedContentEnvelope.generateNonce(random)
@@ -380,7 +388,7 @@ class PeerTrustStore(
     private val wrappingKey: TrustWrappingKey,
 ) {
     constructor(context: Context) : this(
-        noBackupDir = { context.noBackupFilesDir },
+        noBackupDir = context.applicationContext.let { app -> { app.noBackupFilesDir } },
         wrappingKey = AndroidKeystoreTrustWrappingKey(DEFAULT_KEYSTORE_ALIAS),
     )
 
@@ -541,6 +549,9 @@ class PeerTrustStore(
         val normalized = did.trim().lowercase(Locale.ROOT)
         val existing = peersByDid[normalized]
             ?: throw IllegalArgumentException("Unknown peer DID: $normalized")
+        if (existing.state != PeerTrustState.TRUSTED) {
+            throw GeneralSecurityException("Cannot update endpoints for ${existing.state.wireName} peer $normalized")
+        }
         val deduped = endpoints.distinctBy { "${it.normalizedScheme}://${it.normalizedHost}:${it.port}" }
         val updated = existing.copy(
             endpoints = deduped,
