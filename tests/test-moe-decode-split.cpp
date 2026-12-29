@@ -564,6 +564,23 @@ int main() {
     test_partition_and_refresh();
     test_bit_exact_graph_parity();
     test_slot_manager_pin_and_exception_unwind();
+    // Verify core auto policy stays conservative for Q2_K W=128..166 across 5/6/8 rows
+    // (explicit Qwen4 single-HTP opt-in is gated in Android moe_runtime.cpp via LLAMA_MOE_DECODE_SPLIT_OVERLAP=1).
+    for (int32_t w : { 128, 166, 167 }) {
+        for (int32_t rows : { 5, 6, 8 }) {
+            llama_moe::decode_split::policy_input pin{};
+            pin.window_mode   = true;
+            pin.n_rows        = rows;
+            pin.effective_window  = w;
+            pin.n_expert      = 256;
+            pin.expert_bytes  = 1100LL * 1024LL; // ~1.07 MiB Q2_K
+            if (llama_moe::decode_split::should_enable(pin)) {
+                std::fprintf(stderr, "FAIL: core auto should_enable must stay false for Q2_K W=%d rows=%d\n", w, rows);
+                return 1;
+            }
+        }
+    }
+
     std::printf("PASS: test-moe-decode-split (all cases bit-exact & unwind clean)\n");
     return 0;
 }
