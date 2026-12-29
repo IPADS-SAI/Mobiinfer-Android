@@ -92,7 +92,7 @@ internal class DocumentAttachmentCoordinator(
                         MediaPickAction.SHOW_VIDEO_UNSUPPORTED ->
                             Toast.makeText(
                                 activity,
-                                R.string.video_only_v46,
+                                R.string.video_understanding_unavailable,
                                 Toast.LENGTH_LONG,
                             ).show()
                         MediaPickAction.EXTRACT_DOCUMENT -> Unit

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import hashlib
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,6 +59,14 @@ android {
             android:name=".LocalApiForegroundService"
             android:exported="false"
             android:foregroundServiceType="specialUse" />
+        <service
+            android:name=".CapabilityProbeHexagonService"
+            android:process=":probe_htp"
+            android:exported="false" />
+        <service
+            android:name=".CapabilityProbeVulkanService"
+            android:process=":probe_vk"
+            android:exported="false" />
     </application>
 </manifest>
 """,
@@ -102,6 +111,29 @@ android {
 class LlamaEngine {
     private external fun init(dir: String)
     private fun onPrefillProgressFromNative(done: Int, total: Int) {}
+}
+""",
+    )
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/MiniCPMApplication.kt",
+        """package com.mobiinfer.demo
+class MiniCPMApplication : android.app.Application() {
+    private var probeProcess = false
+    override fun onCreate() {
+        super.onCreate()
+        probeProcess = isProbeProcess()
+        if (probeProcess) return
+        LocaleManager.applyOnAppStart(this)
+    }
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (probeProcess) return
+    }
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (probeProcess) return
+    }
 }
 """,
     )
@@ -277,6 +309,57 @@ void configure(httplib::Server & server) {
         "patches": [{"name": "60-sd-moe-context.patch", "sha256": hashlib.sha256(patch.encode()).hexdigest()}],
     }
     _write(root, "patches/sdcpp/source.lock", json.dumps(lock, indent=2) + "\n")
+    # Fail-closed RAM tier SSOT & declarative capability guard targets
+    _write(
+        root,
+        "common/ram_tier.h",
+        """#pragma once
+#include <cstdint>
+namespace mobiinfer {
+inline constexpr uint64_t kRamTier6GbBytes  =  7000000000ULL;
+inline constexpr uint64_t kRamTier12GbBytes = 11000000000ULL;
+inline constexpr uint64_t kRamTier16GbBytes = 14000000000ULL;
+inline constexpr uint64_t kRamTier24GbBytes = 20000000000ULL;
+}
+""",
+    )
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/RamTier.kt",
+        """package com.mobiinfer.demo
+enum class RamTier {
+    UNKNOWN, RAM_LE_6G, RAM_8G, RAM_12G, RAM_16G, RAM_24G_PLUS;
+    companion object {
+        private const val SIX_GB = 7_000_000_000L
+        private const val TWELVE_GB = 11_000_000_000L
+        private const val SIXTEEN_GB = 14_000_000_000L
+        private const val TWENTY_FOUR_GB = 20_000_000_000L
+    }
+}
+""",
+    )
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/capability/CompatibilityEvaluator.kt",
+        """package com.mobiinfer.demo.capability
+import com.mobiinfer.demo.RamTier
+object CompatibilityEvaluator {
+    fun evaluate(ramBytes: Long, quant: String): Boolean {
+        val tier = RamTier.fromBytes(ramBytes)
+        return tier >= RamTier.RAM_8G && quant.uppercase().contains("Q4_K")
+    }
+}
+""",
+    )
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/RuntimeModelCompatibility.kt",
+        """package com.mobiinfer.demo
+internal object RuntimeModelCompatibility {
+    fun sameId(firstId: String, secondId: String): Boolean = firstId == secondId
+}
+""",
+    )
 
 
 def _diff_for_added(rel_path: str, start_line: int, lines: list[str]) -> str:
@@ -356,6 +439,35 @@ class RepoInvariantTests(unittest.TestCase):
             self.assertCountEqual([hit.location for hit in hits], [
                 "src/hexagon_arch.h:3", "patches/sdcpp/legacy.patch:4", "src/low.cpp:2", "src/legacy.kt:1",
             ])
+
+    def test_probe_process_guard_rejects_exported_service(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_probe_process_guards(root), [])
+            manifest = root / "Android-App/MobiInfer-Android/app/src/main/AndroidManifest.xml"
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8").replace(
+                    'android:name=".CapabilityProbeHexagonService"\n            android:process=":probe_htp"\n            android:exported="false"',
+                    'android:name=".CapabilityProbeHexagonService"\n            android:process=":probe_htp"\n            android:exported="true"',
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(guards.check_probe_process_guards(root))
+
+    def test_probe_process_guard_rejects_import_before_early_return(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            app = root / "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/MiniCPMApplication.kt"
+            app.write_text(
+                app.read_text(encoding="utf-8").replace(
+                    "probeProcess = isProbeProcess()",
+                    "LocalModelImport.cleanInterrupted(importRoot)\n        probeProcess = isProbeProcess()",
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(guards.check_probe_process_guards(root))
 
     def test_build_gradle_missing_legacy_packaging_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -856,11 +968,208 @@ class SyncStateAfterInterface {
             hits = guards.check_layout_recyclerview_in_scrollview(root)
             self.assertEqual([h.rule for h in hits], ["layout_recyclerview_in_scrollview"])
 
+            # Remove RAM tier SSOT & capability targets -> fail closed
+            (root / "common/ram_tier.h").unlink()
+            hits = guards.check_no_duplicate_ram_thresholds(root)
+            self.assertEqual([h.rule for h in hits], ["no_duplicate_ram_thresholds"])
+
+            (root / "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/RuntimeModelCompatibility.kt").unlink()
+            hits = guards.check_no_new_model_id_prefix_branching(root)
+            self.assertEqual([h.rule for h in hits], ["no_model_id_prefix_branching"])
+
             # Remove java dir -> kotlin_suspend_run_catching fails closed
             import shutil
             shutil.rmtree(root / "Android-App/MobiInfer-Android/app/src/main/java")
             hits = guards.check_kotlin_suspend_run_catching(root)
             self.assertEqual([h.rule for h in hits], ["kotlin_suspend_run_catching"])
+
+    def test_no_duplicate_ram_thresholds_repo_invariant(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+
+            # 1. Legitimate SSOT consumption, live headroom budgets, validity checks, comments & tests pass.
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/CleanPolicy.kt",
+                """package com.mobiinfer.demo
+object CleanPolicy {
+    // Previously checked totalRamGb >= 16 or 14_000_000_000L
+    const val DOC = "ramBytes >= 16L * 1024 * 1024 * 1024"
+    fun check(ramBytes: Long, availableRamBytes: Long, totalMem: Long): Boolean {
+        if (ramBytes <= 0L || totalMem <= 0L) return false
+        val tier = RamTier.fromBytes(ramBytes)
+        return tier >= RamTier.RAM_16G && availableRamBytes >= 2L * 1024 * 1024 * 1024
+    }
+    fun allowedOverride(totalRamGb: Int): Boolean =
+        totalRamGb >= 16 // ci-allow-ram-threshold: documented legacy migration check
+}
+""",
+            )
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/clean_policy.h",
+                """#pragma once
+#include "common/ram_tier.h"
+inline bool is_high_ram(int64_t phys_ram_bytes) {
+    // Old threshold: 14000000000LL / 13.0 * kGiB
+    return phys_ram_bytes > 0 && phys_ram_bytes >= static_cast<int64_t>(mobiinfer::kRamTier16GbBytes);
+}
+""",
+            )
+            # Unit tests are exempt.
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/test/java/com/mobiinfer/demo/CleanPolicyTest.kt",
+                "val fixture16g = 14_000_000_000L\n",
+            )
+            _write(
+                root,
+                "tests/test-ram-fixture.cpp",
+                "constexpr uint64_t kFixture = 14000000000ULL;\n",
+            )
+            self.assertEqual(guards.check_no_duplicate_ram_thresholds(root), [])
+
+            # 2. Cross-language SSOT drift between common/ram_tier.h and RamTier.kt is caught.
+            kt_ssot = root / guards.RAM_TIER_KT_SSOT
+            orig_kt_ssot = kt_ssot.read_text(encoding="utf-8")
+            kt_ssot.write_text(orig_kt_ssot.replace("14_000_000_000L", "15_000_000_000L"), encoding="utf-8")
+            drift_hits = guards.check_no_duplicate_ram_thresholds(root)
+            self.assertTrue(any("SSOT mismatch" in h.message for h in drift_hits))
+            kt_ssot.write_text(orig_kt_ssot, encoding="utf-8")
+
+            # 3. Duplicate RAM threshold definitions and hardcoded comparisons are rejected.
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/BadRam.kt",
+                """package com.mobiinfer.demo
+object BadRam {
+    private const val RAM_16G_BYTES = 16L * 1024 * 1024 * 1024
+    val cutoff = 13.0 * 1024 * 1024 * 1024
+    val decimalCutoff = 14_000_000_000L
+    fun badGb(totalRamGb: Int): Boolean = totalRamGb >= 16
+    fun badBytes(ramBytes: Long): Boolean = ramBytes >= 16L * 1024L * 1024L * 1024L
+    fun badShift(ramBytes: Long): Boolean = ramBytes >= (12L shl 30)
+    fun badDiv(ramBytes: Long): Boolean = ramBytes / GIB >= 16
+    fun badMb(totalRamMb: Long): Boolean = totalRamMb >= 12_000L
+}
+""",
+            )
+            _write(
+                root,
+                "tools/imagegen/bad_policy.h",
+                """#pragma once
+inline constexpr int64_t kRamTier16GbBytes = 14000000000LL;
+inline bool bad_cmp(int64_t ram_gb, int64_t phys_ram_bytes) {
+    return ram_gb >= 12 || phys_ram_bytes >= (16ULL << 30);
+}
+""",
+            )
+            _write(
+                root,
+                "patches/sdcpp/99-bad-ram.patch",
+                """diff --git a/src/policy.cpp b/src/policy.cpp
+--- a/src/policy.cpp
++++ b/src/policy.cpp
+@@ -1,2 +1,2 @@
+-if (ram_gb >= 16) return true;
++if (ram_gb >= 12) return true;
+""",
+            )
+            hits = guards.check_no_duplicate_ram_thresholds(root)
+            hit_locs = {h.location for h in hits}
+            self.assertTrue(all(h.rule == "no_duplicate_ram_thresholds" for h in hits))
+            for expected_loc in (
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/BadRam.kt:3",
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/BadRam.kt:4",
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/BadRam.kt:5",
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/BadRam.kt:6",
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/BadRam.kt:7",
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/BadRam.kt:8",
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/BadRam.kt:9",
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/BadRam.kt:10",
+                "tools/imagegen/bad_policy.h:2",
+                "tools/imagegen/bad_policy.h:4",
+                "patches/sdcpp/99-bad-ram.patch:6",
+            ):
+                self.assertIn(expected_loc, hit_locs)
+            # Removed '-' line in patch must not be reported.
+            self.assertNotIn("patches/sdcpp/99-bad-ram.patch:5", hit_locs)
+
+    def test_no_model_id_prefix_branching_strict_repo_invariant(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+
+            # 1. Clean capability/ & RuntimeModelCompatibility.kt with non-model string checks + comments pass.
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/capability/ModelCapabilitySpec.kt",
+                """package com.mobiinfer.demo.capability
+// Never use modelId.startsWith("qwen") or id.contains("moss") here.
+object ModelCapabilitySpec {
+    fun check(osFlavor: String, quant: String): Boolean =
+        osFlavor.equals("HYPEROS", ignoreCase = true) || quant.uppercase().contains("Q4_K")
+}
+""",
+            )
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/RuntimeModelCompatibility.kt",
+                """package com.mobiinfer.demo
+internal object RuntimeModelCompatibility {
+    fun same(first: Model, second: Model, modelId: String?): Boolean =
+        first.id == second.id && selected.id != modelId
+}
+""",
+            )
+            self.assertEqual(guards.check_no_new_model_id_prefix_branching(root), [])
+
+            # 2. Legacy model-ID branching outside capability/ & RuntimeModelCompatibility.kt is NOT flagged in full-repo mode.
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LegacyModelInfo.kt",
+                """package com.mobiinfer.demo
+class LegacyModelInfo(val id: String) {
+    val isLegacyQwen: Boolean get() = id.startsWith("qwen4-35b-a3b")
+}
+""",
+            )
+            self.assertEqual(guards.check_no_new_model_id_prefix_branching(root), [])
+
+            # 3. Any model-ID prefix/substring/literal branching in capability/ or RuntimeModelCompatibility.kt is hard-blocked
+            #    (even with a ci-allow-model-id comment; zero tolerance in strict scope).
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/capability/BadCapability.kt",
+                """package com.mobiinfer.demo.capability
+object BadCapability {
+    fun a(modelId: String): Boolean = modelId.startsWith("custom-") // ci-allow-model-id
+    fun b(id: String): Boolean = id.lowercase().contains("moss")
+    fun c(slug: String): Boolean = slug.contains("krea", ignoreCase = true)
+}
+""",
+            )
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/RuntimeModelCompatibility.kt",
+                """package com.mobiinfer.demo
+internal object RuntimeModelCompatibility {
+    fun bad(model: Model): Boolean = model.id == "qwen4-35b-a3b"
+}
+""",
+            )
+            hits = guards.check_no_new_model_id_prefix_branching(root)
+            self.assertTrue(all(h.rule == "no_model_id_prefix_branching" for h in hits))
+            self.assertEqual(
+                {h.location for h in hits},
+                {
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/capability/BadCapability.kt:3",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/capability/BadCapability.kt:4",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/capability/BadCapability.kt:5",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/RuntimeModelCompatibility.kt:3",
+                },
+            )
 
     def test_g7_ctest_and_host_test_registration(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2092,6 +2401,150 @@ jbyte * raw = env->GetByteArrayElements(arr, nullptr);
                 ['int x = std::atoi(std::getenv("K"));'],
             )
             self.assertEqual({h.rule for h in hits_arg}, {"diff_no_new_atoi", "diff_no_raw_getenv"})
+
+    def test_diff_no_duplicate_ram_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Newly added hardcoded thresholds in Kotlin, C++, and sdcpp patches are blocked.
+            kt_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/NewPolicy.kt"
+            kt_bad = (
+                "package com.mobiinfer.demo\n"
+                "fun highRam(totalRamGb: Int, ramBytes: Long): Boolean =\n"
+                "    totalRamGb >= 16 || ramBytes >= 16L * 1024 * 1024 * 1024\n"
+            )
+            hits_kt = self._run_diff(root, kt_rel, kt_bad, 3, [kt_bad.splitlines()[2]])
+            self.assertEqual([h.rule for h in hits_kt], ["diff_no_duplicate_ram_thresholds"])
+
+            cpp_rel = "Android-App/MobiInfer-Android/app/src/main/cpp/new_policy.cpp"
+            cpp_bad = "bool ok(int ram_gb) { return ram_gb >= 12; }\n"
+            hits_cpp = self._run_diff(root, cpp_rel, cpp_bad, 1, [cpp_bad.strip()])
+            self.assertEqual([h.rule for h in hits_cpp], ["diff_no_duplicate_ram_thresholds"])
+
+            patch_rel = "patches/sdcpp/99-ram.patch"
+            patch_body = (
+                "diff --git a/src/x.cpp b/src/x.cpp\n"
+                "--- a/src/x.cpp\n"
+                "+++ b/src/x.cpp\n"
+                "@@ -1 +1 @@\n"
+                "+if (phys_ram_bytes >= 14000000000LL) return 1;\n"
+            )
+            hits_patch = self._run_diff(root, patch_rel, patch_body, 5, ["+if (phys_ram_bytes >= 14000000000LL) return 1;"])
+            self.assertEqual([h.rule for h in hits_patch], ["diff_no_duplicate_ram_thresholds"])
+
+            # 2. Legitimate RamTier usage, SSOT files, tests, and ci-allow-ram-threshold pass cleanly.
+            kt_good = (
+                "package com.mobiinfer.demo\n"
+                "fun highRam(ramBytes: Long): Boolean = RamTier.fromBytes(ramBytes) >= RamTier.RAM_16G\n"
+            )
+            self.assertEqual(self._run_diff(root, kt_rel, kt_good, 2, [kt_good.splitlines()[1]]), [])
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    guards.RAM_TIER_KT_SSOT,
+                    "private const val SIXTEEN_GB = 14_000_000_000L\n",
+                    1,
+                    ["private const val SIXTEEN_GB = 14_000_000_000L"],
+                ),
+                [],
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    kt_rel,
+                    "fun legacy(totalRamGb: Int) = totalRamGb >= 16 // ci-allow-ram-threshold\n",
+                    1,
+                    ["fun legacy(totalRamGb: Int) = totalRamGb >= 16 // ci-allow-ram-threshold"],
+                ),
+                [],
+            )
+
+    def test_diff_no_new_model_id_prefix_branching_and_base_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Kotlin added lines: catch prefix/substring branching, allow set membership, GGUF arch, comments & allowlist.
+            kt_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/NewRouter.kt"
+            kt_bad = (
+                "package com.mobiinfer.demo\n"
+                "fun route(modelId: String, model: Model, slug: String): Boolean {\n"
+                "    if (modelId.startsWith(\"qwen4-\")) return true\n"
+                "    if (model.id.lowercase().contains(\"moss\")) return true\n"
+                "    if (slug.contains(\"minicpm\", ignoreCase = true)) return true\n"
+                "    return modelId == \"krea-2\"\n"
+                "}\n"
+            )
+            hits_kt = self._run_diff(root, kt_rel, kt_bad, 3, kt_bad.splitlines()[2:6])
+            self.assertTrue(all(h.rule == "diff_no_new_model_id_prefix_branching" for h in hits_kt))
+            self.assertEqual(len(hits_kt), 4)
+
+            kt_good = (
+                "package com.mobiinfer.demo\n"
+                "/*\n"
+                " * Previously: modelId.startsWith(\"qwen4-\")\n"
+                " */\n"
+                "fun clean(modelId: String, arch: String, stopSet: Set<String>): Boolean {\n"
+                "    if (stopSet.contains(modelId)) return false\n"
+                "    if (arch.startsWith(\"qwen35\")) return true\n"
+                "    return modelId.startsWith(\"legacy-\") // ci-allow-model-id: migration\n"
+                "}\n"
+            )
+            self.assertEqual(self._run_diff(root, kt_rel, kt_good, 3, kt_good.splitlines()[2:8]), [])
+
+            # 2. C++ added lines: catch strncmp/strstr/std::string_view on model_id, allow GGUF architecture comparison.
+            cpp_rel = "Android-App/MobiInfer-Android/app/src/main/cpp/new_router.cpp"
+            cpp_bad = (
+                "#include <cstring>\n"
+                "#include <string_view>\n"
+                "bool bad(const char * model_id, const char * id) {\n"
+                "    if (std::strncmp(model_id, \"qwen\", 4) == 0) return true;\n"
+                "    if (std::string_view(model_id).rfind(\"moss\", 0) == 0) return true;\n"
+                "    return std::strstr(id, \"krea\") != nullptr;\n"
+                "}\n"
+            )
+            hits_cpp = self._run_diff(root, cpp_rel, cpp_bad, 4, cpp_bad.splitlines()[3:6])
+            self.assertTrue(all(h.rule == "diff_no_new_model_id_prefix_branching" for h in hits_cpp))
+            self.assertEqual(len(hits_cpp), 3)
+
+            cpp_good = (
+                "#include <cstring>\n"
+                "bool ok(const char * architecture) {\n"
+                "    return std::strcmp(architecture, \"qwen3vl\") == 0;\n"
+                "}\n"
+            )
+            self.assertEqual(self._run_diff(root, cpp_rel, cpp_good, 3, [cpp_good.splitlines()[2]]), [])
+
+            # 3. End-to-end git base_ref verification: untouched legacy line passes; newly added branch fails.
+            git_root = root / "git_repo"
+            _make_clean_repo(git_root)
+            legacy_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ModelInfo.kt"
+            _write(
+                git_root,
+                legacy_rel,
+                "package com.mobiinfer.demo\nclass ModelInfo(val id: String) {\n"
+                "    val isLegacy = id.startsWith(\"qwen4-35b-a3b\")\n"
+                "}\n",
+            )
+            git_env = ["git", "-C", str(git_root), "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+            subprocess.run(git_env + ["init"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(git_env + ["add", "."], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(git_env + ["commit", "-m", "base"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            # Base commit with existing legacy ModelInfo.kt produces 0 violations.
+            self.assertEqual(guards.check_no_new_model_id_prefix_branching(git_root, "HEAD"), [])
+
+            # Adding a new model-ID prefix branch in a second commit is caught against HEAD~1.
+            _write(
+                git_root,
+                legacy_rel,
+                "package com.mobiinfer.demo\nclass ModelInfo(val id: String) {\n"
+                "    val isLegacy = id.startsWith(\"qwen4-35b-a3b\")\n"
+                "    val isNewKrea = id.startsWith(\"krea-\")\n"
+                "}\n",
+            )
+            subprocess.run(git_env + ["add", legacy_rel], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(git_env + ["commit", "-m", "add krea branch"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            base_hits = guards.check_no_new_model_id_prefix_branching(git_root, "HEAD~1")
+            self.assertEqual([h.rule for h in base_hits], ["diff_no_new_model_id_prefix_branching"])
+            self.assertEqual(base_hits[0].location, f"{legacy_rel}:4")
 
     def test_cli_main_passes_on_clean_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

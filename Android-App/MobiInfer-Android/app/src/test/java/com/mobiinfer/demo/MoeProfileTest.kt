@@ -13,16 +13,7 @@ import org.junit.rules.TemporaryFolder
 class MoeProfileTest {
     @get:Rule val bundleDir = TemporaryFolder()
 
-    private val model = ModelInfo(
-        id = "manifest-pack",
-        displayName = "Manifest pack",
-        descriptionResName = "unused",
-        ggufFileName = "models/main.gguf",
-        expertsDirectory = "experts",
-        bundleManifestFile = "SHA256SUMS",
-        draftFileName = "models/draft.gguf",
-        quant = "Q2_K",
-    )
+    private val model = requireNotNull(ModelInfo.findModelFor("q2k-full", RuntimeBackend.NPU_HEXAGON))
 
     @Test
     fun interleavedLayersUseManifestFilesAndDetectTrulyMissingShard() {

@@ -59,6 +59,10 @@ sealed class ChatMessage {
         // Per-message memory / KV / n_ctx diagnostics snapshot rendered as the
         // always-on expandable 2nd metrics line on completed assistant turns.
         val diagnostics: MessageDiagnosticsSnapshot? = null,
+        // Only a successful terminal event can prove a reply is complete.
+        // Legacy rows and streaming checkpoints still support normal reading and copying.
+        val replyComplete: Boolean = false,
+        val callRecap: MeetingMinutesExporter.Session? = null,
     ) : ChatMessage()
 
     /**
@@ -75,9 +79,9 @@ sealed class ChatMessage {
         val isGenerating: Boolean = false,
         val error: String? = null,
         val elapsedMs: Long? = null,
-        // Set when the image was requested by the language model through the
-        // generate_image tool rather than by the image-mode switch.
-        val requestedByModel: Boolean = false,
+        // true for generate_image, false for a direct draw. Older records
+        // without an explicit source must remain unknown after another save.
+        val requestedByModel: Boolean? = null,
         // The seed that actually produced this picture, kept so a redraw can be
         // made under a different one instead of repeating the same image.
         val seedUsed: Long? = null,
@@ -91,7 +95,9 @@ sealed class ChatMessage {
         // Display name of the checkpoint that actually draws the picture. With
         // the tool flow the selected model is the *language* model, so the
         // card used to be labelled "Qwen3-VL" while MOSS-Image was drawing.
-        val imageModelName: String? = null
+        val imageModelName: String? = null,
+        // Stable checkpoint identity for redraws. A display name is not an ID.
+        val imageModelId: String? = null,
     ) : ChatMessage()
 
     data class WelcomeCard(
@@ -99,7 +105,13 @@ sealed class ChatMessage {
         val isTextOnly: Boolean = false,
         // The home screen is currently in text-to-image mode, so the card
         // suggests image prompts instead of chat ones.
-        val isImageMode: Boolean = false
+        val isImageMode: Boolean = false,
+        // The selected model is MiniMax-H3 video+audio: keep the video entry
+        // card distinct from the image-generation card.
+        val isH3Video: Boolean = false,
+        // The selected model supports Full-Duplex Omni video/voice calls:
+        // highlight the 1-tap Live Video Call hero CTA on the home card.
+        val isOmniDuplex: Boolean = false,
     ) : ChatMessage()
 
     /**

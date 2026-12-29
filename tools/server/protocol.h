@@ -74,6 +74,24 @@ json make_session_closed(const std::string & session_id,
                          const std::string & diagnostic_message = "");
 
 // ============================================================================
+// Session configuration (MiniCPM-o 5.5 + 4.5 duplex & runtime knobs)
+// ============================================================================
+
+struct SessionConfig {
+    // Listen/speak decision mode: "auto" | "binary" | "logit_bias"
+    std::string ls_decision_mode = "auto";
+    // Speak probability threshold when binary listen/speak mode is active
+    float ls_speak_threshold = 0.3f;
+    // Duplex slot protocol: -1 (auto) | 0 (off / 4.5) | 1 (on / 5.5)
+    int duplex_slot_protocol = -1;
+
+    // Track explicit caller overrides so omitted fields preserve model defaults
+    bool has_ls_decision_mode = false;
+    bool has_ls_speak_threshold = false;
+    bool has_duplex_slot_protocol = false;
+};
+
+// ============================================================================
 // Upstream message parsers
 // ============================================================================
 
@@ -91,6 +109,9 @@ struct ParsedSessionInit {
     std::string tts_ref_audio_b64;
 
     std::string system_prompt;
+
+    // structured duplex / runtime session options (parsed from payload & payload.config)
+    SessionConfig session_config;
 
     // opaque pass-through config (sampling params)
     json config;
@@ -148,6 +169,7 @@ std::vector<ParsedMessage> parse_messages_array(const json & messages);
 // Build conversation prompt from messages (omni-style: <user>...<AI>...<user>)
 std::string build_prompt_from_messages(const std::vector<ParsedMessage> & msgs);
 
+bool parse_session_config(const json & obj, SessionConfig & out, std::string & error);
 ParsedSessionInit parse_session_init(const json & msg);
 ParsedInput parse_input_append(const json & msg);
 

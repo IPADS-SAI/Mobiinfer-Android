@@ -180,3 +180,10 @@ void audition_whisper_free_kv_cache(struct audition_ctx * ctx);
 
 // Clear KV cache and reset iteration counter (call before processing new audio sequence)
 void audition_whisper_clear_kv_cache(struct audition_ctx * ctx);
+
+// Optional streaming mel normalization parity (e.g. MiniCPM-o 5.5 duplex):
+// When enabled, accumulated streaming audio < 5s (80,000 samples @ 16kHz) uses
+// a fixed log-mel floor (-10.0) instead of dynamic (max_val - 8.0), switching to
+// dynamic (running_max - 8.0) once >= 5s has accumulated. Defaults to false.
+void audition_set_streaming_mel_floor(struct audition_ctx * ctx, bool enable_fixed_floor_under_5s);
+void audition_reset_streaming_mel_state(struct audition_ctx * ctx);

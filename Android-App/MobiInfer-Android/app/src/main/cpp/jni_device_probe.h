@@ -26,7 +26,10 @@ int64_t read_total_physical_ram_bytes();
 // Returns 1 or 2 when FastRPC reports active domains, or 0 when FastRPC is
 // unavailable (caller should fall back to SoC/arch heuristic).
 // Always populates `probed_arch_out` (>0 if DSPRPC_GET_DSP_INFO succeeded, else 0).
-int probe_fastrpc_nsp_domains(int & probed_arch_out);
+// When non-null, `fastrpc_library_loaded_out` is set to true iff `dlopen("libcdsprpc.so")`
+// succeeded, distinguishing missing FastRPC on non-Qualcomm devices from transient
+// CDSP handshake failures.
+int probe_fastrpc_nsp_domains(int & probed_arch_out, bool * fastrpc_library_loaded_out = nullptr);
 
 // Query the registered Hexagon backend for DSP arch / GDN select / DMA pace mode.
 int  query_hexagon_arch();

@@ -29,6 +29,7 @@
 #include "log.h"
 #include "server-common.h"
 #include "server-context.h"
+#include "server-context-impl.h"
 #include "server-http.h"
 #include "speculative.h"
 
@@ -2117,6 +2118,197 @@ void test_case5_loopback_http_lifecycle_and_security(
 // ============================================================================
 // Case 6: Server-Context E2E Stage-3 DDTree + DFlash2 (Qwen4Exp Hybrid Target)
 // ============================================================================
+enum class injection_mode { immediate, deferred, two_slots, with_ngram };
+
+static void test_dflash_injection_lifecycle(
+        const std::string & qwen4_gguf, const std::string & dflash2_gguf, injection_mode mode) {
+    const uint32_t n_seq = mode == injection_mode::two_slots ? 2 : 1;
+    const bool fused = mode == injection_mode::deferred;
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model_ptr tgt_model(llama_model_load_from_file(qwen4_gguf.c_str(), mp));
+    llama_model_ptr dft_model(llama_model_load_from_file(dflash2_gguf.c_str(), mp));
+    REQUIRE(tgt_model && dft_model, "load Qwen4 and DFlash-2 fixtures");
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 512 * n_seq;
+    cp.n_seq_max = n_seq;
+    cp.n_batch = cp.n_ubatch = 64;
+    cp.n_threads = cp.n_threads_batch = 2;
+    llama_context_ptr target(llama_init_from_model(tgt_model.get(), cp));
+    cp.ctx_other = target.get();
+    llama_context_ptr draft(llama_init_from_model(dft_model.get(), cp));
+    REQUIRE(target && draft, "create DFlash-2 contexts");
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+    if (mode == injection_mode::with_ngram) {
+        params.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+    }
+    params.draft.ctx_tgt = target.get();
+    params.draft.ctx_dft = draft.get();
+    params.draft.mparams.path = dflash2_gguf;
+    common_speculative_ptr spec(common_speculative_init(params, n_seq));
+    REQUIRE(spec != nullptr, "initialize speculative decoding");
+
+    server_slot slot{};
+    slot.id = 0;
+    slot.ctx_tgt = target.get();
+    slot.ctx_dft = draft.get();
+    slot.spec = spec.get();
+    slot.callback_on_release = [](int) {};
+    auto max_pos = [&](llama_context * ctx) {
+        return llama_memory_seq_pos_max(llama_get_memory(ctx), slot.id);
+    };
+    auto append = [&](int count, int first_token) {
+        const int pos = slot.prompt.tokens.pos_next();
+        auto batch = llama_batch_init(count, 0, 1);
+        for (int i = 0; i < count; ++i) {
+            common_batch_add(batch, first_token + i, pos + i, {slot.id}, true);
+            slot.prompt.tokens.push_back(first_token + i);
+        }
+        const bool ok = llama_decode(target.get(), batch) == 0 && common_speculative_process(spec.get(), batch);
+        llama_batch_free(batch);
+        REQUIRE(ok, "process real target embeddings");
+    };
+    auto start = [&](int first_token) {
+        slot.prompt_clear(false);
+        append(4, first_token);
+        CHECK(max_pos(draft.get()) == 3); // short prefill must not wait for the next draft
+        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+        slot.prompt_cacheable = true;
+    };
+    auto release = [&]() {
+        slot.task = std::make_unique<server_task>();
+        slot.state = SLOT_STATE_GENERATING;
+        slot.release();
+    };
+    auto restore = [&](server_prompt_cache & cache, const server_tokens & prompt, int last_pos) {
+        REQUIRE(slot.prompt_load(cache, prompt) && slot.diag_loaded_from_ram_prompt_cache, "restore prompt cache");
+        CHECK(max_pos(target.get()) == last_pos);
+        CHECK(max_pos(draft.get()) == last_pos);
+    };
+
+    if (mode == injection_mode::with_ngram) {
+        // When a second implementation requires immediate processing, the
+        // verification batch may still contain rows that will be rejected.
+        CHECK(!common_speculative_can_defer_process(spec.get()));
+        start(5);
+        append(4, 23);
+        CHECK(max_pos(draft.get()) == 7);
+        return;
+    }
+
+    if (n_seq == 2) {
+        // With a second live slot the implementation must keep immediate
+        // injection and a reset of sequence 0 must leave sequence 1 untouched.
+        slot.id = 1;
+        start(11);
+        append(4, 23);
+        CHECK(max_pos(draft.get()) == 7);
+        slot.id = 0;
+        start(5);
+        append(1, 23);
+        CHECK(max_pos(draft.get()) == 4);
+        slot.prompt_clear(false);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(draft.get()), 1) == 7);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(target.get()), 1) == 7);
+        return;
+    }
+
+    for (int n : {1, 4, 16, 17}) {
+        start(5);
+        append(n, 23);
+        CHECK(max_pos(draft.get()) == (fused && n <= 16 ? 3 : 3 + n));
+        slot.prompt_clear(false);
+        CHECK(max_pos(draft.get()) == -1);
+        CHECK(max_pos(target.get()) == -1);
+
+        // A cache hit replaces the previous sequence.
+        server_prompt_cache other(32, 512);
+        start(11);
+        const auto prefix = slot.prompt.tokens.clone();
+        slot.prompt_save(other);
+        start(5);
+        append(n, 23);
+        restore(other, prefix, 3);
+
+        // A non-empty begin on the same sequence still needs the pending tail.
+        start(5);
+        append(n, 23);
+        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+        CHECK(max_pos(draft.get()) == 3 + n);
+
+        // Normal release can save a reusable prefix before another begin().
+        start(5);
+        append(n, 23);
+        const auto full = slot.prompt.tokens.clone();
+        release();
+        CHECK(max_pos(draft.get()) == 3 + n);
+        server_prompt_cache saved(32, 512);
+        slot.prompt_save(saved);
+        // Reusing the slot directly also starts with an immediate prefill.
+        append(1, 49);
+        CHECK(max_pos(draft.get()) == 4 + n);
+        slot.prompt_clear(false);
+        restore(saved, full, 3 + n);
+    }
+
+    if (fused) {
+        auto abort_draft = [&](auto operation) {
+            bool aborted = false;
+            llama_set_abort_callback(draft.get(), [](void * p) {
+                *static_cast<bool *>(p) = true;
+                return true;
+            }, &aborted);
+            operation();
+            llama_set_abort_callback(draft.get(), nullptr, nullptr);
+            CHECK(aborted);
+            CHECK(max_pos(draft.get()) == -1);
+        };
+        slot.prompt_clear(false);
+        abort_draft([&] { append(4, 5); });
+        CHECK(max_pos(target.get()) == 3);
+        slot.prompt_cacheable = true;
+        release();
+        CHECK(!slot.prompt_cacheable);
+
+        start(5); // retry the same prefill
+        append(4, 23);
+        abort_draft([&] { common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens()); });
+        CHECK(max_pos(target.get()) == 7);
+        // The next target row cannot reconstruct the discarded prefix.
+        append(1, 49);
+        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+        CHECK(max_pos(draft.get()) == -1);
+
+        start(5);
+        append(4, 23);
+        abort_draft(release);
+        server_prompt_cache invalid(32, 512);
+        slot.prompt_save(invalid);
+        CHECK(invalid.states.empty());
+
+        start(11); // recovery after a failed flush
+        append(4, 23);
+        common_context_seq_rm(target.get(), slot.id, -1, -1);
+        release();
+        CHECK(!slot.prompt_cacheable);
+        CHECK(max_pos(draft.get()) == -1);
+
+        // Direct caller of common_speculative_finish() after a target rollback must
+        // clear stale pending_inject rather than letting begin()/finish() flush it later.
+        start(11);
+        append(4, 23);
+        CHECK(max_pos(draft.get()) == 3);
+        common_context_seq_rm(target.get(), slot.id, -1, -1);
+        CHECK(!common_speculative_finish(spec.get(), slot.id));
+        common_speculative_begin(spec.get(), slot.id, {11, 12, 13, 14});
+        CHECK(max_pos(draft.get()) == 3);
+        CHECK(common_speculative_finish(spec.get(), slot.id));
+        CHECK(max_pos(draft.get()) == 3);
+    }
+}
+
 void test_case6_ddtree_dflash2_server_e2e(
         const std::string & qwen4_gguf,
         const std::string & dflash2_gguf) {
@@ -2145,6 +2337,19 @@ void test_case6_ddtree_dflash2_server_e2e(
             }
         }
     };
+
+    ScopedEnv inject("LLAMA_DFLASH_FUSED_INJECT", "1");
+    ScopedEnv defer("LLAMA_DFLASH_DEFER_PROCESS", "1");
+    ScopedEnv baseline("LLAMA_DFLASH_FUSED_INJECT_DENOISE", "0");
+    test_dflash_injection_lifecycle(qwen4_gguf, dflash2_gguf, injection_mode::immediate);
+    {
+        ScopedEnv fused("LLAMA_DFLASH_FUSED_INJECT_DENOISE", "1");
+        test_dflash_injection_lifecycle(qwen4_gguf, dflash2_gguf, injection_mode::deferred);
+        test_dflash_injection_lifecycle(qwen4_gguf, dflash2_gguf, injection_mode::two_slots);
+        test_dflash_injection_lifecycle(qwen4_gguf, dflash2_gguf, injection_mode::with_ngram);
+        ScopedEnv immediate("LLAMA_DFLASH_DEFER_PROCESS", "0");
+        test_dflash_injection_lifecycle(qwen4_gguf, dflash2_gguf, injection_mode::immediate);
+    }
 
     const std::string prompt = "alpha beta gamma delta spec smoke server check ";
     constexpr int kPredict = 18;
@@ -2215,6 +2420,13 @@ void test_case6_ddtree_dflash2_server_e2e(
     const auto g_chain = run_one_mode("greedy-ddtree-chain", "1", "0.05", "1", "0", "0", 0.0, 42);
     const auto g_coex  = run_one_mode("greedy-ddtree-coex",  "1", "1.30", "1", "1", "1", 0.0, 42);
 
+    {
+        ScopedEnv fused("LLAMA_DFLASH_FUSED_INJECT_DENOISE", "1");
+        const auto g_fused = run_one_mode("greedy-fused", "0", "1.30", "1", "0", "0", 0.0, 42);
+        const auto g_fused_lattice = run_one_mode("greedy-fused-lattice", "1", "1.30", "0", "0", "0", 0.0, 42);
+        CHECK_MSG(g_fused == g_base, "DFlash fused inject and denoise changed greedy tokens");
+        CHECK_MSG(g_fused_lattice == g_base, "DFlash fused lattice changed greedy tokens");
+    }
     CHECK_MSG(g_host  == g_base, "DDTree host-selector greedy tokens diverged from baseline");
     CHECK_MSG(g_lat   == g_base, "DDTree device-lattice greedy tokens diverged from baseline");
     CHECK_MSG(g_chain == g_base, "DDTree pure-chain fastpath greedy tokens diverged from baseline");

@@ -1,13 +1,13 @@
 package com.mobiinfer.demo
 
 /** One policy table for all Android RAM-tier decisions. */
-enum class RamTier {
-    UNKNOWN,
-    RAM_LE_6G,
-    RAM_8G,
-    RAM_12G,
-    RAM_16G,
-    RAM_24G_PLUS;
+enum class RamTier(val nativeCode: Int) {
+    UNKNOWN(0),
+    RAM_LE_6G(1),
+    RAM_8G(2),
+    RAM_12G(3),
+    RAM_16G(4),
+    RAM_24G_PLUS(5);
 
     companion object {
         const val POLICY_VERSION = 1

@@ -1,5 +1,9 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.model.ExternalMoEPackage
+import com.mobiinfer.demo.model.ModelSource
+import com.mobiinfer.demo.model.PackageFile
+import com.mobiinfer.demo.model.singleModel
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
@@ -87,23 +91,27 @@ class ModelUpdateInfoTest {
             val matchingManifestSha = sha256Hex(manifestBytes)
             val newDraftSha = sha256Hex("new-draft-payload".toByteArray())
 
-            val baseModel = ModelInfo(
-                id = "test-moe",
-                displayName = "Test MoE",
-                descriptionResName = "model_desc_qwen4",
-                ggufFileName = "models/main.gguf",
-                mmprojFileName = "models/mmproj.gguf",
-                mmprojBytes = 489_748_896L,
-                mmprojSha256 = matchingMmprojSha,
-                expertsDirectory = "experts-htp-tiled",
-                expertsManifestSha256 = matchingManifestSha,
-                draftFileName = "models/draft.gguf",
-                draftBytes = 317_882_528L,
-                draftSha256 = newDraftSha,
-            )
+            fun bundle(
+                draftSha256: String = newDraftSha,
+                mmprojSha256: String = matchingMmprojSha,
+                expertsManifestSha256: String = matchingManifestSha,
+            ): ModelInfo {
+                val weights = ExternalMoEPackage(
+                    quant = "Q2_K",
+                    description = ModelDescriptionKey.QWEN4,
+                    gguf = PackageFile("models/main.gguf"),
+                    source = ModelSource(),
+                    totalBytes = 0L,
+                    layers = 40,
+                    projector = PackageFile("models/mmproj.gguf", sha256 = mmprojSha256, bytes = 489_748_896L),
+                    draft = PackageFile("models/draft.gguf", sha256 = draftSha256, bytes = 317_882_528L),
+                    expertsSha256 = expertsManifestSha256,
+                )
+                return ModelInfo(singleModel("test-moe", "Test MoE", weights), RuntimeBackend.NPU_HEXAGON)
+            }
 
             // 1. Draft-only update: reports draft + exact draftBytes (~303 MiB).
-            val draftOnly = ModelStorage.inspectBundleUpdateInDir(root, baseModel)
+            val draftOnly = ModelStorage.inspectBundleUpdateInDir(root, bundle())
             assertTrue(draftOnly.hasAnyUpdate)
             assertTrue(draftOnly.hasDraftUpdate)
             assertFalse(draftOnly.hasMmprojUpdate)
@@ -113,7 +121,7 @@ class ModelUpdateInfoTest {
             // 2. Draft + mmproj update: sums both component sizes.
             val both = ModelStorage.inspectBundleUpdateInDir(
                 root,
-                baseModel.copy(mmprojSha256 = sha256Hex("new-mmproj".toByteArray())),
+                bundle(mmprojSha256 = sha256Hex("new-mmproj".toByteArray())),
             )
             assertTrue(both.hasDraftUpdate)
             assertTrue(both.hasMmprojUpdate)
@@ -123,7 +131,7 @@ class ModelUpdateInfoTest {
             // 3. Experts update: size omitted (null) because per-layer delta varies.
             val withExperts = ModelStorage.inspectBundleUpdateInDir(
                 root,
-                baseModel.copy(expertsManifestSha256 = sha256Hex("new-manifest".toByteArray())),
+                bundle(expertsManifestSha256 = sha256Hex("new-manifest".toByteArray())),
             )
             assertTrue(withExperts.hasExpertsUpdate)
             assertNull(withExperts.estimatedDownloadBytes)
@@ -131,7 +139,7 @@ class ModelUpdateInfoTest {
             // 4. All digests match -> no update.
             val upToDate = ModelStorage.inspectBundleUpdateInDir(
                 root,
-                baseModel.copy(draftSha256 = sha256Hex(draftBytes)),
+                bundle(draftSha256 = sha256Hex(draftBytes)),
             )
             assertFalse(upToDate.hasAnyUpdate)
             assertNull(upToDate.estimatedDownloadBytes)

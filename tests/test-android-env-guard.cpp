@@ -1,3 +1,4 @@
+#include "android_backend_policy.h"
 #include "android_env_guard.h"
 #include "android_openmp.h"
 #include "android_prop_bridge.h"
@@ -151,6 +152,34 @@ static void test_hexagon_htp_arch_detection() {
           "v85 does not enable v81 prefetch profile");
     CHECK(!use_v81_16g_q2k_prefetch_profile(true, true, true, 11200, 4096, 0),
           "unknown arch does not enable v81 prefetch profile");
+}
+
+static void test_backend_probe_policy() {
+    using namespace mobiinfer;
+    ScopedEnvGuard scoped;
+    scoped.unset("GGML_DISABLE_VULKAN");
+    scoped.unset("GGML_DISABLE_HEXAGON");
+    constexpr int both = kProbeHtp | kProbeVulkan;
+    CHECK(android_allowed_backends("") == both, "automatic mode may probe both");
+    CHECK(android_allowed_backends("CpU") == 0, "explicit CPU prevents both probes");
+    CHECK(android_allowed_backends("GPU") == kProbeVulkan, "forced GPU skips HTP");
+    CHECK(android_allowed_backends("vulkan") == kProbeVulkan, "forced Vulkan skips HTP");
+    CHECK(android_allowed_backends("htp") == both, "HTP preference retains GPU fallback");
+    scoped.set("GGML_DISABLE_VULKAN", "");
+    CHECK(android_allowed_backends("") == kProbeHtp, "an empty Vulkan disable flag still applies");
+    CHECK(android_allowed_backends("GPU") == 0, "forced GPU respects a Vulkan disable flag");
+    CHECK(android_restrict_backends(both) == kProbeHtp, "a ready result cannot undo a Vulkan opt-out");
+    CHECK(env_equals("GGML_DISABLE_VULKAN", ""), "preserve original Vulkan flag");
+    scoped.set("GGML_DISABLE_HEXAGON", "0");
+    CHECK(android_restrict_backends(both) == 0, "a present Hexagon opt-out survives a ready result");
+    CHECK(env_equals("GGML_DISABLE_HEXAGON", "0"), "preserve original Hexagon flag");
+    scoped.unset("GGML_DISABLE_HEXAGON");
+    scoped.unset("GGML_DISABLE_VULKAN");
+    CHECK(android_restrict_backends(kProbeVulkan) == kProbeVulkan, "child process permits only its own backend");
+    CHECK(android_restrict_backends(both) == kProbeVulkan, "registry restrictions are monotonic");
+    CHECK(android_restrict_backends(0) == 0, "with no ready backend, only CPU remains");
+    CHECK(android_env_is_set("GGML_DISABLE_HEXAGON") && android_env_is_set("GGML_DISABLE_VULKAN"),
+          "both registries are gated before initialization");
 }
 
 static void test_idle_snapshot_precision() {
@@ -1739,6 +1768,49 @@ static void test_unified_prop_registry_snapshots() {
     }
 }
 
+static void test_decode_split_and_hybrid_stage2_defaults() {
+    // Exact 65% boundary for n_expert=256: 166/256 = 64.84% (<=65% ON) vs 167/256 = 65.23% (>65% hybrid Stage-2)
+    CHECK(mobiinfer::should_default_decode_split_io_overlap(true, 1, 166, 256, 8), "E=256 W=166 (64.8%%) enables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 166, 256, 8), "E=256 W=166 keeps Stage-2 off");
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 167, 256, 8), "E=256 W=167 (65.2%%) disables partial decode split");
+    CHECK(mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 167, 256, 8), "E=256 W=167 enables hybrid Stage-2");
+
+    // Partial-resident (W/E <= 65%, e.g. 16 GB SM8750 W=120..160)
+    CHECK(mobiinfer::should_default_decode_split_io_overlap(true, 1, 120, 256, 8), "W=120 enables decode split");
+    CHECK(mobiinfer::should_default_decode_split_io_overlap(true, 1, 160, 256, 8), "W=160 enables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 120, 256, 8), "W=120 keeps Stage-2 off");
+
+    // High-residency (65% < W/E < 100%, e.g. 24 GB phones W=180..224)
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 180, 256, 8), "W=180 disables partial decode split");
+    CHECK(mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 180, 256, 8), "W=180 enables hybrid Stage-2");
+    CHECK(mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 224, 256, 8), "W=224 enables hybrid Stage-2");
+
+    // All-resident (W + prefetch >= E): neither
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 248, 256, 8), "all-resident disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 248, 256, 8), "all-resident disables hybrid Stage-2");
+
+    // Non-Qwen4 control, dual-HTP (n_htp=2), and prefetch=0: strictly disabled
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(false, 1, 166, 256, 8), "non-Qwen4 disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(false, 1, 167, 256, 8), "non-Qwen4 disables hybrid Stage-2");
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 2, 166, 256, 8), "n_htp=2 disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 2, 167, 256, 8), "n_htp=2 disables hybrid Stage-2");
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 166, 256, 0), "prefetch=0 disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 167, 256, 0), "prefetch=0 disables hybrid Stage-2");
+}
+
+static void test_htp_sessions_property() {
+    const auto read = [](const char * value) {
+        return mobiinfer::read_android_htp_sessions_prop([value](const char * key) {
+            return std::string(std::strcmp(key, "debug.mobiinfer.htp_sessions") == 0 ? value : "");
+        });
+    };
+    CHECK(read("1") == 1, "HTP property selects one session");
+    CHECK(read("2") == 2, "HTP property selects two sessions");
+    for (const char * raw : { "", "0", "-1", "3", "garbage", "1x", "2.0", "2147483648", "999999999999999999999999" }) {
+        CHECK(read(raw) == 0, "HTP property '%s' leaves session count on automatic", raw);
+    }
+}
+
 static void test_dspine_draft_upper_htp_pin_policy() {
     // Pin compact DFlashSpine and DFlash2 drafts to HTP1 when running a dual/multi-HTP split
     // with a valid HTP1 device, while keeping oversized or non-pin drafts on the default device list.
@@ -1771,6 +1843,7 @@ static void test_dspine_draft_upper_htp_pin_policy() {
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
+    test_backend_probe_policy();
     test_idle_snapshot_precision();
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
@@ -1795,7 +1868,10 @@ int main() {
     test_adsp_search_path_merge();
     test_openmp_blocktime_and_dense_cpu_policy();
     test_unified_prop_registry_snapshots();
+    test_htp_sessions_property();
     test_dspine_draft_upper_htp_pin_policy();
+
+    test_decode_split_and_hybrid_stage2_defaults();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

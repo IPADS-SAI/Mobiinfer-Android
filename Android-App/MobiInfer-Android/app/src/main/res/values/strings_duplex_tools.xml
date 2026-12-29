@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="duplex_tools_timer_opened">Clock opened with a %1$d-second timer.</string>
+    <string name="duplex_tools_alarm_opened">Clock opened with an alarm for %1$s.</string>
+    <string name="duplex_tools_clock_unavailable">No Clock app is available to handle this request.</string>
+    <string name="duplex_tools_clock_denied">Android denied access to this Clock action.</string>
+    <string name="duplex_tools_calculated">Result: %1$s</string>
+    <string name="duplex_tools_invalid_arguments">Tool arguments must be a valid JSON object.</string>
+    <string name="duplex_tools_invalid_argument">Invalid argument %1$s. Expected %2$s.</string>
+    <string name="duplex_tools_string_argument">%1$s must be a string.</string>
+    <string name="duplex_tools_text_argument">%1$s must be non-empty text.</string>
+    <string name="duplex_tools_duplicate">This action has already been claimed for the current turn.</string>
+    <string name="duplex_tools_inactive">The call has ended. The tool was skipped.</string>
+    <string name="duplex_tools_unverified_url">To open a link, enter the exact URL in your message.</string>
+    <string name="duplex_tools_math_invalid">Enter a valid arithmetic expression.</string>
+    <string name="duplex_tools_math_length">The expression is limited to 256 characters.</string>
+    <string name="duplex_tools_math_zero">Division or remainder by zero is undefined.</string>
+    <string name="duplex_tools_math_overflow">A number exceeds the supported range.</string>
+</resources>

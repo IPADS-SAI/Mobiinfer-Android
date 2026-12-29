@@ -89,6 +89,17 @@ Tap the tool label above a reply to see each call, its status and duration. If a
 
 **Danger mode · Allow all commands** skips individual approvals for Linux commands in every in-app chat after a separate confirmation. Web pages and files can contain instructions that mislead the model. Use this mode only for trusted tasks. It ends when the app process exits. Turning off either parent switch stops the Agent command and revokes automatic approval. Turning the terminal back on never re-enables Agent access. The local HTTP API does not expose this tool.
 
+## Peer Agent Trust & Bandwidth-Gated Collaboration
+
+MobiInfer includes an opt-in cryptographic trust, identity, and bandwidth-admission layer (`com.mobiinfer.demo.trust`, default **off**) so locally running Android agents can collaborate across paired devices on trusted Wi-Fi LANs, USB tethering, Ethernet, or Tailscale meshes when link quality and local hardware headroom permit:
+
+- **Self-certifying identity & Keystore protection**: Mints distinct P-256 ECDSA signing and ECDH encryption keypairs bound to a `did:mobi:<40-hex>` identifier and a symmetric 30-digit Safety Number, encrypted at rest in `noBackupFilesDir` via Android Keystore AES-256-GCM (failing closed on corruption rather than silently replacing keys).
+- **Signed pairing, key pinning & least-privilege scopes**: Peers pair via signed, TTL-bounded `SignedPairingInvite` payloads with explicit capability scopes (`ping_status`, `chat_query`, `task_delegate`, `profile_exchange`), strict public-key pinning, signed DHCP endpoint refresh (`SignedEndpointAnnouncement`), and immediate revocation.
+- **End-to-end encryption and prompt isolation**. `POST /v1/mobi/a2a` (`PeerA2aLocalServer`, default port `8089`) exchanges `SignedPeerEnvelope` messages encrypted with per-message ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM and Verify-Before-Decrypt nonce replay protection. All peer prompts and `ask_peer_agent` replies are wrapped in `<untrusted_data source="peer:...">` envelopes and require user consent in `ToolOrchestrator`.
+- **Bandwidth & device-health admission (`PeerBandwidthGate`)**: Automatically defers peer queries on cellular, roaming, metered hotspots, congested Wi-Fi links (via live EWMA throughput/RTT tracking), low unplugged battery, thermal throttling, active foreground generation, or high MoE memory pressure.
+
+See **[../docs/peer-trust-and-identity.md](../docs/peer-trust-and-identity.md)** for the full protocol and security specification.
+
 ## Build from source
 
 Requirements: Android Studio (Giraffe+), Android SDK + NDK `27.0.12077973`, CMake `4.1.2` (SDK), Python 3.9+, and the Hexagon SDK (`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`).

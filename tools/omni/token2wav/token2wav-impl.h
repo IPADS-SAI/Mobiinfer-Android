@@ -5,6 +5,7 @@
 #include "ggml.h"
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1689,6 +1690,11 @@ class flowGGUFModelRunner {
                                int64_t                     B,
                                int                         n_timesteps,
                                float                       temperature);
+    bool restore_host_caches(const flowStreamCacheHost & cache_host,
+                             const float *               spk_bc,
+                             int64_t                     B,
+                             int                         n_timesteps,
+                             float                       temperature);
 
     // ============== ANE 路径专用：encoder-only inference ==============
     // 与 inference_chunk 共享 conformer cache（cache_in/out 中只用 conformer 部分），
@@ -1750,7 +1756,10 @@ struct hg2_f0_predictor {
     ggml_tensor * conv4_bias   = nullptr;
     ggml_tensor * linear_weight = nullptr;
     ggml_tensor * linear_bias   = nullptr;
-    ggml_tensor * hg_f0_predictor_build_graph(ggml_context * ctx, ggml_tensor * x_c80_t_b) const;
+    bool          is_causal     = false;
+    ggml_tensor * hg_f0_predictor_build_graph(ggml_context * ctx,
+                                              ggml_tensor *  x_c80_t_b,
+                                              bool           use_cpu_custom_ops = false) const;
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -1767,6 +1776,10 @@ struct hg2_gguf_model_loader {
     ggml_backend_buffer_t buf_weights = nullptr;
     std::unordered_map<std::string, ggml_tensor *> tensors;
     std::string                                    path;
+    bool                                           is_causal           = false;
+    bool                                           has_causal_kv       = false;
+    bool                                           has_conv_pre_look_right = false;
+    int64_t                                        conv_pre_look_right = 0;
     ~hg2_gguf_model_loader() { hg_gguf_model_loader_reset(); }
     void          hg_gguf_model_loader_reset();
     bool          hg_gguf_model_loader_load_from_file(const std::string & gguf_path, ggml_backend_t backend_in);
@@ -1810,6 +1823,7 @@ struct hg2_sine_gen2 {
     float   noise_std        = 0.003f;
     float   voiced_threshold = 10.0f;
     bool    flag_for_pulse   = false;
+    bool    is_causal        = false;
     ggml_tensor * harmonic_mul = nullptr;
     std::vector<float> host_harmonic_mul;
     ggml_tensor * dbg_rad_dn_tdb   = nullptr;
@@ -1829,7 +1843,10 @@ namespace omni {
 namespace vocoder {
 namespace hifigan2 {
 struct hg2_snake {
-    static ggml_tensor * hg_snake_build_graph(ggml_context * ctx, ggml_tensor * x_tcb, ggml_tensor * alpha_c);
+    static ggml_tensor * hg_snake_build_graph(ggml_context * ctx,
+                                              ggml_tensor *  x_tcb,
+                                              ggml_tensor *  alpha_c,
+                                              bool           use_cpu_custom_ops = false);
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -1844,12 +1861,15 @@ struct hg2_resblock {
         int32_t       kernel_size   = 0;
         int32_t       dilation      = 1;
         int32_t       padding       = 0;
+        bool          is_causal     = false;
     };
     std::vector<ggml_tensor *> activations1_alpha;
     std::vector<ggml_tensor *> activations2_alpha;
     std::vector<hg2_resblock_conv> convs1;
     std::vector<hg2_resblock_conv> convs2;
-    ggml_tensor * hg_resblock_build_graph(ggml_context * ctx, ggml_tensor * x_tcb) const;
+    ggml_tensor * hg_resblock_build_graph(ggml_context * ctx,
+                                          ggml_tensor *  x_tcb,
+                                          bool           use_cpu_custom_ops = false) const;
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -1936,8 +1956,11 @@ struct hg2_hift_generator {
     static constexpr int32_t HG2_UPSAMPLE_0 = 8;
     static constexpr int32_t HG2_UPSAMPLE_1 = 5;
     static constexpr int32_t HG2_UPSAMPLE_2 = 3;
-    float lrelu_slope = 0.1f;
-    float audio_limit = 0.99f;
+    float   lrelu_slope         = 0.1f;
+    float   audio_limit         = 0.99f;
+    bool    is_causal           = false;
+    bool    use_cpu_custom_ops  = false;
+    int32_t conv_pre_look_right = 4;
     hg2_stft16_params dsp;
     hg2_f0_predictor  f0_pred;
     hg2_source_nsf2   source_nsf;
@@ -1996,12 +2019,15 @@ struct voc_hg2_model {
     ggml_backend_t backend = nullptr;
     ggml_gallocr_t galloc  = nullptr;
     std::shared_ptr<void> weights_owner;
+    std::shared_ptr<void> exec_cache;
     std::shared_ptr<hifigan2::hg2_model> hg2;
     int32_t num_threads = 1;
     ~voc_hg2_model() { voc_hg2_model_free(); }
     bool voc_hg2_model_init_from_gguf(const std::string & gguf_path_in,
                                       const std::string & device,
                                       int32_t             num_threads_in);
+    void voc_hg2_model_set_num_threads(int32_t n_threads);
+    void voc_hg2_model_reset_stream();
     void voc_hg2_model_free();
 };
 struct voc_hg2_runner {
@@ -2073,6 +2099,7 @@ class Token2Mel {
     }
 
     void reset_stream();
+    void set_num_threads(int n_threads) { runner_.set_num_threads(n_threads); }
 
     bool is_ane_mode() const { return backend_kind_ == Backend::ANE; }
 
@@ -2102,6 +2129,7 @@ class Token2Mel {
 
     bool ensure_ready_for_infer() const;
     bool infer_one_chunk(const std::vector<int32_t> & chunk_bt, bool last_chunk, std::vector<float> & mel_bct);
+    void clear_stream_state_();
 
     // CoreML 路径：encoder via GGUF runner 输出 mu，DiT × n_timesteps 走 CoreML。
     bool start_stream_ane_(const flowStreamCacheHost & host_cache);
@@ -2119,6 +2147,17 @@ class Token2Mel {
     std::vector<float> spk_bc_;
 
     flowStreamCacheHost cache_in_;
+
+    // Host copy of initial prompt cache so reset_stream() restores clean multi-turn state.
+    bool                has_prompt_cache_base_ = false;
+    flowStreamCacheHost prompt_cache_base_;
+    std::vector<float>  spk_bc_base_;
+    int                 n_timesteps_base_      = 10;
+    float               temperature_base_      = 1.0f;
+
+    // Persistent scratch buffers to avoid per-chunk heap reallocations in push_tokens.
+    std::vector<int32_t> chunk_bt_buf_;
+    std::vector<float>   mel_chunk_buf_;
 
     // ANE 模式专用 state（仅当 backend_kind_ == ANE 时有效）
     void *                          ane_handle_ = nullptr;  // t2w_dit_handle_t (opaque)
@@ -2220,7 +2259,8 @@ class Token2Wav {
                             int64_t              n_tokens,
                             bool                 is_final,
                             std::vector<float> & wave_bt_out,
-                            int64_t &            out_T_audio);
+                            int64_t &            out_T_audio,
+                            std::unique_lock<std::mutex> * vulkan_lock = nullptr);
 
     bool push_tokens_window(const std::vector<int32_t> & tokens,
                             bool                         is_final,
@@ -2230,6 +2270,7 @@ class Token2Wav {
     }
 
     void reset_stream();
+    void set_num_threads(int n_threads);
 
     static constexpr int32_t kSampleRate = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLING_RATE;
 
@@ -2251,7 +2292,16 @@ class Token2Wav {
     std::vector<float> voc_speech_cache_bt_;
     std::vector<float> voc_speech_window_;
 
-    bool models_loaded_ = false;
+    // Persistent scratch buffers reused across push_tokens_window chunks (zero steady-state mallocs).
+    std::vector<float> mel_bct_buf_;
+    std::vector<float> mel_in_bct_buf_;
+    std::vector<float> voc_out_source_buf_;
+    std::vector<float> voc_next_mel_cache_buf_;
+    std::vector<float> voc_next_source_cache_buf_;
+    std::vector<float> voc_next_speech_cache_buf_;
+
+    int64_t stream_call_id_ = 0;
+    bool    models_loaded_  = false;
 };
 
 struct Token2WavSession {
@@ -2283,7 +2333,8 @@ struct Token2WavSession {
         return feed_tokens(tokens.data(), (int64_t) tokens.size(), is_final, wave_bt_out);
     }
 
-    bool feed_window(const int32_t * tokens, int64_t n_tokens, bool is_final, std::vector<float> & wave_bt_out);
+    bool feed_window(const int32_t * tokens, int64_t n_tokens, bool is_final, std::vector<float> & wave_bt_out,
+                     std::unique_lock<std::mutex> * vulkan_lock = nullptr);
 
     bool feed_window(const std::vector<int32_t> & tokens, bool is_final, std::vector<float> & wave_bt_out) {
         return feed_window(tokens.data(), (int64_t) tokens.size(), is_final, wave_bt_out);

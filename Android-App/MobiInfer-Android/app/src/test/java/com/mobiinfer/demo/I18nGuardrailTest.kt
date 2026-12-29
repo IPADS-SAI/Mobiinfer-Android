@@ -2,7 +2,6 @@ package com.mobiinfer.demo
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -287,18 +286,16 @@ class I18nGuardrailTest {
             )
         }
 
-        val allModels = ModelInfo.AVAILABLE_MODELS + ModelInfo.RETIRED_MODELS
-        for (model in allModels) {
-            assertNotNull(
-                "Model ${model.id} descriptionResName '${model.descriptionResName}' missing from ModelDescriptionKey",
-                ModelDescriptionKey.fromResName(model.descriptionResName),
-            )
-            val stdDesc = model.standardVariant?.descriptionResName
-            if (stdDesc != null) {
-                assertNotNull(
-                    "Model ${model.id} standardVariant descriptionResName '$stdDesc' missing from ModelDescriptionKey",
-                    ModelDescriptionKey.fromResName(stdDesc),
-                )
+        for (model in ModelInfo.ALL_KNOWN_MODELS) {
+            for (pkg in model.variant.packages) {
+                for (backend in pkg.backends) {
+                    val resolved = ModelInfo(model.variant, backend)
+                    assertEquals(
+                        "Description for ${model.id} on $backend",
+                        pkg.description,
+                        ModelDescriptionKey.fromResName(resolved.descriptionResName),
+                    )
+                }
             }
         }
     }

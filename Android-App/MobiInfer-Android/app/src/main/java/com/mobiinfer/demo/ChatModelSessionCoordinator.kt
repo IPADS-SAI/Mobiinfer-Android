@@ -32,6 +32,8 @@ import kotlin.math.roundToInt
  */
 internal class ChatModelSessionCoordinator(
     private val activity: AppCompatActivity,
+    private val historyReplay: ConversationReplay,
+    private val hasNewDraft: () -> Boolean,
     private val etInput: TextInputEditText,
     private val messages: MutableList<ChatMessage>,
     private val chatAdapter: ChatAdapter,
@@ -103,6 +105,26 @@ internal class ChatModelSessionCoordinator(
     companion object {
         private const val TAG = "MainActivity"
 
+        @Volatile
+        private var activeTemplateModelId: String? = null
+
+        @Volatile
+        private var activeTemplateKnowsTools: Boolean = false
+
+        internal fun recordLoadedModelTemplateSupport(modelId: String?, templateKnowsTools: Boolean) {
+            activeTemplateModelId = modelId
+            activeTemplateKnowsTools = templateKnowsTools
+        }
+
+        internal fun currentLoadedTemplateKnowsTools(loadedModelId: String?): Boolean =
+            loadedModelId == activeTemplateModelId && activeTemplateKnowsTools
+
+        internal fun resolveRuntimeReloadPending(
+            consumeReloadPending: Boolean,
+            consume: () -> Boolean,
+            peek: () -> Boolean,
+        ): Boolean = if (consumeReloadPending) consume() else peek()
+
         internal fun resolveToolPromptReloadReason(
             includeToolPromptCheck: Boolean,
             appliedImageTool: Boolean?,
@@ -147,6 +169,12 @@ internal class ChatModelSessionCoordinator(
     }
 
     fun restorePendingDraft(clearImageRequest: Boolean) {
+        if (hasNewDraft()) {
+            // Do not mix a previous submission with new text or attachments.
+            clearPendingPromptAndImageRequest()
+            chatMediaCoordinatorIfReady()?.clearPendingMedia()
+            return
+        }
         pendingPrompt?.let { etInput.setText(it) }
         pendingPrompt = null
         pendingDocument?.let { doc ->
@@ -184,6 +212,7 @@ internal class ChatModelSessionCoordinator(
         }
         val template = engine.chatTemplate()
         val templateKnowsTools = SystemPrompts.templateSupportsTools(template)
+        recordLoadedModelTemplateSupport(LlamaEngine.loadedModelId, templateKnowsTools)
         val composedSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
         engine.setToolSchemas(
             if (templateKnowsTools) composedSchemas else null
@@ -201,6 +230,7 @@ internal class ChatModelSessionCoordinator(
         val ctx = activity.applicationContext
         val language = LocaleManager.currentLanguage(ctx)
         val activeRole = RolePresetStore.getActiveRole(ctx)
+        val templateKnowsTools = currentLoadedTemplateKnowsTools(LlamaEngine.loadedModelId)
         val base = RolePresetStore.composeBaseSystemPrompt(
             roleSystemPrompt = activeRole?.systemPrompt,
             language = language,
@@ -209,6 +239,7 @@ internal class ChatModelSessionCoordinator(
             defaultHeight = LlamaEngine.getImageGenHeight(ctx),
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
             defaultCfg = LlamaEngine.getImageGenCfg(ctx),
+            templateKnowsTools = templateKnowsTools,
         )
         return agentToolsCoordinator.composeSystemPrompt(base, language)
     }
@@ -248,8 +279,8 @@ internal class ChatModelSessionCoordinator(
                 Log.w(TAG, "Using the fallback catalog for the model selector", error)
             }
             val backend = LlamaEngine.getActiveBackend()
-            val residentId = LlamaEngine.loadedModelId.takeIf { isEngineInitialized() && isModelReady() }
-            val residentVision = residentId != null && engineProvider().isVisionSupported
+            val resident = LlamaEngine.loadedModelInfo.takeIf { isEngineInitialized() && isModelReady() }
+            val residentVision = resident != null && engineProvider().isVisionSupported
             val residentVideo = residentVision && engineProvider().isVideoUnderstandingSupported
             val context = activity.applicationContext
             val choices = withContext(Dispatchers.IO) {
@@ -258,7 +289,7 @@ internal class ChatModelSessionCoordinator(
                     models = ModelInfo.availableModelsFor(backend) { true },
                     isInstalled = { LlamaEngine.modelsExist(context, it) },
                     hasDiskVision = { LlamaEngine.hasVisionSupport(context, it) },
-                    residentModelId = residentId,
+                    residentModel = resident,
                     residentVision = residentVision,
                     residentVideo = residentVideo,
                 )
@@ -283,7 +314,11 @@ internal class ChatModelSessionCoordinator(
             popup.dismiss()
             val choice = popupAdapter.getItem(position)
             val model = choice.model
-            if (model.id == LlamaEngine.getSelectedModel(activity).id) return@setOnItemClickListener
+            if (!model.checkActivation(activity)) return@setOnItemClickListener
+            if (model.id == LlamaEngine.getSelectedModel(activity).id) {
+                LlamaEngine.confirmFallbackSelection(activity, model.id)
+                return@setOnItemClickListener
+            }
             if (isEngineInitialized()) {
                 activity.lifecycleScope.launch { engineProvider().stopLocalApi() }
             }
@@ -312,12 +347,18 @@ internal class ChatModelSessionCoordinator(
     fun canReuseLoadedChatModel(
         selected: ModelInfo,
         includeToolPromptCheck: Boolean = true,
+        consumeReloadPending: Boolean = true,
     ): Boolean {
         val appCtx = activity.applicationContext
+        if (selected.currentCompatibility().selectedBackend == null) return false
         val reacquired = onEnsureLiveEngineInstance()
         val engineInitialized = isEngineInitialized()
         val engine = if (engineInitialized) engineProvider() else null
-        val budgetReload = LlamaEngine.consumeRuntimeReloadPending(appCtx)
+        val budgetReload = resolveRuntimeReloadPending(
+            consumeReloadPending = consumeReloadPending,
+            consume = { LlamaEngine.consumeRuntimeReloadPending(appCtx) },
+            peek = { ModelPrefsStore.isRuntimeReloadPending(appCtx) },
+        )
         val configStale = if (engine != null) {
             ServerFirstChatBridge.needsRuntimeConfigReload(
                 isModelReady = isModelReady(),
@@ -345,12 +386,14 @@ internal class ChatModelSessionCoordinator(
             appliedAgentFingerprint = lastAgentToolsPromptFingerprint,
             currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
         )
-        CriticalLog.log(
-            "chat",
-            "canReuseLoadedChatModel: isModelReady=${isModelReady()} liveReady=$liveEngineReady reacquired=$reacquired " +
-                "loaded=${LlamaEngine.loadedModelId} selected=${selected.id} budgetReload=$budgetReload " +
-                "configStale=$configStale expectedTool=$lastSystemPromptHadImageTool"
-        )
+        if (consumeReloadPending) {
+            CriticalLog.log(
+                "chat",
+                "canReuseLoadedChatModel: isModelReady=${isModelReady()} liveReady=$liveEngineReady reacquired=$reacquired " +
+                    "loaded=${LlamaEngine.loadedModelId} selected=${selected.id} budgetReload=$budgetReload " +
+                    "configStale=$configStale expectedTool=$lastSystemPromptHadImageTool"
+            )
+        }
         if (promptStaleForTool) {
             CriticalLog.log(
                 "chat",
@@ -359,7 +402,7 @@ internal class ChatModelSessionCoordinator(
         }
         // A lazy model switch can leave the previous conversation resident
         // until the selected model matches again. This also gates media sends.
-        if (!LlamaEngine.canReuseLocalVersion(appCtx, selected)) return false
+        if (!LlamaEngine.canReuseLoadedWeights(appCtx, selected)) return false
         return !isPendingRestore() && MainActivityLifecycleGuard.shouldReuseLoadedModel(
             activityModelReady = isModelReady(),
             engineInitialized = engineInitialized,
@@ -377,7 +420,10 @@ internal class ChatModelSessionCoordinator(
     fun loadDefaultModel() {
         val ctx = activity.applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
-        if (model.isLocal && !LlamaEngine.modelsExist(ctx, model)) {
+        if (!model.checkActivation(activity)) return
+        if ((model.isLocal || (!model.hasRemoteSources && !model.hasDirectUrls)) &&
+            !LlamaEngine.modelsExist(ctx, model)
+        ) {
             Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
             return
         }
@@ -390,7 +436,11 @@ internal class ChatModelSessionCoordinator(
             (mmprojFile == null || !mmprojFile.exists())
 
         if (!LlamaEngine.modelsExist(ctx)) {
-            ChatStreamErrorFormatter.showMissingModelDownloadPrompt(activity, ggufMissing, mmprojMissing)
+            if (model.hasRemoteSources || model.hasDirectUrls) {
+                ChatStreamErrorFormatter.showMissingModelDownloadPrompt(activity, ggufMissing, mmprojMissing)
+            } else {
+                Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
+            }
             return
         }
 
@@ -403,6 +453,7 @@ internal class ChatModelSessionCoordinator(
             val engine = engineProvider()
             try {
                 contextRefreshJobProvider()?.join()
+                model.requireCurrentSelection(ctx)
                 val mmprojArg = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 applyChatSystemPrompt()
@@ -422,8 +473,10 @@ internal class ChatModelSessionCoordinator(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading model", e)
-                runCatchingNonCancellation { engine.unloadModel() }
-                engine.resetToInitialized()
+                if (e !is ModelActivationException) {
+                    runCatchingNonCancellation { engine.unloadModel() }
+                    engine.resetToInitialized()
+                }
                 hasAutoLoaded = false
                 withContext(NonCancellable + Dispatchers.Main) {
                     isDefaultModelLoad = false
@@ -450,6 +503,7 @@ internal class ChatModelSessionCoordinator(
             return
         }
         val model = imageRequest?.model ?: LlamaEngine.getSelectedModel(activity.applicationContext)
+        if (!model.checkActivation(activity)) return
         val installed = LlamaEngine.modelsExist(activity.applicationContext, model)
         if (model.isLocal && !installed) {
             Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
@@ -478,23 +532,33 @@ internal class ChatModelSessionCoordinator(
         loadWeights: suspend (String, String?) -> Unit = { path, mmproj -> engineProvider().loadModel(path, mmproj) },
         preparePrompt: suspend () -> Unit = ::applyChatSystemPrompt,
         replayHistory: suspend (List<ChatHistoryTurn>) -> Unit = ::restoreHistoryTurns,
+        downloaded: ModelInfo? = null,
     ): Job? {
         val appCtx = activity.applicationContext
         val pendingText = pendingPrompt
         val pendingDoc = pendingDocument
-        val imageModel = modelId?.let { ModelInfo.findModelFor(it, LlamaEngine.getActiveBackend()) }
-            ?: LlamaEngine.getSelectedModel(appCtx)
-        if (imageModel.isImage && pendingText != null) {
-            val request = pendingImageRequest
-            clearPendingPromptAndImageRequest()
-            imageToolCoordinatorProvider().beginImageGeneration(pendingText, request, imageModel)
-            return null
-        }
         val mediaCoordinator = chatMediaCoordinatorIfReady()
         val pendingImage = mediaCoordinator?.pendingImageSubmission
-        val pendingVideo = mediaCoordinator?.pendingVideoUri
+        val pendingVideo = mediaCoordinator?.pendingVideo
         if (pendingText == null && pendingImage == null && pendingVideo == null) return null
         if (isInlineModelLoad) return null
+        val selectedForLoad = RuntimeModelCompatibility.resumeModel(
+            LlamaEngine.getSelectedModel(appCtx), LlamaEngine.getActiveBackend(), modelId, downloaded,
+        )
+        if (selectedForLoad == null || (downloaded != null && hasNewDraft()) ||
+            !selectedForLoad.checkActivation(activity)
+        ) {
+            if (selectedForLoad == null) Toast.makeText(activity, R.string.model_activation_variant, Toast.LENGTH_LONG).show()
+            restorePendingDraft(clearImageRequest = true)
+            if (!isBusy()) onEnableInput(true)
+            return null
+        }
+        if (selectedForLoad.isImage && pendingText != null) {
+            val request = pendingImageRequest
+            clearPendingPromptAndImageRequest()
+            imageToolCoordinatorProvider().beginImageGeneration(pendingText, request, selectedForLoad)
+            return null
+        }
         val hadPendingRestore = isPendingRestore()
         setPendingRestore(false)
         scrollAnchorController.resetForNewOutgoingTurn()
@@ -503,7 +567,6 @@ internal class ChatModelSessionCoordinator(
         (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(etInput.windowToken, 0)
 
-        val selectedForLoad = LlamaEngine.getSelectedModel(appCtx)
         val ggufFile = File(LlamaEngine.modelPath(appCtx, selectedForLoad))
         val mmprojFile = LlamaEngine.resolveEffectiveMmprojPath(appCtx, selectedForLoad)?.let { File(it) }
         val effectivePendingDoc = pendingDoc?.refitToContext(
@@ -535,6 +598,7 @@ internal class ChatModelSessionCoordinator(
 
         val token = currentConversationLoadToken()
         val sourceId = currentConversationId()
+        val replayTarget = historyReplay.capture()
         val refresh = contextRefreshJobProvider()
         val job = activity.lifecycleScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val self = coroutineContext[Job]
@@ -595,6 +659,7 @@ internal class ChatModelSessionCoordinator(
 
                 refresh?.join()
                 coroutineContext.ensureActive()
+                selectedForLoad.requireCurrentSelection(appCtx)
 
                 if (isModelReady() ||
                     engine.state.value is LlamaState.ModelReady ||
@@ -609,9 +674,11 @@ internal class ChatModelSessionCoordinator(
                 preparePrompt()
 
                 coroutineContext.ensureActive()
-                sourceId?.let { restoreConversationHistory(it, imageMessageId ?: textMessageId, replayHistory) }
-
                 withContext(Dispatchers.Main) {
+                    if (!ownsSend()) return@withContext
+                    if (replayTarget != null) {
+                        restoreConversationHistory(replayTarget, imageMessageId ?: textMessageId, replayHistory)
+                    }
                     if (!ownsSend()) return@withContext
                     isInlineModelLoad = false
                     chatAdapter.clearActiveAiMessage()
@@ -644,11 +711,7 @@ internal class ChatModelSessionCoordinator(
                         }
                     } else if (pendingVideo != null) {
                         onEnableInput(true)
-                        if (!engine.isVideoUnderstandingSupported) {
-                            Toast.makeText(activity, R.string.video_only_v46, Toast.LENGTH_LONG).show()
-                        } else {
-                            chatMediaCoordinatorProvider().handleSelectedVideo(pendingVideo)
-                        }
+                        chatMediaCoordinatorProvider().prefillVideo(pendingVideo)
                     } else if (pendingText != null) {
                         // sendPrompt checkpoints the accepted turn synchronously on the UI thread.
                         val index = messages.indexOfFirst { it.id == textMessageId }
@@ -670,17 +733,19 @@ internal class ChatModelSessionCoordinator(
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
                 Log.e(TAG, "Inline model load failed", e)
-                runCatchingNonCancellation { engine.unloadModel() }
+                if (e !is ModelActivationException) runCatchingNonCancellation { engine.unloadModel() }
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (!ownsSend()) return@withContext
                     isInlineModelLoad = false
-                    if (hadPendingRestore) setPendingRestore(true)
+                    if (hadPendingRestore || replayTarget?.expectsHistory == true) setPendingRestore(true)
                     chatAdapter.clearActiveAiMessage()
                     if (placeholderId >= 0) onRemoveMessage(placeholderId)
                     imageMessageId?.let { onRemoveMessage(it) }
                     textMessageId?.let { onRemoveMessage(it) }
-                    runCatchingNonCancellation { engine.resetToInitialized() }
-                    setModelReady(false)
+                    if (e !is ModelActivationException) {
+                        runCatchingNonCancellation { engine.resetToInitialized() }
+                        setModelReady(false)
+                    }
                     restorePendingDraft(clearImageRequest = false)
                     onEnableInput(true)
                     ChatStreamErrorFormatter.showChatModelLoadError(activity, e)
@@ -700,39 +765,26 @@ internal class ChatModelSessionCoordinator(
     }
 
     suspend fun restoreHistoryForCurrentConversation() {
-        currentConversationId()?.let { restoreConversationHistory(it) }
+        withContext(Dispatchers.Main.immediate) {
+            historyReplay.capture()?.let { restoreConversationHistory(it) }
+        }
     }
 
     suspend fun restoreConversationHistory(
-        id: String,
+        target: ConversationReplay.Target,
         pendingUserId: Long? = null,
         replayHistory: suspend (List<ChatHistoryTurn>) -> Unit = ::restoreHistoryTurns,
     ) {
-        try {
-            val turns = withContext(ConversationStore.ioDispatcher) {
-                val saved = ConversationStore.load(activity.applicationContext, id)
-                // onStop may have saved this user turn during loading. It will be
-                // sent separately, even when its text matches an earlier prompt.
-                if (pendingUserId != null) {
-                    saved.removeAll { it is ChatMessage.UserMessage && it.id == pendingUserId }
-                }
-                ConversationStore.toHistoryTurns(saved)
-            }
+        // Let the load owner recover the draft on read or replay failure. Continuing
+        // would send the follow-up as a fresh question with no preceding context.
+        historyReplay.restore(target, pendingUserId) { turns ->
             if (turns.isNotEmpty()) replayHistory(turns)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to replay conversation history", e)
-            CriticalLog.log("chat", "history replay failed: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
     private suspend fun restoreHistoryTurns(turns: List<ChatHistoryTurn>) {
         val engine = engineProvider()
-        if (!engine.isReady) {
-            CriticalLog.log("chat", "history replay skipped: engine not ready")
-            return
-        }
+        check(engine.isReady) { "Cannot replay history before the model is ready" }
         engine.restoreConversation(turns)
         CriticalLog.log("chat", "history replayed: ${turns.size} turns")
     }
@@ -744,25 +796,31 @@ internal class ChatModelSessionCoordinator(
             !engineProvider().claimSettingsChatSetup()
         ) return false
 
-        val hadPendingRestore = isPendingRestore()
+        val target = historyReplay.capture()
         setPendingRestore(false)
         isInlineModelLoad = true
         activity.lifecycleScope.launch {
+            var setupFailed = false
             try {
                 contextRefreshJobProvider()?.join()
                 applyChatSystemPrompt()
-                restoreHistoryForCurrentConversation()
+                if (target != null) restoreConversationHistory(target)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to initialize chat after loading from Settings", e)
-                if (hadPendingRestore) setPendingRestore(true)
+                if (target != null && historyReplay.isCurrent(target)) {
+                    // Settings may have replaced a working engine with an empty one.
+                    // Even a previously synchronized chat now needs a replay before reuse.
+                    setupFailed = true
+                    setPendingRestore(true)
+                }
                 ChatStreamErrorFormatter.showChatModelLoadError(activity, e)
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
                     isInlineModelLoad = false
                     val ready = isEngineInitialized() && engineProvider().isReady
-                    if (isPendingRestore() && ready) {
+                    if (!setupFailed && isPendingRestore() && ready) {
                         onRestoreCurrentConversationHistory()
                     } else if (!isBusy() && ready) {
                         onEnableInput(true)

@@ -68,6 +68,32 @@ class WebFetchToolTest {
     )
 
     @Test
+    fun deniesRedirectToUnlistedHostBeforeFollowingIt() = runBlocking {
+        val destinationRequests = AtomicInteger()
+        LoopbackHttpServer { request ->
+            if (request.path == "/start") {
+                RawHttpResponse(302, mapOf("Location" to "http://localhost:${request.serverPort}/destination"),
+                    ByteArray(0))
+            } else {
+                destinationRequests.incrementAndGet()
+                RawHttpResponse(200, mapOf("Content-Type" to "text/plain"), "ok".toByteArray())
+            }
+        }.use { server ->
+            val tool = WebFetchTool(httpClient = loopbackHttpClient())
+            val url = "http://127.0.0.1:${server.port}/start"
+            val context = defaultContext().copy(allowedUserPastedHosts = setOf("127.0.0.1"))
+            val request = ToolCallRequest(callId = "redirect", toolName = "fetch_url",
+                argumentsJson = """{"url":"$url"}""", risk = McpToolClassifier.ToolRisk.READ_ONLY)
+            val blocked = tool.execute(request, context)
+            assertTrue(blocked.isError)
+            assertEquals(0, destinationRequests.get())
+            val allowed = tool.execute(request, defaultContext())
+            assertFalse(allowed.isError)
+            assertEquals(1, destinationRequests.get())
+        }
+    }
+
+    @Test
     fun fullPipelineStripsScriptsNeutralizesPromptInjectionSetsTaintAndEmitsCitation() = runBlocking {
         val html = """
             <!doctype html>
@@ -618,6 +644,51 @@ class WebFetchToolTest {
                 assertTrue(res.citations.isEmpty())
             }
             assertEquals(1, hits.get())
+        }
+    }
+
+    @Test
+    fun schemaCapsMaxCharsAt8000AndRuntimeClampsPayloadsToContextSafe12000Max() = runBlocking {
+        val schemaMap = com.mobiinfer.demo.LocalServerChatClient.MinimalJson.parse(
+            AgentToolsProtocol.webFetchToolSchemaJson()
+        ) as Map<*, *>
+        val fnMap = schemaMap["function"] as Map<*, *>
+        val paramsMap = fnMap["parameters"] as Map<*, *>
+        val propsMap = paramsMap["properties"] as Map<*, *>
+        val maxCharsProp = propsMap["max_chars"] as Map<*, *>
+        assertEquals(1L, (maxCharsProp["minimum"] as Number).toLong())
+        assertEquals(8_000L, (maxCharsProp["maximum"] as Number).toLong())
+
+        assertTrue(WebFetchTool.DEFAULT_MAX_OUTPUT_CHARS in 1..8_000)
+        assertEquals(12_000, WebFetchTool.MAX_ALLOWED_OUTPUT_CHARS)
+
+        val defaultTool = WebFetchTool(httpClient = loopbackHttpClient())
+        val omittedArgs = defaultTool.parseArgumentsJson("""{"url":"https://example.com/doc"}""")!!
+        assertEquals(WebFetchTool.DEFAULT_MAX_OUTPUT_CHARS, omittedArgs.maxOutputChars)
+
+        val requested32k = defaultTool.parseArgumentsJson("""{"url":"https://example.com/doc","max_chars":32000}""")!!
+        assertEquals(12_000, requested32k.maxOutputChars)
+
+        LoopbackHttpServer { _ ->
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "text/plain; charset=utf-8"),
+                body = "M".repeat(30_000).toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            val res = defaultTool.execute(
+                request = ToolCallRequest(
+                    callId = "cap_12k",
+                    toolName = WebFetchTool.TOOL_NAME,
+                    argumentsJson = """{"url":"http://127.0.0.1:${server.port}/huge","max_chars":32000}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+            assertFalse(res.isError)
+            // Payload inside <untrusted_data ...>...</untrusted_data> is strictly <= 12_000 chars.
+            assertTrue("Expected clamped payload + envelope < 12_200 chars, got ${res.content.length}", res.content.length < 12_200)
+            assertTrue(res.content.contains(UntrustedContentEnvelope.TRUNCATION_MARKER))
         }
     }
 

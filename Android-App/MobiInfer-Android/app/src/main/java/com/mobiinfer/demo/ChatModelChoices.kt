@@ -15,13 +15,21 @@ internal data class ChatModelChoice(
     val installed: Boolean,
     @StringRes val modality: Int,
     @StringRes val video: Int? = null,
-)
+    val isOmni: Boolean = false,
+    val supportsDuplex: Boolean = false,
+) {
+    fun omniBadgeLabel(): String? = when {
+        supportsDuplex -> "Omni · Full-Duplex"
+        isOmni -> "Omni"
+        else -> null
+    }
+}
 
 internal fun chatModelChoices(
     models: List<ModelInfo>,
     isInstalled: (ModelInfo) -> Boolean,
     hasDiskVision: (ModelInfo) -> Boolean,
-    residentModelId: String? = null,
+    residentModel: ModelInfo? = null,
     residentVision: Boolean = false,
     residentVideo: Boolean = false,
 ): List<ChatModelChoice> = models.mapNotNull { model ->
@@ -30,7 +38,7 @@ internal fun chatModelChoices(
     if (model.isImage) return@mapNotNull ChatModelChoice(model, installed, R.string.model_option_image_generation)
     if (model.isTts) return@mapNotNull ChatModelChoice(model, installed, R.string.model_option_speech)
 
-    val isResident = model.id == residentModelId
+    val isResident = residentModel != null && RuntimeModelCompatibility.sameWeights(model, residentModel)
     val hasVision = if (isResident) {
         residentVision
     } else {
@@ -40,17 +48,20 @@ internal fun chatModelChoices(
         val usable = hasVision && if (isResident) {
             residentVideo
         } else {
-            LlamaPerformanceStatsParser.isVideoUnderstandingVersion(ModelStorage.inferMinicpmvVersion(model))
+            model.isOmni ||
+                LlamaPerformanceStatsParser.isVideoUnderstandingVersion(ModelStorage.inferMinicpmvVersion(model))
         }
         if (usable) R.string.model_option_video else R.string.model_option_video_unavailable
     } else {
         null
     }
     ChatModelChoice(
-        model,
-        installed,
-        if (hasVision) R.string.model_option_vision else R.string.model_option_text,
-        video,
+        model = model,
+        installed = installed,
+        modality = if (hasVision) R.string.model_option_vision else R.string.model_option_text,
+        video = video,
+        isOmni = model.isOmni,
+        supportsDuplex = model.supportsDuplex,
     )
 }.sortedByDescending { it.installed }
 
@@ -74,7 +85,14 @@ internal class ChatModelChoiceAdapter(
         row.findViewById<TextView>(R.id.tv_option_text).text = if (choice.model.isLocal) {
             ModelFamilyGroup.localizedDisplayName(context, choice.model)
         } else choice.model.displayName
-        row.findViewById<TextView>(R.id.tv_option_modality).setText(choice.modality)
+        val notice = choice.model.currentCompatibility().notice()
+        val modalityView = row.findViewById<TextView>(R.id.tv_option_modality)
+        val omniBadge = if (notice == null) choice.omniBadgeLabel() else null
+        if (omniBadge != null) {
+            modalityView.text = "${context.getString(choice.modality)} · $omniBadge"
+        } else {
+            modalityView.setText(notice ?: choice.modality)
+        }
         row.findViewById<TextView>(R.id.tv_option_video).apply {
             val label = choice.video
             visibility = if (label == null) View.GONE else View.VISIBLE

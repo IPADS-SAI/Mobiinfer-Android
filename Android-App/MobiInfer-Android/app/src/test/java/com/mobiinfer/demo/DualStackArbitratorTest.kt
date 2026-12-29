@@ -416,6 +416,45 @@ class DualStackArbitratorTest {
     }
 
     @Test
+    fun exclusiveLlmLeaseRejectsNormalAndExclusiveOverlapAndReleasesOnFailure() = runBlocking {
+        val lease = DualStackArbitrator.LeaseEngine()
+        suspend fun withLease(exclusive: Boolean, block: suspend () -> Unit) =
+            lease.withLlmLease(
+                isTargetLlmMoe = true,
+                memAvailableBytes = { 0L },
+                isExternalImageBusy = { false },
+                isImageLoaded = { false },
+                releaseIdleImage = {},
+                drainImageTeardown = {},
+                exclusive = exclusive,
+                block = block,
+            )
+
+        suspend fun assertBusy(exclusive: Boolean) {
+            try {
+                withLease(exclusive) { fail("Competing LLM acquired a lease") }
+                fail("Expected the competing LLM to be rejected")
+            } catch (error: DualStackBusyException) {
+                assertEquals(DualStackBusyException.Reason.LLM_GENERATION_ACTIVE, error.reason)
+            }
+        }
+
+        withLease(false) { assertBusy(true) }
+        try {
+            withLease(true) {
+                assertBusy(false)
+                assertBusy(true)
+                throw CancellationException("Stop Omni")
+            }
+            fail("Expected cancellation to propagate")
+        } catch (error: CancellationException) {
+            assertEquals("Stop Omni", error.message)
+        }
+        assertEquals(DualStackArbitrator.ActiveStack.IDLE, lease.activeStackFlow.value)
+        withLease(false) { assertEquals(1, lease.snapshot().llmLeases) }
+    }
+
+    @Test
     fun reentrantLlmLeaseAndQueuedAsyncTeardownDrainAndFlowCollectorWorkCleanly() = runBlocking {
         val lease = DualStackArbitrator.LeaseEngine()
         val drains = AtomicInteger(0)

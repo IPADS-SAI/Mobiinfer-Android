@@ -40,6 +40,7 @@ internal class LlamaVisionPrefillCoordinator(
     private val syncBridgeHistoryToNativeLocked: () -> Unit,
     private val setImageTokenLimitsNative: (Int, Int) -> Unit,
     private val setImageMaxSliceNumsNative: (Int) -> Unit,
+    private val setDeferredVideoSliceRestore: (Int?) -> Unit = {},
     private val prefillImageNative: (ByteArray, Int) -> Int,
     private val prefillImageRgbNative: (ByteArray, Int, Int) -> Int,
     private val nativeErrorSuffix: () -> String,
@@ -194,7 +195,7 @@ internal class LlamaVisionPrefillCoordinator(
     ) = withContext(llamaDispatcher) {
         check(isMmprojLoaded()) { "Vision model not loaded!" }
         check(isVideoSupported()) {
-            "Video understanding only supported on MiniCPM-V-4.6 (current version=${minicpmvVersion()})"
+            "Video understanding unavailable for vision model version ${minicpmvVersion()}"
         }
         val state = currentState()
         check(state is LlamaState.ModelReady) {
@@ -204,11 +205,13 @@ internal class LlamaVisionPrefillCoordinator(
 
         val savedSliceCap = LlamaEngine.getImageMaxSliceNums(context)
         val needSliceOverride = savedSliceCap > 1
+        val usesDeferredServerSubmit = isLoadedModelMoe() || isLoadedDenseUsingEmbeddedServer()
+        var videoPrefillSucceeded = false
 
         Log.i(TAG, "Prefilling ${frames.size} video frames (savedSlice=$savedSliceCap, override=$needSliceOverride)")
         setState(LlamaState.PrefillingImage)
         try {
-            if ((isLoadedModelMoe() || isLoadedDenseUsingEmbeddedServer()) &&
+            if (usesDeferredServerSubmit &&
                 !isNativeHistorySyncedWithBridge() &&
                 serverFirstBridge.hasCommittedTurns()
             ) {
@@ -238,9 +241,13 @@ internal class LlamaVisionPrefillCoordinator(
                 onProgress(idx + 1, frames.size)
             }
             setPendingNativeVideoPrefill(true)
+            videoPrefillSucceeded = true
+            if (needSliceOverride && usesDeferredServerSubmit) {
+                setDeferredVideoSliceRestore(savedSliceCap)
+            }
             Log.i(TAG, "Video frames prefilled successfully")
         } finally {
-            if (needSliceOverride) {
+            if (needSliceOverride && (!usesDeferredServerSubmit || !videoPrefillSucceeded)) {
                 Log.i(TAG, "Restoring image_max_slice_nums=$savedSliceCap after video")
                 setImageMaxSliceNumsNative(savedSliceCap)
             }

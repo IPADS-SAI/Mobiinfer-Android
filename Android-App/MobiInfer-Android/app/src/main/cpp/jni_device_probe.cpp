@@ -131,13 +131,19 @@ int64_t read_total_physical_ram_bytes() {
     return 0;
 }
 
-int probe_fastrpc_nsp_domains(int & probed_arch_out) {
+int probe_fastrpc_nsp_domains(int & probed_arch_out, bool * fastrpc_library_loaded_out) {
     probed_arch_out = 0;
+    if (fastrpc_library_loaded_out) {
+        *fastrpc_library_loaded_out = false;
+    }
 
     void * lib = dlopen("libcdsprpc.so", RTLD_NOW);
     if (!lib) {
         LOGi("libcdsprpc.so not loadable - using fallback HTP sessions");
         return 0;
+    }
+    if (fastrpc_library_loaded_out) {
+        *fastrpc_library_loaded_out = true;
     }
 
     probed_arch_out = probe_fastrpc_hexagon_arch(lib);

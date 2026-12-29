@@ -91,6 +91,10 @@ class SsrfGuardTest {
         assertTrue("Expected trusted search host with 198.18/15 allowed under VPN, got $parallelOk", parallelOk is ValidationResult.Allowed)
         val exaOk = SsrfGuard.validateUrl("https://mcp.exa.ai/mcp", vpnPolicy, dns)
         assertTrue("Expected trusted search host with fc00::/7 allowed under VPN, got $exaOk", exaOk is ValidationResult.Allowed)
+        val keenableDns = fakeDns("api.keenable.ai" to listOf(fakeIpv4))
+        val keenableOk = SsrfGuard.validateUrl("https://api.keenable.ai/v1/search", vpnPolicy, keenableDns)
+        assertTrue("Expected api.keenable.ai allowed under VPN, got $keenableOk", keenableOk is ValidationResult.Allowed)
+        assertNotNull(SsrfGuard.validateTrustedProxyUrl("https://api.keenable.ai/v1/search"))
 
         // 3. Untrusted hosts remain strictly blocked even under VPN policy (and even if injected into trustedVpnFakeIpHosts).
         val tamperedPolicy = vpnPolicy.copy(trustedVpnFakeIpHosts = vpnPolicy.trustedVpnFakeIpHosts + "evil.example.com")
@@ -885,5 +889,20 @@ class SsrfGuardTest {
         override fun getWantClientAuth(): Boolean = wantAuth
         override fun setEnableSessionCreation(flag: Boolean) { sessionCreation = flag }
         override fun getEnableSessionCreation(): Boolean = sessionCreation
+    }
+
+    @Test
+    fun everyBuiltInWebSearchProviderDefaultEndpointHostIsInTrustedSearchApiHosts() {
+        val providersWithDefaults = WebSearchProviderType.entries.filter { !it.defaultEndpointUrl.isNullOrBlank() }
+        assertTrue(providersWithDefaults.isNotEmpty())
+        for (provider in providersWithDefaults) {
+            val endpoint = provider.defaultEndpointUrl!!
+            val host = ToolOrchestrator.extractNormalizedHostFromUrl(endpoint)
+            assertNotNull("Expected valid HTTPS URL for ${provider.name}: $endpoint", host)
+            assertTrue(
+                "WebSearchProviderType.${provider.name} host '$host' is missing from SsrfGuard.TRUSTED_SEARCH_API_HOSTS",
+                host in SsrfGuard.TRUSTED_SEARCH_API_HOSTS,
+            )
+        }
     }
 }

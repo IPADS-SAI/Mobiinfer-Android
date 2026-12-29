@@ -71,6 +71,11 @@ public:
     // (e.g., inside on_sleeping_state callbacks invoked by start_loop)
     void terminate_locked();
 
+    // Reset queue state after start_loop() has terminated and its owner thread
+    // has been joined so a fresh start_loop() worker can be spawned on the same
+    // resident server_context without reloading model weights.
+    void restart_after_park();
+
     // wake an idle start_loop iteration so update_slots() runs on the worker thread
     void wakeup();
 
@@ -196,6 +201,9 @@ public:
 
     // terminate the waiting loop
     void terminate();
+
+    // Reset response queue state after start_loop() has been parked and joined.
+    void restart_after_park();
 };
 
 // utility class to make working with server_queue and server_response easier

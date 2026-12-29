@@ -409,6 +409,7 @@ object RolePresetStore {
      * [imageToolEnabled] is true, preserves the role persona while appending
      * [ImageTool.systemPromptSection].
      */
+    @JvmOverloads
     fun composeBaseSystemPrompt(
         roleSystemPrompt: String?,
         language: LocaleManager.AppLanguage,
@@ -417,6 +418,7 @@ object RolePresetStore {
         defaultHeight: Int,
         defaultSteps: Int,
         defaultCfg: Float,
+        templateKnowsTools: Boolean = false,
     ): String {
         val custom = roleSystemPrompt?.trim().orEmpty()
         if (custom.isEmpty()) {
@@ -427,18 +429,23 @@ object RolePresetStore {
                 defaultHeight = defaultHeight,
                 defaultSteps = defaultSteps,
                 defaultCfg = defaultCfg,
+                templateKnowsTools = templateKnowsTools,
             )
         }
         if (!imageToolEnabled) {
             return custom
         }
-        val imageSection = ImageTool.systemPromptSection(
-            defaultWidth = defaultWidth,
-            defaultHeight = defaultHeight,
-            defaultSteps = defaultSteps,
-            defaultCfg = defaultCfg,
-            lora = null,
-        )
+        val imageSection = if (templateKnowsTools) {
+            ImageTool.nativeToolPromptHint()
+        } else {
+            ImageTool.systemPromptSection(
+                defaultWidth = defaultWidth,
+                defaultHeight = defaultHeight,
+                defaultSteps = defaultSteps,
+                defaultCfg = defaultCfg,
+                lora = null,
+            )
+        }
         return "$custom\n\n$imageSection"
     }
 

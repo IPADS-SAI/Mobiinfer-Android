@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_service_label">MobiInfer 螢幕輔助</string>
+    <string name="a11y_service_description">讓 MiniCPM-o 5.5 在手機上讀取 Android 提供的螢幕文字並提供輔助。讀取文字時會略過密碼欄位，觸控操作須另行授權。</string>
+    <string name="a11y_guide_title">設定螢幕輔助</string>
+    <string name="a11y_guide_intro">MiniCPM-o 5.5 可直接讀取應用程式透過 Android 無障礙服務提供的文字，避免 OCR 辨識誤差。安裝模型後即可離線使用螢幕輔助。</string>
+    <string name="a11y_guide_privacy">螢幕輔助預設關閉。讀取與分析皆在手機上進行，支援的裝置可使用 NPU 加速。讀取文字時會略過密碼欄位，你可以隨時關閉此功能。觸控操作有獨立開關，預設關閉。</string>
+    <string name="a11y_guide_screenshot">如果你要求擷取螢幕畫面，影像可能包含螢幕上可見的敏感資訊。</string>
+    <string name="a11y_guide_steps">1. 點選下方「前往無障礙設定」。\n2. 到「已下載的應用程式 / 已安裝的服務」找到 MobiInfer。\n3. 開啟「MobiInfer 螢幕輔助」並返回應用程式。\n\n請同時開啟應用程式內的螢幕輔助開關。</string>
+    <string name="a11y_guide_open_settings">前往無障礙設定</string>
+    <string name="a11y_guide_cancel">暫不開啟</string>
+    <string name="a11y_guide_settings_unavailable">請手動開啟 Android 設定中的「無障礙」。</string>
+</resources>

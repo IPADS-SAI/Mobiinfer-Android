@@ -1,8 +1,12 @@
 package com.mobiinfer.demo
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
@@ -10,12 +14,15 @@ import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,24 +31,31 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat
+import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.drawerlayout.widget.DrawerLayout
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.AppBarLayout
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.tools.AgentToolsCoordinator
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -50,6 +64,20 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etInput: TextInputEditText
     private lateinit var btnSend: ImageButton
     private lateinit var btnImage: ImageButton
+    private lateinit var btnCamera: ImageButton
+    private lateinit var btnOmniVoice: ImageButton
+    private lateinit var btnVideoCall: ImageButton
+    private lateinit var btnOmniVideoCall: ImageButton
+    private lateinit var btnVoiceModeToggle: ImageButton
+    private lateinit var btnHoldToTalk: TextView
+    private var duplexComposerModelId: String? = null
+    private var useVoiceInput = false
+    private var heldVoiceTurn: OmniVoiceSession.Turn? = null
+    private var heldVoiceSession: OmniVoiceSession? = null
+    private var heldVoiceJob: Job? = null
+    private var holdStartY = 0f
+    private var cancelHoldOnRelease = false
+    private var omniCallSheet: BottomSheetDialog? = null
     private lateinit var btnDocument: ImageButton
     private lateinit var btnThink: MaterialButton
     private lateinit var layoutDocumentAttachment: View
@@ -84,6 +112,7 @@ class MainActivity : AppCompatActivity() {
             recyclerConversations = recyclerConversations,
             messages = messages,
             currentConversationId = { currentConversationId },
+            currentConversationLoadToken = { conversationLoadToken },
             isLoadingConversation = { isLoadingConversation },
             advanceMessageIdCounter = { next -> messageIdCounter = maxOf(messageIdCounter, next) },
             onOpenConversation = { id -> openConversation(id, restoreContext = true) },
@@ -92,11 +121,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var currentConversationId: String? = null
+    private var omniConversationId: String? = null
     private var conversationLoadJob: Job? = null
     private var exportConversationJob: Job? = null
     private var conversationLoadToken = 0L
     private var isLoadingConversation = false
-    private val imagesCompletedDuringLoad = mutableListOf<ChatMessage.ImageResult>()
+    private val imagesCompletedDuringLoad = mutableListOf<ImageToolCoordinator.CompletedDraw>()
     // Set when the UI is showing a conversation whose history still needs to be
     // pushed into the engine (cold start, model reload, or conversation switch).
     private var pendingRestore = false
@@ -176,7 +206,8 @@ class MainActivity : AppCompatActivity() {
             onRestorePendingDraft = { clearImageRequest ->
                 modelSessionCoordinator.restorePendingDraft(clearImageRequest)
             },
-            onDownloadCompleted = { modelId -> loadModelThenSend(modelId) },
+            onDownloadCompleted = { model -> modelSessionCoordinator.loadModelThenSend(model.id, downloaded = model) },
+            currentConversationToken = { conversationLoadToken },
             onFocusInput = { etInput.requestFocus() },
             selectedModelId = { LlamaEngine.getSelectedModel(applicationContext).id },
         )
@@ -191,6 +222,58 @@ class MainActivity : AppCompatActivity() {
 
     private val chatExportCoordinator: ChatExportCoordinator by lazy {
         ChatExportCoordinator(this)
+    }
+
+    private val contextCompactionCoordinatorDelegate: Lazy<ContextCompactionCoordinator> = lazy {
+        ContextCompactionCoordinator(
+            activity = this,
+            isBusy = { isBusy() || isVideoProcessingActive() },
+            isChatModelReady = {
+                !isImageMode() &&
+                    ::engine.isInitialized &&
+                    modelSessionCoordinator.canReuseLoadedChatModel(
+                        selected = LlamaEngine.getSelectedModel(applicationContext),
+                        includeToolPromptCheck = false,
+                        consumeReloadPending = false,
+                    )
+            },
+            isEngineReady = { ::engine.isInitialized && engine.isReady },
+            engineProvider = { engine },
+            agentToolsCoordinator = agentToolsCoordinator,
+            currentConversationId = { currentConversationId },
+            currentConversationLoadToken = { conversationLoadToken },
+            currentConversationMessages = { conversationDrawerController.currentConversationMessages() },
+            expectedChatSystemPrompt = ::expectedChatSystemPrompt,
+            chatSystemPrompt = ::chatSystemPrompt,
+            onClearPendingRestore = { pendingRestore = false },
+            onEnableInput = ::enableInput,
+        )
+    }
+    private val contextCompactionCoordinator: ContextCompactionCoordinator by contextCompactionCoordinatorDelegate
+
+    private fun isContextCompacting(): Boolean =
+        contextCompactionCoordinatorDelegate.isInitialized() && contextCompactionCoordinator.isCompacting
+
+    private fun resetManualCompactionState(cancelInFlight: Boolean = false) {
+        if (contextCompactionCoordinatorDelegate.isInitialized()) {
+            if (cancelInFlight) contextCompactionCoordinator.cancel()
+            contextCompactionCoordinator.resetSessionState()
+        }
+    }
+
+    private val createReplyDocument = registerForActivityResult(
+        ActivityResultContracts.CreateDocument(ReplyFileExport.MIME)
+    ) { uri -> replyFileCoordinator.onDocumentChosen(uri) }
+
+    private val replyFileCoordinator: ReplyFileCoordinator by lazy {
+        ReplyFileCoordinator(
+            activity = this,
+            save = ViewModelProvider(this)[PendingReplySave::class.java],
+            launchDocument = { name -> createReplyDocument.launch(name) },
+            currentConversation = { currentConversationId },
+            loadToken = { conversationLoadToken },
+            messages = messages,
+        )
     }
 
     private val rolePresetSheetControllerDelegate: Lazy<RolePresetSheetController> = lazy {
@@ -221,14 +304,14 @@ class MainActivity : AppCompatActivity() {
                 val selected = LlamaEngine.getSelectedModel(applicationContext)
                 when {
                     selected.isImage || selected.isTts -> false
-                    isModelReady && loadedModelId == selected.id && ::engine.isInitialized ->
+                    isModelReady && LlamaEngine.hasLoadedWeights(selected) && ::engine.isInitialized ->
                         engine.isVisionSupported
                     else -> null
                 }
             },
             isVideoSupported = {
                 val selected = LlamaEngine.getSelectedModel(applicationContext)
-                if (isModelReady && loadedModelId == selected.id && ::engine.isInitialized) {
+                if (isModelReady && LlamaEngine.hasLoadedWeights(selected) && ::engine.isInitialized) {
                     selected.supportsVideo && engine.isVideoUnderstandingSupported
                 } else {
                     selected.supportsVideo
@@ -258,6 +341,7 @@ class MainActivity : AppCompatActivity() {
             etInput = etInput,
             isBusyForShare = {
                 isGenerationActive() ||
+                    isContextCompacting() ||
                     isImagePrefillingActive() ||
                     isVideoProcessingActive() ||
                     isDocumentExtracting() ||
@@ -311,6 +395,10 @@ class MainActivity : AppCompatActivity() {
             isPendingRestore = { pendingRestore },
             setPendingRestore = { pendingRestore = it },
             isInlineBusy = { isInlineDownloading || isInlineModelLoadActive() },
+            isReseedBusy = {
+                isBusy() || isInlineDownloading || isVideoProcessingActive() || isDocumentExtracting() ||
+                    DualStackArbitrator.isLlmActive
+            },
             contextRefreshJobProvider = { contextRefreshJob },
             generationJobProvider = { promptExecutionCoordinatorIfReady()?.generationJob },
             setGenerationJob = { promptExecutionCoordinator.generationJob = it },
@@ -387,6 +475,57 @@ class MainActivity : AppCompatActivity() {
     }
     private val chatMediaCoordinator: ChatMediaCoordinator by chatMediaCoordinatorDelegate
 
+    private val liveCameraSheetDelegate = lazy {
+        LiveCameraSheetController(
+            activity = this,
+            onPhoto = { uri ->
+                chatMediaCoordinator.pendingSuggestionImagePrompt = null
+                chatMediaCoordinator.handleSelectedMedia(uri)
+            },
+            onBurst = { frames -> chatMediaCoordinator.prefillCapturedFrames(frames) },
+            onStartVideoCall = { preferFront ->
+                requestOrStartOmniVideoCall(preferFrontCamera = preferFront)
+            },
+        )
+    }
+    private val liveCameraSheetController by liveCameraSheetDelegate
+    private val omniVoiceSheetDelegate = lazy {
+        OmniVoiceSheetController(
+            activity = this,
+            onTranscription = ::sendVoiceTranscription,
+            onSpokenReply = ::appendSpokenReply,
+            onToolActivity = ::appendSpokenReply,
+            onSessionStateChanged = ::refreshSendButtonState,
+        )
+    }
+    private val omniVoiceSheetController by omniVoiceSheetDelegate
+    private val omniVideoCallDelegate = lazy {
+        OmniVideoCallController(
+            activity = this,
+            onSpokenReply = ::appendCallTurn,
+            onToolActivity = ::appendCallTurn,
+            onRecap = ::appendCallRecap,
+            onSessionStateChanged = ::refreshSendButtonState,
+            onTranscriptFinished = ::scrollToBottom,
+            requestCameraPermission = { result ->
+                if (pendingOmniCameraPermission == null) {
+                    pendingOmniCameraPermission = result
+                    requestOmniCameraPermission.launch(Manifest.permission.CAMERA)
+                }
+            },
+        )
+    }
+    private val omniVideoCallController by omniVideoCallDelegate
+    private data class OmniCallRequest(
+        val model: ModelInfo,
+        val preferFrontCamera: Boolean,
+        val startWithCameraOn: Boolean,
+        val shareScreen: Boolean = false,
+    )
+
+    private var pendingOmniCall: OmniCallRequest? = null
+    private var pendingOmniCameraPermission: ((Boolean) -> Unit)? = null
+
     private val promptExecutionCoordinatorDelegate: Lazy<ChatPromptExecutionCoordinator> = lazy {
         ChatPromptExecutionCoordinator(
             activity = this,
@@ -408,6 +547,8 @@ class MainActivity : AppCompatActivity() {
             isPendingRestore = { pendingRestore },
             onClearPendingRestore = { pendingRestore = false },
             isImageMode = ::isImageMode,
+            isH3VideoMode = ::isH3VideoMode,
+            isOmniDuplexMode = { isOmniDuplexMode() },
             isBusy = ::isBusy,
             onEnableInput = ::enableInput,
             onRefreshSendButtonState = ::refreshSendButtonState,
@@ -434,6 +575,15 @@ class MainActivity : AppCompatActivity() {
     private val modelSessionCoordinatorDelegate: Lazy<ChatModelSessionCoordinator> = lazy {
         ChatModelSessionCoordinator(
             activity = this,
+            historyReplay = conversationDrawerController.historyReplay,
+            hasNewDraft = {
+                MainActivityLifecycleGuard.hasNewDraft(
+                    text = etInput.text,
+                    imageStaged = currentImageStage() !is ImageAttachmentStage.Empty,
+                    documentAttached = hasAttachedDocument(),
+                    documentExtracting = isDocumentExtracting(),
+                )
+            },
             etInput = etInput,
             messages = messages,
             chatAdapter = chatAdapter,
@@ -554,6 +704,7 @@ class MainActivity : AppCompatActivity() {
     private fun cancelActiveImagePrefill() {
         if (chatMediaCoordinatorDelegate.isInitialized()) {
             chatMediaCoordinator.cancelActiveImagePrefill()
+            chatMediaCoordinator.cancelActiveVideoPrefill()
         }
     }
 
@@ -597,6 +748,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             (application as MiniCPMApplication).isInBackground.collect { inBackground ->
                 if (inBackground && navigatingInternalActivity) requestGenerationStop()
+                if (omniVideoCallDelegate.isInitialized()) omniVideoCallController.onBackgroundChanged(inBackground)
             }
         }
         updateWindowOrientation(resources.configuration)
@@ -628,11 +780,11 @@ class MainActivity : AppCompatActivity() {
         syncSelectedModelUi()
         setupRecyclerView()
         lifecycleScope.launch {
-            ImageToolCoordinator.detachedResults.collect { (id, result) ->
-                if (currentConversationId != id || isFinishing || isDestroyed) return@collect
+            ImageToolCoordinator.detachedResults.collect { draw ->
+                if (currentConversationId != draw.conversationId || isFinishing || isDestroyed) return@collect
                 if (isLoadingConversation) {
-                    imagesCompletedDuringLoad.add(result)
-                } else if (addCompletedImage(result)) {
+                    imagesCompletedDuringLoad.add(draw)
+                } else if (addCompletedImage(draw)) {
                     submitMessages(scrollToEnd = false)
                 }
             }
@@ -691,6 +843,12 @@ class MainActivity : AppCompatActivity() {
         etInput = findViewById(R.id.et_input)
         btnSend = findViewById(R.id.btn_send)
         btnImage = findViewById(R.id.btn_image)
+        btnCamera = findViewById(R.id.btn_camera)
+        btnOmniVoice = findViewById(R.id.btn_omni_voice)
+        btnVideoCall = findViewById(R.id.btn_video_call)
+        btnOmniVideoCall = findViewById(R.id.btn_omni_video_call)
+        btnVoiceModeToggle = findViewById(R.id.btn_voice_mode_toggle)
+        btnHoldToTalk = findViewById(R.id.btn_hold_to_talk)
         btnDocument = findViewById(R.id.btn_document)
         btnThink = findViewById(R.id.btn_think)
         layoutDocumentAttachment = findViewById(R.id.layout_document_attachment)
@@ -779,6 +937,7 @@ class MainActivity : AppCompatActivity() {
             streamingMarkwon = MarkdownRenderer.createStreaming(this),
             onStreamingRender = ::followStreamingIfAtBottom,
         )
+        chatAdapter.setCallRecapAction(::runRecapAction)
         lifecycleScope.launch {
             combine(
                 LlamaEngine.backendProbedFlow,
@@ -800,7 +959,8 @@ class MainActivity : AppCompatActivity() {
         }
         chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
         chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
-        chatAdapter.setOnImageReseed { id -> imageToolCoordinator.reseedImageGeneration(id) }
+        chatAdapter.imageReseedAction = { item -> imageToolCoordinator.imageReseedAction(item) }
+        chatAdapter.onReplyFile = { anchor, row -> replyFileCoordinator.show(anchor, row) }
         chatAdapter.setOnCopyResponse { response ->
             val message = try {
                 val clipboard = checkNotNull(getSystemService(ClipboardManager::class.java))
@@ -840,6 +1000,12 @@ class MainActivity : AppCompatActivity() {
                     getMedia.launch(arrayOf("image/*"))
                 }
             }
+        }
+        chatAdapter.setOnWelcomeVideoCallClick {
+            requestOrStartOmniVideoCall()
+        }
+        chatAdapter.setOnWelcomeVoiceCallClick {
+            requestOrStartOmniVideoCall(startWithCameraOn = false)
         }
 
         // Prevent focused selectable TextViews inside chat bubbles from hijacking
@@ -923,6 +1089,7 @@ class MainActivity : AppCompatActivity() {
         cancelActiveGeneration()
         cancelActiveImagePrefill()
         cancelImageJob()
+        resetManualCompactionState(cancelInFlight = true)
         conversationLoadJob?.cancel()
         val loadToken = ++conversationLoadToken
         // The selection is global, but leaving an image conversation for a chat
@@ -953,7 +1120,9 @@ class MainActivity : AppCompatActivity() {
             messages.add(
                 ChatMessage.WelcomeCard(
                     isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
-                    isImageMode = selectedModel.isImage && isImageMode()
+                    isImageMode = selectedModel.isImage && isImageMode(),
+                    isH3Video = selectedModel.isH3Video,
+                    isOmniDuplex = isOmniDuplexMode(selectedModel),
                 )
             )
             messageIdCounter = 1L
@@ -990,7 +1159,7 @@ class MainActivity : AppCompatActivity() {
         enableInput(false)
         conversationLoadJob = lifecycleScope.launch {
             val (loaded, list, selectionSaved) = withContext(ConversationStore.ioDispatcher) {
-                val msgs = ConversationStore.loadOrNull(appCtx, id)
+                val msgs = ConversationStore.loadForDisplay(appCtx, id)
                 val saved = msgs != null && runCatchingNonCancellation { ConversationStore.setCurrentId(appCtx, id) }.isSuccess
                 Triple(msgs, ConversationStore.list(appCtx), saved)
             }
@@ -1005,16 +1174,19 @@ class MainActivity : AppCompatActivity() {
             isLoadingConversation = false
             messages.clear()
             val selectedModel = LlamaEngine.getSelectedModel(appCtx)
-            if (loaded.isEmpty()) {
+            if (loaded.rows.isEmpty()) {
                 messages.add(
                     ChatMessage.WelcomeCard(
                         isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
-                        isImageMode = selectedModel.isImage && isImageMode()
+                        isImageMode = selectedModel.isImage && isImageMode(),
+                        isH3Video = selectedModel.isH3Video,
+                        isOmniDuplex = isOmniDuplexMode(selectedModel),
                     )
                 )
             }
-            messages.addAll(loaded)
-            messageIdCounter = (loaded.maxOfOrNull { it.id } ?: 0L) + 1L
+            messages.addAll(loaded.rows)
+            messageIdCounter = (loaded.rows.maxOfOrNull { it.id } ?: 0L) + 1L
+            conversationDrawerController.historyReplay.rememberLoaded(loaded)
             imagesCompletedDuringLoad.forEach { addCompletedImage(it) }
             imagesCompletedDuringLoad.clear()
             chatAdapter.submitList(messages.toList())
@@ -1027,8 +1199,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun addCompletedImage(result: ChatMessage.ImageResult): Boolean =
-        conversationDrawerController.addCompletedImage(result)
+    private fun addCompletedImage(draw: ImageToolCoordinator.CompletedDraw): Boolean =
+        conversationDrawerController.addCompletedImage(draw.result, draw.beforeAiId)
 
     private fun persistCurrentConversationThen(afterwards: () -> Unit) =
         conversationDrawerController.persistCurrentThen(afterwards)
@@ -1055,50 +1227,52 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreCurrentConversationHistory() {
-        val id = currentConversationId ?: return
+        val replay = conversationDrawerController.historyReplay
+        val target = replay.capture() ?: return
         pendingRestore = false
+        resetManualCompactionState()
         if (!::engine.isInitialized) return
         val prev = contextRefreshJob
         enableInput(false)
-        contextRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
+        contextRefreshJob = lifecycleScope.launch(Dispatchers.Main) {
             val selfJob = coroutineContext[Job]
             try {
                 prev?.join()
-                if (!engine.isReady) return@launch
-                val turns = ConversationStore.toHistoryTurns(
-                    withContext(ConversationStore.ioDispatcher) {
-                        ConversationStore.load(applicationContext, id)
-                    }
-                )
-                val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-                if (agentToolsCoordinator.isAnyToolEnabled()) {
-                    agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
-                }
-                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
-                if (turns.isEmpty()) {
-                    // A saved chat may contain only excluded turns. The previous chat's
-                    // messages and pending media must go even when the system prompt matches.
-                    engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                if (!engine.isReady) {
+                    if (replay.isCurrent(target)) pendingRestore = true
                     return@launch
                 }
-                engine.resetAndRestoreConversation(
-                    turns = turns,
-                    systemPrompt = chatSystemPrompt(),
-                    toolEnabled = toolEnabled,
-                    toolSchemasOverride = toolSchemas,
-                )
-                withContext(Dispatchers.Main) { refreshConversationList() }
+                replay.restore(target) { turns ->
+                    val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+                    if (agentToolsCoordinator.isAnyToolEnabled()) {
+                        agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                    }
+                    val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                    if (turns.isEmpty()) {
+                        // A draft or an all-excluded history still needs to discard the old session.
+                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                    } else {
+                        engine.resetAndRestoreConversation(
+                            turns = turns,
+                            systemPrompt = chatSystemPrompt(),
+                            toolEnabled = toolEnabled,
+                            toolSchemasOverride = toolSchemas,
+                        )
+                    }
+                }
+                refreshConversationList()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DualStackBusyException) {
                 Log.i(TAG, "Deferring conversation history restore while image stack is busy: ${e.message}")
-                withContext(NonCancellable + Dispatchers.Main) {
-                    if (currentConversationId == id) {
-                        pendingRestore = true
-                    }
-                }
+                if (replay.isCurrent(target)) pendingRestore = true
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to restore conversation history", e)
+                if (replay.isCurrent(target)) {
+                    pendingRestore = true
+                    if (e is java.io.IOException) showConversationStorageError()
+                    else ChatStreamErrorFormatter.showChatModelLoadError(this@MainActivity, e)
+                }
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (contextRefreshJob === selfJob) {
@@ -1127,7 +1301,7 @@ class MainActivity : AppCompatActivity() {
         pendingRefresh?.join()
         if (!::engine.isInitialized || !engine.isReady) return
         val (isFirstUserTurn, wasPendingRestore) = withContext(Dispatchers.Main) {
-            (messages.count { it is ChatMessage.UserMessage } <= 1) to pendingRestore
+            conversationDrawerController.historyReplay.isFirstUserTurn(pendingRestore) to pendingRestore
         }
         val needsReset = ChatPromptExecutionCoordinator.shouldResetContextBeforeFirstTurn(
             isFirstUserTurn = isFirstUserTurn,
@@ -1165,6 +1339,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val prev = contextRefreshJob
+        resetManualCompactionState()
         enableInput(false)
         contextRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
             val selfJob = coroutineContext[Job]
@@ -1219,6 +1394,7 @@ class MainActivity : AppCompatActivity() {
                 cancelActiveGeneration()
                 cancelActiveImagePrefill()
                 cancelImageJob()
+                resetManualCompactionState(cancelInFlight = true)
                 conversationLoadJob?.cancel()
                 persistCurrentConversation()
                 conversationDrawerController.forgetHiddenHistory()
@@ -1259,12 +1435,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupClickListeners() {
-        // Pick image OR video.  iOS demo's HXPhotoPicker exposes both
-        // photo and video in a single picker; on Android we ask SAF
-        // for either MIME, so the user gets the same "pick anything
-        // viewable" affordance with no extra "video" button.  Video is
-        // only fed to the model if the loaded model is V-4.6 (gated in
-        // [handleSelectedMedia] / [LlamaEngine.isVideoUnderstandingSupported]).
         btnImage.setOnClickListener {
             when {
                 isBusy() -> explainBusy()
@@ -1279,6 +1449,23 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        btnCamera.setOnClickListener {
+            if (isBusy() || isVideoProcessingActive()) {
+                explainBusy()
+            } else if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                showLiveCamera()
+            } else {
+                requestCameraPermission.launch(Manifest.permission.CAMERA)
+            }
+        }
+        btnOmniVoice.setOnClickListener {
+            requestOrStartOmniVoice()
+        }
+        btnVideoCall.setOnClickListener {
+            requestOrStartOmniVideoCall()
+        }
+        btnOmniVideoCall.setOnClickListener { showOmniCallChoices() }
+        setupHoldToTalk()
         btnDocument.setOnClickListener {
             when {
                 isBusy() -> explainBusy()
@@ -1324,6 +1511,8 @@ class MainActivity : AppCompatActivity() {
         findViewById<ImageButton>(R.id.btn_menu).setOnClickListener {
             refreshConversationList()
             rolePresetSheetController.refreshDrawerBadge()
+            findViewById<View>(R.id.btn_compact_context).alpha =
+                if (contextCompactionCoordinator.canCompactNow()) 1.0f else 0.5f
             drawerLayout.openDrawer(androidx.core.view.GravityCompat.START)
         }
         findViewById<com.google.android.material.button.MaterialButton>(R.id.btn_new_conversation)
@@ -1331,6 +1520,10 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.btn_role_presets).setOnClickListener {
             drawerLayout.closeDrawers()
             rolePresetSheetController.show()
+        }
+        findViewById<View>(R.id.btn_compact_context).setOnClickListener {
+            drawerLayout.closeDrawers()
+            contextCompactionCoordinator.compactActiveConversation()
         }
         findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
             drawerLayout.closeDrawers()
@@ -1427,7 +1620,9 @@ class MainActivity : AppCompatActivity() {
         messages.add(
             ChatMessage.WelcomeCard(
                 isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
-                isImageMode = selectedModel.isImage && isImageMode()
+                isImageMode = selectedModel.isImage && isImageMode(),
+                isH3Video = selectedModel.isH3Video,
+                isOmniDuplex = isOmniDuplexMode(selectedModel),
             )
         )
         if (chatMediaCoordinatorDelegate.isInitialized()) {
@@ -1441,6 +1636,7 @@ class MainActivity : AppCompatActivity() {
     private fun clearChat() {
         val token = conversationLoadToken
         cancelActiveGeneration()
+        resetManualCompactionState(cancelInFlight = true)
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 engine.clearContext()
@@ -1531,6 +1727,7 @@ class MainActivity : AppCompatActivity() {
                     is LlamaState.Uninitialized,
                     is LlamaState.Initializing -> {
                         isModelReady = false
+                        resetManualCompactionState(cancelInFlight = true)
                         if (modelSessionCoordinatorDelegate.isInitialized()) {
                             modelSessionCoordinator.resetAppliedPromptFingerprints()
                         }
@@ -1555,6 +1752,7 @@ class MainActivity : AppCompatActivity() {
                         isModelReady = true
                         showLoading(false)
                         if (!isGenerationActive() &&
+                            !isContextCompacting() &&
                             contextRefreshJob?.isActive != true &&
                             !isImagePrefillingActive() &&
                             !isInlineModelLoadActive() &&
@@ -1610,16 +1808,24 @@ class MainActivity : AppCompatActivity() {
                         // after Send, so keep input locked until generation completes.
                         etInput.isEnabled = isVideoProcessingActive()
                         btnImage.isEnabled = false
+                        btnCamera.visibility = View.GONE
+                        btnCamera.isEnabled = false
+                        btnOmniVoice.isEnabled = false
+                        btnOmniVoice.alpha = 0.38f
+                        btnVideoCall.isEnabled = false
+                        btnVideoCall.alpha = 0.38f
                         btnDocument.isEnabled = false
                         btnDocument.alpha = 0.38f
                         refreshSendButtonState()
                     }
                     is LlamaState.UnloadingModel -> {
                         isModelReady = false
+                        resetManualCompactionState(cancelInFlight = true)
                         enableInput(false)
                     }
                     is LlamaState.Error -> {
                         isModelReady = false
+                        resetManualCompactionState(cancelInFlight = true)
                         showLoading(false)
                         enableTextInput()
                     }
@@ -1631,6 +1837,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshSendButtonState() {
         if (!::btnSend.isInitialized || !::etInput.isInitialized) return
         val busy = isBusy() || isVideoProcessingActive() || !etInput.isEnabled
+        refreshDuplexComposer(busy)
         val canSend = ImageAttachmentComposerState.canSend(
             inputText = etInput.text?.toString().orEmpty(),
             stage = currentImageStage(),
@@ -1650,16 +1857,276 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshDuplexComposer(busy: Boolean) {
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        val duplex = isOmniDuplexMode(model)
+        val composerModelId = model.id.takeIf { duplex }
+        if (duplexComposerModelId != composerModelId) {
+            cancelHeldVoiceSession()
+            omniCallSheet?.dismiss()
+            useVoiceInput = false
+            duplexComposerModelId = composerModelId
+        }
+
+        btnVoiceModeToggle.isVisible = duplex
+        btnHoldToTalk.isVisible = duplex && useVoiceInput
+        etInput.isVisible = !duplex || !useVoiceInput
+        val showCall = duplex && (useVoiceInput || etInput.text.isNullOrBlank())
+        btnOmniVideoCall.isVisible = showCall
+        btnSend.isVisible = !showCall
+        if (!duplex) return
+
+        btnImage.isVisible = false
+        btnDocument.isVisible = false
+        btnOmniVoice.isVisible = false
+        btnVideoCall.isVisible = false
+        btnVoiceModeToggle.isEnabled = etInput.isEnabled || useVoiceInput
+        btnOmniVideoCall.alpha = if (busy) 0.38f else 1f
+        btnHoldToTalk.isEnabled = heldVoiceTurn != null || !busy
+        btnHoldToTalk.isPressed = heldVoiceTurn != null && !cancelHoldOnRelease
+        val toggleLabel = if (useVoiceInput) R.string.omni_wechat_switch_keyboard else R.string.omni_wechat_switch_voice
+        btnVoiceModeToggle.contentDescription = getString(toggleLabel)
+        btnVoiceModeToggle.setImageResource(if (useVoiceInput) R.drawable.ic_keyboard else R.drawable.ic_mic)
+        val holdLabel = when {
+            heldVoiceTurn != null && cancelHoldOnRelease -> R.string.omni_wechat_release_cancel
+            heldVoiceTurn != null -> R.string.omni_wechat_release_send
+            heldVoiceJob?.isCompleted == false -> R.string.omni_voice_processing
+            else -> R.string.omni_wechat_hold
+        }
+        if (btnHoldToTalk.text != getString(holdLabel)) btnHoldToTalk.setText(holdLabel)
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+
+    private fun hideComposerKeyboard() {
+        etInput.clearFocus()
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(etInput.windowToken, 0)
+    }
+
+    @SuppressLint("ClickableViewAccessibility") // Accessibility and keyboard use the separate click action.
+    private fun setupHoldToTalk() {
+        btnVoiceModeToggle.setOnClickListener {
+            if (useVoiceInput) releaseHeldVoiceTurn(discard = true)
+            useVoiceInput = !useVoiceInput
+            if (useVoiceInput) hideComposerKeyboard()
+            refreshSendButtonState()
+            if (!useVoiceInput && etInput.isEnabled && etInput.requestFocus()) {
+                (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+                    .showSoftInput(etInput, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+
+        // Keyboard and accessibility clicks toggle recording. Touch uses press and release.
+        btnHoldToTalk.setOnClickListener {
+            if (heldVoiceTurn == null) startHeldVoiceTurn() else releaseHeldVoiceTurn(discard = false)
+            refreshSendButtonState()
+        }
+        ViewCompat.replaceAccessibilityAction(
+            btnHoldToTalk, AccessibilityActionCompat.ACTION_CLICK, getString(R.string.omni_wechat_accessible_hold),
+        ) { view, _ -> view.isEnabled && view.performClick() }
+        btnHoldToTalk.setOnTouchListener { view, event ->
+            if (!view.isEnabled) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (heldVoiceTurn != null) releaseHeldVoiceTurn(discard = true)
+                    holdStartY = event.rawY
+                    if (startHeldVoiceTurn()) view.parent.requestDisallowInterceptTouchEvent(true)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val cancel = holdStartY - event.rawY >= dp(80)
+                    if (heldVoiceTurn == null || cancel == cancelHoldOnRelease) return@setOnTouchListener true
+                    cancelHoldOnRelease = cancel
+                }
+                MotionEvent.ACTION_UP -> releaseHeldVoiceTurn(discard = holdStartY - event.rawY >= dp(80))
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> releaseHeldVoiceTurn(discard = true)
+            }
+            refreshSendButtonState()
+            true
+        }
+    }
+
+    private fun startHeldVoiceTurn(): Boolean {
+        if (isBusy() || isVideoProcessingActive() || !etInput.isEnabled) {
+            explainBusy()
+            return false
+        }
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        if (!isOmniDuplexMode(model) || !model.checkActivation(this)) return false
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestHoldToTalkPermission.launch(Manifest.permission.RECORD_AUDIO)
+            return false
+        }
+
+        val conversationId = currentConversationId
+        val turn = OmniVoiceSession.Turn(reply = true)
+        val session = OmniVoiceSession()
+        heldVoiceTurn = turn
+        heldVoiceSession = session
+        heldVoiceJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                session.run(
+                    context = applicationContext,
+                    model = model,
+                    transcribeReplies = true,
+                    heldTurn = turn,
+                    onReady = {},
+                    onProcessing = ::refreshSendButtonState,
+                    onShort = { Toast.makeText(this@MainActivity, R.string.omni_voice_short, Toast.LENGTH_SHORT).show() },
+                    onPlaybackError = {},
+                    onResult = { reply, transcript ->
+                        if (currentConversationId == conversationId && !isFinishing && !isDestroyed &&
+                            RuntimeModelCompatibility.sameWeights(model, LlamaEngine.getSelectedModel(applicationContext))
+                        ) {
+                            appendSpokenReply(transcript.orEmpty(), reply)
+                        }
+                    },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (e !is Exception && e !is LinkageError && e !is OutOfMemoryError) throw e
+                Log.w(TAG, "Omni hold-to-talk turn failed", e)
+                val reason = ChatStreamErrorFormatter.formatFailureDetail(this@MainActivity, e, R.string.omni_voice_error)
+                Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
+            } finally {
+                releaseHeldVoiceTurn(discard = true)
+                heldVoiceJob = null
+                heldVoiceSession = null
+                refreshSendButtonState()
+            }
+        }
+        heldVoiceJob?.start()
+        return true
+    }
+
+    private fun releaseHeldVoiceTurn(discard: Boolean) {
+        heldVoiceTurn?.let { turn ->
+            if (discard) turn.discarded.set(true)
+            turn.held.set(false)
+        }
+        heldVoiceTurn = null
+        cancelHoldOnRelease = false
+    }
+
+    private fun cancelHeldVoiceSession() {
+        releaseHeldVoiceTurn(discard = true)
+        heldVoiceJob?.cancel()
+        heldVoiceSession?.stop()
+    }
+
+    private fun showOmniCallChoices() {
+        if (isBusy() || isVideoProcessingActive()) {
+            explainBusy()
+            return
+        }
+        if (!isOmniDuplexMode() || omniCallSheet != null) return
+        hideComposerKeyboard()
+
+        val dialog = BottomSheetDialog(this)
+        val surfaceColor = MaterialColors.getColor(findViewById<View>(android.R.id.content),
+            com.google.android.material.R.attr.colorSurface)
+        val handleColor = MaterialColors.getColor(findViewById<View>(android.R.id.content),
+            com.google.android.material.R.attr.colorOutline)
+        val choices = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(surfaceColor)
+                val radius = dp(24).toFloat()
+                cornerRadii = floatArrayOf(radius, radius, radius, radius, 0f, 0f, 0f, 0f)
+            }
+            addView(View(context).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(2).toFloat()
+                    setColor(handleColor)
+                }
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(32), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(8)
+            })
+            setPadding(dp(8), dp(12), dp(8), dp(8))
+        }
+        val selectable = TypedValue()
+        theme.resolveAttribute(android.R.attr.selectableItemBackground, selectable, true)
+        fun addChoice(icon: Int, title: Int, subtitle: Int, cameraOn: Boolean, shareScreen: Boolean = false) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(20), dp(14), dp(20), dp(14))
+                setBackgroundResource(selectable.resourceId)
+                isFocusable = true
+            }
+            row.addView(ImageView(this).apply {
+                setImageResource(icon)
+                imageTintList = ColorStateList.valueOf(
+                    MaterialColors.getColor(this, com.google.android.material.R.attr.colorPrimary),
+                )
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(16) })
+
+            val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            labels.addView(TextView(this).apply {
+                setTextAppearance(android.R.style.TextAppearance_Material_Subhead)
+                setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface))
+                setText(title)
+            })
+            labels.addView(TextView(this).apply {
+                setTextAppearance(android.R.style.TextAppearance_Material_Body1)
+                setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant))
+                setPadding(0, dp(4), 0, 0)
+                setText(subtitle)
+            })
+            row.addView(labels, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.setOnClickListener {
+                dialog.dismiss()
+                requestOrStartOmniVideoCall(startWithCameraOn = cameraOn, shareScreen = shareScreen)
+            }
+            choices.addView(row)
+        }
+        addChoice(R.drawable.ic_videocam, R.string.omni_wechat_video_call, R.string.omni_wechat_video_subtitle, true)
+        addChoice(R.drawable.ic_call, R.string.omni_wechat_voice_call, R.string.omni_wechat_voice_subtitle, false)
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            addChoice(R.drawable.ic_screen_share, R.string.omni_screen_share_start,
+                R.string.omni_share_call_subtitle, false, shareScreen = true)
+        }
+        choices.addView(TextView(this).apply {
+            minHeight = dp(56)
+            gravity = Gravity.CENTER
+            setTextAppearance(android.R.style.TextAppearance_Material_Subhead)
+            setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface))
+            setText(R.string.omni_wechat_cancel)
+            setBackgroundResource(selectable.resourceId)
+            isFocusable = true
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        dialog.setContentView(choices)
+        dialog.setOnShowListener {
+            dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+                ?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        }
+        dialog.setOnDismissListener { if (omniCallSheet === dialog) omniCallSheet = null }
+        omniCallSheet = dialog
+        dialog.show()
+    }
+
     private fun enableInput(enable: Boolean) {
         etInput.isEnabled = enable
         if (!enable) {
             btnImage.isEnabled = false
+            btnCamera.visibility = View.GONE
+            btnCamera.isEnabled = false
+            btnOmniVoice.isEnabled = false
+            btnOmniVoice.alpha = 0.38f
+            btnVideoCall.isEnabled = false
+            btnVideoCall.alpha = 0.38f
             btnDocument.isEnabled = false
             btnDocument.alpha = 0.38f
         } else {
             val allowVision = isSelectedModelVisionAvailable()
             btnImage.visibility = if (allowVision) View.VISIBLE else View.GONE
             btnImage.isEnabled = allowVision
+            updateCameraButton(allowVision)
             val allowDoc = !isImageMode()
             btnDocument.visibility = if (allowDoc) View.VISIBLE else View.GONE
             btnDocument.isEnabled = allowDoc
@@ -1683,8 +2150,12 @@ class MainActivity : AppCompatActivity() {
 
     /** True while a draw, image prefill, context refresh, or stream owns the chat. */
     private fun isBusy(): Boolean =
-        isImageStackBusy() ||
+        heldVoiceJob?.isCompleted == false ||
+            (omniVoiceSheetDelegate.isInitialized() && omniVoiceSheetController.isActive) ||
+            (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isActive) ||
+            isImageStackBusy() ||
             isGenerationActive() ||
+            isContextCompacting() ||
             isImagePrefillingActive() ||
             contextRefreshJob?.isActive == true ||
             isLoadingConversation ||
@@ -1696,7 +2167,7 @@ class MainActivity : AppCompatActivity() {
         if (!isModelReady || !::engine.isInitialized || isBusy() || isVideoProcessingActive() || isImageMode()) {
             return
         }
-        val selected = LlamaEngine.resolveLoadedOrSelectedModel(applicationContext)
+        val selected = LlamaEngine.visionPrewarmTarget(applicationContext) ?: return
         if (!isSelectedModelVisionAvailable(selected)) {
             return
         }
@@ -1712,6 +2183,7 @@ class MainActivity : AppCompatActivity() {
         val text = when {
             ImageLocalApiController.isBusy -> getString(R.string.image_api_busy_interactive_conflict)
             isImageStackBusy() -> getString(R.string.image_generating)
+            isContextCompacting() -> getString(R.string.compact_context_busy_toast)
             isInlineModelLoadActive() -> getString(R.string.model_loading_in_progress)
             isImagePrefillingActive() -> getString(R.string.status_prefilling_image)
             isVideoProcessingActive() -> getString(R.string.toast_wait_video)
@@ -1731,6 +2203,7 @@ class MainActivity : AppCompatActivity() {
         val allowVision = isSelectedModelVisionAvailable()
         btnImage.visibility = if (allowVision) View.VISIBLE else View.GONE
         btnImage.isEnabled = allowVision
+        updateCameraButton(allowVision)
         val allowDoc = !isImageMode()
         btnDocument.visibility = if (allowDoc) View.VISIBLE else View.GONE
         btnDocument.isEnabled = allowDoc
@@ -1751,7 +2224,7 @@ class MainActivity : AppCompatActivity() {
         model: ModelInfo = LlamaEngine.getSelectedModel(applicationContext)
     ): Boolean {
         if (model.isImage || model.isTts) return false
-        if (isModelReady && loadedModelId == model.id && ::engine.isInitialized) {
+        if (isModelReady && LlamaEngine.hasLoadedWeights(model) && ::engine.isInitialized) {
             return engine.isVisionSupported
         }
         return LlamaEngine.hasVisionSupport(applicationContext, model)
@@ -1765,6 +2238,7 @@ class MainActivity : AppCompatActivity() {
         syncSelectedModelUi()
         btnImage.visibility = if (isVision) View.VISIBLE else View.GONE
         btnImage.isEnabled = isVision && etInput.isEnabled
+        updateCameraButton(isVision)
         clearStagedImageIfIncompatible(visionAvailable = isVision, imageMode = isImageMode())
         btnThink.visibility = if (model.supportsThinking) View.VISIBLE else View.GONE
         if (model.supportsThinking) {
@@ -1788,6 +2262,11 @@ class MainActivity : AppCompatActivity() {
         tvTitleModel.text = getString(R.string.model_label, modelName)
         tvTitleModel.contentDescription = switchHint
         btnModelSelect.contentDescription = switchHint
+        val showOmniVoice = model.isOmni && !model.isImage && !isOmniDuplexMode(model)
+        btnOmniVoice.visibility = if (showOmniVoice) View.VISIBLE else View.GONE
+        val enableOmniVoice = showOmniVoice && etInput.isEnabled
+        btnOmniVoice.isEnabled = enableOmniVoice
+        btnOmniVoice.alpha = if (enableOmniVoice) 1f else 0.38f
     }
 
     /** Toolbar dropdown that changes [selectedModelId] only (lazy loading). */
@@ -1801,6 +2280,13 @@ class MainActivity : AppCompatActivity() {
     private fun isImageMode(): Boolean =
         LlamaEngine.getSelectedModel(applicationContext).isImage
 
+    private fun isH3VideoMode(): Boolean =
+        LlamaEngine.getSelectedModel(applicationContext).isH3Video
+
+    private fun isOmniDuplexMode(
+        model: ModelInfo = LlamaEngine.getSelectedModel(applicationContext),
+    ): Boolean = model.isOmni && model.supportsDuplex && !model.isImage && !model.isH3Video
+
     /**
      * Re-syncs everything whose answer depends on the selected model: the
      * attachment / deep-thinking buttons, the input hint and, when the model
@@ -1811,6 +2297,7 @@ class MainActivity : AppCompatActivity() {
      * model reaches the same engine through the generate_image tool.
      */
     private fun refreshImageModeUi() {
+        if (::chatAdapter.isInitialized) chatAdapter.refreshImageReseedActions()
         val model = LlamaEngine.getSelectedModel(applicationContext)
         val imageModel = model.isImage
         if (imageModel) {
@@ -1819,14 +2306,17 @@ class MainActivity : AppCompatActivity() {
             // visibility rules alone (they follow model support) so the button
             // never disappears just because a picture model is selected.
             btnImage.visibility = View.GONE
+            updateCameraButton(false)
             btnImage.isEnabled = false
             btnDocument.visibility = View.GONE
             btnDocument.isEnabled = false
             clearAttachedDocument()
             clearStagedImage()
-            etInput.setHint(R.string.image_prompt_hint)
-            etInput.contentDescription = getString(R.string.image_prompt_hint)
+            val hint = if (model.isH3Video) R.string.h3_video_main_hint else R.string.image_prompt_hint
+            etInput.setHint(hint)
+            etInput.contentDescription = getString(hint)
         } else {
+            updateCameraButton(isSelectedModelVisionAvailable(model))
             btnDocument.visibility = View.VISIBLE
             btnDocument.isEnabled = etInput.isEnabled
             btnDocument.alpha = if (etInput.isEnabled) 1f else 0.38f
@@ -1843,8 +2333,8 @@ class MainActivity : AppCompatActivity() {
     private fun submitMessages(scrollToEnd: Boolean) =
         promptExecutionCoordinator.submitMessages(scrollToEnd)
 
-    private fun setAiText(id: Long, text: String, isGenerating: Boolean = true) =
-        promptExecutionCoordinator.setAiText(id, text, isGenerating)
+    private fun setAiText(id: Long, text: String, isGenerating: Boolean, replyComplete: Boolean) =
+        promptExecutionCoordinator.setAiText(id, text, isGenerating, replyComplete)
 
     private fun appendAiText(id: Long, extra: String, isGenerating: Boolean = false) =
         promptExecutionCoordinator.appendAiText(id, extra, isGenerating)
@@ -1860,6 +2350,250 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshWelcomeCard(isTextOnly: Boolean) =
         promptExecutionCoordinator.refreshWelcomeCard(isTextOnly)
+
+    private val requestCameraPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) showLiveCamera()
+        else Toast.makeText(this, R.string.live_camera_permission, Toast.LENGTH_SHORT).show()
+    }
+
+    private val requestVoicePermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) showOmniVoice()
+        else Toast.makeText(this, R.string.omni_voice_permission, Toast.LENGTH_SHORT).show()
+    }
+
+    private val requestVideoCallPermissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val request = pendingOmniCall
+        pendingOmniCall = null
+        if (request != null) {
+            val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (micGranted) showOmniVideoCall(request)
+            else Toast.makeText(this, R.string.omni_voice_permission, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val requestOmniCameraPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val result = pendingOmniCameraPermission
+        pendingOmniCameraPermission = null
+        result?.invoke(granted)
+    }
+
+    private val requestHoldToTalkPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (!granted) Toast.makeText(this, R.string.omni_voice_permission, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun requestOrStartOmniVoice() {
+        if (isBusy() || isVideoProcessingActive()) {
+            explainBusy()
+        } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            showOmniVoice()
+        } else {
+            requestVoicePermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun requestOrStartOmniVideoCall(
+        preferFrontCamera: Boolean = false,
+        startWithCameraOn: Boolean = true,
+        shareScreen: Boolean = false,
+    ) {
+        if (isBusy() || isVideoProcessingActive()) {
+            explainBusy()
+            return
+        }
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        if (!isOmniDuplexMode(model) || pendingOmniCall != null || projectionCallRequest != null) return
+        val request = OmniCallRequest(model, preferFrontCamera, startWithCameraOn, shareScreen)
+        val requiredPermissions = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (startWithCameraOn) add(Manifest.permission.CAMERA)
+        }
+        val missing = requiredPermissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) {
+            showOmniVideoCall(request)
+        } else {
+            pendingOmniCall = request
+            requestVideoCallPermissions.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun updateCameraButton(visionAvailable: Boolean) {
+        // Redundant bottom-bar live camera icon stays permanently hidden per UX simplification.
+        btnCamera.visibility = View.GONE
+        btnCamera.isEnabled = false
+        val selected = LlamaEngine.getSelectedModel(applicationContext)
+        val imageMode = selected.isImage || isImageMode()
+        val showOmniVoice = !imageMode && selected.isOmni && !isOmniDuplexMode(selected)
+        btnOmniVoice.visibility = if (showOmniVoice) View.VISIBLE else View.GONE
+        val enableOmniVoice = showOmniVoice && etInput.isEnabled
+        btnOmniVoice.isEnabled = enableOmniVoice
+        btnOmniVoice.alpha = if (enableOmniVoice) 1f else 0.38f
+
+        val showVideoCall = !imageMode && !isOmniDuplexMode(selected) &&
+            (visionAvailable || selected.isOmni) && selected.supportsDuplex
+        btnVideoCall.visibility = if (showVideoCall) View.VISIBLE else View.GONE
+        val enableVideoCall = showVideoCall && etInput.isEnabled
+        btnVideoCall.isEnabled = enableVideoCall
+        btnVideoCall.alpha = if (enableVideoCall) 1f else 0.38f
+    }
+
+    private fun showLiveCamera() {
+        if (isFinishing || isDestroyed || isBusy() || isVideoProcessingActive() || !etInput.isEnabled) return
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        if (!isSelectedModelVisionAvailable(model) || !model.checkActivation(this)) return
+        etInput.clearFocus()
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        liveCameraSheetController.show(
+            videoSupported = model.supportsVideo,
+            duplexVideoCallSupported = model.supportsDuplex,
+        )
+    }
+
+    private var projectionCallRequest: OmniCallRequest? = null
+    private val requestOmniProjection = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val request = projectionCallRequest
+        projectionCallRequest = null
+        val consent = result.data
+        if (request != null && result.resultCode == RESULT_OK && consent != null) {
+            showOmniVideoCall(request, consent)
+        }
+    }
+
+    private fun showOmniVideoCall(request: OmniCallRequest, screenConsent: Intent? = null) {
+        if (isFinishing || isDestroyed || isBusy() || isVideoProcessingActive()) return
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        if (!RuntimeModelCompatibility.sameWeights(request.model, model) || !model.checkActivation(this)) return
+        if (request.shareScreen && screenConsent == null) {
+            if (projectionCallRequest != null) return
+            val projection = getSystemService(android.media.projection.MediaProjectionManager::class.java) ?: return
+            projectionCallRequest = request
+            requestOmniProjection.launch(projection.createScreenCaptureIntent())
+            return
+        }
+        hideComposerKeyboard()
+        val conversation = currentConversationId ?: ConversationStore.newDraftId().also { currentConversationId = it }
+        omniConversationId = conversation
+        omniVideoCallController.show(model, request.preferFrontCamera, request.startWithCameraOn, screenConsent)
+    }
+
+    private fun showOmniVoice(autoStartVideoCall: Boolean = false) {
+        if (isFinishing || isDestroyed || isBusy() || isVideoProcessingActive()) return
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        if (!model.isOmni || !model.checkActivation(this)) return
+        etInput.clearFocus()
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        omniVoiceSheetController.show(model, autoStartVideoCall = autoStartVideoCall)
+    }
+
+    private fun sendVoiceTranscription(transcript: String) {
+        if (isFinishing || isDestroyed || !isActivityResumed) return
+        val existingDraft = etInput.text?.toString().orEmpty()
+        if (existingDraft.isBlank()) {
+            etInput.setText(transcript)
+            handleUserInput()
+        } else {
+            val start = etInput.selectionStart.coerceIn(0, existingDraft.length)
+            val end = etInput.selectionEnd.coerceIn(start, existingDraft.length)
+            etInput.text?.replace(start, end, transcript)
+            etInput.setSelection(start + transcript.length)
+        }
+    }
+
+    private fun appendSpokenReply(transcript: String, reply: String) =
+        appendCallMessages(transcript, reply)
+
+    private fun appendCallMessages(
+        transcript: String,
+        reply: String,
+        callRecap: MeetingMinutesExporter.Session? = null,
+    ) {
+        if (transcript.isBlank() && reply.isBlank()) return
+        scrollAnchorController.resetForNewOutgoingTurn()
+        if (transcript.isNotBlank()) {
+            messages.add(ChatMessage.UserMessage(id = messageIdCounter++, text = transcript))
+        }
+        if (reply.isNotBlank()) {
+            messages.add(ChatMessage.AiMessage(id = messageIdCounter++, text = reply, replyComplete = true, callRecap = callRecap))
+        }
+        // Next text turn replays the saved timeline, including the exchanges handled by Omni.
+        pendingRestore = true
+        chatAdapter.submitList(messages.toList()) { scrollToBottom() }
+        persistCurrentConversation()
+    }
+
+    private fun appendCallTurn(transcript: String, reply: String) {
+        val id = omniConversationId ?: return
+        if (currentConversationId == id && !isDestroyed) {
+            appendSpokenReply(transcript, reply)
+        } else {
+            appendToCallConversation(id, transcript, reply)
+        }
+    }
+
+    private fun appendToCallConversation(
+        id: String,
+        transcript: String,
+        reply: String,
+        recap: MeetingMinutesExporter.Session? = null,
+    ) {
+        val context = applicationContext
+        ConversationStore.writeScope.launch {
+            try {
+                val saved = ConversationStore.load(context, id)
+                var nextId = (saved.maxOfOrNull { it.id } ?: 0L) + 1L
+                if (transcript.isNotBlank()) saved.add(ChatMessage.UserMessage(id = nextId++, text = transcript))
+                if (reply.isNotBlank()) saved.add(ChatMessage.AiMessage(
+                    id = nextId, text = reply, replyComplete = true, callRecap = recap,
+                ))
+                ConversationStore.save(context, id, saved)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not persist the call transcript", e)
+            }
+        }
+    }
+
+    private fun appendCallRecap(summary: String, session: MeetingMinutesExporter.Session) {
+        val id = omniConversationId ?: return
+        val recap = MeetingMinutesExporter.boundedSession(session)
+        if (currentConversationId == id && !isDestroyed) appendCallMessages("", summary, recap)
+        else appendToCallConversation(id, "", summary, recap)
+    }
+
+    private fun runRecapAction(session: MeetingMinutesExporter.Session, organize: Boolean) {
+        val chinese = resources.configuration.locales[0].language == "zh"
+        if (organize) {
+            if (isBusy() || !etInput.isEnabled) {
+                explainBusy()
+                return
+            }
+            val selected = LlamaEngine.getSelectedModel(applicationContext)
+            if (selected.isImage || selected.isTts || selected.isH3Video || !selected.checkActivation(this)) return
+            val prompt = MeetingMinutesExporter.buildLlmMinutesPrompt(session, chinese)
+            if (canReuseLoadedChatModel(selected)) sendPrompt(prompt) else beginModelFlow(prompt)
+        } else {
+            val exported = MeetingMinutesExporter.copyMarkdownToClipboard(
+                this, MeetingMinutesExporter.buildMarkdown(session, chinese),
+            )
+            Toast.makeText(this, if (exported) R.string.image_error_copied else R.string.omni_recap_copy_failed,
+                Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private val getMedia = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -1891,6 +2625,16 @@ class MainActivity : AppCompatActivity() {
         }
         val selected = LlamaEngine.getSelectedModel(applicationContext)
         val rawInput = etInput.text?.toString().orEmpty()
+        if (selected.isH3Video) {
+            // H3 uses its own video+audio generator screen (the imagegen video API).
+            startActivity(
+                Intent(this, H3VideoActivity::class.java)
+                    .putExtra(H3VideoActivity.EXTRA_MODEL_ID, selected.id)
+                    .putExtra(H3VideoActivity.EXTRA_PROMPT, rawInput.trim())
+            )
+            etInput.setText("")
+            return
+        }
         val currentDoc = documentAttachmentCoordinator.attachedDocument
         val imageMode = selected.isImage && isImageMode()
         val defaultDocQuestion = getString(R.string.doc_default_question)
@@ -1926,11 +2670,14 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             is ComposerSendAction.SendImageGeneration -> {
+                if (!selected.checkActivation(this)) return
+                if (!imageToolCoordinator.checkImageActivation()) return
                 clearStagedImage()
                 imageToolCoordinator.beginImageGeneration(action.prompt)
                 return
             }
             is ComposerSendAction.SendStagedImage -> {
+                if (!selected.checkActivation(this)) return
                 val consumed = imageAttachmentCoordinator.consumeForSend() ?: return
                 val effectiveDoc = currentDoc?.refitToContext(
                     LlamaEngine.getContextSize(applicationContext),
@@ -1953,6 +2700,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             is ComposerSendAction.SendTextOrDocument -> {
+                if (!selected.checkActivation(this)) return
                 val effectiveDoc = currentDoc?.refitToContext(
                     LlamaEngine.getContextSize(applicationContext),
                     LlamaEngine.getMaxContextSize(applicationContext)
@@ -2097,8 +2845,8 @@ class MainActivity : AppCompatActivity() {
         // The generate_image toggle changes the system prompt, which is only
         // read when a model is loaded: drop the resident model so the next
         // request picks the new prompt up.
-        if (!isGenerationActive() && isModelReady && loadedModelId != null &&
-            loadedModelId == LlamaEngine.getSelectedModel(applicationContext).id
+        if (!isGenerationActive() && isModelReady &&
+            LlamaEngine.hasLoadedWeights(LlamaEngine.getSelectedModel(applicationContext))
         ) {
             val appliedTool = if (modelSessionCoordinatorDelegate.isInitialized()) {
                 modelSessionCoordinator.lastSystemPromptHadImageTool
@@ -2163,6 +2911,7 @@ class MainActivity : AppCompatActivity() {
                 )
             ) {
                 MainActivityLifecycleGuard.PostModelSwitchAction.CLEAR_CHAT_FOR_NEW_MODEL -> {
+                    resetManualCompactionState(cancelInFlight = true)
                     clearChatUI(retainHistory = true)
                     updateUIForModelType()
                     pendingRestore = currentConversationId != null
@@ -2188,16 +2937,17 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (isDestroyed || isFinishing) return@launch
                     val current = LlamaEngine.getSelectedModel(applicationContext)
-                    if (current.id != selected.id) return@launch
-                    val effectiveVision = if (isModelReady && loadedModelId == current.id && ::engine.isInitialized) {
+                    if (!RuntimeModelCompatibility.sameWeights(current, selected)) return@launch
+                    val effectiveVision = if (isModelReady && LlamaEngine.hasLoadedWeights(current) && ::engine.isInitialized) {
                         engine.isVisionSupported
                     } else {
                         hasDiskVision
                     }
                     tvTitle.setText(if (effectiveVision) R.string.app_title else R.string.app_title_text)
-                    val showImageBtn = effectiveVision && !isImageMode()
+                    val showImageBtn = effectiveVision && !isImageMode() && !isOmniDuplexMode(current)
                     btnImage.visibility = if (showImageBtn) View.VISIBLE else View.GONE
                     btnImage.isEnabled = showImageBtn && etInput.isEnabled
+                    updateCameraButton(showImageBtn)
                     clearStagedImageIfIncompatible(visionAvailable = effectiveVision, imageMode = isImageMode())
                     refreshWelcomeCard(!effectiveVision)
                 }
@@ -2211,6 +2961,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleForegroundThermalUnload() {
         requestGenerationStop()
         cancelActiveImagePrefill()
+        resetManualCompactionState(cancelInFlight = true)
         isModelReady = false
         showLoading(false)
         if (modelSessionCoordinatorDelegate.isInitialized()) {
@@ -2255,6 +3006,7 @@ class MainActivity : AppCompatActivity() {
             pendingRestore = true
         }
         if (!engineReady || defensiveUnloadHappened) {
+            resetManualCompactionState(cancelInFlight = true)
             isModelReady = false
             showLoading(false)
             if (modelSessionCoordinatorDelegate.isInitialized()) {
@@ -2279,6 +3031,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        if (heldVoiceTurn != null) {
+            releaseHeldVoiceTurn(discard = true)
+            refreshSendButtonState()
+        }
         isActivityResumed = false
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.setActivityResumed(false)
@@ -2299,10 +3055,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        omniCallSheet?.dismiss()
+        cancelHeldVoiceSession()
+        if (liveCameraSheetDelegate.isInitialized()) liveCameraSheetController.dismiss()
+        if (omniVoiceSheetDelegate.isInitialized()) omniVoiceSheetController.dismiss()
+        if (omniVideoCallDelegate.isInitialized() && !omniVideoCallController.keepsRunningInBackground) {
+            omniVideoCallController.dismiss()
+        }
         // While Model Manager is visible, the chat job continues on this Activity.
         // Its process-background observer handles leaving the app from that screen.
         if ((application as MiniCPMApplication).isModelManagerVisible) navigatingInternalActivity = true
-        if (!navigatingInternalActivity) requestGenerationStop()
+        if (!navigatingInternalActivity &&
+            (!omniVideoCallDelegate.isInitialized() || !omniVideoCallController.keepsRunningInBackground)
+        ) requestGenerationStop()
         // An image draw is not. It runs for a minute on the native thread and
         // cannot be interrupted; cancelling the job here would report a
         // failure while the GPU is still working. It keeps running and the
@@ -2312,7 +3077,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        omniCallSheet?.dismiss()
+        cancelHeldVoiceSession()
         requestGenerationStop()
+        resetManualCompactionState(cancelInFlight = true)
         if (modelSessionCoordinatorDelegate.isInitialized()) {
             modelSessionCoordinator.onDestroy()
         }
@@ -2326,6 +3094,8 @@ class MainActivity : AppCompatActivity() {
         if (rolePresetSheetControllerDelegate.isInitialized()) {
             rolePresetSheetController.dismiss()
         }
+        if (omniVoiceSheetDelegate.isInitialized()) omniVoiceSheetController.dismiss()
+        if (omniVideoCallDelegate.isInitialized()) omniVideoCallController.dismiss()
         if (agentToolsCoordinatorDelegate.isInitialized()) {
             agentToolsCoordinator.onDestroy()
         }
@@ -2359,7 +3129,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (shouldDestroySharedEngines && ::engine.isInitialized) {
-            engine.destroy()
+            val sharedEngine = engine
+            if (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isActive) {
+                omniVideoCallController.onReleased {
+                    if (activeInstanceCount == 0) sharedEngine.destroy()
+                }
+            } else {
+                sharedEngine.destroy()
+            }
         }
         super.onDestroy()
     }

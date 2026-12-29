@@ -87,6 +87,7 @@ object LocalServerChatClient {
         data class Assistant(
             val content: String? = null,
             val toolCalls: List<ToolCall> = emptyList(),
+            val reasoningContent: String? = null,
         ) : ChatMessage() {
             override val role: String = "assistant"
         }
@@ -121,6 +122,7 @@ object LocalServerChatClient {
         val maxTokens: Int? = null,
         val enableThinking: Boolean? = null,
         val toolsRawJson: String? = null,
+        val toolChoice: String? = null,
         val sampling: SamplingOptions = SamplingOptions(),
         val includeUsage: Boolean = true,
         val mobiProgress: Boolean = true,
@@ -253,6 +255,14 @@ object LocalServerChatClient {
             val parsedTools = MinimalJson.parse(toolsJson)
             require(parsedTools is List<*>) { "toolsRawJson must be a valid JSON array" }
             sb.append(",\"tools\":").append(toolsJson)
+        }
+
+        val toolChoice = request.toolChoice?.trim()
+        if (!toolChoice.isNullOrEmpty()) {
+            require(toolChoice == "none" || toolChoice == "auto" || toolChoice == "required") {
+                "Unsupported toolChoice '$toolChoice' (expected none, auto, or required)"
+            }
+            appendJsonField(sb, "tool_choice", toolChoice)
         }
 
         val thinking = request.enableThinking
@@ -409,8 +419,7 @@ object LocalServerChatClient {
 
     /**
      * Triggers `POST http://127.0.0.1:<port>/v1/internal/vision/prewarm` on the
-     * internal loopback listener so lazy `mmproj` loading + compute warmup run
-     * ahead of Send.
+     * internal loopback listener to load projector weights ahead of Send.
      *
      * Fail-closed on non-loopback [host] or out-of-range [port]; fail-soft on
      * network/HTTP errors (returns `null`). Cooperative cancellation immediately
@@ -840,6 +849,9 @@ object LocalServerChatClient {
                     appendJsonField(sb, "content", msg.content)
                 } else {
                     sb.append(",\"content\":null")
+                }
+                if (!msg.reasoningContent.isNullOrEmpty()) {
+                    appendJsonField(sb, "reasoning_content", msg.reasoningContent)
                 }
                 if (msg.toolCalls.isNotEmpty()) {
                     sb.append(",\"tool_calls\":[")

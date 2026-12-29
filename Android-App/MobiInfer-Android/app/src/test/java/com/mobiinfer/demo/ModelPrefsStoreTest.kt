@@ -87,6 +87,29 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun nonPositiveLegacyValuesMigrateToDefaultsAndPositiveChoicesSurvive() {
+        for (legacy in listOf(0, -1)) {
+            val prefs = FakeSharedPreferences()
+            prefs.data[ModelPrefsStore.KEY_MEMORY_BUDGET_MB] = legacy
+            prefs.data[ModelPrefsStore.KEY_CONTEXT_SIZE] = legacy
+            assertEquals(10200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+            assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
+            assertEquals(10200, prefs.getInt(ModelPrefsStore.KEY_MEMORY_BUDGET_MB, -1))
+            assertEquals(16384, prefs.getInt(ModelPrefsStore.KEY_CONTEXT_SIZE, -1))
+            assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+            assertEquals(10200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+            assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
+            assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+
+            prefs.data[ModelPrefsStore.KEY_MEMORY_BUDGET_MB] = 8600
+            prefs.data[ModelPrefsStore.KEY_CONTEXT_SIZE] = 8192
+            assertEquals(8600, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+            assertEquals(8192, ModelPrefsStore.getContextSize(prefs, 32768))
+            assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        }
+    }
+
+    @Test
     fun legacySharedPreferenceKeyNamesRemainUnchanged() {
         assertEquals("model_prefs", ModelPrefsStore.PREFS_NAME)
         assertEquals("minicpm47_memory_budget_v3_mb", ModelPrefsStore.KEY_MEMORY_BUDGET_MB)
@@ -248,6 +271,13 @@ class ModelPrefsStoreTest {
                 backendProbed = true,
                 activeBackend = RuntimeBackend.GPU_VULKAN,
                 socModel = "SM8650",
+            )
+        )
+        // A failed NPU measurement neither presents nor consumes the device notice.
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh, backendProbed = true, activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "SM8750", temporaryFallback = true,
             )
         )
         // Non-Snapdragon (Dimensity/Exynos/Tensor/etc.) on GPU or CPU shows once.
@@ -604,7 +634,7 @@ class ModelPrefsStoreTest {
     fun imageCfgUsesTheSliderGridAndKeepsModelOverridesSeparate() {
         val prefs = FakeSharedPreferences()
         val global = ModelInfo.AVAILABLE_MODELS.first { it.defaultCfg == null }
-        val model = global.copy(id = "cfg-test", defaultCfg = 4f)
+        val model = ModelInfo.AVAILABLE_MODELS.first { it.isImage && it.defaultCfg == 4f }
         prefs.edit().putFloat(ModelPrefsStore.KEY_IMAGE_CFG, 12f).apply()
         assertEquals(10f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
         assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
@@ -624,7 +654,7 @@ class ModelPrefsStoreTest {
     fun nonFiniteImageCfgFallsBackOnReadAndCannotOverwriteAValidSetting() {
         val prefs = FakeSharedPreferences()
         val global = ModelInfo.AVAILABLE_MODELS.first { it.defaultCfg == null }
-        val model = global.copy(id = "cfg-test", defaultCfg = 4f)
+        val model = ModelInfo.AVAILABLE_MODELS.first { it.isImage && it.defaultCfg == 4f }
         ModelPrefsStore.setImageGenCfg(prefs, model, 2.5f)
         for (bad in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
             ModelPrefsStore.setImageGenCfg(prefs, model, bad)
@@ -988,5 +1018,16 @@ class ModelPrefsStoreTest {
 
         prefs.edit().putString(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, "corrupt").apply()
         assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+    }
+
+    @Test
+    fun temporaryImageBackendLossLeavesToolPreferenceIntact() {
+        val prefs = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.imageToolRequested(prefs))
+        ModelPrefsStore.setImageToolEnabled(prefs, true)
+        assertFalse(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.GPU_VULKAN))
+        assertFalse(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.CPU))
+        assertTrue(ModelPrefsStore.imageToolRequested(prefs))
+        assertTrue(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.NPU_HEXAGON))
     }
 }

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_voice_preset_row">Voice preset</string>
+    <string name="omni_voice_preset_picker_title">Choose a voice preset</string>
+    <string name="omni_voice_preset_unavailable">No voice presets are installed.</string>
+    <string name="omni_voice_preset_default">Default Natural</string>
+    <string name="omni_voice_preset_zh">Natural Chinese</string>
+    <string name="omni_voice_preset_en">Natural English</string>
+    <string name="omni_voice_preset_male">Calm Male</string>
+    <string name="omni_voice_preset_female">Natural Female</string>
+    <string name="omni_voice_preset_warm">Warm Assistant</string>
+    <string name="omni_voice_preset_assistant">Assistant</string>
+    <string name="omni_meeting_minutes_title">Live Call Minutes</string>
+    <string name="omni_meeting_minutes_organize">Create meeting minutes</string>
+    <string name="omni_meeting_minutes_copy_markdown">Copy Markdown</string>
+</resources>

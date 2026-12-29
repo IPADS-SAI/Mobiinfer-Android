@@ -155,6 +155,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-grammar-parser.cpp)
     llama_build_and_test(test-grammar-integration.cpp)
     llama_build_and_test(test-llama-grammar.cpp)
+    llama_build_and_test(test-grammar-lazy-guard.cpp)
+    target_link_libraries(test-grammar-lazy-guard PRIVATE llama)
     llama_build_and_test(test-chat.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
@@ -306,6 +308,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-draft-batch-chunking.cpp)
     set_tests_properties(test-spec-draft-batch-chunking PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-sampling-248k-fast.cpp)
+    llama_build_and_test(test-dflash-fused-inject-denoise.cpp)
+    target_include_directories(test-dflash-fused-inject-denoise PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    set_tests_properties(test-dflash-fused-inject-denoise PROPERTIES TIMEOUT 30)
     llama_build_and_test(test-greedy-argmax-gating.cpp)
     target_include_directories(test-greedy-argmax-gating PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
@@ -446,6 +452,9 @@ set(LLAMA_TEST_NAME test-clip-graph-cache)
 llama_build_and_test(test-clip-graph-cache.cpp)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
+
+llama_build_and_test(test-mtmd-bounds.cpp)
+target_link_libraries(test-mtmd-bounds PRIVATE mtmd)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
@@ -1024,11 +1033,18 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     target_compile_features(test-server-e2e-smoke PRIVATE cxx_std_17)
     target_compile_definitions(test-server-e2e-smoke PRIVATE LLAMA_HTTP_NO_UI)
     target_include_directories(test-server-e2e-smoke PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
         ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
         ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
     target_link_libraries(test-server-e2e-smoke PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
     llama_test(test-server-e2e-smoke)
     set_tests_properties(test-server-e2e-smoke PROPERTIES TIMEOUT 30)
+    # CI passes sanitizer flags directly. Reserve three CTest slots under ASan
+    # so at most one other test competes with the loopback server on four-way CI.
+    if (LLAMA_SANITIZE_ADDRESS OR GGML_SANITIZE_ADDRESS OR
+            CMAKE_CXX_FLAGS MATCHES "(^|[ \t])-fsanitize=([^, \t]+,)*address(,|[ \t]|$)")
+        set_tests_properties(test-server-e2e-smoke PROPERTIES PROCESSORS 3)
+    endif()
 
     add_executable(test-dspine-multiseq
         test-dspine-multiseq.cpp
@@ -1280,6 +1296,7 @@ set(MOBI_L0_CTESTS
     test-chat
     test-chunk-pager-rebalance
     test-context-runtime-config
+    test-dflash-fused-inject-denoise
     test-dflash-swa-sink
     test-dspark-shortlist
     test-dspine-attn-rot
@@ -1290,6 +1307,7 @@ set(MOBI_L0_CTESTS
     test-dspine-multiseq
     test-gdn-deferred-commit
     test-gdn-ring-fp16snap
+    test-grammar-lazy-guard
     test-hexagon-config
     test-hexagon-cpy-q8
     test-hexagon-mm-dispatch
@@ -1366,6 +1384,7 @@ set(MOBI_L0_CTESTS
     test-moe-unmap-state
     test-moe-wt3-opt
     test-mtmd-image-preproc
+    test-mtmd-bounds
     test-clip-graph-cache
     test-opbuf-mask
     test-paged-kv-cache
@@ -1383,6 +1402,7 @@ set(MOBI_L0_CTESTS
     test-residual-proj
     test-sampling
     test-sampling-248k-fast
+    test-turboquant
     test-greedy-argmax-gating
     test-sched-graph-cache
     test-server-android-config
@@ -1404,7 +1424,6 @@ set(MOBI_L0_CTESTS
     test-spec-draft-batch-chunking
     test-spec-io-adaptive
     test-spec-runtime-config
-    test-turboquant
     test-vulkan-pipeline
     test-vulkan-uma
     test-vulkan-uma-async

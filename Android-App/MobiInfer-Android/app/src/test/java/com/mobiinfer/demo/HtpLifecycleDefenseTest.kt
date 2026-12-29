@@ -73,6 +73,7 @@ class HtpLifecycleDefenseTest {
         val localeRestartGraceMs: Long = HtpLifecycleDefenseController.DEFAULT_LOCALE_RESTART_GRACE_MS,
         initialLoaded: Boolean = true,
         val autoCompleteAsyncUnload: Boolean = true,
+        thermalUnloadEnabled: Boolean = HtpLifecycleDefenseController.DEFAULT_THERMAL_UNLOAD_ENABLED,
     ) {
         val scheduler = FakeScheduler()
         var localApiActive = false
@@ -82,9 +83,11 @@ class HtpLifecycleDefenseTest {
         var guardServiceStartResult = true
         var onGuardStartSideEffect: (() -> Unit)? = null
 
+        val warnings = mutableListOf<String>()
         val cancelCalls = mutableListOf<Unit>()
         val asyncUnloads = mutableListOf<HtpLifecycleDefenseController.UnloadReason>()
         val dispatchedTokens = mutableListOf<Pair<HtpLifecycleDefenseController.UnloadReason, Long>>()
+        var onBoundedTeardown: (() -> Unit)? = null
         val boundedTeardowns = mutableListOf<HtpLifecycleDefenseController.UnloadReason>()
         val foregroundThermalNotices = mutableListOf<HtpLifecycleDefenseController.UnloadReason>()
         var guardStartCount = 0
@@ -101,7 +104,9 @@ class HtpLifecycleDefenseTest {
                 isLocalApiServiceActive = { localApiActive },
                 isImageApiServiceActive = { imageApiActive },
                 isImageGenerationActive = { imageGenActive },
-                isEngineLoaded = { engineLoaded },
+                isNonOmniEngineLoaded = { engineLoaded },
+                thermalUnloadEnabled = thermalUnloadEnabled,
+                warnThermal = { warnings += it },
                 cancelActiveGeneration = { cancelCalls += Unit },
                 unloadAsync = { reason, token ->
                     dispatchedTokens += reason to token
@@ -116,6 +121,7 @@ class HtpLifecycleDefenseTest {
                 },
                 tearDownBounded = { reason ->
                     boundedTeardowns += reason
+                    onBoundedTeardown?.invoke()
                     engineLoaded = false
                 },
                 startGuardService = {
@@ -131,6 +137,101 @@ class HtpLifecycleDefenseTest {
                 },
             )
         }
+    }
+
+    @Test
+    fun coldOmniStartsGuardAndKeepsItArmedInBackground() {
+        val h = Harness(initialLoaded = false)
+        h.controller.onActivityStarted()
+        assertEquals(0, h.guardStartCount)
+
+        h.controller.registerOmniSession {}
+        assertTrue(h.controller.isOmniSessionActive())
+        assertEquals(1, h.guardStartCount)
+        assertTrue(h.controller.isGuardServiceActive)
+
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+        h.scheduler.advanceBy(h.idleTimeoutMs)
+        assertTrue(h.controller.isGuardServiceActive)
+        assertTrue(h.asyncUnloads.isEmpty())
+
+        h.controller.unregisterOmniSession()
+        assertFalse(h.controller.isOmniSessionActive())
+        assertEquals(1, h.guardStopCount)
+    }
+
+    @Test
+    fun taskRemovalCompletesOmniTeardownBeforeLlama() {
+        val h = Harness()
+        val order = mutableListOf<String>()
+        h.controller.registerOmniSession {
+            order += "omni"
+            h.scheduler.nowMs += 1_500L
+            h.controller.unregisterOmniSession()
+            assertTrue(h.controller.isOmniSessionActive())
+        }
+        h.onBoundedTeardown = {
+            val result = h.controller.performBoundedTaskRemovedTeardown(
+                tearDownLlama = { timeoutMs ->
+                    assertEquals(2_250L, timeoutMs)
+                    h.scheduler.nowMs += timeoutMs
+                    order += "llama"
+                    true
+                },
+                tearDownImage = { timeoutMs ->
+                    assertEquals(250L, timeoutMs)
+                    order += "image"
+                    true
+                },
+            )
+            assertTrue(result.omniOk && result.llamaOk && result.imageOk)
+        }
+
+        assertTrue(h.controller.onTaskRemoved())
+        assertEquals(listOf("omni", "llama", "image"), order)
+        assertFalse(h.controller.isOmniSessionActive())
+    }
+
+    @Test
+    fun timedOutOmniHookKeepsBorrowedModelAliveAndIsOnlyStartedOnce() {
+        val h = Harness()
+        val releaseOmni = CountDownLatch(1)
+        val hookCalls = AtomicInteger()
+        h.controller.registerOmniSession {
+            hookCalls.incrementAndGet()
+            check(releaseOmni.await(5, TimeUnit.SECONDS))
+        }
+
+        try {
+            assertFalse(h.controller.awaitOmniTeardownBounded(1L))
+            val result = h.controller.performBoundedTaskRemovedTeardown(
+                tearDownLlama = { error("Omni is still borrowing the model") },
+                tearDownImage = { true },
+            )
+            assertFalse(result.omniOk)
+            assertFalse(result.llamaOk)
+            assertTrue(result.imageOk)
+            assertTrue(h.controller.isOmniSessionActive())
+        } finally {
+            releaseOmni.countDown()
+        }
+        assertTrue(h.controller.awaitOmniTeardownBounded(1_000L))
+        assertEquals(1, hookCalls.get())
+    }
+
+    @Test
+    fun failedOmniHookKeepsBorrowedModelAlive() {
+        val h = Harness()
+        h.controller.registerOmniSession { error("Omni teardown failed") }
+
+        val result = h.controller.performBoundedTaskRemovedTeardown(
+            tearDownLlama = { error("Omni may still be borrowing the model") },
+            tearDownImage = { true },
+        )
+        assertFalse(result.omniOk)
+        assertFalse(result.llamaOk)
+        assertTrue(result.imageOk)
+        assertTrue(h.controller.isOmniSessionActive())
     }
 
     @Test
@@ -427,7 +528,7 @@ class HtpLifecycleDefenseTest {
 
     @Test
     fun overlappingOnEngineLoadedDoesNotClearInFlightThermalCriticalUnloadOrNotice() {
-        val h = Harness(autoCompleteAsyncUnload = false)
+        val h = Harness(thermalUnloadEnabled = true, autoCompleteAsyncUnload = false)
         h.controller.onActivityStarted()
         assertEquals(1, h.guardStartCount)
 
@@ -474,8 +575,33 @@ class HtpLifecycleDefenseTest {
     }
 
     @Test
-    fun thermalCriticalAndEmergencyCancelAndUnloadOnceWhileModerateAndSevereDoNotUnload() {
+    fun defaultThermalPolicyOnlyWarnsWithoutChangingForegroundOrBackgroundState() {
         val h = Harness()
+        h.controller.onActivityStarted()
+        for (status in listOf(0, 1, 2, 3, 4, 5, 6, 0, 4)) {
+            assertFalse(h.controller.onThermalStatusChanged(status))
+        }
+        assertEquals(4, h.warnings.size)
+        assertTrue(h.controller.isGuardServiceActive)
+        assertEquals(0, h.guardStopCount)
+
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+        assertFalse(h.controller.onThermalStatusChanged(5))
+        assertEquals(5, h.warnings.size)
+        assertTrue(h.warnings.last().contains("status=5"))
+        assertTrue(h.controller.hasPendingIdleTimer)
+        assertTrue(h.engineLoaded)
+        assertTrue(h.cancelCalls.isEmpty())
+        assertTrue(h.dispatchedTokens.isEmpty())
+        assertTrue(h.boundedTeardowns.isEmpty())
+        assertTrue(h.foregroundThermalNotices.isEmpty())
+        assertFalse(h.controller.consumePendingThermalNotice())
+        assertNull(h.controller.consumePendingReturnState())
+    }
+
+    @Test
+    fun thermalCriticalAndEmergencyCancelAndUnloadOnceWhileModerateAndSevereDoNotUnload() {
+        val h = Harness(thermalUnloadEnabled = true)
         h.controller.onActivityStarted()
 
         // NONE / LIGHT / MODERATE / SEVERE must NOT trigger pre-emptive unload.
@@ -533,7 +659,7 @@ class HtpLifecycleDefenseTest {
 
     @Test
     fun thermalCriticalWhenNoEngineLoadedDoesNotEmitBogusNoticeOrLatch() {
-        val h = Harness(initialLoaded = false)
+        val h = Harness(thermalUnloadEnabled = true, initialLoaded = false)
         h.controller.onActivityStarted()
 
         assertFalse(h.controller.onThermalStatusChanged(HtpLifecycleDefenseController.THERMAL_STATUS_CRITICAL))

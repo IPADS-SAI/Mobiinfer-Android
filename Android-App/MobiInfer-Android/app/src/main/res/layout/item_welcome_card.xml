@@ -48,6 +48,7 @@
         android:layout_marginHorizontal="16dp" />
 
     <LinearLayout
+        android:id="@+id/layout_welcome_suggestions"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
@@ -83,6 +84,56 @@
             app:icon="@drawable/ic_image"
             app:iconGravity="textStart"
             app:iconSize="18dp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/layout_welcome_duplex_cta"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:layout_marginTop="24dp"
+        android:gravity="center"
+        android:visibility="gone">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_welcome_video_call"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginEnd="6dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/welcome_duplex_video_cta"
+            android:textSize="12sp"
+            android:maxLines="1"
+            android:ellipsize="end"
+            app:cornerRadius="20dp"
+            app:strokeColor="?attr/colorOutline"
+            app:icon="@drawable/ic_videocam"
+            app:iconGravity="textStart"
+            app:iconPadding="4dp"
+            app:iconSize="16dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_welcome_voice_call"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="6dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/welcome_duplex_voice_cta"
+            android:textSize="12sp"
+            android:maxLines="1"
+            android:ellipsize="end"
+            app:cornerRadius="20dp"
+            app:strokeColor="?attr/colorOutline"
+            app:icon="@drawable/ic_mic"
+            app:iconGravity="textStart"
+            app:iconPadding="4dp"
+            app:iconSize="16dp" />
     </LinearLayout>
 
 </LinearLayout>

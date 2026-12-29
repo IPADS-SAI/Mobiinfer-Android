@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_service_label">MobiInfer Screen Assistance</string>
+    <string name="a11y_service_description">Lets MiniCPM-o 5.5 read screen text provided by Android for on-device assistance. Password fields are skipped when reading text. Touch control requires separate consent.</string>
+    <string name="a11y_guide_title">Set up screen assistance</string>
+    <string name="a11y_guide_intro">MiniCPM-o 5.5 reads text that apps expose through Android accessibility directly, without OCR recognition errors. Once the model is installed, you can use screen assistance offline.</string>
+    <string name="a11y_guide_privacy">Screen assistance is off by default. Reading and analysis stay on your phone, with NPU acceleration where supported. Text reading skips password fields. You can turn the feature off at any time. Touch control has its own switch and is off by default.</string>
+    <string name="a11y_guide_screenshot">If you request a screenshot, it may include any sensitive information visible on your screen.</string>
+    <string name="a11y_guide_steps">1. Tap “Open accessibility settings” below.\n2. Under “Downloaded apps” or “Installed services,” find MobiInfer.\n3. Turn on “MobiInfer Screen Assistance” and return to the app.\n\nThe in-app screen assistance switch must also be on.</string>
+    <string name="a11y_guide_open_settings">Open accessibility settings</string>
+    <string name="a11y_guide_cancel">Not now</string>
+    <string name="a11y_guide_settings_unavailable">Open Accessibility manually in Android Settings.</string>
+</resources>

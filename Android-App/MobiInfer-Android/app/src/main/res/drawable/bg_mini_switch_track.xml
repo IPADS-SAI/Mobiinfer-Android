@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
     android:shape="rectangle">
-    <solid android:color="@color/settings_mini_switch_track_off" />
+    <solid android:color="@color/model_card_border" />
     <corners android:radius="10dp" />
 </shape>

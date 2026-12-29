@@ -400,10 +400,7 @@ size_t llama_context::sync_live_kv_offload_state() {
 
 bool llama_context::is_tier3_moe_shrunk() const {
     if (moe_slots) {
-        const size_t full   = moe_slots->pressure_full_bytes();
-        const size_t mapped = moe_slots->chunk_paging_mapped_bytes();
-        const size_t cur    = mapped > 0 ? mapped : moe_slots->decode_window_bytes();
-        return full > 0 && cur < full;
+        return moe_slots->pressure_shrunk();
     }
     std::function<bool()> fn;
     {

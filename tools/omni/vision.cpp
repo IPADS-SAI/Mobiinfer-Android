@@ -215,6 +215,32 @@ struct vision_ctx {
     // CoreML / ANE model path
     std::string coreml_model_path;
 
+    // Optional shared mutex serializing accelerator ops when sharing HTP0 with ctx_llama
+    std::mutex * compute_mtx = nullptr;
+
+    // Auto-probed Flash Attention support on active backend (e.g. Hexagon HTP0 / Vulkan0)
+    bool use_flash_attn = false;
+
+    // Reusable allocated compute graph keeping ggml_cgraph::uid stable across equal-sized video frames
+    // so backend compiled-graph caches (e.g. Hexagon HTP opbatch cache) hit on every frame.
+    struct cached_graph_state {
+        ggml_cgraph * gf = nullptr;
+        int nx = 0;
+        int ny = 0;
+        int batch_size = 0;
+        bool use_flash_attn = false;
+        bool valid = false;
+
+        void invalidate() {
+            gf = nullptr;
+            nx = 0;
+            ny = 0;
+            batch_size = 0;
+            use_flash_attn = false;
+            valid = false;
+        }
+    } graph_cache;
+
     ggml_backend_sched_ptr sched;
 
     // for debugging
@@ -223,21 +249,80 @@ struct vision_ctx {
 
     vision_ctx(vision_context_params & ctx_params) {
         debug_graph = std::getenv("Omni_DEBUG_GRAPH") != nullptr;
+        compute_mtx = ctx_params.compute_mtx;
+        const bool allow_htp = ctx_params.allow_htp_shared && (compute_mtx != nullptr);
+        if (ctx_params.allow_htp_shared && compute_mtx == nullptr) {
+            LOG_WRN("%s: allow_htp_shared requested without compute_mtx; keeping HTP isolated\n", __func__);
+        }
+
         backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (!backend_cpu) {
             throw std::runtime_error("failed to initialize CPU backend");
         }
         if (ctx_params.use_gpu) {
             auto backend_name = std::getenv("Omni_BACKEND_DEVICE");
-            if (backend_name != nullptr) {
-                backend = ggml_backend_init_by_name(backend_name, nullptr);
+            if (backend_name != nullptr && backend_name[0] != '\0') {
+                ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name);
+                const char * dev_name = dev ? ggml_backend_dev_name(dev) : nullptr;
+                if (dev_name && std::strncmp(dev_name, "HTP", 3) == 0 && !allow_htp) {
+                    LOG_WRN("%s: refusing Hexagon device %s for encoder isolation\n", __func__, dev_name);
+                } else if (dev) {
+                    std::unique_lock<std::mutex> lk;
+                    if (compute_mtx != nullptr && dev_name && std::strncmp(dev_name, "HTP", 3) == 0) {
+                        lk = std::unique_lock<std::mutex>(*compute_mtx);
+                    }
+                    backend = ggml_backend_dev_init(dev, nullptr);
+                }
                 if (!backend) {
                     LOG_WRN("%s: Warning: Failed to initialize \"%s\" backend, falling back to default GPU backend\n", __func__, backend_name);
                 }
             }
+            if (!backend && allow_htp) {
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                    if (!dev) {
+                        continue;
+                    }
+                    const char * dev_name = ggml_backend_dev_name(dev);
+                    if (dev_name != nullptr && std::strncmp(dev_name, "HTP", 3) == 0) {
+                        std::lock_guard<std::mutex> lk(*compute_mtx);
+                        ggml_backend_t b = ggml_backend_dev_init(dev, nullptr);
+                        if (b) {
+                            LOG_INF("%s: sharing %s for vision backend (serialized via shared compute_mtx)\n",
+                                    __func__, dev_name);
+                            backend = b;
+                            break;
+                        }
+                    }
+                }
+            }
             if (!backend) {
-                backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
-                backend = backend ? backend : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
+                // Enumerate devices explicitly and skip Qualcomm Hexagon HTP* devices
+                // (which report GGML_BACKEND_DEVICE_TYPE_GPU) so vision does not collide
+                // with the LLM's HTP0 session on Snapdragon Android; falls back to Vulkan or CPU.
+                auto init_non_htp_by_type = [](enum ggml_backend_dev_type target_type) -> ggml_backend_t {
+                    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                        if (!dev || ggml_backend_dev_type(dev) != target_type) {
+                            continue;
+                        }
+                        const char * dev_name = ggml_backend_dev_name(dev);
+                        if (dev_name != nullptr && std::strncmp(dev_name, "HTP", 3) == 0) {
+                            LOG_INF("%s: skipping %s for vision backend (avoiding HTP collision with LLM)\n",
+                                    __func__, dev_name);
+                            continue;
+                        }
+                        ggml_backend_t b = ggml_backend_dev_init(dev, nullptr);
+                        if (b) {
+                            return b;
+                        }
+                    }
+                    return nullptr;
+                };
+                backend = init_non_htp_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                if (!backend) {
+                    backend = init_non_htp_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+                }
             }
         }
 
@@ -259,6 +344,13 @@ struct vision_ctx {
     }
 
     ~vision_ctx() {
+        std::unique_lock<std::mutex> lk;
+        if (compute_mtx != nullptr) {
+            lk = std::unique_lock<std::mutex>(*compute_mtx);
+        }
+        graph_cache.invalidate();
+        sched.reset();
+        buf.reset();
         ggml_backend_free(backend);
         if (backend != backend_cpu) {
             ggml_backend_free(backend_cpu);
@@ -271,8 +363,8 @@ struct vision_ctx {
     }
 };
 
-static bool is_minicpm_o_4_6(const vision_model & model) {
-    return model.model_type == MiniCPM_o_4_6;
+static bool is_minicpm_o_merger_vision(const vision_model & model) {
+    return model.model_type == MiniCPM_o_4_6 || model.model_type == MiniCPM_o_5;
 }
 
 struct vision_graph {
@@ -414,23 +506,24 @@ struct vision_graph {
         return gf;
     }
 
-    // ViT graph for MiniCPM-o 4.6: SigLIP-style ViT with an inserted window-attention
-    // merger (2x2 spatial downsample) at hparams.insert_layer_id, followed by the
-    // remaining ViT layers on the downsampled tokens and a final 2x2 downsample
-    // merger that projects into the LLM embedding space.
-    // Structure originally introduced in MiniCPM-V 4.6 (PROJECTOR_TYPE_MINICPMV4_6
-    // in upstream llama.cpp / tools/mtmd); reused here for MiniCPM-o 4.6.
-    ggml_cgraph * build_minicpm_o_4_6() {
-        GGML_ASSERT(n_patches_x % 4 == 0 && n_patches_y % 4 == 0);
-        const int insert_lid = hparams.insert_layer_id;
-        GGML_ASSERT(insert_lid >= 0 && insert_lid < n_layer);
-        const int n_pos      = n_patches;
-        const int half_h     = n_patches_y / 2;
-        const int half_w     = n_patches_x / 2;
-        const int n_ds       = half_h * half_w;
-        const int qh         = half_h / 2;
-        const int qw         = half_w / 2;
-        const int n_ds2      = qh * qw;
+    // ViT graph for MiniCPM-o 4.6 / MiniCPM-o 5.5 (minicpmv4_6 / minicpmv4_7):
+    // - 16x mode (proj_scale_factor == 4): SigLIP ViT layers 0..insert_layer_id ->
+    //   inserted 2x2 window-attention merger -> remaining ViT layers -> post_ln ->
+    //   final 2x2 downsample MLP (GELU_ERF). Output grid = (H_p / 4, W_p / 4).
+    // - 4x mode (proj_scale_factor == 2): all ViT layers at full resolution ->
+    //   post_ln -> final 2x2 downsample MLP (GELU_ERF). Output grid = (H_p / 2, W_p / 2).
+    // Matches clip_graph_minicpmv4_7::build in tools/mtmd/models/minicpmv.cpp.
+    ggml_cgraph * build_minicpm_o_4_7() {
+        const int scale_factor = hparams.proj_scale_factor > 0 ? hparams.proj_scale_factor : 4;
+        const bool is_4x       = (scale_factor == 2);
+        GGML_ASSERT(scale_factor == 2 || scale_factor == 4);
+        GGML_ASSERT(n_patches_x % scale_factor == 0 && n_patches_y % scale_factor == 0);
+
+        const int n_pos  = n_patches;
+        const int half_h = n_patches_y / 2;
+        const int half_w = n_patches_x / 2;
+        const int n_ds   = half_h * half_w;
+        const int n_out  = is_4x ? n_ds : (half_h / 2) * (half_w / 2);
 
         auto add_i32_input = [&](const char * name, int n) {
             ggml_tensor * t = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n);
@@ -443,28 +536,36 @@ struct vision_graph {
         ggml_tensor * positions = add_i32_input("positions", n_pos);
         ggml_tensor * learned_pos_embd = ggml_get_rows(ctx0, model.position_embeddings, positions);
 
-        // ViT merger window reorder indices + block-diagonal mask
-        // (mask layout follows qwen2vl: -inf except for 4x4 blocks on the diagonal,
-        // so each window-major group of 4 tokens only attends to itself)
-        // TODO: when vision graph gains flash-attn support, cast mask to F16 here
-        //       (see llama.cpp tools/mtmd/models/minicpmv.cpp::clip_graph_minicpmv4_6::build)
-        ggml_tensor * vit_merger_window_idx     = add_i32_input("vit_merger_window_idx", n_pos);
-        ggml_tensor * vit_merger_inv_window_idx = add_i32_input("vit_merger_inv_window_idx", n_pos);
-        ggml_tensor * vit_merger_window_mask    = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pos, n_pos);
-        ggml_set_name(vit_merger_window_mask, "vit_merger_window_mask");
-        ggml_set_input(vit_merger_window_mask);
+        ggml_tensor * vit_merger_window_idx     = nullptr;
+        ggml_tensor * vit_merger_inv_window_idx = nullptr;
+        ggml_tensor * vit_merger_window_mask    = nullptr;
+        ggml_tensor * vit_merger_ds_idx_0       = nullptr;
+        ggml_tensor * vit_merger_ds_idx_1       = nullptr;
+        ggml_tensor * vit_merger_ds_idx_2       = nullptr;
+        ggml_tensor * vit_merger_ds_idx_3       = nullptr;
 
-        // ViT merger 2x2 downsample gather indices
-        ggml_tensor * vit_merger_ds_idx_0 = add_i32_input("vit_merger_ds_idx_0", n_ds);
-        ggml_tensor * vit_merger_ds_idx_1 = add_i32_input("vit_merger_ds_idx_1", n_ds);
-        ggml_tensor * vit_merger_ds_idx_2 = add_i32_input("vit_merger_ds_idx_2", n_ds);
-        ggml_tensor * vit_merger_ds_idx_3 = add_i32_input("vit_merger_ds_idx_3", n_ds);
+        if (!is_4x) {
+            // ViT merger window reorder indices + block-diagonal mask
+            // (mask layout follows qwen2vl: -inf except for 4x4 blocks on the diagonal,
+            // so each window-major group of 4 tokens only attends to itself)
+            vit_merger_window_idx     = add_i32_input("vit_merger_window_idx", n_pos);
+            vit_merger_inv_window_idx = add_i32_input("vit_merger_inv_window_idx", n_pos);
+            vit_merger_window_mask    = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pos, n_pos);
+            ggml_set_name(vit_merger_window_mask, "vit_merger_window_mask");
+            ggml_set_input(vit_merger_window_mask);
+
+            // ViT merger 2x2 downsample gather indices
+            vit_merger_ds_idx_0 = add_i32_input("vit_merger_ds_idx_0", n_ds);
+            vit_merger_ds_idx_1 = add_i32_input("vit_merger_ds_idx_1", n_ds);
+            vit_merger_ds_idx_2 = add_i32_input("vit_merger_ds_idx_2", n_ds);
+            vit_merger_ds_idx_3 = add_i32_input("vit_merger_ds_idx_3", n_ds);
+        }
 
         // final merger 2x2 downsample gather indices
-        ggml_tensor * merger_ds_idx_0 = add_i32_input("merger_ds_idx_0", n_ds2);
-        ggml_tensor * merger_ds_idx_1 = add_i32_input("merger_ds_idx_1", n_ds2);
-        ggml_tensor * merger_ds_idx_2 = add_i32_input("merger_ds_idx_2", n_ds2);
-        ggml_tensor * merger_ds_idx_3 = add_i32_input("merger_ds_idx_3", n_ds2);
+        ggml_tensor * merger_ds_idx_0 = add_i32_input("merger_ds_idx_0", n_out);
+        ggml_tensor * merger_ds_idx_1 = add_i32_input("merger_ds_idx_1", n_out);
+        ggml_tensor * merger_ds_idx_2 = add_i32_input("merger_ds_idx_2", n_out);
+        ggml_tensor * merger_ds_idx_3 = add_i32_input("merger_ds_idx_3", n_out);
 
         // patch embedding + positional embedding
         ggml_tensor * inp = build_inp();
@@ -477,150 +578,10 @@ struct vision_graph {
             cb(inpL, "pre_ln", -1);
         }
 
-        // ViT layers 0..insert_layer_id (inclusive)
-        // Mirrors the separate-qkv path of build_vit() so the two manually
-        // unrolled segments around the ViT merger read like build_vit() expansions.
-        for (int il = 0; il <= insert_lid; il++) {
-            auto & layer = model.layers[il];
-            ggml_tensor * cur = inpL;
-
-            cur = build_norm(cur, layer.ln_1_w, layer.ln_1_b, NORM_TYPE_NORMAL, eps, il);
-            cb(cur, "layer_inp_normed", il);
-
-            {
-                ggml_tensor * Qcur = ggml_mul_mat(ctx0, layer.q_w, cur);
-                if (layer.q_b) {
-                    Qcur = ggml_add(ctx0, Qcur, layer.q_b);
-                }
-                ggml_tensor * Kcur = ggml_mul_mat(ctx0, layer.k_w, cur);
-                if (layer.k_b) {
-                    Kcur = ggml_add(ctx0, Kcur, layer.k_b);
-                }
-                ggml_tensor * Vcur = ggml_mul_mat(ctx0, layer.v_w, cur);
-                if (layer.v_b) {
-                    Vcur = ggml_add(ctx0, Vcur, layer.v_b);
-                }
-
-                Qcur = ggml_reshape_3d(ctx0, Qcur, d_head, n_head, n_pos);
-                Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, n_head, n_pos);
-                Vcur = ggml_reshape_3d(ctx0, Vcur, d_head, n_head, n_pos);
-                cb(Qcur, "Qcur", il);
-                cb(Kcur, "Kcur", il);
-                cb(Vcur, "Vcur", il);
-
-                cur = build_attn(layer.o_w, layer.o_b, Qcur, Kcur, Vcur, nullptr, kq_scale, il);
-                cb(cur, "attn_out", il);
-            }
-
-            if (layer.ls_1_w) {
-                cur = ggml_mul(ctx0, cur, layer.ls_1_w);
-                cb(cur, "attn_out_scaled", il);
-            }
-            cur = ggml_add(ctx0, cur, inpL);
-            inpL = cur;
-            cb(cur, "ffn_inp", il);
-
-            cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, eps, il);
-            cb(cur, "ffn_inp_normed", il);
-
-            cur = build_ffn(cur, layer.ff_up_w, layer.ff_up_b, layer.ff_gate_w, layer.ff_gate_b,
-                            layer.ff_down_w, layer.ff_down_b, hparams.ffn_op, il);
-            cb(cur, "ffn_out", il);
-
-            if (layer.ls_2_w) {
-                cur = ggml_mul(ctx0, cur, layer.ls_2_w);
-                cb(cur, "ffn_out_scaled", il);
-            }
-            cur = ggml_add(ctx0, inpL, cur);
-            cb(cur, "layer_out", il);
-
-            inpL = cur;
-        }
-
-        // ViT merger: window self-attention
-        // Tokens are reordered to window-major (4 tokens per window are contiguous),
-        // and a block-diagonal mask restricts attention to within each window. This
-        // mirrors the qwen2vl windowed-attention pattern so build_attn() can pick the
-        // flash-attention path when available.
-        {
-            ggml_tensor * residual = inpL;
-            ggml_tensor * cur = build_norm(inpL,
-                model.vit_merger_ln1_w, model.vit_merger_ln1_b,
-                NORM_TYPE_NORMAL, eps, -1);
-            cb(cur, "vit_merger_attn_inp_normed", -1);
-
-            cur = ggml_get_rows(ctx0, cur, vit_merger_window_idx);
-            cb(cur, "vit_merger_window_reorder", -1);
-
-            ggml_tensor * Qcur = ggml_mul_mat(ctx0, model.vit_merger_attn_q_w, cur);
-            if (model.vit_merger_attn_q_b) {
-                Qcur = ggml_add(ctx0, Qcur, model.vit_merger_attn_q_b);
-            }
-            ggml_tensor * Kcur = ggml_mul_mat(ctx0, model.vit_merger_attn_k_w, cur);
-            if (model.vit_merger_attn_k_b) {
-                Kcur = ggml_add(ctx0, Kcur, model.vit_merger_attn_k_b);
-            }
-            ggml_tensor * Vcur = ggml_mul_mat(ctx0, model.vit_merger_attn_v_w, cur);
-            if (model.vit_merger_attn_v_b) {
-                Vcur = ggml_add(ctx0, Vcur, model.vit_merger_attn_v_b);
-            }
-
-            Qcur = ggml_reshape_3d(ctx0, Qcur, d_head, n_head, n_pos);
-            Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, n_head, n_pos);
-            Vcur = ggml_reshape_3d(ctx0, Vcur, d_head, n_head, n_pos);
-            cb(Qcur, "vit_merger_Qcur", -1);
-            cb(Kcur, "vit_merger_Kcur", -1);
-            cb(Vcur, "vit_merger_Vcur", -1);
-
-            cur = build_attn(model.vit_merger_attn_o_w, model.vit_merger_attn_o_b,
-                             Qcur, Kcur, Vcur, vit_merger_window_mask, kq_scale, -1);
-            cb(cur, "vit_merger_attn_out", -1);
-
-            cur = ggml_get_rows(ctx0, cur, vit_merger_inv_window_idx);
-            inpL = ggml_add(ctx0, cur, residual);
-            cb(inpL, "vit_merger_attn_residual", -1);
-        }
-
-        // ViT merger: 2x2 spatial downsample + MLP (4 tokens -> 1)
-        {
-            ggml_tensor * p0 = ggml_get_rows(ctx0, inpL, vit_merger_ds_idx_0);
-            ggml_tensor * p1 = ggml_get_rows(ctx0, inpL, vit_merger_ds_idx_1);
-            ggml_tensor * p2 = ggml_get_rows(ctx0, inpL, vit_merger_ds_idx_2);
-            ggml_tensor * p3 = ggml_get_rows(ctx0, inpL, vit_merger_ds_idx_3);
-
-            ggml_tensor * mean_res = ggml_add(ctx0, p0, p1);
-            mean_res = ggml_add(ctx0, mean_res, p2);
-            mean_res = ggml_add(ctx0, mean_res, p3);
-            mean_res = ggml_scale(ctx0, mean_res, 0.25f);
-            cb(mean_res, "vit_merger_ds_mean_res", -1);
-
-            ggml_tensor * cat = ggml_concat(ctx0, p0, p1, 0);
-            cat = ggml_concat(ctx0, cat, p2, 0);
-            cat = ggml_concat(ctx0, cat, p3, 0);
-
-            ggml_tensor * cur = build_norm(cat,
-                model.vit_merger_ds_ln_w, model.vit_merger_ds_ln_b,
-                NORM_TYPE_NORMAL, eps, -1);
-            cb(cur, "vit_merger_ds_normed", -1);
-
-            // MiniCPMV4_6ViTWindowAttentionMerger downsample MLP uses gelu_pytorch_tanh (FFN_GELU)
-            cur = build_ffn(cur,
-                model.vit_merger_ds_up_w,   model.vit_merger_ds_up_b,
-                nullptr, nullptr,
-                model.vit_merger_ds_down_w, model.vit_merger_ds_down_b,
-                FFN_GELU, -1);
-            cb(cur, "vit_merger_ds_mlp_out", -1);
-
-            inpL = ggml_add(ctx0, cur, mean_res);
-            cb(inpL, "vit_merger_ds_out", -1);
-        }
-
-        // ViT layers (insert_layer_id+1)..n_layer-1, operating on the downsampled tokens
-        {
-            const int64_t n_pos_ds = n_ds;
-            for (int il = insert_lid + 1; il < n_layer; il++) {
+        auto build_vit_layers = [&](ggml_tensor * input, int il_begin, int il_end, int64_t n_pos_layer) {
+            for (int il = il_begin; il < il_end; il++) {
                 auto & layer = model.layers[il];
-                ggml_tensor * cur = inpL;
+                ggml_tensor * cur = input;
 
                 cur = build_norm(cur, layer.ln_1_w, layer.ln_1_b, NORM_TYPE_NORMAL, eps, il);
                 cb(cur, "layer_inp_normed", il);
@@ -639,9 +600,9 @@ struct vision_graph {
                         Vcur = ggml_add(ctx0, Vcur, layer.v_b);
                     }
 
-                    Qcur = ggml_reshape_3d(ctx0, Qcur, d_head, n_head, n_pos_ds);
-                    Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, n_head, n_pos_ds);
-                    Vcur = ggml_reshape_3d(ctx0, Vcur, d_head, n_head, n_pos_ds);
+                    Qcur = ggml_reshape_3d(ctx0, Qcur, d_head, n_head, n_pos_layer);
+                    Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, n_head, n_pos_layer);
+                    Vcur = ggml_reshape_3d(ctx0, Vcur, d_head, n_head, n_pos_layer);
                     cb(Qcur, "Qcur", il);
                     cb(Kcur, "Kcur", il);
                     cb(Vcur, "Vcur", il);
@@ -654,8 +615,8 @@ struct vision_graph {
                     cur = ggml_mul(ctx0, cur, layer.ls_1_w);
                     cb(cur, "attn_out_scaled", il);
                 }
-                cur = ggml_add(ctx0, cur, inpL);
-                inpL = cur;
+                cur = ggml_add(ctx0, cur, input);
+                input = cur;
                 cb(cur, "ffn_inp", il);
 
                 cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, eps, il);
@@ -669,11 +630,96 @@ struct vision_graph {
                     cur = ggml_mul(ctx0, cur, layer.ls_2_w);
                     cb(cur, "ffn_out_scaled", il);
                 }
-                cur = ggml_add(ctx0, inpL, cur);
-                cb(cur, "layer_out", il);
-
-                inpL = cur;
+                input = ggml_add(ctx0, input, cur);
+                cb(input, "layer_out", il);
             }
+            return input;
+        };
+
+        if (!is_4x) {
+            const int insert_lid = hparams.insert_layer_id;
+            GGML_ASSERT(insert_lid >= 0 && insert_lid < n_layer);
+
+            inpL = build_vit_layers(inpL, 0, insert_lid + 1, n_pos);
+
+            // ViT merger: window self-attention
+            {
+                ggml_tensor * residual = inpL;
+                ggml_tensor * cur = build_norm(inpL,
+                    model.vit_merger_ln1_w, model.vit_merger_ln1_b,
+                    NORM_TYPE_NORMAL, eps, -1);
+                cb(cur, "vit_merger_attn_inp_normed", -1);
+
+                cur = ggml_get_rows(ctx0, cur, vit_merger_window_idx);
+                cb(cur, "vit_merger_window_reorder", -1);
+
+                ggml_tensor * Qcur = ggml_mul_mat(ctx0, model.vit_merger_attn_q_w, cur);
+                if (model.vit_merger_attn_q_b) {
+                    Qcur = ggml_add(ctx0, Qcur, model.vit_merger_attn_q_b);
+                }
+                ggml_tensor * Kcur = ggml_mul_mat(ctx0, model.vit_merger_attn_k_w, cur);
+                if (model.vit_merger_attn_k_b) {
+                    Kcur = ggml_add(ctx0, Kcur, model.vit_merger_attn_k_b);
+                }
+                ggml_tensor * Vcur = ggml_mul_mat(ctx0, model.vit_merger_attn_v_w, cur);
+                if (model.vit_merger_attn_v_b) {
+                    Vcur = ggml_add(ctx0, Vcur, model.vit_merger_attn_v_b);
+                }
+
+                Qcur = ggml_reshape_3d(ctx0, Qcur, d_head, n_head, n_pos);
+                Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, n_head, n_pos);
+                Vcur = ggml_reshape_3d(ctx0, Vcur, d_head, n_head, n_pos);
+                cb(Qcur, "vit_merger_Qcur", -1);
+                cb(Kcur, "vit_merger_Kcur", -1);
+                cb(Vcur, "vit_merger_Vcur", -1);
+
+                cur = build_attn(model.vit_merger_attn_o_w, model.vit_merger_attn_o_b,
+                                 Qcur, Kcur, Vcur, vit_merger_window_mask, kq_scale, -1);
+                cb(cur, "vit_merger_attn_out", -1);
+
+                cur = ggml_get_rows(ctx0, cur, vit_merger_inv_window_idx);
+                inpL = ggml_add(ctx0, cur, residual);
+                cb(inpL, "vit_merger_attn_residual", -1);
+            }
+
+            // ViT merger: 2x2 spatial downsample + MLP (4 tokens -> 1)
+            {
+                ggml_tensor * p0 = ggml_get_rows(ctx0, inpL, vit_merger_ds_idx_0);
+                ggml_tensor * p1 = ggml_get_rows(ctx0, inpL, vit_merger_ds_idx_1);
+                ggml_tensor * p2 = ggml_get_rows(ctx0, inpL, vit_merger_ds_idx_2);
+                ggml_tensor * p3 = ggml_get_rows(ctx0, inpL, vit_merger_ds_idx_3);
+
+                ggml_tensor * mean_res = ggml_add(ctx0, p0, p1);
+                mean_res = ggml_add(ctx0, mean_res, p2);
+                mean_res = ggml_add(ctx0, mean_res, p3);
+                mean_res = ggml_scale(ctx0, mean_res, 0.25f);
+                cb(mean_res, "vit_merger_ds_mean_res", -1);
+
+                ggml_tensor * cat = ggml_concat(ctx0, p0, p1, 0);
+                cat = ggml_concat(ctx0, cat, p2, 0);
+                cat = ggml_concat(ctx0, cat, p3, 0);
+
+                ggml_tensor * cur = build_norm(cat,
+                    model.vit_merger_ds_ln_w, model.vit_merger_ds_ln_b,
+                    NORM_TYPE_NORMAL, eps, -1);
+                cb(cur, "vit_merger_ds_normed", -1);
+
+                // ViTWindowAttentionMerger downsample MLP uses gelu_pytorch_tanh (FFN_GELU)
+                cur = build_ffn(cur,
+                    model.vit_merger_ds_up_w,   model.vit_merger_ds_up_b,
+                    nullptr, nullptr,
+                    model.vit_merger_ds_down_w, model.vit_merger_ds_down_b,
+                    FFN_GELU, -1);
+                cb(cur, "vit_merger_ds_mlp_out", -1);
+
+                inpL = ggml_add(ctx0, cur, mean_res);
+                cb(inpL, "vit_merger_ds_out", -1);
+            }
+
+            inpL = build_vit_layers(inpL, insert_lid + 1, n_layer, n_ds);
+        } else {
+            // 4x mode: skip ViT merger and run all ViT layers at full patch resolution
+            inpL = build_vit_layers(inpL, 0, n_layer, n_pos);
         }
 
         if (model.post_ln_w) {
@@ -681,7 +727,7 @@ struct vision_graph {
             cb(inpL, "post_ln", -1);
         }
 
-        // Final Merger (DownsampleMLP): another 2x2 spatial merge -> projector embedding
+        // Final Merger (DownsampleMLP): 2x2 spatial merge -> projector embedding
         {
             ggml_tensor * p0 = ggml_get_rows(ctx0, inpL, merger_ds_idx_0);
             ggml_tensor * p1 = ggml_get_rows(ctx0, inpL, merger_ds_idx_1);
@@ -697,7 +743,7 @@ struct vision_graph {
                 NORM_TYPE_NORMAL, eps, -1);
             cb(cur, "merger_normed", -1);
 
-            // MiniCPMV4_6DownsampleMLP uses nn.GELU() (erf-based, FFN_GELU_ERF)
+            // DownsampleMLP uses nn.GELU() (erf-based, FFN_GELU_ERF)
             cur = build_ffn(cur,
                 model.mm_ffn_up_w,   model.mm_ffn_up_b,
                 nullptr, nullptr,
@@ -1021,23 +1067,27 @@ private:
         ggml_tensor * k = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
         //cb(k, "k", il);
 
-        ggml_tensor * v = ggml_permute(ctx0, v_cur, 1, 2, 0, 3);
-        v = ggml_cont(ctx0, v);
-        //cb(k, "v", il);
-
         ggml_tensor * cur;
 
-        // TODO @ngxson : support flash attention
-        {
+        if (ctx->use_flash_attn && batch_size == 1) {
+            ggml_tensor * v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
+
+            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+            ggml_tensor * mask_fa = kq_mask ? ggml_cast(ctx0, kq_mask, GGML_TYPE_F16) : nullptr;
+
+            cur = ggml_flash_attn_ext(ctx0, q, k, v, mask_fa, kq_scale, 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+            cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
+        } else {
+            ggml_tensor * v = ggml_permute(ctx0, v_cur, 1, 2, 0, 3);
+            v = ggml_cont(ctx0, v);
+
             const auto n_tokens = q->ne[1];
             const auto n_head   = q->ne[2];
             const auto n_batch  = q->ne[3];
-            // const auto n_kv     = k->ne[1]; // for flash attention
 
             ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
-            // F32 may not needed for vision encoders?
-            // ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
-
             kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, 0.0f);
 
             ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
@@ -1078,8 +1128,9 @@ static ggml_cgraph * vision_image_build_graph(vision_ctx * ctx, const vision_ima
                 res = graph.build_minicpmv();
             } break;
         case MiniCPM_o_4_6:
+        case MiniCPM_o_5:
             {
-                res = graph.build_minicpm_o_4_6();
+                res = graph.build_minicpm_o_4_7();
             } break;
         default:
             {
@@ -1165,10 +1216,14 @@ struct vision_model_loader {
 
             std::string proj_type;
             get_string(KEY_PROJ_TYPE, proj_type, false);
-            // MiniCPM-o 4.6 currently reuses the MiniCPM-V 4.6 vision tower verbatim,
-            // so we recognize V4_6 GGUF identifiers here. Add the o-4.6 model_type
-            // string(s) once the MiniCPM-o 4.6 checkpoints are published.
-            if (proj_type == "minicpmv4_6" || model_type == "MiniCPM-V-4_6" || model_type == "minicpmv4_6") {
+            if (proj_type == "minicpmv4_7" || proj_type == "MiniCPM-V-4_7" ||
+                proj_type == "minicpmo5"   || proj_type == "MiniCPM-o-5"   ||
+                model_type == "MiniCPM-V-4_7" || model_type == "minicpmv4_7" ||
+                model_type == "MiniCPM-o-5"   || model_type == "minicpmo5"   ||
+                model_type == "MiniCPM-o-5_5" || model_type == "MiniCPM-o-5.5") {
+                model.model_type = MiniCPM_o_5;
+            } else if (proj_type == "minicpmv4_6" || model_type == "MiniCPM-V-4_6" ||
+                       model_type == "minicpmv4_6" || model_type == "MiniCPM-o-4_6") {
                 model.model_type = MiniCPM_o_4_6;
             }
         }
@@ -1277,16 +1332,31 @@ struct vision_model_loader {
                         }
                     } break;
                 case MiniCPM_o_4_6:
+                case MiniCPM_o_5:
                     {
-                        hparams.minicpmv_version = 100046;
+                        hparams.minicpmv_version = (model.model_type == MiniCPM_o_5) ? 100050 : 100046;
                         hparams.proj_scale_factor = 4;
                         hparams.minicpmv_max_slice_nums = 9;
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.proj_scale_factor, false);
+                        if (hparams.proj_scale_factor != 2 && hparams.proj_scale_factor != 4) {
+                            throw std::runtime_error(string_format(
+                                "%s: unsupported proj_scale_factor %d (expected 2 or 4)\n",
+                                __func__, hparams.proj_scale_factor));
+                        }
+                        get_u32(KEY_MAX_SLICE_NUMS, hparams.minicpmv_max_slice_nums, false);
 
+                        if (hparams.proj_scale_factor == 4) {
+                            hparams.insert_layer_id = 6;
+                        }
                         std::vector<int> wa_layer_indexes;
                         get_arr_int(KEY_WIN_ATTN_LAYER_INDEXES, wa_layer_indexes, false);
                         if (!wa_layer_indexes.empty()) {
                             hparams.insert_layer_id = wa_layer_indexes[0];
+                        }
+
+                        const int align = hparams.patch_size * hparams.proj_scale_factor;
+                        if (align > 0 && hparams.warmup_image_size % align != 0) {
+                            hparams.warmup_image_size = std::max(align, (hparams.warmup_image_size / align) * align);
                         }
                     } break;
                 default:
@@ -1306,6 +1376,7 @@ struct vision_model_loader {
             LOG_INF("%s: patch_size:         %d\n", __func__, hparams.patch_size);
             LOG_INF("%s: minicpmv_version:   %d\n", __func__, hparams.minicpmv_version);
             LOG_INF("%s: proj_scale_factor:  %d\n", __func__, hparams.proj_scale_factor);
+            LOG_INF("%s: max_slice_nums:     %d\n", __func__, hparams.minicpmv_max_slice_nums);
             LOG_INF("%s: n_wa_pattern:       %d\n", __func__, hparams.n_wa_pattern);
             LOG_INF("%s: insert_layer_id:     %d\n", __func__, hparams.insert_layer_id);
             
@@ -1400,7 +1471,7 @@ struct vision_model_loader {
             // note: Qwen model converted from the old surgery script has n_ff = 0, so we cannot use n_ff to check!
             bool is_ffn_swapped = (
                     // only old models need this fix
-                    model.model_type == MiniCPM_o || model.model_type == MiniCPM_o_4_6
+                    model.model_type == MiniCPM_o || is_minicpm_o_merger_vision(model)
                 ) && layer.ff_up_w && layer.ff_down_w && layer.ff_down_w->ne[0] == hparams.n_embd;
             if (is_ffn_swapped) {
                 // swap up and down weights
@@ -1441,24 +1512,34 @@ struct vision_model_loader {
                     model.mm_model_ln_post_b = get_tensor(string_format(TN_MINICPMV_LN, "post", "bias"));
                 } break;
             case MiniCPM_o_4_6:
+            case MiniCPM_o_5:
                 {
-                    model.vit_merger_ln1_w     = get_tensor(string_format(TN_VIT_MERGER_LN1, "weight"));
-                    model.vit_merger_ln1_b     = get_tensor(string_format(TN_VIT_MERGER_LN1, "bias"));
-                    model.vit_merger_attn_q_w  = get_tensor(string_format(TN_VIT_MERGER_ATTN_Q, "weight"));
-                    model.vit_merger_attn_q_b  = get_tensor(string_format(TN_VIT_MERGER_ATTN_Q, "bias"), false);
-                    model.vit_merger_attn_k_w  = get_tensor(string_format(TN_VIT_MERGER_ATTN_K, "weight"));
-                    model.vit_merger_attn_k_b  = get_tensor(string_format(TN_VIT_MERGER_ATTN_K, "bias"), false);
-                    model.vit_merger_attn_v_w  = get_tensor(string_format(TN_VIT_MERGER_ATTN_V, "weight"));
-                    model.vit_merger_attn_v_b  = get_tensor(string_format(TN_VIT_MERGER_ATTN_V, "bias"), false);
-                    model.vit_merger_attn_o_w  = get_tensor(string_format(TN_VIT_MERGER_ATTN_O, "weight"));
-                    model.vit_merger_attn_o_b  = get_tensor(string_format(TN_VIT_MERGER_ATTN_O, "bias"), false);
+                    // 4x mode (proj_scale_factor == 2) drops the ViT merger, so only load those tensors for 16x (proj_scale_factor == 4)
+                    const bool merger_required = (hparams.proj_scale_factor == 4);
+                    auto get_merger_tensor = [&](const std::string & name, bool required = true) {
+                        if (!merger_required) {
+                            return static_cast<ggml_tensor *>(nullptr);
+                        }
+                        return get_tensor(name, required);
+                    };
 
-                    model.vit_merger_ds_ln_w   = get_tensor(string_format(TN_VIT_MERGER_DS_LN, "weight"));
-                    model.vit_merger_ds_ln_b   = get_tensor(string_format(TN_VIT_MERGER_DS_LN, "bias"));
-                    model.vit_merger_ds_up_w   = get_tensor(string_format(TN_VIT_MERGER_DS_UP, "weight"));
-                    model.vit_merger_ds_up_b   = get_tensor(string_format(TN_VIT_MERGER_DS_UP, "bias"), false);
-                    model.vit_merger_ds_down_w = get_tensor(string_format(TN_VIT_MERGER_DS_DOWN, "weight"));
-                    model.vit_merger_ds_down_b = get_tensor(string_format(TN_VIT_MERGER_DS_DOWN, "bias"), false);
+                    model.vit_merger_ln1_w     = get_merger_tensor(string_format(TN_VIT_MERGER_LN1, "weight"));
+                    model.vit_merger_ln1_b     = get_merger_tensor(string_format(TN_VIT_MERGER_LN1, "bias"));
+                    model.vit_merger_attn_q_w  = get_merger_tensor(string_format(TN_VIT_MERGER_ATTN_Q, "weight"));
+                    model.vit_merger_attn_q_b  = get_merger_tensor(string_format(TN_VIT_MERGER_ATTN_Q, "bias"), false);
+                    model.vit_merger_attn_k_w  = get_merger_tensor(string_format(TN_VIT_MERGER_ATTN_K, "weight"));
+                    model.vit_merger_attn_k_b  = get_merger_tensor(string_format(TN_VIT_MERGER_ATTN_K, "bias"), false);
+                    model.vit_merger_attn_v_w  = get_merger_tensor(string_format(TN_VIT_MERGER_ATTN_V, "weight"));
+                    model.vit_merger_attn_v_b  = get_merger_tensor(string_format(TN_VIT_MERGER_ATTN_V, "bias"), false);
+                    model.vit_merger_attn_o_w  = get_merger_tensor(string_format(TN_VIT_MERGER_ATTN_O, "weight"));
+                    model.vit_merger_attn_o_b  = get_merger_tensor(string_format(TN_VIT_MERGER_ATTN_O, "bias"), false);
+
+                    model.vit_merger_ds_ln_w   = get_merger_tensor(string_format(TN_VIT_MERGER_DS_LN, "weight"));
+                    model.vit_merger_ds_ln_b   = get_merger_tensor(string_format(TN_VIT_MERGER_DS_LN, "bias"));
+                    model.vit_merger_ds_up_w   = get_merger_tensor(string_format(TN_VIT_MERGER_DS_UP, "weight"));
+                    model.vit_merger_ds_up_b   = get_merger_tensor(string_format(TN_VIT_MERGER_DS_UP, "bias"), false);
+                    model.vit_merger_ds_down_w = get_merger_tensor(string_format(TN_VIT_MERGER_DS_DOWN, "weight"));
+                    model.vit_merger_ds_down_b = get_merger_tensor(string_format(TN_VIT_MERGER_DS_DOWN, "bias"), false);
 
                     model.mm_input_norm_w = get_tensor(TN_MM_INP_NORM);
                     model.mm_input_norm_b = get_tensor(TN_MM_INP_NORM_B, false);
@@ -1481,8 +1562,16 @@ struct vision_model_loader {
             }
 
             // alloc memory and offload data
+            std::unique_lock<std::mutex> htp_lk;
+            if (ctx_vision.compute_mtx != nullptr) {
+                htp_lk = std::unique_lock<std::mutex>(*ctx_vision.compute_mtx);
+            }
             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_vision.backend);
             ctx_vision.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_vision.ctx_data.get(), buft));
+            if (!ctx_vision.buf) {
+                throw std::runtime_error(string_format("%s: failed to allocate vision weight buffer on %s\n",
+                                                       __func__, ggml_backend_buft_name(buft)));
+            }
             ggml_backend_buffer_set_usage(ctx_vision.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             for (auto & t : tensors_to_load) {
                 ggml_tensor * cur = ggml_get_tensor(ctx_vision.ctx_data.get(), t->name);
@@ -1509,6 +1598,10 @@ struct vision_model_loader {
     }
 
     void alloc_compute_meta(vision_ctx & ctx_vision) {
+        std::unique_lock<std::mutex> htp_lk;
+        if (ctx_vision.compute_mtx != nullptr) {
+            htp_lk = std::unique_lock<std::mutex>(*ctx_vision.compute_mtx);
+        }
         const auto & hparams = ctx_vision.model.hparams;
         ctx_vision.buf_compute_meta.resize(ctx_vision.max_nodes * ggml_tensor_overhead() + ggml_graph_overhead());
 
@@ -1519,8 +1612,43 @@ struct vision_model_loader {
         img->ny = hparams.warmup_image_size;
         batch.entries.push_back(std::move(img));
 
-        ggml_cgraph * gf = vision_image_build_graph(&ctx_vision, batch);
-        ggml_backend_sched_reserve(ctx_vision.sched.get(), gf);
+        ctx_vision.graph_cache.invalidate();
+        ctx_vision.use_flash_attn = false;
+        const char * fa_env = std::getenv("OMNI_VISION_FLASH_ATTN");
+        const bool fa_forced_off = (fa_env != nullptr && std::strcmp(fa_env, "0") == 0);
+        if (!fa_forced_off && ctx_vision.backend != nullptr && ctx_vision.backend != ctx_vision.backend_cpu) {
+            ctx_vision.use_flash_attn = true;
+            ggml_backend_sched_reset(ctx_vision.sched.get());
+            ggml_cgraph * gf_fa = vision_image_build_graph(&ctx_vision, batch);
+            bool fa_supported = false;
+            bool all_fa_ok = true;
+            for (int i = 0; i < ggml_graph_n_nodes(gf_fa); ++i) {
+                ggml_tensor * node = ggml_graph_node(gf_fa, i);
+                if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+                    fa_supported = true;
+                    if (!ggml_backend_supports_op(ctx_vision.backend, node)) {
+                        all_fa_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!fa_supported || !all_fa_ok || !ggml_backend_sched_reserve(ctx_vision.sched.get(), gf_fa)) {
+                ctx_vision.use_flash_attn = false;
+            }
+        }
+        if (!ctx_vision.use_flash_attn) {
+            ggml_backend_sched_reset(ctx_vision.sched.get());
+            ggml_cgraph * gf = vision_image_build_graph(&ctx_vision, batch);
+            if (!ggml_backend_sched_reserve(ctx_vision.sched.get(), gf)) {
+                ggml_backend_sched_reset(ctx_vision.sched.get());
+                throw std::runtime_error("Failed to reserve the vision warmup graph");
+            }
+        }
+        LOG_INF("%s: vision flash_attn = %s, graph splits = %d (backend = %s)\n",
+                __func__,
+                ctx_vision.use_flash_attn ? "enabled" : "disabled",
+                ggml_backend_sched_get_n_splits(ctx_vision.sched.get()),
+                ctx_vision.backend ? ggml_backend_name(ctx_vision.backend) : "CPU");
 
         for (size_t i = 0; i < ctx_vision.backend_ptrs.size(); ++i) {
             ggml_backend_t backend = ctx_vision.backend_ptrs[i];
@@ -1558,7 +1686,11 @@ struct vision_model_loader {
             if (required) throw std::runtime_error("Key not found: " + key);
             return;
         }
-        output = gguf_get_val_u32(ctx_gguf.get(), i);
+        if (gguf_get_kv_type(ctx_gguf.get(), i) == GGUF_TYPE_INT32) {
+            output = gguf_get_val_i32(ctx_gguf.get(), i);
+        } else {
+            output = gguf_get_val_u32(ctx_gguf.get(), i);
+        }
     }
 
     void get_f32(const std::string & key, float & output, bool required = true) {
@@ -1882,14 +2014,21 @@ struct llava_uhd {
 
     static slice_instructions get_slice_instructions(struct vision_ctx * ctx, const vision_image_size & original_size) {
         slice_instructions res;
-        const int merge_factor    = is_minicpm_o_4_6(ctx->model) ? 4 : 1;
+        const int merge_factor    = vision_get_scale_factor(ctx);
         const int patch_size      = ctx->model.hparams.patch_size * merge_factor;
         const int slice_size      = ctx->model.hparams.image_size;
         const int original_width  = original_size.width;
         const int original_height = original_size.height;
 
-        const bool has_slices    = original_size.width > slice_size || original_size.height > slice_size;
+        const float ratio         = (float)original_width * original_height / (slice_size * slice_size);
+        if (ctx->model.model_type == MiniCPM_o_5 && ratio <= 1.0f) {
+            res.overview_size = get_best_resize(original_size, slice_size, patch_size, true);
+            res.refined_size  = vision_image_size{0, 0};
+            res.grid_size     = vision_image_size{0, 0};
+            return res;
+        }
 
+        const bool has_slices    = original_size.width > slice_size || original_size.height > slice_size;
 
         auto best_size    = get_best_resize(original_size, slice_size, patch_size, !has_slices);
         res.overview_size = best_size;
@@ -1900,7 +2039,6 @@ struct llava_uhd {
                                        ? ctx->max_slice_nums_override 
                                        : ctx->model.hparams.minicpmv_max_slice_nums;
             const float log_ratio = log((float)original_width / original_height);
-            const float ratio = (float)original_width * original_height / (slice_size * slice_size);
             const int multiple = fmin(ceil(ratio), max_slice_nums);
 
             // 1-tile split is the same image as overview; only slice when we get >= 2 tiles
@@ -2117,7 +2255,8 @@ bool vision_image_preprocess(struct vision_ctx * ctx, const vision_image_u8 * im
 
     switch (ctx->model.model_type) {
         case MiniCPM_o:
-        case MiniCPM_o_4_6: {
+        case MiniCPM_o_4_6:
+        case MiniCPM_o_5: {
             // TODO(o4.6): preprocess should follow mtmd llava-uhd (bilinear, (src-1)/(dst-1))
             //             see llama.cpp tools/mtmd/mtmd.cpp::PROJECTOR_TYPE_MINICPMV4_6
             //             (PR currently shares MiniCPM-o's bicubic path for the o-4.6 vit)
@@ -2230,7 +2369,54 @@ static std::vector<std::vector<float>> get_2d_sincos_pos_embed(int embed_dim, co
 //
 // vision query
 //
-static int vision_n_output_tokens_for_image(const struct vision_ctx * ctx, const vision_image_f32 * img) {
+int vision_get_scale_factor(const struct vision_ctx * ctx) {
+    if (!ctx) {
+        return 1;
+    }
+    if (is_minicpm_o_merger_vision(ctx->model)) {
+        return ctx->model.hparams.proj_scale_factor > 0 ? ctx->model.hparams.proj_scale_factor : 4;
+    }
+    return 1;
+}
+
+void vision_image_grid_dims(const struct vision_ctx * ctx, const struct vision_image_f32 * img, int * out_grid_h, int * out_grid_w) {
+    int gh = 0;
+    int gw = 0;
+
+    if (ctx) {
+        const auto & params = ctx->model.hparams;
+        switch (ctx->model.model_type) {
+            case MiniCPM_o:
+                {
+                    // Legacy resampler uses a fixed 8x8 query grid
+                    gh = 8;
+                    gw = 8;
+                } break;
+            case MiniCPM_o_4_6:
+            case MiniCPM_o_5:
+                {
+                    const int image_width  = img ? img->nx : params.image_size;
+                    const int image_height = img ? img->ny : params.image_size;
+                    const int scale        = vision_get_scale_factor(ctx);
+                    const int n_patches_x  = image_width  / params.patch_size;
+                    const int n_patches_y  = image_height / params.patch_size;
+                    gh = n_patches_y / scale;
+                    gw = n_patches_x / scale;
+                } break;
+            default:
+                GGML_ABORT("unsupported model type");
+        }
+    }
+
+    if (out_grid_h) {
+        *out_grid_h = gh;
+    }
+    if (out_grid_w) {
+        *out_grid_w = gw;
+    }
+}
+
+int vision_n_output_tokens_for_image(const struct vision_ctx * ctx, const struct vision_image_f32 * img) {
     const auto & params = ctx->model.hparams;
     int n_patches = 64;
     omni_model_type proj = ctx->model.model_type;
@@ -2264,11 +2450,12 @@ static int vision_n_output_tokens_for_image(const struct vision_ctx * ctx, const
                 }
             } break;
         case MiniCPM_o_4_6:
+        case MiniCPM_o_5:
             {
-                // ViT merger 4x + final merger 4x = 16x total spatial downsample
-                const int image_width  = img ? img->nx : params.image_size;
-                const int image_height = img ? img->ny : params.image_size;
-                n_patches = (image_width / params.patch_size) * (image_height / params.patch_size) / 16;
+                int gh = 0;
+                int gw = 0;
+                vision_image_grid_dims(ctx, img, &gh, &gw);
+                n_patches = gh * gw;
             } break;
         default:
             GGML_ABORT("unsupported model type");
@@ -2286,6 +2473,7 @@ int vision_n_mmproj_embd(const struct vision_ctx * ctx) {
         case MiniCPM_o:
             return ctx->model.mm_model_proj->ne[0];
         case MiniCPM_o_4_6:
+        case MiniCPM_o_5:
             return ctx->model.mm_ffn_down_w->ne[1];
         default:
             GGML_ABORT("Unknown model type");
@@ -2316,15 +2504,26 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
             }
         }
         LOG_INF("%s: batched encoding %d images of size %dx%d\n", __func__, batch_size, ref_nx, ref_ny);
+
+        if (is_minicpm_o_merger_vision(ctx->model)) {
+            const int n_embd   = vision_n_mmproj_embd(ctx);
+            const int n_tokens = vision_n_output_tokens_for_image(ctx, imgs.entries[0].get());
+            const size_t stride = (size_t)n_embd * (size_t)n_tokens;
+            for (int b = 0; b < batch_size; ++b) {
+                vision_image_f32_batch single_batch;
+                vision_image_f32_ptr img_copy(vision_image_f32_init());
+                *img_copy = *imgs.entries[b];
+                single_batch.entries.push_back(std::move(img_copy));
+                if (!vision_image_batch_encode(ctx, n_threads, &single_batch, vec + b * stride)) {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
-    // build the inference graph
-    ctx->debug_print_tensors.clear();
-    ggml_backend_sched_reset(ctx->sched.get());
-    ggml_cgraph * gf = vision_image_build_graph(ctx, imgs);
-    ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
-
-    // set inputs
+    // Prepare host-side planar pixel & position buffers BEFORE acquiring shared compute_mtx
+    // so CPU preprocessing on encoder_thread never blocks concurrent LLM token generation.
     const auto & model   = ctx->model;
     const auto & hparams = model.hparams;
 
@@ -2336,6 +2535,66 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
     const int n_pos = num_patches;
     const int pos_w = image_size_width  / patch_size;
     const int pos_h = image_size_height / patch_size;
+
+    std::vector<float> inp_raw;
+    {
+        const int nx = imgs.entries[0]->nx;
+        const int ny = imgs.entries[0]->ny;
+        const int n = nx * ny;
+        inp_raw.resize((size_t) 3 * n * batch_size);
+
+        for (int b = 0; b < batch_size; b++) {
+            float * batch_entry = inp_raw.data() + (size_t) b * (3 * n);
+            for (int y = 0; y < ny; y++) {
+                for (int x = 0; x < nx; x++) {
+                    size_t base_src = 3 * (y * nx + x);
+                    size_t base_dst =      y * nx + x;
+                    batch_entry[          base_dst] = imgs.entries[b]->buf[base_src    ];
+                    batch_entry[1 * n + base_dst]   = imgs.entries[b]->buf[base_src + 1];
+                    batch_entry[2 * n + base_dst]   = imgs.entries[b]->buf[base_src + 2];
+                }
+            }
+        }
+    }
+
+    // Serialize accelerator graph alloc, tensor_set, graph_compute, and tensor_get
+    // when sharing HTP0 with ctx_llama.
+    std::unique_lock<std::mutex> compute_lk;
+    if (ctx->compute_mtx != nullptr) {
+        compute_lk = std::unique_lock<std::mutex>(*ctx->compute_mtx);
+    }
+
+    const bool graph_cache_hit =
+        !ctx->debug_graph &&
+        ctx->graph_cache.valid &&
+        ctx->graph_cache.gf != nullptr &&
+        ctx->graph_cache.nx == image_size_width &&
+        ctx->graph_cache.ny == image_size_height &&
+        ctx->graph_cache.batch_size == batch_size &&
+        ctx->graph_cache.use_flash_attn == ctx->use_flash_attn;
+
+    ggml_cgraph * gf = nullptr;
+    if (graph_cache_hit) {
+        gf = ctx->graph_cache.gf;
+    } else {
+        ctx->graph_cache.invalidate();
+        ctx->debug_print_tensors.clear();
+        ggml_backend_sched_reset(ctx->sched.get());
+        gf = vision_image_build_graph(ctx, imgs);
+        if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
+            LOG_ERR("%s: ggml_backend_sched_alloc_graph failed\n", __func__);
+            ctx->graph_cache.invalidate();
+            return false;
+        }
+        if (!ctx->debug_graph) {
+            ctx->graph_cache.gf             = gf;
+            ctx->graph_cache.nx             = image_size_width;
+            ctx->graph_cache.ny             = image_size_height;
+            ctx->graph_cache.batch_size     = batch_size;
+            ctx->graph_cache.use_flash_attn = ctx->use_flash_attn;
+            ctx->graph_cache.valid          = true;
+        }
+    }
 
     auto get_inp_tensor = [&gf](const char * name) {
         ggml_tensor * inp = ggml_graph_get_tensor(gf, name);
@@ -2362,27 +2621,7 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
         ggml_backend_tensor_set(cur, values.data(), 0, ggml_nbytes(cur));
     };
 
-    // set input pixel values for all images in the batch
-    {
-        const int nx = imgs.entries[0]->nx;
-        const int ny = imgs.entries[0]->ny;
-        const int n = nx * ny;
-        std::vector<float> inp_raw(3 * n * batch_size);
-
-        for (int b = 0; b < batch_size; b++) {
-            float * batch_entry = inp_raw.data() + b * (3 * n);
-            for (int y = 0; y < ny; y++) {
-                for (int x = 0; x < nx; x++) {
-                    size_t base_src = 3 * (y * nx + x);
-                    size_t base_dst =      y * nx + x;
-                    batch_entry[          base_dst] = imgs.entries[b]->buf[base_src    ];
-                    batch_entry[1 * n + base_dst]   = imgs.entries[b]->buf[base_src + 1];
-                    batch_entry[2 * n + base_dst]   = imgs.entries[b]->buf[base_src + 2];
-                }
-            }
-        }
-        set_input_f32("inp_raw", inp_raw);
-    } 
+    set_input_f32("inp_raw", inp_raw);
 
     // set input per projector
     switch (ctx->model.model_type) {
@@ -2419,19 +2658,23 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
                 set_input_f32("pos_embed", pos_embed);
             } break;
         case MiniCPM_o_4_6:
+        case MiniCPM_o_5:
             {
+                const int scale_factor = vision_get_scale_factor(ctx);
+                const bool is_4x = (scale_factor == 2);
+
                 std::vector<int32_t> positions(pos_h * pos_w);
-                int bucket_coords_h[1024];
-                int bucket_coords_w[1024];
-                for (int i = 0; i < pos_h; i++){
-                    bucket_coords_h[i] = std::floor(70.0*i/pos_h);
+                std::vector<int> bucket_coords_h(pos_h);
+                std::vector<int> bucket_coords_w(pos_w);
+                for (int i = 0; i < pos_h; i++) {
+                    bucket_coords_h[i] = std::floor(70.0 * i / pos_h);
                 }
-                for (int i = 0; i < pos_w; i++){
-                    bucket_coords_w[i] = std::floor(70.0*i/pos_w);
+                for (int i = 0; i < pos_w; i++) {
+                    bucket_coords_w[i] = std::floor(70.0 * i / pos_w);
                 }
-                for (int i = 0, id = 0; i < pos_h; i++){
-                    for (int j = 0; j < pos_w; j++){
-                        positions[id++] = bucket_coords_h[i]*70 + bucket_coords_w[j];
+                for (int i = 0, id = 0; i < pos_h; i++) {
+                    for (int j = 0; j < pos_w; j++) {
+                        positions[id++] = bucket_coords_h[i] * 70 + bucket_coords_w[j];
                     }
                 }
                 set_input_i32("positions", positions);
@@ -2439,60 +2682,62 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
                 const int half_h = pos_h / 2;
                 const int half_w = pos_w / 2;
 
-                std::vector<int32_t> window_idx(n_pos);
-                std::vector<int32_t> inv_window_idx(n_pos);
-                {
-                    int k = 0;
-                    for (int wi = 0; wi < half_h; wi++) {
-                        for (int wj = 0; wj < half_w; wj++) {
-                            window_idx[k++] = (2*wi    ) * pos_w + (2*wj    );
-                            window_idx[k++] = (2*wi    ) * pos_w + (2*wj + 1);
-                            window_idx[k++] = (2*wi + 1) * pos_w + (2*wj    );
-                            window_idx[k++] = (2*wi + 1) * pos_w + (2*wj + 1);
-                        }
-                    }
-                    for (int i = 0; i < n_pos; i++) {
-                        inv_window_idx[window_idx[i]] = i;
-                    }
-                }
-                set_input_i32("vit_merger_window_idx",     window_idx);
-                set_input_i32("vit_merger_inv_window_idx", inv_window_idx);
-
-                std::vector<float> window_mask_data(n_pos * n_pos, std::numeric_limits<float>::lowest());
-                for (int wi = 0; wi < n_pos / 4; wi++) {
-                    for (int i = 0; i < 4; i++) {
-                        for (int j = 0; j < 4; j++) {
-                            window_mask_data[(wi*4 + i) * n_pos + (wi*4 + j)] = 0.0f;
-                        }
-                    }
-                }
-                set_input_f32("vit_merger_window_mask", window_mask_data);
-
                 auto make_ds_idx = [](int off_r, int off_c, int ds_h, int ds_w, int stride_w) {
                     std::vector<int32_t> idx(ds_h * ds_w);
                     for (int i = 0; i < ds_h; i++) {
                         for (int j = 0; j < ds_w; j++) {
-                            idx[i * ds_w + j] = (2*i + off_r) * stride_w + (2*j + off_c);
+                            idx[i * ds_w + j] = (2 * i + off_r) * stride_w + (2 * j + off_c);
                         }
                     }
                     return idx;
                 };
 
-                auto vit_merger_ds_0 = make_ds_idx(0, 0, half_h, half_w, pos_w);
-                auto vit_merger_ds_1 = make_ds_idx(0, 1, half_h, half_w, pos_w);
-                auto vit_merger_ds_2 = make_ds_idx(1, 0, half_h, half_w, pos_w);
-                auto vit_merger_ds_3 = make_ds_idx(1, 1, half_h, half_w, pos_w);
-                set_input_i32("vit_merger_ds_idx_0", vit_merger_ds_0);
-                set_input_i32("vit_merger_ds_idx_1", vit_merger_ds_1);
-                set_input_i32("vit_merger_ds_idx_2", vit_merger_ds_2);
-                set_input_i32("vit_merger_ds_idx_3", vit_merger_ds_3);
+                if (!is_4x) {
+                    std::vector<int32_t> window_idx(n_pos);
+                    std::vector<int32_t> inv_window_idx(n_pos);
+                    {
+                        int k = 0;
+                        for (int wi = 0; wi < half_h; wi++) {
+                            for (int wj = 0; wj < half_w; wj++) {
+                                window_idx[k++] = (2 * wi    ) * pos_w + (2 * wj    );
+                                window_idx[k++] = (2 * wi    ) * pos_w + (2 * wj + 1);
+                                window_idx[k++] = (2 * wi + 1) * pos_w + (2 * wj    );
+                                window_idx[k++] = (2 * wi + 1) * pos_w + (2 * wj + 1);
+                            }
+                        }
+                        for (int i = 0; i < n_pos; i++) {
+                            inv_window_idx[window_idx[i]] = i;
+                        }
+                    }
+                    set_input_i32("vit_merger_window_idx",     window_idx);
+                    set_input_i32("vit_merger_inv_window_idx", inv_window_idx);
 
-                const int qh = half_h / 2;
-                const int qw = half_w / 2;
-                auto merger_ds_0 = make_ds_idx(0, 0, qh, qw, half_w);
-                auto merger_ds_1 = make_ds_idx(0, 1, qh, qw, half_w);
-                auto merger_ds_2 = make_ds_idx(1, 0, qh, qw, half_w);
-                auto merger_ds_3 = make_ds_idx(1, 1, qh, qw, half_w);
+                    std::vector<float> window_mask_data(n_pos * n_pos, std::numeric_limits<float>::lowest());
+                    for (int wi = 0; wi < n_pos / 4; wi++) {
+                        for (int i = 0; i < 4; i++) {
+                            for (int j = 0; j < 4; j++) {
+                                window_mask_data[(wi * 4 + i) * n_pos + (wi * 4 + j)] = 0.0f;
+                            }
+                        }
+                    }
+                    set_input_f32("vit_merger_window_mask", window_mask_data);
+
+                    auto vit_merger_ds_0 = make_ds_idx(0, 0, half_h, half_w, pos_w);
+                    auto vit_merger_ds_1 = make_ds_idx(0, 1, half_h, half_w, pos_w);
+                    auto vit_merger_ds_2 = make_ds_idx(1, 0, half_h, half_w, pos_w);
+                    auto vit_merger_ds_3 = make_ds_idx(1, 1, half_h, half_w, pos_w);
+                    set_input_i32("vit_merger_ds_idx_0", vit_merger_ds_0);
+                    set_input_i32("vit_merger_ds_idx_1", vit_merger_ds_1);
+                    set_input_i32("vit_merger_ds_idx_2", vit_merger_ds_2);
+                    set_input_i32("vit_merger_ds_idx_3", vit_merger_ds_3);
+                }
+
+                const int merger_h = is_4x ? pos_h : half_h;
+                const int merger_w = is_4x ? pos_w : half_w;
+                auto merger_ds_0 = make_ds_idx(0, 0, merger_h / 2, merger_w / 2, merger_w);
+                auto merger_ds_1 = make_ds_idx(0, 1, merger_h / 2, merger_w / 2, merger_w);
+                auto merger_ds_2 = make_ds_idx(1, 0, merger_h / 2, merger_w / 2, merger_w);
+                auto merger_ds_3 = make_ds_idx(1, 1, merger_h / 2, merger_w / 2, merger_w);
                 set_input_i32("merger_ds_idx_0", merger_ds_0);
                 set_input_i32("merger_ds_idx_1", merger_ds_1);
                 set_input_i32("merger_ds_idx_2", merger_ds_2);
@@ -2579,6 +2824,20 @@ void vision_set_batch_encode(struct vision_ctx * ctx, bool enable) {
 
 bool vision_get_batch_encode(const struct vision_ctx * ctx) {
     return ctx ? ctx->batch_encode : false;
+}
+
+void vision_set_compute_mutex(struct vision_ctx * ctx, std::mutex * mtx) {
+    if (ctx) {
+        ctx->compute_mtx = mtx;
+    }
+}
+
+const char * vision_backend_name(const struct vision_ctx * ctx) {
+    if (!ctx || !ctx->backend) {
+        return "none";
+    }
+    const char * name = ggml_backend_name(ctx->backend);
+    return name ? name : "unknown";
 }
 
 //

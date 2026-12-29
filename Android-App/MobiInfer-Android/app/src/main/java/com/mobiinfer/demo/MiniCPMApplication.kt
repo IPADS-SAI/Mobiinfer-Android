@@ -1,8 +1,10 @@
 package com.mobiinfer.demo
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -10,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.FileInputStream
 
 /**
  * Process-level memory callback entry point.
@@ -24,9 +27,14 @@ class MiniCPMApplication : Application() {
     private var visibleModelManagers = 0
     internal val isModelManagerVisible: Boolean
         get() = visibleModelManagers > 0
+    private var probeProcess = false
+    internal var detectedProcessName: String? = null
+        private set
 
     override fun onCreate() {
         super.onCreate()
+        probeProcess = isProbeProcess()
+        if (probeProcess) return
         LocaleManager.applyOnAppStart(this)
         ModelPrefsStore.seedDeviceDefaults(this)
         // Restore the last local-GGUF scan snapshot synchronously so a selected
@@ -87,6 +95,7 @@ class MiniCPMApplication : Application() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (probeProcess) return
         MoeMemoryPressure.onTrimMemory(level)
         ImageIdleReleaseController.onTrimMemory(level)
         HtpLifecycleDefenseManager.onTrimMemory(level)
@@ -99,6 +108,7 @@ class MiniCPMApplication : Application() {
 
     override fun onLowMemory() {
         super.onLowMemory()
+        if (probeProcess) return
         MoeMemoryPressure.onLowMemory()
         ImageIdleReleaseController.onLowMemory()
         HtpLifecycleDefenseManager.onLowMemory()
@@ -107,5 +117,29 @@ class MiniCPMApplication : Application() {
 
     companion object {
         private val TAG = MiniCPMApplication::class.java.simpleName
+
+        internal fun isProbeProcessName(processName: String?): Boolean {
+            val name = processName.orEmpty()
+            return name.endsWith(":probe_htp") || name.endsWith(":probe_vk")
+        }
+    }
+
+    private fun isProbeProcess(): Boolean {
+        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            getProcessName()
+        } else {
+            runCatching {
+                FileInputStream("/proc/self/cmdline").use { input ->
+                    val bytes = input.readBytes()
+                    bytes.takeWhile { it.toInt() != 0 }.toByteArray().toString(Charsets.UTF_8)
+                }
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: runCatching {
+                val pid = android.os.Process.myPid()
+                getSystemService(ActivityManager::class.java)?.runningAppProcesses
+                    ?.firstOrNull { it.pid == pid }?.processName
+            }.getOrNull()
+        }
+        detectedProcessName = processName
+        return isProbeProcessName(processName)
     }
 }

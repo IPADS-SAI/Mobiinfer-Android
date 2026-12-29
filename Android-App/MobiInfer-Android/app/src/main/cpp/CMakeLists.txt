@@ -96,6 +96,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         jni_dense_helpers.cpp
         jni_dense_lifecycle.cpp
         jni_device_probe.cpp
+        capability_probe_jni.cpp
         jni_kv_snapshot.cpp
         llama_jni.cpp
         moe_kvsnap.cpp
@@ -105,7 +106,8 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         moe_runtime.cpp
         moe_runtime_session.cpp
         moe_sd_provider.cpp
-        omni_jni.cpp)
+        omni_jni.cpp
+        minicpmo_jni.cpp)
 add_dependencies(${CMAKE_PROJECT_NAME} mobi_cpu_probe)
 
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
@@ -120,6 +122,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         ${LLAMA_SRC}/include
         ${LLAMA_SRC}/ggml/include
         ${LLAMA_SRC}/ggml/src
+        ${LLAMA_SRC}/ggml/src/ggml-vulkan
         ${LLAMA_SRC}/tools/mtmd
         ${LLAMA_SRC}/tools/omni
         ${LLAMA_SRC}/tools/omni/voxcpm2
@@ -133,6 +136,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
         moe_server_core
         mobi_moe_runtime
         llama-common
+        omni
         mtmd
         voxcpm2_runtime
         android

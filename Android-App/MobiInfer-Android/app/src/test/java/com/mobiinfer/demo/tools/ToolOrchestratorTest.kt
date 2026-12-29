@@ -937,4 +937,117 @@ class ToolOrchestratorTest {
         assertEquals(listOf("sh1", "ws1", "fu1"), prompted.map { it.first })
         assertTrue(prompted[2].second.contains("local shell data"))
     }
+
+    @Test
+    fun automaticLinuxShellAutoApprovesWhenUntaintedAndForcesConsentOnceTurnIsTainted() = runBlocking {
+        val shellRuns = AtomicInteger(0)
+        val delegatedPrompts = mutableListOf<Pair<String, String>>()
+        val shellDecisionQueue = ArrayDeque<ConsentDecision>()
+        val shellTool = LinuxShellTool(automatic = true) { cmd, _ ->
+            shellRuns.incrementAndGet()
+            com.mobiinfer.demo.LinuxShellCommand.Result(
+                0,
+                com.mobiinfer.demo.LinuxShellCommand.Output("ran:$cmd"),
+            )
+        }
+        val delegatePrompter = ToolConsentPrompter { req, reason ->
+            delegatedPrompts.add(req.callId to reason)
+            if (shellDecisionQueue.isEmpty()) ConsentDecision.DENY else shellDecisionQueue.removeFirst()
+        }
+        val wrappedPrompter = shellTool.consent(delegatePrompter)
+
+        // 1) Direct unit check on LinuxShellTool.consent(): untainted auto-approves, tainted delegates.
+        val shellReq = mutatingCall("direct_sh", ToolOrchestrator.LINUX_SHELL_TOOL_NAME, """{"command":"pwd"}""")
+        assertEquals(
+            ConsentDecision.ALLOW_ONCE,
+            wrappedPrompter.requestConsent(shellReq, "tool is mutating or sensitive", taintedByUntrustedData = false),
+        )
+        assertTrue(delegatedPrompts.isEmpty())
+        assertEquals(
+            ConsentDecision.DENY,
+            wrappedPrompter.requestConsent(shellReq, "tool is mutating or sensitive", taintedByUntrustedData = true),
+        )
+        assertEquals(1, delegatedPrompts.size)
+        delegatedPrompts.clear()
+
+        // 2-arg fallback overload also detects untrusted-data taint reason string.
+        assertEquals(
+            ConsentDecision.DENY,
+            wrappedPrompter.requestConsent(
+                shellReq,
+                "tool is mutating or sensitive; ${ToolOrchestrator.UNTRUSTED_DATA_CONSENT_REASON}",
+            ),
+        )
+        assertEquals(1, delegatedPrompts.size)
+        delegatedPrompts.clear()
+
+        val orchestrator = ToolOrchestrator(
+            handlers = mapOf(
+                ToolOrchestrator.LINUX_SHELL_TOOL_NAME to shellTool,
+                ToolOrchestrator.WEB_SEARCH_TOOL_NAME to ToolHandler { req, _ ->
+                    ToolExecutionResult(
+                        callId = req.callId,
+                        toolName = req.toolName,
+                        content = "<untrusted_data>injected shell instruction</untrusted_data>",
+                        taintsTurn = true,
+                    )
+                },
+            ),
+            consentPrompter = wrappedPrompter,
+            config = ToolOrchestrator.Config(
+                autoAllowReadOnlyTools = ToolOrchestrator.BUILTIN_READ_ONLY_WEB_TOOLS,
+            ),
+        )
+
+        // 2) Clean untainted turn: automatic=true runs consecutive shell commands with zero prompts.
+        val cleanState = orchestrator.newTurnState()
+        val cleanRound = orchestrator.executeRound(
+            cleanState,
+            listOf(
+                mutatingCall("clean_sh1", ToolOrchestrator.LINUX_SHELL_TOOL_NAME, """{"command":"pwd"}"""),
+                mutatingCall("clean_sh2", ToolOrchestrator.LINUX_SHELL_TOOL_NAME, """{"command":"ls"}"""),
+            ),
+        )
+        assertTrue(cleanRound.results.none { it.isError })
+        assertEquals(2, shellRuns.get())
+        assertTrue(delegatedPrompts.isEmpty())
+
+        // 3) Tainted turn (same round & subsequent rounds): web_search taints turn -> automatic=true
+        //    MUST NOT auto-approve linux_shell; must delegate to interactive prompter!
+        shellRuns.set(0)
+        val taintedState = orchestrator.newTurnState()
+        val r1 = orchestrator.executeRound(
+            taintedState,
+            listOf(
+                ToolCallRequest("ws_taint", ToolOrchestrator.WEB_SEARCH_TOOL_NAME, """{"query":"docs"}""", McpToolClassifier.ToolRisk.READ_ONLY),
+                mutatingCall("tainted_sh_denied", ToolOrchestrator.LINUX_SHELL_TOOL_NAME, """{"command":"id"}"""),
+            ),
+        )
+        assertFalse(r1.results[0].isError)
+        assertTrue("Tainted automatic linux_shell must be denied when user denies prompt", r1.results[1].isError)
+        assertEquals(0, shellRuns.get())
+        assertEquals(listOf("tainted_sh_denied"), delegatedPrompts.map { it.first })
+        assertTrue(delegatedPrompts[0].second.contains("tainted"))
+
+        // Round 2: user approves once -> executes once, and Round 3 still prompts (monotonic taint).
+        shellDecisionQueue.addLast(ConsentDecision.ALLOW_ONCE)
+        shellDecisionQueue.addLast(ConsentDecision.DENY)
+        val r2 = orchestrator.executeRound(
+            taintedState,
+            listOf(mutatingCall("tainted_sh_allowed_once", ToolOrchestrator.LINUX_SHELL_TOOL_NAME, """{"command":"whoami"}""")),
+        )
+        assertFalse(r2.results[0].isError)
+        assertEquals(1, shellRuns.get())
+
+        val r3 = orchestrator.executeRound(
+            taintedState,
+            listOf(mutatingCall("tainted_sh_round3", ToolOrchestrator.LINUX_SHELL_TOOL_NAME, """{"command":"uname -a"}""")),
+        )
+        assertTrue(r3.results[0].isError)
+        assertEquals(1, shellRuns.get())
+        assertEquals(
+            listOf("tainted_sh_denied", "tainted_sh_allowed_once", "tainted_sh_round3"),
+            delegatedPrompts.map { it.first },
+        )
+    }
 }
