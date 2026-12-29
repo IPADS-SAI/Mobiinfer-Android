@@ -674,11 +674,15 @@ class LlamaEngine private constructor(
             isVisionLoadedOnServer = { visionLoadedOnServer },
             hasDeferredVisionOnServer = { deferredVisionRegisteredOnServer },
             hasPendingNativeVideoPrefill = { pendingNativeVideoPrefill },
-            setPendingNativeVideoPrefill = { pendingNativeVideoPrefill = it },
+            setPendingNativeVideoPrefill = {
+                pendingNativeVideoPrefill = it
+                if (!it) consumeDeferredVideoSliceRestoreLocked()
+            },
             isNativeHistorySyncedWithBridge = { nativeHistorySyncedWithBridge },
             syncBridgeHistoryToNativeLocked = { sessionCoordinator.syncBridgeHistoryToNativeLocked() },
             setImageTokenLimitsNative = ::setImageTokenLimitsNative,
             setImageMaxSliceNumsNative = ::setImageMaxSliceNumsNative,
+            setDeferredVideoSliceRestore = { deferredVideoSliceRestore = it },
             prefillImageNative = ::prefillImage,
             prefillImageRgbNative = ::prefillImageRgb,
             nativeErrorSuffix = ::nativeErrorSuffix,
@@ -699,7 +703,10 @@ class LlamaEngine private constructor(
             isReadyForSystemPrompt = { _readyForSystemPrompt },
             setReadyForSystemPrompt = { _readyForSystemPrompt = it },
             setAppliedSystemPrompt = { appliedSystemPrompt = it },
-            setPendingNativeVideoPrefill = { pendingNativeVideoPrefill = it },
+            setPendingNativeVideoPrefill = {
+                pendingNativeVideoPrefill = it
+                if (!it) consumeDeferredVideoSliceRestoreLocked()
+            },
             setLastServerTurnMetrics = { lastServerTurnMetrics = it },
             setNativeHistorySyncedWithBridge = { nativeHistorySyncedWithBridge = it },
             readUriBytes = { visionPrefillCoordinator.readUriBytes(it) },
@@ -761,6 +768,7 @@ class LlamaEngine private constructor(
             syncVisionTokenLimitsIfNeeded = { visionPrefillCoordinator.syncVisionTokenLimitsIfNeeded() },
             syncBridgeHistoryToNativeLocked = { sessionCoordinator.syncBridgeHistoryToNativeLocked() },
             prefillNativeImage = { bytes -> prefillImage(bytes, bytes.size) },
+            consumeDeferredVideoSliceRestore = ::consumeDeferredVideoSliceRestoreLocked,
             processUserPromptNative = ::processUserPrompt,
             generateNextTokenNative = ::generateNextToken,
             cancelGenerationNative = ::nativeCancelGeneration,
@@ -967,7 +975,18 @@ class LlamaEngine private constructor(
     @Volatile
     private var pendingNativeVideoPrefill: Boolean = false
     @Volatile
+    private var deferredVideoSliceRestore: Int? = null
+    @Volatile
     private var nativeHistorySyncedWithBridge: Boolean = true
+
+    private fun consumeDeferredVideoSliceRestoreLocked() {
+        val sliceToRestore = deferredVideoSliceRestore ?: return
+        deferredVideoSliceRestore = null
+        if (nativeLoaded && !_nativeCallTimedOut) {
+            Log.i(TAG, "Restoring deferred image_max_slice_nums=$sliceToRestore after video turn")
+            runCatchingNonCancellation { setImageMaxSliceNumsNative(sliceToRestore) }
+        }
+    }
     @Volatile
     private var lastServerTurnMetrics: ServerFirstChatBridge.TurnPerformanceMetrics? = null
 
@@ -1706,6 +1725,7 @@ class LlamaEngine private constructor(
     suspend fun setImageMaxSliceNums(n: Int) = withContext(llamaDispatcher) {
         val clamped = n.coerceIn(MIN_IMAGE_SLICE, MAX_IMAGE_SLICE)
         setImageMaxSliceNumsPref(context, clamped)
+        deferredVideoSliceRestore = null
         if (_mmprojLoaded) {
             Log.i(TAG, "Live-updating image_max_slice_nums = $clamped")
             setImageMaxSliceNumsNative(clamped)
@@ -1990,8 +2010,7 @@ class LlamaEngine private constructor(
         lastGenerationTruncationReason() == TruncationReason.CONTEXT_LIMIT
 
     /**
-     * True iff the currently loaded mmproj advertises a MiniCPM-V-4.6
-     * family clip (46 / 460 / 461).
+     * Video prefill is available for MiniCPM-V 4.6 family versions and MiniCPM-o 5.5.
      */
     val isVideoUnderstandingSupported: Boolean
         get() {
@@ -2344,6 +2363,110 @@ class LlamaEngine private constructor(
     }
 
     /**
+     * Leases the already-resident [model]'s embedded C++ `MoeRuntime` (`llama_model` +
+     * `llama_context`) to an in-process Omni voice/duplex session with zero model reload
+     * (`45s -> <0.5s`), parking `LlamaEngine`'s loopback HTTP listener, pressure poller,
+     * and idle auto-unload while [block] runs and resuming seamlessly in `finally`.
+     *
+     * Note: callers such as [OmniVoiceSession] already hold an outer exclusive
+     * [DualStackArbitrator.withLlmLease], so this method intentionally does NOT
+     * re-enter [withDualStackLlmLease].
+     */
+    internal suspend fun <T> withBorrowedResidentLlm(
+        model: ModelInfo,
+        block: suspend (canBorrow: Boolean) -> T,
+    ): T {
+        if (destroyed.get() || _nativeCallTimedOut || !nativeLoaded) {
+            return block(false)
+        }
+        check(!isLocalApiUserExposed) { "Stop the Local API before starting Omni" }
+
+        val currentId = loadedModelId
+        if (currentId != null && currentId != model.id) {
+            unloadModel()
+            check(!isLoadedForImageArbitration() && activeLocalServerPorts().isEmpty()) {
+                "The existing chat runtime did not unload"
+            }
+            return block(false)
+        }
+
+        cancelVisionPrewarm()
+        cancelGeneration()
+
+        var borrowed = false
+        return try {
+            val canBorrowOnDispatcher = withContext(llamaDispatcher) {
+                if (destroyed.get() || _nativeCallTimedOut || !nativeLoaded) {
+                    return@withContext false
+                }
+                check(!isLocalApiUserExposed) { "Stop the Local API before starting Omni" }
+                val loadedId = loadedModelId
+                when {
+                    loadedId == null -> {
+                        if (_state.value is LlamaState.Error) {
+                            unloadModelInner()
+                        }
+                        false
+                    }
+                    loadedId != model.id -> {
+                        unloadModelInner()
+                        check(!isLoadedForImageArbitration() && activeLocalServerPorts().isEmpty()) {
+                            "The existing chat runtime did not unload"
+                        }
+                        false
+                    }
+                    _state.value is LlamaState.ModelReady && (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) -> {
+                        cancelVisionPrewarm()
+                        cancelGeneration()
+                        pressureController.detach()
+                        localApiCoordinator.stopLocalApiOnDispatcher()
+                        stopLocalApiNative()
+                        localApiCoordinator.resetState(stopService = false)
+                        borrowed = true
+                        _state.value = LlamaState.Generating
+                        RuntimeLogBuffer.log("omni", "Leasing resident ${model.id} LLM to Omni session")
+                        true
+                    }
+                    else -> {
+                        unloadModelInner()
+                        check(!isLoadedForImageArbitration() && activeLocalServerPorts().isEmpty()) {
+                            "The existing chat runtime did not unload"
+                        }
+                        false
+                    }
+                }
+            }
+            block(canBorrowOnDispatcher)
+        } finally {
+            if (borrowed) withContext(NonCancellable + llamaDispatcher) {
+                if (!destroyed.get() && nativeLoaded && !_nativeCallTimedOut && loadedModelId == model.id) {
+                    // Slot 0 KV cache was cleared for Omni; keep ServerFirstChatBridge's
+                    // conversation messages intact so the next Server-First HTTP turn
+                    // replays the full history into the fresh slot, while marking legacy
+                    // JNI history unsynced so any JNI fallback turn also syncs first.
+                    nativeHistorySyncedWithBridge = false
+                    pendingNativeVideoPrefill = false
+                    consumeDeferredVideoSliceRestoreLocked()
+                    lastServerTurnMetrics = null
+                    val statsJson = runCatchingNonCancellation { nativeMoeStats() }.getOrNull()
+                    MemoryPressureController.parseMmprojLoadedFromStats(statsJson)?.let {
+                        visionLoadedOnServer = it
+                    }
+                    lifecycleTracker.recordContextReset("omni_borrowed_llm")
+                    if (_state.value is LlamaState.Generating) {
+                        _state.value = LlamaState.ModelReady
+                    }
+                    pressureController.attach()
+                    if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
+                        localApiCoordinator.ensureSilentLoopbackListenerLocked()
+                    }
+                    RuntimeLogBuffer.log("omni", "Resumed resident ${model.id} LLM after Omni session")
+                }
+            }
+        }
+    }
+
+    /**
      * Frees the model. Runs on a dispatcher that is NOT tied to the caller's
      * job on purpose: it is routinely called from inside a generation coroutine
      * that is being cancelled (generate_image frees the chat model before the
@@ -2376,6 +2499,7 @@ class LlamaEngine private constructor(
         deferredVisionRegisteredOnServer = false
         hasBenchmarkRuntimeOverride = false
         pendingNativeVideoPrefill = false
+        deferredVideoSliceRestore = null
         visionPrefillCoordinator.resetAppliedTokenLimits()
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
         pendingNativeImages.clear()

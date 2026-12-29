@@ -19,7 +19,8 @@ bool Token2WavSession::init_from_prompt_cache_gguf(const std::string & encoder_g
                                                    const std::string & coreml_model_path) {
     // 初始化方式第一种，仅需使用此方式即可，加载模型所有的gguf内容
     const auto t0 = std::chrono::steady_clock::now();
-    reset();
+    pending_.clear();
+    wave_tmp_.clear();
     if (!t2w.load_models(encoder_gguf, flow_matching_gguf, flow_extra_gguf, vocoder_gguf, device_token2mel,
                          device_vocoder, coreml_model_path)) {
         return false;
@@ -48,7 +49,8 @@ bool Token2WavSession::init_from_prompt_bundle(const std::string & encoder_gguf,
                                                float               temperature,
                                                const std::string & coreml_model_path) {
     // 初始化方式第二种（如要更换示例音频使用此接口作为备用）
-    reset();
+    pending_.clear();
+    wave_tmp_.clear();
     if (!t2w.load_models(encoder_gguf, flow_matching_gguf, flow_extra_gguf, vocoder_gguf, device_token2mel,
                          device_vocoder, coreml_model_path)) {
         return false;
@@ -66,12 +68,13 @@ bool Token2WavSession::init_from_prompt_bundle(const std::string & encoder_gguf,
 bool Token2WavSession::feed_window(const int32_t *      tokens,
                                    int64_t              n_tokens,
                                    bool                 is_final,
-                                   std::vector<float> & wave_bt_out) {
+                                   std::vector<float> & wave_bt_out,
+                                   std::unique_lock<std::mutex> * vulkan_lock) {
     // 推理送入token第一种（vector返回，持续写到vector中。调用方持有wave_bt_out，返回后数据还在）
     // 在外部做好25token+下一个chunk的3个token，送入28token
     wave_bt_out.clear();
     int64_t T_audio = 0;
-    if (!t2w.push_tokens_window(tokens, n_tokens, is_final, wave_bt_out, T_audio)) {
+    if (!t2w.push_tokens_window(tokens, n_tokens, is_final, wave_bt_out, T_audio, vulkan_lock)) {
         return false;
     }
     return true;
@@ -180,8 +183,9 @@ bool Token2WavSession::feed_tokens(const int32_t *              tokens,
 }
 
 void Token2WavSession::reset() {
-    // 清空 pending，并重置内部流式状态
+    // 清空 pending，并将流式缓存恢复到初始 prompt cache（多轮对话无音色漂移）
     pending_.clear();
+    wave_tmp_.clear();
     t2w.reset_stream();
 }
 

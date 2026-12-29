@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_service_label">MobiInfer-Bildschirmassistenz</string>
+    <string name="a11y_service_description">MiniCPM-o 5.5 liest von Android bereitgestellten Bildschirmtext für die Assistenz auf dem Gerät. Passwortfelder werden beim Lesen übersprungen. Die Touch-Steuerung erfordert eine separate Zustimmung.</string>
+    <string name="a11y_guide_title">Bildschirmassistenz einrichten</string>
+    <string name="a11y_guide_intro">MiniCPM-o 5.5 liest den Text, den Apps über die Android-Bedienungshilfen bereitstellen, direkt und ohne OCR-Erkennungsfehler. Nach der Modellinstallation ist die Bildschirmassistenz offline verfügbar.</string>
+    <string name="a11y_guide_privacy">Die Bildschirmassistenz ist standardmäßig aus. Text wird auf deinem Smartphone gelesen und analysiert. Unterstützte Geräte nutzen dafür die NPU. Passwortfelder werden beim Lesen übersprungen. Du kannst die Funktion jederzeit ausschalten. Die Touch-Steuerung hat einen eigenen Schalter und ist standardmäßig aus.</string>
+    <string name="a11y_guide_screenshot">Wenn du einen Screenshot anforderst, kann er alle auf dem Bildschirm sichtbaren sensiblen Informationen enthalten.</string>
+    <string name="a11y_guide_steps">1. Tippe unten auf „Bedienungshilfen öffnen“.\n2. Suche MobiInfer unter „Heruntergeladene Apps“ oder „Installierte Dienste“.\n3. Aktiviere „MobiInfer-Bildschirmassistenz“ und kehre zur App zurück.\n\nDer Schalter für die Bildschirmassistenz muss auch in der App eingeschaltet sein.</string>
+    <string name="a11y_guide_open_settings">Bedienungshilfen öffnen</string>
+    <string name="a11y_guide_cancel">Jetzt nicht</string>
+    <string name="a11y_guide_settings_unavailable">Öffne die Bedienungshilfen in den Android-Einstellungen manuell.</string>
+</resources>

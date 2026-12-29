@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_screen_share_channel">屏幕共享</string>
+    <string name="omni_screen_share_active">正在共享屏幕</string>
+    <string name="omni_screen_share_start">共享屏幕</string>
+    <string name="omni_screen_share_stop">停止共享屏幕</string>
+</resources>

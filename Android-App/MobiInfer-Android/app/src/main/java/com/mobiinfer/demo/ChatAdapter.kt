@@ -195,6 +195,14 @@ class ChatAdapter(
 
     private var onSuggestionClick: ((String) -> Unit)? = null
     private var onSuggestionImageClick: (() -> Unit)? = null
+    private var onWelcomeVideoCallClick: (() -> Unit)? = null
+    private var onWelcomeVoiceCallClick: (() -> Unit)? = null
+    private var onCallRecapAction: (MeetingMinutesExporter.Session, Boolean) -> Unit = { _, _ -> }
+
+    internal fun setCallRecapAction(onAction: (MeetingMinutesExporter.Session, Boolean) -> Unit) {
+        onCallRecapAction = onAction
+    }
+
     private var onStopClick: (() -> Unit)? = null
     internal enum class DownloadAction { START, CANCEL, PAUSE }
     private var onDownloadAction: ((ChatMessage.ModelDownloadPrompt, DownloadAction) -> Unit)? = null
@@ -240,6 +248,14 @@ class ChatAdapter(
 
     fun setOnSuggestionImageClick(listener: () -> Unit) {
         onSuggestionImageClick = listener
+    }
+
+    fun setOnWelcomeVideoCallClick(listener: () -> Unit) {
+        onWelcomeVideoCallClick = listener
+    }
+
+    fun setOnWelcomeVoiceCallClick(listener: () -> Unit) {
+        onWelcomeVoiceCallClick = listener
     }
 
     fun setOnStopClick(listener: () -> Unit) {
@@ -586,8 +602,12 @@ class ChatAdapter(
         private val tvWelcomeTitle: TextView = itemView.findViewById(R.id.tv_welcome_title)
         private val tvWelcomeDesc: TextView = itemView.findViewById(R.id.tv_welcome_desc)
         private val tvChipset: TextView = itemView.findViewById(R.id.tv_welcome_chipset)
+        private val layoutSuggestions: View = itemView.findViewById(R.id.layout_welcome_suggestions)
         private val btnSuggestion1: MaterialButton = itemView.findViewById(R.id.btn_suggestion_1)
         private val btnSuggestion2: MaterialButton = itemView.findViewById(R.id.btn_suggestion_2)
+        private val layoutDuplexCta: View = itemView.findViewById(R.id.layout_welcome_duplex_cta)
+        private val btnWelcomeVideoCall: MaterialButton = itemView.findViewById(R.id.btn_welcome_video_call)
+        private val btnWelcomeVoiceCall: MaterialButton = itemView.findViewById(R.id.btn_welcome_voice_call)
 
         private val ivWelcomeIcon: ImageView = itemView.findViewById(R.id.iv_welcome_icon)
 
@@ -618,11 +638,11 @@ class ChatAdapter(
             val text = SpannableString(context.getString(R.string.home_chipset_summary, chip, status))
             val chipStart = text.indexOf(chip)
             val statusStart = text.lastIndexOf(status)
-            text.setSpan(
+            if (chipStart >= 0) text.setSpan(
                 ForegroundColorSpan(MaterialColors.getColor(tvChipset, com.google.android.material.R.attr.colorPrimary)),
                 chipStart, chipStart + chip.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             )
-            if (!probing) {
+            if (!probing && statusStart >= 0) {
                 val statusColor = if (standard) R.color.welcome_chipset_standard else R.color.welcome_chipset_supported
                 text.setSpan(
                     ForegroundColorSpan(ContextCompat.getColor(context, statusColor)),
@@ -638,6 +658,10 @@ class ChatAdapter(
             val ctx = itemView.context
             ivWelcomeIcon.visibility = if (item.isImageMode || item.isH3Video) View.VISIBLE else View.GONE
             if (item.isH3Video) {
+                layoutDuplexCta.visibility = View.GONE
+                layoutSuggestions.visibility = View.VISIBLE
+                btnSuggestion1.visibility = View.VISIBLE
+                btnSuggestion2.visibility = View.VISIBLE
                 ivWelcomeIcon.setImageResource(R.drawable.ic_play_arrow)
                 tvWelcomeTitle.setText(R.string.welcome_title_h3_video)
                 tvWelcomeDesc.setText(R.string.welcome_desc_h3_video)
@@ -650,6 +674,10 @@ class ChatAdapter(
                 return
             }
             if (item.isImageMode) {
+                layoutDuplexCta.visibility = View.GONE
+                layoutSuggestions.visibility = View.VISIBLE
+                btnSuggestion1.visibility = View.VISIBLE
+                btnSuggestion2.visibility = View.VISIBLE
                 ivWelcomeIcon.setImageResource(R.drawable.ic_image)
                 tvWelcomeTitle.setText(R.string.welcome_title_image)
                 tvWelcomeDesc.setText(R.string.welcome_desc_image)
@@ -661,6 +689,21 @@ class ChatAdapter(
                 btnSuggestion2.setOnClickListener { onSuggestionClick?.invoke(btnSuggestion2.text.toString()) }
                 return
             }
+            if (item.isOmniDuplex) {
+                tvWelcomeTitle.setText(R.string.welcome_title)
+                tvWelcomeDesc.setText(R.string.welcome_desc)
+                layoutSuggestions.visibility = View.GONE
+                btnSuggestion1.visibility = View.GONE
+                btnSuggestion2.visibility = View.GONE
+                layoutDuplexCta.visibility = View.VISIBLE
+                btnWelcomeVideoCall.setOnClickListener { onWelcomeVideoCallClick?.invoke() }
+                btnWelcomeVoiceCall.setOnClickListener { onWelcomeVoiceCallClick?.invoke() }
+                return
+            }
+            layoutDuplexCta.visibility = View.GONE
+            layoutSuggestions.visibility = View.VISIBLE
+            btnSuggestion1.visibility = View.VISIBLE
+            btnSuggestion2.visibility = View.VISIBLE
             if (item.isTextOnly) {
                 tvWelcomeTitle.setText(R.string.welcome_title_text)
                 tvWelcomeDesc.setText(R.string.welcome_desc_text)
@@ -1140,6 +1183,14 @@ class ChatAdapter(
                 tvCompactionBadge.text = ""
                 tvCompactionBadge.visibility = View.GONE
             }
+            val recapAction = itemView.findViewById<View>(R.id.btn_organize_call_recap)
+            val recap = item.callRecap?.takeUnless { item.isGenerating }
+            recapAction.visibility = if (recap != null) View.VISIBLE else View.GONE
+            recapAction.setOnClickListener(recap?.let { session ->
+                View.OnClickListener { onCallRecapAction(session, true) }
+            })
+            btnCopyResponse.setText(if (recap != null) R.string.omni_meeting_minutes_copy_markdown else R.string.copy_response)
+            if (recap != null) btnCopyResponse.setOnClickListener { onCallRecapAction(recap, false) }
             btnStop.visibility = if (item.isGenerating && !item.isLoadingPlaceholder) View.VISIBLE else View.GONE
             btnStop.setOnClickListener {
                 onStopClick?.invoke()
@@ -1518,7 +1569,8 @@ class ChatAdapter(
                 oldItem is ChatMessage.WelcomeCard && newItem is ChatMessage.WelcomeCard ->
                     oldItem.isTextOnly == newItem.isTextOnly &&
                             oldItem.isImageMode == newItem.isImageMode &&
-                            oldItem.isH3Video == newItem.isH3Video
+                            oldItem.isH3Video == newItem.isH3Video &&
+                            oldItem.isOmniDuplex == newItem.isOmniDuplex
                 oldItem is ChatMessage.ImageResult && newItem is ChatMessage.ImageResult ->
                     // Finished rows hold callbacks bound to this exact item.
                     // Rebind even for an identical-looking row in a reloaded chat.

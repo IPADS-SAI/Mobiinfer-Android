@@ -87,6 +87,26 @@ class CatalogCompatibilityTest {
     }
 
     @Test
+    fun miniCpmO55TiersExposeOmniDuplexFieldsOnlyOnHexagonNpu() {
+        val expectedIds = listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40")
+        for (id in expectedIds) {
+            val omni = npu(id)
+            assertTrue(id, omni.isOmni)
+            assertTrue(id, omni.supportsDuplex)
+            assertTrue(id, omni.supportsVideo)
+            assertFalse(id, omni.isTextOnly)
+            assertFalse(id, omni.hasRemoteSources)
+            assertFalse(id, omni.hasDirectUrls)
+            assertEquals(id, "experts", omni.expertsDirectory)
+            assertEquals(id, 40, omni.expertsLayerCount)
+            assertEquals(id, "tts/projector.gguf", omni.projectorFileName)
+            assertEquals(id, "token2wav-gguf", omni.token2wavDir)
+            assertNull(id, ModelInfo.findModelFor(id, RuntimeBackend.GPU_VULKAN))
+            assertNull(id, ModelInfo.findModelFor(id, RuntimeBackend.CPU))
+        }
+    }
+
+    @Test
     fun minimaxVideoKeepsTheSharedEncoderAndDedicatedAudioAndVisionFiles() {
         val model = npu("sd-minimax-h3-pi15-q4")
         assertTrue(model.isH3Video)

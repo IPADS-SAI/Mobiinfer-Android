@@ -87,6 +87,7 @@ class HtpLifecycleDefenseTest {
         val cancelCalls = mutableListOf<Unit>()
         val asyncUnloads = mutableListOf<HtpLifecycleDefenseController.UnloadReason>()
         val dispatchedTokens = mutableListOf<Pair<HtpLifecycleDefenseController.UnloadReason, Long>>()
+        var onBoundedTeardown: (() -> Unit)? = null
         val boundedTeardowns = mutableListOf<HtpLifecycleDefenseController.UnloadReason>()
         val foregroundThermalNotices = mutableListOf<HtpLifecycleDefenseController.UnloadReason>()
         var guardStartCount = 0
@@ -103,7 +104,7 @@ class HtpLifecycleDefenseTest {
                 isLocalApiServiceActive = { localApiActive },
                 isImageApiServiceActive = { imageApiActive },
                 isImageGenerationActive = { imageGenActive },
-                isEngineLoaded = { engineLoaded },
+                isNonOmniEngineLoaded = { engineLoaded },
                 thermalUnloadEnabled = thermalUnloadEnabled,
                 warnThermal = { warnings += it },
                 cancelActiveGeneration = { cancelCalls += Unit },
@@ -120,6 +121,7 @@ class HtpLifecycleDefenseTest {
                 },
                 tearDownBounded = { reason ->
                     boundedTeardowns += reason
+                    onBoundedTeardown?.invoke()
                     engineLoaded = false
                 },
                 startGuardService = {
@@ -135,6 +137,101 @@ class HtpLifecycleDefenseTest {
                 },
             )
         }
+    }
+
+    @Test
+    fun coldOmniStartsGuardAndKeepsItArmedInBackground() {
+        val h = Harness(initialLoaded = false)
+        h.controller.onActivityStarted()
+        assertEquals(0, h.guardStartCount)
+
+        h.controller.registerOmniSession {}
+        assertTrue(h.controller.isOmniSessionActive())
+        assertEquals(1, h.guardStartCount)
+        assertTrue(h.controller.isGuardServiceActive)
+
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+        h.scheduler.advanceBy(h.idleTimeoutMs)
+        assertTrue(h.controller.isGuardServiceActive)
+        assertTrue(h.asyncUnloads.isEmpty())
+
+        h.controller.unregisterOmniSession()
+        assertFalse(h.controller.isOmniSessionActive())
+        assertEquals(1, h.guardStopCount)
+    }
+
+    @Test
+    fun taskRemovalCompletesOmniTeardownBeforeLlama() {
+        val h = Harness()
+        val order = mutableListOf<String>()
+        h.controller.registerOmniSession {
+            order += "omni"
+            h.scheduler.nowMs += 1_500L
+            h.controller.unregisterOmniSession()
+            assertTrue(h.controller.isOmniSessionActive())
+        }
+        h.onBoundedTeardown = {
+            val result = h.controller.performBoundedTaskRemovedTeardown(
+                tearDownLlama = { timeoutMs ->
+                    assertEquals(2_250L, timeoutMs)
+                    h.scheduler.nowMs += timeoutMs
+                    order += "llama"
+                    true
+                },
+                tearDownImage = { timeoutMs ->
+                    assertEquals(250L, timeoutMs)
+                    order += "image"
+                    true
+                },
+            )
+            assertTrue(result.omniOk && result.llamaOk && result.imageOk)
+        }
+
+        assertTrue(h.controller.onTaskRemoved())
+        assertEquals(listOf("omni", "llama", "image"), order)
+        assertFalse(h.controller.isOmniSessionActive())
+    }
+
+    @Test
+    fun timedOutOmniHookKeepsBorrowedModelAliveAndIsOnlyStartedOnce() {
+        val h = Harness()
+        val releaseOmni = CountDownLatch(1)
+        val hookCalls = AtomicInteger()
+        h.controller.registerOmniSession {
+            hookCalls.incrementAndGet()
+            check(releaseOmni.await(5, TimeUnit.SECONDS))
+        }
+
+        try {
+            assertFalse(h.controller.awaitOmniTeardownBounded(1L))
+            val result = h.controller.performBoundedTaskRemovedTeardown(
+                tearDownLlama = { error("Omni is still borrowing the model") },
+                tearDownImage = { true },
+            )
+            assertFalse(result.omniOk)
+            assertFalse(result.llamaOk)
+            assertTrue(result.imageOk)
+            assertTrue(h.controller.isOmniSessionActive())
+        } finally {
+            releaseOmni.countDown()
+        }
+        assertTrue(h.controller.awaitOmniTeardownBounded(1_000L))
+        assertEquals(1, hookCalls.get())
+    }
+
+    @Test
+    fun failedOmniHookKeepsBorrowedModelAlive() {
+        val h = Harness()
+        h.controller.registerOmniSession { error("Omni teardown failed") }
+
+        val result = h.controller.performBoundedTaskRemovedTeardown(
+            tearDownLlama = { error("Omni may still be borrowing the model") },
+            tearDownImage = { true },
+        )
+        assertFalse(result.omniOk)
+        assertFalse(result.llamaOk)
+        assertTrue(result.imageOk)
+        assertTrue(h.controller.isOmniSessionActive())
     }
 
     @Test

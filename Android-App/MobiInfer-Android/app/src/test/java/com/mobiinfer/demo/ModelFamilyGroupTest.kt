@@ -22,13 +22,14 @@ class ModelFamilyGroupTest {
         assertEquals(chatModels.size, flattenedIds.size)
         assertEquals(chatModels.map { it.id }.toSet(), flattenedIds.toSet())
 
-        // 15 chat models collapse into 7 family cards in catalog order.
+        // 18 chat models collapse into 8 family cards in catalog order.
         assertEquals(
             listOf(
                 "qwen4-35b-a3b",
                 "qwen35-35b-a3b",
                 "minicpm5-15b-a2.5b",
                 "minicpm-v-4.7",
+                "minicpm-o-5.5",
                 "sage-a1.5",
                 "qwen3-30b-a3b",
                 "qwen3-vl-4b-instruct",
@@ -75,8 +76,17 @@ class ModelFamilyGroupTest {
         assertTrue(minicpmV47.isMultiTier)
         assertEquals(listOf("q2k-full", "minicpm-v-4_7"), minicpmV47.tiers.map { it.id })
 
+        val minicpmO55 = groups[4]
+        assertEquals("MiniCPM-o 5.5 35B-A3B", minicpmO55.title)
+        assertEquals("NPU", minicpmO55.backendBadge)
+        assertTrue(minicpmO55.isMultiTier)
+        assertEquals(
+            listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40"),
+            minicpmO55.tiers.map { it.id }
+        )
+
         // Single-tier models render without a chip bar or separate backend badge.
-        for (single in groups.drop(4)) {
+        for (single in groups.drop(5)) {
             assertFalse("${single.familyId} should be single-tier", single.isMultiTier)
             assertNull("${single.familyId} should not duplicate backend badge", single.backendBadge)
             assertEquals(single.tiers.single().displayName, single.title)

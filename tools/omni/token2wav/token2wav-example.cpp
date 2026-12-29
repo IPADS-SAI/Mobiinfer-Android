@@ -111,8 +111,12 @@ int main() {
     std::string encoder_gguf       = model_dir + "/encoder.gguf";
     std::string flow_matching_gguf = model_dir + "/flow_matching.gguf";
     std::string flow_extra_gguf    = model_dir + "/flow_extra.gguf";
-    std::string vocoder_gguf       = model_dir + "/hifigan2.gguf";
-    std::string prompt_cache_gguf  = model_dir + "/prompt_cache.gguf";
+    std::string default_vocoder    = file_exists(model_dir + "/causal_hift.gguf")
+                                       ? (model_dir + "/causal_hift.gguf")
+                                       : (model_dir + "/hifigan2.gguf");
+    std::string vocoder_gguf       = env_or("OMNI_T2W_VOCODER_GGUF", default_vocoder);
+    std::string prompt_cache_gguf  = env_or("OMNI_T2W_PROMPT_CACHE_GGUF", model_dir + "/prompt_cache.gguf");
+    std::string prompt_bundle_dir  = env_or("OMNI_T2W_PROMPT_BUNDLE_DIR", "");
 
     std::string out_wav            = env_or("OMNI_T2W_OUT_WAV", "/tmp/token2wav_example_stream.wav");
     std::string out_chunk_wav_dir  = env_or("OMNI_T2W_OUT_CHUNK_DIR", "/tmp/token2wav_example_chunks");
@@ -124,7 +128,8 @@ int main() {
     std::string device_vocoder     = env_or("OMNI_VOC_DEVICE", device_token2mel);
 #endif
 
-    int       n_timesteps = std::atoi(env_or("OMNI_T2W_N_TIMESTEPS", "5").c_str());
+    const bool is_causal_hift = (vocoder_gguf.find("causal_hift") != std::string::npos);
+    int       n_timesteps = std::atoi(env_or("OMNI_T2W_N_TIMESTEPS", "0").c_str());
     float     temperature = 1.0f;
     const int sr          = omni::flow::Token2Wav::kSampleRate;
 
@@ -140,9 +145,17 @@ int main() {
         }
     }
 
-    if (!file_exists(prompt_cache_gguf)) {
-        std::fprintf(stderr, "prompt_cache.gguf not found: %s\n", prompt_cache_gguf.c_str());
-        return 2;
+    const bool use_explicit_bundle = !prompt_bundle_dir.empty();
+    if (!use_explicit_bundle && !file_exists(prompt_cache_gguf)) {
+        if (file_exists(model_dir + "/spk_f32.bin") &&
+            file_exists(model_dir + "/prompt_tokens_i32.bin") &&
+            file_exists(model_dir + "/prompt_mel_btc_f32.bin")) {
+            prompt_bundle_dir = model_dir;
+        } else {
+            std::fprintf(stderr, "prompt_cache.gguf not found (%s) and no prompt_bundle in %s\n",
+                         prompt_cache_gguf.c_str(), model_dir.c_str());
+            return 2;
+        }
     }
 
     const int repeat = std::max(1, std::atoi(env_or("OMNI_T2W_REPEAT", "1").c_str()));
@@ -163,14 +176,24 @@ int main() {
     }
 
     omni::flow::Token2WavSession sess;
-    // 初始化：加载 encoder/flow/vocoder 模型，导入 prompt_cache用于初始化
+    // 初始化：加载 encoder/flow/vocoder 模型，导入 prompt_cache 或 prompt_bundle 用于初始化
     const auto t_init0 = clock::now();
     // CoreML backend: pass the path to init_from_prompt_cache_gguf. Leave empty for GPU-only.
     std::string coreml_model;
-    if (!sess.init_from_prompt_cache_gguf(encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
-                                          vocoder_gguf, device_token2mel, device_vocoder, n_timesteps, temperature,
-                                          coreml_model)) {
-        std::fprintf(stderr, "init_from_prompt_cache_gguf failed\n");
+    bool init_ok = false;
+    if (!prompt_bundle_dir.empty()) {
+        const int bundle_steps = (n_timesteps > 0) ? n_timesteps : (is_causal_hift ? 10 : 5);
+        init_ok = sess.init_from_prompt_bundle(encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_bundle_dir,
+                                               vocoder_gguf, device_token2mel, device_vocoder, bundle_steps,
+                                               temperature, coreml_model);
+    } else {
+        init_ok = sess.init_from_prompt_cache_gguf(encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
+                                                   vocoder_gguf, device_token2mel, device_vocoder, n_timesteps,
+                                                   temperature, coreml_model);
+    }
+    if (!init_ok) {
+        std::fprintf(stderr, "Token2WavSession init failed (vocoder=%s, bundle=%s)\n",
+                     vocoder_gguf.c_str(), prompt_bundle_dir.c_str());
         return 3;
     }
     const auto t_init1 = clock::now();

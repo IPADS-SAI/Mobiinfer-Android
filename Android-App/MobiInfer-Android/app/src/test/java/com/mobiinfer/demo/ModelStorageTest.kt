@@ -36,6 +36,18 @@ class ModelStorageTest {
     }
 
     @Test
+    fun deletingInstalledModelUnlinksExternalSymlinksWithoutDeletingTargets() {
+        val installed = tempFolder.newFolder("installed")
+        val external = tempFolder.newFolder("external")
+        val original = File(external, "weights.gguf").apply { writeText("preserved") }
+        Files.createSymbolicLink(File(installed, "external-model").toPath(), external.toPath())
+        File(installed, "local.gguf").writeText("removed")
+        assertTrue(ModelStorage.deleteDirectoryTreeSafe(installed))
+        assertFalse(installed.exists())
+        assertEquals("preserved", original.readText())
+    }
+
+    @Test
     fun resumablePayloadExcludesLegacyReadmeLogsAndEmptyFiles() {
         val root = tempFolder.newFolder("mix23-without-model-files")
         File(root, "README.md").writeBytes(ByteArray(5250))

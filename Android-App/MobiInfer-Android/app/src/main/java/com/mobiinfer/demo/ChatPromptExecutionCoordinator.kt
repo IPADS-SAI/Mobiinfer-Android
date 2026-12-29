@@ -49,6 +49,7 @@ internal class ChatPromptExecutionCoordinator(
     private val onClearPendingRestore: () -> Unit,
     private val isImageMode: () -> Boolean,
     private val isH3VideoMode: () -> Boolean,
+    private val isOmniDuplexMode: () -> Boolean = { false },
     private val isBusy: () -> Boolean,
     private val onEnableInput: (Boolean) -> Unit,
     private val onRefreshSendButtonState: () -> Unit,
@@ -240,6 +241,7 @@ internal class ChatPromptExecutionCoordinator(
                 isTextOnly = isTextOnly,
                 isImageMode = isImageMode(),
                 isH3Video = isH3VideoMode(),
+                isOmniDuplex = isOmniDuplexMode(),
             )
             chatAdapter.submitList(messages.toList())
         }

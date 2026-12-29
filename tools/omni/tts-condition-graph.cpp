@@ -22,16 +22,11 @@ static struct ggml_tensor * tts_condition_graph_build_l2_normalize(
 static struct ggml_cgraph * tts_condition_graph_build(
         struct omni_context *  ctx_omni,
         struct ggml_context *  ctx,
-        struct ggml_tensor  *  token_ids,
+        struct ggml_tensor  *  llm_embeds,
         struct ggml_tensor  *  llm_hidden,
         struct ggml_tensor  *  eps,
         struct ggml_tensor  ** out_merged) {
     struct ggml_cgraph * gf = ggml_new_graph(ctx);
-
-    struct ggml_tensor * llm_embeds = ggml_get_rows(
-        ctx,
-        ctx_omni->tts_condition_graph.emb_text_weight,
-        token_ids);
 
     struct ggml_tensor * projected = ggml_mul_mat(
         ctx,
@@ -77,7 +72,9 @@ bool tts_condition_graph_init(struct omni_context * ctx_omni) {
         fail("projector graph is not initialized");
         return false;
     }
-    if (!ctx_omni->emb_text_weight || ctx_omni->emb_text_vocab_size <= 0 || ctx_omni->emb_text_hidden_size <= 0) {
+    const int32_t text_vocab_size =
+        ctx_omni->tts_emb_text_vocab_size > 0 ? ctx_omni->tts_emb_text_vocab_size : ctx_omni->emb_text_vocab_size;
+    if (!ctx_omni->has_tts_emb_text() || text_vocab_size <= 0 || ctx_omni->emb_text_hidden_size <= 0) {
         fail("emb_text weights are not loaded");
         return false;
     }
@@ -86,59 +83,29 @@ bool tts_condition_graph_init(struct omni_context * ctx_omni) {
         fail("projector tensors are incomplete");
         return false;
     }
+    if (ctx_omni->projector.hparams.in_dim <= 0 || ctx_omni->projector.hparams.out_dim <= 0) {
+        fail("projector dimensions are invalid");
+        return false;
+    }
+    if (ctx_omni->projector.hparams.out_dim != ctx_omni->emb_text_hidden_size) {
+        fail("projector out_dim does not match emb_text_hidden_size");
+        return false;
+    }
 
     model.llm_hidden_dim  = ctx_omni->projector.hparams.in_dim;
     model.tts_hidden_dim  = ctx_omni->emb_text_hidden_size;
-    model.text_vocab_size = ctx_omni->emb_text_vocab_size;
+    model.text_vocab_size = text_vocab_size;
     model.backend         = ctx_omni->projector.backend;
-
-    const size_t ctx_size = ggml_tensor_overhead() * 1;
-    struct ggml_init_params ctx_params = {
-        /*.mem_size   = */ ctx_size,
-        /*.mem_buffer = */ nullptr,
-        /*.no_alloc   = */ true,
-    };
-
-    model.ctx_w = ggml_init(ctx_params);
-    if (!model.ctx_w) {
-        fail("failed to create weight context");
-        return false;
-    }
-
-    model.emb_text_weight = ggml_new_tensor_2d(
-        model.ctx_w,
-        GGML_TYPE_F32,
-        model.tts_hidden_dim,
-        model.text_vocab_size);
-    ggml_set_name(model.emb_text_weight, "tts_condition_emb_text_weight");
-
-    model.buf_w = ggml_backend_alloc_ctx_tensors(model.ctx_w, model.backend);
-    if (!model.buf_w) {
-        fail("failed to allocate emb_text backend buffer");
-        ggml_free(model.ctx_w);
-        model.ctx_w = nullptr;
-        model.emb_text_weight = nullptr;
-        return false;
-    }
-
-    const size_t emb_text_bytes =
-        (size_t) model.text_vocab_size * (size_t) model.tts_hidden_dim * sizeof(float);
-    ggml_backend_tensor_set(model.emb_text_weight, ctx_omni->emb_text_weight, 0, emb_text_bytes);
 
     model.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
     if (!model.galloc) {
         fail("failed to create ggml_gallocr");
-        ggml_backend_buffer_free(model.buf_w);
-        ggml_free(model.ctx_w);
-        model.buf_w = nullptr;
-        model.ctx_w = nullptr;
-        model.emb_text_weight = nullptr;
         return false;
     }
 
     model.initialized = true;
-    LOG_INF("TTS condition graph: initialized (vocab=%d, hidden=%d)\n",
-            model.text_vocab_size, model.tts_hidden_dim);
+    LOG_INF("TTS condition graph: initialized (llm_hidden=%d, vocab=%d, tts_hidden=%d)\n",
+            model.llm_hidden_dim, model.text_vocab_size, model.tts_hidden_dim);
     return true;
 }
 
@@ -154,20 +121,7 @@ void tts_condition_graph_free(struct omni_context * ctx_omni) {
     if (model.galloc) {
         ggml_gallocr_free(model.galloc);
     }
-    if (model.buf_w) {
-        ggml_backend_buffer_free(model.buf_w);
-    }
-    if (model.ctx_w) {
-        ggml_free(model.ctx_w);
-    }
-
-    model.ctx_w           = nullptr;
-    model.buf_w           = nullptr;
-    model.galloc          = nullptr;
-    model.emb_text_weight = nullptr;
-    model.backend         = nullptr;
-    model.initialized     = false;
-    model.init_failed     = false;
+    model = {};
 }
 
 bool tts_condition_graph_forward(
@@ -215,6 +169,13 @@ bool tts_condition_graph_forward(
         return false;
     }
 
+    std::vector<float> host_llm_embeds(output_size);
+    for (int i = 0; i < n_tokens; ++i) {
+        if (!tts_text_embedding_lookup(ctx_omni, token_ids[i], host_llm_embeds.data() + (size_t) i * out_dim, out_dim)) {
+            return false;
+        }
+    }
+
     const size_t ctx_size = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
     struct ggml_init_params params = {
         /*.mem_size   = */ ctx_size,
@@ -228,9 +189,9 @@ bool tts_condition_graph_forward(
         return false;
     }
 
-    struct ggml_tensor * token_ids_tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
-    ggml_set_name(token_ids_tensor, "tts_condition_token_ids");
-    ggml_set_input(token_ids_tensor);
+    struct ggml_tensor * llm_embeds = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out_dim, n_tokens);
+    ggml_set_name(llm_embeds, "tts_condition_llm_embeds");
+    ggml_set_input(llm_embeds);
 
     struct ggml_tensor * hidden_tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, llm_n_embd, n_tokens);
     ggml_set_name(hidden_tensor, "tts_condition_llm_hidden");
@@ -244,7 +205,7 @@ bool tts_condition_graph_forward(
     struct ggml_cgraph * gf = tts_condition_graph_build(
         ctx_omni,
         ctx,
-        token_ids_tensor,
+        llm_embeds,
         hidden_tensor,
         eps_tensor,
         &output);
@@ -262,13 +223,8 @@ bool tts_condition_graph_forward(
         return false;
     }
 
-    std::vector<int32_t> token_ids_i32(n_tokens);
-    for (int i = 0; i < n_tokens; ++i) {
-        token_ids_i32[i] = (int32_t) token_ids[i];
-    }
-
     const float eps = 1e-8f;
-    ggml_backend_tensor_set(token_ids_tensor, token_ids_i32.data(), 0, token_ids_i32.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(llm_embeds, host_llm_embeds.data(), 0, output_size * sizeof(float));
     ggml_backend_tensor_set(hidden_tensor, llm_hidden_states, 0, (size_t) n_tokens * (size_t) llm_n_embd * sizeof(float));
     ggml_backend_tensor_set(eps_tensor, &eps, 0, sizeof(float));
 

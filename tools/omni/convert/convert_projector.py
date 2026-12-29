@@ -1,185 +1,278 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-将 MiniCPM-o 的 projector_semantic 权重转换为 GGUF 格式
+"""Convert MiniCPM-o TTS `projector_semantic` weights to GGUF.
 
-projector_semantic 是 TTS 模块中的投影层，用于将 LLM hidden states (4096) 
-投影到 TTS embedding space (768)
+`projector_semantic` projects LLM hidden states (e.g. 2048 for MiniCPM-o 5.5,
+4096 for MiniCPM-o 4.5) into TTS hidden space (768):
+    forward(x): linear2(relu(linear1(x))) [+ optional LayerNorm]
 
-结构:
-  forward(x): relu(linear1(x)) -> linear2
+Exports:
+    - linear1.weight, linear1.bias (F32)
+    - linear2.weight, linear2.bias (F32)
+    - norm.weight, norm.bias       (F32, optional if projector_semantic_norm exists)
+Metadata:
+    - general.architecture = "projector"
+    - general.file_type    = 0 (ALL_F32)
+    - projector.in_dim     (uint32)
+    - projector.out_dim    (uint32)
 
 Usage:
-    python convert_projector.py --model /path/to/model --output /path/to/projector.gguf
+    python3 tools/omni/convert/convert_projector.py --model /path/to/hf_dir --output /path/to/projector.gguf
 """
 
+from __future__ import annotations
+
+import argparse
+import json
 import os
 import struct
-import argparse
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Iterator
+
 import numpy as np
 
-def write_string(f, s):
-    """写入 GGUF 字符串"""
-    encoded = s.encode('utf-8')
-    f.write(struct.pack('<Q', len(encoded)))
-    f.write(encoded)
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if "NO_LOCAL_GGUF" not in os.environ:
+    _gguf_py = REPO_ROOT / "gguf-py"
+    if _gguf_py.is_dir():
+        sys.path.insert(0, str(_gguf_py))
+
+import gguf  # noqa: E402
+
+_TARGET_MAP = {
+    "tts.projector_semantic.linear1.weight": "linear1.weight",
+    "tts.projector_semantic.linear1.bias": "linear1.bias",
+    "tts.projector_semantic.linear2.weight": "linear2.weight",
+    "tts.projector_semantic.linear2.bias": "linear2.bias",
+    "tts.projector_semantic_norm.weight": "norm.weight",
+    "tts.projector_semantic_norm.bias": "norm.bias",
+    "projector_semantic.linear1.weight": "linear1.weight",
+    "projector_semantic.linear1.bias": "linear1.bias",
+    "projector_semantic.linear2.weight": "linear2.weight",
+    "projector_semantic.linear2.bias": "linear2.bias",
+    "projector_semantic_norm.weight": "norm.weight",
+    "projector_semantic_norm.bias": "norm.bias",
+}
+
+_REQUIRED_TENSORS = (
+    "linear1.weight",
+    "linear1.bias",
+    "linear2.weight",
+    "linear2.bias",
+)
 
 
-def convert_projector(model_path: str, output_path: str):
-    """转换 projector_semantic 到 GGUF 格式"""
-    from safetensors import safe_open
-    
-    # 查找 safetensors 文件
-    if os.path.isdir(model_path):
-        safetensors_path = os.path.join(model_path, 'model.safetensors')
-        if not os.path.exists(safetensors_path):
-            # 尝试查找其他 safetensors 文件
-            for f in os.listdir(model_path):
-                if f.endswith('.safetensors'):
-                    safetensors_path = os.path.join(model_path, f)
-                    break
+def _read_safetensors_header_keys(shard_path: Path) -> list[str]:
+    with shard_path.open("rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_len).decode("utf-8"))
+    return [k for k in header.keys() if k != "__metadata__"]
+
+
+def _read_safetensors_keys_f32(
+    shard_path: Path, keys: list[str]
+) -> Iterator[tuple[str, np.ndarray]]:
+    try:
+        import torch  # noqa: F401
+        from safetensors import safe_open
+
+        with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+            for k in keys:
+                yield k, f.get_tensor(k).detach().float().cpu().numpy()
+        return
+    except ImportError:
+        pass
+
+    dtype_map = {
+        "F32": np.float32,
+        "F16": np.float16,
+        "F64": np.float64,
+        "BF16": None,
+    }
+    with shard_path.open("rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_len).decode("utf-8"))
+        data_base = 8 + header_len
+        for k in keys:
+            meta = header[k]
+            dtype_str = meta["dtype"]
+            shape = tuple(meta["shape"])
+            start, end = meta["data_offsets"]
+            f.seek(data_base + start)
+            raw = f.read(end - start)
+            if dtype_str == "BF16":
+                u16 = np.frombuffer(raw, dtype="<u2")
+                u32 = u16.astype(np.uint32) << 16
+                arr = u32.view(np.float32).reshape(shape).copy()
+            elif dtype_str in dtype_map:
+                arr = np.frombuffer(raw, dtype=dtype_map[dtype_str]).reshape(shape)
+                arr = arr.astype(np.float32, copy=True)
+            else:
+                raise ValueError(f"Unsupported safetensors dtype '{dtype_str}' for {k}")
+            yield k, arr
+
+
+def _load_projector_weights(model_path: Path) -> dict[str, np.ndarray]:
+    shard_to_keys: dict[Path, list[str]] = defaultdict(list)
+
+    if model_path.is_file():
+        for key in _read_safetensors_header_keys(model_path):
+            if key in _TARGET_MAP:
+                shard_to_keys[model_path].append(key)
+    elif model_path.is_dir():
+        index_path = model_path / "model.safetensors.index.json"
+        if index_path.is_file():
+            with index_path.open("r", encoding="utf-8") as f:
+                weight_map: dict[str, str] = json.load(f)["weight_map"]
+            for key, shard_name in weight_map.items():
+                if key in _TARGET_MAP:
+                    shard_to_keys[model_path / shard_name].append(key)
+        else:
+            single_st = model_path / "model.safetensors"
+            st_files = (
+                [single_st]
+                if single_st.is_file()
+                else sorted(model_path.glob("*.safetensors"))
+            )
+            if not st_files:
+                raise FileNotFoundError(
+                    f"No model.safetensors.index.json or *.safetensors found in {model_path}"
+                )
+            for st_path in st_files:
+                for key in _read_safetensors_header_keys(st_path):
+                    if key in _TARGET_MAP:
+                        shard_to_keys[st_path].append(key)
     else:
-        safetensors_path = model_path
-    
-    if not os.path.exists(safetensors_path):
-        raise FileNotFoundError(f"找不到 safetensors 文件: {safetensors_path}")
-    
-    print(f"加载模型权重: {safetensors_path}")
-    f = safe_open(safetensors_path, framework='pt', device='cpu')
-    
-    # 提取 projector_semantic 权重
-    weights = {}
-    for key in f.keys():
-        if 'tts.projector_semantic.' in key and 'norm' not in key:
-            # 简化名称: tts.projector_semantic.linear1.weight -> linear1.weight
-            new_key = key.replace('tts.projector_semantic.', '')
-            tensor = f.get_tensor(key).float().numpy()
-            weights[new_key] = tensor
-            print(f"  {key} -> {new_key}: {tensor.shape}")
-    
-    if len(weights) == 0:
-        raise ValueError("未找到 projector_semantic 权重")
-    
-    # GGUF 常量
-    GGUF_MAGIC = 0x46554747  # "GGUF"
-    GGUF_VERSION = 3
-    GGML_TYPE_F32 = 0
-    
-    # 确保输出目录存在
-    os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
-    
-    print(f"\n创建 GGUF 文件: {output_path}")
-    
-    with open(output_path, 'wb') as out:
-        # Header
-        out.write(struct.pack('<I', GGUF_MAGIC))
-        out.write(struct.pack('<I', GGUF_VERSION))
-        
-        n_tensors = len(weights)
-        n_kv = 1  # 只有 general.architecture
-        out.write(struct.pack('<Q', n_tensors))
-        out.write(struct.pack('<Q', n_kv))
-        
-        # Metadata KV
-        # general.architecture = "projector"
-        write_string(out, "general.architecture")
-        out.write(struct.pack('<I', 8))  # GGUF_TYPE_STRING = 8
-        write_string(out, "projector")
-        
-        # Tensor info
-        tensor_data = []
-        current_offset = 0
-        
-        for name, tensor in weights.items():
-            # 转换为 F32
-            tensor = tensor.astype(np.float32)
-            data = tensor.tobytes()
-            tensor_data.append(data)
-            
-            # Name
-            write_string(out, name)
-            
-            # n_dims
-            n_dims = len(tensor.shape)
-            out.write(struct.pack('<I', n_dims))
-            
-            # dims (GGUF 使用小端序，dims 顺序反过来)
-            for dim in reversed(tensor.shape):
-                out.write(struct.pack('<Q', dim))
-            
-            # type (F32)
-            out.write(struct.pack('<I', GGML_TYPE_F32))
-            
-            # offset
-            out.write(struct.pack('<Q', current_offset))
-            
-            current_offset += len(data)
-            print(f"  {name}: shape={tensor.shape}, size={len(data)} bytes")
-        
-        # Padding to alignment (32 bytes)
-        current_pos = out.tell()
-        alignment = 32
-        padding = (alignment - (current_pos % alignment)) % alignment
-        out.write(b'\x00' * padding)
-        
-        # Tensor data
-        for data in tensor_data:
-            out.write(data)
-    
-    file_size = os.path.getsize(output_path)
-    print(f"\n完成！文件大小: {file_size / 1024 / 1024:.2f} MB")
-    
+        raise FileNotFoundError(f"Model path does not exist: {model_path}")
+
+    weights: dict[str, np.ndarray] = {}
+    for shard_path in sorted(shard_to_keys.keys()):
+        if not shard_path.is_file():
+            raise FileNotFoundError(f"Missing safetensors shard: {shard_path}")
+        keys = sorted(shard_to_keys[shard_path])
+        print(f"Loading {len(keys)} projector tensor(s) from {shard_path.name}")
+        for raw_key, arr_f32 in _read_safetensors_keys_f32(shard_path, keys):
+            dst_name = _TARGET_MAP[raw_key]
+            weights[dst_name] = np.ascontiguousarray(arr_f32, dtype=np.float32)
+            print(f"  {raw_key} -> {dst_name}: shape={weights[dst_name].shape}")
+
+    missing = [name for name in _REQUIRED_TENSORS if name not in weights]
+    if missing:
+        raise ValueError(
+            f"Missing required projector_semantic tensor(s): {', '.join(missing)}"
+        )
+
+    return weights
+
+
+def convert_projector(model_path: Path, output_path: Path) -> Path:
+    """Convert `projector_semantic` (+ optional norm) to a 32-byte aligned GGUF."""
+    weights = _load_projector_weights(model_path)
+
+    # PyTorch nn.Linear(in_features, out_features) weight shape is (out_features, in_features).
+    in_dim = int(weights["linear1.weight"].shape[1])
+    out_dim = int(weights["linear2.weight"].shape[0])
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    writer = gguf.GGUFWriter(path=output_path, arch="projector")
+    writer.add_file_type(gguf.LlamaFileType.ALL_F32)
+    writer.add_uint32("projector.in_dim", in_dim)
+    writer.add_uint32("projector.out_dim", out_dim)
+
+    ordered_names = [
+        "linear1.weight",
+        "linear1.bias",
+        "linear2.weight",
+        "linear2.bias",
+        "norm.weight",
+        "norm.bias",
+    ]
+    for name in ordered_names:
+        if name in weights:
+            writer.add_tensor(name, weights[name])
+
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    size_mb = output_path.stat().st_size / (1024 * 1024)
+    print(
+        f"Done. Wrote {len(weights)} tensors (in_dim={in_dim}, out_dim={out_dim}) -> "
+        f"{output_path.as_posix()} ({size_mb:.2f} MiB)"
+    )
     return output_path
 
 
-def verify_gguf(gguf_path: str):
-    """验证生成的 GGUF 文件"""
-    try:
-        from gguf import GGUFReader
-        print(f"\n验证 GGUF 文件: {gguf_path}")
-        reader = GGUFReader(gguf_path)
-        print(f"张量数量: {len(reader.tensors)}")
-        for tensor in reader.tensors:
-            print(f"  {tensor.name}: {tensor.shape}")
-        return True
-    except ImportError:
-        print("警告: gguf 模块未安装，跳过验证")
-        return True
-    except Exception as e:
-        print(f"验证失败: {e}")
-        return False
+def verify_gguf(gguf_path: Path) -> bool:
+    """Verify generated GGUF file using gguf.GGUFReader."""
+    reader = gguf.GGUFReader(str(gguf_path))
+    in_dim_field = reader.get_field("projector.in_dim")
+    out_dim_field = reader.get_field("projector.out_dim")
+    in_dim = in_dim_field.contents() if in_dim_field is not None else None
+    out_dim = out_dim_field.contents() if out_dim_field is not None else None
+    print(
+        f"Verified {gguf_path.name}: {len(reader.tensors)} tensors, "
+        f"in_dim={in_dim}, out_dim={out_dim}"
+    )
+    for tensor in reader.tensors:
+        print(f"  {tensor.name}: ggml_shape={tuple(int(x) for x in tensor.shape)}, type={tensor.tensor_type.name}")
+    return True
 
 
-def main():
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description='将 MiniCPM-o projector_semantic 转换为 GGUF 格式'
+        description="Convert MiniCPM-o TTS projector_semantic weights to GGUF."
     )
     parser.add_argument(
-        '--model', '-m',
-        type=str,
-        required=True,
-        help='模型路径 (目录或 safetensors 文件)'
+        "model_pos",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Optional positional model path (HF directory or safetensors file).",
     )
     parser.add_argument(
-        '--output', '-o',
-        type=str,
-        default='projector.gguf',
-        help='输出 GGUF 文件路径 (默认: projector.gguf)'
+        "-m",
+        "--model",
+        dest="model",
+        type=Path,
+        default=None,
+        help="Model path (HF directory or safetensors file).",
     )
     parser.add_argument(
-        '--verify',
-        action='store_true',
-        default=True,
-        help='验证生成的 GGUF 文件'
+        "-o",
+        "--output",
+        "--outfile",
+        dest="output",
+        type=Path,
+        default=Path("projector.gguf"),
+        help="Output GGUF file path (default: projector.gguf).",
     )
-    
-    args = parser.parse_args()
-    
-    output_path = convert_projector(args.model, args.output)
-    
-    if args.verify:
-        verify_gguf(output_path)
+    parser.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="Skip GGUFReader verification after writing.",
+    )
+    return parser.parse_args(argv)
 
 
-if __name__ == '__main__':
-    main()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    model_path = args.model or args.model_pos
+    if model_path is None:
+        raise SystemExit("error: --model / -m (or positional model path) is required")
+
+    output_path = args.output
+    if output_path.is_dir() or (not output_path.exists() and output_path.suffix != ".gguf"):
+        output_path = output_path / "projector.gguf"
+
+    written = convert_projector(model_path, output_path)
+    if not args.no_verify:
+        verify_gguf(written)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

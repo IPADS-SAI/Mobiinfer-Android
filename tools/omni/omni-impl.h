@@ -49,6 +49,7 @@
 #define KEY_WIN_ATTN_PATTERN      "clip.vision.n_wa_pattern"
 #define KEY_WIN_ATTN_LAYER_INDEXES "clip.vision.wa_layer_indexes"
 #define KEY_ATTN_WINDOW_SIZE      "clip.vision.window_size"
+#define KEY_MAX_SLICE_NUMS        "clip.vision.max_slice_nums"
 #define KEY_MINICPMV_VERSION      "clip.minicpmv_version"
 #define KEY_MINICPMV_QUERY_NUM    "clip.minicpmv_query_num"
 
@@ -125,12 +126,14 @@
 enum omni_model_type {
     MiniCPM_o,
     MiniCPM_o_4_6,
+    MiniCPM_o_5,
     OMNI_MODEL_TYPE_UNKNOWN,
 };
 
 static std::map<omni_model_type, std::string> OMNI_MODEL_TYPE_NAMES = {
     { MiniCPM_o,     "MiniCPM-o" },
     { MiniCPM_o_4_6, "MiniCPM-o-4_6" },
+    { MiniCPM_o_5,   "MiniCPM-o-5" },
 };
 
 static omni_model_type omni_model_type_from_string(const std::string & str) {

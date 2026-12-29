@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="duplex_tools_timer_opened">Die Uhr wurde mit einem Timer für %1$d Sekunden geöffnet.</string>
+    <string name="duplex_tools_alarm_opened">Die Uhr wurde mit einem Wecker für %1$s Uhr geöffnet.</string>
+    <string name="duplex_tools_clock_unavailable">Keine Uhr-App kann diese Anfrage verarbeiten.</string>
+    <string name="duplex_tools_clock_denied">Android hat den Zugriff auf diese Uhr-Aktion verweigert.</string>
+    <string name="duplex_tools_calculated">Ergebnis: %1$s</string>
+    <string name="duplex_tools_invalid_arguments">Die Werkzeugargumente müssen ein gültiges JSON-Objekt sein.</string>
+    <string name="duplex_tools_invalid_argument">Ungültiges Argument %1$s. Erwartet: %2$s.</string>
+    <string name="duplex_tools_string_argument">%1$s muss eine Zeichenfolge sein.</string>
+    <string name="duplex_tools_text_argument">%1$s muss Text enthalten.</string>
+    <string name="duplex_tools_duplicate">Diese Aktion wurde in diesem Gesprächsschritt bereits angefordert.</string>
+    <string name="duplex_tools_inactive">Der Anruf ist beendet. Die Aktion wurde übersprungen.</string>
+    <string name="duplex_tools_unverified_url">Gib zum Öffnen eines Links die genaue URL in deiner Nachricht an.</string>
+    <string name="duplex_tools_math_invalid">Gib einen gültigen Rechenausdruck ein.</string>
+    <string name="duplex_tools_math_length">Der Ausdruck darf höchstens 256 Zeichen enthalten.</string>
+    <string name="duplex_tools_math_zero">Division und Restberechnung mit null als Divisor sind nicht definiert.</string>
+    <string name="duplex_tools_math_overflow">Eine Zahl liegt außerhalb des zulässigen Bereichs.</string>
+</resources>

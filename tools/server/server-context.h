@@ -87,6 +87,7 @@ struct server_deferred_mmproj_config {
     bool        allow_audio      = false;
     int         image_min_tokens = -1;
     int         image_max_tokens = -1;
+    int         image_max_slice_nums = -1;
     int64_t     retry_timeout_ms = 60000;
 
     // Optional hook for on-demand media requests on the idle worker, right
@@ -146,11 +147,19 @@ struct server_context {
     // terminate main loop (will unblock start_loop)
     void terminate();
 
+    // Reset task/result queues and transient slot state after start_loop() has
+    // terminated and its worker thread has been joined, allowing start_loop()
+    // to be restarted after an in-process context lease completes.
+    void restart_after_park();
+
     // wake an idle worker loop iteration so update_slots() runs on the owner thread
     void wakeup();
 
     // wake all waiting response readers so stopping HTTP handlers can check should_stop() immediately
     void wakeup_responses();
+
+    // get the underlying llama_model, can return nullptr if sleeping or unloaded
+    llama_model * get_llama_model() const;
 
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main/owner thread (never invoke

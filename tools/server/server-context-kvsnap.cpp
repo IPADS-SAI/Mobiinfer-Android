@@ -22,6 +22,7 @@ size_t server_kv_snapshot_effective_resave_delta(
         size_t base_delta,
         size_t override_delta);
 size_t server_kv_snapshot_resolve_resave_delta(size_t n_tokens, size_t base_delta);
+int32_t server_kv_snapshot_stable_prefix(const llama_vocab * vocab, const server_tokens & input);
 uint64_t server_kv_snapshot_min_bytes_from_geometry(
         size_t    n_tokens,
         size_t    live_kv_cells,
@@ -44,6 +45,7 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
 namespace {
 
 constexpr size_t   k_kv_snapshot_adaptive_divisor    = 8u;
+constexpr uint32_t k_kv_snapshot_stable_min_tokens   = 256;
 constexpr size_t   k_kv_snapshot_max_resave_override = 1048576u; // 1M tokens upper clamp
 constexpr uint64_t k_kv_snapshot_file_header_bytes   = 12ULL;    // magic(4) + version(4) + n_tokens(4)
 constexpr uint64_t k_kv_snapshot_min_cell_meta_bytes =
@@ -92,6 +94,39 @@ uint64_t kv_snap_estimate_total_save_min_bytes(
 }
 
 } // namespace
+
+int32_t server_kv_snapshot_stable_prefix(const llama_vocab * vocab, const server_tokens & input) {
+    if (!vocab || input.has_media() || input.size() <= k_kv_snapshot_stable_min_tokens) {
+        return 0;
+    }
+    // ChatML text prompts (including MiniCPM-o 5.5) render tools in the system
+    // turn. Identify its end directly in the prompt token stream so the latest
+    // user boundary remains available for in-memory checkpoints.
+    const auto start = common_tokenize(vocab, "<|im_start|>", false, true);
+    const auto system = common_tokenize(vocab, "<|im_start|>system\n", false, true);
+    const auto user = common_tokenize(vocab, "<|im_start|>user\n", false, true);
+    const auto turn_end = common_tokenize(vocab, "<|im_end|>\n", false, true);
+    if (start.size() != 1 || system.size() <= 1 || user.size() <= 1 ||
+        system.front() != start.front() || user.front() != start.front()) {
+        return 0;
+    }
+    const auto & tokens = input.get_tokens_no_media();
+    const auto begin = tokens.begin() + (tokens.front() == llama_vocab_bos(vocab) ? 1 : 0);
+    if ((size_t) (tokens.end() - begin) < system.size() ||
+        !std::equal(system.begin(), system.end(), begin)) {
+        return 0;
+    }
+    const auto content_begin = begin + system.size();
+    const auto boundary = std::find(content_begin, tokens.end(), start.front());
+    if ((size_t) (boundary - tokens.begin()) < k_kv_snapshot_stable_min_tokens ||
+        turn_end.empty() || (size_t) (boundary - content_begin) < turn_end.size() ||
+        !std::equal(turn_end.begin(), turn_end.end(), boundary - turn_end.size()) ||
+        (size_t) (tokens.end() - boundary) < user.size() ||
+        !std::equal(user.begin(), user.end(), boundary)) {
+        return 0;
+    }
+    return (int32_t) (boundary - tokens.begin());
+}
 
 size_t server_kv_snapshot_parse_resave_delta_override(const char * raw) {
     if (!raw || !*raw) {
@@ -647,7 +682,9 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
         slot.diag_kv_snap_restore_status = "skip_media";
         return false;
     }
-    if (raw_prompt.size() < min_tokens) {
+    const size_t n_stable_prefix = server_kv_snapshot_stable_prefix(vocab, input_tokens);
+    const bool has_stable_prefix = n_stable_prefix >= k_kv_snapshot_stable_min_tokens;
+    if (raw_prompt.size() < (has_stable_prefix ? k_kv_snapshot_stable_min_tokens : min_tokens)) {
         slot.diag_kv_snap_restore_status = "skip_below_min_tokens";
         return false;
     }
@@ -700,10 +737,12 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
             saw_spec_mismatch = true;
             continue;
         }
-        if (e.n_tokens < min_tokens || e.n_tokens <= in_ram_prefix) {
-            if (e.n_tokens <= in_ram_prefix && e.n_tokens >= min_tokens) {
-                saw_ram_covered = true;
-            }
+        const bool stable_snapshot = has_stable_prefix && e.n_tokens == n_stable_prefix;
+        if (e.n_tokens < (stable_snapshot ? k_kv_snapshot_stable_min_tokens : min_tokens)) {
+            continue;
+        }
+        if (e.n_tokens <= in_ram_prefix) {
+            saw_ram_covered = true;
             continue;
         }
         if (require_strict_prefix ? (e.n_tokens >= raw_prompt.size()) : (e.n_tokens > raw_prompt.size())) {
@@ -738,6 +777,7 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
         const int64_t t0 = ggml_time_us();
         std::vector<llama_token> loaded_tokens;
         bool dft_restored = false;
+        // The store checks the exact target and draft token IDs before loading KV.
         if (snap_store->load_session_snapshot(
                 ctx_tgt, slot.id, e.key, spec, &loaded_tokens, raw_prompt.data(), e.n_tokens,
                 has_dft_ctx ? ctx_dft.get() : nullptr,
@@ -907,14 +947,18 @@ void server_context_impl::try_save_kv_snapshot_prefix(server_slot & slot, int32_
     if (!snap_store || !ctx_tgt || !slot.task || n_prefix <= 0) {
         return;
     }
+    const bool stable_snapshot = (uint32_t) n_prefix >= k_kv_snapshot_stable_min_tokens &&
+        n_prefix == server_kv_snapshot_stable_prefix(vocab, slot.task->tokens);
     if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
         slot.task->tokens.has_media() || slot.prompt.tokens.has_media() ||
-        n_swa != 0 || (uint32_t) n_prefix < min_tokens) {
+        n_swa != 0 ||
+        (uint32_t) n_prefix < (stable_snapshot ? k_kv_snapshot_stable_min_tokens : min_tokens)) {
         return;
     }
     const llama_tokens raw_prompt = slot.prompt.tokens.get_text_tokens();
     if (raw_prompt.size() != slot.prompt.tokens.size() ||
-        raw_prompt.size() < (size_t) n_prefix) {
+        raw_prompt.size() < (size_t) n_prefix ||
+        slot.prompt.tokens.get_common_prefix(slot.task->tokens) < (size_t) n_prefix) {
         return;
     }
     const auto spec = build_kv_snapshot_spec();
@@ -926,8 +970,9 @@ void server_context_impl::try_save_kv_snapshot_prefix(server_slot & slot, int32_
     const auto dft_spec = save_dft ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
     const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), (size_t) n_prefix);
     if (snap_store->has_snapshot(key, spec, save_dft ? &dft_spec : nullptr, require_dft) ||
-        has_recent_kv_snapshot_prefix(*snap_store, spec, require_dft ? &dft_spec : nullptr,
-                                      raw_prompt, (size_t) n_prefix, min_tokens)) {
+        (!stable_snapshot &&
+         has_recent_kv_snapshot_prefix(*snap_store, spec, require_dft ? &dft_spec : nullptr,
+                                       raw_prompt, (size_t) n_prefix, min_tokens))) {
         return;
     }
 

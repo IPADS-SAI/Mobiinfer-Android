@@ -88,7 +88,11 @@ data class ModelInfo(
                 draftFileName?.let { "DSpark" }, mmprojFileName?.let { "mmproj" },
                 formatApproxStorageSize(installedBytes),
             ).joinToString(" · ")
-        } else context.getString(ModelTextCatalog.descriptionRes(weights.description))
+        } else {
+            val description = context.getString(ModelTextCatalog.descriptionRes(weights.description)).replace("%%", "%")
+            if (" GB" in description || " MB" in description || totalBytes <= 0L) description
+            else listOfNotNull(description, formatApproxStorageSize(totalBytes)).joinToString(" · ")
+        }
 
     val gguf = weights.gguf
     val projector = weights.projector
@@ -111,6 +115,9 @@ data class ModelInfo(
     val msBranch get() = weights.source.msBranch
     val hfBranch get() = weights.source.hfBranch
     val hasRemoteSources get() = !hfRepo.isNullOrBlank() || !msRepo.isNullOrBlank()
+    val hasDirectUrls: Boolean
+        get() = if (isTextOnly) !gguf.directUrl.isNullOrBlank()
+        else !gguf.directUrl.isNullOrBlank() && (projector == null || !projector.directUrl.isNullOrBlank())
     val totalBytes get() = localTotalBytes ?: weights.totalBytes
 
     private val moe = weights as? ExternalMoEPackage
@@ -127,12 +134,23 @@ data class ModelInfo(
     val supplementalDraftSha256 get() = moe?.supplementalDraftSha256
 
     internal fun missingRequiredDraftFile(bundle: File) = moe?.draft?.missingFrom(bundle)
-    internal fun missingRequiredMmprojFile(bundle: File) = projector?.missingFrom(bundle)
+    internal fun missingRequiredMmprojFile(bundle: File): File? {
+        val proj = projector ?: return null
+        if (proj.optional) return null
+        if (isOmni && ModelStorage.resolveEffectiveMmprojPath(bundle, this) != null) return null
+        return proj.missingFrom(bundle)
+    }
 
     private fun PackageFile.missingFrom(bundle: File): File? =
-        if (optional) null else File(bundle, path).takeUnless { it.isFile && it.canRead() && it.length() > 0 }
+        if (optional) null else File(bundle, path).takeUnless { ModelStorage.isCompleteModelFile(it) }
 
-    val isTextOnly get() = projector == null && acoustic == null
+    val audioFileName get() = weights.audioFileName
+    val ttsFileName get() = weights.ttsFileName
+    val projectorFileName get() = weights.projectorFileName
+    val token2wavDir get() = weights.token2wavDir
+    val supportsDuplex get() = capabilities.supportsDuplex
+    val isOmni get() = audioFileName != null || ttsFileName != null || supportsDuplex
+    val isTextOnly get() = projector == null && acoustic == null && !isOmni
     val isTts get() = acoustic != null
     val imageMinTokens get() = family.imageTokens.first
     val imageMaxTokens get() = family.imageTokens.last

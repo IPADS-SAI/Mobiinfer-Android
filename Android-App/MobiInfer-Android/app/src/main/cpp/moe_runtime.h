@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "llama_shared_bridge.h"
 #include "src/llama-kv-snapshot-store.h"
 
 #include <array>
@@ -129,13 +130,18 @@ public:
     std::string localApiTelemetryJson(int64_t mem_available_mb = -1) const;
     void resetLocalApiTelemetry();
     void stopLocalApi();
+    const std::string & modelPath() const;
     const std::string & backendCode() const;
+    bool isBorrowed() const;
+    bool acquireBorrowedLlm(mobiinfer::BorrowedLlmHandles & out, int32_t sidecar_headroom_mb = 1800);
+    void releaseBorrowedLlm();
     std::string chatTemplate() const;
     std::string lastError() const;
     void setThinking(bool enabled);
     void setSamplingTemperature(float temp);
     bool setResidualProjection(const std::string & path, float scale);
     bool setImageTokenLimits(int min_tokens, int max_tokens);
+    bool setImageMaxSliceNums(int max_slice_nums);
     void setSystemPrompt(const std::string & text);
     void addImage(const uint8_t * data, size_t size);
     void submit(const std::string & text, int n_predict);

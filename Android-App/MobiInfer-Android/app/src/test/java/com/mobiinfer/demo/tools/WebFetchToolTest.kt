@@ -68,6 +68,32 @@ class WebFetchToolTest {
     )
 
     @Test
+    fun deniesRedirectToUnlistedHostBeforeFollowingIt() = runBlocking {
+        val destinationRequests = AtomicInteger()
+        LoopbackHttpServer { request ->
+            if (request.path == "/start") {
+                RawHttpResponse(302, mapOf("Location" to "http://localhost:${request.serverPort}/destination"),
+                    ByteArray(0))
+            } else {
+                destinationRequests.incrementAndGet()
+                RawHttpResponse(200, mapOf("Content-Type" to "text/plain"), "ok".toByteArray())
+            }
+        }.use { server ->
+            val tool = WebFetchTool(httpClient = loopbackHttpClient())
+            val url = "http://127.0.0.1:${server.port}/start"
+            val context = defaultContext().copy(allowedUserPastedHosts = setOf("127.0.0.1"))
+            val request = ToolCallRequest(callId = "redirect", toolName = "fetch_url",
+                argumentsJson = """{"url":"$url"}""", risk = McpToolClassifier.ToolRisk.READ_ONLY)
+            val blocked = tool.execute(request, context)
+            assertTrue(blocked.isError)
+            assertEquals(0, destinationRequests.get())
+            val allowed = tool.execute(request, defaultContext())
+            assertFalse(allowed.isError)
+            assertEquals(1, destinationRequests.get())
+        }
+    }
+
+    @Test
     fun fullPipelineStripsScriptsNeutralizesPromptInjectionSetsTaintAndEmitsCitation() = runBlocking {
         val html = """
             <!doctype html>

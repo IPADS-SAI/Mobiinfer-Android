@@ -12,7 +12,9 @@ data class ModelCapabilities(
     val streamingMillionContext: Boolean = false,
     val fixedExpertWindow: Boolean = false,
     val video: Boolean = false,
+    val supportsDuplex: Boolean = false,
     val contextLimit: Int? = null,
+    val minicpmvVersion: Int = 0,
 )
 
 data class ModelFamily(
@@ -78,6 +80,10 @@ sealed interface ModelPackage {
     val storageDir: String? get() = null
     val gguf: PackageFile
     val projector: PackageFile? get() = null
+    val audioFileName: String? get() = null
+    val ttsFileName: String? get() = null
+    val projectorFileName: String? get() = null
+    val token2wavDir: String? get() = null
     val source: ModelSource
     val totalBytes: Long
 }
@@ -98,6 +104,10 @@ data class ExternalMoEPackage(
     val expertsDir: String = "experts-htp-tiled",
     val manifest: String = "SHA256SUMS",
     val supplementalDraftSha256: String? = null,
+    override val audioFileName: String? = null,
+    override val ttsFileName: String? = null,
+    override val projectorFileName: String? = null,
+    override val token2wavDir: String? = null,
 ) : ModelPackage {
     override val backends = setOf(RuntimeBackend.NPU_HEXAGON)
 }

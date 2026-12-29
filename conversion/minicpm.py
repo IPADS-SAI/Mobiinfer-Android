@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 
-from typing import Callable, Iterable, TYPE_CHECKING
+from typing import Any, Callable, Iterable, TYPE_CHECKING
 
 import torch
 
@@ -196,6 +197,13 @@ class MiniCPMV4_6VisionModel(MmprojModel):
 class MiniCPMV4_7TextModel(Qwen3_5TextModel):
     model_arch = gguf.MODEL_ARCH.QWEN35
 
+    @staticmethod
+    def _resolve_model_arch(hparams: dict[str, Any]) -> gguf.MODEL_ARCH:
+        text_config = hparams.get("text_config", {})
+        if text_config.get("model_type") == "qwen3_5_moe_text":
+            return gguf.MODEL_ARCH.QWEN35MOE
+        return gguf.MODEL_ARCH.QWEN35
+
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         # mtmd puts the time of the image canvas in slot z, slot t stays the KV cache position
@@ -204,11 +212,7 @@ class MiniCPMV4_7TextModel(Qwen3_5TextModel):
     def __init__(self, dir_model, ftype, fname_out, *, hparams: dict | None = None, **kwargs):
         if hparams is None:
             hparams = ModelBase.load_hparams(dir_model, is_mistral_format=False)
-        text_config = hparams.get("text_config", {})
-        if text_config.get("model_type") == "qwen3_5_moe_text":
-            self.model_arch = gguf.MODEL_ARCH.QWEN35MOE
-        else:
-            self.model_arch = gguf.MODEL_ARCH.QWEN35
+        self.model_arch = self._resolve_model_arch(hparams)
         super().__init__(dir_model, ftype, fname_out, hparams=hparams, **kwargs)
 
     @classmethod
@@ -230,12 +234,15 @@ class MiniCPMV4_7VisionModel(MmprojModel):
     # MiniCPMV4_7ImageProcessorPil default; 4.7 checkpoints may omit scale_resolution
     default_scale_resolution = 448
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def _resolve_downsample_mode(self) -> str:
         # 4.7 moved downsample_mode to the model config, but an explicit preprocessor
         # value still wins so that a copy of the model dir can export the 4x variant
-        self.downsample_mode = self.preprocessor_config.get(
+        return self.preprocessor_config.get(
             "downsample_mode", self.global_config.get("downsample_mode", "16x"))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.downsample_mode = self._resolve_downsample_mode()
         if self.downsample_mode not in {"4x", "16x"}:
             raise ValueError(f"Unsupported downsample mode: {self.downsample_mode}")
         if self.downsample_mode == "4x":
@@ -283,3 +290,236 @@ class MiniCPMV4_7VisionModel(MmprojModel):
             return None
 
         return super().filter_tensors(item)
+
+
+# MiniCPM-o (e.g. MiniCPM-o 5.5): Omni model bundling Qwen3.5 (dense or MoE) text LLM
+# under `llm.*`, SigLIP + vit_merger + resampler vision tower under `vpm.*` / `resampler.mlp.*`,
+# plus audio (`apm.*`, `audio_projection_layer.*`) and TTS (`tts.*`, `token2wav.*`) modules.
+
+@ModelBase.register("MiniCPMO")
+class MiniCPMOTextModel(MiniCPMV4_7TextModel):
+    model_arch = gguf.MODEL_ARCH.QWEN35MOE
+
+    _QWEN35_PRETOKENIZE_REGEX = (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+        r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
+        r"|\p{N}"
+        r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
+        r"|\s*[\r\n]+"
+        r"|\s+(?!\S)"
+        r"|\s+"
+    )
+
+    @staticmethod
+    def _resolve_model_arch(hparams: dict[str, Any]) -> gguf.MODEL_ARCH:
+        text_config = hparams.get("text_config", {})
+        if (
+            text_config.get("model_type") == "qwen3_5_moe_text"
+            or hparams.get("text_model_type") == "qwen3_5_moe_text"
+            or hparams.get("num_experts", 0) > 0
+            or text_config.get("num_experts", 0) > 0
+        ):
+            return gguf.MODEL_ARCH.QWEN35MOE
+        return gguf.MODEL_ARCH.QWEN35
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        if "partial_rotary_factor" not in self.hparams and "partial_rotary_factor" in self.rope_parameters:
+            self.hparams["partial_rotary_factor"] = self.rope_parameters["partial_rotary_factor"]
+
+        # MiniCPM-o checkpoints may declare mtp_num_hidden_layers > 0 in config.json even
+        # when no mtp.* tensors are saved in the weights. Detect missing MTP tensors so we
+        # do not inflate block_count or emit nextn_predict_layers without matching weights.
+        orig_layers = int(self.hparams["num_hidden_layers"])
+        mtp_layers = int(self.hparams.get("mtp_num_hidden_layers", 0))
+        if not self.no_mtp and mtp_layers > 0:
+            has_mtp = any(
+                name.startswith(f"model.layers.{orig_layers}.")
+                for name in self.model_tensors
+            )
+            if not has_mtp:
+                if self.mtp_only:
+                    raise ValueError("Requested --mtp export, but no MTP tensors were found in the checkpoint")
+                logger.info(
+                    f"gguf: (minicpmo) config declares mtp_num_hidden_layers={mtp_layers} "
+                    f"but no MTP tensors were found; using block_count = {orig_layers}"
+                )
+                self.no_mtp = True
+                self.block_count = orig_layers
+                self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+
+        # Reject vision, audio, TTS, and merger tensors
+        if name.startswith((
+            "vpm.",
+            "resampler.",
+            "apm.",
+            "audio_projection_layer.",
+            "tts.",
+            "token2wav.",
+            "model.merger.",
+        )):
+            return None
+
+        if name.startswith("llm."):
+            name = name[len("llm."):]
+
+        # Bypass MiniCPMV4_7TextModel.filter_tensors (which drops mtp.* unconditionally)
+        # so _Qwen35MtpMixin handles --no-mtp / --mtp and remaps mtp.* when present.
+        return super(MiniCPMV4_7TextModel, cls).filter_tensors((name, gen))
+
+    def _load_tokenizer(self):
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+        try:
+            return AutoTokenizer.from_pretrained(self.dir_model)
+        except Exception as e:
+            tokenizer_json = self.dir_model / "tokenizer.json"
+            if not tokenizer_json.is_file():
+                raise
+            logger.warning(
+                f"AutoTokenizer.from_pretrained failed ({e}); "
+                f"falling back to PreTrainedTokenizerFast(tokenizer_file={tokenizer_json})"
+            )
+            return PreTrainedTokenizerFast(tokenizer_file=str(tokenizer_json))
+
+    def get_vocab_base(self) -> tuple[list[str], list[int], str]:
+        tokens: list[str] = []
+        toktypes: list[int] = []
+
+        tokenizer = self._load_tokenizer()
+        vocab = tokenizer.get_vocab()
+        vocab_size = self.hparams.get("vocab_size", len(vocab))
+        assert max(vocab.values()) < vocab_size
+
+        tokpre = self.get_vocab_base_pre(tokenizer)
+
+        reverse_vocab = {id_: encoded_tok for encoded_tok, id_ in vocab.items()}
+        added_vocab = tokenizer.get_added_vocab()
+        added_tokens_decoder = tokenizer.added_tokens_decoder
+
+        for i in range(vocab_size):
+            if i not in reverse_vocab:
+                tokens.append(f"[PAD{i}]")
+                toktypes.append(gguf.TokenType.UNUSED)
+            else:
+                token: str = reverse_vocab[i]
+                if token in added_vocab and i in added_tokens_decoder:
+                    if not added_tokens_decoder[i].normalized:
+                        previous_token = token
+                        token = tokenizer.decode(tokenizer.encode(token, add_special_tokens=False))
+                        if previous_token != token:
+                            logger.info(f"{repr(previous_token)} is encoded and decoded back to {repr(token)} using AutoTokenizer")
+
+                    if added_tokens_decoder[i].special or self.does_token_look_special(token):
+                        toktypes.append(gguf.TokenType.CONTROL)
+                    else:
+                        token = token.replace(b"\xe2\x96\x81".decode("utf-8"), " ")
+                        toktypes.append(gguf.TokenType.USER_DEFINED)
+                else:
+                    toktypes.append(gguf.TokenType.NORMAL)
+                tokens.append(token)
+
+        return tokens, toktypes, tokpre
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        try:
+            return super().get_vocab_base_pre(tokenizer)
+        except NotImplementedError:
+            tokenizer_cfg_path = self.dir_model / "tokenizer_config.json"
+            if tokenizer_cfg_path.is_file():
+                with open(tokenizer_cfg_path, "r", encoding="utf-8") as f:
+                    regex = json.load(f).get("pretokenize_regex")
+                if regex == self._QWEN35_PRETOKENIZE_REGEX:
+                    logger.info("gguf: (minicpmo) matched Qwen3.5 pretokenize_regex; using pre-tokenizer 'qwen35'")
+                    return "qwen35"
+            raise
+
+
+@MmprojModel.register("MiniCPMO")
+class MiniCPMOVisionModel(MiniCPMV4_7VisionModel):
+    _ORIG_UNALIGNED_FFN_SIZE = 4304
+    _PADDED_HTP_FFN_SIZE = 4320
+
+    def _resolve_downsample_mode(self) -> str:
+        env_mode = os.environ.get("MINICPMO_DOWNSAMPLE_MODE")
+        if env_mode:
+            return env_mode
+        return (
+            self.preprocessor_config.get("downsample_mode")
+            or self.global_config.get("downsample_mode")
+            or (self.hparams_vision or {}).get("downsample_mode")
+            or "16x"
+        )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        slice_config = self.global_config.get("slice_config") or {}
+        if self.hparams_vision is not None and "scale_resolution" not in self.preprocessor_config:
+            scale_resolution = slice_config.get("scale_resolution", self.default_scale_resolution)
+            self.hparams_vision["image_size"] = int(scale_resolution)
+        if "max_slice_nums" not in self.preprocessor_config:
+            max_slice_nums = slice_config.get("max_slice_nums", 9)
+            if max_slice_nums is not None:
+                self.preprocessor_config["max_slice_nums"] = int(max_slice_nums)
+
+        pad_ffn_env = os.environ.get("MINICPMO_PAD_FFN_4320", "").strip().lower()
+        self.pad_ffn_4320 = False
+        if (
+            pad_ffn_env in {"1", "true", "yes", "on"}
+            and self.hparams_vision is not None
+            and int(self.hparams_vision.get("intermediate_size", 0)) == self._ORIG_UNALIGNED_FFN_SIZE
+        ):
+            self.hparams_vision["intermediate_size"] = self._PADDED_HTP_FFN_SIZE
+            self.pad_ffn_4320 = True
+            logger.info(
+                f"gguf: (minicpmo) MINICPMO_PAD_FFN_4320=1: zero-padding SigLIP vision "
+                f"intermediate_size {self._ORIG_UNALIGNED_FFN_SIZE} -> {self._PADDED_HTP_FFN_SIZE}"
+            )
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if (
+            self.pad_ffn_4320
+            and bid is not None
+            and "vit_merger" not in name
+            and "resampler" not in name
+            and "model.merger." not in name
+        ):
+            pad_delta = self._PADDED_HTP_FFN_SIZE - self._ORIG_UNALIGNED_FFN_SIZE
+            if (
+                name.endswith(".mlp.fc1.weight")
+                and data_torch.ndim == 2
+                and data_torch.shape[0] == self._ORIG_UNALIGNED_FFN_SIZE
+            ):
+                data_torch = torch.nn.functional.pad(data_torch, (0, 0, 0, pad_delta))
+            elif (
+                name.endswith(".mlp.fc1.bias")
+                and data_torch.ndim == 1
+                and data_torch.shape[0] == self._ORIG_UNALIGNED_FFN_SIZE
+            ):
+                data_torch = torch.nn.functional.pad(data_torch, (0, pad_delta))
+            elif (
+                name.endswith(".mlp.fc2.weight")
+                and data_torch.ndim == 2
+                and data_torch.shape[1] == self._ORIG_UNALIGNED_FFN_SIZE
+            ):
+                data_torch = torch.nn.functional.pad(data_torch, (0, pad_delta, 0, 0))
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+
+        # Keep only vision tower (vpm.*) and vision resampler MLP (resampler.mlp.*)
+        if name.startswith("vpm."):
+            name = "model.vision_tower." + name[len("vpm."):]
+            return super().filter_tensors((name, gen))
+        if name.startswith("resampler.mlp."):
+            name = "model.merger.mlp." + name[len("resampler.mlp."):]
+            return super().filter_tensors((name, gen))
+
+        return None

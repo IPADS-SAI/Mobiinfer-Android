@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_pill_mode_voice">Sprachanruf</string>
+    <string name="omni_pill_mode_screen_share">Bildschirmfreigabe läuft</string>
+    <string name="omni_pill_mode_status">%1$s · %2$s</string>
+    <string name="omni_pill_listening">Hört zu</string>
+    <string name="omni_pill_speaking">Spricht</string>
+    <string name="omni_pill_muted">Stumm</string>
+    <string name="omni_pill_connecting">Verbindung wird aufgebaut</string>
+    <string name="omni_pill_mute">Mikrofon stummschalten</string>
+    <string name="omni_pill_unmute">Mikrofon einschalten</string>
+    <string name="omni_pill_return_to_call">Zum Anruf zurück</string>
+    <string name="omni_pill_hangup">Auflegen</string>
+    <string name="omni_pill_stop_share">Freigabe beenden</string>
+    <string name="omni_pill_allow_overlay">Schwebende Anrufsteuerung erlauben</string>
+    <string name="omni_pill_mode_local_api">LLM Server :%1$d</string>
+    <string name="omni_pill_local_api_idle">Bereit</string>
+    <string name="omni_pill_local_api_generating">Generiert</string>
+    <string name="omni_pill_local_api_generating_rate">Generiert · %1$s Tok/s</string>
+    <string name="omni_pill_return_to_local_api">Zum lokalen API-Server zurück</string>
+    <string name="omni_pill_stop_local_api">Lokalen API-Server stoppen</string>
+</resources>

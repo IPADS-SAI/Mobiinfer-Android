@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="advanced_inference_title">高级推理参数</string>
+    <string name="omni_vc_connected">已接通，请说话</string>
+    <string name="omni_share_call_subtitle">通话时可共享其他应用或屏幕</string>
+    <string name="omni_recap_spoken">语音发言（%1$.1f 秒）</string>
+    <string name="omni_recap_duration">时长 · %1$.1f 秒</string>
+    <string name="omni_recap_turns">轮数 · %1$d</string>
+    <string name="omni_recap_interrupted">打断次数 · %1$d</string>
+    <string name="omni_recap_notes">笔记</string>
+    <string name="omni_recap_tools">工具结果</string>
+    <string name="omni_recap_throughput">预填充 %1$s · 解码 %2$s tok/s</string>
+    <string name="omni_recap_audio">DSpark %1$s · TTS RTF %2$s · T2W RTF %3$s</string>
+    <string name="omni_recap_underruns">音频欠载 · %1$d</string>
+    <string name="omni_recap_copy_failed">无法复制通话纪要。</string>
+    <string name="advanced_inference_expanded">已展开</string>
+    <string name="advanced_inference_collapsed">已折叠</string>
+    <string name="omni_vc_fetch_link">读取链接</string>
+</resources>

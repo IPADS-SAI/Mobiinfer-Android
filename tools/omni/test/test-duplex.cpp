@@ -16,6 +16,7 @@
 #include "arg.h"
 #include "llama.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <chrono>
 #include <vector>
@@ -65,9 +66,24 @@ struct TestModelPaths {
 static std::string get_parent_dir(const std::string & path) {
     size_t last_slash = path.find_last_of("/\\");
     if (last_slash != std::string::npos) {
-        return path.substr(0, last_slash);
+        return last_slash == 0 ? "/" : path.substr(0, last_slash);
     }
     return ".";
+}
+
+static std::string get_basename(const std::string & path) {
+    if (path.empty()) {
+        return "";
+    }
+    size_t end = path.size();
+    while (end > 1 && (path[end - 1] == '/' || path[end - 1] == '\\')) {
+        --end;
+    }
+    size_t last_slash = path.find_last_of("/\\", end - 1);
+    if (last_slash != std::string::npos) {
+        return path.substr(last_slash + 1, end - last_slash - 1);
+    }
+    return path.substr(0, end);
 }
 
 static bool file_exists(const std::string & path) {
@@ -79,21 +95,120 @@ static bool file_exists(const std::string & path) {
     return false;
 }
 
+static std::vector<std::string> candidate_base_dirs(const std::string & llm_path) {
+    std::vector<std::string> dirs;
+    std::string dir0 = get_parent_dir(llm_path);
+    dirs.push_back(dir0);
+    if (get_basename(dir0) == "models") {
+        std::string dir1 = get_parent_dir(dir0);
+        if (dir1 != dir0) {
+            dirs.push_back(dir1);
+            if (get_basename(dir1) == "hexagon-les") {
+                std::string dir2 = get_parent_dir(dir1);
+                if (dir2 != dir1) {
+                    dirs.push_back(dir2);
+                }
+            }
+        }
+    } else if (get_basename(dir0) == "hexagon-les") {
+        std::string dir1 = get_parent_dir(dir0);
+        if (dir1 != dir0) {
+            dirs.push_back(dir1);
+        }
+    }
+    return dirs;
+}
+
+static std::string first_existing_in_dirs(
+        const std::vector<std::string> & base_dirs,
+        const std::vector<std::string> & rel_candidates,
+        std::string * matched_base_dir = nullptr) {
+    for (const auto & base : base_dirs) {
+        for (const auto & rel : rel_candidates) {
+            std::string full = base + rel;
+            if (file_exists(full)) {
+                if (matched_base_dir && matched_base_dir->empty()) {
+                    *matched_base_dir = base;
+                }
+                return full;
+            }
+        }
+    }
+    if (base_dirs.empty() || rel_candidates.empty()) {
+        return std::string();
+    }
+    return base_dirs.front() + rel_candidates.back();
+}
+
 static TestModelPaths resolve_model_paths(const std::string & llm_path) {
     TestModelPaths paths;
     paths.llm = llm_path;
-    paths.base_dir = get_parent_dir(llm_path);
-    paths.vision = paths.base_dir + "/vision/MiniCPM-o-4_5-vision-F16.gguf";
-    paths.audio = paths.base_dir + "/audio/MiniCPM-o-4_5-audio-F16.gguf";
-    paths.tts = paths.base_dir + "/tts/MiniCPM-o-4_5-tts-F16.gguf";
-    paths.projector = paths.base_dir + "/tts/MiniCPM-o-4_5-projector-F16.gguf";
+    const std::vector<std::string> base_dirs = candidate_base_dirs(llm_path);
+    std::string matched_base;
+
+    // Auto-discover MiniCPM-o 5.5 first, falling back to generic and MiniCPM-o 4.5 filenames
+    paths.vision = first_existing_in_dirs(base_dirs, {
+        "/vision/MiniCPM-o-5-vision-F16.gguf",
+        "/vision/mmproj-model-f16.gguf",
+        "/vision/MiniCPM-o-4_5-vision-F16.gguf",
+    }, &matched_base);
+    paths.audio = first_existing_in_dirs(base_dirs, {
+        "/audio/MiniCPM-o-5-audio-F16.gguf",
+        "/audio/minicpmo-apm.gguf",
+        "/audio/MiniCPM-o-4_5-audio-F16.gguf",
+    }, &matched_base);
+    paths.tts = first_existing_in_dirs(base_dirs, {
+        "/tts/MiniCPM-o-5-tts-F16.gguf",
+        "/tts/MiniCPM-o-4_5-tts-F16.gguf",
+    }, &matched_base);
+    paths.projector = first_existing_in_dirs(base_dirs, {
+        "/tts/projector.gguf",
+        "/tts/MiniCPM-o-5-projector-F16.gguf",
+        "/tts/MiniCPM-o-4_5-projector-F16.gguf",
+    }, &matched_base);
+    paths.base_dir = matched_base.empty() ? base_dirs.front() : matched_base;
     paths.vision_coreml = paths.base_dir + "/vision/coreml_minicpmo45_vit_all_f16.mlmodelc";
     return paths;
 }
 
+static bool resolve_cli_devices(const std::string & spec, std::vector<ggml_backend_dev_t> & out_devices) {
+    out_devices.clear();
+    if (spec.empty()) {
+        fprintf(stderr, "Error: --device requires a non-empty device name\n");
+        return false;
+    }
+    if (spec == "none") {
+        out_devices.push_back(nullptr);
+        return true;
+    }
+    size_t start = 0;
+    while (start <= spec.size()) {
+        const size_t comma = spec.find(',', start);
+        const std::string name = (comma == std::string::npos)
+            ? spec.substr(start)
+            : spec.substr(start, comma - start);
+        if (name.empty()) {
+            fprintf(stderr, "Error: empty device name in --device '%s'\n", spec.c_str());
+            return false;
+        }
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            fprintf(stderr, "Error: invalid or unavailable offload device: '%s'\n", name.c_str());
+            return false;
+        }
+        out_devices.push_back(dev);
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    out_devices.push_back(nullptr);
+    return true;
+}
+
 // ==================== 双工测试核心 ====================
 
-static void duplex_test_case(struct omni_context * ctx_omni,
+static bool duplex_test_case(struct omni_context * ctx_omni,
                              const std::string & data_path_prefix,
                              int cnt,
                              int stream_interval_ms) {
@@ -109,13 +224,13 @@ static void duplex_test_case(struct omni_context * ctx_omni,
         frames[il].user_seq = il + 1;
         if (!file_exists(frames[il].aud_fname)) {
             fprintf(stderr, "[错误] 音频不存在: %s\n", frames[il].aud_fname.c_str());
-            return;
+            return false;
         }
     }
 
     if (!omni_duplex_session_begin(ctx_omni, /*voice_audio=*/"", /*debug_dir=*/"./")) {
         fprintf(stderr, "[错误] omni_duplex_session_begin failed\n");
-        return;
+        return false;
     }
 
     auto total_t0 = std::chrono::high_resolution_clock::now();
@@ -188,6 +303,7 @@ static void duplex_test_case(struct omni_context * ctx_omni,
            speak ? speak_sum_e2e     / speak : 0);
     printf("    Listen chunks (n=%d)\n", listen);
     printf("    speak %d | listen %d\n", speak, listen);
+    return completed == cnt;
 }
 
 // ==================== 帮助信息 ====================
@@ -206,6 +322,13 @@ static void show_usage(const char * prog_name) {
         "  --ref-audio <path>  参考音频路径 (默认: tools/omni/assets/default_ref_audio/default_ref_audio.wav)\n"
         "  -c, --ctx-size <n>  上下文大小 (默认: 4096)\n"
         "  -ngl <n>            GPU 层数 (默认: 99)\n"
+        "  -t, --threads <n>   CPU 线程数\n"
+        "  -b, --batch-size <n>   逻辑 batch 大小\n"
+        "  -ub, --ubatch-size <n> 物理 micro-batch 大小\n"
+        "  -dev, --device <d>  卸载设备列表 (如 HTP0, HTP0,HTP1, none)\n"
+        "  --list-devices      列出可用后端设备并退出\n"
+        "  --moe-experts <dir> Hexagon LES / 外部 MoE experts 目录或 manifest\n"
+        "  --moe-slot-bank <n> MoE 常驻专家槽位数 (指定 --moe-experts 时默认 256)\n"
         "  --no-tts            禁用 TTS\n"
         "  --omni              启用 omni 模式 (audio+vision, media_type=2)\n"
         "  --vision-backend <m>  Vision compute backend: 'metal'(默认) 或 'coreml'(ANE)\n"
@@ -239,6 +362,13 @@ int main(int argc, char ** argv) {
     std::string vision_coreml_model_path;  // 可选；若为空且 backend=coreml 则用默认推断路径
     int n_ctx = 4096;
     int n_gpu_layers = 99;
+    int n_threads = -1;
+    int n_batch = 0;
+    int n_ubatch = 0;
+    std::string moe_experts_dir;
+    int moe_slot_bank = 0;
+    bool moe_slot_bank_set = false;
+    std::string device_arg;
     int media_type = 1;     // 1=audio only, 2=omni (audio+vision)
     bool use_tts = true;
     bool run_test = false;
@@ -264,6 +394,34 @@ int main(int argc, char ** argv) {
         else if (arg == "--ref-audio" && i + 1 < argc) { ref_audio_path = argv[++i]; }
         else if ((arg == "-c" || arg == "--ctx-size") && i + 1 < argc) { n_ctx = std::atoi(argv[++i]); }
         else if (arg == "-ngl" && i + 1 < argc) { n_gpu_layers = std::atoi(argv[++i]); }
+        else if ((arg == "-t" || arg == "--threads") && i + 1 < argc) { n_threads = std::atoi(argv[++i]); }
+        else if ((arg == "-b" || arg == "--batch-size") && i + 1 < argc) { n_batch = std::atoi(argv[++i]); }
+        else if ((arg == "-ub" || arg == "--ubatch-size") && i + 1 < argc) { n_ubatch = std::atoi(argv[++i]); }
+        else if (arg == "--moe-experts" && i + 1 < argc) { moe_experts_dir = argv[++i]; }
+        else if (arg == "--moe-slot-bank" && i + 1 < argc) {
+            moe_slot_bank = std::atoi(argv[++i]);
+            if (moe_slot_bank <= 0) {
+                fprintf(stderr, "Error: --moe-slot-bank must be positive, got %d\n", moe_slot_bank);
+                return 1;
+            }
+            moe_slot_bank_set = true;
+        }
+        else if ((arg == "--device" || arg == "-dev") && i + 1 < argc) { device_arg = argv[++i]; }
+        else if (arg == "--list-devices") {
+            ggml_backend_load_all();
+            printf("Available devices:\n");
+            for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+                if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    size_t free_mem = 0, total_mem = 0;
+                    ggml_backend_dev_memory(dev, &free_mem, &total_mem);
+                    printf("  %s: %s (%zu MiB, %zu MiB free)\n",
+                           ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),
+                           total_mem / 1024 / 1024, free_mem / 1024 / 1024);
+                }
+            }
+            return 0;
+        }
         else if (arg == "--no-tts") { use_tts = false; }
         else if (arg == "--omni") { media_type = 2; }
         else if (arg == "--vision-backend" && i + 1 < argc) {
@@ -335,14 +493,43 @@ int main(int argc, char ** argv) {
         use_tts = false;
     }
 
+    // Register dynamic ggml backends (libggml-hexagon.so / HTP0, libggml-cpu.so, etc.) in standalone NDK/Host builds
+    ggml_backend_load_all();
+
     // 设置参数
     common_params params;
     params.model.path = paths.llm;
     params.vpm_model = paths.vision;
     params.apm_model = paths.audio;
     params.tts_model = paths.tts;
+    params.projector_model = paths.projector;
     params.n_ctx = n_ctx;
     params.n_gpu_layers = n_gpu_layers;
+    if (n_threads > 0) {
+        params.cpuparams.n_threads       = n_threads;
+        params.cpuparams_batch.n_threads = n_threads;
+    }
+    if (n_batch > 0) {
+        params.n_batch = n_batch;
+    }
+    if (n_ubatch > 0) {
+        params.n_ubatch = n_ubatch;
+    }
+    if (!device_arg.empty()) {
+        if (!resolve_cli_devices(device_arg, params.devices)) {
+            return 1;
+        }
+        printf("  Device: %s\n", device_arg.c_str());
+    }
+    if (!moe_experts_dir.empty()) {
+        params.moe_experts   = moe_experts_dir;
+        params.moe_slot_bank = moe_slot_bank_set ? moe_slot_bank : 256;
+        params.cache_ram_mib = 0;
+        printf("  MoE:    %s (slot_bank=%d, cache_ram_mib=%d)\n",
+               params.moe_experts.c_str(), params.moe_slot_bank, params.cache_ram_mib);
+    } else if (moe_slot_bank_set) {
+        params.moe_slot_bank = moe_slot_bank;
+    }
     if (vision_backend == "coreml") {
         params.vision_coreml_model_path = paths.vision_coreml;
     }
@@ -356,7 +543,9 @@ int main(int argc, char ** argv) {
         printf("  Sampler seed: %u (env OMNI_SAMPLER_SEED to override)\n", seed);
     }
 
-    std::string tts_bin_dir = get_parent_dir(paths.tts);
+    std::string tts_bin_dir = !projector_path_override.empty()
+        ? get_parent_dir(paths.projector)
+        : get_parent_dir(paths.tts);
 
     common_init();
 
@@ -373,16 +562,20 @@ int main(int argc, char ** argv) {
     ctx_omni->ref_audio_path = ref_audio_path;
 
     const std::string default_prefix = "tools/omni/assets/test_case/audio_test_case/audio_test_case_";
-    duplex_test_case(ctx_omni,
+    const bool input_finished = duplex_test_case(ctx_omni,
                      run_test ? test_prefix : default_prefix,
                      run_test ? test_count  : 2,
                      stream_interval_ms);
 
-    // 等所有 speak 帧的 audio 文件落盘后再销毁；omni_free 会处理后续所有线程 join。
-    omni_duplex_drain_tts_audio(ctx_omni);
+    const bool audio_finished = input_finished && (ctx_omni->use_python_token2wav
+        ? omni_duplex_drain_tts_audio(ctx_omni)
+        : omni_duplex_finish_tts_audio(ctx_omni));
+    if (input_finished && !audio_finished) {
+        fprintf(stderr, "Error: duplex audio did not finish\n");
+    }
     llama_perf_context_print(ctx_omni->ctx_llama);
     omni_free(ctx_omni);
 
     printf("\n=== Duplex test finished ===\n");
-    return 0;
+    return audio_finished ? 0 : 1;
 }

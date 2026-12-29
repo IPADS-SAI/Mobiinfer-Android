@@ -345,13 +345,20 @@ class AgentToolsCoordinatorTest {
     }
 
     @Test
-    fun webFetchExecutesUserPastedAndDiscoveredUrlsWithoutConsentWhileEnforcingSsrf() = runBlocking {
+    fun webFetchRequiresUserPastedHostsAndStillEnforcesSsrf() = runBlocking {
         val prefs = FakeSharedPreferences()
         AgentToolsPrefsStore.setWebFetchEnabled(prefs, true)
 
-        val publicDns = SsrfGuard.DnsResolver { listOf(InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34))) }
+        val fixtureDns = SsrfGuard.DnsResolver { host ->
+            val address = if (host == "127.0.0.1") {
+                InetAddress.getLoopbackAddress()
+            } else {
+                InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
+            }
+            listOf(address)
+        }
         val client = SafeHttpClient(
-            dnsResolver = publicDns,
+            dnsResolver = fixtureDns,
             connectionOpener = SafeHttpClient.ConnectionOpener { url, _ ->
                 FakeHttpURLConnection(
                     url = url,
@@ -395,9 +402,7 @@ class AgentToolsCoordinatorTest {
         assertEquals(1, completed.citations.size)
         assertEquals("example.com", completed.citations.single().host)
 
-        // 2. Non-user-pasted (e.g. search-discovered) URL: built-in read-only fetch_url
-        //    executes without interactive consent prompts once enabled, while still wrapping
-        //    content in <untrusted_data> and enforcing SsrfGuard.
+        // 2. The host allowlist rejects discovered URLs without an interactive prompt.
         var autoFollowUp = ""
         val outcomeAuto = engine.runToolLoop(
             rawUserMessage = "Tell me about cats.",
@@ -415,15 +420,15 @@ class AgentToolsCoordinatorTest {
         assertTrue(outcomeAuto is AgentToolsEngine.LoopOutcome.Completed)
         val autoComp = outcomeAuto as AgentToolsEngine.LoopOutcome.Completed
         assertEquals("Built-in read-only fetch_url must not prompt user consent", 0, consentPrompts.get())
-        assertEquals(AgentToolsProtocol.TraceStatus.SUCCESS, autoComp.traces.single().status)
-        assertTrue(autoFollowUp.contains("<untrusted_data"))
-        assertTrue(autoFollowUp.contains("Hello from example."))
+        assertEquals(AgentToolsProtocol.TraceStatus.ERROR, autoComp.traces.single().status)
+        assertTrue(autoFollowUp.contains("the target host is not permitted"))
+        assertFalse(autoFollowUp.contains("Hello from example."))
 
-        // 3. SSRF guard remains strictly enforced even without consent prompts.
+        // 3. A user-pasted host must also pass address validation.
         var ssrfFollowUp = ""
         val outcomeSsrf = engine.runToolLoop(
-            rawUserMessage = "Check internal admin.",
-            initialModelOutput = """<tool_call>{"name":"fetch_url","arguments":{"url":"http://127.0.0.1:8080/admin"}}</tool_call>""",
+            rawUserMessage = "Check https://127.0.0.1/.",
+            initialModelOutput = """<tool_call>{"name":"fetch_url","arguments":{"url":"https://127.0.0.1/"}}</tool_call>""",
             consentPrompter = { _, _ ->
                 consentPrompts.incrementAndGet()
                 ConsentDecision.DENY
@@ -437,6 +442,7 @@ class AgentToolsCoordinatorTest {
         val ssrfComp = outcomeSsrf as AgentToolsEngine.LoopOutcome.Completed
         assertEquals(0, consentPrompts.get())
         assertEquals(AgentToolsProtocol.TraceStatus.ERROR, ssrfComp.traces.single().status)
+        assertTrue(ssrfFollowUp.contains("private, local, or non-public network addresses"))
         assertFalse(ssrfFollowUp.contains("Hello from example."))
     }
 

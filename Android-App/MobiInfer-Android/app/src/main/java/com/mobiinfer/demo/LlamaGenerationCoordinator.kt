@@ -63,6 +63,7 @@ internal class LlamaGenerationCoordinator(
     private val syncVisionTokenLimitsIfNeeded: suspend () -> Unit,
     private val syncBridgeHistoryToNativeLocked: () -> Unit,
     private val prefillNativeImage: (ByteArray) -> Int,
+    private val consumeDeferredVideoSliceRestore: () -> Unit = {},
     private val processUserPromptNative: (String, Int) -> Int,
     private val generateNextTokenNative: () -> String?,
     private val cancelGenerationNative: () -> Unit,
@@ -636,6 +637,7 @@ internal class LlamaGenerationCoordinator(
             }
             throw e
         } finally {
+            consumeDeferredVideoSliceRestore()
             adpfHint.endInference()
             setPrefillProgress(null)
             onInferenceFinished()
@@ -940,6 +942,7 @@ internal class LlamaGenerationCoordinator(
             }
             throw e
         } finally {
+            consumeDeferredVideoSliceRestore()
             adpfHint.endInference()
             setPrefillProgress(null)
             onInferenceFinished()
@@ -1005,8 +1008,6 @@ internal class LlamaGenerationCoordinator(
                 }
             }
             pendingNativeImages.clear()
-            setPendingNativeVideoPrefill(false)
-
             enteredNativePrompt = true
             processUserPromptNative(message, effectivePredictLength).let { result ->
                 if (result != 0) {
@@ -1015,6 +1016,7 @@ internal class LlamaGenerationCoordinator(
                     throw IllegalStateException("Failed to process user prompt (code: $result)$detail")
                 }
             }
+            setPendingNativeVideoPrefill(false)
 
             Log.i(TAG, "User prompt processed. Generating assistant prompt...")
             setState(LlamaState.Generating)
@@ -1121,6 +1123,7 @@ internal class LlamaGenerationCoordinator(
             setState(LlamaState.Error(e))
             throw e
         } finally {
+            consumeDeferredVideoSliceRestore()
             adpfHint.endInference()
             setPrefillProgress(null)
             onInferenceFinished()

@@ -30,10 +30,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 object HtpLifecycleDefenseManager {
     private const val TAG = "HtpLifecycleDefense"
 
-    internal const val TASK_REMOVED_TOTAL_TIMEOUT_MS = 4_000L
-    internal const val TASK_REMOVED_LLAMA_TIMEOUT_MS = 3_500L
-    internal const val TASK_REMOVED_IMAGE_MIN_TIMEOUT_MS = 250L
-
     private val installed = AtomicBoolean(false)
     private val defenseScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -57,7 +53,7 @@ object HtpLifecycleDefenseManager {
             ImageApiForegroundService.isForegroundActive || ImageLocalApiController.isRunning
         },
         isImageGenerationActive = { DualStackArbitrator.isProcessImageBusy() },
-        isEngineLoaded = { isAnyHtpEngineResident() },
+        isNonOmniEngineLoaded = { isNonOmniHtpEngineResident() },
         cancelActiveGeneration = {
             LlamaEngine.getInstanceOrNull()?.cancelGeneration()
         },
@@ -122,6 +118,23 @@ object HtpLifecycleDefenseManager {
 
     fun onEngineUnloadedOrDestroyed() = controller.onEngineUnloadedOrDestroyed()
 
+    /**
+     * Registers the one resident Omni session. The hook runs on a worker and must return
+     * only after native teardown and any borrowed-model release have completed. It must
+     * be safe to call during ordinary shutdown and able to finish independently of main.
+     */
+    fun registerOmniSession(onTaskRemovedTeardown: () -> Unit) =
+        controller.registerOmniSession(onTaskRemovedTeardown)
+
+    /** Call after normal native teardown and borrowed-model release have completed. */
+    fun unregisterOmniSession() = controller.unregisterOmniSession()
+
+    fun isOmniSessionActive(): Boolean = controller.isOmniSessionActive()
+
+    /** Starts registered teardown if needed and waits up to two seconds for safe release. */
+    fun awaitOmniTeardownBounded(timeoutMs: Long = 2_000L): Boolean =
+        controller.awaitOmniTeardownBounded(timeoutMs)
+
     fun onGuardServiceDestroyed() = controller.onGuardServiceDestroyed()
 
     fun onTaskRemoved(): Boolean = controller.onTaskRemoved()
@@ -132,7 +145,7 @@ object HtpLifecycleDefenseManager {
     internal fun consumePendingThermalNotice(): Boolean =
         controller.consumePendingThermalNotice()
 
-    private fun isAnyHtpEngineResident(): Boolean {
+    private fun isNonOmniHtpEngineResident(): Boolean {
         val llama = LlamaEngine.getInstanceOrNull()
         val llamaLoaded = llama != null && llama.isLoadedForLifecycleDefense()
         return llamaLoaded || DualStackArbitrator.isProcessImageLoaded()
@@ -146,11 +159,13 @@ object HtpLifecycleDefenseManager {
                     return@launch
                 }
                 val llama = LlamaEngine.getInstanceOrNull()
-                if (llama != null && llama.isLoadedForLifecycleDefense()) {
+                if (llama != null && llama.isLoadedForLifecycleDefense() && !isOmniSessionActive()) {
                     try {
                         val unloaded = llama.unloadForLifecycleDefense(
                             reason = reason.wireName,
-                            shouldProceed = { controller.shouldExecuteAsyncUnload(token, reason) },
+                            shouldProceed = {
+                                !isOmniSessionActive() && controller.shouldExecuteAsyncUnload(token, reason)
+                            },
                         )
                         if (unloaded) {
                             actuallyUnloaded = true
@@ -191,13 +206,13 @@ object HtpLifecycleDefenseManager {
 
     private fun performBoundedTaskRemovedTeardown(reason: HtpLifecycleDefenseController.UnloadReason) {
         val startMs = System.nanoTime() / 1_000_000L
-        val deadlineMs = startMs + TASK_REMOVED_TOTAL_TIMEOUT_MS
-        val llamaOk = LlamaEngine.tearDownForTaskRemovalBounded(TASK_REMOVED_LLAMA_TIMEOUT_MS)
-        val remainingMs = (deadlineMs - (System.nanoTime() / 1_000_000L))
-            .coerceAtLeast(TASK_REMOVED_IMAGE_MIN_TIMEOUT_MS)
-        val imageOk = ImageEngine.tearDownIdleForTaskRemovalBounded(remainingMs)
+        val result = controller.performBoundedTaskRemovedTeardown(
+            tearDownLlama = { LlamaEngine.tearDownForTaskRemovalBounded(it) },
+            tearDownImage = { ImageEngine.tearDownIdleForTaskRemovalBounded(it) },
+        )
         val elapsedMs = (System.nanoTime() / 1_000_000L) - startMs
-        val summary = "onTaskRemoved teardown (${reason.wireName}): llamaOk=$llamaOk imageOk=$imageOk elapsedMs=$elapsedMs"
+        val summary = "onTaskRemoved teardown (${reason.wireName}): " +
+            "omniOk=${result.omniOk} llamaOk=${result.llamaOk} imageOk=${result.imageOk} elapsedMs=$elapsedMs"
         CriticalLog.log("htp-defense", summary)
         try {
             Log.i(TAG, summary)
