@@ -1018,14 +1018,22 @@ object ModelStorage {
             totalBytes
         )
 
-    internal fun computeDigest(file: File, algorithm: String): String {
+    internal fun computeDigest(
+        file: File,
+        algorithm: String,
+        onBytesRead: ((Long) -> Unit)? = null,
+    ): String {
         val md = MessageDigest.getInstance(algorithm)
         FileInputStream(file).use { input ->
             val buffer = ByteArray(DIGEST_BUFFER_BYTES)
+            var bytesRead = 0L
+            onBytesRead?.invoke(bytesRead)
             while (true) {
                 val read = input.read(buffer)
                 if (read <= 0) break
                 md.update(buffer, 0, read)
+                bytesRead += read
+                onBytesRead?.invoke(bytesRead)
             }
         }
         return md.digest().joinToString("") { "%02x".format(it) }
@@ -1194,7 +1202,7 @@ object ModelStorage {
         }
     }
 
-    internal fun cachedSha256(file: File): String? {
+    internal fun cachedSha256(file: File, onBytesRead: ((Long) -> Unit)? = null): String? {
         val key = digestCacheKey(file)
         val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
         synchronized(lock) {
@@ -1208,7 +1216,7 @@ object ModelStorage {
             }
             sha256ComputeCount.incrementAndGet()
             val digest = try {
-                computeDigest(file, "SHA-256")
+                computeDigest(file, "SHA-256", onBytesRead)
             } catch (e: IOException) {
                 Log.w(TAG, "Failed to hash ${file.name}: ${e.message}")
                 return null

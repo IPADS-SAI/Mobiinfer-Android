@@ -50,7 +50,7 @@ object ModelDownloader {
      */
     private class ProgressSink(
         private val context: Context,
-        private val grandTotal: Long,
+        private var grandTotal: Long,
         private val job: Job?,
         private val emit: (LlamaEngine.Companion.DownloadProgress) -> Unit,
     ) {
@@ -65,6 +65,19 @@ object ModelDownloader {
 
         /** Emit an informational message at the current overall offset. */
         fun message(text: String) = emit(LlamaEngine.Companion.DownloadProgress(text, completedBytes, grandTotal))
+
+        fun verifying(text: String, verifiedBytes: Long, localBytes: Long) {
+            emit(LlamaEngine.Companion.DownloadProgress(text, verifiedBytes, localBytes))
+        }
+
+        fun startRemainingDownload(remainingBytes: Long) {
+            grandTotal = remainingBytes.coerceAtLeast(0L)
+            completedBytes = 0L
+            lastSampleTime = 0L
+            lastSampleBytes = 0L
+            smoothedBytesPerSec = 0.0
+            overall(0L)
+        }
 
         /** A file was already complete on disk: add it to progress, not to network speed. */
         fun fileSkipped(bytes: Long) {
@@ -228,35 +241,11 @@ object ModelDownloader {
         // dual-source (HF + ModelScope raced via downloadFileMultiSource).
         val bundleManifest = model.bundleManifestFile
         if (bundleManifest != null) {
-            val manifestSources = ModelDownloadMirrors.buildModelFileSources(
-                model = model,
-                relativePath = bundleManifest,
-                preferGlobal = preferGlobalMirrors,
-            )
-            if (manifestSources.isEmpty()) {
-                throw RuntimeException("Model ${model.id} has no remote repo for its bundle manifest")
-            }
             val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
             downloadBundle(
                 context, dir, model, bundleManifest, preferGlobalMirrors, sink,
                 deferManifestPath = manifestRelativePath,
             )
-            model.supplementalDraftSha256?.let { checksum ->
-                val draftRelPath = requireNotNull(model.draftFileName)
-                val draft = File(dir, draftRelPath)
-                val parent = requireNotNull(draft.parentFile)
-                parent.mkdirs()
-                val draftSources = ModelDownloadMirrors.buildModelFileSources(
-                    model = model,
-                    relativePath = draftRelPath,
-                    preferGlobal = preferGlobalMirrors,
-                ).map { FileSource(it.label, URL(it.url)) }
-                if (draftSources.isEmpty()) {
-                    throw RuntimeException("Model ${model.id} has no remote repo for draft $draftRelPath")
-                }
-                sink.message(draft.name)
-                downloadFileMultiSource(context, parent, draft.name, draftSources, null, sink, checksum)
-            }
             commitDownload(context, model, transaction, sink, beforeInstall)
             return@withModelLock
         }
@@ -1332,20 +1321,67 @@ object ModelDownloader {
         )
         Log.i(TAG, "Loaded bundle manifest (${rawEntries.size} entries) from ${winningSource.label}")
         // Stage the expert manifest after its payload files. The live package is untouched.
-        val entries = if (deferManifestPath != null) {
-            rawEntries.filterNot { it.second == deferManifestPath } +
-                rawEntries.filter { it.second == deferManifestPath }
-        } else {
-            rawEntries
+        val supplementalDraft = model.supplementalDraftSha256?.let {
+            it to requireNotNull(model.draftFileName)
         }
-        sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
-        entries.forEachIndexed { index, (sha256, relativePath) ->
-            sink.checkCancelled()
-            if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
+        val manifestEntries = rawEntries.filterNot { it.second == supplementalDraft?.second }
+        val orderedEntries = manifestEntries.filterNot { it.second == deferManifestPath } +
+            manifestEntries.filter { it.second == deferManifestPath } + listOfNotNull(supplementalDraft)
+        val canonicalRoot = dir.canonicalPath + File.separator
+        val entries = orderedEntries.map { (sha256, relativePath) ->
             val target = File(dir, relativePath)
-            require(target.canonicalPath.startsWith(dir.canonicalPath + File.separator)) {
+            require(target.canonicalPath.startsWith(canonicalRoot)) {
                 "Invalid bundle path: $relativePath"
             }
+            Triple(sha256, relativePath, target)
+        }
+        sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
+
+        fun checkCancelled() {
+            sink.checkCancelled()
+            if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
+        }
+
+        val localBytes = entries.sumOf { (_, _, target) -> if (target.isFile) target.length() else 0L }
+        var checkedBytes = 0L
+        var reusedBytes = 0L
+        val remaining = entries.filterNot { (sha256, _, target) ->
+            checkCancelled()
+            if (!target.isFile) return@filterNot false
+            val fileBytes = target.length()
+            val message = context.getString(R.string.download_verifying_existing, target.name)
+            var lastReported = 0L
+            val digest = ModelStorage.cachedSha256(target) { bytes ->
+                checkCancelled()
+                if (bytes == 0L || bytes == fileBytes || bytes - lastReported >= 16L * 1024 * 1024) {
+                    sink.verifying(message, checkedBytes + bytes, localBytes)
+                    lastReported = bytes
+                }
+            }
+            checkedBytes += fileBytes
+            val matches = digest.equals(sha256, ignoreCase = true)
+            if (matches) {
+                reusedBytes += fileBytes
+                File(target.path + ".tmp").delete()
+            }
+            matches
+        }
+        val onlyRemainingPath = remaining.singleOrNull()?.second
+        sink.startRemainingDownload(
+            remainingBundleDownloadBytes(
+                totalBytes = model.downloadBytes(0L),
+                reusedBytes = reusedBytes,
+                remainingFiles = remaining.size,
+                knownRemainingBytes = when (onlyRemainingPath) {
+                    null -> null
+                    model.draftFileName -> model.draftBytes
+                    model.mmprojFileName -> model.mmprojBytes
+                    else -> null
+                },
+            )
+        )
+        remaining.forEachIndexed { index, (sha256, relativePath, target) ->
+            checkCancelled()
             target.parentFile?.let { if (!it.exists()) it.mkdirs() }
             val entrySources = ModelDownloadMirrors.buildModelFileSources(
                 model = model,
@@ -1355,7 +1391,7 @@ object ModelDownloader {
             if (entrySources.isEmpty()) {
                 throw RuntimeException("Invalid or unresolvable bundle entry path: $relativePath")
             }
-            sink.message(context.getString(R.string.download_bundle_progress, index + 1, entries.size, relativePath))
+            sink.message(context.getString(R.string.download_bundle_progress, index + 1, remaining.size, relativePath))
             downloadFileMultiSource(
                 context,
                 target.parentFile ?: dir,
@@ -1366,6 +1402,17 @@ object ModelDownloader {
                 sha256,
             )
         }
+    }
+
+    internal fun remainingBundleDownloadBytes(
+        totalBytes: Long,
+        reusedBytes: Long,
+        remainingFiles: Int,
+        knownRemainingBytes: Long?,
+    ): Long = when {
+        remainingFiles == 0 -> 0L
+        remainingFiles == 1 && knownRemainingBytes != null -> knownRemainingBytes
+        else -> (totalBytes - reusedBytes).coerceAtLeast(1L)
     }
 
     // Fetches and parses a `sha256  <path>` checksum manifest. Blank lines

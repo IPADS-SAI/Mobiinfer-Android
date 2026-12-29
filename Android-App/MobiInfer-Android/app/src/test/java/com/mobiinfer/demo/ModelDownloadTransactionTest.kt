@@ -41,6 +41,31 @@ class ModelDownloadTransactionTest {
         }
 
     @Test
+    fun preparingUpdateReusesCachedDigestForStagedWeights() {
+        val installed = temp.newFolder("cached-install")
+        val weights = write(installed, "models/weights.gguf", "unchanged weights")
+        val expectedDigest = requireNotNull(ModelStorage.cachedSha256(weights))
+        val download = transaction(installed, temp.newFolder("cached-stage"))
+        download.prepare()
+
+        val stagedWeights = File(download.payload, "models/weights.gguf")
+        assertEquals(expectedDigest, ModelStorage.cachedSha256(stagedWeights) {
+            error("Staged weights were rehashed")
+        })
+    }
+
+    @Test
+    fun bundleTransferDenominatorExcludesVerifiedLocalWeights() {
+        val total = 24_277_479_397L
+        val reused = 23_930_105_669L
+        val draft = 347_373_728L
+        assertEquals(draft, ModelDownloader.remainingBundleDownloadBytes(total, reused, 1, null))
+        assertEquals(draft, ModelDownloader.remainingBundleDownloadBytes(total - 1, reused, 1, draft))
+        assertEquals(total, ModelDownloader.remainingBundleDownloadBytes(total, 0, 45, null))
+        assertEquals(0L, ModelDownloader.remainingBundleDownloadBytes(total, total, 0, null))
+    }
+
+    @Test
     fun preparingFreshDownloadDoesNotLinkLegacyReadmeAndLockFiles() {
         val models = temp.newFolder("metadata-only-install")
         val old = File(models, "mix23")
