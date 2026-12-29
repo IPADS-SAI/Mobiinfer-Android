@@ -139,6 +139,8 @@ internal class ConversationDrawerAndPersistenceController(
 
     fun hasPersistableHistory(): Boolean = historyReplay.hasPersistableHistory()
 
+    internal fun currentConversationMessages(): List<ChatMessage> = hiddenHistory + messages
+
     fun retainHistoryForModelSwitch() {
         historyReplay.clear(keepLoaded = true)
         if (currentConversationId() == null || isLoadingConversation()) return

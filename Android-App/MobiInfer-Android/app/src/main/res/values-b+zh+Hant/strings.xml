@@ -727,6 +727,15 @@
     <string name="doc_expand_context_action">擴大上下文至 %1$s</string>
     <string name="doc_expand_context_applied_toast">已將上下文調整至 %1$s，傳送訊息時自動生效</string>
 
+    <!-- Manual context compaction -->
+    <string name="compact_context_action">壓縮上下文</string>
+    <string name="compact_context_success_toast">已壓縮上下文，釋放 ~%1$s tokens</string>
+    <string name="compact_context_busy_toast">請等待目前任務完成後再壓縮上下文</string>
+    <string name="compact_context_no_model_toast">請先載入對話模型後再壓縮上下文</string>
+    <string name="compact_context_too_short_toast">目前對話輪次較少，暫無需壓縮</string>
+    <string name="compact_context_already_compact_toast">目前上下文已是精簡狀態</string>
+    <string name="compact_context_failed_toast">壓縮上下文失敗</string>
+
     <!-- Conversation Markdown export -->
     <string name="export_chat_markdown">匯出對話 (Markdown)</string>
     <string name="export_chat_chooser_title">匯出對話為 Markdown</string>
