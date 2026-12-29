@@ -11,6 +11,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.Locale
 
@@ -355,6 +357,62 @@ class MiniCpmO55CatalogTest {
         Files.createSymbolicLink(sharedVision.toPath(), outside.toPath())
         File(siblingVision.path + ".part").createNewFile()
         assertNull(ModelStorage.resolveEffectiveMmprojPath(own, hq4))
+    }
+
+    @Test
+    fun token2wavNt2OnlyDirectoryRequiresAnOptInAndACompleteTwoStepCache() {
+        val directory = tempFolder.newFolder("token2wav")
+        listOf("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf").forEach {
+            File(directory, it).writeText("sidecar")
+        }
+        val nt2 = File(directory, "prompt_cache-nt2.gguf")
+        val nt3 = File(directory, "prompt_cache-nt3.gguf")
+        val legacy = File(directory, "prompt_cache.gguf")
+        fun ready(nt: String? = "2", override: String? = null) =
+            ModelStorage.hasValidToken2WavDir(directory) { OmniEngine.requestsNt2PromptCache(override, nt) }
+
+        assertFalse(ready())
+        nt2.writeText("incomplete")
+        assertFalse(ready())
+        writePromptCache(nt2, 3)
+        assertFalse(ready())
+        writePromptCache(nt2, 2)
+        assertFalse(ready(nt = null))
+        assertFalse(ready(override = "nt3"))
+        assertTrue(ready())
+        assertTrue(ready(nt = null, override = "nt2"))
+        val partial = File(directory, nt2.name + ".part").apply { writeText("in progress") }
+        assertFalse(ready())
+        partial.delete()
+        nt2.writeBytes(nt2.readBytes().dropLast(1).toByteArray())
+        assertFalse(ready())
+        writePromptCache(nt3, 3)
+        assertTrue(ready())
+        nt3.delete()
+        writePromptCache(legacy, 3)
+        assertTrue(ready())
+    }
+
+    private fun writePromptCache(file: File, timesteps: Int) {
+        val tensors = listOf(
+            "prompt_cache.spk_cb",
+            "prompt_cache.conformer_cnn_cache", "prompt_cache.conformer_att_cache",
+            "prompt_cache.estimator_cnn_cache", "prompt_cache.estimator_att_cache",
+        )
+        val buffer = ByteBuffer.allocate(1024).order(ByteOrder.LITTLE_ENDIAN)
+        fun writeString(value: String) {
+            val bytes = value.toByteArray()
+            buffer.putLong(bytes.size.toLong()).put(bytes)
+        }
+        buffer.put("GGUF".toByteArray()).putInt(3).putLong(tensors.size.toLong()).putLong(1)
+        writeString("mtmd.prompt_cache.n_timesteps")
+        buffer.putInt(5).putInt(timesteps)
+        tensors.forEachIndexed { i, name ->
+            writeString(name)
+            buffer.putInt(1).putLong(8).putInt(0).putLong(i * 32L)
+        }
+        val dataStart = (buffer.position() + 31) and -32
+        file.writeBytes(buffer.array().copyOf(dataStart + tensors.size * 32))
     }
 
     @Test

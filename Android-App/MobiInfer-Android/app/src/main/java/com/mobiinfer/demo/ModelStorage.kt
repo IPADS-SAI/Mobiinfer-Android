@@ -63,7 +63,6 @@ object ModelStorage {
     )
     private val TOKEN2WAV_PROMPT_CACHE_CANDIDATES = listOf(
         "prompt_cache-nt3.gguf",
-        "prompt_cache-nt2.gguf",
         "prompt_cache-nt4.gguf",
         "prompt_cache-nt6.gguf",
         "prompt_cache.gguf",
@@ -615,9 +614,9 @@ object ModelStorage {
                 if (completeOmniFile(token2wav, path) != null) link(file, "$tokenPath/$path")
             }
             // Only this private view may resolve Token2Wav files through links.
-            check(hasValidToken2WavDir(File(view, tokenPath)) { root, path ->
+            check(hasValidToken2WavDir(File(view, tokenPath), hasFile = { root, path ->
                 isCompleteModelFile(File(root, path))
-            })
+            }))
             return view
         } catch (failure: Throwable) {
             deleteDirectoryTreeSafe(view)
@@ -983,8 +982,15 @@ object ModelStorage {
             (hasFile(dir, "prompt_tokens_i32.bin") && hasFile(dir, "prompt_mel_btc_f32.bin"))
     }
 
-    internal fun hasValidToken2WavDir(t2wDir: File): Boolean =
-        hasValidToken2WavDir(t2wDir) { root, path -> completeOmniFile(root, path) != null }
+    internal fun hasValidToken2WavDir(
+        t2wDir: File,
+        nt2Requested: () -> Boolean = { OmniEngine.requestsNt2PromptCache() },
+    ): Boolean =
+        hasValidToken2WavDir(t2wDir) { root, path ->
+            val file = completeOmniFile(root, path)
+            file != null && (path != "prompt_cache-nt2.gguf" ||
+                (nt2Requested() && GgufMetadataReader.hasNt2PromptCache(file)))
+        }
 
     private fun hasValidToken2WavDir(t2wDir: File, hasFile: (File, String) -> Boolean): Boolean {
         if (!t2wDir.isDirectory) return false
@@ -993,6 +999,7 @@ object ModelStorage {
         if (TOKEN2WAV_FLOW_EXTRA_CANDIDATES.none { hasFile(t2wDir, it) }) return false
         if (TOKEN2WAV_VOCODER_CANDIDATES.none { hasFile(t2wDir, it) }) return false
         return TOKEN2WAV_PROMPT_CACHE_CANDIDATES.any { hasFile(t2wDir, it) } ||
+            hasFile(t2wDir, "prompt_cache-nt2.gguf") ||
             hasRawToken2WavPrompt(t2wDir, hasFile) ||
             hasRawToken2WavPrompt(File(t2wDir, "prompt_bundle_en"), hasFile) ||
             hasRawToken2WavPrompt(File(t2wDir, "prompt_bundle_zh"), hasFile)

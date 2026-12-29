@@ -5,6 +5,7 @@
 #include "sidecar-paths.h"
 #include "omni_speech_pipeline.h"
 #include "token2wav/token2wav-impl.h"
+#include "token2wav/t2w-stream-config.h"
 #include "voxcpm2/voxcpm2_wav.h"
 
 #include "llama.h"
@@ -5550,56 +5551,11 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         std::ifstream stream(path, std::ios::binary);
         return stream.good() && stream.peek() != std::char_traits<char>::eof();
     };
-    const auto find_prompt_cache = [&](const std::string & t2w_dir) {
-        std::string cache;
-        const char * env_prompt_cache = prompt_cache ? prompt_cache->c_str() : nullptr;
-        if (env_prompt_cache && env_prompt_cache[0] != '\0') {
-            const std::string req_pc(env_prompt_cache);
-            std::vector<std::string> env_pc_cands = { req_pc, t2w_dir + "/" + req_pc };
-            if (req_pc == "nt2" || req_pc == "2") {
-                env_pc_cands.insert(env_pc_cands.begin(), t2w_dir + "/prompt_cache-nt2.gguf");
-            } else if (req_pc == "nt3" || req_pc == "3") {
-                env_pc_cands.insert(env_pc_cands.begin(), t2w_dir + "/prompt_cache-nt3.gguf");
-            } else if (req_pc == "nt4" || req_pc == "4") {
-                env_pc_cands.insert(env_pc_cands.begin(), t2w_dir + "/prompt_cache-nt4.gguf");
-            } else if (req_pc == "nt6" || req_pc == "6") {
-                env_pc_cands.insert(env_pc_cands.begin(), t2w_dir + "/prompt_cache-nt6.gguf");
-            }
-            for (const auto & cand : env_pc_cands) {
-                if (has_prompt_file(cand)) {
-                    cache = cand;
-                    break;
-                }
-            }
-        }
-        if (cache.empty()) {
-            const std::vector<std::string> pc_cands = duplex_mode
-                ? std::vector<std::string>{
-                      t2w_dir + "/prompt_cache-nt3.gguf",
-                      t2w_dir + "/prompt_cache-nt4.gguf",
-                      t2w_dir + "/prompt_cache-nt6.gguf",
-                      t2w_dir + "/prompt_cache.gguf",
-                      t2w_dir + "/prompt_bundle_en/prompt_cache.gguf",
-                      t2w_dir + "/prompt_cache-nt2.gguf",
-                  }
-                : std::vector<std::string>{
-                      t2w_dir + "/prompt_cache-nt6.gguf",
-                      t2w_dir + "/prompt_cache-nt4.gguf",
-                      t2w_dir + "/prompt_cache-nt3.gguf",
-                      t2w_dir + "/prompt_cache.gguf",
-                      t2w_dir + "/prompt_bundle_en/prompt_cache.gguf",
-                      t2w_dir + "/prompt_cache-nt2.gguf",
-                  };
-            for (const auto & cand : pc_cands) {
-                if (has_prompt_file(cand)) {
-                    cache = cand;
-                    break;
-                }
-            }
-        }
-
-        return cache;
-    };
+    const int first_window = duplex_mode
+        ? omni::flow::first_chunk_tokens(std::getenv("OMNI_T2W_FIRST_CHUNK_TOKENS"))
+        : omni::flow::Token2Mel::kDt;
+    const auto requested_nt = omni_init_env("OMNI_T2W_NT").value_or("");
+    std::vector<std::string> prompt_caches;
     const auto find_prompt_bundle = [&](const std::string & t2w_dir) -> std::string {
         for (const auto & dir : {t2w_dir, t2w_dir + "/prompt_bundle_en", t2w_dir + "/prompt_bundle_zh"}) {
             omni::flow::Token2Mel::PromptBundle prompt;
@@ -5630,15 +5586,19 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         for (const auto & dir : candidates) {
             auto paths = omni_sidecars::resolve_token2wav(dir, precision);
             if (!paths) continue;
-            auto cache = find_prompt_cache(dir);
-            auto bundle = cache.empty() ? find_prompt_bundle(dir) : std::string();
-            if (cache.empty() && bundle.empty()) continue;
+            auto caches = omni::flow::t2w_prompt_cache_candidates(
+                dir, duplex_mode, prompt_cache.value_or(""), requested_nt);
+            caches.erase(std::remove_if(caches.begin(), caches.end(), [](const std::string & path) {
+                return !omni::flow::t2w_prompt_cache_is_usable(path);
+            }), caches.end());
+            auto bundle = caches.empty() ? find_prompt_bundle(dir) : std::string();
+            if (caches.empty() && bundle.empty()) continue;
             ctx_omni->token2wav_model_dir = dir;
             encoder_gguf = std::move(paths.encoder);
             flow_matching_gguf = std::move(paths.flow_matching);
             flow_extra_gguf = std::move(paths.flow_extra);
             vocoder_gguf = std::move(paths.vocoder);
-            prompt_cache_gguf = std::move(cache);
+            prompt_caches = std::move(caches);
             selected_prompt_bundle = std::move(bundle);
             all_files_exist = true;
             break;
@@ -5907,6 +5867,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     };
 
     const auto publish_token2wav = [&](bool use_vulkan) {
+        ctx_omni->t2w_first_window = ctx_omni->token2wav_session->t2w.first_chunk_tokens();
         ctx_omni->token2wav_initialized = true;
         ctx_omni->token2wav_use_vulkan  = use_vulkan;
         // Initialize token2wav buffer with 3 silence tokens (4218) as Python does
@@ -5931,6 +5892,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                                  encoder_gguf.c_str(), flow_matching_gguf.c_str(),
                                  flow_extra_gguf.c_str(), vocoder_gguf.c_str());
             ctx_omni->token2wav_session = std::make_unique<omni::flow::Token2WavSession>();
+            ctx_omni->token2wav_session->t2w.set_first_chunk_tokens(first_window);
 
             // Vocoder 设备策略：
             //   CUDA: vocoder 跟随 token2wav_device（GPU），因为 CUDA kernel launch 开销低
@@ -5959,19 +5921,12 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             bool loaded_cache = false;
             bool cpu_retry = false;
 #endif
-            // 优先级: prompt_cache.gguf > prompt_bundle (实时计算 fallback)
-            if (!prompt_cache_gguf.empty()) {
-                print_with_timestamp("Token2Wav: using prompt_cache from %s\n", prompt_cache_gguf.c_str());
-            }
-
-            if (!prompt_cache_gguf.empty()) {
-                init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_gguf(
-                        encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
-                        vocoder_gguf, device_token2mel, device_vocoder, /*n_timesteps=*/ 0, 1.0f, coreml_model_path);
+            init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_candidates(
+                encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_caches,
+                vocoder_gguf, device_token2mel, device_vocoder, 0, 1.0f, coreml_model_path, prompt_cache_gguf);
 #ifdef __ANDROID__
-                loaded_cache = init_ok;
+            loaded_cache = init_ok;
 #endif
-            }
             std::string prompt_bundle_dir = selected_prompt_bundle;
             if (!init_ok && prompt_bundle_dir.empty()) {
                 prompt_bundle_dir = find_prompt_bundle(t2w_dir);
@@ -5998,14 +5953,13 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 #endif
                 ctx_omni->token2wav_session.reset();
                 ctx_omni->token2wav_session = std::make_unique<omni::flow::Token2WavSession>();
-                if (!prompt_cache_gguf.empty()) {
-                    init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_gguf(
-                            encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
-                            vocoder_gguf, "cpu", "cpu", /*n_timesteps=*/ 0, 1.0f);
+                ctx_omni->token2wav_session->t2w.set_first_chunk_tokens(first_window);
+                init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_candidates(
+                    encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_caches,
+                    vocoder_gguf, "cpu", "cpu", 0, 1.0f, "", prompt_cache_gguf);
 #ifdef __ANDROID__
-                    loaded_cache = init_ok;
+                loaded_cache = init_ok;
 #endif
-                }
                 if (!init_ok && !prompt_bundle_dir.empty()) {
                     init_ok = ctx_omni->token2wav_session->init_from_prompt_bundle(
                             encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_bundle_dir,
@@ -6014,6 +5968,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             }
 
             if (init_ok) {
+                if (!prompt_cache_gguf.empty()) {
+                    print_with_timestamp("Token2Wav: using prompt_cache from %s\n", prompt_cache_gguf.c_str());
+                }
 #ifdef __ANDROID__
                 perf_prompt_cache = loaded_cache ? omni_perf_filename(prompt_cache_gguf) : "none";
                 perf_vocoder = omni_perf_filename(vocoder_gguf);
@@ -6149,8 +6106,11 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         // The bundled prompt cache lets the Vulkan lane finish Token2Mel
         // independently. Other prompt and backend combinations use the
         // existing loader, including its GPU-to-CPU retry order.
-        const bool split_token2wav = all_files_exist && !prompt_cache_gguf.empty();
+        const bool split_token2wav = all_files_exist && !prompt_caches.empty();
         auto split_session = split_token2wav ? std::make_unique<omni::flow::Token2WavSession>() : nullptr;
+        if (split_session) {
+            split_session->t2w.set_first_chunk_tokens(first_window);
+        }
         if (!omni_run_parallel_init({
                 [&] {
                     return timed(lane_htp_ms, [&] {
@@ -6172,8 +6132,14 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                             return init_token2wav();
                         }
                         timed(split_token2mel_ms, [&] {
-                            return split_session->t2w.prepare_token2mel_from_cache(
-                                encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf, "Vulkan0");
+                            for (const auto & cache : prompt_caches) {
+                                if (split_session->t2w.prepare_token2mel_from_cache(
+                                        encoder_gguf, flow_matching_gguf, flow_extra_gguf, cache, "Vulkan0")) {
+                                    prompt_cache_gguf = cache;
+                                    return true;
+                                }
+                            }
+                            return false;
                         });
                         return true;
                     });
@@ -8327,9 +8293,8 @@ static bool generate_audio_tokens_local(
         (is_end_of_turn ? 0 : 26) : 
         100;  // 🔧 单工模式：至少生成 100 个 tokens 防止过早 EOS
     
-    // Token2Wav owns the three-token prefix/overlap. Sending just 25 fresh
-    // tokens lets it start a 28-token window while TTS generates its tail.
-    constexpr int stream_chunk_size = 25;
+    const int first_window = ctx_omni->t2w_first_window;
+    const bool fast_start = ctx_omni->duplex_mode && first_window < omni::flow::Token2Mel::kDt;
     std::vector<int32_t> stream_buffer;
     bool generation_ok = true;
 
@@ -8406,7 +8371,10 @@ static bool generate_audio_tokens_local(
         audio_work.finish();
 
         // Let the final T2W window drain the turn's tail in one flush.
-        if ((int) stream_buffer.size() >= stream_chunk_size && ctx_omni->t2w_thread_info && !is_end_of_turn) {
+        const bool ready = fast_start
+            ? omni::flow::duplex_t2w_ready_to_enqueue(ctx_omni->tts_all_generated_tokens.size(), first_window)
+            : stream_buffer.size() >= omni::flow::Token2Mel::kChunkMain;
+        if (ready && !stream_buffer.empty() && ctx_omni->t2w_thread_info && !is_end_of_turn) {
             auto t2w_out = std::make_unique<T2WOut>();
             t2w_out->perf_turn_id = perf_turn_id;
             t2w_out->audio_generation = audio_generation;
@@ -11388,9 +11356,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
     auto& cv = ctx_omni->t2w_thread_info->cv;
     
     // Token2Wav sliding window parameters
-    constexpr int32_t CHUNK_SIZE = 25;      // Main chunk size (25 tokens = 1s audio)
-    constexpr int32_t PRE_LOOKAHEAD = 3;    // Lookahead for overlap
-    constexpr int32_t WINDOW_SIZE = CHUNK_SIZE + PRE_LOOKAHEAD;  // 28
+    constexpr size_t CHUNK_SIZE = omni::flow::Token2Mel::kChunkMain;
+    constexpr size_t WINDOW_SIZE = omni::flow::Token2Mel::kDt;
+    bool first_window = true;
     
     // Buffer to accumulate tokens (for sliding window)
     // Python: buffer = [4218] * 3  # 预先放入3个前缀静音token
@@ -11471,6 +11439,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         has_pending_speech = false;
         buffered_turn_id = 0;
         buffered_timing = {};
+        first_window = true;
         output_ok = true;
     };
     while (ctx_omni->t2w_thread_running) {
@@ -11649,7 +11618,6 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         }
         
         // Add new tokens to buffer
-        size_t buffer_before = token_buffer.size();
         token_buffer.insert(token_buffer.end(), new_tokens.begin(), new_tokens.end());
         const double queue_wait_ms = have_enqueue_time
             ? std::chrono::duration<double, std::milli>(dequeue_time - oldest_enqueue_time).count()
@@ -11675,38 +11643,31 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             continue;
         }
         
-        // 处理逻辑（单工/双工分开）
-        if (!ctx_omni->duplex_mode && is_final && !has_pending_speech) {
-            // The untouched three-token prefix is lookahead, not generated speech.
+        if (is_final && !has_pending_speech) {
+            // An empty turn has only the silence prefix.
             mark_generation_done(-1, audio_generation);
-            continue;
+            if (!ctx_omni->duplex_mode) {
+                continue;
+            }
         }
 
-        bool need_flush = false;
-        size_t min_process_threshold = WINDOW_SIZE;
-        
-        if (!ctx_omni->duplex_mode) {
-            need_flush = is_final || is_chunk_end;
-        } else {
-            // 双工：只在 is_final（LISTEN→SPEAK 切换时 LLM 线程设置）时 flush。
-            // chunk_end 保持原语义"累积等下个 chunk"，避免把一轮 turn 切成多段 wav 产生播放 gap。
-            need_flush = is_final;
-        }
-        
-        // Timing and WAV numbering follow the delivered chunk across
-        // overlapping native decode calls.
         const int wav_base = stage ? buffered_timing.wav_turn_base : ctx_omni->wav_turn_base;
-
-        // Process windows using sliding window
         int process_count = 0;
-        while (token_buffer.size() >= min_process_threshold ||
-               (need_flush && (!token_buffer.empty() || (is_final && has_pending_speech)))) {
-            // Determine how many tokens to process
-            size_t process_size = std::min(token_buffer.size(), (size_t)WINDOW_SIZE);
-            // 🔧 is_last_window: 只有 is_final 才算轮次真正的"最后窗口"（触发 token2wav 终结 + buffer 重置）
-            // 双工 chunk_end 不能视为 last_window，否则 token2wav 会被重置、丢失跨 chunk 的状态
-            bool is_last_window = is_final && (token_buffer.size() <= WINDOW_SIZE);
-            
+        while (!token_buffer.empty() && (!ctx_omni->duplex_mode || has_pending_speech)) {
+            omni::flow::DuplexT2WWindow frame;
+            if (ctx_omni->duplex_mode) {
+                const size_t window_size = first_window ? ctx_omni->t2w_first_window : WINDOW_SIZE;
+                frame = omni::flow::duplex_t2w_window(token_buffer.size(), window_size, is_final);
+            } else if (token_buffer.size() >= WINDOW_SIZE || is_final || is_chunk_end) {
+                frame = {std::min(token_buffer.size(), WINDOW_SIZE), std::min(token_buffer.size(), CHUNK_SIZE),
+                         is_final && token_buffer.size() <= WINDOW_SIZE};
+            }
+            if (frame.tokens == 0) {
+                break;
+            }
+            const size_t process_size = frame.tokens;
+            const bool is_last_window = frame.final;
+
             std::vector<int32_t> window(token_buffer.begin(), token_buffer.begin() + process_size);
             
             std::unique_lock<std::mutex> vk_lk(ctx_omni->vulkan_mtx, std::defer_lock);
@@ -11814,42 +11775,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                 output_ok = false;
             }
             
-            // Slide window by CHUNK_SIZE (25), keep last PRE_LOOKAHEAD (3) for overlap
-            size_t buffer_before_slide = token_buffer.size();
-            
-            if (!ctx_omni->duplex_mode) {
-                // 🔧 [单工模式] 保持原有逻辑，绝对不改动
-                // Slide window by CHUNK_SIZE (25), keep last PRE_LOOKAHEAD (3) for overlap
-                if (token_buffer.size() > CHUNK_SIZE) {
-                    token_buffer.erase(token_buffer.begin(), token_buffer.begin() + CHUNK_SIZE);
-                } else {
-                    token_buffer.clear();
-                }
-            } else {
-                // 🔧 [双工模式-与 Python 对齐]
-                // Python: self.token2wav_buffer = self.token2wav_buffer[min(CHUNK_SIZE, chunk_to_process - self.pre_lookahead):]
-                size_t slide_amount;
-                if (is_last_window) {
-                    // 最后一个 window，清空 buffer
-                    slide_amount = token_buffer.size();
-                } else if (token_buffer.size() > CHUNK_SIZE) {
-                    // 正常情况：滑动 CHUNK_SIZE
-                    slide_amount = CHUNK_SIZE;
-                } else if (token_buffer.size() > PRE_LOOKAHEAD) {
-                    // 有 chunk_eos 时，保留 pre_lookahead
-                    slide_amount = token_buffer.size() - PRE_LOOKAHEAD;
-                } else {
-                    slide_amount = 0;  // 太少了，不滑动
-                }
-                
-                if (slide_amount > 0 && slide_amount <= token_buffer.size()) {
-                    token_buffer.erase(token_buffer.begin(), token_buffer.begin() + slide_amount);
-                } else if (slide_amount > token_buffer.size()) {
-                    token_buffer.clear();
-                }
-            }
-            process_count++;
-            
+            token_buffer.erase(token_buffer.begin(), token_buffer.begin() + frame.advance);
+            first_window = false;
+
             if (is_last_window) {
                 // 🔧 [与 Python 对齐] 只有 is_final（轮次结束）时才重置
                 // Python: if is_last_chunk: stream(..., last_chunk=True); buffer = []
@@ -11862,6 +11790,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                     reset_t2w();
                     // 重新初始化buffer（3个静音token作为前缀）
                     token_buffer = {4218, 4218, 4218};
+                    first_window = true;
                     has_pending_speech = false;
                     buffered_turn_id = 0;
                     

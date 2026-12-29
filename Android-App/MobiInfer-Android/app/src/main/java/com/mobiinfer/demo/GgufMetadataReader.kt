@@ -60,6 +60,7 @@ object GgufMetadataReader {
         val totalTensors: Long? = null,
         val alignment: Long = 32L,
         val voxCpmModelVersion: Float? = null,
+        val promptCacheTimesteps: Long? = null,
     )
 
     fun read(file: File): Metadata? {
@@ -98,6 +99,7 @@ object GgufMetadataReader {
         var totalTensors: Long? = null
         var alignment = 32L
         var voxCpmModelVersion: Float? = null
+        var promptCacheTimesteps: Long? = null
 
         for (i in 0 until kvCount) {
             checkCancelled()
@@ -111,6 +113,10 @@ object GgufMetadataReader {
                     if (alignment <= 0 || alignment and (alignment - 1) != 0L) return null
                 }
                 "general.type" -> type = readWantedString(input, valueType)
+                "mtmd.prompt_cache.n_timesteps" -> {
+                    if (valueType == TYPE_INT32) promptCacheTimesteps = readUInt32(input)
+                    else skipValue(input, valueType, checkCancelled)
+                }
                 "split.no", "split.count" -> {
                     if (valueType != TYPE_UINT16) return null
                     val number = readByte(input) or (readByte(input) shl 8)
@@ -160,6 +166,7 @@ object GgufMetadataReader {
             totalTensors = totalTensors,
             alignment = alignment,
             voxCpmModelVersion = voxCpmModelVersion,
+            promptCacheTimesteps = promptCacheTimesteps,
         )
     }
 
@@ -218,20 +225,31 @@ object GgufMetadataReader {
     private fun align(offset: Long, alignment: Long) =
         Math.addExact(offset, alignment - 1) and -alignment
 
+    private val promptCacheTensors = setOf(
+        "prompt_cache.spk_cb",
+        "prompt_cache.conformer_cnn_cache", "prompt_cache.conformer_att_cache",
+        "prompt_cache.estimator_cnn_cache", "prompt_cache.estimator_att_cache",
+    )
+
+    internal fun hasNt2PromptCache(file: File): Boolean =
+        hasTensorData(file, checkNt2PromptCache = true)
+
     /** Validate the tensor table without reading or allocating the weights. */
     internal fun hasTensorData(
         file: File,
         checkCancelled: () -> Unit = {},
         splitNames: MutableSet<String>? = null,
+        checkNt2PromptCache: Boolean = false,
     ): Boolean {
         val length = file.length()
         return try {
             HeaderStream(FileInputStream(file)).use { input ->
                 val metadata = read(input, checkCancelled) ?: return false
+                if (checkNt2PromptCache && metadata.promptCacheTimesteps != 2L) return false
                 // gguf-split --no-tensor-first-split can put just metadata
                 // in the first shard. LocalGgufParts verifies the complete set.
                 if (metadata.tensorCount == 0L) {
-                    return metadata.splitIndex == 0 && (metadata.splitCount ?: 0) > 1 &&
+                    return !checkNt2PromptCache && metadata.splitIndex == 0 && (metadata.splitCount ?: 0) > 1 &&
                         (metadata.totalTensors ?: 0L) > 0L && input.offset <= length
                 }
                 if (metadata.tensorCount !in 1L..1_000_000L) return false
@@ -253,7 +271,9 @@ object GgufMetadataReader {
                         if (size <= 0L) return false
                         elements = Math.multiplyExact(elements, size)
                     }
-                    val block = blocks[readUInt32(input)] ?: return false
+                    val tensorType = readUInt32(input)
+                    if (checkNt2PromptCache && name in promptCacheTensors && tensorType != 0L) return false
+                    val block = blocks[tensorType] ?: return false
                     if (rowWidth % block.elements != 0L) return false
                     val bytes = Math.multiplyExact(elements / block.elements, block.bytes.toLong())
                     val offset = readUInt64(input)
@@ -261,7 +281,8 @@ object GgufMetadataReader {
                     required = Math.addExact(offset, bytes)
                 }
                 val dataStart = align(input.offset, metadata.alignment)
-                dataStart <= length && required <= length - dataStart
+                dataStart <= length && required <= length - dataStart &&
+                    (!checkNt2PromptCache || names.containsAll(promptCacheTensors))
             }
         } catch (_: java.io.IOException) {
             false

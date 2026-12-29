@@ -1698,12 +1698,14 @@ class flowGGUFModelRunner {
                                const float *               spk_bc,
                                int64_t                     B,
                                int                         n_timesteps,
-                               float                       temperature);
+                               float                       temperature,
+                               int64_t                     first_chunk_tokens = 28);
     bool restore_host_caches(const flowStreamCacheHost & cache_host,
                              const float *               spk_bc,
                              int64_t                     B,
                              int                         n_timesteps,
-                             float                       temperature);
+                             float                       temperature,
+                             int64_t                     first_chunk_tokens);
 
     // ============== ANE 路径专用：encoder-only inference ==============
     // 与 inference_chunk 共享 conformer cache（cache_in/out 中只用 conformer 部分），
@@ -2072,7 +2074,8 @@ struct voc_hg2_model {
     ~voc_hg2_model() { voc_hg2_model_free(); }
     bool voc_hg2_model_init_from_gguf(const std::string & gguf_path_in,
                                       const std::string & device,
-                                      int32_t             num_threads_in);
+                                      int32_t             num_threads_in,
+                                      int64_t             first_mel_frames = 50);
     void voc_hg2_model_set_num_threads(int32_t n_threads);
     void voc_hg2_model_free();
 
@@ -2165,6 +2168,18 @@ class Token2Mel {
     static constexpr int32_t kPreLookahead = 3;
     static constexpr int32_t kChunkMain    = 25;
     static constexpr int32_t kDt           = kChunkMain + kPreLookahead;
+    static constexpr int32_t kMelFramesPerToken = 2;
+
+    static constexpr int kMinFirstChunkTokens = 13 + kPreLookahead;
+    void set_first_chunk_tokens(int tokens) {
+        first_chunk_tokens_ = tokens >= kMinFirstChunkTokens && tokens <= kDt ? tokens : kDt;
+    }
+    static constexpr int64_t valid_mel_frames(int64_t graph_tokens, int64_t input_tokens, bool final) {
+        const int64_t rendered = graph_tokens - (final ? 0 : kPreLookahead);
+        return (input_tokens < rendered ? input_tokens : rendered) * kMelFramesPerToken;
+    }
+    int first_chunk_tokens() const { return is_ane_mode() ? kDt : first_chunk_tokens_; }
+
     // ANE 后端专用常量（与 ane_export_dit.py 写死的 mlpackage 形状一致）
     static constexpr int32_t kAneChunkSize    = 56;   // mel frames per call (kDt × 2)
     static constexpr int32_t kAneMaxCacheLen  = 600;
@@ -2192,6 +2207,7 @@ class Token2Mel {
     bool infer_one_chunk_ane_(const std::vector<int32_t> & chunk_bt, bool last_chunk,
                               std::vector<float> & mel_bct);
 
+    int                  first_chunk_tokens_ = kDt;
     Backend             backend_kind_   = Backend::GGUF;
     flowGGUFModelRunner runner_;
     bool                model_loaded_   = false;
@@ -2339,17 +2355,23 @@ class Token2Wav {
     void reset_stream();
     void set_num_threads(int n_threads);
 
+    void set_first_chunk_tokens(int tokens) { t2m_.set_first_chunk_tokens(tokens); }
+    int first_chunk_tokens() const { return t2m_.first_chunk_tokens(); }
+
     static constexpr int32_t kSampleRate = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLING_RATE;
+    static constexpr int32_t kMelCacheLen    = 8;
+    static constexpr int32_t kSamplesPerMel  = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLES_PER_MEL;
+    static constexpr int32_t kSourceCacheLen = kMelCacheLen * kSamplesPerMel;
+
+    static constexpr int64_t emitted_samples(int64_t vocoder_samples, bool final) {
+        return !final && vocoder_samples > kSourceCacheLen ? vocoder_samples - kSourceCacheLen : vocoder_samples;
+    }
 
   private:
     Token2Mel t2m_;
 
     omni::vocoder::voc_hg2_model  voc_model_{};
     omni::vocoder::voc_hg2_runner voc_runner_{};
-
-    static constexpr int32_t kMelCacheLen    = 8;
-    static constexpr int32_t kSamplesPerMel  = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLES_PER_MEL;
-    static constexpr int32_t kSourceCacheLen = kMelCacheLen * kSamplesPerMel;
 
     std::vector<float> voc_mel_cache_bct_;
 
@@ -2383,6 +2405,17 @@ struct Token2WavSession {
                                      int                 n_timesteps         = 10,
                                      float               temperature         = 1.0f,
                                      const std::string & coreml_model_path  = "");
+
+    bool init_from_prompt_cache_candidates(const std::string & encoder_gguf,
+                                           const std::string & flow_matching_gguf,
+                                           const std::string & flow_extra_gguf,
+                                           const std::vector<std::string> & candidates,
+                                           const std::string & vocoder_gguf,
+                                           const std::string & device_token2mel,
+                                           const std::string & device_vocoder,
+                                           int n_timesteps, float temperature,
+                                           const std::string & coreml_model_path,
+                                           std::string & selected);
 
     bool init_from_prompt_bundle(const std::string & encoder_gguf,
                                  const std::string & flow_matching_gguf,

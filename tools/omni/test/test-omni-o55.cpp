@@ -8,6 +8,7 @@
 #include "omni_speech_pipeline.h"
 #include "tts-condition-graph.h"
 #include "token2wav/token2wav-impl.h"
+#include "token2wav/t2w-stream-config.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -1866,6 +1867,125 @@ static int test_prefill_and_verify_limits() {
     return 0;
 }
 
+static int test_duplex_t2w_first_window() {
+    using namespace omni::flow;
+    constexpr size_t full = Token2Mel::kDt;
+    constexpr size_t overlap = Token2Mel::kPreLookahead;
+    CHECK(first_chunk_tokens(nullptr) == 16);
+    for (const char * bad : {"", "15", "29", "-16", "16x", " 16", "99999999999999999999"}) {
+        CHECK(first_chunk_tokens(bad) == 16);
+    }
+    for (int window = 16; window <= 28; ++window) {
+        CHECK(first_chunk_tokens(std::to_string(window).c_str()) == window);
+        CHECK(!duplex_t2w_ready_to_enqueue(window - overlap - 1, window));
+        CHECK(duplex_t2w_ready_to_enqueue(window - overlap, window));
+        CHECK(duplex_t2w_ready_to_enqueue(window - overlap + Token2Mel::kChunkMain, window));
+    }
+    CHECK(duplex_t2w_window(15, 16, false).tokens == 0);
+    CHECK(duplex_t2w_window(27, full, false).tokens == 0);
+    CHECK(Token2Mel::valid_mel_frames(16, 16, false) == 26);
+    CHECK(Token2Mel::valid_mel_frames(full, full, false) == 50);
+
+    for (size_t speech = 1; speech < 100; ++speech) {
+        for (const size_t first : {size_t{16}, full}) {
+            // Exercise every EOF position, including the carried lookahead alone.
+            size_t buffered = overlap;
+            size_t window = first;
+            size_t emitted_pcm = 0;
+            size_t cached_mel = 0;
+            for (size_t generated = 0; generated <= speech; ++generated) {
+                if (generated > 0) {
+                    ++buffered;
+                }
+                const auto frame = duplex_t2w_window(buffered, window, generated == speech);
+                if (frame.tokens == 0) {
+                    continue;
+                }
+                CHECK(frame.final == (generated == speech));
+                CHECK(frame.tokens - frame.advance == (frame.final ? 0 : overlap));
+                const size_t mel = Token2Mel::valid_mel_frames(frame.final ? full : window, frame.tokens, frame.final);
+                CHECK(mel == frame.advance * Token2Mel::kMelFramesPerToken);
+                emitted_pcm += Token2Wav::emitted_samples(
+                    (cached_mel + mel) * Token2Wav::kSamplesPerMel, frame.final);
+                cached_mel = Token2Wav::kMelCacheLen;
+                buffered -= frame.advance;
+                window = full;
+            }
+            CHECK(buffered == 0);
+            CHECK(emitted_pcm == (speech + overlap) * Token2Mel::kMelFramesPerToken * Token2Wav::kSamplesPerMel);
+        }
+    }
+    return 0;
+}
+
+static int test_t2w_nt2_cache_selection() {
+    using namespace omni::flow;
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = fs::temp_directory_path() / ("test-omni-nt2-" + std::to_string(stamp));
+    CHECK(fs::create_directory(dir));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code error;
+            fs::remove_all(dir, error);
+        }
+    } cleanup{dir};
+
+    const auto nt2 = (dir / "prompt_cache-nt2.gguf").string();
+    const auto nt3 = (dir / "prompt_cache-nt3.gguf").string();
+    const auto legacy = (dir / "prompt_cache.gguf").string();
+    const auto resolve = [&](const char * cache_override, const char * nt) {
+        for (const auto & path : t2w_prompt_cache_candidates(dir.string(), true, cache_override, nt)) {
+            if (t2w_prompt_cache_is_usable(path)) {
+                return path;
+            }
+        }
+        return std::string{};
+    };
+    const auto write_cache = [&](const std::string & path, int steps) {
+        const ggml_context_ptr ctx(ggml_init({8192, nullptr, false}));
+        const gguf_context_ptr gguf(gguf_init_empty());
+        if (!ctx || !gguf) {
+            return false;
+        }
+        gguf_set_val_i32(gguf.get(), "mtmd.prompt_cache.n_timesteps", steps);
+        for (const char * name : {
+                 "prompt_cache.spk_cb",
+                 "prompt_cache.conformer_cnn_cache", "prompt_cache.conformer_att_cache",
+                 "prompt_cache.estimator_cnn_cache", "prompt_cache.estimator_att_cache",
+             }) {
+            auto * tensor = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 192);
+            ggml_set_name(tensor, name);
+            std::memset(tensor->data, 0, ggml_nbytes(tensor));
+            gguf_add_tensor(gguf.get(), tensor);
+        }
+        return gguf_write_to_file(gguf.get(), path.c_str(), false);
+    };
+
+    CHECK(resolve("", "2").empty());
+    CHECK(write_cache(nt3, 3));
+    CHECK(write_cache(legacy, 3));
+    CHECK(resolve("", "2") == nt3);
+    CHECK(write_cache(nt2, 3));
+    CHECK(resolve("", "2") == nt3);
+    CHECK(write_cache(nt2, 2));
+    CHECK(resolve("", "") == nt3);
+    CHECK(resolve("", "2") == nt2);
+    CHECK(resolve("nt2", "") == nt2);
+    CHECK(resolve("nt3", "2") == nt3);
+    std::ofstream(nt2 + ".part").put('x');
+    CHECK(resolve("", "2") == nt3);
+    CHECK(fs::remove(nt2 + ".part"));
+    fs::resize_file(nt2, fs::file_size(nt2) - 32);
+    CHECK(resolve("", "2") == nt3);
+    CHECK(fs::remove(nt3));
+    CHECK(resolve("", "2") == legacy);
+    CHECK(fs::remove(legacy));
+    CHECK(resolve("", "2").empty());
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--sidecars") == 0) {
         llama_backend_init();
@@ -1878,6 +1998,8 @@ int main(int argc, char ** argv) {
     if (test_progressive_boot_window() != 0) return 1;
     if (test_dspark_htp_pinning() != 0) return 1;
     if (test_prefill_and_verify_limits() != 0) return 1;
+    if (test_duplex_t2w_first_window() != 0) return 1;
+    if (test_t2w_nt2_cache_selection() != 0) return 1;
     if (test_first_tts_conditioning_kv_parity() != 0) return 1;
     if (test_sidecar_paths() != 0) return 1;
     if (test_omni_o55_vpm() != 0) return 1;

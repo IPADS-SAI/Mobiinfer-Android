@@ -1236,11 +1236,42 @@ void test_stream_metrics() {
     CHECK(ctx.published_tts_length.load() == 0);
 }
 
+static void test_short_t2w_vocoder_seam() {
+    using omni::flow::Token2Wav;
+    using namespace omni::flow::token2wav_utils;
+    constexpr int overlap = Token2Wav::kSourceCacheLen;
+    constexpr int first_samples = 26 * Token2Wav::kSamplesPerMel;
+    constexpr int next_samples = 50 * Token2Wav::kSamplesPerMel;
+    const auto signal = [](int i) { return 0.01f * std::sin(i * 0.03f); };
+
+    std::vector<float> first(first_samples);
+    for (int i = 0; i < first_samples; ++i) {
+        first[i] = signal(i);
+    }
+    std::vector<float> tail;
+    crop_t_tail_b1(first, overlap, tail);
+    first.resize(Token2Wav::emitted_samples(first.size(), false));
+
+    std::vector<float> next(overlap + next_samples);
+    for (size_t i = 0; i < next.size(); ++i) {
+        next[i] = signal(first.size() + i);
+    }
+    std::vector<float> fade;
+    ensure_hamming_window_2n(overlap, fade);
+    fade_in_out_b1(next, tail, fade, overlap);
+    CHECK(next.size() == overlap + next_samples);
+    CHECK(std::abs(first.back() - next.front()) < 0.0012f);
+    CHECK(std::abs(next[overlap - 1] - next[overlap]) < 0.0012f);
+    CHECK(next[overlap] == signal(first_samples));
+    CHECK(first.size() + Token2Wav::emitted_samples(next.size(), true) == first_samples + next_samples);
+}
+
 int main() {
     test_vocoder_windowed_frames();
     test_vocoder_stft_roundtrip();
     test_vocoder_graph_cache_keys();
     test_vocoder_graph_arena_growth();
+    test_short_t2w_vocoder_seam();
     test_stream_metrics();
     test_simplex_prefill_barrier();
     test_ws_audio_cb_and_reuse_uaf_stress();

@@ -57,6 +57,18 @@ class OmniEngine : AutoCloseable {
 
     companion object {
         private val promptCacheEnvironmentLock = Any()
+
+        internal fun requestsNt2PromptCache(cacheOverride: String?, timesteps: String?): Boolean =
+            cacheOverride == "2" || cacheOverride == "nt2" ||
+                cacheOverride?.substringAfterLast('/') == "prompt_cache-nt2.gguf" ||
+                (cacheOverride.isNullOrEmpty() && (timesteps == "2" || timesteps == "nt2"))
+
+        internal fun requestsNt2PromptCache(): Boolean = synchronized(promptCacheEnvironmentLock) {
+            requestsNt2PromptCache(
+                android.system.Os.getenv("OMNI_T2W_PROMPT_CACHE"),
+                android.system.Os.getenv("OMNI_T2W_NT"),
+            )
+        }
         private const val TAG = "OmniEngine"
         const val INPUT_SAMPLE_RATE = 16000
         const val OUTPUT_SAMPLE_RATE = 24000

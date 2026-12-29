@@ -123,6 +123,9 @@ ViT merger and produces 64 tokens. The scale-factor-2 projector omits that
 merger and produces 256 tokens. The GGUF controls the scale. The C++ prefill
 path reads the resulting grid and token count from the vision encoder.
 For live video, `max_slice_nums=1` limits the frame to the overview tile.
+For C++ GGUF duplex speech, `OMNI_T2W_FIRST_CHUNK_TOKENS` sets the first window of each speaking turn, including its three lookahead tokens. The default is 16 (13 + 3). Use a value from 16 to 28, where 28 selects the standard 25 + 3 window from the start. Invalid values use 16. Later streaming windows use 25 + 3.
+
+Set `OMNI_T2W_NT=2` to opt into the two-step ODE profile with a matching `token2wav-gguf/prompt_cache-nt2.gguf`. If the two-step cache is unavailable or fails validation, the engine tries `prompt_cache-nt3.gguf` and then `prompt_cache.gguf` before the other installed defaults. `OMNI_T2W_PROMPT_CACHE` takes precedence for explicit profile and voice selections.
 
 ### 2.3 One-Command Full Bundle Conversion (`convert_o55.sh`)
 
