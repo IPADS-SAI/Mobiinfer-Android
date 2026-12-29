@@ -1494,7 +1494,7 @@ class ChatAdapter(
             return when {
                 oldItem is ChatMessage.UserMessage && newItem is ChatMessage.UserMessage ->
                     oldItem.text == newItem.text &&
-                            oldItem.imageBitmap == newItem.imageBitmap &&
+                            oldItem.imageBitmap === newItem.imageBitmap &&
                             oldItem.imageInfo == newItem.imageInfo &&
                             oldItem.isPrefilling == newItem.isPrefilling &&
                             oldItem.isVideo == newItem.isVideo &&
@@ -1541,10 +1541,14 @@ class ChatAdapter(
                             oldItem.paramsText == newItem.paramsText &&
                             oldItem.elapsedMs == newItem.elapsedMs
                 oldItem is ChatMessage.ModelDownloadPrompt && newItem is ChatMessage.ModelDownloadPrompt ->
-                    // A replacement can have identical fields but needs its own click listeners.
-                    oldItem === newItem
+                    sameDownloadPrompt(oldItem, newItem)
                 else -> false
             }
         }
+        // A replacement can have identical fields but needs its own click listeners.
+        private fun sameDownloadPrompt(
+            oldItem: ChatMessage.ModelDownloadPrompt,
+            newItem: ChatMessage.ModelDownloadPrompt,
+        ): Boolean = oldItem === newItem
     }
 }
