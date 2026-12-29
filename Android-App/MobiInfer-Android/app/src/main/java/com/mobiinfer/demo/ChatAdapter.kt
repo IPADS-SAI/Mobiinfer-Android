@@ -1494,7 +1494,7 @@ class ChatAdapter(
             return when {
                 oldItem is ChatMessage.UserMessage && newItem is ChatMessage.UserMessage ->
                     oldItem.text == newItem.text &&
-                            oldItem.imageBitmap === newItem.imageBitmap &&
+                            sameInstance(oldItem.imageBitmap, newItem.imageBitmap) &&
                             oldItem.imageInfo == newItem.imageInfo &&
                             oldItem.isPrefilling == newItem.isPrefilling &&
                             oldItem.isVideo == newItem.isVideo &&
@@ -1507,7 +1507,7 @@ class ChatAdapter(
                     // model's turn needs never appeared after the picture.
                     // Completed replies own their file action. Rebind an identical
                     // looking row from a different load, even if ids are reused.
-                    (sameRowInstance(oldItem, newItem) || !oldItem.replyComplete && !newItem.replyComplete) &&
+                    (sameInstance(oldItem, newItem) || !oldItem.replyComplete && !newItem.replyComplete) &&
                             oldItem.isGenerating == newItem.isGenerating &&
                             oldItem.isLoadingPlaceholder == newItem.isLoadingPlaceholder &&
                             oldItem.waitingForImage == newItem.waitingForImage &&
@@ -1522,7 +1522,7 @@ class ChatAdapter(
                 oldItem is ChatMessage.ImageResult && newItem is ChatMessage.ImageResult ->
                     // Finished rows hold callbacks bound to this exact item.
                     // Rebind even for an identical-looking row in a reloaded chat.
-                    if (!oldItem.isGenerating || !newItem.isGenerating) sameRowInstance(oldItem, newItem)
+                    if (!oldItem.isGenerating || !newItem.isGenerating) sameInstance(oldItem, newItem)
                     else oldItem.prompt == newItem.prompt &&
                             oldItem.imageModelName == newItem.imageModelName &&
                             oldItem.imageModelId == newItem.imageModelId &&
@@ -1541,12 +1541,12 @@ class ChatAdapter(
                             oldItem.paramsText == newItem.paramsText &&
                             oldItem.elapsedMs == newItem.elapsedMs
                 oldItem is ChatMessage.ModelDownloadPrompt && newItem is ChatMessage.ModelDownloadPrompt ->
-                    sameRowInstance(oldItem, newItem)
+                    sameInstance(oldItem, newItem)
                 else -> false
             }
         }
-        // Interactive rows keep callbacks bound to their original instances.
-        private fun sameRowInstance(oldItem: ChatMessage, newItem: ChatMessage): Boolean =
+        // Interactive rows own their callbacks. Bitmap comparisons also intentionally use identity.
+        private fun sameInstance(oldItem: Any?, newItem: Any?): Boolean =
             oldItem === newItem
     }
 }
