@@ -76,6 +76,16 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
         ggml_type             type_k,
         ggml_type             type_v,
         bool                  allow_kv_payload);
+bool server_kv_snapshot_requires_strict_prefix(
+        common_context_seq_rm_type tgt_seq_rm_type,
+        bool                       require_dft,
+        common_context_seq_rm_type dft_seq_rm_type);
+bool server_kv_snapshot_allow_draft_restore_at_length(
+        bool                       has_dft_ctx,
+        bool                       require_dft,
+        common_context_seq_rm_type dft_seq_rm_type,
+        size_t                     entry_n_tokens,
+        size_t                     prompt_n_tokens);
 
 namespace {
 
@@ -2891,6 +2901,335 @@ int main() {
             }
 
             std::printf("[Scenario 12] PASS: zero-IO pre-budget fast-reject across F16/Q8_0/Q4_0, Transformer/Qwen4-Hybrid/RecurrentOverride/SWA-Sink/K-only & Target+Draft\n");
+        }
+
+        // ── Scenario 13: Exact-length restart reuse, strict-prefix safety & diagnostics, and busy reset_conversation ─
+        {
+            // 13A: Pure-function policy matrix covering all target/draft seq_rm_type combinations
+            {
+                const common_context_seq_rm_type all_types[] = {
+                    COMMON_CONTEXT_SEQ_RM_TYPE_NO,
+                    COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                    COMMON_CONTEXT_SEQ_RM_TYPE_FULL,
+                    COMMON_CONTEXT_SEQ_RM_TYPE_RS,
+                };
+                for (auto tgt : all_types) {
+                    for (auto dft : all_types) {
+                        for (bool req_dft : { false, true }) {
+                            const bool expected_strict =
+                                (tgt != COMMON_CONTEXT_SEQ_RM_TYPE_PART) ||
+                                (req_dft && dft != COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+                            CHECK_MSG(server_kv_snapshot_requires_strict_prefix(tgt, req_dft, dft) == expected_strict,
+                                      "Scenario 13A strict-prefix matrix mismatch");
+
+                            const bool expected_exact_dft =
+                                req_dft || dft == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+                            CHECK_MSG(server_kv_snapshot_allow_draft_restore_at_length(true, req_dft, dft, 96u, 96u) == expected_exact_dft,
+                                      "Scenario 13A exact-length draft restore policy mismatch");
+                            CHECK_MSG(server_kv_snapshot_allow_draft_restore_at_length(true, req_dft, dft, 95u, 96u) == true,
+                                      "Scenario 13A strict-prefix draft restore must remain allowed");
+                            CHECK_MSG(server_kv_snapshot_allow_draft_restore_at_length(false, req_dft, dft, 96u, 96u) == false,
+                                      "Scenario 13A no draft ctx -> false");
+                        }
+                    }
+                }
+            }
+
+            const std::string llama64_gguf = (tmp.path / "tiny-llama-hd64.gguf").string();
+            REQUIRE(std::filesystem::exists(llama64_gguf), "Scenario 13: tiny-llama-hd64.gguf fixture present");
+
+            // 13B: Standard Transformer (F16 & heterogeneous Q8_0/Q4_0) cold restart exact-length
+            //      prompt_len == saved_tokens -> disk snapshot HIT with minimal 1-token replay & 100% bit-exact greedy.
+            {
+                const std::string tf_f16_dir = (tmp.path / "kv_snapshots_s13_tf_f16").string();
+                server_harness tf_srv;
+                REQUIRE(tf_srv.start({
+                    "llama-server", "-m", draft_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 13B F16 server start failed");
+                tf_srv.ctx.configure_kv_snapshot_store(tf_f16_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                const auto r_cold = run_completion(tf_srv.ctx, doc_prefix, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(tf_srv.ctx);
+                CHECK_MSG(r_cold.mobi_diag.kv_snap_save_status == "saved",
+                          "Scenario 13B F16 cold prompt saved");
+
+                (void) run_completion(tf_srv.ctx, other_turn, 2, /*cache_prompt=*/false);
+                sync_server_idle(tf_srv.ctx);
+
+                // Cold restart (cache_prompt=false) with exact same 96-token prompt
+                const auto r_exact = run_completion(tf_srv.ctx, doc_prefix, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(tf_srv.ctx);
+                CHECK_MSG(r_exact.mobi_diag.kv_snap_restore_status == "hit",
+                          "Scenario 13B F16 exact-length restart must HIT disk snapshot (got " +
+                          r_exact.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_exact.mobi_diag.prefix_cache_source == "disk_snapshot",
+                          "Scenario 13B F16 exact-length restart prefix_cache_source=disk_snapshot");
+                CHECK_MSG(r_exact.mobi_diag.cached_tokens == (int32_t) doc_prefix.size() - 1 &&
+                          r_exact.mobi_diag.eval_tokens == 1,
+                          "Scenario 13B F16 exact-length restart must skip N-1 tokens and replay 1 token (cached=" +
+                          std::to_string(r_exact.mobi_diag.cached_tokens) + ", eval=" +
+                          std::to_string(r_exact.mobi_diag.eval_tokens) + ")");
+                CHECK_MSG(r_exact.tokens == r_cold.tokens,
+                          "Scenario 13B F16 exact-length restart must produce bit-exact greedy tokens");
+                tf_srv.stop();
+
+                // Heterogeneous quant matrix: Q8_0 K + Q4_0 V on llama64_gguf
+                const std::string tf_q8q4_dir = (tmp.path / "kv_snapshots_s13_tf_q8q4").string();
+                server_harness tf_q_srv;
+                REQUIRE(tf_q_srv.start({
+                    "llama-server", "-m", llama64_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-ctk", "q8_0", "-ctv", "q4_0",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 13B Q8_0/Q4_0 server start failed");
+                tf_q_srv.ctx.configure_kv_snapshot_store(tf_q8q4_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                const auto rq_cold = run_completion(tf_q_srv.ctx, doc_prefix, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(tf_q_srv.ctx);
+                (void) run_completion(tf_q_srv.ctx, other_turn, 2, /*cache_prompt=*/false);
+                sync_server_idle(tf_q_srv.ctx);
+                const auto rq_exact = run_completion(tf_q_srv.ctx, doc_prefix, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(tf_q_srv.ctx);
+                CHECK_MSG(rq_exact.mobi_diag.kv_snap_restore_status == "hit" &&
+                          rq_exact.mobi_diag.cached_tokens == (int32_t) doc_prefix.size() - 1 &&
+                          rq_exact.mobi_diag.eval_tokens == 1,
+                          "Scenario 13B Q8_0/Q4_0 exact-length restart HIT with 1-token replay");
+                CHECK_MSG(rq_exact.tokens == rq_cold.tokens,
+                          "Scenario 13B Q8_0/Q4_0 exact-length restart bit-exact greedy");
+                tf_q_srv.stop();
+            }
+
+            // 13D: Hybrid Qwen4 exact-length diagnostics & multi-entry strict-prefix fallthrough
+            {
+                struct scoped_env_13d {
+                    std::string k;
+                    bool had = false;
+                    std::string prev;
+                    scoped_env_13d(const char * key, const char * val) : k(key) {
+                        if (const char * old = std::getenv(key)) { had = true; prev = old; }
+                        if (val) setenv(key, val, 1); else unsetenv(key);
+                    }
+                    ~scoped_env_13d() {
+                        if (had) setenv(k.c_str(), prev.c_str(), 1); else unsetenv(k.c_str());
+                    }
+                } env_delta("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", "16");
+
+                const std::string hyb_s13_dir = (tmp.path / "kv_snapshots_s13_hybrid").string();
+                const auto unrelated_72 = make_prompt(72, 1301);
+
+                server_harness hyb_srv;
+                REQUIRE(hyb_srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "--ctx-checkpoints", "0",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 13D hybrid server start failed");
+                hyb_srv.ctx.configure_kv_snapshot_store(hyb_s13_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                // Save ONLY doc_prefix (96 tok) first to verify unrelated same-length prompt
+                // (doc3_prefix, 96 tok) reports "miss" and NOT false-positive "skip_strict_prefix".
+                const auto r_doc_cold = run_completion(hyb_srv.ctx, doc_prefix, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                const auto r_doc3_cold = run_completion(hyb_srv.ctx, doc3_prefix, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                hyb_srv.ctx.clear_kv_snapshots();
+                (void) run_completion(hyb_srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                REQUIRE(hyb_srv.ctx.get_kv_snapshot_stats().entry_count == 1u, "Scenario 13D single entry populated");
+
+                // 1) Unrelated prompt of exact same length (doc3_prefix, 96 != doc_prefix, 96) with
+                //    ONLY doc_prefix in store: MUST report "miss" (NOT false-positive "skip_strict_prefix"!).
+                const auto r_unrel_same_len = run_completion(hyb_srv.ctx, doc3_prefix, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                CHECK_MSG(r_unrel_same_len.mobi_diag.kv_snap_restore_status == "miss",
+                          "Scenario 13D unrelated prompt with same length as saved snapshot must report miss (got " +
+                          r_unrel_same_len.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_unrel_same_len.tokens == r_doc3_cold.tokens,
+                          "Scenario 13D unrelated same-length prompt must stay bit-exact greedy");
+
+                // Now keep doc_prefix (96) + unrelated_72 (72) in store
+                hyb_srv.ctx.clear_kv_snapshots();
+                (void) run_completion(hyb_srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                (void) run_completion(hyb_srv.ctx, unrelated_72, 4, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                REQUIRE(hyb_srv.ctx.get_kv_snapshot_stats().entry_count == 2u, "Scenario 13D two entries populated");
+
+                // 2) Exact-length match on doc_prefix (96) while unrelated_72 (72) is also in store:
+                //    MUST report skip_strict_prefix (NOT masked as "miss" by unrelated_72!) and stay bit-exact.
+                const auto r_exact_match = run_completion(hyb_srv.ctx, doc_prefix, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                CHECK_MSG(r_exact_match.mobi_diag.kv_snap_restore_status == "skip_strict_prefix",
+                          "Scenario 13D exact-length hybrid match with unrelated entry in store must report skip_strict_prefix (got " +
+                          r_exact_match.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_exact_match.tokens == r_doc_cold.tokens,
+                          "Scenario 13D exact-length hybrid fallback must stay bit-exact greedy");
+
+                // 3) Multi-turn store holds BOTH S(96)=doc_prefix AND S(112)=doc_plus_q2:
+                //    Exact-length restart of doc_plus_q2 (112) skips S(112) (GDN invariant) and
+                //    AUTOMATICALLY falls through to S(96) HIT (cached=96, eval=16, bit-exact greedy)!
+                (void) run_completion(hyb_srv.ctx, doc_plus_q2, 4, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                (void) run_completion(hyb_srv.ctx, other_turn, 2, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+
+                const auto r_fallthrough = run_completion(hyb_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                CHECK_MSG(r_fallthrough.mobi_diag.kv_snap_restore_status == "hit",
+                          "Scenario 13D exact-length hybrid restart with shorter strict prefix must HIT S(96) (got " +
+                          r_fallthrough.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_fallthrough.mobi_diag.cached_tokens == (int32_t) doc_prefix.size() &&
+                          r_fallthrough.mobi_diag.eval_tokens == (int32_t) q2_suffix.size(),
+                          "Scenario 13D hybrid fallthrough must skip 96 tokens and replay only 16 tail tokens");
+                CHECK_MSG(r_fallthrough.tokens == ref_q2_tokens,
+                          "Scenario 13D hybrid fallthrough must produce bit-exact greedy tokens");
+
+                // 4) Live-RAM repeat (cache_prompt=true) with --ctx-checkpoints 0 (Android Qwen4 config):
+                //    RAM cannot roll back exact tail -> disk restore rescues via S(96) HIT!
+                const auto r_ram_rescue = run_completion(hyb_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/true);
+                sync_server_idle(hyb_srv.ctx);
+                CHECK_MSG(r_ram_rescue.mobi_diag.kv_snap_restore_status == "hit" &&
+                          r_ram_rescue.mobi_diag.cached_tokens == (int32_t) doc_prefix.size(),
+                          "Scenario 13D live-RAM repeat with ctx-checkpoints=0 rescued by disk strict-prefix HIT");
+                CHECK_MSG(r_ram_rescue.tokens == ref_q2_tokens,
+                          "Scenario 13D live-RAM rescue must produce bit-exact greedy tokens");
+
+                hyb_srv.stop();
+            }
+
+            // 13E: Real server_context::reset_conversation timeout while slot busy -> clean retry clears KV/GDN
+            {
+                server_harness rst_srv;
+                REQUIRE(rst_srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "2048", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 13E reset server start failed");
+
+                auto busy_rd = rst_srv.ctx.get_response_reader();
+                server_task busy_task(SERVER_TASK_TYPE_COMPLETION);
+                busy_task.id = busy_rd.get_new_id();
+                busy_task.id_slot = 0;
+                busy_task.params.n_predict = 1500;
+                busy_task.params.stream = true;
+                busy_task.params.cache_prompt = true;
+                busy_task.params.sampling.ignore_eos = true;
+                busy_task.params.sampling.temp = 0.0f;
+                busy_task.tokens.insert(doc_prefix);
+                busy_rd.post_task(std::move(busy_task));
+                auto first_tok = busy_rd.next([]() { return false; });
+                REQUIRE(first_tok != nullptr && !first_tok->is_error(), "Scenario 13E busy task started");
+
+                std::atomic<bool> stop_busy{false};
+                std::thread drainer([&]() {
+                    while (!stop_busy.load(std::memory_order_acquire)) {
+                        auto r = busy_rd.next([&]() { return stop_busy.load(std::memory_order_acquire); });
+                        if (!r || r->is_error()) break;
+                        if (dynamic_cast<server_task_result_cmpl_final *>(r.get())) break;
+                    }
+                    busy_rd.stop();
+                });
+
+                // Deterministic immediate-cancel check while slot 0 is actively decoding ->
+                // exercises the exact abandoned=true timeout path without wall-clock flakiness.
+                const auto res_timeout = rst_srv.ctx.reset_conversation(
+                    0, 0, /*wait_if_busy=*/true,
+                    []() { return true; });
+                CHECK_MSG(!res_timeout.ok, "Scenario 13E busy reset_conversation must time out with ok=false");
+                // Also confirm non-waiting busy probe returns ok=false, skipped_busy=true without disrupting active slot
+                const auto res_nonwait = rst_srv.ctx.reset_conversation(0, 0, /*wait_if_busy=*/false);
+                CHECK_MSG(!res_nonwait.ok && res_nonwait.skipped_busy,
+                          "Scenario 13E non-waiting reset while busy reports skipped_busy=true");
+
+                stop_busy.store(true, std::memory_order_release);
+                drainer.join();
+
+                // Retry after busy slot drains -> MUST succeed and clear Qwen4 hybrid KV+GDN cleanly!
+                const auto dl2 = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                const auto res_ok = rst_srv.ctx.reset_conversation(
+                    0, 0, /*wait_if_busy=*/true,
+                    [dl2]() { return std::chrono::steady_clock::now() >= dl2; });
+                CHECK_MSG(res_ok.ok, "Scenario 13E retry reset_conversation after drain must succeed");
+                llama_context * rctx = rst_srv.ctx.get_llama_context();
+                REQUIRE(rctx != nullptr, "Scenario 13E get_llama_context non-null");
+                CHECK_MSG(llama_memory_seq_pos_max(llama_get_memory(rctx), 0) == -1,
+                          "Scenario 13E Qwen4 hybrid KV+GDN cleared after successful retry reset");
+                const auto r_after = run_completion(rst_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/true);
+                sync_server_idle(rst_srv.ctx);
+                CHECK_MSG(r_after.n_prompt_tokens_cache == 0 && r_after.tokens == ref_q2_tokens,
+                          "Scenario 13E post-reset completion prefills cleanly and matches bit-exact greedy");
+                rst_srv.stop();
+            }
+
+            // 13C: Standard Transformer + Speculative Draft (PART draft AND non-PART Hybrid GDN draft!)
+            //      Exact-length restart with optional non-PART draft MUST NOT hit common_context_seq_rm GGML_ABORT!
+            {
+                const std::string spec_part_dir = (tmp.path / "kv_snapshots_s13_spec_part").string();
+                server_harness sp_srv;
+                REQUIRE(sp_srv.start({
+                    "llama-server", "-m", draft_gguf,
+                    "--spec-draft-model", draft_gguf,
+                    "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 13C PART+PART server start failed");
+                sp_srv.ctx.configure_kv_snapshot_store(spec_part_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                const auto rsp_cold = run_completion(sp_srv.ctx, doc_prefix, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(sp_srv.ctx);
+                (void) run_completion(sp_srv.ctx, other_turn, 2, /*cache_prompt=*/false);
+                sync_server_idle(sp_srv.ctx);
+                const auto rsp_exact = run_completion(sp_srv.ctx, doc_prefix, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(sp_srv.ctx);
+                CHECK_MSG(rsp_exact.mobi_diag.kv_snap_restore_status == "hit" &&
+                          rsp_exact.mobi_diag.cached_tokens == (int32_t) doc_prefix.size() - 1 &&
+                          rsp_exact.mobi_diag.eval_tokens == 1 &&
+                          rsp_exact.n_drafted > 0,
+                          "Scenario 13C PART+PART exact-length restart HIT with 1-token replay & active draft");
+                CHECK_MSG(rsp_exact.tokens == rsp_cold.tokens,
+                          "Scenario 13C PART+PART exact-length restart bit-exact greedy");
+                sp_srv.stop();
+
+                // Critical regression: PART target (draft_gguf) + non-PART Hybrid GDN draft (qwen4_gguf).
+                // Use n_predict=1 so Turn 1 saves the paired target+draft snapshot and Turn 2 exercises
+                // exact-length restore + [TAG_PROMPT_LOGITS] 1-token tail trim without draft-simple
+                // multi-step rollback. Before fix, restoring the non-PART draft crashed in
+                // common_context_seq_rm(ctx_dft, 0, 95, -1) with GGML_ABORT.
+                const std::string spec_hyb_dft_dir = (tmp.path / "kv_snapshots_s13_spec_hyb_dft").string();
+                server_harness sh_srv;
+                REQUIRE(sh_srv.start({
+                    "llama-server", "-m", draft_gguf,
+                    "--spec-draft-model", qwen4_gguf,
+                    "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 13C PART+HybridDraft server start failed");
+                sh_srv.ctx.configure_kv_snapshot_store(spec_hyb_dft_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                const auto rsh_cold = run_completion(sh_srv.ctx, doc_prefix, 1, /*cache_prompt=*/false);
+                sync_server_idle(sh_srv.ctx);
+                (void) run_completion(sh_srv.ctx, other_turn, 1, /*cache_prompt=*/false);
+                sync_server_idle(sh_srv.ctx);
+                const auto rsh_exact = run_completion(sh_srv.ctx, doc_prefix, 1, /*cache_prompt=*/false);
+                sync_server_idle(sh_srv.ctx);
+                CHECK_MSG(rsh_exact.mobi_diag.kv_snap_restore_status == "hit" &&
+                          rsh_exact.mobi_diag.cached_tokens == (int32_t) doc_prefix.size() - 1 &&
+                          rsh_exact.mobi_diag.eval_tokens == 1,
+                          "Scenario 13C PART+HybridDraft exact-length restart must HIT target cleanly without GGML_ABORT");
+                CHECK_MSG(rsh_exact.tokens == rsh_cold.tokens,
+                          "Scenario 13C PART+HybridDraft exact-length restart must stay bit-exact greedy");
+                sh_srv.stop();
+            }
+
+            std::printf("[Scenario 13] PASS: exact-length restart reuse, non-PART draft crash guard, strict-prefix diagnostics & busy reset_conversation\n");
         }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
