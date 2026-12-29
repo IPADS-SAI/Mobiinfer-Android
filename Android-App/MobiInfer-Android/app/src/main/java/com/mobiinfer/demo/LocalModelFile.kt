@@ -15,7 +15,7 @@ data class LocalModelFile(
 ) {
     internal fun matches(root: File): Boolean {
         val file = ModelStorage.resolveLocalScannedFile(root, path) ?: return false
-        return file.isFile && file.canRead() && file.length() == size &&
+        return ModelStorage.isCompleteModelFile(file) && file.length() == size &&
             file.lastModified() == modified && fileInode(file) == inode
     }
 

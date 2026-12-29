@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_voice_preset_row">Stimmprofil</string>
+    <string name="omni_voice_preset_picker_title">Stimmprofil auswählen</string>
+    <string name="omni_voice_preset_unavailable">Es sind keine Stimmprofile installiert.</string>
+    <string name="omni_voice_preset_default">Natürliche Standardstimme</string>
+    <string name="omni_voice_preset_zh">Natürliche chinesische Stimme</string>
+    <string name="omni_voice_preset_en">Natürliche englische Stimme</string>
+    <string name="omni_voice_preset_male">Ruhige Männerstimme</string>
+    <string name="omni_voice_preset_female">Natürliche Frauenstimme</string>
+    <string name="omni_voice_preset_warm">Freundliche Assistenzstimme</string>
+    <string name="omni_voice_preset_assistant">Assistenzstimme</string>
+    <string name="omni_meeting_minutes_title">Anrufprotokoll</string>
+    <string name="omni_meeting_minutes_organize">Besprechungsprotokoll erstellen</string>
+    <string name="omni_meeting_minutes_copy_markdown">Markdown kopieren</string>
+</resources>

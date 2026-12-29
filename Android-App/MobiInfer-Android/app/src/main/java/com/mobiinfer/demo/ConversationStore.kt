@@ -621,6 +621,7 @@ object ConversationStore {
                                 metrics = metrics,
                                 status = o.optString("status", "").takeIf { it.isNotBlank() },
                                 replyComplete = o.opt("replyComplete") == true,
+                                callRecap = o.optJSONObject("callRecap")?.let(MeetingMinutesExporter::fromJson),
                             )
                         )
                     }
@@ -762,6 +763,7 @@ object ConversationStore {
                                 put("id", m.id)
                                 put("text", m.text)
                                 if (m.hasCompletedReply()) put("replyComplete", true)
+                                m.callRecap?.let { put("callRecap", MeetingMinutesExporter.toJson(it)) }
                                 if (!m.isGenerating && !m.status.isNullOrBlank()) {
                                     put("status", m.status)
                                 }
@@ -925,6 +927,7 @@ object ConversationStore {
                     }
                 }
                 is ChatMessage.AiMessage -> {
+                    if (m.callRecap != null) continue
                     if (skipFollowingAi) {
                         skipFollowingAi = false
                         continue

@@ -137,6 +137,7 @@ object DualStackArbitrator {
     internal class LeaseEngine {
         private val lock = Any()
         private var llmLeases = 0
+        private var exclusiveLlmLease = false
         private var imageLeases = 0
         private var enqueuingImageTeardown = 0
         private var transition = Transition.NONE
@@ -406,6 +407,7 @@ object DualStackArbitrator {
             isImageLoaded: () -> Boolean,
             releaseIdleImage: suspend () -> Unit,
             drainImageTeardown: suspend () -> Unit,
+            exclusive: Boolean = false,
             block: suspend () -> T,
         ): T {
             currentCoroutineContext().ensureActive()
@@ -423,7 +425,9 @@ object DualStackArbitrator {
             var rejectReason: DualStackBusyException.Reason? = null
 
             synchronized(lock) {
-                if (transition == Transition.EVICTING_IMAGE_FOR_LLM) {
+                if (exclusiveLlmLease || (exclusive && llmLeases > 0)) {
+                    rejectReason = DualStackBusyException.Reason.LLM_GENERATION_ACTIVE
+                } else if (transition == Transition.EVICTING_IMAGE_FOR_LLM) {
                     rejectReason = DualStackBusyException.Reason.STACK_TRANSITION_IN_PROGRESS
                 } else {
                     val imageActive = imageLeases > 0 ||
@@ -449,6 +453,7 @@ object DualStackArbitrator {
                             // Covers both cold entry (llmLeases == 0) and safe nested calls
                             // (llmLeases > 0 where no image release or teardown drain is needed).
                             llmLeases++
+                            exclusiveLlmLease = exclusive
                             leaseAcquired = true
                             publishLocked()
                         }
@@ -520,6 +525,7 @@ object DualStackArbitrator {
                         }
                         transition = Transition.NONE
                         llmLeases++
+                        exclusiveLlmLease = exclusive
                         leaseAcquired = true
                         publishLocked()
                     }
@@ -541,6 +547,7 @@ object DualStackArbitrator {
                 synchronized(lock) {
                     if (llmLeases > 0) {
                         llmLeases--
+                        if (exclusive) exclusiveLlmLease = false
                     }
                     publishLocked()
                 }
@@ -550,6 +557,7 @@ object DualStackArbitrator {
         internal fun resetForTest() {
             synchronized(lock) {
                 llmLeases = 0
+                exclusiveLlmLease = false
                 imageLeases = 0
                 enqueuingImageTeardown = 0
                 transition = Transition.NONE
@@ -634,6 +642,7 @@ object DualStackArbitrator {
         exposingExternalApi: Boolean = false,
         allowImageEviction: Boolean = true,
         memAvailableBytes: () -> Long,
+        exclusive: Boolean = false,
         block: suspend () -> T,
     ): T = leaseEngine.withLlmLease(
         isTargetLlmMoe = isTargetLlmMoe,
@@ -644,6 +653,7 @@ object DualStackArbitrator {
         isImageLoaded = { isProcessImageLoaded() },
         releaseIdleImage = { releaseIdleImageEngineProcessWide() },
         drainImageTeardown = { drainImageTeardownProcessWide() },
+        exclusive = exclusive,
         block = block,
     )
 

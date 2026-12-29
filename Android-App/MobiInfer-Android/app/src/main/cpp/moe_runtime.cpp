@@ -963,6 +963,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             cfg_prefill_prefetch = 1;
         }
         if (!config_had_prefill_prefetch_all_rows && expert_arch == "qwen35moe") {
+            // Keep router lookahead at u512 as well as at narrower RAM fallbacks.
             config_had_prefill_prefetch_all_rows = true;
             cfg_prefill_prefetch_all_rows = 0;
         }
@@ -1073,6 +1074,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.chunk_paging = chunk_paging_on;
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
     probe.low_ram_slimming = !low_vmem && memory_budget_mb <= kLowRamSlimmingMaxBudgetMb;
+    probe.auto_minicpm_o55_prefill =
+        model_filename == "minicpm-o55-les-hexagon.gguf" && expert_arch == "qwen35moe" &&
+        n_htp == 1 && !baseless_pool_on && !layer_windows.custom() &&
+        !config_had_prefill_banks && (!config_had_batch || cfg_batch == kMoeDefaultBatch) &&
+        (cfg_bank == -1 || cfg_bank == probe.n_expert) &&
+        cfg_ubatch == -1 && benchmark_cache_slots == -1 &&
+        (!probe.phase_reuse || min_quant_group_layers > 0);
+    probe.min_phase_reuse_group_layers = probe.phase_reuse ? min_quant_group_layers : 0;
 
     // Resolve target KV cache quantization (F16 for <8K on hybrid GDN models, auto Q8_0
     // for >=8K or >=4K on all-attention MiniCPM5 on non-low-VMEM HTP). App settings
@@ -1743,7 +1752,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     const int ec_cap = (chunk_paging_on && plan.elastic_compute_cap > 0 && p.n_ubatch > plan.elastic_compute_cap)
         ? plan.elastic_compute_cap
-        : ((chunk_paging_on && p.n_ubatch > 256) ? 256 : 0);
+        : 0;
     if (ec_cap > 0) {
         env.set_int("LLAMA_ELASTIC_COMPUTE_UBATCH", ec_cap);
         LOGi("MoE runtime: elastic HTP compute buffer enabled (resident_cap=%d, burst_ubatch=%d)", ec_cap, p.n_ubatch);
@@ -2048,7 +2057,7 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
     }
     const int resize_ec_cap = (chunk_paging_active && out_plan.elastic_compute_cap > 0 && params.n_ubatch > out_plan.elastic_compute_cap)
         ? out_plan.elastic_compute_cap
-        : ((chunk_paging_active && params.n_ubatch > 256) ? 256 : 0);
+        : 0;
     if (resize_ec_cap > 0) {
         env_guard.set_int("LLAMA_ELASTIC_COMPUTE_UBATCH", resize_ec_cap);
     } else {
@@ -2322,6 +2331,7 @@ bool MoeRuntime::start() {
             deferred.allow_audio      = false;
             deferred.image_min_tokens = impl->params.image_min_tokens;
             deferred.image_max_tokens = impl->params.image_max_tokens;
+            deferred.image_max_slice_nums = impl->params.image_max_slice_nums;
             deferred.retry_timeout_ms = kStartRetryBudgetMs;
             const auto projector_mib = [impl_ptr = impl.get()] {
                 int64_t mm_bytes = impl_ptr->memory_probe.mmproj_bytes;

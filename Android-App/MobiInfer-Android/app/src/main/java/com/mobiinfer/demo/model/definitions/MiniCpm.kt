@@ -1,5 +1,6 @@
 package com.mobiinfer.demo.model.definitions
 
+import com.mobiinfer.demo.LlamaEngine
 import com.mobiinfer.demo.ModelDescriptionKey as Description
 import com.mobiinfer.demo.ModelTierLabelKey as Tier
 import com.mobiinfer.demo.model.ExternalMoEPackage
@@ -69,5 +70,85 @@ internal val miniCpmV47 = listOf(
             draft = PackageFile("dspark-MiniCPM-V-4_7-q8_0.gguf"),
         ),
         capabilities = ModelCapabilities(thinking = true, video = true, contextLimit = 4096),
+    ),
+)
+
+internal val miniCpmO55Family = ModelFamily(
+    "minicpm-o-5.5", "MiniCPM-o 5.5 35B-A3B",
+    ModelCapabilities(
+        thinking = true,
+        video = true,
+        supportsDuplex = true,
+        minicpmvVersion = 55,
+        contextLimit = LlamaEngine.MAX_LONG_CONTEXT_SIZE,
+    ),
+)
+
+private fun miniCpmO55Bundle(
+    quant: String,
+    label: String,
+    tier: Tier,
+    bytes: Long,
+    visionFile: String,
+    audioFile: String,
+    ttsFile: String,
+) = ExternalMoEPackage(
+    quant = quant,
+    description = Description.V47_NPU,
+    gguf = PackageFile("models/minicpm-o55-les-hexagon.gguf"),
+    source = ModelSource(),
+    totalBytes = bytes,
+    layers = 40,
+    tier = tier,
+    label = label,
+    projector = PackageFile(visionFile),
+    draft = PackageFile(
+        "models/dspark-MiniCPM-o-5_5-IQ4_NL.gguf",
+        "b2bf233825e05e90294f7fc409a9c495758d6f36661e5d7f0af359dc1856412c",
+        optional = true,
+    ),
+    expertsDir = "experts",
+    audioFileName = audioFile,
+    ttsFileName = ttsFile,
+    projectorFileName = "tts/projector.gguf",
+    token2wavDir = "token2wav-gguf",
+)
+
+internal val miniCpmO55 = listOf(
+    miniCpmO55Family.variant(
+        "minicpm-o-5_5-iq3-nl-g16",
+        miniCpmO55Bundle(
+            quant = "IQ3_NL_G16",
+            label = "HQ3",
+            tier = Tier.IQ3_PURE_NPU,
+            bytes = 19_200_000_000L,
+            visionFile = "vision/MiniCPM-o-5-vision-F16-pad4320.gguf",
+            audioFile = "audio/MiniCPM-o-5-audio-Q8_0.gguf",
+            ttsFile = "tts/MiniCPM-o-5-tts-Q8_0.gguf",
+        ),
+    ),
+    miniCpmO55Family.variant(
+        "minicpm-o-5_5-q3k",
+        miniCpmO55Bundle(
+            quant = "Q3_K",
+            label = "Q3_K Compact",
+            tier = Tier.Q3K_FAST,
+            bytes = 21_500_000_000L,
+            visionFile = "vision/MiniCPM-o-5-vision-F16.gguf",
+            audioFile = "audio/MiniCPM-o-5-audio-F16.gguf",
+            ttsFile = "tts/MiniCPM-o-5-tts-F16.gguf",
+        ),
+    ),
+    miniCpmO55Family.variant(
+        "minicpm-o-5_5-q40",
+        miniCpmO55Bundle(
+            quant = "Q4_0",
+            label = "Q4_0",
+            tier = Tier.Q40_HIGH,
+            bytes = 26_500_000_000L,
+            visionFile = "vision/MiniCPM-o-5-vision-F16.gguf",
+            audioFile = "audio/MiniCPM-o-5-audio-F16.gguf",
+            ttsFile = "tts/MiniCPM-o-5-tts-F16.gguf",
+        ),
     ),
 )

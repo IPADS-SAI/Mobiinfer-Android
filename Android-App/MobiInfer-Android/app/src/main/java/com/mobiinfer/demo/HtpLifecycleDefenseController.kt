@@ -6,6 +6,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Pure JVM-testable state machine coordinating the three Android HTP / DMA-BUF
@@ -34,7 +38,7 @@ internal class HtpLifecycleDefenseController(
     private val isLocalApiServiceActive: () -> Boolean,
     private val isImageApiServiceActive: () -> Boolean,
     private val isImageGenerationActive: () -> Boolean,
-    private val isEngineLoaded: () -> Boolean,
+    private val isNonOmniEngineLoaded: () -> Boolean,
     private val cancelActiveGeneration: () -> Unit,
     private val unloadAsync: (UnloadReason, Long) -> Unit,
     private val tearDownBounded: (UnloadReason) -> Unit,
@@ -90,7 +94,12 @@ internal class HtpLifecycleDefenseController(
         }
     }
 
+    private class OmniSession(val teardown: () -> Unit) {
+        var task: FutureTask<Unit>? = null
+    }
+
     private val lock = Any()
+    private var omniSession: OmniSession? = null
     private var startedActivities = 0
     private var changingConfigurations = false
     private var localeRestartDeadlineMs = 0L
@@ -120,12 +129,82 @@ internal class HtpLifecycleDefenseController(
     val isUnloadInFlight: Boolean
         get() = synchronized(lock) { unloadInFlightToken != 0L }
 
+    fun registerOmniSession(onTaskRemovedTeardown: () -> Unit) {
+        synchronized(lock) {
+            check(omniSession == null) { "An Omni session is already registered" }
+            omniSession = OmniSession(onTaskRemovedTeardown)
+        }
+        onEngineLoaded()
+    }
+
+    fun unregisterOmniSession() {
+        synchronized(lock) {
+            // A running hook keeps the residency fence until its teardown has returned.
+            if (omniSession?.task?.isDone == false) return
+            omniSession = null
+        }
+        onEngineUnloadedOrDestroyed()
+        if (isInBackground) handleUiHiddenTrim()
+    }
+
+    fun isOmniSessionActive(): Boolean = synchronized(lock) { omniSession != null }
+
+    fun isAnyHtpEngineResident(): Boolean = isOmniSessionActive() || isNonOmniEngineLoaded()
+
+    fun awaitOmniTeardownBounded(timeoutMs: Long): Boolean {
+        var taskToStart: FutureTask<Unit>? = null
+        val task = synchronized(lock) {
+            val session = omniSession ?: return true
+            session.task ?: FutureTask {
+                session.teardown()
+                synchronized(lock) {
+                    omniSession = null
+                }
+                onEngineUnloadedOrDestroyed()
+            }.also {
+                session.task = it
+                taskToStart = it
+            }
+        }
+        taskToStart?.let {
+            Thread(it, "Omni-task-removal").apply { isDaemon = true }.start()
+        }
+        return try {
+            task.get(timeoutMs.coerceIn(0L, TASK_REMOVED_OMNI_TIMEOUT_MS), TimeUnit.MILLISECONDS)
+            !isOmniSessionActive()
+        } catch (_: TimeoutException) {
+            false
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        } catch (e: ExecutionException) {
+            log("Omni teardown failed: ${e.cause?.javaClass?.simpleName}")
+            false
+        }
+    }
+
+    data class TaskRemovalTeardownResult(val omniOk: Boolean, val llamaOk: Boolean, val imageOk: Boolean)
+
+    fun performBoundedTaskRemovedTeardown(
+        tearDownLlama: (Long) -> Boolean,
+        tearDownImage: (Long) -> Boolean,
+    ): TaskRemovalTeardownResult {
+        val deadlineMs = clockMs() + TASK_REMOVED_TOTAL_TIMEOUT_MS
+        val omniOk = awaitOmniTeardownBounded(TASK_REMOVED_OMNI_TIMEOUT_MS)
+        val llamaTimeoutMs = (deadlineMs - clockMs() - TASK_REMOVED_IMAGE_MIN_TIMEOUT_MS)
+            .coerceIn(0L, TASK_REMOVED_LLAMA_TIMEOUT_MS)
+        // Omni may still own a borrowed model after a timeout or failed hook.
+        val llamaOk = omniOk && !isOmniSessionActive() && tearDownLlama(llamaTimeoutMs)
+        val imageOk = tearDownImage((deadlineMs - clockMs()).coerceAtLeast(0L))
+        return TaskRemovalTeardownResult(omniOk, llamaOk, imageOk)
+    }
+
     fun onActivityStarted() {
         var timerToCancel: TimerHandle? = null
         var shouldStartGuard = false
         var startGuardGen = 0L
         var logMsg: String? = null
-        val engineLoadedNow = isEngineLoaded()
+        val engineLoadedNow = isAnyHtpEngineResident()
         synchronized(lock) {
             startedActivities++
             changingConfigurations = false
@@ -160,7 +239,7 @@ internal class HtpLifecycleDefenseController(
         var logMsg: String? = null
         val nowMs = clockMs()
         val protectedWork = isProtectedFromBackgroundUnload()
-        val engineLoadedNow = isEngineLoaded()
+        val engineLoadedNow = isAnyHtpEngineResident()
         synchronized(lock) {
             if (startedActivities > 0) {
                 startedActivities--
@@ -262,7 +341,7 @@ internal class HtpLifecycleDefenseController(
     fun onEngineUnloadedOrDestroyed() {
         var timerToCancel: TimerHandle? = null
         var shouldStopGuard = false
-        val engineStillLoaded = isEngineLoaded()
+        val engineStillLoaded = isAnyHtpEngineResident()
         synchronized(lock) {
             if (!engineStillLoaded) {
                 idleTimerGeneration++
@@ -327,7 +406,7 @@ internal class HtpLifecycleDefenseController(
         var shouldStartGuard = false
         var startGuardGen = 0L
         var shouldStopGuard = false
-        val engineLoadedNow = isEngineLoaded()
+        val engineLoadedNow = isAnyHtpEngineResident()
         synchronized(lock) {
             if (token != 0L && unloadInFlightToken == token) {
                 val finishedReason = unloadInFlightReason
@@ -384,7 +463,7 @@ internal class HtpLifecycleDefenseController(
      */
     fun onTaskRemoved(): Boolean {
         var timerToCancel: TimerHandle? = null
-        val protectedWork = isProtectedFromBackgroundUnload()
+        val protectedWork = hasActiveApiOrImageWork()
         var shouldTeardown = false
         synchronized(lock) {
             idleTimerGeneration++
@@ -424,7 +503,7 @@ internal class HtpLifecycleDefenseController(
         var shouldStopGuard = false
         var notifyForegroundNow = false
         var unloadToken = 0L
-        val engineLoadedNow = isEngineLoaded()
+        val engineLoadedNow = isAnyHtpEngineResident()
         synchronized(lock) {
             if (thermalUnloadLatched || unloadDispatchedForResidency || !engineLoadedNow) {
                 return false
@@ -442,10 +521,13 @@ internal class HtpLifecycleDefenseController(
                 showThermalNotice = true,
             )
             pendingThermalNotice = true
-            guardStartGeneration++
-            if (guardServiceActive) {
-                guardServiceActive = false
-                shouldStopGuard = true
+            // Thermal unload can release the image stack while Omni still needs swipe-away protection.
+            if (omniSession == null) {
+                guardStartGeneration++
+                if (guardServiceActive) {
+                    guardServiceActive = false
+                    shouldStopGuard = true
+                }
             }
             notifyForegroundNow = !inBackground && startedActivities > 0
         }
@@ -525,7 +607,7 @@ internal class HtpLifecycleDefenseController(
         var logMsg: String? = null
         val nowMs = clockMs()
         val protectedWork = isProtectedFromBackgroundUnload()
-        val engineLoadedNow = isEngineLoaded()
+        val engineLoadedNow = isAnyHtpEngineResident()
         synchronized(lock) {
             if (startedActivities > 0 && (changingConfigurations || isLocaleRestartActiveLocked(nowMs))) {
                 return
@@ -555,7 +637,7 @@ internal class HtpLifecycleDefenseController(
         var unloadToken = 0L
         var shouldStopGuard = false
         val protectedWork = isProtectedFromBackgroundUnload()
-        val engineLoadedNow = isEngineLoaded()
+        val engineLoadedNow = isAnyHtpEngineResident()
         synchronized(lock) {
             if (!inBackground || protectedWork || !engineLoadedNow || unloadDispatchedForResidency) {
                 return
@@ -636,7 +718,7 @@ internal class HtpLifecycleDefenseController(
         var shouldStopGuard = false
         var elapsedMs = 0L
         val protectedWork = isProtectedFromBackgroundUnload()
-        val engineLoadedNow = isEngineLoaded()
+        val engineLoadedNow = isAnyHtpEngineResident()
         synchronized(lock) {
             if (idleTimerGeneration != expectedGen) return
             idleTimerGeneration++
@@ -673,7 +755,7 @@ internal class HtpLifecycleDefenseController(
     private fun tryStartGuardService(expectedGuardGen: Long) {
         val started = startGuardService()
         if (!started) return
-        val engineLoadedNow = isEngineLoaded()
+        val engineLoadedNow = isAnyHtpEngineResident()
         val stillValid = synchronized(lock) {
             val valid = guardStartGeneration == expectedGuardGen &&
                 engineLoadedNow &&
@@ -690,9 +772,17 @@ internal class HtpLifecycleDefenseController(
     }
 
     private fun isProtectedFromBackgroundUnload(): Boolean =
+        isOmniSessionActive() || hasActiveApiOrImageWork()
+
+    private fun hasActiveApiOrImageWork(): Boolean =
         isLocalApiServiceActive() || isImageApiServiceActive() || isImageGenerationActive()
 
     companion object {
+        const val TASK_REMOVED_OMNI_TIMEOUT_MS = 2_000L
+        private const val TASK_REMOVED_TOTAL_TIMEOUT_MS = 4_000L
+        private const val TASK_REMOVED_LLAMA_TIMEOUT_MS = 3_500L
+        private const val TASK_REMOVED_IMAGE_MIN_TIMEOUT_MS = 250L
+
         const val DEFAULT_BACKGROUND_IDLE_UNLOAD_MS = 60_000L
         const val DEFAULT_LOCALE_RESTART_GRACE_MS = 8_000L
 

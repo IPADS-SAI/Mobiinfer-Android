@@ -1,5 +1,6 @@
 #include "server-context-impl.h"
 #include "server-media-embd-batch.h"
+#include "src/llama-ext.h"
 #include "q4-diag.h"
 #include "q4-rs-probe.h"
 
@@ -227,6 +228,7 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
         mparams.warmup           = params_base.warmup;
         mparams.image_min_tokens = params_base.image_min_tokens;
         mparams.image_max_tokens = params_base.image_max_tokens;
+        mparams.image_max_slice_nums = params_base.image_max_slice_nums;
         mparams.media_marker     = get_media_marker();
     }
 
@@ -1017,6 +1019,42 @@ void server_context::terminate() {
     impl->queue_results.wakeup();
 }
 
+void server_context::restart_after_park() {
+    if (!impl) {
+        return;
+    }
+    impl->queue_tasks.restart_after_park();
+    impl->queue_results.restart_after_park();
+    impl->batch_is_embd = false;
+    if (impl->batch.token != nullptr || impl->batch.embd != nullptr) {
+        common_batch_clear(impl->batch);
+    }
+    impl->next_draft_slot     = 0;
+    impl->n_empty_consecutive = 0;
+    impl->kv_trim_pending     = false;
+    impl->thermal_guard.reset_streak();
+    for (auto & slot : impl->slots) {
+        slot.state = SLOT_STATE_IDLE;
+        if (impl->ctx_tgt != nullptr) {
+            slot.prompt_clear(/*allow_processing=*/true);
+            slot.reset();
+        }
+        slot.spec_ckpt.data_tgt.shrink_to_fit();
+        slot.spec_ckpt.data_dft.shrink_to_fit();
+    }
+    if (impl->prompt_cache) {
+        impl->prompt_cache->states.clear();
+    }
+    if (impl->ctx_tgt != nullptr) {
+        (void) llama_context_kv_ensure_resident(impl->ctx_tgt);
+        (void) llama_context_kv_restore_streaming_if_unpinned(impl->ctx_tgt);
+    }
+    if (impl->ctx_dft) {
+        (void) llama_context_kv_ensure_resident(impl->ctx_dft.get());
+        (void) llama_context_kv_restore_streaming_if_unpinned(impl->ctx_dft.get());
+    }
+}
+
 void server_context::wakeup() {
     impl->queue_tasks.wakeup();
 }
@@ -1025,8 +1063,12 @@ void server_context::wakeup_responses() {
     impl->queue_results.wakeup();
 }
 
+llama_model * server_context::get_llama_model() const {
+    return (impl && !impl->sleeping) ? impl->model_tgt : nullptr;
+}
+
 llama_context * server_context::get_llama_context() const {
-    return impl->ctx_tgt;
+    return (impl && !impl->sleeping) ? impl->ctx_tgt : nullptr;
 }
 
 size_t server_context::kv_flash_offload(

@@ -87,6 +87,29 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun nonPositiveLegacyValuesMigrateToDefaultsAndPositiveChoicesSurvive() {
+        for (legacy in listOf(0, -1)) {
+            val prefs = FakeSharedPreferences()
+            prefs.data[ModelPrefsStore.KEY_MEMORY_BUDGET_MB] = legacy
+            prefs.data[ModelPrefsStore.KEY_CONTEXT_SIZE] = legacy
+            assertEquals(10200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+            assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
+            assertEquals(10200, prefs.getInt(ModelPrefsStore.KEY_MEMORY_BUDGET_MB, -1))
+            assertEquals(16384, prefs.getInt(ModelPrefsStore.KEY_CONTEXT_SIZE, -1))
+            assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+            assertEquals(10200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+            assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
+            assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+
+            prefs.data[ModelPrefsStore.KEY_MEMORY_BUDGET_MB] = 8600
+            prefs.data[ModelPrefsStore.KEY_CONTEXT_SIZE] = 8192
+            assertEquals(8600, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+            assertEquals(8192, ModelPrefsStore.getContextSize(prefs, 32768))
+            assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        }
+    }
+
+    @Test
     fun legacySharedPreferenceKeyNamesRemainUnchanged() {
         assertEquals("model_prefs", ModelPrefsStore.PREFS_NAME)
         assertEquals("minicpm47_memory_budget_v3_mb", ModelPrefsStore.KEY_MEMORY_BUDGET_MB)

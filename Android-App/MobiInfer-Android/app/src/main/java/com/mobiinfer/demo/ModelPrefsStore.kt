@@ -460,7 +460,7 @@ object ModelPrefsStore {
                 preferences.getInt(KEY_MEMORY_BUDGET_V2_MB, DEFAULT_MEMORY_BUDGET_MB)
             else -> DEFAULT_MEMORY_BUDGET_MB
         }
-        val bounded = alignMemoryBudgetMb(stored, effectiveMax)
+        val bounded = alignMemoryBudgetMb(stored.takeIf { it > 0 } ?: DEFAULT_MEMORY_BUDGET_MB, effectiveMax)
         if (!preferences.contains(KEY_MEMORY_BUDGET_MB) || stored != bounded) {
             preferences.edit().putInt(KEY_MEMORY_BUDGET_MB, bounded)
                 .putBoolean(KEY_RUNTIME_RELOAD, true).apply()
@@ -550,13 +550,16 @@ object ModelPrefsStore {
     ): Int =
         getContextSize(prefs(context), getMaxContextSize(context, activeBackend, lowVmem))
 
-    internal fun getContextSize(preferences: SharedPreferences, maxContextSize: Int): Int =
-        PrefillProgress.alignContextSize(
-            rawSize = preferences.getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE),
+    internal fun getContextSize(preferences: SharedPreferences, maxContextSize: Int): Int {
+        val stored = preferences.getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE)
+        if (stored <= 0) preferences.edit().putInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE).apply()
+        return PrefillProgress.alignContextSize(
+            rawSize = stored.takeIf { it > 0 } ?: DEFAULT_CONTEXT_SIZE,
             minSize = MIN_CONTEXT_SIZE,
             maxSize = maxContextSize,
             step = CONTEXT_SIZE_STEP
         )
+    }
 
     @JvmOverloads
     fun setContextSize(

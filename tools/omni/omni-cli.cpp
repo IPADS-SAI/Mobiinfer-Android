@@ -7,6 +7,7 @@
 #include "sampling.h"
 #include "llama.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "console.h"
 #include "chat.h"
 
@@ -49,12 +50,12 @@ static void show_usage(const char * prog_name) {
         "MiniCPM-o Omni CLI - Multimodal inference tool\n\n"
         "Usage: %s -m <llm_model_path> [options]\n\n"
         "Required:\n"
-        "  -m <path>           Path to LLM GGUF model (e.g., MiniCPM-o-4_5-Q4_K_M.gguf)\n"
-        "                      Other model paths will be auto-detected from directory structure:\n"
-        "                        {dir}/vision/MiniCPM-o-4_5-vision-F16.gguf\n"
-        "                        {dir}/audio/MiniCPM-o-4_5-audio-F16.gguf\n"
-        "                        {dir}/tts/MiniCPM-o-4_5-tts-F16.gguf\n"
-        "                        {dir}/tts/MiniCPM-o-4_5-projector-F16.gguf\n\n"
+        "  -m <path>           Path to LLM GGUF model (e.g., model.gguf or models/minicpm-o55-les-hexagon.gguf)\n"
+        "                      Other model paths will be auto-detected from directory structure (o5.5 -> o4.5 fallback):\n"
+        "                        {dir}/vision/MiniCPM-o-5-vision-F16.gguf\n"
+        "                        {dir}/audio/MiniCPM-o-5-audio-F16.gguf\n"
+        "                        {dir}/tts/MiniCPM-o-5-tts-F16.gguf\n"
+        "                        {dir}/tts/projector.gguf\n\n"
         "Options:\n"
         "  --vision <path>     Override vision model path\n"
         "  --audio <path>      Override audio model path\n"
@@ -63,6 +64,13 @@ static void show_usage(const char * prog_name) {
         "  --ref-audio <path>  Reference audio for voice cloning (default: tools/omni/assets/default_ref_audio/default_ref_audio.wav)\n"
         "  -c, --ctx-size <n>  Context size (default: 4096)\n"
         "  -ngl <n>            Number of GPU layers (default: 99)\n"
+        "  -t, --threads <n>   Number of CPU threads\n"
+        "  -b, --batch-size <n>   Logical batch size\n"
+        "  -ub, --ubatch-size <n> Physical micro-batch size\n"
+        "  -dev, --device <d>  Comma-separated offload devices (e.g., HTP0, HTP0,HTP1, none)\n"
+        "  --list-devices      Print available backend offload devices and exit\n"
+        "  --moe-experts <dir> Path to Hexagon LES / external MoE experts directory or manifest\n"
+        "  --moe-slot-bank <n> Resident MoE expert slot bank size (default: 256 when --moe-experts is set)\n"
         "  --no-tts            Disable TTS output\n"
         "  --omni              Enable omni mode (audio + vision, media_type=2)\n"
         "  --vision-backend <mode>  Vision compute backend: 'metal' (default) or 'coreml' (ANE)\n"
@@ -122,9 +130,24 @@ struct OmniModelPaths {
 static std::string get_parent_dir(const std::string & path) {
     size_t last_slash = path.find_last_of("/\\");
     if (last_slash != std::string::npos) {
-        return path.substr(0, last_slash);
+        return last_slash == 0 ? "/" : path.substr(0, last_slash);
     }
     return ".";
+}
+
+static std::string get_basename(const std::string & path) {
+    if (path.empty()) {
+        return "";
+    }
+    size_t end = path.size();
+    while (end > 1 && (path[end - 1] == '/' || path[end - 1] == '\\')) {
+        --end;
+    }
+    size_t last_slash = path.find_last_of("/\\", end - 1);
+    if (last_slash != std::string::npos) {
+        return path.substr(last_slash + 1, end - last_slash - 1);
+    }
+    return path.substr(0, end);
 }
 
 static bool file_exists(const std::string & path) {
@@ -136,19 +159,116 @@ static bool file_exists(const std::string & path) {
     return false;
 }
 
+static std::vector<std::string> candidate_base_dirs(const std::string & llm_path) {
+    std::vector<std::string> dirs;
+    std::string dir0 = get_parent_dir(llm_path);
+    dirs.push_back(dir0);
+    if (get_basename(dir0) == "models") {
+        std::string dir1 = get_parent_dir(dir0);
+        if (dir1 != dir0) {
+            dirs.push_back(dir1);
+            if (get_basename(dir1) == "hexagon-les") {
+                std::string dir2 = get_parent_dir(dir1);
+                if (dir2 != dir1) {
+                    dirs.push_back(dir2);
+                }
+            }
+        }
+    } else if (get_basename(dir0) == "hexagon-les") {
+        std::string dir1 = get_parent_dir(dir0);
+        if (dir1 != dir0) {
+            dirs.push_back(dir1);
+        }
+    }
+    return dirs;
+}
+
+static std::string first_existing_in_dirs(
+        const std::vector<std::string> & base_dirs,
+        const std::vector<std::string> & rel_candidates,
+        std::string * matched_base_dir = nullptr) {
+    for (const auto & base : base_dirs) {
+        for (const auto & rel : rel_candidates) {
+            std::string full = base + rel;
+            if (file_exists(full)) {
+                if (matched_base_dir && matched_base_dir->empty()) {
+                    *matched_base_dir = base;
+                }
+                return full;
+            }
+        }
+    }
+    if (base_dirs.empty() || rel_candidates.empty()) {
+        return std::string();
+    }
+    return base_dirs.front() + rel_candidates.back();
+}
+
 static OmniModelPaths resolve_model_paths(const std::string & llm_path) {
     OmniModelPaths paths;
     paths.llm = llm_path;
-    paths.base_dir = get_parent_dir(llm_path);
-    
-    // 自动推断其他模型路径
-    paths.vision = paths.base_dir + "/vision/MiniCPM-o-4_5-vision-F16.gguf";
-    paths.audio = paths.base_dir + "/audio/MiniCPM-o-4_5-audio-F16.gguf";
-    paths.tts = paths.base_dir + "/tts/MiniCPM-o-4_5-tts-F16.gguf";
-    paths.projector = paths.base_dir + "/tts/MiniCPM-o-4_5-projector-F16.gguf";
+    const std::vector<std::string> base_dirs = candidate_base_dirs(llm_path);
+    std::string matched_base;
+
+    // Auto-discover MiniCPM-o 5.5 first, falling back to generic and MiniCPM-o 4.5 filenames
+    paths.vision = first_existing_in_dirs(base_dirs, {
+        "/vision/MiniCPM-o-5-vision-F16.gguf",
+        "/vision/mmproj-model-f16.gguf",
+        "/vision/MiniCPM-o-4_5-vision-F16.gguf",
+    }, &matched_base);
+    paths.audio = first_existing_in_dirs(base_dirs, {
+        "/audio/MiniCPM-o-5-audio-F16.gguf",
+        "/audio/minicpmo-apm.gguf",
+        "/audio/MiniCPM-o-4_5-audio-F16.gguf",
+    }, &matched_base);
+    paths.tts = first_existing_in_dirs(base_dirs, {
+        "/tts/MiniCPM-o-5-tts-F16.gguf",
+        "/tts/MiniCPM-o-4_5-tts-F16.gguf",
+    }, &matched_base);
+    paths.projector = first_existing_in_dirs(base_dirs, {
+        "/tts/projector.gguf",
+        "/tts/MiniCPM-o-5-projector-F16.gguf",
+        "/tts/MiniCPM-o-4_5-projector-F16.gguf",
+    }, &matched_base);
+    paths.base_dir = matched_base.empty() ? base_dirs.front() : matched_base;
     paths.vision_coreml = paths.base_dir + "/vision/coreml_minicpmo45_vit_all_f16.mlmodelc";
-    
+
     return paths;
+}
+
+static bool resolve_cli_devices(const std::string & spec, std::vector<ggml_backend_dev_t> & out_devices) {
+    out_devices.clear();
+    if (spec.empty()) {
+        fprintf(stderr, "Error: --device requires a non-empty device name\n");
+        return false;
+    }
+    if (spec == "none") {
+        out_devices.push_back(nullptr);
+        return true;
+    }
+    size_t start = 0;
+    while (start <= spec.size()) {
+        const size_t comma = spec.find(',', start);
+        const std::string name = (comma == std::string::npos)
+            ? spec.substr(start)
+            : spec.substr(start, comma - start);
+        if (name.empty()) {
+            fprintf(stderr, "Error: empty device name in --device '%s'\n", spec.c_str());
+            return false;
+        }
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            fprintf(stderr, "Error: invalid or unavailable offload device: '%s'\n", name.c_str());
+            return false;
+        }
+        out_devices.push_back(dev);
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    out_devices.push_back(nullptr);
+    return true;
 }
 
 static void print_model_paths(const OmniModelPaths & paths) {
@@ -218,6 +338,13 @@ int main(int argc, char ** argv) {
     std::string bench_vision_image;
     int n_ctx = 4096;
     int n_gpu_layers = 99;  // GPU 层数，默认 99
+    int n_threads = -1;
+    int n_batch = 0;
+    int n_ubatch = 0;
+    std::string moe_experts_dir;
+    int moe_slot_bank = 0;
+    bool moe_slot_bank_set = false;
+    std::string device_arg;
     int media_type = 1;     // 1=audio only, 2=omni (audio+vision)
     bool use_tts = true;
     bool run_test = false;
@@ -257,6 +384,44 @@ int main(int argc, char ** argv) {
         else if (arg == "-ngl" && i + 1 < argc) {
             n_gpu_layers = std::atoi(argv[++i]);
         }
+        else if ((arg == "-t" || arg == "--threads") && i + 1 < argc) {
+            n_threads = std::atoi(argv[++i]);
+        }
+        else if ((arg == "-b" || arg == "--batch-size") && i + 1 < argc) {
+            n_batch = std::atoi(argv[++i]);
+        }
+        else if ((arg == "-ub" || arg == "--ubatch-size") && i + 1 < argc) {
+            n_ubatch = std::atoi(argv[++i]);
+        }
+        else if (arg == "--moe-experts" && i + 1 < argc) {
+            moe_experts_dir = argv[++i];
+        }
+        else if (arg == "--moe-slot-bank" && i + 1 < argc) {
+            moe_slot_bank = std::atoi(argv[++i]);
+            if (moe_slot_bank <= 0) {
+                fprintf(stderr, "Error: --moe-slot-bank must be positive, got %d\n", moe_slot_bank);
+                return 1;
+            }
+            moe_slot_bank_set = true;
+        }
+        else if ((arg == "--device" || arg == "-dev") && i + 1 < argc) {
+            device_arg = argv[++i];
+        }
+        else if (arg == "--list-devices") {
+            ggml_backend_load_all();
+            printf("Available devices:\n");
+            for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+                if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    size_t free_mem = 0, total_mem = 0;
+                    ggml_backend_dev_memory(dev, &free_mem, &total_mem);
+                    printf("  %s: %s (%zu MiB, %zu MiB free)\n",
+                           ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),
+                           total_mem / 1024 / 1024, free_mem / 1024 / 1024);
+                }
+            }
+            return 0;
+        }
         else if (arg == "--no-tts") {
             use_tts = false;
         }
@@ -294,6 +459,9 @@ int main(int argc, char ** argv) {
         }
     }
     
+    // Register dynamic ggml backends (libggml-hexagon.so / HTP0, libggml-cpu.so, etc.) in standalone NDK/Host builds
+    ggml_backend_load_all();
+
     // vision-only benchmark: only needs vision model, skip full init
     if (!bench_vision_image.empty()) {
         if (llm_path.empty()) {
@@ -369,22 +537,48 @@ int main(int argc, char ** argv) {
     params.vpm_batch_encode = vision_batch_encode;
     params.n_ctx = n_ctx;
     params.n_gpu_layers = n_gpu_layers;
-    
-    // Projector 路径需要通过 tts_bin_dir 传递
-    // omni.cpp 中 projector 路径计算: gguf_root_dir + "/projector.gguf"
-    // 其中 gguf_root_dir = tts_bin_dir 的父目录
-    // 但我们的结构是 projector 在 tts/ 目录下
-    // 所以需要修改 omni.cpp 或者创建符号链接
-    // 这里暂时使用 tts 目录作为 tts_bin_dir
-    std::string tts_bin_dir = get_parent_dir(paths.tts);
-    
+    params.projector_model = paths.projector;
+    if (n_threads > 0) {
+        params.cpuparams.n_threads       = n_threads;
+        params.cpuparams_batch.n_threads = n_threads;
+    }
+    if (n_batch > 0) {
+        params.n_batch = n_batch;
+    }
+    if (n_ubatch > 0) {
+        params.n_ubatch = n_ubatch;
+    }
+    if (!device_arg.empty()) {
+        if (!resolve_cli_devices(device_arg, params.devices)) {
+            return 1;
+        }
+    }
+    if (!moe_experts_dir.empty()) {
+        params.moe_experts   = moe_experts_dir;
+        params.moe_slot_bank = moe_slot_bank_set ? moe_slot_bank : 256;
+        params.cache_ram_mib = 0;
+    } else if (moe_slot_bank_set) {
+        params.moe_slot_bank = moe_slot_bank;
+    }
+
+    std::string tts_bin_dir = !projector_path_override.empty()
+        ? get_parent_dir(paths.projector)
+        : get_parent_dir(paths.tts);
+
     common_init();
-    
+
     printf("=== Initializing Omni Context ===\n");
     printf("  Media type: %d (%s)\n", media_type, media_type == 2 ? "omni: audio+vision" : "audio only");
     printf("  TTS enabled: %s\n", use_tts ? "yes" : "no");
     printf("  Context size: %d\n", n_ctx);
     printf("  GPU layers: %d\n", n_gpu_layers);
+    if (!device_arg.empty()) {
+        printf("  Offload device: %s\n", device_arg.c_str());
+    }
+    if (!params.moe_experts.empty()) {
+        printf("  MoE experts: %s (slot_bank=%d, cache_ram_mib=%d)\n",
+               params.moe_experts.c_str(), params.moe_slot_bank, params.cache_ram_mib);
+    }
     printf("  Vision backend: %s\n", vision_backend.c_str());
     printf("  Vision batch encode: %s\n", vision_batch_encode ? "enabled" : "disabled");
     if (vision_backend == "coreml") {

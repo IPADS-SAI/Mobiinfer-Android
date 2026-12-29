@@ -74,7 +74,7 @@
                 tools:visibility="visible" />
         </LinearLayout>
 
-        <!-- Row 2: description (up to 3 lines; height transitions on tier change) -->
+        <!-- Row 2: description (up to 2 lines; height transitions on tier change) -->
         <TextView
             android:id="@+id/tv_model_desc"
             android:layout_width="match_parent"
@@ -82,7 +82,7 @@
             android:layout_marginTop="4dp"
             android:ellipsize="end"
             android:lineHeight="16dp"
-            android:maxLines="3"
+            android:maxLines="2"
             android:textColor="@color/model_card_text_secondary"
             android:textSize="12sp"
             tools:targetApi="28"

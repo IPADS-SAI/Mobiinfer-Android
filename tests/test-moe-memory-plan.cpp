@@ -2030,7 +2030,29 @@ static void test_tq4_tq3_kv_accounting_and_slots() {
     }
 }
 
+static void test_minicpm_o55_prefill_budget() {
+    auto probe = make_qwen35(10200, 16, 310378496LL, 1295504224LL, /*elastic=*/true);
+    probe.auto_minicpm_o55_prefill = true;
+    probe.min_phase_reuse_group_layers = probe.n_active_layers; // One uniform expert group.
+    probe.draft_n_max = 2;
+    probe.shared_pf_dec_pool = true;
+    const auto wide = moe_plan_memory(probe);
+    CHECK(wide.ubatch == 512 && wide.elastic_compute_cap == 0,
+          "MiniCPM-o 5.5 retains full u512 compute (u=%d, elastic=%d)", wide.ubatch, wide.elastic_compute_cap);
+    CHECK(wide.estimated_bytes <= probe.budget_mb * kDecMB && wide.total_slots >= 64,
+          "MiniCPM-o 5.5 u512 leaves decode headroom (W=%d, peak=%.2f GB)", wide.total_slots, wide.estimated_bytes / 1e9);
+
+    // Tightening the budget must also constrain the final window, even when
+    // the shared pool changes the bank footprint during planning.
+    probe.budget_mb = 5200;
+    const auto tight = moe_plan_memory(probe);
+    CHECK(tight.estimated_bytes <= probe.budget_mb * kDecMB && tight.total_slots < wide.total_slots,
+          "MiniCPM-o 5.5 narrows its window within the tighter budget (W=%d, peak=%.2f GB)",
+          tight.total_slots, tight.estimated_bytes / 1e9);
+}
+
 int main() {
+    test_minicpm_o55_prefill_budget();
     test_low_vmem_static_window_estimate();
     test_qwen3_static_banks();
     test_nonpaged_elastic_startup();

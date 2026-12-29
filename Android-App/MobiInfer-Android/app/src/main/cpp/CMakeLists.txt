@@ -106,7 +106,8 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         moe_runtime.cpp
         moe_runtime_session.cpp
         moe_sd_provider.cpp
-        omni_jni.cpp)
+        omni_jni.cpp
+        minicpmo_jni.cpp)
 add_dependencies(${CMAKE_PROJECT_NAME} mobi_cpu_probe)
 
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
@@ -135,6 +136,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
         moe_server_core
         mobi_moe_runtime
         llama-common
+        omni
         mtmd
         voxcpm2_runtime
         android

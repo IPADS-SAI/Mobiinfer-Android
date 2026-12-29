@@ -11,10 +11,12 @@
 //      GET_ROWS / GET_ROWS_TRANSPOSE / GET_ROWS_MEAN_POOL reject untiled views
 //      into a tiled base while preserving direct tiled GET_ROWS and pre-tiled
 //      alloc-only views.
+//   4. Oversized QSA block-pick indices retain the DDR bypass after scheduler copies.
 
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "htp-common.h"
+#include "htp-fusion.h"
 #include "htp-kparams.h"
 #include "htp-opnode.h"
 #include "htp-repack.h"
@@ -483,10 +485,62 @@ static void test_row_offset_view_and_get_rows_contracts() {
     ggml_free(ctx);
 }
 
+static void test_qsa_block_pick_ddr_get_rows() {
+    constexpr int64_t width = 2051;
+    constexpr int64_t batch = 1024;
+    const ggml_hexagon_session sess = { "HTP1" };
+    ggml_context * ctx = ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true });
+    CHECK(ctx != nullptr, "ggml_init failed");
+    if (!ctx) {
+        return;
+    }
+
+    ggml_tensor * cells = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 1, 4096, batch);
+    ggml_tensor * pick = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, width, batch);
+    ggml_set_name(pick, "qsa_block_pick_idx");
+    ggml_tensor * dst = ggml_get_rows(ctx, cells, pick);
+    ggml_tensor * copy = ggml_dup_tensor(ctx, pick);
+    CHECK(ggml_nbytes(pick) > sess.vtcm_size, "pick indices must exceed VTCM");
+    CHECK(copy->view_src == nullptr, "scheduler copy must have no view source");
+
+    const uint64_t saved_opfusion = opt_opfusion;
+    opt_opfusion = HTP_FUSE_TOP_K_MASK;
+    htp_get_rows_kernel_params direct = {};
+    CHECK(htp_kparams_solve_repeat_get_rows(&sess, cells, pick, dst, &direct),
+          "direct QSA pick should solve");
+    CHECK(direct.kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
+          direct.flags == HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1 &&
+          direct.vtcm_size == 0 && direct.n_hvx == sess.n_hvx && direct.total_tasks == width * batch,
+          "direct QSA pick should use the SAMETYPE DDR bypass for all indices");
+
+    ggml_set_name(copy, "HTP1#qsa_block_pick_idx#0");
+    htp_get_rows_kernel_params copied = {};
+    CHECK(htp_kparams_solve_repeat_get_rows(&sess, cells, copy, dst, &copied),
+          "scheduler-copied QSA pick should solve");
+    CHECK(std::memcmp(&direct, &copied, sizeof(direct)) == 0,
+          "scheduler-copied QSA pick should have identical kernel parameters");
+
+    for (const char * name : { "unrelated_idx", "HTP1#unrelated_idx#0", "HTP10#qsa_block_pick_idx#0",
+                              "HTP1#qsa_block_pick_idx_extra#0", "HTP1#qsa_block_pick_idx#",
+                              "HTP1#qsa_block_pick_idx#0extra" }) {
+        ggml_set_name(copy, name);
+        CHECK(!htp_kparams_solve_repeat_get_rows(&sess, cells, copy, dst, &copied),
+              "oversized indices named %s should be rejected", name);
+    }
+
+    opt_opfusion = 0;
+    ggml_set_name(copy, "HTP1#qsa_block_pick_idx#0");
+    CHECK(!htp_kparams_solve_repeat_get_rows(&sess, cells, copy, dst, &copied),
+          "scheduler-copied QSA pick should require TOP_K_MASK fusion to be enabled");
+    opt_opfusion = saved_opfusion;
+    ggml_free(ctx);
+}
+
 int main() {
     test_all_partial_reads();
     test_matmul_f16_activation_dispatch();
     test_row_offset_view_and_get_rows_contracts();
+    test_qsa_block_pick_ddr_get_rows();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-htp-repack-partial: %d passed, %d FAILED\n", g_pass, g_fail);

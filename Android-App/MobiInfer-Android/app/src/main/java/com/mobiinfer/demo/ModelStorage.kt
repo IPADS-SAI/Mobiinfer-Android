@@ -2,6 +2,10 @@ package com.mobiinfer.demo
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import java.io.File
 import java.io.FileInputStream
@@ -22,6 +26,42 @@ object ModelStorage {
     private const val DIGEST_CACHE_PREFS_NAME = "mobiinfer_sha256_cache"
     private const val DIGEST_BUFFER_BYTES = 256 * 1024
     private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+
+    private const val OMNI_VISION_Q8_0_PAD4320_REL = "vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf"
+    private const val OMNI_VISION_PAD4320_REL = "vision/MiniCPM-o-5-vision-F16-pad4320.gguf"
+    private const val OMNI_VISION_F16_REL = "vision/MiniCPM-o-5-vision-F16.gguf"
+    private const val OMNI_AUDIO_Q8_0_REL = "audio/MiniCPM-o-5-audio-Q8_0.gguf"
+    private const val OMNI_AUDIO_F16_REL = "audio/MiniCPM-o-5-audio-F16.gguf"
+    private const val OMNI_TTS_Q8_0_REL = "tts/MiniCPM-o-5-tts-Q8_0.gguf"
+    private const val OMNI_TTS_F16_REL = "tts/MiniCPM-o-5-tts-F16.gguf"
+
+    private val TOKEN2WAV_ENCODER_CANDIDATES = listOf(
+        "encoder-F16.gguf",
+        "encoder-Q8_0.gguf",
+        "encoder.gguf",
+    )
+    private val TOKEN2WAV_FLOW_MATCHING_CANDIDATES = listOf(
+        "flow_matching-F16.gguf",
+        "flow_matching-Q8_0.gguf",
+        "flow_matching.gguf",
+    )
+    private val TOKEN2WAV_FLOW_EXTRA_CANDIDATES = listOf(
+        "flow_extra-Q8_0.gguf",
+        "flow_extra.gguf",
+    )
+    private val TOKEN2WAV_VOCODER_CANDIDATES = listOf(
+        "causal_hift-F16.gguf",
+        "causal_hift.gguf",
+        "hifigan2.gguf",
+    )
+    private val TOKEN2WAV_PROMPT_CACHE_CANDIDATES = listOf(
+        "prompt_cache-nt3.gguf",
+        "prompt_cache-nt2.gguf",
+        "prompt_cache-nt4.gguf",
+        "prompt_cache-nt6.gguf",
+        "prompt_cache.gguf",
+        "prompt_bundle_en/prompt_cache.gguf",
+    )
 
     internal interface DigestCachePersistence {
         fun loadAll(): Map<String, String>
@@ -189,12 +229,22 @@ object ModelStorage {
     fun resolveEffectiveMmprojPath(context: Context, model: ModelInfo): String? =
         resolveEffectiveMmprojPath(File(modelDirFor(context, model)), model)
 
-    internal fun resolveEffectiveMmprojPath(modelRootDir: File, model: ModelInfo): String? {
+    fun resolveEffectiveMmprojPath(modelRootDir: File, model: ModelInfo): String? {
         if (model.isImage || model.isTts) return null
         val catalogName = model.mmprojFileName
         if (catalogName != null) {
-            val catalogFile = File(modelRootDir, catalogName)
-            if (isCompleteGgufFile(catalogFile)) return catalogFile.absolutePath
+            val candidates = if (catalogName == OMNI_VISION_F16_REL ||
+                catalogName == OMNI_VISION_PAD4320_REL ||
+                catalogName == OMNI_VISION_Q8_0_PAD4320_REL
+            ) {
+                listOf(OMNI_VISION_Q8_0_PAD4320_REL, OMNI_VISION_PAD4320_REL, OMNI_VISION_F16_REL)
+            } else {
+                listOf(catalogName)
+            }
+            for (rel in candidates) {
+                val candidateFile = File(modelRootDir, rel)
+                if (isCompleteGgufFile(candidateFile)) return candidateFile.absolutePath
+            }
         }
         // Only an explicitly associated projector belongs to a local package.
         if (model.isLocal) return null
@@ -282,7 +332,7 @@ object ModelStorage {
     }
 
     private fun isCompleteGgufFile(file: File): Boolean =
-        file.isFile && file.length() > 0L && !File(file.path + ".part").exists()
+        isCompleteModelFile(file)
 
     private fun mmprojPreferenceRank(fileName: String): Int {
         val lower = fileName.lowercase(Locale.ROOT)
@@ -296,6 +346,50 @@ object ModelStorage {
     fun acousticPath(context: Context, model: ModelInfo): String? {
         val acoustic = model.acousticFileName ?: return null
         return File(modelDirFor(context, model), acoustic).absolutePath
+    }
+
+    fun audioPath(context: Context, model: ModelInfo): String? {
+        val audio = model.audioFileName ?: return null
+        return File(modelDirFor(context, model), audio).absolutePath
+    }
+
+    fun resolveEffectiveOmniAudioPath(context: Context, model: ModelInfo): String? =
+        resolveEffectiveOmniAudioPath(File(modelDirFor(context, model)), model)
+
+    fun resolveEffectiveOmniAudioPath(modelRootDir: File, model: ModelInfo): String? {
+        val declared = model.audioFileName ?: return null
+        for (rel in linkedSetOf(OMNI_AUDIO_Q8_0_REL, declared, OMNI_AUDIO_F16_REL)) {
+            val candidate = File(modelRootDir, rel)
+            if (isCompleteGgufFile(candidate)) return candidate.absolutePath
+        }
+        return null
+    }
+
+    fun ttsPath(context: Context, model: ModelInfo): String? {
+        val tts = model.ttsFileName ?: return null
+        return File(modelDirFor(context, model), tts).absolutePath
+    }
+
+    fun resolveEffectiveOmniTtsPath(context: Context, model: ModelInfo): String? =
+        resolveEffectiveOmniTtsPath(File(modelDirFor(context, model)), model)
+
+    fun resolveEffectiveOmniTtsPath(modelRootDir: File, model: ModelInfo): String? {
+        val declared = model.ttsFileName ?: return null
+        for (rel in linkedSetOf(OMNI_TTS_Q8_0_REL, declared, OMNI_TTS_F16_REL)) {
+            val candidate = File(modelRootDir, rel)
+            if (isCompleteGgufFile(candidate)) return candidate.absolutePath
+        }
+        return null
+    }
+
+    fun projectorPath(context: Context, model: ModelInfo): String? {
+        val projector = model.projectorFileName ?: return null
+        return File(modelDirFor(context, model), projector).absolutePath
+    }
+
+    fun token2wavDirPath(context: Context, model: ModelInfo): String? {
+        val dir = model.token2wavDir ?: return null
+        return File(modelDirFor(context, model), dir).absolutePath
     }
 
     fun imageTextEncoderPath(context: Context, model: ModelInfo): String? =
@@ -434,7 +528,7 @@ object ModelStorage {
         val dir = File(modelDirFor(context, model))
         if (model.extraFiles.isNotEmpty()) {
             if (missingExpertFile(dir, model) != null) return false
-            if (!File(dir, model.ggufFileName).exists()) return false
+            if (!isCompleteModelFile(File(dir, model.ggufFileName))) return false
             return model.extraFiles.all { name ->
                 adoptIfAlreadyInstalled(context, model, name)
                 hasExtraFile(context, model, name)
@@ -445,7 +539,7 @@ object ModelStorage {
 
     internal fun localModelsExistInRoot(modelRootDir: File, model: ModelInfo): Boolean {
         val file = resolveLocalScannedFile(modelRootDir, model.localRelativePath) ?: return false
-        if (!file.isFile || !file.canRead() || file.length() <= 0L || file.length() != model.ggufBytes) return false
+        if (!isCompleteModelFile(file) || file.length() != model.ggufBytes) return false
         if (model.localSourcePath != null && file.absolutePath != model.localSourcePath) return false
         if (model.localFiles.any { !it.matches(modelRootDir) }) return false
         if (model.expertsDirectory == null) return true
@@ -455,15 +549,78 @@ object ModelStorage {
 
     internal fun modelsExistInDir(dir: File, model: ModelInfo): Boolean {
         if (missingExpertFile(dir, model) != null) return false
-        if (!File(dir, model.ggufFileName).exists()) return false
+        if (!isCompleteModelFile(File(dir, model.ggufFileName))) return false
         if (model.isTextOnly) return true
         if (model.isTts) {
             val acoustic = model.acousticFileName ?: return true
-            return File(dir, acoustic).exists()
+            return hasNonEmptyFile(dir, acoustic)
+        }
+        if (model.isOmni) {
+            val mmproj = model.mmprojFileName
+            if (mmproj != null && !model.mmprojOptionalForInference &&
+                resolveEffectiveMmprojPath(dir, model) == null
+            ) {
+                return false
+            }
+            if (model.audioFileName != null && resolveEffectiveOmniAudioPath(dir, model) == null) {
+                return false
+            }
+            if (model.ttsFileName != null && resolveEffectiveOmniTtsPath(dir, model) == null) {
+                return false
+            }
+            val projector = model.projectorFileName
+            if (projector != null && !hasNonEmptyFile(dir, projector)) {
+                return false
+            }
+            val token2wav = model.token2wavDir
+            if (token2wav != null) {
+                val t2wDir = File(dir, token2wav)
+                if (!hasValidToken2WavDir(t2wDir)) return false
+            }
+            return true
         }
         val mmproj = model.mmprojFileName ?: return true
         if (model.mmprojOptionalForInference) return true
-        return File(dir, mmproj).exists()
+        return hasNonEmptyFile(dir, mmproj)
+    }
+
+    internal fun isCompleteModelFile(file: File): Boolean =
+        !file.name.endsWith(".part", ignoreCase = true) && file.isFile && file.canRead() &&
+            file.length() > 0L && !entryExists(File(file.path + ".part"))
+
+    internal fun entryExists(file: File): Boolean = file.exists() || isSymbolicLink(file)
+
+    private fun isSymbolicLink(file: File): Boolean =
+        if (Build.VERSION.SDK_INT in 1..25) {
+            try {
+                OsConstants.S_ISLNK(Os.lstat(file.path).st_mode)
+            } catch (_: ErrnoException) {
+                false
+            }
+        } else java.nio.file.Files.isSymbolicLink(file.toPath())
+
+    private fun hasNonEmptyFile(dir: File, relPath: String): Boolean =
+        isCompleteModelFile(File(dir, relPath))
+
+    private fun hasAnyNonEmptyFile(dir: File, relPaths: List<String>): Boolean =
+        relPaths.any { hasNonEmptyFile(dir, it) }
+
+    private fun hasRawToken2WavPrompt(dir: File): Boolean {
+        if (!hasNonEmptyFile(dir, "spk_f32.bin")) return false
+        return (hasNonEmptyFile(dir, "prompt_token_i32.bin") && hasNonEmptyFile(dir, "prompt_feat_f32.bin")) ||
+            (hasNonEmptyFile(dir, "prompt_tokens_i32.bin") && hasNonEmptyFile(dir, "prompt_mel_btc_f32.bin"))
+    }
+
+    internal fun hasValidToken2WavDir(t2wDir: File): Boolean {
+        if (!t2wDir.isDirectory) return false
+        if (!hasAnyNonEmptyFile(t2wDir, TOKEN2WAV_ENCODER_CANDIDATES)) return false
+        if (!hasAnyNonEmptyFile(t2wDir, TOKEN2WAV_FLOW_MATCHING_CANDIDATES)) return false
+        if (!hasAnyNonEmptyFile(t2wDir, TOKEN2WAV_FLOW_EXTRA_CANDIDATES)) return false
+        if (!hasAnyNonEmptyFile(t2wDir, TOKEN2WAV_VOCODER_CANDIDATES)) return false
+        return hasAnyNonEmptyFile(t2wDir, TOKEN2WAV_PROMPT_CACHE_CANDIDATES) ||
+            hasRawToken2WavPrompt(t2wDir) ||
+            hasRawToken2WavPrompt(File(t2wDir, "prompt_bundle_en")) ||
+            hasRawToken2WavPrompt(File(t2wDir, "prompt_bundle_zh"))
     }
 
     /** Bytes this model owns on its own under its per-model directory. */
@@ -501,7 +658,20 @@ object ModelStorage {
             return 0L
         }
         model.ggufFileName.trim().takeIf { it.isNotEmpty() }?.let { targets += File(root, it) }
-        model.mmprojFileName?.let { targets += File(root, it) }
+        if (model.isOmni) {
+            resolveEffectiveMmprojPath(root, model)?.let { targets += File(it) }
+                ?: model.mmprojFileName?.let { targets += File(root, it) }
+            resolveEffectiveOmniAudioPath(root, model)?.let { targets += File(it) }
+                ?: model.audioFileName?.let { targets += File(root, it) }
+            resolveEffectiveOmniTtsPath(root, model)?.let { targets += File(it) }
+                ?: model.ttsFileName?.let { targets += File(root, it) }
+        } else {
+            model.mmprojFileName?.let { targets += File(root, it) }
+            model.audioFileName?.let { targets += File(root, it) }
+            model.ttsFileName?.let { targets += File(root, it) }
+        }
+        model.projectorFileName?.let { targets += File(root, it) }
+        model.token2wavDir?.let { targets += File(root, it) }
         model.draftFileName?.let { targets += File(root, it) }
         model.expertsDirectory?.let { targets += File(root, it) }
         var total = 0L
@@ -809,6 +979,15 @@ object ModelStorage {
         return bytes to files
     }
 
+    internal fun deleteDirectoryTreeSafe(dir: File): Boolean {
+        val parent = dir.parentFile ?: return false
+        if (isSymbolicLink(dir)) return dir.delete()
+        val expected = File(parent.canonicalFile, dir.name).path
+        if (!dir.isDirectory || dir.canonicalPath != expected) return false
+        deleteDirectoryTreeSafe(dir, expected, expected + File.separator, depth = 0)
+        return !dir.exists()
+    }
+
     private fun deleteDirectoryTreeSafe(
         dir: File,
         expectedDirCanonical: String,
@@ -819,6 +998,10 @@ object ModelStorage {
         var reclaimed = 0L
         val children = dir.listFiles() ?: emptyArray()
         for (child in children) {
+            if (isSymbolicLink(child)) {
+                child.delete()
+                continue
+            }
             val childCanonical = try {
                 child.canonicalPath
             } catch (_: Throwable) {
@@ -1360,7 +1543,7 @@ object ModelStorage {
         val name = model.expertsDirectory ?: return null
         val dir = File(modelRootDir, name)
         val manifest = File(dir, "manifest.json")
-        if (!manifest.isFile || !manifest.canRead() || manifest.length() == 0L) {
+        if (!isCompleteModelFile(manifest)) {
             return manifest
         }
         // Prefer the authoritative shard list from manifest.json so both 0-based
@@ -1380,10 +1563,10 @@ object ModelStorage {
         val count = model.expertsLayerCount
         if (count <= 0) return null
         val zeroBased = (0 until count).map { File(dir, "layer_%03d.bin".format(Locale.ROOT, it)) }
-        val firstMissingZero = zeroBased.firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }
+        val firstMissingZero = zeroBased.firstOrNull { !isCompleteModelFile(it) }
             ?: return null
         val oneBased = (1..count).map { File(dir, "layer_%03d.bin".format(Locale.ROOT, it)) }
-        val firstMissingOne = oneBased.firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }
+        val firstMissingOne = oneBased.firstOrNull { !isCompleteModelFile(it) }
             ?: return null
         val zeroHead = zeroBased.first()
         val oneHead = oneBased.first()
@@ -1473,6 +1656,6 @@ object ModelStorage {
         "minicpm-v-4_7"          -> 47
         "minicpm-v-4_6-instruct" -> 46
         "minicpm-v-4"            -> 5
-        else                     -> 0
+        else                    -> model.capabilities.minicpmvVersion
     }
 }

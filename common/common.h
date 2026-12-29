@@ -779,6 +779,7 @@ struct common_params {
     std::vector<std::string> image; // path to image file(s)
     int image_min_tokens = -1;
     int image_max_tokens = -1;
+    int image_max_slice_nums = -1;
 
     // omni models (see tools/omni)
     std::string tts_model                = ""; // TTS weights GGUF

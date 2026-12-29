@@ -56,8 +56,11 @@ class ModelAdapter(
     companion object {
         private const val PAYLOAD_UNCENSORED_STATE = "uncensored_state"
 
+        internal fun canRemoteDownload(model: ModelInfo): Boolean =
+            !model.retired && !model.isLocal && (model.hasRemoteSources || model.hasDirectUrls)
+
         internal fun shouldCommitSelectionOnClick(model: ModelInfo, rowState: ModelRowState): Boolean =
-            (!model.retired && !model.isLocal) || rowState == ModelRowState.READY
+            canRemoteDownload(model) || rowState == ModelRowState.READY
 
         internal fun formatCompactDownloadSize(bytes: Long?): String? {
             if (bytes == null || bytes <= 0L) return null
@@ -226,7 +229,7 @@ class ModelAdapter(
         holder.btnResume.visibility = View.GONE
         holder.btnDelete.visibility = View.GONE
 
-        val canDownload = !activeTier.retired && !activeTier.isLocal
+        val canDownload = canRemoteDownload(activeTier)
         val showProgress = canDownload &&
             (ui.state == ModelRowState.DOWNLOADING || ui.state == ModelRowState.PAUSED)
         if (showProgress) {
@@ -256,6 +259,14 @@ class ModelAdapter(
             }
             applyStateBadgeStyle(holder.tvState, StateBadgeStyle.WARN)
             holder.btnDelete.visibility = View.VISIBLE
+        } else if (!canDownload && ui.state != ModelRowState.READY) {
+            holder.tvState.visibility = View.VISIBLE
+            holder.tvState.setText(R.string.local_import_missing)
+            applyStateBadgeStyle(holder.tvState, StateBadgeStyle.WARN)
+            holder.btnDownload.visibility = View.GONE
+            holder.btnResume.visibility = View.GONE
+            holder.btnDelete.visibility =
+                if (ui.state == ModelRowState.PAUSED && !ui.hasStagedDownload) View.VISIBLE else View.GONE
         } else {
             when (ui.state) {
                 ModelRowState.NOT_DOWNLOADED -> {
@@ -317,6 +328,10 @@ class ModelAdapter(
         holder.itemView.setOnClickListener {
             val clickedPos = holder.bindingAdapterPosition
             if (clickedPos == RecyclerView.NO_POSITION) return@setOnClickListener
+            if (activeTier.isOmni) {
+                onModelSelected(activeTier)
+                return@setOnClickListener
+            }
             val actionGate = CapabilityCardBinder.evaluateActionGate(compatibilityProvider(activeTier))
             val canSelect = shouldCommitSelectionOnClick(activeTier, ui.state)
             if (canSelect &&

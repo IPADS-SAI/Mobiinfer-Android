@@ -58,6 +58,44 @@ class LocalApiForegroundService : Service() {
     private var pendingStopStartId = 0
     private var activeConfig: ServiceConfig? = null
     private var telemetryPollJob: Job? = null
+    private var pillVisibilityJob: Job? = null
+    private var pillGeneration = 0L
+    private var pillTelemetry: LocalApiTelemetrySnapshot? = null
+    private val floatingPill by lazy {
+        OmniFloatingOverlayController(this, object : OmniFloatingOverlayController.Callbacks {
+            override fun onSetMuted(sessionGeneration: Long, muted: Boolean) = Unit
+            override fun onReturnToCall(sessionGeneration: Long) = Unit
+            override fun onHangup(sessionGeneration: Long) = Unit
+            override fun onStopShare(sessionGeneration: Long) = Unit
+            override fun onReturnToLocalApiServer(sessionGeneration: Long) {
+                startActivity(Intent(this@LocalApiForegroundService, ModelManagerActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
+            }
+            override fun onStopLocalApiServer(sessionGeneration: Long) {
+                handleStopAction(latestStartId)
+            }
+        })
+    }
+
+    private fun updateFloatingPill() {
+        val config = activeConfig ?: return
+        val exposed = LlamaEngine.getInstanceOrNull()?.isLocalApiUserExposed == true
+        val telemetry = pillTelemetry
+        floatingPill.showOrUpdate(
+            OmniFloatingOverlayState(
+                mode = OmniFloatingPillMode.LOCAL_API_SERVER,
+                sessionGeneration = pillGeneration,
+                localApiPort = config.port,
+                isLocalApiBusy = (telemetry?.activeExternal ?: 0) > 0,
+            ),
+            isOmniFullDuplexActive = false,
+            isAppInBackground = (application as MiniCPMApplication).isInBackground.value,
+            isSessionEnding = false,
+            isLocalApiServerActive = isForegroundActive && !stoppingFromAction,
+            localApiUserExposed = exposed,
+        )
+    }
+    private var latestStartId = 0
     private var lastNotificationSyncKey: LocalApiTelemetry.NotificationSyncKey? = null
     private var lastNotificationUpdateMs: Long = 0L
 
@@ -69,6 +107,7 @@ class LocalApiForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         when (parseAction(intent?.action)) {
             ServiceAction.STOP -> {
                 handleStopAction(startId)
@@ -236,6 +275,10 @@ class LocalApiForegroundService : Service() {
 
     private fun startTelemetryPolling() {
         if (telemetryPollJob?.isActive == true) return
+        floatingPill.beginSession(++pillGeneration)
+        pillVisibilityJob = scope.launch {
+            (application as MiniCPMApplication).isInBackground.collect { updateFloatingPill() }
+        }
         telemetryPollJob = scope.launch {
             while (isActive) {
                 delay(TELEMETRY_POLL_INTERVAL_MS)
@@ -250,6 +293,8 @@ class LocalApiForegroundService : Service() {
                 }
                 val latestCfg = activeConfig ?: break
                 if (stoppingFromAction || !isForegroundActive) break
+                pillTelemetry = snapshot
+                updateFloatingPill()
                 val nextKey = LocalApiTelemetry.notificationSyncKey(snapshot)
                 val nowMs = android.os.SystemClock.elapsedRealtime()
                 val elapsedMs = nowMs - lastNotificationUpdateMs
@@ -271,6 +316,10 @@ class LocalApiForegroundService : Service() {
     }
 
     private fun stopTelemetryPolling() {
+        pillVisibilityJob?.cancel()
+        pillVisibilityJob = null
+        if (pillGeneration > 0L) floatingPill.endSession(pillGeneration)
+        pillTelemetry = null
         telemetryPollJob?.cancel()
         telemetryPollJob = null
         lastNotificationSyncKey = null

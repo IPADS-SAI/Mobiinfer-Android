@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Qwen4-35B-A3B 自研 H-Quant 五档模型描述 -->
-    <string name="model_desc_qwen4_iq2_nl_g16">自研 NPU 优化 H-Quant 2-bit 量化 + 自研 DFlashSpine 投机解码 + 视觉，最快最省内存。</string>
-    <string name="model_desc_qwen4_mix23">自研 NPU 优化 H-Quant 2/3-bit 混合量化（28 层 HQ2 + 12 层 HQ3）+ 自研 DFlashSpine 投机解码 + 视觉。</string>
-    <string name="model_desc_qwen4_iq3_nl_g16">自研 NPU 优化 H-Quant 3-bit 量化 + 自研 DFlashSpine 投机解码 + 视觉，FP16 级精度。</string>
-    <string name="model_desc_qwen4_iq4_nl">自研 NPU 优化 H-Quant 4-bit 量化 + 自研 DFlashSpine 投机解码 + 视觉，推荐 16 GB+ 内存。</string>
-    <string name="model_desc_qwen4_iq5_nl_g16">自研 NPU 优化 H-Quant 5-bit 量化 + 自研 DFlashSpine 投机解码 + 视觉，满血智力首选。</string>
+    <string name="model_desc_qwen4_iq2_nl_g16">35B-A3B · HQ2 · DFlashSpine · 视觉</string>
+    <string name="model_desc_qwen4_mix23">35B-A3B · Mix23 · DFlashSpine · 视觉</string>
+    <string name="model_desc_qwen4_iq3_nl_g16">35B-A3B · HQ3 · DFlashSpine · 视觉</string>
+    <string name="model_desc_qwen4_iq4_nl">35B-A3B · HQ4 · DFlashSpine · 视觉</string>
+    <string name="model_desc_qwen4_iq5_nl_g16">35B-A3B · HQ5 · DFlashSpine · 视觉</string>
 
     <!-- 纯 NPU 量化档位标签 -->
     <string name="model_tier_iq2_pure_npu">HQ2 极速</string>
@@ -22,8 +22,8 @@
     <string name="model_tier_q4k_retired">Q4_K 已弃用</string>
 
     <!-- 已弃用的旧版 K-Quant Qwen4 档位（保留本地兼容运行与删除） -->
-    <string name="model_desc_qwen4_q2k_retired">已弃用（已由纯 NPU HQ2 / Mix23 替代）：已下载的本地权重可继续运行，或点击删除释放约 25.5 GB 空间。</string>
-    <string name="model_desc_qwen4_q3k_retired">已弃用（已由纯 NPU HQ3 替代）：已下载的本地权重可继续运行，或点击删除释放约 28.9 GB 空间。</string>
-    <string name="model_desc_qwen4_q40_retired">已弃用（已由纯 NPU HQ4 替代）：已下载的本地权重可继续运行，或点击删除释放约 33.2 GB 空间。</string>
-    <string name="model_desc_qwen4_gsq_rco_q3k_retired">已弃用（已由纯 NPU HQ4 / HQ5 替代）：已下载的本地权重可继续运行，或点击删除释放约 29.0 GB 空间。</string>
+    <string name="model_desc_qwen4_q2k_retired">35B-A3B · Q2_K · 已弃用 · 25.5 GB</string>
+    <string name="model_desc_qwen4_q3k_retired">35B-A3B · Q3_K · 已弃用 · 28.9 GB</string>
+    <string name="model_desc_qwen4_q40_retired">35B-A3B · Q4_0 · 已弃用 · 33.2 GB</string>
+    <string name="model_desc_qwen4_gsq_rco_q3k_retired">35B-A3B · GSQ-RCO · 已弃用 · 29.0 GB</string>
 </resources>

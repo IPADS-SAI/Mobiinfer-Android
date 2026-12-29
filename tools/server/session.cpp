@@ -139,8 +139,7 @@ bool SessionManager::request_stop(const std::string & session_id) {
         // A shared_ptr preserves lifetime, but the same context can later
         // back a different session. Publish cancellation with the id check.
         active_->state = SessionState::CLOSING;
-        active_->octx->session_stop_event.store(true);
-        active_->octx->break_event.store(true);
+        omni_request_stop(active_->octx.get());
     }
     request_transport_close(session_id);
     return true;

@@ -663,6 +663,9 @@ void server_context_impl::process_single_task(server_task && task) {
                                 mparams.image_max_tokens = deferred_mmproj.image_max_tokens > 0
                                     ? deferred_mmproj.image_max_tokens
                                     : params_base.image_max_tokens;
+                                mparams.image_max_slice_nums = deferred_mmproj.image_max_slice_nums != 0
+                                    ? deferred_mmproj.image_max_slice_nums
+                                    : params_base.image_max_slice_nums;
                                 mparams.media_marker     = get_media_marker();
 
                                 const auto retry_until = (mparams.use_gpu && deferred_mmproj.retry_timeout_ms > 0)
@@ -800,22 +803,32 @@ void server_context_impl::process_single_task(server_task && task) {
 
                 const int next_min = task.image_token_limits.min_tokens;
                 const int next_max = task.image_token_limits.max_tokens;
+                const int next_slice = task.image_token_limits.max_slice_nums;
                 params_base.image_min_tokens = next_min;
                 params_base.image_max_tokens = next_max;
+                if (next_slice != 0) {
+                    params_base.image_max_slice_nums = next_slice;
+                }
                 if (deferred_mmproj_configured.load(std::memory_order_acquire)) {
                     deferred_mmproj.image_min_tokens = next_min;
                     deferred_mmproj.image_max_tokens = next_max;
+                    if (next_slice != 0) {
+                        deferred_mmproj.image_max_slice_nums = next_slice;
+                    }
                 }
                 bool applied_live = false;
                 if (mctx != nullptr) {
                     mtmd_set_image_token_limits(mctx, next_min, next_max);
+                    if (next_slice != 0) {
+                        mtmd_set_image_max_slice_nums(mctx, next_slice);
+                    }
                     if (prompt_cache) {
                         prompt_cache->states.clear();
                     }
                     applied_live = true;
                 }
-                SRV_INF("updated image token limits: min=%d max=%d (live_mctx=%d)\n",
-                        next_min, next_max, applied_live ? 1 : 0);
+                SRV_INF("updated image token limits: min=%d max=%d slice=%d (live_mctx=%d)\n",
+                        next_min, next_max, params_base.image_max_slice_nums, applied_live ? 1 : 0);
 
                 auto res = std::make_unique<server_task_result_set_image_token_limits>();
                 res->id           = task.id;

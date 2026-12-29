@@ -599,6 +599,16 @@
             android:background="@drawable/bg_input_bar"
             android:padding="4dp">
 
+            <ImageButton
+                android:id="@+id/btn_voice_mode_toggle"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/omni_wechat_switch_voice"
+                android:src="@drawable/ic_mic"
+                android:visibility="gone"
+                app:tint="?attr/colorOnSurfaceVariant" />
+
             <com.google.android.material.textfield.TextInputEditText
                 android:id="@+id/et_input"
                 android:layout_width="0dp"
@@ -613,6 +623,24 @@
                 android:paddingVertical="12dp"
                 android:textSize="15sp"
                 android:enabled="false" />
+
+            <TextView
+                android:id="@+id/btn_hold_to_talk"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:accessibilityLiveRegion="polite"
+                android:background="?attr/selectableItemBackground"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:minHeight="48dp"
+                android:paddingHorizontal="8dp"
+                android:text="@string/omni_wechat_hold"
+                android:textAppearance="?attr/textAppearanceBodyLarge"
+                android:textColor="?attr/colorOnSurface"
+                android:textStyle="bold"
+                android:visibility="gone" />
 
             <ImageButton
                 android:id="@+id/btn_document"
@@ -629,12 +657,57 @@
                 android:id="@+id/btn_image"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
-                android:layout_marginEnd="4dp"
+                android:layout_marginEnd="2dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:src="@drawable/ic_image"
                 android:contentDescription="@string/add_image"
                 android:enabled="false"
                 app:tint="?attr/colorOnSurfaceVariant" />
+
+            <ImageButton
+                android:id="@+id/btn_camera"
+                android:layout_width="44dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/live_camera_title"
+                android:enabled="false"
+                android:src="@drawable/ic_camera"
+                android:visibility="gone"
+                app:tint="?attr/colorOnSurfaceVariant" />
+
+            <ImageButton
+                android:id="@+id/btn_omni_voice"
+                android:layout_width="44dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/omni_voice_title"
+                android:tooltipText="@string/omni_voice_title"
+                android:enabled="false"
+                android:src="@drawable/ic_mic"
+                android:visibility="gone"
+                app:tint="?attr/colorOnSurfaceVariant" />
+
+            <ImageButton
+                android:id="@+id/btn_video_call"
+                android:layout_width="44dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/omni_video_call_entry"
+                android:tooltipText="@string/omni_video_call_entry"
+                android:enabled="false"
+                android:src="@drawable/ic_videocam"
+                android:visibility="gone"
+                app:tint="?attr/colorPrimary" />
+
+            <ImageButton
+                android:id="@+id/btn_omni_video_call"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/omni_wechat_call"
+                android:src="@drawable/ic_videocam"
+                android:visibility="gone"
+                app:tint="?attr/colorPrimary" />
 
             <ImageButton
                 android:id="@+id/btn_send"

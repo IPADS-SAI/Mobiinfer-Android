@@ -273,6 +273,16 @@
             app:iconTint="?attr/colorPrimary" />
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_organize_call_recap"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minWidth="0dp"
+            android:text="@string/omni_meeting_minutes_organize"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_copy_code"
             android:layout_weight="1"
             style="@style/Widget.Material3.Button.TextButton"

@@ -193,12 +193,7 @@ internal object ChatStreamErrorFormatter {
             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             return
         }
-        val reason = AppErrorFormatter.formatThrowable(
-            context = context,
-            throwable = error,
-            fallbackRes = R.string.error_model_load_generic,
-            includeDetail = false,
-        )
+        val reason = formatFailureDetail(context, error, R.string.error_model_load_generic)
         val detail = context.getString(R.string.toast_model_load_failed, reason)
         if (error is LlamaEngine.HtpLoadException) {
             AlertDialog.Builder(context)
@@ -208,6 +203,47 @@ internal object ChatStreamErrorFormatter {
                 .show()
         } else {
             Toast.makeText(context, detail, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun formatFailureDetail(context: Context, error: Throwable, @StringRes fallbackRes: Int): String {
+        if (error is ModelActivationException && !error.message.isNullOrBlank()) {
+            return error.message.orEmpty()
+        }
+        if (error is DualStackBusyException) {
+            return context.getString(
+                if (ImageLocalApiController.isBusy) R.string.image_api_busy_interactive_conflict
+                else R.string.chat_image_busy_conflict,
+            )
+        }
+        if (error is OmniVoiceSession.OmniInitException && error.underBorrowHeadroom) {
+            return context.getString(R.string.error_inference_ram_available, error.availableMiB)
+        }
+        val causes = generateSequence(error) { it.cause }.take(8).toList()
+        val detail = causes.joinToString(" ") { it.message.orEmpty() }.lowercase()
+        val res = when {
+            causes.any { it is LlamaEngine.HtpLoadException } ||
+                "htp0" in detail || "htp error" in detail || "fastrpc" in detail || "hexagon" in detail ->
+                R.string.error_inference_htp
+            causes.any { it is LinkageError } -> R.string.error_native_lib_incompatible
+            causes.any { it is OutOfMemoryError } ||
+                "out of memory" in detail || "enomem" in detail ||
+                "insufficient ram" in detail || "insufficient memory" in detail ||
+                "cannot allocate memory" in detail || "failed to allocate" in detail ->
+                R.string.error_inference_ram
+            causes.any { it is java.io.FileNotFoundException } ||
+                "no such file" in detail || "file not found" in detail ||
+                "model files are missing" in detail || "missing model file" in detail ->
+                R.string.error_inference_missing_file
+            "stop the local api" in detail -> R.string.omni_vc_connect_local_api
+            "microphone recording" in detail || causes.any { it is SecurityException } ->
+                R.string.omni_vc_connect_mic
+            else -> null
+        }
+        return if (res != null) context.getString(res) else {
+            // Structured native errors already carry a stable load stage and error code.
+            // Map unstructured diagnostics above to avoid displaying paths or request data.
+            AppErrorFormatter.formatThrowable(context, error, fallbackRes)
         }
     }
 

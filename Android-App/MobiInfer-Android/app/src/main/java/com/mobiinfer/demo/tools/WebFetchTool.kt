@@ -133,6 +133,7 @@ class WebFetchTool(
                 request = parsedRequest,
                 remainingBudgetMs = context.remainingBudgetMs,
                 nonce = context.turnNonce,
+                allowedUserPastedHosts = context.allowedUserPastedHosts,
             )
         ) {
             is FetchOutcome.Success -> ToolExecutionResult(
@@ -163,6 +164,7 @@ class WebFetchTool(
         request: WebFetchRequest,
         remainingBudgetMs: Long? = null,
         nonce: String = nonceProvider(),
+        allowedUserPastedHosts: Set<String>? = null,
     ): FetchOutcome {
         if (remainingBudgetMs != null && remainingBudgetMs <= 0L) {
             return FetchOutcome.Failure(
@@ -184,7 +186,14 @@ class WebFetchTool(
             }
             val httpResult = httpClient.getSuspend(
                 url = request.url,
-                config = baseCfg.copy(totalBudgetMs = effectiveBudget),
+                config = baseCfg.copy(
+                    totalBudgetMs = effectiveBudget,
+                    ssrfPolicy = baseCfg.ssrfPolicy.copy(
+                        allowedRequestHosts = allowedUserPastedHosts?.let { incoming ->
+                            baseCfg.ssrfPolicy.allowedRequestHosts?.intersect(incoming) ?: incoming.toSet()
+                        } ?: baseCfg.ssrfPolicy.allowedRequestHosts,
+                    ),
+                ),
                 dispatcher = ioDispatcher,
             )
             when (httpResult) {

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <vector>
 #include <memory>
+#include <mutex>
 
 struct vision_ctx;
 
@@ -72,9 +73,11 @@ struct vision_image_f32_batch {
 };
 
 struct vision_context_params {
-    bool use_gpu;
-    enum ggml_log_level verbosity;
-    const char * coreml_model_path; // path to CoreML model (.mlmodelc) for ANE acceleration
+    bool use_gpu = true;
+    enum ggml_log_level verbosity = GGML_LOG_LEVEL_INFO;
+    const char * coreml_model_path = nullptr; // path to CoreML model (.mlmodelc) for ANE acceleration
+    bool allow_htp_shared = false;            // opt-in shared HTP* backend when serialized via compute_mtx
+    std::mutex * compute_mtx = nullptr;       // shared mutex serializing HTP* compute against LLM
 };
 
 
@@ -97,8 +100,11 @@ struct vision_image_f32_batch * vision_image_f32_batch_init(void);
 bool vision_image_load_from_bytes(const unsigned char * bytes, size_t bytes_length, struct vision_image_u8 * img);
 
 // vision query
-int vision_n_output_tokens(const struct vision_ctx * ctx);
-int vision_n_mmproj_embd(const struct vision_ctx * ctx);
+int  vision_n_output_tokens(const struct vision_ctx * ctx);
+int  vision_n_output_tokens_for_image(const struct vision_ctx * ctx, const struct vision_image_f32 * img);
+void vision_image_grid_dims(const struct vision_ctx * ctx, const struct vision_image_f32 * img, int * out_grid_h, int * out_grid_w);
+int  vision_get_scale_factor(const struct vision_ctx * ctx);
+int  vision_n_mmproj_embd(const struct vision_ctx * ctx);
 
 // vision preprocess
 bool vision_image_preprocess(struct vision_ctx * ctx, const struct vision_image_u8 * img, struct vision_image_f32_batch * res_imgs );
@@ -111,6 +117,10 @@ bool vision_image_batch_encode(struct vision_ctx * ctx, int n_threads, const str
 // 默认关闭；只有大图/高清高刷等 slice 数较多的场景才建议开启
 void vision_set_batch_encode(struct vision_ctx * ctx, bool enable);
 bool vision_get_batch_encode(const struct vision_ctx * ctx);
+
+// Bind or update the optional compute mutex serializing shared accelerator (e.g. HTP0) execution
+void vision_set_compute_mutex(struct vision_ctx * ctx, std::mutex * mtx);
+const char * vision_backend_name(const struct vision_ctx * ctx);
 
 // CoreML / ANE support
 void vision_set_coreml_model_path(struct vision_ctx * ctx, const char * coreml_model_path);

@@ -230,11 +230,11 @@ cat > "$TMP/stubs/HAP_perf.h" << 'EOF'
 #pragma once
 EOF
 
-# Extract exact production functions from ssm-conv.c and unary-ops.c
-python3 - "$HEX_DIR/htp/ssm-conv.c" "$HEX_DIR/htp/unary-ops.c" "$TMP/stubs/xqf_kernels_extracted.h" << 'PY'
+# Extract the production SSM functions and include the production FWHT header.
+python3 - "$HEX_DIR/htp/ssm-conv.c" "$TMP/stubs/xqf_kernels_extracted.h" << 'PY'
 import sys
 
-ssm_path, unary_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+ssm_path, out_path = sys.argv[1:]
 
 def extract_fn(path, needle):
     lines = open(path, "r", encoding="utf-8").readlines()
@@ -259,15 +259,9 @@ def extract_fn(path, needle):
     raise SystemExit(f"ERROR: unmatched braces for {needle} in {path}")
 
 with open(out_path, "w", encoding="utf-8") as f:
-    f.write("#pragma once\n")
+    f.write('#pragma once\n#include "hvx-hadamard.h"\n')
     f.write(extract_fn(ssm_path, "hvx_ssm_conv_direct_snap_conv4("))
     f.write(extract_fn(ssm_path, "hvx_ssm_conv_decode_4("))
-    f.write(extract_fn(unary_path, "hvx_fwht_stage_pair("))
-    f.write(extract_fn(unary_path, "hvx_fwht32_pair("))
-    f.write(extract_fn(unary_path, "hvx_fwht_store32("))
-    f.write(extract_fn(unary_path, "hvx_fwht_store64("))
-    f.write(extract_fn(unary_path, "hvx_fwht_tail_f32("))
-    f.write(extract_fn(unary_path, "hvx_fwht_row_f32("))
 PY
 
 for ARCH in $ARCHS; do

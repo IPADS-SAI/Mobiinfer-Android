@@ -62,6 +62,7 @@ sealed class ChatMessage {
         // Only a successful terminal event can prove a reply is complete.
         // Legacy rows and streaming checkpoints still support normal reading and copying.
         val replyComplete: Boolean = false,
+        val callRecap: MeetingMinutesExporter.Session? = null,
     ) : ChatMessage()
 
     /**
@@ -107,7 +108,10 @@ sealed class ChatMessage {
         val isImageMode: Boolean = false,
         // The selected model is MiniMax-H3 video+audio: keep the video entry
         // card distinct from the image-generation card.
-        val isH3Video: Boolean = false
+        val isH3Video: Boolean = false,
+        // The selected model supports Full-Duplex Omni video/voice calls:
+        // highlight the 1-tap Live Video Call hero CTA on the home card.
+        val isOmniDuplex: Boolean = false,
     ) : ChatMessage()
 
     /**

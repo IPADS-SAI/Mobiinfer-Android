@@ -421,7 +421,9 @@ internal class ChatModelSessionCoordinator(
         val ctx = activity.applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
         if (!model.checkActivation(activity)) return
-        if (model.isLocal && !LlamaEngine.modelsExist(ctx, model)) {
+        if ((model.isLocal || (!model.hasRemoteSources && !model.hasDirectUrls)) &&
+            !LlamaEngine.modelsExist(ctx, model)
+        ) {
             Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
             return
         }
@@ -434,7 +436,11 @@ internal class ChatModelSessionCoordinator(
             (mmprojFile == null || !mmprojFile.exists())
 
         if (!LlamaEngine.modelsExist(ctx)) {
-            ChatStreamErrorFormatter.showMissingModelDownloadPrompt(activity, ggufMissing, mmprojMissing)
+            if (model.hasRemoteSources || model.hasDirectUrls) {
+                ChatStreamErrorFormatter.showMissingModelDownloadPrompt(activity, ggufMissing, mmprojMissing)
+            } else {
+                Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
+            }
             return
         }
 
@@ -533,7 +539,7 @@ internal class ChatModelSessionCoordinator(
         val pendingDoc = pendingDocument
         val mediaCoordinator = chatMediaCoordinatorIfReady()
         val pendingImage = mediaCoordinator?.pendingImageSubmission
-        val pendingVideo = mediaCoordinator?.pendingVideoUri
+        val pendingVideo = mediaCoordinator?.pendingVideo
         if (pendingText == null && pendingImage == null && pendingVideo == null) return null
         if (isInlineModelLoad) return null
         val selectedForLoad = RuntimeModelCompatibility.resumeModel(
@@ -705,11 +711,7 @@ internal class ChatModelSessionCoordinator(
                         }
                     } else if (pendingVideo != null) {
                         onEnableInput(true)
-                        if (!engine.isVideoUnderstandingSupported) {
-                            Toast.makeText(activity, R.string.video_only_v46, Toast.LENGTH_LONG).show()
-                        } else {
-                            chatMediaCoordinatorProvider().handleSelectedVideo(pendingVideo)
-                        }
+                        chatMediaCoordinatorProvider().prefillVideo(pendingVideo)
                     } else if (pendingText != null) {
                         // sendPrompt checkpoints the accepted turn synchronously on the UI thread.
                         val index = messages.indexOfFirst { it.id == textMessageId }

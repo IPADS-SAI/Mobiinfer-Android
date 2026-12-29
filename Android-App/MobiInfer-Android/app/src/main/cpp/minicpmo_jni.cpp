@@ -1,0 +1,1721 @@
+// JNI bridge for MiniCPM-o 5.5 Omni (vision + audio + LLM + TTS + Token2Wav)
+// wrapping tools/omni/omni.h for com.mobiinfer.demo.OmniEngine.
+//
+// Invariants:
+// - Keeps VoxCPM2 omni_jni.cpp and LlamaEngine llama_jni.cpp completely separate.
+// - Routes all environment/property access through android_env_guard.h and
+//   android_prop_registry.h (never mutates process env directly).
+// - Wraps every JNI entry point in jni_guard::jni_catch_all*.
+// - Uses jni_utf8::new_jstring() (UTF-16 NewString) so 4-byte UTF-8 never aborts CheckJNI.
+// - Runs 3-way heterogeneous offload: 35B LLM + ViT on Hexagon HTP0 (borrowing resident
+//   LlamaEngine MoeRuntime when loaded), APM Whisper + Token2Wav DiT/encoder on Adreno
+//   Vulkan0 (with automatic CPU fallback), and TTS + CausalHiFT vocoder on 4 ARM CPU threads.
+
+#include <jni.h>
+#include <android/log.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+#include <unordered_set>
+
+#include <nlohmann/json.hpp>
+
+#include "android_env_guard.h"
+#include "android_openmp.h"
+#include "android_prop_bridge.h"
+#include "android_prop_registry.h"
+#include "audition.h"
+#include "common.h"
+#include "ggml-backend.h"
+#include "hexagon_arch.h"
+#include "jni_device_probe.h"
+#include "jni_guard.h"
+#include "jni_utf8.h"
+#include "llama_shared_bridge.h"
+#include "moe_config.h"
+#include "moe_pressure_bridge.h"
+#include "moe_probe.h"
+#include "omni.h"
+#include "ram_tier.h"
+#include "token2wav/token2wav.h"
+
+#define TAG "minicpmo_jni"
+#define LOG_I(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOG_W(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+#define LOG_E(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+namespace {
+
+// RAII helper to attach a native worker thread (e.g. T2W thread) to JavaVM.
+class ScopedJniThreadAttach {
+public:
+    explicit ScopedJniThreadAttach(JavaVM * jvm) noexcept : jvm_(jvm) {
+        if (jvm_ == nullptr) {
+            return;
+        }
+        const jint res = jvm_->GetEnv(reinterpret_cast<void **>(&env_), JNI_VERSION_1_6);
+        if (res == JNI_OK) {
+            attached_ = false;
+        } else if (res == JNI_EDETACHED) {
+            if (jvm_->AttachCurrentThread(&env_, nullptr) == JNI_OK) {
+                attached_ = true;
+            } else {
+                env_ = nullptr;
+            }
+        } else {
+            env_ = nullptr;
+        }
+    }
+
+    ~ScopedJniThreadAttach() {
+        if (attached_ && jvm_ != nullptr) {
+            jvm_->DetachCurrentThread();
+        }
+    }
+
+    ScopedJniThreadAttach(const ScopedJniThreadAttach &) = delete;
+    ScopedJniThreadAttach & operator=(const ScopedJniThreadAttach &) = delete;
+
+    JNIEnv * env() const noexcept { return env_; }
+
+private:
+    JavaVM * jvm_      = nullptr;
+    JNIEnv * env_      = nullptr;
+    bool     attached_ = false;
+};
+
+struct MiniCpmOHandle {
+    // Declared first so env_guard outlives ctx/params and restores process env last.
+    mobiinfer::ScopedEnvGuard      env_guard;
+    std::mutex                     mtx;
+    std::unique_ptr<common_params> params;
+    struct omni_context *          ctx = nullptr;
+    bool                           borrowed_from_llama_engine = false;
+    std::string                    work_dir;
+    std::vector<std::string>       temp_files;
+
+    // Dedicated lock + 64-slot ring buffer for nativeDuplexPushUnit (matching native
+    // DuplexPipeline queue capacity) so pushUnit never contends/deadlocks with
+    // nativeDuplexPollResult, overwrites in-flight media, or bounds-leaks disk files.
+    std::mutex                     duplex_stage_mtx;
+    uint32_t                       duplex_ring_idx = 0;
+    std::atomic<int32_t>           duplex_in_flight{0};
+
+    // Dedicated non-blocking lock protecting live spoken-text peek against teardown
+    // (lock order: h->mtx -> h->peek_mtx -> ctx->text_mtx [leaf]).
+    std::mutex                     peek_mtx;
+    struct omni_context *          peek_ctx = nullptr;
+
+    // Callback dispatch fields (read lock-free from T2W worker thread;
+    // engine_global_ref is released only AFTER omni_free joins all workers).
+    JavaVM *              jvm               = nullptr;
+    jobject               engine_global_ref = nullptr;
+    jmethodID             on_audio_chunk_id = nullptr;
+    std::atomic<bool>     deliver_audio_cb{false};
+    std::atomic<bool>     stop_requested{false};
+    std::atomic<int64_t>  last_audio_samples{0};
+
+    std::atomic<int>      unit_counter{0};
+    int                   round_counter = 0;
+
+    ~MiniCpmOHandle() {
+        if (borrowed_from_llama_engine) {
+            mobiinfer::release_shared_llm_from_omni();
+            borrowed_from_llama_engine = false;
+        }
+        if (!work_dir.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(work_dir, error);
+            if (error) {
+                LOG_W("Could not remove Omni session files (%d)", error.value());
+            }
+        }
+    }
+};
+
+static std::string parentDirOf(const std::string & path) {
+    const size_t pos = path.find_last_of("/\\");
+    if (pos == std::string::npos) {
+        return {};
+    }
+    return path.substr(0, pos);
+}
+
+static int64_t readProcMemAvailableMb() {
+    std::ifstream meminfo("/proc/meminfo");
+    std::string key;
+    int64_t val_kb = 0;
+    std::string unit;
+    while (meminfo >> key >> val_kb) {
+        std::getline(meminfo, unit);
+        if (key == "MemAvailable:" && val_kb >= 0) {
+            return val_kb / 1024;
+        }
+    }
+    return -1;
+}
+
+static void appendUniqueDir(std::vector<std::string> & dirs, const std::string & dir) {
+    if (dir.empty()) {
+        return;
+    }
+    std::string norm = dir;
+    while (norm.size() > 1 && (norm.back() == '/' || norm.back() == '\\')) {
+        norm.pop_back();
+    }
+    if (!norm.empty() && std::find(dirs.begin(), dirs.end(), norm) == dirs.end()) {
+        dirs.push_back(std::move(norm));
+    }
+}
+
+static void appendResolvedParentDirs(std::vector<std::string> & dirs, const std::string & file_or_dir, bool is_file) {
+    if (file_or_dir.empty()) {
+        return;
+    }
+    appendUniqueDir(dirs, is_file ? parentDirOf(file_or_dir) : file_or_dir);
+
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(file_or_dir, ec);
+    if (!ec && !canon.empty()) {
+        appendUniqueDir(dirs, is_file ? canon.parent_path().string() : canon.string());
+    }
+
+    // Also resolve symlink hops directly via read_symlink so restricted intermediate
+    // parent directories on Android (e.g. mode 0771) never block target parent discovery.
+    std::filesystem::path cur(file_or_dir);
+    for (int hop = 0; hop < 8; ++hop) {
+        std::error_code sym_ec;
+        if (!std::filesystem::is_symlink(cur, sym_ec) || sym_ec) {
+            break;
+        }
+        const auto target = std::filesystem::read_symlink(cur, sym_ec);
+        if (sym_ec || target.empty()) {
+            break;
+        }
+        cur = target.is_absolute() ? target : (cur.parent_path() / target).lexically_normal();
+        appendUniqueDir(dirs, is_file ? cur.parent_path().string() : cur.string());
+    }
+}
+
+static bool isReadableRegularFile(const std::string & path) {
+    if (path.empty() || ::access(path.c_str(), R_OK) != 0) {
+        return false;
+    }
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+static std::string discoverOmniDraftGguf(const std::string & llm_path, const std::string & model_dir) {
+    std::vector<std::string> search_dirs;
+    appendResolvedParentDirs(search_dirs, llm_path, /*is_file=*/true);
+    if (!model_dir.empty()) {
+        appendResolvedParentDirs(search_dirs, model_dir + "/models", /*is_file=*/false);
+        appendResolvedParentDirs(search_dirs, model_dir, /*is_file=*/false);
+    }
+
+    for (const std::string & dir : search_dirs) {
+        std::vector<std::string> candidates;
+        std::error_code ec;
+        std::filesystem::directory_iterator it(dir, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+            const std::string fname = it->path().filename().string();
+            if (!mobiinfer::is_draft_gguf_filename(fname) ||
+                mobiinfer::classify_draft_spec_kind("", "", fname) != mobiinfer::DraftSpecKind::DSPARK) {
+                continue;
+            }
+            const std::string full = dir + "/" + fname;
+            if (isReadableRegularFile(full)) {
+                candidates.push_back(fname);
+            }
+        }
+        const std::string best = mobiinfer::select_preferred_draft(candidates);
+        if (!best.empty()) {
+            return dir + "/" + best;
+        }
+        // Fallback probe when directory listing is blocked (e.g. execute-only 0711 parent dir)
+        // while direct file read permission is granted.
+        static constexpr const char * kKnownOmniDraftNames[] = {
+            "dspark-MiniCPM-o-5_5-IQ4_NL.gguf",
+            "dspark-MiniCPM-o-5_5-Q4_0.gguf",
+        };
+        for (const char * known : kKnownOmniDraftNames) {
+            const std::string cand = dir + "/" + known;
+            if (isReadableRegularFile(cand)) {
+                return cand;
+            }
+        }
+    }
+    return {};
+}
+
+static bool ensureDirectoryExists(const std::string & path) {
+    if (path.empty()) {
+        return false;
+    }
+    struct stat st {};
+    if (stat(path.c_str(), &st) == 0) {
+        return S_ISDIR(st.st_mode);
+    }
+    if (mkdir(path.c_str(), 0700) == 0) {
+        return true;
+    }
+    return errno == EEXIST;
+}
+
+static bool writePcm16kWav(const std::string & path, const float * samples, int32_t count) {
+    if (path.empty() || samples == nullptr || count <= 0) {
+        return false;
+    }
+    FILE * f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        LOG_E("writePcm16kWav: failed to open %s", path.c_str());
+        return false;
+    }
+
+    constexpr int32_t kSampleRate    = 16000;
+    constexpr int16_t kNumChannels   = 1;
+    constexpr int16_t kBitsPerSample = 16;
+    constexpr int16_t kAudioFormat   = 1;
+    constexpr int32_t kFmtSize       = 16;
+    const int32_t data_size  = count * kNumChannels * (kBitsPerSample / 8);
+    const int32_t chunk_size = 36 + data_size;
+    const int32_t byte_rate  = kSampleRate * kNumChannels * (kBitsPerSample / 8);
+    const int16_t block_align = kNumChannels * (kBitsPerSample / 8);
+
+    bool ok = true;
+    ok = ok && std::fwrite("RIFF", 1, 4, f) == 4;
+    ok = ok && std::fwrite(&chunk_size, 4, 1, f) == 1;
+    ok = ok && std::fwrite("WAVE", 1, 4, f) == 4;
+    ok = ok && std::fwrite("fmt ", 1, 4, f) == 4;
+    ok = ok && std::fwrite(&kFmtSize, 4, 1, f) == 1;
+    ok = ok && std::fwrite(&kAudioFormat, 2, 1, f) == 1;
+    ok = ok && std::fwrite(&kNumChannels, 2, 1, f) == 1;
+    ok = ok && std::fwrite(&kSampleRate, 4, 1, f) == 1;
+    ok = ok && std::fwrite(&byte_rate, 4, 1, f) == 1;
+    ok = ok && std::fwrite(&block_align, 2, 1, f) == 1;
+    ok = ok && std::fwrite(&kBitsPerSample, 2, 1, f) == 1;
+    ok = ok && std::fwrite("data", 1, 4, f) == 4;
+    ok = ok && std::fwrite(&data_size, 4, 1, f) == 1;
+
+    if (ok) {
+        std::vector<int16_t> pcm16(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i) {
+            const float clamped = std::max(-1.0f, std::min(1.0f, samples[i]));
+            pcm16[static_cast<size_t>(i)] = static_cast<int16_t>(clamped * 32767.0f);
+        }
+        ok = std::fwrite(pcm16.data(), sizeof(int16_t), pcm16.size(), f) == pcm16.size();
+    }
+
+    std::fclose(f);
+    if (!ok) {
+        ::unlink(path.c_str());
+    }
+    return ok;
+}
+
+static bool writeBinaryFile(const std::string & path, const jbyte * data, int32_t len) {
+    if (path.empty() || data == nullptr || len <= 0) {
+        return false;
+    }
+    FILE * f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        LOG_E("writeBinaryFile: failed to open %s", path.c_str());
+        return false;
+    }
+    const size_t written = std::fwrite(data, 1, static_cast<size_t>(len), f);
+    std::fclose(f);
+    if (written != static_cast<size_t>(len)) {
+        ::unlink(path.c_str());
+        return false;
+    }
+    return true;
+}
+
+static const char * detectImageExtension(const jbyte * data, int32_t len) noexcept {
+    if (data != nullptr && len >= 4) {
+        const auto b0 = static_cast<uint8_t>(data[0]);
+        const auto b1 = static_cast<uint8_t>(data[1]);
+        const auto b2 = static_cast<uint8_t>(data[2]);
+        const auto b3 = static_cast<uint8_t>(data[3]);
+        if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) {
+            return ".png";
+        }
+    }
+    return ".jpg";
+}
+
+static void cleanupTempFiles(std::vector<std::string> & paths) {
+    for (const auto & p : paths) {
+        if (!p.empty()) {
+            ::unlink(p.c_str());
+        }
+    }
+    paths.clear();
+}
+
+static std::string makeErrorDecodeJson() {
+    nlohmann::json j = {
+        {"ok", false},
+        {"text", ""},
+        {"is_listen", false},
+        {"end_of_turn", true},
+        {"audio_samples", 0},
+    };
+    return j.dump();
+}
+
+static std::string makeEmptyDuplexPollJson(int32_t in_flight = 0) {
+    nlohmann::json j = {
+        {"has_frame", false},
+        {"ok", false},
+        {"user_seq", 0},
+        {"frame_id", -1},
+        {"is_speak", false},
+        {"text", ""},
+        {"n_past", 0},
+        {"ms_encode", 0.0},
+        {"ms_prefill", 0.0},
+        {"ms_decode", 0.0},
+        {"ms_total", 0.0},
+        {"in_flight", std::max<int32_t>(0, in_flight)},
+    };
+    return j.dump();
+}
+
+// Serialize perf snapshots with handle retirement. The snapshot does not take
+// the operation mutex or wait for workers to drain.
+static std::mutex live_handles_mtx;
+static std::unordered_set<jlong> live_handles;
+
+static MiniCpmOHandle * fromHandle(jlong handle) noexcept {
+    return handle != 0 ? reinterpret_cast<MiniCpmOHandle *>(handle) : nullptr;
+}
+
+static void bindAudioCallback(MiniCpmOHandle * raw_handle) {
+    if (raw_handle == nullptr || raw_handle->ctx == nullptr) {
+        return;
+    }
+    omni_set_audio_output_cb(
+        raw_handle->ctx,
+        [raw_handle](const float * samples, int n_samples, int sample_rate, bool is_final) {
+            if (raw_handle == nullptr || samples == nullptr || n_samples <= 0) {
+                return;
+            }
+            raw_handle->last_audio_samples.fetch_add(n_samples, std::memory_order_relaxed);
+            if (raw_handle->stop_requested.load(std::memory_order_acquire) ||
+                !raw_handle->deliver_audio_cb.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (raw_handle->jvm == nullptr ||
+                raw_handle->engine_global_ref == nullptr ||
+                raw_handle->on_audio_chunk_id == nullptr) {
+                return;
+            }
+            ScopedJniThreadAttach attach(raw_handle->jvm);
+            JNIEnv * cb_env = attach.env();
+            if (cb_env == nullptr) {
+                return;
+            }
+            jfloatArray jarr = cb_env->NewFloatArray(static_cast<jsize>(n_samples));
+            if (jarr == nullptr) {
+                if (cb_env->ExceptionCheck()) {
+                    cb_env->ExceptionClear();
+                }
+                return;
+            }
+            cb_env->SetFloatArrayRegion(jarr, 0, static_cast<jsize>(n_samples), samples);
+            cb_env->CallVoidMethod(
+                raw_handle->engine_global_ref,
+                raw_handle->on_audio_chunk_id,
+                jarr,
+                static_cast<jint>(sample_rate),
+                is_final ? JNI_TRUE : JNI_FALSE);
+            if (cb_env->ExceptionCheck()) {
+                cb_env->ExceptionClear();
+            }
+            cb_env->DeleteLocalRef(jarr);
+        });
+}
+
+// Drains and joins both simplex (llm_thread) and full-duplex (DuplexPipeline
+// encoder + LLM) worker threads plus TTS/Token2Wav workers via omni_prepare_for_reuse,
+// clears KV/GDN/TTS/audio/Token2Wav state, unlinks staged media files, and re-binds
+// the JNI audio callback so the context is ready for a fresh stream_prefill(index=0).
+static void resetSessionForReuse(MiniCpmOHandle * h) {
+    if (h == nullptr || h->ctx == nullptr) {
+        return;
+    }
+    h->deliver_audio_cb.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> plock(h->peek_mtx);
+        h->peek_ctx = nullptr;
+    }
+    if (h->ctx->duplex_session != nullptr) {
+        stop_speek(h->ctx);
+        omni_duplex_session_end(h->ctx);
+    }
+    h->duplex_in_flight.store(0, std::memory_order_release);
+    omni_prepare_for_reuse(h->ctx);
+    h->ctx->duplex_perf.reset();
+    bindAudioCallback(h);
+
+    h->ctx->session_stop_event.store(false);
+    if (h->stop_requested.load(std::memory_order_acquire)) {
+        h->ctx->session_stop_event.store(true);
+    }
+    h->ctx->break_event.store(false);
+    h->ctx->current_turn_ended = false;
+    h->ctx->llm_generation_done = false;
+    h->ctx->set_speech_done(true);
+    h->ctx->simplex_round_idx = 0;
+    h->ctx->wav_turn_base = 0;
+    h->ctx->round_start_positions.clear();
+    h->ctx->force_listen_used = 0;
+
+    if (h->ctx->ctx_llama) {
+        llama_memory_t mem = llama_get_memory(h->ctx->ctx_llama);
+        if (mem) {
+            llama_memory_clear(mem, /*data=*/true);
+        }
+    }
+    if (h->ctx->ctx_tts_llama) {
+        llama_memory_t tmem = llama_get_memory(h->ctx->ctx_tts_llama);
+        if (tmem) {
+            llama_memory_clear(tmem, /*data=*/true);
+        }
+    }
+    if (h->ctx->ctx_audio) {
+        audition_whisper_clear_kv_cache(h->ctx->ctx_audio);
+        audition_reset_streaming_mel_state(h->ctx->ctx_audio);
+    }
+
+    h->ctx->clear_tts_history();
+    h->ctx->tts_token_buffer.clear();
+    h->ctx->tts_n_past_accumulated = 0;
+    h->ctx->tts_condition_saved = false;
+    h->ctx->tts_condition_embeddings.clear();
+    h->ctx->tts_condition_length = 0;
+    h->ctx->tts_condition_n_embd = 0;
+    if (h->ctx->token2wav_initialized && h->ctx->token2wav_session) {
+        h->ctx->token2wav_session->reset();
+        h->ctx->token2wav_buffer = {4218, 4218, 4218};
+        h->ctx->token2wav_wav_idx = 0;
+    }
+
+    h->ctx->n_past = 0;
+    h->ctx->n_keep = 0;
+    h->ctx->canvas_pos = {0, 0};
+    h->ctx->system_state_snapshot.clear();
+    h->ctx->system_snapshot_n_past = 0;
+    h->ctx->system_snapshot_canvas_pos = {0, 0};
+    sliding_window_reset(h->ctx);
+    h->ctx->system_prompt_initialized = false;
+
+    {
+        std::lock_guard<std::mutex> tlock(h->ctx->text_mtx);
+        h->ctx->text_queue.clear();
+        h->ctx->text_done_flag = false;
+        h->ctx->text_streaming = false;
+        h->ctx->live_duplex_spoken_text.clear();
+        h->ctx->live_duplex_is_speaking = false;
+        h->ctx->live_duplex_reset_on_next_speak = false;
+    }
+
+    h->unit_counter.store(0, std::memory_order_relaxed);
+    h->round_counter = 0;
+    h->last_audio_samples.store(0, std::memory_order_relaxed);
+    cleanupTempFiles(h->temp_files);
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeInit(
+    JNIEnv * env, jobject thiz,
+    jstring modelDir, jstring llmPath, jstring visionPath,
+    jstring audioPath, jstring ttsPath, jstring expertsDir,
+    jboolean useTts, jboolean duplexMode, jint nCtx, jint nThreads, jstring cacheDir) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jlong {
+            const std::string model_dir   = jni_guard::jstring_to_std_string(env, modelDir);
+            const std::string llm_path    = jni_guard::jstring_to_std_string(env, llmPath);
+            const std::string vision_path = jni_guard::jstring_to_std_string(env, visionPath);
+            const std::string audio_path  = jni_guard::jstring_to_std_string(env, audioPath);
+            const std::string tts_path    = jni_guard::jstring_to_std_string(env, ttsPath);
+            const std::string experts_dir = jni_guard::jstring_to_std_string(env, expertsDir);
+            const std::string cache_dir   = jni_guard::jstring_to_std_string(env, cacheDir);
+            const bool enable_tts         = (useTts == JNI_TRUE) && !tts_path.empty();
+            const bool is_duplex          = (duplexMode == JNI_TRUE);
+
+            if (llm_path.empty()) {
+                LOG_E("nativeInit: llmPath is empty");
+                return 0L;
+            }
+            if (audio_path.empty()) {
+                LOG_E("nativeInit: audioPath is empty");
+                return 0L;
+            }
+
+            // Initialize KMP_BLOCKTIME via android_env_guard/android_openmp helpers.
+            if (!mobiinfer::android_env_is_set("KMP_BLOCKTIME")) {
+                const auto kmp_pol = mobiinfer::android_apply_kmp_blocktime_init_value(
+                    mobiinfer::read_android_kmp_blocktime_prop());
+                if (auto set_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(
+                        dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
+                    set_bt(kmp_pol.blocktime_ms);
+                }
+            }
+
+            auto handle = std::make_unique<MiniCpmOHandle>();
+            handle->params = std::make_unique<common_params>();
+
+            common_init();
+
+            common_params & p = *handle->params;
+            p.model.path    = llm_path;
+            p.vpm_model     = vision_path;
+            p.apm_model     = audio_path;
+            p.tts_model     = enable_tts ? tts_path : "";
+            p.n_ctx         = (nCtx > 0) ? static_cast<int32_t>(nCtx) : 8192;
+            p.n_gpu_layers  = 99;
+            constexpr bool audio_use_gpu = true;
+            const int32_t resolved_threads = (nThreads > 0) ? static_cast<int32_t>(nThreads) : 4;
+            const uint32_t cpu_poll        = mobiinfer::read_android_cpu_poll_clamped();
+            p.cpuparams.n_threads          = resolved_threads;
+            p.cpuparams_batch.n_threads    = resolved_threads;
+            p.cpuparams.poll               = cpu_poll;
+            p.cpuparams_batch.poll         = cpu_poll;
+#ifdef __ANDROID__
+            mobiinfer::apply_non_prime_cpumask(p.cpuparams);
+            mobiinfer::apply_non_prime_cpumask(p.cpuparams_batch);
+#endif
+
+            constexpr int32_t kVideoSoftShrinkMb = 1500;
+            constexpr int32_t kVideoSoftGrowHighMb = 1850;
+            constexpr int32_t kVideoEmergencyFloorMb = 800;
+            constexpr int32_t kVideoBorrowHeadroomMb = 2600;
+            constexpr int32_t kDsparkHeadroomMb = 320;
+            constexpr int32_t kStandaloneVideoDraftMax = 2;
+            const bool is_video = !vision_path.empty();
+            const std::string resolved_draft_path = discoverOmniDraftGguf(llm_path, model_dir);
+
+            // Zero-reload fastpath: borrow LlamaEngine's already-resident 35B MoE model + context
+            // when loaded on the same GGUF path, skipping all LLAMA_MOE_* env mutations because
+            // the resident MoeRuntime already owns HTP0 LES.
+            mobiinfer::BorrowedLlmHandles borrowed{};
+            const int32_t base_headroom_mb = is_video ? kVideoBorrowHeadroomMb : 1450;
+            const int32_t headroom_mb = base_headroom_mb +
+                (resolved_draft_path.empty() ? 0 : kDsparkHeadroomMb);
+            const int64_t before_borrow_mb = is_video ? readProcMemAvailableMb() : -1;
+            const bool has_borrowed = mobiinfer::try_acquire_shared_llm_for_omni(
+                llm_path, borrowed, headroom_mb);
+            if (has_borrowed) {
+                handle->borrowed_from_llama_engine = true;
+                p.n_ctx    = borrowed.n_ctx;
+                p.n_batch  = borrowed.n_batch;
+                p.n_ubatch = borrowed.n_ubatch;
+                LOG_I("nativeInit: borrowed resident LLM from LlamaEngine (n_ctx=%d n_batch=%d n_ubatch=%d headroom_mb=%d)",
+                      p.n_ctx, p.n_batch, p.n_ubatch, headroom_mb);
+            }
+
+            // Read live /proc/meminfo MemAvailable after pre-borrow reclamation so both standalone
+            // LES sizing and auto-DSpark speculative draft admission share a consistent RAM view.
+            const int64_t avail_mb = readProcMemAvailableMb();
+            if (is_video && has_borrowed) {
+                LOG_I("nativeInit: video borrow MemAvailable before=%lld MiB after=%lld MiB target=%d MiB",
+                      static_cast<long long>(before_borrow_mb), static_cast<long long>(avail_mb), headroom_mb);
+                if (avail_mb < base_headroom_mb) {
+                    LOG_E("nativeInit: video borrow requires %d MiB of available memory",
+                          base_headroom_mb);
+                    return 0L;
+                }
+            }
+            bool enable_dspark = !resolved_draft_path.empty() &&
+                (has_borrowed
+                    ? ((!is_video && avail_mb < 0) || avail_mb >= base_headroom_mb + kDsparkHeadroomMb)
+                    : (avail_mb < 0 || avail_mb >= 5200));
+            if (!resolved_draft_path.empty() && has_borrowed && !enable_dspark) {
+                LOG_I("nativeInit: skipping DSpark in borrowed mode (avail_mb=%lld < %d required for sidecars + second DSpark)",
+                      static_cast<long long>(avail_mb), base_headroom_mb + kDsparkHeadroomMb);
+            }
+
+            if (!has_borrowed && !experts_dir.empty()) {
+                // Export GGML_HEXAGON_OPPOLL before backend registration, which caches it once.
+                if (!mobiinfer::android_env_is_set("GGML_HEXAGON_OPPOLL") &&
+                    !handle->env_guard.set("GGML_HEXAGON_OPPOLL", "1")) {
+                    LOG_E("nativeInit: failed to set GGML_HEXAGON_OPPOLL");
+                    return 0L;
+                }
+                if (ggml_backend_reg_count() == 0) {
+                    ggml_backend_load_all();
+                }
+                const int requested_htp = mobiinfer::htp_session_count();
+                ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
+                if (htp0 == nullptr) {
+                    LOG_E("nativeInit: Hexagon LES experts requested (%s) but HTP0 is unavailable",
+                          experts_dir.c_str());
+                    return 0L;
+                }
+                ggml_backend_dev_t htp1 =
+                    (requested_htp > 1) ? ggml_backend_dev_by_name("HTP1") : nullptr;
+                const int n_htp = (requested_htp > 1 && htp1 != nullptr) ? requested_htp : 1;
+                // common_model_params_to_llama forwards p.devices.data() as a NULL-terminated list.
+                if (n_htp > 1 && htp1 != nullptr) {
+                    p.devices = {htp0, htp1, nullptr};
+                } else {
+                    p.devices = {htp0, nullptr};
+                }
+                p.moe_experts       = experts_dir;
+                p.moe_slot_bank     = 256;
+                p.n_batch           = 512;
+                p.n_ubatch          = 512;
+                p.cache_ram_mib     = 0;
+                p.n_ctx_checkpoints = 0;
+
+                ggml_type target_kv = GGML_TYPE_Q8_0;
+                const std::string app_kv = mobiinfer::read_app_kv_cache_pref(cache_dir);
+                if (!app_kv.empty() && !mobiinfer::parse_htp_kv_cache_type(app_kv, target_kv)) {
+                    LOG_W("nativeInit: unsupported Hexagon KV preference '%s'; using %s",
+                          app_kv.c_str(), ggml_type_name(target_kv));
+                }
+                if (mobiinfer::android_env_is_one("MOBI_OMNI_KV_TQ4")) {
+                    target_kv = GGML_TYPE_TQ4_0;
+                }
+                if (target_kv == GGML_TYPE_TQ4_0 && !mobiinfer::probe_gguf_supports_tq4_kv(llm_path)) {
+                    LOG_W("nativeInit: TQ4_0 KV cache requires head_dim %% 128 == 0; falling back to Q8_0");
+                    target_kv = GGML_TYPE_Q8_0;
+                }
+                p.cache_type_k = target_kv;
+                p.cache_type_v = target_kv;
+                // Compare equal-length cache payloads, including quantization scales.
+                constexpr int64_t kKvComparisonElements = 128;
+                const size_t kv_bytes = ggml_row_size(target_kv, kKvComparisonElements);
+                const size_t f16_bytes = ggml_row_size(GGML_TYPE_F16, kKvComparisonElements);
+                LOG_I("nativeInit: standalone Hexagon target KV K=%s V=%s n_ctx=%d (%zu bytes saved per 128 elements vs F16)",
+                      ggml_type_name(p.cache_type_k), ggml_type_name(p.cache_type_v), p.n_ctx,
+                      f16_bytes - kv_bytes);
+
+                auto set_moe_env = [&](const char * name, const auto & value) {
+                    if (!handle->env_guard.set(name, value)) {
+                        LOG_E("nativeInit: failed to set %s", name);
+                        return false;
+                    }
+                    return true;
+                };
+                if (!set_moe_env("GGML_HEXAGON_MOE_HMX_PIPELINE", "1") ||
+                    !set_moe_env("LLAMA_MOE_HTP_PACKED_DIR", experts_dir) ||
+                    !set_moe_env("LLAMA_MOE_IO_POOL", "1") ||
+                    !set_moe_env("LLAMA_MOE_IO_THREADS", "8") ||
+                    !set_moe_env("LLAMA_MOE_DYNAMIC_WINDOW", "1") ||
+                    !set_moe_env("LLAMA_MOE_OWNERSHIP_GROUP", "1") ||
+                    !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", "8") ||
+                    !set_moe_env("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1") ||
+                    !set_moe_env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", "8") ||
+                    !set_moe_env("LLAMA_MOE_LOOKAHEAD_HORIZON", "2") ||
+                    !set_moe_env("LLAMA_MOE_PREFETCH_MAX_ROWS", "8") ||
+                    !set_moe_env("LLAMA_MOE_PREFETCH_QUEUE", "4") ||
+                    !set_moe_env("LLAMA_MOE_EXPERT_READY", "1") ||
+                    !set_moe_env("LLAMA_MOE_PREFETCH_REFRESH", "1") ||
+                    !set_moe_env("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "1") ||
+                    !set_moe_env("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "0") ||
+                    !set_moe_env("LLAMA_MOE_IO_SUBEXPERT_SPLIT", "2") ||
+                    !set_moe_env("LLAMA_MOE_IO_CHUNK_STEAL", "2") ||
+                    !set_moe_env("LLAMA_MOE_PREFILL_SORT_READS", "1") ||
+                    (!mobiinfer::android_env_is_set("LLAMA_MOE_PREFILL_PREFETCH") &&
+                     !set_moe_env("LLAMA_MOE_PREFILL_PREFETCH", "1")) ||
+                    !set_moe_env("MB_MEDIA_EMBD_BATCH", "1")) {
+                    return 0L;
+                }
+                if (!mobiinfer::android_env_is_set("LLAMA_MOE_PF_PROBATION") &&
+                    !set_moe_env("LLAMA_MOE_PF_PROBATION", "1")) {
+                    return 0L;
+                }
+
+                // The monolithic rpcmem fallback is unsafe on SM8975. Check the
+                // platform independently of the DMA64 probe, which can be disabled.
+                const ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(htp0);
+                using has_dma64_fn = bool (*)(ggml_backend_reg_t);
+                auto has_dma64 = reg
+                    ? reinterpret_cast<has_dma64_fn>(
+                          ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_has_dma64"))
+                    : nullptr;
+                if (has_dma64 == nullptr && reg != nullptr) {
+                    has_dma64 = reinterpret_cast<has_dma64_fn>(
+                        dlsym(RTLD_DEFAULT, "ggml_backend_hexagon_has_dma64"));
+                }
+                const bool dma64 = (has_dma64 != nullptr) && (reg != nullptr) && has_dma64(reg);
+                const bool can_page = dma64 && n_htp == 1;
+                const auto soc_arch = mobiinfer::hexagon_htp_arch_from_soc(
+                    mobiinfer::android_prop_get("ro.soc.model"));
+                if (!can_page && (soc_arch == mobiinfer::HexagonHtpArch::V85 ||
+                                  soc_arch == mobiinfer::HexagonHtpArch::UNKNOWN)) {
+                    LOG_E("nativeInit: Hexagon LES requires DMA64 and one HTP session on v85 or an unknown SoC");
+                    return 0L;
+                }
+                constexpr const char * decode_window = "LLAMA_MOE_DECODE_WINDOW";
+                constexpr const char * shared_pool = "LLAMA_MOE_SHARED_PF_DEC_POOL";
+                const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
+                const bool has_14gb_ram = (phys_ram > 0 && static_cast<uint64_t>(phys_ram) >= mobiinfer::kRamTier16GbBytes) ||
+                    (phys_ram <= 0 && soc_arch == mobiinfer::HexagonHtpArch::V85);
+
+                // Reserve for the dense LLM, Omni sidecars, and in-call memory headroom.
+                constexpr int64_t kVideoReserveMb = 5400;
+                constexpr int64_t kVideoWideProfileMb = 2340; // 136 chunks at ~17.2 MiB each
+                const int64_t min_safe_avail_mb = is_video ? 5000 : 3200;
+                if ((is_video || avail_mb >= 0) && avail_mb < min_safe_avail_mb) {
+                    LOG_E("nativeInit: MemAvailable=%lld MiB < %lld MiB minimum required for 35B Omni session; aborting init cleanly to prevent Android LMK SIGKILL",
+                          static_cast<long long>(avail_mb), static_cast<long long>(min_safe_avail_mb));
+                    return 0L;
+                }
+                const int64_t reserve_mb = is_video ? kVideoReserveMb : 4200;
+                const int64_t moe_budget_mb = (avail_mb > 0)
+                    ? (avail_mb - reserve_mb)
+                    : (has_14gb_ram ? 3400 : 2200);
+
+                const bool wide_video_profile = is_video && can_page && moe_budget_mb >= kVideoWideProfileMb;
+                if (is_video && !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS",
+                        std::to_string(wide_video_profile ? kStandaloneVideoDraftMax + 1 : 1))) {
+                    return 0L;
+                }
+
+                const int64_t dspark_budget_mb = is_video ? kVideoWideProfileMb + kDsparkHeadroomMb : 2100;
+                if (enable_dspark && (moe_budget_mb < dspark_budget_mb || (is_video && !can_page))) {
+                    LOG_I("nativeInit: skipping DSpark (MoE budget=%lld MiB, required=%lld MiB, paging=%d)",
+                          static_cast<long long>(moe_budget_mb), static_cast<long long>(dspark_budget_mb), can_page);
+                    enable_dspark = false;
+                }
+
+                if (can_page) {
+                    // Explicit video watermarks also set the pager's startup preallocation
+                    // reserve to shrink_low + 150 MiB (1650 MiB).
+                    const bool watermarks_ok = is_video
+                        ? set_moe_env("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", std::to_string(kVideoSoftShrinkMb)) &&
+                          set_moe_env("LLAMA_MOE_CHUNK_GROW_HIGH_MB", std::to_string(kVideoSoftGrowHighMb)) &&
+                          set_moe_env("LLAMA_MOE_CHUNK_GROW_FLOOR_MB", std::to_string(kVideoSoftShrinkMb))
+                        : (mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_SHRINK_LOW_MB") ||
+                           set_moe_env("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", "1400")) &&
+                          (mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_GROW_HIGH_MB") ||
+                           set_moe_env("LLAMA_MOE_CHUNK_GROW_HIGH_MB", "1750"));
+                    if (!watermarks_ok || !set_moe_env("LLAMA_MOE_CHUNK_PAGING", "1") ||
+                        (!mobiinfer::android_env_is_nonempty(shared_pool) && !set_moe_env(shared_pool, "1")) ||
+                        (!mobiinfer::android_env_is_nonempty("LLAMA_MOE_CHUNK_EVICT_WEIGHTS") &&
+                         !set_moe_env("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", mobiinfer::kQwen35ChunkEvictWeights))) {
+                        return 0L;
+                    }
+                    // Virtual width is W + 8 prefetch slots = K8 * CS.
+                    // Three verify rows plus the prefetch reserve need 3 * 8 + 8 = 32
+                    // slots per layer. After 80 base chunks, 136 leaves room for one
+                    // growth chunk on every layer and a second on 16 layers.
+                    const char * win_str           = "16";
+                    const char * cs_str            = "8";
+                    const char * k8_str            = "3";
+                    const char * maps_str          = "112";
+                    const char * pre_str           = "0";
+                    const char * budget_chunks_str = nullptr;
+                    if (is_video) {
+                        budget_chunks_str = "80";
+                        if (wide_video_profile) {
+                            win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
+                            budget_chunks_str = "136";
+                        }
+                    } else if (moe_budget_mb >= 4600) {
+                        win_str = "80"; cs_str = "22"; k8_str = "4"; maps_str = "192"; pre_str = "1";
+                    } else if (moe_budget_mb >= 3400) {
+                        win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
+                    } else if (moe_budget_mb >= 2550) {
+                        win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
+                        budget_chunks_str = "140";
+                    } else if (moe_budget_mb >= 2100) {
+                        win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
+                        budget_chunks_str = "128";
+                    } else if (moe_budget_mb >= 1700) {
+                        win_str = "24"; cs_str = "8";  k8_str = "4"; maps_str = "128"; pre_str = "1";
+                    }
+                    if (!set_moe_env("LLAMA_MOE_CHUNK_PREALLOC", pre_str) ||
+                        !set_moe_env(decode_window, win_str) ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_SLOTS", cs_str) ||
+                        !set_moe_env("LLAMA_MOE_K8_BACKINGS", k8_str) ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_MAX_MAPS", maps_str)) {
+                        return 0L;
+                    }
+                    if (budget_chunks_str != nullptr) {
+                        if (!set_moe_env("LLAMA_MOE_CHUNK_BUDGET_CHUNKS", budget_chunks_str)) {
+                            return 0L;
+                        }
+                    } else {
+                        handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
+                    }
+                    LOG_I("nativeInit: dynamic LES sizing avail_mb=%lld moe_budget_mb=%lld -> W=%s(+8) CS=%s K8=%s budget_chunks=%s prealloc=%s dspark=%d",
+                          static_cast<long long>(avail_mb), static_cast<long long>(moe_budget_mb),
+                          win_str, cs_str, k8_str, budget_chunks_str ? budget_chunks_str : "full(160)",
+                          pre_str, enable_dspark ? 1 : 0);
+                } else {
+                    handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
+                    if (!set_moe_env("LLAMA_MOE_CHUNK_PAGING", "0") ||
+                        !set_moe_env(decode_window, is_video ? "16" : "48")) {
+                        return 0L;
+                    }
+                }
+                LOG_I("nativeInit: Hexagon LES configured (n_htp=%d dma64=%d slot_bank=%d phys_ram_mb=%lld avail_mb=%lld)",
+                      n_htp, dma64 ? 1 : 0, p.moe_slot_bank,
+                      static_cast<long long>(phys_ram / (1024LL * 1024LL)),
+                      static_cast<long long>(avail_mb));
+            }
+
+            if (enable_dspark) {
+                if (!mobiinfer::android_env_is_set("GGML_HEXAGON_OPPOLL") &&
+                    !handle->env_guard.set("GGML_HEXAGON_OPPOLL", "1")) {
+                    LOG_E("nativeInit: failed to set GGML_HEXAGON_OPPOLL for DSpark");
+                    return 0L;
+                }
+                handle->env_guard.set_if_unset("LLAMA_DSPARK_MEDIA_FEATURES", "1");
+                handle->env_guard.set_if_unset("LLAMA_DSPARK_TARGET_POSITIONS", "1");
+
+                std::vector<ggml_backend_dev_t> draft_devices = p.devices;
+                if (draft_devices.empty()) {
+                    if (ggml_backend_reg_count() == 0) {
+                        ggml_backend_load_all();
+                    }
+                    if (ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0")) {
+                        draft_devices = {htp0, nullptr};
+                    }
+                }
+
+                const int32_t draft_max = !has_borrowed && is_video ? kStandaloneVideoDraftMax : 4;
+                if (p.n_ubatch > 0 && p.n_ubatch < draft_max + 1) {
+                    p.n_ubatch = draft_max + 1;
+                    p.n_batch  = std::max<int32_t>(p.n_batch, p.n_ubatch);
+                }
+
+                p.speculative.types                       = {COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK};
+                p.speculative.draft.mparams.path          = resolved_draft_path;
+                p.speculative.draft.n_gpu_layers          = 99;
+                p.speculative.draft.devices               = std::move(draft_devices);
+                p.speculative.draft.cache_type_k          = GGML_TYPE_Q8_0;
+                p.speculative.draft.cache_type_v          = GGML_TYPE_Q8_0;
+                p.speculative.draft.cache_type_k_explicit = true;
+                p.speculative.draft.cache_type_v_explicit = true;
+                p.speculative.draft.n_max                 = draft_max;
+                p.speculative.draft.n_max_explicit        = true;
+                p.speculative.draft.p_min                 = 0.5f;
+                p.speculative.draft.cpuparams             = p.cpuparams;
+                p.speculative.draft.cpuparams_batch       = p.cpuparams_batch;
+                LOG_I("nativeInit: enabled DSpark speculative draft=%s n_max=%d KV=q8_0",
+                      resolved_draft_path.c_str(), draft_max);
+            }
+
+            const int media_type = vision_path.empty() ? 1 : 2;
+            std::string tts_bin_dir;
+            if (!tts_path.empty()) {
+                tts_bin_dir = parentDirOf(tts_path);
+            } else if (!model_dir.empty()) {
+                tts_bin_dir = model_dir + "/tts";
+            }
+
+            const std::string base_dir = !cache_dir.empty() ? cache_dir :
+                (!model_dir.empty() ? model_dir : parentDirOf(llm_path));
+            std::string work_pattern = (base_dir.empty() ? "." : base_dir) + "/omni-session.XXXXXX";
+            if (!mkdtemp(work_pattern.data())) {
+                LOG_E("nativeInit: could not create Omni session directory");
+                return 0L;
+            }
+            handle->work_dir = std::move(work_pattern);
+            const std::string output_dir = handle->work_dir + "/output";
+            if (!ensureDirectoryExists(output_dir)) {
+                LOG_E("nativeInit: could not create Omni output directory");
+                return 0L;
+            }
+
+            LOG_I("nativeInit: llm=%s vision=%s audio=%s tts=%s experts=%s useTts=%d duplex=%d borrowed=%d nCtx=%d nThreads=%d",
+                  llm_path.c_str(), vision_path.c_str(), audio_path.c_str(), tts_path.c_str(),
+                  experts_dir.c_str(), enable_tts ? 1 : 0, is_duplex ? 1 : 0, has_borrowed ? 1 : 0,
+                  p.n_ctx, p.cpuparams.n_threads);
+
+            // 3-way heterogeneous offload:
+            // - 35B LLM + ViT on Hexagon HTP0
+            // - APM Whisper + Token2Wav DiT/encoder on Adreno Vulkan0 (auto-falls back to CPU)
+            // - TTS LLM (tts_gpu_layers = 0) + CausalHiFT vocoder on 4 ARM CPU threads
+            struct omni_context * ctx = omni_init(
+                handle->params.get(),
+                media_type,
+                enable_tts,
+                tts_bin_dir,
+                /*tts_gpu_layers=*/0,
+                /*token2wav_device=*/"vulkan",
+                is_duplex,
+                /*existing_model=*/has_borrowed ? borrowed.model : nullptr,
+                /*existing_ctx=*/has_borrowed ? borrowed.ctx : nullptr,
+                output_dir,
+                audio_use_gpu);
+
+            if (ctx == nullptr) {
+                LOG_E("nativeInit: omni_init returned null");
+                return 0L;
+            }
+
+            // RAII scope guard owning ctx + engine_global_ref until published to Kotlin.
+            // Declared after `handle` so unwind destroys ctx (joining all worker threads)
+            // and deletes engine_global_ref BEFORE ~MiniCpmOHandle() releases the borrowed
+            // LLM lease, removes work_dir, and restores env_guard.
+            struct InitPublishGuard {
+                JNIEnv *              jni_env   = nullptr;
+                MiniCpmOHandle *      owner     = nullptr;
+                struct omni_context * omni_ctx  = nullptr;
+                bool                  committed = false;
+
+                ~InitPublishGuard() {
+                    if (committed) {
+                        return;
+                    }
+                    if (omni_ctx != nullptr) {
+                        omni_clear_audio_output_cb(omni_ctx);
+                        omni_free(omni_ctx);
+                        if (owner != nullptr && owner->ctx == omni_ctx) {
+                            owner->ctx = nullptr;
+                        }
+                    }
+                    if (owner != nullptr && owner->engine_global_ref != nullptr && jni_env != nullptr) {
+                        jni_env->DeleteGlobalRef(owner->engine_global_ref);
+                        owner->engine_global_ref = nullptr;
+                    }
+                }
+            } publish_guard{env, handle.get(), ctx, false};
+
+            if (is_video) {
+                int64_t ready_avail_mb = readProcMemAvailableMb();
+                if (ready_avail_mb >= 0 && ready_avail_mb < kVideoSoftShrinkMb) {
+                    llama_moe_reclaim_growth(ctx->ctx_llama, kVideoSoftGrowHighMb);
+                    ready_avail_mb = readProcMemAvailableMb();
+                    if (ready_avail_mb >= 0 && ready_avail_mb < kVideoSoftShrinkMb) {
+                        LOG_W("nativeInit: video MemAvailable after reclaim=%lld MiB, below soft target of %d MiB",
+                              static_cast<long long>(ready_avail_mb), kVideoSoftShrinkMb);
+                    }
+                }
+                if (ready_avail_mb >= 0 && ready_avail_mb < kVideoEmergencyFloorMb) {
+                    LOG_E("nativeInit: video MemAvailable after init=%lld MiB, below emergency floor of %d MiB",
+                          static_cast<long long>(ready_avail_mb), kVideoEmergencyFloorMb);
+                    return 0L;
+                }
+            }
+
+            if (enable_tts && (!ctx->ctx_tts_llama || !ctx->token2wav_initialized || !ctx->token2wav_session)) {
+                LOG_E("nativeInit: required native TTS or Token2Wav initialization failed");
+                return 0L;
+            }
+
+            // Enable async pipeline so stream_prefill supports audio+vision+text and duplex mode.
+            ctx->async = true;
+            handle->ctx = ctx;
+
+            // Resolve JVM callback handle for streaming 24 kHz PCM chunks back to Kotlin.
+            if (env->GetJavaVM(&handle->jvm) == JNI_OK && thiz != nullptr) {
+                jclass local_cls = env->GetObjectClass(thiz);
+                if (local_cls != nullptr) {
+                    jmethodID mid = env->GetMethodID(local_cls, "onAudioChunkFromNative", "([FIZ)V");
+                    env->DeleteLocalRef(local_cls);
+                    if (mid != nullptr) {
+                        handle->on_audio_chunk_id = mid;
+                        jobject global_ref = env->NewGlobalRef(thiz);
+                        if (global_ref != nullptr) {
+                            handle->engine_global_ref = global_ref;
+                        } else if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            LOG_W("nativeInit: NewGlobalRef(thiz) failed for OmniEngine");
+                        }
+                    } else if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                        LOG_W("nativeInit: onAudioChunkFromNative([FIZ)V not found on OmniEngine");
+                    }
+                } else if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                }
+            }
+
+            MiniCpmOHandle * raw_handle = handle.get();
+            bindAudioCallback(raw_handle);
+
+            const auto id = reinterpret_cast<jlong>(raw_handle);
+            {
+                std::lock_guard<std::mutex> lock(live_handles_mtx);
+                live_handles.insert(id);
+            }
+            publish_guard.committed = true;
+            handle.release();
+            LOG_I("nativeInit: success handle=%p", static_cast<void *>(raw_handle));
+            return id;
+        },
+        static_cast<jlong>(0L),
+        [](const char * msg) { LOG_E("nativeInit threw: %s", msg); });
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeInitSystemPrompt(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jstring systemPrompt, jstring refAudioPath) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                LOG_E("nativeInitSystemPrompt: null handle");
+                return JNI_FALSE;
+            }
+            std::lock_guard<std::mutex> lock(h->mtx);
+            if (h->stop_requested.load(std::memory_order_acquire) || h->ctx == nullptr) {
+                LOG_E("nativeInitSystemPrompt: missing or stopped omni_context");
+                return JNI_FALSE;
+            }
+
+            const std::string sys_prompt = jni_guard::jstring_to_std_string(env, systemPrompt);
+            const std::string ref_audio  = jni_guard::jstring_to_std_string(env, refAudioPath);
+
+            if (h->ctx->system_prompt_initialized) {
+                resetSessionForReuse(h);
+            }
+            if (h->stop_requested.load(std::memory_order_acquire)) {
+                h->ctx->session_stop_event.store(true);
+                return JNI_FALSE;
+            }
+
+            if (!sys_prompt.empty()) {
+                std::string prefix;
+                std::string suffix;
+                if (!ref_audio.empty()) {
+                    prefix = "<|im_start|>system\n" + sys_prompt + "\n<|audio_start|>";
+                    suffix = h->ctx->duplex_mode
+                        ? (h->ctx->duplex_slot_protocol ? "<|audio_end|><|im_end|>" : "<|audio_end|><|im_end|>\n")
+                        : "<|audio_end|><|im_end|>\n<|im_start|>user\n";
+                    h->ctx->ref_audio_path = ref_audio;
+                } else {
+                    prefix = "<|im_start|>system\n" + sys_prompt;
+                    suffix = h->ctx->duplex_mode
+                        ? (h->ctx->duplex_slot_protocol ? "<|im_end|>" : "<|im_end|>\n")
+                        : "<|im_end|>\n<|im_start|>user\n";
+                }
+                h->ctx->audio_voice_clone_prompt = prefix;
+                h->ctx->audio_assistant_prompt   = suffix;
+                h->ctx->omni_voice_clone_prompt  = prefix;
+                h->ctx->omni_assistant_prompt    = suffix;
+            } else if (!ref_audio.empty()) {
+                h->ctx->ref_audio_path = ref_audio;
+            }
+
+            h->ctx->system_prompt_initialized = false;
+            const bool ok = stream_prefill(h->ctx, ref_audio, "", /*index=*/0);
+            LOG_I("nativeInitSystemPrompt: ok=%d n_past=%d", ok ? 1 : 0, h->ctx->n_past);
+            return ok ? JNI_TRUE : JNI_FALSE;
+        },
+        JNI_FALSE,
+        [](const char * msg) { LOG_E("nativeInitSystemPrompt threw: %s", msg); });
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativePrefillUnit(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jfloatArray audioPcm16k, jbyteArray imageBytes,
+    jstring text, jint unitIndex, jboolean isEnd) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                LOG_E("nativePrefillUnit: null handle");
+                return JNI_FALSE;
+            }
+            std::lock_guard<std::mutex> lock(h->mtx);
+            if (h->stop_requested.load(std::memory_order_acquire) || h->ctx == nullptr) {
+                LOG_E("nativePrefillUnit: missing or stopped omni_context");
+                return JNI_FALSE;
+            }
+
+            if (!h->ctx->system_prompt_initialized) {
+                if (!stream_prefill(h->ctx, h->ctx->ref_audio_path, "", /*index=*/0)) {
+                    LOG_E("nativePrefillUnit: lazy system prompt init failed");
+                    return JNI_FALSE;
+                }
+            }
+
+            const std::string text_str = jni_guard::jstring_to_std_string(env, text);
+            const int seq = h->unit_counter.fetch_add(1) + 1;
+            const int effective_idx = (unitIndex > 0) ? static_cast<int>(unitIndex) : seq;
+
+            std::string wav_path;
+            if (audioPcm16k != nullptr) {
+                jni_guard::ScopedJniFloatArrayElements pcm(env, audioPcm16k);
+                if (pcm) {
+                    ensureDirectoryExists(h->work_dir);
+                    wav_path = h->work_dir + "/unit_" + std::to_string(seq) + ".wav";
+                    if (!writePcm16kWav(wav_path, pcm.data(), pcm.length())) {
+                        LOG_E("nativePrefillUnit: failed to stage PCM audio");
+                        return JNI_FALSE;
+                    }
+                    h->temp_files.push_back(wav_path);
+                }
+            }
+
+            std::string img_path;
+            if (imageBytes != nullptr) {
+                jni_guard::ScopedJniByteArrayElements img(env, imageBytes);
+                if (img && img.length() > 0) {
+                    ensureDirectoryExists(h->work_dir);
+                    const char * ext = detectImageExtension(img.data(), img.length());
+                    img_path = h->work_dir + "/unit_" + std::to_string(seq) + ext;
+                    if (!writeBinaryFile(img_path, img.data(), img.length())) {
+                        LOG_E("nativePrefillUnit: failed to stage image bytes");
+                        return JNI_FALSE;
+                    }
+                    h->temp_files.push_back(img_path);
+                }
+            }
+
+            if (wav_path.empty() && img_path.empty() && text_str.empty()) {
+                LOG_W("nativePrefillUnit: empty unit (no audio, image, or text)");
+                return JNI_FALSE;
+            }
+
+            const bool ok = stream_prefill(
+                h->ctx,
+                wav_path,
+                img_path,
+                effective_idx,
+                /*max_slice_nums=*/-1,
+                text_str);
+
+            if (ok && isEnd == JNI_TRUE && !h->ctx->duplex_mode && h->ctx->llm_thread_info != nullptr) {
+                h->ctx->llm_thread_info->wait_for_prefill();
+            }
+
+            return ok ? JNI_TRUE : JNI_FALSE;
+        },
+        JNI_FALSE,
+        [](const char * msg) { LOG_E("nativePrefillUnit threw: %s", msg); });
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDecodeUnit(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jint maxTokens, jboolean deliverAudioCallback, jboolean speak) {
+    return jni_guard::jni_catch_all_with_fallback(
+        [&]() -> jstring {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                LOG_E("nativeDecodeUnit: null handle");
+                return jni_utf8::new_jstring(env, makeErrorDecodeJson());
+            }
+            std::lock_guard<std::mutex> lock(h->mtx);
+            if (h->stop_requested.load(std::memory_order_acquire) || h->ctx == nullptr || h->params == nullptr) {
+                LOG_E("nativeDecodeUnit: missing or stopped omni_context");
+                return jni_utf8::new_jstring(env, makeErrorDecodeJson());
+            }
+
+            h->last_audio_samples.store(0, std::memory_order_relaxed);
+            h->deliver_audio_cb.store(deliverAudioCallback == JNI_TRUE, std::memory_order_release);
+
+            const int32_t prev_n_predict = h->params->n_predict;
+            const int prev_max_chunk = h->ctx->max_new_speak_tokens_per_chunk;
+            if (maxTokens > 0) {
+                h->params->n_predict = static_cast<int32_t>(maxTokens);
+                if (h->ctx->duplex_mode) {
+                    h->ctx->max_new_speak_tokens_per_chunk = static_cast<int>(maxTokens);
+                }
+            }
+
+            const int round_idx = h->round_counter++;
+            const bool ok = stream_decode(h->ctx, h->work_dir, round_idx, speak == JNI_TRUE);
+
+            h->params->n_predict = prev_n_predict;
+            h->ctx->max_new_speak_tokens_per_chunk = prev_max_chunk;
+
+            std::string text;
+            bool is_listen   = h->ctx->ended_with_listen.load();
+            bool end_of_turn = h->ctx->current_turn_ended;
+            {
+                std::lock_guard<std::mutex> tlock(h->ctx->text_mtx);
+                while (!h->ctx->text_queue.empty()) {
+                    std::string piece = std::move(h->ctx->text_queue.front());
+                    h->ctx->text_queue.pop_front();
+                    if (piece == "__IS_LISTEN__") {
+                        is_listen = true;
+                    } else if (piece == "__END_OF_TURN__") {
+                        end_of_turn = true;
+                    } else {
+                        text += piece;
+                    }
+                }
+            }
+
+            // Keep staged unit media files alive across decode turns so async full-duplex
+            // encoder_thread never sees unit N+1 unlinked while unit N finishes decoding;
+            // temp_files are unlinked in nativeReset / nativeInitSystemPrompt / nativeFree.
+            nlohmann::json result = {
+                {"ok", ok},
+                {"text", text},
+                {"is_listen", is_listen},
+                {"end_of_turn", end_of_turn},
+                {"audio_samples", h->last_audio_samples.load(std::memory_order_relaxed)},
+            };
+            return jni_utf8::new_jstring(env, result.dump());
+        },
+        [&]() -> jstring { return jni_utf8::new_jstring(env, makeErrorDecodeJson()); },
+        [](const char * msg) { LOG_E("nativeDecodeUnit threw: %s", msg); });
+}
+
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeRequestStop(
+    JNIEnv * /*env*/, jobject /*thiz*/, jlong handlePtr) {
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                return;
+            }
+            // An in-flight decode can hold the operation mutex. Mark the queues
+            // stopped and wake their consumers without waiting for that operation.
+            std::lock_guard<std::mutex> lifetime_lock(live_handles_mtx);
+            if (!live_handles.count(handlePtr)) {
+                return;
+            }
+            h->stop_requested.store(true, std::memory_order_release);
+            h->deliver_audio_cb.store(false, std::memory_order_release);
+            if (h->ctx != nullptr) {
+                omni_request_stop(h->ctx);
+            }
+        },
+        [](const char * msg) { LOG_E("nativeRequestStop threw: %s", msg); });
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jstring systemPrompt, jstring refAudioPath,
+    jint forceListenCount, jfloat lsThreshold) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                LOG_E("nativeDuplexBegin: null handle");
+                return JNI_FALSE;
+            }
+            std::lock_guard<std::mutex> lock(h->mtx);
+            if (h->stop_requested.load(std::memory_order_acquire) || h->ctx == nullptr || h->params == nullptr) {
+                LOG_E("nativeDuplexBegin: missing or stopped omni_context");
+                return JNI_FALSE;
+            }
+            if (!h->ctx->duplex_mode || !h->ctx->async) {
+                LOG_E("nativeDuplexBegin: omni_context was not initialized with duplexMode=true");
+                return JNI_FALSE;
+            }
+
+            const std::string sys_prompt = jni_guard::jstring_to_std_string(env, systemPrompt);
+            const std::string ref_audio  = jni_guard::jstring_to_std_string(env, refAudioPath);
+
+            if (h->ctx->duplex_session != nullptr || h->ctx->system_prompt_initialized) {
+                resetSessionForReuse(h);
+            }
+            if (h->stop_requested.load(std::memory_order_acquire)) {
+                h->ctx->session_stop_event.store(true);
+                return JNI_FALSE;
+            }
+
+            h->ctx->force_listen_count = std::max(0, static_cast<int>(forceListenCount));
+            h->ctx->force_listen_used  = 0;
+            h->ctx->ls_speak_threshold = (lsThreshold > 0.0f) ? static_cast<float>(lsThreshold) : 0.3f;
+
+            const int32_t eff_n_ctx = std::max<int32_t>(2048, h->params->n_ctx);
+            h->ctx->sliding_window_config.mode              = "basic";
+            h->ctx->sliding_window_config.high_water_tokens = std::max(1024, static_cast<int>(eff_n_ctx) - 768);
+            h->ctx->sliding_window_config.low_water_tokens  = std::max(768, static_cast<int>(eff_n_ctx) - 1408);
+
+            const std::string effective_sys_prompt = !sys_prompt.empty()
+                ? sys_prompt
+                : (h->ctx->duplex_slot_protocol
+                    ? "Streaming Omni Conversation."
+                    : "Streaming Duplex Conversation! You are a helpful assistant.");
+            if (!ref_audio.empty()) {
+                const std::string prefix = "<|im_start|>system\n" + effective_sys_prompt + "\n<|audio_start|>";
+                const std::string suffix = h->ctx->duplex_slot_protocol
+                    ? "<|audio_end|><|im_end|>"
+                    : "<|audio_end|><|im_end|>\n";
+                h->ctx->ref_audio_path           = ref_audio;
+                h->ctx->audio_voice_clone_prompt = prefix;
+                h->ctx->audio_assistant_prompt   = suffix;
+                h->ctx->omni_voice_clone_prompt  = prefix;
+                h->ctx->omni_assistant_prompt    = suffix;
+            } else {
+                const std::string prefix = "<|im_start|>system\n" + effective_sys_prompt;
+                const std::string suffix = h->ctx->duplex_slot_protocol
+                    ? "<|im_end|>"
+                    : "<|im_end|>\n";
+                h->ctx->ref_audio_path.clear();
+                h->ctx->audio_voice_clone_prompt = prefix;
+                h->ctx->audio_assistant_prompt   = suffix;
+                h->ctx->omni_voice_clone_prompt  = prefix;
+                h->ctx->omni_assistant_prompt    = suffix;
+            }
+
+            if (h->ctx->duplex_slot_protocol && h->ctx->ctx_audio != nullptr) {
+                audition_set_streaming_mel_floor(h->ctx->ctx_audio, true);
+            }
+
+            {
+                std::lock_guard<std::mutex> stage_lock(h->duplex_stage_mtx);
+                h->duplex_ring_idx = 0;
+            }
+            h->duplex_in_flight.store(0, std::memory_order_release);
+            h->last_audio_samples.store(0, std::memory_order_relaxed);
+            h->ctx->break_event.store(false);
+            h->ctx->system_prompt_initialized = false;
+            h->deliver_audio_cb.store(true, std::memory_order_release);
+
+            ensureDirectoryExists(h->work_dir);
+            const bool ok = omni_duplex_session_begin(h->ctx, ref_audio, h->work_dir);
+            if (!ok) {
+                h->deliver_audio_cb.store(false, std::memory_order_release);
+            } else {
+                std::lock_guard<std::mutex> plock(h->peek_mtx);
+                h->peek_ctx = h->ctx;
+            }
+            LOG_I("nativeDuplexBegin: ok=%d n_past=%d n_ctx=%d high_water=%d low_water=%d force_listen=%d ls_thresh=%.2f",
+                  ok ? 1 : 0, h->ctx->n_past, eff_n_ctx,
+                  h->ctx->sliding_window_config.high_water_tokens,
+                  h->ctx->sliding_window_config.low_water_tokens,
+                  h->ctx->force_listen_count, h->ctx->ls_speak_threshold);
+            return ok ? JNI_TRUE : JNI_FALSE;
+        },
+        JNI_FALSE,
+        [](const char * msg) { LOG_E("nativeDuplexBegin threw: %s", msg); });
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jfloatArray audioPcm16k, jbyteArray imageBytes,
+    jstring eventText, jint maxSliceNums, jlong userSeq) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jlong {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr || h->stop_requested.load(std::memory_order_acquire)) {
+                return 0L;
+            }
+            struct omni_context * ctx = h->ctx;
+            if (ctx == nullptr || ctx->duplex_session == nullptr) {
+                return 0L;
+            }
+
+            std::string event_text = jni_guard::jstring_to_std_string(env, eventText);
+
+            // Live real-time backpressure: never let live call latency drift behind real time,
+            // except when delivering an asynchronous tool result event_text.
+            const int32_t cur_in_flight = h->duplex_in_flight.load(std::memory_order_acquire);
+            if (event_text.empty() && cur_in_flight >= 3) {
+                LOG_W("nativeDuplexPushUnit: dropping frame seq=%lld (in_flight=%d >= 3)",
+                      static_cast<long long>(userSeq), cur_in_flight);
+                return 0L;
+            }
+            const bool drop_image_for_backpressure = event_text.empty() && (cur_in_flight >= 2);
+            if (drop_image_for_backpressure && imageBytes != nullptr) {
+                LOG_I("nativeDuplexPushUnit: dropping image on seq=%lld (in_flight=%d >= 2)",
+                      static_cast<long long>(userSeq), cur_in_flight);
+            }
+
+            // Stage into 64-slot ring buffer (matching native DuplexPipeline queue capacity)
+            // without locking h->mtx so pushUnit never deadlocks or serializes against
+            // nativeDuplexPollResult or overwrites in-flight media. Silent continuation ticks
+            // (audioPcm16k == null, imageBytes == null, eventText == "") skip disk staging
+            // completely and drive a 2-token <unit><ai_spoken_slot> step with zero Vulkan0 APM contention.
+            std::string wav_path;
+            std::string img_path;
+            const bool want_image =
+                (imageBytes != nullptr) && !drop_image_for_backpressure && (ctx->ctx_vision != nullptr);
+            if (audioPcm16k != nullptr || want_image) {
+                constexpr uint32_t kDuplexStageRingMask = 63u;
+                std::lock_guard<std::mutex> stage_lock(h->duplex_stage_mtx);
+                const uint32_t slot = (h->duplex_ring_idx++) & kDuplexStageRingMask;
+                ensureDirectoryExists(h->work_dir);
+
+                if (audioPcm16k != nullptr) {
+                    jni_guard::ScopedJniFloatArrayElements pcm(env, audioPcm16k);
+                    if (pcm) {
+                        wav_path = h->work_dir + "/duplex_unit_" + std::to_string(slot) + ".wav";
+                        if (!writePcm16kWav(wav_path, pcm.data(), pcm.length())) {
+                            LOG_E("nativeDuplexPushUnit: failed to stage PCM audio");
+                            return 0L;
+                        }
+                    }
+                }
+
+                if (want_image) {
+                    jni_guard::ScopedJniByteArrayElements img(env, imageBytes);
+                    if (img && img.length() > 0) {
+                        const std::string base = h->work_dir + "/duplex_unit_" + std::to_string(slot);
+                        ::unlink((base + ".jpg").c_str());
+                        ::unlink((base + ".png").c_str());
+                        const char * ext = detectImageExtension(img.data(), img.length());
+                        img_path = base + ext;
+                        if (!writeBinaryFile(img_path, img.data(), img.length())) {
+                            LOG_E("nativeDuplexPushUnit: failed to stage image bytes");
+                            img_path.clear();
+                        }
+                    }
+                }
+            }
+
+            const bool is_continuation_tick =
+                (audioPcm16k == nullptr) && (imageBytes == nullptr) && event_text.empty();
+            if (!is_continuation_tick && wav_path.empty() && img_path.empty() && event_text.empty()) {
+                return 0L;
+            }
+
+            OmniDuplexFrame frame;
+            frame.aud_fname      = std::move(wav_path);
+            frame.img_fname      = std::move(img_path);
+            frame.text           = std::move(event_text);
+            frame.max_slice_nums = (maxSliceNums > 0) ? static_cast<int>(maxSliceNums) : 1;
+            frame.user_seq       = static_cast<int64_t>(userSeq);
+
+            h->duplex_in_flight.fetch_add(1, std::memory_order_acq_rel);
+            const int64_t frame_id = omni_duplex_push_frame(ctx, frame);
+            if (frame_id < 1) {
+                h->duplex_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                if (!frame.aud_fname.empty()) {
+                    ::unlink(frame.aud_fname.c_str());
+                }
+                if (!frame.img_fname.empty()) {
+                    ::unlink(frame.img_fname.c_str());
+                }
+                return 0L;
+            }
+            return static_cast<jlong>(frame_id);
+        },
+        static_cast<jlong>(0L),
+        [](const char * msg) { LOG_E("nativeDuplexPushUnit threw: %s", msg); });
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPollResult(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jint timeoutMs) {
+    return jni_guard::jni_catch_all_with_fallback(
+        [&]() -> jstring {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr || h->stop_requested.load(std::memory_order_acquire)) {
+                return jni_utf8::new_jstring(env, makeEmptyDuplexPollJson());
+            }
+            struct omni_context * ctx = h->ctx;
+            if (ctx == nullptr || ctx->duplex_session == nullptr) {
+                return jni_utf8::new_jstring(env, makeEmptyDuplexPollJson());
+            }
+
+            OmniDuplexFrameResult r{};
+            const bool got = omni_duplex_wait_next_frame(ctx, &r, static_cast<int>(timeoutMs));
+            if (got) {
+                int32_t prev = h->duplex_in_flight.load(std::memory_order_acquire);
+                while (prev > 0 && !h->duplex_in_flight.compare_exchange_weak(
+                           prev, prev - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                }
+            }
+            const int32_t in_flight = std::max<int32_t>(
+                0, h->duplex_in_flight.load(std::memory_order_acquire));
+
+            nlohmann::json j = {
+                {"has_frame", got},
+                {"ok", got ? r.ok : false},
+                {"user_seq", got ? r.user_seq : 0},
+                {"frame_id", got ? r.frame_id : -1},
+                {"is_speak", got ? r.is_speak : false},
+                {"text", got ? r.text : std::string()},
+                {"n_past", got ? r.n_past_after : 0},
+                {"ms_encode", got ? r.ms_encode : 0.0},
+                {"ms_prefill", got ? r.ms_prefill : 0.0},
+                {"ms_decode", got ? r.ms_decode : 0.0},
+                {"ms_total", got ? r.ms_total : 0.0},
+                {"in_flight", in_flight},
+            };
+            return jni_utf8::new_jstring(env, j.dump());
+        },
+        [&]() -> jstring { return jni_utf8::new_jstring(env, makeEmptyDuplexPollJson()); },
+        [](const char * msg) { LOG_E("nativeDuplexPollResult threw: %s", msg); });
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPeekLiveText(
+    JNIEnv * env, jobject /* thiz */, jlong handlePtr) {
+    return jni_guard::jni_catch_all_with_fallback(
+        [&]() -> jstring {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr || h->stop_requested.load(std::memory_order_acquire)) {
+                return jni_utf8::new_jstring(env, "");
+            }
+            std::string live_text;
+            {
+                std::lock_guard<std::mutex> plock(h->peek_mtx);
+                if (h->peek_ctx != nullptr && !h->stop_requested.load(std::memory_order_acquire)) {
+                    bool is_speaking = false;
+                    live_text = omni_duplex_peek_live_text(h->peek_ctx, &is_speaking);
+                    if (!is_speaking) {
+                        live_text.clear();
+                    }
+                }
+            }
+            return jni_utf8::new_jstring(env, live_text);
+        },
+        [&]() -> jstring { return jni_utf8::new_jstring(env, ""); },
+        [](const char * msg) { LOG_E("nativeDuplexPeekLiveText threw: %s", msg); });
+}
+
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBargeIn(
+    JNIEnv * /* env */, jobject /* thiz */, jlong handlePtr) {
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                return;
+            }
+            struct omni_context * ctx = h->ctx;
+            if (ctx == nullptr) {
+                return;
+            }
+            stop_speek(ctx);
+        },
+        [](const char * msg) { LOG_E("nativeDuplexBargeIn threw: %s", msg); });
+}
+
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDuplexEnd(
+    JNIEnv * /* env */, jobject /* thiz */, jlong handlePtr) {
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                return;
+            }
+            h->deliver_audio_cb.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> plock(h->peek_mtx);
+                h->peek_ctx = nullptr;
+            }
+            if (h->ctx != nullptr) {
+                omni_request_stop(h->ctx);
+            }
+            std::lock_guard<std::mutex> lock(h->mtx);
+            if (h->ctx != nullptr && h->ctx->duplex_session != nullptr) {
+                omni_duplex_session_end(h->ctx);
+            }
+            h->duplex_in_flight.store(0, std::memory_order_release);
+        },
+        [](const char * msg) { LOG_E("nativeDuplexEnd threw: %s", msg); });
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeReset(
+    JNIEnv * /* env */, jobject /* thiz */, jlong handlePtr) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                return JNI_FALSE;
+            }
+            std::lock_guard<std::mutex> lock(h->mtx);
+            if (h->stop_requested.load(std::memory_order_acquire) || h->ctx == nullptr) {
+                return JNI_FALSE;
+            }
+
+            const bool was_initialized = h->ctx->system_prompt_initialized;
+            resetSessionForReuse(h);
+            const bool ok = was_initialized
+                ? stream_prefill(h->ctx, h->ctx->ref_audio_path, "", /*index=*/0)
+                : true;
+
+            LOG_I("nativeReset: ok=%d n_past=%d", ok ? 1 : 0, h->ctx->n_past);
+            return ok ? JNI_TRUE : JNI_FALSE;
+        },
+        JNI_FALSE,
+        [](const char * msg) { LOG_E("nativeReset threw: %s", msg); });
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeGetSessionPerfStats(
+    JNIEnv * env, jobject /* thiz */, jlong handlePtr) {
+    return jni_guard::jni_catch_all_with_fallback(
+        [&]() -> jstring {
+            std::string stats = "{}";
+            {
+                std::lock_guard<std::mutex> lock(live_handles_mtx);
+                if (live_handles.count(handlePtr)) {
+                    stats = omni_get_session_perf_stats(fromHandle(handlePtr)->ctx);
+                }
+            }
+            return jni_utf8::new_jstring(env, stats);
+        },
+        [&]() -> jstring { return jni_utf8::new_jstring(env, "{}"); },
+        [](const char * msg) { LOG_E("nativeGetSessionPerfStats threw: %s", msg); });
+}
+
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeFree(
+    JNIEnv * env, jobject /* thiz */, jlong handlePtr) {
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(live_handles_mtx);
+                if (!live_handles.erase(handlePtr)) {
+                    return;
+                }
+            }
+            LOG_I("nativeFree: handle=%p", static_cast<void *>(h));
+
+            // Disable callback emission before stopping worker threads (lock-free).
+            h->deliver_audio_cb.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> plock(h->peek_mtx);
+                h->peek_ctx = nullptr;
+            }
+
+            struct omni_context * ctx = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(h->mtx);
+                ctx = h->ctx;
+                h->ctx = nullptr;
+            }
+
+            if (ctx != nullptr) {
+                // omni_free cancels and joins all duplex, LLM, TTS and T2W workers.
+                omni_free(ctx);
+            }
+
+            if (h->borrowed_from_llama_engine) {
+                mobiinfer::release_shared_llm_from_omni();
+                h->borrowed_from_llama_engine = false;
+            }
+
+            if (env != nullptr && h->engine_global_ref != nullptr) {
+                env->DeleteGlobalRef(h->engine_global_ref);
+                h->engine_global_ref = nullptr;
+            }
+            cleanupTempFiles(h->temp_files);
+            h->env_guard.restore();
+            delete h;
+        },
+        [](const char * msg) { LOG_E("nativeFree threw: %s", msg); });
+}
+
+} // extern "C"
