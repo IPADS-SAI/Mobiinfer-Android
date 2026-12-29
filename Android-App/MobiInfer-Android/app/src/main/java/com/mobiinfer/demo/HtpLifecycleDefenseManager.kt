@@ -25,8 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   (skipping configuration changes and in-app/OS locale restarts),
  * - [HtpLifecycleGuardService] for recents swipe-away (`onTaskRemoved`) bounded
  *   graceful HTP / DMA-BUF teardown,
- * - `PowerManager.OnThermalStatusChangedListener` (API 29+) for pre-emptive
- *   thermal critical unload before OS/vendor thermal killers send `SIGKILL`.
+ * - `PowerManager.OnThermalStatusChangedListener` (API 29+) for thermal diagnostics.
  */
 object HtpLifecycleDefenseManager {
     private const val TAG = "HtpLifecycleDefense"
@@ -77,6 +76,10 @@ object HtpLifecycleDefenseManager {
         },
         onThermalNoticeTriggered = { reason ->
             _thermalUnloadEvents.tryEmit(reason)
+        },
+        warnThermal = { msg ->
+            CriticalLog.log("htp-defense", msg)
+            Log.w(TAG, msg)
         },
         log = { msg ->
             CriticalLog.log("htp-defense", msg)

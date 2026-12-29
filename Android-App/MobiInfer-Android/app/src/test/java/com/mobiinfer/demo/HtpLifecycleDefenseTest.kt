@@ -73,6 +73,7 @@ class HtpLifecycleDefenseTest {
         val localeRestartGraceMs: Long = HtpLifecycleDefenseController.DEFAULT_LOCALE_RESTART_GRACE_MS,
         initialLoaded: Boolean = true,
         val autoCompleteAsyncUnload: Boolean = true,
+        thermalUnloadEnabled: Boolean = HtpLifecycleDefenseController.DEFAULT_THERMAL_UNLOAD_ENABLED,
     ) {
         val scheduler = FakeScheduler()
         var localApiActive = false
@@ -82,6 +83,7 @@ class HtpLifecycleDefenseTest {
         var guardServiceStartResult = true
         var onGuardStartSideEffect: (() -> Unit)? = null
 
+        val warnings = mutableListOf<String>()
         val cancelCalls = mutableListOf<Unit>()
         val asyncUnloads = mutableListOf<HtpLifecycleDefenseController.UnloadReason>()
         val dispatchedTokens = mutableListOf<Pair<HtpLifecycleDefenseController.UnloadReason, Long>>()
@@ -102,6 +104,8 @@ class HtpLifecycleDefenseTest {
                 isImageApiServiceActive = { imageApiActive },
                 isImageGenerationActive = { imageGenActive },
                 isEngineLoaded = { engineLoaded },
+                thermalUnloadEnabled = thermalUnloadEnabled,
+                warnThermal = { warnings += it },
                 cancelActiveGeneration = { cancelCalls += Unit },
                 unloadAsync = { reason, token ->
                     dispatchedTokens += reason to token
@@ -427,7 +431,7 @@ class HtpLifecycleDefenseTest {
 
     @Test
     fun overlappingOnEngineLoadedDoesNotClearInFlightThermalCriticalUnloadOrNotice() {
-        val h = Harness(autoCompleteAsyncUnload = false)
+        val h = Harness(thermalUnloadEnabled = true, autoCompleteAsyncUnload = false)
         h.controller.onActivityStarted()
         assertEquals(1, h.guardStartCount)
 
@@ -474,8 +478,33 @@ class HtpLifecycleDefenseTest {
     }
 
     @Test
-    fun thermalCriticalAndEmergencyCancelAndUnloadOnceWhileModerateAndSevereDoNotUnload() {
+    fun defaultThermalPolicyOnlyWarnsWithoutChangingForegroundOrBackgroundState() {
         val h = Harness()
+        h.controller.onActivityStarted()
+        for (status in listOf(0, 1, 2, 3, 4, 5, 6, 0, 4)) {
+            assertFalse(h.controller.onThermalStatusChanged(status))
+        }
+        assertEquals(4, h.warnings.size)
+        assertTrue(h.controller.isGuardServiceActive)
+        assertEquals(0, h.guardStopCount)
+
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+        assertFalse(h.controller.onThermalStatusChanged(5))
+        assertEquals(5, h.warnings.size)
+        assertTrue(h.warnings.last().contains("status=5"))
+        assertTrue(h.controller.hasPendingIdleTimer)
+        assertTrue(h.engineLoaded)
+        assertTrue(h.cancelCalls.isEmpty())
+        assertTrue(h.dispatchedTokens.isEmpty())
+        assertTrue(h.boundedTeardowns.isEmpty())
+        assertTrue(h.foregroundThermalNotices.isEmpty())
+        assertFalse(h.controller.consumePendingThermalNotice())
+        assertNull(h.controller.consumePendingReturnState())
+    }
+
+    @Test
+    fun thermalCriticalAndEmergencyCancelAndUnloadOnceWhileModerateAndSevereDoNotUnload() {
+        val h = Harness(thermalUnloadEnabled = true)
         h.controller.onActivityStarted()
 
         // NONE / LIGHT / MODERATE / SEVERE must NOT trigger pre-emptive unload.
@@ -533,7 +562,7 @@ class HtpLifecycleDefenseTest {
 
     @Test
     fun thermalCriticalWhenNoEngineLoadedDoesNotEmitBogusNoticeOrLatch() {
-        val h = Harness(initialLoaded = false)
+        val h = Harness(thermalUnloadEnabled = true, initialLoaded = false)
         h.controller.onActivityStarted()
 
         assertFalse(h.controller.onThermalStatusChanged(HtpLifecycleDefenseController.THERMAL_STATUS_CRITICAL))
