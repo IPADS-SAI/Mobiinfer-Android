@@ -627,6 +627,11 @@ static jboolean init_video_locked(
     imagegen_runtime_config_v1 rt_cfg;
     imagegen_runtime_config_v1_init(&rt_cfg);
     rt_cfg.hexagon_conv2d = 1;
+    const auto props = mobiinfer::read_android_imagegen_init_props();
+    if (!props.profile_raw.empty()) {
+        rt_cfg.hexagon_profile = parse_profile_override(props.profile_raw);
+        rt_cfg.hexagon_batch_stats = rt_cfg.hexagon_profile > 0 ? 1 : 0;
+    }
 
     LOG_I("video init: dit=%s te=%s vae=%s audioVae=%s llmVision=%s conn=%s adapter=%s backend=%s paramsBackend=%s maxVram=%s disablePrefetch=%d",
           model.c_str(), llm.c_str(), vae.c_str(), audioVae.c_str(), llmVision.c_str(), conn.c_str(),
