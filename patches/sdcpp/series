@@ -24,3 +24,4 @@
 108-minimax-h3-htp-vae-runner-reset.patch
 109-minimax-h3-htp-block-memory.patch
 110-minimax-h3-short-dit-cuts.patch
+111-krea2-prelude-cut-and-graph-cache.patch
