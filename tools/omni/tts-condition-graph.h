@@ -1,14 +1,32 @@
 #pragma once
 
-#include "ggml.h"
-#include "ggml-alloc.h"
-#include "ggml-backend.h"
+#include "ggml-cpp.h"
 #include "llama.h"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
 struct omni_context;
+
+struct tts_condition_graph_cache {
+    ggml_context_ptr ctx;
+    ggml_cgraph * graph = nullptr;
+    ggml_tensor * embeds = nullptr;
+    ggml_tensor * hidden = nullptr;
+    ggml_tensor * eps = nullptr;
+    ggml_tensor * output = nullptr;
+
+    int n_tokens = 0;
+    ggml_context * weights_ctx = nullptr;
+    ggml_backend_buffer_t weights_buffer = nullptr;
+    std::array<ggml_tensor *, 4> weights = {};
+    std::array<std::array<int64_t, GGML_MAX_DIMS>, 4> weight_shapes = {};
+};
+
+struct tts_condition_threadpool_deleter {
+    void operator()(ggml_threadpool_t pool) const;
+};
 
 // Fused graph for building TTS text condition embeddings:
 // emb_text(token_ids) + normalize(projector_semantic(llm_hidden_states)).
@@ -19,9 +37,12 @@ struct tts_condition_graph_model {
 
     // Non-owning backend borrowed from ctx_omni->projector.
     ggml_backend_t backend = nullptr;
+    ggml_backend_buffer_type_t buffer_type = nullptr;
 
     // Reused across forward calls so we don't alloc/free a compute buffer per chunk.
-    ggml_gallocr_t galloc = nullptr;
+    ggml_gallocr_ptr galloc;
+    tts_condition_graph_cache cache;
+    std::unique_ptr<ggml_threadpool, tts_condition_threadpool_deleter> threadpool;
 
     bool initialized = false;
     // Latched after a failed init so we don't retry (and re-spam errors) every chunk.
