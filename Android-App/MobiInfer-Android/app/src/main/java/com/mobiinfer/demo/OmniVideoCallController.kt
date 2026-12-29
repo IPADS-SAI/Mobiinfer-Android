@@ -960,6 +960,7 @@ internal class OmniVideoCallController(
                 enableVision = visionPath.isNotEmpty(),
                 firstTurnId = nextTurnId,
                 toolBridge = toolBridge,
+                forceScreenShareFrames = screenShare != null,
                 frameProvider = {
                     if (!closed && screenShare != null) {
                         screenShare.captureLatestJpeg()
