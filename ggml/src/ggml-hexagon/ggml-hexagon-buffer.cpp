@@ -1,11 +1,40 @@
 // Hexagon backend buffers, RPCMEM lifetime, buffer-type vtables, and slab/elastic tracking.
 
 #include "ggml-hexagon-internal.h"
+#include "ggml-hexagon-rpcmem-quarantine.h"
 
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+
+// ---- Process-wide permanent rpcmem quarantine ledger ----
+static ggml_hexagon_rpcmem_quarantine_ledger g_rpcmem_quarantine_ledger;
+
+ggml_hexagon_rpcmem_quarantine_ledger & ggml_hexagon_rpcmem_quarantine_global() noexcept {
+    return g_rpcmem_quarantine_ledger;
+}
+
+uint64_t ggml_hexagon_get_quarantined_rpcmem_bytes(void) {
+    return g_rpcmem_quarantine_ledger.bytes();
+}
+
+uint64_t ggml_hexagon_get_quarantined_rpcmem_count(void) {
+    return g_rpcmem_quarantine_ledger.count();
+}
+
+bool ggml_hexagon_has_unrecoverable_quarantine(void) {
+    return g_rpcmem_quarantine_ledger.has_unrecoverable();
+}
+
+void ggml_hexagon_retire_quiescent_fatal_sessions(void) {
+    try {
+        std::lock_guard<std::mutex> lk(g_session_lifecycle_mtx);
+        ggml_backend_hexagon_device_context::reset_all_fatal_sessions_locked();
+    } catch (...) {
+        // C-ABI boundary: never allow exceptions to escape.
+    }
+}
 
 // ---- M1/M2 slab binding side table ----
 std::mutex                                                      g_hexagon_slab_meta_mutex;
@@ -380,7 +409,8 @@ void ggml_hexagon_shared_buffer::free() {
                 // Quarantine list reached capacity: intentionally leak the
                 // backing block and mark session fatal (no rpcmem_free UAF,
                 // no heap allocation, no process abort).
-                mem->leak_on_destroy.store(true, std::memory_order_release);
+                ggml_hexagon_rpcmem_quarantine_global().record_permanent_once(
+                        mem->leak_on_destroy, static_cast<uint64_t>(mem->size));
                 if (sess) {
                     sess->quarantine_requires_leak.store(true, std::memory_order_relaxed);
                     sess->mark_dsp_fatal(GGML_HEXAGON_AEE_EBADSTATE, "quarantine list overflow");

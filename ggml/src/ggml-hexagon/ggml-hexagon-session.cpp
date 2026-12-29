@@ -1,6 +1,7 @@
 // Hexagon DSP session lifecycle, OpQueue transport, batch polling/submission, and RTT tracing.
 
 #include "ggml-hexagon-internal.h"
+#include "ggml-hexagon-rpcmem-quarantine.h"
 #include "ggml-hexagon-skel.h"
 
 #include <algorithm>
@@ -1858,12 +1859,21 @@ void ggml_hexagon_session::release() noexcept(true) {
     if (this->quarantined_rpcmem && !this->quarantined_rpcmem->empty()) {
         const size_t n = this->quarantined_rpcmem->size();
         const bool direct_hap = this->quarantine_requires_leak.load(std::memory_order_relaxed);
-        const bool unconfirmed = !this->valid_handle || close_err != AEE_SUCCESS || direct_hap;
+        const bool unconfirmed = ggml_hexagon_quarantine_close_is_unconfirmed(
+                this->valid_handle, close_err, direct_hap);
         if (unconfirmed) {
+            uint64_t newly_blocks = 0;
+            const uint64_t newly_bytes = ggml_hexagon_account_unconfirmed_quarantine_blocks(
+                    ggml_hexagon_rpcmem_quarantine_global(), *this->quarantined_rpcmem, &newly_blocks);
             this->quarantined_rpcmem.release();
             GGML_LOG_ERROR("ggml-hex: %s leaked %zu quarantined rpcmem block(s) "
-                    "(close=0x%x, direct_hap_unconfirmed=%d)\n",
-                    this->c_name(), n, (unsigned) close_err, (int) direct_hap);
+                    "(newly_accounted=%llu blocks, %llu bytes; total=%llu bytes; "
+                    "close=0x%x, direct_hap_unconfirmed=%d)\n",
+                    this->c_name(), n,
+                    (unsigned long long) newly_blocks,
+                    (unsigned long long) newly_bytes,
+                    (unsigned long long) ggml_hexagon_get_quarantined_rpcmem_bytes(),
+                    (unsigned) close_err, (int) direct_hap);
         } else {
             GGML_LOG_WARN("ggml-hex: %s close confirmed quarantined DSP unmaps; releasing %zu rpcmem block(s)\n",
                     this->c_name(), n);

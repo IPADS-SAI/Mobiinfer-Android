@@ -1191,6 +1191,45 @@ target_include_directories(test-hexagon-mm-dispatch PRIVATE
 llama_test(test-hexagon-mm-dispatch)
 set_tests_properties(test-hexagon-mm-dispatch PROPERTIES TIMEOUT 30)
 
+# Pure-host Hexagon permanent rpcmem quarantine ledger, teardown dedup, policy,
+# and RTLD_LOCAL dynamic-symbol resolution tests.
+add_executable(test-hexagon-rpcmem-quarantine test-hexagon-rpcmem-quarantine.cpp)
+target_compile_features(test-hexagon-rpcmem-quarantine PRIVATE cxx_std_17)
+target_include_directories(test-hexagon-rpcmem-quarantine PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+target_link_libraries(test-hexagon-rpcmem-quarantine PRIVATE Threads::Threads)
+if (UNIX)
+    add_library(test-hexagon-quarantine-modern-plugin SHARED
+        test-hexagon-rpcmem-quarantine-plugin.cpp)
+    target_compile_features(test-hexagon-quarantine-modern-plugin PRIVATE cxx_std_17)
+    target_compile_definitions(test-hexagon-quarantine-modern-plugin PRIVATE
+        TEST_QUARANTINE_PLUGIN_MODERN_ABI=1)
+    target_include_directories(test-hexagon-quarantine-modern-plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+    set_target_properties(test-hexagon-quarantine-modern-plugin PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture")
+
+    add_library(test-hexagon-quarantine-legacy-plugin SHARED
+        test-hexagon-rpcmem-quarantine-plugin.cpp)
+    target_compile_features(test-hexagon-quarantine-legacy-plugin PRIVATE cxx_std_17)
+    target_include_directories(test-hexagon-quarantine-legacy-plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+    set_target_properties(test-hexagon-quarantine-legacy-plugin PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture")
+
+    add_dependencies(test-hexagon-rpcmem-quarantine
+        test-hexagon-quarantine-modern-plugin
+        test-hexagon-quarantine-legacy-plugin)
+    target_compile_definitions(test-hexagon-rpcmem-quarantine PRIVATE
+        TEST_QUARANTINE_MODERN_PLUGIN_PATH="$<TARGET_FILE:test-hexagon-quarantine-modern-plugin>"
+        TEST_QUARANTINE_LEGACY_PLUGIN_PATH="$<TARGET_FILE:test-hexagon-quarantine-legacy-plugin>")
+    target_link_libraries(test-hexagon-rpcmem-quarantine PRIVATE ${CMAKE_DL_LIBS})
+endif()
+llama_test(test-hexagon-rpcmem-quarantine)
+set_tests_properties(test-hexagon-rpcmem-quarantine PROPERTIES TIMEOUT 30)
+
 # Pure-host Qwen4 PLE hoist split reduction & async madvise pool tests.
 if (UNIX)
     add_executable(test-qwen4-ple-hoist-sync test-qwen4-ple-hoist-sync.cpp)
@@ -1312,6 +1351,7 @@ set(MOBI_L0_CTESTS
     test-hexagon-cpy-q8
     test-hexagon-mm-dispatch
     test-hexagon-peer-dep
+    test-hexagon-rpcmem-quarantine
     test-hexagon-rtt
     test-hexagon-wait
     test-htp-dcache

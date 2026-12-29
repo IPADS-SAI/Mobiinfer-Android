@@ -6,6 +6,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <jni.h>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,6 +19,7 @@
 #include "android_env_guard.h"
 #include "android_openmp.h"
 #include "android_prop_bridge.h"
+#include "ggml-hexagon/ggml-hexagon-rpcmem-quarantine.h"
 #include "hexagon_arch.h"
 #include "jni_dense_helpers.h"
 #include "jni_dense_session.h"
@@ -774,6 +776,37 @@ Java_com_mobiinfer_demo_LlamaEngine_lastErrorNative(JNIEnv *env, jobject /*unuse
         [](const char * msg) { LOGe("lastErrorNative threw: %s", msg); });
 }
 
+static ggml_hexagon_rpcmem_quarantine_snapshot query_hexagon_rpcmem_quarantine(
+        bool settle_quiescent_fatal) {
+    const void * anchor = nullptr;
+    if (const ggml_backend_reg_t reg = ggml_backend_reg_by_name("HTP")) {
+        anchor = ggml_backend_reg_get_proc_address(reg, "ggml_hexagon_get_dma_pace_mode");
+        if (!anchor) {
+            anchor = reinterpret_cast<const void *>(reg);
+        }
+    }
+    return ggml_hexagon_query_rpcmem_quarantine_dl(anchor, settle_quiescent_fatal);
+}
+
+static std::string format_hexagon_quarantine_reload_error(
+        const ggml_hexagon_rpcmem_quarantine_snapshot & snap) {
+    char buf[256];
+    if (snap.bytes > 0) {
+        const double mib = static_cast<double>(snap.bytes) / (1024.0 * 1024.0);
+        std::snprintf(
+                buf, sizeof(buf),
+                "Hexagon DSP permanently quarantined %.1f MiB (%llu blocks) of shared memory after a fatal DSP error; "
+                "restart the app before reloading a model.",
+                mib, static_cast<unsigned long long>(snap.count));
+    } else {
+        std::snprintf(
+                buf, sizeof(buf),
+                "Hexagon DSP entered an unrecoverable shared-memory quarantine state after a fatal DSP error; "
+                "restart the app before reloading a model.");
+    }
+    return std::string(buf);
+}
+
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_path,
@@ -781,10 +814,24 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
 try {
     g_htp_load_rejected.store(false);
     clear_last_error();
+    const auto pre_unload_quarantine = query_hexagon_rpcmem_quarantine(/*settle_quiescent_fatal=*/true);
+    if (ggml_hexagon_rpcmem_quarantine_should_block_reload(pre_unload_quarantine)) {
+        const std::string msg = format_hexagon_quarantine_reload_error(pre_unload_quarantine);
+        LOGe("%s: %s", __func__, msg.c_str());
+        set_last_error(msg);
+        return 5;
+    }
     auto & dense = dense_session();
     if (g_moe_runtime || dense.has_loaded_state()) {
         LOGw("%s: cleaning up stale native state before loading new model", __func__);
         unload_native_state();
+        const auto post_unload_quarantine = query_hexagon_rpcmem_quarantine(/*settle_quiescent_fatal=*/true);
+        if (ggml_hexagon_rpcmem_quarantine_should_block_reload(post_unload_quarantine)) {
+            const std::string msg = format_hexagon_quarantine_reload_error(post_unload_quarantine);
+            LOGe("%s: %s", __func__, msg.c_str());
+            set_last_error(msg);
+            return 5;
+        }
     }
     RuntimeBackend active_backend = refresh_runtime_backend();
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
@@ -1860,4 +1907,31 @@ Java_com_mobiinfer_demo_LlamaEngine_shutdown(JNIEnv *, jobject /*unused*/) {
     jni_guard::jni_catch_all_void(
         []() { llama_backend_free(); },
         [](const char * msg) { LOGe("shutdown threw: %s", msg); });
+}
+
+extern "C"
+JNIEXPORT jlongArray JNICALL
+Java_com_mobiinfer_demo_HexagonQuarantineGate_nativeQueryHexagonRpcmemQuarantine(
+        JNIEnv * env, jclass /*clazz*/, jboolean settle_quiescent_fatal) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jlongArray {
+            const auto snap = query_hexagon_rpcmem_quarantine(settle_quiescent_fatal != JNI_FALSE);
+            const uint64_t max_jlong = static_cast<uint64_t>(std::numeric_limits<jlong>::max());
+            const jlong values[3] = {
+                static_cast<jlong>(snap.bytes > max_jlong ? max_jlong : snap.bytes),
+                static_cast<jlong>(snap.count > max_jlong ? max_jlong : snap.count),
+                snap.unrecoverable ? static_cast<jlong>(1) : static_cast<jlong>(0),
+            };
+            if (!env) {
+                return nullptr;
+            }
+            jlongArray out = env->NewLongArray(3);
+            if (!out) {
+                return nullptr;
+            }
+            env->SetLongArrayRegion(out, 0, 3, values);
+            return out;
+        },
+        static_cast<jlongArray>(nullptr),
+        [](const char * msg) { LOGe("nativeQueryHexagonRpcmemQuarantine threw: %s", msg); });
 }
