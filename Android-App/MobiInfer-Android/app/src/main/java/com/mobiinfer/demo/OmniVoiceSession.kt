@@ -305,9 +305,7 @@ internal class OmniVoiceSession {
                         expertsDir = expertsDir,
                         duplexMode = duplexMode,
                         nCtx = if (duplexMode) DUPLEX_CTX_TOKENS else SIMPLEX_CTX_TOKENS,
-                        cacheDir = context.cacheDir,
                         promptCache = promptCache,
-                        catalogModel = model,
                     )
                     if (!initialized) {
                         if (!engineWasReady) {
@@ -498,9 +496,7 @@ internal class OmniVoiceSession {
                         expertsDir = expertsDir,
                         duplexMode = true,
                         nCtx = DUPLEX_CTX_TOKENS,
-                        cacheDir = context.cacheDir,
                         promptCache = OmniVoicePresetRegistry.selectedOverride(context, directory, model),
-                        catalogModel = model,
                     )
                     if (!initialized) throw OmniInitException(readProcMemAvailableMiB(), visionPath.isNotEmpty())
                     engine.setAudioChunkListener(playback)

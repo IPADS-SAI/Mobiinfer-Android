@@ -219,9 +219,15 @@ static bool isReadableRegularFile(const std::string & path) {
     return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
 }
 
-static std::string discoverOmniDraftGguf(const std::string & llm_path, const std::string & model_dir) {
+static std::string discoverOmniDraftGguf(
+        const std::string & llm_path, const std::string & model_dir, bool isolate_search) {
     std::vector<std::string> search_dirs;
-    appendResolvedParentDirs(search_dirs, llm_path, /*is_file=*/true);
+    if (isolate_search) {
+        // The cache view can symlink the dense file. Keep draft discovery in the view.
+        appendUniqueDir(search_dirs, parentDirOf(llm_path));
+    } else {
+        appendResolvedParentDirs(search_dirs, llm_path, /*is_file=*/true);
+    }
     if (!model_dir.empty()) {
         appendResolvedParentDirs(search_dirs, model_dir + "/models", /*is_file=*/false);
         appendResolvedParentDirs(search_dirs, model_dir, /*is_file=*/false);
@@ -552,7 +558,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
     JNIEnv * env, jobject thiz,
     jstring modelDir, jstring llmPath, jstring visionPath,
     jstring audioPath, jstring ttsPath, jstring expertsDir,
-    jboolean useTts, jboolean duplexMode, jint nCtx, jint nThreads, jstring cacheDir) {
+    jboolean useTts, jboolean duplexMode, jint nCtx, jint nThreads, jstring cacheDir, jboolean isolateDraftSearch) {
     return jni_guard::jni_catch_all(
         [&]() -> jlong {
             const std::string model_dir   = jni_guard::jstring_to_std_string(env, modelDir);
@@ -621,7 +627,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             constexpr int32_t kDsparkHeadroomMb = 320;
             constexpr int32_t kStandaloneVideoDraftMax = 2;
             const bool is_video = !vision_path.empty();
-            const std::string resolved_draft_path = discoverOmniDraftGguf(llm_path, model_dir);
+            const std::string resolved_draft_path = discoverOmniDraftGguf(llm_path, model_dir, isolateDraftSearch == JNI_TRUE);
 
             // Zero-reload fastpath: borrow LlamaEngine's already-resident 35B MoE model + context
             // when loaded on the same GGUF path, skipping all LLAMA_MOE_* env mutations because

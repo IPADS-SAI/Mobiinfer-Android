@@ -511,29 +511,42 @@ object ModelStorage {
     }
 
     // JNI locates the projector next to TTS and Token2Wav next to the TTS directory.
-    // Give it a private view when these components come from different roots.
+    // Assemble a private view when native discovery needs files from different roots or a filtered layout.
     internal fun prepareOmniSidecarView(
-        cacheDir: File, directory: File, model: ModelInfo, tts: File, isolateLlm: Boolean = false,
+        cacheDir: File,
+        directory: File,
+        model: ModelInfo,
+        tts: File,
+        isolateLlm: Boolean = false,
         hardLink: (File, File) -> Boolean = ::linkOmniSidecar,
     ): File? {
         if (!supportsSharedOmniSidecars(model)) return null
-        val ttsRelative = tts.relativeToOrNull(directory)?.invariantSeparatorsPath
         val projectorPath = checkNotNull(model.projectorFileName)
         val projector = checkNotNull(resolveOmniProjector(directory, model))
         val token2wav = checkNotNull(resolveOmniToken2WavDir(directory, model))
         val draft = resolveOmniDraftPath(directory, model)
         val tokenPath = checkNotNull(model.token2wavDir)
-        val hasUnsafeToken2WavFiles = token2wav.walkTopDown().onEnter {
-            it == token2wav || resolveLocalScannedFile(token2wav, it.relativeTo(token2wav).path) != null
-        }.any {
-            val relative = it.relativeTo(token2wav).path
-            it != token2wav && (resolveLocalScannedFile(token2wav, relative) == null ||
-                (!it.isDirectory && completeOmniFile(token2wav, relative) == null))
-        }
         val usesOwnDraft = draft == null || draft == File(directory, requireNotNull(model.draftFileName))
-        if (!isolateLlm && !hasUnsafeToken2WavFiles && usesOwnDraft && ttsRelative?.startsWith("tts/") == true &&
+        if (!isolateLlm && usesOwnDraft && tts == File(directory, "tts/${tts.name}") &&
             projector == File(directory, projectorPath) && token2wav == File(directory, tokenPath)
-        ) return null
+        ) {
+            val hasUnsafeToken2WavFiles = token2wav.walkTopDown().onEnter {
+                it == token2wav || resolveLocalScannedFile(token2wav, it.relativeTo(token2wav).path) != null
+            }.any { entry ->
+                if (entry == token2wav) return@any false
+                val relative = entry.relativeTo(token2wav).invariantSeparatorsPath
+                // Partial downloads and metadata aren't loadable. Check directories before walking
+                // into them, and check any weight or prompt payload native code could open.
+                when {
+                    entry.isDirectory -> resolveLocalScannedFile(token2wav, relative) == null
+                    entry.extension.equals("gguf", ignoreCase = true) ||
+                        entry.extension.equals("bin", ignoreCase = true) ->
+                        completeOmniFile(token2wav, relative) == null
+                    else -> false
+                }
+            }
+            if (!hasUnsafeToken2WavFiles) return null
+        }
 
         reapOmniSidecarViewsOnce(cacheDir)
         val view = File(cacheDir, "$OMNI_VIEW_PREFIX${java.util.UUID.randomUUID()}")
@@ -552,6 +565,10 @@ object ModelStorage {
                 val path = file.relativeTo(token2wav).invariantSeparatorsPath
                 if (completeOmniFile(token2wav, path) != null) link(file, "$tokenPath/$path")
             }
+            // Only this private view may resolve Token2Wav files through links.
+            check(hasValidToken2WavDir(File(view, tokenPath)) { root, path ->
+                isCompleteModelFile(File(root, path))
+            })
             return view
         } catch (failure: Throwable) {
             deleteDirectoryTreeSafe(view)
@@ -867,25 +884,25 @@ object ModelStorage {
     private fun hasNonEmptyFile(dir: File, relPath: String): Boolean =
         isCompleteModelFile(File(dir, relPath))
 
-    private fun hasAnyNonEmptyFile(dir: File, relPaths: List<String>): Boolean =
-        relPaths.any { completeOmniFile(dir, it) != null }
-
-    private fun hasRawToken2WavPrompt(dir: File): Boolean {
-        if (isSymbolicLink(dir) || completeOmniFile(dir, "spk_f32.bin") == null) return false
-        return (completeOmniFile(dir, "prompt_token_i32.bin") != null && completeOmniFile(dir, "prompt_feat_f32.bin") != null) ||
-            (completeOmniFile(dir, "prompt_tokens_i32.bin") != null && completeOmniFile(dir, "prompt_mel_btc_f32.bin") != null)
+    private fun hasRawToken2WavPrompt(dir: File, hasFile: (File, String) -> Boolean): Boolean {
+        if (isSymbolicLink(dir) || !hasFile(dir, "spk_f32.bin")) return false
+        return (hasFile(dir, "prompt_token_i32.bin") && hasFile(dir, "prompt_feat_f32.bin")) ||
+            (hasFile(dir, "prompt_tokens_i32.bin") && hasFile(dir, "prompt_mel_btc_f32.bin"))
     }
 
-    internal fun hasValidToken2WavDir(t2wDir: File): Boolean {
+    internal fun hasValidToken2WavDir(t2wDir: File): Boolean =
+        hasValidToken2WavDir(t2wDir) { root, path -> completeOmniFile(root, path) != null }
+
+    private fun hasValidToken2WavDir(t2wDir: File, hasFile: (File, String) -> Boolean): Boolean {
         if (!t2wDir.isDirectory) return false
-        if (!hasAnyNonEmptyFile(t2wDir, TOKEN2WAV_ENCODER_CANDIDATES)) return false
-        if (!hasAnyNonEmptyFile(t2wDir, TOKEN2WAV_FLOW_MATCHING_CANDIDATES)) return false
-        if (!hasAnyNonEmptyFile(t2wDir, TOKEN2WAV_FLOW_EXTRA_CANDIDATES)) return false
-        if (!hasAnyNonEmptyFile(t2wDir, TOKEN2WAV_VOCODER_CANDIDATES)) return false
-        return hasAnyNonEmptyFile(t2wDir, TOKEN2WAV_PROMPT_CACHE_CANDIDATES) ||
-            hasRawToken2WavPrompt(t2wDir) ||
-            hasRawToken2WavPrompt(File(t2wDir, "prompt_bundle_en")) ||
-            hasRawToken2WavPrompt(File(t2wDir, "prompt_bundle_zh"))
+        if (TOKEN2WAV_ENCODER_CANDIDATES.none { hasFile(t2wDir, it) }) return false
+        if (TOKEN2WAV_FLOW_MATCHING_CANDIDATES.none { hasFile(t2wDir, it) }) return false
+        if (TOKEN2WAV_FLOW_EXTRA_CANDIDATES.none { hasFile(t2wDir, it) }) return false
+        if (TOKEN2WAV_VOCODER_CANDIDATES.none { hasFile(t2wDir, it) }) return false
+        return TOKEN2WAV_PROMPT_CACHE_CANDIDATES.any { hasFile(t2wDir, it) } ||
+            hasRawToken2WavPrompt(t2wDir, hasFile) ||
+            hasRawToken2WavPrompt(File(t2wDir, "prompt_bundle_en"), hasFile) ||
+            hasRawToken2WavPrompt(File(t2wDir, "prompt_bundle_zh"), hasFile)
     }
 
     /** Bytes this model owns on its own under its per-model directory. */
