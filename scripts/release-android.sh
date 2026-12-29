@@ -47,9 +47,7 @@
 #                          or publish update.json (implies --no-github unless
 #                          --with-github, and skips static-host mirror unless
 #                          explicitly enabled)
-#   --no-chengdu           Disable the optional static APK mirror (default)
 #   --no-mirror-apk        Omit static-host APK URLs and skip mirror uploads
-#   --chengdu              Enable the optional static APK mirror
 #   --allow-dirty          Tag HEAD even if the working tree has changes
 #   --allow-unpinned-cert  Skip the CERT_SHA256 signer-identity check
 #
