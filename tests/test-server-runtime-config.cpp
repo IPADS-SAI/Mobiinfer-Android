@@ -92,6 +92,7 @@ void test_defaults_and_empty_summary() {
     CHECK(!cfg.q4_rs_replacement_step);
     CHECK(cfg.draft_max_ctx == 32768u);
     CHECK(!cfg.media_embd_batch);
+    CHECK(!cfg.mmproj_unload_after_encode);
     CHECK(cfg.moe_prefill_warm_rows == 0);
     CHECK(cfg.decode_checkpoint_step == 0);
     CHECK(cfg.moe_shrunk_draft_pmin == 0.0f);
@@ -129,6 +130,7 @@ void test_valid_overrides_and_clamping() {
         {"LLAMA_Q4_RS_REPLACEMENT_STEP", "1"},
         {"LLAMA_DRAFT_MAX_CTX", "65536"},
         {"MB_MEDIA_EMBD_BATCH", "1"},
+        {"MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", "1"},
         {"LLAMA_MOE_PREFILL_WARM_ROWS", "512"},
         {"LLAMA_SERVER_DECODE_CHECKPOINT_STEP", "4"},
         {"LLAMA_MOE_SHRUNK_DRAFT_PMIN", "0.75"},
@@ -164,6 +166,7 @@ void test_valid_overrides_and_clamping() {
     CHECK(cfg.q4_rs_replacement_step);
     CHECK(cfg.draft_max_ctx == 65536u);
     CHECK(cfg.media_embd_batch);
+    CHECK(cfg.mmproj_unload_after_encode);
     CHECK(cfg.moe_prefill_warm_rows == 512);   // within [0, 1024]
     CHECK(cfg.decode_checkpoint_step == 8);    // clamped up from 4 -> 8
     CHECK(std::fabs(cfg.moe_shrunk_draft_pmin - 0.75f) < 1e-6f);
@@ -206,6 +209,7 @@ void test_valid_overrides_and_clamping() {
     CHECK(s1.find("q4_greedy_argmax=1") != std::string::npos);
     CHECK(s1.find("draft_max_ctx=65536") != std::string::npos);
     CHECK(s1.find("media_embd_batch=1") != std::string::npos);
+    CHECK(s1.find("mmproj_unload_after_encode=1") != std::string::npos);
     CHECK(s1.find("moe_prefill_warm_rows=512") != std::string::npos);
     CHECK(s1.find("decode_checkpoint_step=8") != std::string::npos);
     CHECK(s1.find("dflash_swa_skip=0") != std::string::npos);
@@ -272,6 +276,7 @@ void test_dynamic_reread_isolation_with_scoped_env() {
     {
         ScopedEnv e1("LLAMA_SPEC_PROBE", "0");
         ScopedEnv e2("MB_MEDIA_EMBD_BATCH", "0");
+        ScopedEnv e2b("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", "0");
         ScopedEnv e3("LLAMA_SERVER_DECODE_CHECKPOINT_STEP", "0");
         ScopedEnv e4("LLAMA_DFLASH_SWA_SKIP", "1");
         ScopedEnv e5("LLAMA_THERMAL_GUARD", "off");
@@ -280,6 +285,7 @@ void test_dynamic_reread_isolation_with_scoped_env() {
         const auto c0 = server_runtime_config::from_env();
         CHECK(!c0.spec_probe);
         CHECK(!c0.media_embd_batch);
+        CHECK(!c0.mmproj_unload_after_encode);
         CHECK(c0.decode_checkpoint_step == 0);
         CHECK(c0.dflash_swa_skip);
         CHECK(!c0.thermal_guard_enabled);
@@ -289,6 +295,7 @@ void test_dynamic_reread_isolation_with_scoped_env() {
     {
         ScopedEnv e1("LLAMA_SPEC_PROBE", "1");
         ScopedEnv e2("MB_MEDIA_EMBD_BATCH", "1");
+        ScopedEnv e2b("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", "1");
         ScopedEnv e3("LLAMA_SERVER_DECODE_CHECKPOINT_STEP", "32");
         ScopedEnv e4("LLAMA_DFLASH_SWA_SKIP", "0");
         ScopedEnv e5("LLAMA_THERMAL_GUARD", "on");
@@ -297,6 +304,7 @@ void test_dynamic_reread_isolation_with_scoped_env() {
         const auto c1 = server_runtime_config::from_env();
         CHECK(c1.spec_probe);
         CHECK(c1.media_embd_batch);
+        CHECK(c1.mmproj_unload_after_encode);
         CHECK(c1.decode_checkpoint_step == 32);
         CHECK(!c1.dflash_swa_skip);
         CHECK(c1.thermal_guard_enabled);
@@ -310,12 +318,14 @@ void test_dynamic_reread_isolation_with_scoped_env() {
     {
         ScopedEnv e1("LLAMA_SPEC_PROBE", nullptr);
         ScopedEnv e2("MB_MEDIA_EMBD_BATCH", nullptr);
+        ScopedEnv e2b("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", nullptr);
         ScopedEnv e3("LLAMA_SERVER_DECODE_CHECKPOINT_STEP", nullptr);
         ScopedEnv e4("LLAMA_DFLASH_SWA_SKIP", nullptr);
 
         const auto c2 = server_runtime_config::from_env();
         CHECK(!c2.spec_probe);
         CHECK(!c2.media_embd_batch);
+        CHECK(!c2.mmproj_unload_after_encode);
         CHECK(c2.decode_checkpoint_step == 0);
         CHECK(c2.dflash_swa_skip);
     }

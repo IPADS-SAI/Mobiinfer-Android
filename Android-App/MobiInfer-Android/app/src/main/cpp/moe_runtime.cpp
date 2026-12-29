@@ -197,6 +197,15 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     const auto dir = (slash == std::string::npos) ? std::string(".") : model.substr(0, slash);
     impl->directory = dir;
 
+    const bool hyperos_cap = mobiinfer::is_hyperos_dmabuf_capped();
+    const int unload_after_encode_env = mobiinfer::android_env_tribool("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE");
+    const bool unload_after_encode = (unload_after_encode_env == 0)
+        ? false
+        : (hyperos_cap || unload_after_encode_env == 1);
+    impl->hyperos_dmabuf_cap = hyperos_cap;
+    impl->unload_mmproj_after_encode = unload_after_encode;
+    impl->image_max_slice_nums = mobiinfer::resolve_hyperos_image_max_slice_nums(-1, hyperos_cap);
+
     // Dense Server-First path (#292 PR-C, empty experts_dir): skip all MoE
     // expert-dir/window/slot/chunk/draft setup and configure `server_context`
     // cleanly for the dense GGUF on the active backend (HTP / Vulkan / CPU).
@@ -215,7 +224,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         impl->cache_slots = 0;
         impl->prefetch = 0;
 
-        bool vision_use_gpu = (impl->backend_code == "hexagon") ? !low_vmem : (impl->backend_code == "vulkan");
+        bool vision_use_gpu = (impl->backend_code == "hexagon")
+            ? mobiinfer::resolve_default_vision_htp(low_vmem, hyperos_cap)
+            : (impl->backend_code == "vulkan");
         impl->vision_htp.store(vision_use_gpu, std::memory_order_release);
 
         int cfg_ctx_size = 0;
@@ -236,6 +247,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             impl->benchmark_eager_mmproj = config.value("eager_mmproj", impl->benchmark_eager_mmproj);
             vision_use_gpu = config.value("vision_htp", vision_use_gpu);
             impl->vision_htp.store(vision_use_gpu, std::memory_order_release);
+            if (config.contains("image_max_slice_nums") && config["image_max_slice_nums"].is_number_integer()) {
+                impl->image_max_slice_nums = mobiinfer::resolve_hyperos_image_max_slice_nums(
+                    config["image_max_slice_nums"].get<int>(), hyperos_cap);
+            }
             cfg_ctx_size = config.value("ctx_size", cfg_ctx_size);
             cfg_batch = config.value("batch", cfg_batch);
             if (config.contains("ubatch")) {
@@ -414,20 +429,26 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         impl->apply_server_baseline_sampling(p.sampling);
         p.sampling.no_perf = false;
         env.set("MB_MEDIA_EMBD_BATCH", "1");
+        if (unload_after_encode) {
+            env.set_if_unset("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", "1");
+        }
 
-        LOGi("Dense server runtime: backend=%s ngl=%d ctx=%d batch=%d ubatch=%d kv=%s/%s vision_gpu=%d",
+        LOGi("Dense server runtime: backend=%s ngl=%d ctx=%d batch=%d ubatch=%d kv=%s/%s vision_gpu=%d hyperos_cap=%d slice_cap=%d unload_after_encode=%d",
              impl->backend_code.c_str(), p.n_gpu_layers, p.n_ctx, p.n_batch, p.n_ubatch,
              ggml_type_name(p.cache_type_k), ggml_type_name(p.cache_type_v),
-             p.mmproj_use_gpu ? 1 : 0);
+             p.mmproj_use_gpu ? 1 : 0, hyperos_cap ? 1 : 0,
+             impl->image_max_slice_nums, unload_after_encode ? 1 : 0);
         return;
     }
 
     // Hexagon v73 and older (8 Gen 2 / 8 Gen 1) map the DSP session through a
-    // 32-bit window; the normal layout does not fit. Pick the low-VMEM defaults
-    // first, then let runtime.json override them explicitly.
+    // 32-bit window; the normal layout does not fit. Pick the low-VMEM and
+    // HyperOS DMA-BUF-cap defaults first, then let runtime.json override them.
     const bool low_vmem = mobiinfer::low_vmem_required();
+    impl->vision_htp.store(
+        mobiinfer::resolve_default_vision_htp(low_vmem, hyperos_cap),
+        std::memory_order_release);
     if (low_vmem) {
-        impl->vision_htp.store(false, std::memory_order_release);
         impl->dspark = false;
     }
 
@@ -541,6 +562,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         impl->vision_htp.store(
             config.value("vision_htp", impl->vision_htp.load(std::memory_order_acquire)),
             std::memory_order_release);
+        if (config.contains("image_max_slice_nums") && config["image_max_slice_nums"].is_number_integer()) {
+            impl->image_max_slice_nums = mobiinfer::resolve_hyperos_image_max_slice_nums(
+                config["image_max_slice_nums"].get<int>(), hyperos_cap);
+        }
         impl->dspark = config.value("dspark", impl->dspark);
         impl->label = config.value("label", std::string());
         impl->benchmark_max_tokens = config.value("max_tokens", 0);
@@ -1968,6 +1993,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     env.set("MB_MEDIA_EMBD_BATCH", "1");
     env.set("LLAMA_DSPARK_MEDIA_FEATURES", "1");
     env.set("LLAMA_DSPARK_TARGET_POSITIONS", "1");
+    if (unload_after_encode) {
+        env.set_if_unset("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", "1");
+    }
 }
 
 MoeRuntime::~MoeRuntime() {
@@ -2313,16 +2341,18 @@ bool MoeRuntime::start() {
             std::ifstream(impl->vision_path, std::ios::binary).good();
         if (readable_file) {
             server_deferred_mmproj_config deferred{};
-            deferred.path             = impl->vision_path;
-            deferred.use_gpu          = impl->vision_htp.load(std::memory_order_acquire);
+            deferred.path                 = impl->vision_path;
+            deferred.use_gpu              = impl->vision_htp.load(std::memory_order_acquire);
             // Respect the configured warmup policy even for picker prewarm.
             // With warmup off, the first real image sizes CLIP compute buffers.
-            deferred.warmup           = impl->params.warmup;
-            deferred.allow_image      = true;
-            deferred.allow_audio      = false;
-            deferred.image_min_tokens = impl->params.image_min_tokens;
-            deferred.image_max_tokens = impl->params.image_max_tokens;
-            deferred.retry_timeout_ms = kStartRetryBudgetMs;
+            deferred.warmup               = impl->params.warmup;
+            deferred.allow_image          = true;
+            deferred.allow_audio          = false;
+            deferred.image_min_tokens     = impl->params.image_min_tokens;
+            deferred.image_max_tokens     = impl->params.image_max_tokens;
+            deferred.image_max_slice_nums = impl->image_max_slice_nums;
+            deferred.unload_after_encode  = impl->unload_mmproj_after_encode;
+            deferred.retry_timeout_ms     = kStartRetryBudgetMs;
             const auto projector_mib = [impl_ptr = impl.get()] {
                 int64_t mm_bytes = impl_ptr->memory_probe.mmproj_bytes;
                 if (mm_bytes <= 0 && !impl_ptr->vision_path.empty()) {
@@ -2369,7 +2399,7 @@ bool MoeRuntime::start() {
             deferred.on_unloaded = [impl_ptr = impl.get()]() {
                 impl_ptr->vision_loaded.store(false, std::memory_order_release);
                 impl_ptr->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
-                LOGi("MoE runtime: deferred mmproj unloaded back to lazy mode on conversation reset");
+                LOGi("MoE runtime: deferred mmproj unloaded back to lazy mode");
             };
             impl->server->set_deferred_mmproj(std::move(deferred));
             LOGi("MoE runtime: registered deferred mmproj for Local API (%s)", impl->vision_path.c_str());

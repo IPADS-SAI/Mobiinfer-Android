@@ -161,6 +161,8 @@ struct MoeRuntime::Impl {
     bool is_moe = true;
     std::string backend_code = "hexagon";
     std::atomic<bool> vision_htp{true};
+    bool hyperos_dmabuf_cap = false;
+    bool unload_mmproj_after_encode = false;
     bool dspark = true;
     // Filled once after all load retries and before starting the server worker.
     std::string active_draft_family;
@@ -207,6 +209,7 @@ struct MoeRuntime::Impl {
     int memory_budget_mb = 6000;
     int image_min_tokens = -1;
     int image_max_tokens = -1;
+    int image_max_slice_nums = -1;
     int cache_slots = 0;
     int prefetch = 0;
     bool custom_layer_windows = false;

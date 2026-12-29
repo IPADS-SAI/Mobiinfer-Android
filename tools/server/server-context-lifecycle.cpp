@@ -149,6 +149,7 @@ void server_context_impl::destroy() {
     ctx_tgt = nullptr;
     model_tgt = nullptr;
     kv_trim_pending = false;
+    mmproj_unload_pending = false;
 
     publish_mctx(nullptr);
     mtmd_ready.store(false, std::memory_order_release);
@@ -161,6 +162,7 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
     bool is_resume = sleeping;
     mmproj_load_failed = false;
     kv_trim_pending = false;
+    mmproj_unload_pending = false;
 
     SRV_INF("loading model '%s'\n", params.model.path.c_str());
 
@@ -798,6 +800,9 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
 
         slot.callback_on_release = [this](int id_slot) {
             kv_trim_pending = true;
+            if (should_unload_mmproj_after_encode() && mtmd_ready.load(std::memory_order_acquire)) {
+                mmproj_unload_pending = true;
+            }
             queue_tasks.pop_deferred_task(id_slot);
         };
 

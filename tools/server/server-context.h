@@ -81,13 +81,15 @@ struct server_context_meta {
 
 struct server_deferred_mmproj_config {
     std::string path;
-    bool        use_gpu          = true;
-    bool        warmup           = true;
-    bool        allow_image      = true;
-    bool        allow_audio      = false;
-    int         image_min_tokens = -1;
-    int         image_max_tokens = -1;
-    int64_t     retry_timeout_ms = 60000;
+    bool        use_gpu              = true;
+    bool        warmup               = true;
+    bool        allow_image          = true;
+    bool        allow_audio          = false;
+    int         image_min_tokens     = -1;
+    int         image_max_tokens     = -1;
+    int         image_max_slice_nums = -1;
+    bool        unload_after_encode  = false;
+    int64_t     retry_timeout_ms     = 60000;
 
     // Optional hook for on-demand media requests on the idle worker, right
     // before mtmd_init_from_file(), e.g. to free elastic MoE headroom.

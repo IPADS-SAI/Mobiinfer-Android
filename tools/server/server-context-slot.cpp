@@ -1246,6 +1246,13 @@ bool server_context_impl::tokenize_cli_input(server_task & task) {
     try {
         auto & prompt = task.cli_prompt;
         if (mctx != nullptr) {
+            if (!task.cli_files.empty() && !mtmd_vision_loaded(mctx)) {
+                std::string reload_err;
+                if (!reload_mmproj_weights_worker(reload_err)) {
+                    send_error(task, reload_err.empty() ? "Failed to reload multimodal projector" : reload_err, ERROR_TYPE_SERVER);
+                    return false;
+                }
+            }
             task.tokens = process_mtmd_prompt(mctx, prompt, task.cli_files);
         } else {
             task.tokens = std::move(tokenize_input_prompts(vocab, mctx, prompt, true, true)[0]);
