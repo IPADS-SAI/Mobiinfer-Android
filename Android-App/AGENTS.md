@@ -157,7 +157,7 @@ for the catalog layout and tests.
 
 ### PRs
 
-- Target `IPADS-SAI/Mobiinfer-Android:main`.
+- Target `IPADS-SAI/Mobiinfer-Android:dev`.
 - PR description should cover: motivation, files touched, whether the reviewer needs to
   re-pull a model, and any user-visible behaviour change.
 - Reference open issues with `Fixes #N` so GitHub auto-links and auto-closes them.
