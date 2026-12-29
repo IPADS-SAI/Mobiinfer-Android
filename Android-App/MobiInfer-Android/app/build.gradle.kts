@@ -370,6 +370,8 @@ android {
             // The HTP skel is a Qualcomm DSP6 ELF loaded by the DSP at runtime;
             // the NDK strip step must not touch it.
             keepDebugSymbols.add("**/libggml-htp-*.so")
+            // These ELF programs launch in a child process. Keep the loader layout intact.
+            keepDebugSymbols.addAll(listOf("**/libmobishell.so", "**/libmobilinux-*.so"))
             // FastRPC resolves the skel as a real file on disk (ADSP_LIBRARY_PATH
             // -> nativeLibraryDir). With extractNativeLibs=false the libs only
             // exist inside the APK and the DSP loader fails with
@@ -399,6 +401,7 @@ dependencies {
     }
     annotationProcessor("io.noties:prism4j-bundler:2.0.0")
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
 }
@@ -420,6 +423,50 @@ val sdkRoot: String = System.getenv("ANDROID_HOME")
     ?: file("../local.properties").takeIf { it.exists() }?.readLines()
         ?.firstOrNull { it.startsWith("sdk.dir=") }?.substringAfter("=")
     ?: error("Cannot locate Android SDK — set ANDROID_HOME or local.properties")
+
+abstract class PrepareLinuxShell : Exec() {
+    @get:OutputDirectory abstract val shellAssets: DirectoryProperty
+    @get:OutputDirectory abstract val shellLibraries: DirectoryProperty
+}
+
+// Separate tasks give AGP distinct output paths. The full image is a test fixture only.
+abstract class StageLinuxShellTestImage : Exec() {
+    @get:OutputDirectory abstract val testAssets: DirectoryProperty
+}
+
+// Let AGP supply the per-variant output paths and wire up all consumers,
+// including the lint model. The Gradle user cache only stores verified inputs.
+androidComponents.onVariants { variant ->
+    val buildShell = tasks.register<PrepareLinuxShell>("prepare${variant.name.replaceFirstChar { it.uppercase() }}LinuxShell") {
+        group = "native"
+        description = "Build arm64 PRoot and index the optional Alpine image"
+        val dir = rootProject.file("tools/linux-shell")
+        val cache = gradle.gradleUserHomeDir.resolve("caches/mobi-linux-shell")
+        inputs.files(dir.resolve("prepare.py"), dir.resolve("dependencies.py"), dir.resolve("replace.h"), dir.resolve("launch.c"))
+        inputs.property("ndkVersion", MOBI_NDK_VERSION)
+        commandLine(
+            "python3", dir.resolve("prepare.py"),
+            "--ndk", "$sdkRoot/ndk/$MOBI_NDK_VERSION", "--cache", cache,
+        )
+        if (gradle.startParameter.isOffline) args("--offline")
+        doFirst {
+            args("--assets", shellAssets.get().asFile, "--libs", shellLibraries.get().asFile)
+        }
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(buildShell, PrepareLinuxShell::shellAssets)
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(buildShell, PrepareLinuxShell::shellLibraries)
+    variant.androidTest?.sources?.assets?.let { assets ->
+        val fixture = tasks.register<StageLinuxShellTestImage>("stage${variant.name.replaceFirstChar { it.uppercase() }}LinuxShellTestImage") {
+            val dir = rootProject.file("tools/linux-shell")
+            val cache = gradle.gradleUserHomeDir.resolve("caches/mobi-linux-shell")
+            inputs.files(dir.resolve("prepare.py"), dir.resolve("dependencies.py"))
+            commandLine("python3", dir.resolve("prepare.py"), "--cache", cache)
+            if (gradle.startParameter.isOffline) args("--offline")
+            doFirst { args("--test-assets", testAssets.get().asFile) }
+        }
+        assets.addGeneratedSourceDirectory(fixture, StageLinuxShellTestImage::testAssets)
+    }
+}
 
 val v86StagedSo: File =
     layout.buildDirectory.file("generated-v86-jniLibs/arm64-v8a/libggml-cpu-v86.so").get().asFile
@@ -624,6 +671,7 @@ val imageGenJniFile = file("src/main/cpp/image_jni.cpp")
 val imageGenEnvGuardFile = file("src/main/cpp/android_env_guard.h")
 val imageGenPropRegistryFile = file("src/main/cpp/android_prop_registry.h")
 val imageGenJniUtf8File = file("src/main/cpp/jni_utf8.h")
+val imageGenRamTierFile = File(imageGenRepoRoot, "common/ram_tier.h")
 val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
 val imageGenSourceCacheRoot = File(project.layout.buildDirectory.asFile.get(), "imagegen-source")
@@ -668,6 +716,7 @@ val imageGenBuildKey: String = run {
     feedFile("android_env_guard.h", imageGenEnvGuardFile)
     feedFile("android_prop_registry.h", imageGenPropRegistryFile)
     feedFile("jni_utf8.h", imageGenJniUtf8File)
+    feedFile("common/ram_tier.h", imageGenRamTierFile)
     digest.digest().joinToString("") { b -> "%02x".format(b) }.take(16)
 }
 
@@ -827,6 +876,7 @@ val buildImageGen = tasks.register("buildImageGen") {
     if (imageGenJniFile.isFile) inputs.file(imageGenJniFile)
     if (imageGenEnvGuardFile.isFile) inputs.file(imageGenEnvGuardFile)
     if (imageGenJniUtf8File.isFile) inputs.file(imageGenJniUtf8File)
+    inputs.file(imageGenRamTierFile)
     inputs.file(imageGenLockFile)
     if (imageGenPatchesDir.isDirectory) inputs.dir(imageGenPatchesDir)
     outputs.file(imageGenStagedReady)

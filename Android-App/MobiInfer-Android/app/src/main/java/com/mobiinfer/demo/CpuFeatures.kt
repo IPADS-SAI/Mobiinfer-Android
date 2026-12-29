@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import android.util.Log
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 
 object CpuFeatures {
@@ -21,7 +22,16 @@ object CpuFeatures {
         "asimdhp",
     )
 
-    private val features: Set<String> by lazy { readFeatures() }
+    // null means both probes failed. A successful kernel probe can report zero extensions.
+    private val detectedFeatures: Set<String>? by lazy {
+        readFeatures(
+            loadLibrary = { System.loadLibrary(it) },
+            nativeMask = { nativeArm64FeatureMask() },
+            cpuInfo = { File("/proc/cpuinfo").readText() },
+        ).also { if (it == null) Log.w(TAG, "ARM64 CPU features unavailable") }
+    }
+
+    private val features: Set<String> get() = detectedFeatures.orEmpty()
 
     val hasCrc32: Boolean get() = "crc32" in features
     val hasAtomics: Boolean get() = "atomics" in features
@@ -43,10 +53,9 @@ object CpuFeatures {
      * The returned string can be passed to [System.load] after prepending
      * the native library directory and "lib" prefix.
      */
-    fun bestGgmlCpuVariant(): String? {
-        if (hasI8mm && hasBf16) return "v86"
-        return null
-    }
+    @JvmOverloads
+    fun bestGgmlCpuVariant(featureSet: Set<String> = features): String? =
+        if ("i8mm" in featureSet && "bf16" in featureSet) "v86" else null
 
     /**
      * Thread-safely preloads the best optimised `libggml-cpu-<variant>.so` once
@@ -103,17 +112,26 @@ object CpuFeatures {
     fun supportsImageGenCpu(featureSet: Set<String> = features): Boolean =
         missingImageGenCpuFeatures(featureSet).isEmpty()
 
+    /** Matches arm64_cpu_features_to_mask in common/arm64_cpu_features.h. */
+    internal fun featuresFromNativeMask(mask: Long): Set<String> = buildSet {
+        if ((mask and (1L shl 0)) != 0L) add("crc32")
+        if ((mask and (1L shl 1)) != 0L) add("atomics")
+        if ((mask and (1L shl 2)) != 0L) add("fphp")
+        if ((mask and (1L shl 3)) != 0L) add("asimdhp")
+        if ((mask and (1L shl 4)) != 0L) add("asimdrdm")
+        if ((mask and (1L shl 5)) != 0L) add("asimddp")
+        if ((mask and (1L shl 6)) != 0L) add("i8mm")
+        if ((mask and (1L shl 7)) != 0L) add("bf16")
+        if ((mask and (1L shl 8)) != 0L) add("sve")
+        if ((mask and (1L shl 9)) != 0L) add("sve2")
+    }
+
     /**
      * Pre-`dlopen` capability gate for [ImageEngine].
-     *
-     * - Returns `null` when [featureSet] satisfies all required features.
-     * - Returns `null` when [featureSet] is empty (e.g. `/proc/cpuinfo` hidden
-     *   by SELinux or running on a non-ARM host), deferring to the authoritative
-     *   native `getauxval(AT_HWCAP)` check in `libimagegen.so`.
-     * - Otherwise returns a diagnostic listing the missing CPU features.
+     * Defer to libimagegen's native check only when the feature set is unknown.
      */
-    fun imageGenCpuUnsupportedReason(featureSet: Set<String> = features): String? {
-        if (featureSet.isEmpty()) return null
+    fun imageGenCpuUnsupportedReason(featureSet: Set<String>? = detectedFeatures): String? {
+        if (featureSet == null) return null
         val missing = missingImageGenCpuFeatures(featureSet)
         if (missing.isEmpty()) return null
         return "ImageGen CPU backend requires armv8.2-a+dotprod+fp16; missing CPU features: ${missing.joinToString(", ")}"
@@ -145,14 +163,30 @@ object CpuFeatures {
         }
     }
 
-    private fun readFeatures(): Set<String> = try {
-        val parsed = parseFeatures(File("/proc/cpuinfo").readText())
-        if (parsed.isEmpty()) {
-            Log.w(TAG, "No Features line in /proc/cpuinfo")
+    internal fun readFeatures(
+        loadLibrary: (String) -> Unit,
+        nativeMask: () -> Long,
+        cpuInfo: () -> String,
+    ): Set<String>? {
+        // libmobiinfer depends on ggml-cpu, so its first load would already select a variant.
+        val mask = try {
+            loadLibrary("mobi_cpu_probe")
+            nativeMask()
+        } catch (_: UnsatisfiedLinkError) {
+            -1L
+        } catch (_: SecurityException) {
+            -1L
         }
-        parsed
-    } catch (e: Exception) {
-        Log.e(TAG, "Failed to read /proc/cpuinfo", e)
-        emptySet()
+        if (mask >= 0L) return featuresFromNativeMask(mask)
+        return try {
+            parseFeatures(cpuInfo()).takeIf { it.isNotEmpty() }
+        } catch (_: IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
     }
+
+    @JvmStatic
+    private external fun nativeArm64FeatureMask(): Long
 }

@@ -92,6 +92,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV {
 
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-vulkan-probe.h"
 
 #include "ggml-vulkan-shaders.hpp"
 
@@ -8140,6 +8141,9 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline(ggml_backend_vk_context * ctx, 
     const bool mm_m = is_q8_1 ? ctx->device->mul_mat_m_int[src0_type] : ctx->device->mul_mat_m[src0_type];
     const bool mm_s = is_q8_1 ? ctx->device->mul_mat_s_int[src0_type] : ctx->device->mul_mat_s[src0_type];
 
+    const ggml_vk_matmul_tile noncoopmat_tile = ggml_vk_select_noncoopmat_matmul_tile(
+        ctx->device->vendor_id == VK_VENDOR_ID_ARM, m, n, mm_l, mm_m, mm_s);
+
     if (ctx->device->coopmat2) {
         const uint32_t shader_core_count = ctx->device->shader_core_count;
         const uint32_t tiles_l = CEIL_DIV(m, mmp->a_l->wg_denoms[0]) * CEIL_DIV(n, mmp->a_l->wg_denoms[1]);
@@ -8167,10 +8171,10 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline(ggml_backend_vk_context * ctx, 
         return aligned ? mmp->a_s : mmp->s;
     }
 
-    if ((mm_s && (m <= 32 || n <= 32)) || (!mm_m && !mm_l)) {
+    if (noncoopmat_tile == ggml_vk_matmul_tile::small) {
         return aligned ? mmp->a_s : mmp->s;
     }
-    if ((mm_m && (m <= 64 || n <= 64)) || !mm_l) {
+    if (noncoopmat_tile == ggml_vk_matmul_tile::medium) {
         return aligned ? mmp->a_m : mmp->m;
     }
     return aligned ? mmp->a_l : mmp->l;
@@ -17344,6 +17348,31 @@ static ggml_backend_buffer_type_t ggml_backend_vk_device_get_host_buffer_type(gg
     return nullptr;
 }
 
+static bool ggml_backend_vk_get_probe_info(ggml_backend_dev_t dev,
+                                           ggml_backend_vk_probe_info * out) try {
+    if (!dev || !out || out->struct_size < sizeof(ggml_backend_vk_probe_info)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
+    if (!ctx || ctx->device >= GGML_VK_MAX_DEVICES) {
+        return false;
+    }
+    const vk_device & device = ggml_vk_get_device(ctx->device);
+    // ggml_vk_get_device() already queried the supported property chain and
+    // cached the base properties and driver id.  Reusing those values avoids
+    // attaching PhysicalDeviceDriverProperties when the extension is absent.
+    const auto extensions = device->physical_device.enumerateDeviceExtensionProperties();
+    out->api_version = device->properties.apiVersion;
+    out->driver_version = device->properties.driverVersion;
+    out->vendor_id = device->properties.vendorID;
+    out->device_id = device->properties.deviceID;
+    out->driver_id = static_cast<uint32_t>(device->driver_id);
+    out->extension_count = static_cast<uint32_t>(extensions.size());
+    return true;
+} catch (...) {
+    return false;
+}
+
 static enum ggml_backend_dev_type ggml_backend_vk_device_get_type(ggml_backend_dev_t dev) {
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
 
@@ -18193,6 +18222,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     UNUSED(reg);
     if (name && strcmp(name, "ggml_backend_synchronize_checked") == 0) {
         return (void *) ggml_backend_vk_synchronize_checked;
+    }
+    if (name && strcmp(name, "ggml_backend_vk_get_probe_info") == 0) {
+        return (void *) ggml_backend_vk_get_probe_info;
     }
 #ifdef GGML_VULKAN_ENABLE_TEST_PROCS
     if (name && strcmp(name, "ggml_backend_vk_test_inject_buffer_error_once") == 0) {

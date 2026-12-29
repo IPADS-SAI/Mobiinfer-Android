@@ -289,6 +289,41 @@ static void test_12g_and_low_budgets() {
     }
 }
 
+static void test_vision_prewarm_headroom() {
+    CHECK(moe_mmproj_low_watermark_mib(256, false) == 1856 &&
+          moe_mmproj_low_watermark_mib(256, true) == 2048,
+          "small projectors retain the initial and CPU retry floors");
+    CHECK(moe_mmproj_low_watermark_mib(768, false) == 2176 &&
+          moe_mmproj_low_watermark_mib(768, true) == 2560,
+          "projector size increases the initial and CPU retry watermarks");
+
+    // A 468 MiB projector needs 1876 MiB, above the routine shrink watermark.
+    const int32_t low = moe_mmproj_low_watermark_mib(468, false);
+    CHECK(low == 1876, "urgent demand low watermark");
+    const auto attempt = [&](int before, int after, bool elastic, bool should_reclaim) {
+        int reads = 0;
+        int reclaims = 0;
+        const bool allowed = moe_can_prewarm_mmproj(low, elastic,
+            [&] { return ++reads == 1 ? before : after; },
+            [&](int32_t target) {
+                ++reclaims;
+                CHECK(target == low, "reclaim to the actual projector watermark");
+            });
+        CHECK(reclaims == int(should_reclaim), "unexpected reclaim count for %d MiB", before);
+        CHECK(reads == 1 + reclaims, "sample once and after each reclaim");
+        return allowed;
+    };
+    CHECK(!attempt(-1, 1876, true, false), "unknown memory skips optional work");
+    CHECK(!attempt(1023, 1876, true, false), "no reclaim below the picker floor");
+    CHECK(!attempt(1272, 1876, false, false), "no reclaim on a fixed window");
+    CHECK(!attempt(1272, 1272, true, true), "no growth available");
+    CHECK(!attempt(1272, 1875, true, true), "partial reclaim leaves insufficient room");
+    CHECK(!attempt(1272, -1, true, true), "unknown memory after reclaim");
+    CHECK(attempt(1272, 1876, true, true), "safe growth reclaim meets the watermark");
+    CHECK(attempt(1024, 2000, true, true), "exact picker floor permits a reclaim");
+    CHECK(attempt(1876, -1, false, false), "enough headroom needs no reclaim");
+}
+
 static void test_vision_stepdown_and_context_scaling() {
     // Vision reload steps down cleanly and keeps chunk geometry aligned:
     // At 10.2 GB 16G, Qwen4 vision steps down u1024/pb2 -> u256/pb1 for mmproj headroom;
@@ -1560,6 +1595,19 @@ static void test_nonpaged_elastic_startup() {
     }
 }
 
+static void test_ram_tier_boundaries() {
+    CHECK(mobiinfer::ram_tier_from_bytes(0) == mobiinfer::RamTier::UNKNOWN,
+          "unknown RAM stays unknown");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(8000) == mobiinfer::RamTier::RAM_8G,
+          "8 GB RAM uses the 8 GB tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(16000) == mobiinfer::RamTier::RAM_16G,
+          "16 GB RAM uses the 16 GB tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(24000) == mobiinfer::RamTier::RAM_24G_PLUS,
+          "24 GB RAM uses the 24 GB+ tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(24000) >= mobiinfer::RamTier::RAM_16G,
+          "24 GB RAM retains the >=16 GB policy");
+}
+
 static void test_draft_zero_kv_and_mix23_alignment() {
     // P1-5: Zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) must NOT subtract phantom
     // 5-layer draft KV bytes (170-320 MiB at 32K) from the MoE decode pool budget.
@@ -1743,11 +1791,52 @@ static void test_qwen3_static_banks() {
           "duplicate family must not publish a partial Qwen3 layout");
 }
 
+static void test_low_vmem_static_window_estimate() {
+    auto probe = make_qwen4_q2k(8400, 16, false);
+    probe.low_vmem = true;
+    probe.context_size = 4096;
+    probe.draft_n_max = 0;
+    const auto plan = moe_plan_memory(probe);
+
+    const auto baseline = moe_low_vmem_window_estimate(plan, 8, 0, 16);
+    CHECK(baseline.pool_bytes == 315 * kMiB && baseline.estimated_bytes == plan.estimated_bytes &&
+          baseline.decode_estimated_bytes == plan.decode_estimated_bytes,
+          "explicit eight slots match the automatic low-VMEM estimate");
+    const auto wide = moe_low_vmem_window_estimate(plan, 96, 0, 32);
+    CHECK(wide.pool_bytes == 3780 * kMiB && wide.estimated_bytes == 8613617280LL &&
+          wide.decode_estimated_bytes == wide.estimated_bytes && plan.cache_slots == 8,
+          "report the wider window without changing the automatic plan");
+    const auto fit = moe_low_vmem_window_estimate(plan, 96, 4, 16);
+    const auto disabled = moe_low_vmem_window_estimate(plan, 96, 5, 16);
+    CHECK(fit.prefetch == 4 && fit.pool_bytes == 100 * plan.slot_bytes &&
+          disabled.prefetch == 0 && disabled.pool_bytes == wide.pool_bytes,
+          "include only prefetch staging slots that fit the selected bank");
+    const auto full = moe_low_vmem_window_estimate(plan, 240, 16, 64);
+    CHECK(full.pool_bytes == probe.total_expert_bytes, "full window includes every slot exactly once");
+
+    probe.context_size = 16384;
+    const auto longer = moe_plan_memory(probe);
+    CHECK(moe_low_vmem_window_estimate(longer, 96, 0, 16).estimated_bytes ==
+              wide.estimated_bytes + longer.extra_ctx_bytes, "keep the extra context charge");
+    auto large = plan;
+    constexpr int64_t limit = std::numeric_limits<int64_t>::max();
+    large.slot_bytes = limit / 96;
+    const auto sum = moe_low_vmem_window_estimate(large, 96, 0, 16);
+    CHECK(sum.pool_bytes < limit && sum.estimated_bytes == limit, "saturate the diagnostic sum");
+    ++large.slot_bytes;
+    const auto product = moe_low_vmem_window_estimate(large, 96, 0, 16);
+    CHECK(product.pool_bytes == limit && product.decode_estimated_bytes == limit,
+          "saturate the diagnostic product");
+}
+
 int main() {
+    test_low_vmem_static_window_estimate();
     test_qwen3_static_banks();
     test_nonpaged_elastic_startup();
+    test_ram_tier_boundaries();
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
+    test_vision_prewarm_headroom();
     test_vision_stepdown_and_context_scaling();
     test_monotonicity_and_special_models();
     test_mixed_quant_bundle();

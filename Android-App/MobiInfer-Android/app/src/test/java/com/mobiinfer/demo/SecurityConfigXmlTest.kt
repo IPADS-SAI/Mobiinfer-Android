@@ -15,6 +15,7 @@ class SecurityConfigXmlTest {
     private val expectedExclusions = setOf(
         "sharedpref:.",
         "file:models/",
+        "file:imported-models/",
         "file:kv_snapshots/",
         "file:conversations/",
         "file:generated_images/",

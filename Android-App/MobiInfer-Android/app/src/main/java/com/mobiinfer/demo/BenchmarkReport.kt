@@ -12,6 +12,7 @@ data class BenchmarkReport(
     val backendLabel: String,
     val deviceLabel: String,
     val contextSizeTokens: Int,
+    /** Requested budget for this load in decimal MB, before native startup limits. */
     val memoryBudgetMb: Int?,
     val promptTokens: Int,
     val generatedTokens: Int,
@@ -23,6 +24,7 @@ data class BenchmarkReport(
     val thermalBefore: String? = null,
     val thermalAfter: String? = null,
     val speculativeLabel: String? = null,
+    val startupBudgetMb: Int? = null,
 ) {
     val prefillTokensPerSec: Double?
         get() = computeTokensPerSecond(promptTokens, prefillMs)
@@ -49,14 +51,16 @@ data class BenchmarkReport(
         val unavailable: String,
         val peakRam: String = "Peak RAM",
         val thermal: String = "Thermal",
+        val requestedBudget: String = "Requested memory budget",
+        val startupBudget: String = "Startup memory budget",
     )
+
+    private fun formatStartupBudget(unavailable: String): String =
+        startupBudgetMb?.takeIf { it > 0 }?.let { "$it MB" } ?: unavailable
 
     fun toDisplayText(labels: DisplayLabels): String {
         val cfg = buildString {
             append("n_ctx=").append(contextSizeTokens)
-            if (memoryBudgetMb != null && memoryBudgetMb > 0) {
-                append(" · budget=").append(memoryBudgetMb).append(" MB")
-            }
             if (!speculativeLabel.isNullOrBlank()) {
                 append(" · spec=").append(speculativeLabel)
             }
@@ -66,7 +70,7 @@ data class BenchmarkReport(
         val ttftStr = if (ttftMs > 0L) "$ttftMs ms" else labels.unavailable
         val totalSec = if (totalMs > 0L) String.format(Locale.US, "%.2f s", totalMs / 1000.0) else labels.unavailable
         val tokStr = "$totalTokens (prompt $promptTokens + gen $generatedTokens)"
-        val ramStr = peakRamMb?.takeIf { it > 0 }?.let { "$it MB" } ?: labels.unavailable
+        val ramStr = peakRamMb?.takeIf { it > 0 }?.let { "$it MiB" } ?: labels.unavailable
         val thermStr = thermalSummary ?: labels.unavailable
 
         return buildString {
@@ -74,6 +78,10 @@ data class BenchmarkReport(
             append(labels.backend).append(": ").append(backendLabel).append('\n')
             append(labels.device).append(": ").append(deviceLabel).append('\n')
             append(labels.config).append(": ").append(cfg).append('\n')
+            if (memoryBudgetMb != null && memoryBudgetMb > 0) {
+                append(labels.requestedBudget).append(": ").append(memoryBudgetMb).append(" MB\n")
+                append(labels.startupBudget).append(": ").append(formatStartupBudget(labels.unavailable)).append('\n')
+            }
             append('\n')
             append(labels.prefill).append(": ").append(pfStr).append('\n')
             append(labels.ttft).append(": ").append(ttftStr).append('\n')
@@ -89,9 +97,6 @@ data class BenchmarkReport(
     fun toMarkdownReport(): String {
         val cfg = buildString {
             append("`n_ctx=").append(contextSizeTokens).append('`')
-            if (memoryBudgetMb != null && memoryBudgetMb > 0) {
-                append(", `budget=").append(memoryBudgetMb).append(" MB`")
-            }
             if (!speculativeLabel.isNullOrBlank()) {
                 append(", `spec=").append(escapeMarkdownCell(speculativeLabel)).append('`')
             }
@@ -100,7 +105,7 @@ data class BenchmarkReport(
         val decStr = formatRate(decodeTokensPerSec, "N/A")
         val ttftStr = if (ttftMs > 0L) "$ttftMs ms" else "N/A"
         val totalSec = if (totalMs > 0L) String.format(Locale.US, "%.2f s", totalMs / 1000.0) else "N/A"
-        val ramStr = peakRamMb?.takeIf { it > 0 }?.let { "$it MB" } ?: "N/A"
+        val ramStr = peakRamMb?.takeIf { it > 0 }?.let { "$it MiB" } ?: "N/A"
         val thermStr = thermalSummary ?: "N/A"
 
         val md = buildString {
@@ -111,6 +116,10 @@ data class BenchmarkReport(
             append("| Backend | ").append(escapeMarkdownCell(backendLabel)).append(" |\n")
             append("| Device | ").append(escapeMarkdownCell(deviceLabel)).append(" |\n")
             append("| Config | ").append(cfg).append(" |\n")
+            if (memoryBudgetMb != null && memoryBudgetMb > 0) {
+                append("| Requested memory budget | ").append(memoryBudgetMb).append(" MB |\n")
+                append("| Startup memory budget | ").append(formatStartupBudget("N/A")).append(" |\n")
+            }
             append("| Prefill | **").append(pfStr).append("** (").append(promptTokens).append(" tok) |\n")
             append("| TTFT | **").append(ttftStr).append("** |\n")
             append("| Decode | **").append(decStr).append("** (").append(generatedTokens).append(" tok) |\n")
@@ -125,7 +134,7 @@ data class BenchmarkReport(
     fun toLogLine(): String {
         val pfStr = formatRate(prefillTokensPerSec, "N/A")
         val decStr = formatRate(decodeTokensPerSec, "N/A")
-        val ramPart = peakRamMb?.takeIf { it > 0 }?.let { " peak_ram=${it}MB" }.orEmpty()
+        val ramPart = peakRamMb?.takeIf { it > 0 }?.let { " peak_ram=${it}MiB" }.orEmpty()
         val thermPart = thermalSummary?.let { " thermal=$it" }.orEmpty()
         return "model=$modelId backend=$backendLabel ctx=$contextSizeTokens " +
             "pf=$pfStr ($promptTokens tok) ttft=${ttftMs}ms dec=$decStr ($generatedTokens tok) total=${totalMs}ms$ramPart$thermPart"
@@ -168,6 +177,7 @@ data class BenchmarkReport(
             thermalBefore: String? = null,
             thermalAfter: String? = null,
             speculativeLabel: String? = null,
+            startupBudgetMb: Int? = null,
         ): BenchmarkReport {
             val safeTotalMs = totalMs.coerceAtLeast(0L)
             val safeTtftMs = ttftMs.coerceIn(0L, safeTotalMs.coerceAtLeast(ttftMs.coerceAtLeast(0L)))
@@ -195,6 +205,7 @@ data class BenchmarkReport(
                 deviceLabel = deviceLabel.ifBlank { "Android" },
                 contextSizeTokens = contextSizeTokens.coerceAtLeast(0),
                 memoryBudgetMb = memoryBudgetMb?.takeIf { it > 0 },
+                startupBudgetMb = startupBudgetMb?.takeIf { it > 0 && (memoryBudgetMb ?: 0) > 0 },
                 promptTokens = safePromptTokens,
                 generatedTokens = safeGenTokens,
                 prefillMs = safePrefillMs,
@@ -206,6 +217,16 @@ data class BenchmarkReport(
                 thermalAfter = thermalAfter?.takeIf { it.isNotBlank() },
                 speculativeLabel = speculativeLabel?.takeIf { it.isNotBlank() },
             )
+        }
+
+        /**
+         * Reads `/proc/self/status` and parses `VmHWM` (peak RSS, falling back to `VmRSS`),
+         * returning MiB (rounded down), or null when unavailable.
+         */
+        fun readPeakRamMb(): Int? = try {
+            parseProcStatusPeakRssMb(java.io.File("/proc/self/status").readText())
+        } catch (_: Throwable) {
+            null
         }
 
         /**

@@ -1,12 +1,338 @@
 #include "server-context-impl.h"
 
 #include "log.h"
+#include "src/llama-ext.h"
+#include "src/llama-model.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cinttypes>
+#include <climits>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <new>
+
+// Pure KV snapshot gating helpers (non-static so unit tests linking against
+// `server-context` can exercise exact production logic without header churn).
+size_t server_kv_snapshot_parse_resave_delta_override(const char * raw);
+size_t server_kv_snapshot_effective_resave_delta(
+        size_t n_tokens,
+        size_t base_delta,
+        size_t override_delta);
+size_t server_kv_snapshot_resolve_resave_delta(size_t n_tokens, size_t base_delta);
+uint64_t server_kv_snapshot_min_bytes_from_geometry(
+        size_t    n_tokens,
+        size_t    live_kv_cells,
+        uint32_t  n_kv_layers,
+        uint32_t  n_head_kv,
+        uint32_t  head_dim_k,
+        uint32_t  head_dim_v,
+        ggml_type type_k,
+        ggml_type type_v,
+        uint32_t  n_idx_layers,
+        uint32_t  indexer_head_size);
+uint64_t server_kv_snapshot_estimate_context_min_bytes(
+        const llama_context * ctx,
+        llama_seq_id          seq_id,
+        size_t                n_tokens,
+        ggml_type             type_k,
+        ggml_type             type_v,
+        bool                  allow_kv_payload);
+
+namespace {
+
+constexpr size_t   k_kv_snapshot_adaptive_divisor    = 8u;
+constexpr size_t   k_kv_snapshot_max_resave_override = 1048576u; // 1M tokens upper clamp
+constexpr uint64_t k_kv_snapshot_file_header_bytes   = 12ULL;    // magic(4) + version(4) + n_tokens(4)
+constexpr uint64_t k_kv_snapshot_min_cell_meta_bytes =
+    (uint64_t) sizeof(llama_pos) + (uint64_t) sizeof(uint32_t) + (uint64_t) sizeof(llama_seq_id);
+
+uint64_t kv_snap_sat_add_u64(uint64_t a, uint64_t b) {
+    const uint64_t hi = (std::numeric_limits<uint64_t>::max)();
+    return (a > hi - b) ? hi : (a + b);
+}
+
+uint64_t kv_snap_sat_mul_u64(uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    const uint64_t hi = (std::numeric_limits<uint64_t>::max)();
+    return (a > hi / b) ? hi : (a * b);
+}
+
+uint64_t kv_snap_safe_row_size(ggml_type type, uint64_t ne) {
+    if ((int) type < 0 || (int) type >= (int) GGML_TYPE_COUNT || ne == 0) {
+        return 0;
+    }
+    const int64_t blck = ggml_blck_size(type);
+    const size_t  tsz  = ggml_type_size(type);
+    if (blck <= 0 || tsz == 0 || (ne % (uint64_t) blck) != 0) {
+        return 0;
+    }
+    return kv_snap_sat_mul_u64(ne / (uint64_t) blck, (uint64_t) tsz);
+}
+
+uint64_t kv_snap_estimate_total_save_min_bytes(
+        const llama_context                  * ctx_tgt,
+        const llama_context                  * ctx_dft,
+        llama_seq_id                           seq_id,
+        size_t                                 n_tokens,
+        const llama_kv_snapshot_context_spec & spec,
+        const llama_kv_snapshot_context_spec * dft_spec,
+        bool                                   allow_dft_kv_payload) {
+    const uint64_t tgt_min = server_kv_snapshot_estimate_context_min_bytes(
+        ctx_tgt, seq_id, n_tokens, spec.type_k, spec.type_v, /*allow_kv_payload=*/ true);
+    const uint64_t dft_min = (ctx_dft != nullptr && dft_spec != nullptr)
+        ? server_kv_snapshot_estimate_context_min_bytes(
+              ctx_dft, seq_id, n_tokens, dft_spec->type_k, dft_spec->type_v, allow_dft_kv_payload)
+        : 0ULL;
+    return kv_snap_sat_add_u64(tgt_min, dft_min);
+}
+
+} // namespace
+
+size_t server_kv_snapshot_parse_resave_delta_override(const char * raw) {
+    if (!raw || !*raw) {
+        return 0u;
+    }
+    const char * b = raw;
+    while (*b && std::isspace(static_cast<unsigned char>(*b))) {
+        ++b;
+    }
+    const char * e = b + std::strlen(b);
+    while (e > b && std::isspace(static_cast<unsigned char>(*(e - 1)))) {
+        --e;
+    }
+    if (b == e) {
+        return 0u;
+    }
+    std::string trimmed(b, static_cast<size_t>(e - b));
+    errno = 0;
+    char * end = nullptr;
+    const long long parsed = std::strtoll(trimmed.c_str(), &end, 10);
+    if (end == trimmed.c_str() || *end != '\0') {
+        return 0u;
+    }
+    if (errno == ERANGE) {
+        return parsed > 0 ? k_kv_snapshot_max_resave_override : 0u;
+    }
+    if (parsed <= 0) {
+        return 0u;
+    }
+    const uint64_t clamped = std::min<uint64_t>(
+        static_cast<uint64_t>(parsed),
+        static_cast<uint64_t>(k_kv_snapshot_max_resave_override));
+    return static_cast<size_t>(std::max<uint64_t>(1ULL, clamped));
+}
+
+size_t server_kv_snapshot_effective_resave_delta(
+        size_t n_tokens,
+        size_t base_delta,
+        size_t override_delta) {
+    if (override_delta > 0u) {
+        return override_delta;
+    }
+    const size_t scaled = n_tokens / k_kv_snapshot_adaptive_divisor;
+    return std::max(base_delta, scaled);
+}
+
+size_t server_kv_snapshot_resolve_resave_delta(size_t n_tokens, size_t base_delta) {
+    const size_t override_delta = server_kv_snapshot_parse_resave_delta_override(
+        common_runtime_config::raw_env("LLAMA_KV_SNAPSHOT_RESAVE_DELTA"));
+    return server_kv_snapshot_effective_resave_delta(n_tokens, base_delta, override_delta);
+}
+
+uint64_t server_kv_snapshot_min_bytes_from_geometry(
+        size_t    n_tokens,
+        size_t    live_kv_cells,
+        uint32_t  n_kv_layers,
+        uint32_t  n_head_kv,
+        uint32_t  head_dim_k,
+        uint32_t  head_dim_v,
+        ggml_type type_k,
+        ggml_type type_v,
+        uint32_t  n_idx_layers,
+        uint32_t  indexer_head_size) {
+    uint64_t bytes = kv_snap_sat_add_u64(
+        k_kv_snapshot_file_header_bytes,
+        kv_snap_sat_mul_u64((uint64_t) n_tokens, (uint64_t) sizeof(llama_token)));
+    if (live_kv_cells == 0u) {
+        return bytes;
+    }
+
+    if (n_kv_layers > 0u && n_head_kv > 0u && head_dim_k > 0u) {
+        const uint64_t n_embd_k = kv_snap_sat_mul_u64(n_head_kv, head_dim_k);
+        const uint64_t k_row    = kv_snap_safe_row_size(type_k, n_embd_k);
+        const uint64_t n_embd_v = kv_snap_sat_mul_u64(n_head_kv, head_dim_v);
+        const uint64_t v_row    = (head_dim_v > 0u) ? kv_snap_safe_row_size(type_v, n_embd_v) : 0ULL;
+        if (k_row > 0ULL) {
+            const uint64_t per_cell_kv = kv_snap_sat_mul_u64(n_kv_layers, kv_snap_sat_add_u64(k_row, v_row));
+            const uint64_t kv_bytes    = kv_snap_sat_mul_u64(
+                (uint64_t) live_kv_cells,
+                kv_snap_sat_add_u64(k_kv_snapshot_min_cell_meta_bytes, per_cell_kv));
+            bytes = kv_snap_sat_add_u64(bytes, kv_bytes);
+        }
+    }
+
+    if (n_idx_layers > 0u && indexer_head_size > 0u) {
+        const uint64_t idx_k_row = kv_snap_safe_row_size(type_k, indexer_head_size);
+        if (idx_k_row > 0ULL) {
+            const uint64_t per_cell_idx = kv_snap_sat_mul_u64(n_idx_layers, idx_k_row);
+            const uint64_t idx_bytes    = kv_snap_sat_mul_u64(
+                (uint64_t) live_kv_cells,
+                kv_snap_sat_add_u64(k_kv_snapshot_min_cell_meta_bytes, per_cell_idx));
+            bytes = kv_snap_sat_add_u64(bytes, idx_bytes);
+        }
+    }
+
+    return bytes;
+}
+
+// Only include payload for layouts whose serialized geometry is known. Read
+// the existing per-sequence counters without scanning cells or sizing state.
+uint64_t server_kv_snapshot_estimate_context_min_bytes(
+        const llama_context * ctx,
+        llama_seq_id          seq_id,
+        size_t                n_tokens,
+        ggml_type             type_k,
+        ggml_type             type_v,
+        bool                  allow_kv_payload) {
+    const uint64_t base_bytes = kv_snap_sat_add_u64(
+        k_kv_snapshot_file_header_bytes,
+        kv_snap_sat_mul_u64((uint64_t) n_tokens, (uint64_t) sizeof(llama_token)));
+    if (!ctx || !allow_kv_payload || n_tokens == 0u) {
+        return base_bytes;
+    }
+
+    const llama_model * model = llama_get_model(ctx);
+    const llama_memory_t mem  = llama_get_memory(ctx);
+    if (!model || !mem || llama_memory_is_evicted(mem)) {
+        return base_bytes;
+    }
+    if (llama_model_is_recurrent(model) || llama_model_is_diffusion(model)) {
+        return base_bytes;
+    }
+
+    const llama_hparams & hp = model->hparams;
+    // Sliding-window models may split layers across caches with different lengths.
+    if (llama_model_n_swa(model) > 0 || llama_model_n_swa_sink(model) > 0 ||
+        hp.n_swa > 0u || hp.n_swa_sink > 0u || hp.swa_type != LLAMA_SWA_TYPE_NONE) {
+        return base_bytes;
+    }
+
+    // The range of positions can contain gaps. In hybrid memory the recurrent
+    // tail also obscures the beginning of the attention cache.
+    const size_t live_kv_cells = std::min<size_t>(n_tokens, mem->state_seq_min_kv_cells(seq_id));
+    if (live_kv_cells == 0u) {
+        return base_bytes;
+    }
+
+    // Exclude stateless, MLA, KV-sharing, and custom-layer-filter architectures
+    // where KV allocation differs from standard per-layer K/V tensors.
+    switch (model->arch) {
+        case LLM_ARCH_UNKNOWN:
+        case LLM_ARCH_CLIP:
+        case LLM_ARCH_BERT:
+        case LLM_ARCH_JINA_BERT_V2:
+        case LLM_ARCH_JINA_BERT_V3:
+        case LLM_ARCH_NOMIC_BERT:
+        case LLM_ARCH_NOMIC_BERT_MOE:
+        case LLM_ARCH_NEO_BERT:
+        case LLM_ARCH_EUROBERT:
+        case LLM_ARCH_WAVTOKENIZER_DEC:
+        case LLM_ARCH_MODERN_BERT:
+        case LLM_ARCH_GEMMA_EMBEDDING:
+        case LLM_ARCH_DSPINE:
+        case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_DEEPSEEK32:
+        case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_KIMI_LINEAR:
+        case LLM_ARCH_GEMMA3N:
+        case LLM_ARCH_GEMMA4:
+        case LLM_ARCH_NEMOTRON_H:
+        case LLM_ARCH_NEMOTRON_H_MOE:
+            return base_bytes;
+        default:
+            break;
+    }
+
+    if (hp.n_layer == 0u || hp.n_layer > LLAMA_MAX_LAYERS ||
+        !hp.causal_attn ||
+        hp.dec_n_layer > 0u ||
+        hp.kv_only_nextn ||
+        hp.nextn_predict_layers >= hp.n_layer ||
+        hp.n_embd_head_k_mla_impl != 0u ||
+        hp.n_embd_head_v_mla_impl != 0u ||
+        hp.n_lora_kv != 0u) {
+        return base_bytes;
+    }
+
+    const bool is_hybrid = llama_model_is_hybrid(model);
+    uint32_t n_limit = hp.n_layer - hp.nextn_predict_layers;
+    if (hp.n_layer_kv_from_start >= 0) {
+        n_limit = std::min(n_limit, (uint32_t) hp.n_layer_kv_from_start);
+    }
+
+    // Accumulate exact per-layer K/V payload directly from the engine's resolved
+    // hparams (honors attention.recurrent_layers arrays, variable per-layer GQA,
+    // and K-only value_length == 0).
+    uint64_t per_cell_kv = 0ULL;
+    uint32_t n_kv_layers = 0u;
+    for (uint32_t il = 0u; il < n_limit; ++il) {
+        if (is_hybrid && hp.recurrent_layer_arr[il]) {
+            continue;
+        }
+        const uint32_t n_head_kv_il = hp.n_head_kv_arr[il];
+        const uint32_t hd_k_il      = hp.swa_layers[il] ? hp.n_embd_head_k_swa : hp.n_embd_head_k_full;
+        const uint32_t hd_v_il      = hp.swa_layers[il] ? hp.n_embd_head_v_swa : hp.n_embd_head_v_full;
+        if (n_head_kv_il == 0u || hd_k_il == 0u) {
+            continue;
+        }
+        // The state writer resolves GQA dimensions as uint32_t. Wider model
+        // metadata cannot safely be used to infer the size of those rows.
+        if (std::max(hd_k_il, hd_v_il) > (std::numeric_limits<uint32_t>::max)() / n_head_kv_il) {
+            return base_bytes;
+        }
+        const uint64_t n_embd_k_il = kv_snap_sat_mul_u64(n_head_kv_il, hd_k_il);
+        const uint64_t k_row_il    = kv_snap_safe_row_size(type_k, n_embd_k_il);
+        if (k_row_il == 0ULL) {
+            return base_bytes;
+        }
+        uint64_t v_row_il = 0ULL;
+        if (hd_v_il > 0u) {
+            const uint64_t n_embd_v_il = kv_snap_sat_mul_u64(n_head_kv_il, hd_v_il);
+            v_row_il = kv_snap_safe_row_size(type_v, n_embd_v_il);
+            if (v_row_il == 0ULL) {
+                return base_bytes;
+            }
+        }
+        per_cell_kv = kv_snap_sat_add_u64(per_cell_kv, kv_snap_sat_add_u64(k_row_il, v_row_il));
+        ++n_kv_layers;
+    }
+
+    uint64_t bytes = base_bytes;
+    if (n_kv_layers > 0u && per_cell_kv > 0ULL) {
+        const uint64_t kv_bytes = kv_snap_sat_mul_u64(
+            (uint64_t) live_kv_cells,
+            kv_snap_sat_add_u64(k_kv_snapshot_min_cell_meta_bytes, per_cell_kv));
+        bytes = kv_snap_sat_add_u64(bytes, kv_bytes);
+    }
+
+    if (model->arch == LLM_ARCH_QWEN4EXP && n_kv_layers > 0u && hp.indexer_head_size > 0u) {
+        const uint64_t idx_k_row = kv_snap_safe_row_size(type_k, hp.indexer_head_size);
+        if (idx_k_row > 0ULL) {
+            const uint64_t per_cell_idx = kv_snap_sat_mul_u64(n_kv_layers, idx_k_row);
+            const uint64_t idx_bytes    = kv_snap_sat_mul_u64(
+                (uint64_t) live_kv_cells,
+                kv_snap_sat_add_u64(k_kv_snapshot_min_cell_meta_bytes, per_cell_idx));
+            bytes = kv_snap_sat_add_u64(bytes, idx_bytes);
+        }
+    }
+
+    return bytes;
+}
 
 void server_context_impl::emit_kv_diag_log(const std::string & line) const {
     server_context::kv_diag_log_cb_t cb;
@@ -557,10 +883,13 @@ bool server_context_impl::has_recent_kv_snapshot_prefix(
         const llama_kv_snapshot_context_spec & spec,
         const llama_kv_snapshot_context_spec * required_draft,
         const llama_tokens & prompt, size_t n_tokens, uint32_t min_tokens) const {
+    const size_t resave_delta = server_kv_snapshot_resolve_resave_delta(
+        n_tokens, (size_t) k_kv_snapshot_min_new_tokens_resave);
     const auto spec_hash = llama_kv_snapshot_store::compute_spec_hash(spec);
     for (const auto & e : store.list_entries()) {
         if (e.spec_hash != spec_hash || e.n_tokens < min_tokens || e.n_tokens >= n_tokens ||
-            n_tokens - e.n_tokens >= k_kv_snapshot_min_new_tokens_resave) {
+            e.n_tokens > prompt.size() ||
+            n_tokens - e.n_tokens >= resave_delta) {
             continue;
         }
         if (llama_kv_snapshot_store::compute_key(spec, prompt.data(), e.n_tokens) == e.key &&
@@ -599,6 +928,29 @@ void server_context_impl::try_save_kv_snapshot_prefix(server_slot & slot, int32_
     if (snap_store->has_snapshot(key, spec, save_dft ? &dft_spec : nullptr, require_dft) ||
         has_recent_kv_snapshot_prefix(*snap_store, spec, require_dft ? &dft_spec : nullptr,
                                       raw_prompt, (size_t) n_prefix, min_tokens)) {
+        return;
+    }
+
+    const auto store_stats = snap_store->stats();
+    const uint64_t est_min_bytes = kv_snap_estimate_total_save_min_bytes(
+        ctx_tgt,
+        save_dft ? ctx_dft.get() : nullptr,
+        slot.id,
+        (size_t) n_prefix,
+        spec,
+        save_dft ? &dft_spec : nullptr,
+        /*allow_dft_kv_payload=*/ (dft_n_swa_active == 0 && dft_ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT));
+    if (store_stats.max_entries == 0 || store_stats.max_bytes == 0 || est_min_bytes > store_stats.max_bytes) {
+        if (slot.diag_kv_snap_save_status != "saved_prefix") {
+            slot.diag_kv_snap_save_status = "skip_over_budget";
+        }
+        const std::string skip_line = string_format(
+            "[kv-snapshot] SKIP prefix over budget %d tokens (min_est=%" PRIu64 " bytes, budget=%" PRIu64 " bytes, max_entries=%zu)",
+            n_prefix,
+            est_min_bytes, store_stats.max_bytes,
+            store_stats.max_entries);
+        LOG_INF("%s\n", skip_line.c_str());
+        emit_kv_diag_log(skip_line);
         return;
     }
 
@@ -686,6 +1038,27 @@ void server_context_impl::try_save_kv_snapshot_after_prefill(server_slot & slot)
         return;
     }
 
+    const auto store_stats = snap_store->stats();
+    const uint64_t est_min_bytes = kv_snap_estimate_total_save_min_bytes(
+        ctx_tgt,
+        save_dft ? ctx_dft.get() : nullptr,
+        slot.id,
+        raw_prompt.size(),
+        spec,
+        save_dft ? &dft_spec : nullptr,
+        /*allow_dft_kv_payload=*/ (dft_n_swa_active == 0 && dft_ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT));
+    if (store_stats.max_entries == 0 || store_stats.max_bytes == 0 || est_min_bytes > store_stats.max_bytes) {
+        set_skip("skip_over_budget");
+        const std::string skip_line = string_format(
+            "[kv-snapshot] SKIP over budget %zu tokens (min_est=%" PRIu64 " bytes, budget=%" PRIu64 " bytes, max_entries=%zu)",
+            raw_prompt.size(),
+            est_min_bytes, store_stats.max_bytes,
+            store_stats.max_entries);
+        LOG_INF("%s\n", skip_line.c_str());
+        emit_kv_diag_log(skip_line);
+        return;
+    }
+
     const int64_t t0 = ggml_time_us();
     std::string saved_key;
     uint64_t saved_bytes = 0;
@@ -713,7 +1086,9 @@ void server_context_impl::try_save_kv_snapshot_after_prefill(server_slot & slot)
         LOG_INF("%s\n", log_line.c_str());
         emit_kv_diag_log(log_line);
     } else {
-        slot.diag_kv_snap_save_status = "failed";
+        if (!already_saved_prefix) {
+            slot.diag_kv_snap_save_status = "failed";
+        }
         slot.diag_snapshot_save_ms   += save_us / 1000.0;
         const std::string fail_line = string_format(
             "[kv-snapshot] SAVE FAILED %zu tokens in %.1f ms (key=%.12s)",

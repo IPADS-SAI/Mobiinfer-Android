@@ -2,6 +2,13 @@
 
 #include "android_env_guard.h"
 #include "hexagon_arch.h"
+#if __has_include("common/ram_tier.h")
+#include "common/ram_tier.h"
+#elif __has_include("../../../../../../common/ram_tier.h")
+#include "../../../../../../common/ram_tier.h"
+#else
+#error "ram_tier.h is required"
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -219,8 +226,10 @@ struct DraftDefaultsInput {
     int  dspine_block_size = 0;
 };
 
+// DRAFT_DSPINE keeps fused HC group norm (2): mode 1 (/q4_nf) disables
+// 80 HTP DSV4_HC_POST + RMS_NORM + MUL fusions (~7% prefill/decode regression).
 inline int default_hc_group_norm(const DraftDefaultsInput & in) {
-    return (in.is_dflash || in.is_dspine) && in.qwen4 && in.is_q2k_layer ? 1 : 2;
+    return in.is_dflash && in.qwen4 && in.is_q2k_layer ? 1 : 2;
 }
 
 inline int default_draft_n_max(const DraftDefaultsInput & in) {
@@ -418,18 +427,19 @@ struct ChunkWatermarks {
 // wider resident decode window without sacrificing ZRAM protection.
 inline ChunkWatermarks resolve_default_chunk_watermarks(
         int64_t phys_ram_bytes, bool kv_streaming, bool reserve_q3k_prefill = false) {
-    constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
     ChunkWatermarks wm{};
-    if (reserve_q3k_prefill && !kv_streaming && phys_ram_bytes >= 14LL * kGiB && phys_ram_bytes < 18LL * kGiB) {
+    if (reserve_q3k_prefill && !kv_streaming &&
+        phys_ram_bytes >= static_cast<int64_t>(kRamTier16GbBytes) &&
+        phys_ram_bytes < static_cast<int64_t>(kRamTier24GbBytes)) {
         // Restoring the idle KV/recurrent state (~268 MiB) can starve the first
         // mandatory shared prefill bank (up to four ~80 MiB chunks). Leave
         // room before decode cache growth, retaining the 350 MiB hysteresis.
         wm.shrink_low_mb = 1600;
         wm.grow_high_mb  = 1950;
-    } else if (phys_ram_bytes >= 14LL * kGiB) {
+    } else if (phys_ram_bytes >= static_cast<int64_t>(kRamTier16GbBytes)) {
         wm.shrink_low_mb = 1200;
         wm.grow_high_mb  = 1550;
-    } else if (phys_ram_bytes >= 10LL * kGiB) {
+    } else if (phys_ram_bytes >= static_cast<int64_t>(kRamTier12GbBytes)) {
         wm.shrink_low_mb = 950;
         wm.grow_high_mb  = 1450;
     } else {

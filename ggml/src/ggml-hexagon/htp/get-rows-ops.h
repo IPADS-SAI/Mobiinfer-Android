@@ -33,7 +33,7 @@ enum htp_get_rows_kernel_type {
 
 struct htp_get_rows_kernel_params {
     uint8_t  kernel_type;
-    uint8_t  flags;             // EXPAND_ADD: bit0 = parallel_rows
+    uint8_t  flags;             // kernel-specific flags below
     uint32_t n_hvx;
     uint32_t total_tasks;
     uint32_t vtcm_size;
@@ -49,6 +49,7 @@ struct htp_get_rows_kernel_params {
     float    pool_scale;
 };
 
+#define HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1  (1u << 0)
 #define HTP_GET_ROWS_FLAG_EXPAND_PAR_ROWS    (1u << 0)
 #define HTP_GET_ROWS_FLAG_TRANSPOSE_TILED    (1u << 0)
 #define HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT  (1u << 0)
