@@ -129,7 +129,7 @@ internal object H3VideoSessionGuard {
         object Allow : StartDecision()
         data class Blocked(
             val reason: BlockReason,
-            @StringRes val messageRes: Int,
+            @get:StringRes val messageRes: Int,
         ) : StartDecision()
     }
 
@@ -184,6 +184,7 @@ internal object H3VideoSessionGuard {
         ownedVideoSession: Boolean,
         imageApiRunning: Boolean,
         imageApiBusy: Boolean,
+        hasLoadedH3VideoSession: Boolean = false,
     ): DestroyAction {
         if (isChangingConfigurations) {
             return DestroyAction.NONE
@@ -191,9 +192,31 @@ internal object H3VideoSessionGuard {
         if (isGenerating) {
             return DestroyAction.DEFER_RELEASE_UNTIL_IDLE
         }
-        if (!ownedVideoSession || imageApiRunning || imageApiBusy) {
+        if (imageApiRunning || imageApiBusy) {
+            return DestroyAction.NONE
+        }
+        if (!ownedVideoSession && !hasLoadedH3VideoSession) {
             return DestroyAction.NONE
         }
         return DestroyAction.RELEASE_IDLE_VIDEO_CONTEXT
+    }
+
+    /**
+     * Pairs [ImageIdleReleaseController.onDrawStarted] with
+     * [ImageIdleReleaseController.onStandaloneDrawFinished] across normal
+     * completion, failure, and cancellation so queued low-memory/trim releases
+     * and idle TTL timers are never stranded when a loaded H3 context remains.
+     */
+    fun finalizeIdleReleaseAfterLease(
+        drawStarted: Boolean,
+        engineLoaded: Boolean,
+        engineDestroyed: Boolean,
+        onStandaloneDrawFinished: () -> Unit,
+    ): Boolean {
+        if (!drawStarted || !engineLoaded || engineDestroyed) {
+            return false
+        }
+        onStandaloneDrawFinished()
+        return true
     }
 }

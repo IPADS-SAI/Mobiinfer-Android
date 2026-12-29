@@ -1083,14 +1083,23 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitVideo(
         jint nThreads, jstring backend, jint hexagonArch,
         jint hexagonStatus, jint ramTier, jint vmemTier, jint policyFlags) {
     return jni_guard::jni_catch_all([&]() -> jboolean {
+        const std::string model_str = jstringToStdString(env, model);
+        const std::string llm_str = jstringToStdString(env, llm);
+        const std::string vae_str = jstringToStdString(env, vae);
+        const std::string conn_str = jstringToStdString(env, conn);
+        const std::string llm_vision_str = jstringToStdString(env, llmVision);
+        const std::string audio_vae_str = jstringToStdString(env, audioVae);
+        const std::string weights_override_str = jstringToStdString(env, weightsOverride);
+        const std::string max_vram_str = jstringToStdString(env, maxVram);
+        const std::string params_backend_str = jstringToStdString(env, paramsBackend);
+        const std::string backend_str = jstringToStdString(env, backend);
+
         std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
         return init_video_locked(
-            jstringToStdString(env, model), jstringToStdString(env, llm),
-            jstringToStdString(env, vae), jstringToStdString(env, conn),
-            jstringToStdString(env, llmVision), jstringToStdString(env, audioVae),
-            jstringToStdString(env, weightsOverride), jstringToStdString(env, maxVram),
-            disablePrefetch != JNI_FALSE, jstringToStdString(env, paramsBackend),
-            nThreads, jstringToStdString(env, backend),
+            model_str, llm_str, vae_str, conn_str,
+            llm_vision_str, audio_vae_str, weights_override_str, max_vram_str,
+            disablePrefetch != JNI_FALSE, params_backend_str,
+            nThreads, backend_str,
             hexagonArch, hexagonStatus, ramTier, vmemTier, policyFlags);
     }, static_cast<jboolean>(JNI_FALSE), on_image_init_error);
 }
@@ -1225,6 +1234,15 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerateVideo(
         if (env->ExceptionCheck()) {
             cleanup_refs();
             set_last_error("failed copying video frames to JNI array");
+            return nullptr;
+        }
+
+        if (out.sample_rate > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+            out.channels > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+            cleanup_refs();
+            set_last_error("video audio metadata exceeds JNI int limit");
+            LOG_E("nativeGenerateVideo audio metadata exceeds int limit (rate=%u ch=%u)",
+                  out.sample_rate, out.channels);
             return nullptr;
         }
 

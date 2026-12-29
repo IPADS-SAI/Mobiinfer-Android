@@ -6,9 +6,11 @@ import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +19,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -217,6 +220,9 @@ class ImageEngine private constructor(
         }
 
         private const val INIT_TIMEOUT_MS = 30_000L
+        private const val MAX_VIDEO_DIMENSION = 4096L
+        private const val MAX_VIDEO_FPS = 240L
+        private const val IDLE_VIDEO_RELEASE_RETRY_MS = 100L
 
         // A text encode never finishes this fast on a phone; anything shorter is
         // a phase announcement mistaken for the end of the encode.
@@ -848,34 +854,48 @@ class ImageEngine private constructor(
 
     private val videoLifecycleLock = Any()
     private var nextVideoSessionToken: Long = 0L
+    private var pendingVideoLeases: Int = 0
     private var activeVideoOps: Int = 0
     private var activeVideoSessionToken: Long = 0L
     private var deferredVideoReleaseUpToToken: Long = 0L
+    private var deferredIdleReleaseJob: Job? = null
 
-    internal fun allocateVideoSessionToken(): Long = synchronized(videoLifecycleLock) {
-        ++nextVideoSessionToken
+    private fun isVideoBusyLocked(): Boolean = activeVideoOps > 0 || pendingVideoLeases > 0
+
+    internal fun allocateVideoSessionToken(): Long {
+        val jobToCancel: Job?
+        val token = synchronized(videoLifecycleLock) {
+            jobToCancel = deferredIdleReleaseJob
+            deferredIdleReleaseJob = null
+            ++nextVideoSessionToken
+        }
+        jobToCancel?.cancel()
+        return token
     }
 
     internal val isDeferredVideoReleasePending: Boolean
         get() = synchronized(videoLifecycleLock) {
-            activeVideoOps > 0 && activeVideoSessionToken > 0L &&
+            isVideoBusyLocked() && activeVideoSessionToken > 0L &&
                 activeVideoSessionToken <= deferredVideoReleaseUpToToken
         }
 
     /**
      * Safely releases an owned H3 video native context without destroying the
-     * shared [ImageEngine] singleton. When a video load/generation is active,
-     * defers [freeNative] until the in-flight operation exits its lease boundary
-     * (preventing both UAF and permanent HTP context leaks); when idle, releases
-     * asynchronously only if an H3 video session is loaded and the `:8081` Image
-     * Local API is neither running nor busy.
+     * shared [ImageEngine] singleton. When a video lease transition, load, or
+     * generation is active, defers [freeNative] until the in-flight operation
+     * exits its lease boundary (preventing both UAF and permanent HTP context
+     * leaks); when idle, releases asynchronously with event-driven retry if an
+     * opposite-stack lease temporarily holds HTP0, without touching still-image
+     * sessions or an active `:8081` Image Local API.
      *
-     * @return `true` when release was deferred until an active video op exits,
-     *         `false` when no video op was active and idle release was checked/scheduled.
+     * @return `true` when release was deferred until an active video lease/op exits,
+     *         `false` when no video lease/op was active and idle release was scheduled.
      */
     fun requestDeferredVideoRelease(sessionToken: Long = 0L): Boolean {
-        val busyNow = synchronized(videoLifecycleLock) {
-            val targetToken = when {
+        val targetToken: Long
+        val busyNow: Boolean
+        synchronized(videoLifecycleLock) {
+            targetToken = when {
                 sessionToken > 0L -> sessionToken
                 activeVideoSessionToken > 0L -> activeVideoSessionToken
                 else -> nextVideoSessionToken
@@ -883,7 +903,7 @@ class ImageEngine private constructor(
             if (targetToken > deferredVideoReleaseUpToToken) {
                 deferredVideoReleaseUpToToken = targetToken
             }
-            activeVideoOps > 0
+            busyNow = isVideoBusyLocked()
         }
         if (busyNow) {
             try {
@@ -892,21 +912,81 @@ class ImageEngine private constructor(
             }
             return true
         }
-        if (!destroyed && isLoaded && loadedSession?.h3Video == true &&
-            !ImageLocalApiController.isRunning && !ImageLocalApiController.isBusy
-        ) {
-            imageScope.launch(NonCancellable) {
-                if (!destroyed && isLoaded && loadedSession?.h3Video == true &&
-                    !ImageLocalApiController.isRunning && !ImageLocalApiController.isBusy
-                ) {
-                    val released = DualStackArbitrator.releaseIdleImageEngineIfUnowned(this@ImageEngine)
-                    if (released) {
-                        ImageIdleReleaseController.onExplicitRelease()
+        scheduleIdleVideoReleaseRetry(targetToken)
+        return false
+    }
+
+    private fun shouldStillReleaseIdleVideo(expectedReleaseFloor: Long): Boolean {
+        if (destroyed || !isLoaded || loadedSession?.h3Video != true) return false
+        if (ImageLocalApiController.isRunning || ImageLocalApiController.isBusy) return false
+        return synchronized(videoLifecycleLock) {
+            !isVideoBusyLocked() &&
+                expectedReleaseFloor <= deferredVideoReleaseUpToToken &&
+                nextVideoSessionToken <= deferredVideoReleaseUpToToken
+        }
+    }
+
+    private fun scheduleIdleVideoReleaseRetry(expectedReleaseFloor: Long) {
+        if (!shouldStillReleaseIdleVideo(expectedReleaseFloor)) return
+        synchronized(videoLifecycleLock) {
+            if (deferredIdleReleaseJob?.isActive == true) return
+            deferredIdleReleaseJob = imageScope.launch {
+                val selfJob = currentCoroutineContext()[Job]
+                try {
+                    var consecutiveIdleMisses = 0
+                    while (shouldStillReleaseIdleVideo(expectedReleaseFloor)) {
+                        val released = try {
+                            DualStackArbitrator.releaseIdleImageEngineIfUnowned(this@ImageEngine)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (released) {
+                            ImageIdleReleaseController.onExplicitRelease()
+                            break
+                        }
+                        if (!shouldStillReleaseIdleVideo(expectedReleaseFloor)) break
+                        if (DualStackArbitrator.activeStackFlow.value != DualStackArbitrator.ActiveStack.IDLE) {
+                            consecutiveIdleMisses = 0
+                            withTimeoutOrNull(IDLE_VIDEO_RELEASE_RETRY_MS) {
+                                DualStackArbitrator.activeStackFlow.first {
+                                    it == DualStackArbitrator.ActiveStack.IDLE
+                                }
+                            }
+                        } else if (consecutiveIdleMisses == 0 && !DualStackArbitrator.isProcessImageBusy()) {
+                            // Opposite stack transitioned to IDLE right as releaseIdleImageIfUnowned returned.
+                            consecutiveIdleMisses++
+                        } else {
+                            consecutiveIdleMisses++
+                            delay(IDLE_VIDEO_RELEASE_RETRY_MS)
+                        }
+                    }
+                } finally {
+                    synchronized(videoLifecycleLock) {
+                        if (deferredIdleReleaseJob === selfJob) {
+                            deferredIdleReleaseJob = null
+                        }
                     }
                 }
             }
         }
-        return false
+    }
+
+    private suspend fun tryReleaseIdleVideoOrScheduleRetry(expectedReleaseFloor: Long) {
+        if (!shouldStillReleaseIdleVideo(expectedReleaseFloor)) return
+        val released = try {
+            DualStackArbitrator.releaseIdleImageEngineIfUnowned(this@ImageEngine)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        if (released) {
+            ImageIdleReleaseController.onExplicitRelease()
+        } else if (shouldStillReleaseIdleVideo(expectedReleaseFloor)) {
+            scheduleIdleVideoReleaseRetry(expectedReleaseFloor)
+        }
     }
 
     private suspend fun releaseDeferredVideoContextUnderLease() {
@@ -931,45 +1011,70 @@ class ImageEngine private constructor(
         block: suspend () -> T,
     ): T {
         val preCancelled = synchronized(videoLifecycleLock) {
-            sessionToken <= deferredVideoReleaseUpToToken
+            if (sessionToken <= deferredVideoReleaseUpToToken) {
+                true
+            } else {
+                pendingVideoLeases++
+                if (sessionToken > activeVideoSessionToken) {
+                    activeVideoSessionToken = sessionToken
+                }
+                false
+            }
         }
         if (preCancelled) {
             throw kotlinx.coroutines.CancellationException("Video session release already requested")
         }
-        return DualStackArbitrator.withImageLease(
-            evaluateAdmission = evaluateAdmission,
-            unloadLlm = unloadLlm,
-            onLlmUnloaded = onLlmUnloaded,
-            onBusy = onBusy,
-            onUnloadFailed = onUnloadFailed,
-        ) {
-            val abortedBeforeStart = synchronized(videoLifecycleLock) {
-                if (sessionToken <= deferredVideoReleaseUpToToken) {
-                    true
-                } else {
-                    activeVideoOps++
-                    activeVideoSessionToken = sessionToken
-                    false
-                }
-            }
-            if (abortedBeforeStart) {
-                throw kotlinx.coroutines.CancellationException("Video session release already requested")
-            }
-            try {
-                withContext(VideoImageLeaseElement) {
-                    block()
-                }
-            } finally {
-                val shouldReleaseNow = synchronized(videoLifecycleLock) {
-                    if (activeVideoOps > 0) activeVideoOps--
-                    val release = activeVideoOps == 0 && sessionToken <= deferredVideoReleaseUpToToken
-                    if (activeVideoOps == 0) {
-                        activeVideoSessionToken = 0L
+        return try {
+            DualStackArbitrator.withImageLease(
+                evaluateAdmission = evaluateAdmission,
+                unloadLlm = unloadLlm,
+                onLlmUnloaded = onLlmUnloaded,
+                onBusy = onBusy,
+                onUnloadFailed = onUnloadFailed,
+            ) {
+                val abortedBeforeStart = synchronized(videoLifecycleLock) {
+                    if (sessionToken <= deferredVideoReleaseUpToToken) {
+                        true
+                    } else {
+                        activeVideoOps++
+                        activeVideoSessionToken = sessionToken
+                        false
                     }
-                    release
                 }
-                if (shouldReleaseNow) {
+                if (abortedBeforeStart) {
+                    // Already hold the exclusive IMAGE lease: release any resident H3
+                    // video context synchronously before releasing the lease and aborting.
                     releaseDeferredVideoContextUnderLease()
+                    throw kotlinx.coroutines.CancellationException("Video session release already requested")
+                }
+                try {
+                    withContext(VideoImageLeaseElement) {
+                        block()
+                    }
+                } finally {
+                    val shouldReleaseNow = synchronized(videoLifecycleLock) {
+                        if (activeVideoOps > 0) activeVideoOps--
+                        activeVideoOps == 0 && sessionToken <= deferredVideoReleaseUpToToken
+                    }
+                    if (shouldReleaseNow) {
+                        releaseDeferredVideoContextUnderLease()
+                    }
+                }
+            }
+        } finally {
+            val needOuterRelease = synchronized(videoLifecycleLock) {
+                if (pendingVideoLeases > 0) pendingVideoLeases--
+                val stillBusy = isVideoBusyLocked()
+                if (!stillBusy) {
+                    activeVideoSessionToken = 0L
+                }
+                !stillBusy &&
+                    sessionToken <= deferredVideoReleaseUpToToken &&
+                    nextVideoSessionToken <= deferredVideoReleaseUpToToken
+            }
+            if (needOuterRelease) {
+                withContext(NonCancellable) {
+                    tryReleaseIdleVideoOrScheduleRetry(sessionToken)
                 }
             }
         }
@@ -1067,9 +1172,13 @@ class ImageEngine private constructor(
             _state.value = ImageState.Generating
             isGenerating = true
             val result = try {
-                onNativeGenerateVideo?.invoke() ?: nativeGenerateVideo(
-                    prompt, width, height, frames, fps, steps, cfg, seed, sigmas, vaeTileSize, vaeTileHeight, temporalTiling,
-                )
+                if (onNativeGenerateVideo != null) {
+                    onNativeGenerateVideo.invoke()
+                } else {
+                    nativeGenerateVideo(
+                        prompt, width, height, frames, fps, steps, cfg, seed, sigmas, vaeTileSize, vaeTileHeight, temporalTiling,
+                    )
+                }
             } finally {
                 isGenerating = false
             }
@@ -1096,16 +1205,20 @@ class ImageEngine private constructor(
             val outSampleRate = meta[4]
             val outChannels = meta[5]
             val outSampleCount = meta[6]
-            val expectedRgbBytes = if (outWidth > 0L && outHeight > 0L && outFrames > 0L &&
-                outWidth <= 4096L && outHeight <= 4096L && outFps > 0L
+            val expectedRgbBytes = if (outWidth in 1L..MAX_VIDEO_DIMENSION &&
+                outHeight in 1L..MAX_VIDEO_DIMENSION &&
+                outFrames in 1L..Int.MAX_VALUE.toLong() &&
+                outFps in 1L..MAX_VIDEO_FPS
             ) {
                 val frameBytes = outWidth * outHeight * 3L
                 if (outFrames <= Int.MAX_VALUE.toLong() / frameBytes) frameBytes * outFrames else -1L
             } else {
                 -1L
             }
-            val audioInvalid = outSampleCount < 0L || outChannels < 0L ||
-                (outSampleCount > 0L && (outChannels == 0L || outSampleRate <= 0L ||
+            val sampleRateOutOfRange = outSampleRate < 0L || outSampleRate > Int.MAX_VALUE.toLong()
+            val channelsOutOfRange = outChannels < 0L || outChannels > Int.MAX_VALUE.toLong()
+            val audioInvalid = outSampleCount < 0L || sampleRateOutOfRange || channelsOutOfRange ||
+                (outSampleCount > 0L && (outChannels == 0L || outSampleRate == 0L ||
                     outSampleCount > Int.MAX_VALUE.toLong() / outChannels ||
                     pcm.size.toLong() < outSampleCount * outChannels))
             if (expectedRgbBytes <= 0L || rgb.size.toLong() != expectedRgbBytes || audioInvalid) {

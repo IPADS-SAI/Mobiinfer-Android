@@ -53,9 +53,11 @@ class H3VideoActivity : AppCompatActivity() {
         private const val VAE_TILE_W = 320
         private const val VAE_TILE_H = 288
         private const val CHAT_DRAIN_TIMEOUT_MS = 5_000L
+        private const val STATE_OWNED_VIDEO_SESSION = "h3_owned_video_session"
+        private const val STATE_LAST_OUTPUT_PATH = "h3_last_output_path"
     }
 
-    private class VideoStartBlockedException(@StringRes val messageRes: Int) : RuntimeException()
+    private class VideoStartBlockedException(@get:StringRes val messageRes: Int) : RuntimeException()
 
     private var model: ModelInfo? = null
     private var engine: ImageEngine? = null
@@ -77,6 +79,11 @@ class H3VideoActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ownedVideoSession = savedInstanceState?.getBoolean(STATE_OWNED_VIDEO_SESSION, false) == true
+        lastOutput = savedInstanceState?.getString(STATE_LAST_OUTPUT_PATH)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { File(it) }
+            ?.takeIf { it.isFile && it.length() > 0L }
         setContentView(R.layout.activity_h3_video)
         // An HTP run can take ~10 minutes and must not hit the display timeout.
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -232,96 +239,110 @@ class H3VideoActivity : AppCompatActivity() {
 
                 var started = System.currentTimeMillis()
                 var loadFailedError: String? = null
-                val result = eng.withVideoLease(
-                    sessionToken = sessionToken,
-                    evaluateAdmission = {
+                var idleDrawStarted = false
+                val result = try {
+                    eng.withVideoLease(
+                        sessionToken = sessionToken,
+                        evaluateAdmission = {
+                            if (ImageLocalApiController.isRunning || ImageLocalApiController.isBusy) {
+                                throw VideoStartBlockedException(R.string.image_api_busy_interactive_conflict)
+                            }
+                            val llama = LlamaEngine.getInstanceOrNull()
+                            when {
+                                llama != null && llama.isActivelyBusyForImageArbitration() ->
+                                    DualStackArbitrator.ImageAdmissionAction.REJECT_LLM_BUSY
+                                LlamaEngine.loadedModelId != null || llama?.isLoadedForImageArbitration() == true ->
+                                    DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST
+                                else -> DualStackArbitrator.ImageAdmissionAction.PROCEED
+                            }
+                        },
+                        unloadLlm = {
+                            // H3 needs the whole phone: release the chat LLM before the ~21 GB stack loads.
+                            tvStatus.setText(R.string.h3_video_unloading_chat)
+                            val llama = LlamaEngine.getInstanceOrNull()
+                            if (llama == null) {
+                                true
+                            } else {
+                                ChatModelRelease.forImage(llama, cancelGenerationFirst = true)
+                            }
+                        },
+                        onLlmUnloaded = {
+                            runCatchingNonCancellation { System.gc() }
+                        },
+                        onBusy = { reason ->
+                            val resId = if (reason == DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE) {
+                                R.string.image_api_busy_interactive_conflict
+                            } else {
+                                R.string.image_llm_busy_conflict
+                            }
+                            CriticalLog.log("h3-video", "video lease rejected ($reason)")
+                            throw VideoStartBlockedException(resId)
+                        },
+                        onUnloadFailed = {
+                            throw VideoStartBlockedException(R.string.image_chat_release_failed)
+                        },
+                    ) {
                         if (ImageLocalApiController.isRunning || ImageLocalApiController.isBusy) {
                             throw VideoStartBlockedException(R.string.image_api_busy_interactive_conflict)
                         }
-                        val llama = LlamaEngine.getInstanceOrNull()
-                        when {
-                            llama != null && llama.isActivelyBusyForImageArbitration() ->
-                                DualStackArbitrator.ImageAdmissionAction.REJECT_LLM_BUSY
-                            LlamaEngine.loadedModelId != null || llama?.isLoadedForImageArbitration() == true ->
-                                DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST
-                            else -> DualStackArbitrator.ImageAdmissionAction.PROCEED
-                        }
-                    },
-                    unloadLlm = {
-                        // H3 needs the whole phone: release the chat LLM before the ~21 GB stack loads.
-                        tvStatus.setText(R.string.h3_video_unloading_chat)
-                        val llama = LlamaEngine.getInstanceOrNull()
-                        if (llama == null) {
-                            true
-                        } else {
-                            ChatModelRelease.forImage(llama, cancelGenerationFirst = true)
-                        }
-                    },
-                    onLlmUnloaded = {
-                        runCatchingNonCancellation { System.gc() }
-                    },
-                    onBusy = { reason ->
-                        val resId = if (reason == DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE) {
-                            R.string.image_api_busy_interactive_conflict
-                        } else {
-                            R.string.image_llm_busy_conflict
-                        }
-                        CriticalLog.log("h3-video", "video lease rejected ($reason)")
-                        throw VideoStartBlockedException(resId)
-                    },
-                    onUnloadFailed = {
-                        throw VideoStartBlockedException(R.string.image_chat_release_failed)
-                    },
-                ) {
-                    if (ImageLocalApiController.isRunning || ImageLocalApiController.isBusy) {
-                        throw VideoStartBlockedException(R.string.image_api_busy_interactive_conflict)
-                    }
-                    ImageIdleReleaseController.onDrawStarted()
-                    ImageLocalApiController.beginInteractiveEngineSession()
-                    try {
-                        tvStatus.setText(R.string.h3_video_loading)
-                        val session = ImageModelSession.forModel(
-                            applicationContext,
-                            m,
-                            // Both 4.5s and 6.6s exceed the 56-frame budget and need 4 GB.
-                            maxVramOverride = "4",
-                        )
-                        if (!eng.canReuse(session)) {
-                            if (eng.isLoaded) {
-                                eng.destroyIfLoaded()
+                        ImageIdleReleaseController.onDrawStarted()
+                        idleDrawStarted = true
+                        ImageLocalApiController.beginInteractiveEngineSession()
+                        try {
+                            tvStatus.setText(R.string.h3_video_loading)
+                            val session = ImageModelSession.forModel(
+                                applicationContext,
+                                m,
+                                // Both 4.5s and 6.6s exceed the 56-frame budget and need 4 GB.
+                                maxVramOverride = "4",
+                            )
+                            if (!eng.canReuse(session)) {
+                                if (eng.isLoaded) {
+                                    eng.destroyIfLoaded()
+                                    ImageLocalApiController.syncLoadedModelState()
+                                }
+                                val loaded = withContext(Dispatchers.IO) { eng.loadModel(session) }
+                                if (!loaded) {
+                                    loadFailedError = eng.lastError ?: "unknown"
+                                    return@withVideoLease null
+                                }
                                 ImageLocalApiController.syncLoadedModelState()
                             }
-                            val loaded = withContext(Dispatchers.IO) { eng.loadModel(session) }
-                            if (!loaded) {
-                                loadFailedError = eng.lastError ?: "unknown"
-                                return@withVideoLease null
-                            }
-                            ImageLocalApiController.syncLoadedModelState()
+                            ownedVideoSession = true
+                            tvStatus.text = getString(
+                                R.string.h3_video_generating_for,
+                                frames / VIDEO_FPS.toFloat(),
+                                estimatedMinutes(frames),
+                            )
+                            started = System.currentTimeMillis()
+                            val seed = LlamaEngine.getImageGenSeed(applicationContext)
+                            eng.generateVideo(
+                                prompt = prompt,
+                                width = VIDEO_WIDTH,
+                                height = VIDEO_HEIGHT,
+                                frames = frames,
+                                fps = VIDEO_FPS,
+                                steps = 2,
+                                cfg = 1.0f,
+                                seed = seed,
+                                vaeTileSize = VAE_TILE_W,
+                                vaeTileHeight = VAE_TILE_H,
+                                temporalTiling = true,
+                            )
+                        } finally {
+                            ImageLocalApiController.endInteractiveEngineSession()
                         }
-                        ownedVideoSession = true
-                        tvStatus.text = getString(
-                            R.string.h3_video_generating_for,
-                            frames / VIDEO_FPS.toFloat(),
-                            estimatedMinutes(frames),
-                        )
-                        started = System.currentTimeMillis()
-                        val seed = LlamaEngine.getImageGenSeed(applicationContext)
-                        eng.generateVideo(
-                            prompt = prompt,
-                            width = VIDEO_WIDTH,
-                            height = VIDEO_HEIGHT,
-                            frames = frames,
-                            fps = VIDEO_FPS,
-                            steps = 2,
-                            cfg = 1.0f,
-                            seed = seed,
-                            vaeTileSize = VAE_TILE_W,
-                            vaeTileHeight = VAE_TILE_H,
-                            temporalTiling = true,
-                        )
-                    } finally {
-                        ImageLocalApiController.endInteractiveEngineSession()
                     }
+                } finally {
+                    // Always pair onDrawStarted() once the IMAGE lease is released so
+                    // deferred low-memory/trim releases and idle TTL timers still fire
+                    // on failure or cancellation (e.g., configuration recreation).
+                    H3VideoSessionGuard.finalizeIdleReleaseAfterLease(
+                        drawStarted = idleDrawStarted,
+                        engineLoaded = eng.isLoaded,
+                        engineDestroyed = eng.isDestroyed,
+                        onStandaloneDrawFinished = { ImageIdleReleaseController.onStandaloneDrawFinished() },
+                    )
                 }
                 if (loadFailedError != null) {
                     fail(getString(R.string.h3_video_load_failed, loadFailedError))
@@ -331,7 +352,6 @@ class H3VideoActivity : AppCompatActivity() {
                     fail(getString(R.string.h3_video_generate_failed, eng.lastError ?: "unknown"))
                     return@launch
                 }
-                ImageIdleReleaseController.onStandaloneDrawFinished()
                 tvStatus.setText(R.string.h3_video_muxing)
                 val outDir = File(filesDir, H3VideoStoragePolicy.VIDEO_SUBDIR).apply { mkdirs() }
                 val outFile = File(outDir, "h3_${started}_seed${result.seed}.mp4")
@@ -474,6 +494,12 @@ class H3VideoActivity : AppCompatActivity() {
         return true
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_OWNED_VIDEO_SESSION, ownedVideoSession || isGenerating)
+        lastOutput?.absolutePath?.let { outState.putString(STATE_LAST_OUTPUT_PATH, it) }
+    }
+
     override fun onDestroy() {
         val action = H3VideoSessionGuard.decideDestroyAction(
             isChangingConfigurations = isChangingConfigurations,
@@ -481,6 +507,7 @@ class H3VideoActivity : AppCompatActivity() {
             ownedVideoSession = ownedVideoSession,
             imageApiRunning = ImageLocalApiController.isRunning,
             imageApiBusy = ImageLocalApiController.isBusy,
+            hasLoadedH3VideoSession = engine?.loadedSession?.h3Video == true,
         )
         when (action) {
             H3VideoSessionGuard.DestroyAction.NONE -> Unit

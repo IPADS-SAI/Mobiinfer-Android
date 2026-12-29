@@ -5,11 +5,16 @@ import com.mobiinfer.demo.capability.CompatibilityStatus
 import com.mobiinfer.demo.capability.CompatibilityVerdict
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -653,5 +658,291 @@ class H3VideoHardeningTest {
         assertEquals(1, h3FreeCount.get())
         assertFalse(idleH3Engine.isLoaded)
         assertFalse(idleH3Engine.isDestroyed)
+    }
+
+    @Test
+    fun deferredVideoRelease_duringEvictionTransitionAndCancellationNeverLeaksContext() = runBlocking {
+        // Reproduces K1 (cancel during EVICTING_LLM_FOR_IMAGE transition) AND
+        // K1b (admission proceeds into abortedBeforeStart while holding IMAGE lease).
+        for (cancelBeforeProceed in listOf(true, false)) {
+            DualStackArbitrator.resetForTest()
+            val freeCount = AtomicInteger(0)
+            val engine = ImageEngine.createForTest(
+                initiallyLoaded = true,
+                session = h3Session(),
+                onNativeFree = { freeCount.incrementAndGet() },
+            )
+            val entered = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val token = engine.allocateVideoSessionToken()
+            var bodyExecuted = false
+
+            val job = launch(Dispatchers.Default) {
+                engine.withVideoLease(
+                    sessionToken = token,
+                    evaluateAdmission = {
+                        entered.complete(Unit)
+                        gate.await()
+                        DualStackArbitrator.ImageAdmissionAction.PROCEED
+                    },
+                    unloadLlm = { true },
+                    onBusy = { throw AssertionError("unexpected busy: $it") },
+                    onUnloadFailed = { throw AssertionError("unexpected unload fail") },
+                ) {
+                    bodyExecuted = true
+                }
+            }
+
+            entered.await()
+            assertEquals(DualStackArbitrator.ActiveStack.TRANSITIONING, DualStackArbitrator.activeStackFlow.value)
+            val deferred = engine.requestDeferredVideoRelease(token)
+            assertTrue("Release during lease transition must register as deferred", deferred)
+            withContext(ImageEngine.nativeDispatcher) { Unit }
+
+            if (cancelBeforeProceed) {
+                job.cancel()
+                gate.complete(Unit)
+            } else {
+                gate.complete(Unit)
+            }
+            job.join()
+            withContext(ImageEngine.nativeDispatcher) { Unit }
+
+            assertFalse("Aborted video session must not execute body", bodyExecuted)
+            assertEquals("Resident H3 context must be freed exactly once (cancelBeforeProceed=$cancelBeforeProceed)", 1, freeCount.get())
+            assertFalse("H3 engine must not remain loaded after transition exit", engine.isLoaded)
+            assertFalse("Shared ImageEngine singleton must not be destroyed", engine.isDestroyed)
+            assertEquals(DualStackArbitrator.ActiveStack.IDLE, DualStackArbitrator.activeStackFlow.value)
+        }
+    }
+
+    @Test
+    fun deferredVideoRelease_duringActiveLlmLeaseRetriesUntilIdleAndYieldsToNewerSession() = runBlocking {
+        // K2: warm H3 engine receives deferred release while dense LLM briefly holds LLM lease.
+        val freeCount = AtomicInteger(0)
+        val freeDone = CountDownLatch(1)
+        val engine = ImageEngine.createForTest(
+            initiallyLoaded = true,
+            session = h3Session(),
+            onNativeFree = {
+                freeCount.incrementAndGet()
+                freeDone.countDown()
+            },
+        )
+        val llmEntered = CompletableDeferred<Unit>()
+        val allowLlmExit = CompletableDeferred<Unit>()
+        val llmJob = launch(Dispatchers.Default) {
+            DualStackArbitrator.withLlmLease(
+                isTargetLlmMoe = false,
+                memAvailableBytes = { 16L * 1024 * 1024 * 1024 },
+            ) {
+                llmEntered.complete(Unit)
+                allowLlmExit.await()
+            }
+        }
+        llmEntered.await()
+
+        val token = engine.allocateVideoSessionToken()
+        assertFalse(engine.requestDeferredVideoRelease(token))
+        // Must not free while LLM lease is active.
+        assertEquals(0, freeCount.get())
+        assertTrue(engine.isLoaded)
+
+        // Release LLM lease -> event-driven retry must wake immediately and free H3 context.
+        allowLlmExit.complete(Unit)
+        llmJob.join()
+        assertTrue("Expected deferred idle H3 release to complete promptly after LLM lease exited", freeDone.await(5, TimeUnit.SECONDS))
+        withTimeout(5_000L) {
+            DualStackArbitrator.activeStackFlow.first { it == DualStackArbitrator.ActiveStack.IDLE }
+        }
+        assertEquals(1, freeCount.get())
+        assertFalse(engine.isLoaded)
+        assertFalse(engine.isDestroyed)
+        assertEquals(DualStackArbitrator.ActiveStack.IDLE, DualStackArbitrator.activeStackFlow.value)
+
+        // K2b: if a newer video session token is allocated while retrying, stale retry must yield.
+        val supersededFreeCount = AtomicInteger(0)
+        val engine2 = ImageEngine.createForTest(
+            initiallyLoaded = true,
+            session = h3Session(),
+            onNativeFree = { supersededFreeCount.incrementAndGet() },
+        )
+        val llm2Entered = CompletableDeferred<Unit>()
+        val allowLlm2Exit = CompletableDeferred<Unit>()
+        val llm2Job = launch(Dispatchers.Default) {
+            DualStackArbitrator.withLlmLease(
+                isTargetLlmMoe = false,
+                memAvailableBytes = { 16L * 1024 * 1024 * 1024 },
+            ) {
+                llm2Entered.complete(Unit)
+                allowLlm2Exit.await()
+            }
+        }
+        llm2Entered.await()
+
+        val oldToken = engine2.allocateVideoSessionToken()
+        assertFalse(engine2.requestDeferredVideoRelease(oldToken))
+        val newerToken = engine2.allocateVideoSessionToken()
+        assertTrue(newerToken > oldToken)
+        allowLlm2Exit.complete(Unit)
+        llm2Job.join()
+        withContext(ImageEngine.nativeDispatcher) { Unit }
+        assertEquals("Superseded deferred release must not evict newer video session", 0, supersededFreeCount.get())
+        assertTrue(engine2.isLoaded)
+    }
+
+    @Test
+    fun generateVideo_rejectsUnsignedWraparoundSampleRateFpsAndChannels() = runBlocking {
+        val baseRgb = ByteArray(4 * 2 * 3 * 2) { 0x22 }
+        val basePcm = floatArrayOf(0.1f, -0.1f, 0.2f, -0.2f)
+
+        val badMetas = listOf(
+            // sampleRate = 0x8000_0000L would wrap to Int.MIN_VALUE (-2147483648).
+            longArrayOf(4L, 2L, 2L, 24L, 0x8000_0000L, 2L, 2L, 1L),
+            // sampleRate = 0x8000_0000L even when sampleCount == 0 must still be rejected.
+            longArrayOf(4L, 2L, 2L, 24L, 0x8000_0000L, 0L, 0L, 1L),
+            // fps = 0x8000_0000L would wrap to Int.MIN_VALUE.
+            longArrayOf(4L, 2L, 2L, 0x8000_0000L, 0L, 0L, 0L, 1L),
+            // fps > 240 exceeds kMaxVideoFps.
+            longArrayOf(4L, 2L, 2L, 241L, 0L, 0L, 0L, 1L),
+            // channels = 0x8000_0000L would wrap to Int.MIN_VALUE.
+            longArrayOf(4L, 2L, 2L, 24L, 32_000L, 0x8000_0000L, 0L, 1L),
+            // negative sampleRate.
+            longArrayOf(4L, 2L, 2L, 24L, -32_000L, 2L, 2L, 1L),
+        )
+
+        for (meta in badMetas) {
+            val engine = ImageEngine.createForTest(
+                initiallyLoaded = true,
+                session = h3Session(),
+                onNativeGenerateVideo = { arrayOf(baseRgb, basePcm, meta) },
+            )
+            val result = engine.generateVideo(prompt = "wraparound test", width = 4, height = 2, frames = 2)
+            assertNull("Metadata with out-of-range fields must be rejected: ${meta.contentToString()}", result)
+            assertTrue(engine.state.value is ImageState.Error)
+            assertEquals(DualStackArbitrator.ActiveStack.IDLE, DualStackArbitrator.activeStackFlow.value)
+        }
+    }
+
+    @Test
+    fun idleReleasePairingAndConfigRecreationPreserveCleanupOnFailureCancellationAndReload() = runBlocking {
+        // 1. After config recreation (isChangingConfigurations=true -> recreated Activity with ownedVideoSession=false),
+        // exiting permanently with a resident H3 video session must still release the H3 context, while still-image stays untouched.
+        assertEquals(
+            H3VideoSessionGuard.DestroyAction.RELEASE_IDLE_VIDEO_CONTEXT,
+            H3VideoSessionGuard.decideDestroyAction(
+                isChangingConfigurations = false,
+                isGenerating = false,
+                ownedVideoSession = false,
+                imageApiRunning = false,
+                imageApiBusy = false,
+                hasLoadedH3VideoSession = true,
+            ),
+        )
+        assertEquals(
+            H3VideoSessionGuard.DestroyAction.NONE,
+            H3VideoSessionGuard.decideDestroyAction(
+                isChangingConfigurations = false,
+                isGenerating = false,
+                ownedVideoSession = false,
+                imageApiRunning = true,
+                imageApiBusy = false,
+                hasLoadedH3VideoSession = true,
+            ),
+        )
+
+        // 2. Pairing onDrawStarted() with finalizeIdleReleaseAfterLease() in finally drains pending
+        // onLowMemory() release even when generateVideo() fails (returns null) or is cancelled.
+        val releaseDone = CompletableDeferred<Unit>()
+        val releasedReasons = Collections.synchronizedList(mutableListOf<String>())
+        val engine = ImageEngine.createForTest(
+            initiallyLoaded = true,
+            session = h3Session(),
+            onNativeGenerateVideo = { null }, // simulate post-load generation failure
+        )
+        val controllerScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val controller = ImageIdleReleaseController.Controller(
+                scope = controllerScope,
+                idleTtlMs = 60_000L,
+                backgroundDelayMs = 5_000L,
+                retryDelayMs = 50L,
+                isImageApiRunning = { false },
+                isImageBusy = { DualStackArbitrator.isProcessImageBusy() },
+                isImageLoaded = { engine.isLoaded && !engine.isDestroyed },
+                releaseIdleImage = { reason ->
+                    releasedReasons.add(reason)
+                    engine.destroyIfLoaded()
+                    releaseDone.complete(Unit)
+                    true
+                },
+                log = {},
+            )
+
+            var idleDrawStarted = false
+            val token = engine.allocateVideoSessionToken()
+            val failedResult = try {
+                engine.withVideoLease(
+                    sessionToken = token,
+                    evaluateAdmission = { DualStackArbitrator.ImageAdmissionAction.PROCEED },
+                    unloadLlm = { true },
+                    onBusy = { throw AssertionError("unexpected busy: $it") },
+                    onUnloadFailed = { throw AssertionError("unexpected unload fail") },
+                ) {
+                    controller.onDrawStarted()
+                    idleDrawStarted = true
+                    // Low-memory arrives mid-draw while IMAGE lease is held: must be deferred until finish.
+                    controller.onLowMemory()
+                    assertTrue(controller.isPendingImmediateAfterDraw)
+                    engine.generateVideo(prompt = "fails after load", width = 4, height = 2, frames = 2)
+                }
+            } finally {
+                assertTrue(
+                    H3VideoSessionGuard.finalizeIdleReleaseAfterLease(
+                        drawStarted = idleDrawStarted,
+                        engineLoaded = engine.isLoaded,
+                        engineDestroyed = engine.isDestroyed,
+                        onStandaloneDrawFinished = { controller.onStandaloneDrawFinished() },
+                    ),
+                )
+            }
+
+            assertNull(failedResult)
+            withTimeout(5_000L) { releaseDone.await() }
+            assertEquals(listOf("on_low_memory"), releasedReasons.toList())
+            assertFalse(engine.isLoaded)
+        } finally {
+            controllerScope.cancel()
+        }
+
+        // 3. Cancellation after onDrawStarted() also pairs onStandaloneDrawFinished() and arms IDLE_TTL.
+        val engine2 = ImageEngine.createForTest(initiallyLoaded = true, session = h3Session())
+        var finishedCalls = 0
+        var started2 = false
+        try {
+            try {
+                engine2.withVideoLease(
+                    sessionToken = engine2.allocateVideoSessionToken(),
+                    evaluateAdmission = { DualStackArbitrator.ImageAdmissionAction.PROCEED },
+                    unloadLlm = { true },
+                    onBusy = { throw AssertionError("unexpected busy: $it") },
+                    onUnloadFailed = { throw AssertionError("unexpected unload fail") },
+                ) {
+                    started2 = true
+                    throw CancellationException("config change recreated activity")
+                }
+            } finally {
+                H3VideoSessionGuard.finalizeIdleReleaseAfterLease(
+                    drawStarted = started2,
+                    engineLoaded = engine2.isLoaded,
+                    engineDestroyed = engine2.isDestroyed,
+                    onStandaloneDrawFinished = { finishedCalls++ },
+                )
+            }
+            fail("Expected CancellationException")
+        } catch (_: CancellationException) {
+            // Expected.
+        }
+        assertEquals("Cancellation while context remains loaded must still pair onStandaloneDrawFinished", 1, finishedCalls)
     }
 }
