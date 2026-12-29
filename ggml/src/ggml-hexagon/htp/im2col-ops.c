@@ -263,6 +263,27 @@ static __attribute__((noinline)) void im2col_gather_table_build(const struct htp
     }
 }
 
+// Convert overlapping FP32 windows once per group, then align each FP16 patch.
+static void im2col_single_channel_12tap_f16(uint16_t * restrict dst, const float * restrict src,
+                                           uint32_t count, uint32_t stride) {
+    const uint32_t taps = 12;
+    const uint32_t group_rows = 32;
+    for (uint32_t j = 0; j < count; j += group_rows) {
+        const uint32_t group_count = MIN(group_rows, count - j);
+        const uint32_t width = (group_count - 1) * stride + taps;
+        // Groups start on 128-byte boundaries and the staged row is padded to 256 bytes.
+        const HVX_Vector * window = (const HVX_Vector *) (src + j * stride);
+        const HVX_Vector zero = Q6_V_vzero();
+        const HVX_Vector low = hvx_vec_f32_to_f16(window[0], width > 32 ? window[1] : zero);
+        const HVX_Vector high = width > 64 ? hvx_vec_f32_to_f16(window[2], zero) : zero;
+
+        for (uint32_t k = 0; k < group_count; k++) {
+            const HVX_Vector patch = Q6_V_valign_VVR(high, low, k * stride * sizeof(*dst));
+            hvx_vec_store_u(dst + (j + k) * taps, taps * sizeof(*dst), patch);
+        }
+    }
+}
+
 // KH == 1: each output row is one patch, gathered from the staged [IC][Wb] window with a fixed offset
 // table shifted by s0 per row, then converted with a single copy.
 // scratch holds the offset table followed by the gathered row (both VTCM).
@@ -301,6 +322,12 @@ static void FNAME(                                                              
         }                                                                                        \
     }                                                                                            \
                                                                                                  \
+    if (sizeof(DST_CTYPE) == sizeof(uint16_t) && IC == 1 && patch_stride == 12 &&                 \
+        (s0 == 1 || s0 == 2) && ictx->octx->op_params[4] == 1 && ictx->octx->op_params[6] == 0) { \
+        im2col_single_channel_12tap_f16((uint16_t *) dstb, srcb, nb, (uint32_t) s0);              \
+        return;                                                                                   \
+    }                                                                                             \
+                                                                                                  \
     const HVX_Vector * table  = (const HVX_Vector *) scratch;                                    \
     float *            row    = scratch + (size_t) ng * 32;                                      \
     const uint32_t     region = IC * Wb * sizeof(float);                                         \
