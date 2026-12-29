@@ -171,7 +171,6 @@ class ModelAdapter(
         val ctx = holder.itemView.context
         val density = ctx.resources.displayMetrics.density
 
-        holder.card.clearTouchTargets()
         holder.boundModelId?.let { boundHolders.remove(it, holder) }
         holder.boundModelId = activeTier.id
         holder.tvName.text = if (activeTier.isLocal) ModelFamilyGroup.localizedDisplayName(ctx, activeTier) else group.title
@@ -314,13 +313,6 @@ class ModelAdapter(
             footerLp.topMargin = dp(ctx, 8f)
             holder.footer.layoutParams = footerLp
         }
-
-        holder.card.addTouchTarget(holder.uncRow, 0)
-        holder.card.addTouchTarget(holder.btnPauseDownload, 0)
-        holder.card.addTouchTarget(holder.btnResume, 0)
-        holder.card.addTouchTarget(holder.btnCancelDownload, 0)
-        holder.card.addTouchTarget(holder.btnDelete, 0)
-        holder.card.addTouchTarget(holder.btnDownload, 0)
 
         holder.itemView.setOnClickListener {
             val clickedPos = holder.bindingAdapterPosition
@@ -794,7 +786,6 @@ class ModelAdapter(
             else ->
                 applyTierChipStyle(chip, palette.inactiveBg, palette.inactiveText, palette.inactiveStroke, stroke1)
         }
-        holder.card.addTouchTarget(chip, 0)
         chip.setOnClickListener {
             val clickedPos = holder.bindingAdapterPosition
             if (clickedPos == RecyclerView.NO_POSITION) return@setOnClickListener
@@ -887,7 +878,6 @@ class ModelAdapter(
         holder.progressAnimator?.cancel()
         holder.progressAnimator = null
         holder.boundModelId?.let { boundHolders.remove(it, holder) }
-        holder.card.clearTouchTargets()
         clearTierChips(holder)
         holder.boundModelId = null
         holder.lastUncensoredFamilyKey = null

@@ -6,30 +6,19 @@ import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.Rect
 import android.graphics.RectF
 import android.util.AttributeSet
-import android.view.MotionEvent
-import android.view.View
 import android.widget.FrameLayout
 import kotlin.math.ceil
 
 /**
- * Model card container: continuous 16dp corners, soft blurred shadow, and
- * widened vertical hit targets for compact text actions.
+ * Model card container with continuous 16dp corners and a soft blurred shadow.
  */
 class ModelCardView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
     defStyleAttr: Int = 0,
 ) : FrameLayout(context, attrs, defStyleAttr) {
-
-    private class Target(val view: View, val expandY: Int)
-
-    private val targets = ArrayList<Target>()
-    private var activeTarget: View? = null
-    private var activeLeft = 0
-    private var activeTop = 0
 
     private val density = resources.displayMetrics.density
     private val visualRadiusPx = resources.getDimension(R.dimen.model_card_corner_radius)
@@ -49,16 +38,6 @@ class ModelCardView @JvmOverloads constructor(
     fun setCardBackgroundColor(color: Int) {
         fillPaint.color = color
         invalidate()
-    }
-
-    fun clearTouchTargets() {
-        targets.clear()
-        activeTarget = null
-    }
-
-    fun addTouchTarget(view: View, expandY: Int) {
-        targets.removeAll { it.view === view }
-        if (expandY >= 0) targets.add(Target(view, expandY))
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -124,63 +103,6 @@ class ModelCardView @JvmOverloads constructor(
         canvas.clipPath(path)
         super.draw(canvas)
         canvas.restoreToCount(save)
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        val action = ev.actionMasked
-        activeTarget?.let { target ->
-            val copy = MotionEvent.obtain(ev)
-            copy.offsetLocation(-activeLeft.toFloat(), -activeTop.toFloat())
-            val handled = target.dispatchTouchEvent(copy)
-            copy.recycle()
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                activeTarget = null
-            }
-            return handled
-        }
-        if (action == MotionEvent.ACTION_DOWN) {
-            val base = Rect()
-            val hit = Rect()
-            val cardLoc = IntArray(2)
-            getLocationInWindow(cardLoc)
-            var bestTarget: View? = null
-            var bestLeft = 0
-            var bestTop = 0
-            var bestDistance = Float.MAX_VALUE
-            val x = ev.x.toInt()
-            val y = ev.y.toInt()
-            for (t in targets) {
-                if (t.view.visibility != View.VISIBLE) continue
-                val viewLoc = IntArray(2)
-                t.view.getLocationInWindow(viewLoc)
-                val left = viewLoc[0] - cardLoc[0]
-                val top = viewLoc[1] - cardLoc[1]
-                base.set(left, top, left + t.view.width, top + t.view.height)
-                hit.set(base)
-                hit.top -= t.expandY
-                hit.bottom += t.expandY
-                if (hit.contains(x, y)) {
-                    val distance = kotlin.math.abs(ev.y - base.exactCenterY())
-                    if (distance < bestDistance) {
-                        bestDistance = distance
-                        bestTarget = t.view
-                        bestLeft = base.left
-                        bestTop = base.top
-                    }
-                }
-            }
-            bestTarget?.let { target ->
-                activeTarget = target
-                activeLeft = bestLeft
-                activeTop = bestTop
-                val copy = MotionEvent.obtain(ev)
-                copy.offsetLocation(-activeLeft.toFloat(), -activeTop.toFloat())
-                val handled = target.dispatchTouchEvent(copy)
-                copy.recycle()
-                return handled
-            }
-        }
-        return super.dispatchTouchEvent(ev)
     }
 }
 
