@@ -24,6 +24,9 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(voi
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_vk_reg(void);
 
+// Schedule a best-effort disk flush for initialized Vulkan devices.
+GGML_BACKEND_API void ggml_vk_pipeline_cache_request_flush(void);
+
 #ifdef  __cplusplus
 }
 #endif

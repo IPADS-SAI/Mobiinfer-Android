@@ -7,6 +7,25 @@
 #include <thread>
 #include <vector>
 
+#ifdef TEST_VULKAN_PIPELINE_CACHE
+#include "ggml-cpp.h"
+#include "ggml-vulkan.h"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 static_assert(!ggml_vk_adreno_coopmat_fits(64, 64, 16, 64), "Adreno 850 first FP16 shape");
 static_assert(!ggml_vk_adreno_coopmat_fits(64, 32, 16, 64), "64 rows exceed the small tile");
 static_assert(!ggml_vk_adreno_coopmat_fits(64, 16, 16, 64), "narrower N still has 64 rows");
@@ -872,7 +891,258 @@ static int test_adreno_fast_mm_eligibility() {
     return 0;
 }
 
-int main() {
+#ifdef TEST_VULKAN_PIPELINE_CACHE
+namespace fs = std::filesystem;
+
+static std::atomic<bool> cache_loaded{false};
+
+static void record_cache_load(ggml_log_level level, const char * text, void *) {
+    if (std::strstr(text, "loaded persistent pipeline cache")) {
+        cache_loaded = true;
+    }
+    if (level >= GGML_LOG_LEVEL_WARN) {
+        std::fputs(text, stderr);
+    }
+}
+
+static fs::path find_cache_file(const fs::path & directory) {
+    fs::path file;
+    for (const auto & entry : fs::directory_iterator(directory)) {
+        const auto name = entry.path().filename().string();
+        if (name.find(".tmp.") != std::string::npos) {
+            return {};
+        }
+        if (name.compare(0, 8, "vkpc-v1-") == 0 && entry.path().extension() == ".bin") {
+            if (!file.empty()) {
+                return {};
+            }
+            file = entry.path();
+        }
+    }
+    return file;
+}
+
+static int pipeline_cache_child(const char * directory, const char * mode, bool warm) {
+    if (setenv("GGML_VK_PIPELINE_CACHE_DIR", directory, 1) ||
+            setenv("GGML_VK_PIPELINE_CACHE_BUILD", "test-build-1", 1)) {
+        return 1;
+    }
+    // Device-type auto-selection deliberately skips software-only Vulkan ICDs.
+    if (!getenv("GGML_VK_VISIBLE_DEVICES") && setenv("GGML_VK_VISIBLE_DEVICES", "0", 1)) {
+        return 1;
+    }
+    ggml_log_set(record_cache_load, nullptr);
+    if (std::strcmp(mode, "retry") == 0) {
+        const std::string visible = getenv("GGML_VK_VISIBLE_DEVICES");
+        if (setenv("GGML_VK_VISIBLE_DEVICES", "0,2147483647", 1) || ggml_backend_vk_reg() ||
+                setenv("GGML_VK_VISIBLE_DEVICES", visible.c_str(), 1)) {
+            return 1;
+        }
+    }
+
+    // Each lane enters the production instance and logical-device init paths.
+    std::array<ggml_backend_buffer_type_t, 4> types{};
+    std::array<std::thread, types.size()> lanes;
+    std::atomic<bool> start{false};
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        lanes[i] = std::thread([&, i] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            types[i] = ggml_backend_vk_buffer_type(0);
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto & lane : lanes) {
+        lane.join();
+    }
+    if (!types.front()) {
+        const auto reg = ggml_backend_vk_reg();
+        if (!reg || ggml_backend_reg_dev_count(reg) == 0) {
+            return getenv("GGML_VK_TEST_REQUIRE_DEVICE") ? 1 : 77;
+        }
+    }
+    for (auto type : types) {
+        if (!type || type != types.front()) {
+            std::fputs("Concurrent Vulkan initialization did not publish one device\n", stderr);
+            return 1;
+        }
+    }
+    if (cache_loaded != warm) {
+        std::fprintf(stderr, "Unexpected cache load for %s (expected warm=%d)\n", mode, warm);
+        return 1;
+    }
+    if (std::strcmp(mode, "load") == 0 || std::strcmp(mode, "retry") == 0) {
+        return 0;
+    }
+
+    // Force lazy compute pipeline creation through a real Vulkan dispatch.
+    ggml_backend_ptr backend(ggml_backend_vk_init(0));
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 2 + ggml_graph_overhead(), nullptr, true}));
+    if (!backend || !ctx) {
+        return 1;
+    }
+    auto * x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32);
+    auto * y = ggml_add(ctx.get(), x, x);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, y);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buffer) {
+        return 1;
+    }
+    std::array<float, 32> values;
+    values.fill(3.0f);
+    ggml_backend_tensor_set(x, values.data(), 0, sizeof(values));
+    if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+        return 1;
+    }
+    ggml_backend_tensor_get(y, values.data(), 0, sizeof(values));
+    if (std::any_of(values.begin(), values.end(), [](float v) { return v != 6.0f; })) {
+        return 1;
+    }
+
+    if (std::strcmp(mode, "shutdown") == 0) {
+        return 0;
+    }
+    if (std::strcmp(mode, "request") == 0) {
+        auto flush = reinterpret_cast<void (*)()>(
+            ggml_backend_reg_get_proc_address(ggml_backend_vk_reg(), "ggml_vk_pipeline_cache_request_flush"));
+        if (!flush) {
+            return 1;
+        }
+        flush();
+    }
+    for (int i = 0; i < 200; ++i) {
+        if (!find_cache_file(directory).empty()) {
+            return 0;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    std::fputs("Pipeline cache was not published while the device was live\n", stderr);
+    return 1;
+}
+
+static int run_cache_child(const fs::path & directory, const char * mode, bool warm) {
+    const char * args[] = {"test-vulkan-pipeline", "--cache-child", directory.c_str(), mode, warm ? "1" : "0", nullptr};
+    std::array<char *, 6> argv{};
+    std::transform(std::begin(args), std::end(args), argv.begin(), [](const char * arg) {
+        return const_cast<char *>(arg);
+    });
+    pid_t pid;
+    if (posix_spawn(&pid, "/proc/self/exe", nullptr, nullptr, argv.data(), environ) != 0) {
+        return 1;
+    }
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+static std::vector<char> read_cache_file(const fs::path & file) {
+    std::ifstream input(file, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+static void write_cache_file(const fs::path & file, const std::vector<char> & bytes) {
+    std::ofstream output;
+    output.exceptions(std::ios::badbit | std::ios::failbit);
+    output.open(file, std::ios::binary);
+    output.write(bytes.data(), bytes.size());
+    output.close();
+}
+
+static int test_persistent_pipeline_cache() {
+    auto pattern = (fs::temp_directory_path() / "ggml-vk-cache-XXXXXX").string();
+    const char * temp = mkdtemp(pattern.data());
+    if (!temp) {
+        return 1;
+    }
+    struct temp_directory {
+        fs::path path;
+        ~temp_directory() { std::error_code ec; fs::remove_all(path, ec); }
+    } directory{temp};
+
+    const int cold = run_cache_child(directory.path, "request", false);
+    if (cold != 0) {
+        return cold;
+    }
+    const auto file = find_cache_file(directory.path);
+    const auto original = read_cache_file(file);
+    if (original.size() < 88 || std::string(original.data(), 8) != "GGVKPC01" ||
+            run_cache_child(directory.path, "retry", true) != 0) {
+        return 1;
+    }
+
+    // The fallback must let actual pipeline creation proceed and replace the bad
+    // file at shutdown. A subsequent fresh process verifies the replacement.
+    const auto recovered = [&] {
+        return run_cache_child(directory.path, "shutdown", false) == 0 &&
+               run_cache_child(directory.path, "load", true) == 0;
+    };
+    auto corrupted = original;
+    corrupted[16] ^= 1;  // CRC32 only, leaving the Vulkan blob intact.
+    write_cache_file(file, corrupted);
+    if (!recovered()) {
+        std::fputs("Corrupted cache did not recover\n", stderr);
+        return 1;
+    }
+    // A correct CRC alone does not make a Vulkan header compatible.
+    corrupted = original;
+    corrupted[56] ^= 1;  // Vulkan header size
+    uint32_t crc = 0xffffffffU;
+    for (size_t i = 56; i < corrupted.size(); ++i) {
+        crc ^= static_cast<uint8_t>(corrupted[i]);
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320U : 0);
+        }
+    }
+    crc ^= 0xffffffffU;
+    for (int byte = 0; byte < 4; ++byte) {
+        corrupted[16 + byte] = static_cast<char>(crc >> (8 * byte));
+    }
+    write_cache_file(file, corrupted);
+    if (!recovered()) {
+        std::fputs("Incompatible Vulkan cache header did not recover\n", stderr);
+        return 1;
+    }
+    fs::resize_file(file, original.size() - 1);
+    if (!recovered()) {
+        std::fputs("Truncated cache did not recover\n", stderr);
+        return 1;
+    }
+    fs::resize_file(file, 64ull * 1024 * 1024 + 1);
+    if (!recovered()) {
+        std::fputs("Oversized cache did not recover\n", stderr);
+        return 1;
+    }
+    const auto target = directory.path / "symlink-target";
+    fs::rename(file, target);
+    fs::create_symlink(target.filename(), file);
+    const auto target_contents = read_cache_file(target);
+    if (!recovered() || fs::is_symlink(file) || read_cache_file(target) != target_contents) {
+        std::fputs("Symlink cache did not recover safely\n", stderr);
+        return 1;
+    }
+    fs::remove(file);
+    if (run_cache_child(directory.path, "debounce", false) != 0) {
+        return 1;
+    }
+    std::puts("Vulkan cache passed cold, warm, corruption, truncation, size cap, symlink and concurrent init checks");
+    return 0;
+}
+#endif
+
+int main(int argc, char ** argv) {
+#ifdef TEST_VULKAN_PIPELINE_CACHE
+    if (argc == 5 && std::strcmp(argv[1], "--cache-child") == 0) {
+        return pipeline_cache_child(argv[2], argv[3], argv[4][0] == '1');
+    }
+#else
+    (void) argc;
+    (void) argv;
+#endif
     struct mock_device { bool async_use_transfer_queue = true; } device;
     struct mock_context {
         std::shared_ptr<int> compute_ctx = std::make_shared<int>(0);
@@ -971,5 +1241,11 @@ int main() {
     if (rc != 0) {
         return rc;
     }
-    return test_complete_pending_submit();
+    rc = test_complete_pending_submit();
+#ifdef TEST_VULKAN_PIPELINE_CACHE
+    if (rc == 0) {
+        return test_persistent_pipeline_cache();
+    }
+#endif
+    return rc;
 }

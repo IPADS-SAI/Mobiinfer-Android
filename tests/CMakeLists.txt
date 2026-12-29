@@ -502,11 +502,17 @@ target_link_libraries(test-omni-async-pipeline PRIVATE Threads::Threads)
 llama_test(test-omni-async-pipeline)
 set_tests_properties(test-omni-async-pipeline PROPERTIES TIMEOUT 30)
 
-# Dense request/slot lifecycle; no model or backend is required.
+# Dense request/slot lifecycle and, when linked on Linux, Vulkan disk cache integration.
 add_executable(test-vulkan-pipeline test-vulkan-pipeline.cpp)
 target_link_libraries(test-vulkan-pipeline PRIVATE Threads::Threads)
 llama_test(test-vulkan-pipeline)
 set_tests_properties(test-vulkan-pipeline PROPERTIES TIMEOUT 30)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET ggml-vulkan AND NOT GGML_BACKEND_DL)
+    target_compile_features(test-vulkan-pipeline PRIVATE cxx_std_17)
+    target_compile_definitions(test-vulkan-pipeline PRIVATE TEST_VULKAN_PIPELINE_CACHE)
+    target_link_libraries(test-vulkan-pipeline PRIVATE ggml-vulkan ggml-base)
+    set_tests_properties(test-vulkan-pipeline PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK vulkan)
+endif()
 
 add_executable(test-vulkan-uma test-vulkan-uma.cpp)
 target_compile_features(test-vulkan-uma PRIVATE cxx_std_17)

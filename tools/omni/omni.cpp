@@ -5911,6 +5911,17 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         return true;
     };
 
+    const auto request_vulkan_cache_flush = [vulkan0] {
+        if (vulkan0) {
+            auto reg = ggml_backend_dev_backend_reg(vulkan0);
+            auto flush = reinterpret_cast<void (*)()>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_vk_pipeline_cache_request_flush"));
+            if (flush) {
+                flush();
+            }
+        }
+    };
+
     if (parallel) {
         // The bundled prompt cache lets the Vulkan lane finish Token2Mel
         // independently. Other prompt and backend combinations use the
@@ -5985,6 +5996,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 timed(lane_vk_ms, init_token2wav);
             }
         }
+        request_vulkan_cache_flush();
         if (allow_htp_vision && !ctx_omni->ctx_vision) {
             timed(lane_vk_ms, fallback_vision);
         }
@@ -6002,6 +6014,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         }
         timed(lane_vk_ms, init_token2wav);
         timed(lane_htp_ms, init_draft);
+        request_vulkan_cache_flush();
     }
 
     if (discard_spec || ctx_omni->ctx_spec == nullptr) {
