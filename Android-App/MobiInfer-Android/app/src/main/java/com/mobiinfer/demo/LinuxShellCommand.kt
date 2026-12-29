@@ -29,6 +29,7 @@ internal object LinuxShellCommand {
         command.isNotBlank() && '\u0000' !in command &&
             command.length <= MAX_COMMAND_BYTES && command.toByteArray().size <= MAX_COMMAND_BYTES
 
+    @RequiresApi(26)
     private fun terminateProcess(process: Process) {
         if (process.isAlive) {
             process.destroy()
