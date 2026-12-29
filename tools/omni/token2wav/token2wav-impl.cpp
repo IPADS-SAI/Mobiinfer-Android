@@ -5059,15 +5059,16 @@ bool ueUpsampleEncoderModelLoaderGGUF::load_from_file(const std::string & gguf_p
         } else {
             staging.resize(nbytes);
             fin.read(reinterpret_cast<char *>(staging.data()), (std::streamsize) nbytes);
-            backend_tensor_set(backend_, t, staging.data(), nbytes);
         }
         if (!fin) {
             LOG_ERROR( "ueUpsampleEncoderModelLoaderGGUF: read failed for tensor: %s\n", t->name);
             return false;
         }
-    }
-    if (!ggml_backend_buft_is_host(buft)) {
-        ggml_backend_synchronize(backend_);
+        if (!ggml_backend_buft_is_host(buft)) {
+            // The input scratch is reused for the next tensor. Vulkan already
+            // completes pageable uploads inline, so use the synchronous API.
+            ggml_backend_tensor_set(t, staging.data(), 0, nbytes);
+        }
     }
     return true;
 }
@@ -10397,6 +10398,33 @@ void Token2Wav::set_num_threads(int n_threads) {
     voc_model_.voc_hg2_model_set_num_threads(eff);
 }
 
+bool Token2Wav::prepare_token2mel_from_cache(const std::string & encoder_gguf,
+                                            const std::string & flow_matching_gguf,
+                                            const std::string & flow_extra_gguf,
+                                            const std::string & prompt_cache_gguf,
+                                            const std::string & device) {
+    token2mel_prepared_ = t2m_.load_model(encoder_gguf, flow_matching_gguf, flow_extra_gguf,
+                                          device, omni_t2w_default_threads()) &&
+                          t2m_.start_stream_with_prompt_cache_gguf(prompt_cache_gguf, 0, 1.0f);
+    return token2mel_prepared_;
+}
+
+bool Token2Wav::prepare_vocoder(const std::string & vocoder_gguf, const std::string & device) {
+    vocoder_prepared_ = voc_model_.voc_hg2_model_init_from_gguf(vocoder_gguf, device, omni_t2w_default_threads());
+    return vocoder_prepared_;
+}
+
+bool Token2Wav::finish_prepared_stream() {
+    if (!token2mel_prepared_ || !vocoder_prepared_) {
+        return false;
+    }
+    token2wav_utils::ensure_hamming_window_2n((int64_t) kSourceCacheLen, voc_speech_window_);
+    voc_model_.voc_hg2_model_reset_stream();
+    voc_runner_.model = &voc_model_;
+    models_loaded_ = true;
+    return true;
+}
+
 bool Token2Wav::load_models(const std::string & encoder_gguf,
                             const std::string & flow_matching_gguf,
                             const std::string & flow_extra_gguf,
@@ -10404,7 +10432,8 @@ bool Token2Wav::load_models(const std::string & encoder_gguf,
                             const std::string & device_token2mel,
                             const std::string & device_vocoder,
                             const std::string & coreml_model_path) {
-    models_loaded_  = false;
+    models_loaded_ = false;
+    token2mel_prepared_ = false;
     stream_call_id_ = 0;
     voc_mel_cache_bct_.clear();
     voc_cache_source_bt1_.clear();
@@ -10419,7 +10448,7 @@ bool Token2Wav::load_models(const std::string & encoder_gguf,
         models_loaded_ = false;
         return false;
     }
-    if (!voc_model_.voc_hg2_model_init_from_gguf(vocoder_gguf, device_vocoder, n_threads)) {
+    if (!prepare_vocoder(vocoder_gguf, device_vocoder)) {
         LOG_ERROR( "Token2Wav.load_models: voc_hg2_model_init_from_gguf failed\n");
         models_loaded_ = false;
         return false;

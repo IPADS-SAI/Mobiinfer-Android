@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <optional>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1451,6 +1452,106 @@ static int test_parallel_init_coordinator() {
     return 0;
 }
 
+static int test_parallel_init_env_and_serial_rollback() {
+    struct scoped_parallel_env {
+        const char * key = "OMNI_PARALLEL_INIT";
+        std::optional<std::string> old;
+
+        scoped_parallel_env() {
+            if (const char * value = std::getenv(key)) {
+                old = value;
+            }
+        }
+
+        int set(const char * value) const {
+#ifdef _WIN32
+            return _putenv_s(key, value ? value : "");
+#else
+            return value ? setenv(key, value, 1) : unsetenv(key);
+#endif
+        }
+
+        ~scoped_parallel_env() {
+            set(old ? old->c_str() : nullptr);
+        }
+    } env;
+
+    for (const char * value : {static_cast<const char *>(nullptr), "0", "1", "true", ""}) {
+        CHECK(env.set(value) == 0);
+        CHECK(omni_parallel_init_enabled() == (value == nullptr || std::strcmp(value, "1") == 0));
+    }
+
+    auto model = make_kv_test_model(0.01f);
+    CHECK(model);
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx = 256;
+    cparams.n_batch = cparams.n_ubatch = 16;
+    llama_context_ptr borrowed(llama_init_from_model(model.get(), cparams));
+    CHECK(borrowed);
+    for (const char * value : {"0", "1"}) {
+        CHECK(env.set(value) == 0);
+        common_params params;
+        // A borrowed CPU target uses serial init even when parallel is requested.
+        // Failure after sampler creation must leave the borrowed objects usable.
+        params.apm_model = "test-omni-nonexistent-audio.gguf";
+        CHECK(!omni_init(&params, 1, false, "", 0, "cpu", false, model.get(), borrowed.get(), "", false));
+        llama_token token = 3;
+        CHECK(llama_decode(borrowed.get(), llama_batch_get_one(&token, 1)) == 0);
+    }
+    return 0;
+}
+
+static int test_split_token2wav_failure_cleanup() {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = fs::temp_directory_path() / ("test-omni-incomplete-t2w-" + std::to_string(stamp) + ".gguf");
+    struct temporary_file {
+        fs::path path;
+        ~temporary_file() {
+            std::error_code error;
+            fs::remove(path, error);
+        }
+    } cleanup{path};
+    const auto filename = path.string();
+
+    // A valid GGUF with incomplete weights exercises rollback after tensor
+    // allocation in both loaders. ASan checks destruction after the join.
+    const ggml_context_ptr tensors(ggml_init({4096, nullptr, false}));
+    const gguf_context_ptr gguf(gguf_init_empty());
+    CHECK(tensors && gguf);
+    auto * tensor = ggml_new_tensor_1d(tensors.get(), GGML_TYPE_F32, 1);
+    ggml_set_name(tensor, "incomplete.weight");
+    std::memset(tensor->data, 0, ggml_nbytes(tensor));
+    gguf_add_tensor(gguf.get(), tensor);
+    CHECK(gguf_write_to_file(gguf.get(), filename.c_str(), false));
+
+    omni::flow::token2wav_load_backends();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        omni::flow::Token2WavSession session;
+        CHECK(!session.t2w.finish_prepared_stream());
+        bool mel_ready = true;
+        bool voc_ready = true;
+        CHECK(omni_run_parallel_init({
+            [] { return true; },
+            [&] {
+                mel_ready = session.t2w.prepare_token2mel_from_cache(filename, filename, filename, filename, "cpu");
+                return true;
+            },
+            [&] {
+                voc_ready = session.t2w.prepare_vocoder(filename, "cpu");
+                return true;
+            },
+        }));
+        CHECK(!mel_ready && !voc_ready);
+        CHECK(!session.t2w.finish_prepared_stream());
+        std::vector<float> wav;
+        const int32_t token = 4218;
+        CHECK(!session.feed_window(&token, 1, false, wav));
+        CHECK(wav.empty());
+    }
+    return 0;
+}
+
 static int test_concurrent_backend_registration() {
     struct TestBackend {
         ggml_backend_reg reg = {};
@@ -1572,6 +1673,8 @@ int main(int argc, char ** argv) {
     if (test_audio_final_marker_retains_originating_generation() != 0) return 1;
     if (test_token2mel_cached_estimator() != 0) return 1;
     if (test_parallel_init_coordinator() != 0) return 1;
+    if (test_parallel_init_env_and_serial_rollback() != 0) return 1;
+    if (test_split_token2wav_failure_cleanup() != 0) return 1;
     if (test_verified_prefix_and_tts_kv_isolation() != 0) return 1;
     if (test_voice_vision_upgrade() != 0) return 1;
     if (test_audition_pool2d_parity() != 0) return 1;

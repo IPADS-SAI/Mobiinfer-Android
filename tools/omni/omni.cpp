@@ -4954,9 +4954,13 @@ void print_with_timestamp(const char* format, ...)
 #else
     localtime_r(&in_time_t, &buf);
 #endif
-    std::cout << std::put_time(&buf, "%H:%M:%S") << '.' << std::setfill('0') << std::setw(3) << ms.count() << " ";
-    
-    // 打印格式化字符串
+    char timestamp[16] = {};
+    std::strftime(timestamp, sizeof(timestamp), "%H:%M:%S", &buf);
+
+    // Keep timestamp and message together across the init lanes.
+    static std::mutex output_mutex;
+    const std::lock_guard<std::mutex> lock(output_mutex);
+    std::printf("%s.%03d ", timestamp, static_cast<int>(ms.count()));
     va_list args;
     va_start(args, format);
     vprintf(format, args);
@@ -5236,6 +5240,56 @@ bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string 
 
 bool omni_enable_vision(omni_context * ctx, const std::string & path) {
     return omni_enable_vision_with_memory_probe(ctx, path, omni_vision_available_bytes);
+}
+
+bool omni_run_parallel_init(const std::array<omni_init_lane, 3> & lanes) {
+    // The guard also joins Lane B if creating the Lane C thread fails.
+    struct workers {
+        std::thread vulkan;
+        std::thread cpu;
+
+        ~workers() {
+            if (vulkan.joinable()) {
+                vulkan.join();
+            }
+            if (cpu.joinable()) {
+                cpu.join();
+            }
+        }
+    };
+
+    std::array<bool, 3> success{};
+    const auto run = [&](size_t lane) {
+        try {
+            success[lane] = lanes[lane]();
+        } catch (const std::exception & e) {
+            LOG_ERR("omni_init: lane %zu failed: %s\n", lane, e.what());
+        } catch (...) {
+            LOG_ERR("omni_init: lane %zu failed with an unknown exception\n", lane);
+        }
+    };
+
+    try {
+        workers threads;
+        threads.vulkan = std::thread(run, 1);
+        threads.cpu = std::thread(run, 2);
+        run(0);
+    } catch (const std::system_error & e) {
+        LOG_ERR("omni_init: could not start init workers: %s\n", e.what());
+        return false;
+    }
+    return success[0] && success[1] && success[2];
+}
+
+static bool omni_has_only_device(const std::vector<ggml_backend_dev_t> & devices, ggml_backend_dev_t device) {
+    return devices.size() == 2 && devices[0] == device && devices[1] == nullptr;
+}
+
+static std::optional<std::string> omni_init_env(const char * name) {
+    if (const char * value = std::getenv(name)) {
+        return std::string(value);
+    }
+    return std::nullopt;
 }
 
 struct omni_context * omni_init(struct common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,
@@ -5601,6 +5655,8 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     double lane_htp_ms = 0.0;
     double lane_vk_ms = 0.0;
     double lane_cpu_tts_ms = 0.0;
+    double split_vocoder_ms = 0.0;
+    double split_token2mel_ms = 0.0;
     const auto timed = [&](double & total, const auto & stage) {
         const auto began = clock::now();
         const bool ok = stage();
@@ -5759,6 +5815,19 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         return true; // Vision is optional when neither backend can load the sidecar.
     };
 
+    const bool t2w_requests_gpu = dev_t2m_lower.find("vulkan") != std::string::npos ||
+                                  dev_t2m_lower.find("gpu") != std::string::npos;
+    const auto publish_token2wav = [&](bool use_vulkan) {
+        ctx_omni->token2wav_initialized = true;
+        ctx_omni->token2wav_use_vulkan  = use_vulkan;
+        // Initialize token2wav buffer with 3 silence tokens (4218) as Python does
+        // Python: buffer = [4218] * 3  # 预先放入3个前缀静音token
+        ctx_omni->token2wav_buffer.clear();
+        ctx_omni->token2wav_buffer = {4218, 4218, 4218};
+        ctx_omni->token2wav_wav_idx = 0;
+        print_with_timestamp("Token2Wav: initialized successfully\n");
+    };
+
     const auto init_token2wav = [&] {
         if (!use_tts) {
             return true;
@@ -5863,14 +5932,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 perf_t2m_request = cpu_retry ? "CPU" : omni_perf_backend(device_token2mel.c_str());
                 perf_vocoder_request = cpu_retry ? "CPU" : omni_perf_backend(device_vocoder.c_str());
 #endif
-                ctx_omni->token2wav_initialized = true;
-                ctx_omni->token2wav_use_vulkan  = t2w_used_gpu;
-                // Initialize token2wav buffer with 3 silence tokens (4218) as Python does
-                // Python: buffer = [4218] * 3  # 预先放入3个前缀静音token
-                ctx_omni->token2wav_buffer.clear();
-                ctx_omni->token2wav_buffer = {4218, 4218, 4218};
-                ctx_omni->token2wav_wav_idx = 0;
-                print_with_timestamp("Token2Wav: initialized successfully\n");
+                publish_token2wav(t2w_used_gpu);
             } else {
                 ctx_omni->token2wav_session.reset();
                 print_with_timestamp("Token2Wav: initialization failed\n");
@@ -5995,6 +6057,11 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     };
 
     if (parallel) {
+        // The bundled prompt cache lets the Vulkan lane finish Token2Mel
+        // independently. Other prompt and backend combinations use the
+        // existing loader, including its GPU-to-CPU retry order.
+        const bool split_token2wav = all_files_exist && !prompt_cache_gguf.empty();
+        auto split_session = split_token2wav ? std::make_unique<omni::flow::Token2WavSession>() : nullptr;
         if (!omni_run_parallel_init({
                 [&] {
                     return timed(lane_htp_ms, [&] {
@@ -6009,12 +6076,50 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 },
                 [&] {
                     return timed(lane_vk_ms, [&] {
-                        return init_audition() && init_token2wav();
+                        if (!init_audition()) {
+                            return false;
+                        }
+                        if (!split_session) {
+                            return init_token2wav();
+                        }
+                        timed(split_token2mel_ms, [&] {
+                            return split_session->t2w.prepare_token2mel_from_cache(
+                                encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf, "Vulkan0");
+                        });
+                        return true;
                     });
                 },
-                [&] { return timed(lane_cpu_tts_ms, init_tts); },
+                [&] {
+                    return timed(lane_cpu_tts_ms, [&] {
+                        if (split_session) {
+                            // TTS auxiliary weights may wait for the target
+                            // embedding width. Load HiFT before that wait.
+                            timed(split_vocoder_ms, [&] {
+                                return split_session->t2w.prepare_vocoder(vocoder_gguf, "cpu");
+                            });
+                        }
+                        return init_tts();
+                    });
+                },
             })) {
             return nullptr;
+        }
+        if (split_session) {
+            if (split_session->t2w.finish_prepared_stream()) {
+                ctx_omni->token2wav_session = std::move(split_session);
+                publish_token2wav(t2w_requests_gpu);
+#ifdef __ANDROID__
+                perf_prompt_cache = omni_perf_filename(prompt_cache_gguf);
+                perf_vocoder = omni_perf_filename(vocoder_gguf);
+                perf_nt = omni_perf_prompt_timesteps(prompt_cache_gguf);
+                perf_t2m_request = omni_perf_backend("Vulkan0");
+                perf_vocoder_request = "CPU";
+#endif
+            } else {
+                split_session.reset();
+                LOG_WRN("omni_init: split Token2Wav load failed, retrying with the standard loader\n");
+                timed(lane_vk_ms, init_token2wav);
+            }
         }
         if (allow_htp_vision && !ctx_omni->ctx_vision) {
             timed(lane_vk_ms, fallback_vision);
@@ -6376,11 +6481,12 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     // ANE/CoreML warmup: pre-load models into NPU to avoid first-inference latency
     omni_warmup_ane(ctx_omni);
 
-    char timing[256];
+    char timing[320];
     std::snprintf(timing, sizeof(timing),
                   "OmniInitTiming: mode=%s bootstrap_ms=%.1f lane_htp_ms=%.1f lane_vk_ms=%.1f "
-                  "lane_cpu_tts_ms=%.1f total_ms=%.1f",
-                  parallel ? "parallel" : "serial", bootstrap_ms, lane_htp_ms, lane_vk_ms, lane_cpu_tts_ms, elapsed_ms(started));
+                  "lane_cpu_tts_ms=%.1f split_token2mel_ms=%.1f split_vocoder_ms=%.1f total_ms=%.1f",
+                  parallel ? "parallel" : "serial", bootstrap_ms, lane_htp_ms, lane_vk_ms,
+                  lane_cpu_tts_ms, split_token2mel_ms, split_vocoder_ms, elapsed_ms(started));
 #ifdef __ANDROID__
     if (__android_log_print) {
         __android_log_print(ANDROID_LOG_INFO, "OmniPerf", "%s", timing);

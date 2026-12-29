@@ -2303,6 +2303,17 @@ class Token2Wav {
                      const std::string & device_vocoder      = "gpu",
                      const std::string & coreml_model_path  = "");
 
+    // Use on a fresh instance. Each preparation method owns a separate
+    // component and can run on its own lane. Join both before finishing or
+    // destroying the instance.
+    bool prepare_token2mel_from_cache(const std::string & encoder_gguf,
+                                      const std::string & flow_matching_gguf,
+                                      const std::string & flow_extra_gguf,
+                                      const std::string & prompt_cache_gguf,
+                                      const std::string & device);
+    bool prepare_vocoder(const std::string & vocoder_gguf, const std::string & device);
+    bool finish_prepared_stream();
+
     bool start_stream_with_prompt_cache_gguf(const std::string & prompt_cache_gguf_path,
                                              int                 n_timesteps = -1,
                                              float               temperature = -1.0f);
@@ -2357,6 +2368,8 @@ class Token2Wav {
 
     int64_t stream_call_id_ = 0;
     bool    models_loaded_  = false;
+    bool    token2mel_prepared_ = false;
+    bool    vocoder_prepared_   = false;
 };
 
 struct Token2WavSession {

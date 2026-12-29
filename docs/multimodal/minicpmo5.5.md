@@ -436,6 +436,13 @@ In **Model Manager**, select an installed MiniCPM-o 5.5 bundle to open the voice
 
 The voice screen opens in Transcribe mode and loads the audio encoder and language model. When you submit a recording in Voice reply mode, the app first releases the transcription engine, then starts the reply engine with the bundle's TTS components and Token2Wav prompt cache. Repeated turns in the same mode reuse the engine. Audio processing stays on the phone. Temporary recordings and generated WAV files are removed when the voice session closes.
 
+Set `OMNI_PARALLEL_INIT=1` to opt into parallel reply-engine startup when the
+target and draft use Hexagon, the audio encoder and Token2Mel use Vulkan, and
+TTS and HiFT use the CPU. With a bundled Token2Wav prompt cache, HiFT loads on
+the CPU lane while Vulkan prepares Token2Mel. If split loading fails, Omni
+retries through the standard Token2Wav loader. An unset value or `0` selects
+serial startup.
+
 ### 5.1 Architecture & Hardware Isolation on Snapdragon
 
 - **Strict JNI Separation**: `OmniEngine` (`minicpmo_jni.cpp`) is isolated from `LlamaEngine` (text/VLM) and `TtsEngine` (VoxCPM2) so existing engine lifecycles and JNI signatures remain untouched.

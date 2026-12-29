@@ -1019,7 +1019,7 @@ struct audition_model_loader {
         auto & model = ctx_audition.model;
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
-        std::vector<ggml_tensor *> tensors_to_load;
+        std::vector<std::pair<size_t, ggml_tensor *>> tensors_to_load;
 
         // TODO @ngxson : support both audio and video in the future
         const char * prefix = "a";
@@ -1056,10 +1056,10 @@ struct audition_model_loader {
                 throw std::runtime_error(string_format("%s: unable to find tensor %s\n", __func__, name.c_str()));
             }
             if (cur) {
-                tensors_to_load.push_back(cur);
-                // add tensors to context
+                // Keep the file offset with the destination tensor.
                 ggml_tensor * data_tensor = ggml_dup_tensor(ctx_audition.ctx_data.get(), cur);
                 ggml_set_name(data_tensor, cur->name);
+                tensors_to_load.emplace_back(tensor_offset.at(name), data_tensor);
                 cur = data_tensor;
             }
             return cur;
@@ -1072,10 +1072,10 @@ struct audition_model_loader {
                 throw std::runtime_error(string_format("%s: unable to find tensor %s\n", __func__, name.c_str()));
             }
             if (cur) {
-                tensors_to_load.push_back(cur);
-                // add tensors to context
+                // Keep the file offset with the destination tensor.
                 ggml_tensor * data_tensor = ggml_dup_tensor(ctx_audition.ctx_data.get(), cur);
                 ggml_set_name(data_tensor, cur->name);
+                tensors_to_load.emplace_back(tensor_offset.at(name), data_tensor);
                 cur = data_tensor;
             }
             return cur;
@@ -1232,23 +1232,30 @@ struct audition_model_loader {
             // alloc memory and offload data
             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_audition.backend);
             ctx_audition.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_audition.ctx_data.get(), buft));
+            if (!ctx_audition.buf) {
+                throw std::runtime_error("failed to allocate audio model weights");
+            }
             ggml_backend_buffer_set_usage(ctx_audition.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            for (auto & t : tensors_to_load) {
-                ggml_tensor * cur = ggml_get_tensor(ctx_audition.ctx_data.get(), t->name);
-                const size_t offset = tensor_offset[t->name];
+            // Read in file order so the kernel can read ahead between tensors.
+            std::sort(tensors_to_load.begin(), tensors_to_load.end(), [](const auto & a, const auto & b) {
+                return a.first < b.first;
+            });
+            const bool host = ggml_backend_buft_is_host(buft);
+            for (const auto & [offset, tensor] : tensors_to_load) {
                 fin.seekg(offset, std::ios::beg);
                 if (!fin) {
-                    throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
+                    throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, tensor->name));
                 }
-                size_t num_bytes = ggml_nbytes(cur);
-                if (ggml_backend_buft_is_host(buft)) {
-                    // for the CPU and Metal backend, we can read directly into the tensor
-                    fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
-                } else {
-                    // read into a temporary buffer first, then copy to device memory
+                const size_t num_bytes = ggml_nbytes(tensor);
+                if (!host) {
                     read_buf.resize(num_bytes);
-                    fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
-                    ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                }
+                auto * dst = static_cast<char *>(host ? tensor->data : read_buf.data());
+                if (!fin.read(dst, num_bytes)) {
+                    throw std::runtime_error(string_format("%s: failed to read tensor %s\n", __func__, tensor->name));
+                }
+                if (!host) {
+                    ggml_backend_tensor_set(tensor, read_buf.data(), 0, num_bytes);
                 }
             }
             fin.close();
