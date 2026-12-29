@@ -1682,29 +1682,27 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBargeIn(
         [](const char * msg) { LOG_E("nativeDuplexBargeIn threw: %s", msg); });
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_OmniEngine_nativeDuplexEnd(
     JNIEnv * /* env */, jobject /* thiz */, jlong handlePtr) {
-    jni_guard::jni_catch_all_void(
-        [&]() {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
             MiniCpmOHandle * h = fromHandle(handlePtr);
-            if (h == nullptr) {
-                return;
+            if (h == nullptr || h->ctx == nullptr) {
+                return JNI_FALSE;
             }
             h->deliver_audio_cb.store(false, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> plock(h->peek_mtx);
                 h->peek_ctx = nullptr;
             }
-            if (h->ctx != nullptr) {
-                omni_request_stop(h->ctx);
-            }
+            omni_request_stop(h->ctx);
             std::lock_guard<std::mutex> lock(h->mtx);
-            if (h->ctx != nullptr && h->ctx->duplex_session != nullptr) {
-                omni_duplex_session_end(h->ctx);
-            }
+            omni_prepare_for_reuse(h->ctx);
             h->duplex_in_flight.store(0, std::memory_order_release);
+            return JNI_TRUE;
         },
+        JNI_FALSE,
         [](const char * msg) { LOG_E("nativeDuplexEnd threw: %s", msg); });
 }
 

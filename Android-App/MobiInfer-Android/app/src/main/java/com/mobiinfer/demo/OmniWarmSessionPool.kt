@@ -14,6 +14,7 @@ internal data class WarmSessionKey(
     val voicePresetId: String,
     val duplexMode: Boolean,
     val visionEnabled: Boolean,
+    val isolateLlm: Boolean = false,
 )
 
 /**

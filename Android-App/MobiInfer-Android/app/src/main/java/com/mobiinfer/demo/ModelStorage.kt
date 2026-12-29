@@ -615,7 +615,9 @@ object ModelStorage {
             }
             // Only this private view may resolve Token2Wav files through links.
             check(hasValidToken2WavDir(File(view, tokenPath), hasFile = { root, path ->
-                isCompleteModelFile(File(root, path))
+                val file = File(root, path)
+                isCompleteModelFile(file) && (path != "prompt_cache-nt2.gguf" ||
+                    (OmniEngine.requestsNt2PromptCache() && GgufMetadataReader.hasNt2PromptCache(file)))
             }))
             return view
         } catch (failure: Throwable) {

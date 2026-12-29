@@ -97,6 +97,8 @@ object OmniVoicePresetRegistry {
         models: List<ModelInfo>,
         isInstalled: (ModelInfo) -> Boolean,
         token2wavDir: (ModelInfo) -> File?,
+        activeModelId: String? = null,
+        nt2Requested: () -> Boolean = { false },
     ): List<PickerOption> {
         val directories = models.asSequence()
             .filter { it.supportsDuplex && isInstalled(it) }
@@ -109,7 +111,10 @@ object OmniVoicePresetRegistry {
             .map { it.id }
             .filter { it != DEFAULT_PRESET_ID }
             .toSortedSet()
-        val defaultLabel = if (directories.all(::usesChineseDefault)) {
+        val activeDirectory = models.firstOrNull { it.id == activeModelId && it.supportsDuplex && isInstalled(it) }
+            ?.let(token2wavDir)
+        val defaults = activeDirectory?.let(::listOf) ?: directories
+        val defaultLabel = if (defaults.all { usesChineseDefault(it, nt2Requested()) }) {
             R.string.omni_voice_preset_default_zh
         } else {
             R.string.omni_voice_preset_default
@@ -117,15 +122,18 @@ object OmniVoicePresetRegistry {
         return listOf(PickerOption(DEFAULT_PRESET_ID, defaultLabel)) + namedIds.map { PickerOption(it) }
     }
 
-    private fun usesChineseDefault(directory: File): Boolean {
+    private fun usesChineseDefault(directory: File, nt2Requested: Boolean): Boolean {
         val root = runCatching { directory.canonicalFile }.getOrNull() ?: return false
         // Match the native Duplex order for the packaged Chinese cache and raw fallback.
-        val defaultCache = (defaultCacheNames + listOf(
-            "prompt_bundle_en/prompt_cache.gguf",
-            "prompt_cache-nt2.gguf",
-        )).firstOrNull { path ->
+        val candidates = if (nt2Requested) {
+            listOf("prompt_cache-nt2.gguf", "prompt_cache-nt3.gguf", "prompt_cache.gguf") + defaultCacheNames
+        } else {
+            defaultCacheNames
+        }
+        val defaultCache = (candidates + "prompt_bundle_en/prompt_cache.gguf").firstOrNull { path ->
             val cache = File(root, path)
-            isContained(root, cache) && isUsableCache(cache)
+            isContained(root, cache) && isUsableCache(cache) &&
+                (path != "prompt_cache-nt2.gguf" || GgufMetadataReader.hasNt2PromptCache(cache))
         }
         if (defaultCache != null) return defaultCache == defaultCacheNames.first()
         return listOf(root, File(root, "prompt_bundle_en"), File(root, "prompt_bundle_zh"))

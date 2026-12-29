@@ -1038,6 +1038,8 @@ class ModelManagerActivity : AppCompatActivity() {
                         ),
                         isInstalled = { ModelStorage.modelsExist(applicationContext, it) },
                         token2wavDir = { ModelStorage.token2wavDirPath(applicationContext, it)?.let(::File) },
+                        activeModelId = LlamaEngine.getSelectedModel(applicationContext).id,
+                        nt2Requested = { OmniEngine.requestsNt2PromptCache() },
                     )
                 }
                 if (isFinishing || isDestroyed) return@launch

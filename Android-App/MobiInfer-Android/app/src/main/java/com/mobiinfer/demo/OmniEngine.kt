@@ -397,15 +397,14 @@ class OmniEngine : AutoCloseable {
         if (handle != 0L) nativeDuplexBargeIn(handle) else -1L
     }
 
-    fun duplexEnd() {
+    fun duplexEnd(): Boolean {
         duplexBargeIn()
-        synchronized(lock) {
+        return synchronized(lock) {
             rwLock.write {
                 val handle = nativeHandle
-                if (handle != 0L) {
-                    latestDecodeListener = null
-                    nativeDuplexEnd(handle)
-                }
+                if (handle == 0L) return@write false
+                latestDecodeListener = null
+                nativeDuplexEnd(handle)
             }
         }
     }
@@ -538,7 +537,7 @@ class OmniEngine : AutoCloseable {
 
     private external fun nativeDuplexBargeIn(handle: Long): Long
 
-    private external fun nativeDuplexEnd(handle: Long)
+    private external fun nativeDuplexEnd(handle: Long): Boolean
 
     private external fun nativeRequestStop(handle: Long)
 
