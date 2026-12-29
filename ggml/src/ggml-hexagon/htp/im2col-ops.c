@@ -301,21 +301,28 @@ static void FNAME(                                                              
         }                                                                                        \
     }                                                                                            \
                                                                                                  \
-    const HVX_Vector * table  = (const HVX_Vector *) scratch;                                    \
-    float *            row    = scratch + (size_t) ng * 32;                                      \
-    const uint32_t     region = IC * Wb * sizeof(float);                                         \
-                                                                                                 \
-    for (uint32_t j = 0; j < nb; j++) {                                                          \
-        const uint32_t shift = j * (uint32_t) s0 * sizeof(float);                                \
-        const size_t   base  = (size_t) ((const uint8_t *) srcb + shift);                        \
-        const uint32_t mu    = region - shift - 1;                                               \
-        for (uint32_t g = 0; g < ng; g++) {                                                      \
-            Q6_vgather_ARMVw((HVX_Vector *) (row + g * 32), base, mu, table[g]);                 \
-        }                                                                                        \
-        hvx_gather_sync(row + (ng - 1) * 32);                                                    \
-        DST_CTYPE * out = dstb + (size_t) j * patch_stride;                                      \
-        COPY_FN((uint8_t *) out, (const uint8_t *) row, patch_stride);                           \
-    }                                                                                            \
+    const HVX_Vector * table = (const HVX_Vector *) scratch;                                                  \
+    HVX_Vector * rows = (HVX_Vector *) (scratch + (size_t) ng * 32);                                          \
+    const uint32_t row_vec_stride = hex_round_up(ng, 2);                                                      \
+    const uint32_t region = IC * Wb * sizeof(float);                                                          \
+                                                                                                              \
+    for (uint32_t j = 0; j < nb; j += 2) {                                                                    \
+        const uint32_t count = MIN(2, nb - j);                                                                \
+        for (uint32_t r = 0; r < count; r++) {                                                                \
+            const uint32_t shift = (j + r) * (uint32_t) s0 * sizeof(float);                                   \
+            const size_t base = (size_t) ((const uint8_t *) srcb + shift);                                    \
+            const uint32_t mu = region - shift - 1;                                                           \
+            HVX_Vector * row = rows + (size_t) r * row_vec_stride;                                            \
+            for (uint32_t g = 0; g < ng; g++) {                                                               \
+                Q6_vgather_ARMVw(row + g, base, mu, table[g]);                                                \
+            }                                                                                                 \
+        }                                                                                                     \
+        hvx_gather_sync(rows + (size_t) (count - 1) * row_vec_stride + ng - 1);                               \
+        for (uint32_t r = 0; r < count; r++) {                                                                \
+            DST_CTYPE * out = dstb + (size_t) (j + r) * patch_stride;                                         \
+            COPY_FN((uint8_t *) out, (const uint8_t *) (rows + (size_t) r * row_vec_stride), patch_stride);   \
+        }                                                                                                     \
+    }                                                                                                         \
 }
 
 IM2COL_GATHER_COMPUTE_BODY(im2col_gather_compute_f16, uint16_t, hvx_copy_f16_f32_uu)
