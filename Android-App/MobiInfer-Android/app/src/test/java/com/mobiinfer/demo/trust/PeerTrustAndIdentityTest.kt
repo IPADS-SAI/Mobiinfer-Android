@@ -10,8 +10,10 @@ import com.mobiinfer.demo.tools.ConsentDecision
 import com.mobiinfer.demo.tools.SsrfGuard
 import com.mobiinfer.demo.tools.ToolCallRequest
 import com.mobiinfer.demo.tools.ToolConsentPrompter
+import com.mobiinfer.demo.tools.ToolExecutionContext
 import com.mobiinfer.demo.tools.ToolOrchestrator
 import com.mobiinfer.demo.trust.PeerA2aPayload.PayloadKind
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,6 +34,9 @@ import java.security.GeneralSecurityException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+internal fun lanHost(subnet: Int, host: Int): String =
+    InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), subnet.toByte(), host.toByte())).hostAddress!!
 
 class PeerTrustAndIdentityTest {
 
@@ -137,7 +142,7 @@ class PeerTrustAndIdentityTest {
 
         val bobEndpoint = PeerEndpoint(
             scheme = "http",
-            host = "192.168.1.42",
+            host = lanHost(1, 42),
             port = 8088,
             transportHint = LocalNetworkAddress.InterfaceKind.WIFI,
         )
@@ -240,7 +245,7 @@ class PeerTrustAndIdentityTest {
     @Test
     fun pairingInvite_validatesTimestampsAndSkewWithoutOverflow() {
         val issuer = LocalAgentIdentity.generate("Issuer")
-        val endpoints = listOf(PeerEndpoint("http", "192.168.1.42", 8089))
+        val endpoints = listOf(PeerEndpoint("http", lanHost(1, 42), 8089))
         fun inviteAt(now: Long) = SignedPairingInvite.create(issuer, endpoints, nowMs = now, ttlMs = 10L)
         val invite = inviteAt(100L)
         for (invalid in listOf(Long.MIN_VALUE, Long.MIN_VALUE + 5, -1L, 0L, Long.MAX_VALUE)) {
@@ -275,7 +280,7 @@ class PeerTrustAndIdentityTest {
         val bobTrustStore = PeerTrustStore({ bobTrustDir }, InMemoryTrustWrappingKey())
         val aliceInvite = SignedPairingInvite.create(
             issuer = alice,
-            endpoints = listOf(PeerEndpoint("http", "192.168.1.10", 8088)),
+            endpoints = listOf(PeerEndpoint("http", lanHost(1, 10), 8088)),
             grantedScopes = setOf(PeerCapabilityScope.CHAT_QUERY),
             nowMs = nowMs,
         )
@@ -494,7 +499,7 @@ class PeerTrustAndIdentityTest {
     fun endpointGuard_allowsPinnedLanAndTailscaleWhileBlockingUnpinnedLoopbackMetadataAndSelfPort() {
         val nowMs = 1_700_000_300_000L
         val bob = LocalAgentIdentity.generate("Bob", nowMs = nowMs)
-        val pinnedWifi = PeerEndpoint("http", "192.168.1.50", 8088, LocalNetworkAddress.InterfaceKind.WIFI)
+        val pinnedWifi = PeerEndpoint("http", lanHost(1, 50), 8088, LocalNetworkAddress.InterfaceKind.WIFI)
         val pinnedTailscale = PeerEndpoint("http", "100.90.12.5", 8088, LocalNetworkAddress.InterfaceKind.TAILSCALE)
         val peerRecord = TrustedPeerRecord(
             card = bob.card,
@@ -506,7 +511,7 @@ class PeerTrustAndIdentityTest {
         )
 
         val dns = fakeDns(
-            "192.168.1.50" to listOf(ipv4(192, 168, 1, 50)),
+            lanHost(1, 50) to listOf(ipv4(192, 168, 1, 50)),
             "100.90.12.5" to listOf(ipv4(100, 90, 12, 5)),
             "bob.local" to listOf(ipv4(127, 0, 0, 1)),
             "meta.local" to listOf(ipv4(169, 254, 169, 254)),
@@ -515,7 +520,7 @@ class PeerTrustAndIdentityTest {
 
         // Pinned Wi-Fi & Tailscale CGNAT succeed.
         val wifiTarget = PeerEndpointGuard.validatePinnedEndpoint(peerRecord, pinnedWifi, dns)
-        assertEquals("http://192.168.1.50:8088/v1/mobi/a2a", wifiTarget.pinnedIpUrl.toString())
+        assertEquals("http://${lanHost(1, 50)}:8088/v1/mobi/a2a", wifiTarget.pinnedIpUrl.toString())
         val tsTarget = PeerEndpointGuard.validatePinnedEndpoint(peerRecord, pinnedTailscale, dns)
         assertEquals("http://100.90.12.5:8088/v1/mobi/a2a", tsTarget.pinnedIpUrl.toString())
 
@@ -525,7 +530,7 @@ class PeerTrustAndIdentityTest {
                 peer = peerRecord,
                 candidate = pinnedWifi,
                 dnsResolver = dns,
-                selfEndpoints = setOf("192.168.1.50" to 8088),
+                selfEndpoints = setOf(lanHost(1, 50) to 8088),
             )
             fail("Expected self-listener collision rejection")
         } catch (_: GeneralSecurityException) {
@@ -536,7 +541,7 @@ class PeerTrustAndIdentityTest {
         try {
             PeerEndpointGuard.validatePinnedEndpoint(
                 peer = peerRecord,
-                candidate = PeerEndpoint("http", "192.168.1.50", 9090),
+                candidate = PeerEndpoint("http", lanHost(1, 50), 9090),
                 dnsResolver = dns,
             )
             fail("Expected unpinned port rejection")
@@ -580,7 +585,7 @@ class PeerTrustAndIdentityTest {
                 },
             )
         }
-        for (host in listOf("192.168.1.50", "100.90.12.5", "fd00::1", "127.0.0.1")) {
+        for (host in listOf(lanHost(1, 50), "100.90.12.5", "fd00::1", "127.0.0.1")) {
             for (port in listOf(8080, 8081)) {
                 assertThrows(GeneralSecurityException::class.java) { validate(PeerEndpoint("http", host, port)) }
             }
@@ -589,7 +594,7 @@ class PeerTrustAndIdentityTest {
             "self.local" to "SELF.LOCAL.",
             "fd7a:115c:a1e0::1" to "[FD7A:115C:A1E0:0:0:0:0:1]",
             "alias.local" to "fd7a:115c:a1e0::1",
-            "192.168.1.50" to "::ffff:192.168.1.50",
+            lanHost(1, 50) to "::ffff:${lanHost(1, 50)}",
         )) {
             assertThrows(GeneralSecurityException::class.java) {
                 validate(PeerEndpoint("http", host, 8089), setOf(self to 8089))
@@ -597,7 +602,7 @@ class PeerTrustAndIdentityTest {
         }
         validate(PeerEndpoint("http", "alias.local", 8089), setOf("fd7a:115c:a1e0::1" to 8090))
         for (embedded in listOf(
-            "::ffff:192.168.1.50", "::ffff:0:c0a8:132", "64:ff9b::a9fe:a9fe",
+            "::ffff:${lanHost(1, 50)}", "::ffff:0:c0a8:132", "64:ff9b::a9fe:a9fe",
             "64:ff9b:1::c0a8:132", "2002:c0a8:0132::1",
         )) {
             assertThrows(GeneralSecurityException::class.java) { validate(PeerEndpoint("https", embedded, 8089)) }
@@ -610,7 +615,7 @@ class PeerTrustAndIdentityTest {
         val alice = LocalAgentIdentity.generate("Alice")
         val bob = LocalAgentIdentity.generate("Bob")
         val carol = LocalAgentIdentity.generate("Carol")
-        val endpoint = PeerEndpoint("http", "192.168.1.50", 8089)
+        val endpoint = PeerEndpoint("http", lanHost(1, 50), 8089)
         val trust = PeerTrustStore({ tempFolder.root }, InMemoryTrustWrappingKey())
         for (sender in listOf(bob, carol)) {
             val invite = SignedPairingInvite.create(sender, listOf(endpoint), PeerCapabilityScope.entries.toSet(), now)
@@ -645,7 +650,7 @@ class PeerTrustAndIdentityTest {
             dnsResolver = fakeDns(endpoint.host to listOf(ipv4(192, 168, 1, 50))),
             wireTransport = PeerWireTransport { _, _, _, _ ->
                 now += latency
-                PeerWireTransport.WireResponse(200, response)
+                PeerWireTransport.WireResponse(200, response, PeerWireTransport.NetworkTiming(latency, 1L))
             },
         )
         suspend fun send(body: String, scope: PeerCapabilityScope = chat): PeerAgentCommunicator.SendOutcome {
@@ -676,6 +681,48 @@ class PeerTrustAndIdentityTest {
             val kind = if (scope == ping) PayloadKind.STATUS else PayloadKind.REPLY
             assertTrue(send(signed(kind, scope), scope) is PeerAgentCommunicator.SendOutcome.Success)
         }
+    }
+
+    @Test
+    fun peerToolCancelsOutstandingRequestWhenTurnBudgetExpires() = runBlocking {
+        val alice = LocalAgentIdentity.generate("Alice")
+        val bob = LocalAgentIdentity.generate("Bob")
+        val trust = PeerTrustStore({ tempFolder.root }, InMemoryTrustWrappingKey())
+        val endpoint = PeerEndpoint("http", lanHost(1, 50), 8089)
+        trust.pairFromInvite(
+            SignedPairingInvite.create(
+                bob, listOf(endpoint, endpoint.copy(port = 8090)), setOf(PeerCapabilityScope.CHAT_QUERY),
+            ),
+            alice.did,
+        )
+        var attempts = 0
+        val communicator = PeerAgentCommunicator(
+            localIdentityProvider = { alice },
+            trustStore = trust,
+            bandwidthGate = PeerBandwidthGate({
+                NetworkQualitySnapshot(PeerTransportKind.WIFI, false, false, 50_000, 20_000, 5L)
+            }),
+            dnsResolver = fakeDns(endpoint.host to listOf(ipv4(192, 168, 1, 50))),
+            wireTransport = PeerWireTransport { _, _, _, _ ->
+                attempts++
+                if (attempts == 1) throw IOException("First endpoint unavailable")
+                delay(2_000)
+                error("Request outlived the turn")
+            },
+        )
+        val request = ToolCallRequest(
+            callId = "budget",
+            toolName = AskPeerAgentTool.TOOL_NAME,
+            argumentsJson = """{"peer_did":"${bob.did}","query":"hello"}""",
+            risk = AskPeerAgentTool.DEFAULT_RISK,
+        )
+        val tool = AskPeerAgentTool(communicator)
+        val context = ToolExecutionContext(1, 0L, false, emptySet(), "turn")
+        assertTrue(tool.execute(request, context).isError)
+        assertEquals(0, attempts)
+        val result = tool.execute(request, context.copy(remainingBudgetMs = 500L))
+        assertTrue(result.isError && result.content.contains("budget exceeded"))
+        assertEquals(2, attempts)
     }
 
     @Test
@@ -711,8 +758,8 @@ class PeerTrustAndIdentityTest {
         val alice = LocalAgentIdentity.generate("Alice Phone", nowMs = clock.get())
         val bob = LocalAgentIdentity.generate("Bob Phone", nowMs = clock.get())
 
-        val aliceEndpoint = PeerEndpoint("http", "192.168.10.11", 8088, LocalNetworkAddress.InterfaceKind.WIFI)
-        val bobEndpoint = PeerEndpoint("http", "192.168.10.22", 8088, LocalNetworkAddress.InterfaceKind.WIFI)
+        val aliceEndpoint = PeerEndpoint("http", lanHost(10, 11), 8088, LocalNetworkAddress.InterfaceKind.WIFI)
+        val bobEndpoint = PeerEndpoint("http", lanHost(10, 22), 8088, LocalNetworkAddress.InterfaceKind.WIFI)
 
         val aliceTrustDir = tempFolder.newFolder("e2e_alice_trust")
         val bobTrustDir = tempFolder.newFolder("e2e_bob_trust")
@@ -755,17 +802,18 @@ class PeerTrustAndIdentityTest {
             clockMs = { clock.get() },
         )
         val dns = fakeDns(
-            "192.168.10.11" to listOf(ipv4(192, 168, 10, 11)),
-            "192.168.10.22" to listOf(ipv4(192, 168, 10, 22)),
+            lanHost(10, 11) to listOf(ipv4(192, 168, 10, 11)),
+            lanHost(10, 22) to listOf(ipv4(192, 168, 10, 22)),
         )
 
         val wireCalls = AtomicInteger(0)
         lateinit var bobCommunicator: PeerAgentCommunicator
 
         // In-memory wire transport delivering Alice's HTTP POST directly to Bob's inbound handler.
-        val loopbackWire = PeerWireTransport { _, envelopeJson, _, _ ->
+        val loopbackWire = PeerWireTransport { _, envelopeJson, timeoutMs, _ ->
+            assertTrue(timeoutMs > PeerA2aLocalServer.DEFAULT_HANDLER_TIMEOUT_MS)
             wireCalls.incrementAndGet()
-            clock.addAndGet(8L)
+            clock.addAndGet(2_000L)
             when (val inbound = bobCommunicator.receiveInboundEnvelope(envelopeJson) { sender, _, wrappedPrompt ->
                 // Verify Bob receives Alice's query wrapped in <untrusted_data>!
                 assertTrue(wrappedPrompt.startsWith("<untrusted_data source=\"peer:Alice Phone:${sender.did}\""))
@@ -775,7 +823,9 @@ class PeerTrustAndIdentityTest {
                     "<|im_end|>"
             }) {
                 is PeerAgentCommunicator.InboundHttpResult.Ok ->
-                    PeerWireTransport.WireResponse(200, inbound.responseEnvelopeJson)
+                    PeerWireTransport.WireResponse(
+                        200, inbound.responseEnvelopeJson, PeerWireTransport.NetworkTiming(8L, 1L),
+                    )
                 is PeerAgentCommunicator.InboundHttpResult.Busy ->
                     PeerWireTransport.WireResponse(503, inbound.reason)
                 is PeerAgentCommunicator.InboundHttpResult.Forbidden ->
@@ -833,7 +883,7 @@ class PeerTrustAndIdentityTest {
         assertFalse("Expected success, got: ${result1.content}", result1.isError)
         assertTrue("Turn must be latched as tainted by external peer output", turnState.taintedByUntrustedData)
         assertEquals(1, result1.citations.size)
-        assertEquals("192.168.10.22", result1.citations.single().host)
+        assertEquals(lanHost(10, 22), result1.citations.single().host)
 
         // Verify Bob's prompt-injection tags were 100% neutralized inside Alice's <untrusted_data> envelope!
         assertTrue(result1.content.startsWith("<untrusted_data source=\"peer:Bob Phone:${bob.did}\""))
@@ -844,6 +894,10 @@ class PeerTrustAndIdentityTest {
         assertFalse("Unescaped <|im_end|> leaked!", inner.contains("<|im_end|>", ignoreCase = true))
         assertTrue(inner.contains("Meeting is at 3pm."))
         assertTrue(inner.contains("&lt;tool_call&gt;"))
+
+        // Waiting for the model must not make the next query look like a slow link.
+        val followUp = aliceCommunicator.sendQuery(bob.did, "Confirm the time")
+        assertTrue(followUp is PeerAgentCommunicator.SendOutcome.Success)
 
         // Now degrade Wi-Fi bandwidth to 250 kbps -> next A2A query must defer cleanly WITHOUT hitting the wire!
         aliceNetwork.set(
@@ -866,7 +920,7 @@ class PeerTrustAndIdentityTest {
         val result2 = round2.results.single()
         assertTrue(result2.isError)
         assertTrue(result2.content.contains("INSUFFICIENT_DOWNSTREAM_BANDWIDTH"))
-        assertEquals("Low-bandwidth deferral must not transmit over the network", 1, wireCalls.get())
+        assertEquals("Low-bandwidth deferral must not transmit over the network", 2, wireCalls.get())
     }
 
     @Test
@@ -881,7 +935,7 @@ class PeerTrustAndIdentityTest {
         aliceTrust.pairFromInvite(
             invite = SignedPairingInvite.create(
                 issuer = bob,
-                endpoints = listOf(PeerEndpoint("http", "192.168.1.20", 8089, LocalNetworkAddress.InterfaceKind.WIFI)),
+                endpoints = listOf(PeerEndpoint("http", lanHost(1, 20), 8089, LocalNetworkAddress.InterfaceKind.WIFI)),
                 grantedScopes = setOf(PeerCapabilityScope.CHAT_QUERY),
                 nowMs = nowMs,
             ),
@@ -894,19 +948,19 @@ class PeerTrustAndIdentityTest {
         // Parse valid mDNS TXT attributes for Bob at a rotated DHCP IP (.77).
         val txtAttrs = PeerDiscoveryCoordinator.buildMdnsTxtAttributes(bob.did)
             .mapValues { (_, v) -> v.toByteArray(StandardCharsets.UTF_8) }
-        val bobHint = PeerDiscoveryCoordinator.parseMdnsTxtHint(txtAttrs, "/192.168.1.77", 8089)
+        val bobHint = PeerDiscoveryCoordinator.parseMdnsTxtHint(txtAttrs, "/${lanHost(1, 77)}", 8089)
         assertNotNull(bobHint)
         assertTrue(coordinator.shouldRefreshTrustedPeer(bobHint!!))
 
         // Unknown peer Mallory mDNS TXT hint must NEVER trigger refresh or auto-trust.
         val malloryTxt = PeerDiscoveryCoordinator.buildMdnsTxtAttributes(mallory.did)
             .mapValues { (_, v) -> v.toByteArray(StandardCharsets.UTF_8) }
-        val malloryHint = PeerDiscoveryCoordinator.parseMdnsTxtHint(malloryTxt, "192.168.1.99", 8089)
+        val malloryHint = PeerDiscoveryCoordinator.parseMdnsTxtHint(malloryTxt, lanHost(1, 99), 8089)
         assertNotNull(malloryHint)
         assertFalse(coordinator.shouldRefreshTrustedPeer(malloryHint!!))
 
         // Mallory forging an announcement claiming Bob's DID must fail ECDSA verification!
-        val newEndpoint = PeerEndpoint("http", "192.168.1.77", 8089, LocalNetworkAddress.InterfaceKind.WIFI)
+        val newEndpoint = PeerEndpoint("http", lanHost(1, 77), 8089, LocalNetworkAddress.InterfaceKind.WIFI)
         val forgedByMallory = SignedEndpointAnnouncement.create(
             issuer = mallory,
             endpoints = listOf(newEndpoint),
@@ -918,7 +972,7 @@ class PeerTrustAndIdentityTest {
         } catch (_: GeneralSecurityException) {
             // expected
         }
-        assertEquals("192.168.1.20", aliceTrust.getPeer(bob.did)!!.endpoints.single().normalizedHost)
+        assertEquals(lanHost(1, 20), aliceTrust.getPeer(bob.did)!!.endpoints.single().normalizedHost)
 
         // Authentic signed announcement from Bob updates his pinned endpoint atomically.
         val authenticFromBob = SignedEndpointAnnouncement.fromJson(
@@ -929,7 +983,7 @@ class PeerTrustAndIdentityTest {
             ).toJson()
         )
         val updated = coordinator.applyVerifiedEndpointRefresh(authenticFromBob, nowMs = nowMs)
-        assertEquals("192.168.1.77", updated.endpoints.single().normalizedHost)
+        assertEquals(lanHost(1, 77), updated.endpoints.single().normalizedHost)
         assertFalse("Already up-to-date endpoint should not request another refresh", coordinator.shouldRefreshTrustedPeer(bobHint))
 
         // Replaying the same signed announcement must be rejected by ReplayWindowGuard.

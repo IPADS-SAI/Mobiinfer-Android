@@ -111,7 +111,7 @@ class PeerIdentityValidationTest {
         val sender = LocalAgentIdentity.generate("Alice")
         val recipient = LocalAgentIdentity.generate("Bob")
         val store = PeerTrustStore({ tempFolder.root }, InMemoryTrustWrappingKey())
-        val invite = SignedPairingInvite.create(sender, listOf(PeerEndpoint("http", "192.168.1.10", 8089)))
+        val invite = SignedPairingInvite.create(sender, listOf(PeerEndpoint("http", lanHost(1, 10), 8089)))
         store.pairFromInvite(invite, recipient.did)
         val guard = ReplayWindowGuard()
         val envelope = PeerEnvelopeCodec.seal(

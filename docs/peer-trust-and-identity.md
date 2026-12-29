@@ -47,7 +47,7 @@ Before transmitting an outbound A2A request (or accepting an inbound inference r
 
 Additional automatic deferral conditions:
 - The default policy blocks offline, roaming, cellular and metered networks. Android API 24–27 checks legacy roaming status only for cellular connections. API 28 and later use `NET_CAPABILITY_NOT_ROAMING`.
-- The gate updates each peer's exponentially weighted moving averages (EWMA, α = 0.35) for throughput and RTT only after authentication and request correlation, including a matching signed `error`. Invalid or mismatched responses leave the estimates unchanged. Throughput samples require at least 2 KiB of traffic.
+- The gate updates each peer's exponentially weighted moving averages (EWMA, α = 0.35) for throughput and RTT only after authentication and request correlation, including a matching signed `error`. Invalid or mismatched responses leave the estimates unchanged. TCP connect time estimates RTT. Throughput uses the read time of response bodies of at least 2 KiB. Both measurements exclude the wait for model generation. Transports without timing data skip sampling.
 - **Foreground UX & Hardware Protection**: Defers peer traffic (or responds `HTTP 503` with `Retry-After` on inbound queries) when unplugged battery `< 15%`, thermally throttled, actively generating a foreground user reply on the local NPU/GPU, or when MoE elastic paging `memoryPressureTier > 1`.
 
 ---
@@ -70,7 +70,7 @@ The listener defaults to port `8089` on `127.0.0.1`. Enabling LAN listening bind
 
 The client and listener reject duplicate or non-decimal `Content-Length` values. The listener requires a length for POST and returns `400 Bad Request` for malformed framing. One monotonic deadline covers both headers and body (15 seconds by default). Sending a byte at a time cannot extend it. On expiry the server attempts `408 Request Timeout` and closes the connection. A full worker queue causes immediate connection closure.
 
-The A2A handler has a separate 30-second timeout by default. Implementations must cooperate with coroutine cancellation.
+The A2A handler has a separate 30-second timeout by default. The client allows 35 seconds for a response read. All endpoint attempts share the remaining tool turn budget. Implementations must cooperate with coroutine cancellation.
 
 ---
 

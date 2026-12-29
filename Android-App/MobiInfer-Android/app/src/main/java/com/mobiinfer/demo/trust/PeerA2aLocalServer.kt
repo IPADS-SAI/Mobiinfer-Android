@@ -440,7 +440,7 @@ class PeerA2aLocalServer(
         const val PATH_IDENTITY: String = "/v1/mobi/identity"
 
         private val METHOD_NOT_ALLOWED = HttpResponse(405, "Method Not Allowed", """{"error":"method_not_allowed"}""")
-        private const val DEFAULT_HANDLER_TIMEOUT_MS = 30_000L
+        internal const val DEFAULT_HANDLER_TIMEOUT_MS = 30_000L
         private const val WORKER_THREADS: Int = 2
         private const val SOCKET_BACKLOG: Int = 8
         private const val DEFAULT_SOCKET_TIMEOUT_MS: Int = 15_000

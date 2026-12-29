@@ -18,6 +18,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -246,7 +247,10 @@ fun interface PeerWireTransport {
     data class WireResponse(
         val statusCode: Int,
         val body: String,
+        val timing: NetworkTiming? = null,
     )
+
+    data class NetworkTiming(val connectMs: Long, val bodyReadMs: Long)
 }
 
 /**
@@ -284,8 +288,9 @@ class SocketPeerWireTransport(
         withCancellableSocket { rawSocket, activeSocket ->
             rawSocket.tcpNoDelay = true
             rawSocket.soTimeout = timeoutMs
-            rawSocket.connect(InetSocketAddress(target.pinnedAddress, target.endpoint.port), timeoutMs)
-
+            val connectStart = System.nanoTime()
+            rawSocket.connect(InetSocketAddress(target.pinnedAddress, target.endpoint.port), minOf(timeoutMs, 15_000))
+            val connectMs = elapsedMs(connectStart)
             if (target.endpoint.normalizedScheme == "https") {
                 val hostForTls = target.endpoint.normalizedHost
                 val ssl = sslSocketFactory.createSocket(
@@ -331,7 +336,7 @@ class SocketPeerWireTransport(
             out.write(bodyBytes)
             out.flush()
 
-            readHttpResponse(BufferedInputStream(socket.getInputStream()), maxResponseBytes)
+            readHttpResponse(BufferedInputStream(socket.getInputStream()), maxResponseBytes, connectMs)
         }
     }
 
@@ -360,9 +365,13 @@ class SocketPeerWireTransport(
         }
     }
 
+    private fun elapsedMs(startNanos: Long): Long =
+        ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+
     private fun readHttpResponse(
         input: InputStream,
         maxResponseBytes: Int,
+        connectMs: Long,
     ): PeerWireTransport.WireResponse {
         val headerBuf = ByteArrayOutputStream(1_024)
         var state = 0
@@ -421,6 +430,8 @@ class SocketPeerWireTransport(
             }
         }
 
+        // The peer finishes inference before sending the response headers.
+        val bodyStart = System.nanoTime()
         val bodyUtf8 = if (contentLength != null) {
             val exact = ByteArray(contentLength)
             var offset = 0
@@ -433,7 +444,9 @@ class SocketPeerWireTransport(
         } else {
             readBoundedUtf8(input, maxResponseBytes)
         }
-        return PeerWireTransport.WireResponse(statusCode = statusCode, body = bodyUtf8)
+        return PeerWireTransport.WireResponse(
+            statusCode, bodyUtf8, PeerWireTransport.NetworkTiming(connectMs, elapsedMs(bodyStart)),
+        )
     }
 
     private fun readBoundedUtf8(stream: InputStream, maxBytes: Int): String {
@@ -631,13 +644,14 @@ class PeerAgentCommunicator(
                         return SendOutcome.Failed("Unexpected peer payload kind: ${kind.wireName}")
                     }
 
-                    val respBytes = wireResp.body.toByteArray(StandardCharsets.UTF_8).size.toLong()
-                    bandwidthGate.recordTransferSample(
-                        peerDid = peer.did,
-                        bytesTransferred = envelopeBytes.toLong() + respBytes,
-                        transferDurationMs = rttMs,
-                        rttMs = rttMs,
-                    )
+                    wireResp.timing?.let { timing ->
+                        bandwidthGate.recordTransferSample(
+                            peerDid = peer.did,
+                            bytesTransferred = wireResp.body.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+                            transferDurationMs = timing.bodyReadMs,
+                            rttMs = timing.connectMs,
+                        )
+                    }
                     if (kind == PeerA2aPayload.PayloadKind.ERROR) {
                         return SendOutcome.Failed("Peer agent returned an error response")
                     }
@@ -747,7 +761,7 @@ class PeerAgentCommunicator(
     }
 
     companion object {
-        const val DEFAULT_REQUEST_TIMEOUT_MS: Int = 15_000
+        const val DEFAULT_REQUEST_TIMEOUT_MS: Int = PeerA2aLocalServer.DEFAULT_HANDLER_TIMEOUT_MS.toInt() + 5_000
     }
 }
 
@@ -816,7 +830,11 @@ class AskPeerAgentTool(
                 }
         }
 
-        return when (val outcome = communicator.sendQuery(peerDid = peerDid, queryText = query, scope = scope, trafficClass = trafficClass)) {
+        // One deadline covers all candidate endpoints, including retries.
+        val outcome = withTimeoutOrNull(context.remainingBudgetMs) {
+            communicator.sendQuery(peerDid = peerDid, queryText = query, scope = scope, trafficClass = trafficClass)
+        } ?: PeerAgentCommunicator.SendOutcome.Failed("Turn wall-clock budget exceeded")
+        return when (outcome) {
             is PeerAgentCommunicator.SendOutcome.Success -> ToolExecutionResult(
                 callId = request.callId,
                 toolName = TOOL_NAME,

@@ -166,7 +166,7 @@ class PeerBandwidthGate(
     }
 
     /**
-     * Records an observed HTTP round-trip and transfer rate for [peerDid] so
+     * Records network RTT and transfer rate excluding peer inference time for [peerDid] so
      * congested Wi-Fi links dynamically throttle/defer even when Android's static
      * PHY link speed reports a high nominal bandwidth.
      */

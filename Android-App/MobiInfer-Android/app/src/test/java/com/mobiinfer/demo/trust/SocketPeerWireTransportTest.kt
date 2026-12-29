@@ -53,7 +53,11 @@ class SocketPeerWireTransportTest {
 
     @Test
     fun rejectsDuplicateOrNonDecimalContentLength() {
-        assertEquals(PeerWireTransport.WireResponse(200, "{}"), exchange("2"))
+        val response = exchange("2")
+        assertEquals(200, response.statusCode)
+        assertEquals("{}", response.body)
+        val timing = requireNotNull(response.timing)
+        assertTrue(timing.connectMs > 0 && timing.bodyReadMs > 0)
         for (length in listOf("2\r\ncOnTeNt-LeNgTh: 2", "+2", "-0", "", "2, 2", "2147483648")) {
             val error = assertThrows(IOException::class.java) { exchange(length) }
             assertTrue("Unexpected failure for '$length': $error", error.message.orEmpty().contains("Content-Length"))
