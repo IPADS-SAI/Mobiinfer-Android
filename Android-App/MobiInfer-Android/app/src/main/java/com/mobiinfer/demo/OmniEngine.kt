@@ -382,6 +382,25 @@ class OmniEngine : AutoCloseable {
         nativeDuplexPushUnit(handle, audioPcm16k, audioSampleCount, imageBytes, eventText, maxSliceNums, userSeq)
     }
 
+    internal fun duplexPushImageUnit(
+        audioPcm16k: FloatArray?,
+        image: OmniDuplexImage?,
+        eventText: String,
+        maxSliceNums: Int,
+        userSeq: Long,
+        audioSampleCount: Int = audioPcm16k?.size ?: 0,
+    ): Long = when (image) {
+        is OmniDuplexImage.RawRgb -> rwLock.read {
+            val handle = nativeHandle
+            if (handle == 0L) return@read 0L
+            nativeDuplexPushRawRgb(
+                handle, audioPcm16k, audioSampleCount, image.bytes, image.width, image.height, eventText, maxSliceNums, userSeq,
+            )
+        }
+        is OmniDuplexImage.Encoded -> duplexPushUnit(audioPcm16k, image.bytes, eventText, maxSliceNums, userSeq, audioSampleCount)
+        null -> duplexPushUnit(audioPcm16k, null, eventText, maxSliceNums, userSeq, audioSampleCount)
+    }
+
     fun duplexPollResult(timeoutMs: Int = 500): OmniDuplexFrameResult = rwLock.read {
         val handle = nativeHandle
         if (handle == 0L) return@read emptyDuplexResult()
@@ -525,6 +544,18 @@ class OmniEngine : AutoCloseable {
         audioPcm16k: FloatArray?,
         audioSampleCount: Int,
         imageBytes: ByteArray?,
+        eventText: String,
+        maxSliceNums: Int,
+        userSeq: Long,
+    ): Long
+
+    private external fun nativeDuplexPushRawRgb(
+        handle: Long,
+        audioPcm16k: FloatArray?,
+        audioSampleCount: Int,
+        rgb: ByteArray,
+        width: Int,
+        height: Int,
         eventText: String,
         maxSliceNums: Int,
         userSeq: Long,

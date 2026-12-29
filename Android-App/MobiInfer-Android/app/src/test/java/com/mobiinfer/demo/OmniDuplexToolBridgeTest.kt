@@ -824,11 +824,11 @@ class OmniDuplexToolBridgeTest {
         )
 
         // Camera flip bumps camGen and invalidates in-flight pre-flip frames.
-        val jpeg = byteArrayOf(1, 2, 3)
+        val frame = OmniDuplexImage.RawRgb(byteArrayOf(1, 2, 3), 1, 1)
         val genBeforeFlip = call.camGen.get()
         assertTrue(
             OmniVoiceSession.isCapturedFrameValid(
-                frameBytes = jpeg,
+                frame = frame,
                 cameraEnabledNow = call.cameraEnabled.get(),
                 camGenBeforeCapture = genBeforeFlip,
                 camGenNow = call.camGen.get(),
@@ -837,7 +837,7 @@ class OmniDuplexToolBridgeTest {
         assertEquals(1L, call.bumpCameraGeneration())
         assertFalse(
             OmniVoiceSession.isCapturedFrameValid(
-                frameBytes = jpeg,
+                frame = frame,
                 cameraEnabledNow = call.cameraEnabled.get(),
                 camGenBeforeCapture = genBeforeFlip,
                 camGenNow = call.camGen.get(),
@@ -852,7 +852,7 @@ class OmniDuplexToolBridgeTest {
         assertEquals(2L, call.camGen.get())
         assertFalse(
             OmniVoiceSession.isCapturedFrameValid(
-                frameBytes = jpeg,
+                frame = frame,
                 cameraEnabledNow = call.cameraEnabled.get(),
                 camGenBeforeCapture = genBeforeOff,
                 camGenNow = call.camGen.get(),

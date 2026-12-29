@@ -11,7 +11,7 @@ import org.junit.Test
 
 class OmniVideoFrameCoalescerTest {
     private fun frame(at: Long, generation: Long = 0) =
-        OmniVideoFrameCoalescer.Frame(byteArrayOf(at.toByte()), generation, at)
+        OmniVideoFrameCoalescer.Frame(OmniDuplexImage.Encoded(byteArrayOf(at.toByte())), generation, at)
 
     @Test
     fun idleAdmitsImmediatelyAndBusyWaitsForListen() {
@@ -159,7 +159,7 @@ class OmniVideoFrameCoalescerTest {
                         if (worker < 6) {
                             // Equal capture times keep this test independent of thread scheduling.
                             val payload = byteArrayOf(worker.toByte(), step.toByte())
-                            val frame = OmniVideoFrameCoalescer.Frame(payload, 0, 100)
+                            val frame = OmniVideoFrameCoalescer.Frame(OmniDuplexImage.Encoded(payload), 0, 100)
                             policy.offer(frame, 100, isSpeakingOrDecoding = step % 3 != 0)?.let(admitted::add)
                         } else {
                             policy.drain(100, isSpeakingOrDecoding = step % 2 == 0)?.let(admitted::add)

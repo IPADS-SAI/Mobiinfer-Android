@@ -55,7 +55,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -938,9 +937,9 @@ internal class OmniVideoCallController(
                 forceScreenShareFrames = screenShare != null,
                 frameProvider = {
                     if (!closed && screenShare != null) {
-                        screenShare.captureLatestJpeg()
+                        screenShare.captureLatestRgb()
                     } else if (!closed && cameraActive && hasCameraPermission()) {
-                        cameraEngine.captureJpeg448()
+                        cameraEngine.captureRgb448()
                     } else {
                         null
                     }
@@ -948,10 +947,10 @@ internal class OmniVideoCallController(
                 adaptiveVisionPending = if (screenShareConsent == null) cameraEngine::hasSubmissionSlot else null,
                 forceAdaptiveFrame = if (screenShareConsent == null) cameraEngine::forceNextFrame else null,
                 quickFrameProvider = if (screenShareConsent == null) {
-                    { if (!closed && cameraActive) cameraEngine.captureJpeg448(forQuickPrompt = true) else null }
+                    { if (!closed && cameraActive) cameraEngine.captureRgb448(forQuickPrompt = true) else null }
                 } else null,
                 recentFrameProvider = {
-                    if (!closed && cameraActive) cameraEngine.recentJpeg() else null
+                    if (!closed && cameraActive) cameraEngine.recentRgb() else null
                 },
                 onInitStage = { stage ->
                     if (!closed) {
@@ -1193,10 +1192,10 @@ internal class OmniVideoCallController(
     }
 
     /**
-     * Full-screen Camera2 preview (`720p` / `1280×960` center-cropped) + 1 Hz `448 px` JPEG sampler
+     * Full-screen Camera2 preview (`720p` / `1280×960` center-cropped) + 1 Hz `448 px` RGB sampler
      * for live full-duplex video calls.
      */
-    private data class CapturedJpeg(val bytes: ByteArray, val generation: Long, val capturedAtMs: Long)
+    private data class CapturedRgb(val image: OmniDuplexImage.RawRgb, val generation: Long, val capturedAtMs: Long)
 
     private inner class FullscreenDuplexCamera(
         private val preview: TextureView,
@@ -1239,6 +1238,7 @@ internal class OmniVideoCallController(
         private val thumbnailPixels = IntArray(256)
         private val thumbnail = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
         private val submissionSlot = CameraCaptureSlot()
+        private val frameSampler = OmniCameraFrameSampler()
 
         fun hasSubmissionSlot(): Boolean = submissionSlot.canClaim(null)
 
@@ -1246,7 +1246,7 @@ internal class OmniVideoCallController(
             if (submissionSlot.clearRoutineSlot()) fpsGate.forceNextFrame()
         }
 
-        @Volatile private var lastCapture: CapturedJpeg? = null
+        @Volatile private var lastCapture: CapturedRgb? = null
         @Volatile private var previewReady = false
         @Volatile private var started = false
         @Volatile private var released = false
@@ -1317,21 +1317,22 @@ internal class OmniVideoCallController(
             stop()
             preview.surfaceTextureListener = null
             thumbnail.recycle()
+            frameSampler.release()
             workerThread?.quitSafely()
             workerThread = null
             cameraHandler = null
         }
 
-        fun recentJpeg(): ByteArray? {
+        fun recentRgb(): OmniDuplexImage.RawRgb? {
             if (released || !started || !previewReady) return null
             val frame = lastCapture ?: return null
-            return frame.bytes.takeIf {
+            return frame.image.takeIf {
                 frame.generation == camGen.get() &&
                     SystemClock.elapsedRealtime() - frame.capturedAtMs in 0L until RECENT_FRAME_REUSE_MS
             }
         }
 
-        suspend fun captureJpeg448(forQuickPrompt: Boolean = false): ByteArray? =
+        suspend fun captureRgb448(forQuickPrompt: Boolean = false): OmniDuplexImage.RawRgb? =
             withContext(Dispatchers.Main.immediate) {
                 val captureGen = camGen.get()
                 fun isCurrent() = !released && started && previewReady && camGen.get() == captureGen
@@ -1358,32 +1359,12 @@ internal class OmniVideoCallController(
                     ) return@withContext null
 
                     try {
-                        val scale = minOf(1f, AI_FRAME_MAX_EDGE.toFloat() / maxOf(preview.width, preview.height))
-                        val w = (preview.width * scale).roundToInt().coerceAtLeast(1)
-                        val h = (preview.height * scale).roundToInt().coerceAtLeast(1)
-                        val bitmap = runCatchingNonCancellation {
-                            val frame = preview.getBitmap(w, h) ?: return@runCatchingNonCancellation null
-                            if (!isFront) frame else try {
-                                Bitmap.createBitmap(frame, 0, 0, w, h, Matrix().apply { setScale(-1f, 1f) }, false)
-                            } finally {
-                                frame.recycle()
-                            }
-                        }.getOrNull() ?: return@withContext null
                         val capturedAtMs = SystemClock.elapsedRealtime()
-                        val encoded = try {
-                            withContext(Dispatchers.IO) {
-                                ByteArrayOutputStream(36 * 1024).use { out ->
-                                    if (bitmap.compress(Bitmap.CompressFormat.JPEG, AI_FRAME_JPEG_QUALITY, out)) {
-                                        out.toByteArray()
-                                    } else null
-                                }
-                            }
-                        } finally {
-                            bitmap.recycle()
-                        }
-                        if (encoded == null || !isCurrent()) return@withContext null
-                        lastCapture = CapturedJpeg(encoded, captureGen, capturedAtMs)
-                        encoded
+                        val frame = runCatchingNonCancellation {
+                            frameSampler.capture(preview, mirror = isFront, isCurrent = ::isCurrent)
+                        }.getOrNull() ?: return@withContext null
+                        lastCapture = CapturedRgb(frame, captureGen, capturedAtMs)
+                        frame
                     } finally {
                         submissionSlot.finishCapture()
                     }
@@ -1579,8 +1560,6 @@ internal class OmniVideoCallController(
 
     private companion object {
         const val TAG = "OmniVideoCall"
-        const val AI_FRAME_MAX_EDGE = 448
-        const val AI_FRAME_JPEG_QUALITY = 82
         const val FRAME_CAPTURE_MAIN_TIMEOUT_MS = 200L
         const val RECENT_FRAME_REUSE_MS = 800L
         const val MIN_HD_PREVIEW_PIXELS = 960L * 540L

@@ -185,6 +185,45 @@ static bool check_slices(vision_ctx * ctx) {
     return true;
 }
 
+static bool check_live_rgb(vision_ctx * ctx) {
+    CHECK(vision_live_rgb24_size(448, 448) == 602112);
+    CHECK(vision_live_rgb24_size(448, 252) == 338688);
+    CHECK(vision_live_rgb24_size(252, 448) == 338688);
+    CHECK(vision_live_rgb24_size(449, 1) == 0);
+    CHECK(vision_live_rgb24_size(1, 449) == 0);
+    CHECK(vision_live_rgb24_size(-1, 4) == 0);
+    CHECK(vision_live_rgb24_size(4, 0) == 0);
+
+    // PPM exercises the legacy decoder without introducing lossy JPEG differences.
+    const vision_image_u8 raw{3, 2, {
+        3, 17, 233, 251, 5, 97, 71, 83, 109,
+        113, 131, 43, 149, 157, 31, 167, 181, 199,
+    }};
+    const std::string header = "P6\n3 2\n255\n";
+    std::vector<uint8_t> ppm(header.begin(), header.end());
+    ppm.insert(ppm.end(), raw.buf.begin(), raw.buf.end());
+    vision_image_u8 decoded{};
+    CHECK(vision_image_load_from_bytes(ppm.data(), ppm.size(), &decoded));
+    CHECK(decoded.nx == raw.nx && decoded.ny == raw.ny);
+    CHECK(decoded.buf == raw.buf);
+
+    vision_image_f32_batch raw_batch;
+    vision_image_f32_batch decoded_batch;
+    CHECK(vision_image_preprocess(ctx, &raw, &raw_batch));
+    CHECK(vision_image_preprocess(ctx, &decoded, &decoded_batch));
+    CHECK(raw_batch.entries.size() == 1 && decoded_batch.entries.size() == 1);
+    auto & raw_image = *raw_batch.entries[0];
+    auto & decoded_image = *decoded_batch.entries[0];
+    CHECK(raw_image.nx == decoded_image.nx && raw_image.ny == decoded_image.ny);
+    CHECK(raw_image.buf == decoded_image.buf);
+    std::vector<float> raw_embd(vision_n_output_tokens_for_image(ctx, &raw_image) * embd);
+    std::vector<float> decoded_embd(raw_embd.size());
+    CHECK(vision_image_encode(ctx, 1, &raw_image, raw_embd.data()));
+    CHECK(vision_image_encode(ctx, 1, &decoded_image, decoded_embd.data()));
+    CHECK(raw_embd == decoded_embd);
+    return true;
+}
+
 static bool test_vpm(const std::filesystem::path & path, int scale, ggml_type matrix_type) {
     CHECK(write_vpm(path, scale, matrix_type));
     vision_context_params params;
@@ -195,6 +234,7 @@ static bool test_vpm(const std::filesystem::path & path, int scale, ggml_type ma
     CHECK(ctx && cold);
     CHECK(vision_get_scale_factor(ctx.get()) == scale);
     CHECK(check_slices(ctx.get()));
+    CHECK(check_live_rgb(ctx.get()));
 
     vision_image_u8 src{13, 11, std::vector<uint8_t>(3 * 13 * 11)};
     std::vector<float> first_output;

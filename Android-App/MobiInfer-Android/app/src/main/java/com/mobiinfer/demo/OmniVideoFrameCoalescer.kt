@@ -1,14 +1,14 @@
 package com.mobiinfer.demo
 
 /**
- * Per-call JPEG admission policy. Callers transfer read-only byte arrays and supply timestamps
+ * Per-call image admission policy. Callers transfer read-only snapshots and supply timestamps
  * from the same monotonic clock. The monitor protects only slot and counter updates.
  */
 internal class OmniVideoFrameCoalescer(
     private val maxAgeMs: Long = 2_500L,
     private val maxDeferralMs: Long = 2_500L,
 ) {
-    data class Frame(val bytes: ByteArray, val generation: Long, val capturedAtMs: Long)
+    data class Frame(val image: OmniDuplexImage, val generation: Long, val capturedAtMs: Long)
 
     data class Snapshot(
         val admitted: Long,

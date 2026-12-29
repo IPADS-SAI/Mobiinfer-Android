@@ -27,6 +27,7 @@
 #endif
 
 struct vision_ctx;
+struct vision_image_u8;
 struct audition_ctx;
 struct audition_audio_f32;
 struct common_speculative;
@@ -923,7 +924,8 @@ bool stream_prefill(struct omni_context * ctx_omni,
                             int index = 0,
                             int max_slice_nums = -1,  // -1 表示使用全局设置，>=1 表示本次 prefill 的 slice 数量
                             std::string text = "",
-                            const OmniDuplexFrameTag * frame = nullptr);
+                            const OmniDuplexFrameTag * frame = nullptr,
+                            std::shared_ptr<const vision_image_u8> raw_rgb = nullptr);
 
 bool stream_decode(struct omni_context * ctx_omni,
                         std::string debug_dir,
@@ -956,6 +958,7 @@ struct OmniDuplexFrame {
     std::string text;               // 可选：注入本帧的用户/工具结果事件文本（如 <tool_response>...</tool_response>）
     int max_slice_nums = -1;        // 与 stream_prefill 同义；-1 表示用全局
     int64_t user_seq = 0;           // 调用方自定义序号，原样回传到 result
+    std::shared_ptr<const vision_image_u8> raw_rgb; // Owned live snapshot, exclusive with img_fname.
 };
 
 struct OmniDuplexFrameResult {

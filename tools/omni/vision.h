@@ -109,6 +109,9 @@ struct vision_image_u8        * vision_image_u8_init (void);
 struct vision_image_f32       * vision_image_f32_init(void);
 struct vision_image_f32_batch * vision_image_f32_batch_init(void);
 
+// Returns the packed RGB24 byte count for a bounded live frame, or zero for invalid dimensions.
+size_t vision_live_rgb24_size(int width, int height);
+
 // decode an encoded image (PNG/JPEG/...) from memory into a vision_image_u8
 bool vision_image_load_from_bytes(const unsigned char * bytes, size_t bytes_length, struct vision_image_u8 * img);
 

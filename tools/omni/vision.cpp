@@ -1939,6 +1939,14 @@ void vision_free(vision_ctx * ctx) {
 //
 // vision processor
 //
+size_t vision_live_rgb24_size(int width, int height) {
+    constexpr int max_edge = 448;
+    if (width <= 0 || height <= 0 || width > max_edge || height > max_edge) {
+        return 0;
+    }
+    return static_cast<size_t>(width) * height * 3;
+}
+
 struct vision_image_u8 * vision_image_u8_init() {
     return new vision_image_u8();
 }

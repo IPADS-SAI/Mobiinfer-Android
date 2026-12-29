@@ -58,7 +58,7 @@ internal class OmniVoiceSession {
         val enableVision: Boolean,
         val systemPrompt: String = DUPLEX_PROMPT,
         val toolBridge: OmniDuplexToolBridge? = null,
-        val frameProvider: (suspend () -> ByteArray?)? = null,
+        val frameProvider: (suspend () -> OmniDuplexImage?)? = null,
         val onConnecting: () -> Unit = {},
         val onInitStage: (Int) -> Unit = {},
         val onListening: (latencyMs: Int?) -> Unit = {},
@@ -68,10 +68,10 @@ internal class OmniVoiceSession {
         val onToolRunning: (toolName: String) -> Unit = {},
         val onToolCompleted: (toolName: String, displayLabel: String, chatSummary: String) -> Unit = { _, _, _ -> },
         val onAudioLevels: (micLevel: Float, aiLevel: Float, userSpeaking: Boolean, aiSpeaking: Boolean) -> Unit = { _, _, _, _ -> },
-        val recentFrameProvider: (() -> ByteArray?)? = null,
+        val recentFrameProvider: (() -> OmniDuplexImage?)? = null,
         val adaptiveVisionPending: (() -> Boolean)? = null,
         val forceAdaptiveFrame: (() -> Unit)? = null,
-        val quickFrameProvider: (suspend () -> ByteArray?)? = null,
+        val quickFrameProvider: (suspend () -> OmniDuplexImage?)? = null,
         val onTranscriptTurn: ((DuplexTranscriptTurn) -> Unit)? = null,
         val onTranscriptTool: ((Long?, OmniDuplexToolBridge.ExecutionOutcome) -> Unit)? = null,
         val onQuickPromptRejected: (Long, Boolean) -> Unit = { _, _ -> },
@@ -869,7 +869,7 @@ internal class OmniVoiceSession {
 
         fun pushDuplexUnitTracked(
             audioPcm16k: FloatArray?,
-            imageBytes: ByteArray?,
+            image: OmniDuplexImage?,
             eventText: String = "",
             maxSliceNums: Int = 1,
             userSeq: Long = 0L,
@@ -877,7 +877,7 @@ internal class OmniVoiceSession {
             audioSampleCount: Int = audioPcm16k?.size ?: 0,
         ): Long = synchronized(replyLock) {
             if (!call.active.get()) return@synchronized 0L
-            val hasVision = imageBytes != null && userSeq > 0L
+            val hasVision = image != null && userSeq > 0L
             if (hasVision) {
                 submittedVisionGenerations[userSeq] = cameraGeneration
                 // Bound bookkeeping even if native cancels frames without returning results.
@@ -885,9 +885,9 @@ internal class OmniVoiceSession {
             }
             pendingUnitsInEngine.incrementAndGet()
             val frameId = try {
-                engine.duplexPushUnit(
+                engine.duplexPushImageUnit(
                     audioPcm16k = audioPcm16k,
-                    imageBytes = imageBytes,
+                    image = image,
                     eventText = eventText,
                     maxSliceNums = maxSliceNums,
                     userSeq = userSeq,
@@ -926,7 +926,7 @@ internal class OmniVoiceSession {
             if (frame.generation != call.camGen.get() || !call.cameraEnabled.get()) return
             pushDuplexUnitTracked(
                 audioPcm16k = null,
-                imageBytes = frame.bytes,
+                image = frame.image,
                 userSeq = visionSeqCounter.incrementAndGet(),
                 cameraGeneration = frame.generation,
             )
@@ -1014,7 +1014,7 @@ internal class OmniVoiceSession {
                             if (call.active.get()) {
                                 pushDuplexUnitTracked(
                                     audioPcm16k = null,
-                                    imageBytes = null,
+                                    image = null,
                                     eventText = outcome.duplexEventPayload,
                                     maxSliceNums = 1,
                                     userSeq = -1L,
@@ -1329,7 +1329,7 @@ internal class OmniVoiceSession {
                             } else null
                             pushDuplexUnitTracked(
                                 audioPcm16k = audioPayload,
-                                imageBytes = admitted?.bytes,
+                                image = admitted?.image,
                                 userSeq = if (admitted != null) visionSeqCounter.incrementAndGet() else 0L,
                                 cameraGeneration = camGenBeforeCapture,
                                 audioSampleCount = if (audioPayload != null) captured.sampleCount else 0,
@@ -1365,10 +1365,10 @@ internal class OmniVoiceSession {
                                 else runCatchingNonCancellation { call.recentFrameProvider?.invoke() }.getOrNull()
                                     ?: runCatchingNonCancellation { call.frameProvider?.invoke() }.getOrNull()
                             } else null
-                            val imageBytes = captured.takeIf {
+                            val image = captured.takeIf {
                                 isCapturedFrameValid(it, call.cameraEnabled.get(), cameraGeneration, call.camGen.get())
                             }
-                            if (prompt.requiresVision && imageBytes == null) {
+                            if (prompt.requiresVision && image == null) {
                                 withContext(Dispatchers.Main) { call.onQuickPromptRejected(prompt.requestId, true) }
                                 continue
                             }
@@ -1391,7 +1391,7 @@ internal class OmniVoiceSession {
 
                             val pushedId = synchronized(replyLock) {
                                 val now = SystemClock.elapsedRealtime()
-                                val admitted = imageBytes?.let {
+                                val admitted = image?.let {
                                     offerVideoFrame(
                                         OmniVideoFrameCoalescer.Frame(it, cameraGeneration, captureStartedMs),
                                         now, forced = true,
@@ -1401,7 +1401,7 @@ internal class OmniVoiceSession {
                                 call.micGen.incrementAndGet()
                                 val id = pushDuplexUnitTracked(
                                     audioPcm16k = null,
-                                    imageBytes = admitted?.bytes,
+                                    image = admitted?.image,
                                     eventText = prompt.text,
                                     maxSliceNums = 1,
                                     userSeq = if (admitted != null) visionSeqCounter.incrementAndGet() else -2L,
@@ -2285,11 +2285,11 @@ internal class OmniVoiceSession {
         ): Boolean = currentMuted || capturedMuted || capturedMicGen != currentMicGen
 
         internal fun isCapturedFrameValid(
-            frameBytes: ByteArray?,
+            frame: OmniDuplexImage?,
             cameraEnabledNow: Boolean,
             camGenBeforeCapture: Long,
             camGenNow: Long,
-        ): Boolean = frameBytes != null && cameraEnabledNow && camGenBeforeCapture == camGenNow
+        ): Boolean = frame != null && cameraEnabledNow && camGenBeforeCapture == camGenNow
 
         internal inline fun <T> buildPlaybackWithFallback(
             sdkInt: Int,

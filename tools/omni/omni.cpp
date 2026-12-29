@@ -4916,6 +4916,7 @@ bool sliding_window_enforce(struct omni_context * ctx_omni) {
 struct DuplexEncodeReq {
     std::string aud_fname;
     std::string img_fname;
+    std::shared_ptr<const vision_image_u8> raw_rgb;
     std::string user_text;
     int         index;
     int         max_slice_nums;  // -1 = 使用全局
@@ -5021,7 +5022,8 @@ static bool duplex_prefill(omni_context * ctx_omni,
                            const std::string & aud_fname,
                            const std::string & img_fname,
                            int index, int max_slice_nums,
-                           const std::string & user_text, const OmniDuplexFrameTag * tag);
+                           const std::string & user_text, const OmniDuplexFrameTag * tag,
+                           std::shared_ptr<const vision_image_u8> raw_rgb);
 static bool duplex_decode(omni_context * ctx_omni,
                           const std::string & debug_dir,
                           int round_idx, bool generate_audio, const OmniDuplexFrameTag * tag);
@@ -11960,7 +11962,8 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
         const auto & req = frame.request;
         auto & packet = *frame.packet;
         auto * vision_ctx = ctx_omni->ctx_vision.load(std::memory_order_acquire);
-        const bool has_img = !req.img_fname.empty() && vision_ctx != nullptr;
+        const bool image_requested = req.raw_rgb || !req.img_fname.empty();
+        const bool has_img = image_requested && vision_ctx != nullptr;
         const bool has_aud = !req.aud_fname.empty();
         const auto start = clock::now();
         if (dup->running.load() && omni_audio_current(ctx_omni, frame.generation)) {
@@ -11973,10 +11976,15 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
 #else
                 double * vpm_encode_ms = nullptr;
 #endif
-                if (!omni_image_embed_make_chunks_with_filename(
-                        vision_ctx, params->cpuparams.n_threads, req.img_fname,
-                        packet.vision_embed, &packet.vision_grid, vpm_encode_ms)) {
-                    LOG_ERR("Duplex encoder: vision encode failed for %s\n", req.img_fname.c_str());
+                const int n_threads = params->cpuparams.n_threads;
+                const bool ok = req.raw_rgb
+                    ? encode_image_with_vision_chunks(vision_ctx, n_threads, req.raw_rgb.get(),
+                        packet.vision_embed, &packet.vision_grid, vpm_encode_ms)
+                    : omni_image_embed_make_chunks_with_filename(vision_ctx, n_threads, req.img_fname,
+                        packet.vision_embed, &packet.vision_grid, vpm_encode_ms);
+                if (!ok) {
+                    LOG_ERR("Duplex encoder: vision encode failed for %s\n",
+                            req.raw_rgb ? "live RGB frame" : req.img_fname.c_str());
                     packet.vision_embed.clear();
                 }
             } else if (!vision && has_aud) {
@@ -12019,7 +12027,7 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
             vision_wait_ms = has_img && has_aud ? std::max(0.0, ms(frame.vision_ready - frame.audio_ready).count()) : 0.0;
 #ifdef __ANDROID__
             packet.apm_ms = frame.audio_ms;
-            packet.silent_elided = !has_aud && req.img_fname.empty() && req.user_text.empty();
+            packet.silent_elided = !has_aud && !image_requested && req.user_text.empty();
             packet.encode_error = (has_img && packet.vision_embed.empty()) ||
                                   (has_aud && packet.audio_embed.empty());
             ctx_omni->duplex_perf.record(0, [&](OmniDuplexPerf::Turn & total) {
@@ -13715,7 +13723,8 @@ static bool duplex_prefill(omni_context * ctx_omni,
                            const std::string & aud_fname,
                            const std::string & img_fname,
                            int index, int max_slice_nums,
-                           const std::string & user_text, const OmniDuplexFrameTag * tag) {
+                           const std::string & user_text, const OmniDuplexFrameTag * tag,
+                           std::shared_ptr<const vision_image_u8> raw_rgb) {
     if (!ctx_omni || !ctx_omni->duplex) {
         LOG_ERR("duplex_prefill: pipeline not initialized\n");
         return false;
@@ -13723,7 +13732,7 @@ static bool duplex_prefill(omni_context * ctx_omni,
     DuplexPipeline * dup = ctx_omni->duplex;
 
     auto frame = std::make_shared<DuplexEncodeFrame>();
-    frame->request = {aud_fname, img_fname, user_text, index, max_slice_nums};
+    frame->request = {aud_fname, img_fname, std::move(raw_rgb), user_text, index, max_slice_nums};
     frame->packet->index = index;
     frame->packet->user_text = user_text;
     auto vision = std::make_unique<std::shared_ptr<DuplexEncodeFrame>>(frame);
@@ -13861,13 +13870,14 @@ void omni_start_speech_workers(omni_context * ctx_omni) {
     }
 }
 
-bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text, const OmniDuplexFrameTag * frame) {
+bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text, const OmniDuplexFrameTag * frame,
+                    std::shared_ptr<const vision_image_u8> raw_rgb) {
 
     if (!ctx_omni || ctx_omni->session_stop_event.load()) {
         return false;
     }
     auto * vision = ctx_omni->ctx_vision.load(std::memory_order_acquire);
-    if (!img_fname.empty() && !vision) {
+    if ((raw_rgb || !img_fname.empty()) && !vision) {
         return false;
     }
     if (index != 0 && ctx_omni->system_snapshot_restore_failed) {
@@ -13881,8 +13891,9 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
     //   仍沿用下方原逻辑；线程启动点会在原逻辑末尾调用 duplex_start_threads。
     if (ctx_omni->duplex_mode && ctx_omni->async && index > 0
         && ctx_omni->system_prompt_initialized && ctx_omni->duplex != nullptr) {
-        return duplex_prefill(ctx_omni, aud_fname, img_fname, index, max_slice_nums, text, frame);
+        return duplex_prefill(ctx_omni, aud_fname, img_fname, index, max_slice_nums, text, frame, std::move(raw_rgb));
     }
+    if (raw_rgb) return false;
 
     if (index == 0) {
         ctx_omni->system_snapshot_restore_failed = false;
@@ -15061,7 +15072,8 @@ static void duplex_session_prefill_worker_func(omni_context * ctx_omni) {
         const OmniDuplexFrameTag tag{static_cast<int>(pf.frame_id), pf.generation};
         bool ok = !stop_requested &&
                   stream_prefill(ctx_omni, pf.frame.aud_fname, pf.frame.img_fname,
-                                 tag.frame_id, pf.frame.max_slice_nums, pf.frame.text, &tag);
+                                 tag.frame_id, pf.frame.max_slice_nums, pf.frame.text, &tag,
+                                 std::move(pf.frame.raw_rgb));
 
         OmniDuplexInflightFrame inf;
         inf.frame_id       = pf.frame_id;
@@ -15205,7 +15217,11 @@ bool omni_duplex_session_begin(struct omni_context * ctx_omni,
 int64_t omni_duplex_push_frame(struct omni_context * ctx_omni,
                                const OmniDuplexFrame & frame) {
     if (!ctx_omni || !ctx_omni->duplex_session) return -1;
-    if (!frame.img_fname.empty() && !omni_vision_loaded(ctx_omni)) return -1;
+    if ((frame.raw_rgb || !frame.img_fname.empty()) && !omni_vision_loaded(ctx_omni)) return -1;
+    if (frame.raw_rgb) {
+        const size_t size = vision_live_rgb24_size(frame.raw_rgb->nx, frame.raw_rgb->ny);
+        if (size == 0 || frame.raw_rgb->buf.size() != size || !frame.img_fname.empty()) return -1;
+    }
     DuplexSession * sess = ctx_omni->duplex_session;
     if (!sess->running.load()) return -1;
 

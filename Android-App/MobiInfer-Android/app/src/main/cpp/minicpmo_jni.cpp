@@ -58,6 +58,7 @@
 #undef OMNI_LLM_POLICY_ONLY
 #include "ram_tier.h"
 #include "token2wav/token2wav.h"
+#include "vision.h"
 
 #define TAG "minicpmo_jni"
 #define LOG_I(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -1221,7 +1222,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInitSystemPrompt(
 JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_OmniEngine_nativePrefillUnit(
     JNIEnv * env, jobject /* thiz */,
-    jlong handlePtr, jfloatArray audioPcm16k, jbyteArray imageBytes,
+    jlong handlePtr, jfloatArray audioPcm16k, jint audioSampleCount, jbyteArray imageBytes,
     jstring text, jint unitIndex, jboolean isEnd) {
     return jni_guard::jni_catch_all(
         [&]() -> jboolean {
@@ -1496,11 +1497,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
         [](const char * msg) { LOG_E("nativeDuplexBegin threw: %s", msg); });
 }
 
-JNIEXPORT jlong JNICALL
-Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
-    JNIEnv * env, jobject /* thiz */,
-    jlong handlePtr, jfloatArray audioPcm16k, jint audioSampleCount, jbyteArray imageBytes,
-    jstring eventText, jint maxSliceNums, jlong userSeq) {
+static jlong duplex_push_unit(
+    JNIEnv * env, jlong handlePtr, jfloatArray audioPcm16k, jint audioSampleCount, jbyteArray imageBytes,
+    jstring eventText, jint maxSliceNums, jlong userSeq,
+    bool raw_rgb, jint width, jint height) {
     return jni_guard::jni_catch_all(
         [&]() -> jlong {
             MiniCpmOHandle * h = fromHandle(handlePtr);
@@ -1544,7 +1544,21 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
             std::string img_path;
             const bool want_image =
                 imageBytes != nullptr && !drop_image_for_backpressure;
-            if (audioPcm16k != nullptr || want_image) {
+            std::shared_ptr<vision_image_u8> raw_image;
+            if (want_image && raw_rgb) {
+                const jsize length = env->GetArrayLength(imageBytes);
+                const size_t expected = vision_live_rgb24_size(width, height);
+                if (expected == 0 || static_cast<size_t>(length) != expected) return 0L;
+
+                raw_image = std::make_shared<vision_image_u8>();
+                raw_image->nx = width;
+                raw_image->ny = height;
+                raw_image->buf.resize(expected);
+                env->GetByteArrayRegion(imageBytes, 0, length, reinterpret_cast<jbyte *>(raw_image->buf.data()));
+                if (env->ExceptionCheck()) return 0L;
+            }
+            const bool stage_image = want_image && !raw_rgb;
+            if (audioPcm16k != nullptr || stage_image) {
                 constexpr uint32_t kDuplexStageRingMask = 63u;
                 std::lock_guard<std::mutex> stage_lock(h->duplex_stage_mtx);
                 const uint32_t slot = (h->duplex_ring_idx++) & kDuplexStageRingMask;
@@ -1569,7 +1583,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
                     }
                 }
 
-                if (want_image) {
+                if (stage_image) {
                     jni_guard::ScopedJniByteArrayElements img(env, imageBytes);
                     if (img && img.length() > 0) {
                         const std::string base = h->work_dir + "/duplex_unit_" + std::to_string(slot);
@@ -1587,7 +1601,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
 
             const bool is_continuation_tick =
                 (audioPcm16k == nullptr) && (imageBytes == nullptr) && event_text.empty();
-            if (!is_continuation_tick && wav_path.empty() && img_path.empty() && event_text.empty()) {
+            if (!is_continuation_tick && wav_path.empty() && img_path.empty() && !raw_image && event_text.empty()) {
                 return 0L;
             }
 
@@ -1595,6 +1609,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
             frame.aud_fname      = std::move(wav_path);
             frame.img_fname      = std::move(img_path);
             frame.text           = std::move(event_text);
+            frame.raw_rgb        = std::move(raw_image);
             frame.max_slice_nums = (maxSliceNums > 0) ? static_cast<int>(maxSliceNums) : 1;
             frame.user_seq       = static_cast<int64_t>(userSeq);
 
@@ -1614,6 +1629,25 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
         },
         static_cast<jlong>(0L),
         [](const char * msg) { LOG_E("nativeDuplexPushUnit threw: %s", msg); });
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jfloatArray audioPcm16k, jint audioSampleCount, jbyteArray imageBytes,
+    jstring eventText, jint maxSliceNums, jlong userSeq) {
+    return duplex_push_unit(env, handlePtr, audioPcm16k, audioSampleCount, imageBytes,
+                            eventText, maxSliceNums, userSeq, false, 0, 0);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushRawRgb(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jfloatArray audioPcm16k, jint audioSampleCount, jbyteArray rgb, jint width, jint height,
+    jstring eventText, jint maxSliceNums, jlong userSeq) {
+    if (rgb == nullptr) return 0L;
+    return duplex_push_unit(env, handlePtr, audioPcm16k, audioSampleCount, rgb,
+                            eventText, maxSliceNums, userSeq, true, width, height);
 }
 
 JNIEXPORT jstring JNICALL

@@ -3,7 +3,6 @@ package com.mobiinfer.demo
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
@@ -35,7 +34,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -281,7 +279,7 @@ internal class OmniVoiceSheetController(
                 toolBridge = toolBridge,
                 frameProvider = {
                     if (binding.sheetVoiceCameraToggle.isChecked && hasCameraPermission()) {
-                        inlineCamera.captureJpeg448()
+                        inlineCamera.captureRgb448()
                     } else {
                         null
                     }
@@ -503,6 +501,7 @@ internal class OmniVoiceSheetController(
         @Volatile private var previewReady = false
         private var started = false
         private var released = false
+        private val frameSampler = OmniCameraFrameSampler()
 
         init {
             preview.surfaceTextureListener = this
@@ -557,40 +556,19 @@ internal class OmniVoiceSheetController(
             released = true
             stop()
             preview.surfaceTextureListener = null
+            frameSampler.release()
             workerThread?.quitSafely()
             workerThread = null
             cameraHandler = null
         }
 
-        suspend fun captureJpeg448(): ByteArray? {
-            if (released || !started || !previewReady) return null
-            val bitmap = withContext(Dispatchers.Main) {
-                if (released || !started || !previewReady || preview.width <= 0 || preview.height <= 0) {
-                    null
-                } else {
-                    val scale = minOf(
-                        1f,
-                        DUPLEX_CAMERA_MAX_EDGE.toFloat() / maxOf(preview.width, preview.height),
-                    )
-                    val w = (preview.width * scale).roundToInt().coerceAtLeast(1)
-                    val h = (preview.height * scale).roundToInt().coerceAtLeast(1)
-                    runCatchingNonCancellation { preview.getBitmap(w, h) }.getOrNull()
+        suspend fun captureRgb448(): OmniDuplexImage.RawRgb? = withContext(Dispatchers.Main.immediate) {
+            val captureGeneration = generation
+            runCatchingNonCancellation {
+                frameSampler.capture(preview, mirror = false) {
+                    !released && started && previewReady && generation == captureGeneration
                 }
-            } ?: return null
-
-            return try {
-                withContext(Dispatchers.IO) {
-                    ByteArrayOutputStream(32 * 1024).use { out ->
-                        if (bitmap.compress(Bitmap.CompressFormat.JPEG, DUPLEX_CAMERA_JPEG_QUALITY, out)) {
-                            out.toByteArray()
-                        } else {
-                            null
-                        }
-                    }
-                }
-            } finally {
-                bitmap.recycle()
-            }
+            }.getOrNull()
         }
 
         private fun closePreview() {
@@ -741,8 +719,6 @@ internal class OmniVoiceSheetController(
 
     private companion object {
         const val TAG = "OmniVoiceSheet"
-        const val DUPLEX_CAMERA_MAX_EDGE = 448
-        const val DUPLEX_CAMERA_JPEG_QUALITY = 80
         const val MAX_PREVIEW_PIXELS = 640L * 480
         const val VIDEO_CALL_PREVIEW_HEIGHT_DP = 340f
     }
