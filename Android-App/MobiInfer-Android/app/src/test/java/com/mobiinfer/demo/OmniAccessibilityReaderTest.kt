@@ -5,6 +5,7 @@ import com.mobiinfer.demo.AccessibilityTreeFormatter.Content
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OmniAccessibilityReaderTest {
@@ -117,6 +118,25 @@ class OmniAccessibilityReaderTest {
         assertEquals(
             "package: com.example\n- [clickable] [editable] Open account / Account options @ [250,200,750,1000]",
             AccessibilityTreeFormatter.format(root),
+        )
+    }
+
+    @Test
+    fun sensitiveFieldIdsAndHintsAreExcludedFromScreenText() {
+        val tokens = listOf(
+            "PIN", "verifyPinInput", "passcode", "PASSWORD", "CardNumber", "card_number",
+            "SMSCode", "sms_code", "OTP", "CVV", "secret", "Token", "auth_code",
+        )
+        val text = android.text.InputType.TYPE_CLASS_TEXT
+        val nodes = tokens.map { token ->
+            val sensitive = isSensitiveAccessibilityInput(text, listOf("field_$token"))
+            assertTrue("Expected redaction for $token", sensitive)
+            FakeNode(text = "sensitive value", password = sensitive)
+        }
+        assertFalse(isSensitiveAccessibilityInput(text, listOf("shippingAddress")))
+        assertEquals(
+            "package: com.example\n- Shipping address @ [0,0,1000,1000]",
+            AccessibilityTreeFormatter.format(FakeNode(children = nodes + FakeNode(text = "Shipping address"))),
         )
     }
 

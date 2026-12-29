@@ -1004,6 +1004,9 @@
     <string name="omni_voice_loading">Loading Omni model…</string>
     <string name="omni_voice_ready">Hold the button and speak, then release.</string>
     <string name="omni_voice_permission">Microphone permission is required to record.</string>
+    <string name="omni_hold_record_again">Hold again to record</string>
+    <string name="omni_hold_mic_settings_message">Allow microphone access in App Settings to record voice messages.</string>
+    <string name="omni_hold_mic_settings_action">App Settings</string>
     <string name="omni_voice_recording">Recording…</string>
     <string name="omni_voice_processing">Processing audio…</string>
     <string name="omni_voice_short">Recording too short. Please try again.</string>

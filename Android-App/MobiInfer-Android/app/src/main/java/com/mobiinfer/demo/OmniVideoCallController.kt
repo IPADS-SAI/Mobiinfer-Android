@@ -73,6 +73,7 @@ internal class OmniVideoCallController(
     private val onTranscriptFinished: () -> Unit,
     private val onRecap: (String, MeetingMinutesExporter.Session) -> Unit = { _, _ -> },
     private val requestCameraPermission: ((Boolean) -> Unit) -> Unit,
+    private val onRetryScreenShare: () -> Unit,
 ) {
     private var activeCallUi: VideoPhoneOverlay? = null
     private var worker: Job? = null
@@ -153,21 +154,7 @@ internal class OmniVideoCallController(
         private var endedElapsed = 0L
         private var recapPublished = false
         private val perfSnapshots = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, Int>>()
-        private val recap = DuplexCallRecapFormatter(strings = DuplexRecapStrings(
-            spokenTurn = activity.getString(R.string.omni_recap_spoken),
-            videoCall = activity.getString(R.string.omni_wechat_video_call),
-            voiceCall = activity.getString(R.string.omni_wechat_voice_call),
-            duration = activity.getString(R.string.omni_recap_duration),
-            turnCount = activity.getString(R.string.omni_recap_turns),
-            interruptedCount = activity.getString(R.string.omni_recap_interrupted),
-            notes = activity.getString(R.string.omni_recap_notes),
-            tools = activity.getString(R.string.omni_recap_tools),
-            screenShare = activity.getString(R.string.omni_screen_share_start),
-            perfThroughput = activity.getString(R.string.omni_recap_throughput),
-            perfAudio = activity.getString(R.string.omni_recap_audio),
-            perfUnderruns = activity.getString(R.string.omni_recap_underruns),
-            locale = activity.resources.configuration.locales[0],
-        ))
+        private val recap = localizedDuplexCallRecap(activity)
         private var everVideo = false
         val isSharing: Boolean get() = screenShareConsent != null && !closed
         private val screenShare = screenShareConsent?.let {
@@ -216,7 +203,11 @@ internal class OmniVideoCallController(
             val call = duplexCall
             floating.showOrUpdate(
                 OmniFloatingOverlayState(
-                    mode = if (isSharing) OmniFloatingPillMode.SCREEN_SHARE else OmniFloatingPillMode.VOICE_CALL,
+                    mode = when {
+                        isSharing -> OmniFloatingPillMode.SCREEN_SHARE
+                        everVideo || startWithCameraOn -> OmniFloatingPillMode.VIDEO_CALL
+                        else -> OmniFloatingPillMode.VOICE_CALL
+                    },
                     speechState = when {
                         call == null -> OmniFloatingSpeechState.CONNECTING
                         call.micMuted.get() -> OmniFloatingSpeechState.MUTED
@@ -245,12 +236,7 @@ internal class OmniVideoCallController(
                 else -> DuplexCallMode.VOICE
             }
             val perf = DuplexCallPerfSummary.fromSnapshots(duration, perfSnapshots.toList())
-            val turns = recap.timelineTurns().map {
-                MeetingMinutesExporter.Turn(recap.formatUserText(it).orEmpty(), it.aiText, it.toolSummaries)
-            }
-            onRecap(recap.formatCallSummary(mode, duration, perf = perf), MeetingMinutesExporter.Session(
-                MeetingMinutesExporter.CallMode.valueOf(mode.name), duration, startedAt, turns,
-            ))
+            recap.publish(mode, duration, startedAt, perf, onRecap)
         }
         private val committedTurnIds = HashSet<Long>()
         private var nextTurnId = 1L
@@ -1153,9 +1139,12 @@ internal class OmniVideoCallController(
                 .setMessage(reason)
                 .setPositiveButton(R.string.omni_vc_retry) { _, _ ->
                     close()
-                    this@OmniVideoCallController.show(
-                        model, preferFrontCamera = preferFrontCamera, startWithCameraOn = startWithCameraOn,
-                    )
+                    onReleased {
+                        if (screenShareConsent != null) onRetryScreenShare()
+                        else this@OmniVideoCallController.show(
+                            model, preferFrontCamera = preferFrontCamera, startWithCameraOn = startWithCameraOn,
+                        )
+                    }
                 }
                 .setNegativeButton(R.string.omni_vc_btn_hangup) { _, _ -> close() }
                 .setOnCancelListener { close() }

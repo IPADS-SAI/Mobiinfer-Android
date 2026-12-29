@@ -405,17 +405,22 @@ internal class OmniVoiceSession {
                                     playback.setEnabled(false)
                                     playback.discardQueuedAudio()
                                     playback.setAudioUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                    val initialUnderruns = playback.audioUnderruns
                                     ensureEngineMode(
                                         duplexMode = true,
                                         wantVision = visionPath.isNotEmpty(),
                                     )
-                                    executeDuplexCall(
-                                        context = context,
-                                        engine = engine,
-                                        playback = playback,
-                                        call = call,
-                                        fastDuplexVision1Hz = isFastQ8DuplexVision && visionPath.isNotEmpty(),
-                                    )
+                                    try {
+                                        executeDuplexCall(
+                                            context = context,
+                                            engine = engine,
+                                            playback = playback,
+                                            call = call,
+                                            fastDuplexVision1Hz = isFastQ8DuplexVision && visionPath.isNotEmpty(),
+                                        )
+                                    } finally {
+                                        call.onPerfStats(engine.getSessionPerfStats(), playback.audioUnderruns - initialUnderruns)
+                                    }
                                 } finally {
                                     activeDuplexCall.compareAndSet(call, null)
                                     playback.setEnabled(false)

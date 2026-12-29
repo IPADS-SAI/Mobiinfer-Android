@@ -1002,6 +1002,9 @@
     <string name="omni_voice_loading">正在加载 Omni 模型…</string>
     <string name="omni_voice_ready">按住按钮说话，说完松开。</string>
     <string name="omni_voice_permission">录音需要麦克风权限。</string>
+    <string name="omni_hold_record_again">再次按住即可录音</string>
+    <string name="omni_hold_mic_settings_message">请在应用设置中允许访问麦克风，以便录制语音消息。</string>
+    <string name="omni_hold_mic_settings_action">应用设置</string>
     <string name="omni_voice_recording">正在录音…</string>
     <string name="omni_voice_processing">正在处理音频…</string>
     <string name="omni_voice_short">录音太短，请重试。</string>

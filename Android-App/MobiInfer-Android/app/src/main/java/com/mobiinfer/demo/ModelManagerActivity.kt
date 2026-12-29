@@ -1470,6 +1470,14 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun commitModelSelection(model: ModelInfo, previous: ModelInfo): Boolean {
+        val state = modelAdapter.stateOf(model.id)
+        if (model.isOmni && model.supportsDuplex && !model.isLocal &&
+            state != ModelRowState.READY && state != ModelRowState.UPDATE_AVAILABLE
+        ) {
+            modelAdapter.updateSelection(previous.id)
+            Toast.makeText(this, R.string.toast_model_not_found, Toast.LENGTH_SHORT).show()
+            return false
+        }
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
             ImageIdleReleaseController.onModelSelectionChanged(model.id)
@@ -1483,9 +1491,7 @@ class ModelManagerActivity : AppCompatActivity() {
         updateMemoryBudgetVisibility()
         refreshImageScale()
         refreshImageParameters()
-        val notice = if (modelAdapter.stateOf(model.id) == ModelRowState.READY ||
-            modelAdapter.stateOf(model.id) == ModelRowState.UPDATE_AVAILABLE
-        ) {
+        val notice = if (state == ModelRowState.READY || state == ModelRowState.UPDATE_AVAILABLE) {
             getString(R.string.model_switched_lazy, ModelFamilyGroup.localizedDisplayName(this, model))
         } else {
             getString(R.string.model_not_downloaded_hint)

@@ -296,7 +296,9 @@
                 <TextView
                     android:id="@+id/chip_vc_note"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:minWidth="48dp"
                     android:layout_marginEnd="8dp"
                     android:background="@drawable/bg_video_call_hud_pill"
                     android:clickable="true"
@@ -315,7 +317,9 @@
                 <TextView
                     android:id="@+id/chip_vc_ocr"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:minWidth="48dp"
                     android:layout_marginEnd="8dp"
                     android:background="@drawable/bg_video_call_hud_pill"
                     android:clickable="true"
@@ -334,7 +338,9 @@
                 <TextView
                     android:id="@+id/chip_vc_status"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:minWidth="48dp"
                     android:background="@drawable/bg_video_call_hud_pill"
                     android:clickable="true"
                     android:drawablePadding="5dp"
@@ -352,7 +358,9 @@
                 <TextView
                     android:id="@+id/chip_vc_link"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:minWidth="48dp"
                     android:layout_marginStart="8dp"
                     android:background="@drawable/bg_video_call_hud_pill"
                     android:clickable="true"
@@ -405,7 +413,8 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:ellipsize="end"
-                    android:singleLine="true"
+                    android:gravity="center"
+                    android:maxLines="2"
                     android:text="@string/omni_vc_label_mic_on"
                     android:textColor="#FFCBD5E1"
                     android:textSize="11sp" />
@@ -435,7 +444,8 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:ellipsize="end"
-                    android:singleLine="true"
+                    android:gravity="center"
+                    android:maxLines="2"
                     android:text="@string/omni_vc_label_cam_on"
                     android:textColor="#FFCBD5E1"
                     android:textSize="11sp" />
@@ -465,7 +475,8 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:ellipsize="end"
-                    android:singleLine="true"
+                    android:gravity="center"
+                    android:maxLines="2"
                     android:text="@string/omni_vc_label_flip"
                     android:textColor="#FFCBD5E1"
                     android:textSize="11sp" />
@@ -505,7 +516,8 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:ellipsize="end"
-                    android:singleLine="true"
+                    android:gravity="center"
+                    android:maxLines="2"
                     android:text="@string/omni_vc_label_hangup"
                     android:textColor="#FFFCA5A5"
                     android:textSize="11sp" />

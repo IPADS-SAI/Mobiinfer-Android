@@ -938,6 +938,9 @@
     <string name="omni_voice_loading">Omni-Modell wird geladen…</string>
     <string name="omni_voice_ready">Taste gedrückt halten, sprechen und dann loslassen.</string>
     <string name="omni_voice_permission">Zum Aufnehmen ist die Mikrofonberechtigung erforderlich.</string>
+    <string name="omni_hold_record_again">Zum Aufnehmen erneut gedrückt halten</string>
+    <string name="omni_hold_mic_settings_message">Erlaube den Mikrofonzugriff in den App-Einstellungen, um Sprachnachrichten aufzunehmen.</string>
+    <string name="omni_hold_mic_settings_action">App-Einstellungen</string>
     <string name="omni_voice_recording">Aufnahme läuft…</string>
     <string name="omni_voice_processing">Audio wird verarbeitet…</string>
     <string name="omni_voice_short">Aufnahme zu kurz. Bitte erneut versuchen.</string>

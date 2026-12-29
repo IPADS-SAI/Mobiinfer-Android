@@ -493,9 +493,10 @@ class MainActivity : AppCompatActivity() {
         OmniVoiceSheetController(
             activity = this,
             onTranscription = ::sendVoiceTranscription,
-            onSpokenReply = ::appendSpokenReply,
-            onToolActivity = ::appendSpokenReply,
+            onSpokenReply = ::appendCallTurn,
+            onToolActivity = ::appendCallTurn,
             onSessionStateChanged = ::refreshSendButtonState,
+            onRecap = ::appendCallRecap,
         )
     }
     private val omniVoiceSheetController by omniVoiceSheetDelegate
@@ -507,6 +508,9 @@ class MainActivity : AppCompatActivity() {
             onRecap = ::appendCallRecap,
             onSessionStateChanged = ::refreshSendButtonState,
             onTranscriptFinished = ::scrollToBottom,
+            onRetryScreenShare = {
+                requestOrStartOmniVideoCall(startWithCameraOn = false, shareScreen = true)
+            },
             requestCameraPermission = { result ->
                 if (pendingOmniCameraPermission == null) {
                     pendingOmniCameraPermission = result
@@ -2390,7 +2394,19 @@ class MainActivity : AppCompatActivity() {
     private val requestHoldToTalkPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (!granted) Toast.makeText(this, R.string.omni_voice_permission, Toast.LENGTH_SHORT).show()
+        when {
+            granted -> Toast.makeText(this, R.string.omni_hold_record_again, Toast.LENGTH_SHORT).show()
+            shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO) ->
+                Toast.makeText(this, R.string.omni_voice_permission, Toast.LENGTH_SHORT).show()
+            else -> AlertDialog.Builder(this)
+                .setMessage(R.string.omni_hold_mic_settings_message)
+                .setPositiveButton(R.string.omni_hold_mic_settings_action) { _, _ ->
+                    startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null)))
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
     }
 
     private fun requestOrStartOmniVoice() {
@@ -2497,6 +2513,7 @@ class MainActivity : AppCompatActivity() {
         etInput.clearFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(etInput.windowToken, 0)
+        omniConversationId = currentConversationId ?: ConversationStore.newDraftId().also { currentConversationId = it }
         omniVoiceSheetController.show(model, autoStartVideoCall = autoStartVideoCall)
     }
 
@@ -2577,7 +2594,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runRecapAction(session: MeetingMinutesExporter.Session, organize: Boolean) {
-        val chinese = resources.configuration.locales[0].language == "zh"
+        val locale = LocaleManager.currentResourceLocale(this)
         if (organize) {
             if (isBusy() || !etInput.isEnabled) {
                 explainBusy()
@@ -2585,11 +2602,11 @@ class MainActivity : AppCompatActivity() {
             }
             val selected = LlamaEngine.getSelectedModel(applicationContext)
             if (selected.isImage || selected.isTts || selected.isH3Video || !selected.checkActivation(this)) return
-            val prompt = MeetingMinutesExporter.buildLlmMinutesPrompt(session, chinese)
+            val prompt = MeetingMinutesExporter.buildLlmMinutesPrompt(session, locale)
             if (canReuseLoadedChatModel(selected)) sendPrompt(prompt) else beginModelFlow(prompt)
         } else {
             val exported = MeetingMinutesExporter.copyMarkdownToClipboard(
-                this, MeetingMinutesExporter.buildMarkdown(session, chinese),
+                this, MeetingMinutesExporter.buildMarkdown(session, locale),
             )
             Toast.makeText(this, if (exported) R.string.image_error_copied else R.string.omni_recap_copy_failed,
                 Toast.LENGTH_SHORT).show()
