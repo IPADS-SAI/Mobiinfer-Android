@@ -1750,6 +1750,18 @@ size_t llama_moe_slot_runtime::pressure_full_bytes() const {
     return pimpl->pressure_full_bytes;
 }
 
+bool llama_moe_slot_runtime::pressure_shrunk() const {
+    // The Android poller needs the full target to reopen demand growth.
+    // Flash KV only has to wait for previously resident pages, not unused
+    // capacity in an on-demand pool. A suspended bank still uses the byte test.
+    if (pimpl->chunk_paging && pimpl->global_pressure) {
+        return pimpl->pressure_restore_chunks > 0;
+    }
+    const size_t full = pressure_full_bytes();
+    const size_t mapped = chunk_paging_mapped_bytes();
+    return full > 0 && (mapped > 0 ? mapped : decode_window_bytes()) < full;
+}
+
 bool llama_moe_slot_runtime::decode_in_flight() const {
     return pimpl->decode_active.load(std::memory_order_relaxed) != 0;
 }

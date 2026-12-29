@@ -9,10 +9,9 @@ package com.mobiinfer.demo
  */
 object VisionPrewarmPolicy {
     /**
-     * Minimum host available memory (1024 MiB) required before speculatively
-     * prewarming `mmproj` ahead of Send (aligned with native `kVisionPrewarmMinAvailMb`).
-     * Below this floor, prewarm is skipped cleanly so we never trigger LMKD or
-     * starve MoE prefill delta chunks before the user confirms sending an image.
+     * Coarse floor shared with native kVisionPrewarmMinAvailMiB. Above it, the
+     * idle worker can reclaim excess MoE buffers before checking the actual
+     * projector's memory requirements.
      */
     const val MIN_AVAIL_MEM_BYTES: Long = 1024L * 1024L * 1024L
 
@@ -51,9 +50,8 @@ object VisionPrewarmPolicy {
         }
         if (internalToken.isBlank()) return Decision.Skip("missing_internal_token")
         if (lowMemory) return Decision.Skip("os_low_memory")
-        if (availMemBytes in 0 until MIN_AVAIL_MEM_BYTES) {
-            return Decision.Skip("low_avail_ram")
-        }
+        if (availMemBytes < 0) return Decision.Skip("unknown_avail_ram")
+        if (availMemBytes < MIN_AVAIL_MEM_BYTES) return Decision.Skip("low_avail_ram")
         return Decision.Proceed
     }
 }

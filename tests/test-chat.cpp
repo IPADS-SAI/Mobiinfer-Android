@@ -3799,6 +3799,187 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                     tok) != formatted.preserved_tokens.end();
                 assert_equals(true, found);
             }
+
+            // <tool_sep> inline placeholder must also emit <function> exactly once (no double emission).
+            {
+                common_chat_templates_inputs sep_inputs;
+                sep_inputs.use_jinja = true;
+                sep_inputs.enable_thinking = false;
+                sep_inputs.tools = { get_time_tool };
+                common_chat_msg sep_call;
+                sep_call.role = "assistant";
+                sep_call.content = "Checking:<tool_sep> done";
+                sep_call.tool_calls = { { "get_time", R"({"city": "Tokyo"})", "call_sep" } };
+                common_chat_msg user_tool_resp;
+                user_tool_resp.role = "user";
+                user_tool_resp.content = "<tool_response name=\"get_time\" status=\"ok\">\n14:00 JST\n</tool_response>";
+                sep_inputs.messages = { message_user, sep_call, user_tool_resp };
+                auto sep_formatted = common_chat_templates_apply(tmpls.get(), sep_inputs);
+                const size_t sep_first = sep_formatted.prompt.find(expected_xml);
+                assert_equals(true, sep_first != std::string::npos);
+                assert_equals(std::string::npos, sep_formatted.prompt.find(expected_xml, sep_first + expected_xml.size()));
+                assert_equals(true, sep_formatted.prompt.find("Checking:" + expected_xml + " done") != std::string::npos);
+            }
+
+            // Non-object string arguments in assistant history must NOT throw in Minja (.items() guard).
+            {
+                common_chat_templates_inputs str_arg_inputs;
+                str_arg_inputs.use_jinja = true;
+                str_arg_inputs.enable_thinking = false;
+                str_arg_inputs.tools = { get_time_tool };
+                common_chat_msg str_arg_call;
+                str_arg_call.role = "assistant";
+                str_arg_call.tool_calls = { { "get_time", R"("raw-string-args")", "call_raw" } };
+                str_arg_inputs.messages = { message_user, str_arg_call, tool_resp };
+                auto str_arg_formatted = common_chat_templates_apply(tmpls.get(), str_arg_inputs);
+                assert_equals(true, str_arg_formatted.prompt.find("<function name=\"get_time\">raw-string-args</function>") != std::string::npos);
+            }
+
+            // Legacy GGUF-embedded MiniCPM5 template (missing `set has_tool_sep`, unguarded
+            // `args_dict.items()`, strict `<tool_response>` check) must be auto-patched in
+            // `common_chat_templates_init` so existing on-device GGUFs handle Round-1 & Round-2
+            // tool calling without throwing or duplicating `<function>` tags.
+            {
+                const std::string legacy_minicpm5_src = R"jinja({{- bos_token }}{%- if tools %}
+    {%- set tool_definitions %}
+        {{- "# Tools\n<tools>" }}
+        {%- for tool in tools %}
+            {{- "\n" }}{{- tool | tojson(ensure_ascii=False) }}
+        {%- endfor %}
+        {{- '\n</tools>' }}
+    {%- endset %}
+    {{- '<|im_start|>system\n' }}{{- tool_definitions.lstrip() }}{{- '<|im_end|>\n' }}
+{%- endif %}
+{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}
+{%- for message in messages[::-1] %}
+    {%- set index = (messages|length - 1) - loop.index0 %}
+    {%- if ns.multi_step_tool and message.role == "user" and message.content is string and not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}
+        {%- set ns.multi_step_tool = false %}
+        {%- set ns.last_query_index = index %}
+    {%- endif %}
+{%- endfor %}
+{%- for message in messages %}
+    {%- set content = message.content if message.content is string else '' %}
+    {%- if message.role == "user" %}
+        {{- '<|im_start|>user\n' + content + '<|im_end|>\n' }}
+    {%- elif message.role == "assistant" %}
+        {%- if message.tool_calls %}
+            {%- set content_parts = content.split('<tool_sep>') %}
+            {%- set processed_content = content_parts[0] %}
+            {%- set tool_calls_count = message.tool_calls|length %}
+            {%- set tool_sep_count = content_parts|length - 1 %}
+            {%- for i in range(1, content_parts|length) %}
+                {%- set tool_index = i - 1 %}
+                {%- if tool_index < tool_calls_count %}
+                    {%- set tool_call = message.tool_calls[tool_index] %}
+                    {%- if tool_call.function %}{%- set tool_call = tool_call.function %}{%- endif %}
+                    {%- set single_tool_xml %}
+                        {{- '<function name="' ~ tool_call.name ~ '">' }}
+                        {%- if tool_call.arguments %}
+                            {%- set args_dict = tool_call.arguments %}
+                            {%- for param_name, param_value in args_dict.items() %}
+                                {{- '<param name="' ~ param_name ~ '">' }}{{- param_value }}{{- '</param>' }}
+                            {%- endfor %}
+                        {%- endif %}
+                        {{- '</function>' }}
+                    {%- endset %}
+                    {%- set processed_content = processed_content + single_tool_xml + content_parts[i] %}
+                {%- else %}
+                    {%- set processed_content = processed_content + content_parts[i] %}
+                {%- endif %}
+            {%- endfor %}
+            {%- set content = processed_content %}
+        {%- endif %}
+        {{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' + content }}
+        {%- if message.tool_calls and not has_tool_sep %}
+            {%- for tool_call in message.tool_calls %}
+                {%- if tool_call.function %}{%- set tool_call = tool_call.function %}{%- endif %}
+                {{- '<function name="' ~ tool_call.name ~ '">' }}
+                {%- if tool_call.arguments %}
+                    {%- set args_dict = tool_call.arguments %}
+                    {%- for param_name, param_value in args_dict.items() %}
+                        {{- '<param name="' ~ param_name ~ '">' }}{{- param_value }}{{- '</param>' }}
+                    {%- endfor %}
+                {%- endif %}
+                {{- '</function>' }}
+            {%- endfor %}
+        {%- endif %}
+        {{- '<|im_end|>\n' }}
+    {%- elif message.role == "tool" %}
+        {{- '<|im_start|>user\n<tool_response>\n' + content + '\n</tool_response><|im_end|>\n' }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' }}{%- endif %})jinja";
+
+                auto legacy_tmpls = common_chat_templates_init(/* model= */ nullptr, legacy_minicpm5_src);
+                auto legacy_caps = common_chat_templates_get_caps(legacy_tmpls.get());
+                assert_equals(true, legacy_caps["supports_tools"]);
+                assert_equals(true, legacy_caps["supports_tool_calls"]);
+                assert_equals(true, legacy_caps["supports_object_arguments"]);
+
+                // Round-1: native XML output parses into structured tool_calls when tools are supplied.
+                common_chat_templates_inputs r1;
+                r1.use_jinja = true;
+                r1.enable_thinking = false;
+                r1.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+                r1.tools = { get_time_tool };
+                r1.messages = { message_user };
+                auto r1_params = common_chat_templates_apply(legacy_tmpls.get(), r1);
+                common_chat_parser_params r1_syntax(r1_params);
+                r1_syntax.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+                r1_syntax.parser.load(r1_params.parser);
+                auto r1_parsed = common_chat_parse(
+                    "<function name=\"get_time\"><param name=\"city\">Tokyo</param></function>",
+                    /* is_partial= */ false,
+                    r1_syntax);
+                assert_equals(static_cast<size_t>(1), r1_parsed.tool_calls.size());
+                assert_equals(std::string("get_time"), r1_parsed.tool_calls[0].name);
+                assert_equals(std::string(R"({"city":"Tokyo"})"), r1_parsed.tool_calls[0].arguments);
+
+                // Round-2 with <tool_sep> + attributed <tool_response> + string args must not duplicate or throw.
+                common_chat_templates_inputs r2;
+                r2.use_jinja = true;
+                r2.enable_thinking = false;
+                r2.tools = { get_time_tool };
+                common_chat_msg r2_call;
+                r2_call.role = "assistant";
+                r2_call.content = "A:<tool_sep> B";
+                r2_call.tool_calls = { { "get_time", R"({"city": "Tokyo"})", "call_l1" } };
+                common_chat_msg r2_user_resp;
+                r2_user_resp.role = "user";
+                r2_user_resp.content = "<tool_response name=\"get_time\" status=\"ok\">\n14:00\n</tool_response>";
+                r2.messages = { message_user, r2_call, r2_user_resp };
+                auto r2_params = common_chat_templates_apply(legacy_tmpls.get(), r2);
+                const size_t lpos = r2_params.prompt.find(expected_xml);
+                assert_equals(true, lpos != std::string::npos);
+                assert_equals(std::string::npos, r2_params.prompt.find(expected_xml, lpos + expected_xml.size()));
+
+                common_chat_templates_inputs r2_str;
+                r2_str.use_jinja = true;
+                r2_str.enable_thinking = false;
+                r2_str.tools = { get_time_tool };
+                common_chat_msg r2_str_call;
+                r2_str_call.role = "assistant";
+                r2_str_call.tool_calls = { { "get_time", R"("legacy-raw-str")", "call_l2" } };
+                r2_str.messages = { message_user, r2_str_call, tool_resp };
+                auto r2_str_params = common_chat_templates_apply(legacy_tmpls.get(), r2_str);
+                assert_equals(true, r2_str_params.prompt.find("<function name=\"get_time\">legacy-raw-str</function>") != std::string::npos);
+
+                // Partially-guarded legacy template (missing `set has_tool_sep`, one loop already
+                // wrapped in `{%- if args_dict is mapping %}`) must NOT duplicate `{%- endif %}`.
+                std::string partial_guarded = legacy_minicpm5_src;
+                const std::string target_loop = "{%- for param_name, param_value in args_dict.items() %}";
+                const std::string target_end = "{%- endfor %}";
+                const size_t first_loop = partial_guarded.find(target_loop);
+                assert_equals(true, first_loop != std::string::npos);
+                partial_guarded.insert(first_loop, "{%- if args_dict is mapping %}");
+                const size_t first_end = partial_guarded.find(target_end, first_loop + target_loop.size());
+                assert_equals(true, first_end != std::string::npos);
+                partial_guarded.insert(first_end + target_end.size(), "{%- endif %}");
+                auto partial_tmpls = common_chat_templates_init(/* model= */ nullptr, partial_guarded);
+                auto partial_params = common_chat_templates_apply(partial_tmpls.get(), r2);
+                assert_equals(true, partial_params.prompt.find(expected_xml) != std::string::npos);
+            }
         }
     }
 

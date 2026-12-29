@@ -529,6 +529,16 @@ public:
         return *it->second.begin();
     }
 
+    // The number of cells belonging to this sequence, including duplicate positions.
+    // Removing interior cells changes this count without changing either position bound.
+    uint32_t seq_cell_count(llama_seq_id seq_id) const {
+        if (seq_id >= 0 && seq_id < 64) {
+            return (size_t) seq_id < seq_pos_lo.size() ? seq_pos_lo[seq_id].count : 0;
+        }
+        const auto it = seq_pos_hi.find(seq_id);
+        return it != seq_pos_hi.end() ? it->second.count : 0;
+    }
+
     // the minimum position of sequence seq_id currently present in any of the cells
     // return -1 if the sequence is not present
     llama_pos seq_pos_min(llama_seq_id seq_id) const {

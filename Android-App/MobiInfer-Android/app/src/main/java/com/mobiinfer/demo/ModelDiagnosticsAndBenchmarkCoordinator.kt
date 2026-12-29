@@ -286,7 +286,7 @@ internal class ModelDiagnosticsAndBenchmarkCoordinator(
             false
         }
         val selected = LlamaEngine.getSelectedModel(appCtx)
-        val activeModel = resolveActiveDiagnosticModel(
+        val activeModel = engine.loadedModelDiagnostics?.model ?: resolveActiveDiagnosticModel(
             loadedModelId = LlamaEngine.loadedModelId,
             selectedModel = selected,
             activeBackend = LlamaEngine.getActiveBackend(),
@@ -315,6 +315,9 @@ internal class ModelDiagnosticsAndBenchmarkCoordinator(
             totalRamBytes = if (hasMem) memInfo.totalMem else 0L,
             availRamBytes = if (hasMem) memInfo.availMem else -1L,
             runtimeBackend = backendDesc,
+            capabilitySnapshot = LlamaEngine.runtimeCapabilities?.let {
+                DiagnosticReportBuilder.runtimeCapabilityHeader(it, lowMemory = hasMem && memInfo.lowMemory)
+            },
             activeModelId = activeModel.id,
             activeModelName = activeModel.displayName,
             modelLoaded = engine.isModelLoaded,
@@ -392,6 +395,8 @@ internal class ModelDiagnosticsAndBenchmarkCoordinator(
             backend = activity.getString(R.string.benchmark_label_backend),
             device = activity.getString(R.string.benchmark_label_device),
             config = activity.getString(R.string.benchmark_label_config),
+            requestedBudget = activity.getString(R.string.benchmark_label_requested_budget),
+            startupBudget = activity.getString(R.string.benchmark_label_startup_budget),
             prefill = activity.getString(R.string.benchmark_label_prefill),
             ttft = activity.getString(R.string.benchmark_label_ttft),
             decode = activity.getString(R.string.benchmark_label_decode),
@@ -417,6 +422,7 @@ internal class ModelDiagnosticsAndBenchmarkCoordinator(
                 Toast.makeText(activity, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
                 return
             }
+            if (!LlamaEngine.resolveLoadedOrSelectedModel(activity).checkActivation(activity)) return
             latestReport = null
             tvReport.setText(R.string.benchmark_status_preparing)
             setRunningUi(true)

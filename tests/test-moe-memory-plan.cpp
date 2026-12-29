@@ -289,6 +289,41 @@ static void test_12g_and_low_budgets() {
     }
 }
 
+static void test_vision_prewarm_headroom() {
+    CHECK(moe_mmproj_low_watermark_mib(256, false) == 1856 &&
+          moe_mmproj_low_watermark_mib(256, true) == 2048,
+          "small projectors retain the initial and CPU retry floors");
+    CHECK(moe_mmproj_low_watermark_mib(768, false) == 2176 &&
+          moe_mmproj_low_watermark_mib(768, true) == 2560,
+          "projector size increases the initial and CPU retry watermarks");
+
+    // A 468 MiB projector needs 1876 MiB, above the routine shrink watermark.
+    const int32_t low = moe_mmproj_low_watermark_mib(468, false);
+    CHECK(low == 1876, "urgent demand low watermark");
+    const auto attempt = [&](int before, int after, bool elastic, bool should_reclaim) {
+        int reads = 0;
+        int reclaims = 0;
+        const bool allowed = moe_can_prewarm_mmproj(low, elastic,
+            [&] { return ++reads == 1 ? before : after; },
+            [&](int32_t target) {
+                ++reclaims;
+                CHECK(target == low, "reclaim to the actual projector watermark");
+            });
+        CHECK(reclaims == int(should_reclaim), "unexpected reclaim count for %d MiB", before);
+        CHECK(reads == 1 + reclaims, "sample once and after each reclaim");
+        return allowed;
+    };
+    CHECK(!attempt(-1, 1876, true, false), "unknown memory skips optional work");
+    CHECK(!attempt(1023, 1876, true, false), "no reclaim below the picker floor");
+    CHECK(!attempt(1272, 1876, false, false), "no reclaim on a fixed window");
+    CHECK(!attempt(1272, 1272, true, true), "no growth available");
+    CHECK(!attempt(1272, 1875, true, true), "partial reclaim leaves insufficient room");
+    CHECK(!attempt(1272, -1, true, true), "unknown memory after reclaim");
+    CHECK(attempt(1272, 1876, true, true), "safe growth reclaim meets the watermark");
+    CHECK(attempt(1024, 2000, true, true), "exact picker floor permits a reclaim");
+    CHECK(attempt(1876, -1, false, false), "enough headroom needs no reclaim");
+}
+
 static void test_vision_stepdown_and_context_scaling() {
     // Vision reload steps down cleanly and keeps chunk geometry aligned:
     // At 10.2 GB 16G, Qwen4 vision steps down u1024/pb2 -> u256/pb1 for mmproj headroom;
@@ -453,10 +488,10 @@ static void test_vision_stepdown_and_context_scaling() {
 
         // Qwen4 + DFlash2 (10 attn + 10 idx + 5 draft)
         const auto q4 = make_qwen4_q2k(10200, 16, true);
-        CHECK(moe_kv_bytes_per_token(q4, false) == 38400LL,
-              "Qwen4+DFlash2 F16 bpt=%lld (expected 38400)", (long long) moe_kv_bytes_per_token(q4, false));
-        CHECK(moe_kv_bytes_per_token(q4, true) == 25200LL,
-              "Qwen4+DFlash2 Q8_0 bpt=%lld (expected 25200)", (long long) moe_kv_bytes_per_token(q4, true));
+        CHECK(moe_kv_bytes_per_token(q4, false) == 33280LL,
+              "Qwen4+DFlash2 F16 bpt=%lld (expected 33280)", (long long) moe_kv_bytes_per_token(q4, false));
+        CHECK(moe_kv_bytes_per_token(q4, true) == 22480LL,
+              "Qwen4+DFlash2 Q8_0 bpt=%lld (expected 22480)", (long long) moe_kv_bytes_per_token(q4, true));
 
         // Qwen4 8K Q8_0 (Issue #379: >=8K enables Q8_0 KV) saves KV RAM vs F16 while preserving K=4 window.
         {
@@ -1500,32 +1535,55 @@ static void test_nonpaged_elastic_startup() {
     CHECK(moe_nonpaged_startup_budget_mb(8600, 11000) == 8600, "ample headroom");
     CHECK(moe_nonpaged_startup_budget_mb(12600, 11585) == 9463, "legacy 2-arg dual-HTP startup");
 
-    // 16 GB SM8750 nonpaged startup: target 7.4-7.8 GB sweet spot (< 8000 MB to keep
-    // banks=1/ubatch=128 and W~108 + prefetch=8) with ~1.8 GiB MemAvailable reserve.
+    // 16 GB SM8750 nonpaged startup: target up to 8400 MB sweet spot (>= 8000 MB to unlock
+    // ubatch=256/batch=512/banks=1 and W >= 128 on Q2_K/HQ2) with ~1.8 GiB MemAvailable reserve.
     const int s16_ample = moe_nonpaged_startup_budget_mb(12700, 11585, 16LL * kGiB);
-    CHECK(s16_ample == 7800, "16 GB ample MemAvailable caps at 7800 MB sweet spot, got %d", s16_ample);
+    CHECK(s16_ample == 8400, "16 GB ample MemAvailable caps at 8400 MB sweet spot, got %d", s16_ample);
+    const int s16_105g = moe_nonpaged_startup_budget_mb(12700, 10752, 16LL * kGiB);
+    CHECK(s16_105g == 8400, "16 GB 10.5 GiB MemAvailable reaches 8400 MB sweet spot, got %d", s16_105g);
     const int s16_mid = moe_nonpaged_startup_budget_mb(12700, 9000, 16LL * kGiB);
-    CHECK(s16_mid >= 7400 && s16_mid <= 7800, "16 GB 9000 MiB lands in 7.4-7.8 GB sweet spot, got %d", s16_mid);
+    CHECK(s16_mid >= 7400 && s16_mid <= 7800, "16 GB tight 9000 MiB safely backs off to 7.4-7.8 GB, got %d", s16_mid);
     CHECK(moe_nonpaged_startup_budget_mb(6500, 11585, 16LL * kGiB) == 6500, "16 GB never exceeds requested_mb");
     CHECK(moe_nonpaged_startup_budget_mb(12700, -1, 16LL * kGiB) == 3800, "16 GB unreadable MemAvailable falls back to 3800");
     CHECK(moe_nonpaged_startup_budget_mb(12700, 2000, 16LL * kGiB) == 3800, "16 GB severe pressure falls back to 3800");
-    // 24 GB+ devices must NOT be artificially capped at 7800 MB.
+    // 24 GB+ devices must NOT be artificially capped at 8400 MB.
     CHECK(moe_nonpaged_startup_budget_mb(12700, 17000, 24LL * kGiB) == 12700, "24 GB ample MemAvailable stays uncapped");
     CHECK(moe_nonpaged_startup_budget_mb(12700, 12000, 24LL * kGiB) == 9898, "24 GB partial MemAvailable preserves full 2560 MiB reserve");
     // 12 GB and 8 GB devices keep the conservative 2560 MiB reserve.
     CHECK(moe_nonpaged_startup_budget_mb(8600, 6042, 12LL * kGiB) == 3800, "12 GB keeps conservative reserve");
     CHECK(moe_nonpaged_startup_budget_mb(8600, 6656, 8LL * kGiB) == 4294, "8 GB keeps conservative reserve");
     {
-        auto p16 = make_qwen4_q2k(s16_ample, 16, /*elastic=*/false);
-        p16.phase_reuse = false;
-        p16.kv_paged = true;
-        const auto plan16 = moe_plan_memory(p16);
-        CHECK(plan16.ubatch == 128 && plan16.prefill_banks == 1,
-              "16 GB sweet spot keeps ubatch=128/banks=1 (got u=%d banks=%d)",
-              plan16.ubatch, plan16.prefill_banks);
-        CHECK(plan16.total_slots >= 96 && plan16.prefetch >= 8,
-              "16 GB sweet spot enables lookahead prefetch >= 8 at W=%d (pf=%d)",
-              plan16.total_slots, plan16.prefetch);
+        // Healthy 16 GB SM8750 non-paged Q2_K (240 MiB/layer) and HQ2 (252 MiB/layer,
+        // DFlashSpine zero-KV, 4K & 16K paged Q8 KV) at avail=10.5 GiB must unlock
+        // ubatch >= 256, batch >= 512, banks=1, and W >= 128.
+        auto p16_q2k = make_qwen4_q2k(s16_105g, 16, /*elastic=*/false);
+        p16_q2k.layer0_bytes = 240LL * kMiB;
+        p16_q2k.total_expert_bytes = 40LL * p16_q2k.layer0_bytes;
+        p16_q2k.draft_n_max = 6;
+        p16_q2k.phase_reuse = false;
+        p16_q2k.kv_paged = true;
+        const auto plan16_q2k = moe_plan_memory(p16_q2k);
+        CHECK(plan16_q2k.ubatch >= 256 && plan16_q2k.batch >= 512 && plan16_q2k.prefill_banks == 1,
+              "16 GB SM8750 nonpaged Q2_K unlocks ubatch>=256/batch>=512/banks=1 (got u=%d b=%d banks=%d)",
+              plan16_q2k.ubatch, plan16_q2k.batch, plan16_q2k.prefill_banks);
+        CHECK(plan16_q2k.total_slots >= 128 && plan16_q2k.prefetch >= 12,
+              "16 GB SM8750 nonpaged Q2_K reaches W=%d >= 128 (pf=%d)",
+              plan16_q2k.total_slots, plan16_q2k.prefetch);
+
+        auto p16_hq2 = make_qwen4_q2k(s16_105g, 16, /*elastic=*/false); // 252 MiB/layer
+        p16_hq2.draft_n_max = 6;
+        p16_hq2.draft_zero_kv = true;
+        p16_hq2.context_size = 16384;
+        p16_hq2.kv_q8_0 = true;
+        p16_hq2.kv_paged = true;
+        p16_hq2.phase_reuse = false;
+        const auto plan16_hq2 = moe_plan_memory(p16_hq2);
+        CHECK(plan16_hq2.ubatch >= 256 && plan16_hq2.batch >= 512 && plan16_hq2.prefill_banks == 1,
+              "16 GB SM8750 nonpaged HQ2 16K unlocks ubatch>=256/batch>=512/banks=1 (got u=%d b=%d banks=%d)",
+              plan16_hq2.ubatch, plan16_hq2.batch, plan16_hq2.prefill_banks);
+        CHECK(plan16_hq2.total_slots >= 128 && plan16_hq2.prefetch >= 12,
+              "16 GB SM8750 nonpaged HQ2 16K reaches W=%d >= 128 (pf=%d)",
+              plan16_hq2.total_slots, plan16_hq2.prefetch);
     }
     for (auto p : {make_qwen4_q2k(startup, 12, false), make_qwen4_q3k(startup, 12, false)}) {
         p.phase_reuse = false;  // standard dynamic window
@@ -1535,6 +1593,19 @@ static void test_nonpaged_elastic_startup() {
         CHECK(plan.estimated_bytes <= startup * kDecMB, "fallback window fits physical budget");
         CHECK(plan.chunk.k == 0 && !plan.shared_pf_dec_pool, "no paged-only allocations");
     }
+}
+
+static void test_ram_tier_boundaries() {
+    CHECK(mobiinfer::ram_tier_from_bytes(0) == mobiinfer::RamTier::UNKNOWN,
+          "unknown RAM stays unknown");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(8000) == mobiinfer::RamTier::RAM_8G,
+          "8 GB RAM uses the 8 GB tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(16000) == mobiinfer::RamTier::RAM_16G,
+          "16 GB RAM uses the 16 GB tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(24000) == mobiinfer::RamTier::RAM_24G_PLUS,
+          "24 GB RAM uses the 24 GB+ tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(24000) >= mobiinfer::RamTier::RAM_16G,
+          "24 GB RAM retains the >=16 GB policy");
 }
 
 static void test_draft_zero_kv_and_mix23_alignment() {
@@ -1559,7 +1630,7 @@ static void test_draft_zero_kv_and_mix23_alignment() {
     const int64_t bpt_phantom = moe_kv_bytes_per_token(p_phantom, /*target_q8_0=*/false);
     const int64_t bpt_zero    = moe_kv_bytes_per_token(p_zero,    /*target_q8_0=*/false);
     const int64_t bpt_nodraft = moe_kv_bytes_per_token(p_nodraft, /*target_q8_0=*/false);
-    CHECK(bpt_phantom == 38400LL && bpt_zero == 28160LL && bpt_zero == bpt_nodraft,
+    CHECK(bpt_phantom == 33280LL && bpt_zero == 23040LL && bpt_zero == bpt_nodraft,
           "draft_zero_kv skips 10240 B/tok F16 draft KV (phantom=%lld zero=%lld nodraft=%lld)",
           (long long) bpt_phantom, (long long) bpt_zero, (long long) bpt_nodraft);
 
@@ -1720,11 +1791,253 @@ static void test_qwen3_static_banks() {
           "duplicate family must not publish a partial Qwen3 layout");
 }
 
+static void test_low_vmem_static_window_estimate() {
+    auto probe = make_qwen4_q2k(8400, 16, false);
+    probe.low_vmem = true;
+    probe.context_size = 4096;
+    probe.draft_n_max = 0;
+    const auto plan = moe_plan_memory(probe);
+
+    const auto baseline = moe_low_vmem_window_estimate(plan, 8, 0, 16);
+    CHECK(baseline.pool_bytes == 315 * kMiB && baseline.estimated_bytes == plan.estimated_bytes &&
+          baseline.decode_estimated_bytes == plan.decode_estimated_bytes,
+          "explicit eight slots match the automatic low-VMEM estimate");
+    const auto wide = moe_low_vmem_window_estimate(plan, 96, 0, 32);
+    CHECK(wide.pool_bytes == 3780 * kMiB && wide.estimated_bytes == 8613617280LL &&
+          wide.decode_estimated_bytes == wide.estimated_bytes && plan.cache_slots == 8,
+          "report the wider window without changing the automatic plan");
+    const auto fit = moe_low_vmem_window_estimate(plan, 96, 4, 16);
+    const auto disabled = moe_low_vmem_window_estimate(plan, 96, 5, 16);
+    CHECK(fit.prefetch == 4 && fit.pool_bytes == 100 * plan.slot_bytes &&
+          disabled.prefetch == 0 && disabled.pool_bytes == wide.pool_bytes,
+          "include only prefetch staging slots that fit the selected bank");
+    const auto full = moe_low_vmem_window_estimate(plan, 240, 16, 64);
+    CHECK(full.pool_bytes == probe.total_expert_bytes, "full window includes every slot exactly once");
+
+    probe.context_size = 16384;
+    const auto longer = moe_plan_memory(probe);
+    CHECK(moe_low_vmem_window_estimate(longer, 96, 0, 16).estimated_bytes ==
+              wide.estimated_bytes + longer.extra_ctx_bytes, "keep the extra context charge");
+    auto large = plan;
+    constexpr int64_t limit = std::numeric_limits<int64_t>::max();
+    large.slot_bytes = limit / 96;
+    const auto sum = moe_low_vmem_window_estimate(large, 96, 0, 16);
+    CHECK(sum.pool_bytes < limit && sum.estimated_bytes == limit, "saturate the diagnostic sum");
+    ++large.slot_bytes;
+    const auto product = moe_low_vmem_window_estimate(large, 96, 0, 16);
+    std::printf("  saturate the diagnostic product\n");
+    CHECK(product.pool_bytes == limit && product.decode_estimated_bytes == limit,
+          "saturate the diagnostic product");
+}
+
+static void test_tq4_tq3_kv_accounting_and_slots() {
+    // 1. Exact block byte-rate helpers (ggml-common.h: block_tq4_0 = 66 B / 128 vals,
+    //    block_tq3_0 = 50 B / 128 vals, block_q8_0 = 34 B / 32 vals = 136 B / 128 vals,
+    //    F16 = 256 B / 128 vals).
+    CHECK(moe_kv_bytes_per_128_elems(MoeKvType::F16)   == 256LL, "F16 256 B/128");
+    CHECK(moe_kv_bytes_per_128_elems(MoeKvType::Q8_0)  == 136LL, "Q8_0 136 B/128");
+    CHECK(moe_kv_bytes_per_128_elems(MoeKvType::TQ4_0) == 66LL,  "TQ4_0 66 B/128");
+    CHECK(moe_kv_bytes_per_128_elems(MoeKvType::TQ3_0) == 50LL,  "TQ3_0 50 B/128");
+    CHECK(moe_kv_attn_layer_bpt(false, MoeKvType::TQ4_0, MoeKvType::TQ4_0) == 528LL,
+          "512-dim TQ4_0/TQ4_0 attn layer bpt=528");
+    CHECK(moe_kv_attn_layer_bpt(false, MoeKvType::TQ3_0, MoeKvType::TQ3_0) == 400LL,
+          "512-dim TQ3_0/TQ3_0 attn layer bpt=400");
+    CHECK(moe_kv_attn_layer_bpt(false, MoeKvType::TQ4_0, MoeKvType::Q8_0) == 808LL,
+          "512-dim mixed TQ4_0/Q8_0 attn layer bpt=808");
+    CHECK(moe_kv_attn_layer_bpt(false, MoeKvType::TQ4_0, MoeKvType::F16) == 1288LL,
+          "512-dim mixed TQ4_0/F16 attn layer bpt=1288");
+    CHECK(moe_kv_attn_layer_bpt(true, MoeKvType::TQ4_0, MoeKvType::TQ4_0) == 264LL,
+          "MiniCPM5 256-dim TQ4_0/TQ4_0 attn layer bpt=264");
+    CHECK(moe_kv_qwen4_idx_layer_bpt(MoeKvType::TQ4_0) == 66LL,
+          "Qwen4 K-only idx TQ4_0 bpt=66");
+
+    // 2. 100% bit-identical F16 and Q8_0 parity between legacy bools and explicit MoeKvType.
+    for (int ctx : { 4096, 16384, 32768 }) {
+        for (bool use_q8 : { false, true }) {
+            auto leg = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+            leg.context_size = ctx;
+            leg.kv_paged = (ctx > 4096);
+            leg.kv_q8_0 = use_q8;
+            leg.draft_zero_kv = true;
+
+            auto exp = leg;
+            exp.kv_q8_0 = false;
+            exp.kv_type_k = use_q8 ? MoeKvType::Q8_0 : MoeKvType::F16;
+            exp.kv_type_v = use_q8 ? MoeKvType::Q8_0 : MoeKvType::F16;
+
+            const auto p_leg = moe_plan_memory(leg);
+            const auto p_exp = moe_plan_memory(exp);
+            CHECK(p_leg.extra_ctx_bytes == p_exp.extra_ctx_bytes &&
+                  p_leg.fixed_bytes == p_exp.fixed_bytes &&
+                  p_leg.total_slots == p_exp.total_slots &&
+                  p_leg.estimated_bytes == p_exp.estimated_bytes,
+                  "Qwen4 ctx=%d q8=%d legacy vs explicit parity", ctx, use_q8 ? 1 : 0);
+        }
+    }
+
+    // 3. Real-silicon nubia Qwen4 16K/32K KV footprint ratios:
+    //    F16   = 360.00 MiB @ 16K / 720.00 MiB @ 32K
+    //    Q8_0  = 191.25 MiB @ 16K / 382.50 MiB @ 32K (53.125% of F16)
+    //    TQ4_0 =  92.8125 MiB @ 16K / 185.625 MiB @ 32K (25.78125% of F16, 196.875 MiB saved vs Q8_0 @ 32K)
+    //    TQ3_0 =  70.3125 MiB @ 16K / 140.625 MiB @ 32K (19.53125% of F16)
+    {
+        const int64_t q4_f16_16k   = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::F16,   MoeKvType::F16)   + moe_kv_qwen4_idx_layer_bpt(MoeKvType::F16));
+        const int64_t q4_q8_16k    = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::Q8_0,  MoeKvType::Q8_0)  + moe_kv_qwen4_idx_layer_bpt(MoeKvType::Q8_0));
+        const int64_t q4_tq4_16k   = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::TQ4_0, MoeKvType::TQ4_0) + moe_kv_qwen4_idx_layer_bpt(MoeKvType::TQ4_0));
+        const int64_t q4_tq3_16k   = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::TQ3_0, MoeKvType::TQ3_0) + moe_kv_qwen4_idx_layer_bpt(MoeKvType::TQ3_0));
+        CHECK(q4_f16_16k == 360LL * kMiB,            "16K F16 = 360 MiB");
+        CHECK(q4_q8_16k  == 191LL * kMiB + kMiB / 4, "16K Q8_0 = 191.25 MiB");
+        CHECK(q4_tq4_16k * 256LL == q4_f16_16k * 66LL, "16K TQ4_0 = 25.78125%% of F16 (92.8125 MiB)");
+        CHECK(q4_tq3_16k * 256LL == q4_f16_16k * 50LL, "16K TQ3_0 = 19.53125%% of F16 (70.3125 MiB)");
+        CHECK(2LL * (q4_q8_16k - q4_tq4_16k) == 196LL * kMiB + (7LL * kMiB) / 8,
+              "32K TQ4_0 vs Q8_0 exact savings = 196.875 MiB");
+    }
+
+    // 4. Qwen4 Q2_K 16G (both non-elastic phase-reuse and elastic chunk_paging) converts
+    //    TQ4_0 16K/32K KV RAM savings into lower fixed_bytes and extra resident MoE slots W.
+    for (const bool elastic : { false, true }) {
+        for (const int ctx : { 16384, 32768 }) {
+            auto p_q8 = make_qwen4_q2k(10200, 16, elastic);
+            p_q8.context_size  = ctx;
+            p_q8.kv_paged      = true;
+            p_q8.draft_zero_kv = true;
+            p_q8.kv_q8_0       = true;
+            p_q8.kv_type_k     = MoeKvType::Q8_0;
+            p_q8.kv_type_v     = MoeKvType::Q8_0;
+
+            auto p_tq4 = p_q8;
+            p_tq4.kv_type_k = MoeKvType::TQ4_0;
+            p_tq4.kv_type_v = MoeKvType::TQ4_0;
+
+            auto p_tq3 = p_q8;
+            p_tq3.kv_type_k = MoeKvType::TQ3_0;
+            p_tq3.kv_type_v = MoeKvType::TQ3_0;
+
+            auto p_mix = p_q8;
+            p_mix.kv_type_k = MoeKvType::TQ4_0;
+            p_mix.kv_type_v = MoeKvType::Q8_0;
+
+            const auto plan_q8  = moe_plan_memory(p_q8);
+            const auto plan_tq4 = moe_plan_memory(p_tq4);
+            const auto plan_tq3 = moe_plan_memory(p_tq3);
+            const auto plan_mix = moe_plan_memory(p_mix);
+
+            CHECK(plan_tq4.kv_type_k == MoeKvType::TQ4_0 && plan_tq4.kv_type_v == MoeKvType::TQ4_0,
+                  "Qwen4 %dK elastic=%d propagates TQ4_0 types", ctx / 1024, elastic ? 1 : 0);
+            if (ctx == 32768) {
+                const int64_t saved_32k = plan_q8.extra_ctx_bytes - plan_tq4.extra_ctx_bytes;
+                CHECK(saved_32k == 196LL * kMiB + (7LL * kMiB) / 8,
+                      "Qwen4 32K elastic=%d TQ4_0 saves exact 196.875 MiB vs Q8_0 (got %.3f MiB)",
+                      elastic ? 1 : 0, saved_32k / (double) kMiB);
+                CHECK(plan_tq3.fixed_bytes < plan_tq4.fixed_bytes &&
+                      plan_tq4.fixed_bytes < plan_mix.fixed_bytes &&
+                      plan_mix.fixed_bytes < plan_q8.fixed_bytes,
+                      "Qwen4 32K elastic=%d fixed ordering: TQ3 < TQ4 < TQ4/Q8 < Q8",
+                      elastic ? 1 : 0);
+                CHECK(plan_tq4.total_slots > plan_q8.total_slots,
+                      "Qwen4 32K elastic=%d TQ4_0 gains extra W slots (%d > %d)",
+                      elastic ? 1 : 0, plan_tq4.total_slots, plan_q8.total_slots);
+            } else {
+                // At 16K paged Qwen4 with zero-KV draft, both TQ3 (70.31 MiB) and TQ4 (92.81 MiB)
+                // stay below the 110 MiB 4K F16 baseline (so extra_kv clamps to 0), while Q8_0 (191.25 MiB)
+                // charges 81.25 MiB extra_kv.
+                const int64_t saved_16k = plan_q8.extra_ctx_bytes - plan_tq4.extra_ctx_bytes;
+                CHECK(saved_16k == 81LL * kMiB + kMiB / 4,
+                      "Qwen4 16K elastic=%d TQ4_0 saves 81.25 MiB extra_ctx vs Q8_0 (got %.3f MiB)",
+                      elastic ? 1 : 0, saved_16k / (double) kMiB);
+                CHECK(plan_tq3.fixed_bytes == plan_tq4.fixed_bytes &&
+                      plan_tq4.fixed_bytes < plan_mix.fixed_bytes &&
+                      plan_mix.fixed_bytes < plan_q8.fixed_bytes,
+                      "Qwen4 16K elastic=%d fixed ordering: TQ3 == TQ4 (clamped) < TQ4/Q8 < Q8",
+                      elastic ? 1 : 0);
+                CHECK(plan_tq4.total_slots >= plan_q8.total_slots,
+                      "Qwen4 16K elastic=%d TQ4_0 preserves/gains W slots (%d >= %d)",
+                      elastic ? 1 : 0, plan_tq4.total_slots, plan_q8.total_slots);
+            }
+        }
+    }
+
+    // 4b. Non-paged Qwen4 charges the same K-only indexer rate as paged Qwen4.
+    //     Slot alignment can absorb the savings at this budget.
+    {
+        auto q4_16k_q8 = make_qwen4_q2k(10150, 16, /*elastic=*/false);
+        q4_16k_q8.context_size  = 16384;
+        q4_16k_q8.kv_paged      = false;
+        q4_16k_q8.draft_zero_kv = true;
+        q4_16k_q8.kv_q8_0       = true;
+        q4_16k_q8.kv_type_k     = MoeKvType::Q8_0;
+        q4_16k_q8.kv_type_v     = MoeKvType::Q8_0;
+
+        auto q4_16k_tq4 = q4_16k_q8;
+        q4_16k_tq4.kv_type_k = MoeKvType::TQ4_0;
+        q4_16k_tq4.kv_type_v = MoeKvType::TQ4_0;
+
+        const auto pl_q8  = moe_plan_memory(q4_16k_q8);
+        const auto pl_tq4 = moe_plan_memory(q4_16k_tq4);
+        CHECK(pl_tq4.extra_ctx_bytes < pl_q8.extra_ctx_bytes,
+              "Qwen4 16K non-paged TQ4_0 charges fewer context bytes");
+        CHECK(pl_tq4.total_slots >= pl_q8.total_slots,
+              "Qwen4 16K non-paged TQ4_0 preserves or gains W slots (%d >= %d)",
+              pl_tq4.total_slots, pl_q8.total_slots);
+    }
+
+    // 5. Qwen3.5 Q2_K 16G 16K/32K paged KV: TQ4_0 saves 87.5 MiB @ 16K and 175 MiB @ 32K vs Q8_0
+    //    and yields extra resident MoE slots W.
+    for (const int ctx : { 16384, 32768 }) {
+        const int budget_mb = (ctx == 16384) ? 10150 : 10200;
+        auto p_q8 = make_qwen35(budget_mb, 16, 310378496LL, 1295504224LL, /*elastic=*/true);
+        p_q8.context_size = ctx;
+        p_q8.kv_paged     = true;
+        p_q8.kv_q8_0      = true;
+        p_q8.kv_type_k    = MoeKvType::Q8_0;
+        p_q8.kv_type_v    = MoeKvType::Q8_0;
+
+        auto p_tq4 = p_q8;
+        p_tq4.kv_type_k = MoeKvType::TQ4_0;
+        p_tq4.kv_type_v = MoeKvType::TQ4_0;
+
+        const auto plan_q8  = moe_plan_memory(p_q8);
+        const auto plan_tq4 = moe_plan_memory(p_tq4);
+        const int64_t expected_saved = (ctx == 16384) ? (87LL * kMiB + kMiB / 2) : (175LL * kMiB);
+        CHECK(plan_q8.extra_ctx_bytes - plan_tq4.extra_ctx_bytes == expected_saved,
+              "Qwen3.5 %dK TQ4_0 vs Q8_0 exact delta=%.2f MiB (expected %.2f MiB)",
+              ctx / 1024, (plan_q8.extra_ctx_bytes - plan_tq4.extra_ctx_bytes) / (double) kMiB,
+              expected_saved / (double) kMiB);
+        CHECK(plan_tq4.total_slots > plan_q8.total_slots,
+              "Qwen3.5 %dK TQ4_0 gains extra W slots (%d > %d)",
+              ctx / 1024, plan_tq4.total_slots, plan_q8.total_slots);
+    }
+
+    // 6. low_vmem per-token accounting respects TQ4_0.
+    {
+        auto lv_q8 = make_qwen4_q2k(8000, 12, /*elastic=*/false);
+        lv_q8.low_vmem = true;
+        lv_q8.context_size = 16384;
+        lv_q8.draft_n_max = 0;
+        lv_q8.kv_q8_0 = true;
+        lv_q8.kv_type_k = MoeKvType::Q8_0;
+        lv_q8.kv_type_v = MoeKvType::Q8_0;
+
+        auto lv_tq4 = lv_q8;
+        lv_tq4.kv_type_k = MoeKvType::TQ4_0;
+        lv_tq4.kv_type_v = MoeKvType::TQ4_0;
+
+        const auto low_plan = moe_plan_memory(lv_tq4);
+        CHECK(low_plan.extra_ctx_bytes < moe_plan_memory(lv_q8).extra_ctx_bytes,
+              "low_vmem TQ4_0 extra_ctx_bytes < Q8_0");
+        CHECK(low_plan.kv_type_k == MoeKvType::TQ4_0 && low_plan.kv_type_v == MoeKvType::TQ4_0,
+              "low_vmem plan records resolved KV types");
+    }
+}
+
 int main() {
+    test_low_vmem_static_window_estimate();
     test_qwen3_static_banks();
     test_nonpaged_elastic_startup();
+    test_ram_tier_boundaries();
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
+    test_vision_prewarm_headroom();
     test_vision_stepdown_and_context_scaling();
     test_monotonicity_and_special_models();
     test_mixed_quant_bundle();
@@ -1736,6 +2049,7 @@ int main() {
     test_minicpm5_15b_moe();
     test_heavy_dense_mixed_quant_accounting();
     test_draft_zero_kv_and_mix23_alignment();
+    test_tq4_tq3_kv_accounting_and_slots();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

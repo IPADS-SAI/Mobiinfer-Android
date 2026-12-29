@@ -70,8 +70,13 @@ internal class MemoryPressureController(
         internal const val BG_IDLE_KV_OFFLOAD_DEBOUNCE_MS = 5_000L
         internal const val BG_IDLE_KV_MIN_CONTEXT_SIZE = 16_384
         private val KV_PAGED_ACTIVE_REGEX = Regex(""""kv_paged_active"\s*:\s*(true|false)""")
+        private val MMPROJ_LOADED_REGEX = Regex(""""mmproj_loaded"\s*:\s*(true|false)""")
         private val CONTEXT_SIZE_REGEX = Regex(""""context_size"\s*:\s*(\d+)""")
+        private val STARTUP_BUDGET_REGEX = Regex(""""startup_budget_mb"\s*:\s*([1-9]\d*)\s*[,}]""")
         private val ACTIVE_DRAFT_FAMILY_REGEX = Regex(""""active_draft_family"\s*:\s*"([a-z0-9-]+)"""")
+
+        internal fun parseStartupBudgetMb(statsJson: String?): Int? =
+            statsJson?.let { STARTUP_BUDGET_REGEX.find(it)?.groupValues?.get(1)?.toIntOrNull() }
 
         internal fun parseActiveDraftFamily(statsJson: String?): String? =
             statsJson?.let { ACTIVE_DRAFT_FAMILY_REGEX.find(it)?.groupValues?.get(1) }
@@ -85,6 +90,16 @@ internal class MemoryPressureController(
         internal fun parseKvPagedActiveFromStats(statsJson: String?, fallback: Boolean): Boolean {
             if (statsJson.isNullOrBlank()) return fallback
             val match = KV_PAGED_ACTIVE_REGEX.find(statsJson) ?: return fallback
+            return match.groupValues[1] == "true"
+        }
+
+        /**
+         * Extracts the authoritative native `mmproj_loaded` flag from the JSON
+         * returned by `nativeMoeStats()`, returning `null` when absent (e.g. Dense JNI path).
+         */
+        internal fun parseMmprojLoadedFromStats(statsJson: String?): Boolean? {
+            if (statsJson.isNullOrBlank()) return null
+            val match = MMPROJ_LOADED_REGEX.find(statsJson) ?: return null
             return match.groupValues[1] == "true"
         }
 

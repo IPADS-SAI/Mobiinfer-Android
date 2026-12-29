@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -599,6 +600,18 @@ void server_context_impl::process_single_task(server_task && task) {
                     break;
                 }
 
+                // Publishing a projector clears every text slot and the RAM
+                // prompt cache. Only an actual media request may discard them.
+                if (task.prewarm_mmproj && ((prompt_cache && !prompt_cache->states.empty()) ||
+                        std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+                            return !slot.prompt.tokens.empty() || !slot.prompt.checkpoints.empty();
+                        }))) {
+                    res->prewarm_skip_reason = "cached_prompt";
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                    break;
+                }
+
                 mtmd_context * new_mctx = nullptr;
                 bool actual_use_gpu = deferred_mmproj.use_gpu;
                 bool allow_img = false;
@@ -606,17 +619,29 @@ void server_context_impl::process_single_task(server_task && task) {
                 bool loaded_ok = false;
                 std::string load_err;
 
+                auto prepare_load = [&](bool is_cpu_fallback) {
+                    if (task.prewarm_mmproj) {
+                        const bool use_cpu = is_cpu_fallback || !actual_use_gpu;
+                        if (deferred_mmproj.can_prewarm && !deferred_mmproj.can_prewarm(ctx_tgt, use_cpu)) {
+                            res->prewarm_skip_reason = "insufficient_headroom";
+                            return false;
+                        }
+                    } else if (deferred_mmproj.before_load) {
+                        deferred_mmproj.before_load(ctx_tgt, is_cpu_fallback);
+                    }
+                    return true;
+                };
+
                 try {
                     if (deferred_mmproj.custom_loader) {
-                        if (deferred_mmproj.before_load) {
-                            deferred_mmproj.before_load(ctx_tgt, /*is_cpu_fallback=*/false);
+                        if (prepare_load(/*is_cpu_fallback=*/false)) {
+                            const auto custom_res = deferred_mmproj.custom_loader(
+                                    ctx_tgt, deferred_mmproj.path, actual_use_gpu);
+                            loaded_ok = custom_res.ok;
+                            allow_img = custom_res.allow_image;
+                            allow_aud = custom_res.allow_audio;
+                            load_err  = custom_res.error;
                         }
-                        const auto custom_res = deferred_mmproj.custom_loader(
-                                ctx_tgt, deferred_mmproj.path, actual_use_gpu);
-                        loaded_ok = custom_res.ok;
-                        allow_img = custom_res.allow_image;
-                        allow_aud = custom_res.allow_audio;
-                        load_err  = custom_res.error;
                     } else {
                         if (deferred_mmproj.path.empty()) {
                             load_err = "deferred mmproj path is empty";
@@ -631,7 +656,7 @@ void server_context_impl::process_single_task(server_task && task) {
                                 mparams.print_timings    = false;
                                 mparams.n_threads        = params_base.cpuparams.n_threads;
                                 mparams.flash_attn_type  = params_base.flash_attn_type;
-                                mparams.warmup           = deferred_mmproj.warmup || task.prewarm_mmproj;
+                                mparams.warmup           = deferred_mmproj.warmup;
                                 mparams.image_min_tokens = deferred_mmproj.image_min_tokens > 0
                                     ? deferred_mmproj.image_min_tokens
                                     : params_base.image_min_tokens;
@@ -644,24 +669,21 @@ void server_context_impl::process_single_task(server_task && task) {
                                     ? std::chrono::steady_clock::now() + std::chrono::milliseconds(deferred_mmproj.retry_timeout_ms)
                                     : std::chrono::steady_clock::time_point{};
 
-                                if (deferred_mmproj.before_load) {
-                                    deferred_mmproj.before_load(ctx_tgt, /*is_cpu_fallback=*/false);
-                                }
-                                new_mctx = mtmd_init_from_file(deferred_mmproj.path.c_str(), model_tgt, mparams);
-                                if (new_mctx == nullptr && mparams.use_gpu && std::chrono::steady_clock::now() < retry_until) {
-                                    SRV_WRN("%s\n", "lazy mmproj: retrying multimodal projector on CPU with the loaded text and draft models");
-                                    if (deferred_mmproj.before_load) {
-                                        deferred_mmproj.before_load(ctx_tgt, /*is_cpu_fallback=*/true);
-                                    }
-                                    mparams.use_gpu = false;
+                                if (prepare_load(/*is_cpu_fallback=*/false)) {
                                     new_mctx = mtmd_init_from_file(deferred_mmproj.path.c_str(), model_tgt, mparams);
+                                    if (!new_mctx && mparams.use_gpu && std::chrono::steady_clock::now() < retry_until &&
+                                            prepare_load(/*is_cpu_fallback=*/true)) {
+                                        SRV_WRN("%s\n", "lazy mmproj: retrying multimodal projector on CPU with the loaded text and draft models");
+                                        mparams.use_gpu = false;
+                                        new_mctx = mtmd_init_from_file(deferred_mmproj.path.c_str(), model_tgt, mparams);
+                                    }
                                 }
                                 if (new_mctx != nullptr) {
                                     loaded_ok      = true;
                                     actual_use_gpu = mparams.use_gpu;
                                     allow_img      = mtmd_support_vision(new_mctx);
                                     allow_aud      = mtmd_support_audio(new_mctx);
-                                } else {
+                                } else if (res->prewarm_skip_reason.empty()) {
                                     load_err = "failed to load multimodal projector: " + deferred_mmproj.path;
                                 }
                             }
@@ -681,6 +703,12 @@ void server_context_impl::process_single_task(server_task && task) {
                     }
                     loaded_ok = false;
                     load_err  = "failed to load multimodal projector: unknown error";
+                }
+
+                if (!res->prewarm_skip_reason.empty()) {
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                    break;
                 }
 
                 if (!loaded_ok) {
@@ -740,11 +768,10 @@ void server_context_impl::process_single_task(server_task && task) {
                 kv_trim_pending = true;
                 maybe_trim_kv_memory();
 
-                mctx = new_mctx;
+                publish_mctx(new_mctx);
                 mmproj_load_failed = false;
                 mtmd_allow_image.store(allow_img, std::memory_order_release);
                 mtmd_allow_audio.store(allow_aud, std::memory_order_release);
-                mctx_atomic.store(new_mctx, std::memory_order_release);
                 mtmd_ready.store(true, std::memory_order_release);
 
                 SRV_INF("lazily loaded multimodal model, '%s' (use_gpu=%d, vision=%d, audio=%d)\n",
@@ -820,6 +847,188 @@ void server_context_impl::process_single_task(server_task && task) {
                 auto res = std::make_unique<server_task_result_kv_flash_offload>();
                 res->id          = task.id;
                 res->freed_bytes = freed_bytes;
+                queue_results.send(std::move(res));
+                queue_tasks.pop_deferred_task(-2);
+            } break;
+        case SERVER_TASK_TYPE_RESET_CONVERSATION:
+            {
+                if (task.reset_conversation.abandoned &&
+                    task.reset_conversation.abandoned->load(std::memory_order_acquire)) {
+                    queue_tasks.pop_deferred_task(-2);
+                    break;
+                }
+                if (!are_all_slots_idle()) {
+                    if (task.reset_conversation.wait_if_busy) {
+                        SRV_DBG("slots busy, deferring RESET_CONVERSATION task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    auto res = std::make_unique<server_task_result_reset_conversation>();
+                    res->id           = task.id;
+                    res->ok           = false;
+                    res->skipped_busy = true;
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                    break;
+                }
+
+                if (ctx_tgt) {
+                    llama_synchronize(ctx_tgt);
+                }
+                if (ctx_dft) {
+                    llama_synchronize(ctx_dft.get());
+                }
+
+                size_t kv_bytes_before = 0;
+                if (ctx_tgt) {
+                    kv_bytes_before += llama_memory_size_bytes(llama_get_memory(ctx_tgt));
+                }
+                if (ctx_dft) {
+                    kv_bytes_before += llama_memory_size_bytes(llama_get_memory(ctx_dft.get()));
+                }
+
+                size_t erased_tokens       = 0;
+                size_t cleared_checkpoints = 0;
+                for (auto & slot : slots) {
+                    erased_tokens       += slot.prompt.tokens.size();
+                    cleared_checkpoints += slot.prompt.checkpoints.size();
+                    slot.prompt_clear(false);
+                    slot.spec_ckpt.data_tgt.shrink_to_fit();
+                    slot.spec_ckpt.data_dft.shrink_to_fit();
+                }
+
+                size_t cleared_prompt_cache_entries = 0;
+                if (prompt_cache) {
+                    cleared_prompt_cache_entries = prompt_cache->states.size();
+                    prompt_cache->states.clear();
+                }
+
+                // Clear any remaining KV/recurrent/flash-streaming backing storage across all
+                // sequences, discard any stale IDLE_EVICT flash snapshot without reading it back,
+                // and exit pressure-triggered Flash KV streaming (keeping 1M auto-streaming pinned)
+                // so subsequent conversations regain full resident KV + speculative decoding speed.
+                if (ctx_tgt) {
+                    if (llama_memory_t mem = llama_get_memory(ctx_tgt)) {
+                        llama_memory_clear(mem, false);
+                    }
+                    (void) llama_context_kv_ensure_resident(ctx_tgt);
+                    (void) llama_context_kv_restore_streaming_if_unpinned(ctx_tgt);
+                }
+                if (ctx_dft) {
+                    if (llama_memory_t mem = llama_get_memory(ctx_dft.get())) {
+                        llama_memory_clear(mem, false);
+                    }
+                    (void) llama_context_kv_ensure_resident(ctx_dft.get());
+                    (void) llama_context_kv_restore_streaming_if_unpinned(ctx_dft.get());
+                }
+
+                size_t kv_trimmed = 0;
+                kv_trim_pending = false;
+                if (ctx_tgt) {
+                    kv_trimmed += llama_memory_trim(llama_get_memory(ctx_tgt));
+                }
+                if (ctx_dft) {
+                    kv_trimmed += llama_memory_trim(llama_get_memory(ctx_dft.get()));
+                }
+                size_t kv_bytes_after = 0;
+                if (ctx_tgt) {
+                    kv_bytes_after += llama_memory_size_bytes(llama_get_memory(ctx_tgt));
+                }
+                if (ctx_dft) {
+                    kv_bytes_after += llama_memory_size_bytes(llama_get_memory(ctx_dft.get()));
+                }
+                if (kv_bytes_before > kv_bytes_after) {
+                    kv_trimmed = std::max(kv_trimmed, kv_bytes_before - kv_bytes_after);
+                }
+
+                auto is_abandoned = [&]() {
+                    return task.reset_conversation.abandoned &&
+                           task.reset_conversation.abandoned->load(std::memory_order_acquire);
+                };
+
+                size_t moe_freed = 0;
+                const int32_t reclaim_low_mb = task.reset_conversation.reclaim_moe_low_mb;
+                if (reclaim_low_mb > 0 && ctx_tgt && !is_abandoned()) {
+                    // Dedicated shrink-only watermark reclaim: shrinks elastic compute and
+                    // excess chunk-paging decode growth slabs above base without ever growing,
+                    // touching non-paging base windows, or triggering Tier-2 Flash KV offload.
+                    moe_freed = llama_moe_reclaim_growth(ctx_tgt, reclaim_low_mb);
+                }
+
+                // Water-level release of lazily loaded mmproj back to deferred mode:
+                // only when deferred reload is configured, no queued/HTTP reader holds
+                // mctx_shared, and live MemAvailable sits below unload_mmproj_low_mb.
+                bool mmproj_unloaded = false;
+                const int32_t unload_mmproj_low_mb = task.reset_conversation.unload_mmproj_low_mb;
+                if (unload_mmproj_low_mb > 0 &&
+                    !is_abandoned() &&
+                    deferred_mmproj_configured.load(std::memory_order_acquire) &&
+                    mtmd_ready.load(std::memory_order_acquire)) {
+                    int32_t avail_mb = -1;
+#if defined(__linux__)
+                    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+                        char line[128];
+                        while (std::fgets(line, sizeof(line), f)) {
+                            long kb = 0;
+                            if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) {
+                                avail_mb = static_cast<int32_t>(kb / 1024);
+                                break;
+                            }
+                        }
+                        std::fclose(f);
+                    }
+#endif
+                    if (avail_mb >= 0 && avail_mb < unload_mmproj_low_mb) {
+                        std::shared_ptr<mtmd_context> old_mctx;
+                        {
+                            std::lock_guard<std::mutex> lock(mctx_mtx);
+                            // Check queue_tasks.has_pending_tasks() while holding mctx_mtx so
+                            // an HTTP handler that pinned mctx_shared across rd.post_tasks()
+                            // is guaranteed to be observed either via use_count() > 1 or via
+                            // the enqueued task.
+                            if (!queue_tasks.has_pending_tasks() &&
+                                (!mctx_shared || mctx_shared.use_count() == 1)) {
+                                old_mctx = std::move(mctx_shared);
+                                mctx = nullptr;
+                                mctx_atomic.store(nullptr, std::memory_order_release);
+                                mtmd_ready.store(false, std::memory_order_release);
+                                mtmd_allow_image.store(deferred_mmproj.allow_image, std::memory_order_release);
+                                mtmd_allow_audio.store(deferred_mmproj.allow_audio, std::memory_order_release);
+                                params_base.mmproj.path.clear();
+                                for (auto & slot : slots) {
+                                    slot.mctx                   = nullptr;
+                                    slot.prompt.tokens.has_mtmd = false;
+                                }
+                                mmproj_unloaded = true;
+                            }
+                        }
+                        old_mctx.reset();
+                        if (mmproj_unloaded && deferred_mmproj.on_unloaded) {
+                            deferred_mmproj.on_unloaded();
+                        }
+                    }
+                }
+
+                if (erased_tokens > 0 || cleared_checkpoints > 0 || cleared_prompt_cache_entries > 0 ||
+                    kv_trimmed > 0 || moe_freed > 0 || mmproj_unloaded) {
+                    SRV_INF("conversation reset: erased_tokens=%zu cleared_checkpoints=%zu "
+                            "cleared_prompt_cache=%zu kv_trimmed=%.2f MiB moe_freed=%.2f MiB mmproj_unloaded=%d\n",
+                            erased_tokens, cleared_checkpoints, cleared_prompt_cache_entries,
+                            (double) kv_trimmed / (1024.0 * 1024.0),
+                            (double) moe_freed / (1024.0 * 1024.0),
+                            mmproj_unloaded ? 1 : 0);
+                }
+
+                auto res = std::make_unique<server_task_result_reset_conversation>();
+                res->id                           = task.id;
+                res->ok                           = true;
+                res->skipped_busy                 = false;
+                res->mmproj_unloaded              = mmproj_unloaded;
+                res->erased_tokens                = erased_tokens;
+                res->cleared_checkpoints          = cleared_checkpoints;
+                res->cleared_prompt_cache_entries = cleared_prompt_cache_entries;
+                res->kv_trimmed_bytes             = kv_trimmed;
+                res->moe_freed_bytes              = moe_freed;
                 queue_results.send(std::move(res));
                 queue_tasks.pop_deferred_task(-2);
             } break;

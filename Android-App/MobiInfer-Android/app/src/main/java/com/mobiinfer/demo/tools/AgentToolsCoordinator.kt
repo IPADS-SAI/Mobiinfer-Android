@@ -1,9 +1,13 @@
 package com.mobiinfer.demo.tools
 
+import android.content.Context
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
 import com.mobiinfer.demo.ImageLocalApiController
 import com.mobiinfer.demo.LlamaEngine
 import com.mobiinfer.demo.LocalServerChatClient
@@ -61,6 +65,13 @@ object AgentToolsRuntime {
  * - Strictly fail-closed risk classification: unknown or unannotated MCP tools
  *   ALWAYS classify as [McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE] and
  *   require explicit user consent before execution.
+ * - Built-in read-only web tools (`web_search`, `fetch_url`) execute without
+ *   interactive confirmation dialogs once enabled by the user, while SSRF
+ *   isolation, `<untrusted_data>` wrapping, and monotonic turn tainting remain
+ *   active so any MCP or mutating tool still requires explicit user consent.
+ *   Once `linux_shell` runs in a turn, local-data taint revokes silent web
+ *   auto-allow for the rest of the turn so outbound web calls require explicit
+ *   user confirmation (preventing silent local-data exfiltration).
  * - Preserves [ToolOrchestrator]'s hard caps (`<= 3` rounds/turn, `<= 3`
  *   calls/round, 45 s wall-clock budget), monotonic untrusted-data taint latch,
  *   and `<untrusted_data>` wrapping end-to-end.
@@ -72,7 +83,9 @@ class AgentToolsEngine(
     private val mcpClientManager: McpClientManager = AgentToolsRuntime.mcpClientManager,
     private val httpClient: SafeHttpClient = SafeHttpClient(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val orchestratorConfig: ToolOrchestrator.Config = ToolOrchestrator.Config(),
+    private val orchestratorConfig: ToolOrchestrator.Config = ToolOrchestrator.Config(
+        autoAllowReadOnlyTools = ToolOrchestrator.BUILTIN_READ_ONLY_WEB_TOOLS,
+    ),
     private val blockedLocalPortsProvider: () -> Set<Int> = { AgentToolsRuntime.currentBlockedLocalPorts() },
     private val clockNanos: () -> Long = System::nanoTime,
     private val webFetchHandlerFactory: (SafeHttpClient) -> ToolHandler = { client ->
@@ -81,7 +94,15 @@ class AgentToolsEngine(
     private val webSearchHandlerFactory: (WebSearchProviderConfig, SafeHttpClient) -> ToolHandler = { cfg, client ->
         WebSearchTool(providerConfig = cfg, httpClient = client, ioDispatcher = ioDispatcher)
     },
+    private val linuxShellProvider: () -> LinuxShellTool? = { null },
+    private val shellErrorLabel: (Int?) -> String = { code -> code?.let { "Exit code $it" } ?: "Timed out" },
 ) {
+
+    data class FollowUpTurnRequest(
+        val results: List<ToolExecutionResult>,
+        val forceFinalSynthesis: Boolean,
+        val legacyFollowUpPrompt: String,
+    )
 
     sealed class LoopOutcome {
         /** All agent tools are disabled; caller must keep exact legacy behavior. */
@@ -104,7 +125,7 @@ class AgentToolsEngine(
 
     fun activeConfig(): AgentToolsConfig = AgentToolsPrefsStore.load(prefsProvider())
 
-    fun isAnyToolEnabled(): Boolean = activeConfig().hasAnyEnabledTool
+    fun isAnyToolEnabled(): Boolean = activeConfig().hasAnyEnabledTool || linuxShellProvider() != null
 
     /**
      * Secret-free fingerprint of active agent tools + currently registered MCP
@@ -112,9 +133,10 @@ class AgentToolsEngine(
      */
     fun promptFingerprint(): String {
         val cfg = activeConfig()
-        if (!cfg.hasAnyEnabledTool) return ""
-        val registeredNames = activeMcpTools(cfg).map { it.namespacedName }
-        return cfg.capabilityFingerprint(registeredNames)
+        val fingerprint = if (cfg.hasAnyEnabledTool) {
+            cfg.capabilityFingerprint(activeMcpTools(cfg).map { it.namespacedName })
+        } else ""
+        return if (linuxShellProvider() != null) "$fingerprint;${LinuxShellTool.NAME}" else fingerprint
     }
 
     /**
@@ -135,19 +157,12 @@ class AgentToolsEngine(
 
     fun composeToolSchemasJson(imageToolEnabled: Boolean): String? {
         val cfg = activeConfig()
-        if (!cfg.hasAnyEnabledTool) {
-            return AgentToolsProtocol.composeToolSchemasJson(
-                imageToolEnabled = imageToolEnabled,
-                webFetchEnabled = false,
-                webSearchEnabled = false,
-                mcpTools = emptyList(),
-            )
-        }
         return AgentToolsProtocol.composeToolSchemasJson(
             imageToolEnabled = imageToolEnabled,
             webFetchEnabled = cfg.webFetchEnabled,
             webSearchEnabled = cfg.webSearchEnabled,
             mcpTools = activeMcpTools(cfg),
+            linuxShellEnabled = linuxShellProvider() != null,
         )
     }
 
@@ -156,13 +171,13 @@ class AgentToolsEngine(
         language: LocaleManager.AppLanguage,
     ): String {
         val cfg = activeConfig()
-        if (!cfg.hasAnyEnabledTool) return baseSystemPrompt
         return AgentToolsProtocol.composeSystemPrompt(
             basePrompt = baseSystemPrompt,
             language = language,
             webFetchEnabled = cfg.webFetchEnabled,
             webSearchEnabled = cfg.webSearchEnabled,
             mcpTools = activeMcpTools(cfg),
+            linuxShellEnabled = linuxShellProvider() != null,
         )
     }
 
@@ -207,6 +222,7 @@ class AgentToolsEngine(
     fun buildOrchestrator(
         config: AgentToolsConfig = activeConfig(),
         consentPrompter: ToolConsentPrompter? = null,
+        linuxShell: LinuxShellTool? = linuxShellProvider(),
     ): ToolOrchestrator {
         val handlers = LinkedHashMap<String, ToolHandler>()
         if (config.webFetchEnabled) {
@@ -224,13 +240,15 @@ class AgentToolsEngine(
             for (registered in mcpClientManager.getRegisteredTools()) {
                 val stored = enabledById[registered.serverId] ?: continue
                 if (registered.descriptor.risk == McpToolClassifier.ToolRisk.READ_ONLY || stored.allowWriteTools) {
-                    handlers[registered.descriptor.namespacedName] = sharedMcpHandler
+                    val name = registered.descriptor.namespacedName
+                    if (name != LinuxShellTool.NAME) handlers[name] = sharedMcpHandler
                 }
             }
         }
+        if (linuxShell != null) handlers[LinuxShellTool.NAME] = linuxShell
         return ToolOrchestrator(
             handlers = handlers,
-            consentPrompter = consentPrompter,
+            consentPrompter = consentPrompter?.let { linuxShell?.consent(it) ?: it },
             config = orchestratorConfig,
             clockNanos = clockNanos,
         )
@@ -255,9 +273,33 @@ class AgentToolsEngine(
         onStatusUpdate: suspend (toolNames: List<String>) -> Unit = {},
         onTraceUpdated: suspend (List<AgentToolsProtocol.AgentToolTraceEntry>) -> Unit = {},
         runFollowUpModelTurn: suspend (followUpPrompt: String) -> String?,
+    ): LoopOutcome = runStructuredToolLoop(
+        rawUserMessage = rawUserMessage,
+        initialModelOutput = initialModelOutput,
+        consentPrompter = consentPrompter,
+        onStatusUpdate = onStatusUpdate,
+        onTraceUpdated = onTraceUpdated,
+        runFollowUpModelTurn = { req -> runFollowUpModelTurn(req.legacyFollowUpPrompt) },
+    )
+
+    /**
+     * Runs the bounded multi-round agent tool loop delivering structured
+     * [ToolExecutionResult] items, [FollowUpTurnRequest.forceFinalSynthesis]
+     * (`tool_choice = "none"`), and a pre-rendered legacy `<tool_response>`
+     * fallback prompt for non-Server-First JNI backends.
+     */
+    suspend fun runStructuredToolLoop(
+        rawUserMessage: String,
+        initialModelOutput: String,
+        consentPrompter: ToolConsentPrompter?,
+        onStatusUpdate: suspend (toolNames: List<String>) -> Unit = {},
+        onTraceUpdated: suspend (List<AgentToolsProtocol.AgentToolTraceEntry>) -> Unit = {},
+        runFollowUpModelTurn: suspend (FollowUpTurnRequest) -> String?,
     ): LoopOutcome {
         val cfg = activeConfig()
-        if (!cfg.hasAnyEnabledTool) {
+        // Bind both policy and handler to the same grant for all rounds of this turn.
+        val linuxShell = linuxShellProvider()
+        if (!cfg.hasAnyEnabledTool && linuxShell == null) {
             return LoopOutcome.PassThrough
         }
 
@@ -270,7 +312,7 @@ class AgentToolsEngine(
 
         val pastedUrls = AgentToolsProtocol.extractUserPastedUrls(rawUserMessage)
         val pastedHosts = ToolOrchestrator.extractHostsFromUrls(pastedUrls)
-        val orchestrator = buildOrchestrator(config = cfg, consentPrompter = consentPrompter)
+        val orchestrator = buildOrchestrator(cfg, consentPrompter, linuxShell)
         val turnState = orchestrator.newTurnState(allowedUserPastedHosts = pastedHosts)
 
         val traces = ArrayList<AgentToolsProtocol.AgentToolTraceEntry>()
@@ -303,6 +345,16 @@ class AgentToolsEngine(
                         AgentToolsProtocol.TraceStatus.DENIED
                     else -> AgentToolsProtocol.TraceStatus.ERROR
                 }
+                // Only the local runner can attest to process completion. Keep stdout and
+                // stderr inside the untrusted envelope, even if they resemble an exit code.
+                val shellStatus = result.shellStatus
+                val errorSummary = if (result.toolName == LinuxShellTool.NAME &&
+                    status == AgentToolsProtocol.TraceStatus.ERROR && shellStatus != null
+                ) {
+                    shellErrorLabel(shellStatus.exitCode)
+                } else {
+                    AgentToolsProtocol.summarizeToolError(result.content, status)
+                }
                 traces.add(
                     AgentToolsProtocol.AgentToolTraceEntry(
                         roundIndex = outcome.roundIndex,
@@ -311,6 +363,7 @@ class AgentToolsEngine(
                         status = status,
                         durationMs = roundDurationMs,
                         citations = result.citations,
+                        errorSummary = errorSummary,
                     )
                 )
             }
@@ -322,7 +375,20 @@ class AgentToolsEngine(
             )
 
             currentCoroutineContext().ensureActive()
-            val nextOutput = runFollowUpModelTurn(followUpPrompt) ?: break
+            val followUpRequest = FollowUpTurnRequest(
+                results = outcome.results,
+                forceFinalSynthesis = outcome.forceFinalSynthesis,
+                legacyFollowUpPrompt = followUpPrompt,
+            )
+            // Pause the tool execution wall-clock timer during on-device LLM
+            // prefill/decode so slow 35B MoE Thinking inference does not burn
+            // the 45s tool budget before Round 2 executes.
+            turnState.pauseWallClock(clockNanos())
+            val nextOutput = try {
+                runFollowUpModelTurn(followUpRequest)
+            } finally {
+                turnState.resumeWallClock(clockNanos())
+            } ?: break
             currentOutput = nextOutput
 
             if (outcome.forceFinalSynthesis) {
@@ -370,6 +436,14 @@ class AgentToolsEngine(
                 risk = McpToolClassifier.ToolRisk.READ_ONLY,
             )
         }
+        if (normalizedName == LinuxShellTool.NAME) {
+            return ToolCallRequest(
+                callId = parsed.callId,
+                toolName = LinuxShellTool.NAME,
+                argumentsJson = parsed.argumentsJson,
+                risk = McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE,
+            )
+        }
         val registeredMcp = mcpClientManager.findTool(normalizedName)
         // Strictly fail-closed: any unknown or non-READ_ONLY MCP tool is MUTATING_OR_SENSITIVE.
         val risk = registeredMcp?.descriptor?.risk ?: McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE
@@ -405,10 +479,21 @@ internal class AgentToolsCoordinator(
     private var activeConsentDialog: AlertDialog? = null
     private val blockedLocalPortsCallback: () -> Set<Int> = ::resolveBlockedLocalPorts
 
+    private val appContext: Context = activity.applicationContext
+
     private val engine: AgentToolsEngine = AgentToolsEngine(
-        prefsProvider = { AgentToolsPrefsStore.prefs(activity.applicationContext) },
+        prefsProvider = { AgentToolsPrefsStore.prefs(appContext) },
         mcpClientManager = AgentToolsRuntime.mcpClientManager,
+        httpClient = SafeHttpClient(
+            vpnActiveProvider = { isAndroidVpnActive(appContext) },
+            systemProxyActiveProvider = { isAndroidSystemProxyActive(appContext) },
+        ),
         blockedLocalPortsProvider = blockedLocalPortsCallback,
+        linuxShellProvider = { LinuxShellTool.active(appContext) },
+        shellErrorLabel = { code ->
+            if (code == null) activity.getString(R.string.linux_shell_agent_timeout)
+            else activity.getString(R.string.linux_shell_exit, code)
+        },
     )
 
     init {
@@ -437,7 +522,21 @@ internal class AgentToolsCoordinator(
         onStatusUpdate: suspend (String) -> Unit,
         onTraceUpdated: suspend (summary: String, details: String) -> Unit,
         runFollowUpModelTurn: suspend (followUpPrompt: String) -> String?,
-    ): AgentToolsEngine.LoopOutcome = engine.runToolLoop(
+    ): AgentToolsEngine.LoopOutcome = runStructuredToolLoop(
+        rawUserMessage = rawUserMessage,
+        initialModelOutput = initialModelOutput,
+        onStatusUpdate = onStatusUpdate,
+        onTraceUpdated = onTraceUpdated,
+        runFollowUpModelTurn = { req -> runFollowUpModelTurn(req.legacyFollowUpPrompt) },
+    )
+
+    suspend fun runStructuredToolLoop(
+        rawUserMessage: String,
+        initialModelOutput: String,
+        onStatusUpdate: suspend (String) -> Unit,
+        onTraceUpdated: suspend (summary: String, details: String) -> Unit,
+        runFollowUpModelTurn: suspend (AgentToolsEngine.FollowUpTurnRequest) -> String?,
+    ): AgentToolsEngine.LoopOutcome = engine.runStructuredToolLoop(
         rawUserMessage = rawUserMessage,
         initialModelOutput = initialModelOutput,
         consentPrompter = ToolConsentPrompter { request, reason ->
@@ -453,10 +552,19 @@ internal class AgentToolsCoordinator(
         },
         onTraceUpdated = { traces ->
             if (traces.isNotEmpty()) {
-                val summary = if (traces.size == 1) {
-                    activity.getString(R.string.agent_tools_chip_single, traces.first().toolName)
-                } else {
-                    activity.getString(R.string.agent_tools_chip_multi, traces.size)
+                val failedCount = traces.count { it.status != AgentToolsProtocol.TraceStatus.SUCCESS }
+                val summary = when {
+                    traces.size == 1 && failedCount == 1 -> {
+                        val first = traces.first()
+                        val reason = first.errorSummary?.takeIf { it.isNotBlank() } ?: first.status.name
+                        activity.getString(R.string.agent_tools_chip_single_failed, first.toolName, reason)
+                    }
+                    traces.size == 1 ->
+                        activity.getString(R.string.agent_tools_chip_single, traces.first().toolName)
+                    failedCount > 0 ->
+                        activity.getString(R.string.agent_tools_chip_multi_with_errors, traces.size, failedCount)
+                    else ->
+                        activity.getString(R.string.agent_tools_chip_multi, traces.size)
                 }
                 val details = AgentToolsProtocol.formatTraceDetails(traces)
                 onTraceUpdated(summary, details)
@@ -508,14 +616,19 @@ internal class AgentToolsCoordinator(
         } else {
             activity.getString(R.string.agent_tools_badge_read_only)
         }
-        val argsPreview = AgentToolsProtocol.safeArgumentsPreview(request.argumentsJson)
-        val message = activity.getString(
-            R.string.agent_tools_consent_message,
-            request.toolName,
-            riskLabel,
-            reason,
-            argsPreview,
-        )
+        val isShell = request.toolName == LinuxShellTool.NAME
+        val message = if (isShell) {
+            val command = LinuxShellTool.command(request.argumentsJson) ?: return@withContext ConsentDecision.DENY
+            activity.getString(R.string.linux_shell_agent_confirm, command)
+        } else {
+            activity.getString(
+                R.string.agent_tools_consent_message,
+                request.toolName,
+                riskLabel,
+                reason,
+                AgentToolsProtocol.safeArgumentsPreview(request.argumentsJson),
+            )
+        }
 
         suspendCancellableCoroutine { cont ->
             var decided = false
@@ -532,7 +645,8 @@ internal class AgentToolsCoordinator(
                     .setTitle(R.string.agent_tools_consent_title)
                     .setMessage(message)
                     .setPositiveButton(R.string.agent_tools_consent_allow) { _, _ ->
-                        finish(ConsentDecision.ALLOW_ONCE)
+                        val canApprove = !isShell || activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        finish(if (canApprove) ConsentDecision.ALLOW_ONCE else ConsentDecision.DENY)
                     }
                     .setNegativeButton(R.string.agent_tools_consent_deny) { _, _ ->
                         finish(ConsentDecision.DENY)
@@ -554,6 +668,9 @@ internal class AgentToolsCoordinator(
                     }
                 }
                 dialog.show()
+                if (isShell) {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).filterTouchesWhenObscured = true
+                }
             } catch (e: RuntimeException) {
                 Log.w(TAG, "Failed to show tool consent dialog; denying fail-closed", e)
                 finish(ConsentDecision.DENY)
@@ -563,5 +680,22 @@ internal class AgentToolsCoordinator(
 
     private companion object {
         private const val TAG = "AgentToolsCoordinator"
+
+        private fun isAndroidVpnActive(context: Context): Boolean = runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }.getOrDefault(false)
+
+        private fun isAndroidSystemProxyActive(context: Context): Boolean = runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val proxy = cm?.defaultProxy
+            if (proxy != null && !proxy.host.isNullOrBlank() && proxy.port > 0) {
+                return@runCatching true
+            }
+            SafeHttpClient.isJvmSystemHttpProxyConfigured()
+        }.getOrDefault(false)
     }
 }

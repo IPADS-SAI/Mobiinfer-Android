@@ -61,7 +61,7 @@ class ImageCompletionRecreationTest {
             fun assertSaved() = onDisk {
                 val saved = ConversationStore.load(app, fixture.a)
                 assertEquals(expected, saved.dropLast(1))
-                assertEquals(fixture.png.absolutePath, (saved.last() as ChatMessage.ImageResult).pngPath)
+                fixture.assertCompletedImage(saved.last(), requestedByModel)
                 assertEquals((1L..saved.size.toLong()).toList(), saved.map { it.id })
             }
             assertSaved()
@@ -71,7 +71,7 @@ class ImageCompletionRecreationTest {
             scenario.onActivity { activity ->
                 val shown = activity.chatMessages()
                 assertEquals(expected, shown.dropLast(1))
-                assertEquals(fixture.png.absolutePath, (shown.last() as ChatMessage.ImageResult).pngPath)
+                fixture.assertCompletedImage(shown.last(), requestedByModel)
                 assertEquals(shown.last().id + 1, activity.field("messageIdCounter"))
             }
         }
@@ -97,7 +97,7 @@ class ImageCompletionRecreationTest {
                 val saved = ConversationStore.load(app, fixture.a)
                 assertEquals(listOf(fixture.firstMessage, text), saved.take(2))
                 assertEquals(listOf(1L, draw.id, draw.id + 1), saved.map { it.id })
-                assertEquals(fixture.png.absolutePath, (saved.last() as ChatMessage.ImageResult).pngPath)
+                fixture.assertCompletedImage(saved.last(), requestedByModel = true)
                 assertEquals(fixture.bMessages, ConversationStore.load(app, fixture.b))
                 assertEquals(previousIndex, indexFile().readText())
             }
@@ -105,6 +105,26 @@ class ImageCompletionRecreationTest {
             await(scenario, "A to reopen with the original text and the completed image") {
                 currentId() == fixture.a && chatMessages().map { it.id } == listOf(1L, draw.id, draw.id + 1)
             }
+        }
+    }
+
+    @Test
+    fun detachedToolResultPrecedesItsPersistedAssistantReply() {
+        val reply = ChatMessage.AiMessage(3L, "Your picture is ready")
+        withRecreatedDraw(requestedByModel = true, beforeAiId = reply.id) { scenario, fixture, draw ->
+            scenario.onActivity { activity ->
+                activity.chatMessages().add(reply)
+                activity.call("persistCurrentConversation")
+            }
+            onDisk { assertEquals(listOf(fixture.firstMessage, reply), ConversationStore.load(app, fixture.a)) }
+            draw.finish()
+            fun verify(rows: List<ChatMessage>) {
+                assertEquals(listOf(1L, draw.id, reply.id), rows.map { it.id })
+                fixture.assertCompletedImage(rows[1], requestedByModel = true)
+                assertEquals(reply, rows.last())
+            }
+            onDisk { verify(ConversationStore.load(app, fixture.a)) }
+            scenario.onActivity { verify(it.chatMessages()) }
         }
     }
 
@@ -136,6 +156,17 @@ class ImageCompletionRecreationTest {
         val png: File,
     ) {
         val firstMessage = ChatMessage.UserMessage(1L, "Image requested in A")
+        val model = ModelInfo.AVAILABLE_MODELS.single { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+
+        fun assertCompletedImage(row: ChatMessage, requestedByModel: Boolean) {
+            val result = row as ChatMessage.ImageResult
+            assertEquals(png.absolutePath, result.pngPath)
+            assertEquals(requestedByModel, result.requestedByModel)
+            assertEquals(0L, result.seedUsed)
+            assertEquals(model.id, result.imageModelId)
+            assertEquals(model.displayName, result.imageModelName)
+        }
+
         val bMessages = listOf(
             ChatMessage.UserMessage(1L, "B question 1"),
             ChatMessage.AiMessage(2L, "B answer 1"),
@@ -157,6 +188,7 @@ class ImageCompletionRecreationTest {
 
     private fun withRecreatedDraw(
         requestedByModel: Boolean = false,
+        beforeAiId: Long? = null,
         failDraw: Boolean = false,
         verify: (ActivityScenario<MainActivity>, Fixture, GatedDraw) -> Unit,
     ) {
@@ -187,7 +219,7 @@ class ImageCompletionRecreationTest {
                 lateinit var draw: GatedDraw
                 scenario.onActivity { activity ->
                     oldActivity = activity
-                    draw = activity.startGatedDraw(fixture, requestedByModel, failDraw, release, finished)
+                    draw = activity.startGatedDraw(fixture, requestedByModel, beforeAiId, failDraw, release, finished)
                 }
                 scenario.recreate()
                 assertTrue(oldActivity.isDestroyed)
@@ -209,17 +241,20 @@ class ImageCompletionRecreationTest {
     private fun MainActivity.startGatedDraw(
         fixture: Fixture,
         requestedByModel: Boolean,
+        beforeAiId: Long?,
         failDraw: Boolean,
         release: CompletableDeferred<Unit>,
         finished: CompletableDeferred<Result<Unit>>,
     ): GatedDraw {
         val coordinator = field("imageToolCoordinatorDelegate").let { (it as Lazy<*>).value as ImageToolCoordinator }
         val work = checkNotNull(coordinator.startImageWork())
-        val model = ModelInfo.AVAILABLE_MODELS.single { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
-        val request = ImageRequest("Test draw", 16, 16, 1, 1f, "", 42L, model)
-        val id = coordinator.addImageResultPlaceholder(
-            request.prompt, requestedByModel, imageModelName = model.displayName,
-        )
+        val request = ImageRequest("Test draw", 16, 16, 1, 1f, "", 42L, fixture.model)
+        val id = coordinator.addImageResultPlaceholder(request, requestedByModel, beforeId = beforeAiId)
+        val pending = chatMessages().single { it.id == id } as ChatMessage.ImageResult
+        assertTrue(pending.isGenerating)
+        assertEquals(requestedByModel, pending.requestedByModel)
+        assertEquals(fixture.model.id, pending.imageModelId)
+        assertEquals(fixture.model.displayName, pending.imageModelName)
 
         // Leave the actual Activity's image job alive across recreation,
         // substituting a test PNG only for the native draw.
@@ -230,7 +265,8 @@ class ImageCompletionRecreationTest {
                     coordinator.failImageResult(work, id, "Synthetic draw failure")
                 } else {
                     coordinator.finishImageResult(
-                        work, id, fixture.png.absolutePath, request, request.seed, 150L, requestedByModel,
+                        work, id, fixture.png.absolutePath, request, seed = 0L, elapsedMs = 150L,
+                        requestedByModel = requestedByModel, beforeAiId = beforeAiId,
                     )
                 }
                 Unit

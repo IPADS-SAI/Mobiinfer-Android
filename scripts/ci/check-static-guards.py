@@ -37,6 +37,13 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
      forwards `KLEIDIAI_SRC` for offline builds
    - Mutable static and Gradle SSOT hygiene (G10): reject new mutable static
      containers/static `getenv()` state and require one Android NDK/CMake/tool-root source
+   - RAM tier SSOT (`check_no_duplicate_ram_thresholds`): keep the 5-band physical RAM
+     threshold constants synchronized across `common/ram_tier.h` and `RamTier.kt`, and
+     forbid duplicate RAM tier constants or hardcoded physical RAM tier comparisons in
+     production code
+   - Declarative model capability boundary (`check_no_new_model_id_prefix_branching`):
+     zero-tolerance ban on model-ID prefix/substring branching in `capability/` and
+     `RuntimeModelCompatibility.kt`
 
    - JNI UTF-8 / array safety (G3): forbid raw `NewStringUTF(` and bare
      `Get*ArrayElements(` outside `jni_guard.h` in `Android-App/.../app/src/main/cpp/`
@@ -72,6 +79,11 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
    - No new Kotlin `catch (...: Exception|Throwable)` inside suspend/coroutine blocks
      without rethrowing `CancellationException`, and no new unowned `CoroutineScope(`
      in Activity/Service classes
+   - No new duplicate physical RAM tier thresholds/comparisons outside `common/ram_tier.h`
+     and `RamTier.kt` (unless explicitly justified with `// ci-allow-ram-threshold`)
+   - No new model-ID string prefix/substring branching in Android Java/Kotlin or C++
+     runtime paths (`Android-App/.../app/src/main/{java,cpp}/`), enforcing declarative
+     `ModelCapabilitySpec` instead of ad-hoc string matching
 """
 from __future__ import annotations
 
@@ -462,6 +474,217 @@ SCHED_RESERVE_EXEMPT_FILES = {
     "ggml/src/ggml-backend.cpp",
 }
 
+RAM_TIER_CPP_SSOT = "common/ram_tier.h"
+RAM_TIER_KT_SSOT = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/RamTier.kt"
+RAM_TIER_SSOT_FILES = frozenset({
+    RAM_TIER_CPP_SSOT,
+    RAM_TIER_KT_SSOT,
+})
+ALLOW_RAM_THRESHOLD_COMMENT_RE = re.compile(r"//[^\n]*\bci-allow-ram-threshold\b")
+_RAM_FAST_SUBSTRINGS = (
+    "kram",
+    "ramtier",
+    "ram_",
+    "_ram",
+    "totalram",
+    "physram",
+    "physicalram",
+    "deviceram",
+    "systemram",
+    "hostram",
+    "rambytes",
+    "ramgb",
+    "ramgib",
+    "rammb",
+    "rammib",
+    "ramthreshold",
+    "ramcutoff",
+    "ram6g",
+    "ram8g",
+    "ram12g",
+    "ram16g",
+    "ram24g",
+    "totalmem",
+    "total_mem",
+    "physmem",
+    "phys_mem",
+    "000000000",
+    "500000000",
+    "000_000_000",
+    "500_000_000",
+    "6.5",
+    "9.5",
+    "13.0",
+    "18.5",
+    "0e9",
+    "1e9",
+    "3e9",
+    "4e9",
+    "5e9",
+    "7e9",
+    "0e+9",
+    "1e+9",
+    "3e+9",
+    "4e+9",
+    "5e+9",
+    "7e+9",
+    " ram",
+    "(ram",
+    "\tram",
+    "\nram",
+    ",ram",
+    "!ram",
+    "=ram",
+    "<ram",
+    ">ram",
+    ".ram",
+)
+
+
+def _may_contain_ram_threshold(text: str) -> bool:
+    """Fast C-level substring superset filter before regex/comment-stripping."""
+    lower = text.lower()
+    if lower.startswith("ram"):
+        return True
+    return any(tok in lower for tok in _RAM_FAST_SUBSTRINGS)
+_RAM_NUM_SFX = r"(?:ULL|UL|LL|L|u|f|d)?"
+RAM_TIER_CONST_DEF_RE = re.compile(
+    r"(?:\b(?:constexpr|const|val)\b[^\n=;]{0,40}|#\s*define\s+)"
+    r"\b(?:"
+    r"kRamTier[A-Za-z0-9_]*"
+    r"|k(?:Total|Phys)?Ram(?:\d+G[A-Za-z0-9_]*|Threshold[A-Za-z0-9_]*|Cutoff[A-Za-z0-9_]*)"
+    r"|(?:TOTAL_|PHYS_)?RAM_TIER_[A-Za-z0-9_]*"
+    r"|(?:TOTAL_|PHYS_)?RAM_(?:\d+G[A-Za-z0-9_]*|LE_6G[A-Za-z0-9_]*|SIX_GB|EIGHT_GB|TWELVE_GB|SIXTEEN_GB|TWENTY_FOUR_GB|THRESHOLD[A-Za-z0-9_]*|CUTOFF[A-Za-z0-9_]*)"
+    r")\b"
+    r"(?:\s*(?::[^=]+)?=\s*|\s+)"
+    r"(?!\s*(?:(?:mobiinfer::)?(?:RamTier|kRamTier)|IMAGEGEN_RAM_TIER)\b)",
+    re.I,
+)
+RAM_TIER_BYTE_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_.xX])"
+    r"(?:(?:7|11|14|20)_?000_?000_?000"
+    r"|(?:6_?500|9_?500|13_?000|18_?500)_?000_?000"
+    r"|(?:6\.5|9\.5|13(?:\.0)?|18\.5|7(?:\.0)?|11(?:\.0)?|14(?:\.0)?|20(?:\.0)?)[eE][+]?9)"
+    rf"{_RAM_NUM_SFX}(?![A-Za-z0-9_])"
+)
+RAM_TIER_GIB_EXPR_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])"
+    rf"(?:6\.5|9\.5|13\.0|18\.5)\s*{_RAM_NUM_SFX}\s*\*\s*"
+    rf"(?:\(\s*)?(?:1024(?:\.0)?{_RAM_NUM_SFX}(?:\s*\*\s*1024(?:\.0)?{_RAM_NUM_SFX}){{1,2}}"
+    rf"|k?GiB|GIB|1_?073_?741_?824{_RAM_NUM_SFX}|1_?000_?000_?000{_RAM_NUM_SFX}|1e9"
+    rf"|1{_RAM_NUM_SFX}\s*(?:<<|\bshl\b)\s*30)\b",
+    re.I,
+)
+_RAM_GB_VAR = (
+    r"(?:(?:total|phys|physical|device|system|host)_?)?ram_?(?:gb|gib)"
+    r"|(?:total|phys|physical|device|system|host)Ram(?:Gb|Gib)"
+    r"|totalMem(?:Gb|Gib)"
+)
+_RAM_MB_VAR = (
+    r"(?:(?:total|phys|physical|device|system|host)_?)?ram_?(?:mb|mib)"
+    r"|(?:total|phys|physical|device|system|host)Ram(?:Mb|Mib)"
+    r"|totalMem(?:Mb|Mib)"
+)
+_RAM_BYTES_VAR = (
+    r"(?:(?:total|phys|physical|device|system|host)_?)?ram(?:_?bytes)?"
+    r"|(?:total|phys|physical|device|system|host)Ram(?:Bytes)?"
+    r"|total_?mem(?:_?bytes)?|totalMem(?:Bytes)?|phys_?mem(?:_?bytes)?|physMem(?:Bytes)?"
+)
+_RAM_CMP_OP = r"(?:>=|<=|>|<)"
+_RAM_NUM_GE2 = rf"(?:[2-9]\d*(?:\.\d+)?|\d{{2,}}(?:\.\d+)?){_RAM_NUM_SFX}"
+_RAM_NUM_MB = rf"(?:[1-9]\d{{3,}}|[1-9]\d?(?:_\d{{3}})+){_RAM_NUM_SFX}"
+_RAM_BYTES_SCALE_EXPR = (
+    rf"(?:\(\s*)?(?:[1-9]\d*(?:\.\d+)?{_RAM_NUM_SFX})\s*"
+    rf"(?:\*\s*(?:\(\s*)?(?:1024(?:\.0)?{_RAM_NUM_SFX}|1_?000{_RAM_NUM_SFX}|k?GiB|GIB|k?MiB|MIB"
+    rf"|1_?073_?741_?824{_RAM_NUM_SFX}|1_?000_?000_?000{_RAM_NUM_SFX}|1e9"
+    rf"|1{_RAM_NUM_SFX}\s*(?:<<|\bshl\b)\s*(?:20|30))"
+    r"|(?:<<|\bshl\b)\s*(?:20|30))\b"
+    rf"|(?:[1-9]\d{{9,}}|[1-9]\d?(?:_\d{{3}}){{3,}}){_RAM_NUM_SFX}\b"
+    r"|(?:[1-9]\d*(?:\.\d+)?)[eE][+]?(?:9|10)\b"
+)
+RAM_GB_CMP_RE = re.compile(
+    rf"(?:\b(?:{_RAM_GB_VAR})\b\s*{_RAM_CMP_OP}\s*{_RAM_NUM_GE2}\b"
+    rf"|\b{_RAM_NUM_GE2}\b\s*{_RAM_CMP_OP}\s*\b(?:{_RAM_GB_VAR})\b)",
+    re.I,
+)
+RAM_MB_CMP_RE = re.compile(
+    rf"(?:\b(?:{_RAM_MB_VAR})\b\s*{_RAM_CMP_OP}\s*(?:{_RAM_NUM_MB}|[2-9]\d?{_RAM_NUM_SFX}\s*\*\s*1024{_RAM_NUM_SFX})\b"
+    rf"|\b(?:{_RAM_NUM_MB})\b\s*{_RAM_CMP_OP}\s*\b(?:{_RAM_MB_VAR})\b)",
+    re.I,
+)
+RAM_BYTES_CMP_RE = re.compile(
+    rf"(?:\b(?:{_RAM_BYTES_VAR})\b\s*{_RAM_CMP_OP}\s*(?:{_RAM_BYTES_SCALE_EXPR})"
+    rf"|(?:{_RAM_BYTES_SCALE_EXPR})\s*{_RAM_CMP_OP}\s*\b(?:{_RAM_BYTES_VAR})\b)",
+    re.I,
+)
+RAM_DIV_CMP_RE = re.compile(
+    rf"\b(?:{_RAM_BYTES_VAR})\b\s*/\s*(?:\(\s*)?"
+    rf"(?:1024(?:\.0)?{_RAM_NUM_SFX}(?:\s*\*\s*1024(?:\.0)?{_RAM_NUM_SFX}){{1,2}}"
+    rf"|k?GiB|GIB|1_?073_?741_?824{_RAM_NUM_SFX}|1_?000_?000_?000{_RAM_NUM_SFX}|1e9)\s*\)?\s*"
+    rf"{_RAM_CMP_OP}\s*{_RAM_NUM_GE2}\b",
+    re.I,
+)
+
+CAPABILITY_PACKAGE_PREFIX = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/capability/"
+RUNTIME_MODEL_COMPAT_REL = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/RuntimeModelCompatibility.kt"
+MODEL_INFO_REL = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ModelInfo.kt"
+ALLOW_MODEL_ID_COMMENT_RE = re.compile(r"//[^\n]*\bci-allow-model-id\b")
+
+_MODEL_FAMILY_LIT = (
+    r"qwen|moss|minicpm|krea|deepseek|voxcpm|wan|sd-|stable-diffusion|sage-|z-image|flux|llama-|gemma|mistral|phi-"
+)
+_KT_STR_TRANSFORM_CHAIN = (
+    r"(?:\s*\??\.\s*(?:trim|lowercase|uppercase|toLowerCase|toUpperCase)\s*\([^()]*\))*"
+)
+_KT_EXPLICIT_MODEL_ID_RECV = (
+    r"(?:"
+    r"\b(?:model_?id|modelId|[A-Za-z_][A-Za-z0-9_]*ModelId)\b"
+    r"|\b(?:model|info|entry|variant|selected|candidate|target|resolved|active|downloaded|spec)\s*\??\.\s*id\b"
+    r")"
+)
+_KT_STRICT_ID_RECV = rf"(?:{_KT_EXPLICIT_MODEL_ID_RECV}|\bid\b)"
+_KT_STRING_MATCH_METHODS = r"(?:startsWith|contains|endsWith|matches|regionMatches)"
+
+KT_MODEL_ID_PREFIX_METHOD_RE = re.compile(
+    rf"{_KT_EXPLICIT_MODEL_ID_RECV}{_KT_STR_TRANSFORM_CHAIN}\s*\??\.\s*{_KT_STRING_MATCH_METHODS}\s*\("
+)
+KT_STRICT_ID_PREFIX_METHOD_RE = re.compile(
+    rf"{_KT_STRICT_ID_RECV}{_KT_STR_TRANSFORM_CHAIN}\s*\??\.\s*{_KT_STRING_MATCH_METHODS}\s*\("
+)
+KT_STRICT_ID_LITERAL_EQ_RE = re.compile(
+    rf"{_KT_STRICT_ID_RECV}{_KT_STR_TRANSFORM_CHAIN}\s*(?:\??\.\s*equals\s*\(\s*\"|(?:==|!=)\s*\")"
+)
+KT_MODEL_ID_FAMILY_EQ_RE = re.compile(
+    rf"{_KT_STRICT_ID_RECV}{_KT_STR_TRANSFORM_CHAIN}\s*(?:\??\.\s*equals\s*\(\s*\"|(?:==|!=)\s*\")[^\"\n]*(?:{_MODEL_FAMILY_LIT})",
+    re.I,
+)
+_NON_MODEL_ID_ARCH_RECV_RE = re.compile(
+    r"(?:^|\.)(?:arch|architecture|architectureFamily|ggufArch|modelArch|generalArch|quant|quantization)$",
+    re.I,
+)
+KT_FAMILY_LITERAL_MATCH_RE = re.compile(
+    rf"(?P<recv>[A-Za-z_][A-Za-z0-9_.]*){_KT_STR_TRANSFORM_CHAIN}\s*\??\.\s*"
+    rf"(?:{_KT_STRING_MATCH_METHODS}|equals)\s*\(\s*\"[^\"]*(?:{_MODEL_FAMILY_LIT})",
+    re.I,
+)
+
+_CPP_MODEL_ID_IDENT = r"\b(?:model_?id|modelId|j_model_id|model_key|model_slug)\b"
+CPP_MODEL_ID_CSTR_FN_RE = re.compile(
+    rf"\b(?:std::)?(?:strn?cmp|strn?casecmp|strstr|strcasestr)\s*\([^;\n]*{_CPP_MODEL_ID_IDENT}"
+)
+CPP_MODEL_ID_STDSTR_FN_RE = re.compile(
+    rf"(?:{_CPP_MODEL_ID_IDENT}|std::string(?:_view)?\s*\(\s*{_CPP_MODEL_ID_IDENT}\s*\))"
+    r"\s*(?:\.|->)\s*(?:starts_with|rfind|find|compare)\s*\("
+)
+CPP_FAMILY_CSTR_FN_RE = re.compile(
+    rf"\b(?:std::)?(?:strn?cmp|strn?casecmp|strstr|strcasestr)\s*\((?P<args>[^;\n]*\"[^\"]*(?:{_MODEL_FAMILY_LIT})[^\"]*\")",
+    re.I,
+)
+_CPP_ARCH_ARG_RE = re.compile(
+    r"\b(?:arch|architecture|gguf_arch|model_arch|general_arch|path|file_?name|dir_?name)\b",
+    re.I,
+)
+
 C_STRING_LIT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
 
@@ -626,6 +849,71 @@ def check_manifest_fgs_exported(repo_root: Path) -> List[Violation]:
                     f"foreground service `{svc_name}` must declare android:exported=\"false\" (found {exported!r})",
                 )
             )
+    return violations
+
+
+def check_probe_process_guards(repo_root: Path) -> List[Violation]:
+    """Keep the Tier 1 service isolated and keep probe callbacks out of app setup."""
+    manifest_rel = "Android-App/MobiInfer-Android/app/src/main/AndroidManifest.xml"
+    app_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/MiniCPMApplication.kt"
+    manifest = repo_root / manifest_rel
+    app = repo_root / app_rel
+    violations: List[Violation] = []
+    if not manifest.is_file():
+        violations.append(Violation("probe_process_guards", manifest_rel, "file not found"))
+    else:
+        try:
+            services = ET.parse(manifest).getroot().findall(".//service")
+            expected_services = {
+                ".CapabilityProbeHexagonService": ":probe_htp",
+                ".CapabilityProbeVulkanService": ":probe_vk",
+            }
+            for service_name, process_name in expected_services.items():
+                probe = next(
+                    (item for item in services if item.attrib.get(f"{ANDROID_NS}name") == service_name),
+                    None,
+                )
+                if probe is None:
+                    violations.append(Violation(
+                        "probe_process_guards", manifest_rel,
+                        f"missing isolated capability service {service_name}",
+                    ))
+                    continue
+                expected = {
+                    f"{ANDROID_NS}process": process_name,
+                    f"{ANDROID_NS}exported": "false",
+                }
+                for key, value in expected.items():
+                    if probe.attrib.get(key) != value:
+                        violations.append(Violation(
+                            "probe_process_guards", manifest_rel,
+                            f"{service_name} must declare {key}={value!r}",
+                        ))
+        except ET.ParseError as exc:
+            violations.append(Violation("probe_process_guards", manifest_rel, f"invalid XML: {exc}"))
+    if not app.is_file():
+        violations.append(Violation("probe_process_guards", app_rel, "file not found"))
+    else:
+        text = app.read_text(encoding="utf-8", errors="replace")
+        if not re.search(
+                r"override\s+fun\s+onCreate\(\)\s*\{\s*"
+                r"super\.onCreate\(\)\s*"
+                r"probeProcess\s*=\s*isProbeProcess\(\)\s*"
+                r"if\s*\(probeProcess\)\s*return",
+                text,
+                re.S,
+        ):
+            violations.append(Violation(
+                "probe_process_guards", app_rel,
+                "onCreate must call super then return before main-process initialization in :probe",
+            ))
+        for method in ("onTrimMemory", "onLowMemory"):
+            match = re.search(rf"override\s+fun\s+{method}\b.*?\{{(.*?)\n\s*\}}", text, re.S)
+            if not match or not re.search(r"if\s*\(probeProcess\)\s*return", match.group(1)):
+                violations.append(Violation(
+                    "probe_process_guards", app_rel,
+                    f"{method} must return immediately in :probe",
+                ))
     return violations
 
 
@@ -2472,10 +2760,413 @@ def check_no_raw_newstringutf(repo_root: Path) -> List[Violation]:
     return violations
 
 
+def check_no_hexagon_arch_upward_clamp(repo_root: Path) -> List[Violation]:
+    """Reject legacy mappings and upward fallback while allowing valid v73 devices."""
+    violations: List[Violation] = []
+    upward_value = r"(?:HexagonHtpArch::V73|HexagonArch\.V73|V73|73)\b"
+    legacy = r"\bSM(?:8350|8450|8475)\b"
+    legacy_map = re.compile(
+        rf"(?:{legacy}[^;\n{{}}]{{0,100}}{upward_value}|"
+        rf"{upward_value}[^;\n{{}}]{{0,100}}{legacy})", re.I,
+    )
+    legacy_return = re.compile(
+        rf"{legacy}[^;{{}}]{{0,180}}\{{?\s*return\s+{upward_value}", re.I,
+    )
+    low_arch = re.compile(r"\b(?:arch|opt_arch|raw_arch|hexagon_arch)\s*<=?\s*(?:73|V73)\b", re.I)
+    promoted = re.compile(rf"(?:\breturn\b|(?<![=<>!])=|\?|(?<!:):)\s*{upward_value}", re.I)
+    failed_probe = re.compile(
+        r"\b(?:query|detect|probe|fallback|unknown|failed|failure|htpdrv_get_arch)\b|"
+        r"\b(?:err|rc)\s*!=\s*0\b", re.I,
+    )
+
+    for directory, subdirs, filenames in os.walk(repo_root):
+        # Build directories can contain entire exports of unpatched third-party code.
+        subdirs[:] = sorted(d for d in subdirs if d not in {
+            ".git", ".gradle", ".cxx", "build", "third_party", "test", "tests",
+        })
+        for name in sorted(filenames):
+            path = Path(directory) / name
+            rel = path.relative_to(repo_root).as_posix()
+            is_patch = rel.startswith("patches/sdcpp/") and path.suffix == ".patch"
+            if not (is_cpp_file(name) or path.suffix == ".kt" or is_patch):
+                continue
+            if path.is_symlink() or is_test_path(rel):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if "73" not in text:
+                continue
+            added = set()
+            if is_patch:
+                # Keep context to recognise the enclosing condition, but only
+                # report newly introduced code, never deleted or context lines.
+                patch = text.splitlines()
+                added = {i for i, line in enumerate(patch) if line.startswith("+") and not line.startswith("+++")}
+                text = "\n".join(line[1:] if line.startswith((" ", "+")) else "" for line in patch)
+            lines = strip_c_like_comments_full(text).splitlines()
+            for index, raw in enumerate(lines):
+                if "73" not in raw or (is_patch and index not in added):
+                    continue
+                window = "\n".join(lines[max(0, index - 4):index + 1])
+                code = strip_string_literals(raw)
+                reason = None
+                if legacy_map.search(raw) or (promoted.search(code) and legacy_return.search(window)):
+                    reason = "SM8350/SM8450/SM8475 must never map to v73"
+                elif promoted.search(code):
+                    # A preceding low-arch branch can already have returned
+                    # before a valid v73 equality check in the next branch.
+                    before = strip_string_literals("\n".join(lines[max(0, index - 4):index]))
+                    previous = re.split(r"\}|\breturn\b[^;]*;|\belse\b", before)[-1] + "\n" + code
+                    if low_arch.search(previous):
+                        reason = "an architecture below v73 must not be promoted to v73"
+                    elif failed_probe.search(code) or (
+                        re.search(r"\b(?:opt_arch|raw_arch|hexagon_arch)\s*=", code)
+                        and failed_probe.search(previous)
+                    ):
+                        reason = "probe/query failure must not fall back upward to v73"
+                if reason:
+                    violations.append(Violation("no_hexagon_arch_upward_clamp", f"{rel}:{index + 1}", reason))
+    return violations
+
+
+def _match_duplicate_ram_threshold(code: str) -> Optional[str]:
+    """Return a diagnostic message if `code` duplicates a physical RAM tier threshold."""
+    if not code.strip() or not _may_contain_ram_threshold(code):
+        return None
+    if RAM_TIER_CONST_DEF_RE.search(code):
+        return (
+            "duplicate RAM tier threshold constant outside `common/ram_tier.h` / `RamTier.kt` "
+            "(reuse `mobiinfer::RamTier` / `RamTier.fromBytes`)"
+        )
+    if RAM_TIER_BYTE_LITERAL_RE.search(code) or RAM_TIER_GIB_EXPR_RE.search(code):
+        return (
+            "hardcoded 5-band physical RAM cutoff literal outside `common/ram_tier.h` / `RamTier.kt` "
+            "(reuse `mobiinfer::RamTier` / `RamTier.fromBytes`)"
+        )
+    if (
+        RAM_GB_CMP_RE.search(code)
+        or RAM_MB_CMP_RE.search(code)
+        or RAM_BYTES_CMP_RE.search(code)
+        or RAM_DIV_CMP_RE.search(code)
+    ):
+        return (
+            "hardcoded physical RAM tier comparison outside `common/ram_tier.h` / `RamTier.kt` "
+            "(delegate to `mobiinfer::ram_tier_from_bytes` / `RamTier.fromBytes` or add `// ci-allow-ram-threshold`)"
+        )
+    return None
+
+
+def check_no_duplicate_ram_thresholds(repo_root: Path) -> List[Violation]:
+    """Keep 5-band physical RAM tier thresholds in one SSOT (`common/ram_tier.h` & `RamTier.kt`)."""
+    violations: List[Violation] = []
+
+    cpp_ssot = repo_root / RAM_TIER_CPP_SSOT
+    kt_ssot = repo_root / RAM_TIER_KT_SSOT
+    if not cpp_ssot.is_file():
+        violations.append(
+            Violation("no_duplicate_ram_thresholds", RAM_TIER_CPP_SSOT, "RAM tier SSOT file not found")
+        )
+    if not kt_ssot.is_file():
+        violations.append(
+            Violation("no_duplicate_ram_thresholds", RAM_TIER_KT_SSOT, "RAM tier SSOT file not found")
+        )
+    if cpp_ssot.is_file() and kt_ssot.is_file():
+        cpp_text = strip_c_like_comments_full(cpp_ssot.read_text(encoding="utf-8", errors="replace"))
+        kt_text = _strip_kotlin_comments_and_strings(kt_ssot.read_text(encoding="utf-8", errors="replace"))
+        for cpp_name, kt_name in (
+            ("kRamTier6GbBytes", "SIX_GB"),
+            ("kRamTier12GbBytes", "TWELVE_GB"),
+            ("kRamTier16GbBytes", "SIXTEEN_GB"),
+            ("kRamTier24GbBytes", "TWENTY_FOUR_GB"),
+        ):
+            m_cpp = re.search(rf"\b{cpp_name}\s*=\s*([0-9_]+)", cpp_text)
+            m_kt = re.search(rf"\b{kt_name}\s*=\s*([0-9_]+)", kt_text)
+            if not m_cpp:
+                violations.append(
+                    Violation(
+                        "no_duplicate_ram_thresholds",
+                        RAM_TIER_CPP_SSOT,
+                        f"missing SSOT threshold constant `{cpp_name}`",
+                    )
+                )
+            if not m_kt:
+                violations.append(
+                    Violation(
+                        "no_duplicate_ram_thresholds",
+                        RAM_TIER_KT_SSOT,
+                        f"missing SSOT threshold constant `{kt_name}`",
+                    )
+                )
+            if m_cpp and m_kt:
+                v_cpp = int(m_cpp.group(1).replace("_", ""))
+                v_kt = int(m_kt.group(1).replace("_", ""))
+                if v_cpp != v_kt:
+                    violations.append(
+                        Violation(
+                            "no_duplicate_ram_thresholds",
+                            RAM_TIER_KT_SSOT,
+                            f"RAM tier SSOT mismatch: {RAM_TIER_CPP_SSOT}:{cpp_name}={v_cpp} vs "
+                            f"{RAM_TIER_KT_SSOT}:{kt_name}={v_kt}",
+                        )
+                    )
+
+    skip_dirs = {
+        ".git", ".gradle", ".cxx", "build", "third_party", "vendor",
+        "test", "tests", "androidTest", "models", "docs", "scripts", "exps",
+    }
+    for directory, subdirs, filenames in os.walk(repo_root):
+        subdirs[:] = sorted(d for d in subdirs if d not in skip_dirs)
+        for name in sorted(filenames):
+            path = Path(directory) / name
+            rel = path.relative_to(repo_root).as_posix()
+            is_patch = rel.startswith("patches/sdcpp/") and path.suffix == ".patch"
+            is_kt = path.suffix == ".kt"
+            is_java = path.suffix == ".java"
+            if not (is_cpp_file(name) or is_kt or is_java or is_patch):
+                continue
+            if path.is_symlink() or is_test_path(rel) or name.endswith(("Test.kt", "Test.java")):
+                continue
+            if rel in RAM_TIER_SSOT_FILES:
+                continue
+
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            if not _may_contain_ram_threshold(raw_text):
+                continue
+
+            raw_lines = raw_text.splitlines()
+            added_indices: Optional[set[int]] = None
+            if is_patch:
+                added_indices = {
+                    i for i, ln in enumerate(raw_lines) if ln.startswith("+") and not ln.startswith("+++")
+                }
+                recon = "\n".join(ln[1:] if ln.startswith((" ", "+")) else "" for ln in raw_lines)
+                clean_lines = strip_c_like_comments_full(recon).splitlines()
+            elif is_kt:
+                clean_lines = _strip_kotlin_comments_and_strings(raw_text).splitlines()
+            else:
+                clean_lines = strip_c_like_comments_full(raw_text).splitlines()
+
+            for idx, clean in enumerate(clean_lines):
+                if added_indices is not None and idx not in added_indices:
+                    continue
+                code = clean if is_kt else strip_string_literals(clean)
+                reason = _match_duplicate_ram_threshold(code)
+                if not reason:
+                    continue
+                raw_line = raw_lines[idx] if idx < len(raw_lines) else clean
+                if is_patch and raw_line.startswith("+"):
+                    raw_line = raw_line[1:]
+                if _has_line_or_prev_comment(raw_line, raw_lines, idx + 1, ALLOW_RAM_THRESHOLD_COMMENT_RE):
+                    continue
+                violations.append(Violation("no_duplicate_ram_thresholds", f"{rel}:{idx + 1}", reason))
+
+    return violations
+
+
+def _match_kotlin_model_id_prefix_branching(code: str, *, strict_scope: bool, include_bare_id: bool) -> Optional[str]:
+    """Return diagnostic message if a comment-stripped Kotlin/Java line branches on model ID strings."""
+    if not code.strip():
+        return None
+    if strict_scope or include_bare_id:
+        if KT_STRICT_ID_PREFIX_METHOD_RE.search(code):
+            return (
+                "hardcoded model-ID prefix/substring branching forbidden "
+                "(declare requirements in ModelCapabilitySpec instead)"
+            )
+    elif KT_MODEL_ID_PREFIX_METHOD_RE.search(code):
+        return (
+            "hardcoded model-ID prefix/substring branching forbidden "
+            "(declare requirements in ModelCapabilitySpec instead)"
+        )
+
+    if strict_scope and KT_STRICT_ID_LITERAL_EQ_RE.search(code):
+        return (
+            "hardcoded model-ID string literal comparison forbidden in capability/compatibility modules "
+            "(declare requirements in ModelCapabilitySpec instead)"
+        )
+    if KT_MODEL_ID_FAMILY_EQ_RE.search(code):
+        return (
+            "hardcoded model-ID family string comparison forbidden "
+            "(declare requirements in ModelCapabilitySpec instead)"
+        )
+
+    for m in KT_FAMILY_LITERAL_MATCH_RE.finditer(code):
+        recv = m.group("recv")
+        if not strict_scope and _NON_MODEL_ID_ARCH_RECV_RE.search(recv):
+            continue
+        return (
+            "hardcoded model-family string prefix/substring branching forbidden "
+            "(declare requirements in ModelCapabilitySpec instead)"
+        )
+    return None
+
+
+def _match_cpp_model_id_prefix_branching(code: str) -> Optional[str]:
+    """Return diagnostic message if a comment-stripped C/C++ line branches on model ID strings."""
+    if not code.strip():
+        return None
+    if CPP_MODEL_ID_CSTR_FN_RE.search(code) or CPP_MODEL_ID_STDSTR_FN_RE.search(code):
+        return (
+            "hardcoded C/C++ model-ID prefix/substring branching forbidden "
+            "(route capability checks through declarative ModelCapabilitySpec / C ABI profile)"
+        )
+    for m in CPP_FAMILY_CSTR_FN_RE.finditer(code):
+        if _CPP_ARCH_ARG_RE.search(m.group("args")):
+            continue
+        return (
+            "hardcoded C/C++ model-family string matching forbidden "
+            "(route capability checks through declarative ModelCapabilitySpec / C ABI profile)"
+        )
+    return None
+
+
+def _check_diff_model_id_prefix_branching(
+    repo_root: Path,
+    added_lines: Sequence[DiffLine],
+    cache: Dict[str, List[str]],
+    stripped_cache: Dict[str, List[str]],
+    *,
+    skip_strict_files: bool = False,
+) -> List[Violation]:
+    """Diff-ratchet guard blocking new model-ID prefix/substring branching in Android Java/C++."""
+    violations: List[Violation] = []
+    kotlin_app_prefix = "Android-App/MobiInfer-Android/app/src/main/java/"
+    android_cpp_prefix = "Android-App/MobiInfer-Android/app/src/main/cpp/"
+    kotlin_preserve_cache: Dict[str, List[str]] = {}
+
+    for dl in added_lines:
+        path = dl.path.replace("\\", "/")
+        loc = f"{path}:{dl.line_no}"
+        name = Path(path).name
+        if is_test_path(path) or name.endswith(("Test.kt", "Test.java")):
+            continue
+
+        is_strict = path.startswith(CAPABILITY_PACKAGE_PREFIX) or path == RUNTIME_MODEL_COMPAT_REL
+        if skip_strict_files and is_strict:
+            continue
+
+        if path.startswith(kotlin_app_prefix) and path.endswith((".kt", ".java")):
+            flines = _load_file_lines(repo_root, path, cache)
+            if path not in kotlin_preserve_cache:
+                if flines:
+                    kotlin_preserve_cache[path] = _strip_kotlin_comments_preserving_strings(
+                        "\n".join(flines)
+                    ).split("\n")
+                else:
+                    kotlin_preserve_cache[path] = []
+            cleaned_lines = kotlin_preserve_cache[path]
+            if 1 <= dl.line_no <= len(cleaned_lines):
+                code = cleaned_lines[dl.line_no - 1]
+            else:
+                code = _strip_kotlin_comments_preserving_strings(dl.text)
+
+            reason = _match_kotlin_model_id_prefix_branching(
+                code,
+                strict_scope=is_strict,
+                include_bare_id=(is_strict or path == MODEL_INFO_REL),
+            )
+            if reason and (
+                is_strict
+                or not _has_line_or_prev_comment(dl.text, flines, dl.line_no, ALLOW_MODEL_ID_COMMENT_RE)
+            ):
+                violations.append(Violation("diff_no_new_model_id_prefix_branching", loc, reason))
+            continue
+
+        if path.startswith(android_cpp_prefix) and is_cpp_file(path):
+            flines = _load_file_lines(repo_root, path, cache)
+            stripped_flines = _load_stripped_file_lines(flines, path, stripped_cache)
+            if 1 <= dl.line_no <= len(stripped_flines):
+                code = stripped_flines[dl.line_no - 1]
+            else:
+                code = strip_line_comments(dl.text)
+
+            reason = _match_cpp_model_id_prefix_branching(code)
+            if reason and not _has_line_or_prev_comment(
+                dl.text, flines, dl.line_no, ALLOW_MODEL_ID_COMMENT_RE
+            ):
+                violations.append(Violation("diff_no_new_model_id_prefix_branching", loc, reason))
+
+    return violations
+
+
+def check_no_new_model_id_prefix_branching(
+    repo_root: Path,
+    base_ref: Optional[str] = None,
+    *,
+    added_lines: Optional[Sequence[DiffLine]] = None,
+    file_cache: Optional[Dict[str, List[str]]] = None,
+) -> List[Violation]:
+    """Enforce zero model-ID prefix branching in capability/ & RuntimeModelCompatibility.kt,
+    and (when `base_ref` or `added_lines` is provided) ratchet Android Java/C++ diffs.
+    """
+    violations: List[Violation] = []
+
+    cap_dir = repo_root / CAPABILITY_PACKAGE_PREFIX
+    if not cap_dir.is_dir():
+        violations.append(
+            Violation(
+                "no_model_id_prefix_branching",
+                CAPABILITY_PACKAGE_PREFIX.rstrip("/"),
+                "capability package directory not found",
+            )
+        )
+        strict_files: List[Path] = []
+    else:
+        strict_files = sorted(
+            p for p in cap_dir.rglob("*") if p.is_file() and p.suffix in (".kt", ".java")
+        )
+        if not strict_files:
+            violations.append(
+                Violation(
+                    "no_model_id_prefix_branching",
+                    CAPABILITY_PACKAGE_PREFIX.rstrip("/"),
+                    "no Kotlin/Java source files found under capability/",
+                )
+            )
+
+    runtime_compat_path = repo_root / RUNTIME_MODEL_COMPAT_REL
+    if not runtime_compat_path.is_file():
+        violations.append(
+            Violation(
+                "no_model_id_prefix_branching",
+                RUNTIME_MODEL_COMPAT_REL,
+                "file not found",
+            )
+        )
+    else:
+        strict_files.append(runtime_compat_path)
+
+    for path in strict_files:
+        rel = path.relative_to(repo_root).as_posix()
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        cleaned = _strip_kotlin_comments_preserving_strings(raw_text)
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            reason = _match_kotlin_model_id_prefix_branching(
+                line, strict_scope=True, include_bare_id=True
+            )
+            if reason:
+                violations.append(Violation("no_model_id_prefix_branching", f"{rel}:{lineno}", reason))
+
+    if added_lines is None and base_ref:
+        diff_text = git_diff_against_base(repo_root, base_ref)
+        added_lines = parse_added_diff_lines(diff_text)
+
+    if added_lines is not None:
+        cache: Dict[str, List[str]] = file_cache if file_cache is not None else {}
+        stripped_cache: Dict[str, List[str]] = {}
+        violations.extend(
+            _check_diff_model_id_prefix_branching(
+                repo_root, added_lines, cache, stripped_cache, skip_strict_files=True
+            )
+        )
+
+    return violations
+
+
 def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations: List[Violation] = []
     violations.extend(check_build_gradle_legacy_packaging(repo_root))
     violations.extend(check_manifest_fgs_exported(repo_root))
+    violations.extend(check_probe_process_guards(repo_root))
     violations.extend(check_strings_xml_parity(repo_root))
     violations.extend(check_kotlin_jni_visibility(repo_root))
     violations.extend(check_layout_recyclerview_in_scrollview(repo_root))
@@ -2488,6 +3179,9 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations.extend(check_sdcpp_patch_lock_integrity(repo_root))
     violations.extend(check_kotlin_cpp_jni_symbol_parity(repo_root))
     violations.extend(check_no_mutable_static_and_gradle_ssot(repo_root))
+    violations.extend(check_no_hexagon_arch_upward_clamp(repo_root))
+    violations.extend(check_no_duplicate_ram_thresholds(repo_root))
+    violations.extend(check_no_new_model_id_prefix_branching(repo_root))
 
     violations.extend(check_no_raw_newstringutf(repo_root))
     violations.extend(check_ctest_and_host_test_registration(repo_root))
@@ -3324,26 +4018,48 @@ def run_diff_ratchet(
                             "or `dlsym(..., \"mallopt\")`",
                         )
                     )
+            ram_reason = _match_duplicate_ram_threshold(code)
+            if ram_reason and not _has_line_or_prev_comment(
+                raw_inner, raw_recon, recon_lineno, ALLOW_RAM_THRESHOLD_COMMENT_RE
+            ):
+                violations.append(Violation("diff_no_duplicate_ram_thresholds", loc, ram_reason))
             continue
 
-        # B. Kotlin coroutine safety diff ratchets (G9)
-        if path.startswith(kotlin_app_prefix) and path.endswith(".kt") and not is_test_path(path):
+        # B. Kotlin coroutine safety diff ratchets (G9) & RAM-tier SSOT ratchet
+        if path.startswith(kotlin_app_prefix) and path.endswith((".kt", ".java")) and not is_test_path(path):
+            if Path(path).name.endswith(("Test.kt", "Test.java")):
+                continue
             flines = _load_file_lines(repo_root, path, cache)
-            if path not in kotlin_coro_cache:
-                full_text = "\n".join(flines) if flines else dl.text
-                cleaned_text = _strip_kotlin_comments_and_strings(full_text)
-                _, _, coro_catch_lines = _analyze_kotlin_coro_scopes_detailed(full_text)
-                kotlin_coro_cache[path] = (cleaned_text.splitlines(), coro_catch_lines, cleaned_text)
-            cleaned_lines, coro_catch_lines, cleaned_text = kotlin_coro_cache[path]
-            if 1 <= dl.line_no <= len(cleaned_lines):
-                kt_code = cleaned_lines[dl.line_no - 1]
+            if path.endswith(".kt"):
+                if path not in kotlin_coro_cache:
+                    full_text = "\n".join(flines) if flines else dl.text
+                    cleaned_text = _strip_kotlin_comments_and_strings(full_text)
+                    _, _, coro_catch_lines = _analyze_kotlin_coro_scopes_detailed(full_text)
+                    kotlin_coro_cache[path] = (cleaned_text.splitlines(), coro_catch_lines, cleaned_text)
+                cleaned_lines, coro_catch_lines, cleaned_text = kotlin_coro_cache[path]
+                if 1 <= dl.line_no <= len(cleaned_lines):
+                    kt_code = cleaned_lines[dl.line_no - 1]
+                else:
+                    kt_code = _strip_kotlin_comments_and_strings(dl.text)
             else:
-                kt_code = _strip_kotlin_comments_and_strings(dl.text)
+                stripped_flines = _load_stripped_file_lines(flines, path, stripped_cache)
+                raw_java = stripped_flines[dl.line_no - 1] if 1 <= dl.line_no <= len(stripped_flines) else strip_line_comments(dl.text)
+                kt_code = strip_string_literals(raw_java)
+                cleaned_lines = []
+                coro_catch_lines = set()
+                cleaned_text = ""
 
             if not kt_code.strip():
                 continue
 
-            if (
+            if path not in RAM_TIER_SSOT_FILES:
+                ram_reason = _match_duplicate_ram_threshold(kt_code)
+                if ram_reason and not _has_line_or_prev_comment(
+                    dl.text, flines, dl.line_no, ALLOW_RAM_THRESHOLD_COMMENT_RE
+                ):
+                    violations.append(Violation("diff_no_duplicate_ram_thresholds", loc, ram_reason))
+
+            if path.endswith(".kt") and (
                 dl.line_no in coro_catch_lines
                 and KOTLIN_BROAD_CATCH_RE.search(kt_code)
                 and not _has_line_or_prev_comment(dl.text, flines, dl.line_no, ALLOW_CATCH_CANCEL_COMMENT_RE)
@@ -3358,7 +4074,7 @@ def run_diff_ratchet(
                     )
                 )
 
-            if (
+            if path.endswith(".kt") and (
                 _is_kotlin_activity_or_service(path, cleaned_text)
                 and KOTLIN_COROUTINE_SCOPE_CTOR_RE.search(kt_code)
                 and not _has_line_or_prev_comment(dl.text, flines, dl.line_no, ALLOW_CORO_SCOPE_COMMENT_RE)
@@ -3389,6 +4105,14 @@ def run_diff_ratchet(
             continue
 
         in_tests = is_test_path(path)
+
+        # 0. RAM tier SSOT diff ratchet across C/C++ production files
+        if not in_tests and path not in RAM_TIER_SSOT_FILES:
+            ram_reason = _match_duplicate_ram_threshold(code)
+            if ram_reason and not _has_line_or_prev_comment(
+                dl.text, flines, dl.line_no, ALLOW_RAM_THRESHOLD_COMMENT_RE
+            ):
+                violations.append(Violation("diff_no_duplicate_ram_thresholds", loc, ram_reason))
 
         # G10: new process-wide mutable containers and static getenv() values make
         # runtime configuration sticky and unsafe across co-resident sessions.
@@ -3572,6 +4296,9 @@ def run_diff_ratchet(
 
     # 8. G5: C-ABI / JNI exception containment ratchet
     violations.extend(_check_diff_c_abi_exception_containment(repo_root, added_lines, cache, stripped_cache))
+
+    # 9. Model-ID prefix/substring branching ratchet (Android Java/Kotlin + C++)
+    violations.extend(_check_diff_model_id_prefix_branching(repo_root, added_lines, cache, stripped_cache))
 
     return violations
 

@@ -11,14 +11,17 @@ import java.security.SecureRandom
  *
  * Security invariants:
  * - Strips dangerous non-whitespace ASCII control characters (`0x00..0x08`,
- *   `0x0B..0x0C`, `0x0E..0x1F`, `0x7F`) and Unicode BiDi override/isolate
- *   controls (`U+202A..U+202E`, `U+2066..U+2069`) BEFORE tag neutralization so
- *   control-character smuggling cannot bypass tag detection.
+ *   `0x0B..0x0C`, `0x0E..0x1F`, `0x7F`), zero-width/format characters
+ *   (`U+061C`, `U+200B..U+200F`, `U+2060..U+2065`, `U+FEFF`), and Unicode BiDi
+ *   override/isolate controls (`U+202A..U+202E`, `U+2066..U+2069`) BEFORE tag
+ *   neutralization so invisible character smuggling cannot bypass tag detection.
  * - Neutralizes embedded envelope tags (`<untrusted_data>`, `</untrusted_data>`),
- *   tool-call tags (`<tool_call>`, `</tool_call>`), reasoning tags (`<think>`,
- *   `</think>`), and common chat-template control tokens (`<|im_start|>`,
- *   `<|im_end|>`, `<|endoftext|>`) by escaping `<`/`>` rather than deleting
- *   tokens, preventing nested-token reassembly attacks.
+ *   tool-call/markup tags (`<tool_call>`, `<tool_response>`, `<function>`,
+ *   `<param>`, `<parameter>`, `<tools>`, `<![CDATA[`, `]]>`), reasoning tags
+ *   (`<think>`, `</think>`), and chat-template control tokens (`<|...|>` such
+ *   as `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, `<|tool_call_start|>`,
+ *   plus Gemma `<|turn>` / `<|channel>`) by escaping `<`/`>` rather than
+ *   deleting tokens, preventing nested-token reassembly attacks.
  * - Sanitizes the `source` attribute to prevent attribute/tag breakout.
  * - Enforces a configurable character cap with a deterministic truncation
  *   marker without splitting UTF-16 surrogate pairs.
@@ -35,17 +38,20 @@ object UntrustedContentEnvelope {
 
     // Single-pass, backtracking-free patterns using possessive quantifiers (*+)
     // to guarantee O(N) linear time on adversarial inputs.
-    // Matches closing/opening envelope, tool_call, tool_response, and think tags
-    // including case/whitespace/attribute variants and unclosed trailing prefixes.
+    // Matches closing/opening envelope, tool_call, tool_response, think, and
+    // MiniCPM5 / Qwen4 / Qwen3.5 XML tool markup (function, parameter, param,
+    // tools) plus CDATA delimiters (<![CDATA[ and ]]>), including case/whitespace/
+    // attribute variants and unclosed trailing prefixes.
     private val DANGEROUS_XML_TAG_REGEX = Regex(
-        pattern = """<\s*+(?:/\s*+)?(?:untrusted_data|tool_call|tool_response|think)\b[^<>]*+>?""",
+        pattern = """<\s*+(?:/\s*+)?(?:untrusted_data|tool_call|tool_response|think|function|parameter|param|tools)\b[^<>]*+>?|<!\s*+\[\s*+cdata\s*+\[|\]\]>""",
         option = RegexOption.IGNORE_CASE,
     )
 
-    // Matches chat-template control tokens such as <|im_end|>, <|im_start|>,
-    // <|endoftext|>, <|eot_id|>, and <|end_of_text|>.
+    // Matches chat-template control tokens including arbitrary <|...|> tokens
+    // (1..48 chars), Gemma <|turn> / <|channel> / <turn|> / <channel|> tokens,
+    // and unclosed trailing prefixes of known special tokens.
     private val DANGEROUS_SPECIAL_TOKEN_REGEX = Regex(
-        pattern = """<\|\s*+(?:im_end|im_start|endoftext|eot_id|end_of_text)\b(?:\s*+\|>)?""",
+        pattern = """<\|[^|<>]{1,48}\|>|<\|\s*+(?:turn|channel|thought|tool(?:_call|_response)?|im_end|im_start|endoftext|eot_id|end_of_text|tool_call_start|tool_call_end)\b[^|<>]{0,32}+[|>]?|<\s*+(?:turn|channel|thought|tool(?:_call|_response)?)\s*+\|>""",
         option = RegexOption.IGNORE_CASE,
     )
 
@@ -211,8 +217,11 @@ object UntrustedContentEnvelope {
             (code in 0x0B..0x0C) ||
             (code in 0x0E..0x1F) ||
             (code == 0x7F) ||
+            (code == 0x061C) ||
+            (code in 0x200B..0x200F) ||
             (code in 0x202A..0x202E) ||
-            (code in 0x2066..0x2069)
+            (code in 0x2060..0x2069) ||
+            (code == 0xFEFF)
     }
 
     private fun stripDangerousChars(input: String): String {
