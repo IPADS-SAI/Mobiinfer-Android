@@ -64,6 +64,12 @@ internal class LlamaVisionPrewarmCoordinator(
     private val logInfo: (String) -> Unit = { Log.i(TAG, it) },
     private val logWarn: (String, Throwable) -> Unit = { msg, err -> Log.w(TAG, msg, err) },
     private val logRuntime: (String) -> Unit = { RuntimeLogBuffer.log("vision", it) },
+    private val runtimeCapabilitiesProvider: () -> RuntimeCapabilities? = { LlamaEngine.runtimeCapabilities },
+    private val isBackendProbed: () -> Boolean = { LlamaEngine.isBackendProbed() || isNativeLoaded() },
+    private val quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
+    private val isTtsStackResident: () -> Boolean = {
+        TtsEngine.isLoadedProcessWide() || TtsEngine.isBusyProcessWide()
+    },
 ) {
     private val scope = CoroutineScope(dispatcher + SupervisorJob())
     private val activeJob = AtomicReference<Job?>(null)
@@ -102,14 +108,24 @@ internal class LlamaVisionPrewarmCoordinator(
             logDebug("Vision mmproj prewarm skipped ($reason): ${decision.reason}")
             return
         }
+        val arbDecision = evaluateArbitration(availMemBytes, lowMemory)
+        if (!arbDecision.isPermitted) {
+            logDebug("Vision mmproj prewarm skipped ($reason): ${arbDecision.formatDiagnosticSummary()}")
+            return
+        }
         if (!inFlight.compareAndSet(false, true)) {
             logDebug("Vision mmproj prewarm skipped ($reason): in_flight")
             return
         }
         // A lazy switch can leave the last model and server resident. Neither
         // an old id nor a reused loopback port is enough to authorize prewarm.
-        fun stillCurrent() = isEngineReady() && prewarmTarget() === expected &&
-            loopbackPort() == port && loopbackToken() == token
+        fun stillCurrent(): Boolean {
+            if (!isEngineReady() || prewarmTarget() !== expected ||
+                loopbackPort() != port || loopbackToken() != token
+            ) return false
+            val (curAvail, curLow) = readMemoryAvailability()
+            return evaluateArbitration(curAvail, curLow).isPermitted
+        }
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val startMs = System.currentTimeMillis()
             try {
@@ -162,6 +178,29 @@ internal class LlamaVisionPrewarmCoordinator(
             return
         }
         job.start()
+    }
+
+    private fun evaluateArbitration(
+        availMemBytes: Long,
+        lowMemory: Boolean,
+    ): EngineCapabilityArbitrator.ArbitrationDecision {
+        val imageResident = isImageStackActiveOrResident()
+        val ttsResident = isTtsStackResident()
+        return EngineCapabilityArbitrator.evaluateVisionPrewarm(
+            runtime = runtimeCapabilitiesProvider(),
+            probed = isBackendProbed(),
+            memory = EngineCapabilityArbitrator.LiveMemorySignal(
+                availableRamBytes = availMemBytes,
+                lowMemory = lowMemory,
+            ),
+            stacks = EngineCapabilityArbitrator.ActiveStacksSnapshot(
+                imageLoaded = imageResident,
+                imageBusy = imageResident,
+                ttsLoaded = ttsResident,
+                ttsBusy = ttsResident,
+            ),
+            quarantine = quarantine,
+        )
     }
 
     fun cancel() {

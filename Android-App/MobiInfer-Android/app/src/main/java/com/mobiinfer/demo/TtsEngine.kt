@@ -1,7 +1,11 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
+import com.mobiinfer.demo.imagegen.MemoryBudget
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -25,9 +29,74 @@ sealed class TtsState {
     data class Error(val exception: Exception) : TtsState()
 }
 
+internal class TtsArbitrationException(
+    val decision: EngineCapabilityArbitrator.ArbitrationDecision,
+    message: String,
+) : IllegalStateException(message)
+
 class TtsEngine private constructor(
-    private val context: Context
+    private val context: Context?,
+    dispatcher: CoroutineDispatcher = nativeDispatcher,
+    private val autoLoadNative: Boolean = true,
+    private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
+    private val abiProvider: () -> String = { Build.SUPPORTED_ABIS.firstOrNull().orEmpty() },
+    private val totalRamBytesProvider: () -> Long = {
+        context?.let { ctx -> runCatchingNonCancellation { MemoryBudget.totalBytes(ctx) }.getOrDefault(0L) } ?: 0L
+    },
+    private val runtimeCapabilitiesProvider: () -> RuntimeCapabilities? = { LlamaEngine.runtimeCapabilities },
+    private val isBackendProbed: () -> Boolean = { LlamaEngine.isBackendProbed() },
+    private val quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
+    private val sessionFaults: EngineCapabilityArbitrator.SessionFaultTracker = EngineCapabilityArbitrator.sessionFaults,
+    private val memorySignalProvider: () -> EngineCapabilityArbitrator.LiveMemorySignal = {
+        context?.let { EngineCapabilityArbitrator.sampleLiveMemory(it) }
+            ?: EngineCapabilityArbitrator.LiveMemorySignal.UNKNOWN
+    },
+    private val activeStacksProvider: suspend () -> EngineCapabilityArbitrator.ActiveStacksSnapshot = {
+        EngineCapabilityArbitrator.snapshotActiveStacks()
+    },
+    private val evictIdlePeers: suspend (Set<EngineCapabilityArbitrator.PeerStack>) -> Boolean = { targets ->
+        evictIdlePeersProcessWide(targets)
+    },
+    private val modelPathsProvider: () -> ModelPaths? = {
+        context?.let { ctx ->
+            val model = LlamaEngine.getSelectedModel(ctx)
+            val baseLmPath = LlamaEngine.modelPath(ctx)
+            val acousticPath = LlamaEngine.acousticPath(ctx)
+            val baseFile = File(baseLmPath)
+            val acousticFile = acousticPath?.let { File(it) }
+            val footprintBytes = (if (baseFile.isFile) baseFile.length() else 0L) +
+                (if (acousticFile?.isFile == true) acousticFile.length() else 0L)
+            ModelPaths(
+                modelId = model.id,
+                baseLmPath = baseLmPath,
+                acousticPath = acousticPath,
+                baseExists = baseFile.exists(),
+                acousticExists = acousticFile?.exists() == true,
+                footprintBytes = footprintBytes,
+            )
+        }
+    },
+    private val initOmniOverride: ((baseLmPath: String, acousticPath: String) -> Boolean)? = null,
+    private val generateOverride: ((text: String, cfgValue: Float, timesteps: Int, refWavPath: String, outputPath: String) -> Boolean)? = null,
+    private val freeOmniOverride: (() -> Unit)? = null,
+    private val logInfo: (String) -> Unit = { Log.i(TAG, it) },
+    private val logWarn: (String, Throwable?) -> Unit = { msg, err ->
+        if (err != null) Log.w(TAG, msg, err) else Log.w(TAG, msg)
+    },
+    private val logError: (String, Throwable?) -> Unit = { msg, err ->
+        if (err != null) Log.e(TAG, msg, err) else Log.e(TAG, msg)
+    },
+    private val logRuntime: (String) -> Unit = { RuntimeLogBuffer.log("tts", it) },
 ) {
+    internal data class ModelPaths(
+        val modelId: String,
+        val baseLmPath: String,
+        val acousticPath: String?,
+        val baseExists: Boolean = true,
+        val acousticExists: Boolean = true,
+        val footprintBytes: Long = 0L,
+    )
+
     companion object {
         private val TAG = TtsEngine::class.java.simpleName
 
@@ -43,11 +112,147 @@ class TtsEngine private constructor(
             instance ?: synchronized(this) {
                 instance ?: TtsEngine(context.applicationContext).also { instance = it }
             }
+
+        internal fun getInstanceOrNull(): TtsEngine? =
+            instance?.takeUnless { it.destroyed.get() }
+
+        internal fun isLoadedProcessWide(): Boolean =
+            getInstanceOrNull()?.isLoaded == true
+
+        internal fun isBusyProcessWide(): Boolean {
+            val engine = getInstanceOrNull() ?: return false
+            val st = engine.state.value
+            return st is TtsState.LoadingModel || st is TtsState.Generating
+        }
+
+        /**
+         * Safely releases a resident idle TTS model when a peer stack (ImageGen
+         * or Local API server) requires RAM or HyperOS DMA-BUF headroom.
+         * Never interrupts an active load or speech generation turn.
+         */
+        internal suspend fun releaseIdleIfUnowned(): Boolean {
+            val engine = getInstanceOrNull() ?: return true
+            if (!engine.isLoaded) return true
+            if (isBusyProcessWide()) return false
+            return engine.unloadIfIdle()
+        }
+
+        private suspend fun evictIdlePeersProcessWide(
+            targets: Set<EngineCapabilityArbitrator.PeerStack>,
+        ): Boolean {
+            var allReleased = true
+            if (EngineCapabilityArbitrator.PeerStack.LLM in targets) {
+                val llama = LlamaEngine.getInstanceOrNull()
+                if (llama != null && llama.isLoadedForImageArbitration()) {
+                    if (DualStackArbitrator.isLlmActive || llama.isActivelyBusyForImageArbitration()) {
+                        allReleased = false
+                    } else {
+                        val released = ChatModelRelease.forImage(llama, cancelGenerationFirst = false)
+                        if (!released) allReleased = false
+                    }
+                }
+            }
+            if (EngineCapabilityArbitrator.PeerStack.IMAGE in targets) {
+                val image = ImageEngine.getInstanceOrNull()
+                if (image != null && image.isLoaded && !image.isDestroyed) {
+                    if (DualStackArbitrator.isProcessImageBusy()) {
+                        allReleased = false
+                    } else {
+                        val released = DualStackArbitrator.releaseIdleImageEngineIfUnowned(image)
+                        if (!released && image.isLoaded && !image.isDestroyed) {
+                            allReleased = false
+                        }
+                    }
+                }
+            }
+            if (allReleased && targets.isNotEmpty()) {
+                runCatchingNonCancellation {
+                    System.gc()
+                    Runtime.getRuntime().gc()
+                }
+            }
+            return allReleased
+        }
+
+        internal fun createForTest(
+            dispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
+            sdkInt: () -> Int = { 35 },
+            abi: () -> String = { "arm64-v8a" },
+            totalRamBytes: () -> Long = { 16_000_000_000L },
+            runtimeCapabilities: () -> RuntimeCapabilities? = { null },
+            isBackendProbed: () -> Boolean = { true },
+            quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine(),
+            sessionFaults: EngineCapabilityArbitrator.SessionFaultTracker = EngineCapabilityArbitrator.SessionFaultTracker(),
+            memorySignal: () -> EngineCapabilityArbitrator.LiveMemorySignal = {
+                EngineCapabilityArbitrator.LiveMemorySignal(
+                    availableRamBytes = 6L * 1024L * 1024L * 1024L,
+                    lowMemory = false,
+                )
+            },
+            activeStacks: suspend () -> EngineCapabilityArbitrator.ActiveStacksSnapshot = {
+                EngineCapabilityArbitrator.ActiveStacksSnapshot()
+            },
+            evictIdlePeers: suspend (Set<EngineCapabilityArbitrator.PeerStack>) -> Boolean = { true },
+            modelPaths: () -> ModelPaths? = {
+                ModelPaths(
+                    modelId = "voxcpm2",
+                    baseLmPath = "/virtual/baselm.gguf",
+                    acousticPath = "/virtual/acoustic.gguf",
+                    baseExists = true,
+                    acousticExists = true,
+                    footprintBytes = 1024L * 1024L * 1024L,
+                )
+            },
+            initOmni: (String, String) -> Boolean = { _, _ -> true },
+            generate: (String, Float, Int, String, String) -> Boolean = { _, _, _, _, _ -> true },
+            freeOmni: () -> Unit = {},
+            nativeReady: Boolean = true,
+            nativeInitFailure: Exception? = null,
+            logRuntime: (String) -> Unit = {},
+        ): TtsEngine = TtsEngine(
+            context = null,
+            dispatcher = dispatcher,
+            autoLoadNative = false,
+            sdkIntProvider = sdkInt,
+            abiProvider = abi,
+            totalRamBytesProvider = totalRamBytes,
+            runtimeCapabilitiesProvider = runtimeCapabilities,
+            isBackendProbed = isBackendProbed,
+            quarantine = quarantine,
+            sessionFaults = sessionFaults,
+            memorySignalProvider = memorySignal,
+            activeStacksProvider = activeStacks,
+            evictIdlePeers = evictIdlePeers,
+            modelPathsProvider = modelPaths,
+            initOmniOverride = initOmni,
+            generateOverride = generate,
+            freeOmniOverride = freeOmni,
+            logInfo = {},
+            logWarn = { _, _ -> },
+            logError = { _, _ -> },
+            logRuntime = logRuntime,
+        ).apply {
+            nativeLibLoaded.set(nativeReady)
+            nativeInitError = nativeInitFailure
+            if (nativeInitFailure != null) {
+                _state.value = TtsState.Error(nativeInitFailure)
+            } else if (nativeReady) {
+                _state.value = TtsState.Initializing
+            }
+        }
     }
 
-    private val ttsDispatcher = nativeDispatcher
+    private val ttsDispatcher = dispatcher
     private val ttsScope = CoroutineScope(ttsDispatcher + SupervisorJob())
     private val destroyed = AtomicBoolean(false)
+    private val nativeLibLoaded = AtomicBoolean(false)
+
+    @Volatile
+    private var nativeInitError: Exception? = null
+
+    @Volatile
+    internal var lastArbitrationDecision: EngineCapabilityArbitrator.ArbitrationDecision? = null
+        private set
 
     private val _state = MutableStateFlow<TtsState>(TtsState.Uninitialized)
     val state: StateFlow<TtsState> = _state.asStateFlow()
@@ -68,53 +273,198 @@ class TtsEngine private constructor(
     private external fun nativeOmniFree()
 
     init {
-        ttsScope.launch {
-            if (destroyed.get()) return@launch
-            try {
-                check(_state.value is TtsState.Uninitialized)
-                _state.value = TtsState.Initializing
-                Log.i(TAG, "Loading native library for TTS...")
-                CpuFeatures.preloadBestGgmlCpu()
-                System.loadLibrary("mobiinfer") // omni_jni is compiled into the same shared lib
-                Log.i(TAG, "TTS native library loaded")
-                // Don't auto-init; wait for loadModel to be called
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to load native library", e)
-                _state.value = TtsState.Error(e)
-                throw e
+        if (autoLoadNative) {
+            ttsScope.launch {
+                if (destroyed.get()) return@launch
+                try {
+                    check(_state.value is TtsState.Uninitialized)
+                    _state.value = TtsState.Initializing
+                    val platformFailures = EngineCapabilityArbitrator.checkNativeAbiAndSdk(
+                        sdkInt = sdkIntProvider(),
+                        abi = abiProvider(),
+                    )
+                    if (platformFailures.isNotEmpty()) {
+                        val decision = evaluateTtsCapability(footprintBytes = 0L)
+                        lastArbitrationDecision = decision
+                        val reason = decision.primaryReason?.wireCode ?: "unsupported_platform"
+                        sessionFaults.record(EngineCapabilityArbitrator.EngineKind.TTS, reason)
+                        val err = TtsArbitrationException(
+                            decision,
+                            "TTS native library blocked by capability gate: ${decision.formatDiagnosticSummary()}",
+                        )
+                        nativeInitError = err
+                        _state.value = TtsState.Error(err)
+                        logRuntime("Blocked TTS native load: ${decision.formatDiagnosticSummary()}")
+                        return@launch
+                    }
+                    logInfo("Loading native library for TTS...")
+                    CpuFeatures.preloadBestGgmlCpu()
+                    System.loadLibrary("mobiinfer") // omni_jni is compiled into the same shared lib
+                    nativeLibLoaded.set(true)
+                    logInfo("TTS native library loaded")
+                    // Don't auto-init; wait for loadModel to be called
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: LinkageError) {
+                    logError("TTS native library is incompatible with this device", e)
+                    sessionFaults.record(EngineCapabilityArbitrator.EngineKind.TTS, "tts_native_link_error")
+                    val wrapped = IllegalStateException("TTS native library incompatible: ${e.message}", e)
+                    nativeInitError = wrapped
+                    _state.value = TtsState.Error(wrapped)
+                } catch (e: Exception) {
+                    logError("Failed to load native library", e)
+                    sessionFaults.record(
+                        EngineCapabilityArbitrator.EngineKind.TTS,
+                        e.message ?: e.javaClass.simpleName,
+                    )
+                    nativeInitError = e
+                    _state.value = TtsState.Error(e)
+                }
             }
         }
     }
 
+    private suspend fun evaluateTtsCapability(footprintBytes: Long): EngineCapabilityArbitrator.ArbitrationDecision =
+        EngineCapabilityArbitrator.evaluateTts(
+            runtime = runtimeCapabilitiesProvider(),
+            probed = isBackendProbed(),
+            sdkInt = sdkIntProvider(),
+            abi = abiProvider(),
+            totalRamBytes = totalRamBytesProvider(),
+            memory = memorySignalProvider(),
+            stacks = activeStacksProvider(),
+            modelFootprintBytes = footprintBytes,
+            quarantine = quarantine,
+        )
+
     suspend fun loadModel(): Boolean = withContext(ttsDispatcher) {
         if (destroyed.get()) return@withContext false
-        val model = LlamaEngine.getSelectedModel(context)
-        val baseLmPath = LlamaEngine.modelPath(context)
-        val acousticPath = LlamaEngine.acousticPath(context) ?: run {
-            val e = RuntimeException("Acoustic GGUF not configured for model ${model.id}")
+        if (isLoaded && _state.value is TtsState.Ready) return@withContext true
+        val initErr = nativeInitError
+        if (initErr != null || !nativeLibLoaded.get()) {
+            val failure = initErr ?: IllegalStateException("TTS native library is not loaded")
+            isLoaded = false
+            _state.value = TtsState.Error(failure)
+            return@withContext false
+        }
+
+        val paths = modelPathsProvider() ?: run {
+            val e = RuntimeException("TTS model configuration unavailable")
+            isLoaded = false
+            _state.value = TtsState.Error(e)
+            return@withContext false
+        }
+        val baseLmPath = paths.baseLmPath
+        val acousticPath = paths.acousticPath ?: run {
+            val e = RuntimeException("Acoustic GGUF not configured for model ${paths.modelId}")
+            isLoaded = false
+            _state.value = TtsState.Error(e)
+            return@withContext false
+        }
+        if (!paths.baseExists) {
+            val e = IllegalStateException("BaseLM GGUF not found: $baseLmPath")
+            isLoaded = false
+            _state.value = TtsState.Error(e)
+            return@withContext false
+        }
+        if (!paths.acousticExists) {
+            val e = IllegalStateException("Acoustic GGUF not found: $acousticPath")
+            isLoaded = false
             _state.value = TtsState.Error(e)
             return@withContext false
         }
 
-        check(File(baseLmPath).exists()) { "BaseLM GGUF not found: $baseLmPath" }
-        check(File(acousticPath).exists()) { "Acoustic GGUF not found: $acousticPath" }
+        var decision = evaluateTtsCapability(paths.footprintBytes)
+        lastArbitrationDecision = decision
+
+        if (decision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST) {
+            logRuntime("Releasing idle peer stack(s) before TTS load: ${decision.formatDiagnosticSummary()}")
+            val evicted = try {
+                evictIdlePeers(decision.evictTargets)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logWarn("Idle peer eviction failed before TTS load", e)
+                false
+            }
+            if (!evicted) {
+                val err = TtsArbitrationException(
+                    decision,
+                    "Unable to release idle peer stack before TTS load: ${decision.formatDiagnosticSummary()}",
+                )
+                sessionFaults.record(
+                    EngineCapabilityArbitrator.EngineKind.TTS,
+                    decision.primaryReason?.wireCode ?: "peer_eviction_failed",
+                )
+                isLoaded = false
+                _state.value = TtsState.Error(err)
+                return@withContext false
+            }
+            decision = evaluateTtsCapability(paths.footprintBytes)
+            lastArbitrationDecision = decision
+        }
+
+        if (!decision.isPermitted ||
+            decision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST
+        ) {
+            val reason = decision.primaryReason?.wireCode ?: "tts_arbitration_rejected"
+            logRuntime("TTS load blocked by capability arbitrator: ${decision.formatDiagnosticSummary()}")
+            sessionFaults.record(EngineCapabilityArbitrator.EngineKind.TTS, reason)
+            val err = TtsArbitrationException(
+                decision,
+                "TTS load blocked: ${decision.formatDiagnosticSummary()}",
+            )
+            isLoaded = false
+            _state.value = TtsState.Error(err)
+            return@withContext false
+        }
+
+        if (decision.status == EngineCapabilityArbitrator.DecisionStatus.ADMIT_DEGRADED) {
+            logRuntime("TTS admitted under constrained window: ${decision.formatDiagnosticSummary()}")
+        }
 
         try {
             _state.value = TtsState.LoadingModel
-            Log.i(TAG, "Initializing VoxCPM2 runtime: baseLm=$baseLmPath acoustic=$acousticPath")
-            val ok = nativeInitOmni(baseLmPath, acousticPath)
+            logInfo("Initializing VoxCPM2 runtime: baseLm=$baseLmPath acoustic=$acousticPath")
+            val ok = initOmniOverride?.invoke(baseLmPath, acousticPath)
+                ?: nativeInitOmni(baseLmPath, acousticPath)
             if (!ok) {
+                sessionFaults.record(EngineCapabilityArbitrator.EngineKind.TTS, "tts_native_init_failed")
                 val e = RuntimeException("VoxCPM2 runtime init failed")
+                isLoaded = false
                 _state.value = TtsState.Error(e)
                 return@withContext false
             }
+            sessionFaults.clear(EngineCapabilityArbitrator.EngineKind.TTS)
             isLoaded = true
             sampleRate = 48000 // VoxCPM2 native output
             _state.value = TtsState.Ready
-            Log.i(TAG, "VoxCPM2 runtime ready")
+            logInfo("VoxCPM2 runtime ready")
             return@withContext true
+        } catch (e: CancellationException) {
+            isLoaded = false
+            throw e
+        } catch (e: OutOfMemoryError) {
+            logError("Out of memory loading VoxCPM2 model", e)
+            sessionFaults.record(EngineCapabilityArbitrator.EngineKind.TTS, "tts_oom")
+            val wrapped = IllegalStateException("TTS model load ran out of memory", e)
+            isLoaded = false
+            _state.value = TtsState.Error(wrapped)
+            return@withContext false
+        } catch (e: LinkageError) {
+            logError("Native linkage failure loading VoxCPM2 model", e)
+            sessionFaults.record(EngineCapabilityArbitrator.EngineKind.TTS, "tts_native_link_error")
+            val wrapped = IllegalStateException("TTS native library error: ${e.message}", e)
+            isLoaded = false
+            _state.value = TtsState.Error(wrapped)
+            return@withContext false
         } catch (e: Exception) {
-            Log.e(TAG, "Error loading VoxCPM2 model", e)
+            logError("Error loading VoxCPM2 model", e)
+            sessionFaults.record(
+                EngineCapabilityArbitrator.EngineKind.TTS,
+                e.message ?: e.javaClass.simpleName,
+            )
+            isLoaded = false
             _state.value = TtsState.Error(e)
             return@withContext false
         }
@@ -134,9 +484,15 @@ class TtsEngine private constructor(
 
         try {
             _state.value = TtsState.Generating
-            Log.i(TAG, "Generating speech: len=${text.length} cfg=$cfgValue steps=$timesteps refAudio=${referenceWavPath != null}")
+            logInfo("Generating speech: len=${text.length} cfg=$cfgValue steps=$timesteps refAudio=${referenceWavPath != null}")
 
-            val ok = nativeTtsGenerate(
+            val ok = generateOverride?.invoke(
+                text,
+                cfgValue,
+                timesteps,
+                referenceWavPath ?: "",
+                outputPath,
+            ) ?: nativeTtsGenerate(
                 text,
                 cfgValue,
                 timesteps,
@@ -150,13 +506,38 @@ class TtsEngine private constructor(
                 return@withContext false
             }
 
-            Log.i(TAG, "Speech generated: $outputPath (${File(outputPath).length() / 1024} KB)")
+            logInfo("Speech generated: $outputPath (${File(outputPath).length() / 1024} KB)")
             _state.value = TtsState.Ready
             return@withContext true
+        } catch (e: CancellationException) {
+            if (isLoaded && _state.value is TtsState.Generating) {
+                _state.value = TtsState.Ready
+            }
+            throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Error during TTS generation", e)
+            logError("Error during TTS generation", e)
             _state.value = TtsState.Error(e)
             return@withContext false
+        }
+    }
+
+    internal suspend fun unloadIfIdle(): Boolean = withContext(NonCancellable + ttsDispatcher) {
+        if (destroyed.get() || !isLoaded) return@withContext true
+        val current = _state.value
+        if (current is TtsState.Generating || current is TtsState.LoadingModel) {
+            return@withContext false
+        }
+        try {
+            freeOmniOverride?.invoke() ?: nativeOmniFree()
+            isLoaded = false
+            _state.value = if (nativeLibLoaded.get()) TtsState.Initializing else TtsState.Uninitialized
+            logRuntime("Released idle TTS model for peer engine headroom")
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logWarn("Idle TTS model unload failed", e)
+            false
         }
     }
 
@@ -168,12 +549,14 @@ class TtsEngine private constructor(
             ttsScope.launch(NonCancellable) {
                 try {
                     if (isLoaded) {
-                        nativeOmniFree()
+                        freeOmniOverride?.invoke() ?: nativeOmniFree()
                         isLoaded = false
-                        Log.i(TAG, "TTS engine destroyed")
+                        logInfo("TTS engine destroyed")
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Throwable) {
-                    Log.w(TAG, "TTS native teardown failed", e)
+                    logWarn("TTS native teardown failed", e)
                 } finally {
                     _state.value = TtsState.Uninitialized
                     ttsScope.cancel()
