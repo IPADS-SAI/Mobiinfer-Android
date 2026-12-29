@@ -60,6 +60,7 @@ static constexpr bool ggml_vk_adreno_fast_mm_eligible(
         uint32_t ne03,
         uint32_t ne12,
         uint32_t ne13,
+        uint64_t stride_d,
         uint64_t src0_nbytes,
         uint64_t src1_span_bytes,
         uint64_t max_storage_buffer_range,
@@ -82,7 +83,7 @@ static constexpr bool ggml_vk_adreno_fast_mm_eligible(
     const uint64_t batch_b = uint64_t(ne12) * uint64_t(ne13);
     const uint64_t batch_a = uint64_t(ne02) * uint64_t(ne03);
     const uint64_t num_blocks_row = uint64_t(k) / uint64_t(k_align);
-    // 32-bit shader indexing bounds for A blocks, B_T f16vec4 elements, and D floats.
+    // 32-bit shader indexing bounds for A blocks, B_T f16vec4 elements, and D floats (including stride_d padding).
     if (batch_a > UINT32_MAX || batch_b > UINT32_MAX) {
         return false;
     }
@@ -102,17 +103,19 @@ static constexpr bool ggml_vk_adreno_fast_mm_eligible(
         return false;
     }
     const uint64_t b_t_bytes = b_vec4_per_batch * batch_b * 8u;
+    if (stride_d < uint64_t(m) || stride_d > UINT32_MAX || stride_d > UINT32_MAX / uint64_t(n)) {
+        return false;
+    }
+    const uint64_t d_elems_per_batch = stride_d * uint64_t(n);
+    if (batch_b > UINT32_MAX / d_elems_per_batch) {
+        return false;
+    }
+    const uint64_t d_bytes = d_elems_per_batch * batch_b * 4u;
     if (src0_nbytes == 0u || src1_span_bytes == 0u ||
         src0_nbytes > max_storage_buffer_range ||
         src1_span_bytes > max_storage_buffer_range ||
-        b_t_bytes > max_storage_buffer_range) {
-        return false;
-    }
-    if (uint64_t(m) > UINT32_MAX / uint64_t(n)) {
-        return false;
-    }
-    const uint64_t d_elems_per_batch = uint64_t(m) * uint64_t(n);
-    if (batch_b > UINT32_MAX / d_elems_per_batch) {
+        b_t_bytes > max_storage_buffer_range ||
+        d_bytes > max_storage_buffer_range) {
         return false;
     }
     const uint32_t tier = ggml_vk_adreno_fast_mm_tier(n);

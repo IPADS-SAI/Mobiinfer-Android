@@ -5134,7 +5134,11 @@ static void ggml_vk_load_shaders(vk_device& device) {
         bool enable_adreno_fast_mm = (device->vendor_id == VK_VENDOR_ID_QUALCOMM &&
                                       !device->coopmat_support && !device->coopmat2 && device->fp16);
         if (const char * env_fast = getenv("GGML_VK_ADRENO_FAST_MM")) {
-            enable_adreno_fast_mm = (std::atoi(env_fast) != 0) && device->fp16;
+            char * end = nullptr;
+            const long val = std::strtol(env_fast, &end, 10);
+            if (end != env_fast) {
+                enable_adreno_fast_mm = (val != 0) && device->fp16;
+            }
         }
         device->adreno_fast_mm_enabled = enable_adreno_fast_mm;
 
@@ -8652,22 +8656,20 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         uint64_t  fast_y_off = src1_uma ? qy_buf_offset : (vk_tensor_offset(src1) + src1->view_offs);
         vk_buffer fast_d_D = dst_buf_ctx->dev_buffer;
         uint64_t  fast_d_off = vk_tensor_offset(dst) + dst->view_offs;
-        const uint64_t fast_d_sz = uint64_t(stride_batch_d) * (ne12 * ne13) * sizeof(float);
+        const uint64_t stride_d64 = dst->nb[1] / sizeof(float);
         const bool dst_layout_ok =
             dst->type == GGML_TYPE_F32 &&
+            dst->ne[0] == (int64_t)ne01 &&
+            dst->ne[1] == (int64_t)ne11 &&
             dst->nb[0] == sizeof(float) &&
             dst->nb[1] % sizeof(float) == 0 &&
             dst->nb[2] == dst->nb[1] * dst->ne[1] &&
             (dst->ne[3] == 1 || dst->nb[3] == dst->nb[2] * dst->ne[2]);
 
-        const bool fast_eligible =
+        const bool fast_bounds_ok =
             mm_pl != nullptr && tr_pl != nullptr &&
             fast_d_X != nullptr && fast_d_Y_in != nullptr && fast_d_D != nullptr &&
             (fast_x_off % min_align) == 0 && (fast_y_off % min_align) == 0 && (fast_d_off % min_align) == 0 &&
-            fast_d_X->size >= fast_x_off + src0_nbytes &&
-            fast_d_Y_in->size >= fast_y_off + src1_span &&
-            fast_d_D->size >= fast_d_off + fast_d_sz &&
-            fast_d_sz <= max_range &&
             dst_layout_ok &&
             ne01 <= UINT32_MAX && ne11 <= UINT32_MAX && ne10 <= UINT32_MAX &&
             ne02 <= UINT32_MAX && ne03 <= UINT32_MAX && ne12 <= UINT32_MAX && ne13 <= UINT32_MAX &&
@@ -8676,7 +8678,15 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
                 true, true, ggml_is_contiguous(src0), src1_strides_aligned,
                 (uint32_t)ne01, (uint32_t)ne11, (uint32_t)ne10, k_align,
                 (uint32_t)ne02, (uint32_t)ne03, (uint32_t)ne12, (uint32_t)ne13,
-                src0_nbytes, src1_span, max_range, max_wg_x, max_wg_y);
+                stride_d64, src0_nbytes, src1_span, max_range, max_wg_x, max_wg_y);
+        const uint64_t fast_d_sz = fast_bounds_ok
+            ? (stride_d64 * ne11 * (ne12 * ne13) * sizeof(float))
+            : 0u;
+        const bool fast_eligible =
+            fast_bounds_ok &&
+            fast_x_off <= fast_d_X->size && fast_d_X->size - fast_x_off >= src0_nbytes &&
+            fast_y_off <= fast_d_Y_in->size && fast_d_Y_in->size - fast_y_off >= src1_span &&
+            fast_d_off <= fast_d_D->size && fast_d_D->size - fast_d_off >= fast_d_sz;
 
         if (fast_eligible) {
             const uint32_t n_pad = ggml_vk_adreno_fast_mm_pad_n((uint32_t)ne11);
@@ -10546,6 +10556,9 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf},
                                     pc, { workgroups_x, workgroups_y, workgroups_z });
+        if (use_mask_opt) {
+            ctx->prealloc_y_need_sync = true;
+        }
     }
 }
 

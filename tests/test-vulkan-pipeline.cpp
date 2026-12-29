@@ -54,39 +54,49 @@ static_assert(ggml_vk_adreno_fast_mm_tier(64) == 1, "N=64 uses 8x8 tier");
 static_assert(ggml_vk_adreno_fast_mm_tier(512) == 2, "N=512 uses 16x8 tier");
 static_assert(ggml_vk_adreno_fast_mm_eligible(
                   true, true, true, true, true, true, true,
-                  4096, 512, 14336, 256, 1, 1, 1, 1,
+                  4096, 512, 14336, 256, 1, 1, 1, 1, 4096,
                   33030144ULL, 29360128ULL, 1ULL << 30, 65535, 65535),
               "standard Q4_K prefill is eligible");
 static_assert(ggml_vk_adreno_fast_mm_eligible(
                   true, true, true, true, true, true, true,
-                  13, 17, 256, 256, 1, 1, 4, 2,
+                  13, 17, 256, 256, 1, 1, 4, 2, 16,
                   1872ULL, 139264ULL, 1ULL << 30, 65535, 65535),
-              "odd M/N with batched broadcast is eligible");
+              "odd M/N with padded stride_d and batched broadcast is eligible");
 static_assert(!ggml_vk_adreno_fast_mm_eligible(
                   true, true, true, true, true, true, true,
-                  4096, 7, 14336, 256, 1, 1, 1, 1,
+                  4096, 7, 14336, 256, 1, 1, 1, 1, 4096,
                   33030144ULL, 401408ULL, 1ULL << 30, 65535, 65535),
               "N < 8 falls back to standard path");
 static_assert(!ggml_vk_adreno_fast_mm_eligible(
                   true, true, false, true, true, true, true,
-                  4096, 512, 14336, 256, 1, 1, 1, 1,
+                  4096, 512, 14336, 256, 1, 1, 1, 1, 4096,
                   33030144ULL, 29360128ULL, 1ULL << 30, 65535, 65535),
               "GGML_PREC_F32 falls back to fp32acc");
 static_assert(!ggml_vk_adreno_fast_mm_eligible(
                   true, true, true, true, true, true, true,
-                  4096, 512, 130, 4, 1, 1, 1, 1,
+                  4096, 512, 130, 4, 1, 1, 1, 1, 4096,
                   1064960ULL, 266240ULL, 1ULL << 30, 65535, 65535),
               "unaligned K for F16 falls back");
 static_assert(!ggml_vk_adreno_fast_mm_eligible(
                   true, true, true, true, true, true, true,
-                  4096, 512, 14336, 256, 1, 1, 1, 1,
+                  4096, 512, 14336, 256, 1, 1, 1, 1, 4096,
                   33030144ULL, 29360128ULL, 1024ULL, 65535, 65535),
               "exceeding maxStorageBufferRange falls back cleanly");
 static_assert(!ggml_vk_adreno_fast_mm_eligible(
                   true, true, true, true, true, false, true,
-                  4096, 512, 14336, 256, 1, 1, 1, 1,
+                  4096, 512, 14336, 256, 1, 1, 1, 1, 4096,
                   33030144ULL, 29360128ULL, 1ULL << 30, 65535, 65535),
               "non-contiguous src0 falls back cleanly");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  64, 16, 256, 256, 1, 1, 1, 1, 32,
+                  9216ULL, 16384ULL, 1ULL << 30, 65535, 65535),
+              "stride_d smaller than M is rejected");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  64, 16, 256, 256, 1, 1, 1, 1, (1ULL << 29),
+                  9216ULL, 16384ULL, UINT64_MAX, 65535, 65535),
+              "padded stride_d * N overflowing uint32_t is rejected");
 
 struct mock_pipeline {
     std::string name = "test";
@@ -791,14 +801,14 @@ static int test_adreno_fast_mm_eligibility() {
     // Narrow M <= 32, long N > 32 (regression guard for narrow long-prefill shapes)
     if (!ggml_vk_adreno_fast_mm_eligible(
             true, true, true, true, true, true, true,
-            16, 150, 256, 256, 1, 1, 1, 1,
+            16, 150, 256, 256, 1, 1, 1, 1, 16,
             2304ULL, 153600ULL, gib, 65535, 65535)) {
         return 70;
     }
     // Single-row M = 1, odd N = 9
     if (!ggml_vk_adreno_fast_mm_eligible(
             true, true, true, true, true, true, true,
-            1, 9, 32, 32, 1, 1, 1, 1,
+            1, 9, 32, 32, 1, 1, 1, 1, 1,
             18ULL, 1152ULL, gib, 65535, 65535)) {
         return 71;
     }
@@ -819,30 +829,45 @@ static int test_adreno_fast_mm_eligibility() {
         }
     }
     // Reject disabled / no-fp16 / unsupported type / unsupported src1 / non-contiguous src1
-    if (ggml_vk_adreno_fast_mm_eligible(false, true, true, true, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 9216, 65536, gib, 65535, 65535) ||
-        ggml_vk_adreno_fast_mm_eligible(true, false, true, true, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 9216, 65536, gib, 65535, 65535) ||
-        ggml_vk_adreno_fast_mm_eligible(true, true, true, false, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 9216, 65536, gib, 65535, 65535) ||
-        ggml_vk_adreno_fast_mm_eligible(true, true, true, true, false, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 9216, 65536, gib, 65535, 65535) ||
-        ggml_vk_adreno_fast_mm_eligible(true, true, true, true, true, true, false, 64, 64, 256, 256, 1, 1, 1, 1, 9216, 65536, gib, 65535, 65535)) {
+    if (ggml_vk_adreno_fast_mm_eligible(false, true, true, true, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 64, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, false, true, true, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 64, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, true, true, false, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 64, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, true, true, true, false, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 64, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, true, true, true, true, true, false, 64, 64, 256, 256, 1, 1, 1, 1, 64, 9216, 65536, gib, 65535, 65535)) {
         return 74;
     }
     // Reject invalid batch broadcast divisibility
     if (ggml_vk_adreno_fast_mm_eligible(
             true, true, true, true, true, true, true,
-            64, 64, 256, 256, 3, 1, 4, 1,
+            64, 64, 256, 256, 3, 1, 4, 1, 64,
             27648, 262144, gib, 65535, 65535)) {
         return 75;
     }
     // Reject 32-bit B_T index overflow and workgroup count overflow
     if (ggml_vk_adreno_fast_mm_eligible(
             true, true, true, true, true, true, true,
-            64, 65536, 262144, 256, 1, 1, 2, 1,
+            64, 65536, 262144, 256, 1, 1, 2, 1, 64,
             9216, 65536, UINT64_MAX, 65535, 65535) ||
         ggml_vk_adreno_fast_mm_eligible(
             true, true, true, true, true, true, true,
-            4096, 512, 14336, 256, 1, 1, 1, 1,
+            4096, 512, 14336, 256, 1, 1, 1, 1, 4096,
             33030144, 29360128, gib, 2, 65535)) {
         return 76;
+    }
+    // Reject padded stride_d 32-bit overflow (stride_d > UINT32_MAX, stride_d*N, stride_batch_d*batch, or D > max_range)
+    if (ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 16, 256, 256, 1, 1, 1, 1, (uint64_t)UINT32_MAX + 1ULL,
+            9216, 16384, UINT64_MAX, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 16, 256, 256, 1, 1, 2, 1, (1ULL << 28),
+            9216, 32768, UINT64_MAX, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 16, 256, 256, 1, 1, 1, 1, 1024,
+            9216, 16384, 32768ULL, 65535, 65535)) {
+        return 77;
     }
     return 0;
 }
