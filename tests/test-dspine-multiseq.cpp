@@ -1151,6 +1151,171 @@ static void test_part_b1_speculative_deferred_rows(
 }
 
 // ---------------------------------------------------------------------------
+// Part B1b: DDTree winning-path `process_rows(batch_acc, path_nodes)`
+//           verifies `acc_logits[k] = 1` updates `DFlashSpine` `h_prev`
+//           for non-contiguous winning tree branches (regression for
+//           `was_tree_verify` `acc_logits[k] = 0` leaving `h_prev` stale).
+// ---------------------------------------------------------------------------
+static void test_part_b1b_tree_verify_process_rows_logits(
+        const llama_model * model_tgt,
+        const llama_model * model_dft) {
+    std::printf("[Part B1b] Tree-verify winning-path process_rows acc_logits=1 (DFlashSpine h_prev update)...\n");
+
+    ScopedEnv e_rs("LLAMA_QWEN4_RS", "6");
+    ScopedEnv e_io("LLAMA_DSPINE_IO_ADAPTIVE", "0");
+    ScopedEnv e_conf("LLAMA_DSPINE_CONF_MODE", "off");
+
+    const std::vector<llama_token> prompt = { 5, 9, 13, 17, 21, 25, 29, 33 };
+    // Tree nodes (5 nodes):
+    //   0: root (parent -1, depth 0) -> tok 37
+    //   1: child of 0 (depth 1)      -> tok 39 (rejected branch)
+    //   2: child of 0 (depth 1)      -> tok 41 (winning branch step 1)
+    //   3: child of 1 (depth 2)      -> tok 43 (rejected branch)
+    //   4: child of 2 (depth 2)      -> tok 45 (winning branch step 2)
+    // Winning path: path_nodes = { 0, 2, 4 } with tokens { 37, 41, 45 }.
+    const llama_token node_toks[5]    = { 37, 39, 41, 43, 45 };
+    const int8_t      node_parents[5] = { -1,  0,  0,  1,  2 };
+    const int32_t     node_depths[5]  = {  0,  1,  1,  2,  2 };
+    const int32_t     win_path[3]     = {  0,  2,  4 };
+    const llama_token bonus_tok       = 51;
+
+    struct SpecPair {
+        // Members destroy in reverse declaration order: spec -> ctx_dft -> ctx_tgt.
+        llama_context_ptr      ctx_tgt;
+        llama_context_ptr      ctx_dft;
+        common_speculative_ptr spec;
+    };
+
+    auto make_pair = [&]() -> SpecPair {
+        llama_context_params ct_p = llama_context_default_params();
+        ct_p.n_ctx           = 256;
+        ct_p.n_batch         = 64;
+        ct_p.n_ubatch        = 64;
+        ct_p.n_seq_max       = 1;
+        ct_p.n_threads       = 2;
+        ct_p.n_threads_batch = 2;
+        ct_p.type_k          = GGML_TYPE_F16;
+        ct_p.type_v          = GGML_TYPE_F16;
+        ct_p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr ctx_tgt(llama_init_from_model(const_cast<llama_model *>(model_tgt), ct_p));
+        CHECK(ctx_tgt != nullptr);
+
+        llama_context_params cd_p = llama_context_default_params();
+        cd_p.n_ctx           = 256;
+        cd_p.n_batch         = 16;
+        cd_p.n_ubatch        = 16;
+        cd_p.n_threads       = 2;
+        cd_p.n_threads_batch = 2;
+        cd_p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cd_p.ctx_other       = ctx_tgt.get();
+        llama_context_ptr ctx_dft(llama_init_from_model(const_cast<llama_model *>(model_dft), cd_p));
+        CHECK(ctx_dft != nullptr);
+
+        common_params_speculative sp = {};
+        sp.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE };
+        sp.draft.n_max   = 4;
+        sp.draft.n_min   = 1;
+        sp.draft.p_min   = 0.0f;
+        sp.draft.ctx_tgt = ctx_tgt.get();
+        sp.draft.ctx_dft = ctx_dft.get();
+        common_speculative_ptr spec(common_speculative_init(sp, 1));
+        CHECK(spec != nullptr);
+        return SpecPair{ std::move(ctx_tgt), std::move(ctx_dft), std::move(spec) };
+    };
+
+    // 1. Linear golden over winning path { 37, 41, 45 }
+    llama_tokens gold_draft;
+    {
+        auto [ctx_tgt, ctx_dft, spec] = make_pair();
+        llama_batch bp = llama_batch_init((int32_t) prompt.size(), 0, 1);
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            common_batch_add(bp, prompt[i], (llama_pos) i, { 0 }, i + 1 == prompt.size());
+        }
+        CHECK(llama_decode(ctx_tgt.get(), bp) == 0);
+        CHECK(common_speculative_process(spec.get(), bp));
+        llama_batch_free(bp);
+        common_speculative_begin(spec.get(), 0, prompt);
+
+        llama_batch ba = llama_batch_init(3, 0, 1);
+        for (int k = 0; k < 3; ++k) {
+            common_batch_add(ba, node_toks[win_path[k]], (llama_pos) (prompt.size() + k), { 0 }, true);
+        }
+        CHECK(llama_decode(ctx_tgt.get(), ba) == 0);
+        CHECK(common_speculative_process(spec.get(), ba));
+        llama_batch_free(ba);
+
+        llama_tokens full_prompt = prompt;
+        for (int k = 0; k < 3; ++k) full_prompt.push_back(node_toks[win_path[k]]);
+        common_speculative_get_draft_params(spec.get(), 0) = {
+            true, 4, (int32_t) full_prompt.size(), bonus_tok, &full_prompt, &gold_draft
+        };
+        common_speculative_draft(spec.get());
+        CHECK(gold_draft.size() == 4u);
+    }
+
+    // 2. Tree-verify decode + gathered batch_acc with acc_logits = 1 vs acc_logits = 0
+    auto run_tree = [&](int8_t acc_logit_val) -> llama_tokens {
+        auto [ctx_tgt, ctx_dft, spec] = make_pair();
+        llama_batch bp = llama_batch_init((int32_t) prompt.size(), 0, 1);
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            common_batch_add(bp, prompt[i], (llama_pos) i, { 0 }, i + 1 == prompt.size());
+        }
+        CHECK(llama_decode(ctx_tgt.get(), bp) == 0);
+        CHECK(common_speculative_process(spec.get(), bp));
+        llama_batch_free(bp);
+        common_speculative_begin(spec.get(), 0, prompt);
+
+        const llama_pos anchor_pos = (llama_pos) prompt.size();
+        llama_batch bt = llama_batch_init(5, 0, 1);
+        for (int u = 0; u < 5; ++u) {
+            // Mirrors server_slot::update_batch(): logits=1 on all tree nodes.
+            common_batch_add(bt, node_toks[u], anchor_pos + node_depths[u], { 0 }, true);
+        }
+        CHECK(llama_set_tree_verify(ctx_tgt.get(), node_parents, 5));
+        CHECK(llama_decode(ctx_tgt.get(), bt) == 0);
+        llama_batch_free(bt);
+
+        CHECK(llama_memory_seq_commit_tree(llama_get_memory(ctx_tgt.get()), 0, anchor_pos, win_path, 3));
+
+        llama_token  acc_tokens[3];
+        llama_pos    acc_pos[3];
+        int32_t      acc_n_seq[3];
+        llama_seq_id acc_seq_storage[3];
+        llama_seq_id * acc_seq_ptrs[3];
+        int8_t       acc_logits[3];
+        for (int k = 0; k < 3; ++k) {
+            acc_tokens[k]      = node_toks[win_path[k]];
+            acc_pos[k]         = anchor_pos + k;
+            acc_n_seq[k]       = 1;
+            acc_seq_storage[k] = 0;
+            acc_seq_ptrs[k]    = &acc_seq_storage[k];
+            acc_logits[k]      = acc_logit_val;
+        }
+        llama_batch batch_acc = {
+            3, acc_tokens, nullptr, acc_pos, acc_n_seq, acc_seq_ptrs, acc_logits
+        };
+        CHECK(common_speculative_process_rows(spec.get(), batch_acc, win_path));
+
+        llama_tokens full_prompt = prompt;
+        for (int k = 0; k < 3; ++k) full_prompt.push_back(node_toks[win_path[k]]);
+        llama_tokens draft_out;
+        common_speculative_get_draft_params(spec.get(), 0) = {
+            true, 4, (int32_t) full_prompt.size(), bonus_tok, &full_prompt, &draft_out
+        };
+        common_speculative_draft(spec.get());
+        CHECK(draft_out.size() == 4u);
+        return draft_out;
+    };
+
+    const llama_tokens tree_fixed = run_tree(1);
+    const llama_tokens tree_stale = run_tree(0);
+    CHECK(tree_fixed == gold_draft);
+    CHECK(tree_stale != gold_draft);
+
+    std::printf("  Part B1b PASS: tree_verify acc_logits=1 matches linear golden 100%% (acc_logits=0 detected stale)\n");
+}
+
+// ---------------------------------------------------------------------------
 // Minimal embedded loopback HTTP server (mirrors test-server-e2e-smoke.cpp)
 // ---------------------------------------------------------------------------
 static std::vector<char *> to_argv(std::vector<std::string> & args) {
@@ -2053,6 +2218,7 @@ int main() {
 
     test_part_a_multistream_kv(model_tgt.get(), model_dft.get());
     test_part_b1_speculative_deferred_rows(model_tgt.get(), model_dft.get());
+    test_part_b1b_tree_verify_process_rows_logits(model_tgt.get(), model_dft.get());
     test_part_b2_server_multislot_e2e(tgt_path, dft_path);
     test_part_c_batched_multiseq_parity(model_tgt.get(), model_dft.get(), tgt_path, dft_path, tmp.path);
 

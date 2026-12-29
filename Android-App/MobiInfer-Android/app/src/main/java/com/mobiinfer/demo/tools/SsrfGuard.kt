@@ -58,6 +58,7 @@ object SsrfGuard {
         "api.deepseek.com",
         "api.tavily.com",
         "api.search.brave.com",
+        "api.keenable.ai",
     )
 
     private const val MIN_VALID_PORT: Int = 1
@@ -84,6 +85,7 @@ object SsrfGuard {
         val blockedLocalPorts: Set<Int> = emptySet(),
         val allowVpnFakeIpForTrustedHosts: Boolean = false,
         val trustedVpnFakeIpHosts: Set<String> = TRUSTED_SEARCH_API_HOSTS,
+        val allowedRequestHosts: Set<String>? = null,
     ) {
         companion object {
             fun remote(
@@ -161,6 +163,7 @@ object SsrfGuard {
         val rawHost = uri.host ?: return null
         val normalizedHost = normalizeHost(rawHost)
         if (normalizedHost.isEmpty() || containsControlOrWhitespace(normalizedHost)) return null
+        if (policy.allowedRequestHosts?.contains(normalizedHost) == false) return null
         if (normalizedHost !in TRUSTED_SEARCH_API_HOSTS) return null
         if (normalizedHost !in policy.trustedVpnFakeIpHosts) return null
         val port = resolveEffectivePort(uri, scheme) ?: return null
@@ -312,6 +315,10 @@ object SsrfGuard {
                 RejectionCode.DISALLOWED_HOST,
                 "Normalized host is invalid",
             )
+        }
+
+        if (policy.allowedRequestHosts?.contains(normalizedHost) == false) {
+            return ValidationResult.Rejected(RejectionCode.DISALLOWED_HOST, "Host is not in the user-provided allowlist")
         }
 
         val port = resolveEffectivePort(uri, scheme)

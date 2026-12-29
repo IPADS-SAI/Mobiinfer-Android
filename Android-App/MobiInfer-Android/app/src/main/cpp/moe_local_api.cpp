@@ -492,16 +492,15 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const mo
             });
             return res;
         }
-        static constexpr int64_t kVisionPrewarmMinAvailMb = 1024;
         const int64_t avail_mb = mobiinfer::read_proc_mem_available_mb();
-        if (avail_mb >= 0 && avail_mb < kVisionPrewarmMinAvailMb) {
+        if (avail_mb < kVisionPrewarmMinAvailMiB) {
             LOGi("MoE runtime: skipping async mmproj prewarm (MemAvailable=%lld MiB < %lld MiB)",
-                 (long long) avail_mb, (long long) kVisionPrewarmMinAvailMb);
+                 (long long) avail_mb, (long long) kVisionPrewarmMinAvailMiB);
             auto res = std::make_unique<server_http_res>();
             res->status = 200;
             res->data = safe_json_to_str(nlohmann::ordered_json {
                 {"status", "skipped"},
-                {"reason", "low_ram"},
+                {"reason", avail_mb < 0 ? "unknown_ram" : "low_ram"},
                 {"avail_mb", avail_mb},
                 {"prewarmed", false},
                 {"elapsed_ms", 0}
@@ -543,6 +542,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const mo
         const int64_t t0_ms = mobiinfer::LocalApiTelemetry::now_steady_ms();
         std::string err_msg;
         bool ok = false;
+        bool skipped = false;
         {
             auto rd = impl->server->get_response_reader();
             server_task task(SERVER_TASK_TYPE_ENSURE_MMPROJ);
@@ -562,7 +562,10 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const mo
                 }
             } else if (auto * mm_res = dynamic_cast<server_task_result_ensure_mmproj *>(task_res.get())) {
                 ok = mm_res->ok;
-                if (!ok) {
+                skipped = !mm_res->prewarm_skip_reason.empty();
+                if (skipped) {
+                    err_msg = mm_res->prewarm_skip_reason;
+                } else if (!ok) {
                     err_msg = mm_res->error.empty() ? "mmproj_load_failed" : mm_res->error;
                 }
             } else {
@@ -587,9 +590,9 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const mo
                 {"vision_htp", vision_htp_now}
             });
         } else {
-            res->status = 503;
+            res->status = skipped ? 200 : 503;
             res->data = safe_json_to_str(nlohmann::ordered_json {
-                {"status", "failed"},
+                {"status", skipped ? "skipped" : "failed"},
                 {"reason", err_msg.empty() ? "mmproj_load_failed" : err_msg},
                 {"prewarmed", false},
                 {"elapsed_ms", elapsed_ms}

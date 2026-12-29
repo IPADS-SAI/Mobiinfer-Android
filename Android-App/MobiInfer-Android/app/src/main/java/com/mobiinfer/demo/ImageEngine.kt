@@ -112,12 +112,19 @@ internal data class ImageModelSession(
     val moeMode: Int = ImageEngine.MOE_MODE_OFF,
     val moeBackend: String = "cpu",
     val moeBudgetMb: Long = 0L,
+    val audioVaePath: String? = null,
+    val llmVisionPath: String? = null,
+    val weightsOverridePath: String? = null,
+    val paramsBackend: String? = null,
+    val maxVram: String? = null,
+    val disablePrefetch: Boolean = false,
+    val h3Video: Boolean = false,
 ) {
     fun canReuse(loaded: ImageModelSession?, isLoaded: Boolean, state: ImageState): Boolean =
         isLoaded && state is ImageState.Ready && this == loaded
 
     companion object {
-        fun forModel(context: Context, model: ModelInfo) = ImageModelSession(
+        fun forModel(context: Context, model: ModelInfo, maxVramOverride: String? = null) = ImageModelSession(
             modelId = model.id,
             diffusionModelPath = ModelStorage.modelPath(context, model),
             llmPath = ModelStorage.imageTextEncoderPath(context, model),
@@ -125,6 +132,14 @@ internal data class ImageModelSession(
             tokenizerPath = ModelStorage.imageTokenizerPath(context, model),
             connectorsPath = ModelStorage.imageConnectorsPath(context, model),
             moeManifestPath = ModelStorage.imageMoeManifestPath(context, model),
+            audioVaePath = ModelStorage.imageAudioVaePath(context, model),
+            llmVisionPath = ModelStorage.imageLlmVisionPath(context, model),
+            weightsOverridePath = ModelStorage.imageWeightsOverridePath(context, model),
+            paramsBackend = if (model.isH3Video) "diffusion=disk,te=cpu,vae=disk" else null,
+            maxVram = maxVramOverride ?: if (model.isH3Video) "2" else null,
+            disablePrefetch = model.isH3Video,
+            h3Video = model.isH3Video,
+            backend = if (model.isH3Video) "diffusion=HTP0,te=cpu,vae=HTP0" else ImageEngine.DEFAULT_BACKEND,
         )
     }
 }
@@ -408,25 +423,32 @@ class ImageEngine private constructor(
     var modelVersion: String = "Unknown"
         private set
 
-    @Volatile
-    private var resolvedHexagonArch: String? = null
-
-    @Volatile
-    private var hexagonArchReason: String = ""
-
     private external fun nativeCheckCpuSupport(): String?
     private external fun nativeConfigureRuntime(filesDir: String, adspLibDir: String)
     private external fun nativeInit(
         diffusionModelPath: String, llmPath: String, vaePath: String,
-        tokenizerPath: String, nThreads: Int, backend: String, hexagonArch: String
+        tokenizerPath: String, nThreads: Int, backend: String,
+        hexagonArch: Int, hexagonStatus: Int, ramTier: Int, vmemTier: Int, policyFlags: Int,
     ): Boolean
     private external fun nativeInitEx(
         diffusionModelPath: String, llmPath: String, vaePath: String,
         tokenizerPath: String, connectorsPath: String,
         moeManifestPath: String, moeMode: Int, moeBackend: String, moeBudgetMb: Long,
-        nThreads: Int, backend: String, hexagonArch: String
+        nThreads: Int, backend: String,
+        hexagonArch: Int, hexagonStatus: Int, ramTier: Int, vmemTier: Int, policyFlags: Int,
     ): Boolean
     private external fun nativeMoeReportedBytes(): Long
+    private external fun nativeInitVideo(
+        diffusionModelPath: String, llmPath: String, vaePath: String, connectorsPath: String,
+        llmVisionPath: String, audioVaePath: String, weightsOverridePath: String,
+        maxVram: String, disablePrefetch: Boolean, paramsBackend: String,
+        nThreads: Int, backend: String, hexagonArch: String
+    ): Boolean
+    private external fun nativeGenerateVideo(
+        prompt: String, width: Int, height: Int, frames: Int, fps: Int, steps: Int,
+        cfg: Float, seed: Long, sigmas: FloatArray?, vaeTileSize: Int, vaeTileHeight: Int,
+        temporalTiling: Boolean
+    ): Array<Any>?
     // Returns the seed the image was drawn with (>= 0), or -1 on failure.
     private external fun nativeGenerate(
         prompt: String, negative: String,
@@ -510,6 +532,7 @@ class ImageEngine private constructor(
             val appCtx = requireNotNull(context)
             imageScope.launch {
                 val soc = LlamaEngine.deviceSocModel
+                val policy = RuntimeCapabilities.awaitImagePolicy(appCtx)
                 val backend = LlamaEngine.getActiveBackendDescription()
                 val result = imageNativeInitWithDeviceGate(
                     sdkInt = Build.VERSION.SDK_INT,
@@ -520,6 +543,7 @@ class ImageEngine private constructor(
                         check(_state.value is ImageState.Uninitialized)
                         _state.value = ImageState.Initializing
                         CpuFeatures.imageGenCpuUnsupportedReason()
+                            ?: if (policy == null) appCtx.getString(R.string.imagegen_backend_unavailable) else null
                     },
                     loadLibrary = {
                         // Load first: nativeCheckCpuSupport and nativeConfigureRuntime live
@@ -533,9 +557,6 @@ class ImageEngine private constructor(
                     },
                     nativeCpuUnsupportedReason = { nativeCheckCpuSupport() },
                     configureRuntime = {
-                        val (hexArch, archReason) = hexagonArchForDevice(soc, backend)
-                        resolvedHexagonArch = hexArch
-                        hexagonArchReason = archReason
                         // Configure runtime log path and idempotently merge ADSP_LIBRARY_PATH
                         // once per process without touching GGML_HEXAGON_* env vars.
                         synchronized(nativeEnvLock) {
@@ -596,6 +617,10 @@ class ImageEngine private constructor(
                 CriticalLog.log("imagegen", "native library init timed out (${INIT_TIMEOUT_MS} ms)")
                 throw IllegalStateException("Imagegen native library did not finish loading")
             }
+        if (ok && autoInit && LlamaEngine.runtimeCapabilities?.imagePolicy(lowMemory = false) == null) {
+            lastError = requireNotNull(context).getString(R.string.imagegen_backend_unavailable)
+            return false
+        }
         if (!ok) {
             val error = state.value as? ImageState.Error
                 ?: throw IllegalStateException("Imagegen native library failed to load")
@@ -640,31 +665,6 @@ class ImageEngine private constructor(
         }
     }
 
-    private fun discoverShippedImageSkels(): Set<String> {
-        val dir = File(requireNotNull(context).applicationInfo.nativeLibraryDir)
-        val found = dir.listFiles()
-            ?.mapNotNull { file ->
-                val name = file.name
-                if (name.startsWith("libggml-htp-img-v") && name.endsWith(".so")) {
-                    name.removePrefix("libggml-htp-img-").removeSuffix(".so")
-                } else {
-                    null
-                }
-            }
-            ?.toSet()
-            .orEmpty()
-        return if (found.isNotEmpty()) found else DEFAULT_SHIPPED_IMAGE_SKELS
-    }
-
-    // Resolves which DSP skel imagegen's stable-diffusion.cpp backend should
-    // load, or null to let it auto-detect via htpdrv_get_arch().
-    private fun hexagonArchForDevice(soc: String, backendDesc: String): Pair<String?, String> {
-        val availableSkels = discoverShippedImageSkels()
-        val result = resolveHexagonArch(soc, availableSkels, backendDesc)
-        CriticalLog.log("imagegen", result.second)
-        return result
-    }
-
     /** Integer-only cross-runtime arena bytes reported by the external MoE executor (0 when off). */
     suspend fun moeReportedBytes(): Long = withContext(imageDispatcher) {
         if (isLoaded && !destroyed) {
@@ -690,6 +690,12 @@ class ImageEngine private constructor(
             lastError = "Image engine was destroyed"
             return@withContext false
         }
+        val appCtx = requireNotNull(context)
+        val policy = LlamaEngine.runtimeCapabilities?.imagePolicy(RuntimeCapabilities.lowMemory(appCtx))
+        if (policy == null) {
+            lastError = appCtx.getString(R.string.imagegen_backend_unavailable)
+            return@withContext false
+        }
         val normalizedMoeBackend = validateMoeConfig(moeMode, moeBackend, moeManifestPath)
         require(moeBudgetMb >= 0L) { "moeBudgetMb must be non-negative: $moeBudgetMb" }
         check(File(diffusionModelPath).exists()) { "Diffusion model not found: $diffusionModelPath" }
@@ -701,6 +707,15 @@ class ImageEngine private constructor(
         }
         if (!tokenizerPath.isNullOrBlank()) {
             check(File(tokenizerPath).exists()) { "Tokenizer not found: $tokenizerPath" }
+        }
+        if (!audioVaePath.isNullOrBlank()) {
+            check(File(audioVaePath).exists()) { "Audio VAE not found: $audioVaePath" }
+        }
+        if (!llmVisionPath.isNullOrBlank()) {
+            check(File(llmVisionPath).exists()) { "LLM vision projector not found: $llmVisionPath" }
+        }
+        if (!weightsOverridePath.isNullOrBlank()) {
+            check(File(weightsOverridePath).exists()) { "Weights override not found: $weightsOverridePath" }
         }
         if (moeMode == MOE_MODE_REQUIRED) {
             val manifest = requireNotNull(moeManifestPath)
@@ -722,7 +737,14 @@ class ImageEngine private constructor(
             val useExtInit = !connectorsPath.isNullOrBlank() ||
                 moeMode == MOE_MODE_REQUIRED ||
                 (moeMode == MOE_MODE_AUTO && !moeManifestPath.isNullOrBlank())
-            val ok = if (useExtInit) {
+            val ok = if (h3Video) {
+                nativeInitVideo(
+                    diffusionModelPath, llmPath ?: "", vaePath ?: "", connectorsPath ?: "",
+                    llmVisionPath ?: "", audioVaePath ?: "", weightsOverridePath ?: "",
+                    maxVram ?: "", disablePrefetch, paramsBackend ?: "",
+                    nThreads, backend, policy.arch.toString()
+                )
+            } else if (useExtInit) {
                 // The MoE provider can dlopen libmobiinfer.so before either chat or TTS starts.
                 if (moeMode != MOE_MODE_OFF && !moeManifestPath.isNullOrEmpty()) {
                     CpuFeatures.preloadBestGgmlCpu()
@@ -731,21 +753,28 @@ class ImageEngine private constructor(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "",
                     tokenizerPath ?: "", connectorsPath ?: "",
                     moeManifestPath ?: "", moeMode, normalizedMoeBackend, moeBudgetMb,
-                    nThreads, backend, resolvedHexagonArch ?: ""
+                    nThreads, backend,
+                    policy.arch, policy.status.nativeCode, policy.ramTier.nativeCode,
+                    policy.vmemTier.nativeCode, policy.flags,
                 )
             } else {
                 nativeInit(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "",
-                    tokenizerPath ?: "", nThreads, backend, resolvedHexagonArch ?: ""
+                    tokenizerPath ?: "", nThreads, backend,
+                    policy.arch, policy.status.nativeCode, policy.ramTier.nativeCode,
+                    policy.vmemTier.nativeCode, policy.flags,
                 )
             }
             if (!ok) {
-                val hint = if (resolvedHexagonArch == null && hexagonArchReason.isNotEmpty()) {
-                    " ($hexagonArchReason)"
-                } else {
-                    ""
-                }
-                val e = RuntimeException("Imagegen init failed: ${nativeLastError()}$hint")
+                val failure = nativeLastError()
+                RuntimeBackendQuarantine.shared.recordImageInitFailure(failure)
+                val e = RuntimeException(
+                    if (failure == RuntimeBackendQuarantine.ReasonCodes.IMAGE_HTP_INIT_FAILED) {
+                        appCtx.getString(R.string.imagegen_backend_unavailable)
+                    } else {
+                        "Imagegen init failed: $failure"
+                    },
+                )
                 lastError = e.message
                 _state.value = ImageState.Error(e)
                 return@withContext false
@@ -784,6 +813,94 @@ class ImageEngine private constructor(
      */
     var estimatedFootprintBytes: Long = 0L
         private set
+
+    /**
+     * MiniMax-H3 video generation result. [rgb] is frames * width * height * 3
+     * (frame-major RGB24); [pcm] is interleaved float samples per channel.
+     */
+    data class VideoGenResult(
+        val width: Int,
+        val height: Int,
+        val frames: Int,
+        val fps: Int,
+        val rgb: ByteArray,
+        val pcm: FloatArray,
+        val sampleRate: Int,
+        val channels: Int,
+        val sampleCount: Long,
+        val seed: Long,
+    )
+
+    /**
+     * Generates a MiniMax-H3 video + stereo audio clip. The engine must already
+     * have an H3 model loaded with [loadModel]. Returns null on failure (see [lastError]).
+     */
+    suspend fun generateVideo(
+        prompt: String,
+        width: Int = 512,
+        height: Int = 288,
+        frames: Int = 56,
+        fps: Int = 24,
+        steps: Int = 2,
+        cfg: Float = 1.0f,
+        seed: Long = LlamaEngine.RANDOM_IMAGE_SEED,
+        sigmas: FloatArray = floatArrayOf(1.0f, 0.8571429f, 0.0f),
+        vaeTileSize: Int = 256,
+        vaeTileHeight: Int = 288,
+        temporalTiling: Boolean = true,
+    ): VideoGenResult? = withContext(imageDispatcher) {
+        var outcome = "not started"
+        try {
+            check(initialized.isCompleted && initialized.getCompleted()) { "Imagegen native library is not ready" }
+            check(!destroyed) { "Image engine was destroyed" }
+            check(isLoaded) { "Image engine not loaded" }
+            check(prompt.isNotBlank()) { "Prompt must not be empty" }
+            check(_state.value is ImageState.Ready) { "Engine not ready: ${_state.value}" }
+            lastError = null
+            _state.value = ImageState.Generating
+            isGenerating = true
+            val result = try {
+                nativeGenerateVideo(prompt, width, height, frames, fps, steps, cfg, seed, sigmas, vaeTileSize, vaeTileHeight, temporalTiling)
+            } finally {
+                isGenerating = false
+            }
+            if (result == null) {
+                outcome = "video native failure: ${nativeLastError()}"
+                _state.value = ImageState.Error(RuntimeException(outcome))
+                lastError = outcome
+                return@withContext null
+            }
+            val rgb = result[0] as? ByteArray
+            val pcm = result[1] as? FloatArray ?: FloatArray(0)
+            val meta = result[2] as? LongArray
+            if (rgb == null || meta == null || meta.size < 8) {
+                outcome = "video native result malformed"
+                _state.value = ImageState.Error(RuntimeException(outcome))
+                lastError = outcome
+                return@withContext null
+            }
+            val out = VideoGenResult(
+                width = meta[0].toInt(), height = meta[1].toInt(), frames = meta[2].toInt(),
+                fps = meta[3].toInt(), rgb = rgb, pcm = pcm,
+                sampleRate = meta[4].toInt(), channels = meta[5].toInt(),
+                sampleCount = meta[6], seed = meta[7],
+            )
+            outcome = "ok seed=${out.seed}"
+            _state.value = ImageState.Ready
+            Log.i(TAG, "Video generated with seed ${out.seed}: ${out.width}x${out.height} ${out.frames}f @${out.fps}fps, audio=${out.sampleCount}x${out.channels} @${out.sampleRate}Hz")
+            return@withContext out
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            outcome = "error: ${e.javaClass.simpleName}: ${e.message}"
+            _state.value = ImageState.Error(e)
+            lastError = e.message
+            Log.e(TAG, "Error during video generation", e)
+            return@withContext null
+        } finally {
+            CriticalLog.log("imagegen", "generateVideo finished -> $outcome")
+        }
+    }
 
     /**
      * Draws one image and returns the seed used, or null on failure (details

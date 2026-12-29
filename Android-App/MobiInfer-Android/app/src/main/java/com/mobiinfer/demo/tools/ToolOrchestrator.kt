@@ -59,6 +59,12 @@ enum class ConsentDecision {
  */
 fun interface ToolConsentPrompter {
     suspend fun requestConsent(request: ToolCallRequest, reason: String): ConsentDecision
+
+    suspend fun requestConsent(
+        request: ToolCallRequest,
+        reason: String,
+        taintedByUntrustedData: Boolean,
+    ): ConsentDecision = requestConsent(request, reason)
 }
 
 /**
@@ -128,6 +134,17 @@ class ToolLoopState(
         get() = synchronized(stateLock) { _taintedByUntrustedData }
 
     /**
+     * Monotonic sticky latch: once ANY non-local-shell external/peer tool marks
+     * a turn tainted (`web_search`, `fetch_url`, `mcp__*`, or custom untrusted
+     * handlers), this remains `true` for the rest of the turn and forces
+     * interactive confirmation for `linux_shell` even when automatic shell
+     * approval is enabled.
+     */
+    private var _taintedByExternalUntrustedData: Boolean = false
+    val taintedByExternalUntrustedData: Boolean
+        get() = synchronized(stateLock) { _taintedByExternalUntrustedData }
+
+    /**
      * Monotonic sticky latch: once ANY executed tool accesses local shell/data
      * (`taintsTurnWithLocalData == true` or `linux_shell` executes), this
      * remains `true` for the rest of the turn and revokes silent auto-allow
@@ -150,6 +167,13 @@ class ToolLoopState(
     }
 
     internal fun markTainted() {
+        synchronized(stateLock) {
+            _taintedByUntrustedData = true
+            _taintedByExternalUntrustedData = true
+        }
+    }
+
+    internal fun markUntrustedFromLocalShell() {
         synchronized(stateLock) {
             _taintedByUntrustedData = true
         }
@@ -272,6 +296,8 @@ class ToolOrchestrator(
         val BUILTIN_READ_ONLY_WEB_TOOLS: Set<String> = java.util.Collections.unmodifiableSet(
             linkedSetOf(WEB_SEARCH_TOOL_NAME, FETCH_URL_TOOL_NAME),
         )
+        internal const val UNTRUSTED_DATA_CONSENT_REASON: String =
+            "turn is tainted by untrusted external data"
 
         internal const val NANOS_PER_MS: Long = 1_000_000L
 
@@ -530,8 +556,13 @@ class ToolOrchestrator(
                     continue
                 }
 
+                val taintedForConsent = isTaintedForToolConsent(call, state)
                 val decisionResult = runCatchingNonCancellation {
-                    prompter.requestConsent(call, consentReason)
+                    prompter.requestConsent(
+                        request = call,
+                        reason = consentReason,
+                        taintedByUntrustedData = taintedForConsent,
+                    )
                 }
                 val decisionError = decisionResult.exceptionOrNull()
                 if (decisionError is Error) throw decisionError
@@ -596,14 +627,15 @@ class ToolOrchestrator(
             //    non-zero exit where stdout/stderr may contain local data)
             //    latches BOTH local-data taint and untrusted taint so silent
             //    outbound web auto-allow is revoked for the rest of the turn.
+            val isLocalShell = isLocalShellTool(call.toolName)
             if (normalizedResult.taintsTurnWithLocalData ||
-                (isLocalShellTool(call.toolName) && (normalizedResult.shellStatus != null || !normalizedResult.isError))
+                (isLocalShell && (normalizedResult.shellStatus != null || !normalizedResult.isError))
             ) {
                 state.markLocalDataTainted()
-                state.markTainted()
+                state.markUntrustedFromLocalShell()
             }
-            if (normalizedResult.taintsTurn ||
-                (!normalizedResult.isError && isFetchUrlTool(call.toolName))
+            if (!isLocalShell && !normalizedResult.taintsTurnWithLocalData &&
+                (normalizedResult.taintsTurn || (!normalizedResult.isError && isFetchUrlTool(call.toolName)))
             ) {
                 state.markTainted()
             }
@@ -662,12 +694,12 @@ class ToolOrchestrator(
             reasons.add("tool is mutating or sensitive")
         }
 
-        if (state.taintedByLocalData) {
+        if (state.taintedByLocalData && !isLocalShellTool(request.toolName)) {
             reasons.add("turn has accessed local shell data")
         }
 
-        if (state.taintedByUntrustedData) {
-            reasons.add("turn is tainted by untrusted external data")
+        if (isTaintedForToolConsent(request, state)) {
+            reasons.add(UNTRUSTED_DATA_CONSENT_REASON)
         }
 
         if (isFetchUrlTool(request.toolName)) {
@@ -719,6 +751,15 @@ class ToolOrchestrator(
 
         val rawUrl = parsed["url"] as? String ?: return null
         return extractNormalizedHostFromUrl(rawUrl)
+    }
+
+    private fun isTaintedForToolConsent(
+        request: ToolCallRequest,
+        state: ToolLoopState,
+    ): Boolean = if (isLocalShellTool(request.toolName)) {
+        state.taintedByExternalUntrustedData
+    } else {
+        state.taintedByUntrustedData
     }
 
     private fun isFetchUrlTool(toolName: String): Boolean =

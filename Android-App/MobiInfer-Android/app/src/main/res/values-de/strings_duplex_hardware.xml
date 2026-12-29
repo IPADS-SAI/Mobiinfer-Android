@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="duplex_hardware_flashlight_on">Taschenlampe an</string>
+    <string name="duplex_hardware_flashlight_off">Taschenlampe aus</string>
+    <string name="duplex_hardware_turn_flashlight_on">Taschenlampe einschalten</string>
+    <string name="duplex_hardware_turn_flashlight_off">Taschenlampe ausschalten</string>
+    <string name="duplex_hardware_flashlight_front_camera">Wechsle zur Rückkamera, um die Taschenlampe einzuschalten.</string>
+    <string name="duplex_hardware_flashlight_no_flash">Dieses Gerät hat keinen verfügbaren Blitz an der Rückkamera.</string>
+    <string name="duplex_hardware_flashlight_camera_in_use">Die Kamera ist belegt. Versuche es später erneut.</string>
+    <string name="duplex_hardware_flashlight_camera_unavailable">Die Kamera ist nicht verfügbar.</string>
+    <string name="duplex_hardware_flashlight_permission_denied">Der Zugriff auf die Taschenlampe wurde verweigert.</string>
+    <string name="duplex_hardware_flashlight_request_failed">Die Taschenlampe konnte nicht umgeschaltet werden.</string>
+    <string name="duplex_hardware_vibration_sent">Vibrationsalarm gesendet</string>
+    <string name="duplex_hardware_vibration_unavailable">Die Vibrationsfunktion ist nicht verfügbar.</string>
+    <string name="duplex_hardware_call_ended">Der Anruf wurde beendet.</string>
+</resources>

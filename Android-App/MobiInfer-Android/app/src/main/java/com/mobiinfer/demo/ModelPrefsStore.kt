@@ -248,6 +248,7 @@ object ModelPrefsStore {
             preferences = prefs(context),
             backendProbed = LlamaEngine.isBackendProbed(),
             activeBackend = LlamaEngine.getActiveBackend(),
+            temporaryFallback = LlamaEngine.isTemporaryBackendFallback(),
         )
 
     internal fun shouldShowNonNpuDeviceNotice(
@@ -255,8 +256,9 @@ object ModelPrefsStore {
         backendProbed: Boolean,
         activeBackend: RuntimeBackend,
         socModel: String = currentSocModel(),
+        temporaryFallback: Boolean = false,
     ): Boolean =
-        backendProbed &&
+        backendProbed && !temporaryFallback &&
             !activeBackend.isHexagonNpu &&
             detectLegacySnapdragonChip(socModel) == null &&
             !preferences.getBoolean(KEY_NON_NPU_NOTICE_SHOWN, false)
@@ -458,7 +460,7 @@ object ModelPrefsStore {
                 preferences.getInt(KEY_MEMORY_BUDGET_V2_MB, DEFAULT_MEMORY_BUDGET_MB)
             else -> DEFAULT_MEMORY_BUDGET_MB
         }
-        val bounded = alignMemoryBudgetMb(stored, effectiveMax)
+        val bounded = alignMemoryBudgetMb(stored.takeIf { it > 0 } ?: DEFAULT_MEMORY_BUDGET_MB, effectiveMax)
         if (!preferences.contains(KEY_MEMORY_BUDGET_MB) || stored != bounded) {
             preferences.edit().putInt(KEY_MEMORY_BUDGET_MB, bounded)
                 .putBoolean(KEY_RUNTIME_RELOAD, true).apply()
@@ -485,7 +487,7 @@ object ModelPrefsStore {
      * streaming Flash KV context tier on high-RAM devices (Qwen3.5 stays at 128K).
      */
     fun supportsStreamingMillionContext(model: ModelInfo): Boolean =
-        model.supportsUltraLongContext && model.id.startsWith("qwen4-")
+        model.capabilities.streamingMillionContext
 
     /** Uncapped model-level maximum context size (1M for Qwen4, 128K for Qwen3.5, etc.). */
     fun modelMaxContextSize(model: ModelInfo): Int =
@@ -516,7 +518,7 @@ object ModelPrefsStore {
         if (!lowVmem) return ramBounded
         val lowVmemCap = when {
             model.expertsDirectory == null -> MAX_LOW_VMEM_DENSE_CONTEXT_SIZE
-            model.id.startsWith("qwen4-") || model.id.startsWith("qwen35-") -> MAX_LOW_VMEM_HYBRID_CONTEXT_SIZE
+            model.isHybridGdn && model.supportsUltraLongContext -> MAX_LOW_VMEM_HYBRID_CONTEXT_SIZE
             RamTier.fromDecimalMb(totalRamMb) == RamTier.RAM_LE_6G ||
                 RamTier.fromDecimalMb(totalRamMb) == RamTier.RAM_8G -> MAX_LOW_VMEM_ATTN_LOW_RAM_CONTEXT_SIZE
             else -> MAX_LOW_VMEM_ATTN_CONTEXT_SIZE
@@ -548,13 +550,16 @@ object ModelPrefsStore {
     ): Int =
         getContextSize(prefs(context), getMaxContextSize(context, activeBackend, lowVmem))
 
-    internal fun getContextSize(preferences: SharedPreferences, maxContextSize: Int): Int =
-        PrefillProgress.alignContextSize(
-            rawSize = preferences.getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE),
+    internal fun getContextSize(preferences: SharedPreferences, maxContextSize: Int): Int {
+        val stored = preferences.getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE)
+        if (stored <= 0) preferences.edit().putInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE).apply()
+        return PrefillProgress.alignContextSize(
+            rawSize = stored.takeIf { it > 0 } ?: DEFAULT_CONTEXT_SIZE,
             minSize = MIN_CONTEXT_SIZE,
             maxSize = maxContextSize,
             step = CONTEXT_SIZE_STEP
         )
+    }
 
     @JvmOverloads
     fun setContextSize(
@@ -706,6 +711,13 @@ object ModelPrefsStore {
         }
     }
 
+    /** Non-consuming peek for whether a load-time setting changed since the last load. */
+    fun isRuntimeReloadPending(context: Context): Boolean =
+        isRuntimeReloadPending(prefs(context))
+
+    internal fun isRuntimeReloadPending(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_RUNTIME_RELOAD, false)
+
     /** Returns true once after a load-time setting changed. */
     fun consumeRuntimeReloadPending(context: Context): Boolean =
         consumeRuntimeReloadPending(prefs(context))
@@ -751,6 +763,19 @@ object ModelPrefsStore {
     fun setSelectedModel(context: Context, modelId: String) =
         setSelectedModel(prefs(context), modelId)
 
+    // An explicit tap on the visible fallback is a new choice even if the
+    // model on screen does not change. Merely rendering it must never write.
+    internal fun confirmFallbackSelection(
+        preferences: SharedPreferences,
+        temporaryFallback: Boolean,
+        modelId: String,
+    ): Boolean {
+        if (!temporaryFallback) return false
+        if (preferences.getString(KEY_SELECTED_MODEL, null) == modelId) return false
+        setSelectedModel(preferences, modelId)
+        return true
+    }
+
     internal fun setSelectedModel(preferences: SharedPreferences, modelId: String) {
         // A manual choice must survive the next default-model rollover.
         preferences.edit()
@@ -763,17 +788,22 @@ object ModelPrefsStore {
         context: Context,
         backendProbed: Boolean,
         activeBackend: RuntimeBackend,
+        temporaryFallback: Boolean = false,
         modelsExistCheck: (ModelInfo) -> Boolean,
     ) {
         if (!backendProbed) return
-        applyDefaultModelIfNeeded(prefs(context), activeBackend, modelsExistCheck)
+        applyDefaultModelIfNeeded(prefs(context), activeBackend, temporaryFallback, modelsExistCheck)
     }
 
     internal fun applyDefaultModelIfNeeded(
         preferences: SharedPreferences,
         activeBackend: RuntimeBackend,
+        temporaryFallback: Boolean = false,
         modelsExistCheck: (ModelInfo) -> Boolean,
     ) {
+        // getSelectedModel can use a compatible model for this session without
+        // replacing an installed selection after a timeout or driver failure.
+        if (temporaryFallback) return
         val targetDefault = ModelInfo.defaultModelFor(activeBackend)
         val current = preferences.getString(KEY_SELECTED_MODEL, null)
         val currentResolved = ModelInfo.findModelFor(current, activeBackend, includeRetired = true)
@@ -1177,7 +1207,10 @@ object ModelPrefsStore {
         isImageToolEnabled(prefs(context), activeBackend)
 
     internal fun isImageToolEnabled(preferences: SharedPreferences, activeBackend: RuntimeBackend): Boolean =
-        activeBackend.isHexagonNpu && preferences.getBoolean(KEY_IMAGE_CHAT_TOOL, false)
+        activeBackend.isHexagonNpu && imageToolRequested(preferences)
+
+    internal fun imageToolRequested(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_IMAGE_CHAT_TOOL, false)
 
     fun setImageToolEnabled(context: Context, enabled: Boolean) =
         setImageToolEnabled(prefs(context), enabled)

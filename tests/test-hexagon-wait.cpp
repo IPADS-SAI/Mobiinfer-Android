@@ -918,6 +918,41 @@ void test_dual_session_event_sync_edge_cases() {
     }
 }
 
+void test_session_handshake_ready() {
+    // Primary HTP0 session (virt_idx == 0) never calls FASTRPC_RESERVE_NEW_SESSION,
+    // so valid_session stays false; handshake completion requires handle + queue + iface.
+    CHECK(ggml_hexagon_session_handshake_ready(0, false, true, true, true),
+          "HTP0 (virt_idx=0) with valid_session=false and handle/queue/iface ready must pass");
+    CHECK(ggml_hexagon_session_handshake_ready(0, true, true, true, true),
+          "HTP0 (virt_idx=0) with valid_session=true and handle/queue/iface ready must pass");
+    CHECK(!ggml_hexagon_session_handshake_ready(0, false, false, true, true),
+          "HTP0 missing valid_handle must fail");
+    CHECK(!ggml_hexagon_session_handshake_ready(0, false, true, false, true),
+          "HTP0 missing valid_queue must fail");
+    CHECK(!ggml_hexagon_session_handshake_ready(0, false, true, true, false),
+          "HTP0 missing valid_iface must fail");
+
+    // Secondary virtual sessions (virt_idx > 0) require FASTRPC_RESERVE_NEW_SESSION.
+    CHECK(!ggml_hexagon_session_handshake_ready(1, false, true, true, true),
+          "HTP1 (virt_idx=1) without valid_session must fail");
+    CHECK(ggml_hexagon_session_handshake_ready(1, true, true, true, true),
+          "HTP1 (virt_idx=1) with valid_session and handle/queue/iface ready must pass");
+    CHECK(!ggml_hexagon_session_handshake_ready(1, true, false, true, true),
+          "HTP1 missing valid_handle must fail");
+    CHECK(!ggml_hexagon_session_handshake_ready(1, true, true, false, true),
+          "HTP1 missing valid_queue must fail");
+    CHECK(!ggml_hexagon_session_handshake_ready(1, true, true, true, false),
+          "HTP1 missing valid_iface must fail");
+    CHECK(ggml_hexagon_session_handshake_ready(2, true, true, true, true),
+          "HTP2 (virt_idx=2) with all flags valid must pass");
+    CHECK(!ggml_hexagon_session_handshake_ready(2, false, true, true, true),
+          "HTP2 (virt_idx=2) without valid_session must fail");
+
+    // Negative virtual index is always invalid.
+    CHECK(!ggml_hexagon_session_handshake_ready(-1, true, true, true, true),
+          "negative virt_idx must fail");
+}
+
 } // namespace
 
 int main() {
@@ -926,6 +961,7 @@ int main() {
     CHECK(!ggml_hexagon_skip_env_open(0x72u, 0x80000600u), "mixed errors preserve env retry");
     CHECK(!ggml_hexagon_skip_env_open(2u, 2u), "unrelated errors preserve env retry");
     CHECK(!ggml_hexagon_skip_env_open(0x72u, 0u), "successful search is usable");
+    test_session_handshake_ready();
     test_fatal_fastrpc_error_classification();
     test_fast_path_noblock_zero_clock_overhead();
     test_async_cdsp_fatal_aborts_spin_immediately();

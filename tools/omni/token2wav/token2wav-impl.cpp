@@ -4,7 +4,9 @@
 #include "token2wav-profile.h"
 
 #include <atomic>
+#include <cctype>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <cmath>
 #include "ggml-backend.h"
@@ -95,6 +97,261 @@ static void omni_set_cuda_disable_graph(ggml_backend_t backend, bool disable) {
     if (setter) {
         setter(backend, disable);
     }
+}
+
+static std::string omni_t2w_to_lower(const std::string & s) {
+    std::string out = s;
+    for (char & ch : out) {
+        ch = (char) std::tolower(static_cast<unsigned char>(ch));
+    }
+    return out;
+}
+
+static bool omni_t2w_starts_with_ci(const char * name, const char * prefix) {
+    if (!name || !prefix) {
+        return false;
+    }
+    while (*prefix) {
+        if (*name == '\0') {
+            return false;
+        }
+        if (std::tolower(static_cast<unsigned char>(*name)) != std::tolower(static_cast<unsigned char>(*prefix))) {
+            return false;
+        }
+        ++name;
+        ++prefix;
+    }
+    return true;
+}
+
+static bool omni_t2w_dev_is_htp(ggml_backend_dev_t dev) {
+    if (!dev) {
+        return false;
+    }
+    const char * name = ggml_backend_dev_name(dev);
+    const char * desc = ggml_backend_dev_description(dev);
+    if (omni_t2w_starts_with_ci(name, "htp") || omni_t2w_starts_with_ci(name, "hexagon")) {
+        return true;
+    }
+    if (desc && (std::strstr(desc, "Hexagon") != nullptr || std::strstr(desc, "HTP") != nullptr)) {
+        return true;
+    }
+    return false;
+}
+
+static bool omni_t2w_dev_is_vulkan(ggml_backend_dev_t dev) {
+    return dev && omni_t2w_starts_with_ci(ggml_backend_dev_name(dev), "vulkan");
+}
+
+static bool omni_t2w_dev_is_cuda(ggml_backend_dev_t dev) {
+    return dev && omni_t2w_starts_with_ci(ggml_backend_dev_name(dev), "cuda");
+}
+
+static bool omni_t2w_dev_is_metal(ggml_backend_dev_t dev) {
+    if (!dev) {
+        return false;
+    }
+    const char * name = ggml_backend_dev_name(dev);
+    return omni_t2w_starts_with_ci(name, "metal") || omni_t2w_starts_with_ci(name, "mtl");
+}
+
+static void omni_t2w_ensure_backends_loaded() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        ggml_backend_load_all();
+    });
+}
+
+static int omni_t2w_default_threads() {
+#if defined(__ANDROID__)
+    int threads = 4;
+#else
+    int threads = 8;
+#endif
+    if (const char * env = std::getenv("TOKEN2WAV_THREADS")) {
+        if (env[0] != '\0') {
+            try {
+                const int parsed = std::stoi(env);
+                if (parsed > 0 && parsed <= 256) {
+                    threads = parsed;
+                }
+            } catch (...) {
+            }
+        }
+    }
+    return threads;
+}
+
+// Compute tight metadata context size for ggml_init(no_alloc = true) with generous headroom.
+static size_t omni_t2w_ctx_mem_size(size_t max_tensors,
+                                    size_t n_graphs_primary,
+                                    size_t graph_nodes_primary,
+                                    size_t graph_nodes_alloc = 0) {
+    size_t bytes = max_tensors * ggml_tensor_overhead();
+    if (n_graphs_primary > 0 && graph_nodes_primary > 0) {
+        bytes += n_graphs_primary * ggml_graph_overhead_custom(graph_nodes_primary, false);
+    }
+    if (graph_nodes_alloc > 0) {
+        bytes += ggml_graph_overhead_custom(graph_nodes_alloc, false);
+    }
+    bytes += 4ull * 1024ull * 1024ull;
+    return bytes;
+}
+
+// Safe backend selector for token2wav modules:
+// - Supports "cpu", "vulkan", "cuda", "metal", "gpu", "auto" (with optional ":N" index).
+// - ALWAYS skips Hexagon HTP devices ("HTP*") so token2wav never hijacks HTP0 from the LLM.
+// - When allow_vulkan == false (vocoder), cleanly falls back to CPU on Vulkan-only devices
+//   because ggml-vulkan does not implement GGML_OP_PAD_REFLECT_1D.
+static ggml_backend_t omni_t2w_init_backend(const std::string & device,
+                                            bool                allow_vulkan,
+                                            std::string &       backend_name_out,
+                                            const char *        tag) {
+    omni_t2w_ensure_backends_loaded();
+
+    const std::string dev_lower = omni_t2w_to_lower(device);
+    std::string       kind      = dev_lower;
+    int               dev_idx   = 0;
+    const size_t      colon_pos = dev_lower.find(':');
+    if (colon_pos != std::string::npos) {
+        kind = dev_lower.substr(0, colon_pos);
+        if (colon_pos + 1 < dev_lower.size()) {
+            try {
+                dev_idx = std::stoi(dev_lower.substr(colon_pos + 1));
+                if (dev_idx < 0) {
+                    dev_idx = 0;
+                }
+            } catch (...) {
+                dev_idx = 0;
+            }
+        }
+    }
+
+    auto init_cpu = [&]() -> ggml_backend_t {
+        return ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    };
+
+    auto pick_by_predicate = [&](auto pred, int want_idx) -> ggml_backend_t {
+        const size_t n_dev   = ggml_backend_dev_count();
+        int          matched = 0;
+        ggml_backend_dev_t first_match = nullptr;
+        for (size_t i = 0; i < n_dev; ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (!d || omni_t2w_dev_is_htp(d)) {
+                continue;
+            }
+            if (!pred(d)) {
+                continue;
+            }
+            if (!first_match) {
+                first_match = d;
+            }
+            if (matched == want_idx) {
+                ggml_backend_t b = ggml_backend_dev_init(d, nullptr);
+                if (b) {
+                    return b;
+                }
+            }
+            ++matched;
+        }
+        if (first_match && want_idx > 0) {
+            return ggml_backend_dev_init(first_match, nullptr);
+        }
+        return nullptr;
+    };
+
+    ggml_backend_t backend = nullptr;
+
+    if (kind == "cpu") {
+        backend = init_cpu();
+    } else if (kind == "cuda") {
+#ifdef GGML_USE_CUDA
+        backend = ggml_backend_cuda_init(dev_idx);
+#endif
+        if (!backend) {
+            backend = pick_by_predicate([](ggml_backend_dev_t d) { return omni_t2w_dev_is_cuda(d); }, dev_idx);
+        }
+        if (!backend) {
+            backend = init_cpu();
+        }
+    } else if (kind == "metal" || kind == "mtl") {
+        backend = pick_by_predicate([](ggml_backend_dev_t d) { return omni_t2w_dev_is_metal(d); }, dev_idx);
+        if (!backend) {
+            backend = init_cpu();
+        }
+    } else if (kind == "vulkan" || kind == "vk") {
+        if (!allow_vulkan) {
+            std::fprintf(stderr, "%s: Vulkan backend lacks GGML_OP_PAD_REFLECT_1D for vocoder; falling back to CPU\n",
+                         tag ? tag : "token2wav");
+            backend = init_cpu();
+        } else {
+            backend = pick_by_predicate([](ggml_backend_dev_t d) { return omni_t2w_dev_is_vulkan(d); }, dev_idx);
+            if (!backend) {
+                backend = init_cpu();
+            }
+        }
+    } else if (kind == "gpu" || kind == "auto" || kind.empty()) {
+#ifdef GGML_USE_CUDA
+        backend = ggml_backend_cuda_init(dev_idx);
+#endif
+        if (!backend) {
+            backend = pick_by_predicate(
+                [allow_vulkan](ggml_backend_dev_t d) {
+                    if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        return false;
+                    }
+                    if (!allow_vulkan && omni_t2w_dev_is_vulkan(d)) {
+                        return false;
+                    }
+                    return true;
+                },
+                dev_idx);
+        }
+        if (!backend) {
+            backend = pick_by_predicate(
+                [allow_vulkan](ggml_backend_dev_t d) {
+                    if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                        return false;
+                    }
+                    if (!allow_vulkan && omni_t2w_dev_is_vulkan(d)) {
+                        return false;
+                    }
+                    return true;
+                },
+                dev_idx);
+        }
+        if (!backend) {
+            backend = init_cpu();
+        }
+    } else {
+        if (omni_t2w_starts_with_ci(device.c_str(), "htp") || omni_t2w_starts_with_ci(device.c_str(), "hexagon")) {
+            std::fprintf(stderr, "%s: refusing HTP device '%s' for token2wav; falling back to CPU\n",
+                         tag ? tag : "token2wav", device.c_str());
+            backend = init_cpu();
+        } else if (!allow_vulkan && omni_t2w_starts_with_ci(device.c_str(), "vulkan")) {
+            std::fprintf(stderr, "%s: Vulkan device '%s' unsupported for vocoder; falling back to CPU\n",
+                         tag ? tag : "token2wav", device.c_str());
+            backend = init_cpu();
+        } else {
+            ggml_backend_dev_t d = ggml_backend_dev_by_name(device.c_str());
+            if (d && !omni_t2w_dev_is_htp(d) && (allow_vulkan || !omni_t2w_dev_is_vulkan(d))) {
+                backend = ggml_backend_dev_init(d, nullptr);
+            }
+            if (!backend) {
+                backend = init_cpu();
+            }
+        }
+    }
+
+    if (backend) {
+        backend_name_out = ggml_backend_name(backend);
+        omni_try_enable_cuda_batched_add(backend);
+    } else {
+        backend_name_out.clear();
+    }
+    std::fprintf(stderr, "%s: init_backend device=%s -> backend=%s\n", tag ? tag : "token2wav", device.c_str(),
+                 backend ? backend_name_out.c_str() : "null");
+    return backend;
 }
 
 #if ENABLE_STDERR_LOG
@@ -2180,51 +2437,6 @@ void fm_loader_bind_all_weights(fmFlowMatchingModelLoaderGGUF & loader, fmDiT & 
                        loader.get_tensor("estimator.final_layer.linear.weight"),
                        loader.get_tensor("estimator.final_layer.linear.bias"));
 }
-// 初始化 CPU backend
-ggml_backend_t fm_loader_init_backend_cpu(std::string & backend_name_out) {
-    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    if (backend) {
-        backend_name_out = ggml_backend_name(backend);
-    }
-    return backend;
-}
-// 解析设备字符串中的GPU索引 (e.g., "gpu:1" -> 1, "gpu" -> 0)
-int parse_gpu_index(const std::string & device) {
-    if (device.find("gpu:") == 0 && device.size() > 4) {
-        try {
-            return std::stoi(device.substr(4));
-        } catch (...) {
-            return 0;
-        }
-    }
-    return 0; // default to first GPU
-}
-// 初始化指定索引的 GPU backend
-ggml_backend_t fm_loader_init_backend_gpu_idx(int gpu_idx, std::string & backend_name_out) {
-    ggml_backend_t backend = nullptr;
-#ifdef GGML_USE_CUDA
-    backend = ggml_backend_cuda_init(gpu_idx);
-#endif
-    if (!backend) {
-        // fallback to generic GPU init
-        backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
-    }
-    if (!backend) {
-        backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
-    }
-    if (!backend) {
-        backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    }
-    if (backend) {
-        backend_name_out = ggml_backend_name(backend);
-        omni_try_enable_cuda_batched_add(backend);
-    }
-    return backend;
-}
-// 优先初始化 GPU backend (第一个GPU)
-ggml_backend_t fm_loader_init_backend_gpu_first(std::string & backend_name_out) {
-    return fm_loader_init_backend_gpu_idx(0, backend_name_out);
-}
 }  // namespace
 fmFlowMatchingGGUFModelLoader::fmFlowMatchingGGUFModelLoader() = default;
 fmFlowMatchingGGUFModelLoader::~fmFlowMatchingGGUFModelLoader() {
@@ -2250,15 +2462,7 @@ bool fmFlowMatchingGGUFModelLoader::init_backend(const std::string & device) {
     if (backend_) {
         return true;
     }
-    // Support "gpu", "gpu:0", "gpu:1" etc.
-    if (device.find("gpu") == 0) {
-        int gpu_idx = parse_gpu_index(device);
-        backend_ = fm_loader_init_backend_gpu_idx(gpu_idx, backend_name_);
-        std::fprintf(stderr, "fmFlowMatchingGGUFModelLoader: init_backend device=%s, gpu_idx=%d, backend=%s\n", 
-                device.c_str(), gpu_idx, backend_name_.c_str());
-    } else {
-        backend_ = fm_loader_init_backend_cpu(backend_name_);
-    }
+    backend_ = omni_t2w_init_backend(device, /*allow_vulkan=*/true, backend_name_, "fmFlowMatchingGGUFModelLoader");
     if (!backend_) {
         LOG_ERROR( "fmFlowMatchingGGUFModelLoader: failed to init backend\n");
         return false;
@@ -2465,8 +2669,9 @@ bool fmFlowMatchingGGUFModelLoader::forward(const float *        mu_bct,
                      (long long) C);
         return false;
     }
+    const size_t max_nodes = std::max<size_t>(32768, (size_t) std::max(n_timesteps, 1) * 4096ull);
     ggml_init_params params{};
-    params.mem_size       = 2048ull * 1024ull * 1024ull;
+    params.mem_size       = omni_t2w_ctx_mem_size(max_nodes, 1, max_nodes);
     params.mem_buffer     = nullptr;
     params.no_alloc       = true;
     ggml_context * ctx    = ggml_init(params);
@@ -2491,7 +2696,7 @@ bool fmFlowMatchingGGUFModelLoader::forward(const float *        mu_bct,
         return false;
     }
     ggml_tensor * y_bct = ggml_cont(ctx, ggml_permute(ctx, y, 1, 0, 2, 3));
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE * 64, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
     ggml_build_forward_expand(gf, y_bct);
     if (!galloc_) {
         ggml_free(ctx);
@@ -2569,8 +2774,9 @@ bool fmFlowMatchingGGUFModelLoader::forward_chunk(const float *        mu_bct,
     }
     const int call_id = chunk_call_id_;
     chunk_call_id_++;
+    const size_t max_nodes = std::max<size_t>(32768, (size_t) std::max(n_timesteps, 1) * 4096ull);
     ggml_init_params params{};
-    params.mem_size       = 2048ull * 1024ull * 1024ull;
+    params.mem_size       = omni_t2w_ctx_mem_size(max_nodes, 1, max_nodes);
     params.mem_buffer     = nullptr;
     params.no_alloc       = true;
     ggml_context * ctx    = ggml_init(params);
@@ -2631,7 +2837,7 @@ bool fmFlowMatchingGGUFModelLoader::forward_chunk(const float *        mu_bct,
     y_bct     = ggml_cont(ctx, ggml_permute(ctx, y, 1, 0, 2, 3));
     cnn_out_c = ggml_cont(ctx, ggml_permute(ctx, cache_out.cnn_cache, 3, 2, 1, 0));
     att_out_c = ggml_cont(ctx, ggml_permute(ctx, cache_out.att_cache, 3, 2, 1, 0));
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE * 128, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
     ggml_build_forward_expand(gf, y_bct);
     ggml_build_forward_expand(gf, cnn_out_c);
     ggml_build_forward_expand(gf, att_out_c);
@@ -3160,50 +3366,6 @@ void ue_loader_bind_all_weights(const ueUpsampleEncoderModelLoaderGGUF & loader,
     }
     m.set_after_norm_parameters(loader.get_tensor("after_norm.weight"), loader.get_tensor("after_norm.bias"));
 }
-// 初始化 CPU 后端
-ggml_backend_t ue_loader_init_backend_cpu(std::string & backend_name_out) {
-    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    if (backend) {
-        backend_name_out = ggml_backend_name(backend);
-    }
-    return backend;
-}
-// 解析设备字符串中的GPU索引 (e.g., "gpu:1" -> 1, "gpu" -> 0)
-int ue_parse_gpu_index(const std::string & device) {
-    if (device.find("gpu:") == 0 && device.size() > 4) {
-        try {
-            return std::stoi(device.substr(4));
-        } catch (...) {
-            return 0;
-        }
-    }
-    return 0;
-}
-// 初始化指定索引的 GPU 后端
-ggml_backend_t ue_loader_init_backend_gpu_idx(int gpu_idx, std::string & backend_name_out) {
-    ggml_backend_t backend = nullptr;
-#ifdef GGML_USE_CUDA
-    backend = ggml_backend_cuda_init(gpu_idx);
-#endif
-    if (!backend) {
-        backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
-    }
-    if (!backend) {
-        backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
-    }
-    if (!backend) {
-        backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    }
-    if (backend) {
-        backend_name_out = ggml_backend_name(backend);
-        omni_try_enable_cuda_batched_add(backend);
-    }
-    return backend;
-}
-// 优先初始化 GPU 后端 (第一个GPU)
-ggml_backend_t ue_loader_init_backend_gpu_first(std::string & backend_name_out) {
-    return ue_loader_init_backend_gpu_idx(0, backend_name_out);
-}
 }  // namespace
 ueUpsampleEncoderGGUFModelRunner::ueUpsampleEncoderGGUFModelRunner() = default;
 ueUpsampleEncoderGGUFModelRunner::~ueUpsampleEncoderGGUFModelRunner() {
@@ -3230,15 +3392,7 @@ bool ueUpsampleEncoderGGUFModelRunner::init_backend(const std::string & device) 
     if (backend_) {
         return true;
     }
-    // Support "gpu", "gpu:0", "gpu:1" etc.
-    if (device.find("gpu") == 0) {
-        int gpu_idx = ue_parse_gpu_index(device);
-        backend_ = ue_loader_init_backend_gpu_idx(gpu_idx, backend_name_);
-        std::fprintf(stderr, "ueUpsampleEncoderGGUFModelRunner: init_backend device=%s, gpu_idx=%d, backend=%s\n",
-                device.c_str(), gpu_idx, backend_name_.c_str());
-    } else {
-        backend_ = ue_loader_init_backend_cpu(backend_name_);
-    }
+    backend_ = omni_t2w_init_backend(device, /*allow_vulkan=*/true, backend_name_, "ueUpsampleEncoderGGUFModelRunner");
     if (!backend_) {
         LOG_ERROR( "ueUpsampleEncoderGGUFModelRunner: failed to init backend\n");
         return false;
@@ -3323,8 +3477,9 @@ bool ueUpsampleEncoderGGUFModelRunner::forward(const float *          xs_btc,
                      model_->output_size(), (long long) C);
         return false;
     }
+    const size_t max_nodes = 16384;
     ggml_init_params params{};
-    params.mem_size    = 2048ull * 1024ull * 1024ull;
+    params.mem_size    = omni_t2w_ctx_mem_size(max_nodes, 1, max_nodes);
     params.mem_buffer  = nullptr;
     params.no_alloc    = true;
     ggml_context * ctx = ggml_init(params);
@@ -3342,7 +3497,7 @@ bool ueUpsampleEncoderGGUFModelRunner::forward(const float *          xs_btc,
     if (masks_out && out.masks) {
         mask_tb = ggml_cont(ctx, out.masks);
     }
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE * 256, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
     ggml_build_forward_expand(gf, out.ys_ctb);
     if (mask_tb) {
         ggml_build_forward_expand(gf, mask_tb);
@@ -3426,8 +3581,9 @@ bool ueUpsampleEncoderGGUFModelRunner::forward_chunk(const float *        xs_btc
     const int call_id = chunk_call_id_;
     chunk_call_id_++;
     (void) call_id;
+    const size_t max_nodes = 16384;
     ggml_init_params params{};
-    params.mem_size    = 2048ull * 1024ull * 1024ull;
+    params.mem_size    = omni_t2w_ctx_mem_size(max_nodes, 1, max_nodes);
     params.mem_buffer  = nullptr;
     params.no_alloc    = true;
     ggml_context * ctx = ggml_init(params);
@@ -3465,7 +3621,7 @@ bool ueUpsampleEncoderGGUFModelRunner::forward_chunk(const float *        xs_btc
         return false;
     }
     ggml_tensor * new_cnn_tcb = ggml_cont(ctx, ggml_permute(ctx, new_cnn_ctb, 1, 0, 2, 3));
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE * 256, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
     ggml_build_forward_expand(gf, ys_ctb);
     ggml_build_forward_expand(gf, new_cnn_tcb);
     ggml_build_forward_expand(gf, new_att);
@@ -4910,53 +5066,178 @@ ggml_tensor * ueUpsampleEncoderModelLoaderGGUF::get_tensor(const std::string & n
 namespace omni {
 namespace vocoder {
 namespace hifigan2 {
-static ggml_tensor * hg_f0_predictor_conv1d_k3_p1_f32(ggml_context * ctx,
-                                                       ggml_tensor *  x_tcb,
-                                                       ggml_tensor *  w_kic_oc,
-                                                       ggml_tensor *  b_oc) {
-    if (!ctx || !x_tcb || !w_kic_oc || !b_oc) {
+namespace {
+// False-sharing-free, zero-pad_ext multi-threaded 1D im2col CPU kernel.
+// Stock ggml_compute_forward_im2col partitions across input channels (`iic = ith; iic < IC; iic += nth`)
+// inside the `iow` outer loop, causing 4 cores to write 6-22 bytes apart into the same 64B cache line
+// ~37M times per 1s CausalHiFT chunk. Here we partition contiguous output rows `[r0, r1)` across threads
+// (zero cross-core cache-line sharing), handle asymmetric `(pad_left, pad_right)` without allocating a
+// padded intermediate tensor, and pre-cast `x` to F16 once via SIMD `ggml_cast` when weights are F16.
+template <typename T>
+static void hg_im2col_1d_cpu_typed(struct ggml_tensor *       dst,
+                                   const struct ggml_tensor * src,
+                                   int32_t                    KW,
+                                   int32_t                    s0,
+                                   int32_t                    pad_left,
+                                   int32_t                    d0,
+                                   int                        ith,
+                                   int                        nth) {
+    const int64_t IW         = src->ne[0];
+    const int64_t IC         = src->ne[1];
+    const int64_t N          = src->ne[2];
+    const int64_t OW         = dst->ne[1];
+    const int64_t total_rows = N * OW;
+    if (IW <= 0 || IC <= 0 || OW <= 0 || total_rows <= 0 || nth <= 0) {
+        return;
+    }
+    const int64_t r0 = (total_rows * ith) / nth;
+    const int64_t r1 = (total_rows * (ith + 1)) / nth;
+    if (r0 >= r1) {
+        return;
+    }
+
+    const char * src_base = static_cast<const char *>(src->data);
+    T *          dst_base = static_cast<T *>(dst->data);
+    const size_t nb1      = src->nb[1];
+    const size_t nb2      = src->nb[2];
+    const int64_t row_stride = IC * (int64_t) KW;
+    const int64_t span_minus1 = (int64_t) (KW - 1) * (int64_t) d0;
+
+    for (int64_t r = r0; r < r1; ++r) {
+        const int64_t in       = r / OW;
+        const int64_t iow      = r % OW;
+        const int64_t base_iiw = iow * (int64_t) s0 - (int64_t) pad_left;
+        const char *  src_n    = src_base + (size_t) in * nb2;
+        T *           dst_row  = dst_base + r * row_stride;
+
+        if (d0 == 1 && base_iiw >= 0 && base_iiw + KW <= IW) {
+            for (int64_t iic = 0; iic < IC; ++iic) {
+                const T * src_ic = reinterpret_cast<const T *>(src_n + (size_t) iic * nb1);
+                std::memcpy(dst_row + iic * KW, src_ic + base_iiw, (size_t) KW * sizeof(T));
+            }
+        } else if (base_iiw >= 0 && base_iiw + span_minus1 < IW) {
+            for (int64_t iic = 0; iic < IC; ++iic) {
+                const T * src_ic = reinterpret_cast<const T *>(src_n + (size_t) iic * nb1) + base_iiw;
+                T *       dst_ic = dst_row + iic * KW;
+                for (int32_t ikw = 0; ikw < KW; ++ikw) {
+                    dst_ic[ikw] = src_ic[(int64_t) ikw * d0];
+                }
+            }
+        } else {
+            for (int64_t iic = 0; iic < IC; ++iic) {
+                const T * src_ic = reinterpret_cast<const T *>(src_n + (size_t) iic * nb1);
+                T *       dst_ic = dst_row + iic * KW;
+                for (int32_t ikw = 0; ikw < KW; ++ikw) {
+                    const int64_t iiw = base_iiw + (int64_t) ikw * d0;
+                    dst_ic[ikw]       = (iiw >= 0 && iiw < IW) ? src_ic[iiw] : static_cast<T>(0);
+                }
+            }
+        }
+    }
+}
+
+static void hg_im2col_1d_cpu_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const struct ggml_tensor * src = dst->src[0];
+    const uintptr_t            u   = reinterpret_cast<uintptr_t>(userdata);
+    const int32_t              KW  = (int32_t) (u & 0xFFu);
+    const int32_t              s0  = (int32_t) ((u >> 8) & 0xFFu);
+    const int32_t              p_l = (int32_t) ((u >> 16) & 0xFFu);
+    const int32_t              d0  = (int32_t) ((u >> 24) & 0xFFu);
+    if (dst->type == GGML_TYPE_F16) {
+        hg_im2col_1d_cpu_typed<ggml_fp16_t>(dst, src, KW, s0, p_l, d0, ith, nth);
+    } else {
+        hg_im2col_1d_cpu_typed<float>(dst, src, KW, s0, p_l, d0, ith, nth);
+    }
+}
+
+static ggml_tensor * hg_build_conv1d_1d(ggml_context * ctx,
+                                        ggml_tensor *  x_tcb,
+                                        ggml_tensor *  w_kic_oc,
+                                        ggml_tensor *  b_oc,
+                                        int            stride,
+                                        int            pad_left,
+                                        int            pad_right,
+                                        int            dilation,
+                                        bool           use_cpu_custom_ops) {
+    if (!ctx || !x_tcb || !w_kic_oc || !b_oc || stride <= 0 || dilation <= 0 || pad_left < 0 || pad_right < 0) {
         return nullptr;
     }
-    if (x_tcb->type != GGML_TYPE_F32 || w_kic_oc->type != GGML_TYPE_F32 || b_oc->type != GGML_TYPE_F32) {
-        LOG_ERROR( "hg2_f0_predictor_conv1d_k3_p1_f32: expected F32 tensors\n");
+    if (x_tcb->type != GGML_TYPE_F32 ||
+        (w_kic_oc->type != GGML_TYPE_F32 && w_kic_oc->type != GGML_TYPE_F16) ||
+        b_oc->type != GGML_TYPE_F32) {
+        LOG_ERROR("hg_build_conv1d_1d: expected F32 input/bias and F32/F16 weight\n");
         return nullptr;
     }
-    const int64_t T   = x_tcb->ne[0];
-    const int64_t Cin = x_tcb->ne[1];
-    const int64_t B   = x_tcb->ne[2];
+    const int64_t IW   = x_tcb->ne[0];
+    const int64_t Cin  = x_tcb->ne[1];
+    const int64_t B    = x_tcb->ne[2];
     const int64_t K    = w_kic_oc->ne[0];
     const int64_t Cinw = w_kic_oc->ne[1];
     const int64_t Cout = w_kic_oc->ne[2];
-    if (K != 3) {
-        LOG_ERROR( "hg2_f0_predictor_conv1d_k3_p1_f32: expected K=3, got %lld\n", (long long) K);
+    if (Cinw != Cin || b_oc->ne[0] != Cout) {
+        LOG_ERROR("hg_build_conv1d_1d: shape mismatch x=[%lld,%lld,%lld] w=[%lld,%lld,%lld] b=[%lld]\n",
+                  (long long) IW, (long long) Cin, (long long) B,
+                  (long long) K, (long long) Cinw, (long long) Cout, (long long) b_oc->ne[0]);
         return nullptr;
     }
-    if (Cinw != Cin) {
-        LOG_ERROR( "hg2_f0_predictor_conv1d_k3_p1_f32: Cin mismatch, x Cin=%lld w Cin=%lld\n",
-                     (long long) Cin, (long long) Cinw);
-        return nullptr;
+
+    ggml_tensor * im2col = nullptr;
+    int64_t       OW     = 0;
+    if (use_cpu_custom_ops && K >= 1 && K <= 255 && stride <= 255 && pad_left <= 255 && dilation <= 255) {
+        const int64_t eff_in = IW + (int64_t) pad_left + (int64_t) pad_right;
+        const int64_t k_span = (int64_t) dilation * (K - 1) + 1;
+        if (eff_in < k_span) {
+            return nullptr;
+        }
+        OW = (eff_in - k_span) / (int64_t) stride + 1;
+        ggml_tensor * x_c   = ggml_is_contiguous(x_tcb) ? x_tcb : ggml_cont(ctx, x_tcb);
+        ggml_tensor * x_src = (w_kic_oc->type == GGML_TYPE_F16) ? ggml_cast(ctx, x_c, GGML_TYPE_F16) : x_c;
+        ggml_tensor * args[1] = { x_src };
+        const uintptr_t packed = (uintptr_t) ((uint32_t) (K & 0xFF) |
+                                              ((uint32_t) (stride & 0xFF) << 8) |
+                                              ((uint32_t) (pad_left & 0xFF) << 16) |
+                                              ((uint32_t) (dilation & 0xFF) << 24));
+        im2col = ggml_custom_4d(ctx, w_kic_oc->type, Cin * K, OW, B, 1, args, 1, hg_im2col_1d_cpu_op,
+                                GGML_N_TASKS_MAX, reinterpret_cast<void *>(packed));
+    } else {
+        ggml_tensor * x_in = x_tcb;
+        int im2col_pad = 0;
+        if (pad_left == pad_right) {
+            im2col_pad = pad_left;
+        } else {
+            if (!ggml_is_contiguous(x_in)) {
+                x_in = ggml_cont(ctx, x_in);
+            }
+            x_in       = ggml_pad_ext(ctx, x_in, pad_left, pad_right, 0, 0, 0, 0, 0, 0);
+            im2col_pad = 0;
+        }
+        im2col = ggml_im2col(ctx, w_kic_oc, x_in, stride, 0, im2col_pad, 0, dilation, 0, false, w_kic_oc->type);
+        OW     = im2col->ne[1];
     }
-    if (b_oc->ne[0] != Cout) {
-        LOG_ERROR( "hg2_f0_predictor_conv1d_k3_p1_f32: bias shape mismatch, expected %lld got %lld\n",
-                     (long long) Cout, (long long) b_oc->ne[0]);
-        return nullptr;
-    }
-    ggml_tensor * im2col = ggml_im2col(ctx, w_kic_oc, x_tcb, 1, 0, 1, 0, 1, 0, false, GGML_TYPE_F32);
-    ggml_tensor * im2col_2d = ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]);
-    im2col_2d               = ggml_cont(ctx, im2col_2d);
-    ggml_tensor * w_2d = ggml_reshape_2d(ctx, w_kic_oc, K * Cin, Cout);
-    w_2d               = ggml_cont(ctx, w_2d);
-    ggml_tensor * mm = ggml_mul_mat(ctx, im2col_2d, w_2d);
-    ggml_tensor * y_tcb = ggml_reshape_3d(ctx, mm, T, Cout, B);
-    y_tcb               = ggml_cont(ctx, y_tcb);
-    ggml_tensor * b_1c1  = ggml_reshape_3d(ctx, b_oc, 1, Cout, 1);
-    b_1c1                = ggml_cont(ctx, b_1c1);
-    ggml_tensor * b_tcb  = ggml_repeat(ctx, b_1c1, y_tcb);
-    ggml_tensor * y_bias = ggml_add(ctx, y_tcb, b_tcb);
-    return y_bias;
+
+    ggml_tensor * im2col_2d = ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[2] * OW);
+    ggml_tensor * w_src     = ggml_is_contiguous(w_kic_oc) ? w_kic_oc : ggml_cont(ctx, w_kic_oc);
+    ggml_tensor * w_2d      = ggml_reshape_2d(ctx, w_src, K * Cin, Cout);
+    ggml_tensor * mm        = ggml_mul_mat(ctx, im2col_2d, w_2d);
+    ggml_tensor * y_tcb     = ggml_reshape_3d(ctx, mm, OW, Cout, B);
+    ggml_tensor * b_1c1     = ggml_reshape_3d(ctx, b_oc, 1, Cout, 1);
+    return ggml_add(ctx, y_tcb, b_1c1);
+}
+}  // namespace
+
+static ggml_tensor * hg_f0_predictor_conv1d_pad_f32(ggml_context * ctx,
+                                                    ggml_tensor *  x_tcb,
+                                                    ggml_tensor *  w_kic_oc,
+                                                    ggml_tensor *  b_oc,
+                                                    int            pad_left,
+                                                    int            pad_right,
+                                                    bool           use_cpu_custom_ops) {
+    return hg_build_conv1d_1d(ctx, x_tcb, w_kic_oc, b_oc, 1, pad_left, pad_right, 1, use_cpu_custom_ops);
 }
 // 构建 f0 预测计算
-ggml_tensor * hg2_f0_predictor::hg_f0_predictor_build_graph(ggml_context * ctx, ggml_tensor * x_c80_t_b) const {
+ggml_tensor * hg2_f0_predictor::hg_f0_predictor_build_graph(ggml_context * ctx,
+                                                            ggml_tensor *  x_c80_t_b,
+                                                            bool           use_cpu_custom_ops) const {
     if (!ctx || !x_c80_t_b) {
         return nullptr;
     }
@@ -4978,27 +5259,37 @@ ggml_tensor * hg2_f0_predictor::hg_f0_predictor_build_graph(ggml_context * ctx, 
     }
     ggml_tensor * x_tcb = ggml_permute(ctx, x_c80_t_b, 1, 0, 2, 3);
     x_tcb               = ggml_cont(ctx, x_tcb);
-    ggml_tensor * h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, x_tcb, conv0_weight, conv0_bias);
+    // CausalConvRNNF0Predictor: condnet[0] (K=4) is causal_type='right' -> pad (0, K-1=3);
+    // condnet[2,4,6,8] (K=3) are causal_type='left' -> pad (K-1=2, 0).
+    // Legacy ConvRNNF0Predictor: all 5 convs (K=3) use symmetric pad (1, 1).
+    const int p0_l = is_causal ? 0 : (int) ((conv0_weight->ne[0] - 1) / 2);
+    const int p0_r = is_causal ? (int) (conv0_weight->ne[0] - 1) : (int) ((conv0_weight->ne[0] - 1) / 2);
+    ggml_tensor * h = hg_f0_predictor_conv1d_pad_f32(ctx, x_tcb, conv0_weight, conv0_bias, p0_l, p0_r, use_cpu_custom_ops);
     if (!h) {
         return nullptr;
     }
     h = ggml_elu(ctx, h);
-    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv1_weight, conv1_bias);
+    auto run_cond = [&](ggml_tensor * in, ggml_tensor * w, ggml_tensor * b) -> ggml_tensor * {
+        const int pl = is_causal ? (int) (w->ne[0] - 1) : (int) ((w->ne[0] - 1) / 2);
+        const int pr = is_causal ? 0 : (int) ((w->ne[0] - 1) / 2);
+        return hg_f0_predictor_conv1d_pad_f32(ctx, in, w, b, pl, pr, use_cpu_custom_ops);
+    };
+    h = run_cond(h, conv1_weight, conv1_bias);
     if (!h) {
         return nullptr;
     }
     h = ggml_elu(ctx, h);
-    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv2_weight, conv2_bias);
+    h = run_cond(h, conv2_weight, conv2_bias);
     if (!h) {
         return nullptr;
     }
     h = ggml_elu(ctx, h);
-    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv3_weight, conv3_bias);
+    h = run_cond(h, conv3_weight, conv3_bias);
     if (!h) {
         return nullptr;
     }
     h = ggml_elu(ctx, h);
-    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv4_weight, conv4_bias);
+    h = run_cond(h, conv4_weight, conv4_bias);
     if (!h) {
         return nullptr;
     }
@@ -5062,8 +5353,12 @@ void hg2_gguf_model_loader::hg_gguf_model_loader_reset() {
     ctx_meta = nullptr;
     hg_free_gguf_context(ctx_gguf);
     ctx_gguf = nullptr;
-    backend = nullptr;
+    backend             = nullptr;
     path.clear();
+    is_causal           = false;
+    has_causal_kv       = false;
+    has_conv_pre_look_right = false;
+    conv_pre_look_right = 0;
 }
 // 加载模型权重
 bool hg2_gguf_model_loader::hg_gguf_model_loader_load_from_file(const std::string & gguf_path,
@@ -5093,6 +5388,35 @@ bool hg2_gguf_model_loader::hg_gguf_model_loader_load_from_file(const std::strin
     if (n_tensors <= 0) {
         LOG_ERROR( "hg2_gguf_model_loader_load_from_file: no tensors in gguf: %s\n", gguf_path.c_str());
         return false;
+    }
+    {
+        const int64_t k_causal = gguf_find_key(ctx_gguf, "hift.causal");
+        if (k_causal >= 0) {
+            has_causal_kv = true;
+            const enum gguf_type kv_t = gguf_get_kv_type(ctx_gguf, k_causal);
+            if (kv_t == GGUF_TYPE_BOOL) {
+                is_causal = gguf_get_val_bool(ctx_gguf, k_causal);
+            } else if (kv_t == GGUF_TYPE_INT32) {
+                is_causal = gguf_get_val_i32(ctx_gguf, k_causal) != 0;
+            } else if (kv_t == GGUF_TYPE_UINT32) {
+                is_causal = gguf_get_val_u32(ctx_gguf, k_causal) != 0;
+            }
+        }
+        const int64_t k_lr = gguf_find_key(ctx_gguf, "hift.conv_pre_look_right");
+        if (k_lr >= 0) {
+            has_conv_pre_look_right = true;
+            const enum gguf_type kv_t = gguf_get_kv_type(ctx_gguf, k_lr);
+            if (kv_t == GGUF_TYPE_INT32) {
+                conv_pre_look_right = gguf_get_val_i32(ctx_gguf, k_lr);
+            } else if (kv_t == GGUF_TYPE_UINT32) {
+                conv_pre_look_right = gguf_get_val_u32(ctx_gguf, k_lr);
+            } else if (kv_t == GGUF_TYPE_INT64) {
+                conv_pre_look_right = gguf_get_val_i64(ctx_gguf, k_lr);
+            } else {
+                LOG_ERROR("invalid GGUF type for hift.conv_pre_look_right\n");
+                return false;
+            }
+        }
     }
     std::unordered_map<std::string, size_t> offsets;
     offsets.reserve((size_t) n_tensors);
@@ -5192,50 +5516,51 @@ ggml_tensor * hg2_gguf_model_loader::hg_gguf_model_loader_get_tensor(const std::
 namespace omni {
 namespace vocoder {
 namespace hifigan2 {
+static ggml_tensor * hg_hift_conv1d_pad_f32(ggml_context * ctx,
+                                            ggml_tensor *  x_tcb,
+                                            ggml_tensor *  w_kic_oc,
+                                            ggml_tensor *  b_oc,
+                                            int            stride,
+                                            int            pad_left,
+                                            int            pad_right,
+                                            int            dilation,
+                                            bool           use_cpu_custom_ops = false) {
+    return hg_build_conv1d_1d(ctx, x_tcb, w_kic_oc, b_oc, stride, pad_left, pad_right, dilation, use_cpu_custom_ops);
+}
 static ggml_tensor * hg_hift_conv1d_f32(ggml_context * ctx,
                                         ggml_tensor *  x_tcb,
                                         ggml_tensor *  w_kic_oc,
                                         ggml_tensor *  b_oc,
                                         int            stride,
                                         int            padding,
-                                        int            dilation) {
-    if (!ctx || !x_tcb || !w_kic_oc || !b_oc) {
-        return nullptr;
-    }
-    if (x_tcb->type != GGML_TYPE_F32 || w_kic_oc->type != GGML_TYPE_F32 || b_oc->type != GGML_TYPE_F32) {
-        LOG_ERROR( "hg2_hift_conv1d_f32: expected F32 tensors\n");
+                                        int            dilation,
+                                        bool           use_cpu_custom_ops = false) {
+    return hg_hift_conv1d_pad_f32(ctx, x_tcb, w_kic_oc, b_oc, stride, padding, padding, dilation, use_cpu_custom_ops);
+}
+// CausalConv1dUpsample: nearest-neighbor 1D upsample by scale_factor followed by causal left-padded Conv1d (stride=1).
+static ggml_tensor * hg_hift_causal_upsample1d_f32(ggml_context * ctx,
+                                                   ggml_tensor *  x_tcb,
+                                                   ggml_tensor *  w_kic_oc,
+                                                   ggml_tensor *  b_oc,
+                                                   int            scale_factor,
+                                                   bool           use_cpu_custom_ops = false) {
+    if (!ctx || !x_tcb || !w_kic_oc || !b_oc || scale_factor <= 0) {
         return nullptr;
     }
     const int64_t T   = x_tcb->ne[0];
     const int64_t Cin = x_tcb->ne[1];
     const int64_t B   = x_tcb->ne[2];
-    (void) T;
-    const int64_t K    = w_kic_oc->ne[0];
-    const int64_t Cinw = w_kic_oc->ne[1];
-    const int64_t Cout = w_kic_oc->ne[2];
-    if (Cinw != Cin) {
-        LOG_ERROR( "hg2_hift_conv1d_f32: Cin mismatch, x Cin=%lld w Cin=%lld\n", (long long) Cin,
-                     (long long) Cinw);
-        return nullptr;
+    const int64_t K   = w_kic_oc->ne[0];
+    ggml_tensor * x_c = ggml_is_contiguous(x_tcb) ? x_tcb : ggml_cont(ctx, x_tcb);
+    ggml_tensor * x_up = x_c;
+    if (scale_factor > 1) {
+        // [T, Cin, B] -> [1, T, Cin, B] -> repeat along dim 0 -> [scale_factor, T, Cin, B] -> [T*scale_factor, Cin, B]
+        ggml_tensor * x_1tcb = ggml_reshape_4d(ctx, x_c, 1, T, Cin, B);
+        ggml_tensor * tmpl   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, scale_factor, T, Cin, B);
+        ggml_tensor * x_rep  = ggml_repeat(ctx, x_1tcb, tmpl);
+        x_up                 = ggml_reshape_3d(ctx, x_rep, T * (int64_t) scale_factor, Cin, B);
     }
-    if (b_oc->ne[0] != Cout) {
-        LOG_ERROR( "hg2_hift_conv1d_f32: bias mismatch, expected %lld got %lld\n", (long long) Cout,
-                     (long long) b_oc->ne[0]);
-        return nullptr;
-    }
-    ggml_tensor * im2col = ggml_im2col(ctx, w_kic_oc, x_tcb, stride, 0, padding, 0, dilation, 0, false, GGML_TYPE_F32);
-    ggml_tensor * im2col_2d = ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]);
-    im2col_2d               = ggml_cont(ctx, im2col_2d);
-    ggml_tensor * w_2d = ggml_reshape_2d(ctx, w_kic_oc, K * Cin, Cout);
-    w_2d               = ggml_cont(ctx, w_2d);
-    ggml_tensor * mm    = ggml_mul_mat(ctx, im2col_2d, w_2d);
-    ggml_tensor * y_tcb = ggml_reshape_3d(ctx, mm, im2col->ne[1], Cout, B);
-    y_tcb               = ggml_cont(ctx, y_tcb);
-    ggml_tensor * b_1c1 = ggml_reshape_3d(ctx, b_oc, 1, Cout, 1);
-    b_1c1               = ggml_cont(ctx, b_1c1);
-    ggml_tensor * b_tcb = ggml_repeat(ctx, b_1c1, y_tcb);
-    ggml_tensor * y     = ggml_add(ctx, y_tcb, b_tcb);
-    return y;
+    return hg_hift_conv1d_pad_f32(ctx, x_up, w_kic_oc, b_oc, 1, (int) (K - 1), 0, 1, use_cpu_custom_ops);
 }
 static ggml_tensor * hg_hift_deconv1d_pad_f32_b1(ggml_context * ctx,
                                                             ggml_tensor *  x_tcb_b1,
@@ -5246,8 +5571,10 @@ static ggml_tensor * hg_hift_deconv1d_pad_f32_b1(ggml_context * ctx,
     if (!ctx || !x_tcb_b1 || !w_koc_ic_b1 || !b_oc) {
         return nullptr;
     }
-    if (x_tcb_b1->type != GGML_TYPE_F32 || w_koc_ic_b1->type != GGML_TYPE_F32 || b_oc->type != GGML_TYPE_F32) {
-        LOG_ERROR( "hg2_hift_deconv1d_pad_f32_b1: expected F32 tensors\n");
+    if (x_tcb_b1->type != GGML_TYPE_F32 ||
+        (w_koc_ic_b1->type != GGML_TYPE_F32 && w_koc_ic_b1->type != GGML_TYPE_F16) ||
+        b_oc->type != GGML_TYPE_F32) {
+        LOG_ERROR( "hg2_hift_deconv1d_pad_f32_b1: expected F32 input/bias and F32/F16 weight\n");
         return nullptr;
     }
     if (x_tcb_b1->ne[2] != 1) {
@@ -5266,27 +5593,21 @@ static ggml_tensor * hg_hift_deconv1d_pad_f32_b1(ggml_context * ctx,
         LOG_ERROR( "hg2_hift_deconv1d_pad_f32_b1: bias mismatch\n");
         return nullptr;
     }
-    ggml_tensor * x_mat = ggml_reshape_2d(ctx, x_tcb_b1, Tin, Cin);
-    x_mat               = ggml_cont(ctx, x_mat);
+    ggml_tensor * x_c    = ggml_is_contiguous(x_tcb_b1) ? x_tcb_b1 : ggml_cont(ctx, x_tcb_b1);
+    ggml_tensor * x_mat  = ggml_reshape_2d(ctx, x_c, Tin, Cin);
     ggml_tensor * y_full = ggml_conv_transpose_1d(ctx, w_koc_ic_b1, x_mat, stride, 0, 1);
-    y_full               = ggml_cont(ctx, y_full);
     const int64_t L_full = y_full->ne[0];
     const int64_t L_out  = L_full - 2 * (int64_t) padding;
     if (L_out <= 0) {
         LOG_ERROR( "hg2_hift_deconv1d_pad_f32_b1: invalid output length\n");
         return nullptr;
     }
-    ggml_tensor * y2d = ggml_reshape_2d(ctx, y_full, L_full, Cout);
-    y2d               = ggml_cont(ctx, y2d);
+    ggml_tensor * y2d     = ggml_reshape_2d(ctx, y_full, L_full, Cout);
     ggml_tensor * y_slice = ggml_view_2d(ctx, y2d, L_out, Cout, y2d->nb[1], (size_t) padding * y2d->nb[0]);
     y_slice               = ggml_cont(ctx, y_slice);
-    ggml_tensor * b_1c   = ggml_reshape_2d(ctx, b_oc, 1, Cout);
-    b_1c                 = ggml_cont(ctx, b_1c);
-    ggml_tensor * b_tc   = ggml_repeat(ctx, b_1c, y_slice);
-    ggml_tensor * y_bias = ggml_add(ctx, y_slice, b_tc);
-    y_bias               = ggml_cont(ctx, y_bias);
-    ggml_tensor * y_tcb = ggml_reshape_3d(ctx, y_bias, L_out, Cout, 1);
-    y_tcb               = ggml_cont(ctx, y_tcb);
+    ggml_tensor * b_1c    = ggml_reshape_2d(ctx, b_oc, 1, Cout);
+    ggml_tensor * y_bias  = ggml_add(ctx, y_slice, b_1c);
+    ggml_tensor * y_tcb   = ggml_reshape_3d(ctx, y_bias, L_out, Cout, 1);
     return y_tcb;
 }
 static ggml_tensor * hg_hift_cache_overwrite_prefix(ggml_context * ctx,
@@ -5332,7 +5653,7 @@ bool hg2_hift_generator::build_graph_forward(ggml_context * ctx,
         LOG_ERROR( "hg2_hift.build_graph_forward: only B==1 supported for now\n");
         return false;
     }
-    ggml_tensor * f0_tb = f0_pred.hg_f0_predictor_build_graph(ctx, speech_feat_c80_t_b);
+    ggml_tensor * f0_tb = f0_pred.hg_f0_predictor_build_graph(ctx, speech_feat_c80_t_b, use_cpu_custom_ops);
     if (!f0_tb) {
         LOG_ERROR( "hg2_hift.build_graph_forward: f0_pred failed\n");
         return false;
@@ -5425,118 +5746,114 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     s_stft_tcb                  = ggml_cont(ctx, s_stft_tcb);
     ggml_tensor * x_tcb = ggml_permute(ctx, speech_feat_c80_t_b, 1, 0, 2, 3);
     x_tcb               = ggml_cont(ctx, x_tcb);
-    x_tcb               = hg_hift_conv1d_f32(ctx, x_tcb, conv_pre_weight, conv_pre_bias, 1, 3, 1);
+    if (is_causal) {
+        const int pad_r = conv_pre_look_right;
+        const int pad_l = static_cast<int>(conv_pre_weight->ne[0] - 1) - pad_r;
+        x_tcb = hg_hift_conv1d_pad_f32(ctx, x_tcb, conv_pre_weight, conv_pre_bias, 1, pad_l, pad_r, 1, use_cpu_custom_ops);
+    } else {
+        x_tcb = hg_hift_conv1d_f32(ctx, x_tcb, conv_pre_weight, conv_pre_bias, 1, 3, 1, use_cpu_custom_ops);
+    }
     if (!x_tcb) {
         LOG_ERROR( "hg2_hift.build_graph_decode: conv_pre failed\n");
         return false;
     }
-    x_tcb = ggml_cont(ctx, x_tcb);
     x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
-    x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up0_weight, up0_bias, 8, 4);
+    if (is_causal) {
+        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up0_weight, up0_bias, HG2_UPSAMPLE_0, use_cpu_custom_ops);
+    } else {
+        x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up0_weight, up0_bias, 8, 4);
+    }
     if (!x_tcb) {
         return false;
     }
-    x_tcb = ggml_cont(ctx, x_tcb);
-    ggml_tensor * si0 =
-        hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down0_weight, source_down0_bias, 15, 7, 1);
+    ggml_tensor * si0 = is_causal
+                            ? hg_hift_conv1d_pad_f32(ctx, s_stft_tcb, source_down0_weight, source_down0_bias, 15, 14, 0, 1, use_cpu_custom_ops)
+                            : hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down0_weight, source_down0_bias, 15, 7, 1, use_cpu_custom_ops);
     if (!si0) {
         return false;
     }
-    si0 = ggml_cont(ctx, si0);
-    si0 = source_rb0.hg_resblock_build_graph(ctx, si0);
+    si0 = source_rb0.hg_resblock_build_graph(ctx, si0, use_cpu_custom_ops);
     if (!si0) {
         return false;
     }
-    si0   = ggml_cont(ctx, si0);
     x_tcb = ggml_add(ctx, x_tcb, si0);
-    x_tcb = ggml_cont(ctx, x_tcb);
     ggml_tensor * xs0 = nullptr;
     for (int j = 0; j < 3; ++j) {
-        ggml_tensor * y = resblocks[(size_t) (0 * 3 + j)].hg_resblock_build_graph(ctx, x_tcb);
+        ggml_tensor * y = resblocks[(size_t) (0 * 3 + j)].hg_resblock_build_graph(ctx, x_tcb, use_cpu_custom_ops);
         if (!y) {
             return false;
         }
-        y   = ggml_cont(ctx, y);
         xs0 = (xs0 == nullptr) ? y : ggml_add(ctx, xs0, y);
-        xs0 = ggml_cont(ctx, xs0);
     }
     x_tcb = ggml_scale(ctx, xs0, 1.0f / 3.0f);
-    x_tcb = ggml_cont(ctx, x_tcb);
     x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
-    x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up1_weight, up1_bias, 5, 3);
+    if (is_causal) {
+        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up1_weight, up1_bias, HG2_UPSAMPLE_1, use_cpu_custom_ops);
+    } else {
+        x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up1_weight, up1_bias, 5, 3);
+    }
     if (!x_tcb) {
         return false;
     }
-    x_tcb = ggml_cont(ctx, x_tcb);
-    ggml_tensor * si1 = hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down1_weight, source_down1_bias, 3, 1, 1);
+    ggml_tensor * si1 = is_causal
+                            ? hg_hift_conv1d_pad_f32(ctx, s_stft_tcb, source_down1_weight, source_down1_bias, 3, 2, 0, 1, use_cpu_custom_ops)
+                            : hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down1_weight, source_down1_bias, 3, 1, 1, use_cpu_custom_ops);
     if (!si1) {
         return false;
     }
-    si1 = ggml_cont(ctx, si1);
-    si1 = source_rb1.hg_resblock_build_graph(ctx, si1);
+    si1 = source_rb1.hg_resblock_build_graph(ctx, si1, use_cpu_custom_ops);
     if (!si1) {
         return false;
     }
-    si1   = ggml_cont(ctx, si1);
     x_tcb = ggml_add(ctx, x_tcb, si1);
-    x_tcb = ggml_cont(ctx, x_tcb);
     ggml_tensor * xs1 = nullptr;
     for (int j = 0; j < 3; ++j) {
-        ggml_tensor * y = resblocks[(size_t) (1 * 3 + j)].hg_resblock_build_graph(ctx, x_tcb);
+        ggml_tensor * y = resblocks[(size_t) (1 * 3 + j)].hg_resblock_build_graph(ctx, x_tcb, use_cpu_custom_ops);
         if (!y) {
             return false;
         }
-        y   = ggml_cont(ctx, y);
         xs1 = (xs1 == nullptr) ? y : ggml_add(ctx, xs1, y);
-        xs1 = ggml_cont(ctx, xs1);
     }
     x_tcb = ggml_scale(ctx, xs1, 1.0f / 3.0f);
-    x_tcb = ggml_cont(ctx, x_tcb);
     x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
-    x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up2_weight, up2_bias, 3, 2);
+    if (is_causal) {
+        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up2_weight, up2_bias, HG2_UPSAMPLE_2, use_cpu_custom_ops);
+    } else {
+        x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up2_weight, up2_bias, 3, 2);
+    }
     if (!x_tcb) {
         return false;
     }
-    x_tcb = ggml_cont(ctx, x_tcb);
     x_tcb = hg2_ops::hg_ops_reflect_pad_left_1(ctx, x_tcb);
     if (!x_tcb) {
         return false;
     }
-    x_tcb = ggml_cont(ctx, x_tcb);
-    ggml_tensor * si2 = hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down2_weight, source_down2_bias, 1, 0, 1);
+    ggml_tensor * si2 = hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down2_weight, source_down2_bias, 1, 0, 1, use_cpu_custom_ops);
     if (!si2) {
         return false;
     }
-    si2 = ggml_cont(ctx, si2);
-    si2 = source_rb2.hg_resblock_build_graph(ctx, si2);
+    si2 = source_rb2.hg_resblock_build_graph(ctx, si2, use_cpu_custom_ops);
     if (!si2) {
         return false;
     }
-    si2   = ggml_cont(ctx, si2);
     x_tcb = ggml_add(ctx, x_tcb, si2);
-    x_tcb = ggml_cont(ctx, x_tcb);
     ggml_tensor * xs2 = nullptr;
     for (int j = 0; j < 3; ++j) {
-        ggml_tensor * y = resblocks[(size_t) (2 * 3 + j)].hg_resblock_build_graph(ctx, x_tcb);
+        ggml_tensor * y = resblocks[(size_t) (2 * 3 + j)].hg_resblock_build_graph(ctx, x_tcb, use_cpu_custom_ops);
         if (!y) {
             return false;
         }
-        y   = ggml_cont(ctx, y);
         xs2 = (xs2 == nullptr) ? y : ggml_add(ctx, xs2, y);
-        xs2 = ggml_cont(ctx, xs2);
     }
     x_tcb = ggml_scale(ctx, xs2, 1.0f / 3.0f);
-    x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb                  = ggml_leaky_relu(ctx, x_tcb, 0.01f, false);
-    x_tcb                  = ggml_cont(ctx, x_tcb);
-    ggml_tensor * post_tcb = hg_hift_conv1d_f32(ctx, x_tcb, conv_post_weight, conv_post_bias, 1, 3, 1);
+    x_tcb = ggml_leaky_relu(ctx, x_tcb, 0.01f, false);
+    ggml_tensor * post_tcb = is_causal
+                                 ? hg_hift_conv1d_pad_f32(ctx, x_tcb, conv_post_weight, conv_post_bias, 1,
+                                                          (int) (conv_post_weight->ne[0] - 1), 0, 1, use_cpu_custom_ops)
+                                 : hg_hift_conv1d_f32(ctx, x_tcb, conv_post_weight, conv_post_bias, 1, 3, 1, use_cpu_custom_ops);
     if (!post_tcb) {
         return false;
     }
-    post_tcb = ggml_cont(ctx, post_tcb);
     const int64_t TT    = post_tcb->ne[0];
     const int64_t Cpost = post_tcb->ne[1];
     if (Cpost != 18) {
@@ -5551,15 +5868,11 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     raw_phase_tfb = ggml_cont(ctx, raw_phase_tfb);
     ggml_tensor * magnitude = ggml_exp(ctx, mag_tfb);
     magnitude               = ggml_clamp(ctx, magnitude, -1e30f, 1e2f);
-    magnitude               = ggml_cont(ctx, magnitude);
     ggml_tensor * phase = ggml_sin(ctx, raw_phase_tfb);
-    phase               = ggml_cont(ctx, phase);
     ggml_tensor * cos_p         = ggml_cos(ctx, phase);
     ggml_tensor * sin_p         = ggml_sin(ctx, phase);
     ggml_tensor * ifft_real_tfb = ggml_mul(ctx, magnitude, cos_p);
     ggml_tensor * ifft_imag_tfb = ggml_mul(ctx, magnitude, sin_p);
-    ifft_real_tfb               = ggml_cont(ctx, ifft_real_tfb);
-    ifft_imag_tfb               = ggml_cont(ctx, ifft_imag_tfb);
     ggml_tensor * real_ftb = ggml_permute(ctx, ifft_real_tfb, 1, 0, 2, 3);
     ggml_tensor * imag_ftb = ggml_permute(ctx, ifft_imag_tfb, 1, 0, 2, 3);
     real_ftb               = ggml_cont(ctx, real_ftb);
@@ -5569,9 +5882,7 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
         LOG_ERROR( "hg2_hift.build_graph_decode: istft failed\n");
         return false;
     }
-    wave_tb = ggml_cont(ctx, wave_tb);
     wave_tb = ggml_clamp(ctx, wave_tb, -audio_limit, audio_limit);
-    wave_tb = ggml_cont(ctx, wave_tb);
     *out_wave_t_b = wave_tb;
     return true;
 }
@@ -5751,7 +6062,8 @@ static ggml_tensor * hg_model_req_tensor(const hg2_gguf_model_loader & loader, c
 static void hg_model_init_resblock_struct(hg2_resblock & rb,
                                            int64_t        channels,
                                            int32_t        kernel_size,
-                                           const int32_t  dils_135[3]) {
+                                           const int32_t  dils_135[3],
+                                           bool           is_causal) {
     rb.convs1.resize(3);
     rb.convs2.resize(3);
     rb.activations1_alpha.resize(3);
@@ -5759,12 +6071,16 @@ static void hg_model_init_resblock_struct(hg2_resblock & rb,
     for (int i = 0; i < 3; ++i) {
         rb.convs1[(size_t) i].kernel_size   = kernel_size;
         rb.convs1[(size_t) i].dilation      = dils_135[i];
-        rb.convs1[(size_t) i].padding       = hg2_ops::hg_ops_get_padding(kernel_size, dils_135[i]);
+        rb.convs1[(size_t) i].padding       = is_causal ? (kernel_size - 1) * dils_135[i]
+                                                        : hg2_ops::hg_ops_get_padding(kernel_size, dils_135[i]);
+        rb.convs1[(size_t) i].is_causal     = is_causal;
         rb.convs1[(size_t) i].weight_kic_oc = nullptr;
         rb.convs1[(size_t) i].bias_oc       = nullptr;
         rb.convs2[(size_t) i].kernel_size   = kernel_size;
         rb.convs2[(size_t) i].dilation      = 1;
-        rb.convs2[(size_t) i].padding       = hg2_ops::hg_ops_get_padding(kernel_size, 1);
+        rb.convs2[(size_t) i].padding       = is_causal ? (kernel_size - 1)
+                                                        : hg2_ops::hg_ops_get_padding(kernel_size, 1);
+        rb.convs2[(size_t) i].is_causal     = is_causal;
         rb.convs2[(size_t) i].weight_kic_oc = nullptr;
         rb.convs2[(size_t) i].bias_oc       = nullptr;
         rb.activations1_alpha[(size_t) i] = nullptr;
@@ -5829,10 +6145,40 @@ bool hg2_model::hg_model_bind_from_loader(const hg2_gguf_model_loader & loader) 
     gen.source_down1_bias   = hg_model_req_tensor(loader, "source_downs.1.bias");
     gen.source_down2_weight = hg_model_req_tensor(loader, "source_downs.2.weight");
     gen.source_down2_bias   = hg_model_req_tensor(loader, "source_downs.2.bias");
+    // Auto-detect CausalHiFTGenerator from BOTH GGUF KV ("hift.causal") AND tensor shapes:
+    // - causal_hift.gguf: conv_pre K=5, up0 ne=[16, 512(Cin), 256(Cout)], f0.condnet.0 K=4
+    // - hifigan2.gguf:    conv_pre K=7, up0 ne=[16, 256(Cout), 512(Cin)], f0.condnet.0 K=3
+    const bool shape_is_causal =
+        (gen.conv_pre_weight && gen.conv_pre_weight->ne[0] == 5) ||
+        (gen.up0_weight && gen.up0_weight->ne[1] == 512) ||
+        (gen.f0_pred.conv0_weight && gen.f0_pred.conv0_weight->ne[0] == 4);
+    const bool is_causal = loader.has_causal_kv ? (loader.is_causal || shape_is_causal) : shape_is_causal;
+    gen.is_causal                     = is_causal;
+    gen.f0_pred.is_causal             = is_causal;
+    gen.source_nsf.sine_gen.is_causal = is_causal;
+    if (is_causal && gen.conv_pre_weight && gen.conv_pre_weight->ne[0] >= 1) {
+        const int64_t total_padding = gen.conv_pre_weight->ne[0] - 1;
+        const int64_t look_right = loader.has_conv_pre_look_right ? loader.conv_pre_look_right : total_padding;
+        if (look_right < 0 || look_right > total_padding) {
+            LOG_ERROR("hift.conv_pre_look_right is outside the convolution padding range\n");
+            return false;
+        }
+        gen.conv_pre_look_right = static_cast<int32_t>(look_right);
+    }
+    std::fprintf(stderr,
+                 "[vocoder] bound %s HiFT model (kv_causal=%d/%d, conv_pre K=%lld, up0=[%lld,%lld,%lld], f0.conv0 K=%lld)\n",
+                 is_causal ? "CausalHiFTGenerator" : "HiFTGenerator (legacy)",
+                 (int) loader.has_causal_kv, (int) loader.is_causal,
+                 (long long) (gen.conv_pre_weight ? gen.conv_pre_weight->ne[0] : 0),
+                 (long long) (gen.up0_weight ? gen.up0_weight->ne[0] : 0),
+                 (long long) (gen.up0_weight ? gen.up0_weight->ne[1] : 0),
+                 (long long) (gen.up0_weight ? gen.up0_weight->ne[2] : 0),
+                 (long long) (gen.f0_pred.conv0_weight ? gen.f0_pred.conv0_weight->ne[0] : 0));
+
     const int32_t dils_135[3] = { 1, 3, 5 };
-    hg_model_init_resblock_struct(gen.source_rb0, 256, 7, dils_135);
-    hg_model_init_resblock_struct(gen.source_rb1, 128, 7, dils_135);
-    hg_model_init_resblock_struct(gen.source_rb2, 64, 11, dils_135);
+    hg_model_init_resblock_struct(gen.source_rb0, 256, 7, dils_135, is_causal);
+    hg_model_init_resblock_struct(gen.source_rb1, 128, 7, dils_135, is_causal);
+    hg_model_init_resblock_struct(gen.source_rb2, 64, 11, dils_135, is_causal);
     if (!hg_bind_resblock(gen.source_rb0, loader, "source_resblocks.0") ||
         !hg_bind_resblock(gen.source_rb1, loader, "source_resblocks.1") ||
         !hg_bind_resblock(gen.source_rb2, loader, "source_resblocks.2")) {
@@ -5846,7 +6192,7 @@ bool hg2_model::hg_model_bind_from_loader(const hg2_gguf_model_loader & loader) 
         (void) ch;
         for (int j = 0; j < 3; ++j) {
             const int idx = stage * 3 + j;
-            hg_model_init_resblock_struct(gen.resblocks[(size_t) idx], ch, klist[j], dils_135);
+            hg_model_init_resblock_struct(gen.resblocks[(size_t) idx], ch, klist[j], dils_135, is_causal);
             if (!hg_bind_resblock(gen.resblocks[(size_t) idx], loader,
                                                      "resblocks." + std::to_string(idx))) {
                 LOG_ERROR( "hg2_model_bind_from_loader: missing resblocks tensors at %d\n", idx);
@@ -5883,7 +6229,12 @@ ggml_tensor * hg2_ops::hg_ops_reflect_pad_left_1(ggml_context * ctx, ggml_tensor
         LOG_ERROR( "hg2_ops_reflect_pad_left_1: requires T>=2, got T=%lld\n", (long long) x_tcb->ne[0]);
         return nullptr;
     }
-    return ggml_pad_reflect_1d(ctx, x_tcb, 1, 0);
+    // ReflectionPad1d((1, 0)): prepend x[1] before x[0..T-1].
+    // Implemented with view + concat to avoid GGML_OP_PAD_REFLECT_1D backend gaps.
+    ggml_tensor * x_c  = ggml_is_contiguous(x_tcb) ? x_tcb : ggml_cont(ctx, x_tcb);
+    ggml_tensor * x_1  = ggml_view_3d(ctx, x_c, 1, x_c->ne[1], x_c->ne[2], x_c->nb[1], x_c->nb[2], x_c->nb[0]);
+    x_1                = ggml_cont(ctx, x_1);
+    return ggml_concat(ctx, x_1, x_c, 0);
 }
 int32_t hg2_ops::hg_ops_conv_transpose1d_out_len(int32_t in_len,
                                                   int32_t stride,
@@ -5930,52 +6281,25 @@ namespace vocoder {
 namespace hifigan2 {
 static ggml_tensor * hg_resblock_conv1d_f32(ggml_context *                          ctx,
                                              ggml_tensor *                           x_tcb,
-                                             const hg2_resblock::hg2_resblock_conv & c) {
+                                             const hg2_resblock::hg2_resblock_conv & c,
+                                             bool                                    use_cpu_custom_ops) {
     if (!ctx || !x_tcb || !c.weight_kic_oc || !c.bias_oc) {
         return nullptr;
     }
-    if (x_tcb->type != GGML_TYPE_F32 || c.weight_kic_oc->type != GGML_TYPE_F32 || c.bias_oc->type != GGML_TYPE_F32) {
-        LOG_ERROR( "hg2_resblock_conv1d_f32: expected F32 tensors\n");
+    if (c.kernel_size != (int32_t) c.weight_kic_oc->ne[0]) {
+        LOG_ERROR("hg2_resblock_conv1d_f32: kernel_size mismatch, c.kernel_size=%d, w.K=%lld\n",
+                  c.kernel_size, (long long) c.weight_kic_oc->ne[0]);
         return nullptr;
     }
-    const int64_t T   = x_tcb->ne[0];
-    const int64_t Cin = x_tcb->ne[1];
-    const int64_t B   = x_tcb->ne[2];
-    const int64_t K    = c.weight_kic_oc->ne[0];
-    const int64_t Cinw = c.weight_kic_oc->ne[1];
-    const int64_t Cout = c.weight_kic_oc->ne[2];
-    if (Cinw != Cin) {
-        LOG_ERROR( "hg2_resblock_conv1d_f32: Cin mismatch, x Cin=%lld w Cin=%lld\n", (long long) Cin,
-                     (long long) Cinw);
-        return nullptr;
-    }
-    if (c.bias_oc->ne[0] != Cout) {
-        LOG_ERROR( "hg2_resblock_conv1d_f32: bias mismatch, expected %lld got %lld\n", (long long) Cout,
-                     (long long) c.bias_oc->ne[0]);
-        return nullptr;
-    }
-    if (c.kernel_size != (int32_t) K) {
-        LOG_ERROR( "hg2_resblock_conv1d_f32: kernel_size mismatch, c.kernel_size=%d, w.K=%lld\n",
-                     c.kernel_size, (long long) K);
-        return nullptr;
-    }
-    ggml_tensor * im2col =
-        ggml_im2col(ctx, c.weight_kic_oc, x_tcb, 1, 0, c.padding, 0, c.dilation, 0, false, GGML_TYPE_F32);
-    ggml_tensor * im2col_2d = ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]);
-    im2col_2d               = ggml_cont(ctx, im2col_2d);
-    ggml_tensor * w_2d = ggml_reshape_2d(ctx, c.weight_kic_oc, K * Cin, Cout);
-    w_2d               = ggml_cont(ctx, w_2d);
-    ggml_tensor * mm    = ggml_mul_mat(ctx, im2col_2d, w_2d);
-    ggml_tensor * y_tcb = ggml_reshape_3d(ctx, mm, T, Cout, B);
-    y_tcb               = ggml_cont(ctx, y_tcb);
-    ggml_tensor * b_1c1 = ggml_reshape_3d(ctx, c.bias_oc, 1, Cout, 1);
-    b_1c1               = ggml_cont(ctx, b_1c1);
-    ggml_tensor * b_tcb = ggml_repeat(ctx, b_1c1, y_tcb);
-    ggml_tensor * y     = ggml_add(ctx, y_tcb, b_tcb);
-    return y;
+    const int pad_left  = c.padding;
+    const int pad_right = c.is_causal ? 0 : c.padding;
+    return hg_build_conv1d_1d(ctx, x_tcb, c.weight_kic_oc, c.bias_oc, 1, pad_left, pad_right, c.dilation,
+                              use_cpu_custom_ops);
 }
 // 构建残差块计算
-ggml_tensor * hg2_resblock::hg_resblock_build_graph(ggml_context * ctx, ggml_tensor * x_tcb) const {
+ggml_tensor * hg2_resblock::hg_resblock_build_graph(ggml_context * ctx,
+                                                    ggml_tensor *  x_tcb,
+                                                    bool           use_cpu_custom_ops) const {
     if (!ctx || !x_tcb) {
         return nullptr;
     }
@@ -5999,26 +6323,23 @@ ggml_tensor * hg2_resblock::hg_resblock_build_graph(ggml_context * ctx, ggml_ten
             LOG_ERROR( "hg2_resblock_build_graph: missing Snake alpha at idx=%zu\n", i);
             return nullptr;
         }
-        ggml_tensor * xt = hg2_snake::hg_snake_build_graph(ctx, x, a1);
+        ggml_tensor * xt = hg2_snake::hg_snake_build_graph(ctx, x, a1, use_cpu_custom_ops);
         if (!xt) {
             return nullptr;
         }
-        xt = hg_resblock_conv1d_f32(ctx, xt, convs1[i]);
+        xt = hg_resblock_conv1d_f32(ctx, xt, convs1[i], use_cpu_custom_ops);
         if (!xt) {
             return nullptr;
         }
-        xt = ggml_cont(ctx, xt);
-        xt = hg2_snake::hg_snake_build_graph(ctx, xt, a2);
+        xt = hg2_snake::hg_snake_build_graph(ctx, xt, a2, use_cpu_custom_ops);
         if (!xt) {
             return nullptr;
         }
-        xt = hg_resblock_conv1d_f32(ctx, xt, convs2[i]);
+        xt = hg_resblock_conv1d_f32(ctx, xt, convs2[i], use_cpu_custom_ops);
         if (!xt) {
             return nullptr;
         }
-        xt = ggml_cont(ctx, xt);
         x = ggml_add(ctx, x, xt);
-        x = ggml_cont(ctx, x);
     }
     ggml_set_name(x, "hg2.resblock.y_tcb");
     return x;
@@ -6119,76 +6440,78 @@ bool hg2_sine_gen2::hg_sine_gen2_build_graph(ggml_context * ctx,
     ggml_tensor * rad_dn_tdb = ggml_reshape_3d(ctx, rad_dn_t1db, Tm, dim, B);
     rad_dn_tdb               = ggml_cont(ctx, rad_dn_tdb);
     dbg_rad_dn_tdb           = rad_dn_tdb;
-    ggml_tensor * running   = ggml_view_3d(ctx, rad_dn_tdb, 1, dim, B, rad_dn_tdb->nb[1], rad_dn_tdb->nb[2], 0);
-    running                 = ggml_cont(ctx, running);
-    ggml_tensor * phase_tdb = running;
-    for (int64_t t = 1; t < Tm; ++t) {
-        ggml_tensor * rt = ggml_view_3d(ctx, rad_dn_tdb, 1, dim, B, rad_dn_tdb->nb[1], rad_dn_tdb->nb[2],
-                                        (size_t) t * rad_dn_tdb->nb[0]);
-        rt               = ggml_cont(ctx, rt);
-        running          = ggml_add(ctx, running, rt);
-        running          = ggml_cont(ctx, running);
-        phase_tdb        = ggml_concat(ctx, phase_tdb, running, 0);
-        phase_tdb        = ggml_cont(ctx, phase_tdb);
-    }
-    phase_tdb = ggml_scale(ctx, phase_tdb, 2.0f * float(M_PI));
-    phase_tdb = ggml_cont(ctx, phase_tdb);
-    ggml_tensor * phase_t1db    = ggml_reshape_4d(ctx, phase_tdb, Tm, 1, dim, B);
-    // 🔧 用线性插值替代 ggml_interpolate BILINEAR，支持 Metal 加速
-    // 关键：相位需要平滑过渡，不能用 repeat（会产生电音）
-    // 方法：对每个 frame 的相位差进行线性展开
-    // phase[i] 到 phase[i+1] 之间的 scale 个点应该是线性递增的
+    ggml_tensor * phase_tdb  = ggml_cumsum(ctx, rad_dn_tdb);
+    phase_tdb                = ggml_scale(ctx, phase_tdb, 2.0f * float(M_PI));
     const int64_t scale_up = HG2_UPSAMPLE_SCALE;
-    // 1. 计算相邻 frame 的相位差 delta_phase[i] = phase[i+1] - phase[i]
-    //    对最后一个 frame，使用前一个差值
-    ggml_tensor * phase_shift = ggml_view_4d(ctx, phase_t1db, Tm-1, 1, dim, B,
-                                             phase_t1db->nb[0], phase_t1db->nb[1], phase_t1db->nb[2],
-                                             phase_t1db->nb[0]);  // phase[1:Tm]
-    phase_shift = ggml_cont(ctx, phase_shift);
-    ggml_tensor * phase_base = ggml_view_4d(ctx, phase_t1db, Tm-1, 1, dim, B,
-                                            phase_t1db->nb[0], phase_t1db->nb[1], phase_t1db->nb[2], 0);  // phase[0:Tm-1]
-    phase_base = ggml_cont(ctx, phase_base);
-    ggml_tensor * delta = ggml_sub(ctx, phase_shift, phase_base);  // [Tm-1, 1, dim, B]
-    delta = ggml_cont(ctx, delta);
-    // 获取最后一个差值并拼接，得到完整的 delta [Tm, 1, dim, B]
-    ggml_tensor * last_delta = ggml_view_4d(ctx, delta, 1, 1, dim, B,
-                                            delta->nb[0], delta->nb[1], delta->nb[2],
-                                            (Tm-2) * delta->nb[0]);  // delta[-1]
-    last_delta = ggml_cont(ctx, last_delta);
-    ggml_tensor * delta_full = ggml_concat(ctx, delta, last_delta, 0);  // [Tm, 1, dim, B]
-    delta_full = ggml_cont(ctx, delta_full);
-    // 2. 创建 [0, 1, 2, ..., scale-1] / scale 的斜坡，用于线性插值
-    ggml_tensor * ramp = ggml_arange(ctx, 0.0f, (float)scale_up, 1.0f);  // [scale]
-    ramp = ggml_scale(ctx, ramp, 1.0f / (float)scale_up);  // [0, 1/scale, 2/scale, ...]
-    ramp = ggml_cont(ctx, ramp);
-    // 3. phase_up[t*scale + k] = phase[t] + delta[t] * (k / scale)
-    //    repeat phase_t1db [Tm,1,dim,B] -> [Tm,scale,dim,B] (element repeat in ne[1])
-    //    repeat delta_full [Tm,1,dim,B] -> [Tm,scale,dim,B]
-    //    ramp [1,scale,1,1] -> [Tm,scale,dim,B]
-    ggml_tensor * phase_tmpl = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, Tm, scale_up, dim, B);
-    ggml_tensor * phase_rep  = ggml_repeat(ctx, phase_t1db, phase_tmpl);
-    phase_rep = ggml_cont(ctx, phase_rep);
-    ggml_tensor * delta_rep = ggml_repeat(ctx, delta_full, phase_tmpl);
-    delta_rep = ggml_cont(ctx, delta_rep);
-    ggml_tensor * ramp_4d = ggml_reshape_4d(ctx, ramp, 1, scale_up, 1, 1);
-    ramp_4d = ggml_cont(ctx, ramp_4d);
-    ggml_tensor * ramp_rep = ggml_repeat(ctx, ramp_4d, phase_tmpl);
-    ramp_rep = ggml_cont(ctx, ramp_rep);
-    // 线性插值：phase_up = phase + delta * ramp  (all [Tm, scale, dim, B])
-    ggml_tensor * interp_add = ggml_mul(ctx, delta_rep, ramp_rep);
-    interp_add = ggml_cont(ctx, interp_add);
-    ggml_tensor * phase_interp = ggml_add(ctx, phase_rep, interp_add);
-    phase_interp = ggml_cont(ctx, phase_interp);
-    // 4. permute(1,0,2,3) -> [scale,Tm,dim,B], then reshape -> [T,dim,B]
-    ggml_tensor * phase_perm = ggml_permute(ctx, phase_interp, 1, 0, 2, 3);
-    phase_perm = ggml_cont(ctx, phase_perm);
-    // 5. 最后乘以 scale（因为原来 phase_scaled = phase * scale）
-    ggml_tensor * phase_scaled_perm = ggml_scale(ctx, phase_perm, float(HG2_UPSAMPLE_SCALE));
-    phase_scaled_perm = ggml_cont(ctx, phase_scaled_perm);
-    ggml_tensor * phase_up_t1db = ggml_reshape_4d(ctx, phase_scaled_perm, T, 1, dim, B);
-    phase_up_t1db               = ggml_cont(ctx, phase_up_t1db);
-    ggml_tensor * phase_up_tdb  = ggml_reshape_3d(ctx, phase_up_t1db, T, dim, B);
-    phase_up_tdb                = ggml_cont(ctx, phase_up_tdb);
+    ggml_tensor * phase_up_tdb = nullptr;
+    if (is_causal || Tm < 2) {
+        // CausalHiFTGenerator SineGen2(causal=True):
+        // phase_up = F.interpolate(phase * scale, scale_factor=scale, mode="nearest")
+        ggml_tensor * phase_scaled = ggml_scale(ctx, phase_tdb, float(HG2_UPSAMPLE_SCALE));
+        phase_scaled               = ggml_cont(ctx, phase_scaled);
+        ggml_tensor * phase_1tdb   = ggml_reshape_4d(ctx, phase_scaled, 1, Tm, dim, B);
+        ggml_tensor * phase_tmpl   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, scale_up, Tm, dim, B);
+        ggml_tensor * phase_rep    = ggml_repeat(ctx, phase_1tdb, phase_tmpl);
+        phase_rep                  = ggml_cont(ctx, phase_rep);
+        phase_up_tdb               = ggml_reshape_3d(ctx, phase_rep, T, dim, B);
+        phase_up_tdb               = ggml_cont(ctx, phase_up_tdb);
+    } else {
+        ggml_tensor * phase_t1db = ggml_reshape_4d(ctx, phase_tdb, Tm, 1, dim, B);
+        // 🔧 用线性插值替代 ggml_interpolate BILINEAR，支持 Metal 加速
+        // 关键：相位需要平滑过渡，不能用 repeat（会产生电音）
+        // 方法：对每个 frame 的相位差进行线性展开
+        // phase[i] 到 phase[i+1] 之间的 scale 个点应该是线性递增的
+        // 1. 计算相邻 frame 的相位差 delta_phase[i] = phase[i+1] - phase[i]
+        //    对最后一个 frame，使用前一个差值
+        ggml_tensor * phase_shift = ggml_view_4d(ctx, phase_t1db, Tm-1, 1, dim, B,
+                                                 phase_t1db->nb[0], phase_t1db->nb[1], phase_t1db->nb[2],
+                                                 phase_t1db->nb[0]);  // phase[1:Tm]
+        phase_shift = ggml_cont(ctx, phase_shift);
+        ggml_tensor * phase_base = ggml_view_4d(ctx, phase_t1db, Tm-1, 1, dim, B,
+                                                phase_t1db->nb[0], phase_t1db->nb[1], phase_t1db->nb[2], 0);  // phase[0:Tm-1]
+        phase_base = ggml_cont(ctx, phase_base);
+        ggml_tensor * delta = ggml_sub(ctx, phase_shift, phase_base);  // [Tm-1, 1, dim, B]
+        delta = ggml_cont(ctx, delta);
+        // 获取最后一个差值并拼接，得到完整的 delta [Tm, 1, dim, B]
+        ggml_tensor * last_delta = ggml_view_4d(ctx, delta, 1, 1, dim, B,
+                                                delta->nb[0], delta->nb[1], delta->nb[2],
+                                                (Tm-2) * delta->nb[0]);  // delta[-1]
+        last_delta = ggml_cont(ctx, last_delta);
+        ggml_tensor * delta_full = ggml_concat(ctx, delta, last_delta, 0);  // [Tm, 1, dim, B]
+        delta_full = ggml_cont(ctx, delta_full);
+        // 2. 创建 [0, 1, 2, ..., scale-1] / scale 的斜坡，用于线性插值
+        ggml_tensor * ramp = ggml_arange(ctx, 0.0f, (float)scale_up, 1.0f);  // [scale]
+        ramp = ggml_scale(ctx, ramp, 1.0f / (float)scale_up);  // [0, 1/scale, 2/scale, ...]
+        ramp = ggml_cont(ctx, ramp);
+        // 3. phase_up[t*scale + k] = phase[t] + delta[t] * (k / scale)
+        //    repeat phase_t1db [Tm,1,dim,B] -> [Tm,scale,dim,B] (element repeat in ne[1])
+        //    repeat delta_full [Tm,1,dim,B] -> [Tm,scale,dim,B]
+        //    ramp [1,scale,1,1] -> [Tm,scale,dim,B]
+        ggml_tensor * phase_tmpl = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, Tm, scale_up, dim, B);
+        ggml_tensor * phase_rep  = ggml_repeat(ctx, phase_t1db, phase_tmpl);
+        phase_rep = ggml_cont(ctx, phase_rep);
+        ggml_tensor * delta_rep = ggml_repeat(ctx, delta_full, phase_tmpl);
+        delta_rep = ggml_cont(ctx, delta_rep);
+        ggml_tensor * ramp_4d = ggml_reshape_4d(ctx, ramp, 1, scale_up, 1, 1);
+        ramp_4d = ggml_cont(ctx, ramp_4d);
+        ggml_tensor * ramp_rep = ggml_repeat(ctx, ramp_4d, phase_tmpl);
+        ramp_rep = ggml_cont(ctx, ramp_rep);
+        // 线性插值：phase_up = phase + delta * ramp  (all [Tm, scale, dim, B])
+        ggml_tensor * interp_add = ggml_mul(ctx, delta_rep, ramp_rep);
+        interp_add = ggml_cont(ctx, interp_add);
+        ggml_tensor * phase_interp = ggml_add(ctx, phase_rep, interp_add);
+        phase_interp = ggml_cont(ctx, phase_interp);
+        // 4. permute(1,0,2,3) -> [scale,Tm,dim,B], then reshape -> [T,dim,B]
+        ggml_tensor * phase_perm = ggml_permute(ctx, phase_interp, 1, 0, 2, 3);
+        phase_perm = ggml_cont(ctx, phase_perm);
+        // 5. 最后乘以 scale（因为原来 phase_scaled = phase * scale）
+        ggml_tensor * phase_scaled_perm = ggml_scale(ctx, phase_perm, float(HG2_UPSAMPLE_SCALE));
+        phase_scaled_perm = ggml_cont(ctx, phase_scaled_perm);
+        ggml_tensor * phase_up_t1db = ggml_reshape_4d(ctx, phase_scaled_perm, T, 1, dim, B);
+        phase_up_t1db               = ggml_cont(ctx, phase_up_t1db);
+        phase_up_tdb                = ggml_reshape_3d(ctx, phase_up_t1db, T, dim, B);
+        phase_up_tdb                = ggml_cont(ctx, phase_up_tdb);
+    }
     dbg_phase_up_tdb            = phase_up_tdb;
     ggml_tensor * sines_tdb = ggml_sin(ctx, phase_up_tdb);
     ggml_tensor * sine_tdb  = ggml_scale(ctx, sines_tdb, sine_amp);
@@ -6212,8 +6535,66 @@ bool hg2_sine_gen2::hg_sine_gen2_build_graph(ggml_context * ctx,
 namespace omni {
 namespace vocoder {
 namespace hifigan2 {
+namespace {
+// Single-pass multi-threaded CPU Snake kernel: y[t, c, b] = x + sin^2(alpha[c] * x) / (alpha[c] + 1e-9f).
+// Replaces 7 separate full-buffer ggml ops (repeat, mul, sin, sqr, scale_bias, div, add) across 144 Snake
+// layers per CausalHiFT chunk, eliminating 864 thread barriers and 5x intermediate memory traffic.
+static void hg_snake_cpu_op_f32(struct ggml_tensor *       dst,
+                                const struct ggml_tensor * x,
+                                const struct ggml_tensor * alpha,
+                                int                        ith,
+                                int                        nth,
+                                void *                     userdata) {
+    (void) userdata;
+    const int64_t T          = x->ne[0];
+    const int64_t C          = x->ne[1];
+    const int64_t B          = x->ne[2];
+    const int64_t total_rows = C * B;
+    if (T <= 0 || total_rows <= 0 || nth <= 0) {
+        return;
+    }
+    const int64_t r0 = (total_rows * ith) / nth;
+    const int64_t r1 = (total_rows * (ith + 1)) / nth;
+    if (r0 >= r1) {
+        return;
+    }
+    const char * x_base       = static_cast<const char *>(x->data);
+    const char * a_base       = static_cast<const char *>(alpha->data);
+    char *       d_base       = static_cast<char *>(dst->data);
+    const bool   x_row_contig = (x->nb[0] == sizeof(float));
+    const bool   d_row_contig = (dst->nb[0] == sizeof(float));
+
+    for (int64_t r = r0; r < r1; ++r) {
+        const int64_t c     = r % C;
+        const int64_t b     = r / C;
+        const float   a_val = *reinterpret_cast<const float *>(a_base + (size_t) c * alpha->nb[0]);
+        const float   inv_a = 1.0f / (a_val + 1e-9f);
+        if (x_row_contig && d_row_contig) {
+            const float * xp = reinterpret_cast<const float *>(x_base + (size_t) c * x->nb[1] + (size_t) b * x->nb[2]);
+            float *       dp = reinterpret_cast<float *>(d_base + (size_t) c * dst->nb[1] + (size_t) b * dst->nb[2]);
+            for (int64_t t = 0; t < T; ++t) {
+                const float v = xp[t];
+                const float s = std::sin(a_val * v);
+                dp[t]         = v + (s * s) * inv_a;
+            }
+        } else {
+            const char * x_row = x_base + (size_t) c * x->nb[1] + (size_t) b * x->nb[2];
+            char *       d_row = d_base + (size_t) c * dst->nb[1] + (size_t) b * dst->nb[2];
+            for (int64_t t = 0; t < T; ++t) {
+                const float v = *reinterpret_cast<const float *>(x_row + (size_t) t * x->nb[0]);
+                const float s = std::sin(a_val * v);
+                *reinterpret_cast<float *>(d_row + (size_t) t * dst->nb[0]) = v + (s * s) * inv_a;
+            }
+        }
+    }
+}
+}  // namespace
+
 // 构建 snake 激活计算
-ggml_tensor * hg2_snake::hg_snake_build_graph(ggml_context * ctx, ggml_tensor * x_tcb, ggml_tensor * alpha_c) {
+ggml_tensor * hg2_snake::hg_snake_build_graph(ggml_context * ctx,
+                                              ggml_tensor *  x_tcb,
+                                              ggml_tensor *  alpha_c,
+                                              bool           use_cpu_custom_ops) {
     if (!ctx || !x_tcb || !alpha_c) {
         return nullptr;
     }
@@ -6227,14 +6608,20 @@ ggml_tensor * hg2_snake::hg_snake_build_graph(ggml_context * ctx, ggml_tensor * 
                      (long long) alpha_c->ne[0]);
         return nullptr;
     }
+    if (use_cpu_custom_ops) {
+        ggml_tensor * x_c = ggml_is_contiguous(x_tcb) ? x_tcb : ggml_cont(ctx, x_tcb);
+        ggml_tensor * y   = ggml_map_custom2(ctx, x_c, alpha_c, hg_snake_cpu_op_f32, GGML_N_TASKS_MAX, nullptr);
+        ggml_set_name(y, "hg2.snake.y_tcb");
+        return y;
+    }
     ggml_tensor * alpha_1cb = ggml_reshape_3d(ctx, alpha_c, 1, C, 1);
     ggml_tensor * alpha_tcb = ggml_repeat(ctx, alpha_1cb, x_tcb);
-    ggml_tensor * xa = ggml_mul(ctx, x_tcb, alpha_tcb);
-    ggml_tensor * s = ggml_sin(ctx, xa);
-    ggml_tensor * s2 = ggml_mul(ctx, s, s);
-    ggml_tensor * denom = ggml_scale_bias(ctx, alpha_tcb, 1.0f, 1e-9f);
-    ggml_tensor * term = ggml_div(ctx, s2, denom);
-    ggml_tensor * y = ggml_add(ctx, x_tcb, term);
+    ggml_tensor * xa        = ggml_mul(ctx, x_tcb, alpha_tcb);
+    ggml_tensor * s         = ggml_sin(ctx, xa);
+    ggml_tensor * s2        = ggml_mul(ctx, s, s);
+    ggml_tensor * denom     = ggml_scale_bias(ctx, alpha_tcb, 1.0f, 1e-9f);
+    ggml_tensor * term      = ggml_div(ctx, s2, denom);
+    ggml_tensor * y         = ggml_add(ctx, x_tcb, term);
     ggml_set_name(y, "hg2.snake.y_tcb");
     return y;
 }
@@ -6575,49 +6962,198 @@ void hg_t1b_to_bt1(const std::vector<float> & t1b, int64_t T, int64_t B, std::ve
         }
     }
 }
+struct voc_hg2_cached_slot {
+    int64_t        T_mel               = -1;
+    int64_t        Tc                  = -1;
+    ggml_context * ctx                 = nullptr;
+    ggml_cgraph *  gf                  = nullptr;
+    ggml_tensor *  speech_upload_tcb   = nullptr;
+    ggml_tensor *  cache_source_t1_b   = nullptr;
+    ggml_tensor *  wave_t_b            = nullptr;
+    ggml_tensor *  source_t1_b         = nullptr;
+    ggml_tensor *  dsp_window          = nullptr;
+    ggml_tensor *  dsp_window_sq       = nullptr;
+    ggml_tensor *  dsp_nyq_sign        = nullptr;
+    ggml_tensor *  dsp_dft_cos_t       = nullptr;
+    ggml_tensor *  dsp_dft_sin_t       = nullptr;
+    ggml_tensor *  dsp_istft_ola       = nullptr;
+    ggml_tensor *  sine_harmonic_mul   = nullptr;
+
+    ~voc_hg2_cached_slot() { clear(); }
+
+    void clear() {
+        if (ctx) {
+            ggml_free(ctx);
+            ctx = nullptr;
+        }
+        T_mel             = -1;
+        Tc                = -1;
+        gf                = nullptr;
+        speech_upload_tcb = nullptr;
+        cache_source_t1_b = nullptr;
+        wave_t_b          = nullptr;
+        source_t1_b       = nullptr;
+        dsp_window        = nullptr;
+        dsp_window_sq     = nullptr;
+        dsp_nyq_sign      = nullptr;
+        dsp_dft_cos_t     = nullptr;
+        dsp_dft_sin_t     = nullptr;
+        dsp_istft_ola     = nullptr;
+        sine_harmonic_mul = nullptr;
+    }
+
+    bool upload_consts(ggml_backend_t backend, const hifigan2::hg2_hift_generator & gen) const {
+        if (!backend) {
+            return false;
+        }
+        const auto & dsp = gen.dsp;
+        const auto & sg  = gen.source_nsf.sine_gen;
+        if (!dsp_window || !dsp_window_sq || !dsp_dft_cos_t || !dsp_dft_sin_t || !dsp_nyq_sign || !dsp_istft_ola ||
+            !sine_harmonic_mul) {
+            return false;
+        }
+        ggml_backend_tensor_set(dsp_window,    dsp.host_window.data(),          0, dsp.host_window.size() * sizeof(float));
+        ggml_backend_tensor_set(dsp_window_sq, dsp.host_window_sq.data(),       0, dsp.host_window_sq.size() * sizeof(float));
+        ggml_backend_tensor_set(dsp_nyq_sign,  dsp.host_nyq_sign.data(),        0, dsp.host_nyq_sign.size() * sizeof(float));
+        ggml_backend_tensor_set(dsp_dft_cos_t, dsp.host_dft_cos_t.data(),       0, dsp.host_dft_cos_t.size() * sizeof(float));
+        ggml_backend_tensor_set(dsp_dft_sin_t, dsp.host_dft_sin_t.data(),       0, dsp.host_dft_sin_t.size() * sizeof(float));
+        ggml_backend_tensor_set(dsp_istft_ola, dsp.host_istft_ola_kernel.data(), 0, dsp.host_istft_ola_kernel.size() * sizeof(float));
+        ggml_backend_tensor_set(sine_harmonic_mul, sg.host_harmonic_mul.data(), 0, sg.host_harmonic_mul.size() * sizeof(float));
+        return true;
+    }
+};
+
+struct voc_hg2_exec_cache {
+    // Slot 0: first chunk (T_mel = 50, Tc = 0)
+    // Slot 1: steady-state streaming chunk (T_mel = 58, Tc = 3840)
+    // Slot 2: dynamic fallback for tail / offline shapes
+    static constexpr int kNumSlots       = 3;
+    static constexpr int kFirstChunkSlot = 0;
+    static constexpr int kSteadySlot     = 1;
+    static constexpr int kDynamicSlot    = 2;
+
+    std::mutex          mtx;
+    voc_hg2_cached_slot slots[kNumSlots];
+    int                 active_slot = -1;
+};
+
+static bool voc_hg2_build_cached_slot(voc_hg2_model &       model,
+                                      const voc_hg2_runner & runner,
+                                      int64_t               T_mel,
+                                      int64_t               Tc,
+                                      voc_hg2_cached_slot & slot) {
+    slot.clear();
+    if (!model.hg2 || T_mel <= 0 || Tc < 0) {
+        return false;
+    }
+    const int64_t B         = 1;
+    const int64_t C         = 80;
+    const size_t  max_nodes = (size_t) std::max<int64_t>(4096, 2048 + T_mel * 8);
+    ggml_init_params params{};
+    params.mem_size   = omni_t2w_ctx_mem_size(max_nodes, 1, max_nodes);
+    params.mem_buffer = nullptr;
+    params.no_alloc   = true;
+    slot.ctx          = ggml_init(params);
+    if (!slot.ctx) {
+        return false;
+    }
+    slot.speech_upload_tcb = ggml_new_tensor_3d(slot.ctx, GGML_TYPE_F32, T_mel, C, B);
+    ggml_set_input(slot.speech_upload_tcb);
+    ggml_tensor * speech_feat_c80_t_b = ggml_cont(slot.ctx, ggml_permute(slot.ctx, slot.speech_upload_tcb, 1, 0, 2, 3));
+    slot.cache_source_t1_b            = ggml_new_tensor_3d(slot.ctx, GGML_TYPE_F32, Tc, 1, B);
+    ggml_set_input(slot.cache_source_t1_b);
+    slot.gf = ggml_new_graph_custom(slot.ctx, max_nodes, false);
+    if (!runner.voc_hg2_runner_build_graph(slot.ctx, slot.gf, speech_feat_c80_t_b, slot.cache_source_t1_b,
+                                           &slot.wave_t_b, &slot.source_t1_b)) {
+        slot.clear();
+        return false;
+    }
+    ggml_set_output(slot.wave_t_b);
+    ggml_set_output(slot.source_t1_b);
+
+    auto & gen             = model.hg2->gen;
+    slot.dsp_window        = gen.dsp.window;
+    slot.dsp_window_sq     = gen.dsp.window_sq;
+    slot.dsp_nyq_sign      = gen.dsp.nyq_sign;
+    slot.dsp_dft_cos_t     = gen.dsp.dft_cos_t;
+    slot.dsp_dft_sin_t     = gen.dsp.dft_sin_t;
+    slot.dsp_istft_ola     = gen.dsp.istft_ola_kernel;
+    slot.sine_harmonic_mul = gen.source_nsf.sine_gen.harmonic_mul;
+
+    // Mark constant leaf tensors as persistent so gallocr never aliases them across graph compute calls.
+    for (ggml_tensor * ct : { slot.dsp_window, slot.dsp_window_sq, slot.dsp_nyq_sign, slot.dsp_dft_cos_t,
+                              slot.dsp_dft_sin_t, slot.dsp_istft_ola, slot.sine_harmonic_mul }) {
+        if (ct) {
+            ggml_set_input(ct);
+            ggml_set_output(ct);
+        }
+    }
+    slot.T_mel = T_mel;
+    slot.Tc    = Tc;
+    return true;
+}
+
+static bool voc_hg2_activate_slot(voc_hg2_model & model, voc_hg2_exec_cache & cache, int slot_idx) {
+    if (slot_idx < 0 || slot_idx >= voc_hg2_exec_cache::kNumSlots) {
+        return false;
+    }
+    if (cache.active_slot == slot_idx) {
+        return true;
+    }
+    voc_hg2_cached_slot & slot = cache.slots[slot_idx];
+    if (!slot.ctx || !slot.gf || !model.galloc || !model.backend || !model.hg2) {
+        return false;
+    }
+    if (!ggml_gallocr_alloc_graph(model.galloc, slot.gf)) {
+        LOG_ERROR("voc_hg2_activate_slot: ggml_gallocr_alloc_graph failed for T_mel=%lld Tc=%lld\n",
+                  (long long) slot.T_mel, (long long) slot.Tc);
+        cache.active_slot = -1;
+        return false;
+    }
+    if (!slot.upload_consts(model.backend, model.hg2->gen)) {
+        cache.active_slot = -1;
+        return false;
+    }
+    cache.active_slot = slot_idx;
+    return true;
+}
 }  // namespace
+
+void voc_hg2_model::voc_hg2_model_set_num_threads(int32_t n_threads) {
+    num_threads = n_threads > 0 ? n_threads : omni_t2w_default_threads();
+    if (backend && !hg_backend_is_device(backend)) {
+        ggml_backend_cpu_set_n_threads(backend, num_threads);
+    }
+}
+
+void voc_hg2_model::voc_hg2_model_reset_stream() {
+    if (!exec_cache || !galloc || !backend || !hg2) {
+        return;
+    }
+    auto * cache = static_cast<voc_hg2_exec_cache *>(exec_cache.get());
+    std::lock_guard<std::mutex> lk(cache->mtx);
+    if (cache->slots[voc_hg2_exec_cache::kFirstChunkSlot].gf) {
+        (void) voc_hg2_activate_slot(*this, *cache, voc_hg2_exec_cache::kFirstChunkSlot);
+    }
+}
+
 bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_in,
                                                  const std::string & device,
                                                  int32_t             num_threads_in) {
     voc_hg2_model_free();
     gguf_path   = gguf_path_in;
-    num_threads = num_threads_in > 0 ? num_threads_in : 1;
-    ggml_backend_load_all();
-    // Support "gpu", "gpu:0", "gpu:1" etc.
-    if (device.find("gpu") == 0) {
-        int gpu_idx = 0;
-        if (device.find("gpu:") == 0 && device.size() > 4) {
-            try {
-                gpu_idx = std::stoi(device.substr(4));
-            } catch (...) {
-                gpu_idx = 0;
-            }
-        }
-#ifdef GGML_USE_CUDA
-        backend = ggml_backend_cuda_init(gpu_idx);
-#endif
-        if (!backend) {
-            backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
-        }
-        if (!backend) {
-            backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
-        }
-        if (!backend) {
-            backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-        }
-        std::fprintf(stderr, "voc_hg2_model: init_backend device=%s, gpu_idx=%d, backend=%s\n",
-                device.c_str(), gpu_idx, backend ? ggml_backend_name(backend) : "null");
-    } else {
-        backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    }
+    num_threads = num_threads_in > 0 ? num_threads_in : omni_t2w_default_threads();
+    std::string backend_name;
+    // Vocoder STFT uses GGML_OP_PAD_REFLECT_1D which ggml-vulkan lacks; cleanly fall back to CPU on Vulkan-only devices.
+    backend = omni_t2w_init_backend(device, /*allow_vulkan=*/false, backend_name, "voc_hg2_model");
     if (!backend) {
         LOG_ERROR( "voc_hg2_model_init_from_gguf: failed to init backend\n");
         voc_hg2_model_free();
         return false;
     }
-    omni_try_enable_cuda_batched_add(backend);
 
-    if (!hg_backend_is_device(backend) && num_threads > 1) {
+    const bool is_device = hg_backend_is_device(backend);
+    if (!is_device && num_threads > 1) {
         ggml_backend_cpu_set_n_threads(backend, num_threads);
         std::fprintf(stderr, "voc_hg2_model: CPU backend using %d threads\n", num_threads);
     }
@@ -6635,6 +7171,7 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
         voc_hg2_model_free();
         return false;
     }
+    hg2->gen.use_cpu_custom_ops = !is_device;
 
     weights_owner = loader;
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
@@ -6645,10 +7182,31 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
         return false;
     }
 
-    // 释放模型资源
+    // Pre-build & pre-reserve persistent compute buffers for both first-chunk (50, 0) and
+    // steady-state (58, 3840) streaming shapes so streaming chunks never malloc/rebuild graphs.
+    auto cache  = std::make_shared<voc_hg2_exec_cache>();
+    voc_hg2_runner tmp_runner{ this };
+    constexpr int64_t kFirstTmel  = 50;
+    constexpr int64_t kSteadyTmel = 58;
+    constexpr int64_t kMaxPreTmel = 64;
+    constexpr int64_t kSteadyTc   = 8 * hifigan2::hg2_hift_generator::HG2_SAMPLES_PER_MEL; // 3840
+    {
+        voc_hg2_cached_slot reserve_slot;
+        if (voc_hg2_build_cached_slot(*this, tmp_runner, kMaxPreTmel, kSteadyTc, reserve_slot)) {
+            (void) ggml_gallocr_reserve(galloc, reserve_slot.gf);
+        }
+    }
+    (void) voc_hg2_build_cached_slot(*this, tmp_runner, kFirstTmel,  0,         cache->slots[voc_hg2_exec_cache::kFirstChunkSlot]);
+    (void) voc_hg2_build_cached_slot(*this, tmp_runner, kSteadyTmel, kSteadyTc, cache->slots[voc_hg2_exec_cache::kSteadySlot]);
+    if (cache->slots[voc_hg2_exec_cache::kFirstChunkSlot].gf) {
+        (void) voc_hg2_activate_slot(*this, *cache, voc_hg2_exec_cache::kFirstChunkSlot);
+    }
+    exec_cache = std::move(cache);
+
     return true;
 }
 void voc_hg2_model::voc_hg2_model_free() {
+    exec_cache.reset();
     weights_owner.reset();
     hg2.reset();
     if (galloc) {
@@ -6709,7 +7267,7 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
                                                 int64_t &                  out_T_audio,
                                                 std::vector<float> &       out_source_bt1,
                                                 int64_t &                  out_T_source) const {
-    if (!model || !model->hg2 || !model->backend || !model->galloc) {
+    if (!model || !model->hg2 || !model->backend || !model->galloc || !model->exec_cache) {
         return false;
     }
     const int64_t B = 1;
@@ -6728,41 +7286,42 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
         LOG_ERROR( "voc_hg2_runner_eval_stream: invalid cache_source_bt1 size\n");
         return false;
     }
-    ggml_init_params params{};
-    params.mem_size    = 2048ull * 1024ull * 1024ull;
-    params.mem_buffer  = nullptr;
-    params.no_alloc    = true;
-    ggml_context * ctx = ggml_init(params);
-    if (!ctx) {
-        return false;
+
+    auto * cache = static_cast<voc_hg2_exec_cache *>(model->exec_cache.get());
+    std::lock_guard<std::mutex> lk(cache->mtx);
+
+    int target_slot = -1;
+    for (int i = 0; i < voc_hg2_exec_cache::kNumSlots; ++i) {
+        if (cache->slots[i].gf && cache->slots[i].T_mel == T_mel && cache->slots[i].Tc == Tc) {
+            target_slot = i;
+            break;
+        }
     }
-    ggml_tensor * speech_upload_tcb   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, T_mel, C, B);
-    ggml_tensor * speech_feat_c80_t_b = ggml_cont(ctx, ggml_permute(ctx, speech_upload_tcb, 1, 0, 2, 3));
-    ggml_tensor * cache_source_t1_b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, Tc, 1, B);
-    ggml_tensor * wave_t_b    = nullptr;
-    ggml_tensor * source_t1_b = nullptr;
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE * 256, false);
+
     {
         omni::flow::profile::ScopeTimer _t("voc.build_alloc");
-        if (!voc_hg2_runner_build_graph(ctx, gf, speech_feat_c80_t_b, cache_source_t1_b, &wave_t_b, &source_t1_b)) {
-            ggml_free(ctx);
-            return false;
+        if (target_slot < 0) {
+            target_slot = voc_hg2_exec_cache::kDynamicSlot;
+            if (cache->active_slot == target_slot) {
+                cache->active_slot = -1;
+            }
+            if (!voc_hg2_build_cached_slot(*model, *this, T_mel, Tc, cache->slots[target_slot])) {
+                return false;
+            }
         }
-        if (!ggml_gallocr_alloc_graph(model->galloc, gf)) {
-            LOG_ERROR( "voc_hg2_runner_eval_stream: ggml_gallocr_alloc_graph failed\n");
-            ggml_free(ctx);
+        if (!voc_hg2_activate_slot(*model, *cache, target_slot)) {
             return false;
         }
     }
+
+    const voc_hg2_cached_slot & slot = cache->slots[target_slot];
     {
         omni::flow::profile::ScopeTimer _t("voc.upload");
-        model->hg2->gen.dsp.hg_stft16_params_upload_consts(model->backend);
-        model->hg2->gen.source_nsf.sine_gen.hg_sine_gen2_upload_consts(model->backend);
-        hg_backend_tensor_set(model->backend, speech_upload_tcb, speech_feat_bct.data(),
-                                                 speech_feat_bct.size() * sizeof(float));
+        hg_backend_tensor_set(model->backend, slot.speech_upload_tcb, speech_feat_bct.data(),
+                              speech_feat_bct.size() * sizeof(float));
         if (Tc > 0) {
-            hg_backend_tensor_set(model->backend, cache_source_t1_b, cache_source_bt1.data(),
-                                                     cache_source_bt1.size() * sizeof(float));
+            hg_backend_tensor_set(model->backend, slot.cache_source_t1_b, cache_source_bt1.data(),
+                                  cache_source_bt1.size() * sizeof(float));
         }
     }
     if (omni::flow::profile::print_graph_enabled()) {
@@ -6770,39 +7329,52 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
         bool                     expected = false;
         if (printed.compare_exchange_strong(expected, true)) {
             std::fprintf(stderr, "[profile] ===== vocoder (HiFiGAN2) graph =====\n");
-            std::fprintf(stderr, "[profile] n_nodes=%d\n", ggml_graph_n_nodes(gf));
-            ggml_graph_print(gf);
+            std::fprintf(stderr, "[profile] n_nodes=%d\n", ggml_graph_n_nodes(slot.gf));
+            ggml_graph_print(slot.gf);
         }
     }
     {
         omni::flow::profile::ScopeTimer _t("voc.compute");
-        const ggml_status st = ggml_backend_graph_compute(model->backend, gf);
+        const ggml_status st = ggml_backend_graph_compute(model->backend, slot.gf);
         if (st != GGML_STATUS_SUCCESS) {
             LOG_ERROR( "voc_hg2_runner_eval_stream: ggml_backend_graph_compute failed\n");
-            ggml_free(ctx);
             return false;
         }
     }
+
     omni::flow::profile::ScopeTimer _download_timer("voc.download");
-    std::vector<float> wave_tb;
-    if (!hg_read_tensor_2d_tb_f32(model->backend, wave_t_b, wave_tb)) {
-        ggml_free(ctx);
-        return false;
+    out_T_audio = slot.wave_t_b->ne[0];
+    if (B == 1 && slot.wave_t_b->type == GGML_TYPE_F32 && ggml_is_contiguous(slot.wave_t_b)) {
+        out_wave_bt.resize((size_t) out_T_audio);
+        if (out_T_audio > 0) {
+            ggml_backend_tensor_get(slot.wave_t_b, out_wave_bt.data(), 0, (size_t) out_T_audio * sizeof(float));
+        }
+    } else {
+        std::vector<float> wave_tb;
+        if (!hg_read_tensor_2d_tb_f32(model->backend, slot.wave_t_b, wave_tb)) {
+            return false;
+        }
+        hg_tb_to_bt(wave_tb, out_T_audio, B, out_wave_bt);
     }
-    out_T_audio = wave_t_b->ne[0];
-    hg_tb_to_bt(wave_tb, out_T_audio, B, out_wave_bt);
-    std::vector<float> source_tcb;
-    if (!hg_read_tensor_3d_tcb_f32(model->backend, source_t1_b, source_tcb)) {
-        ggml_free(ctx);
-        return false;
+
+    out_T_source = slot.source_t1_b->ne[0];
+    if (B == 1 && slot.source_t1_b->ne[1] == 1 && slot.source_t1_b->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(slot.source_t1_b)) {
+        out_source_bt1.resize((size_t) out_T_source);
+        if (out_T_source > 0) {
+            ggml_backend_tensor_get(slot.source_t1_b, out_source_bt1.data(), 0, (size_t) out_T_source * sizeof(float));
+        }
+    } else {
+        std::vector<float> source_tcb;
+        if (!hg_read_tensor_3d_tcb_f32(model->backend, slot.source_t1_b, source_tcb)) {
+            return false;
+        }
+        std::vector<float> source_t1b((size_t) out_T_source);
+        for (int64_t t = 0; t < out_T_source; ++t) {
+            source_t1b[(size_t) t] = source_tcb[(size_t) t];
+        }
+        hg_t1b_to_bt1(source_t1b, out_T_source, B, out_source_bt1);
     }
-    out_T_source = source_t1_b->ne[0];
-    std::vector<float> source_t1b((size_t) out_T_source);
-    for (int64_t t = 0; t < out_T_source; ++t) {
-        source_t1b[(size_t) t] = source_tcb[(size_t) t];
-    }
-    hg_t1b_to_bt1(source_t1b, out_T_source, B, out_source_bt1);
-    ggml_free(ctx);
     return true;
 }
 }  // namespace vocoder
@@ -7176,28 +7748,6 @@ ggml_tensor * flowExtraModelLoaderGGUF::get_tensor(const std::string & name) con
 }  // namespace omni
 namespace omni {
 namespace flow {
-namespace {
-ggml_backend_t flow_loader_init_backend_cpu(std::string & backend_name_out) {
-    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    if (backend) {
-        backend_name_out = ggml_backend_name(backend);
-    }
-    return backend;
-}
-ggml_backend_t flow_loader_init_backend_gpu_first(std::string & backend_name_out) {
-    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
-    if (!backend) {
-        backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
-    }
-    if (!backend) {
-        backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    }
-    if (backend) {
-        backend_name_out = ggml_backend_name(backend);
-    }
-    return backend;
-}
-}  // namespace
 flowGGUFModelLoader::flowGGUFModelLoader() = default;
 flowGGUFModelLoader::~flowGGUFModelLoader() {
     reset();
@@ -7221,33 +7771,7 @@ bool flowGGUFModelLoader::init_backend(const std::string & device) {
     if (backend_) {
         return true;
     }
-    // Support "gpu", "gpu:0", "gpu:1", "cuda", "cuda:0", etc.
-    if (device.find("gpu") == 0 || device.find("cuda") == 0 || device == "auto") {
-        int gpu_idx = 0;
-        // Parse "gpu:N" or "cuda:N" format
-        auto colon_pos = device.find(':');
-        if (colon_pos != std::string::npos && colon_pos + 1 < device.size()) {
-            try {
-                gpu_idx = std::stoi(device.substr(colon_pos + 1));
-            } catch (...) {
-                gpu_idx = 0;
-            }
-        }
-#ifdef GGML_USE_CUDA
-        backend_ = ggml_backend_cuda_init(gpu_idx);
-#endif
-        if (!backend_) {
-            backend_ = flow_loader_init_backend_gpu_first(backend_name_);
-        }
-        if (backend_) {
-            backend_name_ = ggml_backend_name(backend_);
-            omni_try_enable_cuda_batched_add(backend_);
-        }
-        std::fprintf(stderr, "flowGGUFModelLoader: init_backend device=%s, gpu_idx=%d, backend=%s\n",
-                device.c_str(), gpu_idx, backend_name_.c_str());
-    } else {
-        backend_ = flow_loader_init_backend_cpu(backend_name_);
-    }
+    backend_ = omni_t2w_init_backend(device, /*allow_vulkan=*/true, backend_name_, "flowGGUFModelLoader");
     if (!backend_) {
         LOG_ERROR( "flowGGUFModelLoader: failed to init backend\n");
         return false;
@@ -7409,16 +7933,17 @@ void runner_build_cosine_t_span(int n_timesteps, std::vector<float> & t_span_out
         t_span_out[(size_t) i] = 1.0f - std::cos(u * 0.5f * kPi);
     }
 }
-void runner_fill_noise_ctb(std::vector<float> & noise_ctb,
+void runner_fill_noise_ctb(std::mt19937 &       gen,
+                    std::vector<float> & noise_ctb,
                     int64_t              C,
                     int64_t              T,
                     int64_t              B,
                     float                temperature,
                     int64_t              offset_ct) {
+    (void) offset_ct;
     noise_ctb.resize((size_t) C * (size_t) T * (size_t) B);
     const int64_t total = C * T * B;
-    // 🔧 使用真随机数替代周期性伪噪声，避免音频伪影
-    static std::mt19937 gen(42);  // 固定种子保证可复现
+    // Per-session std::mt19937(42): deterministic across runs and 100% thread-safe across instances.
     std::normal_distribution<float> dist(0.0f, 1.0f);
     for (int64_t i = 0; i < total; ++i) {
         noise_ctb[(size_t) i] = temperature * dist(gen);
@@ -7430,11 +7955,20 @@ void runner_fill_timestep_1d(std::vector<float> & t_host, int64_t B_total, float
         t_host[(size_t) i] = t_value;
     }
 }
-// 用于填充encoder流式位置编码
-void runner_feed_enc_stream_pos(ggml_backend_t                                                             backend,
-                                    ggml_context *                                                             ctx,
-                                    const std::shared_ptr<upsample_encoder_v2::ueUpsampleConformerEncoderV2> & enc) {
-    if (!backend || !ctx || !enc) {
+struct runner_cached_pos_entry {
+    ggml_tensor *      tensor = nullptr;
+    std::vector<float> host_data;
+};
+struct runner_cached_call_inputs {
+    ggml_tensor *              noise_tensor = nullptr;
+    std::vector<ggml_tensor *> t_tensors;
+    std::vector<float>         t_values;
+};
+void runner_collect_enc_stream_pos(ggml_context *                                                             ctx,
+                                   const std::shared_ptr<upsample_encoder_v2::ueUpsampleConformerEncoderV2> & enc,
+                                   std::vector<runner_cached_pos_entry> &                                     out) {
+    out.clear();
+    if (!ctx || !enc) {
         return;
     }
     std::shared_ptr<upsample_encoder_v2::ueLinearNoSubsampling> embed = enc->embed();
@@ -7450,48 +7984,71 @@ void runner_feed_enc_stream_pos(ggml_backend_t                                  
         if (std::strcmp(name, "ue_uce_pos_stream1") != 0 && std::strcmp(name, "ue_uce_pos_stream2") != 0) {
             continue;
         }
-        const int32_t      size = (int32_t) ((t->ne[1] + 1) / 2);
-        std::vector<float> host;
-        pe->position_encoding_host(size, host);
-        backend_tensor_set(backend, t, host.data(), host.size() * sizeof(float));
+        runner_cached_pos_entry entry;
+        entry.tensor       = t;
+        const int32_t size = (int32_t) ((t->ne[1] + 1) / 2);
+        pe->position_encoding_host(size, entry.host_data);
+        out.push_back(std::move(entry));
     }
 }
-// 用于填充CFM噪声与时间步输入
-void runner_feed_cfm_noise_ts(ggml_backend_t backend,
-                                  ggml_context * ctx,
-                                  int            call_id,
-                                  int            n_timesteps,
-                                  float          temperature,
-                                  int64_t        last_att_len,
-                                  int64_t        C,
-                                  int64_t        T,
-                                  int64_t        B) {
-    if (!backend || !ctx) {
+void runner_feed_cached_pos(ggml_backend_t backend, const std::vector<runner_cached_pos_entry> & entries) {
+    if (!backend) {
         return;
     }
-    (void) T;
-    const int64_t offset_ct = last_att_len * C * B;
-    {
-        char noise_name[64];
-        std::snprintf(noise_name, sizeof(noise_name), "fm_cfm_noise_chunk%d", call_id);
-        if (ggml_tensor * t_noise = ggml_get_tensor(ctx, noise_name)) {
-            std::vector<float> noise_ctb;
-            runner_fill_noise_ctb(noise_ctb, t_noise->ne[0], t_noise->ne[1], t_noise->ne[2], temperature, offset_ct);
-            backend_tensor_set(backend, t_noise, noise_ctb.data(), noise_ctb.size() * sizeof(float));
+    for (const auto & e : entries) {
+        if (e.tensor && !e.host_data.empty()) {
+            backend_tensor_set(backend, e.tensor, e.host_data.data(), e.host_data.size() * sizeof(float));
         }
     }
-    {
-        std::vector<float> t_span;
-        runner_build_cosine_t_span(n_timesteps, t_span);
-        const int64_t B_total = 2 * B;
-        for (int step = 0; step < n_timesteps; ++step) {
-            char name_buf[80];
-            std::snprintf(name_buf, sizeof(name_buf), "fm_cfm_t_in_chunk%d_step%d", call_id, step);
-            if (ggml_tensor * tt = ggml_get_tensor(ctx, name_buf)) {
-                std::vector<float> t_host;
-                runner_fill_timestep_1d(t_host, B_total, t_span[(size_t) step]);
-                backend_tensor_set(backend, tt, t_host.data(), t_host.size() * sizeof(float));
-            }
+}
+void runner_collect_cfm_call_inputs(ggml_context *              ctx,
+                                    int                         call_id,
+                                    int                         n_timesteps,
+                                    runner_cached_call_inputs & out) {
+    out.noise_tensor = nullptr;
+    out.t_tensors.clear();
+    out.t_values.clear();
+    if (!ctx || call_id < 0 || n_timesteps <= 0) {
+        return;
+    }
+    char noise_name[64];
+    std::snprintf(noise_name, sizeof(noise_name), "fm_cfm_noise_chunk%d", call_id);
+    out.noise_tensor = ggml_get_tensor(ctx, noise_name);
+
+    std::vector<float> t_span;
+    runner_build_cosine_t_span(n_timesteps, t_span);
+    out.t_tensors.resize((size_t) n_timesteps, nullptr);
+    out.t_values.resize((size_t) n_timesteps, 0.0f);
+    for (int step = 0; step < n_timesteps; ++step) {
+        char name_buf[80];
+        std::snprintf(name_buf, sizeof(name_buf), "fm_cfm_t_in_chunk%d_step%d", call_id, step);
+        out.t_tensors[(size_t) step] = ggml_get_tensor(ctx, name_buf);
+        out.t_values[(size_t) step]  = t_span[(size_t) step];
+    }
+}
+void runner_feed_cached_cfm_inputs(ggml_backend_t                    backend,
+                                   const runner_cached_call_inputs & call_in,
+                                   std::mt19937 &                    noise_gen,
+                                   float                             temperature,
+                                   int64_t                           last_att_len,
+                                   int64_t                           C,
+                                   int64_t                           B,
+                                   std::vector<float> &              noise_buf,
+                                   std::vector<float> &              t_host_buf) {
+    if (!backend) {
+        return;
+    }
+    const int64_t offset_ct = last_att_len * C * B;
+    if (ggml_tensor * t_noise = call_in.noise_tensor) {
+        runner_fill_noise_ctb(noise_gen, noise_buf, t_noise->ne[0], t_noise->ne[1], t_noise->ne[2], temperature,
+                              offset_ct);
+        backend_tensor_set(backend, t_noise, noise_buf.data(), noise_buf.size() * sizeof(float));
+    }
+    const int64_t B_total = 2 * B;
+    for (size_t step = 0; step < call_in.t_tensors.size(); ++step) {
+        if (ggml_tensor * tt = call_in.t_tensors[step]) {
+            runner_fill_timestep_1d(t_host_buf, B_total, call_in.t_values[step]);
+            backend_tensor_set(backend, tt, t_host_buf.data(), t_host_buf.size() * sizeof(float));
         }
     }
 }
@@ -7535,6 +8092,7 @@ struct flowGGUFModelRunner::streamSessionEncOnly {
     ggml_tensor *   out_spk_proj_cb     = nullptr;
     ggml_cgraph *   gf_nonlast = nullptr;
     ggml_cgraph *   gf_last    = nullptr;
+    std::vector<runner_cached_pos_entry> cached_pos_entries;
     void clear() {
         if (galloc) { ggml_gallocr_free(galloc); galloc = nullptr; }
         if (ctx)    { ggml_free(ctx);    ctx    = nullptr; }
@@ -7566,6 +8124,16 @@ struct flowGGUFModelRunner::streamSession {
     int call_id_setup   = -1;
     int call_id_nonlast = -1;
     int call_id_last    = -1;
+    std::mt19937                         noise_gen{ 42 };
+    std::vector<runner_cached_pos_entry> cached_pos_entries;
+    runner_cached_call_inputs            cached_call_setup;
+    runner_cached_call_inputs            cached_call_nonlast;
+    runner_cached_call_inputs            cached_call_last;
+    std::vector<int32_t>                 token_tb_buf;
+    std::vector<float>                   spk_cb_buf;
+    std::vector<float>                   noise_ctb_buf;
+    std::vector<float>                   t_host_buf;
+    std::vector<float>                   feat_ctb_buf;
     void clear() {
         if (galloc) {
             ggml_gallocr_free(galloc);
@@ -7600,7 +8168,9 @@ bool flowGGUFModelRunner::load_from_gguf(const std::string & encoder_gguf_path,
                                          const std::string & flow_matching_gguf_path,
                                          const std::string & flow_extra_gguf_path,
                                          const std::string & device) {
+    const int saved_threads = num_threads_;
     reset();
+    num_threads_ = saved_threads;
     if (!loader_.load_from_gguf(encoder_gguf_path, flow_matching_gguf_path, flow_extra_gguf_path, device)) {
         return false;
     }
@@ -7672,8 +8242,10 @@ bool flowGGUFModelRunner::setup_cache(const int32_t *       token_bt,
         if (std::shared_ptr<flow_matching::fmCausalConditionalCFM> dec = loader_.decoder()) {
             dec->reset_stream_state();
         }
+        const size_t graph_nodes = std::max<size_t>(32768, (size_t) std::max(n_timesteps, 1) * 4096ull);
+        const size_t alloc_nodes = graph_nodes * 3;
         ggml_init_params p{};
-        p.mem_size   = 2048ull * 1024ull * 1024ull;
+        p.mem_size   = omni_t2w_ctx_mem_size(alloc_nodes, 3, graph_nodes, alloc_nodes);
         p.mem_buffer = nullptr;
         p.no_alloc   = true;
         sess_->ctx   = ggml_init(p);
@@ -7726,7 +8298,7 @@ bool flowGGUFModelRunner::setup_cache(const int32_t *       token_bt,
         ggml_tensor * cpy_conf_att = ggml_cpy(sess_->ctx, out0.conformer_att_cache, sess_->conf_att_cache);
         ggml_tensor * cpy_est_cnn  = ggml_cpy(sess_->ctx, est_cache_setup_out.cnn_cache, sess_->est_cnn_cache);
         ggml_tensor * cpy_est_att  = ggml_cpy(sess_->ctx, est_cache_setup_out.att_cache, sess_->est_att_cache);
-        sess_->gf_setup = ggml_new_graph_custom(sess_->ctx, GGML_DEFAULT_GRAPH_SIZE * 1024, false);
+        sess_->gf_setup = ggml_new_graph_custom(sess_->ctx, graph_nodes, false);
         ggml_build_forward_expand(sess_->gf_setup, cpy_conf_cnn);
         ggml_build_forward_expand(sess_->gf_setup, cpy_conf_att);
         ggml_build_forward_expand(sess_->gf_setup, cpy_est_cnn);
@@ -7762,7 +8334,7 @@ bool flowGGUFModelRunner::setup_cache(const int32_t *       token_bt,
         ggml_tensor * cpy_conf_att_1 = ggml_cpy(sess_->ctx, out1_conf_att_trim, sess_->conf_att_cache);
         ggml_tensor * cpy_est_cnn_1  = ggml_cpy(sess_->ctx, est_out_nonlast.cnn_cache, sess_->est_cnn_cache);
         ggml_tensor * cpy_est_att_1  = ggml_cpy(sess_->ctx, out1_est_att_trim, sess_->est_att_cache);
-        sess_->gf_nonlast = ggml_new_graph_custom(sess_->ctx, GGML_DEFAULT_GRAPH_SIZE * 1024, false);
+        sess_->gf_nonlast = ggml_new_graph_custom(sess_->ctx, graph_nodes, false);
         ggml_build_forward_expand(sess_->gf_nonlast, sess_->out_feat_nonlast_ctb);
         ggml_build_forward_expand(sess_->gf_nonlast, cpy_conf_cnn_1);
         ggml_build_forward_expand(sess_->gf_nonlast, cpy_conf_att_1);
@@ -7793,7 +8365,7 @@ bool flowGGUFModelRunner::setup_cache(const int32_t *       token_bt,
         ggml_tensor * cpy_conf_att_2 = ggml_cpy(sess_->ctx, out2_conf_att_trim, sess_->conf_att_cache);
         ggml_tensor * cpy_est_cnn_2  = ggml_cpy(sess_->ctx, est_out_last.cnn_cache, sess_->est_cnn_cache);
         ggml_tensor * cpy_est_att_2  = ggml_cpy(sess_->ctx, out2_est_att_trim, sess_->est_att_cache);
-        sess_->gf_last = ggml_new_graph_custom(sess_->ctx, GGML_DEFAULT_GRAPH_SIZE * 1024, false);
+        sess_->gf_last = ggml_new_graph_custom(sess_->ctx, graph_nodes, false);
         ggml_build_forward_expand(sess_->gf_last, sess_->out_feat_last_ctb);
         ggml_build_forward_expand(sess_->gf_last, cpy_conf_cnn_2);
         ggml_build_forward_expand(sess_->gf_last, cpy_conf_att_2);
@@ -7801,7 +8373,7 @@ bool flowGGUFModelRunner::setup_cache(const int32_t *       token_bt,
         ggml_build_forward_expand(sess_->gf_last, cpy_est_att_2);
 
         
-        ggml_cgraph * gf_alloc = ggml_new_graph_custom(sess_->ctx, GGML_DEFAULT_GRAPH_SIZE * 1024, false);
+        ggml_cgraph * gf_alloc = ggml_new_graph_custom(sess_->ctx, alloc_nodes, false);
         ggml_build_forward_expand(gf_alloc, cpy_conf_cnn);
         ggml_build_forward_expand(gf_alloc, cpy_conf_att);
         ggml_build_forward_expand(gf_alloc, cpy_est_cnn);
@@ -7827,21 +8399,25 @@ bool flowGGUFModelRunner::setup_cache(const int32_t *       token_bt,
             sess_->clear();
             return false;
         }
+        runner_collect_enc_stream_pos(sess_->ctx, loader_.encoder(), sess_->cached_pos_entries);
+        runner_collect_cfm_call_inputs(sess_->ctx, sess_->call_id_setup,   n_timesteps, sess_->cached_call_setup);
+        runner_collect_cfm_call_inputs(sess_->ctx, sess_->call_id_nonlast, n_timesteps, sess_->cached_call_nonlast);
+        runner_collect_cfm_call_inputs(sess_->ctx, sess_->call_id_last,    n_timesteps, sess_->cached_call_last);
     }
-    std::vector<int32_t> token_tb;
-    runner_bt_to_tb(token_bt, B, T_token, token_tb);
-    std::vector<float> spk_cb;
-    runner_bc_to_cb(spk_bc, B, C_spk, spk_cb);
+    sess_->noise_gen.seed(42);
+    runner_bt_to_tb(token_bt, B, T_token, sess_->token_tb_buf);
+    runner_bc_to_cb(spk_bc, B, C_spk, sess_->spk_cb_buf);
     std::vector<float> mel_ctb;
     runner_btc_to_ctb(mel_btc, B, T_mel, C_mel, mel_ctb);
-    backend_tensor_set(loader_.backend(), sess_->prompt_token_ids_tb, token_tb.data(),
-                                     token_tb.size() * sizeof(int32_t));
-    backend_tensor_set(loader_.backend(), sess_->spk_cb, spk_cb.data(), spk_cb.size() * sizeof(float));
+    backend_tensor_set(loader_.backend(), sess_->prompt_token_ids_tb, sess_->token_tb_buf.data(),
+                                     sess_->token_tb_buf.size() * sizeof(int32_t));
+    backend_tensor_set(loader_.backend(), sess_->spk_cb, sess_->spk_cb_buf.data(),
+                                     sess_->spk_cb_buf.size() * sizeof(float));
     backend_tensor_set(loader_.backend(), sess_->prompt_mel_ctb, mel_ctb.data(),
                                      mel_ctb.size() * sizeof(float));
-    runner_feed_enc_stream_pos(loader_.backend(), sess_->ctx, loader_.encoder());
-    runner_feed_cfm_noise_ts(loader_.backend(), sess_->ctx, sess_->call_id_setup, n_timesteps, temperature, 0,
-                                 C_mel, T_mel, B);
+    runner_feed_cached_pos(loader_.backend(), sess_->cached_pos_entries);
+    runner_feed_cached_cfm_inputs(loader_.backend(), sess_->cached_call_setup, sess_->noise_gen, temperature, 0,
+                                  C_mel, B, sess_->noise_ctb_buf, sess_->t_host_buf);
     const ggml_status st = ggml_backend_graph_compute(loader_.backend(), sess_->gf_setup);
     if (st != GGML_STATUS_SUCCESS) {
         return false;
@@ -7910,26 +8486,25 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
                      sess_->n_timesteps, n_timesteps);
         return false;
     }
-    std::vector<int32_t> token_tb;
-    runner_bt_to_tb(token_bt, B, T_token, token_tb);
-    std::vector<float> spk_cb;
-    runner_bc_to_cb(spk_bc, B, C_spk, spk_cb);
+    runner_bt_to_tb(token_bt, B, T_token, sess_->token_tb_buf);
+    runner_bc_to_cb(spk_bc, B, C_spk, sess_->spk_cb_buf);
     {
         omni::flow::profile::ScopeTimer _t("t2m.upload");
-        backend_tensor_set(loader_.backend(), sess_->chunk_token_ids_tb, token_tb.data(),
-                                         token_tb.size() * sizeof(int32_t));
-        backend_tensor_set(loader_.backend(), sess_->spk_cb, spk_cb.data(), spk_cb.size() * sizeof(float));
-        runner_feed_enc_stream_pos(loader_.backend(), sess_->ctx, loader_.encoder());
+        backend_tensor_set(loader_.backend(), sess_->chunk_token_ids_tb, sess_->token_tb_buf.data(),
+                                         sess_->token_tb_buf.size() * sizeof(int32_t));
+        backend_tensor_set(loader_.backend(), sess_->spk_cb, sess_->spk_cb_buf.data(),
+                                         sess_->spk_cb_buf.size() * sizeof(float));
+        runner_feed_cached_pos(loader_.backend(), sess_->cached_pos_entries);
     }
-    const int     call_id      = last_chunk ? sess_->call_id_last : sess_->call_id_nonlast;
     const int64_t last_att_len = sess_->est_att_cache ? sess_->est_att_cache->ne[1] : 0;
     ggml_tensor * feat         = last_chunk ? sess_->out_feat_last_ctb : sess_->out_feat_nonlast_ctb;
     const int64_t C            = feat->ne[0];
     const int64_t T            = feat->ne[1];
     {
         omni::flow::profile::ScopeTimer _t("t2m.feed_noise");
-        runner_feed_cfm_noise_ts(loader_.backend(), sess_->ctx, call_id, n_timesteps, temperature, last_att_len, C, T,
-                                     B);
+        const auto & call_in = last_chunk ? sess_->cached_call_last : sess_->cached_call_nonlast;
+        runner_feed_cached_cfm_inputs(loader_.backend(), call_in, sess_->noise_gen, temperature, last_att_len, C, B,
+                                      sess_->noise_ctb_buf, sess_->t_host_buf);
     }
     // 根据last_chunk选择图并执行推理
     ggml_cgraph *     gf = last_chunk ? sess_->gf_last : sess_->gf_nonlast;
@@ -7982,10 +8557,10 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
     }
     {
         omni::flow::profile::ScopeTimer _t("t2m.download");
-        const int64_t      Bb = feat->ne[2];
-        std::vector<float> feat_ctb((size_t) C * (size_t) T * (size_t) Bb);
-        ggml_backend_tensor_get(feat, feat_ctb.data(), 0, feat_ctb.size() * sizeof(float));
-        runner_ctb_to_bct(feat_ctb, C, T, Bb, mel_bct_out);
+        const int64_t Bb = feat->ne[2];
+        sess_->feat_ctb_buf.resize((size_t) C * (size_t) T * (size_t) Bb);
+        ggml_backend_tensor_get(feat, sess_->feat_ctb_buf.data(), 0, sess_->feat_ctb_buf.size() * sizeof(float));
+        runner_ctb_to_bct(sess_->feat_ctb_buf, C, T, Bb, mel_bct_out);
     }
     cache_out.n_timesteps = n_timesteps;
     if (export_caches_to_host_) {
@@ -8055,8 +8630,10 @@ bool flowGGUFModelRunner::inference_chunk_encoder_only(const int32_t *          
         s.clear();
         s.B             = B;
         s.T_chunk_token = T_chunk_token;
+        const size_t graph_nodes = 16384;
+        const size_t alloc_nodes = graph_nodes * 2;
         ggml_init_params p{};
-        p.mem_size   = 1024ull * 1024ull * 1024ull;
+        p.mem_size   = omni_t2w_ctx_mem_size(alloc_nodes, 2, graph_nodes, alloc_nodes);
         p.mem_buffer = nullptr;
         p.no_alloc   = true;
         s.ctx        = ggml_init(p);
@@ -8121,18 +8698,18 @@ bool flowGGUFModelRunner::inference_chunk_encoder_only(const int32_t *          
         ggml_tensor * cpy_cnn_l = ggml_cpy(s.ctx, out_l.conformer_cnn_cache, s.conf_cnn_cache);
         ggml_tensor * cpy_att_l = ggml_cpy(s.ctx, out_l_att_trim,            s.conf_att_cache);
         // 两个独立 graph
-        s.gf_nonlast = ggml_new_graph_custom(s.ctx, GGML_DEFAULT_GRAPH_SIZE * 256, false);
+        s.gf_nonlast = ggml_new_graph_custom(s.ctx, graph_nodes, false);
         ggml_build_forward_expand(s.gf_nonlast, s.out_mu_ctb_nonlast);
         ggml_build_forward_expand(s.gf_nonlast, s.out_spk_proj_cb);
         ggml_build_forward_expand(s.gf_nonlast, cpy_cnn_n);
         ggml_build_forward_expand(s.gf_nonlast, cpy_att_n);
-        s.gf_last = ggml_new_graph_custom(s.ctx, GGML_DEFAULT_GRAPH_SIZE * 256, false);
+        s.gf_last = ggml_new_graph_custom(s.ctx, graph_nodes, false);
         ggml_build_forward_expand(s.gf_last, s.out_mu_ctb_last);
         ggml_build_forward_expand(s.gf_last, s.out_spk_proj_cb);
         ggml_build_forward_expand(s.gf_last, cpy_cnn_l);
         ggml_build_forward_expand(s.gf_last, cpy_att_l);
         // 单图 alloc 让 galloc 算出最大内存预算
-        ggml_cgraph * gf_alloc = ggml_new_graph_custom(s.ctx, GGML_DEFAULT_GRAPH_SIZE * 256, false);
+        ggml_cgraph * gf_alloc = ggml_new_graph_custom(s.ctx, alloc_nodes, false);
         ggml_build_forward_expand(gf_alloc, s.out_mu_ctb_nonlast);
         ggml_build_forward_expand(gf_alloc, s.out_spk_proj_cb);
         ggml_build_forward_expand(gf_alloc, cpy_cnn_n);
@@ -8150,6 +8727,7 @@ bool flowGGUFModelRunner::inference_chunk_encoder_only(const int32_t *          
             s.clear();
             return false;
         }
+        runner_collect_enc_stream_pos(s.ctx, loader_.encoder(), s.cached_pos_entries);
         // 把 cache_in 的 conformer cache 字节写入持久 tensor
         backend_tensor_set(loader_.backend(), s.conf_cnn_cache,
                            cache_in_conformer.conformer_cnn_cache.data(),
@@ -8166,7 +8744,7 @@ bool flowGGUFModelRunner::inference_chunk_encoder_only(const int32_t *          
     backend_tensor_set(loader_.backend(), s.chunk_token_ids_tb, token_tb.data(),
                        token_tb.size() * sizeof(int32_t));
     backend_tensor_set(loader_.backend(), s.spk_cb, spk_cb_v.data(), spk_cb_v.size() * sizeof(float));
-    runner_feed_enc_stream_pos(loader_.backend(), s.ctx, loader_.encoder());
+    runner_feed_cached_pos(loader_.backend(), s.cached_pos_entries);
     // 运行
     ggml_cgraph *        gf = last_chunk ? s.gf_last : s.gf_nonlast;
     const ggml_status    st = ggml_backend_graph_compute(loader_.backend(), gf);
@@ -8340,8 +8918,10 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         if (std::shared_ptr<flow_matching::fmCausalConditionalCFM> dec = loader_.decoder()) {
             dec->reset_stream_state();
         }
+        const size_t graph_nodes = std::max<size_t>(32768, (size_t) std::max(n_timesteps, 1) * 4096ull);
+        const size_t alloc_nodes = graph_nodes * 2;
         ggml_init_params p{};
-        p.mem_size   = 2048ull * 1024ull * 1024ull;
+        p.mem_size   = omni_t2w_ctx_mem_size(alloc_nodes, 2, graph_nodes, alloc_nodes);
         p.mem_buffer = nullptr;
         p.no_alloc   = true;
         sess_->ctx   = ggml_init(p);
@@ -8404,7 +8984,7 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         ggml_tensor * cpy_conf_att_1 = ggml_cpy(sess_->ctx, out1_conf_att_trim, sess_->conf_att_cache);
         ggml_tensor * cpy_est_cnn_1  = ggml_cpy(sess_->ctx, est_out_nonlast.cnn_cache, sess_->est_cnn_cache);
         ggml_tensor * cpy_est_att_1  = ggml_cpy(sess_->ctx, out1_est_att_trim, sess_->est_att_cache);
-        sess_->gf_nonlast = ggml_new_graph_custom(sess_->ctx, GGML_DEFAULT_GRAPH_SIZE * 1024, false);
+        sess_->gf_nonlast = ggml_new_graph_custom(sess_->ctx, graph_nodes, false);
         ggml_build_forward_expand(sess_->gf_nonlast, sess_->out_feat_nonlast_ctb);
         ggml_build_forward_expand(sess_->gf_nonlast, cpy_conf_cnn_1);
         ggml_build_forward_expand(sess_->gf_nonlast, cpy_conf_att_1);
@@ -8435,14 +9015,14 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         ggml_tensor * cpy_conf_att_2 = ggml_cpy(sess_->ctx, out2_conf_att_trim, sess_->conf_att_cache);
         ggml_tensor * cpy_est_cnn_2  = ggml_cpy(sess_->ctx, est_out_last.cnn_cache, sess_->est_cnn_cache);
         ggml_tensor * cpy_est_att_2  = ggml_cpy(sess_->ctx, out2_est_att_trim, sess_->est_att_cache);
-        sess_->gf_last = ggml_new_graph_custom(sess_->ctx, GGML_DEFAULT_GRAPH_SIZE * 1024, false);
+        sess_->gf_last = ggml_new_graph_custom(sess_->ctx, graph_nodes, false);
         ggml_build_forward_expand(sess_->gf_last, sess_->out_feat_last_ctb);
         ggml_build_forward_expand(sess_->gf_last, cpy_conf_cnn_2);
         ggml_build_forward_expand(sess_->gf_last, cpy_conf_att_2);
         ggml_build_forward_expand(sess_->gf_last, cpy_est_cnn_2);
         ggml_build_forward_expand(sess_->gf_last, cpy_est_att_2);
 
-        ggml_cgraph * gf_alloc = ggml_new_graph_custom(sess_->ctx, GGML_DEFAULT_GRAPH_SIZE * 1024, false);
+        ggml_cgraph * gf_alloc = ggml_new_graph_custom(sess_->ctx, alloc_nodes, false);
         ggml_build_forward_expand(gf_alloc, sess_->out_feat_nonlast_ctb);
         ggml_build_forward_expand(gf_alloc, cpy_conf_cnn_1);
         ggml_build_forward_expand(gf_alloc, cpy_conf_att_1);
@@ -8464,10 +9044,12 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
             sess_->clear();
             return false;
         }
+        runner_collect_enc_stream_pos(sess_->ctx, loader_.encoder(), sess_->cached_pos_entries);
+        runner_collect_cfm_call_inputs(sess_->ctx, sess_->call_id_nonlast, n_timesteps, sess_->cached_call_nonlast);
+        runner_collect_cfm_call_inputs(sess_->ctx, sess_->call_id_last,    n_timesteps, sess_->cached_call_last);
     }
-    std::vector<float> spk_cb;
-    runner_bc_to_cb(spk_bc, B, 192, spk_cb);
-    backend_tensor_set(loader_.backend(), sess_->spk_cb, spk_cb.data(), spk_cb.size() * sizeof(float));
+    runner_bc_to_cb(spk_bc, B, 192, sess_->spk_cb_buf);
+    backend_tensor_set(loader_.backend(), sess_->spk_cb, sess_->spk_cb_buf.data(), sess_->spk_cb_buf.size() * sizeof(float));
     backend_tensor_set(loader_.backend(), sess_->conf_cnn_cache, cache_host.conformer_cnn_cache.data(),
                                      cache_host.conformer_cnn_cache.size());
     backend_tensor_set(loader_.backend(), sess_->conf_att_cache, cache_host.conformer_att_cache.data(),
@@ -8480,19 +9062,17 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         ggml_backend_synchronize(loader_.backend());
     }
     if (runner_backend_is_device(loader_.backend())) {
-        const int32_t        pad_token = 4218;
-        std::vector<int32_t> token_tb((size_t) T_chunk_token * (size_t) B, pad_token);
-        backend_tensor_set(loader_.backend(), sess_->chunk_token_ids_tb, token_tb.data(),
-                                         token_tb.size() * sizeof(int32_t));
-        runner_feed_enc_stream_pos(loader_.backend(), sess_->ctx, loader_.encoder());
+        const int32_t pad_token = 4218;
+        sess_->token_tb_buf.assign((size_t) T_chunk_token * (size_t) B, pad_token);
+        backend_tensor_set(loader_.backend(), sess_->chunk_token_ids_tb, sess_->token_tb_buf.data(),
+                                         sess_->token_tb_buf.size() * sizeof(int32_t));
+        runner_feed_cached_pos(loader_.backend(), sess_->cached_pos_entries);
         {
-            const int     call_id      = sess_->call_id_nonlast;
             const int64_t last_att_len = sess_->est_att_cache ? sess_->est_att_cache->ne[1] : 0;
             ggml_tensor * feat         = sess_->out_feat_nonlast_ctb;
             const int64_t C            = feat ? feat->ne[0] : 80;
-            const int64_t T            = feat ? feat->ne[1] : 1;
-            runner_feed_cfm_noise_ts(loader_.backend(), sess_->ctx, call_id, n_timesteps, temperature, last_att_len,
-                                         C, T, B);
+            runner_feed_cached_cfm_inputs(loader_.backend(), sess_->cached_call_nonlast, sess_->noise_gen, temperature,
+                                          last_att_len, C, B, sess_->noise_ctb_buf, sess_->t_host_buf);
         }
         (void) ggml_backend_graph_compute(loader_.backend(), sess_->gf_nonlast);
         ggml_backend_synchronize(loader_.backend());
@@ -8504,6 +9084,44 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
                                          cache_host.estimator_cnn_cache.size());
         backend_tensor_set(loader_.backend(), sess_->est_att_cache, cache_host.estimator_att_cache.data(),
                                          cache_host.estimator_att_cache.size());
+        ggml_backend_synchronize(loader_.backend());
+    }
+    sess_->noise_gen.seed(42);
+    return true;
+}
+
+bool flowGGUFModelRunner::restore_host_caches(const flowStreamCacheHost & cache_host,
+                                              const float *               spk_bc,
+                                              int64_t                     B,
+                                              int                         n_timesteps,
+                                              float                       temperature) {
+    if (!loader_.backend() || !loader_.model() || !spk_bc || B <= 0 || cache_host.empty()) {
+        return false;
+    }
+    const bool can_fast_restore =
+        sess_ && sess_->ctx && sess_->galloc && sess_->B == B && sess_->n_timesteps == n_timesteps &&
+        sess_->spk_cb && sess_->conf_cnn_cache && sess_->conf_att_cache && sess_->est_cnn_cache &&
+        sess_->est_att_cache &&
+        ggml_nbytes(sess_->conf_cnn_cache) == cache_host.conformer_cnn_cache.size() &&
+        ggml_nbytes(sess_->conf_att_cache) == cache_host.conformer_att_cache.size() &&
+        ggml_nbytes(sess_->est_cnn_cache) == cache_host.estimator_cnn_cache.size() &&
+        ggml_nbytes(sess_->est_att_cache) == cache_host.estimator_att_cache.size();
+    if (!can_fast_restore) {
+        return init_from_host_caches(cache_host, spk_bc, B, n_timesteps, temperature);
+    }
+    sess_->temperature = temperature;
+    std::vector<float> spk_cb;
+    runner_bc_to_cb(spk_bc, B, 192, spk_cb);
+    backend_tensor_set(loader_.backend(), sess_->spk_cb, spk_cb.data(), spk_cb.size() * sizeof(float));
+    backend_tensor_set(loader_.backend(), sess_->conf_cnn_cache, cache_host.conformer_cnn_cache.data(),
+                       cache_host.conformer_cnn_cache.size());
+    backend_tensor_set(loader_.backend(), sess_->conf_att_cache, cache_host.conformer_att_cache.data(),
+                       cache_host.conformer_att_cache.size());
+    backend_tensor_set(loader_.backend(), sess_->est_cnn_cache, cache_host.estimator_cnn_cache.data(),
+                       cache_host.estimator_cnn_cache.size());
+    backend_tensor_set(loader_.backend(), sess_->est_att_cache, cache_host.estimator_att_cache.data(),
+                       cache_host.estimator_att_cache.size());
+    if (runner_backend_is_device(loader_.backend())) {
         ggml_backend_synchronize(loader_.backend());
     }
     return true;
@@ -8520,12 +9138,12 @@ namespace {
 bool t2m_read_bin(const std::string & path, std::vector<uint8_t> & out) {
     out.clear();
     std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) {
+    if (ifs.peek() == std::char_traits<char>::eof()) {
         return false;
     }
     ifs.seekg(0, std::ios::end);
     const std::streamoff n = ifs.tellg();
-    if (n < 0) {
+    if (n <= 0) {
         return false;
     }
     out.resize((size_t) n);
@@ -8706,7 +9324,7 @@ bool Token2Mel::load_model(const std::string & encoder_gguf,
                            int                 threads,
                            const std::string & coreml_model_path) {
     // 用于加载三段GGUF并初始化runner(失败时回退到cpu)
-    reset_stream();
+    clear_stream_state_();
     runner_.set_num_threads(threads);
     if (!runner_.load_from_gguf(encoder_gguf, flow_matching_gguf, flow_extra_gguf, device)) {
         if (device != "cpu") {
@@ -8721,6 +9339,7 @@ bool Token2Mel::load_model(const std::string & encoder_gguf,
             return false;
         }
     }
+    runner_.set_num_threads(threads);
 
     runner_.set_export_caches_to_host(false);
 
@@ -8774,27 +9393,27 @@ bool Token2Mel::load_prompt_bundle_dir(const std::string & dir, PromptBundle & o
     out.spk_bc.resize((size_t) kSpkDim);
     std::memcpy(out.spk_bc.data(), buf.data(), buf.size());
 
-    if (!t2m_read_bin(dir + "/prompt_tokens_i32.bin", buf) || buf.size() % sizeof(int32_t) != 0) {
-        LOG_ERROR( "Token2Mel.load_prompt_bundle_dir: failed to read prompt_tokens_i32.bin from %s\n",
-                     dir.c_str());
+    std::vector<uint8_t> mel;
+    const auto read_prompt_pair = [&](const char * tokens_name, const char * mel_name) {
+        return t2m_read_bin(dir + tokens_name, buf) && buf.size() % sizeof(int32_t) == 0 &&
+               t2m_read_bin(dir + mel_name, mel) && mel.size() % sizeof(float) == 0;
+    };
+    if (!read_prompt_pair("/prompt_tokens_i32.bin", "/prompt_mel_btc_f32.bin") &&
+        !read_prompt_pair("/prompt_token_i32.bin", "/prompt_feat_f32.bin")) {
+        LOG_ERROR( "Token2Mel.load_prompt_bundle_dir: failed to read prompt tokens and mel from %s\n", dir.c_str());
         return false;
     }
     out.prompt_tokens_bt.resize(buf.size() / sizeof(int32_t));
     std::memcpy(out.prompt_tokens_bt.data(), buf.data(), buf.size());
     out.T_prompt_token = (int64_t) out.prompt_tokens_bt.size();
 
-    if (!t2m_read_bin(dir + "/prompt_mel_btc_f32.bin", buf) || buf.size() % sizeof(float) != 0) {
-        LOG_ERROR( "Token2Mel.load_prompt_bundle_dir: failed to read prompt_mel_btc_f32.bin from %s\n",
-                     dir.c_str());
-        return false;
-    }
-    const size_t n_f32 = buf.size() / sizeof(float);
+    const size_t n_f32 = mel.size() / sizeof(float);
     if (n_f32 % (size_t) kMelChannels != 0) {
         LOG_ERROR( "Token2Mel.load_prompt_bundle_dir: prompt mel size not divisible by 80\n");
         return false;
     }
     out.prompt_mel_btc.resize(n_f32);
-    std::memcpy(out.prompt_mel_btc.data(), buf.data(), buf.size());
+    std::memcpy(out.prompt_mel_btc.data(), mel.data(), mel.size());
     out.T_prompt_mel = (int64_t) (n_f32 / (size_t) kMelChannels);
 
     constexpr int32_t up_rate = 2;
@@ -8815,7 +9434,7 @@ bool Token2Mel::load_prompt_bundle_dir(const std::string & dir, PromptBundle & o
 }
 
 bool Token2Mel::start_stream_with_prompt(const PromptBundle & prompt, int n_timesteps, float temperature) {
-    reset_stream();
+    clear_stream_state_();
 
     // 用于执行setup_cache并开始流式推理
     if (!model_loaded_) {
@@ -8841,8 +9460,11 @@ bool Token2Mel::start_stream_with_prompt(const PromptBundle & prompt, int n_time
         return false;
     }
 
-    n_timesteps_ = n_timesteps;
-    temperature_ = temperature;
+    const int   use_nt   = (n_timesteps > 0) ? n_timesteps : 10;
+    const float use_temp = (temperature > 0.0f) ? temperature : 1.0f;
+
+    n_timesteps_ = use_nt;
+    temperature_ = use_temp;
     spk_bc_      = prompt.spk_bc;
 
     // 临时开启 cache 导出以获取 host 数据
@@ -8857,8 +9479,13 @@ bool Token2Mel::start_stream_with_prompt(const PromptBundle & prompt, int n_time
     }
     runner_.set_export_caches_to_host(false);
 
-    cache_in_       = cache0;
-    stream_started_ = true;
+    cache_in_              = cache0;
+    prompt_cache_base_     = cache0;
+    spk_bc_base_           = spk_bc_;
+    n_timesteps_base_      = n_timesteps_;
+    temperature_base_      = temperature_;
+    has_prompt_cache_base_ = !prompt_cache_base_.empty();
+    stream_started_        = true;
 
     // 自动导出 prompt_cache.gguf (如果 cache 有效且同目录没有新版 GGUF)
     // 这样下次启动可以直接用 init_from_host_caches 加载，省去 setup_cache 实时计算
@@ -8927,7 +9554,7 @@ bool Token2Mel::start_stream_with_prompt_cache_gguf(const std::string & prompt_c
                                                     int                 n_timesteps,
                                                     float               temperature) {
     // 用于从prompt_cache.gguf恢复缓存并初始化runner状态
-    reset_stream();
+    clear_stream_state_();
     if (!model_loaded_) {
         LOG_ERROR( "Token2Mel.start_stream_with_prompt_cache_gguf: model not loaded\n");
         return false;
@@ -8949,8 +9576,9 @@ bool Token2Mel::start_stream_with_prompt_cache_gguf(const std::string & prompt_c
         return false;
     }
 
-    const int   use_nt   = (n_timesteps > 0) ? n_timesteps : n_ts_file;
-    const float use_temp = (temperature > 0.0f) ? temperature : temp_file;
+    // Dynamic n_timesteps: if caller passes <= 0, use mtmd.prompt_cache.n_timesteps (default 10).
+    const int   use_nt   = (n_timesteps > 0) ? n_timesteps : (n_ts_file > 0 ? n_ts_file : 10);
+    const float use_temp = (temperature > 0.0f) ? temperature : (temp_file > 0.0f ? temp_file : 1.0f);
 
     n_timesteps_ = use_nt;
     temperature_ = use_temp;
@@ -8968,19 +9596,23 @@ bool Token2Mel::start_stream_with_prompt_cache_gguf(const std::string & prompt_c
         cache_in_.n_timesteps         = use_nt;
         if (!start_stream_ane_(cache_host)) {
             LOG_ERROR("Token2Mel.start_stream_with_prompt_cache_gguf: start_stream_ane_ failed\n");
+            clear_stream_state_();
             return false;
         }
-        stream_started_ = true;
-        return true;
-    }
-
-    if (!runner_.init_from_host_caches(cache_host, spk_bc.data(), B, use_nt, use_temp)) {
+    } else if (!runner_.init_from_host_caches(cache_host, spk_bc.data(), B, use_nt, use_temp)) {
         LOG_ERROR( "Token2Mel.start_stream_with_prompt_cache_gguf: runner.init_from_host_caches failed\n");
+        clear_stream_state_();
         return false;
     }
 
-    cache_in_.clear();
-    stream_started_ = true;
+    // The runner and ANE upload/copy their working state before returning.
+    // Keep the loaded host storage as the immutable baseline for reset_stream().
+    prompt_cache_base_     = std::move(cache_host);
+    spk_bc_base_           = std::move(spk_bc);
+    n_timesteps_base_      = use_nt;
+    temperature_base_      = use_temp;
+    has_prompt_cache_base_ = !prompt_cache_base_.empty();
+    stream_started_        = true;
     return true;
 }
 
@@ -9420,15 +10052,14 @@ bool Token2Mel::push_tokens(const int32_t * tokens, int64_t n_tokens, bool is_fi
         return true;
     }
 
-    std::vector<int32_t> chunk_bt((size_t) kDt, kPadToken);
+    chunk_bt_buf_.assign((size_t) kDt, kPadToken);
     if (tokens && n_tokens > 0) {
-        std::memcpy(chunk_bt.data(), tokens, (size_t) n_tokens * sizeof(int32_t));
+        std::memcpy(chunk_bt_buf_.data(), tokens, (size_t) n_tokens * sizeof(int32_t));
     }
 
-    std::vector<float> mel_chunk_bct;
     const bool ok = (backend_kind_ == Backend::ANE)
-                        ? infer_one_chunk_ane_(chunk_bt, is_final, mel_chunk_bct)
-                        : infer_one_chunk(chunk_bt, is_final, mel_chunk_bct);
+                        ? infer_one_chunk_ane_(chunk_bt_buf_, is_final, mel_chunk_buf_)
+                        : infer_one_chunk(chunk_bt_buf_, is_final, mel_chunk_buf_);
     if (!ok) {
         return false;
     }
@@ -9436,39 +10067,71 @@ bool Token2Mel::push_tokens(const int32_t * tokens, int64_t n_tokens, bool is_fi
     if (n_tokens > 0) {
         const int64_t B           = 1;
         const int64_t C           = kMelChannels;
-        const int64_t T           = (int64_t) mel_chunk_bct.size() / (B * C);
+        const int64_t T           = (int64_t) mel_chunk_buf_.size() / (B * C);
         const int64_t max_valid_T = n_tokens * 2;
         const int64_t valid_T     = std::min<int64_t>(T, max_valid_T);
         if (valid_T < T && valid_T > 0) {
-            std::vector<float> cropped((size_t) B * (size_t) C * (size_t) valid_T);
+            mel_bct_out.resize((size_t) B * (size_t) C * (size_t) valid_T);
             for (int64_t b = 0; b < B; ++b) {
                 for (int64_t c = 0; c < C; ++c) {
                     const float * src =
-                        mel_chunk_bct.data() + (size_t) b * (size_t) C * (size_t) T + (size_t) c * (size_t) T;
+                        mel_chunk_buf_.data() + (size_t) b * (size_t) C * (size_t) T + (size_t) c * (size_t) T;
                     float * dst =
-                        cropped.data() + (size_t) b * (size_t) C * (size_t) valid_T + (size_t) c * (size_t) valid_T;
+                        mel_bct_out.data() + (size_t) b * (size_t) C * (size_t) valid_T + (size_t) c * (size_t) valid_T;
                     std::memcpy(dst, src, (size_t) valid_T * sizeof(float));
                 }
             }
-            mel_chunk_bct.swap(cropped);
+            return true;
         }
     }
 
-    append_bct_along_time(mel_chunk_bct, 1, kMelChannels, mel_bct_out);
+    mel_bct_out.assign(mel_chunk_buf_.begin(), mel_chunk_buf_.end());
 
     return true;
 }
 
-void Token2Mel::reset_stream() {
+void Token2Mel::clear_stream_state_() {
     runner_.reset_stream();
-    stream_started_ = false;
+    stream_started_        = false;
     spk_bc_.clear();
     cache_in_.clear();
+    has_prompt_cache_base_ = false;
+    prompt_cache_base_.clear();
+    spk_bc_base_.clear();
     // ANE 模式：重置 per-timestep cache（不释放 ane_handle_，可复用）
     ane_cnn_caches_.clear();
     ane_att_caches_.clear();
     ane_spk_proj_b2_80_.clear();
     ane_valid_cache_len_ = 0;
+}
+
+void Token2Mel::reset_stream() {
+    if (model_loaded_ && has_prompt_cache_base_ && !prompt_cache_base_.empty() &&
+        (int64_t) spk_bc_base_.size() == (int64_t) kSpkDim) {
+        n_timesteps_ = n_timesteps_base_;
+        temperature_ = temperature_base_;
+        spk_bc_      = spk_bc_base_;
+
+        if (backend_kind_ == Backend::ANE) {
+            runner_.reset_stream();
+            cache_in_.clear();
+            cache_in_.conformer_cnn_cache = prompt_cache_base_.conformer_cnn_cache;
+            cache_in_.conformer_cnn_ne    = prompt_cache_base_.conformer_cnn_ne;
+            cache_in_.conformer_att_cache = prompt_cache_base_.conformer_att_cache;
+            cache_in_.conformer_att_ne    = prompt_cache_base_.conformer_att_ne;
+            cache_in_.n_timesteps         = n_timesteps_base_;
+            stream_started_               = start_stream_ane_(prompt_cache_base_);
+            return;
+        }
+
+        if (runner_.restore_host_caches(prompt_cache_base_, spk_bc_base_.data(), 1, n_timesteps_base_,
+                                        temperature_base_)) {
+            cache_in_.clear();
+            stream_started_ = true;
+            return;
+        }
+    }
+    clear_stream_state_();
 }
 
 bool Token2MelSession::init_from_prompt_bundle(const std::string & encoder_gguf,
@@ -9646,6 +10309,12 @@ void fade_in_out_b1(std::vector<float> &       wave_inout,
 
 }  // namespace token2wav_utils
 
+void Token2Wav::set_num_threads(int n_threads) {
+    const int eff = n_threads > 0 ? n_threads : omni_t2w_default_threads();
+    t2m_.set_num_threads(eff);
+    voc_model_.voc_hg2_model_set_num_threads(eff);
+}
+
 bool Token2Wav::load_models(const std::string & encoder_gguf,
                             const std::string & flow_matching_gguf,
                             const std::string & flow_extra_gguf,
@@ -9653,16 +10322,22 @@ bool Token2Wav::load_models(const std::string & encoder_gguf,
                             const std::string & device_token2mel,
                             const std::string & device_vocoder,
                             const std::string & coreml_model_path) {
-    reset_stream();
+    models_loaded_  = false;
+    stream_call_id_ = 0;
+    voc_mel_cache_bct_.clear();
+    voc_cache_source_bt1_.clear();
+    voc_Tc_ = 0;
+    voc_speech_cache_bt_.clear();
+    voc_speech_window_.clear();
 
-    constexpr int kDefaultThreads = 8;
-    if (!t2m_.load_model(encoder_gguf, flow_matching_gguf, flow_extra_gguf, device_token2mel, kDefaultThreads,
+    const int n_threads = omni_t2w_default_threads();
+    if (!t2m_.load_model(encoder_gguf, flow_matching_gguf, flow_extra_gguf, device_token2mel, n_threads,
                          coreml_model_path)) {
         LOG_ERROR( "Token2Wav.load_models: Token2Mel.load_model failed\n");
         models_loaded_ = false;
         return false;
     }
-    if (!voc_model_.voc_hg2_model_init_from_gguf(vocoder_gguf, device_vocoder, kDefaultThreads)) {
+    if (!voc_model_.voc_hg2_model_init_from_gguf(vocoder_gguf, device_vocoder, n_threads)) {
         LOG_ERROR( "Token2Wav.load_models: voc_hg2_model_init_from_gguf failed\n");
         models_loaded_ = false;
         return false;
@@ -9676,6 +10351,7 @@ bool Token2Wav::load_models(const std::string & encoder_gguf,
 bool Token2Wav::start_stream_with_prompt_cache_gguf(const std::string & prompt_cache_gguf_path,
                                                     int                 n_timesteps,
                                                     float               temperature) {
+    stream_call_id_ = 0;
     voc_mel_cache_bct_.clear();
     voc_cache_source_bt1_.clear();
     voc_Tc_ = 0;
@@ -9687,6 +10363,8 @@ bool Token2Wav::start_stream_with_prompt_cache_gguf(const std::string & prompt_c
         return false;
     }
 
+    voc_model_.voc_hg2_model_reset_stream();
+
     if (!t2m_.start_stream_with_prompt_cache_gguf(prompt_cache_gguf_path, n_timesteps, temperature)) {
         LOG_ERROR(
             "Token2Wav.start_stream_with_prompt_cache_gguf: Token2Mel.start_stream_with_prompt_cache_gguf failed\n");
@@ -9696,6 +10374,7 @@ bool Token2Wav::start_stream_with_prompt_cache_gguf(const std::string & prompt_c
 }
 
 bool Token2Wav::start_stream_with_prompt(const Token2Mel::PromptBundle & prompt, int n_timesteps, float temperature) {
+    stream_call_id_ = 0;
     voc_mel_cache_bct_.clear();
     voc_cache_source_bt1_.clear();
     voc_Tc_ = 0;
@@ -9706,6 +10385,8 @@ bool Token2Wav::start_stream_with_prompt(const Token2Mel::PromptBundle & prompt,
         LOG_ERROR( "Token2Wav.start_stream_with_prompt: models not loaded\n");
         return false;
     }
+
+    voc_model_.voc_hg2_model_reset_stream();
 
     if (!t2m_.start_stream_with_prompt(prompt, n_timesteps, temperature)) {
         LOG_ERROR( "Token2Wav.start_stream_with_prompt: Token2Mel.start_stream_with_prompt failed\n");
@@ -9718,7 +10399,8 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
                                    int64_t              n_tokens,
                                    bool                 is_final,
                                    std::vector<float> & wave_bt_out,
-                                   int64_t &            out_T_audio) {
+                                   int64_t &            out_T_audio,
+                                   std::unique_lock<std::mutex> * vulkan_lock) {
     wave_bt_out.clear();
     out_T_audio = 0;
 
@@ -9733,22 +10415,25 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
         return false;
     }
 
-    using clock = std::chrono::steady_clock;
-    const auto                  t_total0 = clock::now();
-    static thread_local int64_t call_id  = 0;
-    const int64_t               cid      = call_id++;
-    const bool                  is_first = (cid == 0);
+    using clock      = std::chrono::steady_clock;
+    const auto t_total0 = clock::now();
+    const int64_t cid      = stream_call_id_++;
+    const bool    is_first = (cid == 0);
 
-    std::vector<float> mel_bct;
-    const auto         t_t2m0 = clock::now();
-    if (!t2m_.push_tokens(tokens, n_tokens, is_final, mel_bct)) {
+    const auto t_t2m0 = clock::now();
+    if (!t2m_.push_tokens(tokens, n_tokens, is_final, mel_bct_buf_)) {
         LOG_ERROR("Token2Wav.push_tokens_window: Token2Mel.push_tokens failed\n");
         return false;
     }
-    const auto   t_t2m1  = clock::now();
-    const double t2m_ms  = std::chrono::duration<double, std::milli>(t_t2m1 - t_t2m0).count();
+    // The CPU vocoder operates on completed host mel data. Keep Vulkan
+    // serialized for a GPU vocoder, and let Vulkan APM proceed during CPU HiFT.
+    if (vulkan_lock && vulkan_lock->owns_lock() && ggml_backend_is_cpu(voc_model_.backend)) {
+        vulkan_lock->unlock();
+    }
+    const auto   t_t2m1 = clock::now();
+    const double t2m_ms = std::chrono::duration<double, std::milli>(t_t2m1 - t_t2m0).count();
 
-    if (mel_bct.empty()) {
+    if (mel_bct_buf_.empty()) {
         const double total_ms = std::chrono::duration<double, std::milli>(clock::now() - t_total0).count();
         omni::flow::profile::record_ms("token2mel", t2m_ms, is_first);
         omni::flow::profile::record_ms("vocoder", 0.0, is_first);
@@ -9761,21 +10446,29 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
         }
         return true;
     }
-    if (mel_bct.size() % (size_t) Token2Mel::kMelChannels != 0) {
+    if (mel_bct_buf_.size() % (size_t) Token2Mel::kMelChannels != 0) {
         LOG_ERROR( "Token2Wav.push_tokens_window: invalid mel size (not divisible by 80)\n");
         return false;
     }
 
-    std::vector<float> mel_in_bct = voc_mel_cache_bct_;
-    Token2Mel::append_bct_along_time(mel_bct, 1, Token2Mel::kMelChannels, mel_in_bct);
+    const int64_t C      = Token2Mel::kMelChannels;
+    const int64_t T_prev = voc_mel_cache_bct_.empty() ? 0 : (int64_t) voc_mel_cache_bct_.size() / C;
+    const int64_t T_new  = (int64_t) mel_bct_buf_.size() / C;
+    const int64_t T_mel  = T_prev + T_new;
+    mel_in_bct_buf_.resize((size_t) C * (size_t) T_mel);
+    for (int64_t c = 0; c < C; ++c) {
+        float * dst = mel_in_bct_buf_.data() + (size_t) c * (size_t) T_mel;
+        if (T_prev > 0) {
+            std::memcpy(dst, voc_mel_cache_bct_.data() + (size_t) c * (size_t) T_prev, (size_t) T_prev * sizeof(float));
+        }
+        std::memcpy(dst + (size_t) T_prev, mel_bct_buf_.data() + (size_t) c * (size_t) T_new,
+                    (size_t) T_new * sizeof(float));
+    }
 
-    const int64_t T_mel = (int64_t) mel_in_bct.size() / (int64_t) Token2Mel::kMelChannels;
-
-    std::vector<float> out_source_bt1;
-    int64_t            out_T_source = 0;
-    const auto t_voc0 = clock::now();
-    if (!voc_runner_.voc_hg2_runner_eval_stream(mel_in_bct, T_mel, voc_cache_source_bt1_, voc_Tc_, wave_bt_out,
-                                                out_T_audio, out_source_bt1, out_T_source)) {
+    int64_t    out_T_source = 0;
+    const auto t_voc0       = clock::now();
+    if (!voc_runner_.voc_hg2_runner_eval_stream(mel_in_bct_buf_, T_mel, voc_cache_source_bt1_, voc_Tc_, wave_bt_out,
+                                                out_T_audio, voc_out_source_buf_, out_T_source)) {
         LOG_ERROR( "Token2Wav.push_tokens_window: voc_hg2_runner_eval_stream failed\n");
         return false;
     }
@@ -9786,24 +10479,19 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
     }
 
     {
-        const int64_t      C       = Token2Mel::kMelChannels;
-        const int64_t      T_total = (int64_t) mel_in_bct.size() / C;
-        std::vector<float> next_mel_cache;
-        token2wav_utils::crop_bct_tail_b1(mel_in_bct, C, T_total, (int64_t) kMelCacheLen, next_mel_cache);
-        voc_mel_cache_bct_.swap(next_mel_cache);
+        token2wav_utils::crop_bct_tail_b1(mel_in_bct_buf_, C, T_mel, (int64_t) kMelCacheLen, voc_next_mel_cache_buf_);
+        voc_mel_cache_bct_.swap(voc_next_mel_cache_buf_);
     }
 
     {
-        std::vector<float> next_source_cache;
-        token2wav_utils::crop_t_tail_b1(out_source_bt1, (int64_t) kSourceCacheLen, next_source_cache);
-        voc_cache_source_bt1_.swap(next_source_cache);
+        token2wav_utils::crop_t_tail_b1(voc_out_source_buf_, (int64_t) kSourceCacheLen, voc_next_source_cache_buf_);
+        voc_cache_source_bt1_.swap(voc_next_source_cache_buf_);
         voc_Tc_ = (int64_t) voc_cache_source_bt1_.size();
     }
 
     {
-        std::vector<float> next_speech_cache;
-        token2wav_utils::crop_t_tail_b1(wave_bt_out, (int64_t) kSourceCacheLen, next_speech_cache);
-        voc_speech_cache_bt_.swap(next_speech_cache);
+        token2wav_utils::crop_t_tail_b1(wave_bt_out, (int64_t) kSourceCacheLen, voc_next_speech_cache_buf_);
+        voc_speech_cache_bt_.swap(voc_next_speech_cache_buf_);
     }
 
     if (!is_final && (int64_t) wave_bt_out.size() > (int64_t) kSourceCacheLen) {
@@ -9831,12 +10519,18 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
 }
 
 void Token2Wav::reset_stream() {
+    stream_call_id_ = 0;
     t2m_.reset_stream();
     voc_mel_cache_bct_.clear();
     voc_cache_source_bt1_.clear();
     voc_Tc_ = 0;
     voc_speech_cache_bt_.clear();
-    voc_speech_window_.clear();
+    if (models_loaded_) {
+        token2wav_utils::ensure_hamming_window_2n((int64_t) kSourceCacheLen, voc_speech_window_);
+        voc_model_.voc_hg2_model_reset_stream();
+    } else {
+        voc_speech_window_.clear();
+    }
 }
 
 }  // namespace flow

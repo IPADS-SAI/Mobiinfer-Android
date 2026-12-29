@@ -56,6 +56,16 @@ using mobiinfer::apply_non_prime_cpumask;
 using mobiinfer::pin_current_thread_non_prime;
 #endif
 
+/// Map a GGML KV cache tensor type to its planner MoeKvType byte-rate category.
+static MoeKvType to_moe_kv_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_TQ3_0: return MoeKvType::TQ3_0;
+        case GGML_TYPE_TQ4_0: return MoeKvType::TQ4_0;
+        case GGML_TYPE_Q8_0:  return MoeKvType::Q8_0;
+        default:              return MoeKvType::F16;
+    }
+}
+
 static void log_debug_env_override(const char * prop,
                                    const char * env,
                                    const std::string & value) {
@@ -953,6 +963,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             cfg_prefill_prefetch = 1;
         }
         if (!config_had_prefill_prefetch_all_rows && expert_arch == "qwen35moe") {
+            // Keep router lookahead at u512 as well as at narrower RAM fallbacks.
             config_had_prefill_prefetch_all_rows = true;
             cfg_prefill_prefetch_all_rows = 0;
         }
@@ -1063,6 +1074,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.chunk_paging = chunk_paging_on;
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
     probe.low_ram_slimming = !low_vmem && memory_budget_mb <= kLowRamSlimmingMaxBudgetMb;
+    probe.auto_minicpm_o55_prefill =
+        model_filename == "minicpm-o55-les-hexagon.gguf" && expert_arch == "qwen35moe" &&
+        n_htp == 1 && !baseless_pool_on && !layer_windows.custom() &&
+        !config_had_prefill_banks && (!config_had_batch || cfg_batch == kMoeDefaultBatch) &&
+        (cfg_bank == -1 || cfg_bank == probe.n_expert) &&
+        cfg_ubatch == -1 && benchmark_cache_slots == -1 &&
+        (!probe.phase_reuse || min_quant_group_layers > 0);
+    probe.min_phase_reuse_group_layers = probe.phase_reuse ? min_quant_group_layers : 0;
 
     // Resolve target KV cache quantization (F16 for <8K on hybrid GDN models, auto Q8_0
     // for >=8K or >=4K on all-attention MiniCPM5 on non-low-VMEM HTP). App settings
@@ -1109,6 +1128,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             probe.kv_q8_0 = true;
         }
     }
+    probe.kv_type_k = to_moe_kv_type(resolved_kv_k);
+    probe.kv_type_v = to_moe_kv_type(resolved_kv_v);
     probe.kv_paged = kv_paged_policy.enabled;
     probe.kv_streaming = moe_should_use_streaming_kv(probe.context_size, qwen4, low_vmem) && probe.kv_paged;
     impl->kv_streaming_upfront = probe.kv_streaming;
@@ -1228,6 +1249,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     probe.draft_kv_q8_0 = !probe.draft_zero_kv &&
         (resolved_draft_kv_k == GGML_TYPE_Q8_0 && resolved_draft_kv_v == GGML_TYPE_Q8_0);
+    if (!probe.draft_zero_kv) {
+        probe.draft_kv_type_k = to_moe_kv_type(resolved_draft_kv_k);
+        probe.draft_kv_type_v = to_moe_kv_type(resolved_draft_kv_v);
+    }
     {
         mobiinfer::DraftDefaultsInput dft_dd{};
         dft_dd.is_dflash    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
@@ -1339,6 +1364,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!impl->ready && impl->refresh) {
         impl->refresh = 0;
     }
+    MoeWindowEstimate estimate{prefetch, plan.pool_bytes, plan.estimated_bytes, plan.decode_estimated_bytes};
+    if (low_vmem && impl->custom_cache_override && !dynamic_window && !chunk_paging_on &&
+            !baseless_pool_on && !layer_windows.custom()) {
+        estimate = moe_low_vmem_window_estimate(plan, impl->cache_slots, prefetch, benchmark_bank);
+        LOGi("MoE static cache override: cache=%d bank=%d requested_prefetch=%d effective_prefetch=%d",
+             impl->cache_slots, benchmark_bank, prefetch, estimate.prefetch);
+        if (estimate.estimated_bytes > int64_t(plan.budget_mb) * 1000000) {
+            LOGw("MoE static cache estimate %lld bytes exceeds budget %dMB, keeping explicit window",
+                 (long long) estimate.estimated_bytes, plan.budget_mb);
+        }
+    }
     LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s dkv=%s/%s kv_paged=%d(%u/%u) kv_stream=%d extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB dense=%.2fGiB fixed=%.2fGiB "
          "pool=%.2fGiB est=%.2fGiB dec_est=%.2fGiB shared_pf=%d -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
          plan.budget_mb, probe.context_size, ggml_type_name(resolved_kv_k), ggml_type_name(resolved_kv_v),
@@ -1350,11 +1386,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
          plan.slot_bytes / (1024.0 * 1024.0),
          (probe.resident_dense_bytes > 0 ? probe.resident_dense_bytes : probe.dense_bytes) / (1024.0 * 1024.0 * 1024.0),
          plan.fixed_bytes / (1024.0 * 1024.0 * 1024.0),
-         plan.pool_bytes / (1024.0 * 1024.0 * 1024.0),
-         plan.estimated_bytes / (1024.0 * 1024.0 * 1024.0),
-         plan.decode_estimated_bytes / (1024.0 * 1024.0 * 1024.0),
+         estimate.pool_bytes / (1024.0 * 1024.0 * 1024.0),
+         estimate.estimated_bytes / (1024.0 * 1024.0 * 1024.0),
+         estimate.decode_estimated_bytes / (1024.0 * 1024.0 * 1024.0),
          plan.shared_pf_dec_pool ? 1 : 0,
-         impl->cache_slots + prefetch, impl->cache_slots, prefetch,
+         impl->cache_slots + estimate.prefetch, impl->cache_slots, estimate.prefetch,
          benchmark_ubatch, benchmark_batch, cfg_prefill_banks);
 
     p.model.path = model;
@@ -1716,7 +1752,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     const int ec_cap = (chunk_paging_on && plan.elastic_compute_cap > 0 && p.n_ubatch > plan.elastic_compute_cap)
         ? plan.elastic_compute_cap
-        : ((chunk_paging_on && p.n_ubatch > 256) ? 256 : 0);
+        : 0;
     if (ec_cap > 0) {
         env.set_int("LLAMA_ELASTIC_COMPUTE_UBATCH", ec_cap);
         LOGi("MoE runtime: elastic HTP compute buffer enabled (resident_cap=%d, burst_ubatch=%d)", ec_cap, p.n_ubatch);
@@ -1923,6 +1959,20 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     env.set_bool("GGML_HEXAGON_MOE_HMX_PIPELINE", cfg_moe_hmx_pipeline != 0);
     env.set_bool("LLAMA_Q4_DFLASH_SEL_CPU", cfg_dflash_sel_cpu != 0);
     env.set("LLAMA_MOE_PREFETCH_MAX_ROWS", "8");
+    if (mobiinfer::should_default_decode_split_io_overlap(
+            qwen4, n_htp, impl->cache_slots, probe.n_expert, prefetch)) {
+        env.set_if_unset("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "1");
+        env.set_if_unset("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "0");
+        env.set_if_unset("LLAMA_MOE_IO_SUBEXPERT_SPLIT", "2");
+        env.set_if_unset("LLAMA_MOE_IO_CHUNK_STEAL", "2");
+    } else if (mobiinfer::should_default_hybrid_stage2_overlap(
+            qwen4, n_htp, impl->cache_slots, probe.n_expert, prefetch)) {
+        env.set_if_unset("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "1");
+        env.set_if_unset("LLAMA_MOE_DSP_STAGE2_STREAK", "2");
+        env.set_if_unset("LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", "0");
+        env.set_if_unset("LLAMA_MOE_IO_SUBEXPERT_SPLIT", "2");
+        env.set_if_unset("LLAMA_MOE_IO_CHUNK_STEAL", "2");
+    }
     env.set("LLAMA_MOE_PREFILL_SORT_READS", "1");
     env.set("MB_MEDIA_EMBD_BATCH", "1");
     env.set("LLAMA_DSPARK_MEDIA_FEATURES", "1");
@@ -2007,7 +2057,7 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
     }
     const int resize_ec_cap = (chunk_paging_active && out_plan.elastic_compute_cap > 0 && params.n_ubatch > out_plan.elastic_compute_cap)
         ? out_plan.elastic_compute_cap
-        : ((chunk_paging_active && params.n_ubatch > 256) ? 256 : 0);
+        : 0;
     if (resize_ec_cap > 0) {
         env_guard.set_int("LLAMA_ELASTIC_COMPUTE_UBATCH", resize_ec_cap);
     } else {
@@ -2274,18 +2324,16 @@ bool MoeRuntime::start() {
             server_deferred_mmproj_config deferred{};
             deferred.path             = impl->vision_path;
             deferred.use_gpu          = impl->vision_htp.load(std::memory_order_acquire);
-            // A Local API request already has an image. Size the CLIP compute
-            // buffer from that image instead of first reserving a synthetic square.
+            // Respect the configured warmup policy even for picker prewarm.
+            // With warmup off, the first real image sizes CLIP compute buffers.
             deferred.warmup           = impl->params.warmup;
             deferred.allow_image      = true;
             deferred.allow_audio      = false;
             deferred.image_min_tokens = impl->params.image_min_tokens;
             deferred.image_max_tokens = impl->params.image_max_tokens;
+            deferred.image_max_slice_nums = impl->params.image_max_slice_nums;
             deferred.retry_timeout_ms = kStartRetryBudgetMs;
-            deferred.before_load = [impl_ptr = impl.get()](llama_context * ctx, bool is_cpu_fallback) {
-                if (!ctx || (!impl_ptr->elastic_active && !impl_ptr->kv_paged_active && !impl_ptr->chunk_paging_active)) {
-                    return;
-                }
+            const auto projector_mib = [impl_ptr = impl.get()] {
                 int64_t mm_bytes = impl_ptr->memory_probe.mmproj_bytes;
                 if (mm_bytes <= 0 && !impl_ptr->vision_path.empty()) {
                     std::error_code sz_ec;
@@ -2294,13 +2342,25 @@ bool MoeRuntime::start() {
                         mm_bytes = (int64_t) sz;
                     }
                 }
-                const int32_t mm_mb = static_cast<int32_t>(std::clamp<int64_t>(
+                return static_cast<int32_t>(std::clamp<int64_t>(
                     (mm_bytes + (1024 * 1024 - 1)) / (1024 * 1024), 256, 2048));
+            };
+            const bool can_reclaim = impl->elastic_active || impl->kv_paged_active || impl->chunk_paging_active;
+            deferred.can_prewarm = [projector_mib, can_reclaim](llama_context * ctx, bool use_cpu) {
+                // The full demand path may offload live KV. Optional work can
+                // only shrink excess MoE and compute growth on the idle worker.
+                const int32_t low_mb = moe_mmproj_low_watermark_mib(projector_mib(), use_cpu);
+                return moe_can_prewarm_mmproj(low_mb, ctx && can_reclaim, mobiinfer::read_proc_mem_available_mb,
+                    [ctx](int32_t low) { llama_moe_reclaim_growth(ctx, low); });
+            };
+            deferred.before_load = [projector_mib, can_reclaim](llama_context * ctx, bool is_cpu_fallback) {
+                if (!ctx || !can_reclaim) {
+                    return;
+                }
+                const int32_t mm_mb = projector_mib();
                 // Reserve headroom for mmproj weights + capped clip warmup compute buffers (~130 MiB)
                 // + shared-pf-pool low-memory floor (~944 MiB) + photo picker RAM overhead.
-                const int32_t low_mb  = is_cpu_fallback
-                    ? std::max<int32_t>(2048, mm_mb * 2 + 1024)
-                    : std::max<int32_t>(1856, mm_mb + 1408);
+                const int32_t low_mb  = moe_mmproj_low_watermark_mib(mm_mb, is_cpu_fallback);
                 const int32_t high_mb = low_mb + 512;
                 const int32_t need_mb = mm_mb + 512;
                 const int64_t delta = llama_moe_pressure_step(ctx, low_mb, high_mb, need_mb, /*cooldown_ms=*/0);

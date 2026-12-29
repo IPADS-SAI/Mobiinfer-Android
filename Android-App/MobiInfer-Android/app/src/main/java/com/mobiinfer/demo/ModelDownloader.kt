@@ -5,6 +5,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import com.mobiinfer.demo.model.PackageFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -250,11 +251,7 @@ object ModelDownloader {
             return@withModelLock
         }
 
-        // Per file, build the *full* candidate-source list. HF + MS run
-        // in parallel; directGgufUrl/directMmprojUrl, if present, are
-        // registered as a third candidate. The first source to deliver
-        // valid response headers wins, the others get disconnected.
-        // Mirrors iOS opt-r1's MBModelDownloadHelperV2.downloadV2.
+        // Race all available mirrors for each file, including any direct URL.
         data class FileSpec(
             val name: String,
             val sources: List<FileSource>,
@@ -264,58 +261,25 @@ object ModelDownloader {
             val shared: Boolean = false,
         )
 
-        val ggufSources = mutableListOf<FileSource>()
-        val mmprojSources = mutableListOf<FileSource>()
-        val acousticSources = mutableListOf<FileSource>()
-
-        if (model.hasRemoteSources) {
-            // HF and MS are registered independently so a model can be
-            // served by just one of them (e.g. Qwen3-VL is ModelScope-only).
-            // A single source is passed to downloadFileMultiSource, which
-            // bypasses the race plumbing and streams directly.
-            fun addRemoteSources(target: MutableList<FileSource>, remotePath: String) {
-                ModelDownloadMirrors.buildModelFileSources(
-                    model = model,
-                    relativePath = remotePath,
-                    preferGlobal = preferGlobalMirrors,
-                ).forEach { target.add(FileSource(it.label, URL(it.url))) }
+        fun fileSpec(file: PackageFile, kind: String): FileSpec {
+            val sources = ModelDownloadMirrors.buildModelFileSources(
+                model, file.remotePath, preferGlobalMirrors,
+            ).mapTo(mutableListOf()) { FileSource(it.label, URL(it.url)) }
+            if (!file.directUrl.isNullOrBlank()) {
+                sources.add(FileSource(context.getString(R.string.source_direct), URL(file.directUrl)))
             }
-
-            addRemoteSources(ggufSources, model.ggufRemotePath)
-            if (model.isTts) {
-                model.acousticRemotePath?.let { addRemoteSources(acousticSources, it) }
-            } else if (!model.isTextOnly) {
-                model.mmprojRemotePath?.let { addRemoteSources(mmprojSources, it) }
+            if (sources.isEmpty()) {
+                throw RuntimeException("Model ${model.id} has no $kind download source configured")
             }
-        }
-        if (!model.directGgufUrl.isNullOrBlank()) {
-            ggufSources.add(FileSource(context.getString(R.string.source_direct), URL(model.directGgufUrl)))
-        }
-        if (model.isTts && !model.directAcousticUrl.isNullOrBlank()) {
-            acousticSources.add(FileSource(context.getString(R.string.source_direct), URL(model.directAcousticUrl)))
-        }
-        if (!model.isTextOnly && !model.isTts && !model.directMmprojUrl.isNullOrBlank()) {
-            mmprojSources.add(FileSource(context.getString(R.string.source_direct), URL(model.directMmprojUrl)))
+            return FileSpec(file.path, sources, file.md5, file.bytes)
         }
 
-        if (ggufSources.isEmpty()) {
-            throw RuntimeException("Model ${model.id} has no GGUF download source configured")
-        }
-        if (model.isTts && acousticSources.isEmpty()) {
-            throw RuntimeException("Model ${model.id} has no acoustic GGUF download source configured")
-        }
-        if (!model.isTextOnly && !model.isTts && mmprojSources.isEmpty()) {
-            throw RuntimeException("Model ${model.id} has no mmproj download source configured")
-        }
-
-        val files = mutableListOf(
-            FileSpec(model.ggufFileName, ggufSources, model.ggufMd5, model.ggufBytes),
-        )
-        if (model.isTts && model.acousticFileName != null) {
-            files.add(FileSpec(model.acousticFileName, acousticSources, model.acousticMd5, model.acousticBytes))
-        }
-        if (!model.isTextOnly && !model.isTts && model.mmprojFileName != null) {
-            files.add(FileSpec(model.mmprojFileName, mmprojSources, model.mmprojMd5, model.mmprojBytes))
+        val files = mutableListOf(fileSpec(model.gguf, "GGUF"))
+        val acoustic = model.acoustic
+        if (acoustic != null) {
+            files.add(fileSpec(acoustic, "acoustic GGUF"))
+        } else {
+            model.projector?.let { files.add(fileSpec(it, "mmproj")) }
         }
         // Extra accessory files (e.g. MOSS-Image TE / VAE / tokenizer),
         // fetched across all configured remote repos (HF + ModelScope raced

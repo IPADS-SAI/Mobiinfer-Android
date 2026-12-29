@@ -18,6 +18,43 @@ namespace ws { class WebSocket; }
 }
 
 // ============================================================================
+// Shared MiniCPM-o 5.5 + 4.5 model path & duplex configuration helpers
+// ============================================================================
+
+// Resolve the first existing component path relative to model_root in priority
+// order; falls back to model_root + "/" + candidates.front() when none exist
+// so callers receive a descriptive path for validation/error reporting.
+std::string resolve_omni_component_path(const std::string & model_root,
+                                        const std::vector<std::string> & candidates);
+
+// Derive unset vision/audio/TTS sub-model paths and tts_bin_dir from -m
+// (supports both MiniCPM-o 5.5 and MiniCPM-o 4.5 directory layouts).
+// Returns false if params.model.path is empty.
+bool ensure_omni_model_paths(common_params & params);
+
+// Snapshot / forget post-omni_init defaults (prompts + duplex decision knobs)
+// so reusing a shared omni_context across sessions never leaks overrides.
+void snapshot_omni_defaults(omni_context * octx);
+void forget_omni_defaults(const omni_context * octx);
+
+// Apply MiniCPM-o 5.5 duplex listen/speak decision & slot protocol knobs onto
+// omni_context (safe no-op for optional fields not present on older omni.h).
+void apply_omni_duplex_config(omni_context * octx,
+                              const std::string & ls_decision_mode,
+                              bool has_ls_decision_mode,
+                              float ls_speak_threshold,
+                              bool has_ls_speak_threshold,
+                              int duplex_slot_protocol,
+                              bool has_duplex_slot_protocol);
+
+// Apply a custom system_prompt cleanly alongside ref_audio and prompt_cache.gguf
+// for both full-duplex and turn-based/simplex sessions (sets both omni_* and audio_*).
+void apply_omni_system_prompt(omni_context * octx,
+                              const std::string & system_prompt,
+                              bool duplex_mode,
+                              bool use_ref_audio_slot);
+
+// ============================================================================
 // WS /backend handler — main entry point called from server-omni.cpp
 // ============================================================================
 

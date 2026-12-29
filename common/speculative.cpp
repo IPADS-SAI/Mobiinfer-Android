@@ -2105,6 +2105,17 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 }
 
+bool common_speculative_finish(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec != nullptr) {
+        for (auto & impl : spec->impls) {
+            if (!impl->finish(seq_id)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static std::atomic<int> g_test_fail_process_skip{0};
 static std::atomic<int> g_test_fail_process_count{0};
 

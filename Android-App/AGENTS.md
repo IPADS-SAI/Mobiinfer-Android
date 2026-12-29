@@ -108,10 +108,21 @@ user-facing filenames.**
 
 ## 6. Model consistency
 
-When rotating a model or re-converting the mmproj, keep the client's MD5 constants in sync:
+Update the family definition in
+[`model/definitions/`](MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/model/definitions/)
+when replacing weights or re-converting a projector. Keep the paths, sizes
+and pinned hashes in sync with the published files. Check shared definitions
+used by other tiers. `ModelInfo` reads the selected package at runtime.
 
-- Android: `MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ModelInfo.kt`
-  (`ggufMd5` / `mmprojMd5`).
+For standalone downloads, `ModelDownloader` passes `PackageFile.bytes` and
+`PackageFile.md5` to the transfer code. Setting `PackageFile.sha256` alone
+does not enable SHA-256 verification on this path. For bundles, keep the
+manifest current and update any pinned projector and draft SHA-256 values
+used by `ModelStorage` to detect updates.
+
+Keep existing variant IDs and storage directories stable across upgrades.
+See the [model registration guide](../docs/image-model-registration-guide.md)
+for the catalog layout and tests.
 
 > **mmproj migration caveat**: this app's branch of llama.cpp-omni expects
 > `clip.projector_type=merger`, which differs from the upstream `minicpmv4_6` type
@@ -146,7 +157,7 @@ When rotating a model or re-converting the mmproj, keep the client's MD5 constan
 
 ### PRs
 
-- Target `IPADS-SAI/Mobiinfer-Android:main`.
+- Target `IPADS-SAI/Mobiinfer-Android:dev`.
 - PR description should cover: motivation, files touched, whether the reviewer needs to
   re-pull a model, and any user-visible behaviour change.
 - Reference open issues with `Fixes #N` so GitHub auto-links and auto-closes them.

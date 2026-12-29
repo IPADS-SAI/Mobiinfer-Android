@@ -1,5 +1,10 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.model.ExternalMoEPackage
+import com.mobiinfer.demo.model.ImagePackage
+import com.mobiinfer.demo.model.ModelSource
+import com.mobiinfer.demo.model.PackageFile
+import com.mobiinfer.demo.model.singleModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -54,24 +59,18 @@ class ModelDownloadMirrorsTest {
 
     @Test
     fun ordersDualRepoSourcesByOverseasVsChinaPreferenceForBundlesDraftsAndExtraFiles() {
-        val sampleModel = ModelInfo(
-            id = "sample-dual-bundle",
-            displayName = "Sample Dual Bundle",
-            descriptionResName = "model_desc_v47_npu",
-            ggufFileName = "models/main.gguf",
-            hfRepo = "org/sample-bundle",
-            msRepo = "org/sample-bundle",
-            hfBranch = "main",
-            msBranch = "master",
-            bundleManifestFile = "SHA256SUMS",
-            draftFileName = "models/draft-q4_0.gguf",
-            extraFiles = listOf("shared/text_encoder.gguf"),
+        val source = ModelSource(msRepo = "org/sample-bundle", hfRepo = "org/sample-bundle")
+        val bundle = ExternalMoEPackage(
+            quant = "Q2_K", description = ModelDescriptionKey.V47_NPU,
+            gguf = PackageFile("models/main.gguf"), source = source,
+            totalBytes = 1024L, layers = 40, draft = PackageFile("models/draft-q4_0.gguf"),
         )
+        val sampleModel = ModelInfo(singleModel("sample-dual-bundle", "Sample Dual Bundle", bundle), RuntimeBackend.NPU_HEXAGON)
 
         // Overseas (preferGlobal = true): HuggingFace first, ModelScope second.
         val overseasManifest = ModelDownloadMirrors.buildModelFileSources(
             model = sampleModel,
-            relativePath = "SHA256SUMS",
+            relativePath = requireNotNull(sampleModel.bundleManifestFile),
             preferGlobal = true,
         )
         assertEquals(
@@ -118,9 +117,15 @@ class ModelDownloadMirrorsTest {
         assertEquals(draftSources.map { it.url }.toSet().size, draftSources.size)
         assertTrue(draftSources.all { ApkMirrorSelector.isSafeHttpsUrl(it.url) })
 
+        val image = ImagePackage(
+            description = ModelDescriptionKey.MOSS_Q4,
+            gguf = PackageFile("dit.gguf"), source = source, steps = 8, cfg = 1f,
+            extraBytes = mapOf("shared/text_encoder.gguf" to 512L),
+        )
+        val imageModel = ModelInfo(singleModel("sample-image", "Sample Image", image), RuntimeBackend.NPU_HEXAGON)
         val extraSources = ModelDownloadMirrors.buildModelFileSources(
-            model = sampleModel,
-            relativePath = sampleModel.extraFiles.first(),
+            model = imageModel,
+            relativePath = imageModel.extraFiles.single(),
             preferGlobal = true,
         )
         assertEquals(

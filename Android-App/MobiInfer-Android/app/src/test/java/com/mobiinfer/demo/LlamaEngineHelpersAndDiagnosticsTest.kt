@@ -121,6 +121,7 @@ class LlamaEngineHelpersAndDiagnosticsTest {
         assertTrue(LlamaPerformanceStatsParser.isVideoUnderstandingVersion(46))
         assertTrue(LlamaPerformanceStatsParser.isVideoUnderstandingVersion(460))
         assertTrue(LlamaPerformanceStatsParser.isVideoUnderstandingVersion(461))
+        assertTrue(LlamaPerformanceStatsParser.isVideoUnderstandingVersion(55))
         assertFalse(LlamaPerformanceStatsParser.isVideoUnderstandingVersion(5))
         assertFalse(LlamaPerformanceStatsParser.isVideoUnderstandingVersion(0))
 

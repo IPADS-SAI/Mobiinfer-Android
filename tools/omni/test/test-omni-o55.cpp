@@ -1,0 +1,891 @@
+#include "omni.h"
+#include "tts-condition-graph.h"
+#include "token2wav/token2wav.h"
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "llama-cpp.h"
+#include "../../../src/llama-ext.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <vector>
+
+#define CHECK(expr)                                                             \
+    do {                                                                        \
+        if (!(expr)) {                                                          \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #expr); \
+            return 1;                                                           \
+        }                                                                       \
+    } while (0)
+
+static int test_audition_pool2d_parity() {
+    constexpr int channels = 7;
+    const ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    CHECK(cpu != nullptr);
+
+    for (const int frames : {100, 101, 150, 151, 300, 301, 2999, 3000}) {
+        const int tokens = (frames + 1) / 2; // Whisper convolution output
+        for (const int step : {2, 5}) {
+            const ggml_context_ptr ctx(ggml_init({ggml_graph_overhead() + 5 * ggml_tensor_overhead(), nullptr, true}));
+            CHECK(ctx != nullptr);
+            auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, tokens, channels);
+            auto * pool1d = ggml_pool_1d(ctx.get(), input, GGML_OP_POOL_AVG, step, step, 0);
+            auto * input4d = ggml_reshape_4d(ctx.get(), input, tokens, 1, channels, 1);
+            auto * pool2d = ggml_pool_2d(ctx.get(), input4d, GGML_OP_POOL_AVG, step, 1, step, 1, 0, 0);
+            auto * output = ggml_reshape_2d(ctx.get(), pool2d, pool2d->ne[0], pool2d->ne[2]);
+            CHECK(ggml_is_contiguous(input4d) && ggml_is_contiguous(pool2d));
+            CHECK(pool2d->ne[1] == 1 && pool2d->ne[3] == 1);
+            CHECK(output->ne[0] == tokens / step && output->ne[1] == channels);
+            CHECK(ggml_are_same_shape(pool1d, output) && output->type == GGML_TYPE_F32);
+
+            auto * graph = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(graph, pool1d);
+            ggml_build_forward_expand(graph, output);
+            const ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), cpu.get()));
+            CHECK(buffer != nullptr);
+
+            std::vector<float> data(tokens * channels);
+            for (int c = 0; c < channels; ++c) {
+                for (int t = 0; t < tokens; ++t) {
+                    data[c * tokens + t] = c + ((t * 17 + c * 3) % 37 - 18) / 19.0f;
+                }
+            }
+            ggml_backend_tensor_set(input, data.data(), 0, ggml_nbytes(input));
+            CHECK(ggml_backend_graph_compute(cpu.get(), graph) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> want(ggml_nelements(pool1d)), got(want.size());
+            ggml_backend_tensor_get(pool1d, want.data(), 0, ggml_nbytes(pool1d));
+            ggml_backend_tensor_get(output, got.data(), 0, ggml_nbytes(output));
+            for (size_t i = 0; i < got.size(); ++i) {
+                CHECK(std::fabs(want[i] - got[i]) <= 1e-5f);
+            }
+        }
+    }
+    return 0;
+}
+
+static int test_canvas_mrope_1d() {
+    // 1D mode (n_pos_per_embd == 1)
+    {
+        OmniCanvasPosState st{5, 10};
+        std::vector<llama_pos> pos;
+        omni_fill_mrope_pos_1d(pos, 3, 1, st);
+        CHECK(pos.size() == 3);
+        CHECK(pos[0] == 5 && pos[1] == 6 && pos[2] == 7);
+        CHECK(st.pos == 8);
+        CHECK(st.text_pos == 13);
+    }
+
+    // 4D planar mode (n_pos_per_embd == 4): [KV cell.pos / T, H, W, Temporal T under ZYXT]
+    {
+        OmniCanvasPosState st{20, 100};
+        std::vector<llama_pos> pos;
+        const int n = 4;
+        omni_fill_mrope_pos_1d(pos, n, 4, st);
+        CHECK((int) pos.size() == 4 * n);
+        for (int i = 0; i < n; ++i) {
+            CHECK(pos[0 * n + i] == 20 + i); // KV cell.pos / T
+            CHECK(pos[1 * n + i] == 20 + i); // H
+            CHECK(pos[2 * n + i] == 20 + i); // W
+            CHECK(pos[3 * n + i] == 20 + i); // Temporal T under ZYXT
+        }
+        CHECK(st.pos == 24);
+        CHECK(st.text_pos == 104);
+    }
+
+    // Zero tokens
+    {
+        OmniCanvasPosState st{7, 9};
+        std::vector<llama_pos> pos = {1, 2, 3};
+        omni_fill_mrope_pos_1d(pos, 0, 4, st);
+        CHECK(pos.empty());
+        CHECK(st.pos == 7 && st.text_pos == 9);
+    }
+
+    return 0;
+}
+
+static int test_canvas_mrope_image_single() {
+    OmniCanvasPosState st{10, 12};
+    OmniCanvasImageGroupSpec spec;
+    spec.llm_th = 8;
+    spec.llm_tw = 8;
+    spec.slice_rows = 0;
+    spec.slice_cols = 0;
+    spec.has_image_tags = true;
+
+    std::vector<llama_pos> pos;
+    const int n = omni_fill_mrope_pos_image_group(pos, spec, 4, st);
+    CHECK(n == 66); // <image> + 8*8 + </image>
+    CHECK((int) pos.size() == 4 * n);
+
+    auto at = [&](int plane, int idx) -> llama_pos {
+        return pos[(size_t) plane * n + idx];
+    };
+
+    // <image> halo_lo = max(10 - 1, 0) = 9; Plane 3 == Temporal T == base (10)
+    CHECK(at(0, 0) == 10 && at(1, 0) == 9 && at(2, 0) == 9 && at(3, 0) == 10);
+
+    // Thumbnail (r, c)
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            const int idx = 1 + r * 8 + c;
+            CHECK(at(0, idx) == 10);
+            CHECK(at(1, idx) == 10 + r);
+            CHECK(at(2, idx) == 10 + c);
+            CHECK(at(3, idx) == 10);
+        }
+    }
+
+    // </image>
+    CHECK(at(0, 65) == 10 && at(1, 65) == 18 && at(2, 65) == 18 && at(3, 65) == 10);
+
+    // State advance: pos = base + max(8, 8) + 1 = 19, text_pos = 12 + 66 = 78
+    CHECK(st.pos == 19);
+    CHECK(st.text_pos == 78);
+
+    // Follow-up 1D tokens keep Temporal T (Plane 3) aligned with state.pos (no jump to text_pos)
+    std::vector<llama_pos> pos_next;
+    omni_fill_mrope_pos_1d(pos_next, 2, 4, st);
+    CHECK(pos_next[0] == 19 && pos_next[1] == 20);
+    CHECK(pos_next[2] == 19 && pos_next[3] == 20);
+    CHECK(pos_next[4] == 19 && pos_next[5] == 20);
+    CHECK(pos_next[6] == 19 && pos_next[7] == 20);
+    CHECK(st.pos == 21 && st.text_pos == 80);
+
+    return 0;
+}
+
+static int test_canvas_mrope_image_2x2_sliced() {
+    OmniCanvasPosState st{0, 0};
+    OmniCanvasImageGroupSpec spec;
+    spec.llm_th = 8;
+    spec.llm_tw = 8;
+    spec.slice_rows = 2;
+    spec.slice_cols = 2;
+    spec.slice_gh = 8;
+    spec.slice_gw = 8;
+    spec.has_image_tags = true;
+    spec.has_slice_tags = true;
+    spec.has_trailing_newline = true;
+
+    std::vector<llama_pos> pos;
+    const int n = omni_fill_mrope_pos_image_group(pos, spec, 4, st);
+    // 1 (<image>) + 64 (thumb) + 1 (</image>) + 4 * (1 + 64 + 1) + 1 (\n) = 331
+    CHECK(n == 331);
+    CHECK((int) pos.size() == 4 * n);
+
+    auto at = [&](int plane, int idx) -> llama_pos {
+        return pos[(size_t) plane * n + idx];
+    };
+
+    // All tokens in the image group share Plane 0 == Plane 3 == Temporal T == base (0)
+    for (int i = 0; i < n; ++i) {
+        CHECK(at(0, i) == 0);
+        CHECK(at(3, i) == 0);
+    }
+
+    // <image> with base=0 -> halo_lo = max(0 - 1, 0) = 0
+    CHECK(at(1, 0) == 0 && at(2, 0) == 0);
+
+    // Thumbnail stretched via round(linspace(0, 15, 8)) = {0, 2, 4, 6, 9, 11, 13, 15}
+    const int32_t expected_linspace[8] = {0, 2, 4, 6, 9, 11, 13, 15};
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            const int idx = 1 + r * 8 + c;
+            CHECK(at(1, idx) == expected_linspace[r]);
+            CHECK(at(2, idx) == expected_linspace[c]);
+        }
+    }
+
+    // </image> at idx 65
+    CHECK(at(1, 65) == 16 && at(2, 65) == 16);
+
+    // Slice (0, 0) starts at idx 66: <slice> (66) at (row_base, col_base) = (0, 0),
+    // 64 tokens (67..130) at (0,0)..(7,7), </slice> (131) at (row_base+7, col_base+7) = (7, 7)
+    CHECK(at(1, 66) == 0 && at(2, 66) == 0);
+    CHECK(at(1, 67) == 0 && at(2, 67) == 0);
+    CHECK(at(1, 130) == 7 && at(2, 130) == 7);
+    CHECK(at(1, 131) == 7 && at(2, 131) == 7);
+
+    // Slice (1, 1) is the 4th slice, starts at idx 66 + 3 * 66 = 264 (row_base=8, col_base=8)
+    const int s11 = 66 + 3 * 66;
+    CHECK(at(1, s11) == 8 && at(2, s11) == 8);             // <slice> -> (row_base, col_base)
+    CHECK(at(1, s11 + 1) == 8 && at(2, s11 + 1) == 8);     // (0, 0) of slice (1, 1)
+    CHECK(at(1, s11 + 64) == 15 && at(2, s11 + 64) == 15); // (7, 7) of slice (1, 1)
+    CHECK(at(1, s11 + 65) == 15 && at(2, s11 + 65) == 15); // </slice> -> (row_base+7, col_base+7)
+
+    // Trailing newline at idx 330
+    CHECK(at(1, 330) == 16 && at(2, 330) == 16);
+
+    // State advance: pos = 0 + max(16, 16) + 1 = 17, text_pos = 331
+    CHECK(st.pos == 17);
+    CHECK(st.text_pos == 331);
+
+    // Second 2x2 sliced group at non-zero base = 17: Plane 0 and Plane 3 MUST both equal 17 across all 331 tokens
+    std::vector<llama_pos> pos2;
+    const int n2 = omni_fill_mrope_pos_image_group(pos2, spec, 4, st);
+    CHECK(n2 == 331);
+    for (int i = 0; i < n2; ++i) {
+        CHECK(pos2[0 * n2 + i] == 17);
+        CHECK(pos2[3 * n2 + i] == 17);
+    }
+    CHECK(pos2[1 * n2 + 66] == 17 && pos2[2 * n2 + 66] == 17);           // <slice> (0, 0)
+    CHECK(pos2[1 * n2 + 131] == 24 && pos2[2 * n2 + 131] == 24);         // </slice> (0, 0)
+    CHECK(pos2[1 * n2 + s11] == 25 && pos2[2 * n2 + s11] == 25);         // <slice> (1, 1)
+    CHECK(pos2[1 * n2 + s11 + 65] == 32 && pos2[2 * n2 + s11 + 65] == 32); // </slice> (1, 1)
+    CHECK(st.pos == 34 && st.text_pos == 662);
+
+    return 0;
+}
+
+static int test_binary_listen_speak() {
+    const float thr = 0.3f;
+
+    // Mid-turn locked (not interrupted) -> always SPEAK
+    CHECK(omni_binary_listen_speak_decide(100.0f, -100.0f, thr, /*mid_turn_locked=*/ true, /*interrupted=*/ false));
+
+    // Mid-turn locked BUT interrupted -> unlocked, obeys threshold
+    CHECK(!omni_binary_listen_speak_decide(10.0f, 0.0f, thr, /*mid_turn_locked=*/ true, /*interrupted=*/ true));
+    CHECK(omni_binary_listen_speak_decide(0.0f, 10.0f, thr, /*mid_turn_locked=*/ true, /*interrupted=*/ true));
+
+    // Exact 0.3 boundary: p_speak = 1 / (1 + exp(logit_listen - logit_speak)) == 0.3
+    // <=> logit_listen - logit_speak == log((1 - 0.3) / 0.3) = log(7/3)
+    const float diff_boundary = std::log((1.0f - thr) / thr);
+    CHECK(omni_binary_listen_speak_decide(diff_boundary - 1e-3f, 0.0f, thr, false, false));
+    CHECK(!omni_binary_listen_speak_decide(diff_boundary + 1e-3f, 0.0f, thr, false, false));
+
+    // Equal logits -> p_speak = 0.5 > 0.3 -> SPEAK
+    CHECK(omni_binary_listen_speak_decide(2.5f, 2.5f, thr, false, false));
+
+    // Extreme logits (overflow safety)
+    CHECK(!omni_binary_listen_speak_decide(1000.0f, -1000.0f, thr, false, false));
+    CHECK(omni_binary_listen_speak_decide(-1000.0f, 1000.0f, thr, false, false));
+
+    return 0;
+}
+
+static int test_dynamic_tts_token_filter() {
+    omni_context ctx;
+    ctx.emb_text_vocab_size     = 248144;
+    ctx.tts_emb_text_vocab_size = 248144;
+    ctx.special_token_listen    = 248080;
+    ctx.special_token_speak     = 248081;
+    ctx.special_token_chunk_eos = 248082;
+    ctx.special_token_turn_eos  = 248083;
+    ctx.special_token_tts_pad   = 248084;
+    ctx.special_token_eos       = 248044;
+    ctx.slot_token_user_video_start = 248090;
+    ctx.slot_token_user_video_end   = 248091;
+    ctx.slot_token_user_audio_start = 248092;
+    ctx.slot_token_user_audio_end   = 248093;
+    ctx.slot_token_ai_spoken_start  = 248094;
+    ctx.slot_token_ai_spoken_end    = 248095;
+    ctx.tts_filtered_token_ids = {248068, 248069, 248044, 248080, 248081, 248090};
+
+    // Valid Qwen3.5 / MiniCPM-o 5.5 tokens in 150000..248043 MUST be allowed
+    CHECK(omni_is_valid_tts_token(&ctx, 0));
+    CHECK(omni_is_valid_tts_token(&ctx, 42));
+    CHECK(omni_is_valid_tts_token(&ctx, 150000));
+    CHECK(omni_is_valid_tts_token(&ctx, 199999));
+    CHECK(omni_is_valid_tts_token(&ctx, 248043));
+
+    // Negative, out-of-vocab, special, and slot tokens MUST be rejected
+    CHECK(!omni_is_valid_tts_token(&ctx, -1));
+    CHECK(!omni_is_valid_tts_token(&ctx, 248144));
+    CHECK(!omni_is_valid_tts_token(&ctx, 300000));
+    CHECK(!omni_is_valid_tts_token(&ctx, 248068)); // <think>
+    CHECK(!omni_is_valid_tts_token(&ctx, 248069)); // </think>
+    CHECK(!omni_is_valid_tts_token(&ctx, 248044)); // eos
+    CHECK(!omni_is_valid_tts_token(&ctx, 248080)); // <|listen|>
+    CHECK(!omni_is_valid_tts_token(&ctx, 248081)); // <|speak|>
+    CHECK(!omni_is_valid_tts_token(&ctx, 248082)); // <|chunk_eos|>
+    CHECK(!omni_is_valid_tts_token(&ctx, 248083)); // <|turn_eos|>
+    CHECK(!omni_is_valid_tts_token(&ctx, 248084)); // <|tts_pad|>
+    CHECK(!omni_is_valid_tts_token(&ctx, 248090)); // <user_video_slot>
+    CHECK(!omni_is_valid_tts_token(&ctx, 248095)); // </ai_spoken_slot>
+
+    return 0;
+}
+
+static int test_tts_condition_graph_o55_dims() {
+    constexpr int in_dim   = 2048; // MiniCPM-o 5.5 LLM hidden size
+    constexpr int out_dim  = 768;  // TTS hidden size
+    constexpr int vocab    = 128;
+    constexpr int n_tokens = 3;
+
+    omni_context ctx;
+    ctx.projector.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    CHECK(ctx.projector.backend != nullptr);
+    ctx.projector.buf_type = ggml_backend_get_default_buffer_type(ctx.projector.backend);
+    ctx.projector.hparams.in_dim  = in_dim;
+    ctx.projector.hparams.out_dim = out_dim;
+
+    struct ggml_init_params w_params = {
+        /*.mem_size   = */ ggml_tensor_overhead() * 8,
+        /*.mem_buffer = */ nullptr,
+        /*.no_alloc   = */ true,
+    };
+    ctx.projector.ctx_w = ggml_init(w_params);
+    CHECK(ctx.projector.ctx_w != nullptr);
+
+    ctx.projector.layer.linear1_weight = ggml_new_tensor_2d(ctx.projector.ctx_w, GGML_TYPE_F32, in_dim, out_dim);
+    ctx.projector.layer.linear1_bias   = ggml_new_tensor_1d(ctx.projector.ctx_w, GGML_TYPE_F32, out_dim);
+    ctx.projector.layer.linear2_weight = ggml_new_tensor_2d(ctx.projector.ctx_w, GGML_TYPE_F32, out_dim, out_dim);
+    ctx.projector.layer.linear2_bias   = ggml_new_tensor_1d(ctx.projector.ctx_w, GGML_TYPE_F32, out_dim);
+    ctx.projector.buf_w = ggml_backend_alloc_ctx_tensors(ctx.projector.ctx_w, ctx.projector.backend);
+    CHECK(ctx.projector.buf_w != nullptr);
+
+    // Deterministic weights (row-major [out, in])
+    std::vector<float> w1((size_t) out_dim * in_dim);
+    std::vector<float> b1(out_dim);
+    std::vector<float> w2((size_t) out_dim * out_dim);
+    std::vector<float> b2(out_dim);
+    for (int o = 0; o < out_dim; ++o) {
+        b1[o] = 0.01f * (float) ((o % 7) - 3);
+        b2[o] = 0.005f * (float) ((o % 5) - 2);
+        for (int i = 0; i < in_dim; ++i) {
+            w1[(size_t) o * in_dim + i] = (((o * 13 + i * 7) % 19) - 9) * 0.002f;
+        }
+        for (int i = 0; i < out_dim; ++i) {
+            w2[(size_t) o * out_dim + i] = (((o * 11 + i * 5) % 17) - 8) * 0.003f;
+        }
+    }
+
+    ggml_backend_tensor_set(ctx.projector.layer.linear1_weight, w1.data(), 0, w1.size() * sizeof(float));
+    ggml_backend_tensor_set(ctx.projector.layer.linear1_bias,   b1.data(), 0, b1.size() * sizeof(float));
+    ggml_backend_tensor_set(ctx.projector.layer.linear2_weight, w2.data(), 0, w2.size() * sizeof(float));
+    ggml_backend_tensor_set(ctx.projector.layer.linear2_bias,   b2.data(), 0, b2.size() * sizeof(float));
+    ctx.projector.initialized = true;
+
+    std::vector<float> emb_text((size_t) vocab * out_dim);
+    for (int v = 0; v < vocab; ++v) {
+        for (int d = 0; d < out_dim; ++d) {
+            emb_text[(size_t) v * out_dim + d] = std::sin((float) (v * 31 + d) * 0.01f) * 0.5f;
+        }
+    }
+    ctx.emb_text_weight         = emb_text.data();
+    ctx.emb_text_vocab_size     = vocab;
+    ctx.tts_emb_text_vocab_size = vocab;
+    ctx.emb_text_hidden_size    = out_dim;
+
+    CHECK(tts_condition_graph_init(&ctx));
+
+    const llama_token token_ids[n_tokens] = {3, 42, 127};
+    std::vector<float> llm_hidden((size_t) n_tokens * in_dim);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int i = 0; i < in_dim; ++i) {
+            llm_hidden[(size_t) t * in_dim + i] = std::cos((float) (t * 97 + i) * 0.013f) * 0.25f;
+        }
+    }
+
+    std::vector<float> merged;
+    int tts_n_embd = 0;
+    CHECK(tts_condition_graph_forward(&ctx, token_ids, llm_hidden.data(), n_tokens, in_dim, merged, tts_n_embd));
+    CHECK(tts_n_embd == out_dim);
+    CHECK((int) merged.size() == n_tokens * out_dim);
+
+    // Numerical reference check: emb_text[tid] + L2_norm(linear2(relu(linear1(h))), eps=1e-8)
+    double max_abs_diff = 0.0;
+    for (int t = 0; t < n_tokens; ++t) {
+        std::vector<double> h1(out_dim, 0.0);
+        for (int o = 0; o < out_dim; ++o) {
+            double acc = b1[o];
+            for (int i = 0; i < in_dim; ++i) {
+                acc += (double) w1[(size_t) o * in_dim + i] * (double) llm_hidden[(size_t) t * in_dim + i];
+            }
+            h1[o] = acc > 0.0 ? acc : 0.0;
+        }
+        std::vector<double> h2(out_dim, 0.0);
+        double norm_sq = 0.0;
+        for (int o = 0; o < out_dim; ++o) {
+            double acc = b2[o];
+            for (int i = 0; i < out_dim; ++i) {
+                acc += (double) w2[(size_t) o * out_dim + i] * h1[i];
+            }
+            h2[o] = acc;
+            norm_sq += acc * acc;
+        }
+        const double inv_norm = 1.0 / std::sqrt(norm_sq + 1e-8);
+
+        double actual_proj_norm_sq = 0.0;
+        for (int o = 0; o < out_dim; ++o) {
+            const double emb_val = (double) emb_text[(size_t) token_ids[t] * out_dim + o];
+            const double ref_val = emb_val + h2[o] * inv_norm;
+            const double got_val = (double) merged[(size_t) t * out_dim + o];
+            const double diff = std::fabs(got_val - ref_val);
+            if (diff > max_abs_diff) {
+                max_abs_diff = diff;
+            }
+            const double got_proj = got_val - emb_val;
+            actual_proj_norm_sq += got_proj * got_proj;
+        }
+        const double actual_proj_norm = std::sqrt(actual_proj_norm_sq);
+        CHECK(std::fabs(actual_proj_norm - 1.0) < 1e-4);
+    }
+    CHECK(max_abs_diff < 1e-4);
+
+    // Reject mismatched llm_n_embd (legacy 4096 vs o5.5 2048) and out-of-vocab token
+    CHECK(!tts_condition_graph_forward(&ctx, token_ids, llm_hidden.data(), n_tokens, 4096, merged, tts_n_embd));
+    const llama_token bad_tokens[1] = {vocab};
+    CHECK(!tts_condition_graph_forward(&ctx, bad_tokens, llm_hidden.data(), 1, in_dim, merged, tts_n_embd));
+
+    // Clean teardown (ASan check)
+    ctx.emb_text_weight = nullptr; // owned by std::vector
+    tts_condition_graph_free(&ctx);
+    projector_free(ctx.projector);
+
+    return 0;
+}
+
+static int test_tts_embedding_gguf() {
+    namespace fs = std::filesystem;
+    struct temporary_directory {
+        fs::path path;
+        ~temporary_directory() {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    };
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto directory = fs::temp_directory_path() / ("test-omni-tts-" + std::to_string(stamp));
+    CHECK(fs::create_directory(directory));
+    const temporary_directory cleanup{directory};
+    const std::string path = (directory / "tts.gguf").string();
+
+    const ggml_context_ptr tensors(ggml_init({4096, nullptr, false}));
+    const gguf_context_ptr gguf(gguf_init_empty());
+    CHECK(tensors && gguf);
+    gguf_set_val_u32(gguf.get(), "minicpmtts.num_audio_tokens", 3);
+    gguf_set_val_str(gguf.get(), "minicpmtts.head_code_layout", "row_major");
+
+    auto add_tensor = [&](const char * name, ggml_type type, int width, int rows) {
+        ggml_tensor * tensor = ggml_new_tensor_2d(tensors.get(), type, width, rows);
+        ggml_set_name(tensor, name);
+        memset(tensor->data, 0, ggml_nbytes(tensor));
+        gguf_add_tensor(gguf.get(), tensor);
+        return tensor;
+    };
+    add_tensor("emb_code.0.weight", GGML_TYPE_F16, 2, 3);
+    auto * emb_text = add_tensor("tts.emb_text.weight", GGML_TYPE_F16, 2, 4);
+    const float embeddings[] = {1.0f, 2.0f, 3.0f, 4.0f, 0.5f, -1.25f, -2.0f, -3.0f};
+    ggml_fp32_to_fp16_row(embeddings, (ggml_fp16_t *) emb_text->data, ggml_nelements(emb_text));
+    add_tensor("projector_semantic.linear1.weight", GGML_TYPE_F16, 4, 2);
+    add_tensor("projector_semantic.linear1.bias", GGML_TYPE_F32, 2, 1);
+    add_tensor("projector_semantic.linear2.weight", GGML_TYPE_F16, 2, 2);
+    add_tensor("projector_semantic.linear2.bias", GGML_TYPE_F32, 2, 1);
+    add_tensor("head_code.0.weight", GGML_TYPE_F16, 2, 3);
+    CHECK(gguf_write_to_file(gguf.get(), path.c_str(), false));
+
+    {
+        std::unique_ptr<omni_context, decltype(&omni_free)> ctx(new omni_context, omni_free);
+        ctx->use_tts = true;
+        CHECK(load_tts_weights_from_gguf(ctx.get(), path.c_str()));
+        CHECK(ctx->has_tts_emb_text() && ctx->emb_text_weight_f16 && !ctx->emb_text_weight);
+        float row[2] = {};
+        CHECK(tts_text_embedding_lookup(ctx.get(), 2, row, 2));
+        CHECK(row[0] == embeddings[4] && row[1] == embeddings[5]);
+        CHECK(!tts_text_embedding_lookup(ctx.get(), -1, row, 2));
+        CHECK(!tts_text_embedding_lookup(ctx.get(), 4, row, 2));
+    }
+
+    const gguf_context_ptr metadata(gguf_init_from_file(path.c_str(), {true, nullptr}));
+    CHECK(metadata);
+    const int64_t head_id = gguf_find_tensor(metadata.get(), "head_code.0.weight");
+    CHECK(head_id >= 0);
+    fs::resize_file(path, gguf_get_data_offset(metadata.get()) + gguf_get_tensor_offset(metadata.get(), head_id));
+    omni_context failed;
+    CHECK(!load_tts_weights_from_gguf(&failed, path.c_str()));
+    CHECK(!failed.has_tts_emb_text() && !failed.emb_text_mmap_addr && failed.emb_text_mmap_size == 0);
+    CHECK(!failed.emb_text_weight_f16_owned && !failed.emb_code_weight && !failed.head_code_weight);
+    CHECK(!failed.projector_semantic_linear1_weight && !failed.projector_semantic_linear1_bias);
+    CHECK(!failed.projector_semantic_linear2_weight && !failed.projector_semantic_linear2_bias);
+    return 0;
+}
+
+static int test_duplex_event_text_and_logit_masks() {
+    // 1. omni_format_duplex_event_text formatting under MiniCPM-o 5.5 duplex_slot_protocol
+    {
+        omni_context ctx;
+        ctx.duplex_mode               = true;
+        ctx.duplex_slot_protocol      = true;
+        ctx.slot_token_input_event_start = 248100;
+
+        CHECK(omni_format_duplex_event_text(&ctx, "").empty());
+        CHECK(omni_format_duplex_event_text(&ctx, "   \t\r\n  ").empty());
+        CHECK(omni_format_duplex_event_text(&ctx, "  What am I holding? \n") ==
+              "<input_event_slot><standalone_event>What am I holding?</standalone_event></input_event_slot>");
+
+        // Already wrapped <input_event_slot> payload is preserved without double wrapping
+        const std::string prewrapped =
+            "<input_event_slot><tool_response>{\"temp\":24}</tool_response></input_event_slot>";
+        CHECK(omni_format_duplex_event_text(&ctx, "  " + prewrapped + "\n") == prewrapped);
+
+        // Legacy non-slot protocol preserves raw text verbatim
+        ctx.duplex_slot_protocol = false;
+        CHECK(omni_format_duplex_event_text(&ctx, "hello") == "hello");
+    }
+
+    // 2. omni_apply_duplex_step_logit_masks parity between step 0 and speculative verify step >= 1
+    {
+        omni_context ctx;
+        ctx.duplex_mode                       = true;
+        ctx.duplex_slot_protocol              = true;
+        ctx.ls_binary_mode                    = true;
+        ctx.length_penalty                    = 2.0f;
+        ctx.special_token_listen              = 10;
+        ctx.special_token_speak               = 11;
+        ctx.special_token_tts_pad             = 12;
+        ctx.special_token_turn_eos            = 13;
+        ctx.slot_token_user_video_start       = 20;
+        ctx.slot_token_user_video_end         = 21;
+        ctx.slot_token_user_audio_start       = 22;
+        ctx.slot_token_user_audio_end         = 23;
+        ctx.slot_token_input_event_start      = 24;
+        ctx.slot_token_input_event_end        = 25;
+        ctx.slot_token_standalone_event_start = 26;
+        ctx.slot_token_standalone_event_end   = 27;
+        ctx.slot_token_ai_spoken_start        = 28;
+        ctx.slot_token_ai_spoken_end          = 29;
+        ctx.slot_token_ai_fc_start            = 30;
+        ctx.slot_token_ai_fc_end              = 31;
+
+        std::vector<float> logits_step0(40, 4.0f);
+        logits_step0[13] = 6.0f; // positive turn_eos logit -> / 2.0 = 3.0
+        omni_apply_duplex_step_logit_masks(&ctx, logits_step0.data(), /*decode_step_idx=*/0);
+        // Step 0 leaves <|listen|> and <|speak|> finite while masking all slot tokens and <|tts_pad|>
+        CHECK(std::isfinite(logits_step0[10]) && std::isfinite(logits_step0[11]));
+        CHECK(std::isinf(logits_step0[12]) && logits_step0[12] < 0.0f);
+        CHECK(std::fabs(logits_step0[13] - 3.0f) < 1e-6f);
+        for (int st = 20; st <= 31; ++st) {
+            CHECK(std::isinf(logits_step0[st]) && logits_step0[st] < 0.0f);
+        }
+
+        std::vector<float> logits_verify(40, 4.0f);
+        logits_verify[13] = -3.0f; // negative turn_eos logit -> * 2.0 = -6.0
+        omni_apply_duplex_step_logit_masks(&ctx, logits_verify.data(), /*decode_step_idx=*/1);
+        // Step >= 1 (multi-token verify rows) masks <|listen|>, <|speak|>, <|tts_pad|>, and all 12 slot tokens
+        CHECK(std::isinf(logits_verify[10]) && logits_verify[10] < 0.0f);
+        CHECK(std::isinf(logits_verify[11]) && logits_verify[11] < 0.0f);
+        CHECK(std::isinf(logits_verify[12]) && logits_verify[12] < 0.0f);
+        CHECK(std::fabs(logits_verify[13] - (-6.0f)) < 1e-6f);
+        for (int st = 20; st <= 31; ++st) {
+            CHECK(std::isinf(logits_verify[st]) && logits_verify[st] < 0.0f);
+        }
+        CHECK(std::fabs(logits_verify[5] - 4.0f) < 1e-6f);
+    }
+
+    // 3. 4D planar 1D M-RoPE multi-token verify positions & partial-accept KV rollback after 2x2 sliced image
+    {
+        OmniCanvasPosState st{0, 0};
+        OmniCanvasImageGroupSpec spec;
+        spec.llm_th = 8;
+        spec.llm_tw = 8;
+        spec.slice_rows = 2;
+        spec.slice_cols = 2;
+        spec.slice_gh = 8;
+        spec.slice_gw = 8;
+        spec.has_image_tags = true;
+        spec.has_slice_tags = true;
+        spec.has_trailing_newline = true;
+        std::vector<llama_pos> img_pos;
+        CHECK(omni_fill_mrope_pos_image_group(img_pos, spec, 4, st) == 331);
+        CHECK(st.pos == 17 && st.text_pos == 331);
+
+        // Simulate 5-row DSpark verify batch (k = 4 -> n_verify = 5) after video frame
+        constexpr int n_verify = 5;
+        OmniCanvasPosState batch_cursor = st;
+        std::vector<llama_pos> verify_pos;
+        omni_fill_mrope_pos_1d(verify_pos, n_verify, 4, batch_cursor);
+        CHECK((int) verify_pos.size() == 4 * n_verify);
+        for (int i = 0; i < n_verify; ++i) {
+            for (int plane = 0; plane < 4; ++plane) {
+                CHECK(verify_pos[plane * n_verify + i] == 17 + i);
+            }
+        }
+        // Partial acceptance of n_committed = 3 rows trims KV from base_pos + 3 = 20 (NOT text_pos 334!)
+        constexpr int n_committed = 3;
+        const llama_pos accepted_kv_pos = st.pos + n_committed;
+        CHECK(accepted_kv_pos == 20);
+        st.pos      += n_committed;
+        st.text_pos += n_committed;
+        CHECK(st.pos == 20 && st.text_pos == 334);
+    }
+
+    // 4. 4x (4x4 = 16-token) live vision + 10-token 1s audio + 8 slot tags = 34-token fused unit:
+    //    verify planar 4D M-RoPE sub-batch slicing (n_eval = 6 <= window_max_rows) preserves
+    //    monotonic/non-decreasing KV cell.pos (X <= Y) and exact 4-plane coordinates per token.
+    {
+        OmniCanvasPosState cursor{50, 50};
+        std::vector<llama_pos> seg_t, seg_h, seg_w, seg_z;
+        auto push_1d = [&](int n) {
+            std::vector<llama_pos> p;
+            omni_fill_mrope_pos_1d(p, n, 4, cursor);
+            seg_t.insert(seg_t.end(), p.begin() + 0 * n, p.begin() + 1 * n);
+            seg_h.insert(seg_h.end(), p.begin() + 1 * n, p.begin() + 2 * n);
+            seg_w.insert(seg_w.end(), p.begin() + 2 * n, p.begin() + 3 * n);
+            seg_z.insert(seg_z.end(), p.begin() + 3 * n, p.begin() + 4 * n);
+        };
+
+        // <unit><video_slot> (2 tokens: pos 50, 51)
+        push_1d(2);
+
+        // <image> + 4x4=16 vision tokens + </image> (18 tokens: base=52, canvas 4x4 -> next pos = 57)
+        OmniCanvasImageGroupSpec v4x;
+        v4x.llm_th = 4;
+        v4x.llm_tw = 4;
+        v4x.has_image_tags = true;
+        std::vector<llama_pos> vp;
+        const int n_v = omni_fill_mrope_pos_image_group(vp, v4x, 4, cursor);
+        CHECK(n_v == 18);
+        CHECK(cursor.pos == 57 && cursor.text_pos == 70);
+        seg_t.insert(seg_t.end(), vp.begin() + 0 * n_v, vp.begin() + 1 * n_v);
+        seg_h.insert(seg_h.end(), vp.begin() + 1 * n_v, vp.begin() + 2 * n_v);
+        seg_w.insert(seg_w.end(), vp.begin() + 2 * n_v, vp.begin() + 3 * n_v);
+        seg_z.insert(seg_z.end(), vp.begin() + 3 * n_v, vp.begin() + 4 * n_v);
+
+        // </video_slot><user_audio_slot> + 10 audio tokens + </user_audio_slot><ai_spoken_slot> (14 tokens)
+        push_1d(14);
+
+        const int fused_ntok = (int) seg_t.size();
+        CHECK(fused_ntok == 34 && fused_ntok <= 36);
+        CHECK(cursor.pos == 71 && cursor.text_pos == 84);
+
+        std::vector<llama_pos> pos_4d;
+        pos_4d.insert(pos_4d.end(), seg_t.begin(), seg_t.end());
+        pos_4d.insert(pos_4d.end(), seg_h.begin(), seg_h.end());
+        pos_4d.insert(pos_4d.end(), seg_w.begin(), seg_w.end());
+        pos_4d.insert(pos_4d.end(), seg_z.begin(), seg_z.end());
+
+        constexpr int sub_batch = 6;
+        llama_pos kv_pos_max = 49; // prior KV seq_pos_max before unit
+        for (int i = 0; i < fused_ntok; i += sub_batch) {
+            const int n_eval = std::min(fused_ntok - i, sub_batch);
+            std::vector<llama_pos> pos_slice((size_t) n_eval * 4);
+            for (int s = 0; s < 4; ++s) {
+                std::memcpy(
+                    pos_slice.data() + (size_t) s * n_eval,
+                    pos_4d.data() + (size_t) s * fused_ntok + i,
+                    (size_t) n_eval * sizeof(llama_pos));
+            }
+            llama_pos slice_min = pos_slice[0];
+            llama_pos slice_max = pos_slice[0];
+            for (int j = 0; j < n_eval; ++j) {
+                slice_min = std::min(slice_min, pos_slice[j]);
+                slice_max = std::max(slice_max, pos_slice[j]);
+                CHECK(pos_slice[0 * n_eval + j] == seg_t[(size_t) i + j]);
+                CHECK(pos_slice[1 * n_eval + j] == seg_h[(size_t) i + j]);
+                CHECK(pos_slice[2 * n_eval + j] == seg_w[(size_t) i + j]);
+                CHECK(pos_slice[3 * n_eval + j] == seg_z[(size_t) i + j]);
+            }
+            // M-RoPE embedding batch consistency rule (src/llama-batch.cpp): kv_pos_max <= slice_min
+            CHECK(kv_pos_max <= slice_min);
+            kv_pos_max = std::max(kv_pos_max, slice_max);
+        }
+        CHECK(kv_pos_max == 70);
+    }
+
+    return 0;
+}
+
+static int test_tool_call_speech_across_ticks() {
+    OmniToolCallParseState state;
+    CHECK(state.consume("I'll check.").speak);
+
+    // Each call represents a token piece arriving in a separate decode tick.
+    CHECK(state.consume("<").hold);
+    CHECK(state.consume("tool_").hold);
+    const auto opener = state.consume("call>");
+    CHECK(!opener.speak && !opener.hold && !opener.release_pending);
+    CHECK(!state.consume(R"({"city":"Paris"})").speak);
+    CHECK(!state.consume("</tool").speak);
+    CHECK(!state.consume("_call>").speak);
+    CHECK(state.consume("Here is the result.").speak);
+
+    // A tag candidate that turns out to be ordinary text is released.
+    CHECK(state.consume("seven <").hold);
+    const auto plain = state.consume(" ten");
+    CHECK(plain.release_pending && plain.speak);
+
+    // Turn reset drops a held candidate.
+    CHECK(state.consume("<tool_").hold);
+    state = {};
+    CHECK(!state.consume("New turn").release_pending);
+    return 0;
+}
+
+static int test_tool_call_speech_quoted_close() {
+    OmniToolCallParseState state;
+    CHECK(!state.consume("<tool_call>").speak);
+    // The escape and escaped quote are separate token pieces.
+    CHECK(!state.consume(R"({"text":"escaped \)").speak);
+    CHECK(!state.consume("\" and </tool").speak);
+    CHECK(!state.consume("_call> still in the string").speak);
+    CHECK(!state.consume(R"(","other":42})").speak);
+    CHECK(!state.consume("</tool_call>not safe in the same token").speak);
+    CHECK(state.consume("Safe speech").speak);
+    CHECK(!state.consume(R"(<tool_call>{"x":"</tool_call>"}</tool_call>)").speak);
+    CHECK(state.consume("More speech").speak);
+    return 0;
+}
+
+static int test_speech_cancellation_is_session_local() {
+    omni_context active;
+    omni_context other;
+    active.set_speech_done(false);
+    other.set_speech_done(false);
+
+    CHECK(stop_speek(&active));
+    CHECK(active.break_event.load() && active.speek_done.load());
+    CHECK(active.audio_generation.load() == 1);
+    CHECK(!other.break_event.load() && !other.speek_done.load());
+    CHECK(other.audio_generation.load() == 0);
+    CHECK(omni_get_session_perf_stats(nullptr) == "{}");
+
+#ifdef __ANDROID__
+    const auto turn = active.duplex_perf.begin();
+    active.duplex_perf.record(turn, [](OmniDuplexPerf::Turn & stats) {
+        stats.prefill_tok += 42;
+        stats.tts_audio_ms += 40.0;
+    });
+    active.duplex_perf.finish(turn, "done", false);
+    const auto json = omni_get_session_perf_stats(&active);
+    CHECK(json.find("\"prefill_tokens\":42") != std::string::npos);
+    CHECK(json.find("\"tts_audio_ms\":40.000") != std::string::npos);
+    CHECK(json.find("\"turns\":1") != std::string::npos);
+    active.duplex_perf.reset();
+    CHECK(omni_get_session_perf_stats(&active).find("\"prefill_tokens\":0") != std::string::npos);
+#endif
+    return 0;
+}
+
+static llama_model_ptr make_kv_test_model(float weight) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    if (!gguf) {
+        return nullptr;
+    }
+    gguf_set_val_str(gguf.get(), "general.architecture", "llama");
+    gguf_set_val_u32(gguf.get(), "llama.vocab_size", 6);
+    gguf_set_val_u32(gguf.get(), "llama.context_length", 256);
+    gguf_set_val_u32(gguf.get(), "llama.embedding_length", 32);
+    gguf_set_val_u32(gguf.get(), "llama.block_count", 1);
+    gguf_set_val_u32(gguf.get(), "llama.feed_forward_length", 64);
+    gguf_set_val_u32(gguf.get(), "llama.attention.head_count", 1);
+    gguf_set_val_u32(gguf.get(), "llama.attention.head_count_kv", 1);
+    gguf_set_val_f32(gguf.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "llama");
+    const char * tokens[] = {"<unk>", "<s>", "</s>", "a", "b", "c"};
+    const float scores[] = {0, 0, 0, 0, 0, 0};
+    const int32_t types[] = {2, 3, 3, 1, 1, 1};
+    gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tokens, 6);
+    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores, 6);
+    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types, 6);
+    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.eos_token_id", 2);
+    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.unknown_token_id", 0);
+
+    ggml_backend_dev_t devices[] = {nullptr};
+    auto params = llama_model_default_params();
+    params.devices = devices;
+    params.n_gpu_layers = 0;
+    return llama_model_ptr(llama_model_init_from_user(gguf.get(),
+        [](ggml_tensor * tensor, void * data) {
+            std::vector<float> weights(ggml_nelements(tensor), *static_cast<float *>(data));
+            ggml_backend_tensor_set(tensor, weights.data(), 0, ggml_nbytes(tensor));
+        }, &weight, params));
+}
+
+static int test_verified_prefix_and_tts_kv_isolation() {
+    llama_backend_init();
+    auto target_model = make_kv_test_model(0.01f);
+    auto draft_model = make_kv_test_model(0.02f);
+    CHECK(target_model && draft_model);
+
+    auto target_params = llama_context_default_params();
+    target_params.n_ctx = 256;
+    target_params.n_batch = target_params.n_ubatch = 16;
+    target_params.n_threads = target_params.n_threads_batch = 1;
+    target_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    target_params.type_k = target_params.type_v = GGML_TYPE_Q8_0;
+    auto tts_params = omni_tts_context_params(target_params);
+    CHECK(target_params.type_k == GGML_TYPE_Q8_0 && target_params.type_v == GGML_TYPE_Q8_0);
+    CHECK(tts_params.type_k == GGML_TYPE_F16 && tts_params.type_v == GGML_TYPE_F16);
+    auto tts_model = make_kv_test_model(0.03f);
+    CHECK(tts_model && llama_model_n_devices(tts_model.get()) == 0);
+    llama_context_ptr tts(llama_init_from_model(tts_model.get(), tts_params));
+    CHECK(tts);
+
+    llama_token prefix[] = {1, 3};
+    llama_token proposal[] = {4, 5, 3};
+    CHECK(llama_decode(tts.get(), llama_batch_get_one(prefix, 2)) == 0);
+    const size_t tts_state_size = llama_state_seq_get_size(tts.get(), 0);
+    for (int failed_lane : {-1, 0, 1}) {
+        llama_context_ptr target(llama_init_from_model(target_model.get(), target_params));
+        llama_context_ptr draft(llama_init_from_model(draft_model.get(), target_params));
+        CHECK(target && draft);
+        CHECK(llama_decode(target.get(), llama_batch_get_one(prefix, 2)) == 0);
+        CHECK(llama_decode(draft.get(), llama_batch_get_one(prefix, 2)) == 0);
+        const size_t target_state_size = llama_state_seq_get_size(target.get(), 0);
+        CHECK(target_state_size > 0);
+        const size_t row_delta = ggml_row_size(GGML_TYPE_F16, 32) - ggml_row_size(GGML_TYPE_Q8_0, 32);
+        // One layer, two positions, and one row each for K and V per position.
+        CHECK(tts_state_size == target_state_size + 4 * row_delta);
+
+        auto verified = llama_batch_get_one(proposal, 3);
+        CHECK(llama_decode(target.get(), verified) == 0);
+        CHECK(llama_decode(draft.get(), verified) == 0);
+        auto * target_mem = llama_get_memory(target.get());
+        auto * draft_mem = llama_get_memory(draft.get());
+        CHECK(llama_memory_seq_pos_max(target_mem, 0) == 4);
+        CHECK(llama_memory_seq_pos_max(draft_mem, 0) == 4);
+
+        omni_context omni;
+        omni.ctx_llama = target.get();
+        omni.ctx_dft = draft.get();
+        omni.n_past = 2;
+        omni.canvas_pos = {2, 7};
+        if (failed_lane >= 0) {
+            auto * evicted = failed_lane == 0 ? target_mem : draft_mem;
+            CHECK(llama_memory_release_buffers(evicted) > 0);
+            CHECK(llama_memory_is_evicted(evicted));
+            CHECK(!omni_commit_verified_prefix(omni, verified, 1, omni.canvas_pos));
+            CHECK(omni.n_past == 2 && omni.canvas_pos.pos == 2 && omni.canvas_pos.text_pos == 7);
+        } else {
+            CHECK(omni_commit_verified_prefix(omni, verified, 1, omni.canvas_pos));
+            CHECK(omni.n_past == 3 && omni.canvas_pos.pos == 3 && omni.canvas_pos.text_pos == 8);
+            CHECK(llama_memory_seq_pos_max(target_mem, 0) == 2);
+            CHECK(llama_memory_seq_pos_max(draft_mem, 0) == 2);
+            llama_token replacement = 4;
+            CHECK(llama_decode(target.get(), llama_batch_get_one(&replacement, 1)) == 0);
+            CHECK(llama_decode(draft.get(), llama_batch_get_one(&replacement, 1)) == 0);
+            CHECK(llama_memory_seq_pos_max(target_mem, 0) == 3);
+            CHECK(llama_memory_seq_pos_max(draft_mem, 0) == 3);
+        }
+    }
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(tts.get()), 0) == 1);
+    return 0;
+}
+
+int main() {
+    if (test_verified_prefix_and_tts_kv_isolation() != 0) return 1;
+    if (test_audition_pool2d_parity() != 0) return 1;
+    if (test_speech_cancellation_is_session_local() != 0) return 1;
+    if (test_tool_call_speech_across_ticks() != 0) return 1;
+    if (test_tool_call_speech_quoted_close() != 0) return 1;
+    if (test_canvas_mrope_1d() != 0) return 1;
+    if (test_canvas_mrope_image_single() != 0) return 1;
+    if (test_canvas_mrope_image_2x2_sliced() != 0) return 1;
+    if (test_binary_listen_speak() != 0) return 1;
+    if (test_dynamic_tts_token_filter() != 0) return 1;
+    if (test_tts_condition_graph_o55_dims() != 0) return 1;
+    if (test_tts_embedding_gguf() != 0) return 1;
+    if (test_duplex_event_text_and_logit_masks() != 0) return 1;
+    std::printf("test-omni-o55: ALL PASSED\n");
+    return 0;
+}

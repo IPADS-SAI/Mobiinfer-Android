@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="advanced_inference_title">Erweiterte Inferenzparameter</string>
+    <string name="omni_vc_connected">Verbunden. Sie können jetzt sprechen.</string>
+    <string name="omni_share_call_subtitle">Während des Anrufs eine App oder den Bildschirm teilen</string>
+    <string name="omni_recap_spoken">Sprachbeitrag (%1$.1f s)</string>
+    <string name="omni_recap_duration">Dauer · %1$.1f s</string>
+    <string name="omni_recap_turns">Beiträge · %1$d</string>
+    <string name="omni_recap_interrupted">Unterbrochen · %1$d</string>
+    <string name="omni_recap_notes">Notizen</string>
+    <string name="omni_recap_tools">Werkzeugergebnisse</string>
+    <string name="omni_recap_throughput">Prefill %1$s · Dekodierung %2$s Tok/s</string>
+    <string name="omni_recap_audio">DSpark %1$s · TTS RTF %2$s · T2W RTF %3$s</string>
+    <string name="omni_recap_underruns">Audiopuffer-Unterläufe · %1$d</string>
+    <string name="omni_recap_copy_failed">Anrufzusammenfassung konnte nicht kopiert werden.</string>
+    <string name="advanced_inference_expanded">Ausgeklappt</string>
+    <string name="advanced_inference_collapsed">Eingeklappt</string>
+    <string name="omni_vc_fetch_link">Link abrufen</string>
+</resources>

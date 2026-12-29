@@ -66,6 +66,59 @@ class LocalModelImportTest {
     }
 
     @Test
+    fun explicitSingleFileLoadKeepsItsOwnIdentityThroughPublicationReuseAndUnload() {
+        // Direct sources never need the app's filesDir or its SharedPreferences.
+        val unsafe = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe").apply {
+            isAccessible = true
+        }.get(null) as sun.misc.Unsafe
+        val context = unsafe.allocateInstance(android.app.Application::class.java) as android.content.Context
+        val source = temp.newFile("independent.gguf").apply { writeBytes(gguf()) }
+        val selection = ModelInfo.DEFAULT_MODEL
+        val before = ScannedModelRegistry.models()
+        val binding = LoadedModelBinding()
+        fun resolve(file: File, registered: List<ModelInfo> = emptyList()) =
+            MainActivityLifecycleGuard.resolveModelForPath(
+                file.absolutePath, selection, registered, {
+                    if (it.isLocal) ModelStorage.modelPath(context, it) else "/models/installed/selected.gguf"
+                }, RuntimeBackend.CPU,
+            )
+
+        val direct = requireNotNull(resolve(source))
+        assertEquals(ScannedModelRegistry.directModel(source), direct)
+        assertTrue(direct.id != selection.id)
+        assertTrue(direct.isLocal)
+        assertEquals(source.absolutePath, ModelStorage.modelPath(context, direct))
+        assertTrue(ModelStorage.modelsExist(context, direct))
+        assertNull(binding.model)
+        binding.publish(direct)
+        assertEquals(direct, binding.model)
+        assertTrue(binding.canReuse(context, direct))
+        assertFalse(binding.canReuse(context, selection))
+
+        val link = File(temp.root, "staged.gguf")
+        Files.createSymbolicLink(link.toPath(), source.toPath())
+        assertEquals(direct, resolve(link, listOf(direct)))
+        assertNull(resolve(link))
+        assertNull(resolve(source, listOf(direct, direct.copy(variant = direct.variant.copy(id = "ambiguous")))))
+        assertNull(resolve(temp.newFile("projector.gguf").apply { writeBytes(gguf("clip")) }))
+        assertNull(resolve(temp.newFile("draft.gguf").apply { writeBytes(gguf("dspark")) }))
+        assertNull(resolve(temp.newFile("broken.gguf").apply { writeBytes(gguf().dropLast(1).toByteArray()) }))
+        assertNull(resolve(temp.newFile("partial.gguf.part").apply { writeBytes(gguf()) }))
+
+        source.writeBytes(gguf("qwen35"))
+        val changed = requireNotNull(resolve(source))
+        assertEquals(direct.id, changed.id)
+        assertFalse(ModelStorage.modelsExist(context, direct))
+        assertFalse(binding.canReuse(context, direct))
+        assertFalse(binding.canReuse(context, changed))
+        binding.clear()
+        assertNull(binding.model)
+        assertFalse(binding.canReuse(context, direct))
+        assertTrue(source.isFile)
+        assertTrue(ScannedModelRegistry.models() === before)
+    }
+
+    @Test
     fun cancelDuringCopyAndAfterFinalChunkLeavesNoVisibleOrStagedModel() {
         val root = temp.newFolder()
         val prior = copy(root, entry("prior.gguf"))

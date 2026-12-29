@@ -36,6 +36,18 @@ class ModelStorageTest {
     }
 
     @Test
+    fun deletingInstalledModelUnlinksExternalSymlinksWithoutDeletingTargets() {
+        val installed = tempFolder.newFolder("installed")
+        val external = tempFolder.newFolder("external")
+        val original = File(external, "weights.gguf").apply { writeText("preserved") }
+        Files.createSymbolicLink(File(installed, "external-model").toPath(), external.toPath())
+        File(installed, "local.gguf").writeText("removed")
+        assertTrue(ModelStorage.deleteDirectoryTreeSafe(installed))
+        assertFalse(installed.exists())
+        assertEquals("preserved", original.readText())
+    }
+
+    @Test
     fun resumablePayloadExcludesLegacyReadmeLogsAndEmptyFiles() {
         val root = tempFolder.newFolder("mix23-without-model-files")
         File(root, "README.md").writeBytes(ByteArray(5250))
@@ -555,11 +567,12 @@ class ModelStorageTest {
         mainGguf.parentFile!!.mkdirs()
         mainGguf.writeBytes(byteArrayOf(1, 2, 3))
 
-        val base = ModelInfo(
+        val base = localModelInfo(
             id = "local-abc12345",
             displayName = "bundle",
-            descriptionResName = "bundle",
             ggufFileName = "models/qwen35-les-hexagon.gguf",
+            ggufBytes = mainGguf.length(),
+            quant = "Q3_K",
             localRelativePath = "my-bundle/models/qwen35-les-hexagon.gguf",
             localBundleDir = "my-bundle",
         )
@@ -596,13 +609,15 @@ class ModelStorageTest {
         File(bundleDir, "SHA256SUMS").writeText("unrelated-checksum-lines")
         File(bundleDir, "README.md").writeText("unrelated-doc")
 
-        val model = ModelInfo(
+        val model = localModelInfo(
             id = "local-payload01",
             displayName = "bundle",
-            descriptionResName = "bundle",
             ggufFileName = "models/main.gguf",
+            ggufBytes = main.length(),
+            quant = "Q3_K",
             mmprojFileName = "models/mmproj.gguf",
             expertsDirectory = "experts-htp-tiled",
+            expertsLayerCount = 1,
             localRelativePath = "payload-bundle/models/main.gguf",
             localBundleDir = "payload-bundle",
         )

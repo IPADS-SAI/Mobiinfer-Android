@@ -555,14 +555,15 @@ internal class LocalApiSettingsController(
                     message = activity.getString(R.string.local_api_port_collision, conflictPort)
                     return@launch
                 }
+                LlamaEngine.awaitBackendProbed()
+                val model = LlamaEngine.getSelectedModel(activity)
+                model.requireActivation(activity)
                 val credential = prepareCredential(keyField) ?: return@launch
                 startingWithKey = credential.requiresKey
                 requestedPort = parsedPort
                 LlamaEngine.setLocalApiPort(activity, requestedPort)
                 portField.setText(requestedPort.toString())
 
-                LlamaEngine.awaitBackendProbed()
-                val model = LlamaEngine.getSelectedModel(activity)
                 val localApiEligible =
                     (model.expertsDirectory != null && LlamaEngine.getActiveBackend().isHexagonNpu) ||
                         (model.expertsDirectory == null && !model.isImage && !model.isTts &&
@@ -602,6 +603,8 @@ internal class LocalApiSettingsController(
                 if (nextPort < 0) nextPort = 0
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: ModelActivationException) {
+                message = e.message
             } catch (e: DualStackBusyException) {
                 Log.w(TAG, "Local API start deferred while image stack is busy: ${e.message}")
                 message = activity.getString(

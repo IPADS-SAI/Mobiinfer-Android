@@ -1,0 +1,16 @@
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+index a07b931..64ec302 100644
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -1258,6 +1258,11 @@ namespace sd::pipeline {
+         int64_t t1 = ggml_time_ms();
+         LOG_INFO("get_learned_condition completed, taking %.2fs", (t1 - prepare_start_ms) * 1.0f / 1000);
+ 
++        (void) conditioner_runner_end;
++        if (sd->release_conditioner_after_encode && !sd->keep_conditioner_after_encode) {
++            sd->release_text_encoder();
++        }
++
+         return embeds;
+     }
+ 

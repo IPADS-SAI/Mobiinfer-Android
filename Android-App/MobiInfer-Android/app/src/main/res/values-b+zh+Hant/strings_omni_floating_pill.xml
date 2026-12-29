@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_pill_mode_voice">語音通話</string>
+    <string name="omni_pill_mode_screen_share">分享畫面中</string>
+    <string name="omni_pill_mode_status">%1$s · %2$s</string>
+    <string name="omni_pill_listening">聆聽中</string>
+    <string name="omni_pill_speaking">說話中</string>
+    <string name="omni_pill_muted">已靜音</string>
+    <string name="omni_pill_connecting">連線中</string>
+    <string name="omni_pill_mute">將麥克風靜音</string>
+    <string name="omni_pill_unmute">解除麥克風靜音</string>
+    <string name="omni_pill_return_to_call">返回通話</string>
+    <string name="omni_pill_hangup">結束通話</string>
+    <string name="omni_pill_stop_share">停止分享</string>
+    <string name="omni_pill_allow_overlay">允許浮動通話控制</string>
+    <string name="omni_pill_mode_local_api">LLM Server :%1$d</string>
+    <string name="omni_pill_local_api_idle">空閒</string>
+    <string name="omni_pill_local_api_generating">推論中</string>
+    <string name="omni_pill_local_api_generating_rate">推論中 · %1$s tok/s</string>
+    <string name="omni_pill_return_to_local_api">返回本機 API 伺服器</string>
+    <string name="omni_pill_stop_local_api">停止本機 API 伺服器</string>
+</resources>

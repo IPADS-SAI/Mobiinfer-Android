@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="duplex_tools_timer_opened">已打开时钟，计时器时长为 %1$d 秒。</string>
+    <string name="duplex_tools_alarm_opened">已打开时钟，闹钟时间为 %1$s。</string>
+    <string name="duplex_tools_clock_unavailable">没有可处理此请求的时钟应用。</string>
+    <string name="duplex_tools_clock_denied">Android 拒绝执行此时钟操作。</string>
+    <string name="duplex_tools_calculated">结果：%1$s</string>
+    <string name="duplex_tools_invalid_arguments">工具参数必须是有效的 JSON 对象。</string>
+    <string name="duplex_tools_invalid_argument">参数 %1$s 无效。允许值：%2$s。</string>
+    <string name="duplex_tools_string_argument">%1$s 必须是字符串。</string>
+    <string name="duplex_tools_text_argument">%1$s 必须是非空文本。</string>
+    <string name="duplex_tools_duplicate">本轮已受理此操作。</string>
+    <string name="duplex_tools_inactive">通话已结束，已跳过工具操作。</string>
+    <string name="duplex_tools_unverified_url">请在消息中输入完整的网址以打开链接。</string>
+    <string name="duplex_tools_math_invalid">请输入有效的算术表达式。</string>
+    <string name="duplex_tools_math_length">表达式最多可包含 256 个字符。</string>
+    <string name="duplex_tools_math_zero">除数不能为零，也不能对零取余。</string>
+    <string name="duplex_tools_math_overflow">数值超出支持的范围。</string>
+</resources>

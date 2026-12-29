@@ -1694,6 +1694,10 @@ extern "C" {
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens);
 
+    /// @details Returns true if the sampler is a grammar sampler that is currently constraining generation
+    ///          (i.e. a non-lazy grammar, or a lazy grammar whose trigger has already matched).
+    LLAMA_API bool llama_sampler_grammar_is_triggered(const struct llama_sampler * smpl);
+
 
     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(

@@ -48,6 +48,8 @@ internal class ChatPromptExecutionCoordinator(
     private val isPendingRestore: () -> Boolean,
     private val onClearPendingRestore: () -> Unit,
     private val isImageMode: () -> Boolean,
+    private val isH3VideoMode: () -> Boolean,
+    private val isOmniDuplexMode: () -> Boolean = { false },
     private val isBusy: () -> Boolean,
     private val onEnableInput: (Boolean) -> Unit,
     private val onRefreshSendButtonState: () -> Unit,
@@ -142,10 +144,10 @@ internal class ChatPromptExecutionCoordinator(
         }
     }
 
-    fun setAiText(id: Long, text: String, isGenerating: Boolean = true) {
+    fun setAiText(id: Long, text: String, isGenerating: Boolean = true, replyComplete: Boolean = false) {
         val index = messages.indexOfFirst { it.id == id }
         val current = messages.getOrNull(index) as? ChatMessage.AiMessage ?: return
-        messages[index] = current.copy(text = text, isGenerating = isGenerating)
+        messages[index] = current.copy(text = text, isGenerating = isGenerating, replyComplete = replyComplete)
         chatAdapter.updateStreamingText(id, text)
         if (isGenerating) {
             scrollAnchorController.followStreamingIfAtBottom()
@@ -163,6 +165,7 @@ internal class ChatPromptExecutionCoordinator(
         diagnostics: MessageDiagnosticsSnapshot? = null,
         excludeUserFromHistory: Boolean = false,
         submit: Boolean = true,
+        replyComplete: Boolean = false,
     ) {
         if (activeReplyMessageId != id) return
         if (excludeUserFromHistory) {
@@ -181,6 +184,7 @@ internal class ChatPromptExecutionCoordinator(
             metrics = metrics,
             status = status,
             diagnostics = diagnostics,
+            replyComplete = replyComplete,
         )
         if (submit && !activity.isDestroyed && !activity.isFinishing) {
             scrollAnchorController.submitCompletedStreamList(messages.toList())
@@ -192,7 +196,7 @@ internal class ChatPromptExecutionCoordinator(
         if (index < 0) return
         val current = messages[index] as? ChatMessage.AiMessage ?: return
         val text = mergeAppendedAiText(current.text, extra)
-        messages[index] = current.copy(text = text, isGenerating = isGenerating)
+        messages[index] = current.copy(text = text, isGenerating = isGenerating, replyComplete = false)
         chatAdapter.updateStreamingText(id, text)
         if (!isGenerating) {
             chatAdapter.clearActiveAiMessage()
@@ -236,6 +240,8 @@ internal class ChatPromptExecutionCoordinator(
             messages[welcomeIndex] = ChatMessage.WelcomeCard(
                 isTextOnly = isTextOnly,
                 isImageMode = isImageMode(),
+                isH3Video = isH3VideoMode(),
+                isOmniDuplex = isOmniDuplexMode(),
             )
             chatAdapter.submitList(messages.toList())
         }
@@ -316,7 +322,6 @@ internal class ChatPromptExecutionCoordinator(
         chatAdapter.submitList(messages.toList()) { scrollAnchorController.scrollToBottom() }
         conversationDrawerController.resetStreamingPersistThrottle()
 
-        val isFirstUserTurn = messages.count { it is ChatMessage.UserMessage } <= 1
         val pendingRefresh = contextRefreshJobProvider()
         val appCtx = activity.applicationContext
         val job = activity.lifecycleScope.launch(start = CoroutineStart.LAZY) {
@@ -328,13 +333,14 @@ internal class ChatPromptExecutionCoordinator(
             var status: String? = null
             var excludeUserFromHistory = false
             var imageCall: ImageTool.Call? = null
+            var replyComplete = false
             try {
                 pendingRefresh?.join()
                 val pendingRestoreBeforeTurn = isPendingRestore()
                 val hasCommittedTurnsBeforeTurn = engine.hasCommittedConversationTurns
                 val mustResetForIsolation = hasCommittedTurnsBeforeTurn || pendingRestoreBeforeTurn
                 if (engine.isReady && shouldResetContextBeforeFirstTurn(
-                        isFirstUserTurn = isFirstUserTurn,
+                        isFirstUserTurn = conversationDrawerController.historyReplay.isFirstUserTurn(pendingRestoreBeforeTurn),
                         resetStatsForTextOnlyTurn = resetStatsForTextOnlyTurn,
                         appliedSystemPrompt = engine.appliedSystemPrompt,
                         expectedSystemPrompt = expectedChatSystemPrompt(),
@@ -371,10 +377,11 @@ internal class ChatPromptExecutionCoordinator(
                 val inferenceStartNs = System.nanoTime()
                 if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
                 engine.clearContextFoldStats()
+                val completion = ReplyCompletion()
                 val turnObserver = startTurnFoldAndPrefillObserver(this, engine, aiMsgId)
                 val appliedFoldStats: ContextFolder.FoldStats?
                 try {
-                    engine.sendUserPrompt(promptOverride ?: userMsg).collect { token ->
+                    engine.streamChatPrompt(promptOverride ?: userMsg, completion = completion).collect { token ->
                         turnObserver.onFirstToken()
                         response.append(token)
                         val visible = AgentToolsProtocol.stripToolCalls(response.toString())
@@ -415,6 +422,7 @@ internal class ChatPromptExecutionCoordinator(
                     "image-tool",
                     "call=${imageCall?.prompt ?: "none"}\n--- model output ---\n$response",
                 )
+                var finalAnswerComplete = completion.confirmed
                 if (imageCall == null && agentToolsCoordinator.isAnyToolEnabled() &&
                     AgentToolsProtocol.parseAgentToolCalls(response.toString()).isNotEmpty()
                 ) {
@@ -454,7 +462,10 @@ internal class ChatPromptExecutionCoordinator(
                     )
                     status = finalization.status
                     excludeUserFromHistory = finalization.excludeUserFromHistory
+                    finalAnswerComplete = followUpResult.completed && finalTruncation.reason == TruncationReason.NONE
                 }
+                replyComplete = imageCall == null && finalAnswerComplete && status == null &&
+                    truncation.reason == TruncationReason.NONE && selfJob?.isActive == true
             } catch (e: CancellationException) {
                 status = activity.getString(R.string.reply_stopped)
                 val visible = (messages.firstOrNull { it.id == aiMsgId } as? ChatMessage.AiMessage)?.text.orEmpty()
@@ -478,6 +489,7 @@ internal class ChatPromptExecutionCoordinator(
                         metrics = metrics,
                         diagnostics = diagnostics,
                         excludeUserFromHistory = excludeUserFromHistory,
+                        replyComplete = replyComplete,
                     )
                     onPersistConversation()
                     if (!activity.isDestroyed && !activity.isFinishing) {
@@ -504,6 +516,7 @@ internal class ChatPromptExecutionCoordinator(
         val error: Throwable? = null,
         val foldSavedTokens: Int = 0,
         val finalVisibleText: String = "",
+        val completed: Boolean = false,
     )
 
     private class TurnFoldAndPrefillObserver(
@@ -626,6 +639,7 @@ internal class ChatPromptExecutionCoordinator(
         var followUpError: Throwable? = null
         var followUpErrorStatus: String? = null
         var followUpFoldSavedTokens = 0
+        var finalRoundComplete = false
         var lastRoundVisibleText = AgentToolsProtocol.stripToolCalls(initialModelOutput)
 
         withContext(Dispatchers.Main) {
@@ -647,7 +661,7 @@ internal class ChatPromptExecutionCoordinator(
             }
         }
 
-        val outcome = agentToolsCoordinator.runToolLoop(
+        val outcome = agentToolsCoordinator.runStructuredToolLoop(
             rawUserMessage = rawUserMessage,
             initialModelOutput = initialModelOutput,
             onStatusUpdate = { statusLabel ->
@@ -660,7 +674,7 @@ internal class ChatPromptExecutionCoordinator(
                     updateAiToolActivity(aiMsgId, summary, details)
                 }
             },
-            runFollowUpModelTurn = { followUpPrompt ->
+            runFollowUpModelTurn = { followUpRequest ->
                 withContext(Dispatchers.Main) {
                     updateAiStatus(aiMsgId, null)
                     chatAdapter.updatePrefillStatus(aiMsgId, null)
@@ -672,12 +686,26 @@ internal class ChatPromptExecutionCoordinator(
                     null
                 } else {
                     val roundRaw = StringBuilder()
+                    val completion = ReplyCompletion()
                     var roundError: Throwable? = null
                     engine.clearContextFoldStats()
                     coroutineScope {
                         val roundObserver = startTurnFoldAndPrefillObserver(this, engine, aiMsgId)
                         try {
-                            engine.sendUserPrompt(followUpPrompt)
+                            val roundFlow = if (engine.isServerFirstActive()) {
+                                engine.streamToolFollowUp(
+                                    results = followUpRequest.results,
+                                    forceFinalSynthesis = followUpRequest.forceFinalSynthesis,
+                                    legacyFallbackPrompt = followUpRequest.legacyFollowUpPrompt,
+                                    completion = completion,
+                                )
+                            } else {
+                                engine.streamChatPrompt(
+                                    followUpRequest.legacyFollowUpPrompt,
+                                    completion = completion,
+                                )
+                            }
+                            roundFlow
                                 .catch { err ->
                                     if (err is CancellationException) throw err
                                     roundError = err
@@ -718,6 +746,7 @@ internal class ChatPromptExecutionCoordinator(
                             }
                         }
                     }
+                    finalRoundComplete = roundError == null && completion.confirmed
                     if (roundError != null) null else roundRaw.toString()
                 }
             },
@@ -734,6 +763,8 @@ internal class ChatPromptExecutionCoordinator(
             error = followUpError,
             foldSavedTokens = followUpFoldSavedTokens,
             finalVisibleText = finalVisible,
+            completed = finalRoundComplete && followUpError == null && outcome is AgentToolsEngine.LoopOutcome.Completed &&
+                !outcome.stoppedByCap && outcome.roundsExecuted > 0,
         )
     }
 

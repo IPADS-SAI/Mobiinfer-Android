@@ -1,5 +1,8 @@
 #include "moe_runtime.h"
 #include "moe_runtime_impl.h"
+#include "android_openmp.h"
+#include "android_prop_bridge.h"
+#include "llama_shared_bridge.h"
 #include "moe_probe.h"
 #include "moe_pressure_bridge.h"
 #include "moe_config.h"
@@ -24,7 +27,211 @@
 #include <string>
 #include <vector>
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
+
+namespace {
+
+void moe_session_pressure_owner_cb(llama_context * ctx, bool all_slots_idle) {
+    mobiinfer::pressure_controller().worker_step(ctx, all_slots_idle);
+}
+
+bool can_render_system_only(const server_context_meta & meta) {
+    const auto * tmpls = meta.chat_params.tmpls.get();
+    // Snapshot keys render the default template without tools or a user turn.
+    return tmpls && (!meta.chat_params.use_jinja ||
+        common_chat_templates_source(tmpls).find("No user query found in messages") == std::string::npos);
+}
+
+} // namespace
+
+void MoeRuntime::Impl::respawn_server_worker() {
+    if (!server) {
+        return;
+    }
+    auto & pressure = mobiinfer::pressure_controller();
+    pressure.set_elastic(elastic_active);
+    pressure.set_kv_paged(kv_paged_active);
+    pressure.set_kv_streaming_pinned(kv_streaming_upfront);
+    server->set_moe_pressure_owner_cb(
+            (elastic_active || kv_paged_active)
+                ? &moe_session_pressure_owner_cb
+                : nullptr);
+    worker = std::thread([this] {
+#ifdef __ANDROID__
+        pthread_setname_np(pthread_self(), "mobiinfer-infer");
+        const auto cpu_policy = mobiinfer::android_resolve_dense_cpu_thread_policy(
+            backend_code, mobiinfer::read_android_cpu_poll_prop());
+        const int blocktime_ms = mobiinfer::android_worker_blocktime_ms(
+            cpu_policy, !mobiinfer::read_android_kmp_blocktime_prop().empty(),
+            mobiinfer::android_env_get("OMP_WAIT_POLICY"));
+        const mobiinfer::ScopedOpenmpBlocktime worker_blocktime(
+            blocktime_ms > 0, blocktime_ms, 0,
+            reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime")),
+            reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(dlsym(RTLD_DEFAULT, "kmp_get_blocktime")));
+        if (cpu_policy.pin_non_prime) {
+            mobiinfer::pin_current_thread_non_prime();
+        }
+#endif
+        try {
+            server->start_loop();
+        } catch (const std::exception & e) {
+            fail_worker(e.what());
+        } catch (...) {
+            fail_worker("Unknown native error");
+        }
+    });
+}
+
+const std::string & MoeRuntime::modelPath() const { return impl->params.model.path; }
+
 const std::string & MoeRuntime::backendCode() const { return impl->backend_code; }
+
+bool MoeRuntime::isBorrowed() const {
+    return impl && impl->llm_borrowed.load(std::memory_order_acquire);
+}
+
+bool MoeRuntime::acquireBorrowedLlm(mobiinfer::BorrowedLlmHandles & out, int32_t sidecar_headroom_mb) {
+    out = {};
+    if (!impl || !impl->server || !impl->worker.joinable() || impl->failed() ||
+        impl->llm_borrowed.load(std::memory_order_acquire) ||
+        impl->api_active_external_requests.load(std::memory_order_acquire) > 0) {
+        return false;
+    }
+
+    cancel();
+    impl->stop_boot_pacer();
+    {
+        std::lock_guard<std::mutex> lk(impl->api_mutex);
+        impl->api_telemetry.mark_stopped();
+        impl->stop_api_http_locked(/*reset_routes=*/false);
+    }
+
+    if (impl->failed() ||
+        impl->api_active_external_requests.load(std::memory_order_acquire) > 0) {
+        return false;
+    }
+
+    // Stop routine pressure growth before the worker reclaims memory for the lease.
+    impl->server->set_moe_pressure_owner_cb(nullptr);
+    const int32_t headroom_mb = std::max<int32_t>(0, sidecar_headroom_mb);
+    const int32_t unload_mmproj_mb = impl->server->has_deferred_mmproj() ? headroom_mb : 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    const auto res = impl->server->reset_conversation(
+            /*reclaim_moe_low_mb=*/headroom_mb,
+            /*unload_mmproj_low_mb=*/unload_mmproj_mb,
+            /*wait_if_busy=*/true,
+            [this, deadline]() {
+                return impl->failed() ||
+                       impl->api_active_external_requests.load(std::memory_order_acquire) > 0 ||
+                       std::chrono::steady_clock::now() >= deadline;
+            });
+    if (res.mmproj_unloaded) {
+        impl->vision_loaded.store(false, std::memory_order_release);
+    }
+    if (res.ok) {
+        LOGi("MoE runtime: pre-borrow reset reclaimed tokens=%zu kv_trimmed=%.2f MiB "
+             "moe_freed=%.2f MiB mmproj_unloaded=%d (headroom_mb=%d)",
+             res.erased_tokens,
+             (double) res.kv_trimmed_bytes / (1024.0 * 1024.0),
+             (double) res.moe_freed_bytes / (1024.0 * 1024.0),
+             res.mmproj_unloaded ? 1 : 0,
+             headroom_mb);
+    } else {
+        LOGw("MoE runtime: pre-borrow reset_conversation timed out or skipped (skipped_busy=%d); reclaiming directly after park",
+             res.skipped_busy ? 1 : 0);
+    }
+
+    impl->server->terminate();
+    if (impl->worker.joinable()) {
+        impl->worker.join();
+    }
+
+    llama_model * m = impl->server->get_llama_model();
+    llama_context * c = impl->server->get_llama_context();
+    if (!m || !c || impl->failed() ||
+        impl->api_active_external_requests.load(std::memory_order_acquire) > 0) {
+        if (!impl->failed() && impl->server) {
+            impl->cancel_requested.store(false, std::memory_order_release);
+            impl->server->restart_after_park();
+            impl->respawn_server_worker();
+            impl->start_boot_pacer_if_needed();
+        }
+        return false;
+    }
+
+    llama_synchronize(c);
+    llama_set_embeddings(c, false);
+    if (llama_memory_t mem = llama_get_memory(c)) {
+        llama_memory_clear(mem, /*data=*/true);
+        if (!res.ok) {
+            (void) llama_memory_trim(mem);
+        }
+    }
+    if (!res.ok) {
+        if (llama_context * draft = impl->server->get_draft_context()) {
+            llama_synchronize(draft);
+            if (llama_memory_t mem = llama_get_memory(draft)) {
+                llama_memory_clear(mem, /*data=*/true);
+                (void) llama_memory_trim(mem);
+            }
+        }
+        (void) llama_moe_reclaim_growth(c, headroom_mb);
+    }
+
+    out.model    = m;
+    out.ctx      = c;
+    out.n_ctx    = static_cast<int32_t>(llama_n_ctx(c));
+    out.n_batch  = static_cast<int32_t>(llama_n_batch(c));
+    out.n_ubatch = static_cast<int32_t>(llama_n_ubatch(c));
+    impl->cancel_requested.store(false, std::memory_order_release);
+    impl->llm_borrowed.store(true, std::memory_order_release);
+    LOGi("MoE runtime: parked worker and leased resident LLM to Omni (n_ctx=%d, n_batch=%d, n_ubatch=%d)",
+         out.n_ctx, out.n_batch, out.n_ubatch);
+    return true;
+}
+
+void MoeRuntime::releaseBorrowedLlm() {
+    if (!impl || !impl->llm_borrowed.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (impl->server) {
+        if (llama_context * ctx_tgt = impl->server->get_llama_context()) {
+            llama_synchronize(ctx_tgt);
+            llama_set_embeddings(ctx_tgt, false);
+            if (llama_memory_t mem = llama_get_memory(ctx_tgt)) {
+                llama_memory_clear(mem, /*data=*/true);
+                (void) llama_memory_trim(mem);
+            }
+        }
+        if (llama_context * ctx_dft = impl->server->get_draft_context()) {
+            llama_synchronize(ctx_dft);
+            if (llama_memory_t dmem = llama_get_memory(ctx_dft)) {
+                llama_memory_clear(dmem, /*data=*/true);
+                (void) llama_memory_trim(dmem);
+            }
+        }
+        impl->server->restart_after_park();
+    }
+
+    impl->cancel_requested.store(false, std::memory_order_release);
+    impl->cache_prompt = false;
+    impl->kvsnap_fresh_conversation = true;
+    impl->kvsnap_preloaded_key.clear();
+    impl->kvsnap_preloaded_prefix.clear();
+    impl->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
+
+    if (impl->server && !impl->failed()) {
+        impl->respawn_server_worker();
+    }
+    impl->llm_borrowed.store(false, std::memory_order_release);
+    if (impl->server && !impl->failed()) {
+        impl->start_boot_pacer_if_needed();
+    }
+    LOGi("MoE runtime: Omni lease released; resident server worker resumed");
+}
 
 std::string MoeRuntime::lastError() const { return impl->last_error; }
 
@@ -55,7 +262,7 @@ bool MoeRuntime::setResidualProjection(const std::string & path, float scale) {
         return false;
     }
 
-    if (impl->server && impl->worker.joinable()) {
+    if (impl->server && impl->worker.joinable() && !impl->llm_borrowed.load(std::memory_order_acquire)) {
         // Dispatch through server_context's task queue onto impl->worker (strictly
         // at an idle turn boundary; never hold residual_proj_mtx across rd.next()).
         bool state_changed = false;
@@ -106,9 +313,9 @@ bool MoeRuntime::setImageTokenLimits(int min_tokens, int max_tokens) {
     impl->params.image_min_tokens = eff_min;
     impl->params.image_max_tokens = eff_max;
 
-    if (impl->server && impl->worker.joinable()) {
+    if (impl->server && impl->worker.joinable() && !impl->llm_borrowed.load(std::memory_order_acquire)) {
         bool applied_live = false;
-        const bool ok = impl->run_set_image_token_limits_sync(eff_min, eff_max, &applied_live);
+        const bool ok = impl->run_set_image_token_limits_sync(eff_min, eff_max, /*max_slice_nums=*/0, &applied_live);
         LOGi("MoE runtime: image token limits updated on worker (%d..%d, ok=%d, live_mctx=%d)",
              eff_min, eff_max, ok ? 1 : 0, applied_live ? 1 : 0);
         return ok;
@@ -118,8 +325,27 @@ bool MoeRuntime::setImageTokenLimits(int min_tokens, int max_tokens) {
     return true;
 }
 
+bool MoeRuntime::setImageMaxSliceNums(int max_slice_nums) {
+    const int eff_slice = (max_slice_nums >= 1 && max_slice_nums <= 9) ? max_slice_nums : -1;
+    impl->image_max_slice_nums = eff_slice;
+    impl->params.image_max_slice_nums = eff_slice;
+
+    if (impl->server && impl->worker.joinable() && !impl->llm_borrowed.load(std::memory_order_acquire)) {
+        bool applied_live = false;
+        const bool ok = impl->run_set_image_token_limits_sync(
+            impl->params.image_min_tokens, impl->params.image_max_tokens, eff_slice, &applied_live);
+        LOGi("MoE runtime: image_max_slice_nums updated on worker (%d, ok=%d, live_mctx=%d)",
+             eff_slice, ok ? 1 : 0, applied_live ? 1 : 0);
+        return ok;
+    }
+
+    LOGi("MoE runtime: image_max_slice_nums stored for next start (%d)", eff_slice);
+    return true;
+}
+
 std::string MoeRuntime::chatTemplate() const {
-    if (!impl || !impl->server || !impl->worker.joinable() || !impl->server->get_llama_context()) {
+    if (!impl || impl->llm_borrowed.load(std::memory_order_acquire) ||
+        !impl->server || !impl->worker.joinable() || !impl->server->get_llama_context()) {
         return {};
     }
     const auto meta = impl->server->get_meta();
@@ -155,7 +381,9 @@ void MoeRuntime::setSystemPrompt(const std::string & text) {
     // prefill and persist atomically.
     if (impl->is_sysprompt_kvsnap_enabled() && impl->kvsnap_store && impl->kvsnap_fresh_conversation &&
         impl->messages.size() == 1 && !text.empty() && !impl->vision_loaded &&
-        !impl->reader && impl->server && impl->worker.joinable() && !impl->failed()) {
+        !impl->llm_borrowed.load(std::memory_order_acquire) &&
+        !impl->reader && impl->server && impl->worker.joinable() && !impl->failed() &&
+        can_render_system_only(impl->server->get_meta())) {
         const bool enable_thinking = impl->thinking.load(std::memory_order_acquire);
         std::string sys_prefix;
         std::string key;
@@ -202,6 +430,9 @@ void MoeRuntime::addImage(const uint8_t * data, size_t size) {
 
 void MoeRuntime::submit(const std::string & text, int n_predict) {
     impl->check_worker();
+    if (impl->llm_borrowed.load(std::memory_order_acquire)) {
+        throw std::runtime_error("Resident LLM is currently leased to Omni");
+    }
     if (impl->reader) throw std::runtime_error("A completion is already active");
     // Clear prior turn's native diagnostics at submit() entry so any pre-slot
     // failure (vision reload, template error, early cancel) never leaks Turn N-1.
@@ -332,7 +563,8 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
             !impl->vision_loaded && impl->files.empty() &&
             impl->messages.size() == 2 &&
             impl->messages[0].role == "system" &&
-            !impl->messages[0].content.empty();
+            !impl->messages[0].content.empty() &&
+            can_render_system_only(meta);
         if (eligible) {
             std::string sys_prefix;
             std::string key;
@@ -435,7 +667,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
 
 std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_progress) {
     done = false;
-    if (!impl->reader) { done = true; return {}; }
+    if (impl->llm_borrowed.load(std::memory_order_acquire) || !impl->reader) { done = true; return {}; }
     impl->check_worker();
     while (auto result = impl->reader->next([this] { return impl->failed(); })) {
         if (result->is_error()) {
@@ -523,7 +755,7 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
 
 void MoeRuntime::cancel() {
     impl->cancel_requested.store(true, std::memory_order_release);
-    if (impl->server) {
+    if (impl->server && !impl->llm_borrowed.load(std::memory_order_acquire)) {
         impl->server->wakeup();
     }
     impl->finish();
@@ -550,6 +782,7 @@ void MoeRuntime::reset() {
     // HTP sessions, and MoE base windows hot. Skip when an external Local API
     // client owns a slot so in-app "New chat" never interferes with `:8080`.
     if (impl->server && impl->worker.joinable() && !impl->failed() &&
+        !impl->llm_borrowed.load(std::memory_order_acquire) &&
         impl->api_active_external_requests.load(std::memory_order_acquire) == 0) {
         int32_t configured_low_mb = 0;
         if (impl->chunk_paging_active) {
@@ -706,6 +939,10 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
                                             int32_t need_mb, int32_t cooldown_ms,
                                             int64_t requested_at_ms) {
     MoePressureOutcome out;
+    if (impl->llm_borrowed.load(std::memory_order_acquire)) {
+        out.busy = true;
+        return out;
+    }
     // Default-off fast path: strictly zero wakeup, zero llama_synchronize,
     // zero /proc/meminfo read when neither elastic mode nor paged KV is active.
     if ((!impl->elastic_active && !impl->kv_paged_active) || !impl->server) {
@@ -748,7 +985,10 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
 
 MoeWindowStats MoeRuntime::moeWindowStats() const {
     MoeWindowStats stats{};
-    if (impl->server) {
+    if (impl->llm_borrowed.load(std::memory_order_acquire)) {
+        stats = mobiinfer::populate_moe_window_stats(nullptr, {});
+        stats.has_context = (impl->server != nullptr);
+    } else if (impl->server) {
         if (llama_context * ctx = impl->server->get_llama_context()) {
             stats = mobiinfer::populate_moe_window_stats(ctx, llama_context_get_pressure_stats(ctx));
         } else {
@@ -756,6 +996,9 @@ MoeWindowStats MoeRuntime::moeWindowStats() const {
         }
     } else {
         stats = mobiinfer::populate_moe_window_stats(nullptr, {});
+    }
+    if (stats.has_context && impl->is_moe) {
+        stats.startup_budget_mb = impl->memory_budget_mb;
     }
     stats.active_draft_family = impl->active_draft_family;
     stats.mmproj_loaded = impl->vision_loaded.load(std::memory_order_acquire) ||

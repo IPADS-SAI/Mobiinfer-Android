@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/llama-moe-config.h"
 #include "src/llama-moe-layout.h"
 #if __has_include("common/ram_tier.h")
 #include "common/ram_tier.h"
@@ -39,6 +40,46 @@ inline int64_t moe_byte_product(int64_t a, int64_t b) {
     return a * b;
 }
 
+/// KV cache quantization format for target and draft attention/indexer layers.
+enum class MoeKvType : uint8_t {
+    DEFAULT = 0, // Resolve from legacy kv_q8_0 / draft_kv_q8_0 boolean (F16 or Q8_0)
+    F16     = 1, // 256 B / 128 elems (2.0 B/elem)
+    Q8_0    = 2, // 136 B / 128 elems (1.0625 B/elem, 4 * sizeof(block_q8_0))
+    TQ4_0   = 3, //  66 B / 128 elems (0.515625 B/elem, sizeof(block_tq4_0))
+    TQ3_0   = 4, //  50 B / 128 elems (0.390625 B/elem, sizeof(block_tq3_0))
+};
+
+/// Resolve an explicit MoeKvType, falling back to legacy F16/Q8_0 flag when DEFAULT.
+inline MoeKvType moe_resolve_kv_type(MoeKvType explicit_type, bool legacy_q8_0) {
+    if (explicit_type != MoeKvType::DEFAULT) {
+        return explicit_type;
+    }
+    return legacy_q8_0 ? MoeKvType::Q8_0 : MoeKvType::F16;
+}
+
+/// Exact storage bytes per 128 elements for a KV cache quantization type.
+inline int64_t moe_kv_bytes_per_128_elems(MoeKvType type) {
+    switch (type) {
+        case MoeKvType::TQ3_0: return 50LL;
+        case MoeKvType::TQ4_0: return 66LL;
+        case MoeKvType::Q8_0:  return 136LL;
+        case MoeKvType::F16:
+        case MoeKvType::DEFAULT:
+        default:               return 256LL;
+    }
+}
+
+/// Per-layer K+V bytes/token for target or draft attention (512-dim standard, 256-dim MiniCPM5).
+inline int64_t moe_kv_attn_layer_bpt(bool is_minicpm5, MoeKvType type_k, MoeKvType type_v) {
+    const int64_t chunks_per_dim = is_minicpm5 ? 2LL : 4LL;
+    return chunks_per_dim * (moe_kv_bytes_per_128_elems(type_k) + moe_kv_bytes_per_128_elems(type_v));
+}
+
+/// Per-layer Qwen4 QSA indexer side-cache bytes/token (one 128-element K head).
+inline int64_t moe_kv_qwen4_idx_layer_bpt(MoeKvType type_k) {
+    return moe_kv_bytes_per_128_elems(type_k);
+}
+
 // Physical probe of an on-disk MoE bundle + device RAM used by moe_plan_memory()
 // to derive the decode cache window, prefetch depth, ubatch/batch, and chunk-paging
 // geometry from one unified formula across all models (Qwen4, Qwen3.5, MiniCPM-4.7,
@@ -60,14 +101,20 @@ struct MoeMemoryProbe {
     int64_t mmproj_bytes = 0;            // Vision projector GGUF bytes (0 if none)
     int draft_n_max = 0;                 // Speculative draft length (0 if no draft)
     bool is_qwen4 = false;               // Qwen4 uses bounded RS ring + wider prefill ubatch on Q2_K
+    bool auto_minicpm_o55_prefill = false; // Packed MiniCPM-o 5.5 text profile with automatic geometry
+    int min_phase_reuse_group_layers = 0;  // Smallest group eligible for automatic two-bank overlap
     bool is_minicpm5 = false;            // MiniCPM5-15B-A2.5B: 28 full-attn layers (1 dense + 27 MoE), 2x128=256 KV dim, no GDN
     bool is_hybrid_gdn = true;           // True for 75% GDN + 25% full-attn hybrids (Qwen4/Qwen3.5/MiniCPM-4.7); false for all-attn (Qwen3-30B/MiniCPM5)
-    bool kv_q8_0 = false;                // True when target KV cache uses native Hexagon Q8_0 quantization
+    bool kv_q8_0 = false;                // True when target KV cache uses native Hexagon Q8_0 (or other quantized) KV
+    MoeKvType kv_type_k = MoeKvType::DEFAULT; // Optional explicit target K cache quant (DEFAULT -> kv_q8_0)
+    MoeKvType kv_type_v = MoeKvType::DEFAULT; // Optional explicit target V cache quant (DEFAULT -> kv_q8_0)
     bool kv_paged = false;               // True when on-demand paged KV cache allocation is active
     bool kv_streaming = false;           // True when upfront Flash KV streaming (3/10 FA layers resident) is active
     bool draft_swa = false;              // True when draft uses fixed-window SWA KV (e.g. Qwen4 DFlash2)
     int  draft_n_swa = 0;                // Effective draft SWA window in tokens (0 = non-SWA or legacy narrow SWA)
     bool draft_kv_q8_0 = false;          // True when draft KV cache uses native Hexagon Q8_0 quantization
+    MoeKvType draft_kv_type_k = MoeKvType::DEFAULT; // Optional explicit draft K cache quant (DEFAULT -> draft_kv_q8_0)
+    MoeKvType draft_kv_type_v = MoeKvType::DEFAULT; // Optional explicit draft V cache quant (DEFAULT -> draft_kv_q8_0)
     bool draft_zero_kv = false;          // True for zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) that allocate no draft KV cache
     bool eager_mmproj = false;           // True when mmproj is loaded upfront; false = deferred until image
     bool phase_reuse = true;             // Prefill bank overlaps decode pool when chunk_paging is off
@@ -162,6 +209,32 @@ inline constexpr int kLowRamSlimmingMinMb       = 3800;
 inline constexpr int kLowRamSlimmingMaxBudgetMb = 7500;
 inline constexpr int kLowRamElasticComputeCap   = 16;
 inline constexpr int kNonpaged16gSweetSpotMaxMb = 8400;
+
+// Coarse picker guard shared with VisionPrewarmPolicy. The actual load must
+// meet the projector-specific watermark for the chosen device on each attempt.
+inline constexpr int32_t kVisionPrewarmMinAvailMiB = 1024;
+
+inline int32_t moe_mmproj_low_watermark_mib(int32_t projector_mib, bool cpu_headroom) {
+    return cpu_headroom
+        ? std::max<int32_t>(2048, projector_mib * 2 + 1024)
+        : std::max<int32_t>(1856, projector_mib + 1408);
+}
+
+template<typename ReadAvailable, typename ReclaimGrowth>
+inline bool moe_can_prewarm_mmproj(int32_t low_mib, bool can_reclaim,
+                                   ReadAvailable read_available, ReclaimGrowth reclaim_growth) {
+    const int64_t available = read_available();
+    if (available >= low_mib) {
+        return true;
+    }
+    if (available < kVisionPrewarmMinAvailMiB || !can_reclaim) {
+        return false;
+    }
+    // A release may be partial, delayed or consumed by the picker. Only a
+    // fresh MemAvailable reading can admit a speculative load.
+    reclaim_growth(low_mib);
+    return read_available() >= low_mib;
+}
 
 // Without chunk paging, the dynamic expert window is backed at startup.
 // On < 14 GB devices (or unknown phys_ram_bytes == 0), target 2 GiB of system
@@ -327,39 +400,45 @@ inline KvPagedPolicy moe_resolve_kv_paged_policy(
 // Exact per-token KV cache bytes (target attention + Qwen4 QSA indexer + draft).
 // Hybrid GDN models (Qwen4, Qwen3.5, MiniCPM-4.7, Sage) have 75% GDN layers with
 // fixed recurrent state and only n_layers/4 (10) full-attention layers, so KV scales
-// at just 20 KiB/tok (F16) or 10.625 KiB/tok (Q8_0) for target attention.
+// at just 20 KiB/tok (F16), 10.625 KiB/tok (Q8_0), or 5.15625 KiB/tok (TQ4_0) for target attention.
+inline int64_t moe_kv_bytes_per_token(
+        const MoeMemoryProbe & probe,
+        MoeKvType target_k,
+        MoeKvType target_v,
+        MoeKvType draft_k = MoeKvType::F16,
+        MoeKvType draft_v = MoeKvType::F16) {
+    const int n_attn_layers = probe.attention_layers();
+    const int64_t attn_bpt_per_layer = moe_kv_attn_layer_bpt(probe.is_minicpm5, target_k, target_v);
+    int64_t bpt = (int64_t) n_attn_layers * attn_bpt_per_layer;
+    // Qwen4 hybrid indexer side-cache (llama_memory_hybrid_idx): 1 head per full-attn layer
+    // K-only; llama_memory_hybrid_idx sets both V dimensions to zero.
+    if (probe.is_qwen4) {
+        bpt += (int64_t) n_attn_layers * moe_kv_qwen4_idx_layer_bpt(target_k);
+    }
+    // Speculative draft (DFlash2/DSpark, up to 5 layers).
+    // Zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) allocate no draft KV cache.
+    if (probe.draft_n_max > 0 && !probe.draft_zero_kv) {
+        bpt += 5LL * moe_kv_attn_layer_bpt(probe.is_minicpm5, draft_k, draft_v);
+    }
+    return bpt;
+}
+
+inline int64_t moe_kv_bytes_per_token(const MoeMemoryProbe & probe) {
+    return moe_kv_bytes_per_token(
+        probe,
+        moe_resolve_kv_type(probe.kv_type_k, probe.kv_q8_0),
+        moe_resolve_kv_type(probe.kv_type_v, probe.kv_q8_0),
+        moe_resolve_kv_type(probe.draft_kv_type_k, probe.draft_kv_q8_0),
+        moe_resolve_kv_type(probe.draft_kv_type_v, probe.draft_kv_q8_0));
+}
+
 inline int64_t moe_kv_bytes_per_token(
         const MoeMemoryProbe & probe,
         bool target_q8_0,
         bool draft_q8_0 = false) {
-    const int n_attn_layers = probe.attention_layers();
-    // Qwen4/Qwen3.5/MiniCPM-4.7/Qwen3-30B use n_embd_k_gqa = n_embd_v_gqa = 512:
-    //   F16:  K+V = 2 * 512 * 2 B        = 2048 B/tok/layer
-    //   Q8_0: K+V = 2 * (512/32) * 34 B  = 1088 B/tok/layer
-    // MiniCPM5-15B-A2.5B uses 2 KV heads x 128 head_dim -> n_embd_k_gqa = n_embd_v_gqa = 256:
-    //   F16:  K+V = 2 * 256 * 2 B        = 1024 B/tok/layer
-    //   Q8_0: K+V = 2 * (256/32) * 34 B  =  544 B/tok/layer
-    const int64_t attn_bpt_per_layer = probe.is_minicpm5
-        ? (target_q8_0 ? 544LL : 1024LL)
-        : (target_q8_0 ? 1088LL : 2048LL);
-    int64_t bpt = (int64_t) n_attn_layers * attn_bpt_per_layer;
-    // Qwen4 hybrid indexer side-cache (llama_memory_hybrid_idx): 1 head per full-attn layer
-    // with idx_k (128) + idx_v (256) = 384 elems/layer -> 768 B (F16) or 408 B (Q8_0).
-    if (probe.is_qwen4) {
-        const int64_t idx_bpt_per_layer = target_q8_0 ? 408LL : 768LL;
-        bpt += (int64_t) n_attn_layers * idx_bpt_per_layer;
-    }
-    // Speculative draft (DFlash2/DSpark, up to 5 layers):
-    // MiniCPM5 DSpark uses 2x128=256 KV dim (5,120 B/tok F16; 2,720 B/tok Q8_0);
-    // others use 512 KV dim (10,240 B/tok F16; 5,440 B/tok Q8_0).
-    // Zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) allocate no draft KV cache.
-    if (probe.draft_n_max > 0 && !probe.draft_zero_kv) {
-        const int64_t draft_bpt_per_layer = probe.is_minicpm5
-            ? (draft_q8_0 ? 544LL : 1024LL)
-            : (draft_q8_0 ? 1088LL : 2048LL);
-        bpt += 5LL * draft_bpt_per_layer;
-    }
-    return bpt;
+    const MoeKvType tgt = target_q8_0 ? MoeKvType::Q8_0 : MoeKvType::F16;
+    const MoeKvType dft = draft_q8_0  ? MoeKvType::Q8_0 : MoeKvType::F16;
+    return moe_kv_bytes_per_token(probe, tgt, tgt, dft, dft);
 }
 
 struct MoeChunkGeometry {
@@ -393,6 +472,10 @@ struct MoeMemoryPlan {
     int64_t prefill_delta_bytes = 0;     // Peak temporary Prefill delta staging bytes (0 during Decode)
     bool kv_q8_0 = false;
     bool draft_kv_q8_0 = false;
+    MoeKvType kv_type_k = MoeKvType::F16;
+    MoeKvType kv_type_v = MoeKvType::F16;
+    MoeKvType draft_kv_type_k = MoeKvType::F16;
+    MoeKvType draft_kv_type_v = MoeKvType::F16;
     bool kv_streaming = false;
     bool phase_reuse = true;
     bool shared_pf_dec_pool = false;
@@ -400,6 +483,26 @@ struct MoeMemoryPlan {
     MoeChunkGeometry chunk{};
     int budget_chunks = 0;               // Physical cap for a nonuniform virtual window (0 = uniform)
 };
+
+// Report a validated, uniform static window using the low-VMEM planner's
+// fixed baseline. The model normalizes prefetch against the selected bank.
+// Saturate diagnostic byte counts so logging cannot reject an override.
+struct MoeWindowEstimate {
+    int prefetch;
+    int64_t pool_bytes;
+    int64_t estimated_bytes;
+    int64_t decode_estimated_bytes;
+};
+
+inline MoeWindowEstimate moe_low_vmem_window_estimate(
+        const MoeMemoryPlan & plan, int cache_slots, int requested_prefetch, int bank) {
+    const int prefetch = llama_moe::config::normalize_prefetch_depth(bank, requested_prefetch);
+    const int64_t width = int64_t(cache_slots) + prefetch;
+    constexpr int64_t limit = std::numeric_limits<int64_t>::max();
+    const int64_t pool = width > 0 && plan.slot_bytes > limit / width ? limit : width * plan.slot_bytes;
+    const int64_t total = pool > limit - plan.fixed_bytes ? limit : plan.fixed_bytes + pool;
+    return {prefetch, pool, total, total};
+}
 
 // Select a safe chunk_paging geometry (K, chunk_slots) that divides window_width,
 // satisfies MUL_MAT_ID_SLAB_NX fusion (K <= 4 preferred -> 2*K + 2 <= HTP_OP_MAX_INPUTS=10),
@@ -680,6 +783,12 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     plan.n_expert_used = n_expert_used;
     plan.n_active_layers = n_layers;
     plan.slot_bytes = slot_bytes;
+    plan.kv_q8_0 = probe.kv_q8_0;
+    plan.draft_kv_q8_0 = probe.draft_kv_q8_0;
+    plan.kv_type_k = moe_resolve_kv_type(probe.kv_type_k, probe.kv_q8_0);
+    plan.kv_type_v = moe_resolve_kv_type(probe.kv_type_v, probe.kv_q8_0);
+    plan.draft_kv_type_k = moe_resolve_kv_type(probe.draft_kv_type_k, probe.draft_kv_q8_0);
+    plan.draft_kv_type_v = moe_resolve_kv_type(probe.draft_kv_type_v, probe.draft_kv_q8_0);
 
     // Low-VMEM (Hexagon v73 and older): 32-bit HAP_mmap ceiling dominates, not host RAM.
     if (probe.low_vmem) {
@@ -700,7 +809,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         if (probe.draft_swa || probe.draft_n_swa > 0 || probe.draft_zero_kv) {
             kv_probe.draft_n_max = 0;
         }
-        plan.extra_ctx_bytes = moe_byte_product(extra_tokens, moe_kv_bytes_per_token(kv_probe, probe.kv_q8_0));
+        plan.extra_ctx_bytes = moe_byte_product(extra_tokens, moe_kv_bytes_per_token(kv_probe));
         plan.fixed_bytes = moe_byte_sum(4650000000LL, plan.extra_ctx_bytes);
         plan.pool_bytes = moe_byte_product(plan.total_slots, slot_bytes);
         plan.estimated_bytes = moe_byte_sum(plan.fixed_bytes, plan.pool_bytes);
@@ -808,20 +917,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const int64_t expert_bytes = has_layout
         ? probe.layout.delta_stride
         : std::max<int64_t>(1, layer0_bytes / n_expert);
-    // Under chunk_paging with wide prefill (ubatch > 256), LLAMA_ELASTIC_COMPUTE_UBATCH=256
-    // reserves only a 256-token (~308 MiB) permanent HTP compute buffer at idle/decode and
-    // temporarily borrows shrinkable growth chunks during >256-token prefill bursts,
-    // preserving a wide decode window (W~168-172 on 16 GB Qwen4 Q2_K) with zero decode regression.
-    // Under low_ram_slimming, shrink the decode compute buffer down to u16 (~20 MiB), reclaiming
-    // ~105-225 MiB of ION RAM during decode and converting it directly into extra W slots.
-    int elastic_compute_cap = 0;
-    if (probe.low_ram_slimming && probe.chunk_paging && ubatch > kLowRamElasticComputeCap) {
-        elastic_compute_cap = kLowRamElasticComputeCap;
-    } else if (probe.chunk_paging && ubatch > 256) {
-        elastic_compute_cap = 256;
-    }
-    const int resident_compute_ubatch = elastic_compute_cap > 0 ? elastic_compute_cap : ubatch;
-    const int64_t compute_bytes = (int64_t) resident_compute_ubatch * 1237320LL;
+    constexpr int64_t compute_bytes_per_row = 1237320LL;
     // Under low_ram_slimming on Qwen4 with speculative draft (n_max >= 2), single-slot
     // deferred-commit GDN keeps only 1 live FP32 S plane (~60 MiB) + conv (~18.6 MiB) +
     // replay tape (~4.3 MiB) + commit scratch (~4 MiB) = ~88 MiB instead of 230 MiB (RS=5).
@@ -831,7 +927,9 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             ? 104857600LL
             : ((int64_t) std::max(1, eff_draft) * 48234496LL))
         : (probe.is_minicpm5 ? 0LL : 173015040LL);
-    int64_t extra_ctx_bytes = 0;
+    int64_t extra_kv_bytes = 0;
+    int64_t extra_mask_bytes_per_row = 0;
+    int64_t mask_ubatch_cap = std::numeric_limits<int64_t>::max();
     if (probe.context_size > 4096) {
         // Compute exact target KV + draft KV bytes across Qwen4 and Qwen3.5/MoE:
         // - Target full-attention layers: n_layers/4 (10) on hybrid GDN, all layers otherwise.
@@ -839,10 +937,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         // - With llama-qwen4-kv-streamer active (>128K streaming KV offload), only 1 backend
         //   staging layer + 2 host staging slots = 3 of 10 Full-Attn layers remain resident
         //   (-70% net Full-Attn KV RAM: 3.19 GiB at 1M Q8_0 vs 10.63 GiB unstreamed).
-        // - Qwen4 indexer side-cache stays 100% resident across all full-attn layers for QSA
-        //   top-k scoring: K-only when paged (136 B Q8_0 / 256 B F16 per attn layer -> 1.33 GiB
-        //   at 1M, giving 4.52 GiB total streaming KV+idx at full 1M), legacy K+V upper bound
-        //   when non-paged (408 B Q8_0 / 768 B F16).
+        // - Qwen4's K-only indexer side-cache stays resident across all full-attention layers.
         // - Draft KV: SWA drafts (Qwen4 DFlash2, SWA=2048) stay F16 (~11 MiB constant)
         //   and are excluded when paged; non-SWA drafts (DSpark, 5 layers) use Q8_0 when
         //   probe.draft_kv_q8_0 is set (2,720 B/tok MiniCPM5 / 5,440 B/tok 512-dim vs
@@ -850,17 +945,18 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         //   auto-suspend past 32K, so their KV never grows beyond min(budgeted_ctx, 32768).
         const int n_attn_layers = probe.attention_layers();
         const int n_resident_attn_layers = streaming_kv ? std::min(3, n_attn_layers) : n_attn_layers;
-        const int64_t attn_bpt = probe.is_minicpm5
-            ? (probe.kv_q8_0 ? 544LL : 1024LL)
-            : (probe.kv_q8_0 ? 1088LL : 2048LL);
+        const int64_t attn_bpt = moe_kv_attn_layer_bpt(probe.is_minicpm5, plan.kv_type_k, plan.kv_type_v);
         int64_t target_only_bpt = (int64_t) n_resident_attn_layers * attn_bpt;
         if (probe.is_qwen4) {
-            const int64_t idx_bpt = probe.kv_paged
-                ? (probe.kv_q8_0 ? 136LL : 256LL)
-                : (probe.kv_q8_0 ? 408LL : 768LL);
+            const int64_t idx_bpt = moe_kv_qwen4_idx_layer_bpt(plan.kv_type_k);
             target_only_bpt += (int64_t) n_attn_layers * idx_bpt;
         }
-        const int64_t base_4k_f16_kv = 4096LL * moe_kv_bytes_per_token(probe, /*target_q8_0=*/false);
+        // The measured 4K fixed baseline was calibrated with the legacy
+        // F16 K+V indexer allowance. Preserve that baseline when charging
+        // the additional context so paged estimates don't move.
+        const int64_t legacy_idx_v_bpt = probe.is_qwen4 ? (int64_t) n_attn_layers * 512LL : 0LL;
+        const int64_t base_4k_f16_kv = 4096LL * (
+            moe_kv_bytes_per_token(probe, /*target_q8_0=*/false) + legacy_idx_v_bpt);
         // Under on-demand paged KV + elastic chunk_paging, cold start allocates only initial pages
         // and elastic expert chunks yield RAM dynamically as KV grows. Reserve a 32K working-set
         // ceiling up to 128K, 256K (~1.13 GiB) at 256K, and 384K + 96 MiB QSA LRU (~1.82 GiB) at
@@ -882,12 +978,10 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             const int64_t draft_ctx = is_draft_swa
                 ? std::min<int64_t>(budgeted_ctx, swa_cap)
                 : std::min<int64_t>(budgeted_ctx, 32768LL);
-            const int64_t draft_bpt = probe.is_minicpm5
-                ? (probe.draft_kv_q8_0 ? (5LL * 544LL) : (5LL * 1024LL))
-                : (probe.draft_kv_q8_0 ? (5LL * 1088LL) : (5LL * 2048LL));
+            const int64_t draft_bpt = 5LL * moe_kv_attn_layer_bpt(probe.is_minicpm5, plan.draft_kv_type_k, plan.draft_kv_type_v);
             target_kv += draft_ctx * draft_bpt;
         }
-        int64_t extra_kv_bytes = std::max<int64_t>(0, target_kv - base_4k_f16_kv);
+        extra_kv_bytes = std::max<int64_t>(0, target_kv - base_4k_f16_kv);
         if (streaming_kv && probe.kv_paged && probe.chunk_paging) {
             // Account for auto-enabled 96 MiB QSA Hot-Block RAM LRU cache in streaming mode.
             extra_kv_bytes += 96LL * kMiB;
@@ -896,20 +990,17 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         // live inside the sched compute buffer. With adaptive ubatch capping (n_kv * u <= 16M
         // for QSA; u <= 256 above 64K for non-QSA) and token-sliced QSA top-k at >128K
         // (<= 256 MiB total scratch ceiling), peak mask/working set stays bounded up to 1M.
-        const int64_t extra_tokens = std::max<int64_t>(0, budgeted_ctx - 4096LL);
-        const int64_t mask_bytes_per_tok_row = probe.is_qwen4 ? 12LL : 2LL;
-        int64_t eff_mask_ubatch = resident_compute_ubatch;
+        extra_mask_bytes_per_row = std::max<int64_t>(0, budgeted_ctx - 4096LL) * (probe.is_qwen4 ? 12LL : 2LL);
         if (probe.is_qwen4 && probe.kv_paged && budgeted_ctx > 16384LL) {
-            eff_mask_ubatch = std::min<int64_t>(eff_mask_ubatch, std::max<int64_t>(128LL, (16LL * 1024LL * 1024LL) / budgeted_ctx));
+            mask_ubatch_cap = std::max<int64_t>(128LL, (16LL * 1024LL * 1024LL) / budgeted_ctx);
         } else if (!probe.is_qwen4 && probe.kv_paged && budgeted_ctx > 65536LL) {
-            eff_mask_ubatch = std::min<int64_t>(eff_mask_ubatch, 256LL);
+            mask_ubatch_cap = 256;
         }
-        int64_t extra_mask_bytes = extra_tokens * eff_mask_ubatch * mask_bytes_per_tok_row;
-        if (probe.is_qwen4 && streaming_kv) {
-            extra_mask_bytes = std::min<int64_t>(extra_mask_bytes, 256LL * kMiB);
-        }
-        extra_ctx_bytes = extra_kv_bytes + extra_mask_bytes;
     }
+    const auto extra_mask_bytes = [&](int rows) {
+        const int64_t bytes = extra_mask_bytes_per_row * std::min<int64_t>(rows, mask_ubatch_cap);
+        return probe.is_qwen4 && streaming_kv ? std::min<int64_t>(bytes, 256LL * kMiB) : bytes;
+    };
     int64_t base_kv_rt_bytes = 440401920LL; // Legacy 420 MiB baseline
     if (probe.low_ram_slimming) {
         // Conservative credit for 100%-lossless systems slimming:
@@ -926,14 +1017,13 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             base_kv_rt_bytes -= 99614720LL; // 95 MiB
         }
     }
-    const int64_t kv_rt_bytes = base_kv_rt_bytes + extra_ctx_bytes;
     const int64_t mm_bytes = probe.eager_mmproj ? std::max<int64_t>(0, probe.mmproj_bytes) : 0;
-    const int64_t non_bank_fixed = dense_bytes
+    const int64_t fixed_before_compute = dense_bytes
         + std::max<int64_t>(0, probe.draft_bytes)
         + mm_bytes
-        + compute_bytes
         + rs_bytes
-        + kv_rt_bytes;
+        + base_kv_rt_bytes
+        + extra_kv_bytes;
 
     // Derive total window slots directly from remaining budget / exact slot_bytes.
     // Match LlamaEngine.kt's decimal MB convention (1 MB = 1,000,000 B).
@@ -952,8 +1042,16 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     int64_t prefill_delta_bytes = 0;
 
     auto solve_window = [&](int64_t cur_fixed, int & out_total_w, int & out_prefetch, MoeChunkGeometry & out_chunk) {
-        const int64_t avail_bytes = budget_bytes - cur_fixed;
-        const int raw_w = int(std::clamp<int64_t>(avail_bytes / slot_bytes, min_slots, n_expert));
+        const int64_t avail_bytes = std::max<int64_t>(0, budget_bytes - cur_fixed);
+        const int raw_w = int(std::min<int64_t>(avail_bytes / slot_bytes, n_expert));
+        if (raw_w < min_slots) {
+            // Let the caller distinguish an infeasible window from a valid
+            // minimum-width result. The final estimate still charges the floor.
+            out_total_w = 0;
+            out_prefetch = 0;
+            out_chunk = {};
+            return;
+        }
         int pf = (raw_w >= n_expert) ? 0 : moe_prefetch_for_window(raw_w);
         if (pf > raw_w - min_slots) {
             pf = 0;
@@ -983,6 +1081,45 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         out_chunk = cg;
     };
 
+    const bool auto_o55_prefill = probe.auto_minicpm_o55_prefill && !probe.is_qwen4 && !probe.eager_mmproj &&
+        !probe.low_ram_slimming && probe.requested_ubatch == 0 && bank >= n_expert;
+    if (auto_o55_prefill) {
+        ubatch = 128;
+        // Keep the window at the existing decode prefetch threshold (W >= 64), and
+        // preserve two-bank phase reuse where the runtime can overlap both banks.
+        const int min_window = std::min(64, n_expert);
+        for (const int candidate : {512, 256}) {
+            const int64_t compute = moe_byte_sum(
+                moe_byte_product(candidate, compute_bytes_per_row), extra_mask_bytes(candidate));
+            const int64_t peak_fixed = moe_byte_sum(moe_byte_sum(fixed_before_compute, compute), bank_bytes);
+            int candidate_window = 0;
+            int candidate_prefetch = 0;
+            MoeChunkGeometry candidate_chunk{};
+            solve_window(peak_fixed, candidate_window, candidate_prefetch, candidate_chunk);
+            if (candidate_window < min_window ||
+                (probe.chunk_paging && candidate_chunk.k == 0) ||
+                (probe.phase_reuse && (int64_t) probe.min_phase_reuse_group_layers * candidate_window < 2LL * bank)) {
+                continue;
+            }
+            ubatch = candidate;
+            break;
+        }
+    }
+
+    // Elastic compute can borrow chunks during prefill on other profiles.
+    // For this profile, reserve the full promoted compute size in the window budget.
+    int elastic_compute_cap = 0;
+    if (probe.low_ram_slimming && probe.chunk_paging && ubatch > kLowRamElasticComputeCap) {
+        elastic_compute_cap = kLowRamElasticComputeCap;
+    } else if (probe.chunk_paging && ubatch > 256 && !auto_o55_prefill) {
+        elastic_compute_cap = 256;
+    }
+    const int resident_compute_ubatch = elastic_compute_cap > 0 ? elastic_compute_cap : ubatch;
+    const int64_t resident_mask_bytes = extra_mask_bytes(resident_compute_ubatch);
+    const int64_t extra_ctx_bytes = extra_kv_bytes + resident_mask_bytes;
+    const int64_t non_bank_fixed = fixed_before_compute +
+        resident_compute_ubatch * compute_bytes_per_row + resident_mask_bytes;
+
     int total_w = min_slots;
     int prefetch = 0;
     MoeChunkGeometry chunk{};
@@ -1000,7 +1137,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         bool converged = false;
         for (int it = 0; it < 16; ++it) {
             solve_window(moe_byte_sum(non_bank_fixed, cur_bank), total_w, prefetch, chunk);
-            if (chunk.k == 0) {
+            if (total_w == 0 || chunk.k == 0) {
                 use_shared_pf_pool = false;
                 break;
             }
@@ -1024,10 +1161,6 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
                 converged = true;
                 break;
             }
-            if (total_w <= min_slots && next_bank == cur_bank) {
-                converged = true;
-                break;
-            }
             cur_bank = std::max(cur_bank, next_bank);
         }
         if (use_shared_pf_pool && converged) {
@@ -1044,6 +1177,9 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     }
 
     const int64_t fixed_bytes = moe_byte_sum(non_bank_fixed, bank_bytes);
+    // Retain the mandatory expert floor for callers that report or reject an
+    // infeasible budget. The estimate exposes its actual cost.
+    total_w = std::max(min_slots, total_w);
 
     plan.bank = bank;
     plan.bank_bytes = bank_bytes;
@@ -1054,8 +1190,6 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     plan.total_slots = total_w;
     plan.cache_slots = total_w - prefetch;
     plan.verify_rows = verify_rows;
-    plan.kv_q8_0 = probe.kv_q8_0;
-    plan.draft_kv_q8_0 = probe.draft_kv_q8_0;
     plan.kv_streaming = streaming_kv;
     plan.phase_reuse = probe.phase_reuse;
     plan.shared_pf_dec_pool = use_shared_pf_pool;

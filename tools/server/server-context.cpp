@@ -28,6 +28,8 @@
 #include <windows.h>
 #endif
 
+int32_t server_kv_snapshot_stable_prefix(const llama_vocab * vocab, const server_tokens & input);
+
 void server_context_impl::handle_sleeping_state(bool new_state) {
     GGML_ASSERT(sleeping != new_state);
     if (new_state) {
@@ -549,6 +551,14 @@ void server_context_impl::update_slots() {
             // this slot still has a prompt to be processed
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                 const auto & input_tokens = slot.task->tokens;
+                int32_t n_stable_prefix = 0;
+                if (slot.kv_snapshot_prefix_pending ||
+                    (slot.state == SLOT_STATE_STARTED && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                     n_swa == 0 && is_kv_snapshot_active())) {
+                    n_stable_prefix = server_kv_snapshot_stable_prefix(vocab, input_tokens);
+                }
+                int32_t n_snapshot_prefix = n_stable_prefix > 0 && slot.prompt.n_tokens() <= n_stable_prefix
+                    ? n_stable_prefix : slot.task->params.n_before_user;
 
                 // used to determine the number of tokens added to the batch for the current slot
                 const auto n_tokens_prev = batch.n_tokens;
@@ -905,29 +915,33 @@ void server_context_impl::update_slots() {
 
                     slot.prompt.tokens.keep_first(n_past);
 
-                    // Arm a one-shot [system + tools] prefix disk snapshot at n_before_user
-                    // so subsequent independent coding-agent sessions reuse the shared prefix.
+                    n_snapshot_prefix = n_stable_prefix > 0 && n_past <= n_stable_prefix
+                        ? n_stable_prefix : slot.task->params.n_before_user;
+                    const bool stable_snapshot = n_stable_prefix > 0 && n_snapshot_prefix == n_stable_prefix;
+
+                    // Arm a disk snapshot at the stable prefix or the legacy conversation boundary.
                     slot.kv_snapshot_prefix_pending = false;
                     uint32_t snap_min_tokens = k_llama_kv_snapshot_default_min_tokens;
                     if (auto snap_store = acquire_active_kv_snapshot_store(&snap_min_tokens);
                         snap_store && n_swa == 0 &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
                         !input_tokens.has_media() && !slot.prompt.tokens.has_media() &&
-                        slot.task->params.n_before_user >= (int32_t) snap_min_tokens &&
-                        slot.task->params.n_before_user < slot.task->n_tokens() &&
-                        n_past <= slot.task->params.n_before_user) {
+                        n_snapshot_prefix > 0 &&
+                        (stable_snapshot || (uint32_t) n_snapshot_prefix >= snap_min_tokens) &&
+                        n_snapshot_prefix < slot.task->n_tokens() &&
+                        n_past <= n_snapshot_prefix) {
                         const llama_tokens raw_in = input_tokens.get_text_tokens();
-                        if (raw_in.size() == input_tokens.size() &&
-                            (int32_t) raw_in.size() > slot.task->params.n_before_user) {
+                        if (raw_in.size() == input_tokens.size()) {
                             const auto spec = build_kv_snapshot_spec();
-                            const bool require_dft = draft_requires_kv_snapshot((size_t) slot.task->params.n_before_user);
+                            const bool require_dft = draft_requires_kv_snapshot((size_t) n_snapshot_prefix);
                             const auto dft_spec = require_dft ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
                             const std::string pkey = llama_kv_snapshot_store::compute_key(
-                                spec, raw_in.data(), (size_t) slot.task->params.n_before_user);
+                                spec, raw_in.data(), (size_t) n_snapshot_prefix);
                             slot.kv_snapshot_prefix_pending =
                                 !snap_store->has_snapshot(pkey, spec, require_dft ? &dft_spec : nullptr, require_dft) &&
-                                !has_recent_kv_snapshot_prefix(*snap_store, spec, require_dft ? &dft_spec : nullptr,
-                                                              raw_in, (size_t) slot.task->params.n_before_user, snap_min_tokens);
+                                (stable_snapshot ||
+                                 !has_recent_kv_snapshot_prefix(*snap_store, spec, require_dft ? &dft_spec : nullptr,
+                                                               raw_in, (size_t) n_snapshot_prefix, snap_min_tokens));
                         }
                     }
 
@@ -1158,11 +1172,10 @@ void server_context_impl::update_slots() {
 
                     slot.n_prompt_tokens_processed++;
 
-                    // stop the prompt batch exactly before the latest user input, so a checkpoint
-                    // or reusable [system + tools] disk snapshot can be created after previous messages
-                    if (((do_checkpoint && slot.task->params.cache_prompt) || slot.kv_snapshot_prefix_pending) &&
-                        n_before_user_known &&
-                        slot.prompt.n_tokens() == n_before_user) {
+                    // Stop at the checkpoint or disk snapshot boundary.
+                    if ((do_checkpoint && slot.task->params.cache_prompt && n_before_user_known &&
+                         slot.prompt.n_tokens() == n_before_user) ||
+                        (slot.kv_snapshot_prefix_pending && slot.prompt.n_tokens() == n_snapshot_prefix)) {
                         break;
                     }
 
@@ -1294,11 +1307,11 @@ void server_context_impl::update_slots() {
                     create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                 }
 
-                // save reusable [system + tools] prefix disk snapshot right at n_before_user
+                // The prefix has been decoded when it sits exactly at the batch start.
                 if (slot.kv_snapshot_prefix_pending && !has_mtmd &&
-                    n_before_user_known && n_tokens_start == n_before_user &&
-                    pos_min >= 0 && pos_max + 1 == n_before_user) {
-                    try_save_kv_snapshot_prefix(slot, n_before_user);
+                    n_tokens_start == n_snapshot_prefix &&
+                    pos_min >= 0 && pos_max + 1 == n_snapshot_prefix) {
+                    try_save_kv_snapshot_prefix(slot, n_snapshot_prefix);
                 }
             }
 
@@ -2044,7 +2057,9 @@ void server_context_impl::update_slots() {
                         acc_n_seq[k]       = 1;
                         acc_seq_storage[k] = slot.id;
                         acc_seq_ptrs[k]    = &acc_seq_storage[k];
-                        acc_logits[k]      = 0;
+                        // Every verified tree node ran with logits = 1 in update_batch(),
+                        // so target embeddings exist for every accepted node (matches chain_verify).
+                        acc_logits[k]      = 1;
                     }
                     llama_batch batch_acc = {
                         /* .n_tokens = */ path_len,

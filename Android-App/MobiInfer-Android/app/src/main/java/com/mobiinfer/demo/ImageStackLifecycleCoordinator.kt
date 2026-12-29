@@ -90,8 +90,8 @@ internal class ImageStackLifecycleCoordinator(
             model = model,
             width = LlamaEngine.getImageGenWidth(ctx),
             height = LlamaEngine.getImageGenHeight(ctx),
-            steps = LlamaEngine.getImageGenSteps(ctx),
-            cfg = LlamaEngine.getImageGenCfg(ctx),
+            steps = LlamaEngine.getImageGenSteps(ctx, model),
+            cfg = LlamaEngine.getImageGenCfg(ctx, model),
             negativePrompt = LlamaEngine.getImageNegativePrompt(ctx),
             seed = LlamaEngine.getImageGenSeed(ctx),
         )
@@ -100,9 +100,9 @@ internal class ImageStackLifecycleCoordinator(
     /** Image checkpoint the tool uses: the selected one if image, else the default Q4 model. */
     fun imageModelForTool(): ModelInfo {
         val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
-        if (selected.isImage) return selected
+        if (selected.isImage && !selected.isH3Video) return selected
         return ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
-            ?: ModelInfo.AVAILABLE_MODELS.first { it.isImage }
+            ?: ModelInfo.AVAILABLE_MODELS.first { it.isImage && !it.isH3Video }
     }
 
     /**
@@ -163,6 +163,14 @@ internal class ImageStackLifecycleCoordinator(
         }
     }
 
+    /** An existing picture must never trigger a partial checkpoint load or a download. */
+    internal fun hasRedrawWeights(model: ModelInfo): Boolean {
+        val ctx = activity.applicationContext
+        val file = File(LlamaEngine.modelPath(ctx, model))
+        return ModelStorage.isCompleteExtraFile(file, model.ggufBytes) &&
+            model.extraFiles.all { ModelStorage.hasExtraFile(ctx, it, model.extraFileBytes[it]) }
+    }
+
     sealed class PreparedExecutionResult<out T> {
         data class Executed<T>(val value: T) : PreparedExecutionResult<T>()
         object PreparationFailed : PreparedExecutionResult<Nothing>()
@@ -183,14 +191,24 @@ internal class ImageStackLifecycleCoordinator(
         height: Int,
         statusMessageId: Long,
         loadToken: Long,
+        isReseed: Boolean = false,
         isCurrent: () -> Boolean,
         block: suspend (ImageEngine) -> T,
     ): PreparedExecutionResult<T> {
         if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
         lastImagePreparationError = null
         val ctx = activity.applicationContext
+        if (RuntimeCapabilities.awaitImagePolicy(ctx) == null) {
+            lastImagePreparationError = activity.getString(R.string.imagegen_backend_unavailable)
+            return PreparedExecutionResult.PreparationFailed
+        }
+        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
 
-        if (!LlamaEngine.modelsExist(ctx, imageModel)) {
+        if (!LlamaEngine.modelsExist(ctx, imageModel) || (isReseed && !hasRedrawWeights(imageModel))) {
+            if (isReseed) {
+                lastImagePreparationError = activity.getString(R.string.local_api_model_missing)
+                return PreparedExecutionResult.PreparationFailed
+            }
             updateAiStatus(
                 statusMessageId,
                 activity.getString(R.string.tool_download_image_model, imageModel.displayName),
@@ -230,6 +248,11 @@ internal class ImageStackLifecycleCoordinator(
             // If an in-app chat turn was just cancelled via onCancelActiveGeneration(),
             // wait briefly for its coroutine to release the LLM lease before proceeding.
             if (DualStackArbitrator.isLlmActive || liveLlama.isActivelyBusyForImageArbitration()) {
+                // An unrelated turn may have started while the image engine initialized.
+                if (isReseed) {
+                    lastImagePreparationError = activity.getString(R.string.image_llm_busy_conflict)
+                    return PreparedExecutionResult.PreparationFailed
+                }
                 liveLlama.cancelGeneration()
                 val drained = DualStackArbitrator.awaitLlmIdle(
                     timeoutMs = CHAT_DRAIN_TIMEOUT_MS,
@@ -242,6 +265,10 @@ internal class ImageStackLifecycleCoordinator(
                 }
             }
         } else if (DualStackArbitrator.isLlmActive) {
+            if (isReseed) {
+                lastImagePreparationError = activity.getString(R.string.image_llm_busy_conflict)
+                return PreparedExecutionResult.PreparationFailed
+            }
             // An asynchronous idle image teardown transition (EVICTING_IMAGE_FOR_LLM)
             // may still be completing even when no LLM instance exists; wait briefly
             // rather than immediately surfacing a misleading chat-busy error.
@@ -539,7 +566,8 @@ internal class ImageStackLifecycleCoordinator(
             while (seed == used && guard++ < 8) {
                 seed = nextCandidate()
             }
-            return seed
+            // The clock can return the same value throughout the retry loop.
+            return if (seed == used) (seed + 1L) and 0x7fffffffL else seed
         }
     }
 }

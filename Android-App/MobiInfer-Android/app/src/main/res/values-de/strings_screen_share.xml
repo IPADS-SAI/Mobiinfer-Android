@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_screen_share_channel">Bildschirmfreigabe</string>
+    <string name="omni_screen_share_active">Bildschirmfreigabe ist aktiv</string>
+    <string name="omni_screen_share_start">Bildschirm teilen</string>
+    <string name="omni_screen_share_stop">Bildschirmfreigabe beenden</string>
+</resources>

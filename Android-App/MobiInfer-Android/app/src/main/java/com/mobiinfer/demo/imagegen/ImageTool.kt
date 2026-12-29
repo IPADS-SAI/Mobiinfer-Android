@@ -51,6 +51,15 @@ object ImageTool {
     }.trimEnd()
 
     /**
+     * Concise, format-agnostic behavioral guidance used when the active chat
+     * template already renders structured tool definitions (`templateKnowsTools == true`,
+     * e.g. Qwen4 / Qwen3.5 / MiniCPM5 native XML tool templates + GBNF).
+     * Avoids conflicting `<tool_call>{JSON}` or hardcoded resolution/steps/CFG lines.
+     */
+    fun nativeToolPromptHint(): String =
+        "Call $NAME with a detailed English visual prompt only when the user asks to create or draw an image; otherwise reply normally."
+
+    /**
      * Finds the first tool call in [text]. Returns null when there is none, so
      * callers can keep streaming.
      */

@@ -600,6 +600,18 @@ void server_context_impl::process_single_task(server_task && task) {
                     break;
                 }
 
+                // Publishing a projector clears every text slot and the RAM
+                // prompt cache. Only an actual media request may discard them.
+                if (task.prewarm_mmproj && ((prompt_cache && !prompt_cache->states.empty()) ||
+                        std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+                            return !slot.prompt.tokens.empty() || !slot.prompt.checkpoints.empty();
+                        }))) {
+                    res->prewarm_skip_reason = "cached_prompt";
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                    break;
+                }
+
                 mtmd_context * new_mctx = nullptr;
                 bool actual_use_gpu = deferred_mmproj.use_gpu;
                 bool allow_img = false;
@@ -607,17 +619,29 @@ void server_context_impl::process_single_task(server_task && task) {
                 bool loaded_ok = false;
                 std::string load_err;
 
+                auto prepare_load = [&](bool is_cpu_fallback) {
+                    if (task.prewarm_mmproj) {
+                        const bool use_cpu = is_cpu_fallback || !actual_use_gpu;
+                        if (deferred_mmproj.can_prewarm && !deferred_mmproj.can_prewarm(ctx_tgt, use_cpu)) {
+                            res->prewarm_skip_reason = "insufficient_headroom";
+                            return false;
+                        }
+                    } else if (deferred_mmproj.before_load) {
+                        deferred_mmproj.before_load(ctx_tgt, is_cpu_fallback);
+                    }
+                    return true;
+                };
+
                 try {
                     if (deferred_mmproj.custom_loader) {
-                        if (deferred_mmproj.before_load) {
-                            deferred_mmproj.before_load(ctx_tgt, /*is_cpu_fallback=*/false);
+                        if (prepare_load(/*is_cpu_fallback=*/false)) {
+                            const auto custom_res = deferred_mmproj.custom_loader(
+                                    ctx_tgt, deferred_mmproj.path, actual_use_gpu);
+                            loaded_ok = custom_res.ok;
+                            allow_img = custom_res.allow_image;
+                            allow_aud = custom_res.allow_audio;
+                            load_err  = custom_res.error;
                         }
-                        const auto custom_res = deferred_mmproj.custom_loader(
-                                ctx_tgt, deferred_mmproj.path, actual_use_gpu);
-                        loaded_ok = custom_res.ok;
-                        allow_img = custom_res.allow_image;
-                        allow_aud = custom_res.allow_audio;
-                        load_err  = custom_res.error;
                     } else {
                         if (deferred_mmproj.path.empty()) {
                             load_err = "deferred mmproj path is empty";
@@ -632,37 +656,37 @@ void server_context_impl::process_single_task(server_task && task) {
                                 mparams.print_timings    = false;
                                 mparams.n_threads        = params_base.cpuparams.n_threads;
                                 mparams.flash_attn_type  = params_base.flash_attn_type;
-                                mparams.warmup           = deferred_mmproj.warmup || task.prewarm_mmproj;
+                                mparams.warmup           = deferred_mmproj.warmup;
                                 mparams.image_min_tokens = deferred_mmproj.image_min_tokens > 0
                                     ? deferred_mmproj.image_min_tokens
                                     : params_base.image_min_tokens;
                                 mparams.image_max_tokens = deferred_mmproj.image_max_tokens > 0
                                     ? deferred_mmproj.image_max_tokens
                                     : params_base.image_max_tokens;
+                                mparams.image_max_slice_nums = deferred_mmproj.image_max_slice_nums != 0
+                                    ? deferred_mmproj.image_max_slice_nums
+                                    : params_base.image_max_slice_nums;
                                 mparams.media_marker     = get_media_marker();
 
                                 const auto retry_until = (mparams.use_gpu && deferred_mmproj.retry_timeout_ms > 0)
                                     ? std::chrono::steady_clock::now() + std::chrono::milliseconds(deferred_mmproj.retry_timeout_ms)
                                     : std::chrono::steady_clock::time_point{};
 
-                                if (deferred_mmproj.before_load) {
-                                    deferred_mmproj.before_load(ctx_tgt, /*is_cpu_fallback=*/false);
-                                }
-                                new_mctx = mtmd_init_from_file(deferred_mmproj.path.c_str(), model_tgt, mparams);
-                                if (new_mctx == nullptr && mparams.use_gpu && std::chrono::steady_clock::now() < retry_until) {
-                                    SRV_WRN("%s\n", "lazy mmproj: retrying multimodal projector on CPU with the loaded text and draft models");
-                                    if (deferred_mmproj.before_load) {
-                                        deferred_mmproj.before_load(ctx_tgt, /*is_cpu_fallback=*/true);
-                                    }
-                                    mparams.use_gpu = false;
+                                if (prepare_load(/*is_cpu_fallback=*/false)) {
                                     new_mctx = mtmd_init_from_file(deferred_mmproj.path.c_str(), model_tgt, mparams);
+                                    if (!new_mctx && mparams.use_gpu && std::chrono::steady_clock::now() < retry_until &&
+                                            prepare_load(/*is_cpu_fallback=*/true)) {
+                                        SRV_WRN("%s\n", "lazy mmproj: retrying multimodal projector on CPU with the loaded text and draft models");
+                                        mparams.use_gpu = false;
+                                        new_mctx = mtmd_init_from_file(deferred_mmproj.path.c_str(), model_tgt, mparams);
+                                    }
                                 }
                                 if (new_mctx != nullptr) {
                                     loaded_ok      = true;
                                     actual_use_gpu = mparams.use_gpu;
                                     allow_img      = mtmd_support_vision(new_mctx);
                                     allow_aud      = mtmd_support_audio(new_mctx);
-                                } else {
+                                } else if (res->prewarm_skip_reason.empty()) {
                                     load_err = "failed to load multimodal projector: " + deferred_mmproj.path;
                                 }
                             }
@@ -682,6 +706,12 @@ void server_context_impl::process_single_task(server_task && task) {
                     }
                     loaded_ok = false;
                     load_err  = "failed to load multimodal projector: unknown error";
+                }
+
+                if (!res->prewarm_skip_reason.empty()) {
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                    break;
                 }
 
                 if (!loaded_ok) {
@@ -773,22 +803,32 @@ void server_context_impl::process_single_task(server_task && task) {
 
                 const int next_min = task.image_token_limits.min_tokens;
                 const int next_max = task.image_token_limits.max_tokens;
+                const int next_slice = task.image_token_limits.max_slice_nums;
                 params_base.image_min_tokens = next_min;
                 params_base.image_max_tokens = next_max;
+                if (next_slice != 0) {
+                    params_base.image_max_slice_nums = next_slice;
+                }
                 if (deferred_mmproj_configured.load(std::memory_order_acquire)) {
                     deferred_mmproj.image_min_tokens = next_min;
                     deferred_mmproj.image_max_tokens = next_max;
+                    if (next_slice != 0) {
+                        deferred_mmproj.image_max_slice_nums = next_slice;
+                    }
                 }
                 bool applied_live = false;
                 if (mctx != nullptr) {
                     mtmd_set_image_token_limits(mctx, next_min, next_max);
+                    if (next_slice != 0) {
+                        mtmd_set_image_max_slice_nums(mctx, next_slice);
+                    }
                     if (prompt_cache) {
                         prompt_cache->states.clear();
                     }
                     applied_live = true;
                 }
-                SRV_INF("updated image token limits: min=%d max=%d (live_mctx=%d)\n",
-                        next_min, next_max, applied_live ? 1 : 0);
+                SRV_INF("updated image token limits: min=%d max=%d slice=%d (live_mctx=%d)\n",
+                        next_min, next_max, params_base.image_max_slice_nums, applied_live ? 1 : 0);
 
                 auto res = std::make_unique<server_task_result_set_image_token_limits>();
                 res->id           = task.id;

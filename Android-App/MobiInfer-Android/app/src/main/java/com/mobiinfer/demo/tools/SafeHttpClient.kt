@@ -10,16 +10,28 @@ import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URISyntaxException
 import java.net.URL
+import java.net.UnknownHostException
 import java.nio.charset.Charset
 import java.nio.charset.IllegalCharsetNameException
 import java.nio.charset.UnsupportedCharsetException
 import java.util.Locale
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPInputStream
 import java.util.zip.InflaterInputStream
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocketFactory
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
 
 /**
  * Zero-dependency outbound HTTP/HTTPS client hardened against SSRF, TOCTOU DNS
@@ -79,7 +91,15 @@ class SafeHttpClient(
                 !System.getProperty("http.proxyHost").isNullOrBlank()
 
         private const val READ_BUFFER_BYTES: Int = 8_192
+        private const val HTML_CHARSET_SNIFF_BYTES: Int = 2_048
         private const val NANOS_PER_MS: Long = 1_000_000L
+
+        private val DNS_THREAD_SEQ = AtomicInteger(0)
+        private val DNS_LOOKUP_EXECUTOR = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "mobi-safe-dns-${DNS_THREAD_SEQ.incrementAndGet()}").apply {
+                isDaemon = true
+            }
+        }
 
         val DEFAULT_ALLOWED_CONTENT_TYPES: Set<String> = setOf(
             "text/plain",
@@ -305,12 +325,59 @@ class SafeHttpClient(
 
     private data class ParsedContentType(
         val mediaType: String,
-        val charset: Charset,
+        val explicitCharset: Charset?,
     )
 
     private class WireLimitExceededException(message: String) : IOException(message)
     private class DecompressedLimitExceededException(message: String) : IOException(message)
     private class BudgetExceededException(message: String) : IOException(message)
+    private class DnsLookupTimedOutException(message: String) : UnknownHostException(message)
+    private class DnsLookupInterruptedException(message: String) : UnknownHostException(message)
+
+    /**
+     * Coroutine-cancellable GET wrapper that interrupts blocked DNS or socket
+     * operations immediately when the caller's [kotlin.coroutines.CoroutineContext]
+     * is cancelled.
+     */
+    suspend fun getSuspend(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        config: Config = defaultConfig,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Result = requestSuspend(
+        url = url,
+        method = "GET",
+        headers = headers,
+        requestBody = null,
+        config = config,
+        dispatcher = dispatcher,
+    )
+
+    /**
+     * Coroutine-cancellable HTTP/HTTPS request wrapper that interrupts blocked
+     * DNS resolution or socket operations immediately on coroutine cancellation.
+     */
+    suspend fun requestSuspend(
+        url: String,
+        method: String = "GET",
+        headers: Map<String, String> = emptyMap(),
+        requestBody: ByteArray? = null,
+        config: Config = defaultConfig,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Result {
+        currentCoroutineContext().ensureActive()
+        val result = runInterruptible(dispatcher) {
+            request(
+                url = url,
+                method = method,
+                headers = headers,
+                requestBody = requestBody,
+                config = config,
+            )
+        }
+        currentCoroutineContext().ensureActive()
+        return result
+    }
 
     /**
      * Performs a hardened HTTP/HTTPS GET request.
@@ -358,6 +425,14 @@ class SafeHttpClient(
             }
         }
 
+        val deadlineNanos = clockNanos() + config.totalBudgetMs * NANOS_PER_MS
+        if (remainingBudgetMs(deadlineNanos) <= 0L) {
+            return Result.Failure(
+                code = ErrorCode.TIMEOUT,
+                message = "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded",
+            )
+        }
+
         if (config.useSystemProxyIfTrusted && systemProxyActiveProvider()) {
             val trustedProxyTarget = SsrfGuard.validateTrustedProxyUrl(url, config.ssrfPolicy)
             if (trustedProxyTarget != null) {
@@ -367,6 +442,7 @@ class SafeHttpClient(
                     headers = activeHeaders,
                     requestBody = requestBody,
                     config = config,
+                    deadlineNanos = deadlineNanos,
                 )
             }
         }
@@ -377,11 +453,27 @@ class SafeHttpClient(
             config.ssrfPolicy
         }
 
+        val initialDnsTimedOut = AtomicBoolean(false)
+        val initialDnsInterrupted = AtomicBoolean(false)
         val initialValidation = SsrfGuard.validateUrl(
             rawUrl = url,
             policy = effectiveSsrfPolicy,
-            dnsResolver = dnsResolver,
+            dnsResolver = createBoundedDnsResolver(
+                config = config,
+                deadlineNanos = deadlineNanos,
+                timedOutFlag = initialDnsTimedOut,
+                interruptedFlag = initialDnsInterrupted,
+            ),
         )
+        if (initialDnsInterrupted.get()) {
+            throw InterruptedException("DNS resolution interrupted")
+        }
+        if (initialDnsTimedOut.get()) {
+            return Result.Failure(
+                code = ErrorCode.TIMEOUT,
+                message = "DNS resolution timed out within request budget",
+            )
+        }
         var currentTarget = when (initialValidation) {
             is SsrfGuard.ValidationResult.Allowed -> initialValidation.target
             is SsrfGuard.ValidationResult.Rejected -> {
@@ -392,8 +484,13 @@ class SafeHttpClient(
                 )
             }
         }
+        if (remainingBudgetMs(deadlineNanos) <= 0L) {
+            return Result.Failure(
+                code = ErrorCode.TIMEOUT,
+                message = "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded during DNS resolution",
+            )
+        }
 
-        val deadlineNanos = clockNanos() + config.totalBudgetMs * NANOS_PER_MS
         var activeMethod = normalizedMethod
         var activeBody = requestBody
         var redirectsFollowed = 0
@@ -475,12 +572,29 @@ class SafeHttpClient(
                             )
                         }
 
+                        val redirectDnsTimedOut = AtomicBoolean(false)
+                        val redirectDnsInterrupted = AtomicBoolean(false)
                         val redirectValidation = SsrfGuard.validateRedirect(
                             currentUri = ensureNonEmptyPath(currentTarget.uri),
                             locationHeader = location,
                             policy = effectiveSsrfPolicy,
-                            dnsResolver = dnsResolver,
+                            dnsResolver = createBoundedDnsResolver(
+                                config = config,
+                                deadlineNanos = deadlineNanos,
+                                timedOutFlag = redirectDnsTimedOut,
+                                interruptedFlag = redirectDnsInterrupted,
+                            ),
                         )
+                        if (redirectDnsInterrupted.get()) {
+                            throw InterruptedException("Redirect DNS resolution interrupted")
+                        }
+                        if (redirectDnsTimedOut.get()) {
+                            return Result.Failure(
+                                code = ErrorCode.TIMEOUT,
+                                message = "Redirect DNS resolution timed out within request budget",
+                                httpStatus = statusCode,
+                            )
+                        }
                         val nextTarget = when (redirectValidation) {
                             is SsrfGuard.ValidationResult.Allowed -> redirectValidation.target
                             is SsrfGuard.ValidationResult.Rejected -> {
@@ -549,7 +663,7 @@ class SafeHttpClient(
                                 statusCode = statusCode,
                                 finalUrl = currentTarget.uri.toString(),
                                 contentType = parsedCt?.mediaType ?: "",
-                                charsetName = (parsedCt?.charset ?: Charsets.UTF_8).name(),
+                                charsetName = (parsedCt?.explicitCharset ?: Charsets.UTF_8).name(),
                                 body = "",
                                 wireBytesRead = 0L,
                                 decompressedBytesRead = 0L,
@@ -666,8 +780,8 @@ class SafeHttpClient(
         headers: Map<String, String>,
         requestBody: ByteArray?,
         config: Config,
+        deadlineNanos: Long,
     ): Result {
-        val deadlineNanos = clockNanos() + config.totalBudgetMs * NANOS_PER_MS
         val remainingMs = remainingBudgetMs(deadlineNanos)
         if (remainingMs <= 0L) {
             return Result.Failure(
@@ -749,7 +863,7 @@ class SafeHttpClient(
                         statusCode = statusCode,
                         finalUrl = target.uri.toString(),
                         contentType = parsedCt?.mediaType ?: "",
-                        charsetName = (parsedCt?.charset ?: Charsets.UTF_8).name(),
+                        charsetName = (parsedCt?.explicitCharset ?: Charsets.UTF_8).name(),
                         body = "",
                         wireBytesRead = 0L,
                         decompressedBytesRead = 0L,
@@ -1049,13 +1163,14 @@ class SafeHttpClient(
             throw e
         }
 
-        val decodedText = String(out.toByteArray(), parsedContentType.charset)
+        val rawBytes = out.toByteArray()
+        val (decodedText, resolvedCharset) = decodeResponseBytes(rawBytes, parsedContentType)
         return Result.Success(
             Response(
                 statusCode = statusCode,
                 finalUrl = finalUrl,
                 contentType = parsedContentType.mediaType,
-                charsetName = parsedContentType.charset.name(),
+                charsetName = resolvedCharset.name(),
                 body = decodedText,
                 wireBytesRead = wireStream.bytesRead,
                 decompressedBytesRead = decompressedBytes,
@@ -1063,6 +1178,59 @@ class SafeHttpClient(
                 headers = responseHeaders,
             )
         )
+    }
+
+    private fun createBoundedDnsResolver(
+        config: Config,
+        deadlineNanos: Long,
+        timedOutFlag: AtomicBoolean,
+        interruptedFlag: AtomicBoolean,
+    ): SsrfGuard.DnsResolver = SsrfGuard.DnsResolver { host ->
+        if (Thread.currentThread().isInterrupted) {
+            interruptedFlag.set(true)
+            throw DnsLookupInterruptedException("DNS lookup interrupted for '$host'")
+        }
+        val remainingMs = remainingBudgetMs(deadlineNanos)
+        if (remainingMs <= 0L) {
+            timedOutFlag.set(true)
+            throw DnsLookupTimedOutException(
+                "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded before DNS lookup",
+            )
+        }
+        val timeoutMs = minOf(config.connectTimeoutMs.toLong(), remainingMs).coerceAtLeast(1L)
+        val future = DNS_LOOKUP_EXECUTOR.submit<List<InetAddress>> {
+            dnsResolver.resolveAll(host)
+        }
+        try {
+            val addresses = future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            if (remainingBudgetMs(deadlineNanos) <= 0L) {
+                timedOutFlag.set(true)
+                throw DnsLookupTimedOutException(
+                    "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded during DNS lookup",
+                )
+            }
+            addresses
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            timedOutFlag.set(true)
+            throw DnsLookupTimedOutException("DNS lookup timed out after $timeoutMs ms")
+        } catch (_: InterruptedException) {
+            future.cancel(true)
+            Thread.currentThread().interrupt()
+            interruptedFlag.set(true)
+            throw DnsLookupInterruptedException("DNS lookup interrupted")
+        } catch (e: ExecutionException) {
+            when (val cause = e.cause) {
+                is UnknownHostException -> throw cause
+                is SecurityException -> throw cause
+                is RuntimeException -> throw cause
+                is Error -> throw cause
+                null -> throw UnknownHostException("DNS lookup failed")
+                else -> throw UnknownHostException(cause.message ?: "DNS lookup failed").apply {
+                    initCause(cause)
+                }
+            }
+        }
     }
 
     private fun remainingBudgetMs(deadlineNanos: Long): Long {
@@ -1158,29 +1326,236 @@ class SafeHttpClient(
         val mediaType = parts[0].trim().lowercase(Locale.ROOT)
         if (mediaType.isEmpty() || !mediaType.contains('/')) return null
 
-        var charset: Charset = Charsets.UTF_8
+        var explicitCharset: Charset? = null
         for (i in 1 until parts.size) {
             val param = parts[i].trim()
             val eqIdx = param.indexOf('=')
             if (eqIdx <= 0) continue
             val name = param.substring(0, eqIdx).trim().lowercase(Locale.ROOT)
             if (name != "charset") continue
-            val rawValue = param.substring(eqIdx + 1).trim()
-                .removeSurrounding("\"")
-                .removeSurrounding("'")
-                .trim()
-            if (rawValue.isNotEmpty()) {
-                charset = try {
-                    Charset.forName(rawValue)
-                } catch (_: IllegalCharsetNameException) {
-                    Charsets.UTF_8
-                } catch (_: UnsupportedCharsetException) {
-                    Charsets.UTF_8
-                }
-            }
+            val rawValue = param.substring(eqIdx + 1)
+            explicitCharset = resolveSupportedCharset(rawValue)
             break
         }
-        return ParsedContentType(mediaType = mediaType, charset = charset)
+        return ParsedContentType(mediaType = mediaType, explicitCharset = explicitCharset)
+    }
+
+    private fun decodeResponseBytes(
+        rawBytes: ByteArray,
+        parsedContentType: ParsedContentType,
+    ): Pair<String, Charset> {
+        val explicit = parsedContentType.explicitCharset
+        if (explicit != null) {
+            return String(rawBytes, explicit) to explicit
+        }
+
+        // 1. Sniff UTF-8 / UTF-16 BOM when HTTP Content-Type omits charset.
+        if (rawBytes.size >= 3 &&
+            rawBytes[0] == 0xEF.toByte() &&
+            rawBytes[1] == 0xBB.toByte() &&
+            rawBytes[2] == 0xBF.toByte()
+        ) {
+            return String(rawBytes, 3, rawBytes.size - 3, Charsets.UTF_8) to Charsets.UTF_8
+        }
+        if (rawBytes.size >= 2 &&
+            rawBytes[0] == 0xFE.toByte() &&
+            rawBytes[1] == 0xFF.toByte()
+        ) {
+            return String(rawBytes, 2, rawBytes.size - 2, Charsets.UTF_16BE) to Charsets.UTF_16BE
+        }
+        if (rawBytes.size >= 2 &&
+            rawBytes[0] == 0xFF.toByte() &&
+            rawBytes[1] == 0xFE.toByte()
+        ) {
+            return String(rawBytes, 2, rawBytes.size - 2, Charsets.UTF_16LE) to Charsets.UTF_16LE
+        }
+
+        // 2. For HTML / XHTML bodies, sniff <meta charset="..."> or
+        //    <meta http-equiv="Content-Type" content="...charset=..."> in the first 2048 bytes.
+        if (parsedContentType.mediaType == "text/html" ||
+            parsedContentType.mediaType == "application/xhtml+xml"
+        ) {
+            val sniffed = sniffHtmlMetaCharset(rawBytes)
+            if (sniffed != null) {
+                return String(rawBytes, sniffed) to sniffed
+            }
+        }
+
+        // 3. Default to UTF-8.
+        return String(rawBytes, Charsets.UTF_8) to Charsets.UTF_8
+    }
+
+    internal fun resolveSupportedCharset(rawName: String?): Charset? {
+        if (rawName == null) return null
+        val cleaned = rawName.trim()
+            .removeSurrounding("\"")
+            .removeSurrounding("'")
+            .trim()
+        if (cleaned.isEmpty()) return null
+        val canonical = when (cleaned.lowercase(Locale.ROOT)) {
+            "gb2312", "gbk", "x-gbk", "gb_2312", "gb_2312-80", "csgb2312", "chinese" -> "GB18030"
+            "utf8" -> "UTF-8"
+            else -> cleaned
+        }
+        return try {
+            Charset.forName(canonical)
+        } catch (_: IllegalCharsetNameException) {
+            null
+        } catch (_: UnsupportedCharsetException) {
+            null
+        }
+    }
+
+    private fun sniffHtmlMetaCharset(rawBytes: ByteArray): Charset? {
+        if (rawBytes.isEmpty()) return null
+        val prefixLen = minOf(rawBytes.size, HTML_CHARSET_SNIFF_BYTES)
+        val head = String(rawBytes, 0, prefixLen, Charsets.ISO_8859_1)
+        var i = 0
+        while (i < head.length) {
+            if (head.startsWith("<!--", i)) {
+                val commentEnd = head.indexOf("-->", i + 4)
+                if (commentEnd < 0) return null
+                i = commentEnd + 3
+                continue
+            }
+            if (head[i] != '<') {
+                i++
+                continue
+            }
+            if (i + 5 < head.length &&
+                head.regionMatches(i + 1, "meta", 0, 4, ignoreCase = true) &&
+                (head[i + 5].isWhitespace() || head[i + 5] == '/')
+            ) {
+                val (charset, nextIdx) = parseMetaTagCharset(head, i + 5)
+                if (nextIdx < 0) return null
+                if (charset != null) return charset
+                i = nextIdx
+                continue
+            }
+            // Advance past non-<meta> tag respecting quotes so attribute '>' doesn't desync.
+            var pos = i + 1
+            var quote = '\u0000'
+            while (pos < head.length) {
+                val c = head[pos]
+                if (quote != '\u0000') {
+                    if (c == quote) quote = '\u0000'
+                } else if (c == '"' || c == '\'') {
+                    quote = c
+                } else if (c == '>') {
+                    pos++
+                    break
+                }
+                pos++
+            }
+            i = pos
+        }
+        return null
+    }
+
+    private fun parseMetaTagCharset(head: String, start: Int): Pair<Charset?, Int> {
+        var pos = start
+        var charsetAttr: String? = null
+        var httpEquivAttr: String? = null
+        var contentAttr: String? = null
+
+        while (pos < head.length) {
+            while (pos < head.length && (head[pos].isWhitespace() || head[pos] == '/')) {
+                pos++
+            }
+            if (pos >= head.length) return null to -1
+            if (head[pos] == '>') {
+                val direct = resolveSupportedCharset(charsetAttr)
+                if (direct != null) return direct to (pos + 1)
+                if (httpEquivAttr != null &&
+                    httpEquivAttr.trim().equals("content-type", ignoreCase = true) &&
+                    !contentAttr.isNullOrBlank()
+                ) {
+                    val fromContent = extractCharsetFromContentAttr(contentAttr)
+                    val resolved = resolveSupportedCharset(fromContent)
+                    if (resolved != null) return resolved to (pos + 1)
+                }
+                return null to (pos + 1)
+            }
+
+            val nameStart = pos
+            while (pos < head.length &&
+                !head[pos].isWhitespace() &&
+                head[pos] != '=' &&
+                head[pos] != '>' &&
+                head[pos] != '/'
+            ) {
+                pos++
+            }
+            val attrName = head.substring(nameStart, pos).lowercase(Locale.ROOT)
+            while (pos < head.length && head[pos].isWhitespace()) pos++
+            var attrVal = ""
+            if (pos < head.length && head[pos] == '=') {
+                pos++
+                while (pos < head.length && head[pos].isWhitespace()) pos++
+                if (pos >= head.length) return null to -1
+                val q = head[pos]
+                if (q == '"' || q == '\'') {
+                    pos++
+                    val valStart = pos
+                    val valEnd = head.indexOf(q, valStart)
+                    if (valEnd < 0) return null to -1
+                    attrVal = head.substring(valStart, valEnd)
+                    pos = valEnd + 1
+                } else {
+                    val valStart = pos
+                    while (pos < head.length &&
+                        !head[pos].isWhitespace() &&
+                        head[pos] != '>'
+                    ) {
+                        pos++
+                    }
+                    attrVal = head.substring(valStart, pos)
+                }
+            }
+            when (attrName) {
+                "charset" -> if (charsetAttr == null) charsetAttr = attrVal
+                "http-equiv" -> if (httpEquivAttr == null) httpEquivAttr = attrVal
+                "content" -> if (contentAttr == null) contentAttr = attrVal
+            }
+        }
+        return null to -1
+    }
+
+    private fun extractCharsetFromContentAttr(content: String): String? {
+        val lower = content.lowercase(Locale.ROOT)
+        var searchFrom = 0
+        while (searchFrom < lower.length) {
+            val idx = lower.indexOf("charset", searchFrom)
+            if (idx < 0) return null
+            val validBoundaryBefore = idx == 0 ||
+                lower[idx - 1].isWhitespace() ||
+                lower[idx - 1] == ';'
+            var p = idx + "charset".length
+            if (!validBoundaryBefore) {
+                searchFrom = p
+                continue
+            }
+            while (p < content.length && content[p].isWhitespace()) p++
+            if (p >= content.length || content[p] != '=') {
+                searchFrom = p
+                continue
+            }
+            p++
+            while (p < content.length && content[p].isWhitespace()) p++
+            if (p >= content.length) return null
+            val q = content[p]
+            return if (q == '"' || q == '\'') {
+                val end = content.indexOf(q, p + 1)
+                if (end < 0) content.substring(p + 1).trim() else content.substring(p + 1, end).trim()
+            } else {
+                var end = p
+                while (end < content.length && !content[end].isWhitespace() && content[end] != ';') {
+                    end++
+                }
+                content.substring(p, end).trim()
+            }
+        }
+        return null
     }
 
     private fun isContentTypeAllowed(mediaType: String, config: Config): Boolean {

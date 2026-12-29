@@ -87,11 +87,17 @@ struct server_deferred_mmproj_config {
     bool        allow_audio      = false;
     int         image_min_tokens = -1;
     int         image_max_tokens = -1;
+    int         image_max_slice_nums = -1;
     int64_t     retry_timeout_ms = 60000;
 
-    // Optional hook invoked on the inference worker thread (when all slots are
-    // idle) right before mtmd_init_from_file(), e.g. to free elastic MoE headroom.
+    // Optional hook for on-demand media requests on the idle worker, right
+    // before mtmd_init_from_file(), e.g. to free elastic MoE headroom.
     std::function<void(llama_context * ctx, bool is_cpu_fallback)> before_load;
+
+    // Optional prewarm admission check on the idle worker, in place of before_load.
+    // use_cpu covers both CPU-only configurations and a GPU-to-CPU retry.
+    // Returning false leaves the projector deferred for a later attempt or real input.
+    std::function<bool(llama_context * ctx, bool use_cpu)> can_prewarm;
 
     // Optional hook invoked on the inference worker thread immediately after
     // lazy mmproj initialization succeeds, receiving the effective use_gpu flag.
@@ -141,11 +147,19 @@ struct server_context {
     // terminate main loop (will unblock start_loop)
     void terminate();
 
+    // Reset task/result queues and transient slot state after start_loop() has
+    // terminated and its worker thread has been joined, allowing start_loop()
+    // to be restarted after an in-process context lease completes.
+    void restart_after_park();
+
     // wake an idle worker loop iteration so update_slots() runs on the owner thread
     void wakeup();
 
     // wake all waiting response readers so stopping HTTP handlers can check should_stop() immediately
     void wakeup_responses();
+
+    // get the underlying llama_model, can return nullptr if sleeping or unloaded
+    llama_model * get_llama_model() const;
 
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main/owner thread (never invoke

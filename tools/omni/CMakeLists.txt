@@ -12,6 +12,8 @@ endif()
 add_library(omni
             omni.cpp
             omni.h
+            omni-fc-protocol.cpp
+            omni-fc-protocol.h
             tts-condition-graph.cpp
             tts-condition-graph.h
             audition.cpp
@@ -78,6 +80,7 @@ endif()
 
 set(OMNI_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/omni.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/omni-fc-protocol.h
     ${CMAKE_CURRENT_SOURCE_DIR}/tts-condition-graph.h
     )
 
@@ -180,6 +183,18 @@ if (LLAMA_BUILD_TESTS)
     target_compile_features(test-voxcpm2-input-bounds PRIVATE cxx_std_17)
     add_test(NAME test-voxcpm2-input-bounds COMMAND test-voxcpm2-input-bounds)
     set_tests_properties(test-voxcpm2-input-bounds PROPERTIES LABELS "main;voxcpm2;mobi-l0;mobi-asan" TIMEOUT 30)
+
+    add_executable(test-omni-o55 test/test-omni-o55.cpp)
+    target_link_libraries(test-omni-o55 PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-o55 PRIVATE cxx_std_17)
+    add_test(NAME test-omni-o55 COMMAND test-omni-o55)
+    set_tests_properties(test-omni-o55 PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
+
+    add_executable(test-omni-fc-protocol test/test-omni-fc-protocol.cpp)
+    target_link_libraries(test-omni-fc-protocol PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-fc-protocol PRIVATE cxx_std_17)
+    add_test(NAME test-omni-fc-protocol COMMAND test-omni-fc-protocol)
+    set_tests_properties(test-omni-fc-protocol PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
 endif()
 
 # 双工模式测试

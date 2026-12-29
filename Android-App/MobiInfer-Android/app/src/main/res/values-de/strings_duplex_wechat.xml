@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_wechat_switch_voice">Zur Spracheingabe wechseln</string>
+    <string name="omni_wechat_switch_keyboard">Zur Tastatur wechseln</string>
+    <string name="omni_wechat_hold">Zum Sprechen halten</string>
+    <string name="omni_wechat_release_send">Zum Senden loslassen, zum Abbrechen nach oben wischen</string>
+    <string name="omni_wechat_release_cancel">Zum Abbrechen loslassen</string>
+    <string name="omni_wechat_call">Anrufen</string>
+    <string name="omni_wechat_video_call">Videoanruf</string>
+    <string name="omni_wechat_video_subtitle">Vollduplex in Echtzeit · Kamera standardmäßig an</string>
+    <string name="omni_wechat_voice_call">Sprachanruf</string>
+    <string name="omni_wechat_voice_subtitle">Vollduplex in Echtzeit · Spart Akku, Kamera jederzeit zuschaltbar</string>
+    <string name="omni_wechat_cancel">Abbrechen</string>
+    <string name="omni_wechat_starting_vision">Bildverarbeitung wird gestartet…</string>
+    <string name="omni_wechat_vision_failed">Bildverarbeitung konnte nicht starten. Sprachanruf wird fortgesetzt.</string>
+    <string name="omni_wechat_accessible_hold">Tippen, um die Aufnahme zu starten oder zu senden</string>
+</resources>
