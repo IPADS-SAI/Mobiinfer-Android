@@ -81,7 +81,7 @@ class ModelFamilyGroupTest {
         assertEquals("NPU", minicpmO55.backendBadge)
         assertTrue(minicpmO55.isMultiTier)
         assertEquals(
-            listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40"),
+            listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-iq4-nl", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40"),
             minicpmO55.tiers.map { it.id }
         )
 

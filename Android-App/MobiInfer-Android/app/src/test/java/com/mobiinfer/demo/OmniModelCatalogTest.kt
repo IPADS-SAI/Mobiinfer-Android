@@ -22,7 +22,7 @@ class OmniModelCatalogTest {
 
     @Test
     fun miniCpmO55VariantsAreRegisteredWithExpectedOmniAndDuplexMetadata() {
-        val expectedIds = listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40")
+        val expectedIds = listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-iq4-nl", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40")
         for (id in expectedIds) {
             val raw = ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == id }
             assertNotNull("$id must be registered in AVAILABLE_MODELS", raw)
@@ -42,11 +42,14 @@ class OmniModelCatalogTest {
 
             assertEquals("models/minicpm-o55-les-hexagon.gguf", npu.ggufFileName)
             assertEquals("models/dspark-MiniCPM-o-5_5-IQ4_NL.gguf", npu.draftFileName)
-            assertEquals("b2bf233825e05e90294f7fc409a9c495758d6f36661e5d7f0af359dc1856412c", npu.draftSha256)
+            val crown = id.startsWith("minicpm-o-5_5-iq")
+            val draftSha = if (crown) "d7ee9317f5038f5575d7f9fd3b0a02aebe737b19b38a5bdc183696171c53f6b3"
+                else "b2bf233825e05e90294f7fc409a9c495758d6f36661e5d7f0af359dc1856412c"
+            assertEquals(draftSha, npu.draftSha256)
             assertTrue(npu.draftOptionalForInference)
             assertEquals("experts", npu.expertsDirectory)
             assertEquals(40, npu.expertsLayerCount)
-            if (id == "minicpm-o-5_5-iq3-nl-g16") {
+            if (crown) {
                 assertEquals("vision/MiniCPM-o-5-vision-F16-pad4320.gguf", npu.mmprojFileName)
                 assertEquals("audio/MiniCPM-o-5-audio-Q8_0.gguf", npu.audioFileName)
                 assertEquals("tts/MiniCPM-o-5-tts-Q8_0.gguf", npu.ttsFileName)
@@ -65,14 +68,10 @@ class OmniModelCatalogTest {
                 ModelDescriptionKey.fromResName(npu.descriptionResName),
             )
 
-            // Local-only bundles (msRepo = null, hfRepo = null) must never expose remote Download UI.
-            assertFalse("$id must have hasRemoteSources == false", npu.hasRemoteSources)
+            assertEquals(crown, npu.hasRemoteSources)
             assertFalse("$id must have hasDirectUrls == false", npu.hasDirectUrls)
-            assertFalse("$id must disable ModelAdapter.canRemoteDownload", ModelAdapter.canRemoteDownload(npu))
-            assertFalse(
-                "$id must not commit selection when NOT_DOWNLOADED",
-                ModelAdapter.shouldCommitSelectionOnClick(npu, ModelRowState.NOT_DOWNLOADED),
-            )
+            assertEquals(crown, ModelAdapter.canRemoteDownload(npu))
+            assertEquals(crown, ModelAdapter.shouldCommitSelectionOnClick(npu, ModelRowState.NOT_DOWNLOADED))
             assertTrue(
                 "$id must commit selection when READY on disk",
                 ModelAdapter.shouldCommitSelectionOnClick(npu, ModelRowState.READY),
@@ -97,7 +96,7 @@ class OmniModelCatalogTest {
         assertEquals("NPU", omniGroup.backendBadge)
         assertTrue(omniGroup.isMultiTier)
         assertEquals(
-            listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40"),
+            listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-iq4-nl", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40"),
             omniGroup.tiers.map { it.id },
         )
         for (tier in omniGroup.tiers) {

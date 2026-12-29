@@ -352,6 +352,7 @@ class ModelInfoDualRepoTest {
                 "q2k-full",
                 "minicpm-v-4_7",
                 "minicpm-o-5_5-iq3-nl-g16",
+                "minicpm-o-5_5-iq4-nl",
                 "minicpm-o-5_5-q3k",
                 "minicpm-o-5_5-q40",
                 "sage-a1.5",

@@ -1028,17 +1028,19 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         findViewById<View>(R.id.btn_omni_voice_preset).setOnClickListener {
             val model = LlamaEngine.getSelectedModel(applicationContext)
-            val token2wav = model.token2wavDir
-            if (token2wav == null) {
-                Toast.makeText(this, R.string.omni_voice_preset_unavailable, Toast.LENGTH_SHORT).show()
-            } else {
-                val root = File(ModelStorage.modelDirFor(applicationContext, model))
-                val directory = File(root, token2wav)
-                val contained = runCatchingNonCancellation {
-                    directory.canonicalPath.startsWith(root.canonicalPath + File.separator)
-                }.getOrDefault(false)
-                if (contained) OmniVoicePresetRegistry.showVoicePresetPickerDialog(this, directory, ModelPrefsStore.prefs(this))
-                else Toast.makeText(this, R.string.omni_voice_preset_unavailable, Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch {
+                val directory = withContext(Dispatchers.IO) {
+                    ModelStorage.ensureDigestCacheLoaded(applicationContext)
+                    ModelStorage.token2wavDirPath(applicationContext, model)?.let(::File)
+                }
+                if (isFinishing || isDestroyed) return@launch
+                if (directory == null) {
+                    Toast.makeText(this@ModelManagerActivity, R.string.omni_voice_preset_unavailable, Toast.LENGTH_SHORT).show()
+                } else {
+                    OmniVoicePresetRegistry.showVoicePresetPickerDialog(
+                        this@ModelManagerActivity, directory, ModelPrefsStore.prefs(this@ModelManagerActivity),
+                    )
+                }
             }
         }
         findViewById<View>(R.id.btn_omni_overlay_permission).setOnClickListener {
@@ -1761,9 +1763,13 @@ class ModelManagerActivity : AppCompatActivity() {
             selectedTab == ModelManagerTab.VIDEO && showNpuContent
         recyclerModels.isVisible = !selectedTab.requiresNpu || showNpuContent
         findViewById<TextView>(R.id.tv_generation_availability).apply {
-            isVisible = selectedTab.requiresNpu && !npuSupported
+            isVisible = (selectedTab.requiresNpu || selectedTab == ModelManagerTab.OMNI) && !npuSupported
             if (isVisible) {
-                setText(if (probed) R.string.config_generation_requires_npu else R.string.config_checking_backend)
+                setText(when {
+                    !probed -> R.string.config_checking_backend
+                    selectedTab == ModelManagerTab.OMNI -> R.string.model_activation_unsupported
+                    else -> R.string.config_generation_requires_npu
+                })
             }
         }
         updateTabToggleStyles()
@@ -2003,7 +2009,11 @@ class ModelManagerActivity : AppCompatActivity() {
                         includeInstalledRetired = { retiredModel ->
                             ModelStorage.hasAnyLocalFiles(applicationContext, retiredModel)
                         }
-                    ).filter { ModelManagerTab.forModel(it) == tab }
+                    ).filter { model ->
+                        ModelManagerTab.forModel(model) == tab &&
+                            (!ModelStorage.supportsSharedOmniSidecars(model) || ModelAdapter.canRemoteDownload(model) ||
+                                ModelStorage.modelsExist(applicationContext, model))
+                    }
                 }
                 val initialStates = resolvedModels.associate { model ->
                     val ui = if (model.retired || model.isLocal) {
@@ -2471,7 +2481,7 @@ class ModelManagerActivity : AppCompatActivity() {
         // deleting a fully downloaded model left its shared-file claims
         // behind, and the last 6 GB claim could then never be released.
         val hadDirectory = ModelStorage.entryExists(dir)
-        val deletedDir = hadDirectory && ModelStorage.deleteDirectoryTreeSafe(dir)
+        val deletedDir = hadDirectory && ModelStorage.deleteCatalogDirectory(dir, model)
         ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
         val releasedExtras = releaseOwnedExtras(model)
         val deleted = deletedDir || releasedExtras
