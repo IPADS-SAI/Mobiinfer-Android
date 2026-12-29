@@ -75,10 +75,9 @@ inline int64_t moe_kv_attn_layer_bpt(bool is_minicpm5, MoeKvType type_k, MoeKvTy
     return chunks_per_dim * (moe_kv_bytes_per_128_elems(type_k) + moe_kv_bytes_per_128_elems(type_v));
 }
 
-/// Per-layer Qwen4 QSA indexer side-cache bytes/token (K-only 128-dim when paged, K+V 128+256-dim otherwise).
-inline int64_t moe_kv_qwen4_idx_layer_bpt(bool kv_paged, MoeKvType type_k, MoeKvType type_v) {
-    const int64_t k_bytes = moe_kv_bytes_per_128_elems(type_k);
-    return kv_paged ? k_bytes : (k_bytes + 2LL * moe_kv_bytes_per_128_elems(type_v));
+/// Per-layer Qwen4 QSA indexer side-cache bytes/token (one 128-element K head).
+inline int64_t moe_kv_qwen4_idx_layer_bpt(MoeKvType type_k) {
+    return moe_kv_bytes_per_128_elems(type_k);
 }
 
 // Physical probe of an on-disk MoE bundle + device RAM used by moe_plan_memory()
@@ -410,9 +409,9 @@ inline int64_t moe_kv_bytes_per_token(
     const int64_t attn_bpt_per_layer = moe_kv_attn_layer_bpt(probe.is_minicpm5, target_k, target_v);
     int64_t bpt = (int64_t) n_attn_layers * attn_bpt_per_layer;
     // Qwen4 hybrid indexer side-cache (llama_memory_hybrid_idx): 1 head per full-attn layer
-    // with idx_k (128) + idx_v (256) = 384 elems/layer -> 768 B (F16), 408 B (Q8_0), 198 B (TQ4_0).
+    // K-only; llama_memory_hybrid_idx sets both V dimensions to zero.
     if (probe.is_qwen4) {
-        bpt += (int64_t) n_attn_layers * moe_kv_qwen4_idx_layer_bpt(/*kv_paged=*/false, target_k, target_v);
+        bpt += (int64_t) n_attn_layers * moe_kv_qwen4_idx_layer_bpt(target_k);
     }
     // Speculative draft (DFlash2/DSpark, up to 5 layers).
     // Zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) allocate no draft KV cache.
@@ -782,6 +781,12 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     plan.n_expert_used = n_expert_used;
     plan.n_active_layers = n_layers;
     plan.slot_bytes = slot_bytes;
+    plan.kv_q8_0 = probe.kv_q8_0;
+    plan.draft_kv_q8_0 = probe.draft_kv_q8_0;
+    plan.kv_type_k = moe_resolve_kv_type(probe.kv_type_k, probe.kv_q8_0);
+    plan.kv_type_v = moe_resolve_kv_type(probe.kv_type_v, probe.kv_q8_0);
+    plan.draft_kv_type_k = moe_resolve_kv_type(probe.draft_kv_type_k, probe.draft_kv_q8_0);
+    plan.draft_kv_type_v = moe_resolve_kv_type(probe.draft_kv_type_v, probe.draft_kv_q8_0);
 
     // Low-VMEM (Hexagon v73 and older): 32-bit HAP_mmap ceiling dominates, not host RAM.
     if (probe.low_vmem) {
@@ -941,28 +946,26 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         // - With llama-qwen4-kv-streamer active (>128K streaming KV offload), only 1 backend
         //   staging layer + 2 host staging slots = 3 of 10 Full-Attn layers remain resident
         //   (-70% net Full-Attn KV RAM: 3.19 GiB at 1M Q8_0 vs 10.63 GiB unstreamed).
-        // - Qwen4 indexer side-cache stays 100% resident across all full-attn layers for QSA
-        //   top-k scoring: K-only when paged (136 B Q8_0 / 256 B F16 per attn layer -> 1.33 GiB
-        //   at 1M, giving 4.52 GiB total streaming KV+idx at full 1M), legacy K+V upper bound
-        //   when non-paged (408 B Q8_0 / 768 B F16).
+        // - Qwen4's K-only indexer side-cache stays resident across all full-attention layers.
         // - Draft KV: SWA drafts (Qwen4 DFlash2, SWA=2048) stay F16 (~11 MiB constant)
         //   and are excluded when paged; non-SWA drafts (DSpark, 5 layers) use Q8_0 when
         //   probe.draft_kv_q8_0 is set (2,720 B/tok MiniCPM5 / 5,440 B/tok 512-dim vs
         //   5,120 / 10,240 B/tok F16), are capped at 32K by server-context.cpp, and
         //   auto-suspend past 32K, so their KV never grows beyond min(budgeted_ctx, 32768).
-        const MoeKvType kv_k  = moe_resolve_kv_type(probe.kv_type_k, probe.kv_q8_0);
-        const MoeKvType kv_v  = moe_resolve_kv_type(probe.kv_type_v, probe.kv_q8_0);
-        const MoeKvType dkv_k = moe_resolve_kv_type(probe.draft_kv_type_k, probe.draft_kv_q8_0);
-        const MoeKvType dkv_v = moe_resolve_kv_type(probe.draft_kv_type_v, probe.draft_kv_q8_0);
         const int n_attn_layers = probe.attention_layers();
         const int n_resident_attn_layers = streaming_kv ? std::min(3, n_attn_layers) : n_attn_layers;
-        const int64_t attn_bpt = moe_kv_attn_layer_bpt(probe.is_minicpm5, kv_k, kv_v);
+        const int64_t attn_bpt = moe_kv_attn_layer_bpt(probe.is_minicpm5, plan.kv_type_k, plan.kv_type_v);
         int64_t target_only_bpt = (int64_t) n_resident_attn_layers * attn_bpt;
         if (probe.is_qwen4) {
-            const int64_t idx_bpt = moe_kv_qwen4_idx_layer_bpt(probe.kv_paged, kv_k, kv_v);
+            const int64_t idx_bpt = moe_kv_qwen4_idx_layer_bpt(plan.kv_type_k);
             target_only_bpt += (int64_t) n_attn_layers * idx_bpt;
         }
-        const int64_t base_4k_f16_kv = 4096LL * moe_kv_bytes_per_token(probe, /*target_q8_0=*/false);
+        // The measured 4K fixed baseline was calibrated with the legacy
+        // F16 K+V indexer allowance. Preserve that baseline when charging
+        // the additional context so paged estimates don't move.
+        const int64_t legacy_idx_v_bpt = probe.is_qwen4 ? (int64_t) n_attn_layers * 512LL : 0LL;
+        const int64_t base_4k_f16_kv = 4096LL * (
+            moe_kv_bytes_per_token(probe, /*target_q8_0=*/false) + legacy_idx_v_bpt);
         // Under on-demand paged KV + elastic chunk_paging, cold start allocates only initial pages
         // and elastic expert chunks yield RAM dynamically as KV grows. Reserve a 32K working-set
         // ceiling up to 128K, 256K (~1.13 GiB) at 256K, and 384K + 96 MiB QSA LRU (~1.82 GiB) at
@@ -984,7 +987,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             const int64_t draft_ctx = is_draft_swa
                 ? std::min<int64_t>(budgeted_ctx, swa_cap)
                 : std::min<int64_t>(budgeted_ctx, 32768LL);
-            const int64_t draft_bpt = 5LL * moe_kv_attn_layer_bpt(probe.is_minicpm5, dkv_k, dkv_v);
+            const int64_t draft_bpt = 5LL * moe_kv_attn_layer_bpt(probe.is_minicpm5, plan.draft_kv_type_k, plan.draft_kv_type_v);
             target_kv += draft_ctx * draft_bpt;
         }
         int64_t extra_kv_bytes = std::max<int64_t>(0, target_kv - base_4k_f16_kv);
@@ -1154,12 +1157,6 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     plan.total_slots = total_w;
     plan.cache_slots = total_w - prefetch;
     plan.verify_rows = verify_rows;
-    plan.kv_q8_0 = probe.kv_q8_0;
-    plan.draft_kv_q8_0 = probe.draft_kv_q8_0;
-    plan.kv_type_k = moe_resolve_kv_type(probe.kv_type_k, probe.kv_q8_0);
-    plan.kv_type_v = moe_resolve_kv_type(probe.kv_type_v, probe.kv_q8_0);
-    plan.draft_kv_type_k = moe_resolve_kv_type(probe.draft_kv_type_k, probe.draft_kv_q8_0);
-    plan.draft_kv_type_v = moe_resolve_kv_type(probe.draft_kv_type_v, probe.draft_kv_q8_0);
     plan.kv_streaming = streaming_kv;
     plan.phase_reuse = probe.phase_reuse;
     plan.shared_pf_dec_pool = use_shared_pf_pool;

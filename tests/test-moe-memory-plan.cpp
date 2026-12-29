@@ -488,10 +488,10 @@ static void test_vision_stepdown_and_context_scaling() {
 
         // Qwen4 + DFlash2 (10 attn + 10 idx + 5 draft)
         const auto q4 = make_qwen4_q2k(10200, 16, true);
-        CHECK(moe_kv_bytes_per_token(q4, false) == 38400LL,
-              "Qwen4+DFlash2 F16 bpt=%lld (expected 38400)", (long long) moe_kv_bytes_per_token(q4, false));
-        CHECK(moe_kv_bytes_per_token(q4, true) == 25200LL,
-              "Qwen4+DFlash2 Q8_0 bpt=%lld (expected 25200)", (long long) moe_kv_bytes_per_token(q4, true));
+        CHECK(moe_kv_bytes_per_token(q4, false) == 33280LL,
+              "Qwen4+DFlash2 F16 bpt=%lld (expected 33280)", (long long) moe_kv_bytes_per_token(q4, false));
+        CHECK(moe_kv_bytes_per_token(q4, true) == 22480LL,
+              "Qwen4+DFlash2 Q8_0 bpt=%lld (expected 22480)", (long long) moe_kv_bytes_per_token(q4, true));
 
         // Qwen4 8K Q8_0 (Issue #379: >=8K enables Q8_0 KV) saves KV RAM vs F16 while preserving K=4 window.
         {
@@ -1630,7 +1630,7 @@ static void test_draft_zero_kv_and_mix23_alignment() {
     const int64_t bpt_phantom = moe_kv_bytes_per_token(p_phantom, /*target_q8_0=*/false);
     const int64_t bpt_zero    = moe_kv_bytes_per_token(p_zero,    /*target_q8_0=*/false);
     const int64_t bpt_nodraft = moe_kv_bytes_per_token(p_nodraft, /*target_q8_0=*/false);
-    CHECK(bpt_phantom == 38400LL && bpt_zero == 28160LL && bpt_zero == bpt_nodraft,
+    CHECK(bpt_phantom == 33280LL && bpt_zero == 23040LL && bpt_zero == bpt_nodraft,
           "draft_zero_kv skips 10240 B/tok F16 draft KV (phantom=%lld zero=%lld nodraft=%lld)",
           (long long) bpt_phantom, (long long) bpt_zero, (long long) bpt_nodraft);
 
@@ -1848,10 +1848,8 @@ static void test_tq4_tq3_kv_accounting_and_slots() {
           "512-dim mixed TQ4_0/F16 attn layer bpt=1288");
     CHECK(moe_kv_attn_layer_bpt(true, MoeKvType::TQ4_0, MoeKvType::TQ4_0) == 264LL,
           "MiniCPM5 256-dim TQ4_0/TQ4_0 attn layer bpt=264");
-    CHECK(moe_kv_qwen4_idx_layer_bpt(true,  MoeKvType::TQ4_0, MoeKvType::TQ4_0) == 66LL,
-          "Qwen4 paged idx TQ4_0 bpt=66");
-    CHECK(moe_kv_qwen4_idx_layer_bpt(false, MoeKvType::TQ4_0, MoeKvType::TQ4_0) == 198LL,
-          "Qwen4 non-paged idx TQ4_0 bpt=198");
+    CHECK(moe_kv_qwen4_idx_layer_bpt(MoeKvType::TQ4_0) == 66LL,
+          "Qwen4 K-only idx TQ4_0 bpt=66");
 
     // 2. 100% bit-identical F16 and Q8_0 parity between legacy bools and explicit MoeKvType.
     for (int ctx : { 4096, 16384, 32768 }) {
@@ -1883,10 +1881,10 @@ static void test_tq4_tq3_kv_accounting_and_slots() {
     //    TQ4_0 =  92.8125 MiB @ 16K / 185.625 MiB @ 32K (25.78125% of F16, 196.875 MiB saved vs Q8_0 @ 32K)
     //    TQ3_0 =  70.3125 MiB @ 16K / 140.625 MiB @ 32K (19.53125% of F16)
     {
-        const int64_t q4_f16_16k   = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::F16,   MoeKvType::F16)   + moe_kv_qwen4_idx_layer_bpt(true, MoeKvType::F16,   MoeKvType::F16));
-        const int64_t q4_q8_16k    = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::Q8_0,  MoeKvType::Q8_0)  + moe_kv_qwen4_idx_layer_bpt(true, MoeKvType::Q8_0,  MoeKvType::Q8_0));
-        const int64_t q4_tq4_16k   = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::TQ4_0, MoeKvType::TQ4_0) + moe_kv_qwen4_idx_layer_bpt(true, MoeKvType::TQ4_0, MoeKvType::TQ4_0));
-        const int64_t q4_tq3_16k   = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::TQ3_0, MoeKvType::TQ3_0) + moe_kv_qwen4_idx_layer_bpt(true, MoeKvType::TQ3_0, MoeKvType::TQ3_0));
+        const int64_t q4_f16_16k   = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::F16,   MoeKvType::F16)   + moe_kv_qwen4_idx_layer_bpt(MoeKvType::F16));
+        const int64_t q4_q8_16k    = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::Q8_0,  MoeKvType::Q8_0)  + moe_kv_qwen4_idx_layer_bpt(MoeKvType::Q8_0));
+        const int64_t q4_tq4_16k   = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::TQ4_0, MoeKvType::TQ4_0) + moe_kv_qwen4_idx_layer_bpt(MoeKvType::TQ4_0));
+        const int64_t q4_tq3_16k   = 16384LL * 10LL * (moe_kv_attn_layer_bpt(false, MoeKvType::TQ3_0, MoeKvType::TQ3_0) + moe_kv_qwen4_idx_layer_bpt(MoeKvType::TQ3_0));
         CHECK(q4_f16_16k == 360LL * kMiB,            "16K F16 = 360 MiB");
         CHECK(q4_q8_16k  == 191LL * kMiB + kMiB / 4, "16K Q8_0 = 191.25 MiB");
         CHECK(q4_tq4_16k * 256LL == q4_f16_16k * 66LL, "16K TQ4_0 = 25.78125%% of F16 (92.8125 MiB)");
@@ -1959,8 +1957,8 @@ static void test_tq4_tq3_kv_accounting_and_slots() {
         }
     }
 
-    // 4b. Non-paged Qwen4 16K (10,150 MB) and Qwen3.5 16K (10,150 MB): TQ4_0 crosses a
-    //     4-slot chunk/alignment boundary and gains +4 extra resident MoE slots W.
+    // 4b. Non-paged Qwen4 charges the same K-only indexer rate as paged Qwen4.
+    //     Slot alignment can absorb the savings at this budget.
     {
         auto q4_16k_q8 = make_qwen4_q2k(10150, 16, /*elastic=*/false);
         q4_16k_q8.context_size  = 16384;
@@ -1976,8 +1974,10 @@ static void test_tq4_tq3_kv_accounting_and_slots() {
 
         const auto pl_q8  = moe_plan_memory(q4_16k_q8);
         const auto pl_tq4 = moe_plan_memory(q4_16k_tq4);
-        CHECK(pl_tq4.total_slots > pl_q8.total_slots,
-              "Qwen4 16K non-paged TQ4_0 gains extra W slots (%d > %d)",
+        CHECK(pl_tq4.extra_ctx_bytes < pl_q8.extra_ctx_bytes,
+              "Qwen4 16K non-paged TQ4_0 charges fewer context bytes");
+        CHECK(pl_tq4.total_slots >= pl_q8.total_slots,
+              "Qwen4 16K non-paged TQ4_0 preserves or gains W slots (%d >= %d)",
               pl_tq4.total_slots, pl_q8.total_slots);
     }
 
@@ -2022,8 +2022,11 @@ static void test_tq4_tq3_kv_accounting_and_slots() {
         lv_tq4.kv_type_k = MoeKvType::TQ4_0;
         lv_tq4.kv_type_v = MoeKvType::TQ4_0;
 
-        CHECK(moe_plan_memory(lv_tq4).extra_ctx_bytes < moe_plan_memory(lv_q8).extra_ctx_bytes,
+        const auto low_plan = moe_plan_memory(lv_tq4);
+        CHECK(low_plan.extra_ctx_bytes < moe_plan_memory(lv_q8).extra_ctx_bytes,
               "low_vmem TQ4_0 extra_ctx_bytes < Q8_0");
+        CHECK(low_plan.kv_type_k == MoeKvType::TQ4_0 && low_plan.kv_type_v == MoeKvType::TQ4_0,
+              "low_vmem plan records resolved KV types");
     }
 }
 
