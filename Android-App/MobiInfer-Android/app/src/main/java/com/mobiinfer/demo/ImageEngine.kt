@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +23,7 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
 
 // Debug APKs may intentionally omit the optional imagegen bundle. Keep
 // linker diagnostics in the cause, not in the UI or API response.
@@ -166,8 +168,9 @@ class ImageEngine private constructor(
     private val context: Context?,
     private val autoInit: Boolean = true,
     private val onNativeFree: (() -> Unit)? = null,
+    private val onNativeGenerateVideo: (() -> Array<Any>?)? = null,
 ) {
-    private constructor(context: Context) : this(context, autoInit = true, onNativeFree = null)
+    private constructor(context: Context) : this(context, autoInit = true, onNativeFree = null, onNativeGenerateVideo = null)
     companion object {
         private val TAG = ImageEngine::class.java.simpleName
 
@@ -258,10 +261,12 @@ class ImageEngine private constructor(
             initiallyLoaded: Boolean = false,
             session: ImageModelSession? = null,
             onNativeFree: (() -> Unit)? = null,
+            onNativeGenerateVideo: (() -> Array<Any>?)? = null,
         ): ImageEngine = ImageEngine(
             context = null,
             autoInit = false,
             onNativeFree = onNativeFree,
+            onNativeGenerateVideo = onNativeGenerateVideo,
         ).also { engine ->
             if (initiallyLoaded) {
                 engine.isLoaded = true
@@ -442,7 +447,8 @@ class ImageEngine private constructor(
         diffusionModelPath: String, llmPath: String, vaePath: String, connectorsPath: String,
         llmVisionPath: String, audioVaePath: String, weightsOverridePath: String,
         maxVram: String, disablePrefetch: Boolean, paramsBackend: String,
-        nThreads: Int, backend: String, hexagonArch: String
+        nThreads: Int, backend: String,
+        hexagonArch: Int, hexagonStatus: Int, ramTier: Int, vmemTier: Int, policyFlags: Int,
     ): Boolean
     private external fun nativeGenerateVideo(
         prompt: String, width: Int, height: Int, frames: Int, fps: Int, steps: Int,
@@ -742,7 +748,9 @@ class ImageEngine private constructor(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "", connectorsPath ?: "",
                     llmVisionPath ?: "", audioVaePath ?: "", weightsOverridePath ?: "",
                     maxVram ?: "", disablePrefetch, paramsBackend ?: "",
-                    nThreads, backend, policy.arch.toString()
+                    nThreads, backend,
+                    policy.arch, policy.status.nativeCode, policy.ramTier.nativeCode,
+                    policy.vmemTier.nativeCode, policy.flags,
                 )
             } else if (useExtInit) {
                 // The MoE provider can dlopen libmobiinfer.so before either chat or TTS starts.
@@ -831,9 +839,148 @@ class ImageEngine private constructor(
         val seed: Long,
     )
 
+    // Coroutine-scoped marker installed exclusively by withVideoLease() so
+    // nested generateVideo() calls do not re-enter DualStackArbitrator's
+    // non-reentrant IMAGE lease while standalone calls still acquire one.
+    private object VideoImageLeaseElement : CoroutineContext.Element, CoroutineContext.Key<VideoImageLeaseElement> {
+        override val key: CoroutineContext.Key<*> get() = this
+    }
+
+    private val videoLifecycleLock = Any()
+    private var nextVideoSessionToken: Long = 0L
+    private var activeVideoOps: Int = 0
+    private var activeVideoSessionToken: Long = 0L
+    private var deferredVideoReleaseUpToToken: Long = 0L
+
+    internal fun allocateVideoSessionToken(): Long = synchronized(videoLifecycleLock) {
+        ++nextVideoSessionToken
+    }
+
+    internal val isDeferredVideoReleasePending: Boolean
+        get() = synchronized(videoLifecycleLock) {
+            activeVideoOps > 0 && activeVideoSessionToken > 0L &&
+                activeVideoSessionToken <= deferredVideoReleaseUpToToken
+        }
+
     /**
-     * Generates a MiniMax-H3 video + stereo audio clip. The engine must already
-     * have an H3 model loaded with [loadModel]. Returns null on failure (see [lastError]).
+     * Safely releases an owned H3 video native context without destroying the
+     * shared [ImageEngine] singleton. When a video load/generation is active,
+     * defers [freeNative] until the in-flight operation exits its lease boundary
+     * (preventing both UAF and permanent HTP context leaks); when idle, releases
+     * asynchronously only if an H3 video session is loaded and the `:8081` Image
+     * Local API is neither running nor busy.
+     *
+     * @return `true` when release was deferred until an active video op exits,
+     *         `false` when no video op was active and idle release was checked/scheduled.
+     */
+    fun requestDeferredVideoRelease(sessionToken: Long = 0L): Boolean {
+        val busyNow = synchronized(videoLifecycleLock) {
+            val targetToken = when {
+                sessionToken > 0L -> sessionToken
+                activeVideoSessionToken > 0L -> activeVideoSessionToken
+                else -> nextVideoSessionToken
+            }
+            if (targetToken > deferredVideoReleaseUpToToken) {
+                deferredVideoReleaseUpToToken = targetToken
+            }
+            activeVideoOps > 0
+        }
+        if (busyNow) {
+            try {
+                CriticalLog.log("imagegen", "deferred H3 video context release until active video op exits")
+            } catch (_: RuntimeException) {
+            }
+            return true
+        }
+        if (!destroyed && isLoaded && loadedSession?.h3Video == true &&
+            !ImageLocalApiController.isRunning && !ImageLocalApiController.isBusy
+        ) {
+            imageScope.launch(NonCancellable) {
+                if (!destroyed && isLoaded && loadedSession?.h3Video == true &&
+                    !ImageLocalApiController.isRunning && !ImageLocalApiController.isBusy
+                ) {
+                    val released = DualStackArbitrator.releaseIdleImageEngineIfUnowned(this@ImageEngine)
+                    if (released) {
+                        ImageIdleReleaseController.onExplicitRelease()
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private suspend fun releaseDeferredVideoContextUnderLease() {
+        withContext(NonCancellable + imageDispatcher) {
+            if (!destroyed && isLoaded && loadedSession?.h3Video == true &&
+                !ImageLocalApiController.isRunning && !ImageLocalApiController.isBusy
+            ) {
+                freeNative()
+                ImageIdleReleaseController.onExplicitRelease()
+                ImageLocalApiController.syncLoadedModelState()
+            }
+        }
+    }
+
+    internal suspend fun <T> withVideoLease(
+        sessionToken: Long,
+        evaluateAdmission: suspend () -> DualStackArbitrator.ImageAdmissionAction,
+        unloadLlm: suspend () -> Boolean,
+        onLlmUnloaded: () -> Unit = {},
+        onBusy: (DualStackBusyException.Reason) -> Nothing,
+        onUnloadFailed: () -> Nothing,
+        block: suspend () -> T,
+    ): T {
+        val preCancelled = synchronized(videoLifecycleLock) {
+            sessionToken <= deferredVideoReleaseUpToToken
+        }
+        if (preCancelled) {
+            throw kotlinx.coroutines.CancellationException("Video session release already requested")
+        }
+        return DualStackArbitrator.withImageLease(
+            evaluateAdmission = evaluateAdmission,
+            unloadLlm = unloadLlm,
+            onLlmUnloaded = onLlmUnloaded,
+            onBusy = onBusy,
+            onUnloadFailed = onUnloadFailed,
+        ) {
+            val abortedBeforeStart = synchronized(videoLifecycleLock) {
+                if (sessionToken <= deferredVideoReleaseUpToToken) {
+                    true
+                } else {
+                    activeVideoOps++
+                    activeVideoSessionToken = sessionToken
+                    false
+                }
+            }
+            if (abortedBeforeStart) {
+                throw kotlinx.coroutines.CancellationException("Video session release already requested")
+            }
+            try {
+                withContext(VideoImageLeaseElement) {
+                    block()
+                }
+            } finally {
+                val shouldReleaseNow = synchronized(videoLifecycleLock) {
+                    if (activeVideoOps > 0) activeVideoOps--
+                    val release = activeVideoOps == 0 && sessionToken <= deferredVideoReleaseUpToToken
+                    if (activeVideoOps == 0) {
+                        activeVideoSessionToken = 0L
+                    }
+                    release
+                }
+                if (shouldReleaseNow) {
+                    releaseDeferredVideoContextUnderLease()
+                }
+            }
+        }
+    }
+
+    /**
+     * Generates a MiniMax-H3 video + stereo audio clip under a process-wide
+     * [DualStackArbitrator] IMAGE lease so [HtpLifecycleDefenseManager] and
+     * concurrent LLM/API callers observe active HTP ownership throughout the
+     * multi-minute run. The engine must already have an H3 model loaded with
+     * [loadModel]. Returns null on failure (see [lastError]).
      */
     suspend fun generateVideo(
         prompt: String,
@@ -848,6 +995,66 @@ class ImageEngine private constructor(
         vaeTileSize: Int = 256,
         vaeTileHeight: Int = 288,
         temporalTiling: Boolean = true,
+    ): VideoGenResult? {
+        if (currentCoroutineContext()[VideoImageLeaseElement] != null) {
+            return generateVideoOnImageDispatcher(
+                prompt, width, height, frames, fps, steps, cfg, seed,
+                sigmas, vaeTileSize, vaeTileHeight, temporalTiling,
+            )
+        }
+        val sessionToken = allocateVideoSessionToken()
+        return try {
+            withVideoLease(
+                sessionToken = sessionToken,
+                evaluateAdmission = {
+                    val llama = LlamaEngine.getInstanceOrNull()
+                    if (llama != null && llama.isActivelyBusyForImageArbitration()) {
+                        DualStackArbitrator.ImageAdmissionAction.REJECT_LLM_BUSY
+                    } else {
+                        DualStackArbitrator.ImageAdmissionAction.PROCEED
+                    }
+                },
+                unloadLlm = { true },
+                onBusy = { reason ->
+                    throw DualStackBusyException(
+                        reason = reason,
+                        message = "Video generation blocked by active stack ($reason)",
+                    )
+                },
+                onUnloadFailed = {
+                    throw IllegalStateException("Unable to release chat model before video generation")
+                },
+            ) {
+                generateVideoOnImageDispatcher(
+                    prompt, width, height, frames, fps, steps, cfg, seed,
+                    sigmas, vaeTileSize, vaeTileHeight, temporalTiling,
+                )
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: DualStackBusyException) {
+            lastError = e.message
+            try {
+                CriticalLog.log("imagegen", "generateVideo rejected before execution -> ${e.reason}")
+            } catch (_: RuntimeException) {
+            }
+            null
+        }
+    }
+
+    private suspend fun generateVideoOnImageDispatcher(
+        prompt: String,
+        width: Int,
+        height: Int,
+        frames: Int,
+        fps: Int,
+        steps: Int,
+        cfg: Float,
+        seed: Long,
+        sigmas: FloatArray,
+        vaeTileSize: Int,
+        vaeTileHeight: Int,
+        temporalTiling: Boolean,
     ): VideoGenResult? = withContext(imageDispatcher) {
         var outcome = "not started"
         try {
@@ -860,45 +1067,86 @@ class ImageEngine private constructor(
             _state.value = ImageState.Generating
             isGenerating = true
             val result = try {
-                nativeGenerateVideo(prompt, width, height, frames, fps, steps, cfg, seed, sigmas, vaeTileSize, vaeTileHeight, temporalTiling)
+                onNativeGenerateVideo?.invoke() ?: nativeGenerateVideo(
+                    prompt, width, height, frames, fps, steps, cfg, seed, sigmas, vaeTileSize, vaeTileHeight, temporalTiling,
+                )
             } finally {
                 isGenerating = false
             }
             if (result == null) {
-                outcome = "video native failure: ${nativeLastError()}"
+                val detail = if (onNativeGenerateVideo != null) "native failure" else nativeLastError()
+                outcome = "video native failure: $detail"
                 _state.value = ImageState.Error(RuntimeException(outcome))
                 lastError = outcome
                 return@withContext null
             }
-            val rgb = result[0] as? ByteArray
-            val pcm = result[1] as? FloatArray ?: FloatArray(0)
-            val meta = result[2] as? LongArray
+            val rgb = result.getOrNull(0) as? ByteArray
+            val pcm = result.getOrNull(1) as? FloatArray ?: FloatArray(0)
+            val meta = result.getOrNull(2) as? LongArray
             if (rgb == null || meta == null || meta.size < 8) {
                 outcome = "video native result malformed"
                 _state.value = ImageState.Error(RuntimeException(outcome))
                 lastError = outcome
                 return@withContext null
             }
+            val outWidth = meta[0]
+            val outHeight = meta[1]
+            val outFrames = meta[2]
+            val outFps = meta[3]
+            val outSampleRate = meta[4]
+            val outChannels = meta[5]
+            val outSampleCount = meta[6]
+            val expectedRgbBytes = if (outWidth > 0L && outHeight > 0L && outFrames > 0L &&
+                outWidth <= 4096L && outHeight <= 4096L && outFps > 0L
+            ) {
+                val frameBytes = outWidth * outHeight * 3L
+                if (outFrames <= Int.MAX_VALUE.toLong() / frameBytes) frameBytes * outFrames else -1L
+            } else {
+                -1L
+            }
+            val audioInvalid = outSampleCount < 0L || outChannels < 0L ||
+                (outSampleCount > 0L && (outChannels == 0L || outSampleRate <= 0L ||
+                    outSampleCount > Int.MAX_VALUE.toLong() / outChannels ||
+                    pcm.size.toLong() < outSampleCount * outChannels))
+            if (expectedRgbBytes <= 0L || rgb.size.toLong() != expectedRgbBytes || audioInvalid) {
+                outcome = "video native result dimensions or payload length invalid"
+                _state.value = ImageState.Error(RuntimeException(outcome))
+                lastError = outcome
+                return@withContext null
+            }
             val out = VideoGenResult(
-                width = meta[0].toInt(), height = meta[1].toInt(), frames = meta[2].toInt(),
-                fps = meta[3].toInt(), rgb = rgb, pcm = pcm,
-                sampleRate = meta[4].toInt(), channels = meta[5].toInt(),
-                sampleCount = meta[6], seed = meta[7],
+                width = outWidth.toInt(), height = outHeight.toInt(), frames = outFrames.toInt(),
+                fps = outFps.toInt(), rgb = rgb, pcm = pcm,
+                sampleRate = outSampleRate.toInt(), channels = outChannels.toInt(),
+                sampleCount = outSampleCount, seed = meta[7],
             )
             outcome = "ok seed=${out.seed}"
             _state.value = ImageState.Ready
-            Log.i(TAG, "Video generated with seed ${out.seed}: ${out.width}x${out.height} ${out.frames}f @${out.fps}fps, audio=${out.sampleCount}x${out.channels} @${out.sampleRate}Hz")
+            try {
+                Log.i(TAG, "Video generated with seed ${out.seed}: ${out.width}x${out.height} ${out.frames}f @${out.fps}fps, audio=${out.sampleCount}x${out.channels} @${out.sampleRate}Hz")
+            } catch (_: RuntimeException) {
+            }
             return@withContext out
         } catch (e: kotlinx.coroutines.CancellationException) {
+            outcome = "cancelled"
             throw e
         } catch (e: Exception) {
             outcome = "error: ${e.javaClass.simpleName}: ${e.message}"
             _state.value = ImageState.Error(e)
             lastError = e.message
-            Log.e(TAG, "Error during video generation", e)
+            try {
+                Log.e(TAG, "Error during video generation", e)
+            } catch (_: RuntimeException) {
+            }
             return@withContext null
         } finally {
-            CriticalLog.log("imagegen", "generateVideo finished -> $outcome")
+            if (_state.value is ImageState.Generating) {
+                _state.value = ImageState.Error(RuntimeException("video generation interrupted: $outcome"))
+            }
+            try {
+                CriticalLog.log("imagegen", "generateVideo finished -> $outcome")
+            } catch (_: RuntimeException) {
+            }
         }
     }
 

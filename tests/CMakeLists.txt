@@ -908,6 +908,15 @@ if (UNIX)
     llama_test(test-android-env-guard)
     set_tests_properties(test-android-env-guard PROPERTIES TIMEOUT 10)
 
+    add_executable(test-image-video-guard
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-image-video-guard.cpp)
+    target_include_directories(test-image-video-guard PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${PROJECT_SOURCE_DIR}/tools/imagegen)
+    target_compile_features(test-image-video-guard PRIVATE cxx_std_17)
+    llama_test(test-image-video-guard)
+    set_tests_properties(test-image-video-guard PROPERTIES TIMEOUT 10)
+
     add_executable(test-jni-utf8
         ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-utf8.cpp)
     target_include_directories(test-jni-utf8 PRIVATE
@@ -1319,6 +1328,7 @@ set(MOBI_L0_CTESTS
     test-htp-prof-contract
     test-htp-repack-partial
     test-htp-slab-table
+    test-image-video-guard
     test-jni-c-abi-guard
     test-jni-utf8
     test-kv-block-index

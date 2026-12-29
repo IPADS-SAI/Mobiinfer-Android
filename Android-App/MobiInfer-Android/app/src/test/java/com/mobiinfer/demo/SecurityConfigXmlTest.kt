@@ -19,6 +19,7 @@ class SecurityConfigXmlTest {
         "file:kv_snapshots/",
         "file:conversations/",
         "file:generated_images/",
+        "file:h3_videos/",
         "file:pipeline.log"
     )
 
@@ -116,6 +117,24 @@ class SecurityConfigXmlTest {
             "Missing required device-transfer exclusions: ${expectedExclusions - transferExclusions}",
             transferExclusions.containsAll(expectedExclusions)
         )
+        assertEquals(
+            "cloud-backup and device-transfer exclusions must match",
+            cloudExclusions,
+            transferExclusions
+        )
+    }
+
+    @Test
+    fun backupRulesAndDataExtractionRules_keepExactExclusionParity() {
+        val backupDoc = parseXml(resXmlFile("backup_rules.xml"))
+        val extractDoc = parseXml(resXmlFile("data_extraction_rules.xml"))
+        val backupExclusions = extractExclusions(backupDoc.documentElement)
+        val cloudExclusions = extractExclusions(extractDoc.getElementsByTagName("cloud-backup").item(0) as Element)
+        val transferExclusions = extractExclusions(extractDoc.getElementsByTagName("device-transfer").item(0) as Element)
+
+        assertTrue("backup_rules.xml must exclude h3_videos/", "file:h3_videos/" in backupExclusions)
+        assertEquals("backup_rules.xml and cloud-backup must be identical", backupExclusions, cloudExclusions)
+        assertEquals("backup_rules.xml and device-transfer must be identical", backupExclusions, transferExclusions)
     }
 
     @Test
