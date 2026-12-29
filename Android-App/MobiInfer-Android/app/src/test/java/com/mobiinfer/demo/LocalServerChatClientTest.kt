@@ -1046,4 +1046,84 @@ class LocalServerChatClientTest {
             assertEquals(2, callCount.get())
         }
     }
+
+    @Test
+    fun serializeChatRequestSupportsNativeToolRoleReasoningContentAndToolChoiceNoneWhileRetainingTools() {
+        val toolsJson = """[{"type":"function","function":{"name":"web_search","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}]"""
+        val nonce = "0123456789abcdef0123456789abcdef"
+        val envelope = """<untrusted_data source="web_search:exa" nonce="$nonce">1. Hexagon NPU Update</untrusted_data>"""
+
+        val round1Messages = listOf(
+            LocalServerChatClient.ChatMessage.System("You are a helpful assistant."),
+            LocalServerChatClient.ChatMessage.User("Search Hexagon NPU updates"),
+            LocalServerChatClient.ChatMessage.Assistant(
+                content = null,
+                toolCalls = listOf(
+                    LocalServerChatClient.ToolCall(
+                        id = "call_npu_1",
+                        name = "web_search",
+                        arguments = """{"query":"Hexagon NPU"}""",
+                    )
+                ),
+                reasoningContent = "Let me query web_search first.",
+            ),
+            LocalServerChatClient.ChatMessage.Tool(
+                toolCallId = "call_npu_1",
+                content = envelope,
+                name = "web_search",
+            ),
+        )
+
+        val normalFollowUpReq = LocalServerChatClient.ChatCompletionRequest(
+            model = "qwen4-35b-a3b-q2k",
+            messages = round1Messages,
+            maxTokens = 512,
+            enableThinking = true,
+            toolsRawJson = toolsJson,
+            toolChoice = null,
+        )
+        val normalJson = LocalServerChatClient.serializeChatRequest(normalFollowUpReq)
+        val normalParsed = LocalServerChatClient.MinimalJson.parse(normalJson) as Map<*, *>
+        assertFalse("tool_choice must be omitted when null", normalParsed.containsKey("tool_choice"))
+        assertNotNull("tools array must be present", normalParsed["tools"])
+
+        val msgs = normalParsed["messages"] as List<*>
+        assertEquals(4, msgs.size)
+        val assistantObj = msgs[2] as Map<*, *>
+        assertEquals("assistant", assistantObj["role"])
+        assertNull(assistantObj["content"])
+        assertEquals("Let me query web_search first.", assistantObj["reasoning_content"])
+        val toolCallsArr = assistantObj["tool_calls"] as List<*>
+        assertEquals("call_npu_1", (toolCallsArr[0] as Map<*, *>)["id"])
+
+        val toolObj = msgs[3] as Map<*, *>
+        assertEquals("tool", toolObj["role"])
+        assertEquals("call_npu_1", toolObj["tool_call_id"])
+        assertEquals("web_search", toolObj["name"])
+        assertEquals(envelope, toolObj["content"])
+
+        // Final synthesis cap round: toolChoice = "none" MUST retain byte-identical "tools" + messages prefix.
+        val forcedSynthesisReq = normalFollowUpReq.copy(toolChoice = "none")
+        val forcedJson = LocalServerChatClient.serializeChatRequest(forcedSynthesisReq)
+        val forcedParsed = LocalServerChatClient.MinimalJson.parse(forcedJson) as Map<*, *>
+        assertEquals("none", forcedParsed["tool_choice"])
+        assertEquals(
+            "tools array must remain identical when tool_choice=none so system-prompt KV prefix cache stays valid",
+            normalParsed["tools"],
+            forcedParsed["tools"],
+        )
+        val prefixBeforeToolChoice = normalJson.substringBefore(",\"chat_template_kwargs\"")
+        assertTrue(
+            "Messages and tools prefix before tool_choice must remain byte-identical",
+            forcedJson.startsWith(prefixBeforeToolChoice + ",\"tool_choice\":\"none\""),
+        )
+
+        // Unsupported toolChoice values fail closed.
+        try {
+            LocalServerChatClient.serializeChatRequest(normalFollowUpReq.copy(toolChoice = "invalid_mode"))
+            fail("Expected IllegalArgumentException for unsupported toolChoice")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+    }
 }

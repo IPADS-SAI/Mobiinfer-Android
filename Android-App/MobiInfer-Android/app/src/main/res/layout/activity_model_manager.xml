@@ -1615,6 +1615,14 @@
                 android:orientation="vertical"
                 android:visibility="gone">
 
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btn_h3_video"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/h3_video_open"
+                    android:visibility="gone" />
+
                 <!-- Image Group 1: Canvas & Sampling -->
                 <TextView
                     android:layout_width="wrap_content"

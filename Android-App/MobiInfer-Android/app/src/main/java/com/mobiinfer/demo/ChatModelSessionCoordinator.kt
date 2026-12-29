@@ -105,6 +105,20 @@ internal class ChatModelSessionCoordinator(
     companion object {
         private const val TAG = "MainActivity"
 
+        @Volatile
+        private var activeTemplateModelId: String? = null
+
+        @Volatile
+        private var activeTemplateKnowsTools: Boolean = false
+
+        internal fun recordLoadedModelTemplateSupport(modelId: String?, templateKnowsTools: Boolean) {
+            activeTemplateModelId = modelId
+            activeTemplateKnowsTools = templateKnowsTools
+        }
+
+        internal fun currentLoadedTemplateKnowsTools(loadedModelId: String?): Boolean =
+            loadedModelId == activeTemplateModelId && activeTemplateKnowsTools
+
         internal fun resolveRuntimeReloadPending(
             consumeReloadPending: Boolean,
             consume: () -> Boolean,
@@ -198,6 +212,7 @@ internal class ChatModelSessionCoordinator(
         }
         val template = engine.chatTemplate()
         val templateKnowsTools = SystemPrompts.templateSupportsTools(template)
+        recordLoadedModelTemplateSupport(LlamaEngine.loadedModelId, templateKnowsTools)
         val composedSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
         engine.setToolSchemas(
             if (templateKnowsTools) composedSchemas else null
@@ -215,6 +230,7 @@ internal class ChatModelSessionCoordinator(
         val ctx = activity.applicationContext
         val language = LocaleManager.currentLanguage(ctx)
         val activeRole = RolePresetStore.getActiveRole(ctx)
+        val templateKnowsTools = currentLoadedTemplateKnowsTools(LlamaEngine.loadedModelId)
         val base = RolePresetStore.composeBaseSystemPrompt(
             roleSystemPrompt = activeRole?.systemPrompt,
             language = language,
@@ -223,6 +239,7 @@ internal class ChatModelSessionCoordinator(
             defaultHeight = LlamaEngine.getImageGenHeight(ctx),
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
             defaultCfg = LlamaEngine.getImageGenCfg(ctx),
+            templateKnowsTools = templateKnowsTools,
         )
         return agentToolsCoordinator.composeSystemPrompt(base, language)
     }

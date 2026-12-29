@@ -191,4 +191,75 @@ class HtmlReadabilityExtractorTest {
         val resDeep = HtmlReadabilityExtractor.extract(deepNested)
         assertEquals("leaf", resDeep.text)
     }
+
+    @Test
+    fun extract_skipsTemplateAndNonMainBoilerplateAndPrefersMeaningfulArticleOrMainWithFallback() {
+        val articleBody = "On-device Mixture-of-Experts inference achieves high decode throughput by combining " +
+            "Hexagon HTP quantization kernels with asynchronous UFS expert prefetching, lossless LRFU caching, " +
+            "and speculative verification across mobile SoC tiers."
+        assertTrue(articleBody.length >= HtmlReadabilityExtractor.MIN_PRIMARY_CONTENT_CHARS)
+
+        // 1) Meaningful <article> (>= 200 chars) preferred over header/banner clutter, while skipping
+        //    <template> and non-main <nav>/<footer>/<aside>, and preserving in-article <aside> callout.
+        val fullPageWithArticle = """
+            <html>
+              <head><title>MoE Architecture</title></head>
+              <body>
+                <template><p>Hidden client template</p><script>var t = "</template>";</script></template>
+                <nav><a href="/">Home</a> | <a href="/pricing">Pricing</a></nav>
+                <header><div class="promo">Subscribe to our newsletter banner clutter!</div></header>
+                <aside class="sidebar">Related promo links sidebar</aside>
+                <main>
+                  <div class="breadcrumbs">Docs &gt; Runtime &gt; Architecture</div>
+                  <article>
+                    <h1>MoE Runtime</h1>
+                    <p>$articleBody</p>
+                    <aside class="callout">Important note inside article preserved.</aside>
+                  </article>
+                </main>
+                <footer>Copyright 2026 All Rights Reserved</footer>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val articleRes = HtmlReadabilityExtractor.extract(fullPageWithArticle)
+        assertEquals("MoE Architecture", articleRes.title)
+        assertTrue(articleRes.text.contains("MoE Runtime"))
+        assertTrue(articleRes.text.contains(articleBody))
+        assertTrue(articleRes.text.contains("Important note inside article preserved."))
+        assertFalse(articleRes.text.contains("Hidden client template"))
+        assertFalse(articleRes.text.contains("Pricing"))
+        assertFalse(articleRes.text.contains("newsletter banner clutter"))
+        assertFalse(articleRes.text.contains("Related promo links sidebar"))
+        assertFalse(articleRes.text.contains("Breadcrumbs", ignoreCase = true))
+        assertFalse(articleRes.text.contains("All Rights Reserved"))
+
+        // 2) Meaningful <main> (>= 200 chars) without <article> is preferred over header clutter.
+        val fullPageWithMain = """
+            <html><body>
+              <div class="cookie-banner">We use cookies on this website for analytics.</div>
+              <nav>Top navigation menu</nav>
+              <main><p>$articleBody</p></main>
+              <footer>Site footer links</footer>
+            </body></html>
+        """.trimIndent()
+        val mainRes = HtmlReadabilityExtractor.extract(fullPageWithMain)
+        assertEquals(articleBody, mainRes.text)
+        assertFalse(mainRes.text.contains("cookies"))
+
+        // 3) Tiny <main> (< 200 chars) falls back cleanly to full-page extraction while still
+        //    skipping <template> and non-main <nav>/<footer>/<aside>.
+        val tinyMainFallback = """
+            <html><body>
+              <nav>Skip top nav</nav>
+              <template>Skip template text</template>
+              <div class="hero">Real body content lives outside the tiny main placeholder.</div>
+              <main>Stub</main>
+              <aside>Skip outer sidebar</aside>
+              <footer>Skip bottom footer</footer>
+            </body></html>
+        """.trimIndent()
+        val fallbackRes = HtmlReadabilityExtractor.extract(tinyMainFallback)
+        assertEquals("Real body content lives outside the tiny main placeholder.\n\nStub", fallbackRes.text)
+    }
 }

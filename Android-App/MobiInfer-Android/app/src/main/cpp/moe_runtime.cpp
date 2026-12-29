@@ -56,6 +56,16 @@ using mobiinfer::apply_non_prime_cpumask;
 using mobiinfer::pin_current_thread_non_prime;
 #endif
 
+/// Map a GGML KV cache tensor type to its planner MoeKvType byte-rate category.
+static MoeKvType to_moe_kv_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_TQ3_0: return MoeKvType::TQ3_0;
+        case GGML_TYPE_TQ4_0: return MoeKvType::TQ4_0;
+        case GGML_TYPE_Q8_0:  return MoeKvType::Q8_0;
+        default:              return MoeKvType::F16;
+    }
+}
+
 static void log_debug_env_override(const char * prop,
                                    const char * env,
                                    const std::string & value) {
@@ -1109,6 +1119,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             probe.kv_q8_0 = true;
         }
     }
+    probe.kv_type_k = to_moe_kv_type(resolved_kv_k);
+    probe.kv_type_v = to_moe_kv_type(resolved_kv_v);
     probe.kv_paged = kv_paged_policy.enabled;
     probe.kv_streaming = moe_should_use_streaming_kv(probe.context_size, qwen4, low_vmem) && probe.kv_paged;
     impl->kv_streaming_upfront = probe.kv_streaming;
@@ -1228,6 +1240,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     probe.draft_kv_q8_0 = !probe.draft_zero_kv &&
         (resolved_draft_kv_k == GGML_TYPE_Q8_0 && resolved_draft_kv_v == GGML_TYPE_Q8_0);
+    if (!probe.draft_zero_kv) {
+        probe.draft_kv_type_k = to_moe_kv_type(resolved_draft_kv_k);
+        probe.draft_kv_type_v = to_moe_kv_type(resolved_draft_kv_v);
+    }
     {
         mobiinfer::DraftDefaultsInput dft_dd{};
         dft_dd.is_dflash    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);

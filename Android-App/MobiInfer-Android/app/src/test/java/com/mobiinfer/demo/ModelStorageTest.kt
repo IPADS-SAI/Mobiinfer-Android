@@ -252,6 +252,29 @@ class ModelStorageTest {
     }
 
     @Test
+    fun uncachedSha256ReportsBytesAndCancellationDoesNotCachePartialDigest() {
+        val file = tempFolder.newFile("legacy.gguf").apply {
+            writeBytes(ByteArray(1024 * 1024))
+        }
+        val bytesRead = mutableListOf<Long>()
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException::class.java) {
+            ModelStorage.cachedSha256(file) { bytes ->
+                bytesRead += bytes
+                if (bytes > 0L) throw java.util.concurrent.CancellationException("Paused")
+            }
+        }
+        assertEquals(0L, bytesRead.first())
+        assertTrue(bytesRead.last() in 1L until file.length())
+
+        bytesRead.clear()
+        val digest = ModelStorage.cachedSha256(file) { bytesRead += it }
+        assertNotNull(digest)
+        assertEquals(file.length(), bytesRead.last())
+        assertTrue(bytesRead.zipWithNext().all { (previous, next) -> next > previous })
+        assertEquals(digest, ModelStorage.cachedSha256(file) { error("Cached file was read again") })
+    }
+
+    @Test
     fun persistentSha256CacheInvalidatesOnLengthOrMtimeChange() {
         val store = FakeDigestPersistence()
         ModelStorage.resetDigestCacheForTest()

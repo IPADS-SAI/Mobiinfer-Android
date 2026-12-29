@@ -5,7 +5,6 @@ import com.mobiinfer.demo.runCatchingNonCancellation
 import java.util.Locale
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 /**
  * Supported built-in search API providers for [WebSearchTool].
@@ -657,10 +656,15 @@ class ConfigurableWebSearchProvider(
             return WebSearchTool.SearchErrorCode.RATE_LIMITED
         }
 
-        // 2. Check MCP result with isError == true and inspect text blocks for rate limits.
-        if (result != null && result["isError"] == true) {
+        // 2. Check MCP result with isError == true (or non-result error prose)
+        // and inspect text blocks for rate limits.
+        if (result != null) {
             val texts = extractAnyMcpTextBlocks(result)
-            if (texts.any(::containsRateLimitSignal)) {
+            val isExplicitError = result["isError"] == true
+            val hasStructuredUrl = texts.any { t ->
+                t.contains("URL:", ignoreCase = true) || t.contains("\"url\"", ignoreCase = true)
+            }
+            if ((isExplicitError || !hasStructuredUrl) && texts.any(::containsRateLimitSignal)) {
                 return WebSearchTool.SearchErrorCode.RATE_LIMITED
             }
         }
@@ -733,8 +737,10 @@ class ConfigurableWebSearchProvider(
             text.replace("\r\n", "\n").replace('\r', '\n').splitToSequence("\n\n---\n\n")
         }
         val out = ArrayList<Any?>()
+        var sawNonBlankBlock = false
         for (block in blocks) {
             if (block.isBlank()) continue
+            sawNonBlankBlock = true
             var title: String? = null
             var url: String? = null
             val snippetSb = StringBuilder()
@@ -775,7 +781,26 @@ class ConfigurableWebSearchProvider(
                 )
             )
         }
+        if (out.isEmpty() && sawNonBlankBlock) {
+            return if (isExplicitExaEmptyResult(texts)) emptyList<Any?>() else null
+        }
         return out
+    }
+
+    private fun isExplicitExaEmptyResult(texts: List<String>): Boolean {
+        if (texts.isEmpty() || texts.any(::containsRateLimitSignal)) return false
+        return texts.all { raw ->
+            val trimmed = raw.trim()
+            val lower = trimmed.lowercase(Locale.ROOT).removeSuffix(".")
+            lower == "no results found" ||
+                lower == "no search results found" ||
+                lower.startsWith("no results found for ") ||
+                lower.startsWith("no search results found for ") ||
+                lower == "0 results" ||
+                lower == "0 results found" ||
+                lower == "found 0 results" ||
+                ((parseJsonOrNull(trimmed) as? Map<*, *>)?.get("results") as? List<*>)?.isEmpty() == true
+        }
     }
 }
 
@@ -1181,55 +1206,54 @@ class WebSearchTool(
         attemptBudgetMs: Long,
     ): SearchOutcome {
         val outcomeAttempt = runCatchingNonCancellation {
-            withContext(ioDispatcher) {
-                val hasCustomRedirectUnsafeHeader = prepared.headers.keys.any { key ->
-                    key.lowercase(Locale.ROOT) !in REDIRECT_SAFE_OR_STRIPPED_HEADERS
-                }
-                val effectiveRedirects = if (hasCustomRedirectUnsafeHeader) {
-                    0
-                } else {
-                    minOf(baseCfg.maxRedirects, config.maxRedirects)
-                }
-                val httpResult = httpClient.request(
-                    url = prepared.url,
-                    method = prepared.method,
-                    headers = prepared.headers,
-                    requestBody = prepared.body,
-                    config = baseCfg.copy(
-                        totalBudgetMs = attemptBudgetMs,
-                        maxRedirects = effectiveRedirects,
-                        allowedContentTypes = JSON_CONTENT_TYPES,
-                        allowJsonSuffixMediaTypes = true,
-                        allowVpnFakeIp = true,
-                        useSystemProxyIfTrusted = true,
-                    ),
-                )
-                when (httpResult) {
-                    is SafeHttpClient.Result.Failure -> {
-                        val errorCode = if (
-                            httpResult.code == SafeHttpClient.ErrorCode.HTTP_ERROR &&
-                            httpResult.httpStatus == 429
-                        ) {
-                            SearchErrorCode.RATE_LIMITED
-                        } else {
-                            SearchErrorCode.HTTP_FAILURE
-                        }
-                        SearchOutcome.Failure(
-                            safeMessage = mapHttpErrorToSafeMessage(httpResult),
-                            errorCode = errorCode,
-                            httpErrorCode = httpResult.code,
-                            httpStatus = httpResult.httpStatus,
-                        )
+            val hasCustomRedirectUnsafeHeader = prepared.headers.keys.any { key ->
+                key.lowercase(Locale.ROOT) !in REDIRECT_SAFE_OR_STRIPPED_HEADERS
+            }
+            val effectiveRedirects = if (hasCustomRedirectUnsafeHeader) {
+                0
+            } else {
+                minOf(baseCfg.maxRedirects, config.maxRedirects)
+            }
+            val httpResult = httpClient.requestSuspend(
+                url = prepared.url,
+                method = prepared.method,
+                headers = prepared.headers,
+                requestBody = prepared.body,
+                config = baseCfg.copy(
+                    totalBudgetMs = attemptBudgetMs,
+                    maxRedirects = effectiveRedirects,
+                    allowedContentTypes = JSON_CONTENT_TYPES,
+                    allowJsonSuffixMediaTypes = true,
+                    allowVpnFakeIp = true,
+                    useSystemProxyIfTrusted = true,
+                ),
+                dispatcher = ioDispatcher,
+            )
+            when (httpResult) {
+                is SafeHttpClient.Result.Failure -> {
+                    val errorCode = if (
+                        httpResult.code == SafeHttpClient.ErrorCode.HTTP_ERROR &&
+                        httpResult.httpStatus == 429
+                    ) {
+                        SearchErrorCode.RATE_LIMITED
+                    } else {
+                        SearchErrorCode.HTTP_FAILURE
                     }
-
-                    is SafeHttpClient.Result.Success -> processSearchResponse(
-                        activeProvider = activeProvider,
-                        sanitizedQuery = sanitizedQuery,
-                        responseBody = httpResult.response.body,
-                        maxResults = maxResults,
-                        nonce = nonce,
+                    SearchOutcome.Failure(
+                        safeMessage = mapHttpErrorToSafeMessage(httpResult),
+                        errorCode = errorCode,
+                        httpErrorCode = httpResult.code,
+                        httpStatus = httpResult.httpStatus,
                     )
                 }
+
+                is SafeHttpClient.Result.Success -> processSearchResponse(
+                    activeProvider = activeProvider,
+                    sanitizedQuery = sanitizedQuery,
+                    responseBody = httpResult.response.body,
+                    maxResults = maxResults,
+                    nonce = nonce,
+                )
             }
         }
         val unexpectedError = outcomeAttempt.exceptionOrNull()
@@ -1263,10 +1287,12 @@ class WebSearchTool(
             SearchErrorCode.HTTP_FAILURE -> when (failure.httpErrorCode) {
                 SafeHttpClient.ErrorCode.TIMEOUT,
                 SafeHttpClient.ErrorCode.NETWORK_ERROR,
-                SafeHttpClient.ErrorCode.DISALLOWED_CONTENT_TYPE -> true
+                SafeHttpClient.ErrorCode.DISALLOWED_CONTENT_TYPE,
+                SafeHttpClient.ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
+                SafeHttpClient.ErrorCode.DECOMPRESSED_SIZE_LIMIT_EXCEEDED -> true
                 SafeHttpClient.ErrorCode.HTTP_ERROR -> {
                     val status = failure.httpStatus
-                    status == 429 || (status != null && status in 500..599)
+                    status == 401 || status == 403 || status == 429 || (status != null && status in 500..599)
                 }
                 SafeHttpClient.ErrorCode.SSRF_BLOCKED ->
                     failure.safeMessage.contains("could not be resolved", ignoreCase = true)

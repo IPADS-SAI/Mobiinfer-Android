@@ -2121,6 +2121,35 @@ class LlamaEngine private constructor(
         predictLength: Int = AUTO_PREDICT_LENGTH
     ): Flow<String> = streamChatPrompt(message, predictLength, completion = null)
 
+    internal fun isServerFirstActive(): Boolean =
+        isReady && generationCoordinator.isServerFirstActive()
+
+    internal fun streamToolFollowUp(
+        results: List<com.mobiinfer.demo.tools.ToolExecutionResult>,
+        forceFinalSynthesis: Boolean,
+        legacyFallbackPrompt: String,
+        predictLength: Int = AUTO_PREDICT_LENGTH,
+        completion: ReplyCompletion?,
+    ): Flow<String> = flow {
+        require(results.isNotEmpty()) { "Tool follow-up results must not be empty!" }
+        check(_state.value is LlamaState.ModelReady) {
+            "Tool follow-up discarded due to: ${_state.value.javaClass.simpleName}"
+        }
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiCoordinator.isUserExposed,
+        ) {
+            generationCoordinator.streamToolFollowUpTurn(
+                collector = this@flow,
+                results = results,
+                forceFinalSynthesis = forceFinalSynthesis,
+                legacyFallbackPrompt = legacyFallbackPrompt,
+                predictLength = predictLength,
+                completion = completion,
+            )
+        }
+    }.flowOn(llamaDispatcher)
+
     internal fun streamChatPrompt(
         message: String,
         predictLength: Int = AUTO_PREDICT_LENGTH,

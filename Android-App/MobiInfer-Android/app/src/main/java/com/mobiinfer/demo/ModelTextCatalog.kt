@@ -41,6 +41,7 @@ enum class ModelDescriptionKey(val resName: String) {
     QWEN4_Q3K_RETIRED("model_desc_qwen4_q3k_retired"),
     QWEN4_Q40_RETIRED("model_desc_qwen4_q40_retired"),
     QWEN4_GSQ_RCO_Q3K_RETIRED("model_desc_qwen4_gsq_rco_q3k_retired"),
+    MINIMAX_H3_PI15_Q4("model_desc_minimax_h3_pi15_q4"),
     QWEN4_Q4K_RETIRED("model_desc_qwen4_q4k_retired");
 
     companion object {
@@ -115,6 +116,7 @@ object ModelTextCatalog {
         ModelDescriptionKey.QWEN4_Q3K_RETIRED -> R.string.model_desc_qwen4_q3k_retired
         ModelDescriptionKey.QWEN4_Q40_RETIRED -> R.string.model_desc_qwen4_q40_retired
         ModelDescriptionKey.QWEN4_GSQ_RCO_Q3K_RETIRED -> R.string.model_desc_qwen4_gsq_rco_q3k_retired
+        ModelDescriptionKey.MINIMAX_H3_PI15_Q4 -> R.string.model_desc_minimax_h3_pi15_q4
         ModelDescriptionKey.QWEN4_Q4K_RETIRED -> R.string.model_desc_qwen4_q4k_retired
     }
 

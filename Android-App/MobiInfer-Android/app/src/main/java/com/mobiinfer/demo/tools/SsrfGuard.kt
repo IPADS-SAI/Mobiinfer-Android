@@ -58,6 +58,7 @@ object SsrfGuard {
         "api.deepseek.com",
         "api.tavily.com",
         "api.search.brave.com",
+        "api.keenable.ai",
     )
 
     private const val MIN_VALID_PORT: Int = 1

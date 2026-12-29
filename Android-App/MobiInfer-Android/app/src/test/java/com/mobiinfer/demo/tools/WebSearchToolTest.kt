@@ -1712,4 +1712,119 @@ class WebSearchToolTest {
         )
         assertTrue(result.isError)
     }
+
+    @Test
+    fun exaUnparsedProseFailsOverAndKeylessFallbackHandles401And403AndWireSizeLimit() = runBlocking {
+        val exaProvider = ConfigurableWebSearchProvider(WebSearchProviderConfig(WebSearchProviderType.EXA))
+
+        // 1) Non-blank Exa text block with zero URL: lines and no explicit empty marker returns null (not emptyList).
+        assertNull(exaProvider.parseResponse(mcpResponse("Upstream search backend temporarily degraded"), 5))
+        assertNull(exaProvider.parseResponse(mcpResponse("Rate limit exceeded for anonymous tier"), 5))
+        assertEquals(
+            WebSearchTool.SearchErrorCode.RATE_LIMITED,
+            exaProvider.detectErrorCode(mcpResponse("Rate limit exceeded for anonymous tier")),
+        )
+        // Explicit empty-result marker remains a valid empty list.
+        assertEquals(emptyList<WebSearchResultItem>(), exaProvider.parseResponse(mcpResponse("No results found."), 5))
+
+        val tinyInner = """{"results":[{"url":"https://recovered.example/ok","title":"Recovered Hit","snippet":"Served after failover"}]}"""
+        val tinyOk = mcpResponse(tinyInner)
+
+        val hitPaths = CopyOnWriteArrayList<String>()
+        LoopbackHttpServer { req ->
+            hitPaths.add(req.path)
+            when (req.path) {
+                "/exa-unparsed" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = mcpResponse("Temporary upstream prose without URL entries").toByteArray(Charsets.UTF_8),
+                )
+                "/parallel-401" -> RawHttpResponse(
+                    status = 401,
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = """{"error":"unauthorized"}""".toByteArray(Charsets.UTF_8),
+                )
+                "/parallel-403" -> RawHttpResponse(
+                    status = 403,
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = """{"error":"forbidden"}""".toByteArray(Charsets.UTF_8),
+                )
+                "/parallel-oversized" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = ("{\"pad\":\"" + "X".repeat(8_192) + "\"}").toByteArray(Charsets.UTF_8),
+                )
+                "/tinyfish-ok" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = tinyOk.toByteArray(Charsets.UTF_8),
+                )
+                else -> RawHttpResponse(404, mapOf("Content-Type" to "application/json"), ByteArray(0))
+            }
+        }.use { server ->
+            val smallWireClient = SafeHttpClient(
+                defaultConfig = SafeHttpClient.Config(
+                    ssrfPolicy = SsrfGuard.Policy.explicitLoopback(),
+                    maxRedirects = 0,
+                    maxWireBytes = 4_096L,
+                    connectTimeoutMs = 5_000,
+                    readTimeoutMs = 5_000,
+                    totalBudgetMs = 10_000L,
+                ),
+                dnsResolver = loopbackDns(),
+            )
+
+            val chainTool = WebSearchTool(
+                providerConfig = WebSearchProviderConfig(
+                    type = WebSearchProviderType.EXA,
+                    endpointUrl = "http://127.0.0.1:${server.port}/exa-unparsed",
+                ),
+                httpClient = smallWireClient,
+                fallbackProviders = listOf(
+                    WebSearchProvider.fromConfig(
+                        WebSearchProviderConfig(
+                            type = WebSearchProviderType.PARALLEL,
+                            endpointUrl = "http://127.0.0.1:${server.port}/parallel-401",
+                        )
+                    ),
+                    WebSearchProvider.fromConfig(
+                        WebSearchProviderConfig(
+                            type = WebSearchProviderType.PARALLEL,
+                            endpointUrl = "http://127.0.0.1:${server.port}/parallel-403",
+                        )
+                    ),
+                    WebSearchProvider.fromConfig(
+                        WebSearchProviderConfig(
+                            type = WebSearchProviderType.PARALLEL,
+                            endpointUrl = "http://127.0.0.1:${server.port}/parallel-oversized",
+                        )
+                    ),
+                    WebSearchProvider.fromConfig(
+                        WebSearchProviderConfig(
+                            type = WebSearchProviderType.TINYFISH,
+                            endpointUrl = "http://127.0.0.1:${server.port}/tinyfish-ok",
+                        )
+                    ),
+                ),
+            )
+
+            val res = chainTool.execute(
+                request = ToolCallRequest(
+                    callId = "ws_failover_all",
+                    toolName = WebSearchTool.TOOL_NAME,
+                    argumentsJson = """{"query":"mobiinfer hexagon"}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+
+            assertFalse("Expected multi-provider failover to succeed, got: ${res.content}", res.isError)
+            assertTrue(res.taintsTurn)
+            assertTrue(res.content.contains("Recovered Hit"))
+            assertEquals(
+                listOf("/exa-unparsed", "/parallel-401", "/parallel-403", "/parallel-oversized", "/tinyfish-ok"),
+                hitPaths.toList(),
+            )
+        }
+    }
 }

@@ -100,9 +100,9 @@ internal class ImageStackLifecycleCoordinator(
     /** Image checkpoint the tool uses: the selected one if image, else the default Q4 model. */
     fun imageModelForTool(): ModelInfo {
         val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
-        if (selected.isImage) return selected
+        if (selected.isImage && !selected.isH3Video) return selected
         return ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
-            ?: ModelInfo.AVAILABLE_MODELS.first { it.isImage }
+            ?: ModelInfo.AVAILABLE_MODELS.first { it.isImage && !it.isH3Video }
     }
 
     /**

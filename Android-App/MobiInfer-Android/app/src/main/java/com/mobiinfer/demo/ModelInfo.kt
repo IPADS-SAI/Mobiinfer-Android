@@ -209,6 +209,10 @@ data class ModelInfo(
      * image model pulls its text encoder or VAE from separate upstream repos.
      */
     val extraFileSources: Map<String, ExtraFileSource> = emptyMap(),
+    /** MiniMax-H3 auxiliary files stored in extraFiles (indices differ from image models). */
+    val audioVaeFileName: String? = null,
+    val llmVisionFileName: String? = null,
+    val weightsOverrideFileName: String? = null,
     /**
      * Default denoising step count for a text-to-image checkpoint, tied to how
      * the diffusion transformer was trained (8 for the turbo build, 4 for the
@@ -367,6 +371,9 @@ data class ModelInfo(
     // width in full, so the automatic elastic ceiling cannot be used here.
     val hasFixedExpertWindow: Boolean
         get() = id == "qwen3-30b-a3b"
+    /** MiniMax-H3 video+audio models (use the video path in imagegen, not generate_image). */
+    val isH3Video: Boolean
+        get() = id.startsWith("sd-minimax-h3")
 
     /** Only the MiniCPM-V 4.7 bundle has the multi-frame video path. */
     val supportsVideo: Boolean
@@ -521,9 +528,9 @@ data class ModelInfo(
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf",
-                draftBytes = 317_882_528L,
-                draftSha256 = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e",
-                totalBytes = 24_247_988_197L,
+                draftBytes = 347_373_728L,
+                draftSha256 = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793",
+                totalBytes = 24_277_479_397L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "d2e12b9fcd24dcad716c278fc46546409b5bf9f489a416c05658b2b9fd816e8e",
@@ -558,9 +565,9 @@ data class ModelInfo(
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-iq3-mix12",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf",
-                draftBytes = 317_882_528L,
-                draftSha256 = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e",
-                totalBytes = 25_455_944_230L,
+                draftBytes = 347_373_728L,
+                draftSha256 = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793",
+                totalBytes = 25_485_435_430L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "23a68b9c83b6b0c3de21540a21bc24cfaaa8d9adf20c43840e778afa93d6bb89",
@@ -584,9 +591,9 @@ data class ModelInfo(
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq3-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
-                draftBytes = 317_882_528L,
-                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
-                totalBytes = 28_274_519_707L,
+                draftBytes = 347_373_728L,
+                draftSha256 = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793",
+                totalBytes = 28_304_010_907L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "89177bad60ff3da5a56e70e2fc9432ac894175dd16023f760a1ef1ada00071c4",
@@ -610,9 +617,9 @@ data class ModelInfo(
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq4-nl",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
-                draftBytes = 317_882_528L,
-                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
-                totalBytes = 32_301_046_653L,
+                draftBytes = 347_373_728L,
+                draftSha256 = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793",
+                totalBytes = 32_330_537_853L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "0cfd2a0307293c9ce229b96b3e660671fe216d64039bb14c916062e76efd4ff2",
@@ -636,9 +643,9 @@ data class ModelInfo(
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq5-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
-                draftBytes = 317_882_528L,
-                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
-                totalBytes = 38_888_282_046L,
+                draftBytes = 347_373_728L,
+                draftSha256 = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793",
+                totalBytes = 38_917_773_246L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "70aa258c6791a1d30e99a11470bb6354d761160fa0b8f38f86622546d6914d9e",
@@ -978,6 +985,64 @@ data class ModelInfo(
                         remotePath = "split_files/vae/wan_2.1_vae.safetensors"
                     )
                 )
+            ),
+            // MiniMax-H3 pi-H3 1.5 2-step (video + stereo audio, 512x288 / 2s baseline).
+            // sdcpp patch 97 adds the 4B ClipProj text encoder and pi-H3 adapter overlay/LoRA;
+            // imagegen's video API drives the DiT + video/audio VAEs on H3.
+            ModelInfo(
+                id = "sd-minimax-h3-pi15-q4",
+                displayName = "MiniMax-H3 pi-H3 1.5 Q4 (2-step video+audio)",
+                descriptionResName = "model_desc_minimax_h3_pi15_q4",
+                ggufFileName = "minimax_h3_fl2va_pruned-Q4_K_M.gguf",
+                hfRepo = "leejet/MiniMax-H3-GGUF",
+                extraFiles = listOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                    "minimax_h3_video_vae_fp16.safetensors",
+                    "minimax_h3_audio_vae_fp32.safetensors",
+                    "mmh3-4b-ClipProj-v3.1.safetensors",
+                    "mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+                    "pi_h3_1_5_2step_adapter.safetensors"
+                ),
+                ggufBytes = 11_420_663_904L,
+                defaultSteps = 2,
+                defaultCfg = 1.0f,
+                extraFileBytes = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to 2_497_281_664L,
+                    "minimax_h3_video_vae_fp16.safetensors" to 5_207_808_496L,
+                    "minimax_h3_audio_vae_fp32.safetensors" to 605_254_808L,
+                    "mmh3-4b-ClipProj-v3.1.safetensors" to 26_256_128L,
+                    "mmproj-Qwen3VL-4B-Instruct-F16.gguf" to 836_180_256L,
+                    "pi_h3_1_5_2step_adapter.safetensors" to 503_383_808L
+                ),
+                extraFileSources = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to ExtraFileSource(
+                        hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        remotePath = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+                    ),
+                    "minimax_h3_video_vae_fp16.safetensors" to ExtraFileSource(
+                        hfRepo = "Comfy-Org/MiniMax-H3",
+                        remotePath = "vae/minimax_h3_video_vae_fp16.safetensors"
+                    ),
+                    "minimax_h3_audio_vae_fp32.safetensors" to ExtraFileSource(
+                        hfRepo = "Comfy-Org/MiniMax-H3",
+                        remotePath = "vae/minimax_h3_audio_vae_fp32.safetensors"
+                    ),
+                    "mmh3-4b-ClipProj-v3.1.safetensors" to ExtraFileSource(
+                        hfRepo = "NicoLab28/ClipProj-MiniMax-H3",
+                        remotePath = "mmh3-4b-ClipProj-v3.1.safetensors"
+                    ),
+                    "mmproj-Qwen3VL-4B-Instruct-F16.gguf" to ExtraFileSource(
+                        hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        remotePath = "mmproj-Qwen3VL-4B-Instruct-F16.gguf"
+                    ),
+                    "pi_h3_1_5_2step_adapter.safetensors" to ExtraFileSource(
+                        hfRepo = "Lakonik/pi-H3",
+                        remotePath = "pi_h3_1_5_2step_adapter/diffusion_pytorch_model.safetensors"
+                    )
+                ),
+                audioVaeFileName = "minimax_h3_audio_vae_fp32.safetensors",
+                llmVisionFileName = "mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+                weightsOverrideFileName = "pi_h3_1_5_2step_adapter.safetensors"
             )
         )
 

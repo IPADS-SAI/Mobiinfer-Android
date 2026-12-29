@@ -634,10 +634,23 @@ class ChatAdapter(
         }
 
         fun bind(item: ChatMessage.WelcomeCard) {
-            bindChipset(item.isImageMode)
+            bindChipset(item.isImageMode || item.isH3Video)
             val ctx = itemView.context
-            ivWelcomeIcon.visibility = if (item.isImageMode) View.VISIBLE else View.GONE
+            ivWelcomeIcon.visibility = if (item.isImageMode || item.isH3Video) View.VISIBLE else View.GONE
+            if (item.isH3Video) {
+                ivWelcomeIcon.setImageResource(R.drawable.ic_play_arrow)
+                tvWelcomeTitle.setText(R.string.welcome_title_h3_video)
+                tvWelcomeDesc.setText(R.string.welcome_desc_h3_video)
+                btnSuggestion1.setText(R.string.suggestion_h3_video_1)
+                btnSuggestion2.setText(R.string.suggestion_h3_video_2)
+                btnSuggestion1.setIconResource(R.drawable.ic_play_arrow)
+                btnSuggestion2.setIconResource(R.drawable.ic_play_arrow)
+                btnSuggestion1.setOnClickListener { onSuggestionClick?.invoke(btnSuggestion1.text.toString()) }
+                btnSuggestion2.setOnClickListener { onSuggestionClick?.invoke(btnSuggestion2.text.toString()) }
+                return
+            }
             if (item.isImageMode) {
+                ivWelcomeIcon.setImageResource(R.drawable.ic_image)
                 tvWelcomeTitle.setText(R.string.welcome_title_image)
                 tvWelcomeDesc.setText(R.string.welcome_desc_image)
                 btnSuggestion1.setText(R.string.suggestion_image_1)
@@ -1504,7 +1517,8 @@ class ChatAdapter(
                                     oldItem.diagnostics == newItem.diagnostics))
                 oldItem is ChatMessage.WelcomeCard && newItem is ChatMessage.WelcomeCard ->
                     oldItem.isTextOnly == newItem.isTextOnly &&
-                            oldItem.isImageMode == newItem.isImageMode
+                            oldItem.isImageMode == newItem.isImageMode &&
+                            oldItem.isH3Video == newItem.isH3Video
                 oldItem is ChatMessage.ImageResult && newItem is ChatMessage.ImageResult ->
                     // Finished rows hold callbacks bound to this exact item.
                     // Rebind even for an identical-looking row in a reloaded chat.

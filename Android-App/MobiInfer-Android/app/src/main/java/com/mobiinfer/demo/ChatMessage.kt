@@ -104,7 +104,10 @@ sealed class ChatMessage {
         val isTextOnly: Boolean = false,
         // The home screen is currently in text-to-image mode, so the card
         // suggests image prompts instead of chat ones.
-        val isImageMode: Boolean = false
+        val isImageMode: Boolean = false,
+        // The selected model is MiniMax-H3 video+audio: keep the video entry
+        // card distinct from the image-generation card.
+        val isH3Video: Boolean = false
     ) : ChatMessage()
 
     /**

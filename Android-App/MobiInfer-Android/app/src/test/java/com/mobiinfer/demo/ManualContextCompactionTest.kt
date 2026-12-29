@@ -996,4 +996,173 @@ class ManualContextCompactionTest {
         assertEquals("壓縮上下文", buckets.getValue("values-b+zh+Hant")["compact_context_action"])
         assertEquals("Kontext komprimieren", buckets.getValue("values-de")["compact_context_action"])
     }
+
+    @Test
+    fun nativeToolRole4kOversizedFollowUpCompactionPreservesActiveToolCallParentAndRoundTripsRestore() {
+        val systemPrompt = "You are MobiInfer engineering assistant with web_search and fetch_url."
+        val toolSchemasJson = AgentToolsProtocol.composeToolSchemasJson(
+            imageToolEnabled = false,
+            webFetchEnabled = true,
+            webSearchEnabled = true,
+        )
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt(systemPrompt)
+        bridge.setToolSchemas(toolSchemasJson)
+
+        // Turns 1..4: populate earlier history approaching 4K context threshold.
+        for (i in 1..4) {
+            val (_, u) = bridge.buildTurnRequest(
+                modelId = "qwen4-q2k",
+                userText = "Turn $i: analyze Hexagon HTP scheduling stage_$i.kt latency ${140 + i * 20}ms and KV reuse. ".repeat(4),
+                maxTokens = 512,
+                enableThinking = false,
+                temperature = 0.0f,
+                contextSize = 4096,
+                foldingPolicy = ContextCompressionPolicy.DEFAULT,
+            )
+            bridge.commitTurn(
+                u,
+                "Turn $i conclusion: verified stage_$i.kt throughput ${95 + i * 8} tok/s with paged KV headroom. ".repeat(5),
+            )
+        }
+
+        // Turn 5: user asks a multi-tool question -> assistant emits 2 parallel tool calls.
+        val (_, activeUser) = bridge.buildTurnRequest(
+            modelId = "qwen4-q2k",
+            userText = "Search and fetch the latest 4K mobile KV prefix cache report.",
+            maxTokens = 512,
+            enableThinking = true,
+            temperature = 0.0f,
+            contextSize = 4096,
+            foldingPolicy = ContextCompressionPolicy.DEFAULT,
+        )
+        val activeCalls = listOf(
+            LocalServerChatClient.ToolCall(
+                id = "call_search_4k",
+                name = "web_search",
+                arguments = """{"query":"4K mobile KV prefix cache"}""",
+            ),
+            LocalServerChatClient.ToolCall(
+                id = "call_fetch_4k",
+                name = "fetch_url",
+                arguments = """{"url":"https://research.example.org/kv-prefix-report"}""",
+            ),
+        )
+        bridge.commitTurn(
+            userMessage = activeUser,
+            assistantContent = "",
+            toolCalls = activeCalls,
+            reasoningContent = "Querying search and fetching report.",
+        )
+
+        // Build oversized native role="tool" results (>14K chars across 2 Tool messages) + forceCompact emergency test.
+        val nonceSearch = "aaaa0000bbbb1111cccc2222dddd3333"
+        val nonceFetch = "4444eeee5555ffff6666000077771111"
+        val hugeSearchEnv = UntrustedContentEnvelope.wrap(
+            source = "web_search:exa",
+            rawContent = (1..28).joinToString("\n\n") { idx ->
+                "$idx. Mobile KV Prefix Cache Entry $idx\nURL: https://research.example.org/item-$idx\n" +
+                    "Snippet: Native role=tool preserves Qwen3.5 and Qwen4 prefix KV cache across multi-round tool calls ($idx)."
+            },
+            maxChars = 16_000,
+            nonce = nonceSearch,
+        )
+        val hugeFetchEnv = UntrustedContentEnvelope.wrap(
+            source = "web_fetch:research.example.org",
+            rawContent = (1..60).joinToString("\n") { p ->
+                "Paragraph $p: Detailed benchmark analysis showing 100% prefix cache hit rate and zero empty synthesis bubbles when tool_choice=none is sent on cap rounds."
+            },
+            maxChars = 16_000,
+            nonce = nonceFetch,
+        )
+        val rawToolResults = listOf(
+            ToolExecutionResult(
+                callId = "call_search_4k",
+                toolName = "web_search",
+                content = hugeSearchEnv,
+                taintsTurn = true,
+            ),
+            ToolExecutionResult(
+                callId = "call_fetch_4k",
+                toolName = "fetch_url",
+                content = hugeFetchEnv,
+                taintsTurn = true,
+            ),
+        )
+
+        val (followUpReq, committedTools) = bridge.buildToolFollowUpRequest(
+            modelId = "qwen4-q2k",
+            results = rawToolResults,
+            forceFinalSynthesis = true,
+            maxTokens = 512,
+            enableThinking = true,
+            temperature = 0.0f,
+            contextSize = 4096,
+            foldingPolicy = ContextCompressionPolicy.DEFAULT,
+            forceCompact = true,
+        )
+
+        assertEquals("none", followUpReq.toolChoice)
+        assertEquals(toolSchemasJson, followUpReq.toolsRawJson)
+        assertTrue(bridge.lastFoldStats.didFold)
+        assertTrue(
+            "4K forced compaction on native role=tool (${bridge.lastFoldStats.foldedEstTokens}) must fit <= 80% of 4096",
+            bridge.lastFoldStats.foldedEstTokens <= (4096 * 0.80).toInt(),
+        )
+
+        // Critical structural invariant: Turn 1..4 folded into [SummaryUser, SummaryAck], while active Turn 5
+        // `[activeUser, Assistant(call_search_4k, call_fetch_4k)]` MUST remain verbatim immediately before `[Tool, Tool]`.
+        val msgs = followUpReq.messages
+        assertEquals(LocalServerChatClient.ChatMessage.System(systemPrompt), msgs[0])
+        assertTrue((msgs[1] as LocalServerChatClient.ChatMessage.User).text.startsWith(ContextFolder.SUMMARY_HEADER))
+        assertEquals(ContextFolder.SUMMARY_ACK, (msgs[2] as LocalServerChatClient.ChatMessage.Assistant).content)
+        val preservedActiveUser = msgs[msgs.size - 4] as LocalServerChatClient.ChatMessage.User
+        val preservedActiveAsst = msgs[msgs.size - 3] as LocalServerChatClient.ChatMessage.Assistant
+        val trimmedTool1 = msgs[msgs.size - 2] as LocalServerChatClient.ChatMessage.Tool
+        val trimmedTool2 = msgs[msgs.size - 1] as LocalServerChatClient.ChatMessage.Tool
+
+        assertEquals(activeUser.text, preservedActiveUser.text)
+        assertEquals(listOf("call_search_4k", "call_fetch_4k"), preservedActiveAsst.toolCalls.map { it.id })
+        assertEquals("call_search_4k", trimmedTool1.toolCallId)
+        assertEquals("call_fetch_4k", trimmedTool2.toolCallId)
+        assertTrue(trimmedTool1.content.contains("<untrusted_data source=\"web_search:exa\" nonce=\"$nonceSearch\">"))
+        assertTrue(trimmedTool1.content.contains("</untrusted_data>"))
+        assertTrue(trimmedTool2.content.contains("<untrusted_data source=\"web_fetch:research.example.org\" nonce=\"$nonceFetch\">"))
+        assertTrue(trimmedTool2.content.contains("</untrusted_data>"))
+        assertTrue(trimmedTool2.content.contains(ServerFirstChatBridge.FINAL_SYNTHESIS_TOOL_NOTICE))
+        assertNoUnpairedSurrogates(trimmedTool1.content)
+        assertNoUnpairedSurrogates(trimmedTool2.content)
+
+        // Commit final answer, then run manual compaction on exported structured history and restoreTurns round-trip.
+        bridge.commitToolFollowUpTurn(
+            toolMessages = committedTools,
+            assistantContent = "Final synthesis: native role=tool and tool_choice=none preserve KV cache and prevent empty bubbles.",
+        )
+        val exportedRawTurns = bridge.exportHistoryTurns(includeSystem = false)
+        val manualPlan = ContextCompactionCoordinator.planManualCompaction(
+            isBusy = false,
+            isChatModelReady = true,
+            rawTurns = exportedRawTurns,
+            systemPrompt = systemPrompt,
+            contextSize = 4096,
+            toolSchemasJson = toolSchemasJson,
+        )
+        assertTrue("Manual compaction on structured tool history must succeed, got $manualPlan", manualPlan is ContextCompactionCoordinator.ManualCompactPlan.Ready)
+        val ready = manualPlan as ContextCompactionCoordinator.ManualCompactPlan.Ready
+        val restored = ServerFirstChatBridge()
+        restored.setSystemPrompt(systemPrompt)
+        restored.setToolSchemas(toolSchemasJson)
+        restored.restoreTurns(ready.compactedTurns.map { it to emptyList() })
+        val (postRestoreReq, _) = restored.buildTurnRequest(
+            modelId = "qwen4-q2k",
+            userText = "One-line takeaway?",
+            maxTokens = 256,
+            enableThinking = false,
+            temperature = 0.0f,
+            contextSize = 4096,
+            foldingPolicy = ContextCompressionPolicy.DEFAULT,
+        )
+        assertTrue(postRestoreReq.messages.size >= 4)
+        assertTrue((postRestoreReq.messages[1] as LocalServerChatClient.ChatMessage.User).text.startsWith(ContextFolder.SUMMARY_HEADER))
+    }
 }
