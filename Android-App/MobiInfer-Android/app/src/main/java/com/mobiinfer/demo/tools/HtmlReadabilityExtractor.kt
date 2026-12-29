@@ -22,6 +22,7 @@ object HtmlReadabilityExtractor {
 
     const val DEFAULT_MAX_INPUT_CHARS: Int = 2 * 1024 * 1024
     const val DEFAULT_MAX_OUTPUT_CHARS: Int = 8_000
+    const val MIN_PRIMARY_CONTENT_CHARS: Int = 200
 
     private const val MAX_ENTITY_SCAN_LEN: Int = 12
     private const val MAX_TITLE_CHARS: Int = 512
@@ -29,8 +30,11 @@ object HtmlReadabilityExtractor {
     // Raw-text containers whose bodies are skipped verbatim until matching </tag>.
     private val RAW_SKIP_TAGS: Set<String> = setOf("script", "style")
 
-    // Nestable containers whose entire subtrees are ignored.
-    private val NESTABLE_SKIP_TAGS: Set<String> = setOf("noscript", "svg", "iframe")
+    // Nestable containers whose entire subtrees are always ignored.
+    private val NESTABLE_SKIP_TAGS: Set<String> = setOf("noscript", "svg", "iframe", "template")
+
+    // Non-main boilerplate containers ignored when outside <main> and <article>.
+    private val BOILERPLATE_SKIP_TAGS: Set<String> = setOf("nav", "footer", "aside")
 
     // Block-level tags that produce newline boundaries.
     private val BLOCK_TAGS: Set<String> = setOf(
@@ -103,16 +107,46 @@ object HtmlReadabilityExtractor {
 
         val inputClipped = html.length > maxInputChars
         val limit = minOf(html.length, maxInputChars)
-        val out = OutputAccumulator(maxOutputChars)
+        val fullOut = OutputAccumulator(maxOutputChars)
+        val mainOut = OutputAccumulator(maxOutputChars)
+        val articleOut = OutputAccumulator(maxOutputChars)
         val titleAcc = TitleAccumulator()
         var titleCaptured = false
         var inTitle = false
         var nestableSkipTag: String? = null
         var nestableSkipDepth = 0
+        var boilerplateSkipTag: String? = null
+        var boilerplateSkipDepth = 0
+        var mainDepth = 0
+        var articleDepth = 0
+
+        fun appendVisibleChar(ch: Char) {
+            fullOut.appendChar(ch)
+            if (mainDepth > 0) mainOut.appendChar(ch)
+            if (articleDepth > 0) articleOut.appendChar(ch)
+        }
+
+        fun appendVisibleText(text: String) {
+            fullOut.appendText(text)
+            if (mainDepth > 0) mainOut.appendText(text)
+            if (articleDepth > 0) articleOut.appendText(text)
+        }
+
+        fun appendVisibleNewlineBoundary() {
+            fullOut.appendNewlineBoundary()
+            if (mainDepth > 0) mainOut.appendNewlineBoundary()
+            if (articleDepth > 0) articleOut.appendNewlineBoundary()
+        }
+
+        fun appendVisibleSpaceBoundary() {
+            fullOut.appendSpaceBoundary()
+            if (mainDepth > 0) mainOut.appendSpaceBoundary()
+            if (articleDepth > 0) articleOut.appendSpaceBoundary()
+        }
 
         var i = 0
         while (i < limit) {
-            if (out.isTruncated && (titleCaptured || !inTitle)) {
+            if (articleOut.isTruncated && (titleCaptured || !inTitle)) {
                 break
             }
 
@@ -143,11 +177,11 @@ object HtmlReadabilityExtractor {
                 val tag = parseTagHeader(html, i, limit)
                 if (tag == null) {
                     // Literal '<' in text (e.g. "1 < 2").
-                    if (nestableSkipDepth == 0) {
+                    if (nestableSkipDepth == 0 && boilerplateSkipDepth == 0) {
                         if (inTitle) {
                             titleAcc.appendChar('<')
                         } else {
-                            out.appendChar('<')
+                            appendVisibleChar('<')
                         }
                     }
                     i++
@@ -158,7 +192,14 @@ object HtmlReadabilityExtractor {
                 val nextIndex = tag.nextIndex
                 val tagName = tag.nameLower
 
-                // Inside a nestable skipped container (<svg>, <noscript>, <iframe>).
+                // Raw-text skip blocks (<script>, <style>) — scan directly for </tagName>
+                // even inside skipped containers so JS strings cannot close outer tags.
+                if (!tag.isClosing && !tag.isSelfClosing && tagName in RAW_SKIP_TAGS) {
+                    i = skipUntilClosingRawTag(html, nextIndex, limit, tagName)
+                    continue
+                }
+
+                // Inside a nestable skipped container (<svg>, <noscript>, <iframe>, <template>).
                 if (nestableSkipDepth > 0) {
                     if (tagName == nestableSkipTag) {
                         if (tag.isClosing) {
@@ -174,13 +215,7 @@ object HtmlReadabilityExtractor {
                     continue
                 }
 
-                // Raw-text skip blocks (<script>, <style>) — scan directly for </tagName>.
-                if (!tag.isClosing && !tag.isSelfClosing && tagName in RAW_SKIP_TAGS) {
-                    i = skipUntilClosingRawTag(html, nextIndex, limit, tagName)
-                    continue
-                }
-
-                // Enter a nestable skip container (<noscript>, <svg>, <iframe>).
+                // Enter a nestable skip container (<noscript>, <svg>, <iframe>, <template>).
                 if (!tag.isClosing && !tag.isSelfClosing && tagName in NESTABLE_SKIP_TAGS) {
                     nestableSkipTag = tagName
                     nestableSkipDepth = 1
@@ -188,7 +223,7 @@ object HtmlReadabilityExtractor {
                     continue
                 }
 
-                // Capture first document <title>...</title>.
+                // Capture first document <title>...</title> even if inside boilerplate header.
                 if (tagName == "title") {
                     if (!tag.isClosing && !tag.isSelfClosing && !titleCaptured) {
                         inTitle = true
@@ -207,11 +242,70 @@ object HtmlReadabilityExtractor {
                     titleCaptured = true
                 }
 
+                // If <main> or <article> opens while malformed unclosed non-main boilerplate
+                // (<nav>/<footer>/<aside>) was active, terminate boilerplate skip cleanly.
+                if (!tag.isClosing && !tag.isSelfClosing && (tagName == "main" || tagName == "article")) {
+                    boilerplateSkipDepth = 0
+                    boilerplateSkipTag = null
+                }
+
+                // Inside non-main boilerplate (<nav>, <footer>, <aside> outside <main>/<article>).
+                if (boilerplateSkipDepth > 0) {
+                    if (tagName == boilerplateSkipTag) {
+                        if (tag.isClosing) {
+                            boilerplateSkipDepth--
+                            if (boilerplateSkipDepth == 0) {
+                                boilerplateSkipTag = null
+                            }
+                        } else if (!tag.isSelfClosing) {
+                            boilerplateSkipDepth++
+                        }
+                    }
+                    i = nextIndex
+                    continue
+                }
+
+                if (!tag.isClosing && !tag.isSelfClosing &&
+                    mainDepth == 0 && articleDepth == 0 &&
+                    tagName in BOILERPLATE_SKIP_TAGS
+                ) {
+                    boilerplateSkipTag = tagName
+                    boilerplateSkipDepth = 1
+                    i = nextIndex
+                    continue
+                }
+
+                if (tagName == "main") {
+                    mainOut.appendNewlineBoundary()
+                    fullOut.appendNewlineBoundary()
+                    if (articleDepth > 0) articleOut.appendNewlineBoundary()
+                    if (tag.isClosing) {
+                        if (mainDepth > 0) mainDepth--
+                    } else if (!tag.isSelfClosing) {
+                        mainDepth++
+                    }
+                    i = nextIndex
+                    continue
+                }
+
+                if (tagName == "article") {
+                    articleOut.appendNewlineBoundary()
+                    fullOut.appendNewlineBoundary()
+                    if (mainDepth > 0) mainOut.appendNewlineBoundary()
+                    if (tag.isClosing) {
+                        if (articleDepth > 0) articleDepth--
+                    } else if (!tag.isSelfClosing) {
+                        articleDepth++
+                    }
+                    i = nextIndex
+                    continue
+                }
+
                 if (!inTitle) {
                     if (tagName in BLOCK_TAGS) {
-                        out.appendNewlineBoundary()
+                        appendVisibleNewlineBoundary()
                     } else if (tagName in CELL_TAGS) {
-                        out.appendSpaceBoundary()
+                        appendVisibleSpaceBoundary()
                     }
                 }
 
@@ -219,7 +313,7 @@ object HtmlReadabilityExtractor {
                 continue
             }
 
-            if (nestableSkipDepth > 0) {
+            if (nestableSkipDepth > 0 || boilerplateSkipDepth > 0) {
                 i++
                 continue
             }
@@ -230,7 +324,7 @@ object HtmlReadabilityExtractor {
                     if (inTitle) {
                         titleAcc.appendText(decoded.text)
                     } else {
-                        out.appendText(decoded.text)
+                        appendVisibleText(decoded.text)
                     }
                     i = decoded.nextIndex
                     continue
@@ -240,17 +334,30 @@ object HtmlReadabilityExtractor {
             if (inTitle) {
                 titleAcc.appendChar(ch)
             } else {
-                out.appendChar(ch)
+                appendVisibleChar(ch)
             }
             i++
         }
 
         val cleanTitle = titleAcc.build()
-        val finalText = out.build()
+        val articleText = articleOut.build()
+        val mainText = mainOut.build()
+        val primaryThreshold = if (maxOutputChars > 0) {
+            minOf(MIN_PRIMARY_CONTENT_CHARS, maxOutputChars)
+        } else {
+            Int.MAX_VALUE
+        }
+
+        val (finalText, selectedTruncated) = when {
+            articleText.length >= primaryThreshold -> articleText to articleOut.isTruncated
+            mainText.length >= primaryThreshold -> mainText to mainOut.isTruncated
+            else -> fullOut.build() to fullOut.isTruncated
+        }
+
         return ExtractedHtml(
             title = cleanTitle,
             text = finalText,
-            wasTruncated = inputClipped || out.isTruncated,
+            wasTruncated = inputClipped || selectedTruncated,
         )
     }
 

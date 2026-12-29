@@ -34,14 +34,38 @@ class LinuxShellTool internal constructor(
         }
     }
 
-    /** An explicit grant covers this local tool only. Keep the sensitive risk and turn taint. */
+    /**
+     * An explicit grant covers this local tool only, and only while the turn is
+     * free of untrusted external web/peer taint. Once untrusted external data
+     * taints the turn, interactive user confirmation is always required even
+     * when [automatic] is enabled.
+     */
     internal fun consent(delegate: ToolConsentPrompter): ToolConsentPrompter =
-        ToolConsentPrompter { request, reason ->
-            when {
-                request.toolName != NAME -> delegate.requestConsent(request, reason)
+        object : ToolConsentPrompter {
+            override suspend fun requestConsent(
+                request: ToolCallRequest,
+                reason: String,
+            ): ConsentDecision = requestConsent(
+                request = request,
+                reason = reason,
+                taintedByUntrustedData = reason.contains(
+                    ToolOrchestrator.UNTRUSTED_DATA_CONSENT_REASON,
+                    ignoreCase = true,
+                ),
+            )
+
+            override suspend fun requestConsent(
+                request: ToolCallRequest,
+                reason: String,
+                taintedByUntrustedData: Boolean,
+            ): ConsentDecision = when {
+                request.toolName != NAME ->
+                    delegate.requestConsent(request, reason, taintedByUntrustedData)
                 command(request.argumentsJson) == null -> ConsentDecision.DENY
+                taintedByUntrustedData ->
+                    delegate.requestConsent(request, reason, taintedByUntrustedData)
                 automatic -> ConsentDecision.ALLOW_ONCE
-                else -> delegate.requestConsent(request, reason)
+                else -> delegate.requestConsent(request, reason, taintedByUntrustedData)
             }
         }
 
