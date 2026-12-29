@@ -251,7 +251,7 @@ class CapabilityCardBinderTest {
     }
 
     @Test
-    fun manualReprobeClearsPersistentCacheAndSessionQuarantineAndRunsFreshCoordinator() = runBlocking {
+    fun manualReprobeClearsOnlyRevalidatedQuarantineAndRunsFreshCoordinator() = runBlocking {
         val noBackupDir = tempFolder.newFolder("no_backup")
         val capDir = File(noBackupDir, "capability").apply { mkdirs() }
         val tier1File = File(capDir, "tier1.json").apply { writeText("{\"stale\":true}") }
@@ -263,7 +263,11 @@ class CapabilityCardBinderTest {
             RuntimeBackendQuarantine.Backend.HEXAGON,
             RuntimeBackendQuarantine.ReasonCodes.DSP_FATAL_TIMEOUT_0XC,
         )
-        assertFalse(quarantine.isEmpty())
+        quarantine.quarantine(
+            RuntimeBackendQuarantine.Backend.IMAGE_HEXAGON,
+            RuntimeBackendQuarantine.ReasonCodes.IMAGE_HTP_INIT_FAILED,
+        )
+        val quarantineAtStart = quarantine.activeRecords()
 
         var probeExecutions = 0
         val baseTier0 = DeviceCapabilityProfile(
@@ -291,7 +295,11 @@ class CapabilityCardBinderTest {
             allowedMask = CapabilityProbePolicy.ALL,
             baseRuntimeProvider = { runtime(activeBackend = RuntimeBackend.NPU_HEXAGON) },
             clearPersistentCache = { CapabilityCardBinder.clearPersistentProbeCache(noBackupDir) },
-            clearSessionQuarantine = { quarantine.clearAll() },
+            onBackendRevalidated = { backend ->
+                if (backend == ProbeBackend.HEXAGON) {
+                    quarantineAtStart[RuntimeBackendQuarantine.Backend.HEXAGON]?.let(quarantine::clearIfUnchanged)
+                }
+            },
             runProbe = { mask ->
                 coordinator.ensure(
                     context = ContextWrapper(null),
@@ -306,7 +314,7 @@ class CapabilityCardBinderTest {
         assertFalse(tier1File.exists())
         assertFalse(tier0File.exists())
         assertFalse(pendingMarker.exists())
-        assertTrue(quarantine.isEmpty())
+        assertEquals(setOf(RuntimeBackendQuarantine.Backend.IMAGE_HEXAGON), quarantine.activeRecords().keys)
         assertEquals(2, probeExecutions)
         assertTrue(result is CapabilityCardBinder.ReprobeState.Succeeded)
         assertFalse((result as CapabilityCardBinder.ReprobeState.Succeeded).restartRequired)
@@ -333,7 +341,7 @@ class CapabilityCardBinderTest {
             allowedMask = CapabilityProbePolicy.ALL,
             baseRuntimeProvider = { baseRuntime },
             clearPersistentCache = {},
-            clearSessionQuarantine = {},
+            onBackendRevalidated = {},
             runProbe = { freshReady },
         )
 
@@ -380,7 +388,7 @@ class CapabilityCardBinderTest {
             allowedMask = CapabilityProbePolicy.ALL,
             baseRuntimeProvider = { runtime() },
             clearPersistentCache = {},
-            clearSessionQuarantine = {},
+            onBackendRevalidated = {},
             runProbe = { mask -> timeoutCoordinator.ensure(context, force = true, staticProfile = tier0, allowed = mask) },
         )
         assertEquals(
@@ -404,7 +412,7 @@ class CapabilityCardBinderTest {
             allowedMask = CapabilityProbePolicy.ALL,
             baseRuntimeProvider = { runtime() },
             clearPersistentCache = {},
-            clearSessionQuarantine = {},
+            onBackendRevalidated = {},
             runProbe = { mask -> deathCoordinator.ensure(context, force = true, staticProfile = tier0, allowed = mask) },
         )
         assertEquals(
@@ -418,7 +426,7 @@ class CapabilityCardBinderTest {
             allowedMask = CapabilityProbePolicy.ALL,
             baseRuntimeProvider = { runtime() },
             clearPersistentCache = {},
-            clearSessionQuarantine = {},
+            onBackendRevalidated = {},
             runProbe = { profile() },
         )
         assertNotNull(failingController.latestProfile)
@@ -427,7 +435,7 @@ class CapabilityCardBinderTest {
             allowedMask = CapabilityProbePolicy.ALL,
             baseRuntimeProvider = { runtime() },
             clearPersistentCache = {},
-            clearSessionQuarantine = {},
+            onBackendRevalidated = {},
             runProbe = { throw IllegalStateException("unexpected probe crash") },
         )
         assertEquals(CapabilityCardBinder.ReprobeState.Failed, failedState)
@@ -438,7 +446,7 @@ class CapabilityCardBinderTest {
             allowedMask = CapabilityProbePolicy.ALL,
             baseRuntimeProvider = { runtime() },
             clearPersistentCache = {},
-            clearSessionQuarantine = {},
+            onBackendRevalidated = {},
             runProbe = { profile() },
         )
         assertTrue(recovered is CapabilityCardBinder.ReprobeState.Succeeded)
@@ -459,7 +467,7 @@ class CapabilityCardBinderTest {
                 allowedMask = CapabilityProbePolicy.ALL,
                 baseRuntimeProvider = { runtime() },
                 clearPersistentCache = {},
-                clearSessionQuarantine = {},
+                onBackendRevalidated = {},
                 runProbe = {
                     calls++
                     gate.await()
@@ -476,7 +484,7 @@ class CapabilityCardBinderTest {
             allowedMask = CapabilityProbePolicy.ALL,
             baseRuntimeProvider = { runtime() },
             clearPersistentCache = {},
-            clearSessionQuarantine = {},
+            onBackendRevalidated = {},
             runProbe = {
                 calls++
                 profile()
@@ -494,7 +502,7 @@ class CapabilityCardBinderTest {
             allowedMask = CapabilityProbePolicy.ALL,
             baseRuntimeProvider = { runtime() },
             clearPersistentCache = {},
-            clearSessionQuarantine = {},
+            onBackendRevalidated = {},
             runProbe = {
                 calls++
                 profile()
@@ -513,7 +521,7 @@ class CapabilityCardBinderTest {
                     allowedMask = CapabilityProbePolicy.ALL,
                     baseRuntimeProvider = { runtime() },
                     clearPersistentCache = {},
-                    clearSessionQuarantine = {},
+                    onBackendRevalidated = {},
                     runProbe = {
                         calls++
                         cancelGate.complete(Unit)
@@ -539,7 +547,7 @@ class CapabilityCardBinderTest {
             allowedMask = CapabilityProbePolicy.ALL,
             baseRuntimeProvider = { runtime() },
             clearPersistentCache = {},
-            clearSessionQuarantine = {},
+            onBackendRevalidated = {},
             runProbe = {
                 calls++
                 profile()

@@ -75,6 +75,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private lateinit var agentToolsController: AgentToolsSettingsController
 
     private val pendingDownloads = linkedMapOf<String, RuntimeBackend>()
+    private val pendingDownloadWarnings = mutableMapOf<String, CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm>()
     private val downloadPreflightInProgress = hashSetOf<String>()
     private var refreshStatesJob: Job? = null
     private val residualAdapterJobs = HashMap<String, Job>()
@@ -106,8 +107,12 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private val downloadNotificationPrompt = DownloadNotificationPrompt(this) { proceed ->
         val downloads = pendingDownloads.toList()
+        val acceptedWarnings = pendingDownloadWarnings.toMap()
         pendingDownloads.clear()
-        if (proceed) downloads.forEach { (id, backend) -> ModelDownloadService.start(this, id, backend) }
+        pendingDownloadWarnings.clear()
+        if (proceed) downloads.forEach { (id, backend) ->
+            startAuthorizedDownload(id, backend, acceptedWarnings[id])
+        }
     }
 
     private var localApiNotificationPrompted = false
@@ -606,6 +611,8 @@ class ModelManagerActivity : AppCompatActivity() {
         if (reprobeJob?.isActive == true) return
         val isMediaTek = LlamaEngine.isMediaTekDevice()
         val allowedMask = CapabilityCardBinder.manualReprobeAllowedMask(isMediaTek)
+        val quarantine = RuntimeBackendQuarantine.shared
+        val quarantineAtStart = quarantine.activeRecords()
         reprobeJob = lifecycleScope.launch {
             reprobeController.runManualReprobe(
                 allowedMask = allowedMask,
@@ -615,8 +622,12 @@ class ModelManagerActivity : AppCompatActivity() {
                         CapabilityCardBinder.clearPersistentProbeCache(applicationContext.noBackupFilesDir)
                     }
                 },
-                clearSessionQuarantine = {
-                    RuntimeBackendQuarantine.shared.clearAll()
+                onBackendRevalidated = { backend ->
+                    val runtimeBackend = when (backend) {
+                        ProbeBackend.HEXAGON -> RuntimeBackendQuarantine.Backend.HEXAGON
+                        ProbeBackend.VULKAN -> RuntimeBackendQuarantine.Backend.VULKAN
+                    }
+                    quarantineAtStart[runtimeBackend]?.let(quarantine::clearIfUnchanged)
                 },
                 runProbe = { mask ->
                     CapabilityProbeCoordinator.ensureProfile(
@@ -2238,7 +2249,7 @@ class ModelManagerActivity : AppCompatActivity() {
                             severity = gate.severity,
                             reasonResIds = gate.reasonResIds,
                         ) {
-                            proceedDownloadAfterConfirmation(resolved, backend)
+                            proceedDownloadAfterConfirmation(resolved, backend, gate)
                         }
                         return@launch
                     }
@@ -2265,7 +2276,11 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
-    private fun proceedDownloadAfterConfirmation(resolved: ModelInfo, expectedBackend: RuntimeBackend) {
+    private fun proceedDownloadAfterConfirmation(
+        resolved: ModelInfo,
+        expectedBackend: RuntimeBackend,
+        acceptedWarning: CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm,
+    ) {
         if (isDestroyed || isFinishing) return
         if (ModelDownloadController.isRunning(resolved.id) ||
             resolved.id in pendingDownloads ||
@@ -2289,7 +2304,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     }
                     else -> Unit
                 }
-                enqueueDownloadAfterSpaceCheck(resolved, expectedBackend)
+                enqueueDownloadAfterSpaceCheck(resolved, expectedBackend, acceptedWarning)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2309,7 +2324,11 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
-    private suspend fun enqueueDownloadAfterSpaceCheck(resolved: ModelInfo, backend: RuntimeBackend) {
+    private suspend fun enqueueDownloadAfterSpaceCheck(
+        resolved: ModelInfo,
+        backend: RuntimeBackend,
+        acceptedWarning: CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm? = null,
+    ) {
         val (exists, hasUpdate) = withContext(Dispatchers.IO) {
             LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
                 LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
@@ -2331,7 +2350,42 @@ class ModelManagerActivity : AppCompatActivity() {
 
         val requestPermission = pendingDownloads.isEmpty()
         pendingDownloads[resolved.id] = backend
+        if (acceptedWarning != null) pendingDownloadWarnings[resolved.id] = acceptedWarning
         if (requestPermission) downloadNotificationPrompt.request()
+    }
+
+    private fun startAuthorizedDownload(
+        id: String,
+        expectedBackend: RuntimeBackend,
+        acceptedWarning: CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm?,
+    ) {
+        if (isDestroyed || isFinishing || ModelDownloadController.isRunning(id)) return
+        val backend = LlamaEngine.getActiveBackend()
+        if (backend != expectedBackend) {
+            Toast.makeText(this, R.string.model_activation_variant, Toast.LENGTH_LONG).show()
+            return
+        }
+        val current = ModelInfo.findModelFor(id, backend) ?: return
+        if (current.isLocal || current.retired) return
+        when (val gate = CapabilityCardBinder.evaluateActionGate(evaluateModelCompatibility(current))) {
+            is CapabilityCardBinder.ActionGateDecision.HardBlock ->
+                showCompatibilityBlockedDialog(current, gate.reasonResIds)
+            is CapabilityCardBinder.ActionGateDecision.PendingBlock ->
+                Toast.makeText(this, gate.reasonResIds.first(), Toast.LENGTH_LONG).show()
+            is CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm -> {
+                if (gate == acceptedWarning) {
+                    ModelDownloadService.start(this, id, backend)
+                } else {
+                    showCompatibilityWarningDialog(
+                        model = current,
+                        action = CapabilityCardBinder.ActionType.DOWNLOAD,
+                        severity = gate.severity,
+                        reasonResIds = gate.reasonResIds,
+                    ) { startAuthorizedDownload(id, expectedBackend, gate) }
+                }
+            }
+            CapabilityCardBinder.ActionGateDecision.Allow -> ModelDownloadService.start(this, id, backend)
+        }
     }
 
     private fun showInsufficientStorageDialog(

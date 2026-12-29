@@ -737,9 +737,9 @@ internal object CapabilityCardBinder {
 
         /**
          * Runs the full manual re-probe workflow:
-         * 1. Clears persistent probe cache and session quarantine.
-         * 2. Executes [runProbe] with [allowedMask].
-         * 3. Classifies result and updates [latestProfile] / [state] atomically.
+         * Clears the persistent probe cache and runs [runProbe] with [allowedMask].
+         * Calls [onBackendRevalidated] only for a permitted backend that passed its probe,
+         * then updates [latestProfile] and [state].
          *
          * Returns the resulting [ReprobeState], or `null` if the trigger was
          * ignored due to an in-flight probe or debounce cooldown.
@@ -748,7 +748,7 @@ internal object CapabilityCardBinder {
             allowedMask: Int,
             baseRuntimeProvider: () -> RuntimeCapabilities?,
             clearPersistentCache: suspend () -> Unit,
-            clearSessionQuarantine: () -> Unit,
+            onBackendRevalidated: (ProbeBackend) -> Unit,
             runProbe: suspend (allowedMask: Int) -> DeviceCapabilityProfile,
             onStateUpdated: (ReprobeState, DeviceCapabilityProfile?) -> Unit = { _, _ -> },
         ): ReprobeState? {
@@ -761,7 +761,6 @@ internal object CapabilityCardBinder {
                 // Best-effort clear of persistent cache files; failure here must not
                 // abort force=true probing which bypasses and overwrites/deletes disk cache.
                 runCatchingNonCancellation { clearPersistentCache() }
-                clearSessionQuarantine()
 
                 val probeOutcome = runCatchingNonCancellation { runProbe(allowedMask) }
                 val fresh = probeOutcome.getOrNull()
@@ -769,6 +768,13 @@ internal object CapabilityCardBinder {
                     settledState = ReprobeState.Failed
                     settledProfile = null
                 } else {
+                    for (backend in ProbeBackend.entries) {
+                        if (CapabilityProbePolicy.enabled(allowedMask, backend) &&
+                            CapabilityProbePolicy.ready(fresh, backend)
+                        ) {
+                            onBackendRevalidated(backend)
+                        }
+                    }
                     settledProfile = fresh
                     settledState = classifyReprobeResult(
                         baseRuntime = baseRuntimeProvider(),
