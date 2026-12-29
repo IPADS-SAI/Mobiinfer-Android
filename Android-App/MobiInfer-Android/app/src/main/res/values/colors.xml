@@ -116,4 +116,27 @@
     <color name="monitor_badge_err_bg">#FFFEE2E2</color>
     <color name="monitor_badge_err_text">#FFB91C1C</color>
     <color name="monitor_sheet_handle">#FFD5D8E2</color>
+
+    <!-- Model card tokens (scoped to item_model_card). -->
+    <color name="model_card_surface">#FFFFFFFF</color>
+    <color name="model_card_text_primary">#FF1A1A1A</color>
+    <color name="model_card_text_secondary">#FF525252</color>
+    <color name="model_card_text_tertiary">#FF6B6B6B</color>
+    <color name="model_card_border">#FFDCDCDC</color>
+    <color name="model_card_brand">#FF7B59FB</color>
+    <color name="model_card_brand_soft">#FFF0ECFF</color>
+    <color name="model_card_on_brand_soft">#FF2C205F</color>
+    <color name="model_card_brand_border">#FFD6C8FF</color>
+    <color name="model_card_success_bg">#FFEAF6EE</color>
+    <color name="model_card_success_text">#FF187038</color>
+    <color name="model_card_error">#FFB42318</color>
+    <color name="model_card_progress_track">#FFECECEC</color>
+    <color name="model_card_thumb">#FFFFFFFF</color>
+    <color name="model_card_thumb_stroke">#14000000</color>
+    <color name="model_card_action_bg">#FFF5F5F5</color>
+    <color name="model_card_action_ripple">#1F000000</color>
+    <color name="model_card_primary_button_bg">#FF1A1A1A</color>
+    <color name="model_card_primary_button_text">#FFFFFFFF</color>
+    <color name="model_card_action_ripple_primary">#33FFFFFF</color>
+    <color name="model_card_shadow">#17000000</color>
 </resources>

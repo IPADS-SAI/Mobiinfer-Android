@@ -1,0 +1,23 @@
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="@color/model_card_action_ripple">
+    <item>
+        <inset
+            android:insetTop="8dp"
+            android:insetBottom="8dp">
+            <shape android:shape="rectangle">
+                <solid android:color="@color/model_card_action_bg" />
+                <corners android:radius="16dp" />
+            </shape>
+        </inset>
+    </item>
+    <item android:id="@android:id/mask">
+        <inset
+            android:insetTop="8dp"
+            android:insetBottom="8dp">
+            <shape android:shape="rectangle">
+                <solid android:color="@android:color/white" />
+                <corners android:radius="16dp" />
+            </shape>
+        </inset>
+    </item>
+</ripple>

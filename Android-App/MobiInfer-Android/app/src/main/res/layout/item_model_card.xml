@@ -1,18 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
+<com.mobiinfer.demo.ModelCardView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:layout_marginBottom="8dp"
     android:clickable="true"
+    android:clipChildren="false"
+    android:clipToPadding="false"
     android:focusable="true"
-    android:foreground="?attr/selectableItemBackground"
-    app:cardBackgroundColor="@color/settings_card_surface"
-    app:cardCornerRadius="14dp"
-    app:cardElevation="0dp"
-    app:strokeColor="@color/settings_card_stroke"
-    app:strokeWidth="1dp">
+    android:foreground="?attr/selectableItemBackground">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -21,12 +18,13 @@
         android:clipToPadding="false"
         android:orientation="vertical"
         android:paddingHorizontal="16dp"
-        android:paddingVertical="14dp">
+        android:paddingTop="12dp"
+        android:paddingBottom="8dp">
 
-        <!-- Row 1: Radio + Model Title + NPU Badge | Running Badge + Size -->
+        <!-- Row 1: radio + title (single-line, marquee when overflow) + backend badge -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="24dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -34,239 +32,267 @@
                 android:id="@+id/iv_selected"
                 android:layout_width="18dp"
                 android:layout_height="18dp"
-                android:layout_marginEnd="10dp"
                 android:contentDescription="@null"
-                android:src="@drawable/ic_radio_off" />
+                android:src="@drawable/ic_model_radio_off" />
 
-            <androidx.constraintlayout.widget.ConstraintLayout
+            <TextView
+                android:id="@+id/tv_model_name"
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1">
+                android:layout_height="24dp"
+                android:layout_marginStart="8dp"
+                android:layout_marginEnd="8dp"
+                android:layout_weight="1"
+                android:ellipsize="marquee"
+                android:fadingEdge="horizontal"
+                android:fadingEdgeLength="12dp"
+                android:focusable="false"
+                android:focusableInTouchMode="false"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center_vertical"
+                android:includeFontPadding="false"
+                android:marqueeRepeatLimit="marquee_forever"
+                android:singleLine="true"
+                android:textColor="@color/model_card_text_primary"
+                android:textSize="16sp"
+                tools:text="Qwen4-35B-A3B" />
 
-                <TextView
-                    android:id="@+id/tv_model_name"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:ellipsize="end"
-                    android:fontFamily="sans-serif-medium"
-                    android:maxLines="1"
-                    android:textColor="@color/settings_text_primary"
-                    android:textSize="15sp"
-                    app:layout_constrainedWidth="true"
-                    app:layout_constraintBottom_toBottomOf="parent"
-                    app:layout_constraintEnd_toStartOf="@id/tv_backend_badge"
-                    app:layout_constraintHorizontal_bias="0"
-                    app:layout_constraintHorizontal_chainStyle="packed"
-                    app:layout_constraintStart_toStartOf="parent"
-                    app:layout_constraintTop_toTopOf="parent"
-                    tools:text="Qwen4-35B-A3B" />
+            <TextView
+                android:id="@+id/tv_backend_badge"
+                android:layout_width="wrap_content"
+                android:layout_height="20dp"
+                android:background="@drawable/bg_model_badge_brand"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:paddingHorizontal="8dp"
+                android:singleLine="true"
+                android:textColor="@color/model_card_on_brand_soft"
+                android:textSize="11sp"
+                android:visibility="gone"
+                tools:text="NPU"
+                tools:visibility="visible" />
+        </LinearLayout>
 
-                <TextView
-                    android:id="@+id/tv_backend_badge"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="6dp"
-                    android:background="@drawable/bg_backend_badge"
-                    android:fontFamily="sans-serif-medium"
-                    android:maxLines="1"
-                    android:paddingHorizontal="6dp"
-                    android:paddingVertical="2dp"
-                    android:singleLine="true"
-                    android:textColor="@color/settings_backend_badge_text"
-                    android:textSize="10sp"
-                    android:visibility="gone"
-                    app:layout_constraintBottom_toBottomOf="parent"
-                    app:layout_constraintEnd_toEndOf="parent"
-                    app:layout_constraintStart_toEndOf="@id/tv_model_name"
-                    app:layout_constraintTop_toTopOf="parent"
-                    tools:text="NPU"
-                    tools:visibility="visible" />
-            </androidx.constraintlayout.widget.ConstraintLayout>
+        <!-- Row 2: description (up to 3 lines; height transitions on tier change) -->
+        <TextView
+            android:id="@+id/tv_model_desc"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:ellipsize="end"
+            android:lineHeight="16dp"
+            android:maxLines="3"
+            android:textColor="@color/model_card_text_secondary"
+            android:textSize="12sp"
+            tools:targetApi="28"
+            tools:text="35B MoE 旗舰模型，支持深度推理与多模态识图" />
+
+        <!-- Row 3: responsive virtual grid of precision chips -->
+        <com.mobiinfer.demo.ChipGridLayout
+            android:id="@+id/chip_group_tiers"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:clipChildren="false"
+            android:clipToPadding="false"
+            android:visibility="gone" />
+
+        <!-- Progress bar: downloading / paused (height animates in/out) -->
+        <FrameLayout
+            android:id="@+id/progress_model_container"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:clipChildren="true"
+            android:visibility="gone">
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/progress_model"
+                android:layout_width="match_parent"
+                android:layout_height="3dp"
+                android:layout_marginTop="10dp"
+                android:max="100"
+                app:indicatorColor="@color/model_card_brand"
+                app:trackColor="@color/model_card_progress_track"
+                app:trackCornerRadius="2dp"
+                app:trackThickness="3dp" />
+        </FrameLayout>
+
+        <!-- Footer: responsive fixed-slot layout (status/size, uncensored, actions) -->
+        <com.mobiinfer.demo.ModelCardFooterLayout
+            android:id="@+id/container_model_footer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:clipChildren="false"
+            android:clipToPadding="false">
 
             <LinearLayout
-                android:layout_width="wrap_content"
+                android:id="@+id/row_model_status"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:gravity="end|center_vertical"
+                android:clipChildren="false"
+                android:gravity="center_vertical"
                 android:orientation="horizontal">
 
                 <TextView
                     android:id="@+id/tv_running"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:background="@drawable/bg_running_badge"
+                    android:layout_height="20dp"
+                    android:background="@drawable/bg_model_badge_success"
                     android:fontFamily="sans-serif-medium"
-                    android:paddingHorizontal="7dp"
-                    android:paddingVertical="2dp"
+                    android:gravity="center"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:paddingHorizontal="8dp"
+                    android:singleLine="true"
                     android:text="@string/model_running"
-                    android:textColor="@color/settings_running_text"
-                    android:textSize="10.5sp"
+                    android:textColor="@color/model_card_success_text"
+                    android:textSize="11sp"
                     android:visibility="gone"
+                    tools:visibility="visible" />
+
+                <TextView
+                    android:id="@+id/tv_model_state"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:fontFeatureSettings="tnum"
+                    android:includeFontPadding="false"
+                    android:lineHeight="16dp"
+                    android:maxLines="3"
+                    android:textColor="@color/model_card_text_tertiary"
+                    android:textSize="12sp"
+                    android:visibility="invisible"
+                    tools:targetApi="28"
+                    tools:text="✓ 已下载"
                     tools:visibility="visible" />
 
                 <TextView
                     android:id="@+id/tv_model_size"
-                    android:layout_width="wrap_content"
+                    android:layout_width="64dp"
                     android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
                     android:fontFeatureSettings="tnum"
-                    android:textColor="@color/settings_text_secondary"
-                    android:textSize="11.5sp"
-                    android:visibility="gone"
-                    tools:text="14.2 GB"
+                    android:gravity="end|center_vertical"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:singleLine="true"
+                    android:textColor="@color/model_card_text_tertiary"
+                    android:textSize="12sp"
+                    android:visibility="invisible"
+                    tools:text="~24.3 GB"
                     tools:visibility="visible" />
             </LinearLayout>
-        </LinearLayout>
-
-        <!-- Row 2: Description (flush left for clean alignment) -->
-        <TextView
-            android:id="@+id/tv_model_desc"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="5dp"
-            android:ellipsize="end"
-            android:lineSpacingExtra="2dp"
-            android:maxLines="2"
-            android:textColor="@color/settings_text_secondary"
-            android:textSize="12.5sp"
-            tools:text="35B MoE旗舰模型，支持深度推理与多模态识图" />
-
-        <!-- Row 3: Quantization selector chips + inline Uncensored mini switch (flush left) -->
-        <com.google.android.material.chip.ChipGroup
-            android:id="@+id/chip_group_tiers"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="7dp"
-            android:clipChildren="false"
-            android:clipToPadding="false"
-            android:paddingTop="2dp"
-            android:paddingBottom="3dp"
-            android:visibility="gone"
-            app:chipSpacingHorizontal="6dp"
-            app:chipSpacingVertical="6dp"
-            app:singleLine="false"
-            app:singleSelection="false" />
-
-        <!-- Download progress bar (visible only while downloading / paused) -->
-        <com.google.android.material.progressindicator.LinearProgressIndicator
-            android:id="@+id/progress_model"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:max="100"
-            android:visibility="gone"
-            app:trackCornerRadius="2dp"
-            app:trackThickness="3dp" />
-
-        <!-- Row 4: Footer bar (Left: Status | Right: Actions) -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:baselineAligned="false"
-            android:gravity="center_vertical"
-            android:minHeight="36dp"
-            android:orientation="horizontal">
 
             <FrameLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="6dp"
-                android:layout_weight="1">
+                android:id="@+id/container_model_uncensored_slot"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:clipChildren="false"
+                android:clipToPadding="false">
 
-                <TextView
-                    android:id="@+id/tv_model_state"
+                <include
+                    android:id="@+id/layout_model_uncensored_holder"
+                    layout="@layout/view_uncensored_mini_switch"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:ellipsize="end"
-                    android:fontFeatureSettings="tnum"
-                    android:maxLines="2"
-                    android:textColor="@color/settings_text_secondary"
-                    android:textSize="11.5sp"
-                    android:visibility="invisible"
-                    tools:text="Downloaded"
-                    tools:visibility="visible" />
+                    android:layout_height="@dimen/mobi_touch_target"
+                    android:layout_gravity="start|center_vertical" />
             </FrameLayout>
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_model_delete"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:letterSpacing="0"
-                android:minHeight="0dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="8dp"
-                android:text="@string/model_delete"
-                android:textColor="?attr/colorError"
-                android:textSize="12sp"
-                android:visibility="gone" />
+            <com.mobiinfer.demo.ActionFlowLayout
+                android:id="@+id/row_model_bottom_actions"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:clipChildren="false"
+                android:clipToPadding="false">
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_model_pause_download"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:letterSpacing="0"
-                android:minHeight="0dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="8dp"
-                android:text="@string/model_pause"
-                android:textSize="12sp"
-                android:visibility="gone" />
+                <FrameLayout
+                    android:id="@+id/slot_model_pause"
+                    android:layout_width="80dp"
+                    android:layout_height="32dp"
+                    android:clipChildren="false">
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_model_resume"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:letterSpacing="0"
-                android:minHeight="0dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="8dp"
-                android:text="@string/model_resume"
-                android:textSize="12sp"
-                android:visibility="gone" />
+                    <com.mobiinfer.demo.ModelActionButton
+                        android:id="@+id/btn_model_pause_download"
+                        android:layout_width="match_parent"
+                        android:layout_height="@dimen/mobi_touch_target"
+                        android:layout_gravity="center_vertical"
+                        android:background="@drawable/bg_model_action_secondary"
+                        android:text="@string/model_pause"
+                        android:textColor="@color/model_card_text_primary"
+                        android:visibility="gone" />
+                </FrameLayout>
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_model_cancel_download"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:letterSpacing="0"
-                android:minHeight="0dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="8dp"
-                android:text="@string/download_cancel_task"
-                android:textColor="?attr/colorError"
-                android:textSize="12sp"
-                android:visibility="gone" />
+                <FrameLayout
+                    android:id="@+id/slot_model_resume"
+                    android:layout_width="80dp"
+                    android:layout_height="32dp"
+                    android:clipChildren="false">
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_model_download"
-                style="@style/Widget.Material3.Button"
-                android:layout_width="wrap_content"
-                android:layout_height="32dp"
-                android:layout_marginStart="6dp"
-                android:fontFamily="sans-serif-medium"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:letterSpacing="0"
-                android:minHeight="0dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="14dp"
-                android:text="@string/model_download_confirm"
-                android:textSize="12sp"
-                android:visibility="gone"
-                app:cornerRadius="16dp" />
-        </LinearLayout>
+                    <com.mobiinfer.demo.ModelActionButton
+                        android:id="@+id/btn_model_resume"
+                        android:layout_width="match_parent"
+                        android:layout_height="@dimen/mobi_touch_target"
+                        android:layout_gravity="center_vertical"
+                        android:background="@drawable/bg_model_action_secondary"
+                        android:text="@string/model_resume"
+                        android:textColor="@color/model_card_text_primary"
+                        android:visibility="gone" />
+                </FrameLayout>
+
+                <FrameLayout
+                    android:id="@+id/slot_model_cancel"
+                    android:layout_width="80dp"
+                    android:layout_height="32dp"
+                    android:clipChildren="false">
+
+                    <com.mobiinfer.demo.ModelActionButton
+                        android:id="@+id/btn_model_cancel_download"
+                        android:layout_width="match_parent"
+                        android:layout_height="@dimen/mobi_touch_target"
+                        android:layout_gravity="center_vertical"
+                        android:background="@drawable/bg_model_action_secondary"
+                        android:text="@string/model_download_cancel"
+                        android:textColor="@color/model_card_error"
+                        android:visibility="gone" />
+                </FrameLayout>
+
+                <FrameLayout
+                    android:id="@+id/slot_model_download"
+                    android:layout_width="120dp"
+                    android:layout_height="32dp"
+                    android:clipChildren="false">
+
+                    <com.mobiinfer.demo.ModelActionButton
+                        android:id="@+id/btn_model_download"
+                        android:layout_width="match_parent"
+                        android:layout_height="@dimen/mobi_touch_target"
+                        android:layout_gravity="center_vertical"
+                        android:background="@drawable/bg_model_action_primary"
+                        android:text="@string/model_download_confirm"
+                        android:textColor="@color/model_card_primary_button_text"
+                        android:visibility="gone" />
+                </FrameLayout>
+
+                <FrameLayout
+                    android:id="@+id/slot_model_delete"
+                    android:layout_width="80dp"
+                    android:layout_height="32dp"
+                    android:clipChildren="false">
+
+                    <com.mobiinfer.demo.ModelActionButton
+                        android:id="@+id/btn_model_delete"
+                        android:layout_width="match_parent"
+                        android:layout_height="@dimen/mobi_touch_target"
+                        android:layout_gravity="center_vertical"
+                        android:background="@drawable/bg_model_action_secondary"
+                        android:text="@string/model_delete"
+                        android:textColor="@color/model_card_error"
+                        android:visibility="gone" />
+                </FrameLayout>
+            </com.mobiinfer.demo.ActionFlowLayout>
+        </com.mobiinfer.demo.ModelCardFooterLayout>
     </LinearLayout>
-</com.google.android.material.card.MaterialCardView>
+</com.mobiinfer.demo.ModelCardView>
