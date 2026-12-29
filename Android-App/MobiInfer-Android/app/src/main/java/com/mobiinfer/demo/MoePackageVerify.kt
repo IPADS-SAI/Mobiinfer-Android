@@ -98,13 +98,10 @@ internal object MoePackageVerify {
     fun resolveContainedChild(modelRoot: File, relativePath: String): File? {
         val safeRel = validShardPath(relativePath) ?: return null
         return try {
-            val rootPath = modelRoot.canonicalFile.toPath()
-            val candidatePath = File(modelRoot.canonicalFile, safeRel).canonicalFile.toPath()
-            if (candidatePath == rootPath || !candidatePath.startsWith(rootPath)) {
-                null
-            } else {
-                candidatePath.toFile()
-            }
+            val root = modelRoot.canonicalFile
+            val candidate = File(root, safeRel).canonicalFile
+            val contained = generateSequence(candidate.parentFile) { it.parentFile }.any { it == root }
+            candidate.takeIf { contained }
         } catch (_: Exception) {
             null
         }
