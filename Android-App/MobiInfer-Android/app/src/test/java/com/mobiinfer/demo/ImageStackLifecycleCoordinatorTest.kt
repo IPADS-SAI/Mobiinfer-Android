@@ -13,6 +13,25 @@ import org.junit.Test
 class ImageStackLifecycleCoordinatorTest {
 
     @Test
+    fun chatDrawingReusesInstalledFp16BeforeFallingBackToQ4() {
+        val catalog = ModelInfo.AVAILABLE_MODELS
+        val chat = catalog.first { !it.isImage }
+        val fp16 = catalog.first { it.id == "sd-moss-image-fp16" }
+        val video = catalog.first { it.isH3Video }
+
+        val chosen = ImageStackLifecycleCoordinator.selectImageToolModel(chat) { listOf(video, fp16) }
+
+        assertEquals(fp16, chosen)
+        assertEquals(
+            ModelInfo.DEFAULT_IMAGE_MODEL_ID,
+            ImageStackLifecycleCoordinator.selectImageToolModel(chat) { emptyList() }.id,
+        )
+        assertEquals(fp16, ImageStackLifecycleCoordinator.selectImageToolModel(fp16) {
+            error("An explicitly selected image model does not require a catalog scan")
+        })
+    }
+
+    @Test
     fun lateImageApiCallbacksCannotOverwriteSamePortRestartOrStop() {
         val first = ImageLocalApiController.RunningInfo(running = true, port = 8080, epoch = 1)
         val restarted = first.copy(epoch = 2)

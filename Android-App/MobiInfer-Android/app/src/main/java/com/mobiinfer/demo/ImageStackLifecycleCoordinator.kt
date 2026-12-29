@@ -97,12 +97,12 @@ internal class ImageStackLifecycleCoordinator(
         )
     }
 
-    /** Image checkpoint the tool uses: the selected one if image, else the default Q4 model. */
+    /** Uses the selected image model or an installed checkpoint before offering a download. */
     fun imageModelForTool(): ModelInfo {
-        val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
-        if (selected.isImage && !selected.isH3Video) return selected
-        return ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
-            ?: ModelInfo.AVAILABLE_MODELS.first { it.isImage && !it.isH3Video }
+        val context = activity.applicationContext
+        return selectImageToolModel(LlamaEngine.getSelectedModel(context)) {
+            ImageLocalApiController.installedImageModels(context)
+        }
     }
 
     /**
@@ -539,6 +539,15 @@ internal class ImageStackLifecycleCoordinator(
         private const val TAG = "ImageStackLifecycle"
         internal const val PRUNE_GRACE_MS = 5 * 60_000L
         private const val CHAT_DRAIN_TIMEOUT_MS = 5_000L
+
+        internal fun selectImageToolModel(selected: ModelInfo, installed: () -> List<ModelInfo>): ModelInfo {
+            if (selected.isImage && !selected.isH3Video) return selected
+            val imageModels = installed().filter { it.isImage && !it.isH3Video }
+            return imageModels.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+                ?: imageModels.firstOrNull()
+                ?: ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+                ?: ModelInfo.AVAILABLE_MODELS.first { it.isImage && !it.isH3Video }
+        }
 
         internal fun nativeHeapMb(): Long = Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
 
