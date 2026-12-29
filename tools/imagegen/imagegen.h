@@ -30,6 +30,14 @@ extern "C" {
 
 struct imagegen_ctx;
 
+// One LoRA adapter applied for a single generation. Paths point at local
+// .safetensors files; weight follows sdcpp's multiplier convention (-2..2,
+// 0 disables the adapter). High-noise only matters for split high/low models.
+struct imagegen_lora {
+    const char * path;
+    float weight;
+    bool is_high_noise;
+};
 typedef bool (*imagegen_step_cb)(int sample_pass, int stage, int step, int steps, double elapsed_ms,
                                  void * user_data);
 typedef void (*imagegen_preview_cb)(int sample_pass, int step, int width, int height,
@@ -95,8 +103,7 @@ typedef enum imagegen_stage_t {
 } imagegen_stage_t;
 
 struct imagegen_gen_params {
-    const char * prompt;
-    const char * negative_prompt;      // NULL -> empty
+    const char * prompt;    const char * negative_prompt;      // NULL -> empty
 
     int width;                         // <=0 -> 512
     int height;                        // <=0 -> 512
@@ -121,9 +128,48 @@ struct imagegen_gen_params {
     imagegen_preview_cb on_preview;
     void * on_preview_user_data;
 
-    // Appended at end of struct to preserve C ABI field offsets for existing callers.
     int vae_tile_size;                 // <=0 -> sdcpp default (256 px)
     float vae_tile_overlap;            // <=0 -> sdcpp default (0.5f)
+
+    // Appended at end of struct to preserve C ABI field offsets for existing callers.
+    // Optional LoRA adapters, applied before sampling and stacked in order.
+    const struct imagegen_lora * loras;
+    int lora_count;
+
+    // Optional image-to-image input. Packed RGB8, init_width * init_height * 3
+    // bytes. When non-NULL the run starts from this image instead of noise and
+    // uses denoise_strength (<=0 or >=1 -> full denoise).
+    const unsigned char * init_image_rgb;
+    int init_width;
+    int init_height;
+    float denoise_strength;
+
+    // Optional inpainting mask, one byte per pixel (mask_width * mask_height,
+    // must match the init image). White (255) repaints, black (0) keeps the
+    // init pixels; the decoded result is blended with the init image through
+    // the mask after VAE decode. Requires init_image_rgb.
+    const unsigned char * mask_image;
+    int mask_width;
+    int mask_height;
+
+    // Optional reference images for edit models (FLUX.2/3 Klein, Qwen-Image
+    // 2.1, Krea 2). Each entry is packed RGB8; widths/heights arrays hold the
+    // per-image dimensions. reference_args, when non-NULL, is passed verbatim
+    // as sdcpp's ref_image_args (e.g. "preset=qwen"); NULL lets the model pick
+    // its own default preset.
+    const unsigned char * const * reference_images_rgb;
+    const int * reference_widths;
+    const int * reference_heights;
+    int reference_count;
+    const char * reference_args;
+
+    // Optional sampler override, e.g. "euler" or "dpm++2m"; NULL or "" keeps
+    // the model's default. Any string str_to_sample_method() rejects is an
+    // error rather than a silent fallback.
+    const char * sample_method;
+    // Distilled guidance (model-specific, e.g. 3.5 for FLUX.2 Klein). <=0
+    // keeps sdcpp's default.
+    float guidance;
 };
 
 // Progress callback: called once before generation starts (step negotiated by
@@ -186,6 +232,19 @@ struct imagegen_runtime_config_v1 {
     int32_t hexagon_oppoll;         // -1=unset, 0=off, 1..10000000=on/polling value
     int32_t hexagon_profile;        // -1=unset, 0=off, 1=basic, 2=pmu, 3=trace
     int32_t hexagon_batch_stats;    // -1=unset, 0=off, 1=on
+    int32_t hexagon_w8a8;           // -1=unset, 0=off, 1=on (INT8 HMX W8A8 matmul)
+    int32_t hexagon_hmx_i8only;     // -1=unset, 0=off, 1=on (disable FP16 HMX kernels)
+
+    // Appended at end of struct (struct_bytes-gated) to preserve C ABI offsets.
+    const char * t5xxl_path;        // T5/UMT5 encoder, e.g. umt5-xxl-encoder-Q4_K_M.gguf (required for Wan)
+    const char * taesd_path;        // optional TAE / TAEHV lightweight decoder; sets use_tae
+    // Optional vision tower (mmproj GGUF) for edit models that take reference
+    // images through a VLM encoder (Qwen-Image 2.1, Krea 2). NULL -> none.
+    const char * llm_vision_path;
+    // Flash attention override via flash_attn_mode: <0 leaves sdcpp's auto
+    // probe in charge, 0 forces "off", 1 forces "on". DiT edit models
+    // (Qwen-Image, Krea 2, FLUX.2/3) spend most of their time in attention.
+    int32_t flash_attn;
 };
 
 static inline void imagegen_runtime_config_v1_init(struct imagegen_runtime_config_v1 * cfg) {
@@ -204,6 +263,12 @@ static inline void imagegen_runtime_config_v1_init(struct imagegen_runtime_confi
     cfg->hexagon_oppoll        = -1;
     cfg->hexagon_profile       = -1;
     cfg->hexagon_batch_stats   = -1;
+    cfg->hexagon_w8a8          = -1;
+    cfg->hexagon_hmx_i8only    = -1;
+    cfg->t5xxl_path            = NULL;
+    cfg->taesd_path            = NULL;
+    cfg->llm_vision_path       = NULL;
+    cfg->flash_attn            = -1;
 }
 
 IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params * params,
@@ -227,6 +292,51 @@ IMAGEGEN_API bool imagegen_generate(struct imagegen_ctx * ctx,
 
 // Returns the detected model version name, or "Unknown".
 IMAGEGEN_API const char * imagegen_model_version(const struct imagegen_ctx * ctx);
+
+// True when the loaded checkpoint is a video model (Wan 2.1/2.2, LTX, ...).
+IMAGEGEN_API bool imagegen_supports_video(const struct imagegen_ctx * ctx);
+
+struct imagegen_video_params {
+    const struct imagegen_lora * loras;
+    int lora_count;
+    const char * prompt;
+    const char * negative_prompt;      // NULL -> empty
+    int width;                         // <=0 -> 512
+    int height;                        // <=0 -> 512
+    int frames;                        // <=0 -> 33 (Wan needs 4n+1)
+    int fps;                           // <=0 -> 16
+    int steps;                         // <=0 -> 20
+    float cfg_scale;                   // <=0 -> model default
+    float flow_shift;                  // <=0 -> model default
+    int64_t seed;                      // <0 -> random 32-bit
+    const char * sample_method;        // NULL/"" -> model default (euler for Wan)
+    bool vae_tiling;
+    int vae_tile_size;
+    float vae_tile_overlap;
+    imagegen_step_cb on_step;
+    void * on_step_user_data;
+    imagegen_preview_cb on_preview;
+    void * on_preview_user_data;
+};
+
+// Owns packed RGB24 frames (frame_count * width * height * 3 bytes).
+struct imagegen_video_result {
+    int width;
+    int height;
+    int frame_count;
+    int fps;
+    unsigned char * rgb;
+    size_t rgb_size;
+};
+
+// Generates a video clip. The caller releases the result with
+// imagegen_free_video_result().
+IMAGEGEN_API bool imagegen_generate_video(struct imagegen_ctx * ctx,
+                                          const struct imagegen_video_params * params,
+                                          struct imagegen_video_result * out,
+                                          const char ** err,
+                                          int64_t * seed_out);
+IMAGEGEN_API void imagegen_free_video_result(struct imagegen_video_result * result);
 
 #ifdef __cplusplus
 }

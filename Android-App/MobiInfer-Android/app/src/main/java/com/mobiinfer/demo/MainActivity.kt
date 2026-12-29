@@ -784,6 +784,7 @@ class MainActivity : AppCompatActivity() {
             cancelImageJob()
         }
         chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
+        chatAdapter.setOnVideoClick { path -> VideoPlayerActivity.show(this, path) }
         chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
         chatAdapter.setOnImageReseed { id -> imageToolCoordinator.reseedImageGeneration(id) }
         chatAdapter.setOnCopyResponse { response ->
@@ -1807,8 +1808,9 @@ class MainActivity : AppCompatActivity() {
             btnDocument.isEnabled = false
             clearAttachedDocument()
             clearStagedImage()
-            etInput.setHint(R.string.image_prompt_hint)
-            etInput.contentDescription = getString(R.string.image_prompt_hint)
+            val hintRes = if (model.isVideoModel) R.string.video_prompt_hint else R.string.image_prompt_hint
+            etInput.setHint(hintRes)
+            etInput.contentDescription = getString(hintRes)
         } else {
             btnDocument.visibility = View.VISIBLE
             btnDocument.isEnabled = etInput.isEnabled

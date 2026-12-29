@@ -245,6 +245,14 @@ object ModelStorage {
     fun imageTokenizerPath(context: Context, model: ModelInfo): String? =
         imageExtraPath(context, model, 2)
 
+    /** Optional vision projector (mmproj) for edit models that take reference images. */
+    fun imageVisionPath(context: Context, model: ModelInfo): String? {
+        val name = model.extraFiles.drop(3).firstOrNull {
+            it.contains("mmproj", ignoreCase = true) || it.contains("vision", ignoreCase = true)
+        } ?: return null
+        return extraFilePath(context, name).absolutePath
+    }
+
     /** Optional LLaDA-Image connectors bundle (extraFiles index 3). */
     fun imageConnectorsPath(context: Context, model: ModelInfo): String? =
         imageExtraPath(context, model, 3)

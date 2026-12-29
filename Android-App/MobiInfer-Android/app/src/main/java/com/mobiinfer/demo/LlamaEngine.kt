@@ -485,6 +485,7 @@ class LlamaEngine private constructor(
         fun imageTextEncoderPath(context: Context, model: ModelInfo): String? = ModelStorage.imageTextEncoderPath(context, model)
         fun imageVaePath(context: Context, model: ModelInfo): String? = ModelStorage.imageVaePath(context, model)
         fun imageTokenizerPath(context: Context, model: ModelInfo): String? = ModelStorage.imageTokenizerPath(context, model)
+        fun imageVisionPath(context: Context, model: ModelInfo): String? = ModelStorage.imageVisionPath(context, model)
         fun extraFilePath(context: Context, name: String): File = ModelStorage.extraFilePath(context, name)
         fun hasExtraFile(context: Context, name: String): Boolean = ModelStorage.hasExtraFile(context, name)
         fun hasExtraFile(context: Context, model: ModelInfo, name: String): Boolean = ModelStorage.hasExtraFile(context, model, name)
@@ -1068,7 +1069,12 @@ class LlamaEngine private constructor(
         return LlamaEngineRuntimeHelpers.formatNativeErrorSuffix(detail)
     }
 
-    private val probeLog by lazy { HtpProbeLog(context.noBackupFilesDir) }
+    private val probeLog by lazy {
+        val stamp = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
+        }.getOrDefault(0L)
+        HtpProbeLog(context.noBackupFilesDir, stamp)
+    }
 
     private fun formatBackendDescription(probedDesc: String, probeCrashedFallback: Boolean): String =
         LlamaPerformanceStatsParser.formatBackendDescription(

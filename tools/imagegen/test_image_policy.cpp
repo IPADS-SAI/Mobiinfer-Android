@@ -47,7 +47,25 @@ static_assert(offsetof(imagegen_gen_params, on_preview) == 64);
 static_assert(offsetof(imagegen_gen_params, on_preview_user_data) == 72);
 static_assert(offsetof(imagegen_gen_params, vae_tile_size) == 80);
 static_assert(offsetof(imagegen_gen_params, vae_tile_overlap) == 84);
-static_assert(sizeof(imagegen_gen_params) == 88,
+static_assert(offsetof(imagegen_gen_params, loras) > offsetof(imagegen_gen_params, vae_tile_overlap));
+static_assert(offsetof(imagegen_gen_params, loras) == 88,
+              "imagegen_gen_params appended fields must start at offset 88");
+static_assert(offsetof(imagegen_gen_params, lora_count) > offsetof(imagegen_gen_params, loras));
+static_assert(offsetof(imagegen_gen_params, init_image_rgb) > offsetof(imagegen_gen_params, lora_count));
+static_assert(offsetof(imagegen_gen_params, init_width) > offsetof(imagegen_gen_params, init_image_rgb));
+static_assert(offsetof(imagegen_gen_params, init_height) > offsetof(imagegen_gen_params, init_width));
+static_assert(offsetof(imagegen_gen_params, denoise_strength) > offsetof(imagegen_gen_params, init_height));
+static_assert(offsetof(imagegen_gen_params, mask_image) > offsetof(imagegen_gen_params, denoise_strength));
+static_assert(offsetof(imagegen_gen_params, mask_width) > offsetof(imagegen_gen_params, mask_image));
+static_assert(offsetof(imagegen_gen_params, mask_height) > offsetof(imagegen_gen_params, mask_width));
+static_assert(offsetof(imagegen_gen_params, reference_images_rgb) > offsetof(imagegen_gen_params, mask_height));
+static_assert(offsetof(imagegen_gen_params, reference_widths) > offsetof(imagegen_gen_params, reference_images_rgb));
+static_assert(offsetof(imagegen_gen_params, reference_heights) > offsetof(imagegen_gen_params, reference_widths));
+static_assert(offsetof(imagegen_gen_params, reference_count) > offsetof(imagegen_gen_params, reference_heights));
+static_assert(offsetof(imagegen_gen_params, reference_args) > offsetof(imagegen_gen_params, reference_count));
+static_assert(offsetof(imagegen_gen_params, sample_method) > offsetof(imagegen_gen_params, reference_args));
+static_assert(offsetof(imagegen_gen_params, guidance) > offsetof(imagegen_gen_params, sample_method));
+static_assert(sizeof(imagegen_gen_params) == 200,
               "imagegen_gen_params LP64 ABI size changed; update ABI tests if intentionally extended");
 #endif
 
@@ -195,6 +213,12 @@ static_assert(offsetof(imagegen_runtime_config_v1, profile_segments) > offsetof(
 static_assert(offsetof(imagegen_runtime_config_v1, hexagon_oppoll) > offsetof(imagegen_runtime_config_v1, profile_segments));
 static_assert(offsetof(imagegen_runtime_config_v1, hexagon_profile) > offsetof(imagegen_runtime_config_v1, hexagon_oppoll));
 static_assert(offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) > offsetof(imagegen_runtime_config_v1, hexagon_profile));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_w8a8) > offsetof(imagegen_runtime_config_v1, hexagon_batch_stats));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_hmx_i8only) > offsetof(imagegen_runtime_config_v1, hexagon_w8a8));
+static_assert(offsetof(imagegen_runtime_config_v1, t5xxl_path) > offsetof(imagegen_runtime_config_v1, hexagon_hmx_i8only));
+static_assert(offsetof(imagegen_runtime_config_v1, taesd_path) > offsetof(imagegen_runtime_config_v1, t5xxl_path));
+static_assert(offsetof(imagegen_runtime_config_v1, llm_vision_path) > offsetof(imagegen_runtime_config_v1, taesd_path));
+static_assert(offsetof(imagegen_runtime_config_v1, flash_attn) > offsetof(imagegen_runtime_config_v1, llm_vision_path));
 #if defined(__LP64__)
 static_assert(offsetof(imagegen_runtime_config_v1, abi_version) == 0);
 static_assert(offsetof(imagegen_runtime_config_v1, struct_bytes) == 4);
@@ -208,7 +232,13 @@ static_assert(offsetof(imagegen_runtime_config_v1, profile_segments) == 36);
 static_assert(offsetof(imagegen_runtime_config_v1, hexagon_oppoll) == 40);
 static_assert(offsetof(imagegen_runtime_config_v1, hexagon_profile) == 44);
 static_assert(offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) == 48);
-static_assert(sizeof(imagegen_runtime_config_v1) == 56,
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_w8a8) == 52);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_hmx_i8only) == 56);
+static_assert(offsetof(imagegen_runtime_config_v1, t5xxl_path) == 64);
+static_assert(offsetof(imagegen_runtime_config_v1, taesd_path) == 72);
+static_assert(offsetof(imagegen_runtime_config_v1, llm_vision_path) == 80);
+static_assert(offsetof(imagegen_runtime_config_v1, flash_attn) == 88);
+static_assert(sizeof(imagegen_runtime_config_v1) == 96,
               "imagegen_runtime_config_v1 LP64 ABI size changed; update ABI tests if intentionally extended");
 #endif
 
@@ -471,6 +501,12 @@ static void test_runtime_config_init_defaults() {
     CHECK(cfg.hexagon_oppoll == -1);
     CHECK(cfg.hexagon_profile == -1);
     CHECK(cfg.hexagon_batch_stats == -1);
+    CHECK(cfg.hexagon_w8a8 == -1);
+    CHECK(cfg.hexagon_hmx_i8only == -1);
+    CHECK(cfg.t5xxl_path == nullptr);
+    CHECK(cfg.taesd_path == nullptr);
+    CHECK(cfg.llm_vision_path == nullptr);
+    CHECK(cfg.flash_attn == -1);
 }
 
 static void test_arm64_cpu_capability_gate() {

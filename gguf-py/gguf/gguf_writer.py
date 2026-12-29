@@ -396,7 +396,10 @@ class GGUFWriter:
             self.tensors[-1][name].tensor = tensor
             return
 
-        tensor.tofile(self.temp_file)
+        view = memoryview(tensor).cast('B')
+        step = 256 * 1024 * 1024
+        for off in range(0, len(view), step):
+            self.temp_file.write(view[off:off + step])
         self.write_padding(self.temp_file, tensor.nbytes)
 
     def write_padding(self, fp: IO[bytes], n: int, align: int | None = None) -> None:

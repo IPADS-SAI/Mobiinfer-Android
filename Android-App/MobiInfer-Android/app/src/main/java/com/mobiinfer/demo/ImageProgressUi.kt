@@ -195,7 +195,22 @@ internal class ImageProgressUi(
             tickStarted = tickStarted,
         )
         shownFraction = fraction
-        cachedEta = formatEtaText(ImageTimingEstimator.remainingMs(total, elapsed))
+        val nowMs = SystemClock.elapsedRealtime()
+        // The bar and countdown are derived from a duration estimate, not from
+        // native progress: once elapsed passes it the label would sit at
+        // "99% · remaining 1 s" for as long as the VAE decode actually runs
+        // (tens of seconds on v73). In the decode phase show a live elapsed
+        // counter instead so the UI does not look frozen.
+        cachedEta = if (
+            currentStage == ImageEngine.STAGE_DECODING &&
+            decodeStartedAt > 0L &&
+            elapsed >= total
+        ) {
+            val decodeSec = ((nowMs - decodeStartedAt).coerceAtLeast(0L) / 1000L).toInt()
+            formatLocalizedString(R.string.image_elapsed_seconds, arrayOf(decodeSec))
+        } else {
+            formatEtaText(ImageTimingEstimator.remainingMs(total, elapsed))
+        }
         cachedEtaStage = currentStage
         lastStageTitle = stageTitleRes
         shownPercent = (fraction * 100f).roundToInt().coerceIn(0, 100)

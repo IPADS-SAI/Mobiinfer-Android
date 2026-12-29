@@ -34,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "android_env_guard.h"
 #include "android_prop_registry.h"
@@ -381,6 +382,8 @@ struct AndroidImagegenRuntimeSelection {
     int32_t oppoll      = 0;
     int32_t profile     = 0;
     int32_t batch_stats = 0;
+    int32_t w8a8        = -1;
+    int32_t hmx_i8only  = -1;
 };
 
 static int32_t parse_oppoll_override(const std::string & raw) {
@@ -421,6 +424,14 @@ static AndroidImagegenRuntimeSelection resolve_android_imagegen_runtime(
 
     sel.profile     = parse_profile_override(init_props.profile_raw);
     sel.batch_stats = (sel.profile > 0) ? 1 : 0;
+    if (!hexagon_arch.empty() && hexagon_arch[0] == 'v') {
+        char * end = nullptr;
+        const long arch_num = std::strtol(hexagon_arch.c_str() + 1, &end, 10);
+        if (end != hexagon_arch.c_str() + 1 && *end == '\0' && arch_num > 0 && arch_num <= 73) {
+            sel.w8a8       = 1;
+            sel.hmx_i8only = 1;
+        }
+    }
     return sel;
 }
 
@@ -445,6 +456,8 @@ static imagegen_runtime_config_v1 build_android_runtime_config(
     cfg.hexagon_oppoll        = sel.oppoll;
     cfg.hexagon_profile       = sel.profile;
     cfg.hexagon_batch_stats   = sel.batch_stats;
+    cfg.hexagon_w8a8          = sel.w8a8;
+    cfg.hexagon_hmx_i8only    = sel.hmx_i8only;
     return cfg;
 }
 
@@ -452,6 +465,9 @@ static imagegen_runtime_config_v1 build_android_runtime_config(
 static jboolean init_imagegen_locked(
         const std::string & model,
         const std::string & llm,
+        const std::string & llm_vision,
+        const std::string & t5,
+        const std::string & tae,
         const std::string & vae,
         const std::string & tok,
         const std::string & conn,
@@ -463,6 +479,7 @@ static jboolean init_imagegen_locked(
         jint nThreads,
         const std::string & be,
         const std::string & arch,
+        int flashAttn,
         bool is_ext_init) {
     release_context_and_moe_locked();
 
@@ -553,30 +570,34 @@ static jboolean init_imagegen_locked(
 
     const AndroidImagegenRuntimeSelection rt_sel = resolve_android_imagegen_runtime(arch, prop_mbuf);
     const std::string & effective_mbuf = rt_sel.policy.mbuf;
-    const imagegen_runtime_config_v1 rt_cfg = build_android_runtime_config(rt_sel);
+    imagegen_runtime_config_v1 rt_cfg = build_android_runtime_config(rt_sel);
+    rt_cfg.t5xxl_path      = t5.empty() ? nullptr : t5.c_str();
+    rt_cfg.taesd_path      = tae.empty() ? nullptr : tae.c_str();
+    rt_cfg.llm_vision_path = llm_vision.empty() ? nullptr : llm_vision.c_str();
+    rt_cfg.flash_attn      = flashAttn;
 
     const bool first_backend_init = !g_backend_env_latched.load(std::memory_order_acquire);
     if (first_backend_init) {
-        crit("imagegen runtime config: arch=%s ram=%lldMB MBUF=%s(%s) oppoll=%d(%s) profile=%d batch_stats=%d",
+        crit("imagegen runtime config: arch=%s ram=%lldMB MBUF=%s(%s) oppoll=%d(%s) profile=%d batch_stats=%d w8a8=%d i8only=%d",
              arch.empty() ? "auto" : arch.c_str(),
              static_cast<long long>(totalPhysicalRamBytes() / imagegen_policy::kMiB),
              effective_mbuf.empty() ? "arch-default" : effective_mbuf.c_str(),
              rt_sel.policy.mbuf_overridden ? "override" : "auto",
              rt_sel.oppoll, rt_sel.policy.oppoll_overridden ? "override" : "auto",
-             rt_sel.profile, rt_sel.batch_stats);
+             rt_sel.profile, rt_sel.batch_stats, rt_sel.w8a8, rt_sel.hmx_i8only);
     }
 
     if (is_ext_init) {
-        LOG_I("imagegen initEx: dit=%s te=%s vae=%s tok=%s conn=%s moeMode=%u moeBackend=%s moeBudgetMb=%lld threads=%d backend=%s arch=%s mbuf=%s",
-              model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), conn.c_str(),
+        LOG_I("imagegen initEx: dit=%s te=%s vision=%s t5=%s tae=%s vae=%s tok=%s conn=%s moeMode=%u moeBackend=%s moeBudgetMb=%lld threads=%d backend=%s arch=%s flash=%d mbuf=%s",
+              model.c_str(), llm.c_str(), llm_vision.c_str(), t5.c_str(), tae.c_str(), vae.c_str(), tok.c_str(), conn.c_str(),
               moe_mode, moe_backend_str.c_str(), static_cast<long long>(moe_budget_mb),
               nThreads, be.c_str(),
-              arch.empty() ? "auto" : arch.c_str(),
+              arch.empty() ? "auto" : arch.c_str(), flashAttn,
               effective_mbuf.empty() ? "default" : effective_mbuf.c_str());
     } else {
-        LOG_I("imagegen init: dit=%s te=%s vae=%s tok=%s threads=%d backend=%s arch=%s mbuf=%s",
-              model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), nThreads, be.c_str(),
-              arch.empty() ? "auto" : arch.c_str(),
+        LOG_I("imagegen init: dit=%s te=%s vision=%s t5=%s tae=%s vae=%s tok=%s threads=%d backend=%s arch=%s flash=%d mbuf=%s",
+              model.c_str(), llm.c_str(), llm_vision.c_str(), t5.c_str(), tae.c_str(), vae.c_str(), tok.c_str(), nThreads, be.c_str(),
+              arch.empty() ? "auto" : arch.c_str(), flashAttn,
               effective_mbuf.empty() ? "default" : effective_mbuf.c_str());
     }
 
@@ -652,33 +673,34 @@ Java_com_mobiinfer_demo_ImageEngine_nativeConfigureRuntime(
 JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeInit(
         JNIEnv * env, jobject /*thiz*/,
-        jstring diffusionModelPath, jstring llmPath, jstring vaePath,
-        jstring tokenizerPath, jint nThreads, jstring backend, jstring hexagonArch) {
-    try {
-        const std::string model = jstringToStdString(env, diffusionModelPath);
-        const std::string llm   = jstringToStdString(env, llmPath);
-        const std::string vae   = jstringToStdString(env, vaePath);
-        const std::string tok   = jstringToStdString(env, tokenizerPath);
-        const std::string be    = jstringToStdString(env, backend);
-        const std::string arch  = jstringToStdString(env, hexagonArch);
+        jstring diffusionModelPath, jstring llmPath, jstring llmVisionPath, jstring vaePath,
+        jstring tokenizerPath, jstring t5xxlPath, jstring taesdPath, jint nThreads, jstring backend,
+        jstring hexagonArch, jint flashAttn) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            const std::string model  = jstringToStdString(env, diffusionModelPath);
+            const std::string llm    = jstringToStdString(env, llmPath);
+            const std::string vision = jstringToStdString(env, llmVisionPath);
+            const std::string vae    = jstringToStdString(env, vaePath);
+            const std::string tok    = jstringToStdString(env, tokenizerPath);
+            const std::string t5     = jstringToStdString(env, t5xxlPath);
+            const std::string tae    = jstringToStdString(env, taesdPath);
+            const std::string be     = jstringToStdString(env, backend);
+            const std::string arch   = jstringToStdString(env, hexagonArch);
 
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        return init_imagegen_locked(
-            model, llm, vae, tok, "", "", 0u, "", 0u, 0,
-            nThreads, be, arch, /*is_ext_init=*/false);
-    } catch (const std::exception & e) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error(e.what());
-        LOG_E("imagegen initialization failed: %s", e.what());
-        return JNI_FALSE;
-    } catch (...) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error("unknown imagegen initialization error");
-        LOG_E("unknown imagegen initialization error");
-        return JNI_FALSE;
-    }
+            std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+            return init_imagegen_locked(
+                model, llm, vision, t5, tae, vae, tok, "", "", 0u, "", 0u, 0,
+                nThreads, be, arch, flashAttn, /*is_ext_init=*/false);
+        },
+        JNI_FALSE,
+        [&](const char * msg) {
+            const char * text = msg != nullptr ? msg : "unknown imagegen initialization error";
+            std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+            release_context_and_moe_locked();
+            set_last_error(text);
+            LOG_E("imagegen initialization failed: %s", text);
+        });
 }
 
 // Extended initializer supporting optional connectors (LLaDA-Image) and
@@ -686,73 +708,73 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
 JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         JNIEnv * env, jobject /*thiz*/,
-        jstring diffusionModelPath, jstring llmPath, jstring vaePath,
-        jstring tokenizerPath, jstring connectorsPath,
+        jstring diffusionModelPath, jstring llmPath, jstring llmVisionPath, jstring vaePath,
+        jstring tokenizerPath, jstring t5xxlPath, jstring taesdPath, jstring connectorsPath,
         jstring moeManifestPath, jint moeMode, jstring moeBackend, jlong moeBudgetMb,
-        jint nThreads, jstring backend, jstring hexagonArch) {
-    try {
-        const std::string conn     = jstringToStdString(env, connectorsPath);
-        const std::string manifest = jstringToStdString(env, moeManifestPath);
-        const std::string mbe      = jstringToStdString(env, moeBackend);
+        jint nThreads, jstring backend, jstring hexagonArch, jint flashAttn) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            const std::string conn     = jstringToStdString(env, connectorsPath);
+            const std::string manifest = jstringToStdString(env, moeManifestPath);
+            const std::string mbe      = jstringToStdString(env, moeBackend);
 
-        if (moeMode < SD_MOE_MODE_OFF || moeMode > SD_MOE_MODE_REQUIRED) {
-            const std::string err = "invalid moeMode: " + std::to_string(moeMode) +
-                                    " (expected 0=OFF, 1=AUTO, 2=REQUIRED)";
-            set_last_error(err);
-            LOG_E("%s", err.c_str());
-            return JNI_FALSE;
-        }
-        const uint32_t mode = static_cast<uint32_t>(moeMode);
+            if (moeMode < SD_MOE_MODE_OFF || moeMode > SD_MOE_MODE_REQUIRED) {
+                const std::string err = "invalid moeMode: " + std::to_string(moeMode) +
+                                        " (expected 0=OFF, 1=AUTO, 2=REQUIRED)";
+                set_last_error(err);
+                LOG_E("%s", err.c_str());
+                return JNI_FALSE;
+            }
+            const uint32_t mode = static_cast<uint32_t>(moeMode);
 
-        uint32_t backend_kind = 0u;
-        if (!parse_moe_backend_kind(mbe, backend_kind)) {
-            const std::string err = "invalid moeBackend: " + mbe +
-                                    " (expected '', 'cpu', 'auto', or 'htp')";
-            set_last_error(err);
-            LOG_E("%s", err.c_str());
-            return JNI_FALSE;
-        }
+            uint32_t backend_kind = 0u;
+            if (!parse_moe_backend_kind(mbe, backend_kind)) {
+                const std::string err = "invalid moeBackend: " + mbe +
+                                        " (expected '', 'cpu', 'auto', or 'htp')";
+                set_last_error(err);
+                LOG_E("%s", err.c_str());
+                return JNI_FALSE;
+            }
 
-        if (mode == SD_MOE_MODE_REQUIRED && manifest.empty()) {
-            set_last_error("MoE mode REQUIRED requires a non-empty manifest path");
-            LOG_E("MoE mode REQUIRED requires a non-empty manifest path");
-            return JNI_FALSE;
-        }
+            if (mode == SD_MOE_MODE_REQUIRED && manifest.empty()) {
+                set_last_error("MoE mode REQUIRED requires a non-empty manifest path");
+                LOG_E("MoE mode REQUIRED requires a non-empty manifest path");
+                return JNI_FALSE;
+            }
 
-        if (moeBudgetMb < 0 ||
-            static_cast<uint64_t>(moeBudgetMb) >
-                (std::numeric_limits<uint64_t>::max() / (1024ull * 1024ull))) {
-            const std::string err = "invalid moeBudgetMb: " + std::to_string(moeBudgetMb);
-            set_last_error(err);
-            LOG_E("%s", err.c_str());
-            return JNI_FALSE;
-        }
+            if (moeBudgetMb < 0 ||
+                static_cast<uint64_t>(moeBudgetMb) >
+                    (std::numeric_limits<uint64_t>::max() / (1024ull * 1024ull))) {
+                const std::string err = "invalid moeBudgetMb: " + std::to_string(moeBudgetMb);
+                set_last_error(err);
+                LOG_E("%s", err.c_str());
+                return JNI_FALSE;
+            }
 
-        const std::string model = jstringToStdString(env, diffusionModelPath);
-        const std::string llm   = jstringToStdString(env, llmPath);
-        const std::string vae   = jstringToStdString(env, vaePath);
-        const std::string tok   = jstringToStdString(env, tokenizerPath);
-        const std::string be    = jstringToStdString(env, backend);
-        const std::string arch  = jstringToStdString(env, hexagonArch);
+            const std::string model  = jstringToStdString(env, diffusionModelPath);
+            const std::string llm    = jstringToStdString(env, llmPath);
+            const std::string vision = jstringToStdString(env, llmVisionPath);
+            const std::string vae    = jstringToStdString(env, vaePath);
+            const std::string tok    = jstringToStdString(env, tokenizerPath);
+            const std::string t5     = jstringToStdString(env, t5xxlPath);
+            const std::string tae    = jstringToStdString(env, taesdPath);
+            const std::string be     = jstringToStdString(env, backend);
+            const std::string arch   = jstringToStdString(env, hexagonArch);
 
-        const bool use_ext = !conn.empty() || (mode != SD_MOE_MODE_OFF && !manifest.empty());
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        return init_imagegen_locked(
-            model, llm, vae, tok, conn, manifest, mode, mbe, backend_kind, moeBudgetMb,
-            nThreads, be, arch, use_ext);
-    } catch (const std::exception & e) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error(e.what());
-        LOG_E("imagegen extended initialization failed: %s", e.what());
-        return JNI_FALSE;
-    } catch (...) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error("unknown imagegen extended initialization error");
-        LOG_E("unknown imagegen extended initialization error");
-        return JNI_FALSE;
-    }
+            const bool use_ext = !conn.empty() || (mode != SD_MOE_MODE_OFF && !manifest.empty());
+            std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+            return init_imagegen_locked(
+                model, llm, vision, t5, tae, vae, tok, conn, manifest, mode, mbe, backend_kind, moeBudgetMb,
+                nThreads, be, arch, flashAttn, use_ext);
+        },
+        JNI_FALSE,
+        [&](const char * msg) {
+            const char * text = msg != nullptr ? msg : "unknown imagegen extended initialization error";
+            std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+            release_context_and_moe_locked();
+            set_last_error(text);
+            LOG_E("imagegen extended initialization failed: %s", text);
+        });
 }
 
 JNIEXPORT jlong JNICALL
@@ -770,12 +792,28 @@ Java_com_mobiinfer_demo_ImageEngine_nativeMoeReportedBytes(JNIEnv * /*env*/, job
 
 // Returns the seed the image was generated with (>= 0) or -1 on failure; the
 // reason is available through nativeLastError().
-JNIEXPORT jlong JNICALL
-Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
-        JNIEnv * env, jobject /*thiz*/,
+static bool copyByteArray(JNIEnv * env, jbyteArray arr, std::vector<uint8_t> & out) {
+    if (arr == nullptr) return false;
+    const jsize n = env->GetArrayLength(arr);
+    out.resize(static_cast<size_t>(n));
+    if (n > 0) {
+        env->GetByteArrayRegion(arr, 0, n, reinterpret_cast<jbyte *>(out.data()));
+    }
+    return true;
+}
+
+static int64_t run_generate(
+        JNIEnv * env,
         jstring prompt, jstring negative,
         jint width, jint height, jint steps, jfloat cfg,
-        jlong seed, jstring outPngPath) {
+        jlong seed, jfloat guidance,
+        jstring sampleMethod, jstring refArgs,
+        jfloat denoiseStrength,
+        jbyteArray initRgb, jint initWidth, jint initHeight,
+        jbyteArray maskBytes, jint maskWidth, jint maskHeight,
+        jobjectArray refsRgb, jintArray refsWidths, jintArray refsHeights,
+        jint vaeTileSize, jfloat vaeTileOverlap,
+        jstring outPngPath) {
     try {
         if (width > 4096 || height > 4096) {
             const std::string err = "image dimensions exceed maximum 4096x4096";
@@ -799,6 +837,8 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
         const std::string p   = jstringToStdString(env, prompt);
         const std::string n   = jstringToStdString(env, negative);
         const std::string out = jstringToStdString(env, outPngPath);
+        const std::string method = jstringToStdString(env, sampleMethod);
+        const std::string refArgsStr = jstringToStdString(env, refArgs);
         if (out.empty()) {
             set_last_error("output path is empty");
             return -1;
@@ -810,8 +850,6 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
             return -1;
         }
 
-        // Whatever the model wrote ends up here: keep it bounded and one line so
-        // the log stays readable (the scene description can be long).
         std::string brief = p;
         if (brief.size() > 120) {
             jni_utf8::truncate_utf8(brief, 120);
@@ -819,16 +857,16 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
         }
 
         imagegen_gen_params gp{};
-        gp.prompt          = p.c_str();
-        gp.negative_prompt = n.empty() ? nullptr : n.c_str();
-        gp.width           = width;
-        gp.height          = height;
-        gp.steps           = steps;
-        gp.cfg_scale       = cfg;  // <0 -> model default
-        gp.seed            = seed;  // <0 -> imagegen picks and reports one
-        // Adaptive VAE tiling based on realistic conv2dhmx compute memory + tiered
-        // tile geometry (untiled -> 576px/0.25 -> 384px/0.25 -> 256px/0.25), while
-        // keeping explicit Android prop / env overrides for diagnostics & safety.
+        gp.prompt            = p.c_str();
+        gp.negative_prompt   = n.empty() ? nullptr : n.c_str();
+        gp.width             = width;
+        gp.height            = height;
+        gp.steps             = steps;
+        gp.cfg_scale         = cfg;
+        gp.seed              = seed;
+        gp.guidance          = guidance;
+        gp.sample_method     = method.empty() ? nullptr : method.c_str();
+        gp.denoise_strength  = denoiseStrength;
         {
             const auto vae_props = mobiinfer::read_android_imagegen_vae_props();
             const std::string & prop_tiling = vae_props.tiling_raw;
@@ -866,19 +904,94 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
                   gp.vae_tiling ? "on" : "off", gp.vae_tile_size, gp.vae_tile_overlap,
                   vae_dec.reason, avail / 1048576LL);
         }
+        if (vaeTileSize > 0) {
+            gp.vae_tile_size = vaeTileSize;
+            gp.vae_tiling    = true;
+        }
+        if (vaeTileOverlap > 0.0f && vaeTileOverlap <= 0.5f) {
+            gp.vae_tile_overlap = vaeTileOverlap;
+        }
+
+        std::vector<uint8_t> initBuf;
+        std::vector<uint8_t> maskBuf;
+        std::vector<std::vector<uint8_t>> refBufs;
+        std::vector<const unsigned char *> refPtrs;
+        std::vector<jint> refWidths;
+        std::vector<jint> refHeights;
+
+        if (initRgb != nullptr) {
+            copyByteArray(env, initRgb, initBuf);
+            const size_t expected = static_cast<size_t>(initWidth) * initHeight * 3;
+            if (initWidth <= 0 || initHeight <= 0 || initBuf.size() != expected) {
+                set_last_error("init image size mismatch");
+                LOG_E("init image size mismatch");
+                return -1;
+            }
+            gp.init_image_rgb = initBuf.data();
+            gp.init_width     = initWidth;
+            gp.init_height    = initHeight;
+        }
+        if (maskBytes != nullptr) {
+            copyByteArray(env, maskBytes, maskBuf);
+            const size_t expected = static_cast<size_t>(maskWidth) * maskHeight;
+            if (maskWidth <= 0 || maskHeight <= 0 || maskBuf.size() != expected) {
+                set_last_error("mask size mismatch");
+                LOG_E("mask size mismatch");
+                return -1;
+            }
+            gp.mask_image  = maskBuf.data();
+            gp.mask_width  = maskWidth;
+            gp.mask_height = maskHeight;
+        }
+        if (refsRgb != nullptr) {
+            const jsize count = env->GetArrayLength(refsRgb);
+            if (count > 0) {
+                if (refsWidths == nullptr || refsHeights == nullptr ||
+                    env->GetArrayLength(refsWidths) < count || env->GetArrayLength(refsHeights) < count) {
+                    set_last_error("reference image dimensions missing");
+                    LOG_E("reference image dimensions missing");
+                    return -1;
+                }
+                refWidths.resize(static_cast<size_t>(count));
+                refHeights.resize(static_cast<size_t>(count));
+                env->GetIntArrayRegion(refsWidths, 0, count, refWidths.data());
+                env->GetIntArrayRegion(refsHeights, 0, count, refHeights.data());
+                refBufs.resize(static_cast<size_t>(count));
+                refPtrs.resize(static_cast<size_t>(count));
+                for (jsize i = 0; i < count; i++) {
+                    auto arr = reinterpret_cast<jbyteArray>(env->GetObjectArrayElement(refsRgb, i));
+                    copyByteArray(env, arr, refBufs[i]);
+                    if (arr != nullptr) env->DeleteLocalRef(arr);
+                    const size_t expected = static_cast<size_t>(refWidths[i]) * refHeights[i] * 3;
+                    if (refWidths[i] <= 0 || refHeights[i] <= 0 || refBufs[i].size() != expected) {
+                        set_last_error("reference image size mismatch");
+                        LOG_E("reference image size mismatch");
+                        return -1;
+                    }
+                    refPtrs[i] = refBufs[i].data();
+                }
+                gp.reference_images_rgb = refPtrs.data();
+                gp.reference_widths     = refWidths.data();
+                gp.reference_heights    = refHeights.data();
+                gp.reference_count      = count;
+            }
+        }
+        if (!refArgsStr.empty()) {
+            gp.reference_args = refArgsStr.c_str();
+        }
+
         gp.on_preview           = preview_trampoline;
         gp.on_preview_user_data = nullptr;
         gp.on_step              = step_trampoline;
         gp.on_step_user_data    = nullptr;
 
-        crit("generate start %dx%d steps=%d cfg=%.1f seed=%lld prompt=\"%.60s\"",
-             width, height, steps, cfg, (long long) seed, brief.c_str());
+        crit("generate start %dx%d steps=%d cfg=%.1f guidance=%.1f seed=%lld init=%s mask=%s refs=%d prompt=\"%.60s\"",
+             width, height, steps, cfg, guidance, (long long) seed,
+             initRgb != nullptr ? "yes" : "no", maskBytes != nullptr ? "yes" : "no",
+             gp.reference_count, brief.c_str());
         LOG_I("imagegen generate: %dx%d steps=%d cfg=%.1f seed=%lld prompt=\"%s\" -> %s",
               width, height, steps, cfg, (long long) seed, brief.c_str(), out.c_str());
 
-        // SD_CUT_STRIDE is read once lazily inside MOSSImage::forward() on the first
-        // draw. Scope it only on the first generation when explicitly configured via
-        // the imagegen cut-stride debug property; never mutate GGML_HEXAGON_* here.
         std::unique_lock<std::mutex> cut_lock(g_env_scope_mutex, std::defer_lock);
         std::optional<mobiinfer::ScopedEnvGuard> cut_env_guard;
         if (!g_cut_stride_latched.load(std::memory_order_acquire)) {
@@ -918,6 +1031,182 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
         set_last_error("unknown imagegen generation error");
         LOG_E("unknown imagegen generation error");
         return -1;
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
+        JNIEnv * env, jobject /*thiz*/,
+        jstring prompt, jstring negative,
+        jint width, jint height, jint steps, jfloat cfg,
+        jlong seed, jstring outPngPath) {
+    return run_generate(
+            env, prompt, negative, width, height, steps, cfg, seed,
+            0.0f, nullptr, nullptr, 0.0f,
+            nullptr, 0, 0, nullptr, 0, 0,
+            nullptr, nullptr, nullptr, 0, 0.0f,
+            outPngPath);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_mobiinfer_demo_ImageEngine_nativeGenerateEx(
+        JNIEnv * env, jobject /*thiz*/,
+        jstring prompt, jstring negative,
+        jint width, jint height, jint steps, jfloat cfg,
+        jlong seed, jfloat guidance, jstring sampleMethod, jstring refArgs,
+        jfloat denoiseStrength,
+        jbyteArray initRgb, jint initWidth, jint initHeight,
+        jbyteArray maskBytes, jint maskWidth, jint maskHeight,
+        jobjectArray refsRgb, jintArray refsWidths, jintArray refsHeights,
+        jint vaeTileSize, jfloat vaeTileOverlap,
+        jstring outPngPath) {
+    return run_generate(
+            env, prompt, negative, width, height, steps, cfg, seed,
+            guidance, sampleMethod, refArgs, denoiseStrength,
+            initRgb, initWidth, initHeight, maskBytes, maskWidth, maskHeight,
+            refsRgb, refsWidths, refsHeights, vaeTileSize, vaeTileOverlap,
+            outPngPath);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_ImageEngine_nativeSupportsVideo(JNIEnv * /*env*/, jobject /*thiz*/) {
+    try {
+        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+        return (g_ctx != nullptr && imagegen_supports_video(g_ctx)) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        LOG_E("nativeSupportsVideo threw");
+        return JNI_FALSE;
+    }
+}
+
+// Generates a video clip and writes packed RGB24 frames to outRawPath.
+// Returns [seed, width, height, frameCount, fps], or null on failure.
+JNIEXPORT jlongArray JNICALL
+Java_com_mobiinfer_demo_ImageEngine_nativeGenerateVideo(
+        JNIEnv * env, jobject /*thiz*/,
+        jstring prompt, jstring negative,
+        jint width, jint height, jint frames, jint fps, jint steps,
+        jfloat cfg, jfloat flowShift, jlong seed,
+        jstring sampleMethod, jboolean vaeTiling,
+        jstring outRawPath) {
+    try {
+        if (width > 4096 || height > 4096) {
+            set_last_error("video dimensions exceed maximum 4096x4096");
+            return nullptr;
+        }
+        if (frames <= 0 || frames > 2048) {
+            set_last_error("invalid video frame count");
+            return nullptr;
+        }
+        if (steps > 512) {
+            set_last_error("steps exceeds maximum 512");
+            return nullptr;
+        }
+        if (!std::isfinite(cfg) || cfg > 100.0f) {
+            set_last_error("invalid cfg scale");
+            return nullptr;
+        }
+        const std::string p = jstringToStdString(env, prompt);
+        const std::string n = jstringToStdString(env, negative);
+        const std::string method = jstringToStdString(env, sampleMethod);
+        const std::string out = jstringToStdString(env, outRawPath);
+        if (out.empty()) {
+            set_last_error("output path is empty");
+            return nullptr;
+        }
+
+        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+        if (g_ctx == nullptr) {
+            set_last_error("context not initialized");
+            return nullptr;
+        }
+
+        imagegen_video_params vp{};
+        vp.prompt          = p.c_str();
+        vp.negative_prompt = n.empty() ? nullptr : n.c_str();
+        vp.width           = width;
+        vp.height          = height;
+        vp.frames          = frames;
+        vp.fps             = fps;
+        vp.steps           = steps;
+        vp.cfg_scale       = cfg;
+        vp.flow_shift      = flowShift;
+        vp.seed            = seed;
+        vp.sample_method   = method.empty() ? nullptr : method.c_str();
+        vp.vae_tiling      = vaeTiling == JNI_TRUE;
+        vp.on_step         = step_trampoline;
+        vp.on_step_user_data = nullptr;
+        vp.on_preview      = preview_trampoline;
+        vp.on_preview_user_data = nullptr;
+
+        crit("video generate start %dx%d frames=%d fps=%d steps=%d cfg=%.1f flow=%.1f seed=%lld prompt=\"%.60s\"",
+             width, height, frames, fps, steps, cfg, flowShift, (long long) seed, p.substr(0, 120).c_str());
+
+        imagegen_video_result vr{};
+        const char * err = nullptr;
+        int64_t used_seed = -1;
+        const bool ok = imagegen_generate_video(g_ctx, &vp, &vr, &err, &used_seed);
+        if (!ok) {
+            set_last_error(err ? err : "video generation failed");
+            LOG_E("imagegen_generate_video failed: %s", get_last_error().c_str());
+            return nullptr;
+        }
+
+        if (vr.rgb != nullptr && vr.width > 0 && vr.height > 0 &&
+            vr.rgb_size >= static_cast<size_t>(vr.width) * static_cast<size_t>(vr.height) * 3) {
+            const size_t pixels = static_cast<size_t>(vr.width) * static_cast<size_t>(vr.height);
+            const size_t step = pixels > 0 ? (pixels / 65536 + 1) : 1;
+            double sr = 0, sg = 0, sb = 0;
+            int minr = 255, maxr = 0, ming = 255, maxg = 0, minb = 255, maxb = 0;
+            size_t samples = 0;
+            for (size_t idx = 0; idx < pixels; idx += step) {
+                const unsigned char * px = vr.rgb + idx * 3;
+                sr += px[0]; sg += px[1]; sb += px[2];
+                if (px[0] < minr) minr = px[0];
+                if (px[0] > maxr) maxr = px[0];
+                if (px[1] < ming) ming = px[1];
+                if (px[1] > maxg) maxg = px[1];
+                if (px[2] < minb) minb = px[2];
+                if (px[2] > maxb) maxb = px[2];
+                samples++;
+            }
+            if (samples == 0) samples = 1;
+            crit("video frame0 RGB mean=%.1f/%.1f/%.1f R=%d-%d G=%d-%d B=%d-%d",
+                 sr / samples, sg / samples, sb / samples, minr, maxr, ming, maxg, minb, maxb);
+        }
+
+        FILE * f = fopen(out.c_str(), "wb");
+        if (f == nullptr) {
+            set_last_error("cannot open output raw video file");
+            imagegen_free_video_result(&vr);
+            return nullptr;
+        }
+        const size_t expected = vr.rgb_size;
+        const size_t written = fwrite(vr.rgb, 1, expected, f);
+        fclose(f);
+        const int out_w = vr.width, out_h = vr.height, out_frames = vr.frame_count, out_fps = vr.fps;
+        imagegen_free_video_result(&vr);
+        if (written != expected) {
+            set_last_error("short write of raw video frames");
+            return nullptr;
+        }
+
+        crit("video generate done seed=%lld %dx%d frames=%d fps=%d bytes=%zu",
+             (long long) used_seed, out_w, out_h, out_frames, out_fps, written);
+        jlongArray meta = env->NewLongArray(5);
+        if (meta != nullptr) {
+            jlong values[5] = {used_seed, out_w, out_h, out_frames, out_fps};
+            env->SetLongArrayRegion(meta, 0, 5, values);
+        }
+        return meta;
+    } catch (const std::exception & e) {
+        set_last_error(e.what());
+        LOG_E("nativeGenerateVideo threw: %s", e.what());
+        return nullptr;
+    } catch (...) {
+        set_last_error("unknown video generation error");
+        LOG_E("unknown video generation error");
+        return nullptr;
     }
 }
 

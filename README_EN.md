@@ -61,6 +61,7 @@ The repository provides both the [Android APK](https://github.com/IPADS-SAI/Mobi
 **Supported devices**
 
 - **Snapdragon Hexagon NPU** supports Snapdragon 8 Elite, 8 Elite Gen 5 and 8 Elite Gen 6. The NPU benchmarks below apply to the listed devices.
+- **Snapdragon 8s Gen 4 (SM8735)** probes as Hexagon v73 on device (`htp-probe arch rc=0x0 raw v73`). The text path automatically uses the v73 low-vmem layout; image/video generation runs the INT8-HMX (W8A8) and HVX paths on v73, and the model catalog only offers adapted Q4_0/W8A8 checkpoints (FP16 models are unavailable on v73).
 - **MediaTek Dimensity (experimental)** uses standard GGUF weights. When the app detects MediaTek, it skips the Hexagon probe and selects Vulkan or CPU based on the device and model. The app does not integrate NeuroPilot. Performance and stability on MT6991 remain unverified.
 
 <table align="center">

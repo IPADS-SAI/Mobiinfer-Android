@@ -62,6 +62,7 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 **支持的设备**
 
 - **骁龙 Hexagon NPU** 支持骁龙 8 Elite、8 Elite Gen 5 和 8 Elite Gen 6。下方的 NPU 跑分仅适用于相应设备。
+- **骁龙 8s Gen 4（SM8735）** 实机 HTP 探测为 Hexagon v73（`htp-probe arch rc=0x0 raw v73`）。文本路径自动使用 v73 low-vmem 布局；图片/视频生成在 v73 上走 INT8-HMX（W8A8）与 HVX 路径，并在模型列表中只展示已适配的 Q4_0/W8A8 模型（FP16 模型在 v73 上不可用）。
 - **联发科天玑（实验性）** 使用标准 GGUF。应用识别到联发科设备后会跳过 Hexagon 探测，根据设备和模型选择 Vulkan GPU 或 CPU。目前未接入 NeuroPilot，尚无 MT6991 的性能和稳定性保证。
 
 <table align="center">

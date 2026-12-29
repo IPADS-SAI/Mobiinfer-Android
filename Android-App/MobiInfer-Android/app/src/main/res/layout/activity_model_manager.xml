@@ -88,6 +88,18 @@
             </FrameLayout>
 
             <!-- ========================== SECTION 1: MODELS ========================== -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_open_video"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="6dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="@string/video_open_entry"
+                android:visibility="gone"
+                app:cornerRadius="12dp" />
+
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

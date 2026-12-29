@@ -41,7 +41,26 @@ enum class ModelDescriptionKey(val resName: String) {
     QWEN4_Q3K_RETIRED("model_desc_qwen4_q3k_retired"),
     QWEN4_Q40_RETIRED("model_desc_qwen4_q40_retired"),
     QWEN4_GSQ_RCO_Q3K_RETIRED("model_desc_qwen4_gsq_rco_q3k_retired"),
-    QWEN4_Q4K_RETIRED("model_desc_qwen4_q4k_retired");
+    QWEN4_Q4K_RETIRED("model_desc_qwen4_q4k_retired"),
+    FLUX2_KLEIN_4B("model_desc_flux2_klein_4b"),
+    FLUX2_KLEIN_4B_Q40("model_desc_flux2_klein_4b_q40"),
+    FLUX2_KLEIN_9B("model_desc_flux2_klein_9b"),
+    FLUX3_IMAGE_KLEIN("model_desc_flux3_image_klein"),
+    FLUX3_IMAGE_KLEIN_Q40("model_desc_flux3_image_klein_q40"),
+    KREA_2_TURBO("model_desc_krea_2_turbo"),
+    MINICPM5("model_desc_minicpm5"),
+    MINICPM5_2B("model_desc_minicpm5_2b"),
+    MOSS_Q40("model_desc_moss_q40"),
+    NITROFUSION_2_Q40("model_desc_nitrofusion_2_q40"),
+    QWEN_IMAGE_2_1("model_desc_qwen_image_2_1"),
+    QWEN_IMAGE_2_1_TURBO("model_desc_qwen_image_2_1_turbo"),
+    V4("model_desc_v4"),
+    V46("model_desc_v46"),
+    VOXCPM2("model_desc_voxcpm2"),
+    WAN21_T2V_1_3B("model_desc_wan21_t2v_1_3b"),
+    WAN22_TI2V_5B_TURBO("model_desc_wan22_ti2v_5b_turbo"),
+    Z_IMAGE_TURBO("model_desc_z_image_turbo"),
+    Z_IMAGE_TURBO_Q40("model_desc_z_image_turbo_q40");
 
     companion object {
         private val BY_RES_NAME: Map<String, ModelDescriptionKey> = entries.associateBy { it.resName }
@@ -116,6 +135,25 @@ object ModelTextCatalog {
         ModelDescriptionKey.QWEN4_Q40_RETIRED -> R.string.model_desc_qwen4_q40_retired
         ModelDescriptionKey.QWEN4_GSQ_RCO_Q3K_RETIRED -> R.string.model_desc_qwen4_gsq_rco_q3k_retired
         ModelDescriptionKey.QWEN4_Q4K_RETIRED -> R.string.model_desc_qwen4_q4k_retired
+        ModelDescriptionKey.FLUX2_KLEIN_4B -> R.string.model_desc_flux2_klein_4b
+        ModelDescriptionKey.FLUX2_KLEIN_4B_Q40 -> R.string.model_desc_flux2_klein_4b_q40
+        ModelDescriptionKey.FLUX2_KLEIN_9B -> R.string.model_desc_flux2_klein_9b
+        ModelDescriptionKey.FLUX3_IMAGE_KLEIN -> R.string.model_desc_flux3_image_klein
+        ModelDescriptionKey.FLUX3_IMAGE_KLEIN_Q40 -> R.string.model_desc_flux3_image_klein_q40
+        ModelDescriptionKey.KREA_2_TURBO -> R.string.model_desc_krea_2_turbo
+        ModelDescriptionKey.MINICPM5 -> R.string.model_desc_minicpm5
+        ModelDescriptionKey.MINICPM5_2B -> R.string.model_desc_minicpm5_2b
+        ModelDescriptionKey.MOSS_Q40 -> R.string.model_desc_moss_q40
+        ModelDescriptionKey.NITROFUSION_2_Q40 -> R.string.model_desc_nitrofusion_2_q40
+        ModelDescriptionKey.QWEN_IMAGE_2_1 -> R.string.model_desc_qwen_image_2_1
+        ModelDescriptionKey.QWEN_IMAGE_2_1_TURBO -> R.string.model_desc_qwen_image_2_1_turbo
+        ModelDescriptionKey.V4 -> R.string.model_desc_v4
+        ModelDescriptionKey.V46 -> R.string.model_desc_v46
+        ModelDescriptionKey.VOXCPM2 -> R.string.model_desc_voxcpm2
+        ModelDescriptionKey.WAN21_T2V_1_3B -> R.string.model_desc_wan21_t2v_1_3b
+        ModelDescriptionKey.WAN22_TI2V_5B_TURBO -> R.string.model_desc_wan22_ti2v_5b_turbo
+        ModelDescriptionKey.Z_IMAGE_TURBO -> R.string.model_desc_z_image_turbo
+        ModelDescriptionKey.Z_IMAGE_TURBO_Q40 -> R.string.model_desc_z_image_turbo_q40
     }
 
     @StringRes

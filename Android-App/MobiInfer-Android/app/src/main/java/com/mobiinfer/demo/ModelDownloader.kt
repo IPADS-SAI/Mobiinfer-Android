@@ -400,8 +400,13 @@ object ModelDownloader {
                                 model = model,
                                 relativePath = name,
                                 preferGlobal = preferGlobalMirrors,
+                                localName = name,
                             )
-                        }.map { FileSource(it.label, URL(it.url)) }
+                        }.map { FileSource(it.label, URL(it.url)) }.toMutableList().apply {
+                            model.extraFileDirectUrls[name]?.takeIf { it.isNotBlank() }?.let {
+                                add(FileSource(context.getString(R.string.source_direct), URL(it)))
+                            }
+                        }
                         if (extraSources.isEmpty()) {
                             throw RuntimeException("Model ${model.id} has extraFile $name but no valid remote repo")
                         }

@@ -38,6 +38,7 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
             SocSpec("SM8975", V85, null),
             SocSpec("SM8850", V81, "Snapdragon 8 Elite Gen 5"),
             SocSpec("SM8750", V79, "Snapdragon 8 Elite"),
+            SocSpec("SM8735", V73, "Snapdragon 8s Gen 4"),
             SocSpec("SM8650", V75, "Snapdragon 8 Gen 3"),
             SocSpec("SM8635", V75, "Snapdragon 8s Gen 3"),
             SocSpec("SM7675", V75, null),

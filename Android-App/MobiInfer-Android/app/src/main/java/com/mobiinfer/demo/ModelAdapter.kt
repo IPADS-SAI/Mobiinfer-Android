@@ -19,7 +19,7 @@ import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.progressindicator.LinearProgressIndicator
 
-enum class ModelRowState { NOT_DOWNLOADED, DOWNLOADING, PAUSED, READY, UPDATE_AVAILABLE }
+enum class ModelRowState { NOT_DOWNLOADED, DOWNLOADING, PAUSED, READY, UPDATE_AVAILABLE, MOVING }
 
 data class ModelRowUi(
     val state: ModelRowState = ModelRowState.NOT_DOWNLOADED,
@@ -37,6 +37,7 @@ class ModelAdapter(
     private val onPause: (ModelInfo) -> Unit,
     private val onResume: (ModelInfo) -> Unit,
     private val onDelete: (ModelInfo) -> Unit,
+    private val onMoveExternal: (ModelInfo) -> Unit = {},
     private val onToggleUncensored: (ModelInfo, Boolean) -> Unit = { _, _ -> },
 ) : RecyclerView.Adapter<ModelAdapter.ViewHolder>() {
 
@@ -75,6 +76,7 @@ class ModelAdapter(
         val btnPause: MaterialButton = itemView.findViewById(R.id.btn_model_pause)
         val btnResume: MaterialButton = itemView.findViewById(R.id.btn_model_resume)
         val btnDelete: MaterialButton = itemView.findViewById(R.id.btn_model_delete)
+        val btnMove: MaterialButton = itemView.findViewById(R.id.btn_model_move)
         var boundModelId: String? = null
         var boundChipFamilyId: String? = null
         var boundTierIds: List<String> = emptyList()
@@ -206,7 +208,8 @@ class ModelAdapter(
         }
 
         val showProgress = !activeTier.retired &&
-            (ui.state == ModelRowState.DOWNLOADING || ui.state == ModelRowState.PAUSED)
+            (ui.state == ModelRowState.DOWNLOADING || ui.state == ModelRowState.PAUSED ||
+                ui.state == ModelRowState.MOVING)
         holder.progress.visibility = if (showProgress) View.VISIBLE else View.GONE
         if (showProgress) {
             holder.progress.isIndeterminate = false
@@ -225,6 +228,7 @@ class ModelAdapter(
             holder.btnPause.visibility = View.GONE
             holder.btnResume.visibility = View.GONE
             holder.btnDelete.visibility = View.VISIBLE
+            holder.btnMove.visibility = View.GONE
         } else {
             when (ui.state) {
                 ModelRowState.NOT_DOWNLOADED -> {
@@ -236,6 +240,7 @@ class ModelAdapter(
                     holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.GONE
                     holder.btnDelete.visibility = View.GONE
+                    holder.btnMove.visibility = View.GONE
                 }
                 ModelRowState.DOWNLOADING -> {
                     holder.tvState.visibility = View.VISIBLE
@@ -245,6 +250,7 @@ class ModelAdapter(
                     holder.btnPause.visibility = View.VISIBLE
                     holder.btnResume.visibility = View.GONE
                     holder.btnDelete.visibility = View.GONE
+                    holder.btnMove.visibility = View.GONE
                 }
                 ModelRowState.PAUSED -> {
                     holder.tvState.visibility = View.VISIBLE
@@ -257,6 +263,7 @@ class ModelAdapter(
                     holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.VISIBLE
                     holder.btnDelete.visibility = View.VISIBLE
+                    holder.btnMove.visibility = View.GONE
                 }
                 ModelRowState.READY -> {
                     holder.tvState.visibility = View.VISIBLE
@@ -266,6 +273,7 @@ class ModelAdapter(
                     holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.GONE
                     holder.btnDelete.visibility = View.VISIBLE
+                    holder.btnMove.visibility = View.VISIBLE
                 }
                 ModelRowState.UPDATE_AVAILABLE -> {
                     holder.tvState.visibility = View.VISIBLE
@@ -276,6 +284,17 @@ class ModelAdapter(
                     holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.GONE
                     holder.btnDelete.visibility = View.VISIBLE
+                    holder.btnMove.visibility = View.GONE
+                }
+                ModelRowState.MOVING -> {
+                    holder.tvState.visibility = View.VISIBLE
+                    holder.tvState.text = ui.message ?: ctx.getString(R.string.move_external_moving)
+                    applyStateBadgeStyle(holder.tvState, StateBadgeStyle.PLAIN)
+                    holder.btnDownload.visibility = View.GONE
+                    holder.btnPause.visibility = View.GONE
+                    holder.btnResume.visibility = View.GONE
+                    holder.btnDelete.visibility = View.GONE
+                    holder.btnMove.visibility = View.GONE
                 }
             }
         }
@@ -300,6 +319,7 @@ class ModelAdapter(
         holder.btnPause.setOnClickListener { onPause(activeTier) }
         holder.btnResume.setOnClickListener { onResume(activeTier) }
         holder.btnDelete.setOnClickListener { onDelete(activeTier) }
+        holder.btnMove.setOnClickListener { onMoveExternal(activeTier) }
 
         if (activeTier.id == progressModelId) {
             progressHolder = holder
@@ -886,6 +906,21 @@ class ModelAdapter(
             if (familyIdx >= 0) {
                 userPinnedTierByFamily[families[familyIdx].familyId] = modelId
                 notifyItemChanged(familyIdx)
+            }
+        }
+    }
+
+    /** In-place progress update while a downloaded model is copied to external storage. */
+    fun updateMoveProgress(modelId: String, fraction: Float, message: String?) {
+        states[modelId] = (states[modelId] ?: ModelRowUi(state = ModelRowState.MOVING))
+            .copy(state = ModelRowState.MOVING, fraction = fraction, message = message)
+        if (modelId == progressModelId) {
+            progressHolder?.takeIf { it.boundModelId == modelId }?.let { holder ->
+                holder.progress.visibility = View.VISIBLE
+                holder.progress.setProgressCompat((fraction * 100f).toInt().coerceIn(0, 100), false)
+                holder.tvState.visibility = View.VISIBLE
+                holder.tvState.text = message ?: holder.itemView.context.getString(R.string.move_external_moving)
+                applyStateBadgeStyle(holder.tvState, StateBadgeStyle.PLAIN)
             }
         }
     }

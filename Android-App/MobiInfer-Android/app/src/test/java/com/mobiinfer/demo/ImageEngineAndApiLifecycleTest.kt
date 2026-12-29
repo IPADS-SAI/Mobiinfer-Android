@@ -143,11 +143,13 @@ class ImageEngineAndApiLifecycleTest {
     }
 
     @Test
-    fun imageEnginePreservesExact10NativeJniContractWithoutInternalExternalFun() {
+    fun imageEnginePreservesExactNativeJniContractWithoutInternalExternalFun() {
         val nativeMethods = ImageEngine::class.java.declaredMethods.filter { Modifier.isNative(it.modifiers) }
-        assertEquals("ImageEngine JNI external fun count must stay exactly 10", 10, nativeMethods.size)
+        assertEquals("ImageEngine JNI external fun count must stay exactly 13", 13, nativeMethods.size)
         val names = nativeMethods.map { it.name }.toSet()
         assertTrue("Expected nativeCheckCpuSupport in JNI contract", "nativeCheckCpuSupport" in names)
+        assertTrue("Expected nativeSupportsVideo in JNI contract", "nativeSupportsVideo" in names)
+        assertTrue("Expected nativeGenerateVideo in JNI contract", "nativeGenerateVideo" in names)
         nativeMethods.forEach { method ->
             assertFalse(
                 "JNI native method must not be Kotlin-mangled (internal): ${method.name}",

@@ -14,6 +14,7 @@ class ImageEngineArchTest {
         assertEquals("v85", ImageEngine.resolveHexagonArch("SM8975", defaultSkels).first)
         assertEquals("v81", ImageEngine.resolveHexagonArch("SM8850", defaultSkels).first)
         assertEquals("v79", ImageEngine.resolveHexagonArch("SM8750", defaultSkels).first)
+        assertEquals("v73", ImageEngine.resolveHexagonArch("SM8735", defaultSkels + "v73").first)
     }
 
     @Test

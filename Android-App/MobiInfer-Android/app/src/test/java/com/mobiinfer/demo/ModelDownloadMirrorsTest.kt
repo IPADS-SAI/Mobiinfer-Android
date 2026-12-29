@@ -133,6 +133,101 @@ class ModelDownloadMirrorsTest {
     }
 
     @Test
+    fun extraFileReposOverrideRepoAndPathPerFile() {
+        val model = ModelInfo(
+            id = "sd-sample",
+            displayName = "Sample Image",
+            descriptionResName = "model_desc_moss_q4",
+            ggufFileName = "sample.safetensors",
+            hfRepo = "org/dit-repo",
+            ggufRemoteName = "sub/dit.safetensors",
+            extraFiles = listOf("te.gguf"),
+            extraFileRepos = mapOf("te.gguf" to "other-org/te-repo|weights/llm.gguf"),
+        )
+        val dit = ModelDownloadMirrors.buildModelFileSources(
+            model = model,
+            relativePath = model.ggufRemotePath,
+            preferGlobal = true,
+        )
+        assertEquals(
+            listOf("https://huggingface.co/org/dit-repo/resolve/main/sub/dit.safetensors"),
+            dit.map { it.url },
+        )
+        val te = ModelDownloadMirrors.buildModelFileSources(
+            model = model,
+            relativePath = model.extraFiles.first(),
+            preferGlobal = true,
+            localName = model.extraFiles.first(),
+        )
+        assertEquals(
+            listOf("https://huggingface.co/other-org/te-repo/resolve/main/weights/llm.gguf"),
+            te.map { it.url },
+        )
+    }
+
+    @Test
+    fun extraFileMsReposSupportsIndependentModelScopeRepoAndPath() {
+        val model = ModelInfo(
+            id = "sd-sample",
+            displayName = "Sample Image",
+            descriptionResName = "model_desc_moss_q4",
+            ggufFileName = "sample.safetensors",
+            hfRepo = "org/dit-repo",
+            msRepo = "org/ms-dit-repo",
+            ggufRemoteName = "sub/dit.safetensors",
+            extraFiles = listOf("te.gguf", "vae.safetensors"),
+            extraFileRepos = mapOf(
+                "te.gguf" to "hf-org/te-repo|weights/llm.gguf",
+                "vae.safetensors" to "hf-org/vae-repo|vae.safetensors",
+            ),
+            extraFileMsRepos = mapOf(
+                "te.gguf" to "ms-org/te-repo|ms-weights/llm.gguf",
+                "vae.safetensors" to "hf-org/vae-repo|vae.safetensors",
+            ),
+        )
+        val extraSources = ModelDownloadMirrors.buildModelFileSources(
+            model = model,
+            relativePath = model.extraFiles.first(),
+            preferGlobal = true,
+            localName = model.extraFiles.first(),
+        )
+        assertEquals(
+            listOf(
+                "https://huggingface.co/hf-org/te-repo/resolve/main/weights/llm.gguf",
+                "https://www.modelscope.cn/models/ms-org/te-repo/resolve/master/ms-weights/llm.gguf",
+            ),
+            extraSources.map { it.url },
+        )
+
+        val localFirst = ModelDownloadMirrors.buildModelFileSources(
+            model = model,
+            relativePath = model.extraFiles.first(),
+            preferGlobal = false,
+            localName = model.extraFiles.first(),
+        )
+        assertEquals(
+            listOf(
+                "https://www.modelscope.cn/models/ms-org/te-repo/resolve/master/ms-weights/llm.gguf",
+                "https://huggingface.co/hf-org/te-repo/resolve/main/weights/llm.gguf",
+            ),
+            localFirst.map { it.url },
+        )
+
+        val dit = ModelDownloadMirrors.buildModelFileSources(
+            model = model,
+            relativePath = model.ggufRemotePath,
+            preferGlobal = true,
+        )
+        assertEquals(
+            listOf(
+                "https://huggingface.co/org/dit-repo/resolve/main/sub/dit.safetensors",
+                "https://www.modelscope.cn/models/org/ms-dit-repo/resolve/master/sub/dit.safetensors",
+            ),
+            dit.map { it.url },
+        )
+    }
+
+    @Test
     fun encodesPathSegmentsSafelyAndRejectsTraversalOrInvalidRepos() {
         val encoded = ModelDownloadMirrors.buildFileSources(
             msRepo = "/owner/repo name/",

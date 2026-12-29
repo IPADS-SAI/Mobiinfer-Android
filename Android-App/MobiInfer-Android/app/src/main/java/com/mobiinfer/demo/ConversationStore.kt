@@ -568,9 +568,26 @@ object ConversationStore {
                     }
                     "image" -> {
                         val pngPath = o.optString("pngPath", "").takeIf { it.isNotBlank() }
+                        val videoPath = o.optString("videoPath", "").takeIf { it.isNotBlank() }
+                        val pngOk = pngPath != null && File(pngPath).exists()
+                        val videoOk = videoPath != null && File(videoPath).exists()
                         // Drop results whose file was cleaned up so the cell
                         // never shows a permanently blank frame.
-                        if (pngPath == null || File(pngPath).exists()) {
+                        if (videoPath != null) {
+                            if (pngOk && videoOk) {
+                                out.add(
+                                    ChatMessage.ImageResult(
+                                        id = o.getLong("id"),
+                                        prompt = o.optString("prompt", ""),
+                                        pngPath = pngPath,
+                                        paramsText = o.optString("params", "").takeIf { it.isNotBlank() },
+                                        elapsedMs = if (o.has("elapsedMs")) o.getLong("elapsedMs") else null,
+                                        videoPath = videoPath,
+                                        videoModelId = o.optString("videoModelId", "").takeIf { it.isNotBlank() }
+                                    )
+                                )
+                            }
+                        } else if (pngOk) {
                             out.add(
                                 ChatMessage.ImageResult(
                                     id = o.getLong("id"),
@@ -599,7 +616,7 @@ object ConversationStore {
         return messages.any { m ->
             (m is ChatMessage.UserMessage && (m.text.isNotBlank() || m.imageUri != null || m.documentName != null)) ||
             (m is ChatMessage.AiMessage && !m.isLoadingPlaceholder && m.text.isNotBlank()) ||
-            (m is ChatMessage.ImageResult && !m.isGenerating && m.pngPath != null) ||
+            (m is ChatMessage.ImageResult && !m.isGenerating && (m.pngPath != null || m.videoPath != null)) ||
             (m is ChatMessage.UserMessage && m.isImagePrompt)
         }
     }
@@ -615,13 +632,16 @@ object ConversationStore {
         result: ChatMessage.ImageResult,
     ) {
         val pngPath = result.pngPath ?: return
+        val videoPath = result.videoPath
         val base = root(context) ?: return
         val file = storedMessages(base, id) ?: return
         val messages = JSONArray(file.readText())
         val ids = HashSet<Long>(messages.length())
         for (i in 0 until messages.length()) {
             val message = messages.getJSONObject(i)
-            if (message.optString("type") == "image" && message.optString("pngPath") == pngPath) return
+            if (message.optString("type") == "image" &&
+                (message.optString("pngPath") == pngPath || message.optString("videoPath") == videoPath)
+            ) return
             ids.add(message.getLong("id"))
         }
 
@@ -640,9 +660,11 @@ object ConversationStore {
         put("type", "image")
         put("id", result.id)
         put("prompt", result.prompt)
-        put("pngPath", result.pngPath)
+        result.pngPath?.let { put("pngPath", it) }
         result.paramsText?.let { put("params", it) }
         result.elapsedMs?.let { put("elapsedMs", it) }
+        result.videoPath?.let { put("videoPath", it) }
+        result.videoModelId?.let { put("videoModelId", it) }
     }
 
     /** Persists the conversation (UI-only cards are skipped) and rolls the title forward. */
@@ -694,7 +716,7 @@ object ConversationStore {
                 is ChatMessage.ImageResult -> {
                     // Only persist finished results; an in-flight generation has
                     // no file yet and would come back as a blank frame.
-                    if (!m.isGenerating && m.pngPath != null) {
+                    if (!m.isGenerating && (m.pngPath != null || m.videoPath != null)) {
                         arr.put(imageResultJson(m))
                     }
                 }

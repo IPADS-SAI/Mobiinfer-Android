@@ -11,6 +11,7 @@
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdarg>
@@ -684,6 +685,10 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
             }
 
             const char * hexagon_mbuf = nullptr;
+            const char * t5xxl_path = nullptr;
+            const char * taesd_path = nullptr;
+            const char * llm_vision_path = nullptr;
+            int32_t flash_attn = -1;
             sd_runtime_options_v1 sd_opts;
             sd_opts.abi_version           = SD_RUNTIME_OPTIONS_ABI_VERSION;
             sd_opts.struct_bytes          = static_cast<uint32_t>(sizeof(sd_runtime_options_v1));
@@ -696,6 +701,8 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
             sd_opts.hexagon_oppoll        = -1;
             sd_opts.hexagon_profile       = -1;
             sd_opts.hexagon_batch_stats   = -1;
+            sd_opts.hexagon_w8a8          = -1;
+            sd_opts.hexagon_hmx_i8only    = -1;
 
             if (runtime_cfg != nullptr) {
                 constexpr size_t kMinStructBytes =
@@ -741,6 +748,24 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
                 if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) + sizeof(runtime_cfg->hexagon_batch_stats)) {
                     sd_opts.hexagon_batch_stats = runtime_cfg->hexagon_batch_stats;
                 }
+                if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_w8a8) + sizeof(runtime_cfg->hexagon_w8a8)) {
+                    sd_opts.hexagon_w8a8 = runtime_cfg->hexagon_w8a8;
+                }
+                if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_hmx_i8only) + sizeof(runtime_cfg->hexagon_hmx_i8only)) {
+                    sd_opts.hexagon_hmx_i8only = runtime_cfg->hexagon_hmx_i8only;
+                }
+                if (sb >= offsetof(imagegen_runtime_config_v1, t5xxl_path) + sizeof(runtime_cfg->t5xxl_path)) {
+                    t5xxl_path = runtime_cfg->t5xxl_path;
+                }
+                if (sb >= offsetof(imagegen_runtime_config_v1, taesd_path) + sizeof(runtime_cfg->taesd_path)) {
+                    taesd_path = runtime_cfg->taesd_path;
+                }
+                if (sb >= offsetof(imagegen_runtime_config_v1, llm_vision_path) + sizeof(runtime_cfg->llm_vision_path)) {
+                    llm_vision_path = runtime_cfg->llm_vision_path;
+                }
+                if (sb >= offsetof(imagegen_runtime_config_v1, flash_attn) + sizeof(runtime_cfg->flash_attn)) {
+                    flash_attn = runtime_cfg->flash_attn;
+                }
             }
 
             // Before new_sd_ctx(): scope Hexagon arch, mbuf, and runtime options to
@@ -757,9 +782,15 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
             sd_ctx_params_init(&sp);
 
             sp.diffusion_model_path = params->diffusion_model_path;
+            sp.t5xxl_path           = t5xxl_path;
             sp.llm_path             = params->llm_path;
+            sp.llm_vision_path      = llm_vision_path;
             sp.vae_path             = params->vae_path;
+            sp.taesd_path           = taesd_path;
             sp.tokenizer            = params->tokenizer;
+            if (flash_attn >= 0) {
+                sp.flash_attn_mode = flash_attn > 0 ? "on" : "off";
+            }
             if (moe != nullptr && moe->embeddings_connectors_path != nullptr &&
                 moe->embeddings_connectors_path[0] != '\0') {
                 sp.embeddings_connectors_path = moe->embeddings_connectors_path;
@@ -937,8 +968,31 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
                 return false;
             }
 
+            if (params->lora_count < 0 || (params->lora_count > 0 && params->loras == nullptr)) {
+                if (err != nullptr) { *err = "invalid LoRA list"; }
+                return false;
+            }
+            std::vector<sd_lora_t> loras;
+            loras.reserve(static_cast<size_t>(params->lora_count));
+            for (int i = 0; i < params->lora_count; i++) {
+                const imagegen_lora & src = params->loras[i];
+                if (src.path == nullptr || src.path[0] == '\0') {
+                    if (err != nullptr) { *err = "LoRA path is empty"; }
+                    return false;
+                }
+                sd_lora_t lora{};
+                lora.is_high_noise = src.is_high_noise;
+                lora.multiplier    = src.weight;
+                lora.path          = src.path;
+                loras.push_back(lora);
+            }
+
             sd_img_gen_params_t gp;
             sd_img_gen_params_init(&gp);
+            if (!loras.empty()) {
+                gp.loras      = loras.data();
+                gp.lora_count = static_cast<uint32_t>(loras.size());
+            }
 
             gp.prompt          = params->prompt != nullptr ? params->prompt : "";
             gp.negative_prompt = params->negative_prompt;
@@ -963,11 +1017,86 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
             if (params->cfg_scale > 0.0f) {
                 gp.sample_params.guidance.txt_cfg = params->cfg_scale;
             }
+            if (params->guidance > 0.0f) {
+                gp.sample_params.guidance.distilled_guidance = params->guidance;
+            }
+            if (params->sample_method != nullptr && params->sample_method[0] != '\0') {
+                const enum sample_method_t method = str_to_sample_method(params->sample_method);
+                if (method == SAMPLE_METHOD_COUNT) {
+                    if (err != nullptr) { *err = "unknown sample_method"; }
+                    return false;
+                }
+                gp.sample_params.sample_method = method;
+            }
+
+            const bool has_init = params->init_image_rgb != nullptr;
+            if (has_init) {
+                if (params->init_width <= 0 || params->init_height <= 0) {
+                    if (err != nullptr) { *err = "init image has invalid dimensions"; }
+                    return false;
+                }
+                gp.init_image.width   = static_cast<uint32_t>(params->init_width);
+                gp.init_image.height  = static_cast<uint32_t>(params->init_height);
+                gp.init_image.channel = 3;
+                gp.init_image.data    = const_cast<uint8_t *>(params->init_image_rgb);
+                const float strength  = params->denoise_strength;
+                gp.strength = (strength > 0.0f && strength < 1.0f) ? strength : 1.0f;
+            } else if (params->denoise_strength > 0.0f) {
+                gp.strength = std::min(params->denoise_strength, 1.0f);
+            }
+
+            const bool has_mask = params->mask_image != nullptr;
+            if (has_mask) {
+                if (!has_init) {
+                    if (err != nullptr) { *err = "mask requires an init image"; }
+                    return false;
+                }
+                if (params->mask_width != params->init_width || params->mask_height != params->init_height) {
+                    if (err != nullptr) { *err = "mask size must match init image"; }
+                    return false;
+                }
+                gp.mask_image.width   = static_cast<uint32_t>(params->mask_width);
+                gp.mask_image.height  = static_cast<uint32_t>(params->mask_height);
+                gp.mask_image.channel = 1;
+                gp.mask_image.data    = const_cast<uint8_t *>(params->mask_image);
+            }
+
+            std::vector<sd_image_t> ref_images;
+            if (params->reference_count > 0) {
+                if (params->reference_images_rgb == nullptr || params->reference_widths == nullptr ||
+                    params->reference_heights == nullptr) {
+                    if (err != nullptr) { *err = "reference images are missing dimensions"; }
+                    return false;
+                }
+                ref_images.reserve(static_cast<size_t>(params->reference_count));
+                for (int i = 0; i < params->reference_count; i++) {
+                    if (params->reference_images_rgb[i] == nullptr || params->reference_widths[i] <= 0 ||
+                        params->reference_heights[i] <= 0) {
+                        if (err != nullptr) { *err = "reference image is invalid"; }
+                        return false;
+                    }
+                    sd_image_t ref{};
+                    ref.width   = static_cast<uint32_t>(params->reference_widths[i]);
+                    ref.height  = static_cast<uint32_t>(params->reference_heights[i]);
+                    ref.channel = 3;
+                    ref.data    = const_cast<uint8_t *>(params->reference_images_rgb[i]);
+                    ref_images.push_back(ref);
+                }
+                gp.ref_images       = ref_images.data();
+                gp.ref_images_count = params->reference_count;
+                if (params->reference_args != nullptr && params->reference_args[0] != '\0') {
+                    gp.ref_image_args = params->reference_args;
+                }
+            }
             if (params->vae_tiling) {
                 gp.vae_tiling_params.enabled = true;
                 if (params->vae_tile_size > 0) {
                     gp.vae_tiling_params.tile_size_w = params->vae_tile_size;
                     gp.vae_tiling_params.tile_size_h = params->vae_tile_size;
+                }
+                if (params->vae_tile_size > 0) {
+                    gp.vae_tiling_params.tile_size_w = static_cast<int>(params->vae_tile_size);
+                    gp.vae_tiling_params.tile_size_h = static_cast<int>(params->vae_tile_size);
                 }
                 if (params->vae_tile_overlap > 0.0f && params->vae_tile_overlap <= 0.5f) {
                     gp.vae_tiling_params.target_overlap = params->vae_tile_overlap;
@@ -1047,13 +1176,39 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
 
             bool ok = false;
             const sd_image_t & img = raw_result->items[0].image;
-            if (img.data != nullptr && img.width > 0 && img.height > 0) {
+            std::vector<uint8_t> blended;
+            const uint8_t * out_data = img.data;
+            // Inpainting: composite the decoded image over the init image through the
+            // mask, so untouched pixels stay byte-identical to the input regardless
+            // of what the VAE round trip did to them.
+            if (has_mask && img.data != nullptr && img.channel >= 3 &&
+                static_cast<int>(img.width) == params->init_width &&
+                static_cast<int>(img.height) == params->init_height) {
+                const int comp = static_cast<int>(img.channel);
+                const size_t pixels = static_cast<size_t>(params->init_width) * params->init_height;
+                blended.resize(pixels * comp);
+                for (size_t i = 0; i < pixels; i++) {
+                    const float m = static_cast<float>(params->mask_image[i]) / 255.0f;
+                    const float inv = 1.0f - m;
+                    const uint8_t * src = img.data + i * comp;
+                    const uint8_t * init = params->init_image_rgb + i * 3;
+                    uint8_t * dst = blended.data() + i * comp;
+                    for (int c = 0; c < 3; c++) {
+                        dst[c] = static_cast<uint8_t>(m * src[c] + inv * init[c] + 0.5f);
+                    }
+                    if (comp == 4) {
+                        dst[3] = static_cast<uint8_t>(m * src[3] + inv * 255.0f + 0.5f);
+                    }
+                }
+                out_data = blended.data();
+            }
+            if (out_data != nullptr && img.width > 0 && img.height > 0) {
                 const int comp = img.channel > 0 ? static_cast<int>(img.channel) : 3;
                 ok = imagegen_write_png_stored(out_png_path,
                                                static_cast<int>(img.width),
                                                static_cast<int>(img.height),
                                                comp,
-                                               img.data,
+                                               out_data,
                                                static_cast<int>(img.width) * comp);
                 if (!ok && err != nullptr) {
                     *err = kErrSave;
@@ -1068,6 +1223,237 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
         false,
         [&](const char * msg) {
             imagegen_trace("imagegen_generate exception: %s", msg);
+            if (err != nullptr) {
+                *err = kErrException;
+            }
+        });
+}
+
+IMAGEGEN_API bool imagegen_supports_video(const imagegen_ctx * ctx) {
+    return c_abi_guard::c_abi_catch_all(
+        [&]() -> bool {
+            if (ctx == nullptr || ctx->sd == nullptr) {
+                return false;
+            }
+            return sd_ctx_supports_video_generation(ctx->sd);
+        },
+        false,
+        [](const char * msg) { imagegen_trace("imagegen_supports_video exception: %s", msg); });
+}
+
+IMAGEGEN_API void imagegen_free_video_result(imagegen_video_result * result) {
+    if (result == nullptr) {
+        return;
+    }
+    free(result->rgb);
+    result->rgb         = nullptr;
+    result->rgb_size    = 0;
+    result->width       = 0;
+    result->height      = 0;
+    result->frame_count = 0;
+    result->fps         = 0;
+}
+
+IMAGEGEN_API bool imagegen_generate_video(imagegen_ctx * ctx,
+                                          const imagegen_video_params * params,
+                                          imagegen_video_result * out,
+                                          const char ** err,
+                                          int64_t * seed_out) {
+    return c_abi_guard::c_abi_catch_all(
+        [&]() -> bool {
+            if (err != nullptr) { *err = nullptr; }
+            if (seed_out != nullptr) { *seed_out = -1; }
+            if (out != nullptr) {
+                out->rgb         = nullptr;
+                out->rgb_size    = 0;
+                out->width       = 0;
+                out->height      = 0;
+                out->frame_count = 0;
+                out->fps         = 0;
+            }
+            if (ctx == nullptr || ctx->sd == nullptr || params == nullptr || out == nullptr) {
+                if (err != nullptr) { *err = "invalid arguments"; }
+                return false;
+            }
+            if (params->lora_count < 0 || (params->lora_count > 0 && params->loras == nullptr)) {
+                if (err != nullptr) { *err = "invalid LoRA list"; }
+                return false;
+            }
+            std::vector<sd_lora_t> loras;
+            loras.reserve(static_cast<size_t>(params->lora_count));
+            for (int i = 0; i < params->lora_count; i++) {
+                const imagegen_lora & src = params->loras[i];
+                if (src.path == nullptr || src.path[0] == '\0') {
+                    if (err != nullptr) { *err = "LoRA path is empty"; }
+                    return false;
+                }
+                sd_lora_t lora{};
+                lora.is_high_noise = src.is_high_noise;
+                lora.multiplier    = src.weight;
+                lora.path          = src.path;
+                loras.push_back(lora);
+            }
+
+            sd_vid_gen_params_t gp;
+            sd_vid_gen_params_init(&gp);
+            if (!loras.empty()) {
+                gp.loras      = loras.data();
+                gp.lora_count = static_cast<uint32_t>(loras.size());
+            }
+            gp.prompt          = params->prompt != nullptr ? params->prompt : "";
+            gp.negative_prompt = params->negative_prompt;
+            gp.width           = params->width > 0 ? params->width : 512;
+            gp.height          = params->height > 0 ? params->height : 512;
+            gp.video_frames    = params->frames > 0 ? params->frames : 33;
+            gp.fps             = params->fps > 0 ? params->fps : 16;
+
+            int64_t seed = params->seed;
+            if (seed < 0) {
+                std::random_device rd;
+                seed = static_cast<int64_t>(rd() & 0x7fffffffULL);
+            }
+            seed &= 0xffffffffLL;
+            gp.seed = seed;
+
+            if (params->steps > 0) {
+                gp.sample_params.sample_steps = params->steps;
+            }
+            if (params->cfg_scale > 0.0f) {
+                gp.sample_params.guidance.txt_cfg = params->cfg_scale;
+            }
+            if (params->flow_shift > 0.0f) {
+                gp.sample_params.flow_shift = params->flow_shift;
+            }
+            if (params->sample_method != nullptr && params->sample_method[0] != '\0') {
+                const enum sample_method_t method = str_to_sample_method(params->sample_method);
+                if (method == SAMPLE_METHOD_COUNT) {
+                    if (err != nullptr) { *err = "unknown sample_method"; }
+                    return false;
+                }
+                gp.sample_params.sample_method = method;
+            }
+            if (params->vae_tiling) {
+                gp.vae_tiling_params.enabled = true;
+                if (params->vae_tile_size > 0) {
+                    gp.vae_tiling_params.tile_size_w = params->vae_tile_size;
+                    gp.vae_tiling_params.tile_size_h = params->vae_tile_size;
+                }
+                if (params->vae_tile_overlap > 0.0f && params->vae_tile_overlap <= 0.5f) {
+                    gp.vae_tiling_params.target_overlap = params->vae_tile_overlap;
+                }
+            }
+
+            imagegen_gen_params proxy{};
+            proxy.on_step             = params->on_step;
+            proxy.on_step_user_data   = params->on_step_user_data;
+            proxy.on_preview          = params->on_preview;
+            proxy.on_preview_user_data = params->on_preview_user_data;
+
+            tls_last_failure.clear();
+            g_preview_calls = 0;
+            g_step_calls    = 0;
+            sd_progress_mark_uploading(false);
+            struct VideoTlsGuard {
+                const imagegen_gen_params * prev_params;
+                imagegen_ctx *              prev_ctx;
+                imagegen_stage_t            prev_stage;
+                bool                        prev_sampling_seen;
+                int64_t                     prev_last_step_us;
+                bool                        completed = false;
+                VideoTlsGuard(const imagegen_gen_params * p, imagegen_ctx * c)
+                    : prev_params(tls_params),
+                      prev_ctx(g_active_ctx),
+                      prev_stage(tls_stage),
+                      prev_sampling_seen(tls_sampling_seen),
+                      prev_last_step_us(tls_last_step_us) {
+                    tls_stage         = IMAGEGEN_STAGE_ENCODING;
+                    tls_sampling_seen = false;
+                    tls_params        = p;
+                    tls_last_step_us  = now_us();
+                    g_active_ctx      = c;
+                }
+                ~VideoTlsGuard() {
+                    tls_params        = prev_params;
+                    g_active_ctx      = prev_ctx;
+                    tls_sampling_seen = prev_sampling_seen;
+                    tls_last_step_us  = prev_last_step_us;
+                    tls_stage         = completed ? IMAGEGEN_STAGE_DONE : prev_stage;
+                }
+            } guard(&proxy, ctx);
+
+            announce_stage(IMAGEGEN_STAGE_ENCODING);
+            sd_video_generation_result_t * raw_result = nullptr;
+            const bool generated = generate_video(ctx->sd, &gp, &raw_result);
+            std::unique_ptr<sd_video_generation_result_t, decltype(&free_sd_video_generation_result)>
+                result_guard(raw_result, &free_sd_video_generation_result);
+            announce_stage(IMAGEGEN_STAGE_DECODING);
+            guard.completed = true;
+            if (!generated || raw_result == nullptr || raw_result->frame_count <= 0) {
+                char detail[256];
+                char tail[200] = "";
+                if (!tls_last_failure.empty()) {
+                    std::snprintf(tail, sizeof(tail), ", %s", tls_last_failure.c_str());
+                }
+                std::snprintf(detail, sizeof(detail),
+                              "generate_video failed (steps seen=%d, previews=%d%s)",
+                              g_step_calls.load(), g_preview_calls.load(), tail);
+                tls_last_failure.assign(detail);
+                if (err != nullptr) { *err = tls_last_failure.c_str(); }
+                return false;
+            }
+
+            const int frame_count = raw_result->frame_count;
+            const int width       = static_cast<int>(raw_result->frames[0].width);
+            const int height      = static_cast<int>(raw_result->frames[0].height);
+            const size_t frame_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
+            if (width <= 0 || height <= 0 || frame_bytes == 0 ||
+                frame_bytes > (static_cast<size_t>(1) << 31)) {
+                if (err != nullptr) { *err = "generate_video returned invalid dimensions"; }
+                return false;
+            }
+            unsigned char * rgb = static_cast<unsigned char *>(malloc(frame_bytes * frame_count));
+            if (rgb == nullptr) {
+                if (err != nullptr) { *err = "out of memory for video frames"; }
+                return false;
+            }
+            for (int i = 0; i < frame_count; i++) {
+                const sd_image_t & frame = raw_result->frames[i];
+                unsigned char * dst = rgb + static_cast<size_t>(i) * frame_bytes;
+                if (frame.data == nullptr) {
+                    memset(dst, 0, frame_bytes);
+                    continue;
+                }
+                const int ch = frame.channel > 0 ? static_cast<int>(frame.channel) : 3;
+                if (ch == 3) {
+                    memcpy(dst, frame.data, frame_bytes);
+                } else if (ch == 1) {
+                    for (size_t p = 0; p < frame_bytes / 3; p++) {
+                        dst[p * 3] = dst[p * 3 + 1] = dst[p * 3 + 2] = frame.data[p];
+                    }
+                } else {
+                    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+                    for (size_t p = 0; p < pixels; p++) {
+                        dst[p * 3]     = frame.data[p * ch];
+                        dst[p * 3 + 1] = frame.data[p * ch + 1];
+                        dst[p * 3 + 2] = frame.data[p * ch + 2];
+                    }
+                }
+            }
+
+            out->width       = width;
+            out->height      = height;
+            out->frame_count = frame_count;
+            out->fps         = raw_result->fps > 0 ? raw_result->fps : gp.fps;
+            out->rgb         = rgb;
+            out->rgb_size    = frame_bytes * frame_count;
+            if (seed_out != nullptr) {
+                *seed_out = seed;
+            }
+            return true;
+        },
+        false,
+        [&](const char * msg) {
+            imagegen_trace("imagegen_generate_video exception: %s", msg);
             if (err != nullptr) {
                 *err = kErrException;
             }

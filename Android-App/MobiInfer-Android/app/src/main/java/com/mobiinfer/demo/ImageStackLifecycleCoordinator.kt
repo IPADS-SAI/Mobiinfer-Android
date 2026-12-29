@@ -78,6 +78,11 @@ internal class ImageStackLifecycleCoordinator(
     val isGenerating: Boolean
         get() = imageEngine?.isGenerating == true
 
+    /** Records an engine+checkpoint loaded outside [withPreparedImageEngine] (chat video mode). */
+    fun adoptLoadedEngine(engine: ImageEngine, @Suppress("UNUSED_PARAMETER") modelId: String) {
+        imageEngine = engine
+    }
+
     fun markDrawStarted() {
         lastImageStartAt = SystemClock.elapsedRealtime()
     }
@@ -96,11 +101,16 @@ internal class ImageStackLifecycleCoordinator(
         )
     }
 
-    /** Image checkpoint the tool uses: the selected one if image, else the default Q4 model. */
+    /** Image checkpoint the tool uses: the selected one if image, else the default Q4_0 model. */
     fun imageModelForTool(): ModelInfo {
-        val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
-        if (selected.isImage) return selected
-        return ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+        val ctx = activity.applicationContext
+        val selected = LlamaEngine.getSelectedModel(ctx)
+        if (selected.isImage && !selected.isVideoModel) return selected
+        val offered = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
+            .filter { it.isImage && !it.isVideoModel }
+        return offered.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+            ?: offered.firstOrNull()
+            ?: ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
             ?: ModelInfo.AVAILABLE_MODELS.first { it.isImage }
     }
 
@@ -252,7 +262,8 @@ internal class ImageStackLifecycleCoordinator(
             }
         }
 
-        val session = ImageModelSession.forModel(ctx, imageModel)
+        val baseSession = ImageModelSession.forModel(ctx, imageModel)
+        val session = baseSession.copy(backend = DebugProps.backendOverride(baseSession.backend))
         if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
         return try {
             val value = DualStackArbitrator.withImageLease(

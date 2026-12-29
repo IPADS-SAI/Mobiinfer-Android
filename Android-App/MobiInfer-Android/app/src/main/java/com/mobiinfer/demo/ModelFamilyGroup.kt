@@ -229,6 +229,7 @@ data class ModelFamilyGroup(
                 tiers.firstOrNull { it.id == selectedModelId }?.let { return it }
             }
             tiers.firstOrNull { states[it.id]?.state == ModelRowState.DOWNLOADING }?.let { return it }
+            tiers.firstOrNull { states[it.id]?.state == ModelRowState.MOVING }?.let { return it }
             tiers.firstOrNull { states[it.id]?.running == true }?.let { return it }
             tiers.firstOrNull {
                 val st = states[it.id]?.state
@@ -246,6 +247,7 @@ data class ModelFamilyGroup(
             ModelRowState.UPDATE_AVAILABLE -> "$baseLabel ↑"
             ModelRowState.DOWNLOADING -> "$baseLabel ↓"
             ModelRowState.PAUSED -> "$baseLabel ⏸"
+            ModelRowState.MOVING -> "$baseLabel …"
             ModelRowState.NOT_DOWNLOADED -> baseLabel
         }
 
