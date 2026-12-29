@@ -13018,11 +13018,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
                 llama_set_embeddings(ctx_omni->ctx_llama, true);
 #ifdef __ANDROID__
-                const auto verify_start = std::chrono::steady_clock::now();
+                const auto verify_timer_start = std::chrono::steady_clock::now();
 #endif
                 const int dec_rc = llama_decode(ctx_omni->ctx_llama, verify_batch);
 #ifdef __ANDROID__
-                verify_ms += elapsed_ms(verify_start);
+                verify_ms += elapsed_ms(verify_timer_start);
 #endif
                 llama_set_embeddings(ctx_omni->ctx_llama, false);
 
