@@ -14,6 +14,7 @@ import com.mobiinfer.demo.LocalServerChatClient
 import com.mobiinfer.demo.LocaleManager
 import com.mobiinfer.demo.R
 import com.mobiinfer.demo.runCatchingNonCancellation
+import com.mobiinfer.demo.trust.AskPeerAgentTool
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -96,6 +97,8 @@ class AgentToolsEngine(
     },
     private val linuxShellProvider: () -> LinuxShellTool? = { null },
     private val shellErrorLabel: (Int?) -> String = { code -> code?.let { "Exit code $it" } ?: "Timed out" },
+    private val peerAgentToolProvider: () -> AskPeerAgentTool? = { null },
+    private val trustedPeersProvider: () -> List<Pair<String, String>> = { emptyList() },
 ) {
 
     data class FollowUpTurnRequest(
@@ -125,7 +128,8 @@ class AgentToolsEngine(
 
     fun activeConfig(): AgentToolsConfig = AgentToolsPrefsStore.load(prefsProvider())
 
-    fun isAnyToolEnabled(): Boolean = activeConfig().hasAnyEnabledTool || linuxShellProvider() != null
+    fun isAnyToolEnabled(): Boolean =
+        activeConfig().hasAnyEnabledTool || linuxShellProvider() != null || peerAgentToolProvider() != null
 
     /**
      * Secret-free fingerprint of active agent tools + currently registered MCP
@@ -133,10 +137,17 @@ class AgentToolsEngine(
      */
     fun promptFingerprint(): String {
         val cfg = activeConfig()
-        val fingerprint = if (cfg.hasAnyEnabledTool) {
+        var fingerprint = if (cfg.hasAnyEnabledTool) {
             cfg.capabilityFingerprint(activeMcpTools(cfg).map { it.namespacedName })
         } else ""
-        return if (linuxShellProvider() != null) "$fingerprint;${LinuxShellTool.NAME}" else fingerprint
+        if (linuxShellProvider() != null) {
+            fingerprint = "$fingerprint;${LinuxShellTool.NAME}"
+        }
+        if (peerAgentToolProvider() != null) {
+            val peersTag = AgentToolsProtocol.peerPromptSummary(trustedPeersProvider())
+            fingerprint = "$fingerprint;${AskPeerAgentTool.TOOL_NAME}:$peersTag"
+        }
+        return fingerprint
     }
 
     /**
@@ -163,6 +174,7 @@ class AgentToolsEngine(
             webSearchEnabled = cfg.webSearchEnabled,
             mcpTools = activeMcpTools(cfg),
             linuxShellEnabled = linuxShellProvider() != null,
+            peerAgentEnabled = peerAgentToolProvider() != null,
         )
     }
 
@@ -171,6 +183,7 @@ class AgentToolsEngine(
         language: LocaleManager.AppLanguage,
     ): String {
         val cfg = activeConfig()
+        val peerActive = peerAgentToolProvider() != null
         return AgentToolsProtocol.composeSystemPrompt(
             basePrompt = baseSystemPrompt,
             language = language,
@@ -178,6 +191,8 @@ class AgentToolsEngine(
             webSearchEnabled = cfg.webSearchEnabled,
             mcpTools = activeMcpTools(cfg),
             linuxShellEnabled = linuxShellProvider() != null,
+            peerAgentEnabled = peerActive,
+            trustedPeers = if (peerActive) trustedPeersProvider() else emptyList(),
         )
     }
 
@@ -223,6 +238,7 @@ class AgentToolsEngine(
         config: AgentToolsConfig = activeConfig(),
         consentPrompter: ToolConsentPrompter? = null,
         linuxShell: LinuxShellTool? = linuxShellProvider(),
+        peerAgentTool: AskPeerAgentTool? = peerAgentToolProvider(),
     ): ToolOrchestrator {
         val handlers = LinkedHashMap<String, ToolHandler>()
         if (config.webFetchEnabled) {
@@ -241,11 +257,14 @@ class AgentToolsEngine(
                 val stored = enabledById[registered.serverId] ?: continue
                 if (registered.descriptor.risk == McpToolClassifier.ToolRisk.READ_ONLY || stored.allowWriteTools) {
                     val name = registered.descriptor.namespacedName
-                    if (name != LinuxShellTool.NAME) handlers[name] = sharedMcpHandler
+                    if (name != LinuxShellTool.NAME && name != AskPeerAgentTool.TOOL_NAME) {
+                        handlers[name] = sharedMcpHandler
+                    }
                 }
             }
         }
         if (linuxShell != null) handlers[LinuxShellTool.NAME] = linuxShell
+        if (peerAgentTool != null) handlers[AskPeerAgentTool.TOOL_NAME] = peerAgentTool
         return ToolOrchestrator(
             handlers = handlers,
             consentPrompter = consentPrompter?.let { linuxShell?.consent(it) ?: it },
@@ -299,7 +318,8 @@ class AgentToolsEngine(
         val cfg = activeConfig()
         // Bind both policy and handler to the same grant for all rounds of this turn.
         val linuxShell = linuxShellProvider()
-        if (!cfg.hasAnyEnabledTool && linuxShell == null) {
+        val peerAgentTool = peerAgentToolProvider()
+        if (!cfg.hasAnyEnabledTool && linuxShell == null && peerAgentTool == null) {
             return LoopOutcome.PassThrough
         }
 
@@ -312,7 +332,7 @@ class AgentToolsEngine(
 
         val pastedUrls = AgentToolsProtocol.extractUserPastedUrls(rawUserMessage)
         val pastedHosts = ToolOrchestrator.extractHostsFromUrls(pastedUrls)
-        val orchestrator = buildOrchestrator(cfg, consentPrompter, linuxShell)
+        val orchestrator = buildOrchestrator(cfg, consentPrompter, linuxShell, peerAgentTool)
         val turnState = orchestrator.newTurnState(allowedUserPastedHosts = pastedHosts)
 
         val traces = ArrayList<AgentToolsProtocol.AgentToolTraceEntry>()
@@ -442,6 +462,14 @@ class AgentToolsEngine(
                 toolName = LinuxShellTool.NAME,
                 argumentsJson = parsed.argumentsJson,
                 risk = McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE,
+            )
+        }
+        if (normalizedName.equals(AskPeerAgentTool.TOOL_NAME, ignoreCase = true)) {
+            return ToolCallRequest(
+                callId = parsed.callId,
+                toolName = AskPeerAgentTool.TOOL_NAME,
+                argumentsJson = parsed.argumentsJson,
+                risk = AskPeerAgentTool.DEFAULT_RISK,
             )
         }
         val registeredMcp = mcpClientManager.findTool(normalizedName)
