@@ -18,6 +18,7 @@ internal fun localModelInfo(
     quant: String,
     architecture: String? = null,
     supportsThinkingFromMetadata: Boolean = false,
+    acousticFileName: String? = null,
     mmprojFileName: String? = null,
     mmprojOptionalForInference: Boolean = false,
     draftFileName: String? = null,
@@ -37,6 +38,7 @@ internal fun localModelInfo(
             gguf = gguf,
             source = ModelSource(),
             projector = projector,
+            acoustic = acousticFileName?.let { PackageFile(it) },
             backends = RuntimeBackend.entries.toSet(),
         )
     } else {

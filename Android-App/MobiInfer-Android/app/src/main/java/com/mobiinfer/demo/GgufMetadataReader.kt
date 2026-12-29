@@ -10,10 +10,11 @@ import java.io.InputStream
  * Minimal GGUF header/metadata reader used to identify user-supplied local
  * models dropped into the active model storage directory.
  *
- * Only the few text metadata fields needed by the app are decoded:
+ * Only the metadata fields needed by the app are decoded, including:
  * - general.architecture
  * - general.name / general.basename
  * - general.file_type (llama_ftype fallback for quant label when filename omits it)
+ * - voxcpm.model_version (float32 acoustic model version)
  * - tokenizer.chat_template (used to detect `enable_thinking` support)
  *
  * All other metadata values (including large tokenizer vocab arrays) are
@@ -58,6 +59,7 @@ object GgufMetadataReader {
         val splitCount: Int? = null,
         val totalTensors: Long? = null,
         val alignment: Long = 32L,
+        val voxCpmModelVersion: Float? = null,
     )
 
     fun read(file: File): Metadata? {
@@ -95,6 +97,7 @@ object GgufMetadataReader {
         var splitCount: Int? = null
         var totalTensors: Long? = null
         var alignment = 32L
+        var voxCpmModelVersion: Float? = null
 
         for (i in 0 until kvCount) {
             checkCancelled()
@@ -130,6 +133,13 @@ object GgufMetadataReader {
                     val value = readWantedUint32(input, valueType)
                     if (value != null && value in 0L..Int.MAX_VALUE.toLong()) fileType = value.toInt()
                 }
+                "voxcpm.model_version" -> {
+                    if (valueType == TYPE_FLOAT32) {
+                        voxCpmModelVersion = Float.fromBits(readUInt32(input).toInt())
+                    } else {
+                        skipValue(input, valueType, checkCancelled)
+                    }
+                }
                 "tokenizer.chat_template" -> {
                     val value = readWantedString(input, valueType, 1024L * 1024)
                     supportsThinking = value?.contains("enable_thinking", ignoreCase = true) == true
@@ -149,6 +159,7 @@ object GgufMetadataReader {
             splitCount = splitCount,
             totalTensors = totalTensors,
             alignment = alignment,
+            voxCpmModelVersion = voxCpmModelVersion,
         )
     }
 
