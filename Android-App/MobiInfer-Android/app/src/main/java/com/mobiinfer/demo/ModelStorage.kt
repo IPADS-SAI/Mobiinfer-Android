@@ -417,11 +417,16 @@ object ModelStorage {
     internal fun supportsSharedOmniSidecars(model: ModelInfo) =
         !model.isLocal && model.family == miniCpmO55Family
 
-    private fun omniSidecarRoots(modelsRoot: File, ownDir: File? = null): List<File> =
-        (listOf(File(modelsRoot, OMNI_SHARED_TOKEN2WAV_ROOT), File(modelsRoot, OMNI_SHARED_PATH)) + ModelInfo.ALL_KNOWN_MODELS
+    private fun omniSidecarRoots(modelsRoot: File, ownDir: File? = null): List<File> {
+        val canonicalOwnDir = ownDir?.let { runCatching { it.canonicalFile }.getOrDefault(it) }
+        return (listOf(File(modelsRoot, OMNI_SHARED_TOKEN2WAV_ROOT), File(modelsRoot, OMNI_SHARED_PATH)) + ModelInfo.ALL_KNOWN_MODELS
             .filter(::supportsSharedOmniSidecars)
             .map { File(modelsRoot, it.effectiveDirName) }.distinct().sortedBy { it.name })
-            .filter { it != ownDir && resolveLocalScannedFile(modelsRoot, it.relativeTo(modelsRoot).path) != null }
+            .filter {
+                val resolved = resolveLocalScannedFile(modelsRoot, it.relativeTo(modelsRoot).path)
+                resolved != null && resolved != canonicalOwnDir
+            }
+    }
 
     private fun installedOmniModelsRoot(directory: File, model: ModelInfo): File? =
         directory.parentFile?.takeIf {
@@ -506,13 +511,14 @@ object ModelStorage {
         }
     }
 
-    private fun verifiedToken2WavDir(root: File, relative: String, digests: Map<String, String>): File? {
-        val candidate = resolveLocalScannedFile(root, relative) ?: return null
+    private fun verifiedToken2WavDir(fallback: File, relative: String, digests: Map<String, String>): File? {
+        val candidate = resolveLocalScannedFile(fallback, relative) ?: return null
+        val canonicalFallback = runCatching { fallback.canonicalFile }.getOrDefault(fallback)
         return candidate.takeIf {
             hasValidToken2WavDir(it) && it.walkTopDown().all { entry ->
-                val path = entry.relativeTo(root).invariantSeparatorsPath
-                resolveLocalScannedFile(root, path) != null &&
-                    (entry.isDirectory || digests[path]?.let { sha -> verifiedOmniFile(root, path, sha) {} != null } == true)
+                val path = entry.relativeTo(canonicalFallback).invariantSeparatorsPath
+                resolveLocalScannedFile(fallback, path) != null &&
+                    (entry.isDirectory || digests[path]?.let { sha -> verifiedOmniFile(fallback, path, sha) {} != null } == true)
             }
         }
     }
@@ -530,13 +536,15 @@ object ModelStorage {
     // Isolate the dense path if that scan could select an unsafe draft.
     internal fun needsIsolatedOmniDraftSearch(directory: File, model: ModelInfo): Boolean {
         if (!supportsSharedOmniSidecars(model)) return false
-        val denseParent = File(directory, model.ggufFileName).parentFile ?: return false
-        val canonicalDenseParent = runCatching { File(directory, model.ggufFileName).canonicalFile.parentFile }.getOrNull()
-        val roots = setOfNotNull(directory, denseParent, canonicalDenseParent)
+        val canonicalDir = runCatching { directory.canonicalFile }.getOrDefault(directory)
+        val dense = File(canonicalDir, model.ggufFileName)
+        val denseParent = dense.parentFile ?: return false
+        val canonicalDenseParent = runCatching { dense.canonicalFile.parentFile }.getOrNull()
+        val roots = setOfNotNull(canonicalDir, denseParent, canonicalDenseParent)
         return roots.any { root ->
             root.listFiles().orEmpty().any { file ->
                 file.name.startsWith("dspark", ignoreCase = true) && file.extension.equals("gguf", ignoreCase = true) &&
-                    (file.relativeToOrNull(directory)?.let { completeOmniFile(directory, it.path) } == null)
+                    (file.relativeToOrNull(canonicalDir)?.let { completeOmniFile(canonicalDir, it.path) } == null)
             }
         }
     }
@@ -555,16 +563,17 @@ object ModelStorage {
         hardLink: (File, File) -> Boolean = ::linkOmniSidecar,
     ): File? {
         if (!supportsSharedOmniSidecars(model)) return null
+        val canonicalDir = runCatching { directory.canonicalFile }.getOrDefault(directory)
         val projectorPath = checkNotNull(model.projectorFileName)
         val projector = checkNotNull(resolveOmniProjector(directory, model))
         val token2wav = checkNotNull(resolveOmniToken2WavDir(directory, model, digests))
         val draft = resolveOmniDraftPath(directory, model)
         val tokenPath = checkNotNull(model.token2wavDir)
-        val usesOwnDraft = draft == null || draft == File(directory, requireNotNull(model.draftFileName))
-        val externalAudio = audio?.takeUnless { it.startsWith(directory) }
-        val externalVision = vision?.takeUnless { it.startsWith(directory) }
-        if (externalAudio == null && externalVision == null && !isolateLlm && usesOwnDraft && tts == File(directory, "tts/${tts.name}") &&
-            projector == File(directory, projectorPath) && token2wav == File(directory, tokenPath)
+        val usesOwnDraft = draft == null || draft == File(canonicalDir, requireNotNull(model.draftFileName))
+        fun isOwn(file: File) = file.startsWith(canonicalDir) || file.startsWith(directory)
+        if ((audio == null || isOwn(audio)) && (vision == null || isOwn(vision)) && !isolateLlm && usesOwnDraft &&
+            (tts == File(canonicalDir, "tts/${tts.name}") || tts == File(directory, "tts/${tts.name}")) &&
+            projector == File(canonicalDir, projectorPath) && token2wav == File(canonicalDir, tokenPath)
         ) {
             val hasUnsafeToken2WavFiles = token2wav.walkTopDown().onEnter {
                 it == token2wav || resolveLocalScannedFile(token2wav, it.relativeTo(token2wav).path) != null
@@ -588,7 +597,7 @@ object ModelStorage {
         val view = File(cacheDir, "$OMNI_VIEW_PREFIX${java.util.UUID.randomUUID()}")
         check(view.mkdir()) { "Could not create Omni sidecar directory" }
         try {
-            fun link(file: File, path: String, own: Boolean = file.startsWith(directory)) {
+            fun link(file: File, path: String, own: Boolean = isOwn(file)) {
                 val target = File(view, path)
                 val linked = if (own) {
                     linkOmniSidecarViewEntry(file, target, hardLink)
@@ -603,8 +612,9 @@ object ModelStorage {
             }
             if (isolateLlm) link(File(directory, model.ggufFileName).canonicalFile, model.ggufFileName, own = true)
             link(tts, "tts/${tts.name}")
-            if (externalAudio != null) link(externalAudio, "audio/${externalAudio.name}")
-            if (externalVision != null) link(externalVision, "vision/${externalVision.name}")
+            // The caller redirects these paths into the view using the original directory spelling.
+            if (audio != null && !audio.startsWith(directory)) link(audio, "audio/${audio.name}")
+            if (vision != null && !vision.startsWith(directory)) link(vision, "vision/${vision.name}")
             link(projector, projectorPath)
             if (draft != null) link(draft, checkNotNull(model.draftFileName))
             token2wav.walkTopDown().onEnter {

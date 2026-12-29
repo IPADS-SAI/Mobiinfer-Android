@@ -458,6 +458,41 @@ class MiniCpmO55CatalogTest {
     }
 
     @Test
+    fun aliasedAndroidDataRootResolvesSharedToken2WavAndKeepsSelfContainedTierInPlace() {
+        val data = tempFolder.newFolder("data")
+        val user0 = File(tempFolder.root, "user0")
+        Files.createSymbolicLink(user0.toPath(), data.toPath())
+        val models = File(data, "com.mobiinfer.demo/files/models")
+        val aliasedModels = File(user0, "com.mobiinfer.demo/files/models")
+        val cache = tempFolder.newFolder("cache")
+        val model = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        val own = File(models, model.effectiveDirName)
+        val aliasedOwn = File(aliasedModels, model.effectiveDirName)
+        val shared = File(models, "shared/minicpm-o-5_5")
+        val tokenPath = requireNotNull(model.token2wavDir)
+        val tokenFiles = listOf(
+            "encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
+            "causal_hift.gguf", "prompt_cache-nt3.gguf",
+        ).map { "$tokenPath/$it" }
+        populateBaseMoeFiles(own, model)
+        val digests = tokenFiles.associateWith { path ->
+            ModelStorage.computeDigest(writeSidecar(shared, path, verified = false), "SHA-256")
+        }
+        assertEquals(
+            File(shared, tokenPath).canonicalFile,
+            ModelStorage.resolveOmniToken2WavDir(aliasedOwn, model, digests),
+        )
+
+        tokenFiles.forEach { writeSidecar(own, it, verified = false) }
+        writeSidecar(own, requireNotNull(model.draftFileName), verified = false)
+        val tts = writeSidecar(own, requireNotNull(model.ttsFileName), verified = false).canonicalFile
+        val audio = writeSidecar(own, requireNotNull(model.audioFileName), verified = false).canonicalFile
+        val vision = writeSidecar(own, requireNotNull(model.mmprojFileName), verified = false).canonicalFile
+        assertFalse(ModelStorage.needsIsolatedOmniDraftSearch(aliasedOwn, model))
+        assertNull(ModelStorage.prepareOmniSidecarView(cache, aliasedOwn, model, tts, audio = audio, vision = vision))
+    }
+
+    @Test
     fun cacheViewFallsBackToFileSymlinksWithoutDeletingWeights() {
         val models = tempFolder.newFolder("models")
         val cache = tempFolder.newFolder("cache")
