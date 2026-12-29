@@ -9963,6 +9963,67 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     return HTP_STATUS_OK;
 }
 
+// Small batched resampling dots have many short contiguous rows and one
+// filter per batch. Reuse the converted filter and read the rows directly.
+static void hvx_mm_batched_12tap(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    (void) th;
+    const struct htp_ops_context * octx = (const struct htp_ops_context *) data;
+    const struct htp_tensor * src = octx->src[0];
+    const struct htp_tensor * filter = octx->src[1];
+    const struct htp_tensor * dst = octx->dst;
+    const uint32_t rows = src->ne[1];
+    const uint32_t batches = src->ne[2];
+    const uint32_t first = (uint64_t) batches * ith / nth;
+    const uint32_t last = (uint64_t) batches * (ith + 1) / nth;
+    const uint32_t patch_bytes = 12 * sizeof(uint16_t);
+    // Unaligned HVX loads must fit entirely within this batch.
+    const uint32_t direct_rows = rows - (sizeof(HVX_Vector) - 1) / patch_bytes;
+    const HVX_Vector zero = Q6_V_vzero();
+
+    for (uint32_t batch = first; batch < last; ++batch) {
+        const uint8_t * row = (const uint8_t *) src->data + (size_t) batch * src->nb[2];
+        const uint8_t * weights = (const uint8_t *) filter->data + (size_t) batch * filter->nb[2];
+        float * out = (float *) ((uint8_t *) dst->data + (size_t) batch * dst->nb[2]);
+        HVX_Vector weights_f32 = zero;
+        memcpy(&weights_f32, weights, 12 * sizeof(float));
+        const HVX_Vector weights_f16 = hvx_vec_f32_to_f16(weights_f32, zero);
+
+        uint32_t j = 0;
+        for (; j + 1 < direct_rows; j += 2, row += 2 * patch_bytes) {
+            const HVX_Vector x0 = hvx_vmemu(row);
+            const HVX_Vector x1 = hvx_vmemu(row + patch_bytes);
+            flat_vec_dot_f16_f16_aa_2x1(12, out + j, &x0, &x1, &weights_f16);
+        }
+        for (; j + 1 < rows; j += 2, row += 2 * patch_bytes) {
+            HVX_Vector x0 = zero;
+            HVX_Vector x1 = zero;
+            memcpy(&x0, row, patch_bytes);
+            memcpy(&x1, row + patch_bytes, patch_bytes);
+            flat_vec_dot_f16_f16_aa_2x1(12, out + j, &x0, &x1, &weights_f16);
+        }
+        if (j < rows) {
+            HVX_Vector x = zero;
+            memcpy(&x, row, patch_bytes);
+            flat_vec_dot_f16_f16_aa_1x1(12, out + j, &x, &weights_f16);
+        }
+    }
+}
+
+static bool hvx_mm_supports_batched_12tap(const struct htp_ops_context * octx) {
+    const struct htp_tensor * src = octx->src[0];
+    const struct htp_tensor * filter = octx->src[1];
+    const struct htp_tensor * dst = octx->dst;
+    return octx->ctx->mdev.count <= 1 &&
+           ((src->data | filter->data | dst->data) >> 32) == 0 &&
+           src->type == HTP_TYPE_F16 && !htp_tensor_is_tiled(src) &&
+           filter->type == HTP_TYPE_F32 && dst->type == HTP_TYPE_F32 &&
+           src->ne[0] == 12 && src->ne[1] >= 32 && src->ne[2] > 1 && src->ne[3] == 1 &&
+           filter->ne[0] == 12 && filter->ne[1] == 1 && filter->ne[2] == src->ne[2] && filter->ne[3] == 1 &&
+           dst->ne[0] == src->ne[1] && dst->ne[1] == 1 && dst->ne[2] == src->ne[2] && dst->ne[3] == 1 &&
+           src->nb[0] == sizeof(uint16_t) && src->nb[1] == 12 * sizeof(uint16_t) &&
+           filter->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float);
+}
+
 static int op_matmul_impl(struct htp_ops_context * octx) {
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
 
@@ -9973,6 +10034,11 @@ static int op_matmul_impl(struct htp_ops_context * octx) {
 
     if (kparams->n_hmx) {
         return hmx_mm_op_matmul(octx, kparams);
+    }
+
+    if (kparams->kernel_type == HTP_MM_KERNEL_HVX_F16_F16_VTCM && hvx_mm_supports_batched_12tap(octx)) {
+        work_queue_run(octx->ctx->hvx_queue, hvx_mm_batched_12tap, octx, octx->n_hvx);
+        return HTP_STATUS_OK;
     }
 
     return hvx_mm_matmul(octx);
