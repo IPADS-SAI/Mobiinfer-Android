@@ -382,6 +382,38 @@ class MiniCpmO55CatalogTest {
     }
 
     @Test
+    fun cacheViewFallsBackToFileSymlinksWithoutDeletingWeights() {
+        val models = tempFolder.newFolder("models")
+        val cache = tempFolder.newFolder("cache")
+        val model = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        val root = File(models, model.effectiveDirName)
+        populateBaseMoeFiles(root, model)
+        val tts = writeSidecar(root, requireNotNull(model.ttsFileName), verified = false)
+        val paths = listOf(
+            "encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
+            "causal_hift.gguf", "prompt_cache-nt3.gguf", "README.md", "prompt_bundle_zh/prompt_meta.json",
+        )
+        paths.forEach { writeSidecar(root, "token2wav-gguf/$it", verified = false) }
+        val denyHardLinks: (File, File) -> Boolean = { _, _ -> false }
+        assertNull(ModelStorage.prepareOmniSidecarView(cache, root, model, tts, hardLink = denyHardLinks))
+
+        val originals = root.walkTopDown().filter(File::isFile).associateWith { it.readBytes().toList() }
+        val view = requireNotNull(
+            ModelStorage.prepareOmniSidecarView(cache, root, model, tts, isolateLlm = true, hardLink = denyHardLinks),
+        )
+        val linkedPaths = paths.map { "token2wav-gguf/$it" } +
+            listOf(model.ggufFileName, requireNotNull(model.projectorFileName), requireNotNull(model.ttsFileName))
+        for (path in linkedPaths) {
+            val alias = File(view, path)
+            assertTrue(Files.isSymbolicLink(alias.toPath()))
+            assertEquals(originals.getValue(File(root, path)), alias.readBytes().toList())
+        }
+        Files.createSymbolicLink(File(view, "unexpected-dir-link").toPath(), root.toPath())
+        assertTrue(ModelStorage.deleteDirectoryTreeSafe(view))
+        originals.forEach { (file, expected) -> assertEquals(expected, file.readBytes().toList()) }
+    }
+
+    @Test
     fun stagedSidecarRejectsStaleDonorDigest() {
         val root = tempFolder.newFolder()
         val source = File(root, "source").apply { writeText("good") }

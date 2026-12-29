@@ -511,9 +511,10 @@ object ModelStorage {
     }
 
     // JNI locates the projector next to TTS and Token2Wav next to the TTS directory.
-    // Give it a private directory of hard links when these components come from different roots.
+    // Give it a private view when these components come from different roots.
     internal fun prepareOmniSidecarView(
         cacheDir: File, directory: File, model: ModelInfo, tts: File, isolateLlm: Boolean = false,
+        hardLink: (File, File) -> Boolean = ::linkOmniSidecar,
     ): File? {
         if (!supportsSharedOmniSidecars(model)) return null
         val ttsRelative = tts.relativeToOrNull(directory)?.invariantSeparatorsPath
@@ -539,20 +540,18 @@ object ModelStorage {
         check(view.mkdir()) { "Could not create Omni sidecar directory" }
         try {
             fun link(file: File, path: String) {
-                check(linkOmniSidecar(file, File(view, path))) { "Could not prepare Omni sidecar: $path" }
+                check(linkOmniSidecarViewEntry(file, File(view, path), hardLink)) { "Could not prepare Omni sidecar: $path" }
             }
             if (isolateLlm) link(File(directory, model.ggufFileName).canonicalFile, model.ggufFileName)
             link(tts, "tts/${tts.name}")
             link(projector, projectorPath)
             if (draft != null) link(draft, checkNotNull(model.draftFileName))
-            val targetTokenDir = File(view, tokenPath)
             token2wav.walkTopDown().onEnter {
                 it == token2wav || resolveLocalScannedFile(token2wav, it.relativeTo(token2wav).path) != null
             }.forEach { file ->
                 val path = file.relativeTo(token2wav).invariantSeparatorsPath
                 if (completeOmniFile(token2wav, path) != null) link(file, "$tokenPath/$path")
             }
-            check(hasValidToken2WavDir(targetTokenDir))
             return view
         } catch (failure: Throwable) {
             deleteDirectoryTreeSafe(view)
@@ -625,6 +624,24 @@ object ModelStorage {
             return verified
         } finally {
             if (!verified && !target.delete()) throw IOException("Could not discard unverified Omni sidecar: ${target.name}")
+        }
+    }
+
+    private fun linkOmniSidecarViewEntry(source: File, target: File, hardLink: (File, File) -> Boolean): Boolean {
+        if (!isCompleteModelFile(source) || isSymbolicLink(source) || entryExists(target)) return false
+        if (hardLink(source, target)) return true
+        target.parentFile?.mkdirs()
+        return try {
+            if (Build.VERSION.SDK_INT == 0) {
+                java.nio.file.Files.createSymbolicLink(target.toPath(), source.absoluteFile.toPath())
+            } else {
+                Os.symlink(source.absolutePath, target.absolutePath)
+            }
+            true
+        } catch (_: IOException) {
+            false
+        } catch (_: ErrnoException) {
+            false
         }
     }
 
