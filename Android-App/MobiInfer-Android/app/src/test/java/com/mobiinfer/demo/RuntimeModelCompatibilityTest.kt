@@ -27,13 +27,15 @@ class RuntimeModelCompatibilityTest {
         vk: BackendCapability = gpu,
         gb: Long = 16,
         sdk: Int = 35,
+        socModel: String = "",
     ): RuntimeCapabilities {
         val device = DeviceCapabilityProfile(
-            cacheFingerprint = "active", sdkInt = sdk, abi = "arm64-v8a", socModel = "",
+            cacheFingerprint = "active", sdkInt = sdk, abi = "arm64-v8a", socModel = socModel,
             ramBytes = gb * 1_000_000_000L, shippedSkels = listOf(73, 75, 79, 81, 85),
         ).withBackends(mapOf(ProbeBackend.HEXAGON to hex, ProbeBackend.VULKAN to vk))
         val temporary = CapabilityProbePolicy.temporaryFallback(device, backend)
-        return RuntimeCapabilities(device, CapabilityProbePolicy.ALL, backend, temporary, temporary, setOf(79), false)
+        val retry = temporary && hex.reasonCode != "hexagon_policy_disabled"
+        return RuntimeCapabilities(device, CapabilityProbePolicy.ALL, backend, temporary, retry, setOf(79), false)
     }
 
     private fun verdict(model: ModelInfo, runtime: RuntimeCapabilities?, probed: Boolean = true) =
@@ -248,5 +250,73 @@ class RuntimeModelCompatibilityTest {
         assertEquals(R.string.model_activation_memory, verdict(image, runtime(gb = 6)).notice())
         assertEquals(R.string.model_activation_tiling, verdict(image, runtime(gb = 8)).notice())
         assertNull(verdict(text, runtime()).notice())
+    }
+
+    @Test fun nonQualcommAndMediaTekReportUnsupportedBackendWhileTransientArchFailureStaysPending() {
+        val standard = bundled.resolvedForBackend(RuntimeBackend.GPU_VULKAN)
+
+        val nonQualcomm = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.NOT_PRESENT,
+                reasonCode = "fastrpc_library_missing",
+                rawArch = 0,
+            ),
+            socModel = "Tensor G4",
+        )
+        assertFalse(nonQualcomm.temporaryFallback)
+        assertEquals(CapabilityBackend.VULKAN, verdict(standard, nonQualcomm).selectedBackend)
+        val nonQualcommNpu = verdict(limited, nonQualcomm)
+        assertEquals(CompatibilityStatus.UNAVAILABLE, nonQualcommNpu.status)
+        assertTrue(nonQualcommNpu.hardBlocked)
+        assertTrue(CompatibilityReasonCode.UNSUPPORTED_BACKEND in nonQualcommNpu.reasonCodes)
+
+        val mediaTek = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.NOT_PRESENT,
+                reasonCode = "hexagon_policy_disabled",
+                rawArch = 0,
+            ),
+            sdk = 30,
+            socModel = "MT6893",
+        )
+        assertFalse(mediaTek.temporaryFallback)
+        assertEquals(CapabilityBackend.VULKAN, verdict(standard, mediaTek).selectedBackend)
+        val mediaTekNpu = verdict(limited, mediaTek)
+        assertEquals(CompatibilityStatus.UNAVAILABLE, mediaTekNpu.status)
+        assertTrue(mediaTekNpu.hardBlocked)
+        assertTrue(CompatibilityReasonCode.UNSUPPORTED_BACKEND in mediaTekNpu.reasonCodes)
+
+        val transientFastRpc = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.FAILED,
+                reasonCode = "arch_probe_failed",
+                rawArch = 0,
+            ),
+            socModel = "SM8750",
+        )
+        assertTrue(transientFastRpc.temporaryFallback)
+        assertTrue(transientFastRpc.retryHtpOnRestart)
+        val transientNpu = verdict(limited, transientFastRpc)
+        assertEquals(CompatibilityStatus.PENDING, transientNpu.status)
+        assertFalse(transientNpu.hardBlocked)
+        assertTrue(CompatibilityReasonCode.BACKEND_TEMPORARILY_UNAVAILABLE in transientNpu.reasonCodes)
+
+        val runtimePolicyDisabled = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.UNKNOWN,
+                reasonCode = "hexagon_policy_disabled",
+                rawArch = 0,
+            ),
+            socModel = "SM8750",
+        )
+        assertTrue(runtimePolicyDisabled.temporaryFallback)
+        assertFalse(runtimePolicyDisabled.retryHtpOnRestart)
+        val policyDisabledNpu = verdict(limited, runtimePolicyDisabled)
+        assertEquals(CompatibilityStatus.UNAVAILABLE, policyDisabledNpu.status)
+        assertTrue(CompatibilityReasonCode.BACKEND_DISABLED in policyDisabledNpu.reasonCodes)
     }
 }

@@ -117,4 +117,21 @@ class CapabilityProbeCompatibilityTest {
         assertTrue(CompatibilityEvaluator.evaluate(old, htpOnly).hardBlocked)
         assertEquals(CapabilityVmemTier.NONE, old.effectiveVmemTier())
     }
+
+    @Test fun missingFastRpcAndMediaTekPolicyDisablementAreHardUnsupported() {
+        for (reason in listOf("fastrpc_library_missing", "hexagon_policy_disabled")) {
+            val device = snapshot(
+                BackendProbeSnapshot(
+                    status = BackendProbeStatus.NOT_PRESENT,
+                    reasonCode = reason,
+                    rawArch = 0,
+                ),
+            )
+            assertTrue(reason, CapabilityProbePolicy.unsupportedHtp(registry(device)))
+            val verdict = CompatibilityEvaluator.evaluate(device, htpOnly)
+            assertEquals(reason, CompatibilityStatus.UNAVAILABLE, verdict.status)
+            assertTrue(reason, verdict.hardBlocked)
+            assertEquals(gpu, CompatibilityEvaluator.evaluate(device, both).selectedBackend)
+        }
+    }
 }

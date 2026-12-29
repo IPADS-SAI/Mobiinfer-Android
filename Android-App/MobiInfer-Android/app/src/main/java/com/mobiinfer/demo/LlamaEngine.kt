@@ -169,11 +169,13 @@ class LlamaEngine private constructor(
         internal val deviceSocModel: String
             get() = ModelPrefsStore.currentSocModel()
 
-        internal fun isMediaTekDevice(): Boolean =
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                (Build.SOC_MANUFACTURER.equals("MediaTek", ignoreCase = true) ||
-                    (deviceSocModel.startsWith("MT", ignoreCase = true) &&
-                        deviceSocModel.getOrNull(2)?.isDigit() == true))
+        internal fun isMediaTekDevice(
+            socModel: String = deviceSocModel,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+            socManufacturer: String = if (sdkInt >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER.orEmpty() else "",
+        ): Boolean =
+            (sdkInt >= Build.VERSION_CODES.S && socManufacturer.equals("MediaTek", ignoreCase = true)) ||
+                CapabilityProbePolicy.isMediaTekSoc(socModel)
 
         fun getActiveBackend(): RuntimeBackend = _activeBackend.value
 
@@ -1170,7 +1172,11 @@ class LlamaEngine private constructor(
                     val allowed = DeviceCapabilityProbeNative.restrictBackends(
                         if (initDecision.allowHtp) CapabilityProbePolicy.ALL else CapabilityProbePolicy.VULKAN,
                     )
-                    capabilityProfile = CapabilityProbeCoordinator.ensureProfile(context, allowed)
+                    capabilityProfile = CapabilityProbeCoordinator.ensureProfile(
+                        context,
+                        allowed,
+                        hexagonUnsupportedByPolicy = mediaTek,
+                    )
                     for ((backend, result) in capabilityProfile.backends) {
                         Log.i(TAG, "Isolated probe $backend: ${result.status} ${result.reasonCode}")
                     }
