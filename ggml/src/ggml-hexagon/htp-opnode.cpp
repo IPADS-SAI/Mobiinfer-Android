@@ -73,6 +73,10 @@ std::string htp_opnode::name() const {
                                                   : "SWIGLU+MUL_MAT_ID";
     }
 
+    if (opcode == HTP_OP_ARGMAX && params[15] == HTP_ARGMAX_FLAG_ADD_LOGIT) {
+        return "ADD+ARGMAX+GET_ROWS";
+    }
+
     switch (opcode) {
         case HTP_OP_MDEV_GROUP:    return "MDEV_GROUP";
         case HTP_OP_CPY_FENCE:     return "CPY+FENCE";

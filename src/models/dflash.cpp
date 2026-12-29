@@ -606,6 +606,8 @@ static void build_dspark_markov_head(
             ggml_tensor * col_rows   = ggml_reshape_3d(ctx0, col, 1, n_head_vocab, n_blocks);
             ggml_tensor * best_logit = ggml_reshape_1d(ctx0,
                     ggml_get_rows(ctx0, col_rows, ggml_reshape_2d(ctx0, local_idx, 1, n_blocks)), n_blocks);
+            // Keep the winner reduction together before the global ID lookup for the next position.
+            ggml_build_forward_expand(g.gf, best_logit);
 
             ggml_tensor * gid_col   = ggml_reshape_2d(ctx0, global_id,  1, n_blocks);
             ggml_tensor * logit_col = ggml_reshape_2d(ctx0, best_logit, 1, n_blocks);

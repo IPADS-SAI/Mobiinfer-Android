@@ -1286,6 +1286,14 @@ endif()
 llama_test(test-gdn-ring-fp16snap)
 set_tests_properties(test-gdn-ring-fp16snap PROPERTIES TIMEOUT 60)
 
+add_executable(test-dspark-shortlist-winner test-dspark-shortlist-winner.cpp)
+target_include_directories(test-dspark-shortlist-winner PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+target_link_libraries(test-dspark-shortlist-winner PRIVATE ggml)
+llama_test(test-dspark-shortlist-winner)
+set_tests_properties(test-dspark-shortlist-winner PROPERTIES TIMEOUT 30)
+
 # Pure-host Hexagon contiguous Q8_0 copy solver & safe enqueue_cpy contract tests.
 add_executable(test-hexagon-cpy-q8
     test-hexagon-cpy-q8.cpp
