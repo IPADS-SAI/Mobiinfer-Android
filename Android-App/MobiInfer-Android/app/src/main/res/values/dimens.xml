@@ -10,4 +10,8 @@
     <dimen name="settings_state_slot_height">24dp</dimen>
     <dimen name="monitor_endpoint_max_width">128dp</dimen>
     <dimen name="monitor_metric_corner_radius">12dp</dimen>
+    <dimen name="model_card_corner_radius">16dp</dimen>
+    <dimen name="model_card_shadow_offset_y">3dp</dimen>
+    <dimen name="model_card_shadow_blur_radius">5dp</dimen>
+    <dimen name="model_card_shadow_padding">16dp</dimen>
 </resources>
