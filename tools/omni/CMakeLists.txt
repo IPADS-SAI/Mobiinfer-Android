@@ -184,7 +184,7 @@ if (LLAMA_BUILD_TESTS)
     add_test(NAME test-voxcpm2-input-bounds COMMAND test-voxcpm2-input-bounds)
     set_tests_properties(test-voxcpm2-input-bounds PROPERTIES LABELS "main;voxcpm2;mobi-l0;mobi-asan" TIMEOUT 30)
 
-    add_executable(test-omni-o55 test/test-omni-o55.cpp)
+    add_executable(test-omni-o55 test/test-omni-o55.cpp test/test-omni-o55-vpm.cpp)
     target_link_libraries(test-omni-o55 PRIVATE omni llama llama-common ggml Threads::Threads)
     target_compile_features(test-omni-o55 PRIVATE cxx_std_17)
     add_test(NAME test-omni-o55 COMMAND test-omni-o55)

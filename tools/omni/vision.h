@@ -25,7 +25,7 @@ struct vision_image_u8 {
 };
 
 // For images, buf.size() == nx*ny*3
-//     Memory layout: RGBRGBRGB...
+//     Interleaved RGB by default, or planar R/G/B after vision_image_preprocess.
 // For audio, only one channel is used, buf.size() == nx*ny
 //     nx will be n_frames and ny will be n_mel
 struct vision_image_f32 {
@@ -33,6 +33,7 @@ struct vision_image_f32 {
     int ny;
 
     std::vector<float> buf;
+    bool planar = false;
 };
 
 // forward declarations for deleters
@@ -51,7 +52,13 @@ struct vision_image_f32_deleter {
     void operator()(vision_image_f32 * val) { vision_image_f32_free(val); }
 };
 typedef std::unique_ptr<vision_image_f32, vision_image_f32_deleter> vision_image_f32_ptr;
+struct vision_overview_pool;
 struct vision_image_f32_batch {
+    vision_image_f32_batch() = default;
+    vision_image_f32_batch(vision_image_f32_batch &&) = default;
+    vision_image_f32_batch & operator=(vision_image_f32_batch &&) = default;
+    ~vision_image_f32_batch();
+
     std::vector<vision_image_f32_ptr> entries;
 
     // for llava-uhd style models, we need to know the grid size
@@ -60,17 +67,21 @@ struct vision_image_f32_batch {
     int grid_y = 0;
 
     vision_image_f32_batch clone() const {
-        vision_image_f32_batch new_batch{
-            /* entries  */ {},
-            /* grid_x   */ grid_x,
-            /* grid_y   */ grid_y,
-        };
+        vision_image_f32_batch new_batch;
+        new_batch.grid_x = grid_x;
+        new_batch.grid_y = grid_y;
         new_batch.entries.reserve(entries.size());
         for (const auto & entry : entries) {
             new_batch.entries.emplace_back(new vision_image_f32(*entry));
         }
         return new_batch;
     }
+
+private:
+    // Return the overview allocation to its context when a one-image batch
+    // goes out of scope, even when the caller creates a fresh batch per frame.
+    std::weak_ptr<vision_overview_pool> overview_pool;
+    friend bool vision_image_preprocess(vision_ctx *, const vision_image_u8 *, vision_image_f32_batch *);
 };
 
 struct vision_context_params {
@@ -108,7 +119,7 @@ void vision_image_grid_dims(const struct vision_ctx * ctx, const struct vision_i
 int  vision_get_scale_factor(const struct vision_ctx * ctx);
 int  vision_n_mmproj_embd(const struct vision_ctx * ctx);
 
-// vision preprocess
+// Replaces the batch contents, reusing its image buffers when possible.
 bool vision_image_preprocess(struct vision_ctx * ctx, const struct vision_image_u8 * img, struct vision_image_f32_batch * res_imgs );
 
 // vision forward

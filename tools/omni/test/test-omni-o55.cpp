@@ -1026,7 +1026,10 @@ static int test_audio_final_marker_retains_originating_generation() {
     return 0;
 }
 
+int test_omni_o55_vpm();
+
 int main() {
+    if (test_omni_o55_vpm() != 0) return 1;
     if (test_concurrent_backend_registration() != 0) return 1;
     if (test_audio_final_marker_retains_originating_generation() != 0) return 1;
     if (test_parallel_init_coordinator() != 0) return 1;
