@@ -680,11 +680,14 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             // check that the total number of elements is representable
             // A zero-sized tensor has zero elements, so it does not need an
             // overflow check and must not be used as a divisor here.
+            if (!ok) {
+                break;
+            }
             const bool ne_overflow =
                 (info.t.ne[1] != 0 && INT64_MAX/info.t.ne[1] <= info.t.ne[0]) ||
                 (info.t.ne[2] != 0 && INT64_MAX/info.t.ne[2] <= info.t.ne[0]*info.t.ne[1]) ||
                 (info.t.ne[3] != 0 && INT64_MAX/info.t.ne[3] <= info.t.ne[0]*info.t.ne[1]*info.t.ne[2]);
-            if (ok && ne_overflow) {
+            if (ne_overflow) {
 
                 GGML_LOG_ERROR("%s: total number of elements in tensor '%s' with shape "
                     "(%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") is >= %" PRIi64 "\n",
