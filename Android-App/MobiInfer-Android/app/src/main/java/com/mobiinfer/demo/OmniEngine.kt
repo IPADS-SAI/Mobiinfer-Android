@@ -160,6 +160,8 @@ class OmniEngine : AutoCloseable {
     @Volatile
     private var latestDecodeListener: AudioChunkListener? = null
 
+    private var sidecarView: File? = null
+
     val isInitialized: Boolean
         get() = nativeHandle != 0L
 
@@ -186,37 +188,53 @@ class OmniEngine : AutoCloseable {
         nThreads: Int = 4,
         cacheDir: File? = null,
         promptCache: String? = null,
+        catalogModel: ModelInfo? = null,
     ): Boolean {
         ensureNativeLibraryLoaded()
         requestStop()
         synchronized(lock) {
             return rwLock.write {
                 releaseLocked()
-                val handle = synchronized(promptCacheEnvironmentLock) {
-                    val previous = android.system.Os.getenv("OMNI_T2W_PROMPT_CACHE")
-                    try {
-                        if (promptCache != null) android.system.Os.setenv("OMNI_T2W_PROMPT_CACHE", promptCache, true)
-                        nativeInit(
-                            modelDir = modelDir,
-                            llmPath = llmPath,
-                            visionPath = visionPath,
-                            audioPath = audioPath,
-                            ttsPath = ttsPath,
-                            expertsDir = expertsDir,
-                            useTts = useTts,
-                            duplexMode = duplexMode,
-                            nCtx = nCtx,
-                            nThreads = nThreads,
-                            cacheDir = cacheDir?.absolutePath.orEmpty(),
-                        )
-                    } finally {
-                        if (promptCache != null) {
-                            if (previous == null) android.system.Os.unsetenv("OMNI_T2W_PROMPT_CACHE")
-                            else android.system.Os.setenv("OMNI_T2W_PROMPT_CACHE", previous, true)
+                val directory = File(modelDir)
+                val model = catalogModel?.takeIf(ModelStorage::supportsSharedOmniSidecars)
+                val resolvedTts = model?.takeIf { useTts }?.let {
+                    ModelStorage.resolveEffectiveOmniTtsPath(directory, it)
+                } ?: ttsPath
+                if (useTts && model != null && cacheDir != null) {
+                    sidecarView = ModelStorage.prepareOmniSidecarView(cacheDir, directory, model, File(resolvedTts))
+                }
+                val nativeTts = sidecarView?.let { File(it, "tts/${File(resolvedTts).name}").absolutePath } ?: resolvedTts
+                val handle = try {
+                    synchronized(promptCacheEnvironmentLock) {
+                        val previous = android.system.Os.getenv("OMNI_T2W_PROMPT_CACHE")
+                        try {
+                            if (promptCache != null) android.system.Os.setenv("OMNI_T2W_PROMPT_CACHE", promptCache, true)
+                            nativeInit(
+                                modelDir = modelDir,
+                                llmPath = llmPath,
+                                visionPath = visionPath,
+                                audioPath = audioPath,
+                                ttsPath = nativeTts,
+                                expertsDir = expertsDir,
+                                useTts = useTts,
+                                duplexMode = duplexMode,
+                                nCtx = nCtx,
+                                nThreads = nThreads,
+                                cacheDir = cacheDir?.absolutePath.orEmpty(),
+                            )
+                        } finally {
+                            if (promptCache != null) {
+                                if (previous == null) android.system.Os.unsetenv("OMNI_T2W_PROMPT_CACHE")
+                                else android.system.Os.setenv("OMNI_T2W_PROMPT_CACHE", previous, true)
+                            }
                         }
                     }
+                } catch (failure: Throwable) {
+                    releaseLocked()
+                    throw failure
                 }
                 if (handle == 0L) {
+                    releaseLocked()
                     Log.e(TAG, "OmniEngine nativeInit failed for llm=$llmPath")
                     false
                 } else {
@@ -254,6 +272,7 @@ class OmniEngine : AutoCloseable {
             nCtx = nCtx,
             nThreads = nThreads,
             cacheDir = cacheDir,
+            catalogModel = model,
         )
     }
 
@@ -405,9 +424,14 @@ class OmniEngine : AutoCloseable {
             nativeHandle = 0L
             previous
         }
-        if (handle != 0L) {
-            latestDecodeListener = null
-            nativeFree(handle)
+        try {
+            if (handle != 0L) {
+                latestDecodeListener = null
+                nativeFree(handle)
+            }
+        } finally {
+            sidecarView?.let(ModelStorage::deleteDirectoryTreeSafe)
+            sidecarView = null
         }
     }
 

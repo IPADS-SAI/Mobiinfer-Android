@@ -43,6 +43,19 @@ class RuntimeModelCompatibilityTest {
     private fun verdict(model: ModelInfo, runtime: RuntimeCapabilities?, probed: Boolean = true) =
         RuntimeModelCompatibility.evaluate(model, runtime, probed, 35, "arm64-v8a", quarantine)
 
+    @Test fun crownDownloadsAllowSixteenGbAndWarnOnLowRam() {
+        for (id in listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-iq4-nl")) {
+            val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
+            val supported = verdict(model, runtime(gb = 16))
+            assertFalse(supported.hardBlocked)
+            assertFalse(CompatibilityReasonCode.RAM_TIER_BELOW_RECOMMENDED in supported.reasonCodes)
+            val lowRam = verdict(model, runtime(gb = 8))
+            assertFalse(lowRam.hardBlocked)
+            assertTrue(lowRam.overrideAllowed)
+            assertTrue(CompatibilityReasonCode.RAM_TIER_BELOW_RECOMMENDED in lowRam.reasonCodes)
+        }
+    }
+
     @Test fun standardWeightsRemainUsableWithPendingAndFailedHtp() {
         val standard = bundled.resolvedForBackend(RuntimeBackend.GPU_VULKAN)
         assertNotEquals(bundled.effectiveDirName, standard.effectiveDirName)

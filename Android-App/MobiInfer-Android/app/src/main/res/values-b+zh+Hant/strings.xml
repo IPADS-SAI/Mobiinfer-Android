@@ -1193,4 +1193,6 @@
     <string name="welcome_duplex_video_subtitle">即時全雙工 · 邊看邊聊 · 隨時開口打斷 · 邊說邊辦事</string>
     <string name="welcome_duplex_voice_cta">即時語音通話</string>
     <string name="sheet_close">關閉</string>
+    <string name="model_desc_minicpm_o55_hq3">Crown HQ3 採用 NPU IQ3_NL_G16 量化，支援全雙工語音和視訊。</string>
+    <string name="model_desc_minicpm_o55_hq4">Crown HQ4 採用更高精度的 NPU IQ4_NL 量化，支援全雙工語音和視訊。</string>
 </resources>

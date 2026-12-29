@@ -1195,4 +1195,6 @@
     <string name="welcome_duplex_video_subtitle">Live Full-Duplex · See &amp; Chat · Instant Barge-In · Speak While Working</string>
     <string name="welcome_duplex_voice_cta">Live Voice Call</string>
     <string name="sheet_close">Close</string>
+    <string name="model_desc_minicpm_o55_hq3">Crown HQ3 full-duplex voice and video with IQ3_NL_G16 on the NPU.</string>
+    <string name="model_desc_minicpm_o55_hq4">Crown HQ4 full-duplex voice and video with higher-precision IQ4_NL on the NPU.</string>
 </resources>

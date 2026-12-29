@@ -1129,4 +1129,6 @@
     <string name="welcome_duplex_video_subtitle">Echtzeit-Vollduplex · Sehen &amp; Sprechen · Sofort unterbrechen</string>
     <string name="welcome_duplex_voice_cta">Live-Sprachanruf</string>
     <string name="sheet_close">Schließen</string>
+    <string name="model_desc_minicpm_o55_hq3">Crown HQ3 für Vollduplex-Anrufe mit Audio und Video, mit IQ3_NL_G16 auf der NPU.</string>
+    <string name="model_desc_minicpm_o55_hq4">Crown HQ4 für Vollduplex-Anrufe mit Audio und Video, mit höherer IQ4_NL-Präzision auf der NPU.</string>
 </resources>

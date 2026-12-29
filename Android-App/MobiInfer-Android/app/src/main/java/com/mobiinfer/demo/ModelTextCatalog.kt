@@ -30,6 +30,8 @@ enum class ModelDescriptionKey(val resName: String) {
     MINICPM5_Q3K("model_desc_minicpm5_q3k"),
     MINICPM5_Q40("model_desc_minicpm5_q40"),
     MINICPM5_Q4KM_STD("model_desc_minicpm5_q4km_std"),
+    MINICPM_O55_HQ3("model_desc_minicpm_o55_hq3"),
+    MINICPM_O55_HQ4("model_desc_minicpm_o55_hq4"),
     V47_NPU("model_desc_v47_npu"),
     SAGE_A1_5("model_desc_sage_a1_5"),
     QWEN3_30B("model_desc_qwen3_30b"),
@@ -106,6 +108,8 @@ object ModelTextCatalog {
         ModelDescriptionKey.MINICPM5_Q3K -> R.string.model_desc_minicpm5_q3k
         ModelDescriptionKey.MINICPM5_Q40 -> R.string.model_desc_minicpm5_q40
         ModelDescriptionKey.MINICPM5_Q4KM_STD -> R.string.model_desc_minicpm5_q4km_std
+        ModelDescriptionKey.MINICPM_O55_HQ3 -> R.string.model_desc_minicpm_o55_hq3
+        ModelDescriptionKey.MINICPM_O55_HQ4 -> R.string.model_desc_minicpm_o55_hq4
         ModelDescriptionKey.V47_NPU -> R.string.model_desc_v47_npu
         ModelDescriptionKey.SAGE_A1_5 -> R.string.model_desc_sage_a1_5
         ModelDescriptionKey.QWEN3_30B -> R.string.model_desc_qwen3_30b

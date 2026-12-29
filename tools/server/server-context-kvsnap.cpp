@@ -96,28 +96,36 @@ uint64_t kv_snap_estimate_total_save_min_bytes(
 } // namespace
 
 int32_t server_kv_snapshot_stable_prefix(const llama_vocab * vocab, const server_tokens & input) {
-    if (!vocab || input.has_media() || input.size() <= k_kv_snapshot_stable_min_tokens) {
+    if (!vocab || vocab->get_type() == LLAMA_VOCAB_TYPE_NONE ||
+        input.has_media() || input.size() <= k_kv_snapshot_stable_min_tokens) {
         return 0;
     }
+    // Check for literal ChatML markers before tokenizing them. A non-ChatML
+    // vocabulary may lack the byte tokens needed to tokenize these strings.
+    const auto start = vocab->text_to_token("<|im_start|>");
+    const auto end = vocab->text_to_token("<|im_end|>");
+    const auto & tokens = input.get_tokens_no_media();
+    const auto begin = tokens.begin() + (tokens.front() == llama_vocab_bos(vocab) ? 1 : 0);
+    if (start == LLAMA_TOKEN_NULL || end == LLAMA_TOKEN_NULL || *begin != start) {
+        return 0;
+    }
+
     // ChatML text prompts (including MiniCPM-o 5.5) render tools in the system
     // turn. Identify its end directly in the prompt token stream so the latest
     // user boundary remains available for in-memory checkpoints.
-    const auto start = common_tokenize(vocab, "<|im_start|>", false, true);
     const auto system = common_tokenize(vocab, "<|im_start|>system\n", false, true);
     const auto user = common_tokenize(vocab, "<|im_start|>user\n", false, true);
     const auto turn_end = common_tokenize(vocab, "<|im_end|>\n", false, true);
-    if (start.size() != 1 || system.size() <= 1 || user.size() <= 1 ||
-        system.front() != start.front() || user.front() != start.front()) {
+    if (system.size() <= 1 || user.size() <= 1 ||
+        system.front() != start || user.front() != start) {
         return 0;
     }
-    const auto & tokens = input.get_tokens_no_media();
-    const auto begin = tokens.begin() + (tokens.front() == llama_vocab_bos(vocab) ? 1 : 0);
     if ((size_t) (tokens.end() - begin) < system.size() ||
         !std::equal(system.begin(), system.end(), begin)) {
         return 0;
     }
     const auto content_begin = begin + system.size();
-    const auto boundary = std::find(content_begin, tokens.end(), start.front());
+    const auto boundary = std::find(content_begin, tokens.end(), start);
     if ((size_t) (boundary - tokens.begin()) < k_kv_snapshot_stable_min_tokens ||
         turn_end.empty() || (size_t) (boundary - content_begin) < turn_end.size() ||
         !std::equal(turn_end.begin(), turn_end.end(), boundary - turn_end.size()) ||
