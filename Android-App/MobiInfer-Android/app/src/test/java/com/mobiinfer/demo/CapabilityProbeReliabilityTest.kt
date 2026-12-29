@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.content.ContextWrapper
+import android.content.SharedPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -255,6 +256,241 @@ class CapabilityProbeReliabilityTest {
         runBlocking {
             CapabilityProbeCoordinator { _, _, _ -> throw CancellationException("stopped") }
                 .ensure(context, staticProfile = tier0)
+        }
+    }
+
+    @Test
+    fun defaultProbeTimeoutIsEightSecondsAndOverrideable() {
+        assertEquals(8_000L, CapabilityProbeCoordinator.DEFAULT_TIMEOUT_MS)
+        assertEquals(8_000L, CapabilityProbeCoordinator().timeoutMs)
+        assertEquals(250L, CapabilityProbeCoordinator(timeoutMs = 250L).timeoutMs)
+    }
+
+    @Test
+    fun nonQualcommMissingFastRpcLibraryIsPermanentAndCached() = runBlocking {
+        val pixelTier0 = tier0.copy(cacheFingerprint = "pixel-g4", socModel = "Tensor G4")
+        val missingFastRpc = BackendCapability(
+            status = CapabilityStatus.NOT_PRESENT,
+            reasonCode = "fastrpc_library_missing",
+            rawArch = 0,
+        )
+        val calls = mutableListOf<String>()
+        val coordinator = CapabilityProbeCoordinator { _, name, raw ->
+            calls += name
+            val parsed = checkNotNull(DeviceCapabilityProfile.fromJson(raw))
+            if (name == "HEXAGON") {
+                parsed.withBackends(mapOf(ProbeBackend.HEXAGON to missingFastRpc)).toJson()
+            } else {
+                ready(raw, name)
+            }
+        }
+
+        val profile = coordinator.ensure(context, staticProfile = pixelTier0)
+
+        assertEquals(listOf("HEXAGON", "VULKAN"), calls)
+        assertEquals(CapabilityStatus.NOT_PRESENT, profile.backends[ProbeBackend.HEXAGON]?.status)
+        assertEquals("fastrpc_library_missing", profile.backends[ProbeBackend.HEXAGON]?.reasonCode)
+        assertTrue(CapabilityProbePolicy.unsupportedHtp(profile))
+        assertFalse(CapabilityProbePolicy.temporaryFallback(profile, RuntimeBackend.GPU_VULKAN))
+        assertEquals(
+            RuntimeBackend.GPU_VULKAN,
+            CapabilityProbePolicy.orphanCleanupBackend(
+                probed = true,
+                temporaryFallback = CapabilityProbePolicy.temporaryFallback(profile, RuntimeBackend.GPU_VULKAN),
+                active = RuntimeBackend.GPU_VULKAN,
+            ),
+        )
+        val prefs = FakeSharedPreferences()
+        assertTrue(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                prefs,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = pixelTier0.socModel,
+                temporaryFallback = CapabilityProbePolicy.temporaryFallback(profile, RuntimeBackend.GPU_VULKAN),
+            ),
+        )
+        ModelPrefsStore.applyDefaultModelIfNeeded(
+            prefs,
+            RuntimeBackend.GPU_VULKAN,
+            temporaryFallback = CapabilityProbePolicy.temporaryFallback(profile, RuntimeBackend.GPU_VULKAN),
+        ) { false }
+        assertEquals(
+            ModelInfo.defaultModelFor(RuntimeBackend.GPU_VULKAN).id,
+            prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null),
+        )
+        assertTrue(CapabilityProbeCoordinator.isCompleteCache(profile))
+        assertTrue(File(context.noBackupFilesDir, "capability/tier1.json").isFile)
+
+        // Second process launch reuses tier1.json without spawning :probe_htp or :probe_vk.
+        val cached = CapabilityProbeCoordinator { _, _, _ -> error("unexpected cold probe") }
+            .ensure(context, staticProfile = pixelTier0)
+        assertEquals(profile, cached)
+        assertEquals(CapabilityProbePolicy.VULKAN, CapabilityProbePolicy.readyMask(cached))
+    }
+
+    @Test
+    fun mediaTekPolicyDisabledHtpIsPermanentAndCachedIncludingPreApi31() = runBlocking {
+        assertTrue(LlamaEngine.isMediaTekDevice(socModel = "MT6893", sdkInt = 30, socManufacturer = ""))
+        assertTrue(LlamaEngine.isMediaTekDevice(socModel = "mt6991", sdkInt = 29, socManufacturer = ""))
+        assertTrue(LlamaEngine.isMediaTekDevice(socModel = "Dimensity 9400", sdkInt = 35, socManufacturer = "MediaTek"))
+        assertFalse(LlamaEngine.isMediaTekDevice(socModel = "SM8250", sdkInt = 30, socManufacturer = ""))
+        assertFalse(LlamaEngine.isMediaTekDevice(socModel = "MTK", sdkInt = 30, socManufacturer = ""))
+
+        val cases = listOf(
+            Triple(tier0.copy(cacheFingerprint = "mtk-api30", sdkInt = 30, socModel = "MT6893"), false, "MT6893"),
+            Triple(tier0.copy(cacheFingerprint = "mtk-mfr", sdkInt = 35, socModel = "Dimensity 9400"), true, "Dimensity 9400"),
+        )
+        for ((mtkTier0, policyFlag, soc) in cases) {
+            File(context.noBackupFilesDir, "capability/tier1.json").delete()
+            val calls = mutableListOf<String>()
+            val coordinator = CapabilityProbeCoordinator { _, name, raw ->
+                calls += name
+                ready(raw, name)
+            }
+
+            val profile = coordinator.ensure(
+                context,
+                staticProfile = mtkTier0,
+                allowed = CapabilityProbePolicy.VULKAN,
+                hexagonUnsupportedByPolicy = policyFlag,
+            )
+
+            assertEquals(listOf("VULKAN"), calls)
+            assertEquals(CapabilityStatus.NOT_PRESENT, profile.backends[ProbeBackend.HEXAGON]?.status)
+            assertEquals("hexagon_policy_disabled", profile.backends[ProbeBackend.HEXAGON]?.reasonCode)
+            assertTrue(CapabilityProbePolicy.unsupportedHtp(profile))
+            assertFalse(CapabilityProbePolicy.temporaryFallback(profile, RuntimeBackend.GPU_VULKAN))
+            assertTrue(CapabilityProbeCoordinator.isCompleteCache(profile))
+            assertTrue(File(context.noBackupFilesDir, "capability/tier1.json").isFile)
+            assertTrue(
+                ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                    FakeSharedPreferences(),
+                    backendProbed = true,
+                    activeBackend = RuntimeBackend.GPU_VULKAN,
+                    socModel = soc,
+                    temporaryFallback = CapabilityProbePolicy.temporaryFallback(profile, RuntimeBackend.GPU_VULKAN),
+                ),
+            )
+
+            // Subsequent launch on MediaTek hits tier1.json with zero probe process spawns.
+            val cached = CapabilityProbeCoordinator { _, _, _ -> error("unexpected cold probe on MediaTek") }
+                .ensure(
+                    context,
+                    staticProfile = mtkTier0,
+                    allowed = CapabilityProbePolicy.VULKAN,
+                    hexagonUnsupportedByPolicy = policyFlag,
+                )
+            assertEquals(profile, cached)
+            assertEquals(CapabilityProbePolicy.VULKAN, CapabilityProbePolicy.readyMask(cached))
+        }
+    }
+
+    @Test
+    fun transientArchProbeFailedRemainsTemporaryAndUncached() = runBlocking {
+        val transientFailure = BackendCapability(
+            status = CapabilityStatus.FAILED,
+            reasonCode = "arch_probe_failed",
+            rawArch = 0,
+        )
+        var htpCalls = 0
+        val coordinator = CapabilityProbeCoordinator { _, name, raw ->
+            val parsed = checkNotNull(DeviceCapabilityProfile.fromJson(raw))
+            if (name == "HEXAGON" && htpCalls++ == 0) {
+                parsed.withBackends(mapOf(ProbeBackend.HEXAGON to transientFailure)).toJson()
+            } else {
+                ready(raw, name)
+            }
+        }
+
+        val degraded = coordinator.ensure(context, staticProfile = tier0)
+
+        assertEquals(CapabilityStatus.FAILED, degraded.backends[ProbeBackend.HEXAGON]?.status)
+        assertEquals("arch_probe_failed", degraded.backends[ProbeBackend.HEXAGON]?.reasonCode)
+        assertFalse(CapabilityProbePolicy.unsupportedHtp(degraded))
+        assertTrue(CapabilityProbePolicy.temporaryFallback(degraded, RuntimeBackend.GPU_VULKAN))
+        assertFalse(CapabilityProbeCoordinator.isCompleteCache(degraded))
+        assertFalse(File(context.noBackupFilesDir, "capability/tier1.json").exists())
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                FakeSharedPreferences(),
+                backendProbed = true,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = tier0.socModel,
+                temporaryFallback = CapabilityProbePolicy.temporaryFallback(degraded, RuntimeBackend.GPU_VULKAN),
+            ),
+        )
+
+        // Next launch retries HTP and recovers cleanly.
+        val recovered = coordinator.ensure(context, staticProfile = tier0)
+        assertEquals(2, htpCalls)
+        assertEquals(CapabilityProbePolicy.ALL, CapabilityProbePolicy.readyMask(recovered))
+        assertTrue(CapabilityProbeCoordinator.isCompleteCache(recovered))
+        assertTrue(File(context.noBackupFilesDir, "capability/tier1.json").isFile)
+    }
+
+    private class FakeSharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? =
+            if (key != null && data.containsKey(key)) data[key] as? String else defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            if (key != null && data.containsKey(key)) data[key] as? MutableSet<String> else defValues
+        override fun getInt(key: String?, defValue: Int): Int =
+            if (key != null && data.containsKey(key)) (data[key] as? Int) ?: defValue else defValue
+        override fun getLong(key: String?, defValue: Long): Long =
+            if (key != null && data.containsKey(key)) (data[key] as? Long) ?: defValue else defValue
+        override fun getFloat(key: String?, defValue: Float): Float =
+            if (key != null && data.containsKey(key)) (data[key] as? Float) ?: defValue else defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            if (key != null && data.containsKey(key)) (data[key] as? Boolean) ?: defValue else defValue
+        override fun contains(key: String?): Boolean = key != null && data.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = EditorImpl()
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+
+        private inner class EditorImpl : SharedPreferences.Editor {
+            private val updates = LinkedHashMap<String, Any?>()
+            private val removals = LinkedHashSet<String>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    if (value == null) removals += key else updates[key] = value
+                }
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    if (values == null) removals += key else updates[key] = LinkedHashSet(values)
+                }
+            }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) removals += key
+            }
+            override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) data.clear()
+                removals.forEach { data.remove(it) }
+                data.putAll(updates)
+            }
         }
     }
 }

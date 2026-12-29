@@ -168,8 +168,14 @@ json probe_hexagon(const json & tier0) {
     json result = { {"status", "UNKNOWN"}, {"reason_code", "probe_unavailable"},
                     {"smoke_ops", json::array()}, {"failed_ops", json::array()} };
     int raw_arch = 0;
-    (void) mobiinfer::probe_fastrpc_nsp_domains(raw_arch);
+    bool fastrpc_library_loaded = false;
+    (void) mobiinfer::probe_fastrpc_nsp_domains(raw_arch, &fastrpc_library_loaded);
     result["raw_arch"] = raw_arch;
+    if (!fastrpc_library_loaded) {
+        result["status"] = "NOT_PRESENT";
+        result["reason_code"] = "fastrpc_library_missing";
+        return result;
+    }
     if (raw_arch < 73) {
         result["status"] = raw_arch > 0 ? "UNSUPPORTED" : "FAILED";
         result["reason_code"] = raw_arch > 0 ? "raw_arch_below_supported_floor" : "arch_probe_failed";
@@ -305,7 +311,9 @@ json probe(const std::string & tier0_raw, const std::string & backend_name, cons
     const std::string hex_status = hex.value("status", "UNKNOWN");
     const std::string vk_status = vk.value("status", "UNKNOWN");
     result["status"] = (hex_status == "READY" || vk_status == "READY") ? "READY" :
-                        (hex_status == "PENDING" || vk_status == "PENDING") ? "PENDING" : "FAILED";
+                        (hex_status == "PENDING" || vk_status == "PENDING") ? "PENDING" :
+                        (hex_status == "NOT_PRESENT" || vk_status == "NOT_PRESENT") ? "NOT_PRESENT" :
+                        (hex_status == "UNSUPPORTED" || vk_status == "UNSUPPORTED") ? "UNSUPPORTED" : "FAILED";
     result["probe_duration_ms"] = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             Clock::now() - started).count());
     return result;

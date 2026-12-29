@@ -45,12 +45,33 @@ internal object CapabilityProbePolicy {
     fun readyMask(profile: DeviceCapabilityProfile?): Int =
         (if (allowHtp(profile)) HTP else 0) or (if (disableVulkan(profile)) 0 else VULKAN)
 
-    // A missing driver, failed handshake, interrupted probe or user override
-    // is not proof of permanently incompatible hardware.
+    fun isMediaTekSoc(socModel: String): Boolean {
+        val normalized = socModel.trim()
+        return normalized.startsWith("MT", ignoreCase = true) && normalized.getOrNull(2)?.isDigit() == true
+    }
+
+    // Permanent non-HTP evidence: legacy Snapdragon below the v73 floor,
+    // non-Qualcomm devices missing libcdsprpc.so, or MediaTek hardware-policy
+    // disablement. Transient FastRPC failures, interrupted probes, or runtime
+    // force-backend overrides remain temporary fallbacks so HTP can recover.
     fun unsupportedHtp(profile: DeviceCapabilityProfile?): Boolean {
         val result = profile?.backends?.get(ProbeBackend.HEXAGON) ?: return false
-        return result.status == CapabilityStatus.UNSUPPORTED &&
-            result.reasonCode == "raw_arch_below_supported_floor" && result.rawArch in 1..72
+        return when (result.reasonCode) {
+            "raw_arch_below_supported_floor" ->
+                result.status == CapabilityStatus.UNSUPPORTED &&
+                    result.rawArch in 1 until VmemTier.MIN_SUPPORTED_HEXAGON_ARCH
+            "fastrpc_library_missing" ->
+                (result.status == CapabilityStatus.NOT_PRESENT ||
+                    result.status == CapabilityStatus.UNSUPPORTED) &&
+                    result.rawArch == 0
+            "hexagon_policy_disabled" ->
+                result.rawArch == 0 && (
+                    result.status == CapabilityStatus.NOT_PRESENT ||
+                        result.status == CapabilityStatus.UNSUPPORTED ||
+                        (result.status == CapabilityStatus.UNKNOWN && isMediaTekSoc(profile.socModel))
+                    )
+            else -> false
+        }
     }
 
     fun orphanCleanupBackend(
