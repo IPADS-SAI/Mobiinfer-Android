@@ -1507,7 +1507,7 @@ class ChatAdapter(
                     // model's turn needs never appeared after the picture.
                     // Completed replies own their file action. Rebind an identical
                     // looking row from a different load, even if ids are reused.
-                    (oldItem === newItem || !oldItem.replyComplete && !newItem.replyComplete) &&
+                    (sameRowInstance(oldItem, newItem) || !oldItem.replyComplete && !newItem.replyComplete) &&
                             oldItem.isGenerating == newItem.isGenerating &&
                             oldItem.isLoadingPlaceholder == newItem.isLoadingPlaceholder &&
                             oldItem.waitingForImage == newItem.waitingForImage &&
@@ -1522,7 +1522,7 @@ class ChatAdapter(
                 oldItem is ChatMessage.ImageResult && newItem is ChatMessage.ImageResult ->
                     // Finished rows hold callbacks bound to this exact item.
                     // Rebind even for an identical-looking row in a reloaded chat.
-                    if (!oldItem.isGenerating || !newItem.isGenerating) oldItem === newItem
+                    if (!oldItem.isGenerating || !newItem.isGenerating) sameRowInstance(oldItem, newItem)
                     else oldItem.prompt == newItem.prompt &&
                             oldItem.imageModelName == newItem.imageModelName &&
                             oldItem.imageModelId == newItem.imageModelId &&
@@ -1541,14 +1541,12 @@ class ChatAdapter(
                             oldItem.paramsText == newItem.paramsText &&
                             oldItem.elapsedMs == newItem.elapsedMs
                 oldItem is ChatMessage.ModelDownloadPrompt && newItem is ChatMessage.ModelDownloadPrompt ->
-                    sameDownloadPrompt(oldItem, newItem)
+                    sameRowInstance(oldItem, newItem)
                 else -> false
             }
         }
-        // A replacement can have identical fields but needs its own click listeners.
-        private fun sameDownloadPrompt(
-            oldItem: ChatMessage.ModelDownloadPrompt,
-            newItem: ChatMessage.ModelDownloadPrompt,
-        ): Boolean = oldItem === newItem
+        // Interactive rows keep callbacks bound to their original instances.
+        private fun sameRowInstance(oldItem: ChatMessage, newItem: ChatMessage): Boolean =
+            oldItem === newItem
     }
 }

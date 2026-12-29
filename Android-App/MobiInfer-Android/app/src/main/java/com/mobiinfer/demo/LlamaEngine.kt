@@ -172,7 +172,7 @@ class LlamaEngine private constructor(
         internal fun isMediaTekDevice(
             socModel: String = deviceSocModel,
             sdkInt: Int = Build.VERSION.SDK_INT,
-            socManufacturer: String = if (sdkInt >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER.orEmpty() else "",
+            socManufacturer: String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER.orEmpty() else "",
         ): Boolean =
             (sdkInt >= Build.VERSION_CODES.S && socManufacturer.equals("MediaTek", ignoreCase = true)) ||
                 CapabilityProbePolicy.isMediaTekSoc(socModel)
