@@ -1143,7 +1143,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     bool has_logits        = !cparams.embeddings_only && model.arch != LLM_ARCH_DSPINE &&
                              !(model.arch == LLM_ARCH_DFLASH &&
                                model.dspark_markov_w1 != nullptr &&
-                               model.dflash_shortlist_ids != nullptr);
+                               model.dflash_shortlist_ids != nullptr) &&
+                             !(model.arch == LLM_ARCH_QWEN3 && model.output == nullptr);
     bool has_embd          = cparams.embeddings ||
                              (cparams.embeddings_masked && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE);
     bool has_embd_pre_norm = cparams.embeddings_pre_norm;

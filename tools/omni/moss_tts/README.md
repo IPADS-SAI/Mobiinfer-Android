@@ -109,8 +109,46 @@ python3 tools/omni/moss_tts/export_moss_tts_ref.py \
 python3 tools/omni/moss_tts/export_moss_tts_ref.py --validate /tmp/moss-tts-ref-mini
 ```
 
-## 4. Offline Unit Tests
+## 4. Command-Line Synthesis (`llama-moss-tts-cli`)
 
 ```bash
+# Build runtime, CLI, and offline tests
+cmake --build build --target moss-tts-runtime llama-moss-tts-cli test-moss-tts-forward
+
+# Basic 48 kHz stereo TTS synthesis (supports [pause Xs])
+./build/bin/llama-moss-tts-cli \
+  -m /tmp/moss-tts-v1.5-f16.gguf \
+  -d /tmp/moss-audio-v2/MOSS-Audio-Tokenizer-v2-decoder-f16.gguf \
+  -t "Hello world [pause 0.5s] from MOSS-TTS." \
+  -l en \
+  -j 8 \
+  --stream \
+  -o /tmp/output.wav
+
+# Voice cloning with a reference WAV
+./build/bin/llama-moss-tts-cli \
+  -m /tmp/moss-tts-v1.5-f16.gguf \
+  -d /tmp/moss-audio-v2/MOSS-Audio-Tokenizer-v2-decoder-f16.gguf \
+  -e /tmp/moss-audio-v2/MOSS-Audio-Tokenizer-v2-encoder-f16.gguf \
+  -r /tmp/reference.wav \
+  -t "Voice cloning test." \
+  -l en \
+  -o /tmp/cloned.wav
+```
+
+## 5. Offline Unit Tests & Real-Checkpoint Parity
+
+```bash
+# Python converter & exporter unit tests
 python3 -B -m unittest discover -s tools/omni/moss_tts -p 'test_*.py' -v
+
+# C++ offline zero-weight L0/ASan suite (Qwen3 skip-lm_head, Local Depth, runtime, adversarial guards)
+ctest --test-dir build -R "^(test-moss-audio-codec|test-moss-tts-forward)$" --output-on-failure
+
+# Real-checkpoint 13-step logits and prompt-tokenization parity check
+./build/bin/test-moss-tts-forward \
+  --tts-gguf /tmp/moss-tts-v1.5-f16.gguf \
+  --ref-npz /tmp/moss-tts-ref-v15/ref_data.npz \
+  --threads 8 \
+  --local-kv f16
 ```
