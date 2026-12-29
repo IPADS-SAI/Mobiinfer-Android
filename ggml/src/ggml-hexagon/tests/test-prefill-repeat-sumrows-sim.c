@@ -29,8 +29,21 @@
 static dma_queue               g_dma_q[8];
 static struct htp_thread_trace g_trace[8];
 
+static work_queue_func_t g_last_fn = NULL;
+static unsigned int      g_last_n_workers = 0u;
+
+static uint32_t sim_total_dma_pushes(void) {
+    uint32_t total = 0u;
+    for (int i = 0; i < 8; ++i) {
+        total += g_dma_q[i].tail;
+    }
+    return total;
+}
+
 void work_queue_run(struct work_queue * q, work_queue_func_t fn, void * data, unsigned int n_workers) {
     (void) q;
+    g_last_fn = fn;
+    g_last_n_workers = n_workers;
     for (unsigned int i = 0; i < n_workers; ++i) {
         htp_thread_t th = { &g_dma_q[i & 7u], &g_trace[i & 7u] };
         fn(&th, n_workers, i, data);
@@ -292,6 +305,337 @@ static void test_repeat_dim1_row(void) {
            (unsigned) ne0, (unsigned) ne2, (unsigned) ne0, (unsigned) nr1, (unsigned) ne2, diffs);
     free(src);
     free(dst);
+
+    // 2b: F32 16384:1:1:1 -> 16384:128:1:1 (exact QSA 64K block-bias broadcast, nr1 > 8)
+    {
+        const uint32_t d = 16384, r1 = 128;
+        const size_t dst_b = (size_t) d * r1 * sizeof(float);
+        float * s = (float *) memalign(128, d * sizeof(float));
+        float * out = (float *) memalign(128, dst_b);
+        for (uint32_t i = 0; i < d; ++i) {
+            s[i] = (float) ((int) (i % 1021u) - 510) * 0.25f;
+        }
+        memset(out, 0x55, dst_b);
+        struct htp_tensor ts = {
+            .data = (dma_addr_t) (uintptr_t) s, .type = HTP_TYPE_F32,
+            .ne = { d, 1, 1, 1 }, .nb = { 4, d * 4u, d * 4u, d * 4u },
+            .size = d * 4u,
+        };
+        struct htp_tensor td = {
+            .data = (dma_addr_t) (uintptr_t) out, .type = HTP_TYPE_F32,
+            .ne = { d, r1, 1, 1 }, .nb = { 4, d * 4u, (uint32_t) dst_b, (uint32_t) dst_b },
+            .size = (uint32_t) dst_b,
+        };
+        // Same-arch baseline (repeat_job_per_hvx) vs 1tok DMA path (nrows=1 uses 1D DMA_MAX_SIZE_24B on v73+).
+        init_ctx(&ctx, &octx, 6, 0, 1);
+        struct htp_repeat_kernel_params kp2;
+        init_repeat_kparams(&kp2, 6, &ts, &td);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        struct htp_repeat_context fb_ctx = {
+            .octx = &octx, .kparams = &kp2, .nrows_per_hvx = (r1 + 5u) / 6u,
+            .total_dst_rows = r1, .row_start = 0u, .type_size = sizeof(float),
+        };
+        uint64_t t_fb0 = hexagon_sim_read_pcycles();
+        work_queue_run(NULL, repeat_job_per_hvx, &fb_ctx, 6);
+        uint64_t fb_cyc = hexagon_sim_read_pcycles() - t_fb0;
+
+        memset(out, 0x55, dst_b);
+        init_ctx(&ctx, &octx, 6, 0, 1);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        uint64_t t0 = hexagon_sim_read_pcycles();
+        int rc2 = op_repeat(&octx);
+        uint64_t cyc = hexagon_sim_read_pcycles() - t0;
+        CHECK(rc2 == HTP_STATUS_OK, "repeat dim1 1tok f32 16384x128 rc=%d", rc2);
+        size_t d2 = 0;
+        for (uint32_t r = 0; r < r1; ++r) {
+            if (memcmp(s, out + (size_t) r * d, d * sizeof(float)) != 0) d2++;
+        }
+        const uint32_t pushes = sim_total_dma_pushes();
+        CHECK(g_last_fn == repeat_row_dim1_1tok_dma_per_hvx, "repeat 2b expected 1tok DMA path");
+        CHECK(g_last_n_workers == 6u, "repeat 2b expected 6 workers, got %u", g_last_n_workers);
+        CHECK(pushes == 1u + r1,
+              "repeat 2b expected %u DMA pushes, got %u", (unsigned) (1u + r1), (unsigned) pushes);
+        CHECK(d2 == 0, "repeat dim1 1tok f32 16384x128 diffs=%zu", d2);
+        printf("[2b] REPEAT dim-1 1tok F32 (%u:1 -> %u:%u): fb_pcycles=%llu dma_pcycles=%llu diffs=%zu dma=%u nw=%u\n",
+               (unsigned) d, (unsigned) d, (unsigned) r1,
+               (unsigned long long) fb_cyc, (unsigned long long) cyc,
+               d2, (unsigned) pushes, g_last_n_workers);
+        free(s); free(out);
+    }
+
+    // 2c: F16 strided & unaligned row length (2051:1 -> 2051:37, nb1 > row_bytes)
+    {
+        const uint32_t d = 2051, r1 = 37;
+        const uint32_t row_b = d * 2u;
+        const uint32_t nb1 = row_b + 64u;
+        const size_t dst_b = (size_t) r1 * nb1;
+        uint16_t * s = (uint16_t *) memalign(128, row_b);
+        uint8_t * out = (uint8_t *) memalign(128, dst_b);
+        for (uint32_t i = 0; i < d; ++i) s[i] = (uint16_t) (i * 37u + 13u);
+        memset(out, 0xA5, dst_b);
+        struct htp_tensor ts = {
+            .data = (dma_addr_t) (uintptr_t) s, .type = HTP_TYPE_F16,
+            .ne = { d, 1, 1, 1 }, .nb = { 2, row_b, row_b, row_b },
+            .size = row_b,
+        };
+        struct htp_tensor td = {
+            .data = (dma_addr_t) (uintptr_t) out, .type = HTP_TYPE_F16,
+            .ne = { d, r1, 1, 1 }, .nb = { 2, nb1, (uint32_t) dst_b, (uint32_t) dst_b },
+            .size = (uint32_t) dst_b,
+        };
+        init_ctx(&ctx, &octx, 8, 0, 1);
+        struct htp_repeat_kernel_params kp2;
+        init_repeat_kparams(&kp2, 8, &ts, &td);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        int rc2 = op_repeat(&octx);
+        CHECK(rc2 == HTP_STATUS_OK, "repeat dim1 1tok f16 strided rc=%d", rc2);
+        size_t d2 = 0, guard_d = 0;
+        for (uint32_t r = 0; r < r1; ++r) {
+            if (memcmp(s, out + (size_t) r * nb1, row_b) != 0) d2++;
+            for (uint32_t g = row_b; g < nb1; ++g) {
+                if (out[(size_t) r * nb1 + g] != 0xA5) guard_d++;
+            }
+        }
+        const uint32_t pushes = sim_total_dma_pushes();
+        CHECK(g_last_fn == repeat_row_dim1_1tok_dma_per_hvx, "repeat 2c expected 1tok DMA path");
+        CHECK(g_last_n_workers == 8u, "repeat 2c expected 8 workers, got %u", g_last_n_workers);
+        CHECK(pushes == 1u + r1,
+              "repeat 2c expected %u DMA pushes, got %u", (unsigned) (1u + r1), (unsigned) pushes);
+        CHECK(d2 == 0 && guard_d == 0, "repeat dim1 1tok f16 strided diffs=%zu guard=%zu", d2, guard_d);
+        printf("[2c] REPEAT dim-1 1tok F16 strided (%u:1 -> %u:%u): diffs=%zu guard=%zu dma=%u nw=%u\n",
+               (unsigned) d, (unsigned) d, (unsigned) r1, d2, guard_d, (unsigned) pushes, g_last_n_workers);
+        free(s); free(out);
+    }
+
+    // 2d: Small nr1=3 (< n_hvx=8) spawns only 3 workers and skips slab packing.
+    {
+        const uint32_t d = 512, r1 = 3;
+        const uint32_t row_b = d * 4u;
+        float * s = (float *) memalign(128, row_b);
+        float * out = (float *) memalign(128, (size_t) d * r1 * 4u);
+        for (uint32_t i = 0; i < d; ++i) s[i] = (float) i * 0.5f;
+        memset(out, 0x33, (size_t) d * r1 * 4u);
+        struct htp_tensor ts = {
+            .data = (dma_addr_t) (uintptr_t) s, .type = HTP_TYPE_F32,
+            .ne = { d, 1, 1, 1 }, .nb = { 4, row_b, row_b, row_b },
+            .size = row_b,
+        };
+        struct htp_tensor td = {
+            .data = (dma_addr_t) (uintptr_t) out, .type = HTP_TYPE_F32,
+            .ne = { d, r1, 1, 1 }, .nb = { 4, row_b, row_b * r1, row_b * r1 },
+            .size = row_b * r1,
+        };
+        init_ctx(&ctx, &octx, 8, 0, 1);
+        struct htp_repeat_kernel_params kp2;
+        init_repeat_kparams(&kp2, 8, &ts, &td);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        int rc2 = op_repeat(&octx);
+        CHECK(rc2 == HTP_STATUS_OK, "repeat dim1 1tok nr1=3 rc=%d", rc2);
+        size_t d2 = 0;
+        for (uint32_t r = 0; r < r1; ++r) {
+            if (memcmp(s, out + (size_t) r * d, row_b) != 0) d2++;
+        }
+        const uint32_t pushes = sim_total_dma_pushes();
+        CHECK(g_last_fn == repeat_row_dim1_1tok_dma_per_hvx, "repeat 2d expected 1tok DMA path");
+        CHECK(g_last_n_workers == r1, "repeat 2d expected %u workers, got %u", (unsigned) r1, g_last_n_workers);
+        CHECK(pushes == 1u + r1,
+              "repeat 2d expected %u DMA pushes, got %u", (unsigned) (1u + r1), (unsigned) pushes);
+        CHECK(d2 == 0, "repeat dim1 1tok nr1=3 diffs=%zu", d2);
+        printf("[2d] REPEAT dim-1 1tok F32 nr1=3 (%u:1 -> %u:%u): diffs=%zu dma=%u nw=%u\n",
+               (unsigned) d, (unsigned) d, (unsigned) r1, d2, (unsigned) pushes, g_last_n_workers);
+        free(s); free(out);
+    }
+
+    // 2e: Overlap (src0 aliases row 0 of dst) and sub-VLEN row_bytes (< 128 B) must fall back cleanly.
+    {
+        const uint32_t d = 128, r1 = 16;
+        const uint32_t row_b = d * 4u;
+        float * buf = (float *) memalign(128, (size_t) d * r1 * 4u);
+        for (uint32_t i = 0; i < d; ++i) buf[i] = (float) i + 1.0f;
+        memset(buf + d, 0, (size_t) d * (r1 - 1u) * 4u);
+        struct htp_tensor ts = {
+            .data = (dma_addr_t) (uintptr_t) buf, .type = HTP_TYPE_F32,
+            .ne = { d, 1, 1, 1 }, .nb = { 4, row_b, row_b, row_b },
+            .size = row_b,
+        };
+        struct htp_tensor td = {
+            .data = (dma_addr_t) (uintptr_t) buf, .type = HTP_TYPE_F32,
+            .ne = { d, r1, 1, 1 }, .nb = { 4, row_b, row_b * r1, row_b * r1 },
+            .size = row_b * r1,
+        };
+        init_ctx(&ctx, &octx, 8, 0, 1);
+        struct htp_repeat_kernel_params kp2;
+        init_repeat_kparams(&kp2, 8, &ts, &td);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        int rc2 = op_repeat(&octx);
+        CHECK(rc2 == HTP_STATUS_OK, "repeat 2e overlap rc=%d", rc2);
+        CHECK(g_last_fn == repeat_job_per_hvx, "repeat 2e overlap must not enter 1tok DMA path");
+        CHECK(sim_total_dma_pushes() == 0u, "repeat 2e overlap expected 0 DMA pushes");
+        size_t d2 = 0;
+        for (uint32_t r = 1; r < r1; ++r) {
+            if (memcmp(buf, buf + (size_t) r * d, row_b) != 0) d2++;
+        }
+        CHECK(d2 == 0, "repeat 2e overlap diffs=%zu", d2);
+        free(buf);
+
+        const uint32_t ds = 16, rs = 32;
+        float * s = (float *) memalign(128, ds * 4u);
+        float * out = (float *) memalign(128, (size_t) ds * rs * 4u);
+        for (uint32_t i = 0; i < ds; ++i) s[i] = (float) i * 2.0f;
+        memset(out, 0, (size_t) ds * rs * 4u);
+        ts = (struct htp_tensor) {
+            .data = (dma_addr_t) (uintptr_t) s, .type = HTP_TYPE_F32,
+            .ne = { ds, 1, 1, 1 }, .nb = { 4, ds * 4u, ds * 4u, ds * 4u }, .size = ds * 4u,
+        };
+        td = (struct htp_tensor) {
+            .data = (dma_addr_t) (uintptr_t) out, .type = HTP_TYPE_F32,
+            .ne = { ds, rs, 1, 1 }, .nb = { 4, ds * 4u, ds * rs * 4u, ds * rs * 4u }, .size = ds * rs * 4u,
+        };
+        init_ctx(&ctx, &octx, 8, 0, 1);
+        init_repeat_kparams(&kp2, 8, &ts, &td);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        rc2 = op_repeat(&octx);
+        CHECK(rc2 == HTP_STATUS_OK, "repeat 2e sub-VLEN rc=%d", rc2);
+        CHECK(g_last_fn == repeat_job_per_hvx, "repeat 2e sub-VLEN must fall back");
+        CHECK(sim_total_dma_pushes() == 0u, "repeat 2e sub-VLEN expected 0 DMA pushes");
+        d2 = 0;
+        for (uint32_t r = 0; r < rs; ++r) {
+            if (memcmp(s, out + (size_t) r * ds, ds * 4u) != 0) d2++;
+        }
+        CHECK(d2 == 0, "repeat 2e sub-VLEN diffs=%zu", d2);
+        printf("[2e] REPEAT dim-1 1tok fallbacks (overlap + sub-VLEN): PASS dma=0\n");
+        free(s); free(out);
+    }
+
+    // 2f: Negative guard matrix: mdev=2, src0 mid-overlap, dst->nb[1] < row_bytes, truncated dst->size
+    //     (nr1=4 and nr1=16), row_bytes > vtcm_size, VTCM_PINNED, and full dma[0].
+    {
+        const uint32_t d = 256, r1 = 16, rb = d * 4u;
+        uint8_t * s = (uint8_t *) memalign(128, rb);
+        uint8_t * out = (uint8_t *) memalign(128, (size_t) rb * r1);
+        for (uint32_t i = 0; i < rb; ++i) s[i] = (uint8_t) (i * 19u + 3u);
+        struct htp_repeat_kernel_params kp2;
+
+        // mdev.count = 2
+        struct htp_tensor ts = {
+            .data = (dma_addr_t) (uintptr_t) s, .type = HTP_TYPE_F32,
+            .ne = { d, 1, 1, 1 }, .nb = { 4, rb, rb, rb }, .size = rb,
+        };
+        struct htp_tensor td = {
+            .data = (dma_addr_t) (uintptr_t) out, .type = HTP_TYPE_F32,
+            .ne = { d, r1, 1, 1 }, .nb = { 4, rb, rb * r1, rb * r1 }, .size = rb * r1,
+        };
+        init_ctx(&ctx, &octx, 6, 0, 2);
+        init_repeat_kparams(&kp2, 6, &ts, &td);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        CHECK(op_repeat(&octx) == HTP_STATUS_OK, "repeat 2f mdev2 rc");
+        CHECK(g_last_fn == repeat_job_per_hvx && sim_total_dma_pushes() == 0u, "repeat 2f mdev2 must fall back");
+
+        // src0 overlaps middle of dst
+        ts.data = (dma_addr_t) (uintptr_t) (out + 5u * rb);
+        init_ctx(&ctx, &octx, 6, 0, 1);
+        init_repeat_kparams(&kp2, 6, &ts, &td);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        CHECK(op_repeat(&octx) == HTP_STATUS_OK, "repeat 2f mid-overlap rc");
+        CHECK(g_last_fn == repeat_job_per_hvx && sim_total_dma_pushes() == 0u, "repeat 2f mid-overlap must fall back");
+
+        // row_bytes > vtcm_size
+        ts.data = (dma_addr_t) (uintptr_t) s;
+        init_ctx(&ctx, &octx, 6, 0, 1);
+        ctx.vtcm_size = rb - 128u;
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        CHECK(op_repeat(&octx) == HTP_STATUS_OK, "repeat 2f small-vtcm rc");
+        CHECK(g_last_fn == repeat_job_per_hvx && sim_total_dma_pushes() == 0u, "repeat 2f small-vtcm must fall back");
+
+        // VTCM_PINNED flag on src0
+        ts.flags = HTP_TENSOR_VTCM_PINNED;
+        init_ctx(&ctx, &octx, 6, 0, 1);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        CHECK(op_repeat(&octx) == HTP_STATUS_OK, "repeat 2f pinned rc");
+        CHECK(g_last_fn == repeat_job_per_hvx && sim_total_dma_pushes() == 0u, "repeat 2f pinned must fall back");
+        ts.flags = 0u;
+
+        // Full dma[0] ring forces clean fallback (no stale vtcm_row broadcast)
+        memset(out, 0x22, (size_t) rb * r1);
+        init_ctx(&ctx, &octx, 6, 0, 1);
+        g_dma_q[0].head = 0u; g_dma_q[0].tail = 64u;
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        CHECK(op_repeat(&octx) == HTP_STATUS_OK, "repeat 2f dma0-full rc");
+        CHECK(g_last_fn == repeat_job_per_hvx, "repeat 2f dma0-full must fall back");
+        size_t full_d = 0;
+        for (uint32_t r = 0; r < r1; ++r) if (memcmp(s, out + (size_t) r * rb, rb) != 0) full_d++;
+        CHECK(full_d == 0, "repeat 2f dma0-full diffs=%zu", full_d);
+
+        // Truncated dst->size & nb1 < row_bytes with nr1=4 (must NOT sneak into dim1_broadcast!)
+        td.ne[1] = 4u;
+        td.size = rb * 4u - 1u;
+        init_ctx(&ctx, &octx, 4, 0, 1);
+        init_repeat_kparams(&kp2, 4, &ts, &td);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        CHECK(op_repeat(&octx) == HTP_STATUS_OK, "repeat 2f trunc-nr4 rc");
+        CHECK(g_last_fn == repeat_job_per_hvx && sim_total_dma_pushes() == 0u,
+              "repeat 2f trunc-nr4 must reject both DMA paths");
+
+        td.size = rb * 4u;
+        td.nb[1] = rb - 4u;
+        init_ctx(&ctx, &octx, 4, 0, 1);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        CHECK(op_repeat(&octx) == HTP_STATUS_OK, "repeat 2f nb1<rb rc");
+        CHECK(g_last_fn == repeat_job_per_hvx && sim_total_dma_pushes() == 0u,
+              "repeat 2f nb1<rb must reject both DMA paths");
+
+        printf("[2f] REPEAT dim-1 negative guards (mdev2/overlap/vtcm/pinned/dma0-full/trunc/nb1<rb): PASS\n");
+        free(s); free(out);
+    }
+
+    // 2g: Small contiguous row (32:1 -> 32:4096, 128 B/row) must slab-batch descriptors (<= 32 KiB/DMA)
+    {
+        const uint32_t d = 32, r1 = 4096, rb = d * 4u;
+        const size_t dst_b = (size_t) rb * r1;
+        float * s = (float *) memalign(128, rb);
+        float * out = (float *) memalign(128, dst_b);
+        for (uint32_t i = 0; i < d; ++i) s[i] = (float) i * 1.25f - 10.0f;
+        memset(out, 0x77, dst_b);
+        struct htp_tensor ts = {
+            .data = (dma_addr_t) (uintptr_t) s, .type = HTP_TYPE_F32,
+            .ne = { d, 1, 1, 1 }, .nb = { 4, rb, rb, rb }, .size = rb,
+        };
+        struct htp_tensor td = {
+            .data = (dma_addr_t) (uintptr_t) out, .type = HTP_TYPE_F32,
+            .ne = { d, r1, 1, 1 }, .nb = { 4, rb, (uint32_t) dst_b, (uint32_t) dst_b }, .size = (uint32_t) dst_b,
+        };
+        init_ctx(&ctx, &octx, 6, 0, 1);
+        struct htp_repeat_kernel_params kp2;
+        init_repeat_kparams(&kp2, 6, &ts, &td);
+        octx.op = HTP_OP_REPEAT; octx.src[0] = &ts; octx.dst = &td;
+        memcpy(octx.kernel_params, &kp2, sizeof(kp2));
+        uint64_t t0 = hexagon_sim_read_pcycles();
+        int rc2 = op_repeat(&octx);
+        uint64_t cyc = hexagon_sim_read_pcycles() - t0;
+        const uint32_t pushes = sim_total_dma_pushes();
+        size_t d2 = 0;
+        for (uint32_t r = 0; r < r1; ++r) if (memcmp(s, out + (size_t) r * d, rb) != 0) d2++;
+        CHECK(rc2 == HTP_STATUS_OK && d2 == 0, "repeat 2g slab rc=%d diffs=%zu", rc2, d2);
+        CHECK(g_last_fn == repeat_row_dim1_1tok_dma_per_hvx, "repeat 2g expected 1tok DMA path");
+        CHECK(pushes == 1u + 16u, "repeat 2g expected 17 batched DMA pushes, got %u", (unsigned) pushes);
+        printf("[2g] REPEAT dim-1 1tok small-row slab (%u:1 -> %u:%u): pcycles=%llu diffs=%zu dma=%u nw=%u\n",
+               (unsigned) d, (unsigned) d, (unsigned) r1, (unsigned long long) cyc,
+               d2, (unsigned) pushes, g_last_n_workers);
+        free(s); free(out);
+    }
 }
 
 static void run_sum_rows_case(uint32_t nrows, bool do_clamp, float cmin, float cmax, bool bench) {

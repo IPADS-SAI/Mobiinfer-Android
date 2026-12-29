@@ -40,7 +40,57 @@ struct htp_repeat_context {
     uint32_t   toks_per_hvx;
     size_t     row_bytes;
     size_t     vtcm_slot_bytes;
+
+    // Fast-path single-token dim-1 broadcast state ([D, 1, 1, 1] -> [D, nr1, 1, 1], arbitrary nr1 > 1)
+    uint32_t   nr1;
+    uint32_t   slab_rows;
+    uint8_t *  vtcm_row;
 };
+
+// Shared-VTCM multi-thread DMA broadcast for [D, 1, 1, 1] -> [D, nr1, 1, 1] (arbitrary nr1 > 1).
+// Avoids both the nr1 <= 8 gate and the MIN(n_hvx, ne2*ne3) == 1 single-thread collapse of
+// repeat_row_dim1_dma_per_hvx, replacing unbuffered DDR memcpy (e.g. QSA 16384:1 -> 16384:128
+// at ~9 GB/s) with a single VTCM load and parallel throttled 1D DMA writes across HTP threads.
+// Small contiguous rows batch up to slab_rows copies inside VTCM to bound descriptor overhead.
+static void repeat_row_dim1_1tok_dma_per_hvx(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_repeat_context * rctx = (const struct htp_repeat_context *) data;
+    struct htp_ops_context * octx = rctx->octx;
+    const struct htp_tensor * dst = octx->dst;
+
+    const uint32_t nr1       = rctx->nr1;
+    const uint32_t slab_rows = rctx->slab_rows;
+    const uint32_t n_chunks  = (nr1 + slab_rows - 1u) / slab_rows;
+    const uint32_t c_per_hvx = (n_chunks + nth - 1u) / nth;
+    const uint32_t r_start   = c_per_hvx * slab_rows * ith;
+    if (r_start >= nr1) {
+        return;
+    }
+    const uint32_t r_end     = MIN(r_start + c_per_hvx * slab_rows, nr1);
+    const size_t   row_bytes = rctx->row_bytes;
+    const uint32_t nb1       = dst->nb[1];
+    const uint8_t * vtcm_row = rctx->vtcm_row;
+    const dma_addr_t dst_base = dst->data;
+
+    dma_queue * dma_q = th->dma_q;
+    const uint32_t max_inflight = dma_queue_capacity(dma_q) > 2u ? (dma_queue_capacity(dma_q) - 1u) : 1u;
+
+    struct htp_thread_trace * tr = th->trace;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r_start);
+
+    for (uint32_t r = r_start; r < r_end; ) {
+        const uint32_t chunk_rows  = MIN(slab_rows, r_end - r);
+        const size_t   chunk_bytes = (size_t) chunk_rows * row_bytes;
+        if (dma_queue_depth(dma_q) >= max_inflight) {
+            dma_queue_pop(dma_q);
+        }
+        dma_queue_push(dma_q, dma_make_data(dst_base + (uint64_t) r * nb1, vtcm_row),
+                       chunk_bytes, chunk_bytes, chunk_bytes, 1u);
+        r += chunk_rows;
+    }
+
+    dma_queue_flush(dma_q);
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r_start);
+}
 
 static void repeat_scalar_dma_per_hvx(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     const struct htp_repeat_context * rctx = (const struct htp_repeat_context *) data;
@@ -333,17 +383,91 @@ int op_repeat(struct htp_ops_context * octx) {
         }
     }
 
-    const size_t row_bytes = (size_t) src0->ne[0] * type_size;
+    const bool ne0_fits_1d = (src0->ne[0] <= DMA_MAX_SIZE_24B / type_size);
+    const bool ne0_fits_2d = (src0->ne[0] <= DMA_MAX_2D_ROW_SIZE / type_size);
+    const size_t row_bytes = ne0_fits_1d ? ((size_t) src0->ne[0] * type_size) : 0u;
+    const bool not_vtcm_pinned = (((src0->flags | dst->flags) & HTP_TENSOR_VTCM_PINNED) == 0u);
+    const bool src_dst_disjoint =
+        src0->data != 0u && dst->data != 0u &&
+        src0->data <= UINT64_MAX - src0->size && dst->data <= UINT64_MAX - dst->size &&
+        ((src0->data + src0->size <= dst->data) || (dst->data + dst->size <= src0->data));
+
+    const bool dim1_1tok_broadcast =
+        octx->ctx->mdev.count <= 1 &&
+        not_vtcm_pinned &&
+        kparams->nr0 == 1u && kparams->nr1 > 1u &&
+        src0->ne[0] == dst->ne[0] &&
+        src0->ne[1] == 1u && src0->ne[2] == 1u && src0->ne[3] == 1u &&
+        dst->ne[1] == kparams->nr1 && dst->ne[2] == 1u && dst->ne[3] == 1u &&
+        src0->nb[0] == type_size && dst->nb[0] == type_size &&
+        ne0_fits_1d && row_bytes >= VLEN && dst->nb[1] >= row_bytes &&
+        octx->ctx->dma[0] != NULL &&
+        octx->ctx->vtcm_base != NULL && hex_align_up(row_bytes, VLEN) <= octx->ctx->vtcm_size &&
+        src0->size >= row_bytes && row_bytes <= dst->size &&
+        (uint64_t) (kparams->nr1 - 1u) <= (dst->size - row_bytes) / dst->nb[1] &&
+        src_dst_disjoint;
+
+    if (dim1_1tok_broadcast) {
+        dma_queue * dma0 = octx->ctx->dma[0];
+        uint8_t * vtcm_row = (uint8_t *) octx->ctx->vtcm_base;
+        if (dma_queue_push(dma0, dma_make_data(vtcm_row, src0->data), row_bytes, row_bytes, row_bytes, 1u)) {
+            dma_queue_pop(dma0);
+
+            uint32_t slab_rows = 1u;
+            if (row_bytes < 4096u && dst->nb[1] == row_bytes && kparams->nr1 >= 16u) {
+                const size_t slab_cap = MIN(octx->ctx->vtcm_size, (size_t) 32768u);
+                if (slab_cap >= row_bytes * 2u) {
+                    slab_rows = MIN(kparams->nr1, (uint32_t) (slab_cap / row_bytes));
+                    for (uint32_t c = 1u; c < slab_rows; ++c) {
+                        memcpy(vtcm_row + (size_t) c * row_bytes, vtcm_row, row_bytes);
+                    }
+                }
+            }
+
+            const uint32_t n_chunks  = (kparams->nr1 + slab_rows - 1u) / slab_rows;
+            const uint32_t n_workers = MIN(n_hvx, n_chunks);
+            rctx.nr1       = kparams->nr1;
+            rctx.slab_rows = slab_rows;
+            rctx.row_bytes = row_bytes;
+            rctx.vtcm_row  = vtcm_row;
+            work_queue_run(octx->ctx->hvx_queue, repeat_row_dim1_1tok_dma_per_hvx, &rctx, n_workers);
+            return HTP_STATUS_OK;
+        }
+    }
+
+    const bool dim1_bounds_ok =
+        ne0_fits_2d && row_bytes >= VLEN &&
+        kparams->nr1 > 1u &&
+        src0->ne[0] == dst->ne[0] &&
+        dst->nb[1] >= row_bytes &&
+        src0->size >= row_bytes && row_bytes <= dst->size &&
+        (uint64_t) (kparams->nr1 - 1u) <= (dst->size - row_bytes) / dst->nb[1] &&
+        (dst->ne[2] <= 1u ||
+         (dst->nb[2] > 0u &&
+          (uint64_t) (dst->ne[2] - 1u) <=
+              (dst->size - row_bytes - (uint64_t) (kparams->nr1 - 1u) * dst->nb[1]) / dst->nb[2])) &&
+        (dst->ne[3] <= 1u ||
+         (dst->nb[3] > 0u &&
+          (uint64_t) (dst->ne[3] - 1u) <=
+              (dst->size - row_bytes - (uint64_t) (kparams->nr1 - 1u) * dst->nb[1] -
+               (uint64_t) (dst->ne[2] - 1u) * dst->nb[2]) / dst->nb[3])) &&
+        (src0->ne[2] <= 1u ||
+         (src0->nb[2] > 0u && (uint64_t) (src0->ne[2] - 1u) <= (src0->size - row_bytes) / src0->nb[2])) &&
+        (src0->ne[3] <= 1u ||
+         (src0->nb[3] > 0u &&
+          (uint64_t) (src0->ne[3] - 1u) <=
+              (src0->size - row_bytes - (uint64_t) (src0->ne[2] - 1u) * src0->nb[2]) / src0->nb[3]));
+
     const bool dim1_broadcast =
         octx->ctx->mdev.count <= 1 &&
+        not_vtcm_pinned &&
         kparams->nr0 == 1u && kparams->nr1 > 1u &&
         src0->ne[1] == 1u && src0->ne[2] == dst->ne[2] && src0->ne[3] == dst->ne[3] &&
         src0->nb[0] == type_size && dst->nb[0] == type_size &&
-        row_bytes >= VLEN && row_bytes <= DMA_MAX_2D_ROW_SIZE &&
         kparams->nr1 <= 8u &&
+        dim1_bounds_ok &&
         octx->ctx->dma[0] != NULL && dma_queue_capacity(octx->ctx->dma[0]) >= kparams->nr1 + 2u &&
-        src0->size > 0u && dst->size > 0u &&
-        ((src0->data + src0->size <= dst->data) || (dst->data + dst->size <= src0->data));
+        src_dst_disjoint;
 
     if (dim1_broadcast && octx->ctx->vtcm_base != NULL) {
         const uint32_t total_toks      = dst->ne[2] * dst->ne[3];
