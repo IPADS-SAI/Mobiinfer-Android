@@ -74,7 +74,11 @@ add_library(moe_server_core STATIC
         ${SERVER_CORE}/server-http.cpp
         ${SERVER_CORE}/q4-rs-probe.cpp)
 target_compile_definitions(moe_server_core PRIVATE LLAMA_HTTP_NO_UI CPPHTTPLIB_TCP_NODELAY=1)
-set_target_properties(moe_server_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(moe_server_core PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(moe_server_core PUBLIC ${SERVER_CORE}
         PRIVATE ${LLAMA_SRC} ${LLAMA_SRC}/vendor ${LLAMA_SRC}/common
         ${LLAMA_SRC}/tools/omni ${LLAMA_SRC}/tools/omni/voxcpm2)
@@ -87,6 +91,17 @@ endif()
 # Probe before loading any library that binds the shared libggml-cpu.so SONAME.
 add_library(mobi_cpu_probe SHARED cpu_features_jni.cpp)
 target_include_directories(mobi_cpu_probe PRIVATE ${LLAMA_SRC})
+set_target_properties(mobi_cpu_probe PROPERTIES
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+if(NOT APPLE AND NOT WIN32)
+    set(_mobi_cpu_probe_map "${CMAKE_CURRENT_LIST_DIR}/mobi_cpu_probe.map")
+    target_link_options(mobi_cpu_probe PRIVATE
+            -Wl,--exclude-libs,ALL
+            "-Wl,--version-script=${_mobi_cpu_probe_map}")
+    set_property(TARGET mobi_cpu_probe APPEND PROPERTY LINK_DEPENDS "${_mobi_cpu_probe_map}")
+endif()
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     target_compile_options(mobi_cpu_probe PRIVATE -march=armv8-a)
 endif()
@@ -139,3 +154,18 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
         voxcpm2_runtime
         android
         log)
+
+# Export only explicit JNI (JNIEXPORT) and versioned C ABI (mobi_sd_moe_*_v1)
+# entry points, and prevent statically linked archives from re-exporting
+# internal C++ symbols into libmobiinfer.so's dynamic symbol table.
+set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+if(NOT APPLE AND NOT WIN32)
+    set(_mobiinfer_map "${CMAKE_CURRENT_LIST_DIR}/mobiinfer.map")
+    target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
+            -Wl,--exclude-libs,ALL
+            "-Wl,--version-script=${_mobiinfer_map}")
+    set_property(TARGET ${CMAKE_PROJECT_NAME} APPEND PROPERTY LINK_DEPENDS "${_mobiinfer_map}")
+endif()
