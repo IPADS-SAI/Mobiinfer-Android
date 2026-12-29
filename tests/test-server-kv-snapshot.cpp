@@ -2923,9 +2923,11 @@ int main() {
                                       "Scenario 13A strict-prefix matrix mismatch");
 
                             const bool expected_exact_dft =
-                                req_dft || dft == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+                                (dft == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
                             CHECK_MSG(server_kv_snapshot_allow_draft_restore_at_length(true, req_dft, dft, 96u, 96u) == expected_exact_dft,
                                       "Scenario 13A exact-length draft restore policy mismatch");
+                            CHECK_MSG(server_kv_snapshot_allow_draft_restore_at_length(true, req_dft, dft, 97u, 96u) == expected_exact_dft,
+                                      "Scenario 13A over-length draft restore must fail closed for non-PART draft");
                             CHECK_MSG(server_kv_snapshot_allow_draft_restore_at_length(true, req_dft, dft, 95u, 96u) == true,
                                       "Scenario 13A strict-prefix draft restore must remain allowed");
                             CHECK_MSG(server_kv_snapshot_allow_draft_restore_at_length(false, req_dft, dft, 96u, 96u) == false,

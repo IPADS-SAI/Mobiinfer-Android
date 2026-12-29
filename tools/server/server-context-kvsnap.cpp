@@ -368,15 +368,16 @@ bool server_kv_snapshot_allow_draft_restore_at_length(
         common_context_seq_rm_type dft_seq_rm_type,
         size_t                     entry_n_tokens,
         size_t                     prompt_n_tokens) {
+    (void) require_dft;
     if (!has_dft_ctx) {
         return false;
     }
-    // At exact prompt length (entry_n_tokens == prompt_n_tokens), [TAG_PROMPT_LOGITS]
-    // trims 1 tail token on both target and draft. Skip restoring an optional
-    // non-partial draft sidecar (clearing ctx_dft cleanly instead) so target
-    // still reuses N - 1 tokens without aborting common_context_seq_rm on draft.
-    if (!require_dft &&
-        entry_n_tokens == prompt_n_tokens &&
+    // At or beyond prompt length (entry_n_tokens >= prompt_n_tokens),
+    // [TAG_PROMPT_LOGITS] trims 1 tail token on both target and draft.
+    // Fail closed for any non-partial draft sidecar at that length regardless
+    // of require_dft (callers skip the whole entry via require_strict_prefix
+    // when draft is mandatory, or clear ctx_dft cleanly when draft is optional).
+    if (entry_n_tokens >= prompt_n_tokens &&
         dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
         return false;
     }
