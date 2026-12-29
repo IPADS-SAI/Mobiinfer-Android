@@ -10055,6 +10055,48 @@ static void zero_skipped_dst_rows(
     const struct htp_tensor * dst
 );
 
+static size_t htp_mmid_hvx_layout(
+    struct htp_mm_hvx_vtcm_layout * layout,
+    const struct htp_ops_context * octx,
+    const struct htp_tensor * act,
+    uint32_t act_nrows,
+    bool swiglu
+) {
+    const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
+    const struct htp_tensor * weight = octx->src[0];
+    // Routed layouts are independent of kernel_type and share a weight ring
+    // across all projections. SwiGLU staging aliases that ring.
+    htp_mm_hvx_vtcm_layout_build(layout, kparams->kernel_type, weight->type, act->ne[0], act_nrows, octx->n_hvx,
+                                0, weight->nb[1], 0, 0, kparams->n_prefetch, true, false);
+    if (swiglu) {
+        const size_t stage_bytes = htp_mm_hvx_swiglu_stage_bytes(act->ne[0], act_nrows, octx->n_hvx);
+        return layout->off_act + layout->act_bytes + hex_smax(layout->src0_bytes, stage_bytes);
+    }
+    return layout->total_bytes;
+}
+
+static bool htp_mmid_use_hmx(
+    const struct htp_ops_context * octx,
+    const struct htp_mm_context * mmctx,
+    const uint32_t * counts,
+    uint32_t act_nrows
+) {
+    const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
+    if (!kparams->n_hmx) {
+        return false;
+    }
+    if (!kparams->n_prefetch || act_nrows <= 1 || octx->ctx->mdev.count > 1) {
+        return true;
+    }
+    const uint32_t min_rows = htp_mm_moe_hmx_min_live_rows(octx->src[0]->type);
+    if (!min_rows || !htp_mm_moe_prefer_hvx(counts, mmctx->n_as, min_rows)) {
+        return true;
+    }
+    // Inter-op VTCM pins can shrink the runtime budget below the host solve.
+    struct htp_mm_hvx_vtcm_layout layout;
+    return htp_mmid_hvx_layout(&layout, octx, mmctx->act, act_nrows, mmctx->act_up != NULL) > octx->ctx->vtcm_size;
+}
+
 static int hvx_mm_matmul_id(
     struct htp_ops_context * octx,
     struct htp_mm_context * mmctx,
@@ -10070,7 +10112,6 @@ static int hvx_mm_matmul_id(
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
     const struct htp_tensor * restrict ids = octx->src[2];
     const struct htp_tensor * restrict act_up = mmctx->act_up;
-    const size_t src0_row_size = nb01;
 
     const uint32_t qk = HTP_MM_ACT_BLOCK_K;
     const uint32_t nb = (ne10 + qk - 1) / qk;
@@ -10096,14 +10137,7 @@ static int hvx_mm_matmul_id(
     size_t act_row_size = htp_mm_tiled_act_row_size(src0->type, ne10);
 
     struct htp_mm_hvx_vtcm_layout L;
-    htp_mm_hvx_vtcm_layout_build(&L, kparams->kernel_type, src0->type, ne10, act_nrows, octx->n_hvx,
-                                 0, src0_row_size, act_row_size, 0, kparams->n_prefetch, true, false);
-
-    size_t vtcm_size = L.total_bytes;
-    if (act_up) {
-        const size_t stage_bytes = htp_mm_hvx_swiglu_stage_bytes(ne10, act_nrows, octx->n_hvx);
-        vtcm_size = L.off_act + L.act_bytes + hex_smax(L.src0_bytes, stage_bytes);
-    }
+    const size_t vtcm_size = htp_mmid_hvx_layout(&L, octx, act, act_nrows, act_up != NULL);
 
     FARF(HIGH, "matmul-id-%s%s : src0-spad-size %zu act-spad-size %zu bias-spad-size 0 dst-spad-size %zu (%zu)\n", mmctx->type,
          act_up ? "+swiglu" : "", L.src0_bytes, L.act_bytes, L.dst_bytes, vtcm_size);
@@ -10210,7 +10244,7 @@ static int hmx_mm_op_matmul_id(
         const int32_t cne1 = matrix_row_counts[cur_a];
         if (cne1 == 0) continue;
 
-        const int m_padded = hex_align_up(cne1, 32);
+        const int m_padded = hex_align_up(cne1, HTP_MM_HMX_TILE_N_ROWS);
         int m_start = 0, m_end = m_padded;
         if (expert_split) {
             const bool my_expert = (target_dev == octx->ctx->mdev.idx);
@@ -10321,7 +10355,6 @@ static int hvx_mm_matmul_id_nx(
     const struct htp_tensor * restrict src0 = octx->src[0];
     const struct htp_tensor * restrict act  = mmctx->act;
     const struct htp_tensor * restrict ids  = mmctx->ids ? mmctx->ids : octx->src[n_weights + 1];
-    const size_t src0_row_size = src0->nb[1];
 
     const uint32_t qk = HTP_MM_ACT_BLOCK_K;
     const uint32_t nb = (act->ne[0] + qk - 1) / qk;
@@ -10347,10 +10380,7 @@ static int hvx_mm_matmul_id_nx(
     size_t act_row_size = htp_mm_tiled_act_row_size(src0->type, act->ne[0]);
 
     struct htp_mm_hvx_vtcm_layout L;
-    htp_mm_hvx_vtcm_layout_build(&L, kparams->kernel_type, src0->type, act->ne[0], act_nrows, octx->n_hvx,
-                                 0, src0_row_size, act_row_size, 0, kparams->n_prefetch, true, false);
-
-    const size_t vtcm_size = L.total_bytes;
+    const size_t vtcm_size = htp_mmid_hvx_layout(&L, octx, act, act_nrows, false);
 
     if (octx->ctx->vtcm_size < vtcm_size) {
         FARF(ERROR, "matmul-id-nx: current VTCM reservation %zu is too small, needed %zu\n",
@@ -10743,8 +10773,9 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
     }
 
     const bool all_skipped = (n_skipped == (uint32_t) n_ids * act_nrows);
+    const bool use_hmx = !all_skipped && htp_mmid_use_hmx(octx, mmctx, matrix_row_counts, act_nrows);
     if (n_skipped > 0 && octx->op_params[0] == 0) {
-        if (!all_skipped && !kparams->n_hmx && act_up != NULL && octx->ctx->mdev.count <= 1) {
+        if (!all_skipped && !use_hmx && act_up != NULL && octx->ctx->mdev.count <= 1) {
             // Defer zeroing until after gate/up are staged & quantized into VTCM
             // so dst overlapping gate/up on single-device HVX (mdev.count == 0 or 1) is safe.
             mmctx->defer_zero_skipped = true;
@@ -10775,7 +10806,7 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
 
     int s;
-    if (kparams->n_hmx) {
+    if (use_hmx) {
         s = hmx_mm_op_matmul_id(octx, mmctx, 1);
     } else {
         uint32_t src0_row_start = 0;
@@ -11036,7 +11067,7 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
 
     int s;
-    if (kparams->n_hmx) {
+    if (htp_mmid_use_hmx(octx, mmctx, matrix_row_counts, act_nrows)) {
         s = hmx_mm_op_matmul_id(octx, mmctx, n_weights);
     } else {
         if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type) == 0) {
