@@ -657,7 +657,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             const int32_t headroom_mb = base_headroom_mb +
                 (resolved_draft_path.empty() ? 0 : kDsparkHeadroomMb);
             const int64_t before_borrow_mb = is_video ? readProcMemAvailableMb() : -1;
-            const bool has_borrowed = mobiinfer::try_acquire_shared_llm_for_omni(
+            const bool has_borrowed = isolateDraftSearch != JNI_TRUE && mobiinfer::try_acquire_shared_llm_for_omni(
                 llm_path, borrowed, headroom_mb);
             if (has_borrowed) {
                 handle->borrowed_from_llama_engine = true;
@@ -806,7 +806,9 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     return 0L;
                 }
                 // A paged expert miss can invalidate the packed Stage-2 replay batch.
-                const bool stage2 = !dma64 &&
+                const bool single_htp_session = mobiinfer::htp_session_count() == 1 ||
+                    ggml_backend_dev_by_name("HTP1") == nullptr;
+                const bool stage2 = single_htp_session && !dma64 &&
                     (!mobiinfer::android_env_is_set("OMNI_DSP_SLOT_MAP_STAGE2") ||
                      mobiinfer::android_env_is_one("OMNI_DSP_SLOT_MAP_STAGE2"));
                 if (!set_moe_env("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "1") ||
