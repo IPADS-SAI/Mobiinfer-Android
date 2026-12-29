@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "a33699c4c2f1a4d36052dfeb66c56c4528b30e58",
+  "source_tree": "14c83ea2149e8541192176acc8388e0820a79cb2",
   "series_file": "series",
-  "series_sha256": "84674f982b6fff18c186cfc7f26a41d524c0f89377ccf4b0ffc8f6ef735b04e6",
+  "series_sha256": "2e09b46fc7eaf4e52e1d49f7dcb636b71058696fdce73ce6b6c0545ad3b5d5f1",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -112,6 +112,10 @@
     {
       "name": "110-minimax-h3-short-dit-cuts.patch",
       "sha256": "abb870ccf592c9cf33c4afa3426e52699c3be7e638fa80591c3c409dc7be6aee"
+    },
+    {
+      "name": "112-krea2-ffn-swiglu-and-norm-mod-fusion.patch",
+      "sha256": "64205726691d1c0c60ff1ce1c41e90a2e2f6e04fdc9158ffc82324d8cf54dd5f"
     }
   ],
   "features": {
