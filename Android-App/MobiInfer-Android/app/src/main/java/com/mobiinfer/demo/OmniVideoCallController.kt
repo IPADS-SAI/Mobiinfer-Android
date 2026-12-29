@@ -255,9 +255,7 @@ internal class OmniVideoCallController(
         private val committedTurnIds = HashSet<Long>()
         private var nextTurnId = 1L
         private var visionLoaded = false
-        private var pendingVisionPath: String? = null
-        private var upgradingVision = false
-        private var micMutedBeforeUpgrade = false
+        private var visionUpgradeJob: Job? = null
         private var fatalDialog: AlertDialog? = null
         private val cameraEngine = FullscreenDuplexCamera(
             preview = binding.videoCallPreview,
@@ -633,7 +631,7 @@ internal class OmniVideoCallController(
 
         private fun toggleCameraLive() {
             val call = duplexCall ?: return
-            if (!call.active.get() || isSharing) return
+            if (!call.active.get() || isSharing || inBackground || visionUpgradeJob?.isActive == true) return
             if (cameraActive) {
                 setCameraActive(false)
                 return
@@ -651,26 +649,34 @@ internal class OmniVideoCallController(
                 return
             }
 
-            activity.lifecycleScope.launch {
-                val visionPath = withContext(Dispatchers.IO) { resolveVisionPath() }
-                if (closed || duplexCall !== call || !call.active.get() || cameraActive) return@launch
-                if (visionPath.isEmpty()) {
-                    Toast.makeText(activity, R.string.omni_vc_no_vision_toast, Toast.LENGTH_SHORT).show()
-                    return@launch
+            visionUpgradeJob = activity.lifecycleScope.launch {
+                try {
+                    val path = withContext(Dispatchers.IO) { resolveVisionPath() }
+                    if (closed || duplexCall !== call || !call.active.get()) return@launch
+                    if (path.isEmpty()) {
+                        Toast.makeText(activity, R.string.omni_vc_no_vision_toast, Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                    val ready = runCatchingNonCancellation { call.enableVision(path) }
+                        .onFailure { Log.w(TAG, "Could not enable Vision for the active call", it) }
+                        .getOrDefault(false)
+                    if (closed || duplexCall !== call || !call.active.get()) return@launch
+                    if (ready) {
+                        visionLoaded = true
+                        if (!inBackground && hasCameraPermission()) setCameraActive(true)
+                    } else {
+                        Toast.makeText(activity, R.string.omni_wechat_vision_failed, Toast.LENGTH_SHORT).show()
+                    }
+                } finally {
+                    visionUpgradeJob = null
+                    if (!closed) {
+                        refreshDockControls()
+                        refreshDuplexHint()
+                    }
                 }
-                micMutedBeforeUpgrade = call.micMuted.get()
-                pendingVisionPath = visionPath
-                upgradingVision = true
-                duplexCall = null
-                subtitleResetJob?.cancel()
-                aiCurrentlySpeaking = false
-                bargeInHint.clear()
-                binding.videoCallDuplexWaveform.updateLevels(0f, 0f, false, false, micMutedBeforeUpgrade)
-                refreshDockControls()
-                refreshDuplexHint()
-                binding.videoCallSubtitleText.setText(R.string.omni_vc_connect_loading)
-                call.active.set(false)
             }
+            refreshDockControls()
+            refreshDuplexHint()
         }
 
         private fun showCameraPermissionHint() {
@@ -726,7 +732,7 @@ internal class OmniVideoCallController(
             )
             val connected = duplexCall?.active?.get() == true
             binding.btnVcMute.isEnabled = connected
-            binding.btnVcCamera.isEnabled = connected
+            binding.btnVcCamera.isEnabled = connected && visionUpgradeJob?.isActive != true
             binding.chipVcNote.isEnabled = connected
             binding.chipVcOcr.isVisible = cameraActive && visionLoaded
             binding.chipVcOcr.isEnabled = connected && cameraActive && visionLoaded
@@ -737,7 +743,7 @@ internal class OmniVideoCallController(
             binding.chipVcNote.alpha = controlsAlpha
             binding.chipVcOcr.alpha = controlsAlpha
             binding.chipVcStatus.alpha = controlsAlpha
-            val muted = duplexCall?.micMuted?.get() ?: micMutedBeforeUpgrade
+            val muted = duplexCall?.micMuted?.get() == true
             binding.btnVcMute.isSelected = muted
             binding.btnVcMute.setImageResource(if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic)
             setButtonIconTint(binding.btnVcMute, if (muted) COLOR_ICON_MUTED else Color.WHITE)
@@ -820,9 +826,9 @@ internal class OmniVideoCallController(
         private fun refreshDuplexHint() {
             if (closed) return
             val call = duplexCall
-            if (call == null || callConnectedElapsedMs == 0L) {
+            if (call == null || callConnectedElapsedMs == 0L || visionUpgradeJob?.isActive == true) {
                 binding.videoCallDuplexHint.setText(
-                    if (upgradingVision) R.string.omni_wechat_starting_vision else R.string.omni_vc_hint_connecting,
+                    if (visionUpgradeJob?.isActive == true) R.string.omni_wechat_starting_vision else R.string.omni_vc_hint_connecting,
                 )
                 binding.videoCallDuplexHint.setTextColor(COLOR_HINT_DEFAULT)
                 bindStartIcon(binding.videoCallDuplexHint, R.drawable.ic_vc_duplex_arrows, COLOR_HINT_DEFAULT)
@@ -934,23 +940,7 @@ internal class OmniVideoCallController(
                 }
             }
 
-            while (!closed) {
-                try {
-                    runCall(visionPath)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (!upgradingVision || visionPath.isEmpty()) throw e
-                    Log.w(TAG, "Could not upgrade Omni call to video", e)
-                    upgradingVision = false
-                    pendingVisionPath = null
-                    Toast.makeText(activity, R.string.omni_wechat_vision_failed, Toast.LENGTH_SHORT).show()
-                    visionPath = ""
-                    continue
-                }
-                visionPath = pendingVisionPath ?: return
-                pendingVisionPath = null
-            }
+            if (!closed) runCall(visionPath)
         }
 
         private suspend fun runCall(visionPath: String) {
@@ -980,7 +970,7 @@ internal class OmniVideoCallController(
                 onInitStage = { stage ->
                     if (!closed) {
                         refreshDuplexHint()
-                        if (!upgradingVision) binding.videoCallSubtitleText.setText(
+                        binding.videoCallSubtitleText.setText(
                             if (stage == R.string.omni_vc_connect_audio) R.string.omni_vc_hint_connecting
                             else R.string.omni_vc_connect_loading,
                         )
@@ -997,7 +987,6 @@ internal class OmniVideoCallController(
                         if (duplexCall == null) {
                             duplexCall = call
                             visionLoaded = visionPath.isNotEmpty()
-                            upgradingVision = false
                             if (inBackground) cameraBeforeBackground = visionLoaded && screenShare == null
                             setCameraActive(!inBackground && screenShare == null && visionLoaded && hasCameraPermission())
                         }
@@ -1126,7 +1115,6 @@ internal class OmniVideoCallController(
                     }
                 },
             )
-            call.setMicMuted(micMutedBeforeUpgrade)
             session.runDuplexCall(
                 context = activity.applicationContext,
                 model = model,
@@ -1206,8 +1194,9 @@ internal class OmniVideoCallController(
             subtitleResetJob = null
             duplexCall?.active?.set(false)
             duplexCall = null
+            visionUpgradeJob?.cancel()
             cameraEngine.release()
-            if (!finishedRunning && (callConnectedElapsedMs == 0L || upgradingVision)) worker?.cancel()
+            if (!finishedRunning && callConnectedElapsedMs == 0L) worker?.cancel()
             if (worker == null) publishRecap()
             onSessionStateChanged()
             if (worker == null) onTranscriptFinished()

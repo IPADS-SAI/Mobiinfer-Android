@@ -362,7 +362,9 @@ struct omni_context {
 #ifdef __ANDROID__
     OmniDuplexPerf duplex_perf;
 #endif
-    struct vision_ctx * ctx_vision = NULL;
+    // Published once and retained until free, after the workers have joined.
+    std::atomic<struct vision_ctx *> ctx_vision{nullptr};
+    std::mutex vision_upgrade_mtx;
     struct audition_ctx * ctx_audio = NULL;
     
     struct llama_context * ctx_llama = NULL;
@@ -866,6 +868,11 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                                 llama_model * existing_model = nullptr, llama_context * existing_ctx = nullptr,
                                 const std::string & base_output_dir = "./tools/omni/output",
                                 bool audio_use_gpu = true);
+
+// Stage and publish an encoder without resetting the live session. Idempotent
+// once loaded. The caller must keep the context alive through the operation.
+bool omni_enable_vision(struct omni_context * ctx, const std::string & path);
+bool omni_vision_loaded(const struct omni_context * ctx);
 
 void omni_free(struct omni_context * ctx_omni);
 void omni_request_stop(struct omni_context * ctx_omni);

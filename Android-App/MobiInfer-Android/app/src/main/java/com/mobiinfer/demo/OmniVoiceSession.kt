@@ -100,6 +100,22 @@ internal class OmniVoiceSession {
         val videoFrames = OmniVideoFrameCoalescer()
         val manualPromptQueue = Channel<QuickPrompt>(capacity = 4)
 
+        @Volatile
+        internal var visionEnabler: ((String) -> Boolean)? = null
+
+        @Volatile
+        internal var fastUpgradedVision = false
+            private set
+
+        internal suspend fun enableVision(path: String): Boolean = withContext(Dispatchers.IO) {
+            val enable = visionEnabler ?: return@withContext false
+            if (!active.get() || !enable(path) || !active.get() || visionEnabler !== enable) {
+                return@withContext false
+            }
+            fastUpgradedVision = isFastQ8DuplexVisionPath(path)
+            true
+        }
+
         fun setMicMuted(muted: Boolean) {
             if (micMuted.getAndSet(muted) != muted) {
                 micGen.incrementAndGet()
@@ -515,6 +531,7 @@ internal class OmniVoiceSession {
                         fastDuplexVision1Hz = isFastQ8DuplexVision && visionPath.isNotEmpty(),
                     )
                 } finally {
+                    call.active.set(false)
                     activeDuplexCall.compareAndSet(call, null)
                     playback.setEnabled(false)
                     engine.setAudioChunkListener(null)
@@ -729,8 +746,10 @@ internal class OmniVoiceSession {
                 .onFailure { Log.w(TAG, "Could not enter communication audio mode", it) }
             val utterances = runCatchingNonCancellation { DuplexUtteranceRecorder(context.cacheDir) }.getOrNull()
             try {
+                call.visionEnabler = engine::enableVision
                 return executeDuplexAudio(engine, playback, call, fastDuplexVision1Hz, utterances) && !focusLost.get()
             } finally {
+                call.visionEnabler = null
                 utterances?.clearAll()
             }
         } finally {
@@ -785,7 +804,7 @@ internal class OmniVoiceSession {
         val prioritizingQuickPrompt = AtomicBoolean(false)
 
         fun liveVisionDue(now: Long): Boolean =
-            call.adaptiveVisionPending?.invoke() ?: (fastDuplexVision1Hz &&
+            call.adaptiveVisionPending?.invoke() ?: ((fastDuplexVision1Hz || call.fastUpgradedVision) &&
                 idleVisionCooldownElapsed(now, lastVisionPushElapsedMs.get(), lastVisionCostMs.get()))
         val lastLatencyMs = AtomicInteger(0)
         val lastEmittedSubtitle = AtomicReference("")
@@ -1190,7 +1209,7 @@ internal class OmniVoiceSession {
                             visionRefreshRequested = refreshRequested,
                             nowElapsedMs = nowElapsedMs,
                             lastVisionPushElapsedMs = lastVisionPushElapsedMs.get(),
-                            fastDuplexVision1Hz = fastDuplexVision1Hz && call.adaptiveVisionPending == null,
+                            fastDuplexVision1Hz = (fastDuplexVision1Hz || call.fastUpgradedVision) && call.adaptiveVisionPending == null,
                             lastVisionCostMs = lastVisionCostMs.get(),
                         )
                         val wasInitialOpenUnit = !initialOpenUnitSent

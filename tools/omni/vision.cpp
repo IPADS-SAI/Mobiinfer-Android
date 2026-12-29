@@ -254,6 +254,8 @@ struct vision_ctx {
         int batch_size = 0;
     } graph_cache;
 
+    ggml_backend_ptr backend_cpu_owner;
+    ggml_backend_ptr backend_owner;
     ggml_backend_sched_ptr sched;
 
     // for debugging
@@ -268,8 +270,8 @@ struct vision_ctx {
             LOG_WRN("%s: allow_htp_shared requested without compute_mtx; keeping HTP isolated\n", __func__);
         }
 
-        ggml_backend_ptr cpu_owner(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
-        backend_cpu = cpu_owner.get();
+        backend_cpu_owner.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        backend_cpu = backend_cpu_owner.get();
         if (!backend_cpu) {
             throw std::runtime_error("failed to initialize CPU backend");
         }
@@ -352,7 +354,7 @@ struct vision_ctx {
             }
         }
 
-        ggml_backend_ptr device_owner(backend);
+        backend_owner.reset(backend);
         if (backend) {
             LOG_INF("%s: vision using %s backend\n", __func__, ggml_backend_name(backend));
             backend_ptrs.push_back(backend);
@@ -368,8 +370,9 @@ struct vision_ctx {
         sched.reset(
             ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), 8192, false, true)
         );
-        device_owner.release();
-        cpu_owner.release();
+        if (!sched) {
+            throw std::runtime_error("failed to initialize vision scheduler");
+        }
     }
 
     ~vision_ctx() {
@@ -379,10 +382,8 @@ struct vision_ctx {
         }
         sched.reset();
         buf.reset();
-        ggml_backend_free(backend);
-        if (backend != backend_cpu) {
-            ggml_backend_free(backend_cpu);
-        }
+        backend_owner.reset();
+        backend_cpu_owner.reset();
     }
 
     // this function is added so that we don't change too much of the existing code
@@ -1271,6 +1272,11 @@ struct vision_model_loader {
             get_u32(KEY_IMAGE_SIZE, hparams.image_size);
             get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.preproc_image_size, false);
             get_u32(KEY_PATCH_SIZE, hparams.patch_size);
+            if (hparams.n_embd <= 0 || hparams.n_head <= 0 || hparams.n_embd % hparams.n_head != 0 ||
+                    hparams.n_layer <= 0 || hparams.patch_size <= 0 || hparams.image_size < hparams.patch_size ||
+                    hparams.patch_size > INT32_MAX / 4) {
+                throw std::runtime_error("invalid vision dimensions");
+            }
             get_u32(KEY_IMAGE_CROP_RESOLUTION, hparams.image_crop_resolution, false);
             get_i32(KEY_MINICPMV_VERSION, hparams.minicpmv_version, false);
             get_u32(KEY_MINICPMV_QUERY_NUM, hparams.minicpmv_query_num, false);
@@ -1297,6 +1303,9 @@ struct vision_model_loader {
             {
                 std::vector<int> pinpoints;
                 get_arr_int(KEY_IMAGE_GRID_PINPOINTS, pinpoints, false);
+                if (pinpoints.size() % 2 != 0) {
+                    throw std::runtime_error("expected pairs of vision grid dimensions");
+                }
                 if (!pinpoints.empty()) {
                     for (size_t i = 0; i < pinpoints.size(); i += 2) {
                         hparams.image_res_candidates.push_back({
@@ -1330,15 +1339,17 @@ struct vision_model_loader {
                 }
             }
             
-            int idx_mean = gguf_find_key(ctx_gguf.get(), KEY_IMAGE_MEAN);
-            int idx_std  = gguf_find_key(ctx_gguf.get(), KEY_IMAGE_STD);
-            GGML_ASSERT(idx_mean >= 0 && "image_mean not found");
-            GGML_ASSERT(idx_std >= 0  && "image_std not found");
-            const float * mean_data = (const float *) gguf_get_arr_data(ctx_gguf.get(), idx_mean);
-            const float * std_data  = (const float *) gguf_get_arr_data(ctx_gguf.get(), idx_std);
-            for (int i = 0; i < 3; ++i) {
-                hparams.image_mean[i] = mean_data[i];
-                hparams.image_std[i]  = std_data[i];
+            for (const auto & normalization : {
+                    std::make_pair(KEY_IMAGE_MEAN, hparams.image_mean),
+                    std::make_pair(KEY_IMAGE_STD, hparams.image_std)}) {
+                const int64_t id = gguf_find_key(ctx_gguf.get(), normalization.first);
+                if (id < 0 || gguf_get_kv_type(ctx_gguf.get(), id) != GGUF_TYPE_ARRAY ||
+                        gguf_get_arr_type(ctx_gguf.get(), id) != GGUF_TYPE_FLOAT32 ||
+                        gguf_get_arr_n(ctx_gguf.get(), id) != 3) {
+                    throw std::runtime_error(std::string("invalid vision normalization: ") + normalization.first);
+                }
+                const auto * values = static_cast<const float *>(gguf_get_arr_data(ctx_gguf.get(), id));
+                std::copy_n(values, 3, normalization.second);
             }
 
             // Load the vision feature layer indices if they are explicitly provided;
@@ -1384,6 +1395,10 @@ struct vision_model_loader {
                             hparams.insert_layer_id = wa_layer_indexes[0];
                         }
 
+                        if (hparams.proj_scale_factor == 4 &&
+                                (hparams.insert_layer_id < 0 || hparams.insert_layer_id >= hparams.n_layer)) {
+                            throw std::runtime_error("invalid vision merger layer");
+                        }
                         const int align = hparams.patch_size * hparams.proj_scale_factor;
                         if (align > 0 && hparams.warmup_image_size % align != 0) {
                             hparams.warmup_image_size = std::max(align, (hparams.warmup_image_size / align) * align);
@@ -1413,6 +1428,90 @@ struct vision_model_loader {
             LOG_INF("\n");
             LOG_INF("%s: model size:         %.2f MiB\n", __func__, model_size / 1024.0 / 1024.0);
             LOG_INF("%s: metadata size:      %.2f MiB\n", __func__, ggml_get_mem_size(ctx_meta.get()) / 1024.0 / 1024.0);
+        }
+    }
+
+    // Check the tensor dimensions before constructing a graph, where ggml
+    // treats incompatible shapes as programming errors and aborts.
+    static void validate_tensor_shapes(const vision_model & model) {
+        const int64_t width = model.hparams.n_embd;
+        auto matrix = [](const ggml_tensor * t, int64_t cols, int64_t rows) {
+            if (t && (t->ne[0] != cols || t->ne[1] != rows || !ggml_is_matrix(t))) {
+                throw std::runtime_error(std::string("invalid shape for vision tensor ") + t->name);
+            }
+        };
+        auto vector = [&](const ggml_tensor * t, int64_t size) { matrix(t, size, 1); };
+        auto attention = [&](const ggml_tensor * w, const ggml_tensor * b, int64_t dim) {
+            matrix(w, dim, dim);
+            vector(b, dim);
+        };
+        auto ffn = [&](const ggml_tensor * up, const ggml_tensor * up_b,
+                       const ggml_tensor * down, const ggml_tensor * down_b,
+                       int64_t input, int64_t output) {
+            const int64_t hidden = up->ne[1];
+            matrix(up, input, hidden);
+            matrix(down, hidden, output);
+            vector(up_b, hidden);
+            vector(down_b, output);
+        };
+
+        // All supported MiniCPM-O projectors index the learned 70 by 70 grid.
+        constexpr int position_grid = 70;
+        if (model.position_embeddings->ne[1] < position_grid * position_grid) {
+            throw std::runtime_error("vision position table is smaller than the learned patch grid");
+        }
+        matrix(model.position_embeddings, width, model.position_embeddings->ne[1]);
+        for (const auto * t : {model.patch_bias, model.pre_ln_w, model.pre_ln_b, model.post_ln_w, model.post_ln_b}) {
+            vector(t, width);
+        }
+        for (const auto & layer : model.layers) {
+            attention(layer.q_w, layer.q_b, width);
+            attention(layer.k_w, layer.k_b, width);
+            attention(layer.v_w, layer.v_b, width);
+            attention(layer.o_w, layer.o_b, width);
+            for (const auto * t : {layer.q_norm, layer.k_norm, layer.ln_1_w, layer.ln_1_b, layer.ln_2_w, layer.ln_2_b,
+                                   layer.ls_1_w, layer.ls_2_w}) {
+                vector(t, width);
+            }
+            ffn(layer.ff_up_w, layer.ff_up_b, layer.ff_down_w, layer.ff_down_b, width, width);
+            matrix(layer.ff_gate_w, width, layer.ff_up_w->ne[1]);
+            vector(layer.ff_gate_b, layer.ff_up_w->ne[1]);
+        }
+
+        if (is_minicpm_o_merger_vision(model)) {
+            const int64_t merged = 4 * width;
+            vector(model.mm_input_norm_w, merged);
+            vector(model.mm_input_norm_b, merged);
+            ffn(model.mm_ffn_up_w, model.mm_ffn_up_b, model.mm_ffn_down_w, model.mm_ffn_down_b,
+                merged, model.mm_ffn_down_w->ne[1]);
+            if (model.hparams.proj_scale_factor == 4) {
+                attention(model.vit_merger_attn_q_w, model.vit_merger_attn_q_b, width);
+                attention(model.vit_merger_attn_k_w, model.vit_merger_attn_k_b, width);
+                attention(model.vit_merger_attn_v_w, model.vit_merger_attn_v_b, width);
+                attention(model.vit_merger_attn_o_w, model.vit_merger_attn_o_b, width);
+                vector(model.vit_merger_ln1_w, width);
+                vector(model.vit_merger_ln1_b, width);
+                vector(model.vit_merger_ds_ln_w, merged);
+                vector(model.vit_merger_ds_ln_b, merged);
+                ffn(model.vit_merger_ds_up_w, model.vit_merger_ds_up_b,
+                    model.vit_merger_ds_down_w, model.vit_merger_ds_down_b, merged, width);
+            }
+        } else {
+            const int64_t dim = model.mm_model_proj->ne[0];
+            if (dim <= 0 || dim % 128 != 0 || model.hparams.minicpmv_query_num <= 0) {
+                throw std::runtime_error("invalid vision resampler dimensions");
+            }
+            matrix(model.mm_model_query, dim, model.hparams.minicpmv_query_num);
+            matrix(model.mm_model_kv_proj, width, dim);
+            matrix(model.mm_model_proj, dim, dim);
+            attention(model.mm_model_attn_q_w, model.mm_model_attn_q_b, dim);
+            attention(model.mm_model_attn_k_w, model.mm_model_attn_k_b, dim);
+            attention(model.mm_model_attn_v_w, model.mm_model_attn_v_b, dim);
+            attention(model.mm_model_attn_o_w, model.mm_model_attn_o_b, dim);
+            for (const auto * t : {model.mm_model_ln_q_w, model.mm_model_ln_q_b, model.mm_model_ln_kv_w,
+                                   model.mm_model_ln_kv_b, model.mm_model_ln_post_w, model.mm_model_ln_post_b}) {
+                vector(t, dim);
+            }
         }
     }
 
@@ -1463,9 +1562,9 @@ struct vision_model_loader {
         model.post_ln_b = get_tensor(string_format(TN_LN_POST, prefix, "bias"),   false);
 
         model.patch_bias = get_tensor(TN_PATCH_BIAS, false);
-        model.patch_embeddings = get_tensor(TN_PATCH_EMBD,   false);
+        model.patch_embeddings = get_tensor(TN_PATCH_EMBD);
 
-        model.position_embeddings = get_tensor(string_format(TN_POS_EMBD, prefix), false);
+        model.position_embeddings = get_tensor(string_format(TN_POS_EMBD, prefix));
 
         // layers
         model.layers.resize(hparams.n_layer);
@@ -1582,6 +1681,15 @@ struct vision_model_loader {
                 GGML_ASSERT(false && "unknown model type");
         }
 
+        const auto * patch = model.patch_embeddings;
+        if (patch->ne[0] != hparams.patch_size || patch->ne[1] != hparams.patch_size ||
+                patch->ne[2] != 3 || patch->ne[3] != hparams.n_embd ||
+                model.position_embeddings->ne[0] != hparams.n_embd) {
+            throw std::runtime_error("invalid vision patch or position embedding");
+        }
+
+        validate_tensor_shapes(model);
+
         // load data
         {
             std::vector<uint8_t> read_buf;
@@ -1603,6 +1711,9 @@ struct vision_model_loader {
                                                        __func__, ggml_backend_buft_name(buft)));
             }
             ggml_backend_buffer_set_usage(ctx_vision.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (htp_lk.owns_lock()) {
+                htp_lk.unlock();
+            }
             for (auto & t : tensors_to_load) {
                 ggml_tensor * cur = ggml_get_tensor(ctx_vision.ctx_data.get(), t->name);
                 const size_t offset = tensor_offset[t->name];
@@ -1617,8 +1728,18 @@ struct vision_model_loader {
                 } else {
                     // read into a temporary buffer first, then copy to device memory
                     read_buf.resize(num_bytes);
-                    fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
-                    ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                    if (fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes)) {
+                        if (htp_lk.mutex()) {
+                            htp_lk.lock();
+                        }
+                        ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                        if (htp_lk.owns_lock()) {
+                            htp_lk.unlock();
+                        }
+                    }
+                }
+                if (!fin) {
+                    throw std::runtime_error(string_format("%s: truncated vision tensor %s", __func__, t->name));
                 }
             }
             fin.close();
@@ -1694,6 +1815,9 @@ struct vision_model_loader {
             if (required) throw std::runtime_error("Key not found: " + key);
             return;
         }
+        if (gguf_get_kv_type(ctx_gguf.get(), i) != GGUF_TYPE_BOOL) {
+            throw std::runtime_error("Invalid type for " + key);
+        }
         output = gguf_get_val_bool(ctx_gguf.get(), i);
     }
 
@@ -1702,6 +1826,9 @@ struct vision_model_loader {
         if (i < 0) {
             if (required) throw std::runtime_error("Key not found: " + key);
             return;
+        }
+        if (gguf_get_kv_type(ctx_gguf.get(), i) != GGUF_TYPE_INT32) {
+            throw std::runtime_error("Invalid type for " + key);
         }
         output = gguf_get_val_i32(ctx_gguf.get(), i);
     }
@@ -1714,8 +1841,10 @@ struct vision_model_loader {
         }
         if (gguf_get_kv_type(ctx_gguf.get(), i) == GGUF_TYPE_INT32) {
             output = gguf_get_val_i32(ctx_gguf.get(), i);
-        } else {
+        } else if (gguf_get_kv_type(ctx_gguf.get(), i) == GGUF_TYPE_UINT32) {
             output = gguf_get_val_u32(ctx_gguf.get(), i);
+        } else {
+            throw std::runtime_error("Invalid type for " + key);
         }
     }
 
@@ -1724,6 +1853,9 @@ struct vision_model_loader {
         if (i < 0) {
             if (required) throw std::runtime_error("Key not found: " + key);
             return;
+        }
+        if (gguf_get_kv_type(ctx_gguf.get(), i) != GGUF_TYPE_FLOAT32) {
+            throw std::runtime_error("Invalid type for " + key);
         }
         output = gguf_get_val_f32(ctx_gguf.get(), i);
     }
@@ -1734,6 +1866,9 @@ struct vision_model_loader {
             if (required) throw std::runtime_error("Key not found: " + key);
             return;
         }
+        if (gguf_get_kv_type(ctx_gguf.get(), i) != GGUF_TYPE_STRING) {
+            throw std::runtime_error("Invalid type for " + key);
+        }
         output = std::string(gguf_get_val_str(ctx_gguf.get(), i));
     }
 
@@ -1743,12 +1878,15 @@ struct vision_model_loader {
             if (required) throw std::runtime_error("Key not found: " + key);
             return;
         }
-        int n = gguf_get_arr_n(ctx_gguf.get(), i);
+        if (gguf_get_kv_type(ctx_gguf.get(), i) != GGUF_TYPE_ARRAY ||
+                (gguf_get_arr_type(ctx_gguf.get(), i) != GGUF_TYPE_INT32 &&
+                 gguf_get_arr_type(ctx_gguf.get(), i) != GGUF_TYPE_UINT32)) {
+            throw std::runtime_error("Invalid type for " + key);
+        }
+        size_t n = gguf_get_arr_n(ctx_gguf.get(), i);
         output.resize(n);
         const int32_t * values = (const int32_t *)gguf_get_arr_data(ctx_gguf.get(), i);
-        for (int i = 0; i < n; ++i) {
-            output[i] = values[i];
-        }
+        std::copy_n(values, n, output.begin());
     }
 
     void set_llava_uhd_res_candidates(vision_model & model, const int max_patches_per_side) {

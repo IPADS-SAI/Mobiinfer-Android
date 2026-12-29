@@ -12,6 +12,6 @@
     <string name="omni_wechat_voice_subtitle">即時全雙工 · 純語音更省電，通話中可隨時開啟相機</string>
     <string name="omni_wechat_cancel">取消</string>
     <string name="omni_wechat_starting_vision">正在開啟視覺…</string>
-    <string name="omni_wechat_vision_failed">無法開啟視覺，正在返回語音通話。</string>
+    <string name="omni_wechat_vision_failed">無法開啟視覺，語音通話繼續。</string>
     <string name="omni_wechat_accessible_hold">輕觸開始錄音或傳送</string>
 </resources>

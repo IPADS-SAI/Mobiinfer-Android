@@ -1,12 +1,63 @@
 package com.mobiinfer.demo
 
 import kotlin.math.sin
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OmniVoiceSessionTest {
+    @Test
+    fun enablesVisionOnTheSameActiveVoiceCall() = runBlocking {
+        val call = OmniVoiceSession.DuplexCall(enableVision = false, firstTurnId = 12)
+        call.setMicMuted(true)
+        val path = "MiniCPM-o-5-vision-Q8_0-pad4320.gguf"
+        val tried = mutableListOf<String>()
+        call.visionEnabler = {
+            tried.add(it)
+            assertTrue(call.active.get())
+            assertFalse(call.cameraEnabled.get())
+            true
+        }
+
+        assertTrue(call.enableVision(path))
+        assertEquals(listOf(path), tried)
+        assertTrue(call.fastUpgradedVision)
+        assertTrue(call.active.get())
+        assertTrue(call.micMuted.get())
+        assertEquals(12L, call.firstTurnId)
+        assertFalse(call.cameraEnabled.get())
+        call.setCameraEnabled(true)
+        call.requestVisionRefresh()
+        assertTrue(call.visionRefreshRequested.get())
+    }
+
+    @Test
+    fun rejectedVisionUpgradePreservesVoiceAndCanBeRetried() = runBlocking {
+        val call = OmniVoiceSession.DuplexCall(enableVision = false)
+        call.visionEnabler = { false }
+        assertFalse(call.enableVision("bad.gguf"))
+        assertTrue(call.active.get())
+        assertFalse(call.cameraEnabled.get())
+        assertFalse(call.fastUpgradedVision)
+
+        call.visionEnabler = { true }
+        assertTrue(call.enableVision("valid.gguf"))
+    }
+
+    @Test
+    fun lateVisionCompletionDoesNotEnableAStoppedCall() = runBlocking {
+        val call = OmniVoiceSession.DuplexCall(enableVision = false)
+        call.visionEnabler = {
+            call.active.set(false)
+            true
+        }
+        assertFalse(call.enableVision("MiniCPM-o-5-vision-Q8_0-pad4320.gguf"))
+        assertFalse(call.cameraEnabled.get())
+        assertFalse(call.fastUpgradedVision)
+    }
+
     @Test
     fun heldAudioRejectsSilenceAndQuietRoomNoise() {
         assertFalse(OmniVoiceSession.hasAudibleSpeech(FloatArray(28_800)))

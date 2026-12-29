@@ -43,6 +43,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <filesystem>
 #include <future>
 #include <unordered_map>
 #include <fstream>
@@ -1770,6 +1771,7 @@ bool vision_image_load_from_bytes(const unsigned char * bytes, size_t bytes_leng
 }
 
 struct omni_embed * omni_image_embed_make_with_bytes(struct vision_ctx * ctx_vision, int n_threads, const unsigned char * image_bytes, int image_bytes_length) {
+    if (!ctx_vision) return nullptr;
     vision_image_u8 * img = vision_image_u8_init();
     if (!vision_image_load_from_bytes(image_bytes, image_bytes_length, img)) {
         vision_image_u8_free(img);
@@ -1810,6 +1812,7 @@ struct omni_embed * omni_image_embed_make_with_bytes(struct vision_ctx * ctx_vis
 }
 
 struct omni_embed * omni_image_embed_make_with_filename(struct vision_ctx * ctx_vision, int n_threads, std::string image_path) {
+    if (!ctx_vision) return nullptr;
     unsigned char* image_bytes;
     long image_bytes_length;
     auto loaded = load_file_to_bytes(image_path.c_str(), &image_bytes, &image_bytes_length);
@@ -1831,6 +1834,7 @@ bool omni_image_embed_make_chunks_with_filename(struct vision_ctx * ctx_vision, 
                                                  std::vector<std::vector<float>> & vision_chunks,
                                                  OmniVisionGridInfo * out_grid = nullptr,
                                                  double * encode_ms = nullptr) {
+    if (!ctx_vision) return false;
     unsigned char* image_bytes;
     long image_bytes_length;
     auto loaded = load_file_to_bytes(image_path.c_str(), &image_bytes, &image_bytes_length);
@@ -5143,6 +5147,149 @@ static std::optional<std::string> omni_init_env(const char * name) {
     return std::nullopt;
 }
 
+using vision_handle = std::unique_ptr<vision_ctx, decltype(&vision_free)>;
+
+static vision_handle omni_load_vision(omni_context * ctx_omni, const std::string & path,
+                                      double & lane_htp_ms, double & lane_vk_ms) {
+    using clock = std::chrono::steady_clock;
+    auto elapsed_ms = [](clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(clock::now() - start).count();
+    };
+    std::string vision_lower = path;
+    std::transform(vision_lower.begin(), vision_lower.end(), vision_lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool is_pad4320_gguf = (vision_lower.find("pad4320") != std::string::npos);
+    const char * htp_vision_env = std::getenv("OMNI_VISION_ALLOW_HTP");
+    const bool htp_env_disabled = (htp_vision_env != nullptr && std::strcmp(htp_vision_env, "0") == 0);
+    const bool allow_htp_shared = is_pad4320_gguf && !htp_env_disabled && (ctx_omni->ctx_llama != nullptr);
+
+    vision_context_params vparams;
+    vparams.use_gpu           = true;
+    vparams.verbosity         = GGML_LOG_LEVEL_INFO;
+    vparams.coreml_model_path = nullptr;
+    vparams.allow_htp_shared  = allow_htp_shared;
+    vparams.compute_mtx       = allow_htp_shared ? &ctx_omni->llama_mtx : nullptr;
+
+    auto stage_started = clock::now();
+    bool used_shared_htp = allow_htp_shared;
+    vision_handle ctx_vision(vision_init(path.c_str(), vparams), vision_free);
+    (allow_htp_shared ? lane_htp_ms : lane_vk_ms) += elapsed_ms(stage_started);
+    if (ctx_vision == nullptr && allow_htp_shared) {
+        LOG_WRN("%s: shared HTP vision_init failed (tight VMEM/rpcmem); retrying on non-HTP fallback\n",
+                __func__);
+        used_shared_htp       = false;
+        vparams.allow_htp_shared = false;
+        vparams.compute_mtx      = nullptr;
+        stage_started = clock::now();
+        ctx_vision.reset(vision_init(path.c_str(), vparams));
+        lane_vk_ms += elapsed_ms(stage_started);
+    }
+    if (ctx_vision && used_shared_htp) {
+        vision_set_compute_mutex(ctx_vision.get(), &ctx_omni->llama_mtx);
+        print_with_timestamp("Vision: loaded pad4320 projector on %s (shared_htp=%d)\n",
+                             vision_backend_name(ctx_vision.get()), 1);
+    }
+
+    // 🔧 [batch encode 开关] 由 common_params 控制（默认关闭）
+    if (ctx_vision) {
+        vision_set_batch_encode(ctx_vision.get(), ctx_omni->params->vpm_batch_encode);
+    }
+
+    // Set CoreML model path if available (for vision ANE acceleration)
+    // Note: .mlmodelc is a directory, not a file, so use stat instead of ifstream
+    if (ctx_vision && !ctx_omni->params->vision_coreml_model_path.empty()) {
+        struct stat coreml_stat;
+        if (stat(ctx_omni->params->vision_coreml_model_path.c_str(), &coreml_stat) == 0) {
+            vision_set_coreml_model_path(ctx_vision.get(), ctx_omni->params->vision_coreml_model_path.c_str());
+            LOG_INF("Vision CoreML model path set to: %s\n", ctx_omni->params->vision_coreml_model_path.c_str());
+        } else {
+            LOG_WRN("Vision CoreML model path does not exist: %s, skipping ANE\n", ctx_omni->params->vision_coreml_model_path.c_str());
+        }
+    }
+    return ctx_vision;
+}
+
+bool omni_vision_loaded(const omni_context * ctx) {
+    return ctx && ctx->ctx_vision.load(std::memory_order_acquire) != nullptr;
+}
+
+static uint64_t omni_vision_available_bytes() {
+    std::ifstream meminfo("/proc/meminfo");
+    std::string line;
+    while (std::getline(meminfo, line)) {
+        if (line.compare(0, 13, "MemAvailable:") == 0) {
+            std::istringstream value(line.substr(13));
+            uint64_t kib = 0;
+            return value >> kib && kib <= UINT64_MAX / 1024 ? kib * 1024 : 0;
+        }
+    }
+    return 0;
+}
+
+bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string & path,
+                                          const std::function<uint64_t()> & available_bytes) {
+    if (!ctx || !ctx->params || ctx->session_stop_event.load()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> upgrade_lock(ctx->vision_upgrade_mtx);
+    if (ctx->session_stop_event.load()) {
+        return false;
+    }
+    if (omni_vision_loaded(ctx)) {
+        return true;
+    }
+
+    try {
+        std::error_code file_error;
+        if (!std::filesystem::is_regular_file(path, file_error)) {
+            return false;
+        }
+        const uintmax_t model_size = std::filesystem::file_size(path, file_error);
+        if (file_error || model_size == 0) {
+            return false;
+        }
+
+        // Retain the Android call's 800 MiB emergency floor. Budget another
+        // 700 MiB for the encoder's graph, backend buffers and upload scratch.
+        constexpr uint64_t runtime_floor = 800 * 1024ULL * 1024;
+        constexpr uint64_t staging_reserve = runtime_floor + 700 * 1024ULL * 1024;
+        const uint64_t available = available_bytes();
+        if (available < staging_reserve ||
+                model_size > available - staging_reserve) {
+            LOG_WRN("%s: insufficient memory headroom for vision\n", __func__);
+            return false;
+        }
+
+        double htp_ms = 0;
+        double gpu_ms = 0;
+        auto staged = omni_load_vision(ctx, path, htp_ms, gpu_ms);
+        if (!staged || vision_n_mmproj_embd(staged.get()) != ctx->llm_n_embd ||
+                available_bytes() < runtime_floor) {
+            return false;
+        }
+
+        {
+            // Native compute boundary: prefill/decode and shared HTP access use
+            // llama_mtx. Readers acquire the pointer once per media unit. Voice
+            // units can remain queued or encoding audio across publication.
+            // The stop path sets session_stop_event under speek_mtx.
+            std::scoped_lock publish_lock(ctx->llama_mtx, ctx->speek_mtx);
+            if (ctx->session_stop_event.load()) {
+                return false;
+            }
+            ctx->ctx_vision.store(staged.release(), std::memory_order_release);
+        }
+        return true;
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: vision staging failed: %s\n", __func__, e.what());
+        return false;
+    }
+}
+
+bool omni_enable_vision(omni_context * ctx, const std::string & path) {
+    return omni_enable_vision_with_memory_probe(ctx, path, omni_vision_available_bytes);
+}
+
 struct omni_context * omni_init(struct common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,
                                 int tts_gpu_layers, const std::string & token2wav_device, bool duplex_mode,
                                 llama_model * existing_model, llama_context * existing_ctx,
@@ -6321,8 +6468,8 @@ void omni_warmup_ane(struct omni_context * ctx_omni) {
     LOG_INF("%s: starting ANE/CoreML warmup...\n", __func__);
 
     // 1. Vision ANE warmup
-    if (ctx_omni->ctx_vision) {
-        vision_coreml_warmup(ctx_omni->ctx_vision);
+    if (auto * vision = ctx_omni->ctx_vision.load(std::memory_order_acquire)) {
+        vision_coreml_warmup(vision);
     }
 
     // 2. Future: audio ANE warmup
@@ -6543,7 +6690,7 @@ void omni_free(struct omni_context * ctx_omni) {
         }
     }
     
-    vision_free(ctx_omni->ctx_vision);
+    vision_free(ctx_omni->ctx_vision.exchange(nullptr));
     audition_free(ctx_omni->ctx_audio);
     
     if (ctx_omni->use_tts) {
@@ -11654,7 +11801,8 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
         packet->index     = req->index;
         packet->user_text = req->user_text;
 
-        const bool has_img = !req->img_fname.empty() && ctx_omni->ctx_vision != nullptr;
+        auto * vision = ctx_omni->ctx_vision.load(std::memory_order_acquire);
+        const bool has_img = !req->img_fname.empty() && vision != nullptr;
         const bool has_aud = !req->aud_fname.empty();
 #ifdef __ANDROID__
         packet->silent_elided = !has_aud && req->img_fname.empty() && req->user_text.empty();
@@ -11669,7 +11817,7 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
         // 所以放在 VPM 任务启动之前（主线程）设置是安全的；若放 VPM 任务内部设置，
         // 也不会被 APM 看到。
         if (has_img && req->max_slice_nums >= 1) {
-            vision_set_max_slice_nums(ctx_omni->ctx_vision, req->max_slice_nums);
+            vision_set_max_slice_nums(vision, req->max_slice_nums);
         }
 
         // ---- VPM 任务 ----
@@ -11677,7 +11825,7 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
             if (!has_img) return 0.0;
             auto t0 = std::chrono::high_resolution_clock::now();
             if (!omni_image_embed_make_chunks_with_filename(
-                    ctx_omni->ctx_vision,
+                    vision,
                     params->cpuparams.n_threads,
                     req->img_fname,
                     packet->vision_embed,
@@ -13554,7 +13702,11 @@ static void omni_start_speech_workers(omni_context * ctx_omni) {
 
 bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text) {
 
-    if (ctx_omni->session_stop_event.load()) {
+    if (!ctx_omni || ctx_omni->session_stop_event.load()) {
+        return false;
+    }
+    auto * vision = ctx_omni->ctx_vision.load(std::memory_order_acquire);
+    if (!img_fname.empty() && !vision) {
         return false;
     }
     if (index != 0 && ctx_omni->system_snapshot_restore_failed) {
@@ -13802,18 +13954,14 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
     }
     else {
         if (!ctx_omni->async) {
-            if (img_fname.length() > 0 && ctx_omni->ctx_vision == nullptr) {
-                LOG_WRN("%s: image provided but ctx_vision is NULL (media_type=%d), skipping: %s\n",
-                        __func__, ctx_omni->media_type, img_fname.c_str());
-            }
-            if (img_fname.length() > 0 && ctx_omni->ctx_vision != nullptr) {
+            if (!img_fname.empty()) {
                 if (max_slice_nums >= 1) {
-                    vision_set_max_slice_nums(ctx_omni->ctx_vision, max_slice_nums);
+                    vision_set_max_slice_nums(vision, max_slice_nums);
                     LOG_INF("%s: [临时] max_slice_nums=%d for this prefill\n", __func__, max_slice_nums);
                 }
                 std::vector<std::vector<float>> vision_chunks;
                 OmniVisionGridInfo vision_grid;
-                if (!omni_image_embed_make_chunks_with_filename(ctx_omni->ctx_vision,
+                if (!omni_image_embed_make_chunks_with_filename(vision,
                         ctx_omni->params->cpuparams.n_threads, img_fname, vision_chunks, &vision_grid)) {
                     LOG_ERR("%s: failed to create vision embeddings for %s\n", __func__, img_fname.c_str());
                     return false;
@@ -13840,7 +13988,7 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
                     print_with_timestamp("stream_prefill(index=%d): user audio embedding: n_pos=%d\n", index, embeds->n_pos);
                     const bool use_slot_proto = ctx_omni->duplex_mode && ctx_omni->duplex_slot_protocol;
                     if (use_slot_proto) {
-                        const char * audio_prefix = (img_fname.empty() || ctx_omni->ctx_vision == nullptr)
+                        const char * audio_prefix = img_fname.empty()
                             ? "<unit><user_audio_slot>"
                             : "<user_audio_slot>";
                         eval_string(ctx_omni, ctx_omni->params, audio_prefix, ctx_omni->params->n_batch, &ctx_omni->n_past, false);
@@ -13864,23 +14012,18 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
             auto omni_embeds = std::make_unique<struct omni_embeds>();
             //video
             if (img_fname.length() > 0) {
-                if (ctx_omni->ctx_vision == nullptr) {
-                    LOG_WRN("%s: image provided but ctx_vision is NULL (media_type=%d), skipping: %s\n",
-                            __func__, ctx_omni->media_type, img_fname.c_str());
-                } else {
-                    LOG_INF("%s: img_fname:%s\n", __func__, img_fname.c_str());
-                    if (max_slice_nums >= 1) {
-                        vision_set_max_slice_nums(ctx_omni->ctx_vision, max_slice_nums);
-                        LOG_INF("%s: [临时] max_slice_nums=%d for this prefill\n", __func__, max_slice_nums);
-                    }
-                    if (!omni_image_embed_make_chunks_with_filename(ctx_omni->ctx_vision,
-                            ctx_omni->params->cpuparams.n_threads, img_fname, omni_embeds->vision_embed,
-                            &omni_embeds->vision_grid)) {
-                        LOG_ERR("%s: failed to create vision embeddings for %s\n", __func__, img_fname.c_str());
-                        return false;
-                    }
-                    LOG_INF("%s: vision_embed has %d chunks\n", __func__, (int)omni_embeds->vision_embed.size());
+                LOG_INF("%s: img_fname:%s\n", __func__, img_fname.c_str());
+                if (max_slice_nums >= 1) {
+                    vision_set_max_slice_nums(vision, max_slice_nums);
+                    LOG_INF("%s: [临时] max_slice_nums=%d for this prefill\n", __func__, max_slice_nums);
                 }
+                if (!omni_image_embed_make_chunks_with_filename(vision,
+                        ctx_omni->params->cpuparams.n_threads, img_fname, omni_embeds->vision_embed,
+                        &omni_embeds->vision_grid)) {
+                    LOG_ERR("%s: failed to create vision embeddings for %s\n", __func__, img_fname.c_str());
+                    return false;
+                }
+                LOG_INF("%s: vision_embed has %d chunks\n", __func__, (int)omni_embeds->vision_embed.size());
             }
             //audio
             // 只有在音频路径非空时才处理音频
@@ -14901,6 +15044,7 @@ bool omni_duplex_session_begin(struct omni_context * ctx_omni,
 int64_t omni_duplex_push_frame(struct omni_context * ctx_omni,
                                const OmniDuplexFrame & frame) {
     if (!ctx_omni || !ctx_omni->duplex_session) return -1;
+    if (!frame.img_fname.empty() && !omni_vision_loaded(ctx_omni)) return -1;
     DuplexSession * sess = ctx_omni->duplex_session;
     if (!sess->running.load()) return -1;
 

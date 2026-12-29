@@ -2,6 +2,8 @@
 #include "omni.h"
 #include "sidecar-paths.h"
 #include "vision.h"
+#include "omni-impl.h"
+#include "common.h"
 #include "tts-condition-graph.h"
 #include "token2wav/token2wav.h"
 
@@ -23,6 +25,8 @@
 #include <filesystem>
 #include <stdexcept>
 #include <thread>
+#include <fstream>
+#include <future>
 #include <vector>
 
 #define CHECK(expr)                                                             \
@@ -177,6 +181,132 @@ static int test_installed_sidecars(const std::string & root) {
         CHECK(finite(pcm));
         std::printf("CPU Q8_0 Token2Wav with F16 vocoder: %zu finite PCM samples\n", pcm.size());
     }
+    return 0;
+}
+
+static bool write_vision_fixture(const std::string & path, int attention_width = 8, int position_rows = 70 * 70) {
+    const ggml_context_ptr tensors(ggml_init({256 * 1024, nullptr, false}));
+    const gguf_context_ptr gguf(gguf_init_empty());
+    if (!tensors || !gguf) return false;
+
+    gguf_set_val_str(gguf.get(), KEY_PROJ_TYPE, "minicpmo5");
+    gguf_set_val_u32(gguf.get(), "clip.vision.embedding_length", 8);
+    gguf_set_val_u32(gguf.get(), "clip.vision.attention.head_count", 1);
+    gguf_set_val_u32(gguf.get(), "clip.vision.feed_forward_length", 16);
+    gguf_set_val_u32(gguf.get(), "clip.vision.block_count", 1);
+    gguf_set_val_u32(gguf.get(), "clip.vision.projection_dim", 32);
+    gguf_set_val_f32(gguf.get(), "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    gguf_set_val_u32(gguf.get(), KEY_IMAGE_SIZE, 4);
+    gguf_set_val_u32(gguf.get(), KEY_PATCH_SIZE, 2);
+    gguf_set_val_u32(gguf.get(), KEY_PROJ_SCALE_FACTOR, 2);
+    const float mean[] = {0.5f, 0.5f, 0.5f};
+    gguf_set_arr_data(gguf.get(), KEY_IMAGE_MEAN, GGUF_TYPE_FLOAT32, mean, 3);
+    gguf_set_arr_data(gguf.get(), KEY_IMAGE_STD, GGUF_TYPE_FLOAT32, mean, 3);
+
+    auto add = [&](const char * name, int width, int rows, int channels = 1, int filters = 1) {
+        auto * tensor = ggml_new_tensor_4d(tensors.get(), GGML_TYPE_F32, width, rows, channels, filters);
+        ggml_set_name(tensor, name);
+        std::memset(tensor->data, 0, ggml_nbytes(tensor));
+        gguf_add_tensor(gguf.get(), tensor);
+    };
+    add(TN_PATCH_EMBD, 2, 2, 3, 8);
+    add("v.position_embd.weight", 8, position_rows);
+    add("v.blk.0.attn_k.weight", 8, 8);
+    add("v.blk.0.attn_q.weight", 8, attention_width);
+    add("v.blk.0.attn_v.weight", 8, 8);
+    add("v.blk.0.attn_out.weight", 8, 8);
+    add("v.blk.0.ffn_up.weight", 8, 16);
+    add("v.blk.0.ffn_down.weight", 16, 8);
+    add(TN_MM_INP_NORM, 32, 1);
+    add("mm.up.weight", 32, 16);
+    add("mm.down.weight", 16, 32);
+    return gguf_write_to_file(gguf.get(), path.c_str(), false);
+}
+
+static int test_voice_vision_upgrade() {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto directory = fs::temp_directory_path() / ("test-omni-vision-" + std::to_string(stamp));
+    CHECK(fs::create_directory(directory));
+    struct cleanup_directory {
+        fs::path path;
+        ~cleanup_directory() {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    } cleanup{directory};
+    const std::string path = (directory / "vision.gguf").string();
+    CHECK(write_vision_fixture(path));
+
+    using context_ptr = std::unique_ptr<omni_context, decltype(&omni_free)>;
+    common_params params;
+    auto voice_context = [&]() {
+        context_ptr ctx(new omni_context, omni_free);
+        ctx->params = &params;
+        ctx->media_type = 1;
+        ctx->llm_n_embd = 32;
+        ctx->n_past = 42;
+        return ctx;
+    };
+
+    const auto enough = []() -> uint64_t { return 4ULL * 1024 * 1024 * 1024; };
+    const auto low = []() -> uint64_t { return 0; };
+    {
+        auto voice = voice_context();
+        CHECK(!omni_vision_loaded(voice.get()));
+        CHECK(!stream_prefill(voice.get(), "", "frame.jpg", 0));
+        CHECK(!stream_prefill(voice.get(), "voice.wav", "frame.jpg", 1));
+        CHECK(!omni_enable_vision(voice.get(), path + ".missing"));
+        CHECK(!omni_enable_vision_with_memory_probe(voice.get(), path, low));
+
+        const std::string invalid = (directory / "invalid.gguf").string();
+        std::ofstream(invalid) << "invalid GGUF";
+        CHECK(!omni_enable_vision_with_memory_probe(voice.get(), invalid, enough));
+        const std::string wrong_shape = (directory / "wrong-shape.gguf").string();
+        CHECK(write_vision_fixture(wrong_shape, 4));
+        CHECK(!omni_enable_vision_with_memory_probe(voice.get(), wrong_shape, enough));
+
+        const std::string short_positions = (directory / "short-positions.gguf").string();
+        CHECK(write_vision_fixture(short_positions, 8, 4));
+        CHECK(!omni_enable_vision_with_memory_probe(voice.get(), short_positions, enough));
+
+        voice->llm_n_embd = 64;
+        CHECK(!omni_enable_vision_with_memory_probe(voice.get(), path, enough));
+        CHECK(!omni_vision_loaded(voice.get()));
+        CHECK(voice->n_past == 42);
+    }
+
+    auto voice = voice_context();
+    unsigned probes = 0;
+    const auto drops_after_staging = [&]() -> uint64_t {
+        return ++probes == 1 ? 4ULL * 1024 * 1024 * 1024 : 0;
+    };
+    CHECK(!omni_enable_vision_with_memory_probe(voice.get(), path, drops_after_staging));
+    CHECK(probes == 2);
+    CHECK(!omni_vision_loaded(voice.get()));
+
+    std::unique_lock<std::mutex> busy(voice->llama_mtx);
+    std::promise<void> staged;
+    auto at_boundary = staged.get_future();
+    auto upgrade = std::async(std::launch::async, [&] {
+        unsigned calls = 0;
+        return omni_enable_vision_with_memory_probe(voice.get(), path, [&] {
+            if (++calls == 2) staged.set_value();
+            return enough();
+        });
+    });
+    const bool staged_successfully = at_boundary.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    const bool remained_private = !omni_vision_loaded(voice.get());
+    busy.unlock();
+    CHECK(upgrade.get());
+    CHECK(staged_successfully && remained_private);
+    CHECK(omni_vision_loaded(voice.get()));
+    auto * published = voice->ctx_vision.load();
+    CHECK(omni_enable_vision_with_memory_probe(voice.get(), path, low));
+    CHECK(voice->ctx_vision.load() == published);
+    CHECK(voice->n_past == 42 && voice->media_type == 1);
+    omni_request_stop(voice.get());
+    CHECK(!omni_enable_vision_with_memory_probe(voice.get(), path, enough));
     return 0;
 }
 
@@ -1192,6 +1322,7 @@ int main(int argc, char ** argv) {
     if (test_audio_final_marker_retains_originating_generation() != 0) return 1;
     if (test_parallel_init_coordinator() != 0) return 1;
     if (test_verified_prefix_and_tts_kv_isolation() != 0) return 1;
+    if (test_voice_vision_upgrade() != 0) return 1;
     if (test_audition_pool2d_parity() != 0) return 1;
     if (test_speech_cancellation_is_session_local() != 0) return 1;
     if (test_tool_call_speech_across_ticks() != 0) return 1;

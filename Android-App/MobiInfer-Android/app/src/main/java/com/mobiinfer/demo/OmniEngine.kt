@@ -337,6 +337,12 @@ class OmniEngine : AutoCloseable {
         }
     }
 
+    /** Retains the handle while Vision loads, alongside duplex audio push and poll. */
+    fun enableVision(path: String): Boolean = rwLock.read {
+        val handle = nativeHandle
+        handle != 0L && nativeEnableVision(handle, path)
+    }
+
     fun duplexBegin(
         systemPrompt: String = "",
         refAudioPath: String = "",
@@ -469,6 +475,8 @@ class OmniEngine : AutoCloseable {
         cacheDir: String,
         isolateDraftSearch: Boolean,
     ): Long
+
+    private external fun nativeEnableVision(handle: Long, visionPath: String): Boolean
 
     private external fun nativeInitSystemPrompt(
         handle: Long,

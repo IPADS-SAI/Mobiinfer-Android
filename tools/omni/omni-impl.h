@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cinttypes>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <vector>
 #include <set>
@@ -228,4 +229,6 @@ static std::string string_format(const char * fmt, ...) {
 
 
 
-
+struct omni_context;
+bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string & path,
+                                          const std::function<uint64_t()> & available_bytes);

@@ -98,6 +98,12 @@ private:
     bool     attached_ = false;
 };
 
+constexpr int32_t kVideoBorrowHeadroomMb = 2600;
+constexpr int32_t kDsparkHeadroomMb = 320;
+constexpr int64_t kVideoStandaloneHtpMinMb = 5000;
+constexpr int64_t kVideoReserveMb = 5400;
+constexpr int64_t kVideoWideProfileMb = 2340;
+
 struct MiniCpmOHandle {
     // Declared first so env_guard outlives ctx/params and restores process env last.
     mobiinfer::ScopedEnvGuard      env_guard;
@@ -105,6 +111,8 @@ struct MiniCpmOHandle {
     std::unique_ptr<common_params> params;
     struct omni_context *          ctx = nullptr;
     bool                           borrowed_from_llama_engine = false;
+    bool                           standalone_htp = false;
+    bool                           active_draft = false;
     std::string                    work_dir;
     std::vector<std::string>       temp_files;
 
@@ -624,8 +632,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             constexpr int32_t kVideoSoftShrinkMb = 1500;
             constexpr int32_t kVideoSoftGrowHighMb = 1850;
             constexpr int32_t kVideoEmergencyFloorMb = 800;
-            constexpr int32_t kVideoBorrowHeadroomMb = 2600;
-            constexpr int32_t kDsparkHeadroomMb = 320;
             constexpr int32_t kStandaloneVideoDraftMax = 2;
             const bool is_video = !vision_path.empty();
             const std::string resolved_draft_path = discoverOmniDraftGguf(llm_path, model_dir, isolateDraftSearch == JNI_TRUE);
@@ -670,7 +676,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                       static_cast<long long>(avail_mb), base_headroom_mb + kDsparkHeadroomMb);
             }
 
-            if (!has_borrowed && !experts_dir.empty()) {
+            handle->standalone_htp = !has_borrowed && !experts_dir.empty();
+            if (handle->standalone_htp) {
                 if (ggml_backend_reg_count() == 0) {
                     ggml_backend_load_all();
                 }
@@ -784,9 +791,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     (phys_ram <= 0 && soc_arch == mobiinfer::HexagonHtpArch::V85);
 
                 // Reserve for the dense LLM, Omni sidecars, and in-call memory headroom.
-                constexpr int64_t kVideoReserveMb = 5400;
-                constexpr int64_t kVideoWideProfileMb = 2340; // 136 chunks at ~17.2 MiB each
-                const int64_t min_safe_avail_mb = is_video ? 5000 : 3200;
+                const int64_t min_safe_avail_mb = is_video ? kVideoStandaloneHtpMinMb : 3200;
                 if ((is_video || avail_mb >= 0) && avail_mb < min_safe_avail_mb) {
                     LOG_E("nativeInit: MemAvailable=%lld MiB < %lld MiB minimum required for 35B Omni session; aborting init cleanly to prevent Android LMK SIGKILL",
                           static_cast<long long>(avail_mb), static_cast<long long>(min_safe_avail_mb));
@@ -1018,6 +1023,11 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 }
             }
 
+            if (is_video && !omni_vision_loaded(ctx)) {
+                LOG_E("nativeInit: required vision encoder initialization failed");
+                return 0L;
+            }
+
             if (enable_tts && (!ctx->ctx_tts_llama || !ctx->token2wav_initialized || !ctx->token2wav_session)) {
                 LOG_E("nativeInit: required native TTS or Token2Wav initialization failed");
                 return 0L;
@@ -1026,6 +1036,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             // Enable async pipeline so stream_prefill supports audio+vision+text and duplex mode.
             ctx->async = true;
             handle->ctx = ctx;
+            handle->active_draft = !p.speculative.draft.mparams.path.empty();
 
             // Resolve JVM callback handle for streaming 24 kHz PCM chunks back to Kotlin.
             if (env->GetJavaVM(&handle->jvm) == JNI_OK && thiz != nullptr) {
@@ -1066,6 +1077,35 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
         },
         static_cast<jlong>(0L),
         [](const char * msg) { LOG_E("nativeInit threw: %s", msg); });
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeEnableVision(
+    JNIEnv * env, jobject /* thiz */, jlong handlePtr, jstring visionPath) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (!h) return JNI_FALSE;
+            std::lock_guard<std::mutex> lock(h->mtx);
+            if (h->stop_requested.load(std::memory_order_acquire) || !h->ctx) return JNI_FALSE;
+            if (omni_vision_loaded(h->ctx)) return JNI_TRUE;
+            int64_t required_mb = 0;
+            if (h->borrowed_from_llama_engine) {
+                required_mb = kVideoBorrowHeadroomMb + (h->active_draft ? kDsparkHeadroomMb : 0);
+            } else if (h->standalone_htp) {
+                required_mb = h->active_draft ? kVideoReserveMb + kVideoWideProfileMb + kDsparkHeadroomMb
+                                             : kVideoStandaloneHtpMinMb;
+            }
+            if (required_mb > 0 && readProcMemAvailableMb() < required_mb) {
+                LOG_W("nativeEnableVision: active LLM profile requires %lld MiB for video",
+                      static_cast<long long>(required_mb));
+                return JNI_FALSE;
+            }
+            const std::string path = jni_guard::jstring_to_std_string(env, visionPath);
+            return omni_enable_vision(h->ctx, path) ? JNI_TRUE : JNI_FALSE;
+        },
+        JNI_FALSE,
+        [](const char * msg) { LOG_E("nativeEnableVision threw: %s", msg); });
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1145,6 +1185,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativePrefillUnit(
                 LOG_E("nativePrefillUnit: missing or stopped omni_context");
                 return JNI_FALSE;
             }
+
+            if (imageBytes != nullptr && !omni_vision_loaded(h->ctx)) return JNI_FALSE;
 
             if (!h->ctx->system_prompt_initialized) {
                 if (!stream_prefill(h->ctx, h->ctx->ref_audio_path, "", /*index=*/0)) {
@@ -1420,6 +1462,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
                 return 0L;
             }
 
+            if (imageBytes != nullptr && !omni_vision_loaded(ctx)) return 0L;
+
             std::string event_text = jni_guard::jstring_to_std_string(env, eventText);
 
             // Live real-time backpressure: never let live call latency drift behind real time,
@@ -1444,7 +1488,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
             std::string wav_path;
             std::string img_path;
             const bool want_image =
-                (imageBytes != nullptr) && !drop_image_for_backpressure && (ctx->ctx_vision != nullptr);
+                imageBytes != nullptr && !drop_image_for_backpressure;
             if (audioPcm16k != nullptr || want_image) {
                 constexpr uint32_t kDuplexStageRingMask = 63u;
                 std::lock_guard<std::mutex> stage_lock(h->duplex_stage_mtx);
