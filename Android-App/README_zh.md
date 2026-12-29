@@ -87,6 +87,17 @@ files/models/minicpm-v-4_7/
 
 **危险模式 · 全部允许** 需要单独确认。启用后，所有应用内聊天中的 Linux 命令都会自动执行。网页和文件中的内容可能诱导模型执行有害命令，请只在任务可信时开启。应用进程结束后，危险模式自动关闭。关闭 Agent 权限或终端总开关会中止 Agent 命令并撤销自动执行权限。重新开启终端时，Agent 权限仍然关闭。本地 HTTP API 不提供此工具。
 
+## 端侧智能体互信与带宽感知协同
+
+MobiInfer 内置默认**关闭**的端侧智能体密码学身份、互信配对与带宽准入层（`com.mobiinfer.demo.trust`），支持多台 Android 设备在可信 Wi-Fi 局域网、USB 共享网络、以太网或 Tailscale 组网下，于带宽充足且本机算力空闲时进行点对点本地 Agent 协同：
+
+- **自认证身份与 Keystore 保护**：生成独立的 P-256 ECDSA 签名密钥对与 ECDH 加密密钥对，共同绑定为 `did:mobi:<40位十六进制>` 标识及对称 30 位安全校验码（Safety Number）；私钥与信任账本通过 Android Keystore AES-256-GCM 加密保存在 `noBackupFilesDir`，损坏时严格失败关闭，绝不静默重置身份。
+- **签名配对、公钥钉扎与最小权限作用域**：通过带有效期的签名邀请（`SignedPairingInvite`）完成显式配对，按作用域（`ping_status`、`chat_query`、`task_delegate`、`profile_exchange`）最小化授权，强制钉扎对端公钥、支持签名校验的 DHCP 动态地址刷新（`SignedEndpointAnnouncement`）与即时吊销。
+- **前向安全端到端加密与提示词注入隔离**：`POST /v1/mobi/a2a`（`PeerA2aLocalServer`，默认端口 `8089`）采用逐消息临时 P-256 ECDH + HKDF-SHA256 + AES-256-GCM 端到端加密与“先验签后解密”防重放窗口；所有对端输入与 `ask_peer_agent` 工具返回均封装在 `<untrusted_data source="peer:...">` 信封内，并在 `ToolOrchestrator` 中要求用户显式确认。
+- **带宽与设备健康度准入（`PeerBandwidthGate`）**：默认拦截蜂窝网络、漫游与计费热点流量，结合实时 EWMA 吞吐率/RTT 采样识别弱网拥塞，并在低电量、发热降频、前台用户正在生成回复或 MoE 内存承压时自动延后跨端请求（或返回 `HTTP 503`）。
+
+完整协议与安全规范见 **[../docs/peer-trust-and-identity.md](../docs/peer-trust-and-identity.md)**。
+
 ## 从源码构建
 
 依赖：Android Studio（Giraffe+）、Android SDK + NDK `27.0.12077973`、CMake `4.1.2`（SDK）、Python 3.9 或更高版本、Hexagon SDK（`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`）。
