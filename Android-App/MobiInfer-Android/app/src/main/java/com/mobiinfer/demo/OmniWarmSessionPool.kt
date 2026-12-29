@@ -2,7 +2,10 @@ package com.mobiinfer.demo
 
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import java.io.File
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -168,10 +171,45 @@ internal class OmniWarmSessionPool<T : Any>(
     }
 }
 
-// Serialize disposal with lease admission, including a TTL callback that's already running.
+/** FIFO disposal and a suspending barrier for engine admission. */
+internal class WarmSessionDisposal(private val worker: Executor) {
+    private var pending: Deferred<Unit>? = null
+
+    @Synchronized
+    fun enqueue(close: () -> Unit) {
+        val completion = CompletableDeferred<Unit>()
+        pending = completion
+        worker.execute {
+            try {
+                close()
+                completion.complete(Unit)
+            } catch (failure: Throwable) {
+                completion.completeExceptionally(failure)
+            }
+        }
+    }
+
+    suspend fun await() {
+        while (true) {
+            val current = synchronized(this) { pending } ?: return
+            try {
+                current.await()
+            } finally {
+                synchronized(this) {
+                    if (pending === current && current.isCompleted) pending = null
+                }
+            }
+        }
+    }
+}
+
+// Serialize detaching and enqueueing with admission, including TTL callbacks.
 internal object OmniWarmSessions {
     private val lock = Any()
     private val timer = Executors.newSingleThreadScheduledExecutor()
+    private val disposal = WarmSessionDisposal(
+        Executors.newSingleThreadExecutor { Thread(it, "omni-warm-disposal") },
+    )
     private var generation = 0L
     private var inForeground = false
     private var memoryWatch: java.util.concurrent.ScheduledFuture<*>? = null
@@ -186,12 +224,14 @@ internal object OmniWarmSessions {
             },
             nowMs = SystemClock::elapsedRealtime,
             evictFn = { engine: OmniEngine ->
-                try {
-                    engine.close()
-                } catch (error: Exception) {
-                    Log.w("OmniWarmSessions", "Warm Omni teardown failed", error)
-                } finally {
-                    stopMemoryWatch()
+                stopMemoryWatch()
+                disposal.enqueue {
+                    try {
+                        engine.close()
+                    } catch (error: Exception) {
+                        Log.w("OmniWarmSessions", "Warm Omni teardown failed", error)
+                        throw error
+                    }
                 }
             },
         )
@@ -244,7 +284,12 @@ internal object OmniWarmSessions {
 
     fun onLowMemory() = invalidate { pool.onLowMemory() }
 
-    fun reclaimForLlm() = invalidate { pool.reclaimForLlm() }
+    suspend fun awaitDisposal() = disposal.await()
+
+    suspend fun evictAndAwait() {
+        evictAll()
+        awaitDisposal()
+    }
 
     fun evictAll() = invalidate { pool.evictAll() }
 

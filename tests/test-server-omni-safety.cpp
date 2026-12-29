@@ -112,11 +112,11 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
             -0.75f, 0.125f, -0.125f, 0.3f, -0.3f, 0.4f, -0.4f, 0.2f,
         };
         while (!stop_emitter.load(std::memory_order_relaxed)) {
-            omni_invoke_audio_output_cb(octx.get(), samples, 16, 24000, false);
+            omni_invoke_audio_output_cb(octx.get(), samples, 16, 24000, false, octx->audio_generation.load());
             // Also feed degenerate inputs occasionally to verify defensive guards
-            omni_invoke_audio_output_cb(octx.get(), nullptr, 16, 24000, false);
-            omni_invoke_audio_output_cb(octx.get(), samples, 0, 24000, false);
-            omni_invoke_audio_output_cb(octx.get(), samples, -4, 24000, false);
+            omni_invoke_audio_output_cb(octx.get(), nullptr, 16, 24000, false, octx->audio_generation.load());
+            omni_invoke_audio_output_cb(octx.get(), samples, 0, 24000, false, octx->audio_generation.load());
+            omni_invoke_audio_output_cb(octx.get(), samples, -4, 24000, false, octx->audio_generation.load());
             emitted_chunks.fetch_add(1, std::memory_order_relaxed);
             std::this_thread::yield();
         }
@@ -148,7 +148,7 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
 
         omni_set_audio_output_cb(
             octx.get(),
-            [audio_state](const float * samples, int n_samples, int /*sr*/, bool /*is_final*/) {
+            [audio_state](const float * samples, int n_samples, int /*sr*/, bool /*is_final*/, uint64_t /*generation*/) {
                 audio_state->on_audio_chunk(
                     samples, n_samples,
                     [&](FakeWebSocket & active_ws,

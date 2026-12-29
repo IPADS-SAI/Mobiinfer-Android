@@ -587,12 +587,16 @@ object ModelDownloader {
             throw IOException("Downloaded package is missing required files: ${model.id}")
         }
         beforeInstall()
-        if (model.isOmni) OmniWarmSessions.evictAll()
+        if (model.isOmni) OmniWarmSessions.evictAndAwait()
         withContext(NonCancellable) {
             withSharedFilesLocked(context, model) {
                 try {
                     publishSharedFiles(context, model, transaction)
-                    transaction.install()
+                    if (ModelStorage.supportsSharedOmniSidecars(model)) {
+                        synchronized(ModelStorage.omniStorageLock) { transaction.install() }
+                    } else {
+                        transaction.install()
+                    }
                 } catch (failure: IOException) {
                     try {
                         rollbackSharedPublication(context, model, transaction)
@@ -675,6 +679,8 @@ object ModelDownloader {
                 OsConstants.EOPNOTSUPP, OsConstants.ENOSYS, OsConstants.EMLINK -> return false
                 else -> throw IOException("Could not retain $from for download", error)
             }
+        } catch (_: SecurityException) {
+            return false
         }
     }
 
@@ -1327,15 +1333,13 @@ object ModelDownloader {
         var reusedBytes = 0L
         val remaining = entries.filterNot { (sha256, path, target) ->
             checkCancelled()
-            if (!ModelStorage.entryExists(target)) {
-                val reusable = ModelStorage.findVerifiedOmniDownloadSidecar(
-                    File(ModelStorage.modelDir(context)), model, path, sha256, ::checkCancelled,
+            if (!ModelStorage.entryExists(target) && ModelStorage.reuseOmniDownloadSidecar(
+                    File(ModelStorage.modelDir(context)), model, path, sha256, target, ::checkCancelled,
                 )
-                if (reusable != null && ModelStorage.linkVerifiedOmniSidecar(reusable, target, sha256, ::checkCancelled)) {
-                    reusedBytes += target.length()
-                    File(target.path + ".tmp").delete()
-                    return@filterNot true
-                }
+            ) {
+                reusedBytes += target.length()
+                File(target.path + ".tmp").delete()
+                return@filterNot true
             }
             if (!target.isFile) return@filterNot false
             val fileBytes = target.length()

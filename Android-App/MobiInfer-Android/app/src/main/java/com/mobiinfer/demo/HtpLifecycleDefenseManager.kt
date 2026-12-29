@@ -171,7 +171,7 @@ object HtpLifecycleDefenseManager {
                 if (!controller.shouldExecuteAsyncUnload(token, reason)) {
                     return@launch
                 }
-                OmniWarmSessions.evictAll()
+                OmniWarmSessions.evictAndAwait()
                 val llama = LlamaEngine.getInstanceOrNull()
                 if (llama != null && llama.isLoadedForLifecycleDefense() && !isOmniSessionActive()) {
                     try {

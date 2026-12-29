@@ -43,7 +43,7 @@ data class OmniDuplexFrameResult(
  * 24 kHz mono float32 PCM chunk.
  */
 fun interface AudioChunkListener {
-    fun onAudioChunk(samples: FloatArray, sampleRate: Int, isFinal: Boolean)
+    fun onAudioChunk(samples: FloatArray, sampleRate: Int, isFinal: Boolean, generation: Long)
 }
 
 /**
@@ -252,22 +252,31 @@ class OmniEngine : AutoCloseable {
         val llmPath = File(modelDir, model.ggufFileName).absolutePath
         val visionPath = model.mmprojFileName?.let { File(modelDir, it).absolutePath }.orEmpty()
         val audioPath = model.audioFileName?.let { File(modelDir, it).absolutePath }.orEmpty()
-        val ttsPath = model.ttsFileName?.let { File(modelDir, it).absolutePath }.orEmpty()
+        val ttsPath = ModelStorage.resolveEffectiveOmniTtsPath(modelDir, model).orEmpty()
+        val view = if (useTts && cacheDir != null && ttsPath.isNotEmpty()) {
+            ModelStorage.prepareOmniSidecarView(cacheDir, modelDir, model, File(ttsPath))
+        } else null
         val expertsDir = model.expertsDirectory?.let { File(modelDir, it).absolutePath }.orEmpty()
-        return init(
-            modelDir = modelDir.absolutePath,
-            llmPath = llmPath,
-            visionPath = visionPath,
-            audioPath = audioPath,
-            ttsPath = ttsPath,
-            expertsDir = expertsDir,
-            useTts = useTts,
-            duplexMode = duplexMode,
-            nCtx = nCtx,
-            nThreads = nThreads,
-            cacheDir = cacheDir,
-            catalogModel = model,
-        )
+        var initialized = false
+        try {
+            initialized = init(
+                modelDir = (view ?: modelDir).absolutePath,
+                llmPath = llmPath,
+                visionPath = visionPath,
+                audioPath = audioPath,
+                ttsPath = view?.let { File(it, "tts/${File(ttsPath).name}").absolutePath } ?: ttsPath,
+                expertsDir = expertsDir,
+                useTts = useTts,
+                duplexMode = duplexMode,
+                nCtx = nCtx,
+                nThreads = nThreads,
+                cacheDir = cacheDir,
+                sidecarView = view,
+            )
+            return initialized
+        } finally {
+            if (!initialized && view != null) ModelStorage.deleteDirectoryTreeSafe(view)
+        }
     }
 
     fun initSystemPrompt(
@@ -362,11 +371,9 @@ class OmniEngine : AutoCloseable {
         if (h == 0L) "" else nativeDuplexPeekLiveText(h)
     }
 
-    fun duplexBargeIn() {
-        synchronized(handleLock) {
-            val handle = nativeHandle
-            if (handle != 0L) nativeDuplexBargeIn(handle)
-        }
+    fun duplexBargeIn(): Long = synchronized(handleLock) {
+        val handle = nativeHandle
+        if (handle != 0L) nativeDuplexBargeIn(handle) else -1L
     }
 
     fun duplexEnd() {
@@ -432,16 +439,17 @@ class OmniEngine : AutoCloseable {
         }
     }
 
-    // Invoked by native T2W worker thread via JNI GetMethodID(..., "onAudioChunkFromNative", "([FIZ)V").
+    // Invoked by native T2W worker thread via JNI GetMethodID(..., "onAudioChunkFromNative", "([FIZJ)V").
     // Must stay `private` + `@Keep` (NEVER `internal`, which mangles the JVM method name).
     @Keep
     private fun onAudioChunkFromNative(
         samples: FloatArray,
         sampleRate: Int,
         isFinal: Boolean,
+        generation: Long,
     ) {
-        latestDecodeListener?.onAudioChunk(samples, sampleRate, isFinal)
-        persistentAudioListener?.onAudioChunk(samples, sampleRate, isFinal)
+        latestDecodeListener?.onAudioChunk(samples, sampleRate, isFinal, generation)
+        persistentAudioListener?.onAudioChunk(samples, sampleRate, isFinal, generation)
     }
 
     private external fun nativeInit(
@@ -505,7 +513,7 @@ class OmniEngine : AutoCloseable {
 
     private external fun nativeDuplexPeekLiveText(handle: Long): String
 
-    private external fun nativeDuplexBargeIn(handle: Long)
+    private external fun nativeDuplexBargeIn(handle: Long): Long
 
     private external fun nativeDuplexEnd(handle: Long)
 

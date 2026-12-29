@@ -270,10 +270,11 @@ struct projector_model {
 // samples: float32 PCM, caller retains ownership (copy if you need to keep it)
 // n_samples: number of float32 values
 // sample_rate: sample rate of the audio (e.g. 24000 for Python T2W)
-// is_final: true if this is the last chunk of the current generation
+// is_final: true if this is the last chunk of the current turn
+// generation: audio generation of the work that produced this chunk
 // ============================================================================
 // A final callback with zero samples marks the end of audio for the turn.
-using audio_output_cb_t = std::function<void(const float * samples, int n_samples, int sample_rate, bool is_final)>;
+using audio_output_cb_t = std::function<void(const float * samples, int n_samples, int sample_rate, bool is_final, uint64_t generation)>;
 
 #ifdef __ANDROID__
 struct OmniDuplexPerf {
@@ -880,7 +881,7 @@ void omni_set_audio_output_cb(struct omni_context * ctx_omni, audio_output_cb_t 
 void omni_clear_audio_output_cb(struct omni_context * ctx_omni);
 void omni_invoke_audio_output_cb(struct omni_context * ctx_omni,
                                  const float * samples, int n_samples,
-                                 int sample_rate, bool is_final);
+                                 int sample_rate, bool is_final, uint64_t generation);
 
 // ANE/CoreML warmup — call once after omni_init to pre-load models into NPU
 void omni_warmup_ane(struct omni_context * ctx_omni);

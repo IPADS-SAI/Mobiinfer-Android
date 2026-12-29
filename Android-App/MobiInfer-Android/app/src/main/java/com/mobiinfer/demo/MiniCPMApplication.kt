@@ -47,6 +47,8 @@ class MiniCPMApplication : Application() {
         // scanned model still resolves before the first async filesystem scan.
         ScannedModelRegistry.loadCached(this)
         CoroutineScope(Dispatchers.IO).launch {
+            runCatchingNonCancellation { ModelStorage.reapAbandonedOmniSidecarViews(cacheDir) }
+                .onFailure { Log.w(TAG, "Could not reap abandoned Omni sidecar views", it) }
             // A killed process can leave an unpublished copy, or a published
             // model whose preference snapshot was not flushed before exit.
             runCatchingNonCancellation {

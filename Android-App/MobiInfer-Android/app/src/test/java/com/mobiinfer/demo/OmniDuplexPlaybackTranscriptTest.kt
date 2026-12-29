@@ -76,18 +76,34 @@ class OmniDuplexPlaybackTranscriptTest {
         assertTrue(queue.offer(old, floatArrayOf(1f), 24_000, isFinal = false))
         assertTrue(queue.offer(old, floatArrayOf(), 24_000, isFinal = true))
         assertEquals(Action.PLAY, buffer.onPacket(5_760, isFinal = false, packetWritten = true))
-        queue.discard()
+        queue.discard(firstNativeGeneration = 8)
         buffer.reset()
 
         val current = queue.current()
         assertEquals(old.id + 1, current.id)
         assertNull(queue.poll(old))
         assertFalse(queue.offer(old, floatArrayOf(), 24_000, isFinal = true))
-        assertTrue(queue.offer(current, floatArrayOf(3f), 24_000, isFinal = false))
+        assertFalse(queue.offer(current, floatArrayOf(), 24_000, isFinal = true, nativeGeneration = 7))
+        assertFalse(queue.offer(current, floatArrayOf(1f), 24_000, isFinal = false, nativeGeneration = 7))
+        assertTrue(queue.offer(current, floatArrayOf(3f), 24_000, isFinal = false, nativeGeneration = 8))
         val next = checkNotNull(queue.poll(current))
         assertArrayEquals(floatArrayOf(3f), next.samples, 0f)
         assertEquals(Action.WAIT, buffer.onPacket(next.samples.size.toLong(), next.isFinal, packetWritten = true))
         assertNull(queue.poll(current))
+    }
+
+    @Test
+    fun shortLegacyFinalPadsToTrackThresholdAndDrains() {
+        val buffer = PlaybackBuffer()
+        val pending = 480L
+        val threshold = 12_000
+        assertEquals(Action.WAIT, buffer.onPacket(pending, isFinal = false, packetWritten = true))
+        assertEquals(threshold - pending.toInt(), buffer.finalPaddingFrames(pending, threshold))
+        assertEquals(0, buffer.finalPaddingFrames(0, threshold))
+        assertEquals(0, buffer.finalPaddingFrames(threshold.toLong(), threshold))
+        assertEquals(Action.PLAY, buffer.onPacket(threshold.toLong(), isFinal = true, packetWritten = true))
+        assertEquals(Action.WAIT, buffer.onIdle(480))
+        assertEquals(Action.FINISH, buffer.onIdle(0))
     }
 
     @Test

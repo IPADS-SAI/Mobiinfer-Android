@@ -1283,7 +1283,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     std::weak_ptr<omni_context> octx_weak = octx;
     omni_set_audio_output_cb(
         octx.get(),
-        [audio_state, octx_weak](const float * samples, int n_samples, int /*sample_rate*/, bool /*is_final*/) {
+        [audio_state, octx_weak](const float * samples, int n_samples, int /*sample_rate*/, bool /*is_final*/, uint64_t /*generation*/) {
             audio_state->on_audio_chunk(
                 samples, n_samples,
                 [&](httplib::ws::WebSocket & active_ws,

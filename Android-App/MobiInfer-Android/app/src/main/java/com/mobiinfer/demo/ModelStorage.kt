@@ -386,24 +386,17 @@ object ModelStorage {
     fun token2wavDirPath(context: Context, model: ModelInfo): String? =
         resolveOmniToken2WavDir(File(modelDirFor(context, model)), model)?.absolutePath
 
-    private const val OMNI_VIEW_PREFIX = "omni-sidecars-"
-    private val omniViewInitLock = Any()
-    private var omniViewsReaped = false
-
-    private fun reapOmniSidecarViewsOnce(cacheDir: File) = synchronized(omniViewInitLock) {
-        if (omniViewsReaped) return@synchronized
-        cacheDir.listFiles().orEmpty().filter { it.name.startsWith(OMNI_VIEW_PREFIX) }
-            .forEach { deleteDirectoryTreeSafe(it) }
-        omniViewsReaped = true
-    }
-
     private const val OMNI_SHARED_PATH = "shared/minicpm-o-5_5"
+    private const val OMNI_SHARED_TOKEN2WAV_ROOT = "$OMNI_SHARED_PATH/token2wav-bundle"
+    private const val OMNI_VIEW_PREFIX = "omni-sidecars-"
+    private val reapedOmniCaches = mutableSetOf<File>()
+    internal val omniStorageLock = Any()
 
     internal fun supportsSharedOmniSidecars(model: ModelInfo) =
         !model.isLocal && model.family == miniCpmO55Family
 
     private fun omniSidecarRoots(modelsRoot: File, ownDir: File? = null): List<File> =
-        (listOf(File(modelsRoot, OMNI_SHARED_PATH)) + ModelInfo.ALL_KNOWN_MODELS
+        (listOf(File(modelsRoot, OMNI_SHARED_TOKEN2WAV_ROOT), File(modelsRoot, OMNI_SHARED_PATH)) + ModelInfo.ALL_KNOWN_MODELS
             .filter(::supportsSharedOmniSidecars)
             .map { File(modelsRoot, it.effectiveDirName) }.distinct().sortedBy { it.name })
             .filter { it != ownDir && resolveLocalScannedFile(modelsRoot, it.relativeTo(modelsRoot).path) != null }
@@ -420,18 +413,21 @@ object ModelStorage {
     private fun verifiedOmniFile(root: File, path: String, sha256: String, checkCancelled: () -> Unit): File? =
         completeOmniFile(root, path)?.takeIf { cachedSha256(it) { checkCancelled() } == sha256 }
 
-    internal fun findVerifiedOmniDownloadSidecar(
+    internal fun reuseOmniDownloadSidecar(
         modelsRoot: File,
         model: ModelInfo,
         path: String,
         sha256: String,
-        checkCancelled: () -> Unit = {},
-    ): File? {
+        target: File,
+        checkCancelled: () -> Unit,
+    ): Boolean {
         if (!supportsSharedOmniSidecars(model) || isSymbolicLink(modelsRoot) ||
             miniCpmO55SharedSidecarSha256[path] != sha256
-        ) return null
-        return omniSidecarRoots(modelsRoot, File(modelsRoot, model.effectiveDirName))
-            .firstNotNullOfOrNull { verifiedOmniFile(it, path, sha256, checkCancelled) }
+        ) return false
+        return omniSidecarRoots(modelsRoot, File(modelsRoot, model.effectiveDirName)).any { root ->
+            val source = completeOmniFile(root, path) ?: return@any false
+            linkVerifiedOmniSidecar(source, target, sha256, checkCancelled)
+        }
     }
 
     internal fun reusableOmniDownloadBytes(modelsRoot: File, model: ModelInfo, installed: File, staged: File): Long {
@@ -468,7 +464,9 @@ object ModelStorage {
     internal fun resolveOmniDraftPath(directory: File, model: ModelInfo): File? =
         resolveOmniSidecar(directory, model, listOfNotNull(model.draftFileName))
 
-    internal fun resolveOmniToken2WavDir(directory: File, model: ModelInfo): File? {
+    internal fun resolveOmniToken2WavDir(
+        directory: File, model: ModelInfo, digests: Map<String, String> = miniCpmO55SharedSidecarSha256,
+    ): File? {
         val relative = model.token2wavDir ?: return null
         val own = if (supportsSharedOmniSidecars(model)) {
             if (isSymbolicLink(directory) || directory.parentFile?.let(::isSymbolicLink) == true) return null
@@ -482,15 +480,26 @@ object ModelStorage {
 
         val root = installedOmniModelsRoot(directory, model) ?: return null
         return omniSidecarRoots(root, directory).firstNotNullOfOrNull { fallback ->
-            val candidate = resolveLocalScannedFile(fallback, relative) ?: return@firstNotNullOfOrNull null
-            candidate.takeIf {
-                hasValidToken2WavDir(it) && it.walkTopDown().all { entry ->
-                    val path = entry.relativeTo(fallback).invariantSeparatorsPath
-                    resolveLocalScannedFile(fallback, path) != null &&
-                        (entry.isDirectory || miniCpmO55SharedSidecarSha256[path]?.let { sha ->
-                            verifiedOmniFile(fallback, path, sha) {} != null
-                        } == true)
-                }
+            verifiedToken2WavDir(fallback, relative, digests)
+        }
+    }
+
+    private fun verifiedToken2WavDir(root: File, relative: String, digests: Map<String, String>): File? {
+        val candidate = resolveLocalScannedFile(root, relative) ?: return null
+        return candidate.takeIf {
+            hasValidToken2WavDir(it) && it.walkTopDown().all { entry ->
+                val path = entry.relativeTo(root).invariantSeparatorsPath
+                resolveLocalScannedFile(root, path) != null &&
+                    (entry.isDirectory || digests[path]?.let { sha -> verifiedOmniFile(root, path, sha) {} != null } == true)
+            }
+        }
+    }
+
+    internal fun reapAbandonedOmniSidecarViews(cacheDir: File) {
+        synchronized(reapedOmniCaches) {
+            if (!reapedOmniCaches.add(cacheDir.canonicalFile)) return
+            cacheDir.listFiles().orEmpty().filter { it.name.startsWith(OMNI_VIEW_PREFIX) }.forEach {
+                deleteDirectoryTreeSafe(it)
             }
         }
     }
@@ -518,16 +527,21 @@ object ModelStorage {
         model: ModelInfo,
         tts: File,
         isolateLlm: Boolean = false,
+        audio: File? = null,
+        vision: File? = null,
+        digests: Map<String, String> = miniCpmO55SharedSidecarSha256,
         hardLink: (File, File) -> Boolean = ::linkOmniSidecar,
     ): File? {
         if (!supportsSharedOmniSidecars(model)) return null
         val projectorPath = checkNotNull(model.projectorFileName)
         val projector = checkNotNull(resolveOmniProjector(directory, model))
-        val token2wav = checkNotNull(resolveOmniToken2WavDir(directory, model))
+        val token2wav = checkNotNull(resolveOmniToken2WavDir(directory, model, digests))
         val draft = resolveOmniDraftPath(directory, model)
         val tokenPath = checkNotNull(model.token2wavDir)
         val usesOwnDraft = draft == null || draft == File(directory, requireNotNull(model.draftFileName))
-        if (!isolateLlm && usesOwnDraft && tts == File(directory, "tts/${tts.name}") &&
+        val externalAudio = audio?.takeUnless { it.startsWith(directory) }
+        val externalVision = vision?.takeUnless { it.startsWith(directory) }
+        if (externalAudio == null && externalVision == null && !isolateLlm && usesOwnDraft && tts == File(directory, "tts/${tts.name}") &&
             projector == File(directory, projectorPath) && token2wav == File(directory, tokenPath)
         ) {
             val hasUnsafeToken2WavFiles = token2wav.walkTopDown().onEnter {
@@ -548,15 +562,27 @@ object ModelStorage {
             if (!hasUnsafeToken2WavFiles) return null
         }
 
-        reapOmniSidecarViewsOnce(cacheDir)
+        reapAbandonedOmniSidecarViews(cacheDir)
         val view = File(cacheDir, "$OMNI_VIEW_PREFIX${java.util.UUID.randomUUID()}")
         check(view.mkdir()) { "Could not create Omni sidecar directory" }
         try {
-            fun link(file: File, path: String) {
-                check(linkOmniSidecarViewEntry(file, File(view, path), hardLink)) { "Could not prepare Omni sidecar: $path" }
+            fun link(file: File, path: String, own: Boolean = file.startsWith(directory)) {
+                val target = File(view, path)
+                val linked = if (own) {
+                    linkOmniSidecarViewEntry(file, target, hardLink)
+                } else {
+                    digests[path]?.let { digest ->
+                        linkVerifiedOmniSidecar(file, target, digest) ||
+                            (linkOmniSidecarViewEntry(file, target) { _, _ -> false } &&
+                                computeDigest(target, "SHA-256") == digest)
+                    } == true
+                }
+                check(linked) { "Could not prepare Omni sidecar: $path" }
             }
-            if (isolateLlm) link(File(directory, model.ggufFileName).canonicalFile, model.ggufFileName)
+            if (isolateLlm) link(File(directory, model.ggufFileName).canonicalFile, model.ggufFileName, own = true)
             link(tts, "tts/${tts.name}")
+            if (externalAudio != null) link(externalAudio, "audio/${externalAudio.name}")
+            if (externalVision != null) link(externalVision, "vision/${externalVision.name}")
             link(projector, projectorPath)
             if (draft != null) link(draft, checkNotNull(model.draftFileName))
             token2wav.walkTopDown().onEnter {
@@ -576,71 +602,109 @@ object ModelStorage {
         }
     }
 
-    /**
-     * A sideloaded tier may depend on a sibling. Transfer any missing, verified
-     * files to that sibling before unlinking its source. Downloaded tiers
-     * already hold independent links in their installed directories.
-     */
-    internal fun deleteCatalogDirectory(directory: File, model: ModelInfo): Boolean {
-        if (supportsSharedOmniSidecars(model) && directory.parentFile?.let(::isSymbolicLink) == true) return false
-        val modelsRoot = installedOmniModelsRoot(directory, model)
-        if (modelsRoot != null) {
-            val siblings = omniSidecarRoots(modelsRoot, directory).filter {
-                it.parentFile == modelsRoot && completeOmniFile(it, model.ggufFileName) != null
-            }
-            val tokenPrefix = "${model.token2wavDir}/"
-            val tokenFiles = miniCpmO55SharedSidecarSha256.filterKeys { it.startsWith(tokenPrefix) }
-            if (siblings.isEmpty()) {
-                val shared = resolveLocalScannedFile(modelsRoot, OMNI_SHARED_PATH) ?: return false
-                if (entryExists(shared) && !deleteDirectoryTreeSafe(shared)) return false
-            }
-            for (sibling in siblings) {
-                val tokenSources = tokenFiles.mapNotNull { (path, digest) ->
-                    verifiedOmniFile(directory, path, digest) {}?.let { Triple(path, digest, it) }
-                }
-                val keepTokenTogether = tokenSources.any { (path, digest, _) ->
-                    val target = resolveLocalScannedFile(sibling, path)
-                    target == null || entryExists(File(target.path + ".part")) ||
-                        (entryExists(target) && verifiedOmniFile(sibling, path, digest) {} == null)
-                }
-                for ((path, digest) in miniCpmO55SharedSidecarSha256) {
-                    if (path.startsWith(tokenPrefix)) continue
-                    if (completeOmniFile(sibling, path) != null) continue
-                    val source = verifiedOmniFile(directory, path, digest) {} ?: continue
-                    val target = resolveLocalScannedFile(sibling, path)
-                    if (target != null && !entryExists(File(target.path + ".part")) &&
-                        linkOmniSidecar(source, target)
-                    ) continue
-                    if (completeOmniFile(sibling, path) != null) continue
+    /** Preserve sidecars used by surviving sideloaded tiers before unlinking the donor. */
+    internal fun deleteCatalogDirectory(
+        directory: File,
+        model: ModelInfo,
+        digests: Map<String, String> = miniCpmO55SharedSidecarSha256,
+    ): Boolean = synchronized(omniStorageLock) {
+        if (!supportsSharedOmniSidecars(model)) return@synchronized deleteDirectoryTreeSafe(directory)
+        val modelsRoot = directory.parentFile ?: return@synchronized false
+        if (isSymbolicLink(modelsRoot)) return@synchronized false
+        val siblings = omniSidecarRoots(modelsRoot, directory).filter {
+            it.parentFile == modelsRoot && completeOmniFile(it, model.ggufFileName) != null
+        }
+        if (siblings.isNotEmpty() && installedOmniModelsRoot(directory, model) != null) {
+            val shared = resolveLocalScannedFile(modelsRoot, OMNI_SHARED_PATH) ?: return@synchronized false
+            val tokenPath = requireNotNull(model.token2wavDir)
+            if (siblings.any { !hasValidToken2WavDir(File(it, tokenPath)) } &&
+                verifiedToken2WavDir(directory, tokenPath, digests) != null &&
+                verifiedToken2WavDir(File(modelsRoot, OMNI_SHARED_TOKEN2WAV_ROOT), tokenPath, digests) == null &&
+                !preserveToken2WavBundle(directory, shared, tokenPath, digests)
+            ) return@synchronized false
 
-                    // Preserve access even if a sibling has an interrupted download at this path.
-                    val shared = resolveLocalScannedFile(modelsRoot, OMNI_SHARED_PATH) ?: return false
-                    val sharedTarget = resolveLocalScannedFile(shared, path) ?: return false
-                    if (verifiedOmniFile(shared, path, digest) {} != null) continue
-                    if (!linkOmniSidecar(source, sharedTarget) &&
-                        verifiedOmniFile(shared, path, digest) {} == null
-                    ) return false
-                }
-                fun preserveTokenIn(root: File) = tokenSources.all { (path, digest, source) ->
-                    val target = resolveLocalScannedFile(root, path) ?: return@all false
-                    verifiedOmniFile(root, path, digest) {} != null || linkOmniSidecar(source, target)
-                }
-                if (!keepTokenTogether && preserveTokenIn(sibling)) continue
-                val shared = resolveLocalScannedFile(modelsRoot, OMNI_SHARED_PATH) ?: return false
-                if (!preserveTokenIn(shared)) return false
+            for ((path, digest) in digests) {
+                if (path.startsWith("$tokenPath/") || siblings.all { completeOmniFile(it, path) != null }) continue
+                val source = verifiedOmniFile(directory, path, digest) {} ?: continue
+                val target = resolveLocalScannedFile(shared, path) ?: return@synchronized false
+                if (verifiedOmniFile(shared, path, digest) {} == null &&
+                    !preserveOmniSidecar(source, target, digest)
+                ) return@synchronized false
             }
         }
-        return deleteDirectoryTreeSafe(directory)
+        if (entryExists(directory) && !deleteDirectoryTreeSafe(directory)) return@synchronized false
+        if (siblings.isEmpty()) {
+            val shared = resolveLocalScannedFile(modelsRoot, OMNI_SHARED_PATH) ?: return@synchronized false
+            if (entryExists(shared) && !deleteDirectoryTreeSafe(shared)) return@synchronized false
+            invalidateDigestCacheUnder(shared)
+        }
+        true
     }
 
-    internal fun linkVerifiedOmniSidecar(source: File, target: File, sha256: String, checkCancelled: () -> Unit): Boolean {
-        if (!linkOmniSidecar(source, target)) return false
+    private fun preserveOmniSidecar(source: File, target: File, digest: String): Boolean {
+        if (linkVerifiedOmniSidecar(source, target, digest)) return true
+        if (entryExists(target) || entryExists(File(target.path + ".part"))) return false
+        val staging = File(target.parentFile, ".sidecar-${java.util.UUID.randomUUID()}")
+        return try {
+            source.copyTo(staging)
+            if (computeDigest(staging, "SHA-256") != digest || entryExists(target) ||
+                entryExists(File(target.path + ".part")) || !staging.renameTo(target)
+            ) return false
+            recordVerifiedSha256Internal(target, digest)
+            true
+        } catch (_: IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        } finally {
+            if (entryExists(staging)) staging.delete()
+        }
+    }
+
+    private fun preserveToken2WavBundle(
+        donor: File, shared: File, tokenPath: String, digests: Map<String, String>,
+    ): Boolean {
+        val target = File(shared, File(OMNI_SHARED_TOKEN2WAV_ROOT).name)
+        val staging = File(shared, ".token2wav-${java.util.UUID.randomUUID()}")
+        if (!staging.mkdirs()) return false
+        try {
+            for ((path, digest) in digests) {
+                if (!path.startsWith("$tokenPath/")) continue
+                val source = completeOmniFile(donor, path) ?: continue
+                if (!preserveOmniSidecar(source, File(staging, path), digest)) return false
+            }
+            if (!hasValidToken2WavDir(File(staging, tokenPath))) return false
+            // Publish the complete directory with one rename. The donor remains
+            // available until publication succeeds, including during repair.
+            if (entryExists(target) && !deleteDirectoryTreeSafe(target)) return false
+            if (!staging.renameTo(target)) return false
+            publishStagedSha256(staging, target)
+            return true
+        } finally {
+            deleteDirectoryTreeSafe(staging)
+            invalidateDigestCacheUnder(staging)
+        }
+    }
+
+    internal fun linkVerifiedOmniSidecar(
+        source: File, staged: File, expectedSha256: String, checkCancelled: () -> Unit = {},
+    ): Boolean {
+        if (!linkOmniSidecar(source, staged)) return false
         var verified = false
         try {
-            verified = cachedSha256(target, bypassCache = true) { checkCancelled() } == sha256
-            return verified
+            if (isSymbolicLink(staged) || !isCompleteModelFile(staged)) return false
+            // The source pathname and its cached fingerprint can both change.
+            // Hash the staged inode directly, even on a fingerprint cache hit.
+            if (computeDigest(staged, "SHA-256") { checkCancelled() } != expectedSha256) return false
+            recordVerifiedSha256Internal(staged, expectedSha256)
+            verified = true
+            return true
+        } catch (_: IOException) {
+            return false
+        } catch (_: SecurityException) {
+            return false
         } finally {
-            if (!verified && !target.delete()) throw IOException("Could not discard unverified Omni sidecar: ${target.name}")
+            if (!verified) staged.delete()
         }
     }
 
@@ -659,6 +723,8 @@ object ModelStorage {
             false
         } catch (_: ErrnoException) {
             false
+        } catch (_: SecurityException) {
+            false
         }
     }
 
@@ -668,11 +734,12 @@ object ModelStorage {
         return try {
             if (Build.VERSION.SDK_INT == 0) java.nio.file.Files.createLink(target.toPath(), source.toPath())
             else Os.link(source.absolutePath, target.absolutePath)
-            reuseLinkedSha256(source, target)
             true
         } catch (_: IOException) {
             false
         } catch (_: ErrnoException) {
+            false
+        } catch (_: SecurityException) {
             false
         }
     }

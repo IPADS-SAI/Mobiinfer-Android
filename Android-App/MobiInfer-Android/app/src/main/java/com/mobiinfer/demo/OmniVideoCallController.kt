@@ -58,7 +58,6 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -275,7 +274,7 @@ internal class OmniVideoCallController(
         private var subtitleResetJob: Job? = null
 
         private var callConnectedElapsedMs = 0L
-        private var bargeInHintUntilUptimeMs = 0L
+        private val bargeInHint = BargeInHint(Handler(Looper.getMainLooper()), ::refreshDuplexHint)
         private var aiCurrentlySpeaking = false
         private var canFlipCamera = false
         @Volatile private var cameraActive = false
@@ -665,7 +664,7 @@ internal class OmniVideoCallController(
                 duplexCall = null
                 subtitleResetJob?.cancel()
                 aiCurrentlySpeaking = false
-                bargeInHintUntilUptimeMs = 0L
+                bargeInHint.clear()
                 binding.videoCallDuplexWaveform.updateLevels(0f, 0f, false, false, micMutedBeforeUpgrade)
                 refreshDockControls()
                 refreshDuplexHint()
@@ -835,7 +834,7 @@ internal class OmniVideoCallController(
                 bindStartIcon(binding.videoCallDuplexHint, R.drawable.ic_mic_off, COLOR_HINT_AMBER)
                 return
             }
-            if (SystemClock.uptimeMillis() < bargeInHintUntilUptimeMs) {
+            if (bargeInHint.isVisible()) {
                 binding.videoCallDuplexHint.setText(R.string.omni_vc_hint_barge_in)
                 binding.videoCallDuplexHint.setTextColor(COLOR_HINT_AMBER)
                 bindStartIcon(binding.videoCallDuplexHint, R.drawable.ic_vc_bolt, COLOR_HINT_AMBER)
@@ -973,7 +972,7 @@ internal class OmniVideoCallController(
                 adaptiveVisionPending = if (screenShareConsent == null) cameraEngine::hasSubmissionSlot else null,
                 forceAdaptiveFrame = if (screenShareConsent == null) cameraEngine::forceNextFrame else null,
                 quickFrameProvider = if (screenShareConsent == null) {
-                    { if (!closed && cameraActive) cameraEngine.captureJpeg448(waitForSlot = true) else null }
+                    { if (!closed && cameraActive) cameraEngine.captureJpeg448(forQuickPrompt = true) else null }
                 } else null,
                 recentFrameProvider = {
                     if (!closed && cameraActive) cameraEngine.recentJpeg() else null
@@ -1055,7 +1054,7 @@ internal class OmniVideoCallController(
                     if (!closed) {
                         subtitleResetJob?.cancel()
                         aiCurrentlySpeaking = false
-                        bargeInHintUntilUptimeMs = SystemClock.uptimeMillis() + 1_700L
+                        bargeInHint.show()
                         binding.videoCallDuplexWaveform.triggerBargeInFlash()
                         refreshDuplexHint()
                         subtitle = null
@@ -1147,6 +1146,7 @@ internal class OmniVideoCallController(
 
         fun showFatalError(error: Throwable) {
             if (closed) return
+            bargeInHint.clear()
             cameraEngine.release()
             duplexCall = null
             timerJob?.cancel()
@@ -1187,6 +1187,7 @@ internal class OmniVideoCallController(
         private fun teardown(finishedRunning: Boolean = false) {
             if (closed) return
             closed = true
+            bargeInHint.clear()
             endedElapsed = SystemClock.elapsedRealtime()
             floating.destroy()
             screenShare?.release()
@@ -1259,16 +1260,14 @@ internal class OmniVideoCallController(
         private val luma = ByteArray(256)
         private val thumbnailPixels = IntArray(256)
         private val thumbnail = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
-        private val submissionSlot = AtomicBoolean(false)
+        private val submissionSlot = CameraCaptureSlot()
 
-        fun hasSubmissionSlot(): Boolean = submissionSlot.get()
+        fun hasSubmissionSlot(): Boolean = submissionSlot.canClaim(null)
 
         fun forceNextFrame() = synchronized(fpsGate) {
-            submissionSlot.set(false)
-            fpsGate.forceNextFrame()
+            if (submissionSlot.clearRoutineSlot()) fpsGate.forceNextFrame()
         }
 
-        private val captureInProgress = AtomicBoolean(false)
         @Volatile private var lastCapture: CapturedJpeg? = null
         @Volatile private var previewReady = false
         @Volatile private var started = false
@@ -1354,71 +1353,71 @@ internal class OmniVideoCallController(
             }
         }
 
-        suspend fun captureJpeg448(waitForSlot: Boolean = false): ByteArray? {
-            val captureGen = camGen.get()
-            if (released || !started || !previewReady) return null
-            if (waitForSlot) {
-                withTimeoutOrNull(FRAME_CAPTURE_MAIN_TIMEOUT_MS) {
-                    while (!submissionSlot.get() || captureInProgress.get()) delay(16)
-                }
-            }
-            if (!captureInProgress.compareAndSet(false, true)) return null
-            try {
-                val bitmap = withTimeoutOrNull(FRAME_CAPTURE_MAIN_TIMEOUT_MS) {
-                    withContext(Dispatchers.Main) {
-                        if (released || !started || !previewReady ||
-                            camGen.get() != captureGen ||
-                            preview.width <= 0 || preview.height <= 0 ||
-                            !submissionSlot.compareAndSet(true, false)
-                        ) {
-                            null
-                        } else {
-                            val scale = minOf(
-                                1f,
-                                AI_FRAME_MAX_EDGE.toFloat() / maxOf(preview.width, preview.height),
-                            )
-                            val w = (preview.width * scale).roundToInt().coerceAtLeast(1)
-                            val h = (preview.height * scale).roundToInt().coerceAtLeast(1)
-                            runCatchingNonCancellation {
-                                val frame = preview.getBitmap(w, h) ?: return@runCatchingNonCancellation null
-                                if (!isFront) frame else try {
-                                    Bitmap.createBitmap(frame, 0, 0, w, h, Matrix().apply { setScale(-1f, 1f) }, false)
-                                } finally {
-                                    frame.recycle()
-                                }
-                            }.getOrNull()
-                        }
+        suspend fun captureJpeg448(forQuickPrompt: Boolean = false): ByteArray? =
+            withContext(Dispatchers.Main.immediate) {
+                val captureGen = camGen.get()
+                fun isCurrent() = !released && started && previewReady && camGen.get() == captureGen
+                if (!isCurrent()) return@withContext null
+                val reservation = if (forQuickPrompt) {
+                    synchronized(fpsGate) {
+                        val owner = submissionSlot.reserveForced() ?: return@withContext null
+                        fpsGate.forceNextFrame()
+                        owner
                     }
-                }
-                if (bitmap == null) return null
-                val capturedAtMs = SystemClock.elapsedRealtime()
-                val encoded = try {
-                    withContext(Dispatchers.IO) {
-                        ByteArrayOutputStream(36 * 1024).use { out ->
-                            if (bitmap.compress(Bitmap.CompressFormat.JPEG, AI_FRAME_JPEG_QUALITY, out)) {
-                                out.toByteArray()
-                            } else {
-                                null
-                            }
+                } else null
+
+                try {
+                    if (reservation != null) {
+                        val ready = withTimeoutOrNull(FRAME_CAPTURE_MAIN_TIMEOUT_MS) {
+                            while (isCurrent() && !submissionSlot.canClaim(reservation)) delay(16)
+                            isCurrent()
                         }
+                        if (ready != true) return@withContext null
+                    }
+                    // Claim on main, alongside TextureView access and camera generation changes.
+                    if (!isCurrent() || preview.width <= 0 || preview.height <= 0 ||
+                        !submissionSlot.claim(reservation)
+                    ) return@withContext null
+
+                    try {
+                        val scale = minOf(1f, AI_FRAME_MAX_EDGE.toFloat() / maxOf(preview.width, preview.height))
+                        val w = (preview.width * scale).roundToInt().coerceAtLeast(1)
+                        val h = (preview.height * scale).roundToInt().coerceAtLeast(1)
+                        val bitmap = runCatchingNonCancellation {
+                            val frame = preview.getBitmap(w, h) ?: return@runCatchingNonCancellation null
+                            if (!isFront) frame else try {
+                                Bitmap.createBitmap(frame, 0, 0, w, h, Matrix().apply { setScale(-1f, 1f) }, false)
+                            } finally {
+                                frame.recycle()
+                            }
+                        }.getOrNull() ?: return@withContext null
+                        val capturedAtMs = SystemClock.elapsedRealtime()
+                        val encoded = try {
+                            withContext(Dispatchers.IO) {
+                                ByteArrayOutputStream(36 * 1024).use { out ->
+                                    if (bitmap.compress(Bitmap.CompressFormat.JPEG, AI_FRAME_JPEG_QUALITY, out)) {
+                                        out.toByteArray()
+                                    } else null
+                                }
+                            }
+                        } finally {
+                            bitmap.recycle()
+                        }
+                        if (encoded == null || !isCurrent()) return@withContext null
+                        lastCapture = CapturedJpeg(encoded, captureGen, capturedAtMs)
+                        encoded
+                    } finally {
+                        submissionSlot.finishCapture()
                     }
                 } finally {
-                    bitmap.recycle()
+                    if (reservation != null) submissionSlot.releaseForced(reservation)
                 }
-                if (encoded == null || released || !started || camGen.get() != captureGen) {
-                    return null
-                }
-                lastCapture = CapturedJpeg(encoded, captureGen, capturedAtMs)
-                return encoded
-            } finally {
-                captureInProgress.set(false)
             }
-        }
 
         private fun closePreview() {
             synchronized(fpsGate) {
                 fpsGate.reset()
-                submissionSlot.set(false)
+                submissionSlot.reset()
             }
             generation++
             camGen.incrementAndGet()
@@ -1460,7 +1459,7 @@ internal class OmniVideoCallController(
             }
             synchronized(fpsGate) {
                 if (fpsGate.shouldSubmitFrame(luma, capturedAtMs, OmniWarmSessions.thermalLevel)) {
-                    submissionSlot.set(true)
+                    submissionSlot.frameReady()
                 }
             }
         }
@@ -1624,5 +1623,97 @@ internal class OmniVideoCallController(
         const val COLOR_CHIP_ICON = 0xFFF1F5F9.toInt()
         const val COLOR_TOOL_RUNNING_TEXT = 0xFFFDE68A.toInt()
         const val COLOR_TOOL_DONE_TEXT = 0xFF6EE7B7.toInt()
+    }
+}
+
+/** A frame offered while a quick prompt is waiting belongs to that reservation. */
+internal class CameraCaptureSlot {
+    private var forcedOwner: Any? = null
+    private var ready = false
+    private var capturing = false
+
+    @Synchronized
+    fun reserveForced(): Any? {
+        if (forcedOwner != null) return null
+        ready = false
+        return Any().also { forcedOwner = it }
+    }
+
+    @Synchronized
+    fun canClaim(owner: Any?): Boolean = ready && !capturing && forcedOwner === owner
+
+    @Synchronized
+    fun claim(owner: Any?): Boolean {
+        if (!canClaim(owner)) return false
+        ready = false
+        capturing = true
+        return true
+    }
+
+    @Synchronized
+    fun frameReady() {
+        ready = true
+    }
+
+    @Synchronized
+    fun finishCapture() {
+        capturing = false
+    }
+
+    @Synchronized
+    fun releaseForced(owner: Any) {
+        if (forcedOwner === owner) reset()
+    }
+
+    @Synchronized
+    fun reset() {
+        forcedOwner = null
+        ready = false
+    }
+
+    @Synchronized
+    fun clearRoutineSlot(): Boolean {
+        if (forcedOwner != null) return false
+        ready = false
+        return true
+    }
+}
+
+internal class BargeInHint(
+    private val now: () -> Long,
+    private val schedule: (Runnable, Long) -> Unit,
+    private val cancel: (Runnable) -> Unit,
+    private val refresh: () -> Unit,
+) {
+    constructor(handler: Handler, refresh: () -> Unit) : this(
+        SystemClock::uptimeMillis,
+        { task, deadline -> handler.postAtTime(task, deadline) },
+        handler::removeCallbacks,
+        refresh,
+    )
+
+    private var deadline = 0L
+    private var expiration: Runnable? = null
+
+    fun show() {
+        clear()
+        deadline = now() + 1_700L
+        val task = object : Runnable {
+            override fun run() {
+                if (expiration !== this) return
+                clear()
+                refresh()
+            }
+        }
+        expiration = task
+        schedule(task, deadline)
+    }
+
+    fun isVisible(): Boolean = now() < deadline
+
+    fun clear() {
+        expiration?.let(cancel)
+        expiration = null
+        deadline = 0L
     }
 }

@@ -4,10 +4,13 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "../../../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "llama-cpp.h"
 #include "../../../src/llama-ext.h"
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #define CHECK(expr)                                                             \
@@ -917,7 +921,114 @@ static int test_parallel_init_coordinator() {
     return 0;
 }
 
+static int test_concurrent_backend_registration() {
+    struct TestBackend {
+        ggml_backend_reg reg = {};
+        ggml_backend_device device = {};
+
+        TestBackend() {
+            reg.api_version = GGML_BACKEND_API_VERSION;
+            reg.iface.get_name = [](ggml_backend_reg_t) { return "omni-test-reg"; };
+            reg.iface.get_device_count = [](ggml_backend_reg_t) -> size_t { return 1; };
+            reg.iface.get_device = [](ggml_backend_reg_t backend, size_t) {
+                return static_cast<ggml_backend_dev_t>(backend->context);
+            };
+            reg.context = &device;
+            device.reg = &reg;
+            device.iface.get_name = [](ggml_backend_dev_t) { return "omni-test-dev"; };
+            device.iface.get_description = device.iface.get_name;
+            device.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_ACCEL; };
+        }
+    };
+    std::array<TestBackend, 128> backends;
+    std::atomic<bool> start{false};
+    std::atomic<bool> valid{true};
+    std::vector<std::thread> threads;
+    for (size_t worker = 0; worker < 4; ++worker) {
+        threads.emplace_back([&, worker] {
+            while (!start.load()) {
+                std::this_thread::yield();
+            }
+            for (size_t i = worker; i < backends.size(); i += 4) {
+                ggml_backend_register(&backends[i].reg);
+                ggml_backend_device_register(&backends[i].device);
+                ggml_backend_register(&backends[i].reg);
+            }
+        });
+    }
+    threads.emplace_back([&] {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        ggml_backend_load_all();
+    });
+    threads.emplace_back([&] {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (size_t pass = 0; pass < 128; ++pass) {
+            for (size_t n = ggml_backend_reg_count(); n > 0; --n) {
+                if (!ggml_backend_reg_get(n - 1)) {
+                    valid = false;
+                }
+            }
+            for (size_t n = ggml_backend_dev_count(); n > 0; --n) {
+                if (!ggml_backend_dev_get(n - 1)) {
+                    valid = false;
+                }
+            }
+            ggml_backend_reg_by_name("omni-test-reg");
+            ggml_backend_dev_by_name("omni-test-dev");
+            ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_ACCEL);
+        }
+    });
+    start = true;
+    for (auto & thread : threads) {
+        thread.join();
+    }
+
+    size_t registered = 0;
+    size_t devices = 0;
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        registered += std::strcmp(ggml_backend_reg_name(ggml_backend_reg_get(i)), "omni-test-reg") == 0;
+    }
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        devices += std::strcmp(ggml_backend_dev_name(ggml_backend_dev_get(i)), "omni-test-dev") == 0;
+    }
+    for (auto & backend : backends) {
+        ggml_backend_unload(&backend.reg);
+    }
+    CHECK(valid.load());
+    CHECK(registered == backends.size());
+    CHECK(devices == backends.size());
+    return 0;
+}
+
+static int test_audio_final_marker_retains_originating_generation() {
+    omni_context ctx;
+    int callbacks = 0;
+    bool final_marker = false;
+    uint64_t received_generation = 0;
+    omni_set_audio_output_cb(&ctx, [&](const float * pcm, int count, int rate, bool final, uint64_t generation) {
+        ++callbacks;
+        final_marker = pcm == nullptr && count == 0 && rate == 24000 && final;
+        received_generation = generation;
+    });
+
+    const auto old_generation = ctx.audio_generation.load();
+    CHECK(stop_speek(&ctx));
+    const auto new_generation = ctx.audio_generation.load();
+    omni_invoke_audio_output_cb(&ctx, nullptr, 0, 24000, true, old_generation);
+    CHECK(callbacks == 0);
+    omni_invoke_audio_output_cb(&ctx, nullptr, 0, 24000, true, new_generation);
+    CHECK(callbacks == 1);
+    CHECK(final_marker && received_generation == new_generation);
+    return 0;
+}
+
 int main() {
+    if (test_concurrent_backend_registration() != 0) return 1;
+    if (test_audio_final_marker_retains_originating_generation() != 0) return 1;
     if (test_parallel_init_coordinator() != 0) return 1;
     if (test_verified_prefix_and_tts_kv_isolation() != 0) return 1;
     if (test_audition_pool2d_parity() != 0) return 1;

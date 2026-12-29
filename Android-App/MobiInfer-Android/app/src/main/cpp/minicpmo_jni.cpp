@@ -417,7 +417,7 @@ static void bindAudioCallback(MiniCpmOHandle * raw_handle) {
     }
     omni_set_audio_output_cb(
         raw_handle->ctx,
-        [raw_handle](const float * samples, int n_samples, int sample_rate, bool is_final) {
+        [raw_handle](const float * samples, int n_samples, int sample_rate, bool is_final, uint64_t generation) {
             if (n_samples < 0 || (n_samples == 0 && !is_final) || (n_samples > 0 && samples == nullptr)) {
                 return;
             }
@@ -451,7 +451,8 @@ static void bindAudioCallback(MiniCpmOHandle * raw_handle) {
                 raw_handle->on_audio_chunk_id,
                 jarr,
                 static_cast<jint>(sample_rate),
-                is_final ? JNI_TRUE : JNI_FALSE);
+                is_final ? JNI_TRUE : JNI_FALSE,
+                static_cast<jlong>(generation));
             if (cb_env->ExceptionCheck()) {
                 cb_env->ExceptionClear();
             }
@@ -1030,7 +1031,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             if (env->GetJavaVM(&handle->jvm) == JNI_OK && thiz != nullptr) {
                 jclass local_cls = env->GetObjectClass(thiz);
                 if (local_cls != nullptr) {
-                    jmethodID mid = env->GetMethodID(local_cls, "onAudioChunkFromNative", "([FIZ)V");
+                    jmethodID mid = env->GetMethodID(local_cls, "onAudioChunkFromNative", "([FIZJ)V");
                     env->DeleteLocalRef(local_cls);
                     if (mid != nullptr) {
                         handle->on_audio_chunk_id = mid;
@@ -1043,7 +1044,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                         }
                     } else if (env->ExceptionCheck()) {
                         env->ExceptionClear();
-                        LOG_W("nativeInit: onAudioChunkFromNative([FIZ)V not found on OmniEngine");
+                        LOG_W("nativeInit: onAudioChunkFromNative([FIZJ)V not found on OmniEngine");
                     }
                 } else if (env->ExceptionCheck()) {
                     env->ExceptionClear();
@@ -1580,21 +1581,19 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPeekLiveText(
         [](const char * msg) { LOG_E("nativeDuplexPeekLiveText threw: %s", msg); });
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jlong JNICALL
 Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBargeIn(
     JNIEnv * /* env */, jobject /* thiz */, jlong handlePtr) {
-    jni_guard::jni_catch_all_void(
-        [&]() {
+    return jni_guard::jni_catch_all(
+        [&]() -> jlong {
             MiniCpmOHandle * h = fromHandle(handlePtr);
-            if (h == nullptr) {
-                return;
+            if (h == nullptr || h->ctx == nullptr) {
+                return -1;
             }
-            struct omni_context * ctx = h->ctx;
-            if (ctx == nullptr) {
-                return;
-            }
-            stop_speek(ctx);
+            stop_speek(h->ctx);
+            return static_cast<jlong>(h->ctx->audio_generation.load());
         },
+        static_cast<jlong>(-1),
         [](const char * msg) { LOG_E("nativeDuplexBargeIn threw: %s", msg); });
 }
 

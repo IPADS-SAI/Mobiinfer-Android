@@ -1,6 +1,11 @@
 package com.mobiinfer.demo
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
@@ -337,6 +342,105 @@ class CameraAdaptiveFpsAndWarmPoolTest {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun lifecycleEvictionReturnsWhileCloseRunsAndAdmissionWaitsForDisposal() = runBlocking {
+        val worker = Executors.newSingleThreadExecutor()
+        val enteredClose = CountDownLatch(1)
+        val allowClose = CountDownLatch(1)
+        val lifecycleThread = Thread.currentThread()
+        val disposal = WarmSessionDisposal(worker)
+        val scheduler = FakeScheduler()
+        val pool = OmniWarmSessionPool<Any>(scheduler, { scheduler.nowMs }, {
+            disposal.enqueue {
+                assertTrue(Thread.currentThread() !== lifecycleThread)
+                enteredClose.countDown()
+                assertTrue(allowClose.await(5, TimeUnit.SECONDS))
+            }
+        })
+        try {
+            pool.onAppForeground()
+            pool.onConfigChanged(DEFAULT_KEY)
+            assertTrue(pool.offer(Any(), DEFAULT_KEY, 4_096, true, 0))
+            pool.onAppBackground()
+            assertTrue(enteredClose.await(5, TimeUnit.SECONDS))
+            assertNull(pool.acquireMatching(DEFAULT_KEY))
+
+            val admission = async(start = CoroutineStart.UNDISPATCHED) { disposal.await() }
+            assertFalse(admission.isCompleted)
+            allowClose.countDown()
+            withTimeout(5_000L) { admission.await() }
+        } finally {
+            allowClose.countDown()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun routineCaptureCannotClaimAFrameReservedForQuickPrompt() {
+        val slot = CameraCaptureSlot()
+        slot.frameReady()
+        assertTrue(slot.claim(null))
+
+        val prompt = checkNotNull(slot.reserveForced())
+        slot.frameReady()
+        assertFalse(slot.clearRoutineSlot())
+        assertFalse(slot.claim(prompt))
+        slot.finishCapture()
+        assertFalse(slot.claim(null))
+        assertFalse(slot.claim(Any()))
+        assertTrue(slot.claim(prompt))
+        slot.finishCapture()
+        slot.releaseForced(prompt)
+
+        val nextPrompt = checkNotNull(slot.reserveForced())
+        slot.frameReady()
+        slot.releaseForced(prompt)
+        assertTrue(slot.claim(nextPrompt))
+        slot.finishCapture()
+        slot.reset()
+        assertFalse(slot.claim(nextPrompt))
+        slot.frameReady()
+        assertTrue(slot.claim(null))
+    }
+
+    @Test
+    fun bargeInHintRefreshesAtExpiryAndIgnoresCancelledCallbacks() {
+        var now = 20L
+        var refreshes = 0
+        val scheduled = linkedMapOf<Runnable, Long>()
+        val hint = BargeInHint(
+            { now },
+            { task, deadline -> scheduled[task] = deadline },
+            { task -> scheduled.remove(task) },
+            { refreshes++ },
+        )
+        hint.show()
+        val first = scheduled.keys.single()
+        assertEquals(1_720L, scheduled[first])
+        now = 100L
+        hint.show()
+        val second = scheduled.keys.single()
+        assertEquals(1_800L, scheduled[second])
+        now = 1_720L
+        first.run()
+        assertTrue(hint.isVisible())
+        assertEquals(0, refreshes)
+
+        now = 1_800L
+        second.run()
+        assertFalse(hint.isVisible())
+        assertEquals(1, refreshes)
+        assertTrue(scheduled.isEmpty())
+
+        hint.show()
+        val afterTeardown = scheduled.keys.single()
+        hint.clear()
+        afterTeardown.run()
+        assertFalse(hint.isVisible())
+        assertEquals(1, refreshes)
+        assertTrue(scheduled.isEmpty())
     }
 
     private fun primeStatic(gate: CameraAdaptiveFpsGate, frame: ByteArray) {

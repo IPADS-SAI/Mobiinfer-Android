@@ -456,6 +456,17 @@ internal class OmniVoiceSession {
                 val sessionContext = currentCoroutineContext()
                 val mainHandler = Handler(Looper.getMainLooper())
                 val playbackFailed = AtomicBoolean(false)
+                val preferences = ModelPrefsStore.prefs(context)
+                val key = WarmSessionKey(
+                    model.id, OmniVoicePresetRegistry.getSelectedPresetId(preferences),
+                    duplexMode = true, visionEnabled = visionPath.isNotEmpty(),
+                )
+                if (borrowed) OmniWarmSessions.evictAndAwait()
+                val (warmGeneration, warmEngine) = OmniWarmSessions.begin(key)
+                val engine = warmEngine ?: run {
+                    OmniWarmSessions.awaitDisposal()
+                    OmniEngine()
+                }
                 val playback = VoicePlayback(
                     appContext = context.applicationContext,
                     sessionActive = { sessionContext.isActive },
@@ -465,14 +476,6 @@ internal class OmniVoiceSession {
                     Log.e(TAG, "Omni duplex audio playback failed", error)
                     mainHandler.post { if (sessionContext.isActive) onPlaybackError() }
                 }
-                val preferences = ModelPrefsStore.prefs(context)
-                val key = WarmSessionKey(
-                    model.id, OmniVoicePresetRegistry.getSelectedPresetId(preferences),
-                    duplexMode = true, visionEnabled = visionPath.isNotEmpty(),
-                )
-                if (borrowed) OmniWarmSessions.evictAll()
-                val (warmGeneration, warmEngine) = OmniWarmSessions.begin(key)
-                val engine = warmEngine ?: OmniEngine()
                 var cleanEnd = false
                 activeEngine.set(engine)
                 activePlayback.set(playback)
@@ -554,22 +557,34 @@ internal class OmniVoiceSession {
         promptCache: String?,
     ): Boolean {
         val tts = File(ttsPath)
-        val view = ModelStorage.prepareOmniSidecarView(context.cacheDir, directory, model, tts, isolateLlm)
+        val audio = audioPath.takeIf(String::isNotEmpty)?.let(::File)
+        val vision = visionPath.takeIf(String::isNotEmpty)?.let(::File)
+        val view = ModelStorage.prepareOmniSidecarView(
+            context.cacheDir, directory, model, tts, isolateLlm, audio, vision,
+        )
+        fun stagedPath(source: File?, componentDir: String, originalPath: String): String =
+            if (view != null && source != null && !source.startsWith(directory)) {
+                File(view, "$componentDir/${source.name}").absolutePath
+            } else {
+                originalPath
+            }
         val nativeLlm = if (isolateLlm) File(checkNotNull(view), model.ggufFileName).absolutePath else llmPath
         var initialized = false
         try {
             initialized = engine.init(
                 modelDir = (view ?: directory).absolutePath,
                 llmPath = nativeLlm,
-                visionPath = visionPath,
-                audioPath = audioPath,
+                visionPath = stagedPath(vision, "vision", visionPath),
+                audioPath = stagedPath(audio, "audio", audioPath),
                 ttsPath = view?.let { File(it, "tts/${tts.name}").absolutePath } ?: ttsPath,
                 expertsDir = expertsDir,
                 useTts = true,
                 duplexMode = duplexMode,
                 nCtx = nCtx,
                 cacheDir = context.cacheDir,
-                promptCache = promptCache,
+                promptCache = if (view == null) promptCache else {
+                    OmniVoicePresetRegistry.selectedOverride(context, view, model)
+                },
                 sidecarView = view,
             )
             return initialized
@@ -1012,14 +1027,12 @@ internal class OmniVoiceSession {
                             )
                             latestMicLevelBits.set(smoothedMic.toRawBits())
                             if (vad.bargeIn) {
-                                playback.discardQueuedAudio()
                                 synchronized(replyLock) {
                                     modelSpeakingTurnActive.set(false)
                                     lastLatencyMs.set(0)
                                     firstTranscriptFrame.updateAndGet { maxOf(it, latestSubmittedFrame.get() + 1) }
                                     bargeInPendingCommit.set(true)
-                                    engine.duplexBargeIn()
-                                    playback.discardQueuedAudio()
+                                    playback.interruptTurn(engine::duplexBargeIn)
                                 }
                                 launch(Dispatchers.Main) {
                                     if (call.active.get()) call.onBargeIn()
@@ -1293,11 +1306,9 @@ internal class OmniVoiceSession {
                             val hadSpeech = playback.isAiSpeaking() || modelSpeakingTurnActive.get()
                             val oldTurn = synchronized(replyLock) {
                                 if (hadSpeech) {
-                                    playback.discardQueuedAudio()
+                                    playback.interruptTurn(engine::duplexBargeIn)
                                     modelSpeakingTurnActive.set(false)
                                     lastLatencyMs.set(0)
-                                    engine.duplexBargeIn()
-                                    playback.discardQueuedAudio()
                                 }
                                 finishTurn(transcript.turnId, interrupted = true)
                             }
@@ -1596,7 +1607,7 @@ internal class OmniVoiceSession {
     internal class PlaybackQueue(private val capacity: Int) {
         data class Packet(val samples: FloatArray, val sampleRate: Int, val isFinal: Boolean)
 
-        class Generation(val id: Long) {
+        class Generation(val id: Long, val firstNativeGeneration: Long = 0L) {
             internal val packets = ConcurrentLinkedQueue<Packet>()
             internal val size = AtomicInteger()
             internal val dropped = AtomicInteger()
@@ -1604,12 +1615,15 @@ internal class OmniVoiceSession {
 
         private val playbackGen = AtomicReference(Generation(0))
         fun current(): Generation = playbackGen.get()
-        fun discard() {
-            playbackGen.updateAndGet { Generation(it.id + 1) }
+        fun discard(firstNativeGeneration: Long = -1L) {
+            playbackGen.updateAndGet { Generation(it.id + 1, maxOf(it.firstNativeGeneration, firstNativeGeneration)) }
         }
 
-        fun offer(generation: Generation, samples: FloatArray, sampleRate: Int, isFinal: Boolean): Boolean {
-            if (current() !== generation) return false
+        fun offer(
+            generation: Generation, samples: FloatArray, sampleRate: Int, isFinal: Boolean,
+            nativeGeneration: Long = generation.firstNativeGeneration,
+        ): Boolean {
+            if (current() !== generation || nativeGeneration < generation.firstNativeGeneration) return false
             val index = generation.size.getAndIncrement()
             // Reserve one slot for the end marker if the PCM backlog overflows.
             if (index >= capacity) {
@@ -1645,11 +1659,14 @@ internal class OmniVoiceSession {
             draining = false
         }
 
+        fun finalPaddingFrames(unplayedFrames: Long, startThreshold: Int): Int =
+            if (unplayedFrames in 1L until startThreshold.toLong()) startThreshold - unplayedFrames.toInt() else 0
+
         fun onPacket(unplayedFrames: Long, isFinal: Boolean, packetWritten: Boolean): Action {
             draining = isFinal && packetWritten
             if (draining && unplayedFrames == 0L) return finish()
 
-            if (!playing && (unplayedFrames >= PLAYBACK_PREFILL_FRAMES || (isFinal && unplayedFrames > 0))) {
+            if (!playing && (unplayedFrames >= PLAYBACK_PREFILL_FRAMES || (draining && unplayedFrames > 0))) {
                 playing = true
                 return Action.PLAY
             }
@@ -1680,6 +1697,7 @@ internal class OmniVoiceSession {
         @Volatile private var enabled = false
         @Volatile private var audioUsage = initialUsage
         private val queue = PlaybackQueue(capacity = 16)
+        private val writerLock = Any()
         private val closed = AtomicBoolean(false)
         private val audibleGeneration = AtomicLong(-1L)
         private val lastAudioWriteElapsedMs = AtomicLong(0L)
@@ -1780,108 +1798,130 @@ internal class OmniVoiceSession {
             return if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
         }
 
-        override fun onAudioChunk(samples: FloatArray, sampleRate: Int, isFinal: Boolean) {
-            val generation = queue.current()
+        override fun onAudioChunk(samples: FloatArray, sampleRate: Int, isFinal: Boolean, generation: Long) {
+            val playbackGeneration = queue.current()
             if (!enabled || closed.get() || !sessionActive()) return
-            if (queue.offer(generation, samples, sampleRate, isFinal)) LockSupport.unpark(writer)
+            if (queue.offer(playbackGeneration, samples, sampleRate, isFinal, generation)) LockSupport.unpark(writer)
+        }
+
+        fun interruptTurn(bargeIn: () -> Long) {
+            synchronized(writerLock) {
+                queue.discard(bargeIn())
+            }
+            LockSupport.unpark(writer)
         }
 
         private fun writeAudio() {
             var generation = queue.current()
             var packet: PlaybackQueue.Packet? = null
             var offset = 0
+            var paddingRemaining: Int? = null
+            val silence = FloatArray(PLAYBACK_LEVEL_CHUNK_FRAMES)
             val buffer = PlaybackBuffer()
             var lastProgressMs = 0L
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
                 while (!closed.get() && sessionActive()) {
-                    val latest = queue.current()
-                    if (generation !== latest) {
-                        finishTurn("discarded", generation.dropped.get())
-                        if (trackUsage != audioUsage) releaseTrack()
-                        generation = latest
-                        packet = null
-                        buffer.reset()
-                    }
-                    if (closed.get()) break
-                    if (!enabled) {
-                        LockSupport.parkNanos(50_000_000L)
-                        continue
-                    }
-
-                    if (packet == null && !buffer.draining) {
-                        packet = queue.poll(generation)
-                        if (packet != null) {
-                            offset = 0
-                            lastProgressMs = SystemClock.elapsedRealtime()
+                    val waitNs = synchronized(writerLock) {
+                        val latest = queue.current()
+                        if (generation !== latest) {
+                            finishTurn("discarded", generation.dropped.get())
+                            if (trackUsage != audioUsage) releaseTrack()
+                            generation = latest
+                            packet = null
+                            buffer.reset()
                         }
-                    }
-                    if (closed.get() || !enabled || generation !== queue.current()) continue
-                    val current = packet
-                    if (current == null) {
-                        val player = track
-                        when (buffer.onIdle(player?.let(::unplayedFrames) ?: 0L)) {
-                            PlaybackBuffer.Action.PAUSE -> {
-                                // Keep the remaining PCM and playback head for the next burst.
-                                checkNotNull(player).pause()
-                                audibleGeneration.set(-1L)
+                        if (closed.get() || !enabled) return@synchronized 50_000_000L
+
+                        if (packet == null && !buffer.draining) {
+                            packet = queue.poll(generation)
+                            if (packet != null) {
+                                offset = 0
+                                paddingRemaining = null
+                                lastProgressMs = SystemClock.elapsedRealtime()
                             }
-                            PlaybackBuffer.Action.FINISH -> finishTurn("drained", generation.dropped.getAndSet(0))
-                            else -> {
-                                if (buffer.draining) {
+                        }
+                        val current = packet
+                        if (current == null) {
+                            val player = track
+                            when (buffer.onIdle(player?.let(::unplayedFrames) ?: 0L)) {
+                                PlaybackBuffer.Action.PAUSE -> {
+                                    // Keep the remaining PCM and playback head for the next burst.
+                                    checkNotNull(player).pause()
+                                    audibleGeneration.set(-1L)
+                                }
+                                PlaybackBuffer.Action.FINISH -> finishTurn("drained", generation.dropped.getAndSet(0))
+                                else -> if (buffer.draining) {
                                     check(SystemClock.elapsedRealtime() - lastProgressMs < 4_000L) {
                                         "Omni audio output stalled while draining"
                                     }
                                 }
-                                // Check the cushion frequently while the playback head is advancing.
-                                LockSupport.parkNanos(if (buffer.playing) 2_000_000L else 50_000_000L)
+                            }
+                            return@synchronized if (buffer.playing) 2_000_000L else 50_000_000L
+                        }
+
+                        check(current.sampleRate == OmniEngine.OUTPUT_SAMPLE_RATE)
+                        if (offset < current.samples.size && track == null) {
+                            track = createTrack(current.sampleRate, audioUsage).also { trackRef.set(it) }
+                        }
+                        val player = track
+                        fun write(samples: FloatArray, start: Int, size: Int): Int {
+                            checkNotNull(player)
+                            if (underrunsAtStart == null) underrunsAtStart = player.underrunCount
+                            val count = player.write(samples, start, size, AudioTrack.WRITE_NON_BLOCKING)
+                            check(count >= 0) { "Omni audio write failed ($count)" }
+                            if (count == 0) {
+                                check(SystemClock.elapsedRealtime() - lastProgressMs < 2_000L) {
+                                    "Omni audio output stalled while writing"
+                                }
+                            } else {
+                                recordWrittenChunk(samples, start, count)
+                                lastProgressMs = SystemClock.elapsedRealtime()
+                                lastAudioWriteElapsedMs.set(lastProgressMs)
+                            }
+                            return count
+                        }
+
+                        if (offset < current.samples.size) {
+                            checkNotNull(player)
+                            val remaining = current.samples.size - offset
+                            val prefill = if (buffer.playing) 0L else PLAYBACK_PREFILL_FRAMES - unplayedFrames(player)
+                            val size = if (prefill > 0) minOf(remaining, prefill.toInt()) else remaining
+                            val count = write(current.samples, offset, size)
+                            if (count == 0) return@synchronized 2_000_000L
+                            offset += count
+                        }
+
+                        val pcmWritten = offset == current.samples.size
+                        if (pcmWritten && current.isFinal && player != null && Build.VERSION.SDK_INT < 31) {
+                            // Legacy streaming tracks may wait for a full buffer after play().
+                            val padding = paddingRemaining ?: if (!buffer.playing || playbackHead(player) == 0L) {
+                                buffer.finalPaddingFrames(unplayedFrames(player), player.bufferSizeInFrames)
+                            } else {
+                                0
+                            }
+                            paddingRemaining = padding
+                            if (padding > 0) {
+                                val count = write(silence, 0, minOf(padding, silence.size))
+                                paddingRemaining = padding - count
+                                if (paddingRemaining != 0) return@synchronized if (count == 0) 2_000_000L else 0L
                             }
                         }
-                        continue
-                    }
-
-                    check(current.sampleRate == OmniEngine.OUTPUT_SAMPLE_RATE)
-                    var output = track
-                    if (offset < current.samples.size) {
-                        val player = output ?: createTrack(current.sampleRate, audioUsage).also {
-                            track = it
-                            trackRef.set(it)
-                        }
-                        output = player
-                        if (underrunsAtStart == null) underrunsAtStart = player.underrunCount
-
-                        val remaining = current.samples.size - offset
-                        val prefillRemaining = if (buffer.playing) 0L else PLAYBACK_PREFILL_FRAMES - unplayedFrames(player)
-                        val writeSize = if (prefillRemaining > 0) minOf(remaining, prefillRemaining.toInt()) else remaining
-                        val count = player.write(current.samples, offset, writeSize, AudioTrack.WRITE_NON_BLOCKING)
-                        check(count >= 0) { "Omni audio write failed ($count)" }
-                        if (count == 0) {
-                            check(SystemClock.elapsedRealtime() - lastProgressMs < 2_000L) {
-                                "Omni audio output stalled while writing"
+                        when (buffer.onPacket(player?.let(::unplayedFrames) ?: 0L, current.isFinal, pcmWritten)) {
+                            PlaybackBuffer.Action.PLAY -> {
+                                checkNotNull(player).play()
+                                audibleGeneration.set(generation.id)
                             }
-                            LockSupport.parkNanos(2_000_000L)
-                            continue
+                            PlaybackBuffer.Action.FINISH -> finishTurn("drained", generation.dropped.getAndSet(0))
+                            else -> Unit
                         }
-                        recordWrittenChunk(current.samples, offset, count)
-                        offset += count
-                        lastProgressMs = SystemClock.elapsedRealtime()
-                        lastAudioWriteElapsedMs.set(lastProgressMs)
-                    }
-                    if (closed.get() || !enabled || generation !== queue.current()) continue
-                    val packetWritten = offset == current.samples.size
-                    val pending = output?.let(::unplayedFrames) ?: 0L
-                    when (buffer.onPacket(pending, current.isFinal, packetWritten)) {
-                        PlaybackBuffer.Action.PLAY -> {
-                            checkNotNull(output).play()
-                            audibleGeneration.set(generation.id)
+                        if (pcmWritten) {
+                            packet = null
+                            if (buffer.draining) lastProgressMs = SystemClock.elapsedRealtime()
                         }
-                        PlaybackBuffer.Action.FINISH -> finishTurn("drained", generation.dropped.getAndSet(0))
-                        else -> Unit
+                        0L
                     }
-                    if (packetWritten) {
-                        packet = null
-                        if (buffer.draining) lastProgressMs = SystemClock.elapsedRealtime()
-                    }
+                    if (waitNs > 0) LockSupport.parkNanos(waitNs)
                 }
             } catch (error: Exception) {
                 if (!closed.get() && sessionActive()) onError(error)
@@ -1923,7 +1963,7 @@ internal class OmniVoiceSession {
         }
 
         fun discardQueuedAudio() {
-            queue.discard()
+            synchronized(writerLock) { queue.discard() }
             LockSupport.unpark(writer)
         }
 

@@ -6475,7 +6475,7 @@ void omni_clear_audio_output_cb(struct omni_context * ctx_omni) {
     omni_set_audio_output_cb(ctx_omni, nullptr);
 }
 
-static void omni_dispatch_audio(struct omni_context * ctx_omni,
+void omni_invoke_audio_output_cb(struct omni_context * ctx_omni,
                                 const float * samples, int n_samples,
                                 int sample_rate, bool is_final, uint64_t generation) {
     if (ctx_omni == nullptr) {
@@ -6487,15 +6487,7 @@ static void omni_dispatch_audio(struct omni_context * ctx_omni,
         cb = ctx_omni->audio_output_cb;
     }
     if (cb && !ctx_omni->session_stop_event.load() && generation == ctx_omni->audio_generation.load()) {
-        cb(samples, n_samples, sample_rate, is_final);
-    }
-}
-
-void omni_invoke_audio_output_cb(struct omni_context * ctx_omni,
-                                const float * samples, int n_samples,
-                                int sample_rate, bool is_final) {
-    if (ctx_omni) {
-        omni_dispatch_audio(ctx_omni, samples, n_samples, sample_rate, is_final, ctx_omni->audio_generation.load());
+        cb(samples, n_samples, sample_rate, is_final, generation);
     }
 }
 
@@ -10960,7 +10952,7 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
                         for (size_t i = 0; i < pcm.size(); ++i) {
                             float_samples[i] = static_cast<float>(pcm[i]) / 32768.0f;
                         }
-                        omni_dispatch_audio(ctx_omni, float_samples.data(), static_cast<int>(float_samples.size()),
+                        omni_invoke_audio_output_cb(ctx_omni, float_samples.data(), static_cast<int>(float_samples.size()),
                                             24000, is_last_window, audio_generation);
                     } else {
                         LOG_ERR("Python T2W: failed to read WAV data chunk from %s\n", wav_path.c_str());
@@ -11407,7 +11399,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             if (feed_ok) {
                 // A successful final flush may only produce an end-of-turn marker.
                 if (!chunk_wav.empty() || is_last_window) {
-                    omni_dispatch_audio(ctx_omni, chunk_wav.data(), static_cast<int>(chunk_wav.size()),
+                    omni_invoke_audio_output_cb(ctx_omni, chunk_wav.data(), static_cast<int>(chunk_wav.size()),
                                         sample_rate, is_last_window, audio_generation);
                 }
 

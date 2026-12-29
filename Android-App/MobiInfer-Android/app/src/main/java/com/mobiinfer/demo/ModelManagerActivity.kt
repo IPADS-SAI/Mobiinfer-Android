@@ -2481,12 +2481,17 @@ class ModelManagerActivity : AppCompatActivity() {
         // deleting a fully downloaded model left its shared-file claims
         // behind, and the last 6 GB claim could then never be released.
         val hadDirectory = ModelStorage.entryExists(dir)
-        if (model.isOmni) OmniWarmSessions.evictAll()
-        val deletedDir = hadDirectory && ModelStorage.deleteCatalogDirectory(dir, model)
+        if (model.isOmni) OmniWarmSessions.evictAndAwait()
+        val removedDirectory = if (hadDirectory || ModelStorage.supportsSharedOmniSidecars(model)) {
+            ModelStorage.deleteCatalogDirectory(dir, model)
+        } else {
+            true
+        }
+        val deletedDir = hadDirectory && removedDirectory
         ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
         val releasedExtras = releaseOwnedExtras(model)
         val deleted = deletedDir || releasedExtras
-        check(!hadDirectory || deletedDir) { getString(R.string.model_delete_residual_files) }
+        check(removedDirectory) { getString(R.string.model_delete_residual_files) }
         if (model.isImage) {
             try {
                 ImageLocalApiController.onImageModelDeleted(applicationContext, model.id)

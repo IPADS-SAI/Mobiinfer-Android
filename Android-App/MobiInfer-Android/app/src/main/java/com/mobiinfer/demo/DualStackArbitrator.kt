@@ -635,7 +635,7 @@ object DualStackArbitrator {
         onBusy = onBusy,
         onUnloadFailed = onUnloadFailed,
         block = {
-            OmniWarmSessions.evictAll()
+            OmniWarmSessions.evictAndAwait()
             block()
         },
     )
@@ -649,7 +649,7 @@ object DualStackArbitrator {
         preserveWarmOmni: Boolean = false,
         block: suspend () -> T,
     ): T {
-        if (!preserveWarmOmni) OmniWarmSessions.reclaimForLlm()
+        if (!preserveWarmOmni) OmniWarmSessions.evictAndAwait()
         return leaseEngine.withLlmLease(
             isTargetLlmMoe = isTargetLlmMoe,
             exposingExternalApi = exposingExternalApi,
@@ -662,7 +662,7 @@ object DualStackArbitrator {
             exclusive = exclusive,
             block = {
                 // An ending Omni call could have offered its handle while this lease was being acquired.
-                if (!preserveWarmOmni) OmniWarmSessions.reclaimForLlm()
+                if (preserveWarmOmni) OmniWarmSessions.awaitDisposal() else OmniWarmSessions.evictAndAwait()
                 block()
             },
         )

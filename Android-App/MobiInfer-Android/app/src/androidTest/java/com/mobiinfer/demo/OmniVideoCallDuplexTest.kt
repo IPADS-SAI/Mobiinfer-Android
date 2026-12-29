@@ -159,7 +159,7 @@ class OmniVideoCallDuplexTest {
         val invalidAudioChunk = AtomicReference<String?>(null)
         val phase1AudioReadyLatch = CountDownLatch(1)
 
-        val audioListener = AudioChunkListener { samples, rate, _ ->
+        val audioListener = AudioChunkListener { samples, rate, _, _ ->
             if (rate != OmniEngine.OUTPUT_SAMPLE_RATE || samples.any { !it.isFinite() }) {
                 invalidAudioChunk.compareAndSet(null, "Invalid PCM chunk rate=$rate size=${samples.size}")
             }
