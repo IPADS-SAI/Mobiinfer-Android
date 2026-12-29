@@ -578,11 +578,13 @@ class OmniDuplexToolBridgeTest {
         assertEquals(40L, OmniVoiceSession.LIVE_SUBTITLE_POLL_MS)
 
         val pcm = FloatArray(16_000) { 0.001f }
+        val silence = FloatArray(pcm.size)
         // Silent mid-turn continuation tick while AI speech/playback is active on Vulkan0
         // omits PCM so DuplexPipeline skips APM on Vulkan0 while Token2Wav is synthesizing.
         assertNull(
             OmniVoiceSession.resolveDuplexUnitAudioPayload(
                 audioUnit = pcm,
+                silence = silence,
                 wasInitialOpenUnit = false,
                 hasUserSpeech = false,
                 hasImageBytes = false,
@@ -597,16 +599,18 @@ class OmniDuplexToolBridgeTest {
         )) {
             val payload = OmniVoiceSession.resolveDuplexUnitAudioPayload(
                 audioUnit = pcm,
+                silence = silence,
                 wasInitialOpenUnit = initial,
                 hasUserSpeech = false,
                 hasImageBytes = vision,
                 aiSpeechActive = aiSpeaking,
             )
-            assertTrue(payload != null && payload.size == pcm.size && payload.all { it == 0f })
+            assertTrue(payload === silence)
         }
         assertTrue(
             OmniVoiceSession.resolveDuplexUnitAudioPayload(
                 audioUnit = pcm,
+                silence = silence,
                 wasInitialOpenUnit = false,
                 hasUserSpeech = true,
                 hasImageBytes = false,

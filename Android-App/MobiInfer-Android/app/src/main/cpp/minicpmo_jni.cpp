@@ -24,6 +24,7 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -126,6 +127,7 @@ struct MiniCpmOHandle {
     // nativeDuplexPollResult, overwrites in-flight media, or bounds-leaks disk files.
     std::mutex                     duplex_stage_mtx;
     uint32_t                       duplex_ring_idx = 0;
+    std::vector<jfloat>            duplex_audio_scratch; // guarded by duplex_stage_mtx
     std::atomic<int32_t>           duplex_in_flight{0};
 
     // Dedicated non-blocking lock protecting live spoken-text peek against teardown
@@ -304,7 +306,8 @@ static bool ensureDirectoryExists(const std::string & path) {
 }
 
 static bool writePcm16kWav(const std::string & path, const float * samples, int32_t count) {
-    if (path.empty() || samples == nullptr || count <= 0) {
+    if (path.empty() || samples == nullptr || count <= 0 ||
+            count > (std::numeric_limits<int32_t>::max() - 36) / 2) {
         return false;
     }
     FILE * f = std::fopen(path.c_str(), "wb");
@@ -338,16 +341,20 @@ static bool writePcm16kWav(const std::string & path, const float * samples, int3
     ok = ok && std::fwrite("data", 1, 4, f) == 4;
     ok = ok && std::fwrite(&data_size, 4, 1, f) == 1;
 
-    if (ok) {
-        std::vector<int16_t> pcm16(static_cast<size_t>(count));
-        for (int32_t i = 0; i < count; ++i) {
-            const float clamped = std::max(-1.0f, std::min(1.0f, samples[i]));
-            pcm16[static_cast<size_t>(i)] = static_cast<int16_t>(clamped * 32767.0f);
+    constexpr int32_t kPcmBlockSamples = 2048;
+    int16_t pcm16[kPcmBlockSamples];
+    for (int32_t offset = 0; ok && offset < count;) {
+        const int32_t block = std::min(kPcmBlockSamples, count - offset);
+        for (int32_t i = 0; i < block; ++i) {
+            const float clamped = std::max(-1.0f, std::min(1.0f, samples[offset + i]));
+            pcm16[i] = static_cast<int16_t>(clamped * 32767.0f);
         }
-        ok = std::fwrite(pcm16.data(), sizeof(int16_t), pcm16.size(), f) == pcm16.size();
+        const size_t written = static_cast<size_t>(block);
+        ok = std::fwrite(pcm16, sizeof(int16_t), written, f) == written;
+        offset += block;
     }
 
-    std::fclose(f);
+    ok = std::fclose(f) == 0 && ok;
     if (!ok) {
         ::unlink(path.c_str());
     }
@@ -1492,7 +1499,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
 JNIEXPORT jlong JNICALL
 Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
     JNIEnv * env, jobject /* thiz */,
-    jlong handlePtr, jfloatArray audioPcm16k, jbyteArray imageBytes,
+    jlong handlePtr, jfloatArray audioPcm16k, jint audioSampleCount, jbyteArray imageBytes,
     jstring eventText, jint maxSliceNums, jlong userSeq) {
     return jni_guard::jni_catch_all(
         [&]() -> jlong {
@@ -1506,6 +1513,11 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
             }
 
             if (imageBytes != nullptr && !omni_vision_loaded(ctx)) return 0L;
+
+            if (audioPcm16k == nullptr ? audioSampleCount != 0 :
+                    audioSampleCount <= 0 || audioSampleCount > env->GetArrayLength(audioPcm16k)) {
+                return 0L;
+            }
 
             std::string event_text = jni_guard::jstring_to_std_string(env, eventText);
 
@@ -1539,13 +1551,21 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
                 ensureDirectoryExists(h->work_dir);
 
                 if (audioPcm16k != nullptr) {
-                    jni_guard::ScopedJniFloatArrayElements pcm(env, audioPcm16k);
-                    if (pcm) {
-                        wav_path = h->work_dir + "/duplex_unit_" + std::to_string(slot) + ".wav";
-                        if (!writePcm16kWav(wav_path, pcm.data(), pcm.length())) {
-                            LOG_E("nativeDuplexPushUnit: failed to stage PCM audio");
-                            return 0L;
-                        }
+                    // Copy the valid prefix once into reusable native storage. The JVM array
+                    // stays unpinned while the WAV is converted and written.
+                    auto & pcm = h->duplex_audio_scratch;
+                    const auto count = static_cast<size_t>(audioSampleCount);
+                    if (pcm.size() < count) {
+                        pcm.resize(count);
+                    }
+                    env->GetFloatArrayRegion(audioPcm16k, 0, audioSampleCount, pcm.data());
+                    if (env->ExceptionCheck()) {
+                        return 0L;
+                    }
+                    wav_path = h->work_dir + "/duplex_unit_" + std::to_string(slot) + ".wav";
+                    if (!writePcm16kWav(wav_path, pcm.data(), audioSampleCount)) {
+                        LOG_E("nativeDuplexPushUnit: failed to stage PCM audio");
+                        return 0L;
                     }
                 }
 

@@ -375,10 +375,11 @@ class OmniEngine : AutoCloseable {
         eventText: String = "",
         maxSliceNums: Int = 1,
         userSeq: Long = 0L,
+        audioSampleCount: Int = audioPcm16k?.size ?: 0,
     ): Long = rwLock.read {
         val handle = nativeHandle
         if (handle == 0L) return@read 0L
-        nativeDuplexPushUnit(handle, audioPcm16k, imageBytes, eventText, maxSliceNums, userSeq)
+        nativeDuplexPushUnit(handle, audioPcm16k, audioSampleCount, imageBytes, eventText, maxSliceNums, userSeq)
     }
 
     fun duplexPollResult(timeoutMs: Int = 500): OmniDuplexFrameResult = rwLock.read {
@@ -522,6 +523,7 @@ class OmniEngine : AutoCloseable {
     private external fun nativeDuplexPushUnit(
         handle: Long,
         audioPcm16k: FloatArray?,
+        audioSampleCount: Int,
         imageBytes: ByteArray?,
         eventText: String,
         maxSliceNums: Int,

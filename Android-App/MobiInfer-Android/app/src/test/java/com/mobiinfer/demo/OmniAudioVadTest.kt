@@ -230,6 +230,35 @@ class OmniAudioVadTest {
     }
 
     @Test
+    fun normalizedPcm16PreservesExactDcCorrectedRmsAndVadState() {
+        val pcm = ShortArray(frameSize * 5)
+        // Cover both PCM endpoints, DC-only input, and a biased speech waveform.
+        pcm.fill(4_000, frameSize, frameSize * 2)
+        pcm[frameSize * 2] = Short.MIN_VALUE
+        pcm[frameSize * 2 + 1] = Short.MAX_VALUE
+        val speech = voice(2, 0.08)
+        for (i in speech.indices) pcm[frameSize * 3 + i] = (speech[i] + 4_000).toShort()
+        val normalized = toFloat(pcm)
+        assertEquals(-1f, normalized[frameSize * 2], 0f)
+        assertEquals(1f - 1f / 32768f, normalized[frameSize * 2 + 1], 0f)
+
+        val shortVad = OmniAudioVad()
+        val floatVad = OmniAudioVad()
+        for (offset in pcm.indices step frameSize) {
+            val frame = normalized.sliceArray(offset until offset + frameSize)
+            val mean = frame.sumOf(Float::toDouble) / frameSize
+            val first = (0 until frameSize / 2).sumOf { (frame[it] - mean).let { x -> x * x } }
+            val second = (frameSize / 2 until frameSize).sumOf { (frame[it] - mean).let { x -> x * x } }
+            val expected = sqrt((first + second) / frameSize)
+            assertEquals(shortVad.processFrame(pcm, offset), floatVad.processFrame(normalized, offset))
+            assertEquals(expected, shortVad.frameRms, 0.0)
+            assertEquals(shortVad.frameRms.toRawBits(), floatVad.frameRms.toRawBits())
+            assertEquals(shortVad.noiseFloorRms.toRawBits(), floatVad.noiseFloorRms.toRawBits())
+            assertEquals(shortVad.bargeIn, floatVad.bargeIn)
+        }
+    }
+
+    @Test
     fun resetClearsBargeInHangoverAndPriorRoomFloor() {
         val vad = OmniAudioVad()
         assertClosed(vad, noise(100, 0.02))

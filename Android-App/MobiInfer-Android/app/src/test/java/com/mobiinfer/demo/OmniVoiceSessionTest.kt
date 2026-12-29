@@ -1,13 +1,104 @@
 package com.mobiinfer.demo
 
+import com.sun.management.ThreadMXBean
+import java.lang.management.ManagementFactory
 import kotlin.math.sin
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class OmniVoiceSessionTest {
+    @Test
+    fun captureChunksKeepPrerollAndSplitFramesExactlyAcrossReusedSlots() {
+        val pool = OmniVoiceSession.CaptureUnitPool(queueCapacity = 1, unitSamples = 8)
+        val ring = OmniVoiceSession.AudioPreRollRing(capacitySamples = 3)
+        val frame = floatArrayOf(1f, 2f, 3f, 4f)
+        val first = pool.acquire()
+        ring.write(frame)
+        first.sampleCount = ring.drainInto(first.samples)
+        assertEquals(3, first.sampleCount)
+        assertEquals(4, first.appendFrame(floatArrayOf(5f, 6f, 7f, 8f)))
+        val lastFrame = floatArrayOf(9f, 10f, 11f, 12f)
+        val consumed = first.appendFrame(lastFrame)
+        assertEquals(1, consumed)
+        assertEquals(8, first.sampleCount)
+
+        val next = pool.acquire()
+        assertEquals(3, next.appendFrame(lastFrame, start = consumed))
+        assertEquals(3, next.sampleCount)
+        assertArrayEquals(floatArrayOf(10f, 11f, 12f), next.samples.copyOf(next.sampleCount), 0f)
+        assertArrayEquals(floatArrayOf(2f, 3f, 4f, 5f, 6f, 7f, 8f, 9f), first.samples, 0f)
+        pool.recycle(first)
+        val reused = pool.acquire()
+        assertSame(first, reused)
+        assertSame(first.samples, reused.samples)
+        assertEquals(0, reused.sampleCount)
+        assertEquals(4, reused.appendFrame(frame))
+        assertArrayEquals(frame, reused.samples.copyOf(reused.sampleCount), 0f)
+    }
+
+    @Test
+    fun captureChunkAndPrerollOperationsAllocateNothingAfterSetup() {
+        val bean = ManagementFactory.getThreadMXBean()
+        assumeTrue(bean is ThreadMXBean && bean.isThreadAllocatedMemorySupported)
+        bean as ThreadMXBean
+        bean.isThreadAllocatedMemoryEnabled = true
+
+        val pool = OmniVoiceSession.CaptureUnitPool(queueCapacity = 4, unitSamples = 16_000)
+        val ring = OmniVoiceSession.AudioPreRollRing()
+        val frame = FloatArray(OmniAudioVad.FRAME_SAMPLES)
+        fun assembleChunks(): Int {
+            var sampleCount = 0
+            repeat(1000) {
+                val unit = pool.acquire()
+                unit.sampleCount = ring.drainInto(unit.samples)
+                while (unit.sampleCount < unit.samples.size) unit.appendFrame(frame)
+                sampleCount += unit.sampleCount
+                ring.write(unit.samples, unit.sampleCount)
+                pool.recycle(unit)
+            }
+            return sampleCount
+        }
+        repeat(12) { assembleChunks() }
+        val before = bean.currentThreadAllocatedBytes
+        val samples = assembleChunks()
+        val allocated = bean.currentThreadAllocatedBytes - before
+        assertEquals(16_000_000, samples)
+        assertEquals(0L, allocated)
+    }
+
+    @Test
+    fun playbackConfigurationTriesLowLatencyOnApi26AndRetriesWithDefaultsOnRejection() {
+        val attempts = mutableListOf<Boolean>()
+        val rejected = mutableListOf<RuntimeException>()
+        val failure = IllegalArgumentException("unsupported configuration")
+        fun open(sdk: Int, rejectLowLatency: Boolean) =
+            OmniVoiceSession.buildPlaybackWithFallback(sdk, onRejection = { rejected.add(it) }) { lowLatency ->
+                attempts.add(lowLatency)
+                if (lowLatency && rejectLowLatency) throw failure
+                lowLatency
+            }
+
+        assertFalse(open(25, rejectLowLatency = true))
+        assertEquals(listOf(false), attempts)
+        assertTrue(rejected.isEmpty())
+        attempts.clear()
+
+        assertTrue(open(26, rejectLowLatency = false))
+        assertEquals(listOf(true), attempts)
+        assertTrue(rejected.isEmpty())
+        attempts.clear()
+
+        assertFalse(open(26, rejectLowLatency = true))
+        assertEquals(listOf(true, false), attempts)
+        assertEquals(listOf(failure), rejected)
+    }
+
     @Test
     fun enablesVisionOnTheSameActiveVoiceCall() = runBlocking {
         val call = OmniVoiceSession.DuplexCall(enableVision = false, firstTurnId = 12)
