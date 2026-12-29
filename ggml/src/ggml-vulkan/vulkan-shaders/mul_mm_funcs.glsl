@@ -201,20 +201,21 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
             const vec2 loadd = vec2(data_a[ib].dm);
 
-            const uvec3 scales = uvec3(data_a_packed32[ib].scales[0],
-                                       data_a_packed32[ib].scales[1],
-                                       data_a_packed32[ib].scales[2]);
+            const uint s0 = data_a_packed32[ib].scales[0];
+            const uint s1 = data_a_packed32[ib].scales[1];
+            const uint s2 = data_a_packed32[ib].scales[2];
             const uint scalesoffs = (is & 3) * 8;
+            const bool is_lo = (is < 4);
 
-            const uint scidx0 = (is < 4) ? 0 : 2;
+            const uint sc_src = is_lo ? s0 : s2;
+            const uint mb_src = is_lo ? s1 : s2;
             const uint scidxshift0 = scalesoffs;
-            const uint scidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
-            const uint mbidx0 = (is < 4) ? 1 : 2;
-            const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
-            const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
+            const uint scidxshift1 = is_lo ? scalesoffs : scalesoffs + 2;
+            const uint mbidxshift0 = is_lo ? scalesoffs : scalesoffs + 4;
+            const uint mbidxshift1 = is_lo ? scalesoffs : scalesoffs + 2;
 
-            const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
-            const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
+            const uint8_t sc    = uint8_t(((sc_src >> scidxshift0) & 0xF) | ((s0 >> scidxshift1) & 0x30));
+            const uint8_t mbyte = uint8_t(((mb_src >> mbidxshift0) & 0xF) | ((s1 >> mbidxshift1) & 0x30));
 
             const float d = loadd.x * sc;
             const float m = -loadd.y * mbyte;
@@ -238,20 +239,21 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
             const vec2 loadd = vec2(data_a[ib].dm);
 
-            const uvec3 scales = uvec3(data_a_packed32[ib].scales[0],
-                                       data_a_packed32[ib].scales[1],
-                                       data_a_packed32[ib].scales[2]);
+            const uint s0 = data_a_packed32[ib].scales[0];
+            const uint s1 = data_a_packed32[ib].scales[1];
+            const uint s2 = data_a_packed32[ib].scales[2];
             const uint scalesoffs = (is & 3) * 8;
+            const bool is_lo = (is < 4);
 
-            const uint scidx0 = (is < 4) ? 0 : 2;
+            const uint sc_src = is_lo ? s0 : s2;
+            const uint mb_src = is_lo ? s1 : s2;
             const uint scidxshift0 = scalesoffs;
-            const uint scidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
-            const uint mbidx0 = (is < 4) ? 1 : 2;
-            const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
-            const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
+            const uint scidxshift1 = is_lo ? scalesoffs : scalesoffs + 2;
+            const uint mbidxshift0 = is_lo ? scalesoffs : scalesoffs + 4;
+            const uint mbidxshift1 = is_lo ? scalesoffs : scalesoffs + 2;
 
-            const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
-            const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
+            const uint8_t sc    = uint8_t(((sc_src >> scidxshift0) & 0xF) | ((s0 >> scidxshift1) & 0x30));
+            const uint8_t mbyte = uint8_t(((mb_src >> mbidxshift0) & 0xF) | ((s1 >> mbidxshift1) & 0x30));
 
             const float d = loadd.x * sc;
             const float m = -loadd.y * mbyte;

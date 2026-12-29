@@ -745,6 +745,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_split_k_reduce;
     vk_pipeline pipeline_quantize_q8_1_x4;
 
+    bool adreno_fast_mm_enabled = false;
+    vk_pipeline pipeline_adreno_transpose_b_f32_f16;
+    vk_pipeline pipeline_adreno_transpose_b_f16_f16;
+    vk_pipeline pipeline_adreno_mul_mat[GGML_TYPE_COUNT][3];
+
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
@@ -1054,6 +1059,32 @@ struct vk_mat_mat_push_constants {
     uint32_t k_split;
     uint32_t ne02; uint32_t ne12; uint32_t broadcast2; uint32_t broadcast3;
     uint32_t padded_N;
+};
+
+struct vk_adreno_transpose_b_push_constants {
+    uint32_t K;
+    uint32_t N;
+    uint32_t N_pad4;
+    uint32_t stride_b4;
+    uint32_t stride_b2_4;
+    uint32_t stride_b3_4;
+    uint32_t ne12;
+    uint32_t base_z;
+};
+
+struct vk_adreno_mm_push_constants {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t N_pad4;
+    uint32_t stride_d;
+    uint32_t batch_stride_d;
+    uint32_t base_z;
+    uint32_t ne02;
+    uint32_t ne12;
+    uint32_t broadcast2;
+    uint32_t broadcast3;
+    uint32_t num_blocks_row;
 };
 
 #define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
@@ -5096,6 +5127,60 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_NVFP4],   "get_rows_nvfp4_f32",   get_rows_nvfp4_f32_len,   get_rows_nvfp4_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
+
+    // Zero-shared-memory 4x8 FP16 register-tiled GEMM for Qualcomm Adreno GPUs.
+    // Avoids QGLC's scalarized local-memory bottleneck in mul_mm.comp.
+    {
+        bool enable_adreno_fast_mm = (device->vendor_id == VK_VENDOR_ID_QUALCOMM &&
+                                      !device->coopmat_support && !device->coopmat2 && device->fp16);
+        if (const char * env_fast = getenv("GGML_VK_ADRENO_FAST_MM")) {
+            enable_adreno_fast_mm = (std::atoi(env_fast) != 0) && device->fp16;
+        }
+        device->adreno_fast_mm_enabled = enable_adreno_fast_mm;
+
+        if (enable_adreno_fast_mm) {
+            ggml_vk_create_pipeline(device, device->pipeline_adreno_transpose_b_f32_f16, "transpose_b_f32_f16",
+                transpose_b_f32_f16_len, transpose_b_f32_f16_data, "main", 2, sizeof(vk_adreno_transpose_b_push_constants),
+                {64, 32, 1}, {}, 1, true);
+            ggml_vk_create_pipeline(device, device->pipeline_adreno_transpose_b_f16_f16, "transpose_b_f16_f16",
+                transpose_b_f16_f16_len, transpose_b_f16_f16_data, "main", 2, sizeof(vk_adreno_transpose_b_push_constants),
+                {64, 32, 1}, {}, 1, true);
+
+            const std::array<std::pair<uint32_t, uint32_t>, 3> tiers = {{
+                { 4u, 16u },
+                { 8u,  8u },
+                { 16u, 8u },
+            }};
+
+            uint32_t req_sg_full = 0;
+            if (device->subgroup_size_control && device->subgroup_min_size <= 128 && device->subgroup_max_size >= 128) {
+                req_sg_full = 128;
+            }
+            uint32_t req_sg_half = 0;
+            if (device->subgroup_size_control && device->subgroup_min_size <= device->subgroup_size && device->subgroup_max_size >= device->subgroup_size) {
+                req_sg_half = device->subgroup_size;
+            }
+
+            auto create_adreno_mm = [&](ggml_type t, const char * tname, size_t len, const void * data, bool prefer_half_wave) {
+                for (uint32_t tier = 0; tier < 3; ++tier) {
+                    const uint32_t lx = tiers[tier].first;
+                    const uint32_t ly = tiers[tier].second;
+                    const uint32_t req_sg = (tier == 2) ? (prefer_half_wave ? req_sg_half : req_sg_full) : 0u;
+                    const std::string pname = std::string("mul_mm_adreno_") + tname + "_t" + std::to_string(tier);
+                    ggml_vk_create_pipeline(device, device->pipeline_adreno_mul_mat[t][tier], pname.c_str(),
+                        len, data, "main", 3, sizeof(vk_adreno_mm_push_constants),
+                        { lx * 8u, ly * 4u, 1u }, { lx, ly }, 1, true, false, req_sg);
+                }
+            };
+
+            create_adreno_mm(GGML_TYPE_F16,  "f16",  mul_mm_adreno_f16_len,  mul_mm_adreno_f16_data,  false);
+            create_adreno_mm(GGML_TYPE_Q4_0, "q4_0", mul_mm_adreno_q4_0_len, mul_mm_adreno_q4_0_data, false);
+            create_adreno_mm(GGML_TYPE_Q8_0, "q8_0", mul_mm_adreno_q8_0_len, mul_mm_adreno_q8_0_data, false);
+            create_adreno_mm(GGML_TYPE_Q4_K, "q4_k", mul_mm_adreno_q4_k_len, mul_mm_adreno_q4_k_data, false);
+            create_adreno_mm(GGML_TYPE_Q5_K, "q5_k", mul_mm_adreno_q5_k_len, mul_mm_adreno_q5_k_data, false);
+            create_adreno_mm(GGML_TYPE_Q6_K, "q6_k", mul_mm_adreno_q6_k_len, mul_mm_adreno_q6_k_data, true);
+        }
+    }
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
 
     for (auto &it : device->pipeline_fa_mask_opt) {
@@ -8538,6 +8623,138 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         src1_uma = d_Qy != nullptr;
     }
 
+    // Zero-shared-memory 4x8 FP16 register-tiled GEMM fast path for Qualcomm Adreno.
+    if (ctx->device->adreno_fast_mm_enabled) {
+        const uint32_t tier = ggml_vk_adreno_fast_mm_tier((uint32_t)ne11);
+        vk_pipeline mm_pl = (src0->type < GGML_TYPE_COUNT) ? ctx->device->pipeline_adreno_mul_mat[src0->type][tier] : nullptr;
+        vk_pipeline tr_pl = src1->type == GGML_TYPE_F32 ? ctx->device->pipeline_adreno_transpose_b_f32_f16 :
+                            (src1->type == GGML_TYPE_F16 ? ctx->device->pipeline_adreno_transpose_b_f16_f16 : nullptr);
+        const uint32_t k_align = src0->type == GGML_TYPE_F16 ? 4u : (uint32_t)ggml_blck_size(src0->type);
+        const uint64_t src1_elem_size = ggml_type_size(src1->type);
+        const bool src1_strides_aligned =
+            ggml_vk_dim01_contiguous(src1) &&
+            src1_elem_size > 0 &&
+            (src1->nb[2] % (4 * src1_elem_size)) == 0 &&
+            (src1->nb[3] % (4 * src1_elem_size)) == 0;
+        const uint64_t src0_nbytes = ggml_nbytes(src0);
+        const uint64_t src1_span = (ne13 > 0 && ne12 > 0)
+            ? ((ne13 - 1) * src1->nb[3] + (ne12 - 1) * src1->nb[2] + ne11 * src1->nb[1])
+            : 0;
+        const uint64_t max_range = ctx->device->properties.limits.maxStorageBufferRange;
+        const uint32_t max_wg_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+        const uint32_t max_wg_y = ctx->device->properties.limits.maxComputeWorkGroupCount[1];
+        const uint32_t max_wg_z = ctx->device->properties.limits.maxComputeWorkGroupCount[2];
+        const uint64_t min_align = std::max<uint64_t>(16u, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+
+        vk_buffer fast_d_X = src0_uma ? d_Qx : src0_buf_ctx->dev_buffer;
+        uint64_t  fast_x_off = src0_uma ? qx_buf_offset : (vk_tensor_offset(src0) + src0->view_offs);
+        vk_buffer fast_d_Y_in = src1_uma ? d_Qy : src1_buf_ctx->dev_buffer;
+        uint64_t  fast_y_off = src1_uma ? qy_buf_offset : (vk_tensor_offset(src1) + src1->view_offs);
+        vk_buffer fast_d_D = dst_buf_ctx->dev_buffer;
+        uint64_t  fast_d_off = vk_tensor_offset(dst) + dst->view_offs;
+        const uint64_t fast_d_sz = uint64_t(stride_batch_d) * (ne12 * ne13) * sizeof(float);
+        const bool dst_layout_ok =
+            dst->type == GGML_TYPE_F32 &&
+            dst->nb[0] == sizeof(float) &&
+            dst->nb[1] % sizeof(float) == 0 &&
+            dst->nb[2] == dst->nb[1] * dst->ne[1] &&
+            (dst->ne[3] == 1 || dst->nb[3] == dst->nb[2] * dst->ne[2]);
+
+        const bool fast_eligible =
+            mm_pl != nullptr && tr_pl != nullptr &&
+            fast_d_X != nullptr && fast_d_Y_in != nullptr && fast_d_D != nullptr &&
+            (fast_x_off % min_align) == 0 && (fast_y_off % min_align) == 0 && (fast_d_off % min_align) == 0 &&
+            fast_d_X->size >= fast_x_off + src0_nbytes &&
+            fast_d_Y_in->size >= fast_y_off + src1_span &&
+            fast_d_D->size >= fast_d_off + fast_d_sz &&
+            fast_d_sz <= max_range &&
+            dst_layout_ok &&
+            ne01 <= UINT32_MAX && ne11 <= UINT32_MAX && ne10 <= UINT32_MAX &&
+            ne02 <= UINT32_MAX && ne03 <= UINT32_MAX && ne12 <= UINT32_MAX && ne13 <= UINT32_MAX &&
+            ggml_vk_adreno_fast_mm_eligible(
+                true, ctx->device->fp16, (ggml_prec)dst->op_params[0] == GGML_PREC_DEFAULT,
+                true, true, ggml_is_contiguous(src0), src1_strides_aligned,
+                (uint32_t)ne01, (uint32_t)ne11, (uint32_t)ne10, k_align,
+                (uint32_t)ne02, (uint32_t)ne03, (uint32_t)ne12, (uint32_t)ne13,
+                src0_nbytes, src1_span, max_range, max_wg_x, max_wg_y);
+
+        if (fast_eligible) {
+            const uint32_t n_pad = ggml_vk_adreno_fast_mm_pad_n((uint32_t)ne11);
+            const uint32_t batch = (uint32_t)(ne12 * ne13);
+            if (CEIL_DIV(n_pad, mm_pl->wg_denoms[0]) <= max_wg_x &&
+                CEIL_DIV((uint32_t)ne01, mm_pl->wg_denoms[1]) <= max_wg_y) {
+                const uint64_t b_t_sz = uint64_t(n_pad) * ne10 * batch * sizeof(ggml_fp16_t);
+                if (ctx->prealloc_size_y < b_t_sz) {
+                    ctx->prealloc_size_y = b_t_sz;
+                    ggml_vk_preallocate_buffers(ctx, subctx);
+                }
+
+                const uint32_t z_chunks = CEIL_DIV(batch, max_wg_z);
+                const bool need_transpose =
+                    ctx->prealloc_y_last_pipeline_used != tr_pl.get() ||
+                    ctx->prealloc_y_last_tensor_used != src1;
+                if (need_transpose) {
+                    ggml_pipeline_request_descriptor_sets(ctx, tr_pl, z_chunks);
+                }
+                ggml_pipeline_request_descriptor_sets(ctx, mm_pl, z_chunks);
+
+                vk_subbuffer b_t_buf = { ctx->prealloc_y, 0, b_t_sz };
+                if (need_transpose) {
+                    if (ctx->prealloc_y_need_sync) {
+                        ggml_vk_sync_buffers(ctx, subctx);
+                    }
+                    uint32_t base_z = 0;
+                    while (base_z < batch) {
+                        const uint32_t groups_z = std::min(batch - base_z, max_wg_z);
+                        const vk_adreno_transpose_b_push_constants tpc = {
+                            (uint32_t)ne10,
+                            (uint32_t)ne11,
+                            n_pad >> 2u,
+                            (uint32_t)(ne10 >> 2u),
+                            (uint32_t)((src1->nb[2] / src1_elem_size) >> 2u),
+                            (uint32_t)((src1->nb[3] / src1_elem_size) >> 2u),
+                            (uint32_t)ne12,
+                            base_z,
+                        };
+                        ggml_vk_dispatch_pipeline(ctx, subctx, tr_pl,
+                            { vk_subbuffer{ fast_d_Y_in, fast_y_off, src1_span }, b_t_buf },
+                            tpc, { (uint32_t)ne10, n_pad, groups_z });
+                        base_z += groups_z;
+                    }
+                    ggml_vk_sync_buffers(ctx, subctx);
+                    ctx->prealloc_y_last_pipeline_used = tr_pl.get();
+                    ctx->prealloc_y_last_tensor_used = src1;
+                }
+
+                uint32_t base_z = 0;
+                while (base_z < batch) {
+                    const uint32_t groups_z = std::min(batch - base_z, max_wg_z);
+                    const vk_adreno_mm_push_constants mpc = {
+                        (uint32_t)ne01,
+                        (uint32_t)ne11,
+                        (uint32_t)ne10,
+                        n_pad >> 2u,
+                        stride_d,
+                        stride_batch_d,
+                        base_z,
+                        (uint32_t)ne02,
+                        (uint32_t)ne12,
+                        (uint32_t)r2,
+                        (uint32_t)r3,
+                        (uint32_t)(ne10 / k_align),
+                    };
+                    ggml_vk_dispatch_pipeline(ctx, subctx, mm_pl,
+                        { vk_subbuffer{ fast_d_X, fast_x_off, src0_nbytes }, b_t_buf, vk_subbuffer{ fast_d_D, fast_d_off, fast_d_sz } },
+                        mpc, { n_pad, (uint32_t)ne01, groups_z });
+                    base_z += groups_z;
+                }
+
+                ctx->prealloc_y_need_sync = true;
+                return;
+            }
+        }
+    }
+
     // Reformat and convert to fp16 if non-contiguous, or for coopmat2 for better perf
     const bool x_non_contig = (ctx->device->coopmat2 && src0->type == GGML_TYPE_F32) ||
                               !ggml_vk_dim01_contiguous(src0);
@@ -10276,6 +10493,8 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
                                   { mask_buf, mask_opt_buf }, opt_pc,
                                   { mask_opt_num_dwords, CEIL_DIV(nem1, Br), nem2 * nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
+        ctx->prealloc_y_last_pipeline_used = nullptr;
+        ctx->prealloc_y_last_tensor_used = nullptr;
     }
 
     const vk_flash_attn_push_constants pc = { N, KV,
@@ -12481,6 +12700,8 @@ static void ggml_vk_soft_max(ggml_backend_vk_context * ctx, vk_context& subctx, 
 
         ctx->prealloc_x_need_sync = true;
         ctx->prealloc_y_need_sync = true;
+        ctx->prealloc_y_last_pipeline_used = nullptr;
+        ctx->prealloc_y_last_tensor_used = nullptr;
     }
 }
 
@@ -14218,6 +14439,18 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
             if (ctx->fused_ops_write_mask & (1 << i)) {
                 ctx->unsynced_nodes_written.push_back(cur_node);
+                if (ctx->prealloc_y_last_tensor_used != nullptr &&
+                    cur_node->buffer == ctx->prealloc_y_last_tensor_used->buffer) {
+                    const uintptr_t y_base = (uintptr_t) ctx->prealloc_y_last_tensor_used->data;
+                    const size_t    y_size = ggml_nbytes(ctx->prealloc_y_last_tensor_used);
+                    const uintptr_t n_base = (uintptr_t) cur_node->data;
+                    const size_t    n_size = ggml_nbytes(cur_node);
+                    if ((y_base <= n_base && n_base < y_base + y_size) ||
+                        (n_base <= y_base && y_base < n_base + n_size)) {
+                        ctx->prealloc_y_last_pipeline_used = nullptr;
+                        ctx->prealloc_y_last_tensor_used = nullptr;
+                    }
+                }
             }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
                 if (!cur_node->src[j]) {

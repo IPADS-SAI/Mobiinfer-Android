@@ -45,6 +45,49 @@ static_assert(ggml_vk_select_noncoopmat_matmul_tile(false, 16, 150, true, true, 
                   ggml_vk_matmul_tile::small,
               "non-ARM keeps the existing selection");
 
+static_assert(ggml_vk_adreno_fast_mm_pad_n(8) == 8, "exact multiple of 8");
+static_assert(ggml_vk_adreno_fast_mm_pad_n(9) == 16, "odd N pads up to 16");
+static_assert(ggml_vk_adreno_fast_mm_pad_n(512) == 512, "prefill 512");
+static_assert(ggml_vk_adreno_fast_mm_tier(16) == 0, "small N uses 4x16 tier");
+static_assert(ggml_vk_adreno_fast_mm_tier(32) == 0, "N=32 stays in 4x16 tier");
+static_assert(ggml_vk_adreno_fast_mm_tier(64) == 1, "N=64 uses 8x8 tier");
+static_assert(ggml_vk_adreno_fast_mm_tier(512) == 2, "N=512 uses 16x8 tier");
+static_assert(ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  4096, 512, 14336, 256, 1, 1, 1, 1,
+                  33030144ULL, 29360128ULL, 1ULL << 30, 65535, 65535),
+              "standard Q4_K prefill is eligible");
+static_assert(ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  13, 17, 256, 256, 1, 1, 4, 2,
+                  1872ULL, 139264ULL, 1ULL << 30, 65535, 65535),
+              "odd M/N with batched broadcast is eligible");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  4096, 7, 14336, 256, 1, 1, 1, 1,
+                  33030144ULL, 401408ULL, 1ULL << 30, 65535, 65535),
+              "N < 8 falls back to standard path");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, false, true, true, true, true,
+                  4096, 512, 14336, 256, 1, 1, 1, 1,
+                  33030144ULL, 29360128ULL, 1ULL << 30, 65535, 65535),
+              "GGML_PREC_F32 falls back to fp32acc");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  4096, 512, 130, 4, 1, 1, 1, 1,
+                  1064960ULL, 266240ULL, 1ULL << 30, 65535, 65535),
+              "unaligned K for F16 falls back");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  4096, 512, 14336, 256, 1, 1, 1, 1,
+                  33030144ULL, 29360128ULL, 1024ULL, 65535, 65535),
+              "exceeding maxStorageBufferRange falls back cleanly");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, false, true,
+                  4096, 512, 14336, 256, 1, 1, 1, 1,
+                  33030144ULL, 29360128ULL, 1ULL << 30, 65535, 65535),
+              "non-contiguous src0 falls back cleanly");
+
 struct mock_pipeline {
     std::string name = "test";
     std::atomic<bool> compiled{false};
@@ -743,6 +786,67 @@ static int test_device_error_propagation() {
     return 0;
 }
 
+static int test_adreno_fast_mm_eligibility() {
+    const uint64_t gib = 1ULL << 30;
+    // Narrow M <= 32, long N > 32 (regression guard for narrow long-prefill shapes)
+    if (!ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            16, 150, 256, 256, 1, 1, 1, 1,
+            2304ULL, 153600ULL, gib, 65535, 65535)) {
+        return 70;
+    }
+    // Single-row M = 1, odd N = 9
+    if (!ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            1, 9, 32, 32, 1, 1, 1, 1,
+            18ULL, 1152ULL, gib, 65535, 65535)) {
+        return 71;
+    }
+    // Tier boundary checks
+    if (ggml_vk_adreno_fast_mm_tier(8) != 0 ||
+        ggml_vk_adreno_fast_mm_tier(32) != 0 ||
+        ggml_vk_adreno_fast_mm_tier(33) != 1 ||
+        ggml_vk_adreno_fast_mm_tier(64) != 1 ||
+        ggml_vk_adreno_fast_mm_tier(65) != 2 ||
+        ggml_vk_adreno_fast_mm_tier(2048) != 2) {
+        return 72;
+    }
+    // N_pad alignment checks across odd/even values
+    for (uint32_t n = 1; n <= 72; ++n) {
+        const uint32_t padded = ggml_vk_adreno_fast_mm_pad_n(n);
+        if (padded < n || (padded % 8u) != 0u || padded - n >= 8u) {
+            return 73;
+        }
+    }
+    // Reject disabled / no-fp16 / unsupported type / unsupported src1 / non-contiguous src1
+    if (ggml_vk_adreno_fast_mm_eligible(false, true, true, true, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, false, true, true, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, true, true, false, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, true, true, true, false, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, true, true, true, true, true, false, 64, 64, 256, 256, 1, 1, 1, 1, 9216, 65536, gib, 65535, 65535)) {
+        return 74;
+    }
+    // Reject invalid batch broadcast divisibility
+    if (ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 64, 256, 256, 3, 1, 4, 1,
+            27648, 262144, gib, 65535, 65535)) {
+        return 75;
+    }
+    // Reject 32-bit B_T index overflow and workgroup count overflow
+    if (ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 65536, 262144, 256, 1, 1, 2, 1,
+            9216, 65536, UINT64_MAX, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            4096, 512, 14336, 256, 1, 1, 1, 1,
+            33030144, 29360128, gib, 2, 65535)) {
+        return 76;
+    }
+    return 0;
+}
+
 int main() {
     struct mock_device { bool async_use_transfer_queue = true; } device;
     struct mock_context {
@@ -835,6 +939,10 @@ int main() {
         return rc;
     }
     rc = test_event_record_tx();
+    if (rc != 0) {
+        return rc;
+    }
+    rc = test_adreno_fast_mm_eligibility();
     if (rc != 0) {
         return rc;
     }
