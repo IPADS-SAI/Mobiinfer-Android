@@ -1659,6 +1659,94 @@ static int test_audio_final_marker_retains_originating_generation() {
 
 int test_omni_o55_vpm();
 
+static int test_paged_moe() {
+    constexpr int reserve_mib = 5400;
+    constexpr int draft_mib = 320;
+    constexpr int expert_slot_mib = 44;
+    const auto profile_at = [](int available_mib) {
+        return omni_paged_moe_profile(available_mib, reserve_mib, draft_mib, expert_slot_mib);
+    };
+    CHECK(profile_at(-1).window == 0);
+    CHECK(profile_at(reserve_mib + 24 * expert_slot_mib - 1).window == 0);
+    const auto low = profile_at(reserve_mib + 24 * expert_slot_mib);
+    CHECK(low.window == 16 && low.draft_max == 0);
+    const auto medium = profile_at(reserve_mib + draft_mib + 48 * expert_slot_mib);
+    CHECK(medium.window == 56 && medium.draft_max == 2);
+    const auto ample = profile_at(reserve_mib + draft_mib + 88 * expert_slot_mib);
+    CHECK(ample.window == 80 && ample.draft_max == 4);
+    CHECK(profile_at(reserve_mib + draft_mib + 128 * expert_slot_mib).window == 120);
+    CHECK(profile_at(reserve_mib + draft_mib + 168 * expert_slot_mib).window == 160);
+
+    for (int available_mib = 6400; available_mib <= 18432; ++available_mib) {
+        const auto p = profile_at(available_mib);
+        if (p.window == 0) {
+            continue;
+        }
+        CHECK(p.window + 8 == p.chunk_slots * p.backings && p.backings <= 8);
+        const int required_slots = 8 * (p.draft_max + 1) + 8;
+        const int base_chunks = (required_slots + p.chunk_slots - 1) / p.chunk_slots;
+        CHECK(base_chunks < p.backings);
+        CHECK(base_chunks * p.chunk_slots * expert_slot_mib <= p.budget_mib);
+        CHECK(p.budget_mib + (p.draft_max > 0 ? draft_mib : 0) + reserve_mib <= available_mib);
+    }
+    CHECK(omni_paged_moe_profile(10000, reserve_mib, draft_mib, 88).window < ample.window);
+    return 0;
+}
+
+static int test_prefill_batch_profile() {
+    OmniPagedMoeProfile profile{};
+    profile.window = 79;
+    const auto smaller_window = omni_prefill_batch_profile(profile, true);
+    CHECK(smaller_window.n_batch == 512 && smaller_window.n_ubatch == 512 && smaller_window.prefill_banks == 1);
+
+    profile.window = 80;
+    const auto shared = omni_prefill_batch_profile(profile, true);
+    CHECK(shared.n_batch == 1024 && shared.n_ubatch == 512 && shared.prefill_banks == 2);
+
+    profile.window = 160;
+    const auto unshared = omni_prefill_batch_profile(profile, false);
+    CHECK(unshared.n_batch == 512 && unshared.n_ubatch == 512 && unshared.prefill_banks == 1);
+    return 0;
+}
+
+static int test_progressive_boot_window() {
+    CHECK(omni_progressive_boot_window(16, true) == 24);
+    CHECK(omni_progressive_boot_window(56, false) == 64);
+    CHECK(omni_progressive_boot_window(56, true) == 64);
+    CHECK(omni_progressive_boot_window(80, true) == 64);
+    CHECK(omni_progressive_boot_window(80, false) == 88);
+    CHECK(omni_progressive_boot_window(120, true) == 64);
+    CHECK(omni_progressive_boot_window(160, false) == 88);
+    return 0;
+}
+
+static int test_dspark_htp_pinning() {
+    constexpr uint64_t limit = 768ULL * 1024 * 1024;
+    CHECK(omni_should_pin_dspark_to_htp1(false, 2, true, 1));
+    CHECK(omni_should_pin_dspark_to_htp1(false, 2, true, limit));
+    CHECK(!omni_should_pin_dspark_to_htp1(false, 2, true, limit + 1));
+    CHECK(!omni_should_pin_dspark_to_htp1(false, 2, true, 0));
+    CHECK(!omni_should_pin_dspark_to_htp1(false, 2, false, limit));
+    CHECK(!omni_should_pin_dspark_to_htp1(false, 1, true, limit));
+    CHECK(!omni_should_pin_dspark_to_htp1(true, 2, true, limit));
+    return 0;
+}
+
+static int test_prefill_and_verify_limits() {
+    CHECK(omni_prefill_batch_rows(512, 512) >= 32);
+    CHECK(omni_prefill_batch_rows(512, 512) >= 64);
+    CHECK(omni_prefill_batch_rows(512, 48) == 48);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 512, 4, 5, 512) == 4);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 512, 4, 3, 512) == 2);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 512, 2, 5, 512) == 2);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 4, 4, 5, 512) == 3);
+    CHECK(omni_duplex_draft_count(4, 7, 2, 4, 4, 5, 512) == 1);
+    CHECK(omni_duplex_draft_count(4, 2, 512, 512, 4, 5, 512) == 1);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 512, 4, 5, 2) == 1);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 512, 4, 5, 1) == 0);
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--sidecars") == 0) {
         llama_backend_init();
@@ -1666,6 +1754,11 @@ int main(int argc, char ** argv) {
         llama_backend_free();
         return result;
     }
+    if (test_paged_moe() != 0) return 1;
+    if (test_prefill_batch_profile() != 0) return 1;
+    if (test_progressive_boot_window() != 0) return 1;
+    if (test_dspark_htp_pinning() != 0) return 1;
+    if (test_prefill_and_verify_limits() != 0) return 1;
     if (test_first_tts_conditioning_kv_parity() != 0) return 1;
     if (test_sidecar_paths() != 0) return 1;
     if (test_omni_o55_vpm() != 0) return 1;

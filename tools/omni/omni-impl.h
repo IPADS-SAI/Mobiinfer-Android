@@ -1,5 +1,91 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
+struct OmniPagedMoeProfile {
+    int window;
+    int chunk_slots;
+    int backings;
+    int max_maps;
+    int draft_max;
+    int budget_mib;
+};
+
+// Budget the whole paged window across layers, including the eight lookahead
+// slots. The pager enforces this budget with the allocated chunk sizes.
+inline OmniPagedMoeProfile omni_paged_moe_profile(
+        int64_t available_mib, int64_t reserve_mib, int64_t draft_mib, int64_t expert_slot_mib) {
+    if (available_mib <= reserve_mib) {
+        return {};
+    }
+    const int64_t budget = available_mib - reserve_mib;
+    if (expert_slot_mib <= 0 || budget < 24 * expert_slot_mib) {
+        return {};
+    }
+
+    const bool allow_draft = draft_mib > 0 && budget - draft_mib >= 48 * expert_slot_mib;
+    const int64_t expert_budget = budget - (allow_draft ? draft_mib : 0);
+    const int64_t slots = expert_budget / expert_slot_mib;
+    const int mib = static_cast<int>(std::min<int64_t>(expert_budget, INT32_MAX));
+    if (slots >= 168) {
+        return {160, 24, 7, 192, allow_draft ? 4 : 0, mib};
+    }
+    if (slots >= 128) {
+        return {120, 16, 8, 192, allow_draft ? 4 : 0, mib};
+    }
+    if (slots >= 88) {
+        return {80, 22, 4, 192, allow_draft ? 4 : 0, mib};
+    }
+    if (slots >= 48) {
+        return {56, 16, 4, 160, allow_draft ? (slots >= 64 ? 4 : 2) : 0, mib};
+    }
+    return {16, 8, 3, 112, 0, mib};
+}
+
+struct OmniPrefillBatchProfile {
+    int n_batch;
+    int n_ubatch;
+    int prefill_banks;
+};
+
+inline OmniPrefillBatchProfile omni_prefill_batch_profile(
+        const OmniPagedMoeProfile & profile, bool shared_pf_dec_pool) {
+    if (profile.window >= 80 && shared_pf_dec_pool) {
+        return {1024, 512, 2};
+    }
+    return {512, 512, 1};
+}
+
+inline int omni_progressive_boot_window(int window, bool is_video) {
+    const int cap = is_video ? 64 : 88;
+    return (window > 16 ? std::min(window, cap - 8) : window) + 8;
+}
+
+inline bool omni_should_pin_dspark_to_htp1(
+        bool is_borrowed, std::size_t target_htp_count, bool has_htp1, uint64_t draft_bytes) {
+    return !is_borrowed && target_htp_count >= 2 && has_htp1 &&
+        draft_bytes > 0 && draft_bytes <= 768ULL * 1024 * 1024;
+}
+
+inline int omni_prefill_batch_rows(int configured, int context_rows) {
+    return std::max(1, std::min(configured, context_rows));
+}
+
+inline int omni_duplex_draft_count(int configured, int reply_rows, int batch_rows,
+        int ubatch_rows, int rollback_rows, int moe_rows, int kv_rows) {
+    const int verify_rows = std::min({reply_rows, batch_rows, ubatch_rows, kv_rows});
+    int drafts = std::min({configured, 4, verify_rows - 1});
+    if (rollback_rows > 0) {
+        drafts = std::min(drafts, rollback_rows);
+    }
+    if (moe_rows > 0) {
+        drafts = std::min(drafts, moe_rows - 1);
+    }
+    return std::max(0, drafts);
+}
+
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "vision.h"

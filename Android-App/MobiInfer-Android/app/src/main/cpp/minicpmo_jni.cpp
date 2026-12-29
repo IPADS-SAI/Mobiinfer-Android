@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -51,6 +52,9 @@
 #include "moe_pressure_bridge.h"
 #include "moe_probe.h"
 #include "omni.h"
+#define OMNI_LLM_POLICY_ONLY
+#include "omni-impl.h"
+#undef OMNI_LLM_POLICY_ONLY
 #include "ram_tier.h"
 #include "token2wav/token2wav.h"
 
@@ -641,7 +645,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             constexpr int32_t kVideoSoftShrinkMb = 1500;
             constexpr int32_t kVideoSoftGrowHighMb = 1850;
             constexpr int32_t kVideoEmergencyFloorMb = 800;
-            constexpr int32_t kStandaloneVideoDraftMax = 2;
+            int32_t draft_max = 4;
             const bool is_video = !vision_path.empty();
             const std::string resolved_draft_path = discoverOmniDraftGguf(llm_path, model_dir, isolateDraftSearch == JNI_TRUE);
 
@@ -685,12 +689,27 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                       static_cast<long long>(avail_mb), base_headroom_mb + kDsparkHeadroomMb);
             }
 
+            uint64_t draft_bytes = 0;
+            if (!has_borrowed && enable_dspark) {
+                std::error_code error;
+                const auto size = std::filesystem::file_size(resolved_draft_path, error);
+                if (!error) {
+                    draft_bytes = size;
+                }
+            }
+
+            bool standalone_paging = false;
             handle->standalone_htp = !has_borrowed && !experts_dir.empty();
             if (handle->standalone_htp) {
+                // Export GGML_HEXAGON_OPPOLL before backend registration, which caches it once.
+                if (!mobiinfer::android_env_is_set("GGML_HEXAGON_OPPOLL") &&
+                    !handle->env_guard.set("GGML_HEXAGON_OPPOLL", "1")) {
+                    LOG_E("nativeInit: failed to set GGML_HEXAGON_OPPOLL");
+                    return 0L;
+                }
                 if (ggml_backend_reg_count() == 0) {
                     ggml_backend_load_all();
                 }
-                const int requested_htp = mobiinfer::htp_session_count();
                 if (omni_hexagon_reload_blocked()) {
                     LOG_E("nativeInit: Hexagon shared-memory quarantine blocks Omni admission");
                     return 0L;
@@ -701,19 +720,11 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                           experts_dir.c_str());
                     return 0L;
                 }
-                ggml_backend_dev_t htp1 =
-                    (requested_htp > 1) ? ggml_backend_dev_by_name("HTP1") : nullptr;
-                const int n_htp = (requested_htp > 1 && htp1 != nullptr) ? requested_htp : 1;
-                // common_model_params_to_llama forwards p.devices.data() as a NULL-terminated list.
-                if (n_htp > 1 && htp1 != nullptr) {
-                    p.devices = {htp0, htp1, nullptr};
-                } else {
-                    p.devices = {htp0, nullptr};
-                }
+                // Paged LES has one mapping owner. Keep the target, experts,
+                // and draft on HTP0 even when the backend exposes HTP1.
+                p.devices           = {htp0, nullptr};
                 p.moe_experts       = experts_dir;
                 p.moe_slot_bank     = 256;
-                p.n_batch           = 512;
-                p.n_ubatch          = 512;
                 p.cache_ram_mib     = 0;
                 p.n_ctx_checkpoints = 0;
 
@@ -753,7 +764,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     !set_moe_env("LLAMA_MOE_IO_THREADS", "8") ||
                     !set_moe_env("LLAMA_MOE_DYNAMIC_WINDOW", "1") ||
                     !set_moe_env("LLAMA_MOE_OWNERSHIP_GROUP", "1") ||
-                    !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", "8") ||
                     !set_moe_env("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1") ||
                     !set_moe_env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", "8") ||
                     !set_moe_env("LLAMA_MOE_LOOKAHEAD_HORIZON", "2") ||
@@ -788,58 +798,70 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                         dlsym(RTLD_DEFAULT, "ggml_backend_hexagon_has_dma64"));
                 }
                 const bool dma64 = (has_dma64 != nullptr) && (reg != nullptr) && has_dma64(reg);
-                const bool can_page = dma64 && n_htp == 1;
                 const auto soc_arch = mobiinfer::hexagon_htp_arch_from_soc(
                     mobiinfer::android_prop_get("ro.soc.model"));
-                if (!can_page && (soc_arch == mobiinfer::HexagonHtpArch::V85 ||
-                                  soc_arch == mobiinfer::HexagonHtpArch::UNKNOWN)) {
-                    LOG_E("nativeInit: Hexagon LES requires DMA64 and one HTP session on v85 or an unknown SoC");
+                if (!dma64 && (soc_arch == mobiinfer::HexagonHtpArch::V85 ||
+                               soc_arch == mobiinfer::HexagonHtpArch::UNKNOWN)) {
+                    LOG_E("nativeInit: Hexagon LES requires DMA64 on v85 or an unknown SoC");
                     return 0L;
                 }
-                // Stage-2 miss replay resumes an already packed DSP batch. A
-                // paged expert miss can bind a new K8 backing and invalidate
-                // that batch, so restrict Omni to the single-session fixed window.
-                const bool stage2 = n_htp == 1 && !can_page &&
+                // A paged expert miss can invalidate the packed Stage-2 replay batch.
+                const bool stage2 = !dma64 &&
                     (!mobiinfer::android_env_is_set("OMNI_DSP_SLOT_MAP_STAGE2") ||
-                      mobiinfer::android_env_is_one("OMNI_DSP_SLOT_MAP_STAGE2"));
+                     mobiinfer::android_env_is_one("OMNI_DSP_SLOT_MAP_STAGE2"));
                 if (!set_moe_env("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "1") ||
                     !set_moe_env("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", stage2 ? "1" : "0")) {
                     return 0L;
                 }
-                constexpr const char * decode_window = "LLAMA_MOE_DECODE_WINDOW";
-                constexpr const char * shared_pool = "LLAMA_MOE_SHARED_PF_DEC_POOL";
-                const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
-                const bool has_14gb_ram = (phys_ram > 0 && static_cast<uint64_t>(phys_ram) >= mobiinfer::kRamTier16GbBytes) ||
-                    (phys_ram <= 0 && soc_arch == mobiinfer::HexagonHtpArch::V85);
 
-                // Reserve for the dense LLM, Omni sidecars, and in-call memory headroom.
-                const int64_t min_safe_avail_mb = is_video ? kVideoStandaloneHtpMinMb : 3200;
-                if ((is_video || avail_mb >= 0) && avail_mb < min_safe_avail_mb) {
-                    LOG_E("nativeInit: MemAvailable=%lld MiB < %lld MiB minimum required for 35B Omni session; aborting init cleanly to prevent Android LMK SIGKILL",
-                          static_cast<long long>(avail_mb), static_cast<long long>(min_safe_avail_mb));
-                    return 0L;
-                }
-                const int64_t reserve_mb = is_video ? kVideoReserveMb : 4200;
-                const int64_t moe_budget_mb = (avail_mb > 0)
-                    ? (avail_mb - reserve_mb)
-                    : (has_14gb_ram ? 3400 : 2200);
+                if (!dma64) {
+                    const int64_t minimum_mb = is_video ? kVideoStandaloneHtpMinMb : 3200;
+                    if ((is_video || avail_mb >= 0) && avail_mb < minimum_mb) {
+                        LOG_E("nativeInit: insufficient memory for fixed-window Hexagon LES");
+                        return 0L;
+                    }
+                    const int64_t budget_mb = avail_mb > 0 ? avail_mb - 4200 : 2200;
+                    enable_dspark = enable_dspark && !is_video && budget_mb >= 2100;
+                    draft_max = enable_dspark ? 2 : 0;
+                    handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
+                    if (!set_moe_env("LLAMA_MOE_CHUNK_PAGING", "0") ||
+                        !set_moe_env("LLAMA_MOE_DECODE_WINDOW", is_video ? "16" : "48") ||
+                        !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(draft_max + 1))) {
+                        return 0L;
+                    }
+                    LOG_I("nativeInit: using fixed-window Hexagon LES");
+                } else {
+                    standalone_paging = true;
 
-                const bool wide_video_profile = is_video && can_page && moe_budget_mb >= kVideoWideProfileMb;
-                if (is_video && !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS",
-                        std::to_string(wide_video_profile ? kStandaloneVideoDraftMax + 1 : 1))) {
-                    return 0L;
-                }
+                    const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
+                    constexpr int64_t mib = 1024 * 1024;
+                    MoeMemoryProbe probe{};
+                    int quant_group_layers = 0;
+                    nlohmann::json unused_entries;
+                    mobiinfer::probe_experts_bundle(experts_dir, probe, quant_group_layers, unused_entries);
+                    // Include padding and keep the measured MiniCPM-o packed size as
+                    // a floor when bundle metadata cannot describe the allocation.
+                    const int64_t slot_bytes = probe.n_expert > 0
+                        ? probe.total_expert_bytes / probe.n_expert : 0;
+                    const int64_t expert_slot_mib = std::max<int64_t>(44, (slot_bytes + slot_bytes / 10 + mib - 1) / mib);
+                    const int64_t dense_bytes = mobiinfer::probe_gguf_resident_dense_bytes(llm_path, true);
+                    const int64_t reserve_mib = std::max<int64_t>(
+                        is_video ? 5400 : 4200,
+                        (dense_bytes + mib - 1) / mib + (is_video ? 3000 : 1800))
+                        + std::max<int64_t>(0, p.n_ctx - 8192) / 8;
+                    const int64_t draft_mib = draft_bytes > 0
+                        ? std::max<int64_t>(kDsparkHeadroomMb, draft_bytes / mib + 128) : 0;
+                    const auto profile = omni_paged_moe_profile(avail_mb, reserve_mib, draft_mib, expert_slot_mib);
+                    if (profile.window == 0) {
+                        LOG_E("nativeInit: insufficient live memory for paged LES (available=%lld MiB, reserved=%lld MiB, slot=%lld MiB)",
+                              static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
+                              static_cast<long long>(expert_slot_mib));
+                        return 0L;
+                    }
+                    draft_max = profile.draft_max;
+                    enable_dspark = draft_max > 0;
 
-                const int64_t dspark_budget_mb = is_video ? kVideoWideProfileMb + kDsparkHeadroomMb : 2100;
-                if (enable_dspark && (moe_budget_mb < dspark_budget_mb || (is_video && !can_page))) {
-                    LOG_I("nativeInit: skipping DSpark (MoE budget=%lld MiB, required=%lld MiB, paging=%d)",
-                          static_cast<long long>(moe_budget_mb), static_cast<long long>(dspark_budget_mb), can_page);
-                    enable_dspark = false;
-                }
-
-                if (can_page) {
-                    // Explicit video watermarks also set the pager's startup preallocation
-                    // reserve to shrink_low + 150 MiB (1650 MiB).
+                    constexpr const char * shared_pool = "LLAMA_MOE_SHARED_PF_DEC_POOL";
                     const bool watermarks_ok = is_video
                         ? set_moe_env("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", std::to_string(kVideoSoftShrinkMb)) &&
                           set_moe_env("LLAMA_MOE_CHUNK_GROW_HIGH_MB", std::to_string(kVideoSoftGrowHighMb)) &&
@@ -851,67 +873,47 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     if (!watermarks_ok || !set_moe_env("LLAMA_MOE_CHUNK_PAGING", "1") ||
                         (!mobiinfer::android_env_is_nonempty(shared_pool) && !set_moe_env(shared_pool, "1")) ||
                         (!mobiinfer::android_env_is_nonempty("LLAMA_MOE_CHUNK_EVICT_WEIGHTS") &&
-                         !set_moe_env("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", mobiinfer::kQwen35ChunkEvictWeights))) {
+                         !set_moe_env("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", mobiinfer::kQwen35ChunkEvictWeights)) ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_PREALLOC", profile.window > 16 ? "1" : "0") ||
+                        !set_moe_env("LLAMA_MOE_DECODE_WINDOW", std::to_string(profile.window)) ||
+                        !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(draft_max + 1)) ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_SLOTS", std::to_string(profile.chunk_slots)) ||
+                        !set_moe_env("LLAMA_MOE_K8_BACKINGS", std::to_string(profile.backings)) ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_MAX_MAPS", std::to_string(profile.max_maps)) ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_BUDGET_MB", std::to_string(profile.budget_mib))) {
                         return 0L;
                     }
-                    // Virtual width is W + 8 prefetch slots = K8 * CS.
-                    // Three verify rows plus the prefetch reserve need 3 * 8 + 8 = 32
-                    // slots per layer. After 80 base chunks, 136 leaves room for one
-                    // growth chunk on every layer and a second on 16 layers.
-                    const char * win_str           = "16";
-                    const char * cs_str            = "8";
-                    const char * k8_str            = "3";
-                    const char * maps_str          = "112";
-                    const char * pre_str           = "0";
-                    const char * budget_chunks_str = nullptr;
-                    if (is_video) {
-                        budget_chunks_str = "80";
-                        if (wide_video_profile) {
-                            win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
-                            budget_chunks_str = "136";
-                        }
-                    } else if (moe_budget_mb >= 4600) {
-                        win_str = "80"; cs_str = "22"; k8_str = "4"; maps_str = "192"; pre_str = "1";
-                    } else if (moe_budget_mb >= 3400) {
-                        win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
-                    } else if (moe_budget_mb >= 2550) {
-                        win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
-                        budget_chunks_str = "140";
-                    } else if (moe_budget_mb >= 2100) {
-                        win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
-                        budget_chunks_str = "128";
-                    } else if (moe_budget_mb >= 1700) {
-                        win_str = "24"; cs_str = "8";  k8_str = "4"; maps_str = "128"; pre_str = "1";
-                    }
-                    if (!set_moe_env("LLAMA_MOE_CHUNK_PREALLOC", pre_str) ||
-                        !set_moe_env(decode_window, win_str) ||
-                        !set_moe_env("LLAMA_MOE_CHUNK_SLOTS", cs_str) ||
-                        !set_moe_env("LLAMA_MOE_K8_BACKINGS", k8_str) ||
-                        !set_moe_env("LLAMA_MOE_CHUNK_MAX_MAPS", maps_str)) {
-                        return 0L;
-                    }
-                    if (budget_chunks_str != nullptr) {
-                        if (!set_moe_env("LLAMA_MOE_CHUNK_BUDGET_CHUNKS", budget_chunks_str)) {
-                            return 0L;
-                        }
-                    } else {
-                        handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
-                    }
-                    LOG_I("nativeInit: dynamic LES sizing avail_mb=%lld moe_budget_mb=%lld -> W=%s(+8) CS=%s K8=%s budget_chunks=%s prealloc=%s dspark=%d",
-                          static_cast<long long>(avail_mb), static_cast<long long>(moe_budget_mb),
-                          win_str, cs_str, k8_str, budget_chunks_str ? budget_chunks_str : "full(160)",
-                          pre_str, enable_dspark ? 1 : 0);
-                } else {
                     handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
-                    if (!set_moe_env("LLAMA_MOE_CHUNK_PAGING", "0") ||
-                        !set_moe_env(decode_window, is_video ? "16" : "48")) {
+
+                    const auto set_moe_default = [&](const char * name, const auto & value) {
+                        return mobiinfer::android_env_is_set(name) || set_moe_env(name, value);
+                    };
+                    const auto pool_value = mobiinfer::android_env_get_string(shared_pool);
+                    // Match the MoE runtime's case-insensitive false values.
+                    const bool shared_pool_enabled = pool_value != "0" &&
+                        strcasecmp(pool_value.c_str(), "false") != 0 &&
+                        strcasecmp(pool_value.c_str(), "off") != 0 &&
+                        strcasecmp(pool_value.c_str(), "no") != 0;
+                    const auto prefill = omni_prefill_batch_profile(profile, shared_pool_enabled);
+                    p.n_batch = prefill.n_batch;
+                    p.n_ubatch = prefill.n_ubatch;
+                    if (!set_moe_default("LLAMA_MOE_PREFILL_BANKS", std::to_string(prefill.prefill_banks))) {
                         return 0L;
                     }
+                    if (profile.window > 16 &&
+                        (!set_moe_default("LLAMA_MOE_PROGRESSIVE_BOOT", "1") ||
+                         !set_moe_default("LLAMA_MOE_BOOT_WINDOW", std::to_string(omni_progressive_boot_window(profile.window, is_video))) ||
+                         !set_moe_default("LLAMA_MOE_BOOT_STEP_CHUNKS", "8"))) {
+                        return 0L;
+                    }
+                    LOG_I("nativeInit: paged LES available=%lld MiB reserve=%lld MiB W=%d(+8) CS=%d K8=%d budget=%d MiB DSpark K=%d",
+                          static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
+                          profile.window, profile.chunk_slots, profile.backings, profile.budget_mib, draft_max);
+                    LOG_I("nativeInit: paged Hexagon LES configured (slot_bank=%d phys_ram_mb=%lld avail_mb=%lld)",
+                          p.moe_slot_bank,
+                          static_cast<long long>(phys_ram / (1024LL * 1024LL)),
+                          static_cast<long long>(avail_mb));
                 }
-                LOG_I("nativeInit: Hexagon LES configured (n_htp=%d dma64=%d slot_bank=%d phys_ram_mb=%lld avail_mb=%lld)",
-                      n_htp, dma64 ? 1 : 0, p.moe_slot_bank,
-                      static_cast<long long>(phys_ram / (1024LL * 1024LL)),
-                      static_cast<long long>(avail_mb));
             }
 
             if (enable_dspark) {
@@ -919,6 +921,15 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 handle->env_guard.set_if_unset("LLAMA_DSPARK_TARGET_POSITIONS", "1");
 
                 std::vector<ggml_backend_dev_t> draft_devices = p.devices;
+                if (!has_borrowed && p.devices.size() >= 2) {
+                    const auto target_htp_count = std::count_if(p.devices.begin(), p.devices.end(), [](ggml_backend_dev_t dev) {
+                        return dev && std::strncmp(ggml_backend_dev_name(dev), "HTP", 3) == 0;
+                    });
+                    ggml_backend_dev_t htp1 = ggml_backend_dev_by_name("HTP1");
+                    if (omni_should_pin_dspark_to_htp1(has_borrowed, target_htp_count, htp1 != nullptr, draft_bytes)) {
+                        draft_devices = {htp1, nullptr};
+                    }
+                }
                 if (draft_devices.empty()) {
                     if (ggml_backend_reg_count() == 0) {
                         ggml_backend_load_all();
@@ -928,7 +939,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     }
                 }
 
-                const int32_t draft_max = !has_borrowed && is_video ? kStandaloneVideoDraftMax : 4;
                 if (p.n_ubatch > 0 && p.n_ubatch < draft_max + 1) {
                     p.n_ubatch = draft_max + 1;
                     p.n_batch  = std::max<int32_t>(p.n_batch, p.n_ubatch);
@@ -1027,6 +1037,11 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     }
                 }
             } publish_guard{env, handle.get(), ctx, false};
+
+            if (standalone_paging && llama_moe_chunk_paging_mapped_bytes(ctx->ctx_llama) == 0) {
+                LOG_E("nativeInit: Hexagon LES initialized without chunk paging");
+                return 0L;
+            }
 
             if (is_video) {
                 int64_t ready_avail_mb = readProcMemAvailableMb();

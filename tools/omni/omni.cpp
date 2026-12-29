@@ -8,6 +8,7 @@
 
 #include "llama.h"
 #include "src/llama-ext.h"
+#include "src/llama-thread-affinity.h"
 #include "common/common.h"
 #include "common/sampling.h"
 #include "common/speculative.h"
@@ -1191,14 +1192,16 @@ static bool prefill_with_emb_pos(
         return false;
     }
 
-    const int eff_batch = std::max(1, n_batch);
+    const int eff_batch = omni_prefill_batch_rows(n_batch, (int) llama_n_batch(ctx_omni->ctx_llama));
     std::vector<llama_pos> pos_slice;
     for (int i = 0; i < n_pos; i += eff_batch) {
         int n_eval = std::min(n_pos - i, eff_batch);
         llama_batch batch = {};
         batch.n_tokens = int32_t(n_eval);
         batch.embd     = (embed + (size_t) i * n_embd);
-        if (n_pos_per_embd > 1) {
+        if (n_eval == n_pos) {
+            batch.pos = const_cast<llama_pos *>(pos_all.data());
+        } else if (n_pos_per_embd > 1) {
             pos_slice.resize((size_t) n_eval * n_pos_per_embd);
             for (int s = 0; s < n_pos_per_embd; ++s) {
                 std::memcpy(
@@ -5044,6 +5047,55 @@ static void omni_free_draft(omni_context * ctx_omni) {
     }
 }
 
+using OmniTtsThreadpool = std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)>;
+static std::mutex omni_tts_threadpools_mutex;
+static std::unordered_map<const omni_context *, OmniTtsThreadpool> omni_tts_threadpools;
+
+static void omni_attach_tts_threadpool(const omni_context * owner, llama_context * tts,
+                                      const common_cpu_params & cpuparams, const llama_context_params & params) {
+    const auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    const auto reg = cpu ? ggml_backend_dev_backend_reg(cpu) : nullptr;
+    if (!reg) {
+        return;
+    }
+    const auto pool_new = reinterpret_cast<decltype(&ggml_threadpool_new)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new"));
+    const auto pool_free = reinterpret_cast<decltype(&ggml_threadpool_free)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free"));
+    if (!pool_new || !pool_free) {
+        return;
+    }
+
+    auto tpp = ggml_threadpool_params_from_cpu_params(cpuparams);
+    tpp.n_threads = params.n_threads;
+    tpp.poll = 0; // Keep idle TTS workers from competing with HTP FastRPC.
+    OmniTtsThreadpool pool(pool_new(&tpp), pool_free);
+    if (!pool) {
+        LOG_WRN("%s: failed to create persistent TTS threadpool\n", __func__);
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(omni_tts_threadpools_mutex);
+    const auto entry = omni_tts_threadpools.emplace(owner, std::move(pool)).first;
+    // The shared pool also bounds the workers available to OpenMP batch graphs.
+    llama_set_n_threads(tts, params.n_threads, std::min(params.n_threads_batch, tpp.n_threads));
+    llama_attach_threadpool(tts, entry->second.get(), entry->second.get());
+}
+
+static void omni_free_tts_context(const omni_context * owner, llama_context * tts) {
+    decltype(omni_tts_threadpools)::node_type pool;
+    {
+        std::lock_guard<std::mutex> lock(omni_tts_threadpools_mutex);
+        pool = omni_tts_threadpools.extract(owner);
+    }
+    if (pool) {
+        llama_synchronize(tts);
+        llama_detach_threadpool(tts);
+        pool.mapped().reset();
+    }
+    llama_free(tts);
+}
+
 bool omni_parallel_init_enabled() {
     const char * value = std::getenv("OMNI_PARALLEL_INIT");
     return value == nullptr || std::strcmp(value, "1") == 0;
@@ -5242,56 +5294,6 @@ bool omni_enable_vision(omni_context * ctx, const std::string & path) {
     return omni_enable_vision_with_memory_probe(ctx, path, omni_vision_available_bytes);
 }
 
-bool omni_run_parallel_init(const std::array<omni_init_lane, 3> & lanes) {
-    // The guard also joins Lane B if creating the Lane C thread fails.
-    struct workers {
-        std::thread vulkan;
-        std::thread cpu;
-
-        ~workers() {
-            if (vulkan.joinable()) {
-                vulkan.join();
-            }
-            if (cpu.joinable()) {
-                cpu.join();
-            }
-        }
-    };
-
-    std::array<bool, 3> success{};
-    const auto run = [&](size_t lane) {
-        try {
-            success[lane] = lanes[lane]();
-        } catch (const std::exception & e) {
-            LOG_ERR("omni_init: lane %zu failed: %s\n", lane, e.what());
-        } catch (...) {
-            LOG_ERR("omni_init: lane %zu failed with an unknown exception\n", lane);
-        }
-    };
-
-    try {
-        workers threads;
-        threads.vulkan = std::thread(run, 1);
-        threads.cpu = std::thread(run, 2);
-        run(0);
-    } catch (const std::system_error & e) {
-        LOG_ERR("omni_init: could not start init workers: %s\n", e.what());
-        return false;
-    }
-    return success[0] && success[1] && success[2];
-}
-
-static bool omni_has_only_device(const std::vector<ggml_backend_dev_t> & devices, ggml_backend_dev_t device) {
-    return devices.size() == 2 && devices[0] == device && devices[1] == nullptr;
-}
-
-static std::optional<std::string> omni_init_env(const char * name) {
-    if (const char * value = std::getenv(name)) {
-        return std::string(value);
-    }
-    return std::nullopt;
-}
-
 struct omni_context * omni_init(struct common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,
                                 int tts_gpu_layers, const std::string & token2wav_device, bool duplex_mode,
                                 llama_model * existing_model, llama_context * existing_ctx,
@@ -5455,7 +5457,10 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         params->tts_model,
     }) : std::string();
     std::string encoder_gguf, flow_matching_gguf, flow_extra_gguf, vocoder_gguf, prompt_cache_gguf;
-    std::string dev_t2m_lower, coreml_model_path;
+    std::string dev_t2m_lower = token2wav_device;
+    std::transform(dev_t2m_lower.begin(), dev_t2m_lower.end(), dev_t2m_lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string coreml_model_path;
     bool all_files_exist = false;
     const char * precision_override = nullptr;
     const auto has_prompt_file = [](const std::string & path) {
@@ -5743,6 +5748,10 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 return false;
             }
 
+            if (tts_ctx_params.n_threads > 0 && tts_layers == 0) {
+                omni_attach_tts_threadpool(ctx_omni, ctx_omni->ctx_tts_llama, params->cpuparams, tts_ctx_params);
+            }
+
             // 创建 TTS 的采样器
             // 🔧 TTS流式采样参数 - 与 Python ras_sampling 对齐：
             // Python TTSSamplingParams 默认 temperature=0.8 (modeling_minicpmo.py line 75)
@@ -5815,8 +5824,6 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         return true; // Vision is optional when neither backend can load the sidecar.
     };
 
-    const bool t2w_requests_gpu = dev_t2m_lower.find("vulkan") != std::string::npos ||
-                                  dev_t2m_lower.find("gpu") != std::string::npos;
     const auto publish_token2wav = [&](bool use_vulkan) {
         ctx_omni->token2wav_initialized = true;
         ctx_omni->token2wav_use_vulkan  = use_vulkan;
@@ -6107,7 +6114,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         if (split_session) {
             if (split_session->t2w.finish_prepared_stream()) {
                 ctx_omni->token2wav_session = std::move(split_session);
-                publish_token2wav(t2w_requests_gpu);
+                publish_token2wav(true);
 #ifdef __ANDROID__
                 perf_prompt_cache = omni_perf_filename(prompt_cache_gguf);
                 perf_vocoder = omni_perf_filename(vocoder_gguf);
@@ -6748,7 +6755,7 @@ void omni_free(struct omni_context * ctx_omni) {
     audition_free(ctx_omni->ctx_audio);
     
     if (ctx_omni->use_tts) {
-        llama_free(ctx_omni->ctx_tts_llama);
+        omni_free_tts_context(ctx_omni, ctx_omni->ctx_tts_llama);
         llama_free_model(ctx_omni->model_tts);
         common_sampler_free(ctx_omni->ctx_tts_sampler);
 
@@ -12481,21 +12488,9 @@ static std::optional<bool> duplex_do_prefill_one_fused(omni_context * ctx_omni, 
         sliding_window_register_unit_start(ctx_omni);
     }
 
-    // Keep <=32-token non-vision units within <= window_max_rows (typically 6) per llama_decode on MoE so
-    // llama-moe-slot hits the warm resident decode window (zero_copy_hits + lookahead), while 64-token
-    // vision units stay on bulk prefill (params->n_batch) via shared-pf-pool coalesced I/O without
-    // evicting the resident spoken-text decode window W.
-    const bool is_moe_runtime = (params != nullptr && !params->moe_experts.empty()) || !ctx_omni->owns_model;
-    int moe_win_sub_batch = 6;
-    if (is_moe_runtime && ctx_omni->ctx_llama != nullptr) {
-        llama_moe_io_telemetry io_snap{};
-        if (llama_moe_get_io_telemetry(ctx_omni->ctx_llama, &io_snap) && io_snap.window_max_rows > 0) {
-            moe_win_sub_batch = std::max(1, std::min<int>((int) io_snap.window_max_rows, 6));
-        }
-    }
-    const int prefill_sub_batch = (is_moe_runtime && !has_vision && fused_ntok <= 32)
-        ? moe_win_sub_batch
-        : params->n_batch;
+    // Submit the full fused unit up to the context batch limit. MoE selects
+    // its resident window or bulk prefill based on the resulting row count.
+    const int prefill_sub_batch = omni_prefill_batch_rows(params->n_batch, (int) llama_n_batch(ctx_omni->ctx_llama));
 
     if (n_pos_per_embd == 4) {
         OmniCanvasPosState pos_cursor = ctx_omni->canvas_pos;
@@ -12686,6 +12681,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     const bool snapshot_rollover = omni_requires_snapshot_rollover(ctx_omni);
     const int sample_limit = duplex_kv_capacity(ctx_omni, params) - duplex_unit_close_tokens;
     const int verify_limit = std::min(sample_limit, duplex_rollover_threshold(ctx_omni, params));
+    const int target_batch = (int) llama_n_batch(ctx_omni->ctx_llama);
+    const int target_ubatch = (int) llama_n_ubatch(ctx_omni->ctx_llama);
+    const int rollback_rows = (int) llama_n_rs_seq(ctx_omni->ctx_llama);
+    const int moe_rows = llama_moe_window_max_rows(ctx_omni->ctx_llama);
     // ---- 轮次同步（与老 stream_decode 对齐） ----
     if (round_idx >= 0) {
         if (ctx_omni->simplex_round_idx != round_idx) {
@@ -12781,32 +12780,40 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         omni_suspend_draft(ctx_omni);
     };
 
+    const auto eval_unit_close = [&](llama_token prefix) {
+        llama_tokens tokens;
+        if (prefix >= 0) {
+            tokens.push_back(prefix);
+        }
+        if (ctx_omni->duplex_slot_protocol && ctx_omni->slot_token_ai_spoken_end >= 0) {
+            tokens.push_back(ctx_omni->slot_token_ai_spoken_end);
+        }
+        if (ctx_omni->special_token_unit_end >= 0) {
+            tokens.push_back(ctx_omni->special_token_unit_end);
+        }
+        if (tokens.empty()) {
+            return true;
+        }
+        const int batch_rows = omni_prefill_batch_rows(target_batch,
+            moe_rows > 0 ? std::min(target_ubatch, moe_rows) : target_ubatch);
+        return eval_tokens(ctx_omni, params, std::move(tokens), batch_rows, &ctx_omni->n_past);
+    };
+
     // ---- force_listen：会话开局强制 LISTEN N 次 ----
     if (ctx_omni->force_listen_used < ctx_omni->force_listen_count) {
         ctx_omni->force_listen_used++;
         {
             std::lock_guard<std::mutex> llama_lock(ctx_omni->llama_mtx);
-            if (ctx_omni->special_token_listen >= 0) {
-                common_sampler_accept(ctx_omni->ctx_sampler, ctx_omni->special_token_listen, true);
-                std::vector<llama_token> tokens = {ctx_omni->special_token_listen};
-                const bool ok = eval_tokens(ctx_omni, params, tokens, params->n_batch, &ctx_omni->n_past);
+            const llama_token listen = ctx_omni->special_token_listen;
+            if (listen >= 0) {
+                common_sampler_accept(ctx_omni->ctx_sampler, listen, true);
+            }
+            if (!eval_unit_close(listen)) {
+                return fail_decode();
+            }
 #ifdef __ANDROID__
-                perf_decode_tok += ok;
+            perf_decode_tok += listen >= 0;
 #endif
-                if (!ok) return fail_decode();
-            }
-            if (ctx_omni->duplex_slot_protocol && ctx_omni->slot_token_ai_spoken_end >= 0) {
-                std::vector<llama_token> tokens = {ctx_omni->slot_token_ai_spoken_end};
-                if (!eval_tokens(ctx_omni, params, tokens, params->n_batch, &ctx_omni->n_past)) {
-                    return fail_decode();
-                }
-            }
-            if (ctx_omni->special_token_unit_end >= 0) {
-                std::vector<llama_token> tokens = {ctx_omni->special_token_unit_end};
-                if (!eval_tokens(ctx_omni, params, tokens, params->n_batch, &ctx_omni->n_past)) {
-                    return fail_decode();
-                }
-            }
         }
         ctx_omni->slide_last_was_listen = true;
         ctx_omni->ended_with_listen     = true;
@@ -13003,20 +13010,14 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             {
                 std::unique_lock<std::mutex> llama_lock(ctx_omni->llama_mtx);
 
-                const int draft_cap = std::clamp<int>(params->speculative.draft.n_max, 0, 4);
-                int n_draft_req = std::min(draft_cap, std::max(1, cur_step_size - jl));
-                const uint32_t tgt_rs = llama_n_rs_seq(ctx_omni->ctx_llama);
-                if (tgt_rs > 0 && (int) tgt_rs < n_draft_req) {
-                    n_draft_req = (int) tgt_rs;
-                }
-                if (snapshot_rollover) {
-                    // Crossing the reservation boundary this step uses a
-                    // single target token. Actual rollover belongs before
-                    // the next prefill, while there is no live unit to lose.
-                    if (ctx_omni->n_past + n_draft_req + 1 > verify_limit) {
-                        n_draft_req = 0;
-                    }
-                } else if (!kv_cache_slide_window(ctx_omni, params, n_draft_req + 1)) {
+                const int reply_rows = std::min(cur_step_size - jl, 96 - total_tokens_generated);
+                // Shorten verification at the live unit boundary. Start KV
+                // rollover only on the next unit when snapshot protection is on.
+                const int kv_rows = snapshot_rollover
+                    ? verify_limit - ctx_omni->n_past : target_batch;
+                int n_draft_req = omni_duplex_draft_count(params->speculative.draft.n_max,
+                    reply_rows, target_batch, target_ubatch, rollback_rows, moe_rows, kv_rows);
+                if (!snapshot_rollover && !kv_cache_slide_window(ctx_omni, params, n_draft_req + 1)) {
                     decode_ok = false;
                     break;
                 }
@@ -13175,6 +13176,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 spec_verify_calls  += 1;
                 spec_drafted_total += k;
 
+                // Every verify token requested an output in batch order.
+                // Fetch the contiguous hidden rows with a single output wait.
+                const float * verify_hidden = llama_get_embeddings(ctx_omni->ctx_llama);
+                const size_t hidden_stride = (size_t) llama_model_n_embd_out(tgt_model);
+
                 int  n_committed     = 0;
                 int  n_draft_acc     = 0;
                 bool stopped_on_tok  = false;
@@ -13182,7 +13188,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 for (int i = 0; i < n_verify; ++i) {
                     const llama_token cur_tok = verify_tokens[(size_t) i];
                     const std::string piece   = token_to_piece_str(cur_tok);
-                    const float * emb_row     = llama_get_embeddings_ith(ctx_omni->ctx_llama, i);
+                    const float * emb_row     = verify_hidden ? verify_hidden + i * hidden_stride : nullptr;
 
                     n_committed = i + 1;
                     if (i > 0) {
@@ -13244,33 +13250,14 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             break;
         }
 
-        // chunk 限制：强制补 <|chunk_eos|> token 结束本轮
-        if (chunk_limit_reached && !llm_finish) {
-            if (ctx_omni->special_token_chunk_eos >= 0) {
-                std::lock_guard<std::mutex> llama_lock(ctx_omni->llama_mtx);
-                std::vector<llama_token> t = {ctx_omni->special_token_chunk_eos};
-                if (!eval_tokens(ctx_omni, params, t, params->n_batch, &ctx_omni->n_past)) {
-                    return fail_decode();
-                }
-            }
-            llm_finish            = true;
-            current_chunk_tokens  = 0;
+        const bool force_chunk_end = chunk_limit_reached && !llm_finish;
+        if (force_chunk_end) {
+            llm_finish = true;
+            current_chunk_tokens = 0;
         }
-
-        // MiniCPM-o 5.5 duplex slot protocol: feed </ai_spoken_slot> before </unit> when chunk ends
-        if (llm_finish && ctx_omni->duplex_slot_protocol && ctx_omni->slot_token_ai_spoken_end >= 0) {
+        if (llm_finish) {
             std::lock_guard<std::mutex> llama_lock(ctx_omni->llama_mtx);
-            std::vector<llama_token> t = {ctx_omni->slot_token_ai_spoken_end};
-            if (!eval_tokens(ctx_omni, params, t, params->n_batch, &ctx_omni->n_past)) {
-                return fail_decode();
-            }
-        }
-
-        // duplex chunk 末尾写入 </unit>
-        if (llm_finish && ctx_omni->special_token_unit_end >= 0) {
-            std::lock_guard<std::mutex> llama_lock(ctx_omni->llama_mtx);
-            std::vector<llama_token> t = {ctx_omni->special_token_unit_end};
-            if (!eval_tokens(ctx_omni, params, t, params->n_batch, &ctx_omni->n_past)) {
+            if (!eval_unit_close(force_chunk_end ? ctx_omni->special_token_chunk_eos : -1)) {
                 return fail_decode();
             }
         }
@@ -13430,6 +13417,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 // 并消费 1 个 packet 做 LLM prefill，然后 decode。
 // ---------------------------------------------------------------------------
 static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * params) {
+    llama_configure_worker_thread("omni-duplex-llm", llama_worker_class::inference);
     print_with_timestamp("Duplex: llm_thread started (strict 1:1 prefill/decode)\n");
     DuplexPipeline * dup = ctx_omni->duplex;
     const int hidden_size = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
