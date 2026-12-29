@@ -911,6 +911,16 @@ static bool omni_requires_snapshot_rollover(const struct omni_context * ctx_omni
     return false;
 }
 
+static void omni_discard_system_state_snapshot(omni_context * ctx_omni) {
+    ctx_omni->duplex_prefix_key.reset();
+    ctx_omni->duplex_audio_prefix.reset();
+    std::vector<uint8_t>().swap(ctx_omni->system_state_snapshot);
+    std::vector<uint8_t>().swap(ctx_omni->system_dft_state_snapshot);
+    std::vector<llama_token>().swap(ctx_omni->system_snapshot_spec_tokens);
+    ctx_omni->system_snapshot_n_past = 0;
+    ctx_omni->system_snapshot_canvas_pos = {};
+}
+
 static void omni_save_system_state_snapshot(struct omni_context * ctx_omni) {
     if (!ctx_omni || !ctx_omni->ctx_llama) {
         return;
@@ -936,7 +946,7 @@ static void omni_save_system_state_snapshot(struct omni_context * ctx_omni) {
         ctx_omni->system_state_snapshot.data(),
         ctx_omni->system_state_snapshot.size(),
         0);
-    if (written == 0) {
+    if (written != snap_size) {
         ctx_omni->system_state_snapshot.clear();
         ctx_omni->system_dft_state_snapshot.clear();
         ctx_omni->system_snapshot_spec_tokens.clear();
@@ -959,7 +969,7 @@ static void omni_save_system_state_snapshot(struct omni_context * ctx_omni) {
                 ctx_omni->system_dft_state_snapshot.data(),
                 ctx_omni->system_dft_state_snapshot.size(),
                 0);
-            if (dft_written > 0) {
+            if (dft_written == dft_snap_size) {
                 ctx_omni->system_dft_state_snapshot.resize(dft_written);
             } else {
                 ctx_omni->system_dft_state_snapshot.clear();
@@ -1149,6 +1159,61 @@ static void omni_forward_speech_marker(omni_context * ctx_omni, const LLMOut & m
     }
 }
 
+// The caller owns the LLM context. The warm reset has already emptied memory.
+static bool omni_load_system_sequence(omni_context * ctx_omni, bool warm_begin) {
+    if (ctx_omni->ctx_spec) {
+        // An empty begin discards deferred DSpark feature rows. A begin with
+        // the saved prompt may flush them into the freshly restored draft KV.
+        common_speculative_get_draft_params(ctx_omni->ctx_spec, 0) = {};
+        common_speculative_begin(ctx_omni->ctx_spec, 0, {});
+    }
+
+    llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
+    if (!warm_begin) {
+        llama_memory_clear(mem, true);
+    }
+    const auto & target = ctx_omni->system_state_snapshot;
+    const size_t loaded = llama_state_seq_set_data(ctx_omni->ctx_llama, target.data(), target.size(), 0);
+    bool restored = loaded == target.size();
+    if (restored) {
+        ctx_omni->n_past = ctx_omni->system_snapshot_n_past;
+        ctx_omni->canvas_pos = ctx_omni->system_snapshot_canvas_pos;
+    } else {
+        LOG_ERR("omni: system prefix restore read %zu/%zu bytes\n",
+                loaded, target.size());
+        llama_memory_clear(mem, true);
+        ctx_omni->n_past = 0;
+        ctx_omni->canvas_pos = {0, 0};
+        ctx_omni->system_prompt_initialized = false;
+    }
+    if (ctx_omni->ctx_spec) {
+        ctx_omni->spec_prompt_tokens.clear();
+        if (ctx_omni->ctx_dft) {
+            llama_memory_t dft_mem = llama_get_memory(ctx_omni->ctx_dft);
+            if (!warm_begin) {
+                llama_memory_clear(dft_mem, true);
+            }
+            const auto & draft = ctx_omni->system_dft_state_snapshot;
+            ctx_omni->spec_suspended = true;
+            if (restored && !draft.empty()) {
+                if (llama_state_seq_set_data(ctx_omni->ctx_dft, draft.data(), draft.size(), 0) == draft.size()) {
+                    ctx_omni->spec_prompt_tokens = ctx_omni->system_snapshot_spec_tokens;
+                    ctx_omni->spec_suspended = false;
+                } else {
+                    LOG_WRN("omni: draft snapshot restore failed; clearing draft KV\n");
+                    llama_memory_clear(dft_mem, true);
+                    restored = !warm_begin;
+                }
+            }
+        } else if (restored) {
+            ctx_omni->spec_prompt_tokens = ctx_omni->system_snapshot_spec_tokens;
+        }
+        common_speculative_begin(ctx_omni->ctx_spec, 0, ctx_omni->spec_prompt_tokens);
+    }
+
+    return restored;
+}
+
 static bool omni_restore_system_state_snapshot(struct omni_context * ctx_omni, bool reset_tts_and_t2w) {
     if (!ctx_omni || !ctx_omni->ctx_llama) {
         return false;
@@ -1163,54 +1228,9 @@ static bool omni_restore_system_state_snapshot(struct omni_context * ctx_omni, b
         return false;
     }
 
-    if (ctx_omni->ctx_spec) {
-        // An empty begin discards deferred DSpark feature rows. A begin with
-        // the saved prompt may flush them into the freshly restored draft KV.
-        common_speculative_get_draft_params(ctx_omni->ctx_spec, 0) = {};
-        common_speculative_begin(ctx_omni->ctx_spec, 0, {});
-    }
-
     const int old_n_past = ctx_omni->n_past;
-    llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
-    llama_memory_clear(mem, true);
-    const auto & target = ctx_omni->system_state_snapshot;
-    const size_t loaded = llama_state_seq_set_data(ctx_omni->ctx_llama, target.data(), target.size(), 0);
-    const bool restored = loaded == target.size();
-    if (restored) {
-        ctx_omni->n_past = ctx_omni->system_snapshot_n_past;
-        ctx_omni->canvas_pos = ctx_omni->system_snapshot_canvas_pos;
-    } else {
-        LOG_ERR("omni: KV rollover restored %zu/%zu bytes; reinitialize the system prompt before decoding\n",
-                loaded, target.size());
-        llama_memory_clear(mem, true);
-        ctx_omni->n_past = 0;
-        ctx_omni->canvas_pos = {0, 0};
-        ctx_omni->system_prompt_initialized = false;
-    }
+    const bool restored = omni_load_system_sequence(ctx_omni, /*warm_begin=*/ false);
     ctx_omni->system_snapshot_restore_failed = !restored;
-
-    if (ctx_omni->ctx_spec) {
-        ctx_omni->spec_prompt_tokens.clear();
-        if (ctx_omni->ctx_dft) {
-            llama_memory_t dft_mem = llama_get_memory(ctx_omni->ctx_dft);
-            llama_memory_clear(dft_mem, true);
-            const auto & draft = ctx_omni->system_dft_state_snapshot;
-            ctx_omni->spec_suspended = true;
-            if (restored && !draft.empty()) {
-                if (llama_state_seq_set_data(ctx_omni->ctx_dft, draft.data(), draft.size(), 0) == draft.size()) {
-                    ctx_omni->spec_prompt_tokens = ctx_omni->system_snapshot_spec_tokens;
-                    ctx_omni->spec_suspended = false;
-                } else {
-                    LOG_WRN("omni: draft snapshot restore failed; clearing draft KV\n");
-                    llama_memory_clear(dft_mem, true);
-                }
-            }
-        } else if (restored) {
-            ctx_omni->spec_prompt_tokens = ctx_omni->system_snapshot_spec_tokens;
-        }
-        common_speculative_begin(ctx_omni->ctx_spec, 0, ctx_omni->spec_prompt_tokens);
-    }
-
     if (ctx_omni->ctx_sampler) {
         common_sampler_reset(ctx_omni->ctx_sampler);
     }
@@ -1987,33 +2007,32 @@ struct omni_embed * omni_audio_embed_make_with_bytes(audition_ctx * ctx_audio, i
 }
 
 struct omni_embed * omni_audio_embed_make_with_filename(struct audition_ctx * ctx_audio, int n_threads, std::string audio_path) {
-    audition_audio_u8 * audio = audition_audio_u8_init();
-    // printf("omni_audio_embed_make_with_filename 1 :%s\n", audio_path.c_str());
-    if (!audition_read_binary_file(audio_path.c_str(), &audio->buf)) {
-        LOG_ERR("%s: failed to read audio file %s\n", __func__,  audio_path.c_str());
-        return NULL;
+    audition_audio_u8 audio{};
+    if (!audition_read_binary_file(audio_path.c_str(), &audio.buf)) {
+        LOG_ERR("%s: failed to read audio file %s\n", __func__, audio_path.c_str());
+        return nullptr;
     }
-    // printf("omni_audio_embed_make_with_filename 2 :%s\n", audio_path.c_str());
-    omni_embed *embed = omni_audio_embed_make_with_bytes(ctx_audio, n_threads, audio);
-    if (embed == NULL) {
+    auto * embed = omni_audio_embed_make_with_bytes(ctx_audio, n_threads, &audio);
+    if (!embed) {
         LOG_ERR("%s: failed to preprocess audio file, %s\n", __func__, audio_path.c_str());
     }
-
-    audition_audio_u8_free(audio);
-    // printf("omni_audio_embed_make_with_filename 3 :%s\n", audio_path.c_str());
     return embed;
 }
 
 static struct omni_embed * omni_encode_audio_file_locked(
         struct omni_context * ctx_omni,
         int n_threads,
-        const std::string & audio_path) {
+        const std::string & audio_path,
+        audition_audio_u8 * audio = nullptr) {
     if (!ctx_omni || !ctx_omni->ctx_audio) {
         return nullptr;
     }
     std::unique_lock<std::mutex> vk_lk(ctx_omni->vulkan_mtx, std::defer_lock);
     if (ctx_omni->audio_use_gpu) {
         vk_lk.lock();
+    }
+    if (audio) {
+        return omni_audio_embed_make_with_bytes(ctx_omni->ctx_audio, n_threads, audio);
     }
     return omni_audio_embed_make_with_filename(ctx_omni->ctx_audio, n_threads, audio_path);
 }
@@ -6863,6 +6882,67 @@ void omni_prepare_for_reuse(struct omni_context * ctx_omni) {
     print_with_timestamp("omni_prepare_for_reuse: inference threads stopped and queues cleared\n");
 }
 
+void omni_reset_session_for_reuse(omni_context * ctx_omni) {
+    if (!ctx_omni) {
+        return;
+    }
+    omni_prepare_for_reuse(ctx_omni);
+
+    ctx_omni->audio_generation.fetch_add(1);
+    ctx_omni->current_turn_ended = false;
+    ctx_omni->llm_generation_done = false;
+    ctx_omni->ended_with_listen = false;
+    ctx_omni->slide_last_was_listen = true;
+    ctx_omni->set_speech_done(true);
+    ctx_omni->simplex_round_idx = 0;
+    ctx_omni->wav_turn_base = 0;
+    ctx_omni->round_start_positions.clear();
+    ctx_omni->force_listen_used = 0;
+    ctx_omni->tts_barge_reset = false;
+    ctx_omni->t2w_barge_reset = false;
+
+    if (ctx_omni->ctx_llama) {
+        llama_synchronize(ctx_omni->ctx_llama);
+        // On a hit the snapshot overwrites all live rows. A miss clears data
+        // before the first decode, including the recurrent backend buffers.
+        llama_memory_clear(llama_get_memory(ctx_omni->ctx_llama), /*data=*/ !ctx_omni->duplex_prefix_key);
+    }
+    common_sampler_reset(ctx_omni->ctx_sampler);
+    common_sampler_reset(ctx_omni->ctx_tts_sampler);
+    if (ctx_omni->ctx_audio) {
+        audition_whisper_clear_kv_cache(ctx_omni->ctx_audio);
+    }
+
+    omni_reset_tts_state(ctx_omni);
+    ctx_omni->tts_condition_embeddings.clear();
+    ctx_omni->tts_condition_length = 0;
+    ctx_omni->tts_condition_n_embd = 0;
+    if (ctx_omni->token2wav_initialized && ctx_omni->token2wav_session) {
+        // Reset to the voice preset's prompt cache loaded by omni_init.
+        ctx_omni->token2wav_session->reset();
+        ctx_omni->token2wav_buffer = {4218, 4218, 4218};
+        ctx_omni->token2wav_wav_idx = 0;
+    }
+
+    ctx_omni->n_past = 0;
+    ctx_omni->n_keep = 0;
+    ctx_omni->canvas_pos = {};
+    ctx_omni->begin_decode_metrics();
+    if (!ctx_omni->duplex_prefix_key) {
+        omni_discard_system_state_snapshot(ctx_omni);
+    }
+    sliding_window_reset(ctx_omni);
+    ctx_omni->system_prompt_initialized = false;
+    ctx_omni->system_snapshot_restore_failed = false;
+
+    {
+        std::lock_guard<std::mutex> lock(ctx_omni->text_mtx);
+        ctx_omni->text_queue.clear();
+        ctx_omni->text_done_flag = false;
+        ctx_omni->text_streaming = false;
+    }
+}
+
 void omni_free(struct omni_context * ctx_omni) {
     if (ctx_omni == nullptr) {
         return;
@@ -6896,6 +6976,7 @@ void omni_free(struct omni_context * ctx_omni) {
         }
     }
     
+    omni_discard_system_state_snapshot(ctx_omni);
     vision_free(ctx_omni->ctx_vision.exchange(nullptr));
     audition_free(ctx_omni->ctx_audio);
     
@@ -7019,10 +7100,8 @@ static void process_audio(struct omni_context * ctx_omni, struct omni_embed * em
     LOG_INF("%s: audio token past after eval: %d\n", __func__, ctx_omni->n_past);
 }
 
-void eval_prefix(struct omni_context* ctx_omni, common_params* params){
-    std::string prefix = "<|im_start|>user\n";
-    std::cout << "prefix : " << prefix << std::endl;
-    eval_string(ctx_omni, params, prefix.c_str(), params->n_batch, &ctx_omni->n_past, false);
+static bool eval_prefix(omni_context * ctx_omni, common_params * params) {
+    return eval_string(ctx_omni, params, "<|im_start|>user\n", params->n_batch, &ctx_omni->n_past, false);
 }
 
 void eval_prefix_with_hidden(struct omni_context* ctx_omni, common_params* params, float *& hidden_states){
@@ -13870,6 +13949,49 @@ void omni_start_speech_workers(omni_context * ctx_omni) {
     }
 }
 
+bool OmniDuplexPrefixKey::operator==(const OmniDuplexPrefixKey & other) const {
+    return prefix == other.prefix && suffix == other.suffix &&
+           media_type == other.media_type && vision_loaded == other.vision_loaded &&
+           use_tts == other.use_tts && n_batch == other.n_batch &&
+           n_audio_threads == other.n_audio_threads && ref_audio_path == other.ref_audio_path &&
+           ref_audio_bytes == other.ref_audio_bytes;
+}
+
+static std::optional<OmniDuplexPrefixKey> omni_make_duplex_prefix_key(
+        const omni_context * ctx, const std::string & prefix, const std::string & suffix, const std::string & ref) {
+    // MiniCPM-o 5.5 has a fixed duplex slot header. Model, APM and the TTS
+    // voice preset are bound to the engine. Sampling and listen policy only
+    // affect generation after user input.
+    if (!ctx->retain_duplex_prefix || !ctx->duplex_mode || !ctx->duplex_slot_protocol || ctx->n_past != 0 ||
+        !omni_requires_snapshot_rollover(ctx)) {
+        return std::nullopt;
+    }
+    constexpr size_t max_reference_bytes = 2 * 1024 * 1024;
+    constexpr size_t max_prompt_bytes = 64 * 1024;
+    if (prefix.size() + suffix.size() + ref.size() > max_prompt_bytes) {
+        return std::nullopt;
+    }
+    OmniDuplexPrefixKey key{prefix, suffix, ref, {}, ctx->media_type, omni_vision_loaded(ctx),
+                            ctx->use_tts != 0, ctx->params->n_batch, ref.empty() ? 0 : ctx->params->cpuparams.n_threads};
+    if (!ref.empty()) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(ref, error)) {
+            return std::nullopt;
+        }
+        const auto size = std::filesystem::file_size(ref, error);
+        if (error || size == 0 || size > max_reference_bytes) {
+            return std::nullopt;
+        }
+        std::ifstream file(ref, std::ios::binary);
+        key.ref_audio_bytes.resize(size);
+        if (!file.read(reinterpret_cast<char *>(key.ref_audio_bytes.data()), size) ||
+            file.peek() != std::char_traits<char>::eof()) {
+            return std::nullopt;
+        }
+    }
+    return key;
+}
+
 bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text, const OmniDuplexFrameTag * frame,
                     std::shared_ptr<const vision_image_u8> raw_rgb) {
 
@@ -13955,8 +14077,6 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
     } else if (ctx_omni->use_tts) {
     }
     
-    const int hidden_size = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
-    
     std::string voice_clone_prompt = "";
     std::string assistant_prompt = "";
     
@@ -13991,118 +14111,122 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
     // 然后测试脚本又会调用 stream_prefill(audio_0, "", 0)
     // 如果不检查这个标志，系统 prompt 会被评估两次，导致格式混乱
     if (index == 0 && !ctx_omni->system_prompt_initialized) {
-        print_with_timestamp("stream_prefill: n_past = %d\n voice_clone_prompt = %s\n assistant_prompt = %s\n", ctx_omni->n_past, voice_clone_prompt.c_str(), assistant_prompt.c_str());
-        // tc-todo
-        // llama_kv_cache_clear(ctx_omni->ctx_llama);
-        
-        // 🔧 [对齐 Python 双工模型] 初始化格式
-        // Python 双工模型的 _init_duplex_session：
-        //   1. feed prefix_system_prompt（包含 <|audio_start|>）
-        //   2. feed ref_audio 的 APM embedding
-        //   3. feed suffix_system_prompt（包含 <|audio_end|><|im_end|>）
-        // 
-        // 完整格式：
-        //   <|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>
-        //   [ref_audio APM embedding]
-        //   <|audio_end|><|im_end|>
-        
-        if (ctx_omni->duplex_mode && aud_fname.length() > 0) {
-            // 双工模式：参考音频需要送入 LLM
-            
-            // Step 1: 评估 prefix (voice_clone_prompt，包含 <|audio_start|>)
-            eval_string(ctx_omni, ctx_omni->params, voice_clone_prompt.c_str(), ctx_omni->params->n_batch, &ctx_omni->n_past, false);
-            
-            // Step 2: 获取并 prefill 参考音频的 APM embedding
-            auto * audio_embeds = omni_encode_audio_file_locked(ctx_omni, ctx_omni->params->cpuparams.n_threads, aud_fname);
-            if (audio_embeds != nullptr && audio_embeds->n_pos > 0) {
-                prefill_with_emb(ctx_omni, ctx_omni->params, audio_embeds->embed, audio_embeds->n_pos, 
-                                ctx_omni->params->n_batch, &ctx_omni->n_past);
-                omni_embed_free(audio_embeds);
-            } else {
-            }
-            
-            // Step 3: 评估 suffix (assistant_prompt，包含 <|audio_end|><|im_end|>)
-            eval_string(ctx_omni, ctx_omni->params, assistant_prompt.c_str(), ctx_omni->params->n_batch, &ctx_omni->n_past, false);
+        const bool has_ref_audio_slot =
+            voice_clone_prompt.find("<|audio_start|>") != std::string::npos &&
+            assistant_prompt.find("<|audio_end|>") != std::string::npos;
+        const std::string ref = (has_ref_audio_slot || (ctx_omni->duplex_mode && !aud_fname.empty()))
+            ? (!aud_fname.empty() ? aud_fname : (!ctx_omni->ref_audio_path.empty()
+                ? ctx_omni->ref_audio_path : "tools/omni/assets/default_ref_audio/default_ref_audio.wav"))
+            : std::string();
+        auto key = omni_make_duplex_prefix_key(ctx_omni, voice_clone_prompt, assistant_prompt, ref);
+        const bool matching_prefix = key && ctx_omni->duplex_prefix_key &&
+            !ctx_omni->system_state_snapshot.empty() && *key == *ctx_omni->duplex_prefix_key;
+        const auto & audio_prefix = ctx_omni->duplex_audio_prefix;
+        const bool restored = matching_prefix && omni_load_system_sequence(ctx_omni, /*warm_begin=*/ true) &&
+            (ref.empty() || (audio_prefix && ctx_omni->ctx_audio &&
+                             audition_restore_prefix_state(ctx_omni->ctx_audio, *audio_prefix)));
+        if (restored) {
+            ctx_omni->n_keep = ctx_omni->n_past;
+            LOG_INF("omni: restored duplex prefix (llm_bytes=%zu draft_bytes=%zu apm_bytes=%zu n_past=%d)\n",
+                    ctx_omni->system_state_snapshot.size(), ctx_omni->system_dft_state_snapshot.size(),
+                    audio_prefix ? audio_prefix->kv.size() : 0, ctx_omni->n_past);
         } else {
-            const bool has_ref_audio_slot =
-                voice_clone_prompt.find("<|audio_start|>") != std::string::npos &&
-                assistant_prompt.find("<|audio_end|>") != std::string::npos;
+            if (matching_prefix) {
+                // A short/failed restore may have partially modified either context.
+                LOG_WRN("omni: duplex prefix restore failed, evaluating it again\n");
+                omni_speculative_reset(ctx_omni);
+                ctx_omni->n_past = 0;
+                ctx_omni->canvas_pos = {};
+                audition_whisper_clear_kv_cache(ctx_omni->ctx_audio);
+                audition_reset_streaming_mel_state(ctx_omni->ctx_audio);
+            }
+            if (ctx_omni->duplex_prefix_key) {
+                llama_memory_clear(llama_get_memory(ctx_omni->ctx_llama), /*data=*/ true);
+            }
+            omni_discard_system_state_snapshot(ctx_omni);
 
-            if (!has_ref_audio_slot) {
-                // Python no-TTS chat template has a plain system message, with
-                // no ref-audio embedding in the prompt.
-                eval_string(ctx_omni, ctx_omni->params, voice_clone_prompt.c_str(),
-                            ctx_omni->params->n_batch, &ctx_omni->n_past, false);
-                eval_string(ctx_omni, ctx_omni->params, assistant_prompt.c_str(),
-                            ctx_omni->params->n_batch, &ctx_omni->n_past, false);
-            } else {
-                // 🔧 [与 Python 对齐] 非双工 TTS/voice-clone system prompt:
-                // <|im_start|>system\nprefix\n<|audio_start|>[ref_audio]<|audio_end|>suffix<|im_end|>\n
-                std::string system_ref_audio = !aud_fname.empty()
-                    ? aud_fname
-                    : (!ctx_omni->ref_audio_path.empty()
-                        ? ctx_omni->ref_audio_path
-                        : "tools/omni/assets/default_ref_audio/default_ref_audio.wav");
-                print_with_timestamp("system prompt ref_audio: %s\n", system_ref_audio.c_str());
-
-                eval_string(ctx_omni, ctx_omni->params, voice_clone_prompt.c_str(),
-                            ctx_omni->params->n_batch, &ctx_omni->n_past, false);
-
-                auto * ref_audio_embeds = omni_encode_audio_file_locked(
-                    ctx_omni, ctx_omni->params->cpuparams.n_threads, system_ref_audio);
-                if (ref_audio_embeds != nullptr && ref_audio_embeds->n_pos > 0) {
-                    print_with_timestamp("system prompt ref_audio embedding: n_pos=%d\n", ref_audio_embeds->n_pos);
-                    prefill_with_emb(ctx_omni, ctx_omni->params, ref_audio_embeds->embed, ref_audio_embeds->n_pos,
-                                    ctx_omni->params->n_batch, &ctx_omni->n_past);
-                    omni_embed_free(ref_audio_embeds);
-                } else {
-                    print_with_timestamp("WARNING: failed to load system prompt ref_audio: %s\n", system_ref_audio.c_str());
+            const auto eval = [&](const std::string & prompt) {
+                return eval_string(ctx_omni, ctx_omni->params, prompt.c_str(),
+                                   ctx_omni->params->n_batch, &ctx_omni->n_past, false);
+            };
+            if (!eval(voice_clone_prompt)) {
+                return false;
+            }
+            if (!ref.empty()) {
+                // Use the very bytes used to form the key, even if the file is replaced mid-call.
+                audition_audio_u8 audio{};
+                if (key) {
+                    audio.buf.swap(key->ref_audio_bytes);
                 }
-
-                eval_string(ctx_omni, ctx_omni->params, assistant_prompt.c_str(),
-                            ctx_omni->params->n_batch, &ctx_omni->n_past, false);
+                auto embeds = std::unique_ptr<omni_embed, decltype(&omni_embed_free)>(
+                    omni_encode_audio_file_locked(ctx_omni, ctx_omni->params->cpuparams.n_threads, ref,
+                                                  key ? &audio : nullptr), omni_embed_free);
+                if (key) {
+                    audio.buf.swap(key->ref_audio_bytes);
+                }
+                if (embeds && embeds->n_pos > 0) {
+                    if (!prefill_with_emb(ctx_omni, ctx_omni->params, embeds->embed, embeds->n_pos,
+                                         ctx_omni->params->n_batch, &ctx_omni->n_past)) {
+                        return false;
+                    }
+                } else {
+                    // Preserve the text-only fallback and retry the reference on the next call.
+                    key.reset();
+                    LOG_WRN("omni: system prompt reference audio unavailable\n");
+                }
+            }
+            if (!eval(assistant_prompt)) {
+                return false;
+            }
+            ctx_omni->n_keep = ctx_omni->n_past;
+            if (ctx_omni->duplex_mode && !ctx_omni->duplex_slot_protocol &&
+                !eval_prefix(ctx_omni, ctx_omni->params)) {
+                return false;
+            }
+            if (ctx_omni->system_snapshot_restore_failed.load() || ctx_omni->session_stop_event.load()) {
+                return false;
+            }
+            omni_save_system_state_snapshot(ctx_omni);
+            constexpr size_t max_snapshot_bytes = 128 * 1024 * 1024;
+            const size_t llm_bytes = ctx_omni->system_state_snapshot.size();
+            const size_t draft_bytes = ctx_omni->system_dft_state_snapshot.size();
+            const size_t state_bytes = llm_bytes + draft_bytes +
+                ctx_omni->system_snapshot_spec_tokens.size() * sizeof(llama_token);
+            if (key && ctx_omni->n_past > 0 && llm_bytes > 0 && state_bytes <= max_snapshot_bytes &&
+                (!ctx_omni->ctx_spec || (!ctx_omni->spec_suspended && (!ctx_omni->ctx_dft || draft_bytes > 0)))) {
+                std::shared_ptr<audition_prefix_state> audio;
+                if (!ref.empty()) {
+                    audio = std::make_shared<audition_prefix_state>();
+                    if (!audition_capture_prefix_state(ctx_omni->ctx_audio, *audio, max_snapshot_bytes - state_bytes)) {
+                        key.reset();
+                    }
+                }
+                if (key) {
+                    LOG_INF("omni: cached duplex prefix (state_bytes=%zu llm_bytes=%zu draft_bytes=%zu "
+                            "apm_bytes=%zu ref_bytes=%zu n_past=%d)\n",
+                            state_bytes + (audio ? audio->kv.size() : 0), llm_bytes, draft_bytes,
+                            audio ? audio->kv.size() : 0, key->ref_audio_bytes.size(), ctx_omni->n_past);
+                    ctx_omni->duplex_audio_prefix = std::move(audio);
+                    ctx_omni->duplex_prefix_key = std::move(key);
+                }
             }
         }
-        
-        if (ctx_omni->system_snapshot_restore_failed.load() || ctx_omni->session_stop_event.load()) {
+
+        if (ctx_omni->session_stop_event.load()) {
             return false;
         }
-        // 标记系统 prompt 已初始化
-        ctx_omni->publish_kv_length();
         ctx_omni->system_prompt_initialized = true;
-
-        //把这步完成再开llm线程以防冲突
-        ctx_omni->n_keep = ctx_omni->n_past;
-        print_with_timestamp("🔒 n_keep 设置为 %d (system prompt tokens)，这部分永远不会被滑动窗口删除\n", ctx_omni->n_keep);
-        // 双工模式：旧 o4.5 协议下 assistant_prompt 不含 <|im_start|>user\n，需要 eval_prefix 补充；
-        // MiniCPM-o 5.5 duplex_slot_protocol 下 system prompt 后直接进入 <unit>，不注入 <|im_start|>user\n。
-        // 非双工模式：assistant_prompt 末尾已含 <|im_start|>user\n，无需重复添加
-        if (ctx_omni->duplex_mode && !ctx_omni->duplex_slot_protocol) {
-            eval_prefix(ctx_omni, ctx_omni->params);
-        }
-        
-        // 🔧 [说明] index=0 时，aud_fname 通常是 ref_audio（用于 voice cloning）
-        // ref_audio 已经在上面的 system prompt 初始化中被正确 prefill 了
-        // 这里不需要再处理 aud_fname，因为：
-        // 1. 如果 aud_fname 是 ref_audio，它已经作为 system prompt 的一部分被处理了
-        // 2. 如果 aud_fname 是用户音频，用户音频应该从 index >= 1 开始传入
-        // 所以 index=0 阶段只负责 system prompt 初始化，不处理额外的音频输入
-        print_with_timestamp("stream_prefill(index=0): system prompt 初始化完成，ref_audio 已在其中 prefill\n");
-        
-        // 🔧 [#39 滑动窗口] 注册 system prompt 保护长度
+        ctx_omni->publish_kv_length();
         sliding_window_register_system_prompt(ctx_omni);
 
 #ifdef __ANDROID__
-        if (ctx_omni->duplex_mode) {
+        if (ctx_omni->duplex_mode && !restored) {
             ctx_omni->duplex_perf.record(0, [&](OmniDuplexPerf::Turn & total) {
                 total.prefill_tok += ctx_omni->n_past;
                 total.prefill_ms += (ggml_time_us() - prefill_start_us) / 1000.0;
             });
         }
 #endif
-        // Capture system prompt state snapshot for safe reset/rollover on hybrid GDN / M-RoPE models
-        omni_save_system_state_snapshot(ctx_omni);
-        ctx_omni->system_snapshot_restore_failed = false;
 
         print_with_timestamp("n_past = %d\n", ctx_omni->n_past);
         

@@ -1824,6 +1824,79 @@ void audition_reset_streaming_mel_state(struct audition_ctx * ctx) {
     LOG_INF("%s: streaming mel state reset\n", __func__);
 }
 
+static bool audition_prefix_transfer_ok(ggml_backend_t backend) {
+    const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    const auto checked = reinterpret_cast<ggml_backend_synchronize_checked_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_synchronize_checked"));
+    return !checked || checked(backend);
+}
+
+bool audition_capture_prefix_state(const audition_ctx * ctx, audition_prefix_state & state, size_t max_bytes) {
+    const auto & cache = ctx->whisper_kv_cache;
+    const size_t width = ctx->model.hparams.n_embd;
+    const size_t row_bytes = cache.n_used * sizeof(ggml_fp16_t);
+    const size_t layer_bytes = row_bytes * width;
+    const size_t bytes = 2 * layer_bytes * cache.n_layer;
+    if (bytes > max_bytes) {
+        return false;
+    }
+
+    audition_prefix_state captured;
+    captured.kv.resize(bytes);
+    captured.n_used = cache.n_used;
+    captured.iter = cache.iter;
+    captured.mel_samples = ctx->streaming_mel_accum_samples;
+    captured.mel_max = ctx->streaming_mel_running_max;
+    captured.fixed_mel_floor = ctx->streaming_mel_fixed_floor_under_5s;
+    if (bytes != 0) {
+        const size_t v_stride = cache.size * sizeof(ggml_fp16_t);
+        for (int il = 0; il < cache.n_layer; ++il) {
+            auto * dst = captured.kv.data() + 2 * il * layer_bytes;
+            ggml_backend_tensor_get(cache.k_l[il], dst, 0, layer_bytes);
+            ggml_backend_tensor_get_2d(cache.v_l[il], dst + layer_bytes, 0, row_bytes, width, v_stride, row_bytes);
+        }
+        if (!audition_prefix_transfer_ok(ctx->backend)) {
+            return false;
+        }
+    }
+    state = std::move(captured);
+    return true;
+}
+
+bool audition_restore_prefix_state(audition_ctx * ctx, const audition_prefix_state & state) {
+    auto & cache = ctx->whisper_kv_cache;
+    if (state.n_used < 0 || state.n_used > cache.size ||
+        state.fixed_mel_floor != ctx->streaming_mel_fixed_floor_under_5s) {
+        return false;
+    }
+    const size_t width = ctx->model.hparams.n_embd;
+    const size_t row_bytes = state.n_used * sizeof(ggml_fp16_t);
+    const size_t layer_bytes = row_bytes * width;
+    const size_t bytes = 2 * layer_bytes * cache.n_layer;
+    if (state.kv.size() != bytes || (bytes != 0 && !cache.buffer)) {
+        return false;
+    }
+
+    if (bytes != 0) {
+        const size_t v_stride = cache.size * sizeof(ggml_fp16_t);
+        for (int il = 0; il < cache.n_layer; ++il) {
+            const auto * src = state.kv.data() + 2 * il * layer_bytes;
+            ggml_backend_tensor_set(cache.k_l[il], src, 0, layer_bytes);
+            ggml_backend_tensor_set_2d(cache.v_l[il], src + layer_bytes, 0, row_bytes, width, v_stride, row_bytes);
+        }
+        if (!audition_prefix_transfer_ok(ctx->backend)) {
+            audition_whisper_clear_kv_cache(ctx);
+            audition_reset_streaming_mel_state(ctx);
+            return false;
+        }
+    }
+    cache.n_used = state.n_used;
+    cache.iter = state.iter;
+    ctx->streaming_mel_accum_samples = state.mel_samples;
+    ctx->streaming_mel_running_max = state.mel_max;
+    return true;
+}
+
 // from mtmd-audio.cpp  TODO: move to correct place
 
 // align x to upper multiple of n

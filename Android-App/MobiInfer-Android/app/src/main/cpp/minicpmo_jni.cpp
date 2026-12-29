@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -502,75 +503,13 @@ static void resetSessionForReuse(MiniCpmOHandle * h) {
         std::lock_guard<std::mutex> plock(h->peek_mtx);
         h->peek_ctx = nullptr;
     }
-    if (h->ctx->duplex_session != nullptr) {
-        stop_speek(h->ctx);
-        omni_duplex_session_end(h->ctx);
-    }
     h->duplex_in_flight.store(0, std::memory_order_release);
-    omni_prepare_for_reuse(h->ctx);
+    omni_reset_session_for_reuse(h->ctx);
     h->ctx->duplex_perf.reset();
     bindAudioCallback(h);
 
-    h->ctx->session_stop_event.store(false);
     if (h->stop_requested.load(std::memory_order_acquire)) {
         h->ctx->session_stop_event.store(true);
-    }
-    h->ctx->break_event.store(false);
-    h->ctx->current_turn_ended = false;
-    h->ctx->llm_generation_done = false;
-    h->ctx->set_speech_done(true);
-    h->ctx->simplex_round_idx = 0;
-    h->ctx->wav_turn_base = 0;
-    h->ctx->round_start_positions.clear();
-    h->ctx->force_listen_used = 0;
-
-    if (h->ctx->ctx_llama) {
-        llama_memory_t mem = llama_get_memory(h->ctx->ctx_llama);
-        if (mem) {
-            llama_memory_clear(mem, /*data=*/true);
-        }
-    }
-    if (h->ctx->ctx_tts_llama) {
-        llama_memory_t tmem = llama_get_memory(h->ctx->ctx_tts_llama);
-        if (tmem) {
-            llama_memory_clear(tmem, /*data=*/true);
-        }
-    }
-    if (h->ctx->ctx_audio) {
-        audition_whisper_clear_kv_cache(h->ctx->ctx_audio);
-        audition_reset_streaming_mel_state(h->ctx->ctx_audio);
-    }
-
-    h->ctx->clear_tts_history();
-    h->ctx->tts_token_buffer.clear();
-    h->ctx->tts_n_past_accumulated = 0;
-    h->ctx->tts_condition_saved = false;
-    h->ctx->tts_condition_embeddings.clear();
-    h->ctx->tts_condition_length = 0;
-    h->ctx->tts_condition_n_embd = 0;
-    if (h->ctx->token2wav_initialized && h->ctx->token2wav_session) {
-        h->ctx->token2wav_session->reset();
-        h->ctx->token2wav_buffer = {4218, 4218, 4218};
-        h->ctx->token2wav_wav_idx = 0;
-    }
-
-    h->ctx->n_past = 0;
-    h->ctx->n_keep = 0;
-    h->ctx->canvas_pos = {0, 0};
-    h->ctx->system_state_snapshot.clear();
-    h->ctx->system_snapshot_n_past = 0;
-    h->ctx->system_snapshot_canvas_pos = {0, 0};
-    sliding_window_reset(h->ctx);
-    h->ctx->system_prompt_initialized = false;
-
-    {
-        std::lock_guard<std::mutex> tlock(h->ctx->text_mtx);
-        h->ctx->text_queue.clear();
-        h->ctx->text_done_flag = false;
-        h->ctx->text_streaming = false;
-        h->ctx->live_duplex_spoken_text.clear();
-        h->ctx->live_duplex_is_speaking = false;
-        h->ctx->live_duplex_reset_on_next_speak = false;
     }
 
     h->unit_counter.store(0, std::memory_order_relaxed);
@@ -1417,10 +1356,11 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
                 return JNI_FALSE;
             }
 
+            const auto begin_time = std::chrono::steady_clock::now();
             const std::string sys_prompt = jni_guard::jstring_to_std_string(env, systemPrompt);
             const std::string ref_audio  = jni_guard::jstring_to_std_string(env, refAudioPath);
 
-            if (h->ctx->duplex_session != nullptr || h->ctx->system_prompt_initialized) {
+            if (h->ctx->duplex_session != nullptr || h->ctx->system_prompt_initialized || h->ctx->n_past != 0) {
                 resetSessionForReuse(h);
             }
             if (h->stop_requested.load(std::memory_order_acquire)) {
@@ -1479,6 +1419,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
             h->deliver_audio_cb.store(true, std::memory_order_release);
 
             ensureDirectoryExists(h->work_dir);
+            h->ctx->retain_duplex_prefix = true;
             const bool ok = omni_duplex_session_begin(h->ctx, ref_audio, h->work_dir);
             if (!ok) {
                 h->deliver_audio_cb.store(false, std::memory_order_release);
@@ -1486,11 +1427,13 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
                 std::lock_guard<std::mutex> plock(h->peek_mtx);
                 h->peek_ctx = h->ctx;
             }
-            LOG_I("nativeDuplexBegin: ok=%d n_past=%d n_ctx=%d high_water=%d low_water=%d force_listen=%d ls_thresh=%.2f",
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - begin_time).count();
+            LOG_I("nativeDuplexBegin: ok=%d n_past=%d n_ctx=%d high_water=%d low_water=%d force_listen=%d ls_thresh=%.2f elapsed_ms=%.1f",
                   ok ? 1 : 0, h->ctx->n_past, eff_n_ctx,
                   h->ctx->sliding_window_config.high_water_tokens,
                   h->ctx->sliding_window_config.low_water_tokens,
-                  h->ctx->force_listen_count, h->ctx->ls_speak_threshold);
+                  h->ctx->force_listen_count, h->ctx->ls_speak_threshold, elapsed_ms);
             return ok ? JNI_TRUE : JNI_FALSE;
         },
         JNI_FALSE,

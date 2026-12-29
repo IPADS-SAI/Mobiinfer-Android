@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <thread>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -30,6 +31,7 @@ struct vision_ctx;
 struct vision_image_u8;
 struct audition_ctx;
 struct audition_audio_f32;
+struct audition_prefix_state;
 struct common_speculative;
 
 // Forward declaration for C++ Token2Wav
@@ -369,6 +371,20 @@ private:
     bool escaped = false;
 };
 
+struct OmniDuplexPrefixKey {
+    std::string prefix;
+    std::string suffix;
+    std::string ref_audio_path;
+    std::vector<uint8_t> ref_audio_bytes;
+    int media_type;
+    bool vision_loaded;
+    bool use_tts;
+    int n_batch;
+    int n_audio_threads;
+
+    bool operator==(const OmniDuplexPrefixKey & other) const;
+};
+
 struct omni_context {
 #ifdef __ANDROID__
     OmniDuplexPerf duplex_perf;
@@ -426,6 +442,10 @@ struct omni_context {
     OmniCanvasPosState system_snapshot_canvas_pos;
     std::vector<uint8_t> system_dft_state_snapshot;
     std::vector<llama_token> system_snapshot_spec_tokens;
+    // A key marks the existing rollover snapshot as reusable across calls on this engine.
+    bool retain_duplex_prefix = false;
+    std::optional<OmniDuplexPrefixKey> duplex_prefix_key;
+    std::shared_ptr<const audition_prefix_state> duplex_audio_prefix;
 
     // Dynamic LLM hidden size (replaces hardcoded 4096)
     int llm_n_embd = 0;
@@ -893,6 +913,9 @@ void omni_request_stop(struct omni_context * ctx_omni);
 // Stop/join inference threads and clear queues so the same context can serve a
 // new session, without tearing down the loaded model (unlike omni_free).
 void omni_prepare_for_reuse(struct omni_context * ctx_omni);
+
+// Stop workers and reset call state, retaining any validated duplex prefix.
+void omni_reset_session_for_reuse(struct omni_context * ctx_omni);
 
 // Android full-duplex call metrics. A null context returns an empty JSON object.
 std::string omni_get_session_perf_stats(struct omni_context * ctx_omni);

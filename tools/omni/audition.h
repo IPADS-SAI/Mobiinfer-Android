@@ -189,3 +189,17 @@ void audition_whisper_clear_kv_cache(struct audition_ctx * ctx);
 // dynamic (running_max - 8.0) once >= 5s has accumulated. Defaults to false.
 void audition_set_streaming_mel_floor(struct audition_ctx * ctx, bool enable_fixed_floor_under_5s);
 void audition_reset_streaming_mel_state(struct audition_ctx * ctx);
+
+// Live Whisper rows and mel normalization history immediately after a voice
+// reference. Snapshots belong to the encoder that created them.
+struct audition_prefix_state {
+    std::vector<uint8_t> kv;
+    int n_used = 0;
+    int iter = 0;
+    size_t mel_samples = 0;
+    double mel_max = 0;
+    bool fixed_mel_floor = false;
+};
+
+bool audition_capture_prefix_state(const audition_ctx * ctx, audition_prefix_state & state, size_t max_bytes);
+bool audition_restore_prefix_state(audition_ctx * ctx, const audition_prefix_state & state);

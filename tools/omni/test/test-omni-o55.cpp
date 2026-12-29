@@ -33,6 +33,16 @@
 #include <future>
 #include <vector>
 
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define OMNI_TEST_ASAN
+#  endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(OMNI_TEST_ASAN)
+#  include <sanitizer/asan_interface.h>
+#  define OMNI_TEST_ASAN_ENABLED
+#endif
+
 #define CHECK(expr)                                                             \
     do {                                                                        \
         if (!(expr)) {                                                          \
@@ -1606,6 +1616,346 @@ static int test_duplex_htp_kv_config() {
     return 0;
 }
 
+static llama_model_ptr make_duplex_hybrid_model() {
+    gguf_context_ptr gguf(gguf_init_empty());
+    gguf_set_val_str(gguf.get(), "general.architecture", "qwen35moe");
+    const std::pair<const char *, uint32_t> dimensions[] = {
+        {"vocab_size", 9}, {"context_length", 4096}, {"embedding_length", 32},
+        {"block_count", 4}, {"full_attention_interval", 4}, {"feed_forward_length", 64},
+        {"attention.head_count", 2}, {"attention.head_count_kv", 1},
+        {"attention.key_length", 16}, {"attention.value_length", 16},
+        {"rope.dimension_count", 16}, {"expert_feed_forward_length", 32},
+        {"expert_shared_feed_forward_length", 32}, {"expert_count", 2}, {"expert_used_count", 1},
+        {"ssm.conv_kernel", 4}, {"ssm.state_size", 16}, {"ssm.time_step_rank", 2},
+        {"ssm.inner_size", 32}, {"ssm.group_count", 1},
+    };
+    for (const auto & entry : dimensions) {
+        const std::string key = std::string("qwen35moe.") + entry.first;
+        gguf_set_val_u32(gguf.get(), key.c_str(), entry.second);
+    }
+    gguf_set_val_f32(gguf.get(), "qwen35moe.attention.layer_norm_rms_epsilon", 1e-5f);
+    const uint32_t sections[] = {4, 2, 2, 0};
+    gguf_set_arr_data(gguf.get(), "qwen35moe.rope.dimension_sections", GGUF_TYPE_UINT32, sections, 4);
+    gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "llama");
+    const char * tokens[] = {"<unk>", "<s>", "</s>", "▁", "a", "b", "c", "<|im_start|>", "<|im_end|>"};
+    const float scores[] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const int32_t types[] = {2, 3, 3, 1, 1, 1, 1, 3, 3};
+    gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tokens, 9);
+    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores, 9);
+    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types, 9);
+    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.eos_token_id", 2);
+    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.unknown_token_id", 0);
+
+    ggml_backend_dev_t devices[] = {nullptr};
+    auto params = llama_model_default_params();
+    params.devices = devices;
+    params.n_gpu_layers = 0;
+    uint32_t rng = 12345;
+    return llama_model_ptr(llama_model_init_from_user(gguf.get(),
+        [](ggml_tensor * tensor, void * data) {
+            auto & rng = *static_cast<uint32_t *>(data);
+            std::vector<float> weights(ggml_nelements(tensor));
+            for (auto & weight : weights) {
+                rng = 1664525u * rng + 1013904223u;
+                weight = (int(rng >> 24) - 128) * 0.001f;
+            }
+            ggml_backend_tensor_set(tensor, weights.data(), 0, ggml_nbytes(tensor));
+        }, &rng, params));
+}
+
+static bool write_duplex_audio_fixture(const std::string & path) {
+    const ggml_context_ptr tensors(ggml_init({256 * 1024, nullptr, false}));
+    const gguf_context_ptr gguf(gguf_init_empty());
+    if (!tensors || !gguf) {
+        return false;
+    }
+    gguf_set_val_u32(gguf.get(), "d_model", 8);
+    gguf_set_val_u32(gguf.get(), "encoder_attention_heads", 1);
+    gguf_set_val_u32(gguf.get(), "encoder_layers", 1);
+    gguf_set_val_u32(gguf.get(), "max_source_positions", 64);
+    gguf_set_val_u32(gguf.get(), "n_fft", 201);
+    const std::vector<float> filters(80 * 201, 0.01f);
+    gguf_set_arr_data(gguf.get(), "filters", GGUF_TYPE_FLOAT32, filters.data(), filters.size());
+    const auto add = [&](const std::string & name, int width, int rows = 1, int channels = 1) {
+        // The CPU convolution expects the exported FP16 kernels.
+        const auto type = channels > 1 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        auto * tensor = ggml_new_tensor_3d(tensors.get(), type, width, rows, channels);
+        ggml_set_name(tensor, name.c_str());
+        for (int i = 0; i < ggml_nelements(tensor); ++i) {
+            const float value = (i % 19 - 9) * 0.01f;
+            if (type == GGML_TYPE_F16) {
+                static_cast<ggml_fp16_t *>(tensor->data)[i] = ggml_fp32_to_fp16(value);
+            } else {
+                static_cast<float *>(tensor->data)[i] = value;
+            }
+        }
+        gguf_add_tensor(gguf.get(), tensor);
+    };
+    add("encoder.positional_embedding", 8, 64);
+    add("encoder.conv1.weight", 3, 80, 8);
+    add("encoder.conv1.bias", 1, 8);
+    add("encoder.conv2.weight", 3, 8, 8);
+    add("encoder.conv2.bias", 1, 8);
+    add("encoder.ln_post.weight", 8);
+    add("encoder.ln_post.bias", 8);
+    const std::string layer = "encoder.blocks.0.";
+    for (const char * name : {"attn.query", "attn.key", "attn.value", "attn.out"}) {
+        add(layer + name + ".weight", 8, 8);
+    }
+    for (const char * name : {"attn_ln.weight", "attn_ln.bias", "mlp_ln.weight", "mlp_ln.bias",
+                             "attn.query.bias", "attn.value.bias", "attn.out.bias", "mlp.2.bias"}) {
+        add(layer + name, 8);
+    }
+    add(layer + "mlp.0.weight", 8, 32);
+    add(layer + "mlp.0.bias", 32);
+    add(layer + "mlp.2.weight", 32, 8);
+    add("audio_projector.linear1.weight", 8, 16);
+    add("audio_projector.linear1.bias", 16);
+    add("audio_projector.linear2.weight", 16, 32);
+    add("audio_projector.linear2.bias", 32);
+    return gguf_write_to_file(gguf.get(), path.c_str(), false);
+}
+
+static bool write_duplex_voice_reference(const std::string & path, int period) {
+    constexpr int samples = 1600;
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    const auto le = [&](uint32_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) {
+            file.put(static_cast<char>((value >> (8 * i)) & 0xff));
+        }
+    };
+    file.write("RIFF", 4);
+    le(36 + 2 * samples, 4);
+    file.write("WAVEfmt ", 8);
+    le(16, 4);
+    le(1, 2); // PCM
+    le(1, 2); // mono
+    le(16000, 4);
+    le(32000, 4);
+    le(2, 2);
+    le(16, 2);
+    file.write("data", 4);
+    le(2 * samples, 4);
+    for (int i = 0; i < samples; ++i) {
+        le((i % period) * 64, 2);
+    }
+    return file.good();
+}
+
+static int test_duplex_warm_prefix() {
+    namespace fs = std::filesystem;
+    auto model = make_duplex_hybrid_model();
+    auto tts_model = make_kv_test_model(0.03f);
+    CHECK(model && llama_model_is_hybrid(model.get()) && tts_model);
+    auto params = llama_context_default_params();
+    params.n_ctx = 4096;
+    params.n_batch = params.n_ubatch = 32;
+    params.n_threads = params.n_threads_batch = 1;
+    params.no_perf = false;
+    llama_context_ptr llm(llama_init_from_model(model.get(), params));
+    params.n_ctx = 256;
+    llama_context_ptr tts(llama_init_from_model(tts_model.get(), omni_tts_context_params(params)));
+    CHECK(llm && tts);
+    common_params config;
+    config.n_ctx = 4096;
+    config.n_batch = 32;
+    config.cpuparams.n_threads = 1;
+    auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+    ctx->owns_model = false;
+    ctx->params = &config;
+    ctx->ctx_llama = llm.get();
+    ctx->model = model.get();
+    ctx->ctx_tts_llama = tts.get();
+    ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->async = true;
+    ctx->retain_duplex_prefix = true;
+    ctx->media_type = 1;
+    ctx->audio_voice_clone_prompt = "<|im_start|>abc abc abc";
+    ctx->audio_assistant_prompt = "<|im_end|>cab cab";
+
+    const auto prefill_count = [&] {
+        llama_synchronize(llm.get());
+        const auto perf = llama_perf_context(llm.get());
+        return perf.n_p_eval + perf.n_eval;
+    };
+    const auto state = [&] {
+        std::vector<uint8_t> bytes(llama_state_seq_get_size(llm.get(), 0));
+        if (llama_state_seq_get_data(llm.get(), bytes.data(), bytes.size(), 0) != bytes.size()) {
+            bytes.clear();
+        }
+        return bytes;
+    };
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto continue_turn = [&](llama_token input, std::vector<float> & logits,
+                                   std::vector<llama_token> & tokens) {
+        llama_sampler_ptr greedy(llama_sampler_init_greedy());
+        for (int i = 0; i < 4; ++i) {
+            auto batch = llama_batch_get_one(&input, 1);
+            const auto pos = ctx->canvas_pos.pos + i;
+            const auto text_pos = ctx->canvas_pos.text_pos + i;
+            llama_pos positions[] = {pos, pos, pos, text_pos};
+            batch.pos = positions;
+            CHECK(llama_decode(llm.get(), batch) == 0);
+            const float * row = llama_get_logits_ith(llm.get(), -1);
+            CHECK(row && std::all_of(row, row + n_vocab, [](float x) { return std::isfinite(x); }));
+            logits.insert(logits.end(), row, row + n_vocab);
+            input = llama_sampler_sample(greedy.get(), llm.get(), -1);
+            tokens.push_back(input);
+        }
+        return 0;
+    };
+
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(ctx->duplex_prefix_key && ctx->n_past > 0);
+    const auto prefix = ctx->system_state_snapshot;
+    const int n_past = ctx->n_past;
+    const auto canvas = ctx->canvas_pos;
+    CHECK(!prefix.empty() && prefix == state() && prefill_count() > 0);
+    std::printf("duplex hybrid fixture snapshot: %zu bytes, %d tokens\n", prefix.size(), n_past);
+    std::vector<float> cold_logits;
+    std::vector<llama_token> cold_tokens;
+    CHECK(continue_turn(4, cold_logits, cold_tokens) == 0);
+    const auto cold_turn = state();
+    CHECK(cold_turn != prefix);
+    llama_token tts_token = 3;
+    CHECK(llama_decode(tts.get(), llama_batch_get_one(&tts_token, 1)) == 0);
+    llama_synchronize(tts.get());
+    ctx->tts_n_past_accumulated = 1;
+    ctx->tts_condition_saved = true;
+    ctx->tts_condition_embeddings = {1.0f};
+    ctx->tts_barge_reset = true;
+    ctx->t2w_barge_reset = true;
+    ctx->force_listen_used = 3;
+    ctx->slide_last_was_listen = false;
+    ctx->text_queue.push_back("old call");
+    ctx->live_duplex_spoken_text = "old speech";
+
+    omni_reset_session_for_reuse(ctx.get());
+    CHECK(!ctx->duplex_session && !ctx->system_prompt_initialized && ctx->duplex_prefix_key);
+    CHECK(ctx->n_past == 0 && ctx->n_keep == 0 && ctx->force_listen_used == 0);
+    CHECK(ctx->slide_last_was_listen && !ctx->tts_barge_reset && !ctx->t2w_barge_reset);
+    CHECK(ctx->text_queue.empty() && ctx->live_duplex_spoken_text.empty());
+    CHECK(ctx->tts_n_past_accumulated == 0 && !ctx->tts_condition_saved && ctx->tts_condition_embeddings.empty());
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(tts.get()), 0) == -1);
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(llm.get()), 0) == -1);
+
+    const int before_warm = prefill_count();
+    const auto * snapshot_storage = ctx->system_state_snapshot.data();
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(prefill_count() == before_warm && ctx->system_state_snapshot.data() == snapshot_storage);
+    CHECK(ctx->n_past == n_past && ctx->n_keep == n_past && ctx->system_preserve_length == n_past);
+    CHECK(ctx->canvas_pos.pos == canvas.pos && ctx->canvas_pos.text_pos == canvas.text_pos);
+    CHECK(prefix == state());
+    CHECK(!omni_duplex_session_begin(ctx.get(), "", ""));
+    std::vector<float> warm_logits;
+    std::vector<llama_token> warm_tokens;
+    CHECK(continue_turn(4, warm_logits, warm_tokens) == 0);
+    CHECK(warm_logits.size() == cold_logits.size());
+    CHECK(std::memcmp(warm_logits.data(), cold_logits.data(), warm_logits.size() * sizeof(float)) == 0);
+    CHECK(warm_tokens == cold_tokens && state() == cold_turn);
+
+    // A failed read must discard the partial restore and run a clean cold prefill.
+    omni_reset_session_for_reuse(ctx.get());
+    ctx->system_state_snapshot.pop_back();
+    const int before_failed_restore = prefill_count();
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(prefill_count() > before_failed_restore && state() == prefix);
+
+    omni_reset_session_for_reuse(ctx.get());
+    ctx->audio_voice_clone_prompt += " ac";
+    const int before_text_change = prefill_count();
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(prefill_count() > before_text_change && ctx->duplex_prefix_key);
+    CHECK(ctx->duplex_prefix_key->prefix == ctx->audio_voice_clone_prompt && state() != prefix);
+
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = fs::temp_directory_path() / ("test-warm-prefix-" + std::to_string(stamp));
+    CHECK(fs::create_directory(dir));
+    struct cleanup_directory {
+        fs::path path;
+        ~cleanup_directory() {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    } cleanup{dir};
+    const auto vision_path = (dir / "vision.gguf").string();
+    CHECK(write_vision_fixture(vision_path));
+    omni_reset_session_for_reuse(ctx.get());
+    ctx->ctx_vision = vision_init(vision_path.c_str(), {false, GGML_LOG_LEVEL_INFO});
+    CHECK(ctx->ctx_vision.load());
+    const int before_vision_change = prefill_count();
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(prefill_count() > before_vision_change && ctx->duplex_prefix_key && ctx->duplex_prefix_key->vision_loaded);
+
+    omni_reset_session_for_reuse(ctx.get());
+    const auto audio_path = (dir / "audio.gguf").string();
+    CHECK(write_duplex_audio_fixture(audio_path));
+    ctx->ctx_audio = audition_init(audio_path.c_str(), {false, GGML_LOG_LEVEL_ERROR});
+    CHECK(ctx->ctx_audio);
+    audition_set_streaming_mel_floor(ctx->ctx_audio, true);
+
+    // An unavailable voice reference must miss and must be retried on the next call.
+    const auto ref_path = (dir / "voice.wav").string();
+    for (int i = 0; i < 2; ++i) {
+        const int before_voice_change = prefill_count();
+        CHECK(omni_duplex_session_begin(ctx.get(), ref_path, ""));
+        CHECK(prefill_count() > before_voice_change && !ctx->duplex_prefix_key);
+        omni_reset_session_for_reuse(ctx.get());
+    }
+    CHECK(write_duplex_voice_reference(ref_path, 11));
+    CHECK(omni_duplex_session_begin(ctx.get(), ref_path, ""));
+    CHECK(ctx->duplex_prefix_key && ctx->duplex_audio_prefix);
+    const auto voice_llm = state();
+    const auto voice_audio = *ctx->duplex_audio_prefix;
+    const auto ref_bytes = ctx->duplex_prefix_key->ref_audio_bytes;
+    CHECK(!voice_audio.kv.empty() && voice_audio.n_used > 0 && voice_audio.mel_samples == 1600);
+    std::printf("duplex voice fixture snapshot: llm=%zu apm=%zu ref=%zu bytes\n",
+                voice_llm.size(), voice_audio.kv.size(), ref_bytes.size());
+
+    // Advance the APM with user audio, then compare the cold and restored
+    // reference baselines and the next frame's actual embeddings.
+    const auto encode_voice = [&] {
+        return std::unique_ptr<omni_embed, decltype(&omni_embed_free)>(
+            omni_audio_embed_make_with_filename(ctx->ctx_audio, 1, ref_path), omni_embed_free);
+    };
+    const auto cold_audio = encode_voice();
+    CHECK(cold_audio && cold_audio->n_pos > 0);
+    omni_reset_session_for_reuse(ctx.get());
+    const int before_voice_restore = prefill_count();
+    CHECK(omni_duplex_session_begin(ctx.get(), ref_path, ""));
+    CHECK(prefill_count() == before_voice_restore && state() == voice_llm);
+    audition_prefix_state live_audio;
+    CHECK(audition_capture_prefix_state(ctx->ctx_audio, live_audio, voice_audio.kv.size()));
+    CHECK(live_audio.kv == voice_audio.kv && live_audio.n_used == voice_audio.n_used &&
+          live_audio.iter == voice_audio.iter && live_audio.mel_samples == voice_audio.mel_samples &&
+          live_audio.mel_max == voice_audio.mel_max);
+    const auto warm_audio = encode_voice();
+    CHECK(warm_audio && warm_audio->n_pos == cold_audio->n_pos);
+    CHECK(std::memcmp(warm_audio->embed, cold_audio->embed, warm_audio->n_pos * 32 * sizeof(float)) == 0);
+
+    omni_reset_session_for_reuse(ctx.get());
+    CHECK(write_duplex_voice_reference(ref_path, 17));
+    const int before_ref_replacement = prefill_count();
+    CHECK(omni_duplex_session_begin(ctx.get(), ref_path, ""));
+    CHECK(prefill_count() > before_ref_replacement && ctx->duplex_prefix_key);
+    CHECK(ctx->duplex_prefix_key->ref_audio_bytes.size() == ref_bytes.size());
+    CHECK(ctx->duplex_prefix_key->ref_audio_bytes != ref_bytes);
+    CHECK(ctx->duplex_audio_prefix && !ctx->duplex_audio_prefix->kv.empty());
+#ifdef OMNI_TEST_ASAN_ENABLED
+    const auto llm_storage = reinterpret_cast<uintptr_t>(ctx->system_state_snapshot.data());
+    const auto apm_storage = reinterpret_cast<uintptr_t>(ctx->duplex_audio_prefix->kv.data());
+    const auto ref_storage = reinterpret_cast<uintptr_t>(ctx->duplex_prefix_key->ref_audio_bytes.data());
+#endif
+    ctx.reset();
+#ifdef OMNI_TEST_ASAN_ENABLED
+    CHECK(__asan_address_is_poisoned(reinterpret_cast<const void *>(llm_storage)));
+    CHECK(__asan_address_is_poisoned(reinterpret_cast<const void *>(apm_storage)));
+    CHECK(__asan_address_is_poisoned(reinterpret_cast<const void *>(ref_storage)));
+    std::printf("duplex fixture snapshot storage freed (ASan)\n");
+#endif
+    return 0;
+}
+
 static int test_first_tts_conditioning_kv_parity() {
     llama_backend_init();
     auto model = make_kv_test_model(0.03f);
@@ -2212,6 +2562,7 @@ int main(int argc, char ** argv) {
     if (test_t2w_nt2_cache_selection() != 0) return 1;
     if (test_duplex_htp_kv_config() != 0) return 1;
     if (test_first_tts_conditioning_kv_parity() != 0) return 1;
+    if (test_duplex_warm_prefix() != 0) return 1;
     if (test_sidecar_paths() != 0) return 1;
     if (test_omni_o55_vpm() != 0) return 1;
     if (test_concurrent_backend_registration() != 0) return 1;
