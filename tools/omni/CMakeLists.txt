@@ -184,6 +184,16 @@ target_include_directories(voxcpm2_runtime PUBLIC  . voxcpm2)
 target_include_directories(voxcpm2_runtime PRIVATE ../..)
 target_compile_features   (voxcpm2_runtime PRIVATE cxx_std_17)
 
+# MOSS-Audio-Tokenizer (v2 / Nano) streaming 48 kHz stereo audio codec
+add_library(moss-audio-codec STATIC
+    moss_tts/moss_audio_codec.cpp
+    moss_tts/moss_audio_codec.h
+)
+set_target_properties     (moss-audio-codec PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries     (moss-audio-codec PUBLIC ggml)
+target_include_directories(moss-audio-codec PUBLIC moss_tts)
+target_compile_features   (moss-audio-codec PRIVATE cxx_std_17)
+
 if (LLAMA_BUILD_TESTS)
     add_executable(test-omni-t2w-output test/test-omni-t2w-output.cpp)
     target_link_libraries(test-omni-t2w-output PRIVATE omni llama llama-common ggml Threads::Threads)
