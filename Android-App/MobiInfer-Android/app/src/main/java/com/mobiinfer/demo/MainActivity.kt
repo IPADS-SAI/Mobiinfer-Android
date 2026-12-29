@@ -203,9 +203,10 @@ class MainActivity : AppCompatActivity() {
             isChatModelReady = {
                 !isImageMode() &&
                     ::engine.isInitialized &&
-                    canReuseLoadedChatModel(
-                        LlamaEngine.getSelectedModel(applicationContext),
+                    modelSessionCoordinator.canReuseLoadedChatModel(
+                        selected = LlamaEngine.getSelectedModel(applicationContext),
                         includeToolPromptCheck = false,
+                        consumeReloadPending = false,
                     )
             },
             isEngineReady = { ::engine.isInitialized && engine.isReady },
@@ -214,6 +215,7 @@ class MainActivity : AppCompatActivity() {
             currentConversationId = { currentConversationId },
             currentConversationLoadToken = { conversationLoadToken },
             currentConversationMessages = { conversationDrawerController.currentConversationMessages() },
+            expectedChatSystemPrompt = ::expectedChatSystemPrompt,
             chatSystemPrompt = ::chatSystemPrompt,
             onClearPendingRestore = { pendingRestore = false },
             onEnableInput = ::enableInput,
@@ -311,6 +313,7 @@ class MainActivity : AppCompatActivity() {
             etInput = etInput,
             isBusyForShare = {
                 isGenerationActive() ||
+                    isContextCompacting() ||
                     isImagePrefillingActive() ||
                     isVideoProcessingActive() ||
                     isDocumentExtracting() ||
@@ -1636,6 +1639,7 @@ class MainActivity : AppCompatActivity() {
                         isModelReady = true
                         showLoading(false)
                         if (!isGenerationActive() &&
+                            !isContextCompacting() &&
                             contextRefreshJob?.isActive != true &&
                             !isImagePrefillingActive() &&
                             !isInlineModelLoadActive() &&
@@ -1796,6 +1800,7 @@ class MainActivity : AppCompatActivity() {
         val text = when {
             ImageLocalApiController.isBusy -> getString(R.string.image_api_busy_interactive_conflict)
             isImageStackBusy() -> getString(R.string.image_generating)
+            isContextCompacting() -> getString(R.string.compact_context_busy_toast)
             isInlineModelLoadActive() -> getString(R.string.model_loading_in_progress)
             isImagePrefillingActive() -> getString(R.string.status_prefilling_image)
             isVideoProcessingActive() -> getString(R.string.toast_wait_video)

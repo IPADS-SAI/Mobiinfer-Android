@@ -35,6 +35,7 @@ internal class ContextCompactionCoordinator(
     private val currentConversationId: () -> String?,
     private val currentConversationLoadToken: () -> Long,
     private val currentConversationMessages: () -> List<ChatMessage>,
+    private val expectedChatSystemPrompt: () -> String,
     private val chatSystemPrompt: () -> String,
     private val onClearPendingRestore: () -> Unit,
     private val onEnableInput: (Boolean) -> Unit,
@@ -54,30 +55,13 @@ internal class ContextCompactionCoordinator(
         sessionTracker.reset()
     }
 
-    fun canCompactNow(): Boolean {
-        if (isBusy() || isCompacting || !isChatModelReady()) return false
-        val convId = currentConversationId()
-        val loadToken = currentConversationLoadToken()
-        val existing = sessionTracker.snapshotFor(convId, loadToken)
-        val rawTurns = ConversationStore.toHistoryTurns(currentConversationMessages())
-        val contextSize = resolveEffectiveContextSize()
-        return planManualCompaction(
-            isBusy = false,
-            isChatModelReady = true,
-            rawTurns = rawTurns,
-            systemPrompt = chatSystemPrompt(),
-            contextSize = contextSize,
-            existingCompactedTurns = existing?.compactedTurns,
-            existingCoveredRawTurnCount = existing?.coveredRawTurnCount ?: 0,
-        ) is ManualCompactPlan.Ready
-    }
-
-    fun compactActiveConversation() {
+    private fun evaluateCurrentPlan(
+        conversationId: String?,
+        loadToken: Long,
+    ): ManualCompactPlan {
         val busyNow = isBusy() || isCompacting
         val modelReadyNow = isChatModelReady()
-        val convId = currentConversationId()
-        val loadToken = currentConversationLoadToken()
-        val existing = sessionTracker.snapshotFor(convId, loadToken)
+        val existing = sessionTracker.snapshotFor(conversationId, loadToken)
         val rawTurns = if (!busyNow && modelReadyNow) {
             ConversationStore.toHistoryTurns(currentConversationMessages())
         } else {
@@ -90,10 +74,10 @@ internal class ContextCompactionCoordinator(
         } else {
             null
         }
-        val systemPrompt = if (!busyNow && modelReadyNow) chatSystemPrompt() else null
+        val systemPrompt = if (!busyNow && modelReadyNow) expectedChatSystemPrompt() else null
         val contextSize = if (!busyNow && modelReadyNow) resolveEffectiveContextSize() else 0
 
-        val plan = planManualCompaction(
+        return planManualCompaction(
             isBusy = busyNow,
             isChatModelReady = modelReadyNow,
             rawTurns = rawTurns,
@@ -102,6 +86,21 @@ internal class ContextCompactionCoordinator(
             toolSchemasJson = toolSchemasPreview,
             existingCompactedTurns = existing?.compactedTurns,
             existingCoveredRawTurnCount = existing?.coveredRawTurnCount ?: 0,
+        )
+    }
+
+    fun canCompactNow(): Boolean =
+        evaluateCurrentPlan(
+            conversationId = currentConversationId(),
+            loadToken = currentConversationLoadToken(),
+        ) is ManualCompactPlan.Ready
+
+    fun compactActiveConversation() {
+        val convId = currentConversationId()
+        val loadToken = currentConversationLoadToken()
+        val plan = evaluateCurrentPlan(
+            conversationId = convId,
+            loadToken = loadToken,
         )
         when (plan) {
             is ManualCompactPlan.Blocked -> {
@@ -113,7 +112,7 @@ internal class ContextCompactionCoordinator(
                     plan = plan,
                     conversationId = convId,
                     loadToken = loadToken,
-                    systemPrompt = systemPrompt.orEmpty(),
+                    systemPrompt = chatSystemPrompt(),
                 )
             }
         }

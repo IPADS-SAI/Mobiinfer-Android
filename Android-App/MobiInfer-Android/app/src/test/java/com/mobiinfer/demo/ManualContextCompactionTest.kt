@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import android.content.SharedPreferences
 import com.mobiinfer.demo.tools.AgentToolsProtocol
 import com.mobiinfer.demo.tools.ToolExecutionResult
 import com.mobiinfer.demo.tools.UntrustedContentEnvelope
@@ -784,6 +785,157 @@ class ManualContextCompactionTest {
         assertEquals(cpAfter9!!.summaryMessage, req10.messages[1])
         assertEquals(cpAfter9.ackMessage, req10.messages[2])
         bridge.commitTurn(u10, "Yes — 8K multi-turn tool compaction and frozen prefix reuse are verified.")
+    }
+
+    private class FakeSharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? =
+            if (key != null && data.containsKey(key)) data[key] as? String else defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            if (key != null && data.containsKey(key)) data[key] as? MutableSet<String> else defValues
+        override fun getInt(key: String?, defValue: Int): Int =
+            if (key != null && data.containsKey(key)) (data[key] as? Int) ?: defValue else defValue
+        override fun getLong(key: String?, defValue: Long): Long =
+            if (key != null && data.containsKey(key)) (data[key] as? Long) ?: defValue else defValue
+        override fun getFloat(key: String?, defValue: Float): Float =
+            if (key != null && data.containsKey(key)) (data[key] as? Float) ?: defValue else defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            if (key != null && data.containsKey(key)) (data[key] as? Boolean) ?: defValue else defValue
+        override fun contains(key: String?): Boolean = key != null && data.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = EditorImpl()
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+
+        private inner class EditorImpl : SharedPreferences.Editor {
+            private val updates = LinkedHashMap<String, Any?>()
+            private val removals = LinkedHashSet<String>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) if (value == null) removals += key else updates[key] = value
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) if (values == null) removals += key else updates[key] = LinkedHashSet(values)
+            }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) { removals += key; updates.remove(key) }
+            }
+            override fun clear(): SharedPreferences.Editor = apply {
+                clearAll = true; updates.clear(); removals.clear()
+            }
+            override fun commit(): Boolean { apply(); return true }
+            override fun apply() {
+                if (clearAll) data.clear()
+                for (k in removals) data.remove(k)
+                data.putAll(updates)
+            }
+        }
+    }
+
+    @Test
+    fun runtimeReloadPendingPeekIsNonConsumingAndPreservesPendingReloadUntilSend() {
+        val prefs = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.isRuntimeReloadPending(prefs))
+
+        // Simulate a load-time preference change (e.g. KV cache precision / context size) marking KEY_RUNTIME_RELOAD.
+        prefs.edit().putBoolean(ModelPrefsStore.KEY_RUNTIME_RELOAD, true).apply()
+
+        // Non-consuming peek (used by drawer open / manual compact preflight) must report true repeatedly without clearing.
+        var consumeCalls = 0
+        var peekCalls = 0
+        repeat(3) {
+            val pending = ChatModelSessionCoordinator.resolveRuntimeReloadPending(
+                consumeReloadPending = false,
+                consume = {
+                    consumeCalls++
+                    ModelPrefsStore.consumeRuntimeReloadPending(prefs)
+                },
+                peek = {
+                    peekCalls++
+                    ModelPrefsStore.isRuntimeReloadPending(prefs)
+                },
+            )
+            assertTrue("Non-consuming peek must keep reporting pending reload", pending)
+            assertTrue("KEY_RUNTIME_RELOAD must remain true after non-consuming peek", ModelPrefsStore.isRuntimeReloadPending(prefs))
+        }
+        assertEquals(0, consumeCalls)
+        assertEquals(3, peekCalls)
+
+        // Actual send path (consumeReloadPending = true) consumes and clears KEY_RUNTIME_RELOAD exactly once.
+        val consumed = ChatModelSessionCoordinator.resolveRuntimeReloadPending(
+            consumeReloadPending = true,
+            consume = {
+                consumeCalls++
+                ModelPrefsStore.consumeRuntimeReloadPending(prefs)
+            },
+            peek = {
+                peekCalls++
+                ModelPrefsStore.isRuntimeReloadPending(prefs)
+            },
+        )
+        assertTrue(consumed)
+        assertEquals(1, consumeCalls)
+        assertFalse(ModelPrefsStore.isRuntimeReloadPending(prefs))
+        assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+    }
+
+    @Test
+    fun manualCompactPlanAccountsForToolSchemasJsonConsistentlyAcrossPreflightAndExecution() {
+        val turns = buildVerboseTurns(3, startIndex = 1)
+        val toolSchemas = AgentToolsProtocol.composeToolSchemasJson(
+            imageToolEnabled = true,
+            webFetchEnabled = true,
+            webSearchEnabled = true,
+        )
+        assertNotNull(toolSchemas)
+
+        val planWithoutSchemas = ContextCompactionCoordinator.planManualCompaction(
+            isBusy = false,
+            isChatModelReady = true,
+            rawTurns = turns,
+            systemPrompt = "System prompt",
+            contextSize = 4096,
+            toolSchemasJson = null,
+        ) as ContextCompactionCoordinator.ManualCompactPlan.Ready
+
+        val planWithSchemasA = ContextCompactionCoordinator.planManualCompaction(
+            isBusy = false,
+            isChatModelReady = true,
+            rawTurns = turns,
+            systemPrompt = "System prompt",
+            contextSize = 4096,
+            toolSchemasJson = toolSchemas,
+        ) as ContextCompactionCoordinator.ManualCompactPlan.Ready
+
+        val planWithSchemasB = ContextCompactionCoordinator.planManualCompaction(
+            isBusy = false,
+            isChatModelReady = true,
+            rawTurns = turns,
+            systemPrompt = "System prompt",
+            contextSize = 4096,
+            toolSchemasJson = toolSchemas,
+        ) as ContextCompactionCoordinator.ManualCompactPlan.Ready
+
+        assertTrue(
+            "Passing toolSchemasJson must be reflected in originalEstTokens (${planWithSchemasA.stats.originalEstTokens} vs ${planWithoutSchemas.stats.originalEstTokens})",
+            planWithSchemasA.stats.originalEstTokens > planWithoutSchemas.stats.originalEstTokens,
+        )
+        assertEquals(planWithSchemasA, planWithSchemasB)
     }
 
     @Test
