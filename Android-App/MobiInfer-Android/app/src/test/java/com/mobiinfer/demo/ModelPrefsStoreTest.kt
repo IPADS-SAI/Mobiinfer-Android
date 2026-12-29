@@ -161,6 +161,37 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun unsetElasticResizeUsesFixedWindowOnSm8750() {
+        for (soc in listOf("SM8750", "SM8750-AB", "SM8750-AC", "SM8750P", "qti sm8750-ab")) {
+            val prefs = FakeSharedPreferences()
+            assertFalse(soc, ModelPrefsStore.isElasticResizeEnabled(prefs, "OnePlus", "OnePlus", socModel = soc))
+            assertFalse(prefs.contains(ModelPrefsStore.KEY_ELASTIC_RESIZE))
+        }
+    }
+
+    @Test
+    fun elasticResizeUsesExplicitPreferenceOnSm8750() {
+        val prefs = FakeSharedPreferences()
+        ModelPrefsStore.setElasticResizeEnabled(prefs, true, "OnePlus", "OnePlus", "SM8750")
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs, "OnePlus", "OnePlus", socModel = "SM8750"))
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+
+        ModelPrefsStore.setElasticResizeEnabled(prefs, false, "OnePlus", "OnePlus", "SM8750")
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs, "OnePlus", "OnePlus", socModel = "SM8750"))
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs, "OnePlus", "OnePlus", socModel = "SM8850"))
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+    }
+
+    @Test
+    fun unsetElasticResizeKeepsOtherSocAndXiaomiDefaults() {
+        for (soc in listOf("SM8850", "SM8975", "SM87500")) {
+            val prefs = FakeSharedPreferences()
+            assertTrue(soc, ModelPrefsStore.isElasticResizeEnabled(prefs, "OnePlus", "OnePlus", socModel = soc))
+            assertFalse(soc, ModelPrefsStore.isElasticResizeEnabled(prefs, "Xiaomi", "Redmi", socModel = soc))
+        }
+    }
+
+    @Test
     fun xiaomiFamilyDevicesDefaultElasticResizeOffAndMigrateOnce() {
         for ((mfr, brand) in listOf(
             "Xiaomi" to "Xiaomi",
