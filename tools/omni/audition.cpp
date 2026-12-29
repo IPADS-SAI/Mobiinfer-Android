@@ -233,21 +233,30 @@ struct whisper_kv_cache {
     int n_used = 0;            // exact number of cached tokens currently stored
 };
 
-static void clear_whisper_kv_storage(whisper_kv_cache & kv_cache) {
-    if (kv_cache.buffer) {
-        ggml_backend_buffer_clear(kv_cache.buffer, 0);
-    }
+static void reset_whisper_kv(whisper_kv_cache & kv_cache) {
+    // Each layer writes the new rows before reading the exact live prefix.
+    // Once the prefix is empty, stale rows are unreachable.
     kv_cache.iter = 0;
     kv_cache.n_used = 0;
 }
 
+// An exact graph per whole-second offset keeps the attention reduction geometry
+// and positional/KV views identical to the uncached graph. All entries share
+// one device workspace and are used serially by the encoder.
 struct audition_graph_cache {
+    ggml_context_ptr arena;
+    ggml_backend_sched_ptr sched;
     ggml_cgraph * graph = nullptr;
     ggml_tensor * input = nullptr;
     int chunk_tokens = 0;
-    int kv_offset = -1; // -1 means the graph has no KV views
+    int kv_offset = -1;
     bool is_audio = false;
 };
+
+static constexpr int streaming_mel_frames = 100;
+static constexpr int streaming_chunk_tokens = streaming_mel_frames / 2;
+// A full 1,500-token Whisper window at the duplex chunk size.
+static constexpr size_t max_streaming_graphs = 1500 / streaming_chunk_tokens;
 
 struct audition_ctx {
     audition_model model;
@@ -266,7 +275,10 @@ struct audition_ctx {
     ggml_backend_buffer_ptr buf;
 
     int max_nodes = 8192;
-    ggml_backend_sched_ptr sched;
+    ggml_backend_sched_ptr workspace;
+    bool share_workspace = false;
+    size_t graph_meta_size = 0;
+    std::array<audition_graph_cache, max_streaming_graphs> streaming_graphs;
     audition_graph_cache graph_cache;
     
     // Whisper KV cache for streaming
@@ -350,16 +362,14 @@ struct audition_ctx {
         backend_ptrs.push_back(backend_cpu);
         backend_buft.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
-        sched.reset(
-            ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), 8192, false, true)
-        );
+        workspace = new_scheduler(max_nodes);
         device_owner.release();
         cpu_owner.release();
     }
 
     ~audition_ctx() {
         audition_whisper_free_kv_cache(this);
-        sched.reset();
+        workspace.reset();
         buf.reset();
         ggml_backend_free(backend);
         if (backend != backend_cpu) {
@@ -367,14 +377,35 @@ struct audition_ctx {
         }
     }
 
-    void invalidate_graph() {
-        // Encoding uses synchronous graph compute. Reset the scheduler before
-        // releasing the graph metadata or replacing tensors referenced by it.
-        ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_ptr new_scheduler(size_t graph_size) {
+        return ggml_backend_sched_ptr(ggml_backend_sched_new(
+            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), graph_size, false, true));
+    }
+
+    void invalidate_graphs() {
+        // Encoding is synchronous. Release prepared schedules before replacing
+        // their KV tensors or releasing their shared workspace.
+        for (auto & entry : streaming_graphs) {
+            entry.sched.reset();
+            entry = {};
+        }
+        ggml_backend_sched_reset(workspace.get());
+        graph_cache.sched.reset();
         graph_cache = {};
         if (ctx_compute) {
             ggml_reset(ctx_compute.get());
         }
+    }
+
+    int conv_padding_frames() const {
+        // Half padding at dilation 1 adds one frame per even-sized kernel.
+        return (model.whisper_e_conv_1_w->ne[0] % 2 == 0) +
+               (model.whisper_e_conv_2_w->ne[0] % 2 == 0);
+    }
+
+    int max_context_tokens() const {
+        const int limit = std::min(model.hparams.n_ctx, (int) model.whisper_e_pe->ne[1]);
+        return whisper_kv_cache.buffer ? std::min(limit, whisper_kv_cache.size) : limit;
     }
 
     // this function is added so that we don't change too much of the existing code
@@ -407,7 +438,7 @@ struct audition_graph {
     ggml_tensor * input = nullptr;
     int chunk_tokens = 0;
 
-    audition_graph(audition_ctx * ctx, const audition_audio_f32 & audio) :
+    audition_graph(audition_ctx * ctx, const audition_audio_f32 & audio, ggml_context * arena) :
             ctx(ctx),
             model(ctx->model),
             hparams(model.hparams),
@@ -432,7 +463,7 @@ struct audition_graph {
         if (patch_size == 0) {
             throw std::runtime_error("audition_graph: patch_size cannot be zero");
         }
-        ctx0 = ctx->ctx_compute.get();
+        ctx0 = arena;
         gf = ggml_new_graph_custom(ctx0, ctx->max_nodes, false);
     }
 
@@ -493,30 +524,8 @@ struct audition_graph {
                 throw std::runtime_error("build_whisper: n_tokens after conv2 must be positive");
             }
 
-            // calculate position offset and auto-reset KV cache at n_ctx boundary
-            auto & kv_cache = ctx->whisper_kv_cache;
-            const int n_audio_ctx = hparams.n_ctx;  // e.g. 1500
-            const int max_pe_tokens = (int)model.whisper_e_pe->ne[1];
-            const int max_ctx_tokens = kv_cache.buffer != nullptr
-                ? std::min(std::min(n_audio_ctx, kv_cache.size), max_pe_tokens)
-                : std::min(n_audio_ctx, max_pe_tokens);
-
-            if (n_tokens > max_ctx_tokens) {
-                LOG_ERR("%s: FATAL - Audio chunk exceeds encoder context (n_tokens=%d > max_ctx_tokens=%d)\n",
-                        __func__, n_tokens, max_ctx_tokens);
-                throw std::runtime_error("Position encoding buffer overflow - single chunk exceeds context length");
-            }
-
-            if (kv_cache.buffer != nullptr) {
-                if (kv_cache.n_used + n_tokens > max_ctx_tokens) {
-                    LOG_WRN("%s: Whisper KV cache full (n_used=%d + n_tokens=%d > max_ctx=%d), resetting KV cache\n",
-                            __func__, kv_cache.n_used, n_tokens, max_ctx_tokens);
-                    // This graph is still being built in the shared arena.
-                    clear_whisper_kv_storage(kv_cache);
-                }
-            }
-
-            const int pe_token_offset = kv_cache.buffer != nullptr ? kv_cache.n_used : 0;
+            const auto & kv_cache = ctx->whisper_kv_cache;
+            const int pe_token_offset = kv_cache.buffer ? kv_cache.n_used : 0;
 
             // create position encoding view (with offset, whisper_encoder.cpp:1032-1035)
             const size_t e_pe_stride = model.whisper_e_pe->ne[0] * ggml_element_size(model.whisper_e_pe);
@@ -1276,11 +1285,18 @@ struct audition_model_loader {
             throw std::runtime_error("Failed to initialize the audio graph context");
         }
 
-        const audition_audio_f32 audio{hparams.warmup_audio_size, hparams.n_mel_bins, {}};
-        audition_graph graph(&ctx_audition, audio);
-        const bool reserved = ggml_backend_sched_reserve(ctx_audition.sched.get(), graph.build_whisper());
-        // Reserve may fail after splitting. Invalidate before reusing the arena either way.
-        ctx_audition.invalidate_graph();
+        const int frames = std::min(hparams.warmup_audio_size, 2 * ctx_audition.max_context_tokens()
+                                                   - ctx_audition.conv_padding_frames());
+        const audition_audio_f32 audio{frames, hparams.n_mel_bins, {}};
+        audition_graph graph(&ctx_audition, audio, ctx_audition.ctx_compute.get());
+        ggml_cgraph * gf = graph.build_whisper();
+        if (ctx_audition.whisper_kv_cache.buffer) {
+            ctx_audition.graph_meta_size = ggml_used_mem(ctx_audition.ctx_compute.get());
+        }
+        const bool reserved = ggml_backend_sched_reserve(ctx_audition.workspace.get(), gf);
+        ctx_audition.share_workspace = reserved && ggml_backend_sched_workspace_is_shareable(ctx_audition.workspace.get());
+        ggml_backend_sched_reset(ctx_audition.workspace.get());
+        ggml_reset(ctx_audition.ctx_compute.get());
         if (!reserved) {
             throw std::runtime_error("Failed to reserve the audio warmup graph");
         }
@@ -1288,7 +1304,7 @@ struct audition_model_loader {
         for (size_t i = 0; i < ctx_audition.backend_ptrs.size(); ++i) {
             ggml_backend_t backend = ctx_audition.backend_ptrs[i];
             ggml_backend_buffer_type_t buft = ctx_audition.backend_buft[i];
-            size_t size = ggml_backend_sched_get_buffer_size(ctx_audition.sched.get(), backend);
+            size_t size = ggml_backend_sched_get_buffer_size(ctx_audition.workspace.get(), backend);
             if (size > 1) {
                 LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
                         ggml_backend_buft_name(buft),
@@ -1487,35 +1503,91 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
         }
     }
     
-    const auto & kv_cache = ctx->whisper_kv_cache;
-    auto & cache = ctx->graph_cache;
-
-    // Model and backend are fixed for this context, and KV storage replacement
-    // invalidates the cache. The offset determines position and K/V view extents,
-    // so sequential chunks rebuild the graph even when the Mel shape is stable.
-    const int kv_offset = kv_cache.buffer ? kv_cache.n_used : -1;
-    if (!cache.graph || cache.input->ne[0] != mel.nx || cache.input->ne[1] != mel.ny ||
-            cache.kv_offset != kv_offset || cache.is_audio != is_audio) {
-        ctx->invalidate_graph();
-        audition_graph graph(ctx, mel);
-        ggml_cgraph * gf = graph.build_whisper();
-        if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
-            ctx->invalidate_graph();
-            LOG_ERR("%s: ggml_backend_sched_alloc_graph failed\n", __func__);
-            return false;
-        }
-        // Graph construction can clear the KV cache at context rollover.
-        cache = {gf, graph.input, graph.chunk_tokens,
-                 kv_cache.buffer ? kv_cache.n_used : -1, is_audio};
+    auto & kv_cache = ctx->whisper_kv_cache;
+    const int max_tokens = ctx->max_context_tokens();
+    const int64_t chunk_tokens = (int64_t(mel.nx) + ctx->conv_padding_frames() + 1) / 2;
+    if (mel.nx <= 0 || chunk_tokens > max_tokens) {
+        throw std::runtime_error("Audio chunk must fit in the encoder context");
+    }
+    const size_t input_elements = size_t(mel.nx) * mel.ny;
+    if (is_audio && (mel.ny <= 0 || mel.buf.size() < input_elements)) {
+        LOG_ERR("%s: mel buffer is smaller than the declared input shape\n", __func__);
+        return false;
+    }
+    if (kv_cache.n_used > max_tokens - chunk_tokens) {
+        LOG_DBG("%s: Whisper KV cache full, restarting at position zero\n", __func__);
+        reset_whisper_kv(kv_cache);
     }
 
-    if (is_audio) {
-        const size_t input_bytes = ggml_nbytes(cache.input);
-        if (mel.buf.size() < input_bytes / sizeof(float)) {
-            LOG_ERR("%s: mel buffer is smaller than the declared input shape\n", __func__);
-            return false;
+    const int kv_offset = kv_cache.buffer ? kv_cache.n_used : -1;
+    const int slot = kv_offset / streaming_chunk_tokens;
+    audition_graph_cache * prepared = nullptr;
+    if (ctx->share_workspace && ctx->graph_meta_size != 0 && is_audio && mel.nx == streaming_mel_frames &&
+            mel.ny == ctx->model.hparams.n_mel_bins && chunk_tokens == streaming_chunk_tokens &&
+            kv_offset >= 0 &&
+            kv_offset % streaming_chunk_tokens == 0 && slot < (int) ctx->streaming_graphs.size()) {
+        auto & entry = ctx->streaming_graphs[slot];
+        if (!entry.graph) {
+            audition_graph_cache candidate;
+            candidate.arena.reset(ggml_init({ctx->graph_meta_size, nullptr, true}));
+            if (candidate.arena) {
+                audition_graph graph(ctx, mel, candidate.arena.get());
+                auto * gf = graph.build_whisper();
+                candidate.sched = ctx->new_scheduler(2 * ggml_graph_n_nodes(gf));
+                if (ggml_backend_sched_alloc_graph_in_workspace(candidate.sched.get(), gf, ctx->workspace.get())) {
+                    candidate.graph = gf;
+                    candidate.input = graph.input;
+                    candidate.chunk_tokens = graph.chunk_tokens;
+                    entry = std::move(candidate);
+                }
+            }
         }
-        ggml_backend_tensor_set(cache.input, mel.buf.data(), 0, input_bytes);
+        if (entry.graph) {
+            prepared = &entry;
+        }
+    }
+
+    if (!prepared) {
+        auto & cache = ctx->graph_cache;
+        if (!cache.graph || cache.input->ne[0] != mel.nx || cache.input->ne[1] != mel.ny ||
+                cache.kv_offset != kv_offset || cache.is_audio != is_audio) {
+            if (ctx->share_workspace && !cache.sched) {
+                cache.sched = ctx->new_scheduler(ctx->max_nodes);
+            }
+            auto * sched = cache.sched ? cache.sched.get() : ctx->workspace.get();
+            ggml_backend_sched_reset(sched);
+            ggml_reset(ctx->ctx_compute.get());
+            cache.graph = nullptr;
+            auto build = [&] {
+                audition_graph graph(ctx, mel, ctx->ctx_compute.get());
+                cache.graph = graph.build_whisper();
+                cache.input = graph.input;
+                cache.chunk_tokens = graph.chunk_tokens;
+            };
+            build();
+            bool allocated = false;
+            if (ctx->share_workspace) {
+                allocated = ggml_backend_sched_alloc_graph_in_workspace(sched, cache.graph, ctx->workspace.get());
+                if (!allocated) {
+                    ggml_backend_sched_reset(sched);
+                    ggml_reset(ctx->ctx_compute.get());
+                    build();
+                }
+            }
+            if (!allocated && !ggml_backend_sched_alloc_graph(sched, cache.graph)) {
+                ggml_backend_sched_reset(sched);
+                cache.graph = nullptr;
+                LOG_ERR("%s: ggml_backend_sched_alloc_graph failed\n", __func__);
+                return false;
+            }
+            cache.kv_offset = kv_offset;
+            cache.is_audio = is_audio;
+        }
+        prepared = &cache;
+    }
+    auto & cache = *prepared;
+    if (is_audio) {
+        ggml_backend_tensor_set(cache.input, mel.buf.data(), 0, ggml_nbytes(cache.input));
     }
 
     // set input per projector
@@ -1538,9 +1610,10 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
         }
     }
 
-    auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), cache.graph);
+    auto * sched = cache.sched ? cache.sched.get() : ctx->workspace.get();
+    auto status = ggml_backend_sched_graph_compute(sched, cache.graph);
     if (status != GGML_STATUS_SUCCESS) {
-        ctx->invalidate_graph();
+        ctx->invalidate_graphs();
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
     }
@@ -1634,7 +1707,7 @@ void audition_whisper_init_kv_cache(struct audition_ctx * ctx, int n_state, int 
     if (kv_cache.buffer || kv_cache.ctx || !kv_cache.k_l.empty() || !kv_cache.v_l.empty()) {
         audition_whisper_free_kv_cache(ctx);
     } else {
-        ctx->invalidate_graph();
+        ctx->invalidate_graphs();
     }
 
     // Store parameters
@@ -1690,9 +1763,6 @@ void audition_whisper_init_kv_cache(struct audition_ctx * ctx, int n_state, int 
         return;
     }
 
-    // Clear the cache
-    ggml_backend_buffer_clear(kv_cache.buffer, 0);
-
     LOG_INF("%s: KV cache initialized - n_layer=%d, n_state=%d, n_audio_ctx=%d, buffer_size=%.2f MB\n",
             __func__, n_layer, n_state, n_audio_ctx,
             ggml_backend_buffer_get_size(kv_cache.buffer) / (1024.0 * 1024.0));
@@ -1703,7 +1773,7 @@ void audition_whisper_free_kv_cache(struct audition_ctx * ctx) {
         return;
     }
 
-    ctx->invalidate_graph();
+    ctx->invalidate_graphs();
     auto & kv_cache = ctx->whisper_kv_cache;
 
     if (kv_cache.buffer) {
@@ -1731,8 +1801,7 @@ void audition_whisper_clear_kv_cache(struct audition_ctx * ctx) {
         return;
     }
 
-    ctx->invalidate_graph();
-    clear_whisper_kv_storage(ctx->whisper_kv_cache);
+    reset_whisper_kv(ctx->whisper_kv_cache);
 
     LOG_INF("%s: KV cache cleared\n", __func__);
 }
@@ -1750,7 +1819,6 @@ void audition_reset_streaming_mel_state(struct audition_ctx * ctx) {
     if (!ctx) {
         return;
     }
-    ctx->invalidate_graph();
     ctx->streaming_mel_accum_samples = 0;
     ctx->streaming_mel_running_max = -1e20;
     LOG_INF("%s: streaming mel state reset\n", __func__);

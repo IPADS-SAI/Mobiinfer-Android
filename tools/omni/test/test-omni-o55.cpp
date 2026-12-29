@@ -554,6 +554,166 @@ static int test_audition_pool2d_parity() {
     return 0;
 }
 
+static bool write_audition_fixture(const char * path) {
+    constexpr int state = 64;
+    constexpr int mel_bins = 16;
+    constexpr int positions = 153;
+    constexpr int layers = 2;
+    const gguf_context_ptr gguf(gguf_init_empty());
+    const ggml_context_ptr data(ggml_init({2 * 1024 * 1024, nullptr, false}));
+    if (!gguf || !data) {
+        return false;
+    }
+    gguf_set_val_u32(gguf.get(), "d_model", state);
+    gguf_set_val_u32(gguf.get(), "encoder_attention_heads", 2);
+    gguf_set_val_u32(gguf.get(), "encoder_layers", layers);
+    gguf_set_val_u32(gguf.get(), "n_mel", mel_bins);
+    gguf_set_val_u32(gguf.get(), "max_source_positions", positions);
+    const std::vector<float> filters(mel_bins * 400, 1.0f);
+    gguf_set_arr_data(gguf.get(), "filters", GGUF_TYPE_FLOAT32, filters.data(), filters.size());
+
+    uint32_t rng = 1;
+    auto tensor = [&](const std::string & name, std::initializer_list<int64_t> dims, float base = 0.0f) {
+        const bool conv_kernel = dims.size() == 3;
+        auto * t = ggml_new_tensor(data.get(), conv_kernel ? GGML_TYPE_F16 : GGML_TYPE_F32, dims.size(), dims.begin());
+        ggml_set_name(t, name.c_str());
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+            rng = 1664525u * rng + 1013904223u;
+            const float value = base + (int(rng >> 24) - 128) / 4096.0f;
+            if (conv_kernel) {
+                static_cast<ggml_fp16_t *>(t->data)[i] = ggml_fp32_to_fp16(value);
+            } else {
+                static_cast<float *>(t->data)[i] = value;
+            }
+        }
+        gguf_add_tensor(gguf.get(), t);
+    };
+    tensor("encoder.positional_embedding", {state, positions});
+    tensor("encoder.conv1.weight", {3, mel_bins, state});
+    tensor("encoder.conv1.bias", {1, state});
+    tensor("encoder.conv2.weight", {3, state, state});
+    tensor("encoder.conv2.bias", {1, state});
+    tensor("encoder.ln_post.weight", {state}, 1.0f);
+    tensor("encoder.ln_post.bias", {state});
+    for (int i = 0; i < layers; ++i) {
+        const std::string prefix = "encoder.blocks." + std::to_string(i) + ".";
+        for (const char * ln : {"attn_ln", "mlp_ln"}) {
+            tensor(prefix + ln + ".weight", {state}, 1.0f);
+            tensor(prefix + ln + ".bias", {state});
+        }
+        for (const char * projection : {"query", "key", "value", "out"}) {
+            const std::string name = prefix + "attn." + projection;
+            tensor(name + ".weight", {state, state});
+            if (std::strcmp(projection, "key") != 0) {
+                tensor(name + ".bias", {state});
+            }
+        }
+        tensor(prefix + "mlp.0.weight", {state, 4 * state});
+        tensor(prefix + "mlp.0.bias", {4 * state});
+        tensor(prefix + "mlp.2.weight", {4 * state, state});
+        tensor(prefix + "mlp.2.bias", {state});
+    }
+    tensor("audio_projector.linear1.weight", {state, state});
+    tensor("audio_projector.linear1.bias", {state});
+    tensor("audio_projector.linear2.weight", {state, 32});
+    tensor("audio_projector.linear2.bias", {32});
+    return gguf_write_to_file(gguf.get(), path, false);
+}
+
+static int test_audition_streaming(ggml_backend_dev_t device, const char * dump_path = nullptr) {
+    using clock = std::chrono::steady_clock;
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() / ("test-omni-audition-" +
+        std::to_string(clock::now().time_since_epoch().count()) + ".gguf");
+    struct cleanup_file {
+        fs::path path;
+        ~cleanup_file() {
+            std::error_code error;
+            fs::remove(path, error);
+        }
+    } cleanup{path};
+    CHECK(write_audition_fixture(path.string().c_str()));
+    audition_context_params params{false, GGML_LOG_LEVEL_ERROR};
+    params.init_device = device;
+    std::unique_ptr<audition_ctx, decltype(&audition_free)> ctx(audition_init(path.string().c_str(), params), audition_free);
+    CHECK(ctx != nullptr);
+
+    std::array<audition_audio_f32, 4> inputs;
+    std::array<std::vector<float>, 4> reference;
+    std::vector<float> output;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        auto & mel = inputs[i];
+        mel = {i == 3 ? 77 : 100, 16, {}};
+        mel.buf.resize(mel.nx * mel.ny);
+        for (size_t j = 0; j < mel.buf.size(); ++j) {
+            mel.buf[j] = (int((j * 37 + i * (13 + j)) % 127) - 63) / 32.0f;
+        }
+        reference[i].resize(size_t(audition_n_output_tokens(ctx.get(), &mel)) * audition_n_mmproj_embd(ctx.get()));
+    }
+    CHECK(reference[0].size() == 320 && reference[3].size() == 224);
+    output.resize(reference[0].size());
+    std::ofstream dump;
+    if (dump_path) {
+        dump.open(dump_path, std::ios::binary);
+        CHECK(dump.good());
+    }
+    auto encode = [&](size_t i, double & time_ms) {
+        const auto start = clock::now();
+        const bool ok = audition_audio_encode(ctx.get(), 1, &inputs[i], output.data());
+        time_ms += std::chrono::duration<double, std::milli>(clock::now() - start).count();
+        if (dump.is_open()) {
+            dump.write(reinterpret_cast<const char *>(output.data()), reference[i].size() * sizeof(float));
+        }
+        return ok && std::all_of(output.begin(), output.begin() + reference[i].size(),
+                                  [](float x) { return std::isfinite(x); });
+    };
+    auto equals = [&](size_t i) {
+        return std::memcmp(output.data(), reference[i].data(), reference[i].size() * sizeof(float)) == 0;
+    };
+
+    double setup_ms = 0.0;
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(encode(i, setup_ms));
+        std::copy_n(output.begin(), reference[i].size(), reference[i].begin());
+    }
+
+    double steady_ms = 0.0;
+    const int cycles = dump_path ? 30 : 2;
+    for (int cycle = 0; cycle < cycles; ++cycle) {
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(encode(i, steady_ms)); // 150 live tokens fit; the next chunk rolls over.
+            CHECK(equals(i));
+        }
+    }
+
+    audition_whisper_clear_kv_cache(ctx.get());
+    CHECK(encode(3, setup_ms)); // Partial chunk ends at an unaligned offset.
+    std::copy_n(output.begin(), reference[3].size(), reference[3].begin());
+    CHECK(encode(0, setup_ms));
+    const auto unaligned = output;
+    CHECK(std::memcmp(unaligned.data(), reference[0].data(), output.size() * sizeof(float)) != 0);
+    CHECK(encode(1, setup_ms));
+    CHECK(encode(0, setup_ms)); // 39 + 50 + 50 + 50 exceeds capacity.
+    CHECK(equals(0));
+    audition_whisper_clear_kv_cache(ctx.get());
+    CHECK(encode(3, setup_ms));
+    CHECK(equals(3));
+    CHECK(encode(0, setup_ms));
+    CHECK(std::memcmp(output.data(), unaligned.data(), output.size() * sizeof(float)) == 0);
+
+    audition_whisper_free_kv_cache(ctx.get());
+    audition_whisper_init_kv_cache(ctx.get(), 64, 2, 153);
+    CHECK(encode(0, setup_ms));
+    CHECK(equals(0));
+    if (dump_path) {
+        dump.close();
+        CHECK(dump.good());
+    }
+    std::printf("APM %s: bit-exact rollover/reset, %.4f ms/chunk (%d steady chunks)\n",
+                device ? ggml_backend_dev_name(device) : "CPU", steady_ms / (3 * cycles), 3 * cycles);
+    return 0;
+}
+
 static int test_canvas_mrope_1d() {
     // 1D mode (n_pos_per_embd == 1)
     {
@@ -2030,6 +2190,13 @@ static int test_t2w_nt2_cache_selection() {
 }
 
 int main(int argc, char ** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--audition-stream") == 0) {
+        ggml_backend_load_all();
+        const bool cpu = std::strcmp(argv[2], "CPU") == 0;
+        auto * device = cpu ? nullptr : ggml_backend_dev_by_name(argv[2]);
+        CHECK(cpu || device != nullptr);
+        return test_audition_streaming(device, argv[3]);
+    }
     if (argc == 3 && std::strcmp(argv[1], "--sidecars") == 0) {
         llama_backend_init();
         const int result = test_installed_sidecars(argv[2]);
@@ -2056,6 +2223,7 @@ int main(int argc, char ** argv) {
     if (test_verified_prefix_and_tts_kv_isolation() != 0) return 1;
     if (test_voice_vision_upgrade() != 0) return 1;
     if (test_audition_pool2d_parity() != 0) return 1;
+    if (test_audition_streaming(nullptr) != 0) return 1;
     if (test_speech_cancellation_is_session_local() != 0) return 1;
     if (test_speech_stage_cancellation() != 0) return 1;
     if (test_speech_workers_reuse_and_ordered_markers() != 0) return 1;

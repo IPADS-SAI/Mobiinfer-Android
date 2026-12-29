@@ -354,6 +354,15 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
     // Allocate and compute graph on the backend scheduler
+    // True after reserve when the workspace buffers support multiple prepared graphs.
+    GGML_API bool ggml_backend_sched_workspace_is_shareable(ggml_backend_sched_t workspace);
+
+    // Prepare a graph using the buffers of a scheduler with matching backends and buffer types.
+    // Keep the workspace alive and its buffers fixed (no reserve or regular allocation) while
+    // prepared graphs exist. Execute graphs serially, including input uploads and output reads.
+    // On failure, discard the graph metadata before retrying since splitting may rewrite sources.
+    GGML_API bool ggml_backend_sched_alloc_graph_in_workspace(
+            ggml_backend_sched_t sched, struct ggml_cgraph * graph, ggml_backend_sched_t workspace);
     GGML_API bool                 ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph); // returns success
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);

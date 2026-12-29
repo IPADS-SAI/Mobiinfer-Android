@@ -2192,6 +2192,30 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     return true;
 }
 
+bool ggml_backend_sched_workspace_is_shareable(ggml_backend_sched_t workspace) {
+    return ggml_gallocr_workspace_is_shareable(workspace->galloc);
+}
+
+bool ggml_backend_sched_alloc_graph_in_workspace(
+        ggml_backend_sched_t sched, struct ggml_cgraph * graph, ggml_backend_sched_t workspace) {
+    GGML_ASSERT(sched->is_reset && !sched->is_alloc);
+    GGML_ASSERT((int) sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
+    if (sched == workspace || sched->n_copies != 1 || workspace->is_alloc ||
+            sched->n_backends != workspace->n_backends) {
+        return false;
+    }
+    for (int i = 0; i < sched->n_backends; ++i) {
+        if (sched->backends[i] != workspace->backends[i] || sched->bufts[i] != workspace->bufts[i]) {
+            return false;
+        }
+    }
+
+    ggml_backend_sched_split_graph(sched, graph);
+    sched->is_alloc = ggml_gallocr_alloc_graph_in_workspace(workspace->galloc, &sched->graph,
+                                                           sched->node_backend_ids, sched->leaf_backend_ids);
+    return sched->is_alloc;
+}
+
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
