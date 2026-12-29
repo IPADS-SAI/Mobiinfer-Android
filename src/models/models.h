@@ -551,6 +551,8 @@ struct llama_model_qwen2moe : public llama_model_base {
 
 
 struct llama_model_qwen3 : public llama_model_base {
+    bool skip_lm_head = false;
+
     llama_model_qwen3(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;

@@ -2,6 +2,20 @@
 
 void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    if (const auto it = ml.kv_overrides.find("moss_tts.global.skip_lm_head"); it != ml.kv_overrides.end()) {
+        if (it->second.tag != LLAMA_KV_OVERRIDE_TYPE_BOOL) {
+            throw std::runtime_error("key 'moss_tts.global.skip_lm_head' override must be bool");
+        }
+        skip_lm_head = it->second.val_bool;
+    } else if (ml.metadata != nullptr) {
+        const int64_t k = gguf_find_key(ml.metadata, "moss_tts.global.skip_lm_head");
+        if (k >= 0) {
+            if (gguf_get_kv_type(ml.metadata, k) != GGUF_TYPE_BOOL) {
+                throw std::runtime_error("key 'moss_tts.global.skip_lm_head' must be bool");
+            }
+            skip_lm_head = gguf_get_val_bool(ml.metadata, k);
+        }
+    }
     switch (hparams.n_layer) {
         case 28: type = hparams.n_embd == 1024 ? LLM_TYPE_0_6B : LLM_TYPE_1_7B; break;
         case 36: type = hparams.n_embd == 2560 ? LLM_TYPE_4B : LLM_TYPE_8B; break;
@@ -18,10 +32,12 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
 
     // output
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
-    // if output is NULL, init from the input tok embed
-    if (output == NULL) {
-        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    if (!skip_lm_head) {
+        output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+        // if output is NULL, init from the input tok embed
+        if (output == NULL) {
+            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+        }
     }
 
     // output rerank head
@@ -147,6 +163,17 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    if (model.output == nullptr) {
+        const bool want_embd = cparams.embeddings ||
+                (cparams.embeddings_masked && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE);
+        if (!want_embd) {
+            throw std::runtime_error(
+                "qwen3 model has no output.weight; enable embeddings/hidden-state extraction to skip lm_head");
+        }
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
 
     // lm_head
     cur = build_lora_mm(model.output, cur, model.output_s);

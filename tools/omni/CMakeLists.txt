@@ -194,6 +194,27 @@ target_link_libraries     (moss-audio-codec PUBLIC ggml)
 target_include_directories(moss-audio-codec PUBLIC moss_tts)
 target_compile_features   (moss-audio-codec PRIVATE cxx_std_17)
 
+# MOSS-TTS Local Depth Transformer + unified end-to-end runtime
+add_library(moss-tts-runtime STATIC
+    moss_tts/moss_local_depth.cpp
+    moss_tts/moss_local_depth.h
+    moss_tts/moss_tts_runtime.cpp
+    moss_tts/moss_tts_runtime.h
+)
+set_target_properties     (moss-tts-runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries     (moss-tts-runtime PUBLIC moss-audio-codec llama ggml)
+target_include_directories(moss-tts-runtime PUBLIC moss_tts)
+target_compile_features   (moss-tts-runtime PRIVATE cxx_std_17)
+
+set(TARGET_MOSS_TTS_CLI llama-moss-tts-cli)
+add_executable            (${TARGET_MOSS_TTS_CLI} moss_tts/moss_tts_cli.cpp)
+set_target_properties     (${TARGET_MOSS_TTS_CLI} PROPERTIES OUTPUT_NAME llama-moss-tts-cli)
+target_link_libraries     (${TARGET_MOSS_TTS_CLI} PRIVATE moss-tts-runtime Threads::Threads)
+target_compile_features   (${TARGET_MOSS_TTS_CLI} PRIVATE cxx_std_17)
+if(LLAMA_TOOLS_INSTALL)
+    install(TARGETS ${TARGET_MOSS_TTS_CLI} RUNTIME)
+endif()
+
 if (LLAMA_BUILD_TESTS)
     add_executable(test-omni-t2w-output test/test-omni-t2w-output.cpp)
     target_link_libraries(test-omni-t2w-output PRIVATE omni llama llama-common ggml Threads::Threads)

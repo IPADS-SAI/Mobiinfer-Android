@@ -1727,6 +1727,12 @@ int llama_context::encode(const llama_batch & batch_inp) {
         return -1;
     }
 
+    if (model.arch == LLM_ARCH_QWEN3 && model.output == nullptr &&
+        !(cparams.embeddings || (cparams.embeddings_masked && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE))) {
+        LLAMA_LOG_ERROR("%s: qwen3 model has no output.weight; enable embeddings/hidden-state extraction\n", __func__);
+        return -1;
+    }
+
     const auto & hparams = model.hparams;
 
     // eagle3/DFlash: features as encoder input, and non-draft paths fall back to model's input dim
@@ -2045,6 +2051,12 @@ int llama_context::decode_apply_tree_verify(const decode_tree_verify & armed, co
 }
 
 int llama_context::decode_prepare_input(const llama_batch & batch_inp, const decode_tree_verify & armed, decode_batch_info & info) {
+    if (model.arch == LLM_ARCH_QWEN3 && model.output == nullptr &&
+        !(cparams.embeddings || (cparams.embeddings_masked && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE))) {
+        LLAMA_LOG_ERROR("decode: qwen3 model has no output.weight; enable embeddings/hidden-state extraction\n");
+        return -1;
+    }
+
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
 

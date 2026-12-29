@@ -494,6 +494,16 @@ target_compile_features(test-moss-audio-codec PRIVATE cxx_std_17)
 llama_test(test-moss-audio-codec)
 set_tests_properties(test-moss-audio-codec PROPERTIES TIMEOUT 60)
 
+# MOSS-TTS Local Depth, Qwen3 skip-lm_head, runtime, templates, sampler, and parity tests
+add_executable(test-moss-tts-forward test-moss-tts-forward.cpp)
+target_include_directories(test-moss-tts-forward PRIVATE
+    ${PROJECT_SOURCE_DIR}/tools/omni/moss_tts
+    ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-moss-tts-forward PRIVATE moss-tts-runtime llama ggml)
+target_compile_features(test-moss-tts-forward PRIVATE cxx_std_17)
+llama_test(test-moss-tts-forward)
+set_tests_properties(test-moss-tts-forward PROPERTIES TIMEOUT 60)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -1799,6 +1809,7 @@ set(MOBI_L0_CTESTS
     test-moe-unmap-state
     test-moe-wt3-opt
     test-moss-audio-codec
+    test-moss-tts-forward
     test-mtmd-image-preproc
     test-mtmd-bounds
     test-clip-graph-cache
