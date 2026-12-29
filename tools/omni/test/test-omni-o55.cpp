@@ -1087,6 +1087,60 @@ static llama_model_ptr make_kv_test_model(float weight) {
         }, &weight, params));
 }
 
+static int test_first_tts_conditioning_kv_parity() {
+    llama_backend_init();
+    auto model = make_kv_test_model(0.03f);
+    CHECK(model);
+    auto params = llama_context_default_params();
+    params.n_ctx = 256;
+    params.n_batch = params.n_ubatch = 16;
+    params.n_threads = params.n_threads_batch = 1;
+    params = omni_tts_context_params(params);
+    llama_context_ptr tts(llama_init_from_model(model.get(), params));
+    CHECK(tts);
+
+    omni_context ctx;
+    ctx.model_tts = model.get();
+    ctx.ctx_tts_llama = tts.get();
+    auto * mem = llama_get_memory(tts.get());
+    CHECK(mem);
+
+    const int n_embd = llama_model_n_embd(model.get());
+    constexpr int condition_tokens = 5;
+    constexpr int batch_size = 4;
+    std::vector<float> condition(condition_tokens * n_embd);
+    for (size_t i = 0; i < condition.size(); ++i) {
+        condition[i] = (int(i % 17) - 8) / 8.0f;
+    }
+
+    // Seed stale KV before the first pass to exercise the new-turn reset.
+    llama_token stale[] = {1, 3, 4};
+    CHECK(llama_decode(tts.get(), llama_batch_get_one(stale, 3)) == 0);
+    CHECK(llama_memory_seq_rm(mem, 0, 0, -1));
+    int n_past = 0;
+    CHECK(prefill_with_emb_tts(&ctx, nullptr, condition.data(), condition_tokens, batch_size, &n_past));
+    CHECK(n_past == condition_tokens);
+    const float * last_row = llama_get_embeddings_ith(tts.get(), -1);
+    CHECK(last_row);
+    std::vector<float> hidden(last_row, last_row + n_embd);
+    std::vector<uint8_t> kv(llama_state_seq_get_size(tts.get(), 0));
+    CHECK(!kv.empty());
+    CHECK(llama_state_seq_get_data(tts.get(), kv.data(), kv.size(), 0) == kv.size());
+
+    // The former first-token path cleared and ran the same prefill again.
+    CHECK(llama_memory_seq_rm(mem, 0, 0, -1));
+    n_past = 0;
+    CHECK(prefill_with_emb_tts(&ctx, nullptr, condition.data(), condition_tokens, batch_size, &n_past));
+    CHECK(n_past == condition_tokens);
+    CHECK(llama_memory_seq_pos_max(mem, 0) == n_past - 1);
+    last_row = llama_get_embeddings_ith(tts.get(), -1);
+    CHECK(last_row && std::memcmp(last_row, hidden.data(), hidden.size() * sizeof(float)) == 0);
+    std::vector<uint8_t> replayed_kv(llama_state_seq_get_size(tts.get(), 0));
+    CHECK(llama_state_seq_get_data(tts.get(), replayed_kv.data(), replayed_kv.size(), 0) == replayed_kv.size());
+    CHECK(replayed_kv == kv);
+    return 0;
+}
+
 static int test_verified_prefix_and_tts_kv_isolation() {
     llama_backend_init();
     auto target_model = make_kv_test_model(0.01f);
@@ -1316,6 +1370,7 @@ int main(int argc, char ** argv) {
         llama_backend_free();
         return result;
     }
+    if (test_first_tts_conditioning_kv_parity() != 0) return 1;
     if (test_sidecar_paths() != 0) return 1;
     if (test_omni_o55_vpm() != 0) return 1;
     if (test_concurrent_backend_registration() != 0) return 1;

@@ -3996,7 +3996,7 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
     return id;
 }
 
-llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past_tts, const std::vector<llama_token> * all_generated_tokens, const std::vector<llama_token> * chunk_generated_tokens, int token_index_in_chunk, bool force_no_eos, bool is_final_text_chunk = false) {
+static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past_tts, const std::vector<llama_token> * all_generated_tokens, const std::vector<llama_token> * chunk_generated_tokens, int token_index_in_chunk, bool force_no_eos, bool is_final_text_chunk = false) {
     // Debug: Save logits directory (set via environment variable)
     const char* logits_debug_dir = getenv("TTS_LOGITS_DEBUG_DIR");
     
@@ -4005,13 +4005,12 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
     const int num_audio_tokens = ctx_omni->head_code_num_audio_tokens > 0 ? ctx_omni->head_code_num_audio_tokens : 6562;  // head_code output size
     
     // 🔧 [差异2修复] 分离两个概念，与 Python generate_chunk 对齐：
-    // 1. is_first_token_overall: 整个生成过程的第一个 token（用于 re-forward condition）
+    // 1. is_first_token_overall: 整个生成过程的第一个 token
     //    Python TTSStreamingGenerator: audio_bos = len(self.all_generated_tokens) == 0 and t == 0
     // 2. is_chunk_first_token: 当前 chunk 的第一个 token（用于跳过 sampling processors）
     //    Python generate_chunk: if t == 0: audio_bos = True
     //    Python generate_chunk 中，每个 chunk 的第一个 token 不应用 repetition penalty 和 warpers
     
-    // is_first_token_overall: 用于控制是否 re-forward condition（清空 KV cache）
     bool is_first_token_overall = (all_generated_tokens == nullptr || all_generated_tokens->empty()) && (token_index_in_chunk == 0);
     
     // 🔧 [单双工适配] skip_processors: 控制是否跳过 sampling processors
@@ -4031,57 +4030,6 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
     // 只在第一个token时打印
     if (is_first_token_overall) {
         print_with_timestamp("TTS sample: is_first_token_overall=true, duplex_mode=%d\n", ctx_omni->duplex_mode);
-    }
-    
-    // CRITICAL FIX: For the first audio token of the ENTIRE generation, we need to re-forward the entire condition
-    // This matches Python's behavior where past_key_values=None on the first forward
-    // Python: outputs = self.tts.model(position_ids=pos_ids, past_key_values=None, inputs_embeds=inputs_embeds, use_cache=True)
-    // 🔧 [差异2修复] 只在整个生成过程的第一个 token 时 re-forward，不是每个 chunk 的第一个
-    if (is_first_token_overall && ctx_omni->tts_condition_saved && ctx_omni->tts_condition_length > 0) {
-        // 🔧 [安全检查] 验证 tts_condition_* 值是否合理
-        int cond_len = ctx_omni->tts_condition_length;
-        int cond_n_embd = ctx_omni->tts_condition_n_embd;
-        size_t cond_emb_size = ctx_omni->tts_condition_embeddings.size();
-        size_t expected_size = (size_t)cond_len * cond_n_embd;
-        
-        if (cond_len <= 0 || cond_len > 10000) {
-            LOG_ERR("TTS sample: invalid tts_condition_length=%d\n", cond_len);
-            return 0;
-        }
-        if (cond_n_embd <= 0 || cond_n_embd > 10000) {
-            LOG_ERR("TTS sample: invalid tts_condition_n_embd=%d\n", cond_n_embd);
-            return 0;
-        }
-        if (cond_emb_size != expected_size) {
-            LOG_ERR("TTS sample: tts_condition_embeddings size mismatch: %zu != %zu (len=%d * n_embd=%d)\n",
-                    cond_emb_size, expected_size, cond_len, cond_n_embd);
-            return 0;
-        }
-        // Clear KV cache to match Python's past_key_values=None behavior
-        // Use llama_memory_seq_rm to remove all tokens from sequence 0
-        // seq_id=0, p0=0 (from beginning), p1=-1 (to end) removes all tokens
-        llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
-        if (mem) {
-            llama_memory_seq_rm(mem, 0, 0, -1);
-        } else {
-            LOG_ERR("TTS: Failed to get memory for KV cache clear\n");
-        }
-        
-        // Reset n_past_tts to 0 (like Python's text_start_pos=0)
-        int condition_n_past = 0;
-        
-        // Re-forward the entire condition
-        if (!prefill_with_emb_tts(ctx_omni, params, 
-                                 ctx_omni->tts_condition_embeddings.data(), 
-                                 ctx_omni->tts_condition_length, 
-                                 params->n_batch, 
-                                 &condition_n_past)) {
-            LOG_ERR("TTS: Failed to re-forward condition for first audio token\n");
-            return 0;
-        }
-        
-        // Update n_past_tts to match the condition length
-        *n_past_tts = condition_n_past;
     }
     
     // 1. 获取TTS模型的最后一个位置的hidden state
@@ -8047,23 +7995,8 @@ static bool generate_audio_tokens_local(
     }
     int n_tokens_with_bos = n_tokens + extra_tokens;  // 包含 text_eos_embed（如果有）和 audio_bos
     
-    // Save condition embeddings for re-forward in sample_tts_token (包含 audio_bos)
-    ctx_omni->tts_condition_embeddings = condition_with_bos;
-    ctx_omni->tts_condition_length = n_tokens_with_bos;
-    ctx_omni->tts_condition_n_embd = tts_n_embd;
-    ctx_omni->tts_condition_saved = true;
-    // Python TTSStreamingGenerator 逻辑：
-    // - idx == 0：清空 KV cache，从头开始，并拼接 spk_emb
-    // - idx > 0：保持 past_key_values，继续生成
-    // 这样 TTS 模型可以保持上下文连续性，避免提前生成 EOS
     int n_past_tts = 0;
     if (chunk_idx == 0) {
-        // 第一个 chunk：清空 KV cache 和累积状态
-        llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
-        if (mem) {
-            llama_memory_seq_rm(mem, 0, 0, -1);
-            print_with_timestamp("TTS Local: first chunk - cleared KV cache\n");
-        }
         ctx_omni->tts_n_past_accumulated = 0;  // 重置累计 n_past
         ctx_omni->clear_tts_history();
         if (!ctx_omni->duplex_mode) {
@@ -8078,6 +8011,16 @@ static bool generate_audio_tokens_local(
     const int max_audio_tokens = tts_reserve_chunk(ctx_omni, n_tokens_with_bos, max_audio_tokens_per_chunk, n_past_tts);
     if (max_audio_tokens == 0) {
         return false;
+    }
+    if (ctx_omni->tts_all_generated_tokens.empty()) {
+        // Start the first audio token from fresh KV, even if an earlier chunk
+        // produced no audio tokens. The sampler can use this prefill's last row.
+        llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
+        if (!mem || !llama_memory_seq_rm(mem, 0, 0, -1)) {
+            LOG_ERR("TTS Local: failed to clear KV for first audio token\n");
+            return false;
+        }
+        n_past_tts = 0;
     }
     // 使用包含 audio_bos 的 condition 进行 prefill
     if (!prefill_with_emb_tts(ctx_omni, params, 
@@ -8107,8 +8050,7 @@ static bool generate_audio_tokens_local(
     
     // 3. Generate audio tokens with streaming to T2W queue
     output_audio_tokens.clear();
-    // Python: self.all_generated_tokens 是类成员变量，跨 chunk 持续累积
-    // 用于：1. 正确判断是否是整个生成过程的第一个 token（re-forward condition）
+    // Token history spans chunks and is reset at turn boundaries.
     
     // 🔧 [差异3修复] 当前 chunk 的 tokens，用于 repetition penalty
     // Python generate_chunk: input_ids_sliced = new_tokens[:, 0:t]  # 只用当前 chunk 内的 tokens

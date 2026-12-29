@@ -992,8 +992,7 @@ internal class OmniVoiceSession {
                     var collectingUnit = true // Emit initial call-open greeting/scene unit first
                     var activeSpeechHoldUnits = 0
                     var smoothedMic = 0f
-                    var sawSpeech = false
-                    var quietSamples = 0
+                    val quietTail = DuplexQuietTail(rate)
                     var lastMuted = call.isMicSuppressed()
                     var unitStartMicGen = call.micGen.get()
 
@@ -1023,17 +1022,14 @@ internal class OmniVoiceSession {
                             currentMicGen = call.micGen.incrementAndGet()
                         }
                         if (currentMicGen != unitStartMicGen) {
-                            // Drop buffered pre-mute / pre-unmute samples so speech captured
-                            // prior to mute toggle never leaks into the next unit or pre-roll.
+                            // Mute, focus changes, and quick-prompt interruptions invalidate
+                            // buffered audio and its quiet tail.
                             preRollRing.clear()
                             vad.reset()
                             unitOffset = 0
-                            sawSpeech = false
-                            quietSamples = 0
+                            quietTail.reset()
                             unitStartMicGen = currentMicGen
-                            if (muted) {
-                                activeSpeechHoldUnits = 0
-                            }
+                            activeSpeechHoldUnits = 0
                         }
                         val frameHasSpeech = if (muted) {
                             frameBuf.fill(0f)
@@ -1072,12 +1068,11 @@ internal class OmniVoiceSession {
                         if (frameHasSpeech) {
                             if (quietSpeechFrames >= 10 && call.cameraEnabled.get()) call.forceAdaptiveFrame?.invoke()
                             quietSpeechFrames = 0
-                            sawSpeech = true
-                            quietSamples = 0
                         } else {
                             quietSpeechFrames = minOf(10, quietSpeechFrames + 1)
-                            quietSamples += frameSamples
                         }
+
+                        quietTail.onFrame(frameHasSpeech, frameSamples)
 
                         if (!collectingUnit) {
                             preRollRing.write(frameBuf, frameSamples)
@@ -1105,16 +1100,14 @@ internal class OmniVoiceSession {
                             System.arraycopy(frameBuf, 0, unitBuf, unitOffset, copyCount)
                             unitOffset += copyCount
                         }
-                        val quietTailReady = sawSpeech && quietSamples >= rate * 360 / 1_000 &&
-                            unitOffset % (rate / 10) == 0
+                        val quietTailReady = quietTail.isReady(unitOffset)
                         if (unitOffset >= rate || quietTailReady) {
                             val completedUnit = unitBuf.copyOf(unitOffset)
-                            val unitHasSpeech = !muted && sawSpeech
+                            val unitHasSpeech = !muted && quietTail.unitSawSpeech
                             val unit = CapturedAudioUnit(completedUnit, unitStartMicGen, muted, unitHasSpeech)
-                            if (unitHasSpeech || !initialUnitEmitted) unitChannel.send(unit)
+                            if (unitHasSpeech || quietTailReady || !initialUnitEmitted) unitChannel.send(unit)
                             else unitChannel.trySend(unit)
-                            sawSpeech = false
-                            quietSamples = 0
+                            quietTail.onUnitFlushed(quietTailReady)
                             initialUnitEmitted = true
                             if (unitHasSpeech) {
                                 activeSpeechHoldUnits = TRAILING_SILENCE_UNITS_AFTER_SPEECH
@@ -1133,6 +1126,7 @@ internal class OmniVoiceSession {
                                 (call.cameraEnabled.get() && call.visionRefreshRequested.get()) ||
                                 liveVisionContinue
                             if (!collectingUnit) {
+                                quietTail.reset()
                                 // Seed pre-roll with the trailing 200 ms of this unit so an immediate
                                 // speech onset on the very next 20 ms frame still preserves full pre-roll.
                                 preRollRing.clear()
@@ -1356,6 +1350,7 @@ internal class OmniVoiceSession {
                                     )
                                 }
                                 if (prompt.requiresVision && admitted == null) return@synchronized 0L
+                                call.micGen.incrementAndGet()
                                 val id = pushDuplexUnitTracked(
                                     audioPcm16k = null,
                                     imageBytes = admitted?.bytes,
@@ -1745,7 +1740,7 @@ internal class OmniVoiceSession {
 
         fun setEnabled(value: Boolean) {
             enabled = value
-            if (!value) discardQueuedAudio()
+            if (value) LockSupport.unpark(writer) else discardQueuedAudio()
         }
 
         private fun clearLevelRing(resetWrittenTo: Long = 0L) {
@@ -1847,6 +1842,7 @@ internal class OmniVoiceSession {
             val silence = FloatArray(PLAYBACK_LEVEL_CHUNK_FRAMES)
             val buffer = PlaybackBuffer()
             var lastProgressMs = 0L
+            var attemptedIdleTrack = false
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
                 while (!closed.get() && sessionActive()) {
@@ -1854,7 +1850,10 @@ internal class OmniVoiceSession {
                         val latest = queue.current()
                         if (generation !== latest) {
                             finishTurn("discarded", generation.dropped.get())
-                            if (trackUsage != audioUsage) releaseTrack()
+                            if (trackUsage != audioUsage) {
+                                releaseTrack()
+                                attemptedIdleTrack = false
+                            }
                             generation = latest
                             packet = null
                             buffer.reset()
@@ -1871,6 +1870,14 @@ internal class OmniVoiceSession {
                         }
                         val current = packet
                         if (current == null) {
+                            if (!attemptedIdleTrack && audioUsage == AudioAttributes.USAGE_VOICE_COMMUNICATION && track == null) {
+                                attemptedIdleTrack = true
+                                try {
+                                    openTrack(OmniEngine.OUTPUT_SAMPLE_RATE, audioUsage)
+                                } catch (error: Exception) {
+                                    Log.w(TAG, "Could not prepare the call playback track", error)
+                                }
+                            }
                             val player = track
                             when (buffer.onIdle(player?.let(::unplayedFrames) ?: 0L)) {
                                 PlaybackBuffer.Action.PAUSE -> {
@@ -1890,7 +1897,7 @@ internal class OmniVoiceSession {
 
                         check(current.sampleRate == OmniEngine.OUTPUT_SAMPLE_RATE)
                         if (offset < current.samples.size && track == null) {
-                            track = createTrack(current.sampleRate, audioUsage).also { trackRef.set(it) }
+                            openTrack(current.sampleRate, audioUsage)
                         }
                         val player = track
                         fun write(samples: FloatArray, start: Int, size: Int): Int {
@@ -1985,14 +1992,25 @@ internal class OmniVoiceSession {
         }
 
         private fun releaseTrack() {
-            trackRef.getAndSet(null)?.let { releasedUnderruns.addAndGet(it.underrunCount) }
-            track?.release()
+            val player = trackRef.getAndSet(null)
             track = null
+            if (player != null) {
+                try {
+                    releasedUnderruns.addAndGet(player.underrunCount)
+                } finally {
+                    player.release()
+                }
+            }
         }
 
         fun discardQueuedAudio() {
             synchronized(writerLock) { queue.discard() }
             LockSupport.unpark(writer)
+        }
+
+        private fun openTrack(rate: Int, usage: Int): AudioTrack = createTrack(rate, usage).also {
+            track = it
+            trackRef.set(it)
         }
 
         private fun createTrack(rate: Int, usage: Int): AudioTrack {
@@ -2027,7 +2045,7 @@ internal class OmniVoiceSession {
                 }
                 return player
             } catch (error: Exception) {
-                player.release()
+                runCatching { player.release() }
                 throw error
             }
         }
@@ -2074,6 +2092,41 @@ internal class OmniVoiceSession {
         val attachVision: Boolean,
         val nextTrailingSilenceUnits: Int,
     )
+
+    internal class DuplexQuietTail(sampleRate: Int) {
+        private val requiredQuietSamples = sampleRate * 360 / 1_000
+        private val flushAlignmentSamples = sampleRate / 10
+        private var speechPending = false
+        private var quietSamples = 0
+        var unitSawSpeech = false
+            private set
+
+        fun onFrame(hasSpeech: Boolean, sampleCount: Int) {
+            if (hasSpeech) {
+                speechPending = true
+                unitSawSpeech = true
+                quietSamples = 0
+            } else if (speechPending) {
+                quietSamples += sampleCount
+            }
+        }
+
+        fun isReady(unitSamples: Int): Boolean =
+            speechPending && quietSamples >= requiredQuietSamples &&
+                unitSamples > 0 && unitSamples % flushAlignmentSamples == 0
+
+        fun onUnitFlushed(quietTailReady: Boolean) {
+            unitSawSpeech = false
+            // A cap-only flush ends the PCM unit while the utterance is still pending.
+            if (quietTailReady) reset()
+        }
+
+        fun reset() {
+            speechPending = false
+            unitSawSpeech = false
+            quietSamples = 0
+        }
+    }
 
     internal class AudioPreRollRing(val capacitySamples: Int = SPEECH_PREROLL_SAMPLES) {
         private val ring = FloatArray(capacitySamples.coerceAtLeast(0))
