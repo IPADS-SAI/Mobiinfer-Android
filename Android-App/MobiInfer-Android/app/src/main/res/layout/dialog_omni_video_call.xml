@@ -125,7 +125,7 @@
                 android:background="@drawable/bg_video_call_hud_pill"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingHorizontal="10dp">
+                android:paddingHorizontal="8dp">
 
                 <View
                     android:id="@+id/video_call_live_dot"
@@ -142,7 +142,7 @@
                     android:ellipsize="end"
                     android:fontFamily="sans-serif-medium"
                     android:maxLines="1"
-                    android:maxWidth="132dp"
+                    android:maxWidth="108dp"
                     android:singleLine="true"
                     android:text="@string/omni_vc_title_video"
                     android:textColor="#FFF8FAFC"
@@ -178,13 +178,13 @@
                     android:layout_height="34dp"
                     android:layout_gravity="end|center_vertical"
                     android:background="@drawable/bg_video_call_hud_pill"
-                    android:drawablePadding="5dp"
+                    android:drawablePadding="4dp"
                     android:ellipsize="end"
                     android:fontFamily="sans-serif-medium"
                     android:fontFeatureSettings="tnum"
                     android:gravity="center_vertical"
                     android:maxLines="1"
-                    android:paddingHorizontal="10dp"
+                    android:paddingHorizontal="8dp"
                     android:singleLine="true"
                     android:text="@string/omni_vc_vision_ready"
                     android:textColor="#FFE2E8F0"

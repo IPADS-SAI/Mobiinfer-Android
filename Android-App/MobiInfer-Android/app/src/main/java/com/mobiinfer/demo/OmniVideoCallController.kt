@@ -711,7 +711,7 @@ internal class OmniVideoCallController(
                 if (cameraActive) R.drawable.ic_vc_eye else R.drawable.ic_videocam_off,
                 COLOR_HINT_DEFAULT,
                 sizeDp = 15,
-                paddingDp = 5,
+                paddingDp = 4,
             )
         }
 
@@ -1059,9 +1059,7 @@ internal class OmniVideoCallController(
                         refreshDuplexHint()
                         subtitle = null
                         updateFloating()
-                        binding.videoCallSubtitleText.setText(R.string.omni_vc_hint_barge_in)
-                        binding.videoCallSubtitleText.setTextColor(COLOR_HINT_AMBER)
-                        bindStartIcon(binding.videoCallSubtitleText, R.drawable.ic_vc_bolt, COLOR_HINT_AMBER)
+                        showListeningSubtitle()
                     }
                 },
                 onTranscriptTurn = commitTurn@{ turn ->
