@@ -59,6 +59,8 @@ struct server_slot {
 
     // speculative decoding
     common_speculative * spec;
+    // Target KV was restored without matching draft history for this request.
+    bool spec_suspended = false;
 
     llama_tokens spec_draft;
     llama_tokens spec_prompt;
@@ -169,7 +171,7 @@ struct server_slot {
     }
 
     bool can_speculate() const {
-        return !!spec;
+        return spec != nullptr && !spec_suspended;
     }
 
     void reset_request_diagnostics(bool preserve_idle_signals);

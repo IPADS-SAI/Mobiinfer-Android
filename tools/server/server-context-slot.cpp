@@ -83,6 +83,7 @@ void server_slot::prompt_clear(bool allow_processing) {
         common_speculative_begin(spec, id, {});
     }
 
+    spec_suspended = false;
     prompt.tokens.clear();
     prompt.checkpoints.clear();
     spec_ckpt.clear();
@@ -299,7 +300,9 @@ void server_slot::release() {
 
         // Child slots share their parent's prefix. A reusable slot must first
         // commit any deferred accepted rows so the target and draft match.
-        if (task->is_child() || !common_speculative_finish(spec, id)) {
+        // A target-only snapshot can serve this request, but the next request
+        // needs an aligned pair or a new prefill from position zero.
+        if (task->is_child() || spec_suspended || !common_speculative_finish(spec, id)) {
             prompt_clear(false);
         }
 
@@ -485,6 +488,7 @@ void server_slot::copy_state_to(server_slot & other) const {
     other.n_prompt_tokens_cache     = n_prompt_tokens_cache;
     other.n_prompt_tokens_processed = n_prompt_tokens_processed;
 
+    other.spec_suspended = spec_suspended;
     other.prompt = prompt.clone();
     other.init_sampler();
 }

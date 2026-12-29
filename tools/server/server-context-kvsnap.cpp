@@ -41,6 +41,15 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
         ggml_type             type_k,
         ggml_type             type_v,
         bool                  allow_kv_payload);
+bool server_kv_snapshot_requires_strict_prefix(
+        common_context_seq_rm_type tgt_seq_rm_type,
+        bool                       require_dft,
+        common_context_seq_rm_type dft_seq_rm_type);
+bool server_kv_snapshot_allow_draft_restore_at_length(
+        bool                       has_dft_ctx,
+        common_context_seq_rm_type dft_seq_rm_type,
+        size_t                     entry_n_tokens,
+        size_t                     prompt_n_tokens);
 bool server_kv_snapshot_parse_moe_shrink_low_mb(const char * raw, int32_t & out_mb);
 int32_t server_kv_snapshot_compute_restore_reclaim_low_mb(
         uint64_t restore_bytes,
@@ -476,6 +485,25 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
     return bytes;
 }
 
+bool server_kv_snapshot_requires_strict_prefix(
+        common_context_seq_rm_type tgt_seq_rm_type,
+        bool                       require_dft,
+        common_context_seq_rm_type dft_seq_rm_type) {
+    return tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
+        (require_dft && dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+}
+
+bool server_kv_snapshot_allow_draft_restore_at_length(
+        bool                       has_dft_ctx,
+        common_context_seq_rm_type dft_seq_rm_type,
+        size_t                     entry_n_tokens,
+        size_t                     prompt_n_tokens) {
+    // TAG_PROMPT_LOGITS replays the final token on an exact-length hit.
+    // Recurrent snapshots store only the tail state and cannot roll it back.
+    return has_dft_ctx && (entry_n_tokens < prompt_n_tokens ||
+        dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+}
+
 void server_context_impl::emit_kv_diag_log(const std::string & line) const {
     server_context::kv_diag_log_cb_t cb;
     {
@@ -827,8 +855,9 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
             return a.last_used_epoch_ms > b.last_used_epoch_ms;
         });
 
-    const bool require_strict_prefix = (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART);
     const bool require_dft = draft_requires_kv_snapshot(raw_prompt.size());
+    const bool require_strict_prefix = server_kv_snapshot_requires_strict_prefix(
+        ctx_tgt_seq_rm_type, require_dft, ctx_dft_seq_rm_type);
 
     bool saw_spec_mismatch   = false;
     bool saw_ram_covered     = false;
@@ -852,24 +881,28 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
             saw_ram_covered = true;
             continue;
         }
-        if (require_strict_prefix ? (e.n_tokens >= raw_prompt.size()) : (e.n_tokens > raw_prompt.size())) {
-            if (require_strict_prefix && e.n_tokens == raw_prompt.size()) {
-                saw_strict_prefix = true;
-            }
-            continue;
-        }
-        if (require_dft &&
-            (!e.has_draft() ||
-             e.dft_spec_hash != want_dft_spec_hash ||
-             e.dft_n_ctx     != dft_spec.n_ctx ||
-             e.dft_type_k    != dft_spec.type_k ||
-             e.dft_type_v    != dft_spec.type_v)) {
-            saw_draft_mismatch = true;
+        if (e.n_tokens > raw_prompt.size()) {
             continue;
         }
         const std::string cand_key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), e.n_tokens);
         if (cand_key != e.key) {
             saw_key_miss = true;
+            continue;
+        }
+        if (require_strict_prefix && e.n_tokens == raw_prompt.size()) {
+            saw_strict_prefix = true;
+            continue;
+        }
+
+        const bool will_load_dft = server_kv_snapshot_allow_draft_restore_at_length(
+                has_dft_ctx, ctx_dft_seq_rm_type, e.n_tokens, raw_prompt.size()) &&
+            e.has_draft() &&
+            e.dft_spec_hash == want_dft_spec_hash &&
+            e.dft_n_ctx     == dft_spec.n_ctx &&
+            e.dft_type_k    == dft_spec.type_k &&
+            e.dft_type_v    == dft_spec.type_v;
+        if (require_dft && !will_load_dft) {
+            saw_draft_mismatch = true;
             continue;
         }
 
@@ -878,12 +911,6 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
         // when live MemAvailable sits below the low-memory floor plus restore headroom.
         // Strictly shrink-only: preserves MoE base windows/chunks, never triggers
         // Tier-2 Flash KV offload, and is a no-op on non-MoE / resident non-paged KV.
-        const bool will_load_dft = has_dft_ctx &&
-            e.has_draft() &&
-            e.dft_spec_hash == want_dft_spec_hash &&
-            e.dft_n_ctx     == dft_spec.n_ctx &&
-            e.dft_type_k    == dft_spec.type_k &&
-            e.dft_type_v    == dft_spec.type_v;
         const uint64_t restore_bytes = kv_snap_sat_add_u64(
             e.size_bytes, will_load_dft ? e.dft_size_bytes : 0ULL);
         const llama_memory_t tgt_mem = llama_get_memory(ctx_tgt);
@@ -928,11 +955,12 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
         // The store checks the exact target and draft token IDs before loading KV.
         if (snap_store->load_session_snapshot(
                 ctx_tgt, slot.id, e.key, spec, &loaded_tokens, raw_prompt.data(), e.n_tokens,
-                has_dft_ctx ? ctx_dft.get() : nullptr,
-                has_dft_ctx ? &dft_spec : nullptr,
+                will_load_dft ? ctx_dft.get() : nullptr,
+                will_load_dft ? &dft_spec : nullptr,
                 require_dft,
                 &dft_restored)) {
-            if (has_dft_ctx && !dft_restored) {
+            slot.spec_suspended = has_dft_ctx && !dft_is_dspine && !dft_restored;
+            if (slot.spec_suspended) {
                 if (slots.size() == 1) {
                     llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
                 } else {
@@ -996,12 +1024,12 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
         return false;
     }
 
-    if (saw_key_miss) {
-        slot.diag_kv_snap_restore_status = "miss";
-    } else if (saw_draft_mismatch) {
+    if (saw_draft_mismatch) {
         slot.diag_kv_snap_restore_status = "skip_draft_mismatch";
     } else if (saw_strict_prefix) {
         slot.diag_kv_snap_restore_status = "skip_strict_prefix";
+    } else if (saw_key_miss) {
+        slot.diag_kv_snap_restore_status = "miss";
     } else if (saw_ram_covered) {
         slot.diag_kv_snap_restore_status = "skip_ram_covered";
     } else if (saw_spec_mismatch) {

@@ -892,6 +892,10 @@ void server_context_impl::update_slots() {
                         }
                     }
 
+                    if (n_past == 0) {
+                        slot.spec_suspended = false;
+                    }
+
                     // [TAG_PROMPT_LOGITS]
                     if (n_past == slot.task->n_tokens() && n_past > 0) {
                         SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
@@ -970,7 +974,7 @@ void server_context_impl::update_slots() {
                 SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
                 common_context_seq_rm(ctx_tgt, slot.id, p0, -1);
-                if (ctx_dft) {
+                if (ctx_dft && !slot.spec_suspended) {
                     const llama_pos dft_max_before = (dft_swa_sink > 0 && p0 > 0)
                         ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id)
                         : -1;
@@ -1010,7 +1014,8 @@ void server_context_impl::update_slots() {
                     if (!llama_memory_reserve(llama_get_memory(ctx_tgt), reserve_u32)) {
                         SLT_WRN(slot, "paged KV upfront reserve(%u cells) on target failed; falling back to incremental growth\n", reserve_u32);
                     }
-                    if (ctx_dft && slot.task->n_tokens() <= (int32_t) llama_n_ctx_seq(ctx_dft.get()) &&
+                    if (ctx_dft && !slot.spec_suspended &&
+                        slot.task->n_tokens() <= (int32_t) llama_n_ctx_seq(ctx_dft.get()) &&
                         !llama_memory_reserve(llama_get_memory(ctx_dft.get()), reserve_u32)) {
                         SLT_WRN(slot, "paged KV upfront reserve(%u cells) on draft failed; falling back to incremental growth\n", reserve_u32);
                     }
@@ -1780,6 +1785,14 @@ void server_context_impl::update_slots() {
             return common_speculative_process_rows(spec.get(), sub_batch, src_rows.data());
         };
 
+        auto spec_row_suspended = [&](int32_t row) {
+            // Server token batches carry one slot ID per row.
+            return slots[batch_view.seq_id[row][0]].spec_suspended;
+        };
+        const bool has_suspended_slot = spec && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.spec_suspended;
+        });
+
         server_slot * deferred_spec_slot = nullptr;
         std::unordered_map<llama_seq_id, std::vector<int32_t>> deferred_rows_by_seq;
         std::unordered_set<llama_seq_id> deferred_spec_seqs;
@@ -1830,46 +1843,26 @@ void server_context_impl::update_slots() {
                 non_spec_rows.reserve((size_t) batch_view.n_tokens);
                 for (int32_t k = 0; k < batch_view.n_tokens; ++k) {
                     const llama_seq_id sid = batch_view.seq_id[k][0];
-                    if (deferred_spec_seqs.count(sid) == 0) {
+                    if (deferred_spec_seqs.count(sid) == 0 && !spec_row_suspended(k)) {
                         non_spec_rows.push_back(k);
                     }
                 }
                 if (!non_spec_rows.empty()) {
                     spec_ok = process_spec_subbatch(non_spec_rows);
                 }
-            } else if (dflash_swa_skip_partial) {
+            } else if (dflash_swa_skip_partial || (has_suspended_slot && !batch_is_embd)) {
                 std::vector<int32_t> src_rows;
-                std::vector<llama_token> sub_tokens;
-                std::vector<llama_pos> sub_pos;
-                std::vector<int32_t> sub_n_seq_id;
-                std::vector<llama_seq_id *> sub_seq_id;
-                std::vector<int8_t> sub_logits;
-                server_dflash_swa_filter_rows(dflash_swa_plan, batch_view.pos, batch_view.n_tokens, src_rows);
-                if (!src_rows.empty()) {
-                    sub_tokens.resize(src_rows.size());
-                    sub_pos.resize(src_rows.size());
-                    sub_n_seq_id.resize(src_rows.size());
-                    sub_seq_id.resize(src_rows.size());
-                    sub_logits.resize(src_rows.size());
-                    for (size_t k = 0; k < src_rows.size(); ++k) {
-                        const int32_t r = src_rows[k];
-                        sub_tokens[k]   = batch_view.token ? batch_view.token[r] : 0;
-                        sub_pos[k]      = batch_view.pos[r];
-                        sub_n_seq_id[k] = batch_view.n_seq_id[r];
-                        sub_seq_id[k]   = batch_view.seq_id[r];
-                        sub_logits[k]   = batch_view.logits[r];
+                if (dflash_swa_skip_partial) {
+                    server_dflash_swa_filter_rows(dflash_swa_plan, batch_view.pos, batch_view.n_tokens, src_rows);
+                    src_rows.erase(std::remove_if(src_rows.begin(), src_rows.end(), spec_row_suspended), src_rows.end());
+                } else {
+                    for (int32_t k = 0; k < batch_view.n_tokens; ++k) {
+                        if (!spec_row_suspended(k)) {
+                            src_rows.push_back(k);
+                        }
                     }
-                    llama_batch sub_batch = {
-                        /*n_tokens =*/ (int32_t) src_rows.size(),
-                        /*token    =*/ batch_view.token ? sub_tokens.data() : nullptr,
-                        /*embd     =*/ nullptr,
-                        /*pos      =*/ sub_pos.data(),
-                        /*n_seq_id =*/ sub_n_seq_id.data(),
-                        /*seq_id   =*/ sub_seq_id.data(),
-                        /*logits   =*/ sub_logits.data(),
-                    };
-                    spec_ok = common_speculative_process_rows(spec.get(), sub_batch, src_rows.data());
                 }
+                spec_ok = process_spec_subbatch(src_rows);
             } else {
                 spec_ok = common_speculative_process(spec.get(), batch_view);
             }
