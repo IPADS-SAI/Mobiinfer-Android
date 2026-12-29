@@ -1,0 +1,76 @@
+diff --git a/ggml/src/ggml-hexagon/htp/rope-apply-ops.c b/ggml/src/ggml-hexagon/htp/rope-apply-ops.c
+index f09f4f8..206baaa 100644
+--- a/ggml/src/ggml-hexagon/htp/rope-apply-ops.c
++++ b/ggml/src/ggml-hexagon/htp/rope-apply-ops.c
+@@ -287,7 +287,7 @@ static void rope_apply_thread(unsigned int nth, unsigned int ith, void * data) {
+                            (size_t) ne1 * row_bytes, c);
+         } else {
+             dma_queue_push(dma_q, dma_make_data(s_vtcm, rctx->data_src0 + s0),
+-                           spad_row, row_bytes, row_bytes, ne1);
++                           spad_row, kp->src0_row_stride, row_bytes, ne1);
+         }
+     }
+
+@@ -315,7 +315,7 @@ static void rope_apply_thread(unsigned int nth, unsigned int ith, void * data) {
+                                (size_t) ne1 * row_bytes, next_c);
+             } else {
+                 dma_queue_push(dma_q, dma_make_data(s_next, rctx->data_src0 + s1),
+-                               spad_row, row_bytes, row_bytes, ne1);
++                               spad_row, kp->src0_row_stride, row_bytes, ne1);
+             }
+         }
+
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+index ae3dae2..d3c8575 100644
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -178,6 +178,22 @@ namespace MiniMaxH3 {
+         auto ctx        = runner_ctx->ggml_ctx;
+         int64_t rot_dim = pe->ne[2] * 2;
+         GGML_ASSERT(rot_dim <= x->ne[0]);
++#ifndef SD_USE_UPSTREAM_GGML
++        if (sd_backend_is(runner_ctx->backend, "HTP") && rot_dim > 0 && rot_dim < x->ne[0] &&
++            x->type == GGML_TYPE_F32 && pe->type == GGML_TYPE_F32 &&
++            pe->ne[0] == 2 && pe->ne[1] == 2 && pe->ne[3] == x->ne[2]) {
++            auto front = ggml_ext_slice(ctx, x, 0, 0, rot_dim, false);
++            auto tail = ggml_ext_slice(ctx, x, 0, rot_dim, x->ne[0], false);
++            auto rotated_view = ggml_rope_apply(ctx, front, pe, false);
++            auto tail_cont = ggml_cont(ctx, ggml_permute(ctx, tail, 0, 2, 1, 3));
++            if (ggml_backend_supports_op(runner_ctx->backend, rotated_view) &&
++                ggml_backend_supports_op(runner_ctx->backend, tail_cont)) {
++                auto tail_layout = ggml_reshape_3d(ctx, tail_cont, tail_cont->ne[0], tail_cont->ne[1],
++                                                   tail_cont->ne[2] * tail_cont->ne[3]);
++                return ggml_concat(ctx, rotated_view, tail_layout, 0);
++            }
++        }
++#endif
+         auto rotated = Rope::apply_rope(runner_ctx,
+                                         ggml_ext_slice(ctx, x, 0, 0, rot_dim),
+                                         pe,
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+index a46036d..7b2dda6 100644
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -233,6 +233,22 @@ namespace MiniMaxH3VAE {
+                                            ggml_tensor* pe) {
+         auto ctx        = runner_ctx->ggml_ctx;
+         int64_t rot_dim = pe->ne[2] * 2;
++#ifndef SD_USE_UPSTREAM_GGML
++        if (sd_backend_is(runner_ctx->backend, "HTP") && rot_dim > 0 && rot_dim < x->ne[0] &&
++            x->type == GGML_TYPE_F32 && pe->type == GGML_TYPE_F32 &&
++            pe->ne[0] == 2 && pe->ne[1] == 2 && pe->ne[3] == x->ne[2]) {
++            auto front = ggml_ext_slice(ctx, x, 0, 0, rot_dim, false);
++            auto tail = ggml_ext_slice(ctx, x, 0, rot_dim, x->ne[0], false);
++            auto rotated_view = ggml_rope_apply(ctx, front, pe, false);
++            auto tail_cont = ggml_cont(ctx, ggml_permute(ctx, tail, 0, 2, 1, 3));
++            if (ggml_backend_supports_op(runner_ctx->backend, rotated_view) &&
++                ggml_backend_supports_op(runner_ctx->backend, tail_cont)) {
++                auto tail_layout = ggml_reshape_3d(ctx, tail_cont, tail_cont->ne[0], tail_cont->ne[1],
++                                                   tail_cont->ne[2] * tail_cont->ne[3]);
++                return ggml_concat(ctx, rotated_view, tail_layout, 0);
++            }
++        }
++#endif
+         auto rotated    = Rope::apply_rope(runner_ctx,
+                                            ggml_ext_slice(ctx, x, 0, 0, rot_dim),
+                                            pe,
