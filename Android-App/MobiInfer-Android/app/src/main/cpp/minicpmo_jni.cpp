@@ -412,7 +412,7 @@ static void bindAudioCallback(MiniCpmOHandle * raw_handle) {
     omni_set_audio_output_cb(
         raw_handle->ctx,
         [raw_handle](const float * samples, int n_samples, int sample_rate, bool is_final) {
-            if (raw_handle == nullptr || samples == nullptr || n_samples <= 0) {
+            if (n_samples < 0 || (n_samples == 0 && !is_final) || (n_samples > 0 && samples == nullptr)) {
                 return;
             }
             raw_handle->last_audio_samples.fetch_add(n_samples, std::memory_order_relaxed);
@@ -437,7 +437,9 @@ static void bindAudioCallback(MiniCpmOHandle * raw_handle) {
                 }
                 return;
             }
-            cb_env->SetFloatArrayRegion(jarr, 0, static_cast<jsize>(n_samples), samples);
+            if (n_samples > 0) {
+                cb_env->SetFloatArrayRegion(jarr, 0, static_cast<jsize>(n_samples), samples);
+            }
             cb_env->CallVoidMethod(
                 raw_handle->engine_global_ref,
                 raw_handle->on_audio_chunk_id,
@@ -583,8 +585,14 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             }
 
             auto handle = std::make_unique<MiniCpmOHandle>();
-            handle->params = std::make_unique<common_params>();
 
+            // Backend registration caches this setting, including on lazy standalone loads.
+            if (!mobiinfer::android_env_is_set("GGML_HEXAGON_OPPOLL") &&
+                !handle->env_guard.set("GGML_HEXAGON_OPPOLL", "1")) {
+                LOG_E("nativeInit: failed to set GGML_HEXAGON_OPPOLL");
+                return 0L;
+            }
+            handle->params = std::make_unique<common_params>();
             common_init();
 
             common_params & p = *handle->params;
@@ -656,12 +664,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             }
 
             if (!has_borrowed && !experts_dir.empty()) {
-                // Export GGML_HEXAGON_OPPOLL before backend registration, which caches it once.
-                if (!mobiinfer::android_env_is_set("GGML_HEXAGON_OPPOLL") &&
-                    !handle->env_guard.set("GGML_HEXAGON_OPPOLL", "1")) {
-                    LOG_E("nativeInit: failed to set GGML_HEXAGON_OPPOLL");
-                    return 0L;
-                }
                 if (ggml_backend_reg_count() == 0) {
                     ggml_backend_load_all();
                 }
@@ -879,11 +881,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             }
 
             if (enable_dspark) {
-                if (!mobiinfer::android_env_is_set("GGML_HEXAGON_OPPOLL") &&
-                    !handle->env_guard.set("GGML_HEXAGON_OPPOLL", "1")) {
-                    LOG_E("nativeInit: failed to set GGML_HEXAGON_OPPOLL for DSpark");
-                    return 0L;
-                }
                 handle->env_guard.set_if_unset("LLAMA_DSPARK_MEDIA_FEATURES", "1");
                 handle->env_guard.set_if_unset("LLAMA_DSPARK_TARGET_POSITIONS", "1");
 

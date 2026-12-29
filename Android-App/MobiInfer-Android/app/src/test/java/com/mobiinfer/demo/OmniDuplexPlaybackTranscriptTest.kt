@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.OmniVoiceSession.PlaybackBuffer
+import com.mobiinfer.demo.OmniVoiceSession.PlaybackBuffer.Action
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,18 +30,64 @@ class OmniDuplexPlaybackTranscriptTest {
     }
 
     @Test
-    fun bargeInInvalidatesQueuedPacketsAndLateCallbacksFromTheOldGeneration() {
+    fun emptyFinalMarkerStartsAndDrainsShortBufferedAudio() {
         val queue = OmniVoiceSession.PlaybackQueue(capacity = 1)
+        val generation = queue.current()
+        val buffer = PlaybackBuffer()
+        assertEquals(Action.WAIT, buffer.onPacket(480, isFinal = false, packetWritten = true))
+        assertEquals(Action.WAIT, buffer.onIdle(480))
+
+        assertTrue(queue.offer(generation, floatArrayOf(), 24_000, isFinal = true))
+        val marker = checkNotNull(queue.poll(generation))
+        assertTrue(marker.samples.isEmpty())
+        assertEquals(Action.PLAY, buffer.onPacket(480, marker.isFinal, packetWritten = true))
+        assertTrue(buffer.draining)
+        assertEquals(Action.WAIT, buffer.onIdle(1))
+        assertEquals(Action.FINISH, buffer.onIdle(0))
+        assertFalse(buffer.playing)
+        assertFalse(buffer.draining)
+        assertEquals(Action.FINISH, buffer.onPacket(0, marker.isFinal, packetWritten = true))
+    }
+
+    @Test
+    fun starvationPausesWithFramesRemainingAndResumesAfterRefill() {
+        val buffer = PlaybackBuffer()
+        assertEquals(Action.WAIT, buffer.onPacket(5_759, isFinal = false, packetWritten = true))
+        assertEquals(Action.PLAY, buffer.onPacket(5_760, isFinal = false, packetWritten = true))
+        assertEquals(Action.WAIT, buffer.onIdle(1_201))
+        assertEquals(Action.PAUSE, buffer.onIdle(1_200))
+        assertFalse(buffer.playing)
+        assertEquals(Action.WAIT, buffer.onIdle(1_200))
+
+        // The 1,200 queued frames survive the pause and count toward the restart threshold.
+        assertEquals(Action.WAIT, buffer.onPacket(1_200 + 4_559, isFinal = false, packetWritten = true))
+        assertEquals(Action.PLAY, buffer.onPacket(1_200 + 4_560, isFinal = false, packetWritten = true))
+        assertEquals(Action.PAUSE, buffer.onIdle(1_200))
+        assertEquals(Action.PLAY, buffer.onPacket(1_200, isFinal = true, packetWritten = true))
+        assertEquals(Action.WAIT, buffer.onIdle(1_200))
+        assertEquals(Action.FINISH, buffer.onIdle(0))
+    }
+
+    @Test
+    fun bargeInInvalidatesQueuedPacketsAndLateCallbacksFromTheOldGeneration() {
+        val queue = OmniVoiceSession.PlaybackQueue(capacity = 2)
+        val buffer = PlaybackBuffer()
         val old = queue.current()
         assertTrue(queue.offer(old, floatArrayOf(1f), 24_000, isFinal = false))
+        assertTrue(queue.offer(old, floatArrayOf(), 24_000, isFinal = true))
+        assertEquals(Action.PLAY, buffer.onPacket(5_760, isFinal = false, packetWritten = true))
         queue.discard()
+        buffer.reset()
 
         val current = queue.current()
         assertEquals(old.id + 1, current.id)
         assertNull(queue.poll(old))
-        assertFalse(queue.offer(old, floatArrayOf(2f), 24_000, isFinal = true))
-        assertTrue(queue.offer(current, floatArrayOf(3f), 24_000, isFinal = true))
-        assertArrayEquals(floatArrayOf(3f), checkNotNull(queue.poll(current)).samples, 0f)
+        assertFalse(queue.offer(old, floatArrayOf(), 24_000, isFinal = true))
+        assertTrue(queue.offer(current, floatArrayOf(3f), 24_000, isFinal = false))
+        val next = checkNotNull(queue.poll(current))
+        assertArrayEquals(floatArrayOf(3f), next.samples, 0f)
+        assertEquals(Action.WAIT, buffer.onPacket(next.samples.size.toLong(), next.isFinal, packetWritten = true))
+        assertNull(queue.poll(current))
     }
 
     @Test

@@ -272,6 +272,7 @@ struct projector_model {
 // sample_rate: sample rate of the audio (e.g. 24000 for Python T2W)
 // is_final: true if this is the last chunk of the current generation
 // ============================================================================
+// A final callback with zero samples marks the end of audio for the turn.
 using audio_output_cb_t = std::function<void(const float * samples, int n_samples, int sample_rate, bool is_final)>;
 
 #ifdef __ANDROID__
@@ -280,6 +281,7 @@ struct OmniDuplexPerf {
         uint64_t id = 0;
         const char * outcome = nullptr;
         double vpm_ms = 0, apm_ms = 0, prefill_ms = 0, decode_ms = 0;
+        double draft_ms = 0, verify_ms = 0, tts_wait_ms = 0;
         double tts_ms = 0, tts_audio_ms = 0, t2w_ms = 0, audio_ms = 0;
         int64_t silent_elided = 0, prefill_tok = 0, decode_tok = 0;
         int64_t dspark_drafted = 0, dspark_accepted = 0, vpm_frames = 0;

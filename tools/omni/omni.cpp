@@ -68,11 +68,13 @@ void OmniDuplexPerf::emit(Turn & turn) {
     __android_log_print(ANDROID_LOG_INFO, "OmniPerf",
         "turn_id=%llu outcome=%s vpm_ms=%.1f apm_ms=%.1f silent_elided=%" PRId64 " "
         "prefill_tok=%" PRId64 " prefill_ms=%.1f prefill_tps=%.1f decode_tok=%" PRId64 " decode_ms=%.1f decode_tps=%.1f "
+        "draft_ms=%.1f verify_ms=%.1f tts_wait_ms=%.1f "
         "dspark_drafted=%" PRId64 " dspark_accepted=%" PRId64 " tts_ms=%.1f tts_rtf=%.3f t2w_ms=%.1f t2w_rtf=%.3f audio_dur_ms=%.1f",
         static_cast<unsigned long long>(turn.id), turn.outcome,
         turn.vpm_ms, turn.apm_ms, turn.silent_elided,
         turn.prefill_tok, turn.prefill_ms, ratio(1000.0 * turn.prefill_tok, turn.prefill_ms),
         turn.decode_tok, turn.decode_ms, ratio(1000.0 * turn.decode_tok, turn.decode_ms),
+        turn.draft_ms, turn.verify_ms, turn.tts_wait_ms,
         turn.dspark_drafted, turn.dspark_accepted, turn.tts_ms, ratio(turn.tts_ms, turn.audio_ms),
         turn.t2w_ms, ratio(turn.t2w_ms, turn.audio_ms), turn.audio_ms);
     turn = {};
@@ -11366,7 +11368,8 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         
         // Process windows using sliding window
         int process_count = 0;
-        while (token_buffer.size() >= min_process_threshold || (need_flush && !token_buffer.empty())) {
+        while (token_buffer.size() >= min_process_threshold ||
+               (need_flush && (!token_buffer.empty() || (is_final && has_pending_speech)))) {
             // Determine how many tokens to process
             size_t process_size = std::min(token_buffer.size(), (size_t)WINDOW_SIZE);
             // 🔧 is_last_window: 只有 is_final 才算轮次真正的"最后窗口"（触发 token2wav 终结 + buffer 重置）
@@ -11402,11 +11405,13 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                 break;
             }
             if (feed_ok) {
-                if (!chunk_wav.empty()) {
-                    // Audio output callback (for WS protocol)
+                // A successful final flush may only produce an end-of-turn marker.
+                if (!chunk_wav.empty() || is_last_window) {
                     omni_dispatch_audio(ctx_omni, chunk_wav.data(), static_cast<int>(chunk_wav.size()),
                                         sample_rate, is_last_window, audio_generation);
+                }
 
+                if (!chunk_wav.empty()) {
                     if (write_wav_files) {
                         std::string wav_path = tts_wav_output_dir + "/wav_" + std::to_string(ctx_omni->wav_turn_base + wav_idx) + ".wav";
 
@@ -12563,6 +12568,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     int perf_decode_tok = 0;
     bool perf_final_queued = false;
     bool perf_eot = false;
+    double draft_ms = 0, verify_ms = 0, tts_wait_ms = 0;
+    const auto elapsed_ms = [](std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    };
     const auto & spec_types = params->speculative.types;
     const bool perf_dspark = std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
                              != spec_types.end();
@@ -12572,6 +12581,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         ctx_omni->duplex_perf.record(perf_turn_id, [&](OmniDuplexPerf::Turn & turn) {
             turn.decode_ms += ms;
             turn.decode_tok += perf_decode_tok;
+            turn.draft_ms += draft_ms;
+            turn.verify_ms += verify_ms;
+            turn.tts_wait_ms += tts_wait_ms;
             if (perf_dspark) {
                 turn.dspark_drafted += spec_drafted_total;
                 turn.dspark_accepted += spec_accepted_total;
@@ -12915,7 +12927,13 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     dp.deterministic = spec_deterministic;
 
                     llama_moe_prefetch_anchor(ctx_omni->ctx_llama, &anchor_tok, 1);
+#ifdef __ANDROID__
+                    const auto draft_start = std::chrono::steady_clock::now();
+#endif
                     common_speculative_draft(ctx_omni->ctx_spec);
+#ifdef __ANDROID__
+                    draft_ms += elapsed_ms(draft_start);
+#endif
                     dp = {};
 
                     // Remove temporary draft denoising block KV rows [base_pos, -1) from ctx_dft
@@ -12999,7 +13017,13 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 };
 
                 llama_set_embeddings(ctx_omni->ctx_llama, true);
+#ifdef __ANDROID__
+                const auto verify_start = std::chrono::steady_clock::now();
+#endif
                 const int dec_rc = llama_decode(ctx_omni->ctx_llama, verify_batch);
+#ifdef __ANDROID__
+                verify_ms += elapsed_ms(verify_start);
+#endif
                 llama_set_embeddings(ctx_omni->ctx_llama, false);
 
                 if (dec_rc != 0) {
@@ -13167,20 +13191,28 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 #ifdef __ANDROID__
             perf_final_queued |= local_is_end_of_turn && ctx_omni->t2w_thread_info &&
                                  !ctx_omni->use_python_token2wav;
+            const auto tts_wait_start = std::chrono::steady_clock::now();
 #endif
 
+            bool queued;
             {
                 std::unique_lock<std::mutex> lock(ctx_omni->tts_thread_info->mtx);
                 ctx_omni->tts_thread_info->cv.wait(lock, [&]{
                     return !ctx_omni->tts_thread_running || ctx_omni->generation_interrupted() ||
                         ctx_omni->tts_thread_info->queue.size() < (size_t)ctx_omni->tts_thread_info->MAX_QUEUE_SIZE;
                 });
-                if (!ctx_omni->tts_thread_running || ctx_omni->generation_interrupted()) {
-                    delete llm_out;
-                    decode_ok = false;
-                    break;
+                queued = ctx_omni->tts_thread_running && !ctx_omni->generation_interrupted();
+                if (queued) {
+                    ctx_omni->tts_thread_info->queue.push(llm_out);
                 }
-                ctx_omni->tts_thread_info->queue.push(llm_out);
+            }
+#ifdef __ANDROID__
+            tts_wait_ms += elapsed_ms(tts_wait_start);
+#endif
+            if (!queued) {
+                delete llm_out;
+                decode_ok = false;
+                break;
             }
             ctx_omni->tts_thread_info->cv.notify_all();
         }

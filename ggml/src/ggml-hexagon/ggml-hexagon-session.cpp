@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
@@ -616,7 +618,16 @@ void ggml_hexagon_session::flush_pending(bool all, bool yield_cpu_poll) {
                 return ggml_hexagon_rtt_now_ns() / 1000000ULL;
             });
             if (dec.timed_out) {
-                this->mark_dsp_fatal(GGML_HEXAGON_AEE_EEXPIRED, "flush_pending watchdog timeout");
+                const uint64_t rsp_seq = this->batch_rsp_seq.load(std::memory_order_acquire);
+                const uint64_t req_seq = this->batch_req_seq.load(std::memory_order_acquire);
+                const uint64_t elapsed_ms = ggml_hexagon_rtt_now_ns() / 1000000ULL - wait_state.start_ms;
+                const char * poll_mode = blocking ? (wait_state.escalated ? "blocking_after_spin" : "blocking") : "spin";
+                char reason[256];
+                std::snprintf(reason, sizeof(reason),
+                    "flush_pending watchdog timeout rsp_seq=%" PRIu64 " req_seq=%" PRIu64
+                    " pending_count=%" PRIu64 " elapsed_ms=%" PRIu64 " poll_mode=%s",
+                    rsp_seq, req_seq, req_seq - std::min(rsp_seq, req_seq), elapsed_ms, poll_mode);
+                this->mark_dsp_fatal(GGML_HEXAGON_AEE_EEXPIRED, reason);
                 break;
             }
             continue;
