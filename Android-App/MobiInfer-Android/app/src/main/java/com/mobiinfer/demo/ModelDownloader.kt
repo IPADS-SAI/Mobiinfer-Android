@@ -1324,17 +1324,21 @@ object ModelDownloader {
         val supplementalDraft = model.supplementalDraftSha256?.let {
             it to requireNotNull(model.draftFileName)
         }
-        val manifestEntries = rawEntries.filterNot { it.second == supplementalDraft?.second }
-        val orderedEntries = manifestEntries.filterNot { it.second == deferManifestPath } +
-            manifestEntries.filter { it.second == deferManifestPath } + listOfNotNull(supplementalDraft)
+        val orderedEntries = rawEntries.filterNot { it.second == deferManifestPath } +
+            rawEntries.filter { it.second == deferManifestPath } + listOfNotNull(supplementalDraft)
         val canonicalRoot = dir.canonicalPath + File.separator
-        val entries = orderedEntries.map { (sha256, relativePath) ->
-            val target = File(dir, relativePath)
-            require(target.canonicalPath.startsWith(canonicalRoot)) {
-                "Invalid bundle path: $relativePath"
+        // Match the final checksum of the sequential download when a
+        // manifest repeats a path or the catalog pins a supplemental draft.
+        val entries = orderedEntries.asReversed()
+            .map { (sha256, relativePath) ->
+                val target = File(dir, relativePath).canonicalFile
+                require(target.path.startsWith(canonicalRoot)) {
+                    "Invalid bundle path: $relativePath"
+                }
+                Triple(sha256, relativePath, target)
             }
-            Triple(sha256, relativePath, target)
-        }
+            .distinctBy { it.third }
+            .asReversed()
         sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
 
         fun checkCancelled() {
