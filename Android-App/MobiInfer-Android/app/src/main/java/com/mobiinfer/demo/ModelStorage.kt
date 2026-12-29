@@ -7,6 +7,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import com.mobiinfer.demo.model.definitions.miniCpmO55Family
 import com.mobiinfer.demo.model.definitions.miniCpmO55SharedSidecarSha256
 import java.io.File
 import java.io.FileInputStream
@@ -396,15 +397,15 @@ object ModelStorage {
         omniViewsReaped = true
     }
 
-    private const val OMNI_TIER_PREFIX = "minicpm-o-5_5-"
     private const val OMNI_SHARED_PATH = "shared/minicpm-o-5_5"
 
     internal fun supportsSharedOmniSidecars(model: ModelInfo) =
-        !model.isLocal && model.id.startsWith(OMNI_TIER_PREFIX)
+        !model.isLocal && model.family == miniCpmO55Family
 
     private fun omniSidecarRoots(modelsRoot: File, ownDir: File? = null): List<File> =
-        (listOf(File(modelsRoot, OMNI_SHARED_PATH)) + modelsRoot.listFiles().orEmpty()
-            .filter { it.name.startsWith(OMNI_TIER_PREFIX) }.sortedBy { it.name })
+        (listOf(File(modelsRoot, OMNI_SHARED_PATH)) + ModelInfo.ALL_KNOWN_MODELS
+            .filter(::supportsSharedOmniSidecars)
+            .map { File(modelsRoot, it.effectiveDirName) }.distinct().sortedBy { it.name })
             .filter { it != ownDir && resolveLocalScannedFile(modelsRoot, it.relativeTo(modelsRoot).path) != null }
 
     private fun installedOmniModelsRoot(directory: File, model: ModelInfo): File? =
