@@ -676,34 +676,31 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
         jstring diffusionModelPath, jstring llmPath, jstring llmVisionPath, jstring vaePath,
         jstring tokenizerPath, jstring t5xxlPath, jstring taesdPath, jint nThreads, jstring backend,
         jstring hexagonArch, jint flashAttn) {
-    try {
-        const std::string model  = jstringToStdString(env, diffusionModelPath);
-        const std::string llm    = jstringToStdString(env, llmPath);
-        const std::string vision = jstringToStdString(env, llmVisionPath);
-        const std::string vae    = jstringToStdString(env, vaePath);
-        const std::string tok    = jstringToStdString(env, tokenizerPath);
-        const std::string t5     = jstringToStdString(env, t5xxlPath);
-        const std::string tae    = jstringToStdString(env, taesdPath);
-        const std::string be     = jstringToStdString(env, backend);
-        const std::string arch   = jstringToStdString(env, hexagonArch);
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            const std::string model  = jstringToStdString(env, diffusionModelPath);
+            const std::string llm    = jstringToStdString(env, llmPath);
+            const std::string vision = jstringToStdString(env, llmVisionPath);
+            const std::string vae    = jstringToStdString(env, vaePath);
+            const std::string tok    = jstringToStdString(env, tokenizerPath);
+            const std::string t5     = jstringToStdString(env, t5xxlPath);
+            const std::string tae    = jstringToStdString(env, taesdPath);
+            const std::string be     = jstringToStdString(env, backend);
+            const std::string arch   = jstringToStdString(env, hexagonArch);
 
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        return init_imagegen_locked(
-            model, llm, vision, t5, tae, vae, tok, "", "", 0u, "", 0u, 0,
-            nThreads, be, arch, flashAttn, /*is_ext_init=*/false);
-    } catch (const std::exception & e) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error(e.what());
-        LOG_E("imagegen initialization failed: %s", e.what());
-        return JNI_FALSE;
-    } catch (...) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error("unknown imagegen initialization error");
-        LOG_E("unknown imagegen initialization error");
-        return JNI_FALSE;
-    }
+            std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+            return init_imagegen_locked(
+                model, llm, vision, t5, tae, vae, tok, "", "", 0u, "", 0u, 0,
+                nThreads, be, arch, flashAttn, /*is_ext_init=*/false);
+        },
+        JNI_FALSE,
+        [&](const char * msg) {
+            const char * text = msg != nullptr ? msg : "unknown imagegen initialization error";
+            std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+            release_context_and_moe_locked();
+            set_last_error(text);
+            LOG_E("imagegen initialization failed: %s", text);
+        });
 }
 
 // Extended initializer supporting optional connectors (LLaDA-Image) and
@@ -715,72 +712,69 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         jstring tokenizerPath, jstring t5xxlPath, jstring taesdPath, jstring connectorsPath,
         jstring moeManifestPath, jint moeMode, jstring moeBackend, jlong moeBudgetMb,
         jint nThreads, jstring backend, jstring hexagonArch, jint flashAttn) {
-    try {
-        const std::string conn     = jstringToStdString(env, connectorsPath);
-        const std::string manifest = jstringToStdString(env, moeManifestPath);
-        const std::string mbe      = jstringToStdString(env, moeBackend);
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            const std::string conn     = jstringToStdString(env, connectorsPath);
+            const std::string manifest = jstringToStdString(env, moeManifestPath);
+            const std::string mbe      = jstringToStdString(env, moeBackend);
 
-        if (moeMode < SD_MOE_MODE_OFF || moeMode > SD_MOE_MODE_REQUIRED) {
-            const std::string err = "invalid moeMode: " + std::to_string(moeMode) +
-                                    " (expected 0=OFF, 1=AUTO, 2=REQUIRED)";
-            set_last_error(err);
-            LOG_E("%s", err.c_str());
-            return JNI_FALSE;
-        }
-        const uint32_t mode = static_cast<uint32_t>(moeMode);
+            if (moeMode < SD_MOE_MODE_OFF || moeMode > SD_MOE_MODE_REQUIRED) {
+                const std::string err = "invalid moeMode: " + std::to_string(moeMode) +
+                                        " (expected 0=OFF, 1=AUTO, 2=REQUIRED)";
+                set_last_error(err);
+                LOG_E("%s", err.c_str());
+                return JNI_FALSE;
+            }
+            const uint32_t mode = static_cast<uint32_t>(moeMode);
 
-        uint32_t backend_kind = 0u;
-        if (!parse_moe_backend_kind(mbe, backend_kind)) {
-            const std::string err = "invalid moeBackend: " + mbe +
-                                    " (expected '', 'cpu', 'auto', or 'htp')";
-            set_last_error(err);
-            LOG_E("%s", err.c_str());
-            return JNI_FALSE;
-        }
+            uint32_t backend_kind = 0u;
+            if (!parse_moe_backend_kind(mbe, backend_kind)) {
+                const std::string err = "invalid moeBackend: " + mbe +
+                                        " (expected '', 'cpu', 'auto', or 'htp')";
+                set_last_error(err);
+                LOG_E("%s", err.c_str());
+                return JNI_FALSE;
+            }
 
-        if (mode == SD_MOE_MODE_REQUIRED && manifest.empty()) {
-            set_last_error("MoE mode REQUIRED requires a non-empty manifest path");
-            LOG_E("MoE mode REQUIRED requires a non-empty manifest path");
-            return JNI_FALSE;
-        }
+            if (mode == SD_MOE_MODE_REQUIRED && manifest.empty()) {
+                set_last_error("MoE mode REQUIRED requires a non-empty manifest path");
+                LOG_E("MoE mode REQUIRED requires a non-empty manifest path");
+                return JNI_FALSE;
+            }
 
-        if (moeBudgetMb < 0 ||
-            static_cast<uint64_t>(moeBudgetMb) >
-                (std::numeric_limits<uint64_t>::max() / (1024ull * 1024ull))) {
-            const std::string err = "invalid moeBudgetMb: " + std::to_string(moeBudgetMb);
-            set_last_error(err);
-            LOG_E("%s", err.c_str());
-            return JNI_FALSE;
-        }
+            if (moeBudgetMb < 0 ||
+                static_cast<uint64_t>(moeBudgetMb) >
+                    (std::numeric_limits<uint64_t>::max() / (1024ull * 1024ull))) {
+                const std::string err = "invalid moeBudgetMb: " + std::to_string(moeBudgetMb);
+                set_last_error(err);
+                LOG_E("%s", err.c_str());
+                return JNI_FALSE;
+            }
 
-        const std::string model  = jstringToStdString(env, diffusionModelPath);
-        const std::string llm    = jstringToStdString(env, llmPath);
-        const std::string vision = jstringToStdString(env, llmVisionPath);
-        const std::string vae    = jstringToStdString(env, vaePath);
-        const std::string tok    = jstringToStdString(env, tokenizerPath);
-        const std::string t5     = jstringToStdString(env, t5xxlPath);
-        const std::string tae    = jstringToStdString(env, taesdPath);
-        const std::string be     = jstringToStdString(env, backend);
-        const std::string arch   = jstringToStdString(env, hexagonArch);
+            const std::string model  = jstringToStdString(env, diffusionModelPath);
+            const std::string llm    = jstringToStdString(env, llmPath);
+            const std::string vision = jstringToStdString(env, llmVisionPath);
+            const std::string vae    = jstringToStdString(env, vaePath);
+            const std::string tok    = jstringToStdString(env, tokenizerPath);
+            const std::string t5     = jstringToStdString(env, t5xxlPath);
+            const std::string tae    = jstringToStdString(env, taesdPath);
+            const std::string be     = jstringToStdString(env, backend);
+            const std::string arch   = jstringToStdString(env, hexagonArch);
 
-        const bool use_ext = !conn.empty() || (mode != SD_MOE_MODE_OFF && !manifest.empty());
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        return init_imagegen_locked(
-            model, llm, vision, t5, tae, vae, tok, conn, manifest, mode, mbe, backend_kind, moeBudgetMb,
-            nThreads, be, arch, flashAttn, use_ext);
-    } catch (const std::exception & e) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error(e.what());
-        LOG_E("imagegen extended initialization failed: %s", e.what());
-        return JNI_FALSE;
-    } catch (...) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error("unknown imagegen extended initialization error");
-        LOG_E("unknown imagegen extended initialization error");
-        return JNI_FALSE;
-    }
+            const bool use_ext = !conn.empty() || (mode != SD_MOE_MODE_OFF && !manifest.empty());
+            std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+            return init_imagegen_locked(
+                model, llm, vision, t5, tae, vae, tok, conn, manifest, mode, mbe, backend_kind, moeBudgetMb,
+                nThreads, be, arch, flashAttn, use_ext);
+        },
+        JNI_FALSE,
+        [&](const char * msg) {
+            const char * text = msg != nullptr ? msg : "unknown imagegen extended initialization error";
+            std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+            release_context_and_moe_locked();
+            set_last_error(text);
+            LOG_E("imagegen extended initialization failed: %s", text);
+        });
 }
 
 JNIEXPORT jlong JNICALL

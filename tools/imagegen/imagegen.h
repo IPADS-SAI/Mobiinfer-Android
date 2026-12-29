@@ -133,7 +133,7 @@ struct imagegen_gen_params {
 
     // Appended at end of struct to preserve C ABI field offsets for existing callers.
     // Optional LoRA adapters, applied before sampling and stacked in order.
-    const imagegen_lora * loras;
+    const struct imagegen_lora * loras;
     int lora_count;
 
     // Optional image-to-image input. Packed RGB8, init_width * init_height * 3
@@ -297,7 +297,7 @@ IMAGEGEN_API const char * imagegen_model_version(const struct imagegen_ctx * ctx
 IMAGEGEN_API bool imagegen_supports_video(const struct imagegen_ctx * ctx);
 
 struct imagegen_video_params {
-    const imagegen_lora * loras;
+    const struct imagegen_lora * loras;
     int lora_count;
     const char * prompt;
     const char * negative_prompt;      // NULL -> empty

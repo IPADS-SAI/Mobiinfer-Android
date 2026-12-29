@@ -16,6 +16,7 @@ import android.widget.TextView
 import android.widget.VideoView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -559,6 +560,8 @@ class VideoActivity : AppCompatActivity() {
                     it.isLooping = true
                     videoView.start()
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 outcome = getString(R.string.video_failed, "${e.javaClass.simpleName}: ${e.message}")
                 tvProgress.text = outcome

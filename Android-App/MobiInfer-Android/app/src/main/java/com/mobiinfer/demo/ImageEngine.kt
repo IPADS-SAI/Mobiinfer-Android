@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -1001,6 +1002,8 @@ class ImageEngine private constructor(
                 fps = meta[4].toInt(),
                 rawPath = rawPath
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             outcome = "error: ${e.javaClass.simpleName}: ${e.message}"
             _state.value = ImageState.Error(e)

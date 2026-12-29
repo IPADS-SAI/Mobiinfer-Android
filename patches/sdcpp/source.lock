@@ -5,7 +5,7 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "474bc9208929039e18c382151f05014f26e528fc",
+  "source_tree": "ce5c7229de7682498bd3d819976720800ea5e3fe",
   "series_file": "series",
   "series_sha256": "325e7e793c93cee8ca82792e1f57a2aefa599d8592a3d333a94c54acc110ceb4",
   "patches": [
@@ -79,7 +79,7 @@
     },
     {
       "name": "110-hexagon-w8a8-int8-hmx.patch",
-      "sha256": "89f86a0ca5d18835a0b2b6868b54e085ee670a3e8937bbe1febad0ca4d77eafe"
+      "sha256": "22634ced08baf793ffd1a5d9d8fe465580ebb8c3d76875b1970fb99bd0ddc1c5"
     }
   ],
   "features": {
