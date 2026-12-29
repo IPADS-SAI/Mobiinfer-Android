@@ -1,6 +1,7 @@
 #include "speculative-internal.h"
 
 #include "sampling.h"
+#include "../src/llama-dflash-fused-plan.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -70,8 +71,66 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_speculative_ddtree_stats                 ddtree_stats;
 
     // per-instance cached env flags (evaluated once in constructor, avoiding per-step getenv)
-    bool use_fused_inject_cfg = true;
-    bool defer_process_cfg    = true;
+    bool use_fused_inject_cfg     = true;
+    bool defer_process_cfg        = true;
+    bool fused_inject_denoise_cfg = false;
+
+    struct pending_inject_state {
+        std::vector<float>     features;
+        std::vector<llama_pos> pos;
+        int32_t                n_inj = 0;
+        void clear() {
+            n_inj = 0;
+            features.clear();
+            pos.clear();
+        }
+    };
+    std::vector<pending_inject_state> pending_inject;
+    std::vector<bool>                 seq_begun;
+
+    // Flushes any deferred target-feature injection rows into ctx_dft via standalone
+    // fused_inject decode. Always clears pending_inject[seq_id] so a failed flush
+    // never leaves stale state blocking a follow-up retry.
+    bool flush_pending_inject(llama_seq_id seq_id) {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) pending_inject.size()) {
+            return true;
+        }
+        auto & pend = pending_inject[(size_t) seq_id];
+        if (pend.n_inj <= 0) {
+            return true;
+        }
+        const int32_t n_inj = pend.n_inj;
+        llama_batch flush_b = batch_inject;
+        flush_b.n_tokens    = n_inj;
+        flush_b.embd        = pend.features.data();
+        for (int32_t j = 0; j < n_inj; ++j) {
+            const llama_pos p = pend.pos[(size_t) j];
+            flush_b.pos[j] = p;
+            if (is_mrope) {
+                for (int32_t axis = 1; axis < 4; ++axis) {
+                    flush_b.pos[axis * n_inj + j] = (axis == 3 ? 0 : p);
+                }
+            }
+            flush_b.n_seq_id[j]  = 1;
+            flush_b.seq_id[j][0] = seq_id;
+            flush_b.logits[j]    = false;
+        }
+        struct fused_inject_guard {
+            llama_context * ctx;
+            ~fused_inject_guard() { llama_dflash_set_fused_inject(ctx, false); }
+        } guard{ params.ctx_dft };
+        llama_dflash_set_fused_inject(params.ctx_dft, true);
+        const int32_t rc = llama_decode(params.ctx_dft, flush_b);
+        pend.clear();
+        if (rc != 0) {
+            ctx_guard_suspended[seq_id] = true;
+            llama_memory_seq_rm(llama_get_memory(params.ctx_dft), seq_id, -1, -1);
+            LOG_WRN("%s: deferred fused_inject flush failed rc=%d (seq=%d, n_inj=%d), suspending draft\n",
+                    __func__, rc, (int) seq_id, (int) n_inj);
+            return false;
+        }
+        return true;
+    }
 
     // per-seq guard: true once sequence exceeds draft safe context and falls back to target-only decoding
     std::vector<bool> ctx_guard_suspended;
@@ -472,6 +531,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // Cache per-instance runtime flags once at construction time.
         use_fused_inject_cfg = !rt_cfg.q4_rs_rows && rt_cfg.dflash_fused_inject;
         defer_process_cfg    = rt_cfg.dflash_defer_process;
+        // Only a standalone DFlash-2 selector receives accepted rows here.
+        // A second speculator (e.g. n-gram) can force pre-verification processing.
+        fused_inject_denoise_cfg = rt_cfg.dflash_fused_inject_denoise && use_fused_inject_cfg &&
+                                  selector_top_k > 0 && n_seq == 1 && params.types.size() == 1 && can_defer_process();
+        pending_inject.resize(n_seq);
+        seq_begun.assign(n_seq, false);
 
         // Resolve MoE I/O-aware adaptive speculative depth config first so unified
         // LLAMA_SPEC_DEPTH_MODE (auto|io|legacy|off) governs both outer controllers cleanly.
@@ -608,6 +673,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        // An empty begin follows KV removal or replacement in the server.
+        // The old rows belong to the previous request, and the next short
+        // prefill must be committed before it can be checkpointed.
+        if (prompt.empty()) {
+            pending_inject[seq_id].clear();
+        }
+        seq_begun[seq_id] = !prompt.empty();
         adapt_state[seq_id].reset(adapt_cfg);
         io.reset_seq((size_t) seq_id);
         ngram_last_step[seq_id] = 0;
@@ -648,6 +720,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        // A non-empty begin can follow a short final chunk of this sequence.
+        if (pending_inject[seq_id].n_inj > 0 && !flush_pending_inject(seq_id)) {
+            return;
+        }
+
         const int32_t safe_ctx = common_speculative_draft_safe_ctx(params.ctx_dft);
         const int32_t block_need = a4_armed ? a4_block_rows : (params.n_max + (is_dspark ? 0 : 1));
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
@@ -664,6 +741,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     "Drafts may degrade.\n",
                     __func__, (int) pos_max, N - 1);
         }
+    }
+
+    bool finish(llama_seq_id seq_id) override {
+        if (!fused_inject_denoise_cfg || seq_id != 0) {
+            return true;
+        }
+        seq_begun[seq_id] = false;
+        if (ctx_guard_suspended[seq_id]) {
+            return false;
+        }
+        const auto & pending = pending_inject[seq_id];
+        if (pending.n_inj > 0 &&
+                pending.pos.back() != llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id)) {
+            // A partial rollback invalidates the queued tail. Do not cache it.
+            LOG_WRN("%s: deferred DFlash rows do not match the target prefix (seq=%d)\n", __func__, (int) seq_id);
+            pending_inject[seq_id].clear();
+            return false;
+        }
+        return flush_pending_inject(seq_id);
     }
 
     bool process(const llama_batch & batch_in) override {
@@ -738,7 +834,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             }
             const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-            const bool can_resume_from_reset = (min_pos == 0 || dft_pos_max < 0);
+            // A failed deferred flush clears the draft KV. A later target suffix
+            // cannot rebuild its lost prefix, so wait for a fresh prefill.
+            const bool can_resume_from_reset = min_pos == 0 || (dft_pos_max < 0 && !fused_inject_denoise_cfg);
             const bool can_resume_contiguous = (dft_pos_max >= 0 && dft_pos_max + 1 == min_pos);
             if ((can_resume_from_reset || can_resume_contiguous) &&
                 ctx_guard_suspended[seq_id] && max_pos + 1 + block_need <= safe_ctx) {
@@ -788,6 +886,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const bool use_fused_inject = use_fused_inject_cfg;
 
                 if (use_fused_inject) {
+                    if (pending_inject[seq_id].n_inj > 0 && !flush_pending_inject(seq_id)) {
+                        break;
+                    }
+                    if (llama_dflash::can_defer_fused_inject(
+                            fused_inject_denoise_cfg, seq_begun[(size_t) seq_id],
+                            n_seq, a4_armed, media_features,
+                            n_chunk, offset, n_rows, pending_inject[(size_t) seq_id].n_inj)) {
+                        auto & pend = pending_inject[(size_t) seq_id];
+                        pend.n_inj = n_chunk;
+                        pend.features.assign(features_buf.data(),
+                                features_buf.data() + (size_t) n_chunk * (size_t) n_embd_enc);
+                        pend.pos.resize((size_t) n_chunk);
+                        for (int32_t i = 0; i < n_chunk; ++i) {
+                            pend.pos[(size_t) i] = batch_in.pos[i_batch_beg[seq_id] + offset + i];
+                        }
+                        continue;
+                    }
+
                     llama_batch fused_batch = batch_inject;
                     fused_batch.n_tokens    = n_chunk;
                     fused_batch.embd        = features_buf.data();
@@ -1550,6 +1666,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 LOG_INF("A4CYCLE seq=%d committed=%" PRId64 " n_past=%d anchor=%d n_draft_max=%d\n",
                         (int) seq_id, a4_committed_tokens, (int) dp.n_past, (int) dp.id_last, (int) dp.n_max);
             }
+            int32_t fused_inj_n = 0;
+            const float * fused_inj_feat = nullptr;
+            if (pending_inject[(size_t) seq_id].n_inj > 0) {
+                auto & pend = pending_inject[(size_t) seq_id];
+                if (n_seq == 1 && !a4_armed &&
+                    pend.n_inj + n_block_tokens <= (int32_t) llama_n_ubatch(ctx_dft)) {
+                    for (int32_t j = 0; j < pend.n_inj; ++j) {
+                        common_batch_add(batch, 0, pend.pos[(size_t) j], { seq_id }, false);
+                    }
+                    fused_inj_n    = pend.n_inj;
+                    fused_inj_feat = pend.features.data();
+                    pend.n_inj     = 0;
+                } else {
+                    if (!flush_pending_inject(seq_id)) {
+                        dp.result->clear();
+                        continue;
+                    }
+                }
+            }
             i_block_beg[seq_id] = batch.n_tokens;
             n_block    [seq_id] = n_block_tokens;
             a4_block_idx[seq_id] = n_blocks_added++;
@@ -1560,9 +1695,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const bool want_logits = !selector_top_k && (!a4_armed || i < a4_head_k);
                 common_batch_add(batch, i == 0 ? dp.id_last : mask_token_id, n + i, { seq_id }, want_logits);
             }
+            if (fused_inj_n > 0) {
+                llama_dflash_set_fused_inject_denoise(ctx_dft, fused_inj_feat, fused_inj_n);
+            }
         }
 
         if (batch.n_tokens == 0) {
+            llama_dflash_set_fused_inject_denoise(ctx_dft, nullptr, 0);
             return;
         }
 
@@ -1578,6 +1717,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const int64_t t_draft_io0 = io_adapt_cfg.enabled ? ggml_time_us() : 0;
         const int64_t t_draft0 = a4_timing ? ggml_time_us() : 0;
         int ret = llama_decode(ctx_dft, batch);
+        llama_dflash_set_fused_inject_denoise(ctx_dft, nullptr, 0);
         if (a4_armed) {
             // consume the per-decode A4 marker even when the decode failed, so a later ordinary
             // decode on this context cannot inherit the A4 graph shape

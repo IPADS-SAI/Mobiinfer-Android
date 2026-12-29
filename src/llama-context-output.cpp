@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-dflash-fused-plan.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -1037,8 +1038,11 @@ void llama_context::decode_extract_pre_norm(ggml_tensor * t_h_pre_norm, const ll
     // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
     const auto & hparams = model.hparams;
     const bool masked    = cparams.embeddings_pre_norm_masked;
-    const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
-    const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
+    const auto pn_slice  = llama_dflash::compute_pre_norm_slice(
+            masked, (int32_t) ubatch.n_tokens, dflash_fused_inject_n,
+            n_tokens_prev, n_outputs_prev, n_outputs);
+    const int64_t n_rows = pn_slice.n_rows;
+    const int64_t offset = pn_slice.offset;
 
     if (embd_pre_norm.data && t_h_pre_norm && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
         ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_pre_norm);
@@ -1537,16 +1541,17 @@ bool llama_context::extract_dflash_sel(const llm_graph_result * res, const llama
     const int32_t top_k = (int32_t) model.hparams.dflash_selector_top_k;
     const int32_t rank  = (int32_t) model.hparams.dflash_selector_rank;
     const int32_t n_blocks = (int32_t) ubatch.n_seqs_unq;
-    if (top_k <= 0 || rank <= 0 || n_blocks <= 0 || (ubatch.n_tokens % n_blocks) != 0) {
+    const int32_t pos_offset = res->dflash_sel_pos_offset;
+    const int32_t block_size = res->dflash_sel_block_size;
+    const auto sel_layout = llama_dflash::compute_selector_layout(
+            (int32_t) ubatch.n_tokens, dflash_fused_inject_n, n_blocks, pos_offset, block_size);
+    if (top_k <= 0 || rank <= 0 || !sel_layout.valid) {
         dflash_sel.valid = false;
         return false;
     }
 
-    const int32_t tokens_per_block = (int32_t) ubatch.n_tokens / n_blocks;
-    const int32_t pos_offset = res->dflash_sel_pos_offset;
-    const int32_t block_size = res->dflash_sel_block_size;
-    const int32_t sel_per_block = pos_offset > 0 ? (block_size - pos_offset) : tokens_per_block;
-    const int32_t n_sel_tokens  = sel_per_block * n_blocks;
+    const int32_t sel_per_block = sel_layout.sel_per_block;
+    const int32_t n_sel_tokens  = sel_layout.n_sel_tokens;
 
     if (sel_per_block <= 0 || n_sel_tokens <= 0 ||
         t_cand->type != GGML_TYPE_I32 || t_unary->type != GGML_TYPE_F32 || t_gate->type != GGML_TYPE_F32 ||

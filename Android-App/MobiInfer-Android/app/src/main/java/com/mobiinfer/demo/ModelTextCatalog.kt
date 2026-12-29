@@ -12,6 +12,7 @@ import androidx.annotation.StringRes
  * reflection, safe under resource shrinking).
  */
 enum class ModelDescriptionKey(val resName: String) {
+    LOCAL("local_import_label"),
     QWEN4_IQ2_NL_G16("model_desc_qwen4_iq2_nl_g16"),
     QWEN4_MIX23("model_desc_qwen4_mix23"),
     QWEN4_IQ3_NL_G16("model_desc_qwen4_iq3_nl_g16"),
@@ -41,6 +42,7 @@ enum class ModelDescriptionKey(val resName: String) {
     QWEN4_Q3K_RETIRED("model_desc_qwen4_q3k_retired"),
     QWEN4_Q40_RETIRED("model_desc_qwen4_q40_retired"),
     QWEN4_GSQ_RCO_Q3K_RETIRED("model_desc_qwen4_gsq_rco_q3k_retired"),
+    MINIMAX_H3_PI15_Q4("model_desc_minimax_h3_pi15_q4"),
     QWEN4_Q4K_RETIRED("model_desc_qwen4_q4k_retired");
 
     companion object {
@@ -86,6 +88,7 @@ enum class ModelTierLabelKey(val resName: String) {
 object ModelTextCatalog {
     @StringRes
     fun descriptionRes(key: ModelDescriptionKey): Int = when (key) {
+        ModelDescriptionKey.LOCAL -> R.string.local_import_label
         ModelDescriptionKey.QWEN4_IQ2_NL_G16 -> R.string.model_desc_qwen4_iq2_nl_g16
         ModelDescriptionKey.QWEN4_MIX23 -> R.string.model_desc_qwen4_mix23
         ModelDescriptionKey.QWEN4_IQ3_NL_G16 -> R.string.model_desc_qwen4_iq3_nl_g16
@@ -115,6 +118,7 @@ object ModelTextCatalog {
         ModelDescriptionKey.QWEN4_Q3K_RETIRED -> R.string.model_desc_qwen4_q3k_retired
         ModelDescriptionKey.QWEN4_Q40_RETIRED -> R.string.model_desc_qwen4_q40_retired
         ModelDescriptionKey.QWEN4_GSQ_RCO_Q3K_RETIRED -> R.string.model_desc_qwen4_gsq_rco_q3k_retired
+        ModelDescriptionKey.MINIMAX_H3_PI15_Q4 -> R.string.model_desc_minimax_h3_pi15_q4
         ModelDescriptionKey.QWEN4_Q4K_RETIRED -> R.string.model_desc_qwen4_q4k_retired
     }
 

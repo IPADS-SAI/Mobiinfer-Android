@@ -7,7 +7,7 @@ import com.mobiinfer.demo.model.PackageFile
 
 // Existing installations only. Old DFlash2 and projector files are optional and unpinned.
 private val legacyDraft = PackageFile("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", optional = true)
-private val legacyProjector = qwen4Projector.copy(sha256 = null)
+private val legacyProjector = qwen4Projector.copy(sha256 = null, bytes = null)
 
 private fun legacy(
     id: String,

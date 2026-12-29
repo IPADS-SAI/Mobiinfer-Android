@@ -31,7 +31,10 @@ internal class CrashReportCoordinator(
         val appCtx = activity.applicationContext
         activity.lifecycleScope.launch {
             val pending = withContext(Dispatchers.IO) {
-                CrashReportStore.detectPendingCrashOnLaunch(appCtx)
+                val detected = CrashReportStore.detectPendingCrashOnLaunch(appCtx) ?: return@withContext null
+                runCatchingNonCancellation {
+                    enrichPendingReport(detected)
+                }.getOrDefault(detected)
             } ?: return@launch
             if (activity.isFinishing || activity.isDestroyed) {
                 // Allow retry on the next Activity instance if this one finished early.
@@ -152,5 +155,29 @@ internal class CrashReportCoordinator(
 
     companion object {
         private val promptedThisProcess = AtomicBoolean(false)
+
+        // A previous process's final runtime state is unknown. A fresh startup
+        // or a surviving cache cannot establish what was active at the crash.
+        internal fun enrichPendingReport(
+            report: CrashReportStore.PendingCrashReport,
+        ): CrashReportStore.PendingCrashReport {
+            return try {
+                val header = DiagnosticReportBuilder.CapabilitySnapshotHeader(
+                    source = "PREVIOUS_PROCESS_UNAVAILABLE",
+                    socModel = report.socModel,
+                    sdkInt = report.sdkInt,
+                    abi = report.abi,
+                    quarantineSummary = "unknown",
+                )
+                val updatedText = DiagnosticReportBuilder.attachCapabilitySnapshotHeader(
+                    reportText = report.reportText,
+                    header = header,
+                    maxChars = CrashReportStore.MAX_REPORT_TEXT_CHARS,
+                )
+                report.copy(reportText = updatedText)
+            } catch (_: Throwable) {
+                report
+            }
+        }
     }
 }

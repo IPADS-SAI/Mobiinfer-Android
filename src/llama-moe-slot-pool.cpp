@@ -663,26 +663,19 @@ int32_t llama_moe_slot_runtime::impl::select_group_for_restore(int32_t preferred
         const auto & grp = chunk_pool_groups[(size_t) preferred_gid];
         return grp.alive < grp.target ? preferred_gid : -1;
     }
-    std::vector<int32_t> alive(chunk_pool_groups.size());
-    std::vector<int32_t> target(chunk_pool_groups.size());
-    for (size_t g = 0; g < chunk_pool_groups.size(); ++g) {
-        alive[g]  = chunk_pool_groups[g].alive;
-        target[g] = chunk_pool_groups[g].target;
-    }
-    return llama_moe::select_pool_group_for_restore(alive, target);
+    // Watermark polling also selects a candidate. Avoid allocating temporary
+    // vectors on every poll, particularly under memory pressure.
+    return llama_moe::select_pool_group_for_restore(chunk_pool_groups.size(),
+            [&](size_t g) { return chunk_pool_groups[g].alive; },
+            [&](size_t g) { return chunk_pool_groups[g].target; });
 }
 
 
 
 int32_t llama_moe_slot_runtime::impl::select_group_for_target_grow() const {
-    if (chunk_pool_groups.empty()) return -1;
-    std::vector<int32_t> cur(chunk_pool_groups.size());
-    std::vector<int32_t> cap(chunk_pool_groups.size());
-    for (size_t g = 0; g < chunk_pool_groups.size(); ++g) {
-        cur[g] = chunk_pool_groups[g].target;
-        cap[g] = chunk_pool_groups[g].init_target;
-    }
-    return llama_moe::select_pool_group_for_restore(cur, cap);
+    return llama_moe::select_pool_group_for_restore(chunk_pool_groups.size(),
+            [&](size_t g) { return chunk_pool_groups[g].target; },
+            [&](size_t g) { return chunk_pool_groups[g].init_target; });
 }
 
 
@@ -906,7 +899,7 @@ size_t llama_moe_slot_runtime::impl::restore_chunk_pool_one(int64_t pressure_res
     const int32_t gid = select_group_for_restore(preferred_gid);
     if (gid < 0) return 0;
     auto & grp = chunk_pool_groups[(size_t) gid];
-    const size_t need_bytes = grp.chunk_bytes > 0 ? grp.chunk_bytes : chunk_paging_chunk_bytes;
+    const size_t need_bytes = llama_moe::pool_group_chunk_bytes(grp, chunk_paging_chunk_bytes);
     if (default_global && chunk_pool_share_slots) {
         const int64_t reserve_kib = std::max({pressure_reserve_kib, chunk_paging_grow_floor_kb,
                 (int64_t) env.chunk_grow_high_mb() * 1024});

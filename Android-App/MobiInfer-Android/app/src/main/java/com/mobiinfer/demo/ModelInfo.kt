@@ -40,7 +40,18 @@ data class ExtraFileSource(
 )
 
 /** One selected tier on one backend. No independent copies of the package metadata. */
-data class ModelInfo(val variant: ModelVariant, val backend: RuntimeBackend) {
+data class ModelInfo(
+    val variant: ModelVariant,
+    val backend: RuntimeBackend,
+    val localRelativePath: String? = null,
+    val localFiles: List<LocalModelFile> = emptyList(),
+    val localSourcePath: String? = null,
+    val localBundleDir: String? = null,
+    val architecture: String? = null,
+    val supportsThinkingFromMetadata: Boolean = false,
+    val localTotalBytes: Long? = null,
+) {
+    val isLocal get() = localRelativePath != null
     val weights = variant.byBackend.getValue(backend)
     val id get() = variant.id
     val family get() = variant.family
@@ -53,6 +64,8 @@ data class ModelInfo(val variant: ModelVariant, val backend: RuntimeBackend) {
         else -> backend.badge
     }
     val displayName = when {
+        isLocal && backend.isHexagonNpu -> family.title
+        isLocal -> "${family.title.removeSuffix(")")}, $backendBadge)"
         weights is ImagePackage -> family.title
         backendBadge == null -> "${family.title} (${weights.label})"
         else -> "${family.title} (${weights.label}, $backendBadge)"
@@ -60,7 +73,22 @@ data class ModelInfo(val variant: ModelVariant, val backend: RuntimeBackend) {
 
     fun isSupportedOn(backend: RuntimeBackend): Boolean = backend in variant.byBackend
 
-    fun getDescription(context: Context): String = context.getString(ModelTextCatalog.descriptionRes(weights.description))
+    /** Only entries with distinct tiled and standard packages have a sibling. */
+    val standardVariant: StandardGgufPackage?
+        get() = if (variant.byBackend[RuntimeBackend.NPU_HEXAGON] is ExternalMoEPackage)
+            variant.byBackend[RuntimeBackend.CPU] as? StandardGgufPackage else null
+
+    fun resolvedForBackend(backend: RuntimeBackend): ModelInfo =
+        if (this.backend == backend) this else copy(backend = backend)
+
+    fun getDescription(context: Context): String =
+        if (isLocal) {
+            listOfNotNull(
+                if (expertsDirectory != null) "Hexagon" else "GGUF", architecture, quant.takeIf { it.isNotBlank() },
+                draftFileName?.let { "DSpark" }, mmprojFileName?.let { "mmproj" },
+                formatApproxStorageSize(installedBytes),
+            ).joinToString(" · ")
+        } else context.getString(ModelTextCatalog.descriptionRes(weights.description))
 
     val gguf = weights.gguf
     val projector = weights.projector
@@ -83,15 +111,16 @@ data class ModelInfo(val variant: ModelVariant, val backend: RuntimeBackend) {
     val msBranch get() = weights.source.msBranch
     val hfBranch get() = weights.source.hfBranch
     val hasRemoteSources get() = !hfRepo.isNullOrBlank() || !msRepo.isNullOrBlank()
-    val totalBytes get() = weights.totalBytes
+    val totalBytes get() = localTotalBytes ?: weights.totalBytes
 
     private val moe = weights as? ExternalMoEPackage
     // Profile matching uses the registered expert quantization. The selected file uses weights.quant.
-    val quant = (variant.byBackend[RuntimeBackend.NPU_HEXAGON] as? ExternalMoEPackage)?.quant.orEmpty()
+    val quant = if (isLocal) weights.quant else (variant.byBackend[RuntimeBackend.NPU_HEXAGON] as? ExternalMoEPackage)?.quant.orEmpty()
     val expertsDirectory = moe?.expertsDir
     val expertsLayerCount get() = moe?.layers ?: 0
     val expertsManifestSha256 get() = moe?.expertsSha256
-    val bundleManifestFile = moe?.manifest
+    val bundleManifestFile = if (isLocal) null else moe?.manifest
+    val draftBytes get() = moe?.draft?.bytes
     val draftFileName = moe?.draft?.path
     val draftSha256 get() = moe?.draft?.sha256
     val draftOptionalForInference get() = moe?.draft?.optional == true
@@ -121,6 +150,10 @@ data class ModelInfo(val variant: ModelVariant, val backend: RuntimeBackend) {
 
     private val image = weights as? ImagePackage
     val isImage get() = image != null
+    val isH3Video get() = image?.audioVaeFileName != null
+    val audioVaeFileName = image?.audioVaeFileName
+    val llmVisionFileName = image?.llmVisionFileName
+    val weightsOverrideFileName = image?.weightsOverrideFileName
     val defaultSteps = image?.steps
     val defaultCfg = image?.cfg
     val extraFileBytes = image?.extraBytes.orEmpty()
@@ -128,7 +161,7 @@ data class ModelInfo(val variant: ModelVariant, val backend: RuntimeBackend) {
     val extraFiles = extraFileBytes.keys.toList()
 
     // Bundles have a pinned size. Standalone files may share already-installed accessories.
-    val installedBytes: Long = if (moe != null) moe.totalBytes else
+    val installedBytes: Long = if (moe != null || isLocal) totalBytes else
         (ggufBytes ?: 0L) + (mmprojBytes ?: 0L) + (acousticBytes ?: 0L) + extraFileBytes.values.sum()
 
     fun downloadBytes(sharedExtraBytes: Long): Long =
@@ -156,8 +189,13 @@ data class ModelInfo(val variant: ModelVariant, val backend: RuntimeBackend) {
         fun availableModelsFor(
             backend: RuntimeBackend,
             includeInstalledRetired: ((ModelInfo) -> Boolean)? = null,
-        ): List<ModelInfo> = modelsByBackend.getValue(backend).values.filter {
-            !it.retired || includeInstalledRetired?.invoke(it) == true
+        ): List<ModelInfo> = buildList {
+            val bound = modelsByBackend.getValue(backend).values
+            bound.filterNotTo(this) { it.retired }
+            addAll(ScannedModelRegistry.availableModelsFor(backend))
+            if (includeInstalledRetired != null) {
+                bound.filterTo(this) { it.retired && includeInstalledRetired(it) }
+            }
         }
 
         fun defaultModelFor(backend: RuntimeBackend): ModelInfo {
@@ -170,8 +208,28 @@ data class ModelInfo(val variant: ModelVariant, val backend: RuntimeBackend) {
             backend: RuntimeBackend,
             includeRetired: Boolean = false,
         ): ModelInfo? {
-            val model = modelsByBackend.getValue(backend)[modelId ?: return null] ?: return null
-            return model.takeIf { includeRetired || !it.retired }
+            if (modelId.isNullOrBlank()) return null
+            if (ModelCatalog[modelId] != null) {
+                return modelsByBackend.getValue(backend)[modelId]?.takeIf { includeRetired || !it.retired }
+            }
+            val local = ScannedModelRegistry.findById(modelId) ?: legacyScannedModelForId(modelId)
+            return local?.takeIf { it.isSupportedOn(backend) }?.resolvedForBackend(backend)
+        }
+
+        /**
+         * Maps the old catalog ids for locally dropped Qwen3.5 GGUFs to the
+         * dynamic scanned entry with the same file name, so an existing
+         * selection survives the switch to pure directory scanning.
+         */
+        private fun legacyScannedModelForId(modelId: String): ModelInfo? {
+            val fileName = when (modelId) {
+                "qwen35-4b" -> "qwen3-5-4B-Q4_K_M.gguf"
+                "qwen35-9b" -> "Qwen3.5-9B-UD-Q4_K_XL.gguf"
+                else -> return null
+            }
+            return ScannedModelRegistry.models().firstOrNull {
+                it.ggufFileName.equals(fileName, ignoreCase = true)
+            }
         }
 
         /** Protect active packages across backend switches, including CPU/GPU sibling folders. */

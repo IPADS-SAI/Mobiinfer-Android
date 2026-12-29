@@ -23,8 +23,11 @@ data class ModelFamilyGroup(
         get() = tiers.size > 1
 
     companion object {
-        fun familyIdFor(model: ModelInfo): String =
-            if (model.retired && model.weights.tier == null) "retired:${model.id}" else model.family.id
+        fun familyIdFor(model: ModelInfo): String = when {
+            model.isLocal -> model.id
+            model.retired && model.weights.tier == null -> "retired:${model.id}"
+            else -> model.family.id
+        }
 
         fun tierLabelKeyFor(model: ModelInfo): ModelTierLabelKey? = model.weights.tier
 
@@ -116,9 +119,17 @@ data class ModelFamilyGroup(
          * for status toasts when a model belongs to a multi-tier family.
          */
         fun localizedDisplayName(context: Context, model: ModelInfo): String {
+            if (model.isLocal) {
+                return model.displayName.replaceLastLocalLabel(context.getString(R.string.local_import_label))
+            }
             if (model.weights.tier == null) return model.displayName
             val tierLabel = resolveTierLabel(context, model)
             return "${model.family.title} ($tierLabel)"
+        }
+
+        private fun String.replaceLastLocalLabel(label: String): String {
+            val index = lastIndexOf("Local")
+            return if (index < 0) this else replaceRange(index, index + "Local".length, label)
         }
     }
 }

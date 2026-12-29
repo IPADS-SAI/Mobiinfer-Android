@@ -1,6 +1,8 @@
 package com.mobiinfer.demo
 
+import android.content.SharedPreferences
 import android.content.res.ColorStateList
+import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
@@ -20,15 +22,49 @@ import com.mobiinfer.demo.tools.AgentToolsConfig
 import com.mobiinfer.demo.tools.AgentToolsPrefsStore
 import com.mobiinfer.demo.tools.AgentToolsRuntime
 import com.mobiinfer.demo.tools.CustomJsonHttpMethod
+import com.mobiinfer.demo.tools.LinuxShellTool
 import com.mobiinfer.demo.tools.McpClientManager
 import com.mobiinfer.demo.tools.McpProtocol
 import com.mobiinfer.demo.tools.McpToolClassifier
 import com.mobiinfer.demo.tools.StoredMcpServer
+import com.mobiinfer.demo.tools.WebSearchProviderConfig
 import com.mobiinfer.demo.tools.WebSearchProviderType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.UUID
+
+/** Return a complete form to bind, or null to keep the current unsaved edits. */
+internal class WebSearchSettingsSelection {
+    private var saved: WebSearchProviderConfig? = null
+    var provider = WebSearchProviderType.PARALLEL
+        private set
+    var method = CustomJsonHttpMethod.GET
+
+    fun refresh(active: WebSearchProviderConfig, afterSave: Boolean = false): WebSearchProviderConfig? {
+        if (!afterSave && saved == active) return null
+        saved = active
+        return bind(active)
+    }
+
+    fun select(preferences: SharedPreferences, next: WebSearchProviderType): WebSearchProviderConfig? {
+        if (next == provider) return null
+        val settings = AgentToolsPrefsStore.loadWebSearchSettings(preferences, next)
+        if (!next.supportsApiKey && !next.defaultEndpointUrl.isNullOrEmpty()) {
+            // Built-in keyless providers take effect immediately. All others
+            // remain in the form until the user explicitly saves.
+            AgentToolsPrefsStore.updateWebSearchSettings(preferences, next, settings.endpointUrl, "")
+            saved = settings
+        }
+        return bind(settings)
+    }
+
+    private fun bind(settings: WebSearchProviderConfig): WebSearchProviderConfig {
+        provider = settings.type
+        method = settings.customHttpMethod
+        return settings
+    }
+}
 
 /**
  * UI and lifecycle controller for the opt-in Agent Tools (Web Fetch, Web Search,
@@ -48,8 +84,7 @@ internal class AgentToolsSettingsController(
     private val engine: LlamaEngine,
 ) {
     private var currentConfig: AgentToolsConfig = AgentToolsConfig()
-    private var selectedSearchProvider: WebSearchProviderType = WebSearchProviderType.PARALLEL
-    private var selectedCustomMethod: CustomJsonHttpMethod = CustomJsonHttpMethod.GET
+    private val search = WebSearchSettingsSelection()
     private var updatingSwitches: Boolean = false
 
     private var activeDialog: AlertDialog? = null
@@ -86,7 +121,7 @@ internal class AgentToolsSettingsController(
             showSearchProviderPicker()
         }
         activity.findViewById<MaterialButton>(R.id.btn_agent_search_custom_method).setOnClickListener {
-            selectedCustomMethod = if (selectedCustomMethod == CustomJsonHttpMethod.GET) {
+            search.method = if (search.method == CustomJsonHttpMethod.GET) {
                 CustomJsonHttpMethod.POST
             } else {
                 CustomJsonHttpMethod.GET
@@ -111,11 +146,9 @@ internal class AgentToolsSettingsController(
         refresh()
     }
 
-    fun refresh() {
+    fun refresh(afterSearchSave: Boolean = false) {
         if (activity.isDestroyed || activity.isFinishing) return
         currentConfig = AgentToolsPrefsStore.load(activity.applicationContext)
-        selectedSearchProvider = currentConfig.webSearchProvider
-        selectedCustomMethod = currentConfig.webSearchCustomMethod
 
         renderHeaderSummary()
 
@@ -128,17 +161,7 @@ internal class AgentToolsSettingsController(
 
         val searchConfigGroup = activity.findViewById<View>(R.id.layout_agent_web_search_config)
         searchConfigGroup.isVisible = currentConfig.webSearchEnabled
-        renderSearchProviderControls()
-
-        val endpointField = activity.findViewById<EditText>(R.id.et_agent_search_endpoint)
-        if (!endpointField.hasFocus()) {
-            endpointField.setText(currentConfig.effectiveWebSearchEndpoint())
-        }
-        val apiKeyField = activity.findViewById<EditText>(R.id.et_agent_search_api_key)
-        if (!apiKeyField.hasFocus()) {
-            apiKeyField.setText(currentConfig.webSearchApiKey)
-        }
-        activity.findViewById<TextView>(R.id.tv_agent_search_error).isVisible = false
+        search.refresh(currentConfig.toWebSearchProviderConfig(), afterSearchSave)?.let(::bindSearchFields)
 
         renderMcpServersList()
     }
@@ -153,7 +176,7 @@ internal class AgentToolsSettingsController(
     }
 
     private fun renderHeaderSummary() {
-        val activeCount = currentConfig.enabledFeatureCount
+        val activeCount = currentConfig.enabledFeatureCount + if (LinuxShellTool.active(activity) != null) 1 else 0
         val dot = activity.findViewById<View>(R.id.settings_agent_tools_dot)
         val dotColor = if (activeCount > 0) {
             activity.getColor(R.color.welcome_chipset_supported)
@@ -177,15 +200,27 @@ internal class AgentToolsSettingsController(
         }
     }
 
+    private fun bindSearchFields(settings: WebSearchProviderConfig) {
+        // Replace both fields even when one still has focus. A focused value
+        // belongs to the old provider and must never be saved under the new one.
+        activity.findViewById<EditText>(R.id.et_agent_search_endpoint).setText(settings.endpointUrl)
+        activity.findViewById<EditText>(R.id.et_agent_search_api_key).apply {
+            transformationMethod = PasswordTransformationMethod.getInstance()
+            setText(settings.apiKey.orEmpty())
+        }
+        activity.findViewById<TextView>(R.id.tv_agent_search_error).isVisible = false
+        renderSearchProviderControls()
+    }
+
     private fun renderSearchProviderControls() {
         activity.findViewById<MaterialButton>(R.id.btn_agent_search_provider).text =
-            providerLabel(selectedSearchProvider)
-        val isCustom = selectedSearchProvider == WebSearchProviderType.CUSTOM_JSON
+            providerLabel(search.provider)
+        val isCustom = search.provider == WebSearchProviderType.CUSTOM_JSON
         activity.findViewById<View>(R.id.row_agent_search_custom_method).isVisible = isCustom
         activity.findViewById<MaterialButton>(R.id.btn_agent_search_custom_method).text =
-            selectedCustomMethod.wireMethod
+            search.method.wireMethod
         activity.findViewById<View>(R.id.layout_agent_search_api_key).isVisible =
-            selectedSearchProvider.supportsApiKey
+            search.provider.supportsApiKey
     }
 
     private fun providerLabel(type: WebSearchProviderType): String = when (type) {
@@ -195,6 +230,7 @@ internal class AgentToolsSettingsController(
         WebSearchProviderType.DEEPSEEK -> activity.getString(R.string.agent_tools_search_provider_deepseek)
         WebSearchProviderType.BRAVE -> activity.getString(R.string.agent_tools_search_provider_brave)
         WebSearchProviderType.TAVILY -> activity.getString(R.string.agent_tools_search_provider_tavily)
+        WebSearchProviderType.KEENABLE -> activity.getString(R.string.agent_tools_search_provider_keenable)
         WebSearchProviderType.SEARXNG -> activity.getString(R.string.agent_tools_search_provider_searxng)
         WebSearchProviderType.CUSTOM_JSON -> activity.getString(R.string.agent_tools_search_provider_custom)
     }
@@ -203,36 +239,17 @@ internal class AgentToolsSettingsController(
         if (activity.isDestroyed || activity.isFinishing) return
         val providers = WebSearchProviderType.entries
         val labels = providers.map(::providerLabel).toTypedArray()
-        val checkedIndex = providers.indexOf(selectedSearchProvider).coerceAtLeast(0)
+        val checkedIndex = providers.indexOf(search.provider).coerceAtLeast(0)
 
         activeDialog?.dismiss()
         val dialog = AlertDialog.Builder(activity)
             .setTitle(R.string.agent_tools_search_provider_label)
             .setSingleChoiceItems(labels, checkedIndex) { d, which ->
                 d.dismiss()
-                val next = providers[which]
-                val previousDefault = selectedSearchProvider.defaultEndpointUrl.orEmpty()
-                selectedSearchProvider = next
-                renderSearchProviderControls()
-                val endpointField = activity.findViewById<EditText>(R.id.et_agent_search_endpoint)
-                val currentText = endpointField.text?.toString().orEmpty().trim()
-                val nextDefault = next.defaultEndpointUrl.orEmpty()
-                val isBuiltInKeyless = !next.requiresApiKey && !next.supportsApiKey && nextDefault.isNotEmpty()
-                if (isBuiltInKeyless || currentText.isEmpty() || currentText == previousDefault) {
-                    endpointField.setText(nextDefault)
-                }
-                // Auto-persist built-in keyless provider switches immediately so
-                // navigating back never silently reverts to the previous provider.
-                if (isBuiltInKeyless) {
-                    AgentToolsPrefsStore.updateWebSearchSettings(
-                        context = activity.applicationContext,
-                        provider = next,
-                        endpoint = nextDefault,
-                        apiKey = currentConfig.webSearchApiKey,
-                        customMethod = selectedCustomMethod,
-                    )
-                    currentConfig = AgentToolsPrefsStore.load(activity.applicationContext)
-                    activity.findViewById<TextView>(R.id.tv_agent_search_error).isVisible = false
+                val preferences = AgentToolsPrefsStore.prefs(activity.applicationContext)
+                search.select(preferences, providers[which])?.let { settings ->
+                    bindSearchFields(settings)
+                    currentConfig = AgentToolsPrefsStore.load(preferences)
                 }
             }
             .setNegativeButton(R.string.cancel, null)
@@ -245,8 +262,11 @@ internal class AgentToolsSettingsController(
     private fun saveWebSearchSettings() {
         val endpoint = activity.findViewById<EditText>(R.id.et_agent_search_endpoint)
             .text?.toString().orEmpty().trim()
-        val apiKey = activity.findViewById<EditText>(R.id.et_agent_search_api_key)
-            .text?.toString().orEmpty().trim()
+        val apiKey = if (search.provider.supportsApiKey) {
+            activity.findViewById<EditText>(R.id.et_agent_search_api_key).text?.toString().orEmpty().trim()
+        } else {
+            ""
+        }
         val errorView = activity.findViewById<TextView>(R.id.tv_agent_search_error)
 
         when (val validation = AgentToolsPrefsStore.validateSearchEndpointUrl(endpoint)) {
@@ -258,7 +278,7 @@ internal class AgentToolsSettingsController(
             is AgentToolsPrefsStore.UrlValidationResult.Valid -> Unit
         }
 
-        if (selectedSearchProvider.requiresApiKey && apiKey.isEmpty()) {
+        if (search.provider.requiresApiKey && apiKey.isEmpty()) {
             errorView.setText(R.string.agent_tools_search_key_required)
             errorView.isVisible = true
             return
@@ -267,12 +287,12 @@ internal class AgentToolsSettingsController(
         errorView.isVisible = false
         AgentToolsPrefsStore.updateWebSearchSettings(
             context = activity.applicationContext,
-            provider = selectedSearchProvider,
+            provider = search.provider,
             endpoint = endpoint,
             apiKey = apiKey,
-            customMethod = selectedCustomMethod,
+            customMethod = search.method,
         )
-        refresh()
+        refresh(afterSearchSave = true)
         Toast.makeText(activity, R.string.agent_tools_search_saved, Toast.LENGTH_SHORT).show()
     }
 
@@ -306,6 +326,7 @@ internal class AgentToolsSettingsController(
         }
 
         val enabledSwitch = row.findViewById<MaterialSwitch>(R.id.switch_mcp_server_enabled)
+        enabledSwitch.contentDescription = server.name
         enabledSwitch.isChecked = server.enabled
         enabledSwitch.setOnCheckedChangeListener { _, checked ->
             val updated = currentConfig.mcpServers.map {

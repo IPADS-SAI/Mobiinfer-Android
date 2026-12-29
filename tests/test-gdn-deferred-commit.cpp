@@ -579,6 +579,24 @@ void test_runtime_boundaries() {
     CHECK(multi_hybrid->get_mem_recr()->seq_pos_max(0) == -1 && multi_hybrid->get_mem_attn()->seq_pos_max(0) == -1,
           "late failure drops both recurrent and attention state");
 
+    // A cleared recurrent tail alone can mask stale attention and indexer rows
+    // because the hybrid position is the minimum across its components.
+    REQUIRE(multi_hybrid->get_mem_idx(), "expected a mirrored indexer");
+    REQUIRE(!decode_and_get_logits(multi.get(), prompt, 0).empty(), "refill hybrid slot");
+    for (bool partial : { true, false }) {
+        const auto mode = partial ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE;
+        std::vector<uint8_t> empty(llama_state_seq_get_size_ext(multi.get(), 1, mode));
+        REQUIRE(!empty.empty() && llama_state_seq_get_data_ext(multi.get(), empty.data(), empty.size(), 1, mode)
+                == empty.size(), "save empty peer");
+        REQUIRE(llama_state_seq_set_data_ext(multi.get(), empty.data(), empty.size(), 0, mode)
+                == empty.size(), "restore empty peer into occupied slot");
+        CHECK(multi_hybrid->get_mem_recr()->seq_pos_max(0) == -1, "empty restore clears recurrent tail");
+        CHECK(multi_hybrid->get_mem_attn()->seq_pos_max(0) == (partial ? original_pos : -1),
+              "only full restore clears attention");
+        CHECK(multi_hybrid->get_mem_idx()->seq_pos_max(0) == (partial ? original_pos : -1),
+              "only full restore clears the mirrored indexer");
+    }
+
     llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
     llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
     REQUIRE(llama_set_sampler(ctx.get(), 0, chain.get()), "enable backend sampling");

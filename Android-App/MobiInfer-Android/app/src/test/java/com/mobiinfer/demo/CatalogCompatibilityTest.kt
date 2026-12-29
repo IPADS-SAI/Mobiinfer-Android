@@ -63,6 +63,15 @@ class CatalogCompatibilityTest {
     }
 
     @Test
+    fun miniCpm5DraftSizeAppliesOnlyToTiledPackages() {
+        for (id in listOf("minicpm5-15b-a2.5b-q3k-compact", "minicpm5-15b-a2.5b-q40")) {
+            assertEquals(id, 246_415_360L, npu(id).draftBytes)
+        }
+        val standard = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.CPU))
+        assertNull(standard.draftBytes)
+    }
+
+    @Test
     fun miniCpmV47TiersHaveDistinctLayoutsAndVideoSupport() {
         val text = npu("q2k-full")
         assertEquals("experts", text.expertsDirectory)
@@ -75,6 +84,28 @@ class CatalogCompatibilityTest {
         assertEquals("mmproj-MiniCPM-V-4_7-real-f16-pad4320.gguf", video.mmprojFileName)
         assertFalse(video.mmprojOptionalForInference)
         assertTrue(video.supportsVideo)
+    }
+
+    @Test
+    fun minimaxVideoKeepsTheSharedEncoderAndDedicatedAudioAndVisionFiles() {
+        val model = npu("sd-minimax-h3-pi15-q4")
+        assertTrue(model.isH3Video)
+        assertTrue(model.isImage)
+        assertEquals("leejet/MiniMax-H3-GGUF", model.hfRepo)
+        assertEquals(2, model.defaultSteps)
+        assertEquals(
+            listOf(
+                "Qwen3VL-4B-Instruct-Q4_K_M.gguf", "minimax_h3_video_vae_fp16.safetensors",
+                model.audioVaeFileName, "mmh3-4b-ClipProj-v3.1.safetensors",
+                model.llmVisionFileName, model.weightsOverrideFileName,
+            ),
+            model.extraFiles,
+        )
+        assertEquals(model.extraFiles.toSet(), model.extraFileSources.keys)
+        val adapter = model.extraFileSources.getValue(requireNotNull(model.weightsOverrideFileName))
+        assertEquals("Lakonik/pi-H3", adapter.hfRepo)
+        assertEquals("pi_h3_1_5_2step_adapter/diffusion_pytorch_model.safetensors", adapter.remotePath)
+        assertEquals(11_420_663_904L, model.downloadBytes(model.extraFileBytes.values.sum()))
     }
 
     @Test

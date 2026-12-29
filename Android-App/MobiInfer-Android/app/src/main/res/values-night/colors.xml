@@ -13,6 +13,32 @@
     <color name="surface_variant">#FF2D3040</color>
     <color name="on_surface_variant">#FFC3BDD0</color>
     <color name="outline">#FF87839A</color>
+    <color name="outline_variant">#FF454651</color>
+    <color name="surface_container_lowest">#FF0F1014</color>
+    <color name="surface_container_low">#FF14151B</color>
+    <color name="surface_container">#FF1F2028</color>
+    <color name="surface_container_high">#FF292A32</color>
+    <color name="surface_container_highest">#FF34353E</color>
+    <color name="error">#FFFFB4AB</color>
+    <color name="on_error">#FF690005</color>
+    <color name="error_container">#FF93000A</color>
+    <color name="on_error_container">#FFFFDAD6</color>
+    <color name="tertiary">#FFE6B9E5</color>
+    <color name="on_tertiary">#FF422743</color>
+    <color name="tertiary_container">#FF593F5A</color>
+    <color name="on_tertiary_container">#FFFBD8FA</color>
+    <color name="surface_inverse">#FFE6E1E9</color>
+    <color name="on_surface_inverse">#FF303036</color>
+    <color name="video_badge_scrim">#CC121216</color>
+    <color name="state_success">#FF79D79A</color>
+    <color name="state_success_container">#FF193022</color>
+    <color name="on_state_success_container">#FFB8F5C9</color>
+    <color name="state_warning">#FFF3C575</color>
+    <color name="state_warning_container">#FF332613</color>
+    <color name="on_state_warning_container">#FFFFDDB0</color>
+    <color name="state_error">#FFFCA5A5</color>
+    <color name="state_error_container">#FF3B1A1E</color>
+    <color name="on_state_error_container">#FFFFDAD6</color>
     <color name="window_background">#FF121212</color>
     <color name="welcome_chipset_standard">#F3C575</color>
     <color name="welcome_chipset_supported">#79D79A</color>
@@ -45,6 +71,15 @@
     <color name="settings_ready_badge_text">#FFC9BCFF</color>
     <color name="settings_ready_chip_active_bg">#FF342A61</color>
     <color name="settings_ready_chip_active_stroke">#FFA99BFF</color>
+    <!-- Orchid-amethyst update palette (dark): vibrant plum-orchid analogous to @color/primary (#A99BFF). -->
+    <color name="settings_update_badge_bg">#FF381E45</color>
+    <color name="settings_update_badge_stroke">#FF8F48B0</color>
+    <color name="settings_update_badge_text">#FFF2B8FF</color>
+    <color name="settings_update_chip_active_bg">#FF4A245C</color>
+    <color name="settings_update_chip_active_stroke">#FFE28AF8</color>
+    <color name="settings_card_update_stroke">#FF8F48B0</color>
+    <color name="settings_update_button_bg">#FFD884F2</color>
+    <color name="settings_update_button_text">#FF2A0D38</color>
     <color name="settings_warning_surface">#FF2A2216</color>
     <color name="settings_warning_stroke">#FF524024</color>
     <color name="settings_retired_badge_bg">#FF262433</color>
@@ -59,7 +94,7 @@
     <color name="settings_mini_switch_track_loading">#FF5F5199</color>
     <color name="settings_mini_switch_thumb_stroke">#26000000</color>
     <color name="settings_drawer_new_stroke">#FF4C3C8A</color>
-    <color name="settings_conv_time">#FF85889E</color>
+    <color name="settings_conv_time">@color/on_surface_variant</color>
 
     <!-- Local API Live Monitor semantic status tokens (dark). -->
     <color name="monitor_dot_idle">#FF79D79A</color>

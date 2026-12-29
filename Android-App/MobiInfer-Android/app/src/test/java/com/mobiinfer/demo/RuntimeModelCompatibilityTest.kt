@@ -1,0 +1,329 @@
+package com.mobiinfer.demo
+
+import com.mobiinfer.demo.capability.CapabilityBackend
+import com.mobiinfer.demo.capability.CompatibilityReasonCode
+import com.mobiinfer.demo.capability.CompatibilityStatus
+import com.mobiinfer.demo.model.PackageFile
+import com.mobiinfer.demo.model.StandardGgufPackage
+import org.junit.Assert.*
+import org.junit.Test
+
+class RuntimeModelCompatibilityTest {
+    private val htp = BackendCapability(
+        status = CapabilityStatus.READY, rawArch = 79, selectedSkel = 79,
+        nHvx = 2, smokeOps = listOf("ADD_F32_64x64"),
+    )
+    private val gpu = BackendCapability(
+        status = CapabilityStatus.READY, apiVersion = 1,
+        smokeOps = listOf("RMS_NORM_F32_64", "MUL_MAT_VEC_Q4_K_256"),
+    )
+    private val image = ModelInfo.AVAILABLE_MODELS.first { it.isImage }
+    private val bundled = ModelInfo.AVAILABLE_MODELS.first { it.expertsDirectory != null && it.standardVariant != null }
+    private val limited = ModelInfo.ALL_KNOWN_MODELS.first { it.expertsDirectory != null && it.standardVariant == null }
+    private val text = ModelInfo.AVAILABLE_MODELS.first { !it.isImage && !it.isTts && it.expertsDirectory == null }
+    private val quarantine = RuntimeBackendQuarantine()
+
+    private fun runtime(
+        backend: RuntimeBackend = RuntimeBackend.NPU_HEXAGON,
+        hex: BackendCapability = htp,
+        vk: BackendCapability = gpu,
+        gb: Long = 16,
+        sdk: Int = 35,
+        socModel: String = "",
+    ): RuntimeCapabilities {
+        val device = DeviceCapabilityProfile(
+            cacheFingerprint = "active", sdkInt = sdk, abi = "arm64-v8a", socModel = socModel,
+            ramBytes = gb * 1_000_000_000L, shippedSkels = listOf(73, 75, 79, 81, 85),
+        ).withBackends(mapOf(ProbeBackend.HEXAGON to hex, ProbeBackend.VULKAN to vk))
+        val temporary = CapabilityProbePolicy.temporaryFallback(device, backend)
+        val retry = temporary && hex.reasonCode != "hexagon_policy_disabled"
+        return RuntimeCapabilities(device, CapabilityProbePolicy.ALL, backend, temporary, retry, setOf(79), false)
+    }
+
+    private fun verdict(model: ModelInfo, runtime: RuntimeCapabilities?, probed: Boolean = true) =
+        RuntimeModelCompatibility.evaluate(model, runtime, probed, 35, "arm64-v8a", quarantine)
+
+    @Test fun standardWeightsRemainUsableWithPendingAndFailedHtp() {
+        val standard = bundled.resolvedForBackend(RuntimeBackend.GPU_VULKAN)
+        assertNotEquals(bundled.effectiveDirName, standard.effectiveDirName)
+        for (status in listOf(CapabilityStatus.PENDING, CapabilityStatus.FAILED)) {
+            val runtime = runtime(RuntimeBackend.GPU_VULKAN, BackendCapability(status = status))
+            assertEquals(CapabilityBackend.VULKAN, verdict(standard, runtime).selectedBackend)
+            assertNull(verdict(bundled, runtime).selectedBackend)
+            assertEquals(CompatibilityStatus.PENDING, verdict(limited, runtime).status)
+            assertFalse(verdict(limited, runtime).overrideAllowed)
+        }
+    }
+
+    @Test fun admissionRequiresActiveBackendMaskAndSmoke() {
+        val npu = runtime()
+        assertEquals(CapabilityBackend.HEXAGON, verdict(bundled, npu).selectedBackend)
+        assertNull(verdict(text, npu.copy(enabledMask = CapabilityProbePolicy.VULKAN)).selectedBackend)
+        assertNull(verdict(text, runtime(hex = htp.copy(nHvx = 0))).selectedBackend)
+        val brokenGpu = gpu.copy(failedOps = listOf("MUL_MAT_VEC_Q4_K_256"))
+        assertNull(verdict(text, runtime(RuntimeBackend.GPU_VULKAN, vk = brokenGpu)).selectedBackend)
+        assertEquals(CapabilityBackend.HEXAGON, verdict(text, runtime(vk = brokenGpu)).selectedBackend)
+    }
+
+    @Test fun noProbeExplicitCpuAndPermanentHardwareFailureRemainDistinct() {
+        assertEquals(CompatibilityStatus.PENDING, verdict(text, null, probed = false).status)
+        val cpu = runtime(RuntimeBackend.CPU).copy(profile = null, enabledMask = 0, retryHtpOnRestart = false)
+        assertEquals(CapabilityBackend.CPU, verdict(text, cpu).selectedBackend)
+        assertEquals(CapabilityBackend.CPU, verdict(text.copy(localRelativePath = "import.gguf"), cpu).selectedBackend)
+        assertTrue(CompatibilityReasonCode.BACKEND_DISABLED in verdict(limited, cpu).reasonCodes)
+        val older = runtime(RuntimeBackend.CPU, htp.copy(status = CapabilityStatus.UNSUPPORTED, rawArch = 69,
+            selectedSkel = 0, reasonCode = "raw_arch_below_supported_floor"))
+        assertTrue(verdict(limited, older).hardBlocked)
+        assertTrue(CompatibilityReasonCode.UNSUPPORTED_BACKEND in verdict(limited, older).reasonCodes)
+        val voice = (text.weights as StandardGgufPackage).copy(acoustic = PackageFile("voice"))
+        val tts = text.copy(variant = text.variant.copy(packages = listOf(voice)))
+        assertEquals(CapabilityBackend.CPU, verdict(tts, null, probed = false).selectedBackend)
+    }
+
+    @Test fun imageSkelsMemoryAndQuarantineDoNotAffectChat() {
+        val active = runtime()
+        assertEquals(CapabilityBackend.HEXAGON, verdict(image, active).selectedBackend)
+        for (limited in listOf(runtime(gb = 6), runtime(sdk = 28), active.copy(imageSkels = setOf(75)))) {
+            assertNull(verdict(image, limited).selectedBackend)
+            assertEquals(CapabilityBackend.HEXAGON, verdict(text, limited).selectedBackend)
+        }
+        val small = verdict(image, runtime(gb = 8))
+        assertTrue(small.overrideAllowed)
+        assertEquals(CapabilityBackend.HEXAGON, small.selectedBackend)
+        quarantine.recordImageInitFailure("image_htp_init_failed")
+        assertEquals(CompatibilityStatus.PENDING, verdict(image, active).status)
+        assertEquals(CapabilityBackend.HEXAGON, verdict(text, active).selectedBackend)
+        quarantine.clearAll()
+        assertEquals(CapabilityBackend.HEXAGON, verdict(image, active).selectedBackend)
+    }
+
+    @Test fun activeRegistryDoesNotSwitchToAnotherBackendDuringTemporaryIsolation() {
+        val healthy = runtime()
+        quarantine.quarantine(RuntimeBackendQuarantine.Backend.HEXAGON, "test")
+        assertNull(verdict(bundled, healthy).selectedBackend)
+        assertNull(verdict(image, healthy).selectedBackend)
+        assertEquals(CapabilityBackend.VULKAN, verdict(text, runtime(RuntimeBackend.GPU_VULKAN)).selectedBackend)
+    }
+
+    @Test fun aCompletedTransferCannotSendWithNewSelectionWrongWeightsOrAnUnknownId() {
+        val backend = RuntimeBackend.GPU_VULKAN
+        val standard = bundled.resolvedForBackend(backend)
+        fun resume(selected: ModelInfo, id: String?, downloaded: ModelInfo?) =
+            RuntimeModelCompatibility.resumeModel(selected, backend, id, downloaded)
+        assertEquals(standard, resume(standard, standard.id, standard))
+        assertEquals(text, resume(text, null, null))
+        assertNull(resume(text, "removed-model", text))
+        assertNull(resume(text, bundled.id, standard))
+        assertNull(resume(standard, bundled.id, bundled))
+        assertNull(resume(limited, limited.id, limited))
+        assertNull(resume(standard, null, standard))
+    }
+
+    @Test fun aStandardVariantIsBoundToItsOwnPathEvenWhenPreferencesChanged() {
+        val candidates = ModelInfo.ALL_KNOWN_MODELS
+        val variants = candidates.filter { it.standardVariant != null }
+        assertTrue(variants.isNotEmpty())
+        fun path(model: ModelInfo) = "/app/models/${model.effectiveDirName}/${model.ggufFileName}"
+        for (backend in listOf(RuntimeBackend.CPU, RuntimeBackend.GPU_VULKAN)) {
+            val chosen = text.resolvedForBackend(backend)
+            for (raw in variants) {
+                val file = raw.resolvedForBackend(backend)
+                val actual = requireNotNull(MainActivityLifecycleGuard.resolveModelForPath(
+                    path(file), chosen, candidates, ::path, activeBackend = backend,
+                ))
+                assertEquals(file, actual)
+                assertNotEquals(chosen.id, actual.id)
+                assertEquals(path(file), path(actual))
+                assertNull(actual.expertsDirectory)
+                assertNotNull(verdict(actual, runtime(backend)).selectedBackend)
+                val wrong = requireNotNull(MainActivityLifecycleGuard.resolveModelForPath(
+                    path(raw), chosen, candidates, ::path, activeBackend = backend,
+                ))
+                assertEquals(raw, wrong)
+                assertNull(verdict(wrong, runtime(backend)).selectedBackend)
+                assertFalse(RuntimeModelCompatibility.sameWeights(raw, file))
+                assertTrue(RuntimeModelCompatibility.sameWeights(file, file.copy(variant = file.variant.copy(family = file.family.copy(title = "old label")))))
+
+                // Switching back to HTP must not turn the old standard file
+                // into a direct import or a tiled bundle with the same id.
+                val stale = requireNotNull(MainActivityLifecycleGuard.resolveModelForPath(
+                    path(file), text, candidates, ::path, activeBackend = RuntimeBackend.NPU_HEXAGON,
+                ))
+                assertTrue(RuntimeModelCompatibility.sameWeights(file, stale))
+                assertNull(verdict(stale, runtime()).selectedBackend)
+                assertTrue(CompatibilityReasonCode.WEIGHT_VARIANT_MISMATCH in verdict(stale, runtime()).reasonCodes)
+                assertEquals(CapabilityBackend.HEXAGON, verdict(raw, runtime()).selectedBackend)
+            }
+        }
+    }
+
+    @Test fun optionalVisionPrewarmRechecksSelectionAdmissionAndPhysicalWeightsBeforeRequest() {
+        val binding = LoadedModelBinding().apply { publish(bundled) }
+        var selected = text
+        val active = runtime()
+        var leases = 0
+        var requests = 0
+        var ready = 0
+        var afterLease: () -> Unit = {}
+        var beforeRequest: () -> Unit = {}
+        var afterRequest: () -> Unit = {}
+        val unsafe = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe").apply {
+            isAccessible = true
+        }.get(null) as sun.misc.Unsafe
+        val context = unsafe.allocateInstance(android.app.Application::class.java) as android.content.Context
+        val worker = LlamaVisionPrewarmCoordinator(
+            context = context, isDestroyed = { false }, isNativeLoaded = { true },
+            isNativeCallTimedOut = { false }, isHexagonNpuMoe = { true }, isLoadedModelMoe = { true },
+            isLocalApiUserExposed = { false }, hasDeferredVisionOnServer = { true },
+            isVisionLoadedOnServer = { false }, markVisionLoadedOnServer = { ready++ },
+            isEngineReady = { true }, loopbackPort = { 8080 }, loopbackToken = { "test" },
+            prewarmTarget = {
+                binding.matching(selected)?.takeIf { verdict(it, active).selectedBackend != null }
+            },
+            withLlmLease = { _, _, run ->
+                leases++
+                afterLease()
+                run()
+            },
+            syncVisionTokenLimits = { beforeRequest() },
+            prewarmRequest = { _, _ ->
+                requests++
+                afterRequest()
+                LocalServerChatClient.VisionPrewarmResult("loaded", true, 5)
+            },
+            isImageStackActiveOrResident = { false },
+            readMemoryAvailability = { VisionPrewarmPolicy.MIN_AVAIL_MEM_BYTES to false },
+            dispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+            logDebug = {}, logInfo = {}, logRuntime = {}, logWarn = { _, e -> throw e },
+        )
+        try {
+            worker.prewarmAsync("selection changed")
+            selected = bundled.resolvedForBackend(RuntimeBackend.CPU)
+            worker.prewarmAsync("same id different weights")
+            selected = bundled
+            quarantine.quarantine(RuntimeBackendQuarantine.Backend.HEXAGON, "test")
+            worker.prewarmAsync("quarantined")
+            assertEquals(0, leases)
+            quarantine.clearAll()
+            afterLease = { selected = text }
+            worker.prewarmAsync("switch during lease")
+            assertEquals(1, leases)
+            afterLease = {}
+            selected = bundled
+            beforeRequest = { quarantine.quarantine(RuntimeBackendQuarantine.Backend.HEXAGON, "test") }
+            worker.prewarmAsync("isolation while syncing")
+            assertEquals(0, requests)
+            quarantine.clearAll()
+            beforeRequest = {}
+            afterRequest = { binding.publish(bundled.copy()) }
+            worker.prewarmAsync("model reloaded while awaiting response")
+            assertEquals(1, requests)
+            assertEquals(0, ready)
+            afterRequest = {}
+            worker.prewarmAsync("ready")
+            assertEquals(2, requests)
+            assertEquals(1, ready)
+        } finally {
+            worker.shutdown()
+        }
+    }
+
+    @Test fun localGgufWeightSizeOnlyWarnsAndNeverSwitchesBackend() {
+        val localFile = (text.weights as StandardGgufPackage).copy(
+            gguf = text.gguf.copy(bytes = 15_000_000_000L), quant = "Q4_K_M",
+        )
+        val direct = text.copy(
+            variant = text.variant.copy(id = "read-only-local", packages = listOf(localFile)),
+            localRelativePath = "local.gguf", architecture = "llama",
+        )
+        for (backend in listOf(RuntimeBackend.CPU, RuntimeBackend.GPU_VULKAN)) {
+            val result = verdict(direct, runtime(backend, gb = 6))
+            assertEquals(CapabilityBackend.fromWire(backend.name), result.selectedBackend)
+            assertTrue(result.overrideAllowed)
+            assertFalse(result.hardBlocked)
+            assertEquals(R.string.model_activation_large_weights, result.notice())
+            assertTrue(requireNotNull(result.safeMaxContextTokens) <= direct.maxContextSize)
+        }
+    }
+
+    @Test fun displayedReasonsDistinguishCheckingTemporaryDisabledUnsupportedAndLimited() {
+        assertEquals(R.string.model_activation_checking, verdict(text, null, probed = false).notice())
+        assertEquals(R.string.model_activation_temporary, verdict(limited, runtime(RuntimeBackend.CPU)).notice())
+        assertEquals(R.string.model_activation_disabled,
+            verdict(limited, runtime(RuntimeBackend.CPU).copy(retryHtpOnRestart = false)).notice())
+        assertEquals(R.string.model_activation_unsupported,
+            verdict(limited, runtime(RuntimeBackend.CPU).copy(temporaryFallback = false)).notice())
+        assertEquals(R.string.model_activation_image_library, verdict(image, runtime().copy(imageSkels = emptySet())).notice())
+        assertEquals(R.string.model_activation_memory, verdict(image, runtime(gb = 6)).notice())
+        assertEquals(R.string.model_activation_tiling, verdict(image, runtime(gb = 8)).notice())
+        assertNull(verdict(text, runtime()).notice())
+    }
+
+    @Test fun nonQualcommAndMediaTekReportUnsupportedBackendWhileTransientArchFailureStaysPending() {
+        val standard = bundled.resolvedForBackend(RuntimeBackend.GPU_VULKAN)
+
+        val nonQualcomm = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.NOT_PRESENT,
+                reasonCode = "fastrpc_library_missing",
+                rawArch = 0,
+            ),
+            socModel = "Tensor G4",
+        )
+        assertFalse(nonQualcomm.temporaryFallback)
+        assertEquals(CapabilityBackend.VULKAN, verdict(standard, nonQualcomm).selectedBackend)
+        val nonQualcommNpu = verdict(limited, nonQualcomm)
+        assertEquals(CompatibilityStatus.UNAVAILABLE, nonQualcommNpu.status)
+        assertTrue(nonQualcommNpu.hardBlocked)
+        assertTrue(CompatibilityReasonCode.UNSUPPORTED_BACKEND in nonQualcommNpu.reasonCodes)
+
+        val mediaTek = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.NOT_PRESENT,
+                reasonCode = "hexagon_policy_disabled",
+                rawArch = 0,
+            ),
+            sdk = 30,
+            socModel = "MT6893",
+        )
+        assertFalse(mediaTek.temporaryFallback)
+        assertEquals(CapabilityBackend.VULKAN, verdict(standard, mediaTek).selectedBackend)
+        val mediaTekNpu = verdict(limited, mediaTek)
+        assertEquals(CompatibilityStatus.UNAVAILABLE, mediaTekNpu.status)
+        assertTrue(mediaTekNpu.hardBlocked)
+        assertTrue(CompatibilityReasonCode.UNSUPPORTED_BACKEND in mediaTekNpu.reasonCodes)
+
+        val transientFastRpc = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.FAILED,
+                reasonCode = "arch_probe_failed",
+                rawArch = 0,
+            ),
+            socModel = "SM8750",
+        )
+        assertTrue(transientFastRpc.temporaryFallback)
+        assertTrue(transientFastRpc.retryHtpOnRestart)
+        val transientNpu = verdict(limited, transientFastRpc)
+        assertEquals(CompatibilityStatus.PENDING, transientNpu.status)
+        assertFalse(transientNpu.hardBlocked)
+        assertTrue(CompatibilityReasonCode.BACKEND_TEMPORARILY_UNAVAILABLE in transientNpu.reasonCodes)
+
+        val runtimePolicyDisabled = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.UNKNOWN,
+                reasonCode = "hexagon_policy_disabled",
+                rawArch = 0,
+            ),
+            socModel = "SM8750",
+        )
+        assertTrue(runtimePolicyDisabled.temporaryFallback)
+        assertFalse(runtimePolicyDisabled.retryHtpOnRestart)
+        val policyDisabledNpu = verdict(limited, runtimePolicyDisabled)
+        assertEquals(CompatibilityStatus.UNAVAILABLE, policyDisabledNpu.status)
+        assertTrue(CompatibilityReasonCode.BACKEND_DISABLED in policyDisabledNpu.reasonCodes)
+    }
+}

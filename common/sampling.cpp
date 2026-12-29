@@ -775,15 +775,28 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     delete gsmpl;
 }
 
+static bool grammar_is_triggered_lazy(const struct common_sampler * gsmpl) {
+    return gsmpl != nullptr &&
+           gsmpl->grmr != nullptr &&
+           gsmpl->params.grammar_lazy &&
+           llama_sampler_grammar_is_triggered(gsmpl->grmr);
+}
+
 static bool grammar_should_apply(struct common_sampler * gsmpl) {
     if (!gsmpl->grmr) {
         return false;
+    }
+    // Once a lazy grammar has triggered (or for any non-lazy grammar), GBNF
+    // enforcement must remain active until EOG even if literal `<think>` text
+    // appears inside tool-call arguments.
+    if (llama_sampler_grammar_is_triggered(gsmpl->grmr)) {
+        return true;
     }
     if (!gsmpl->rbudget) {
         return true;
     }
     if (gsmpl->params.grammar_lazy) {
-        // if grammar is lazy, only apply when reasoning budget is not active
+        // while awaiting trigger, only apply/buffer lazy grammar outside reasoning blocks
         const auto state = common_reasoning_budget_get_state(gsmpl->rbudget);
         return state == REASONING_BUDGET_IDLE || state == REASONING_BUDGET_DONE;
     }
@@ -798,14 +811,16 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     const auto tm = gsmpl->tm();
 
     // grammar_should_apply() checks the reasoning budget state, so calculate this before we accept
+    const bool lazy_grmr_triggered_before = grammar_is_triggered_lazy(gsmpl);
     const auto accept_grammar = is_generated && grammar_should_apply(gsmpl);
-
-    if (gsmpl->rbudget && is_generated) {
-        llama_sampler_accept(gsmpl->rbudget, token);
-    }
 
     if (gsmpl->grmr && accept_grammar) {
         llama_sampler_accept(gsmpl->grmr, token);
+    }
+
+    const bool lazy_grmr_triggered_now = lazy_grmr_triggered_before || grammar_is_triggered_lazy(gsmpl);
+    if (gsmpl->rbudget && is_generated && !lazy_grmr_triggered_now) {
+        llama_sampler_accept(gsmpl->rbudget, token);
     }
 
     llama_sampler_accept(gsmpl->chain, token);
@@ -1038,8 +1053,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
     }
 
-    // apply reasoning budget first
-    llama_sampler_apply(rbudget, &cur_p);
+    // apply reasoning budget first (unless a lazy grammar has already triggered,
+    // in which case literal `<think>` inside tool arguments must never force `</think>`)
+    if (!grammar_is_triggered_lazy(gsmpl)) {
+        llama_sampler_apply(rbudget, &cur_p);
+    }
 
     if (grammar_first && grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr, &cur_p);
@@ -1070,7 +1088,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
     gsmpl->set_logits(ctx, idx);
 
-    llama_sampler_apply(rbudget,  &cur_p);
+    if (!grammar_is_triggered_lazy(gsmpl)) {
+        llama_sampler_apply(rbudget,  &cur_p);
+    }
 
     if (grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr,  &cur_p);

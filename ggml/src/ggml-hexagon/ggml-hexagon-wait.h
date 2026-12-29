@@ -48,6 +48,29 @@ static inline bool ggml_hexagon_skip_env_open(uint32_t absolute_rc, uint32_t sea
     return absolute_rc == search_rc && (search_rc == 0x72u || search_rc == GGML_HEXAGON_AEE_ERPC_DSP);
 }
 
+// Session handshake readiness check shared by ggml_backend_hexagon_get_hwinfo()
+// and host unit tests (tests/test-hexagon-wait.cpp).
+//
+// In ggml_hexagon_session::allocate(), `valid_session` is only set for
+// secondary virtual sessions (`virt_idx > 0`) via FASTRPC_RESERVE_NEW_SESSION.
+// The primary HTP0 session (`virt_idx == 0`) uses the default domain session,
+// so handshake completion is established by `valid_handle && valid_queue &&
+// valid_iface` (plus `valid_session` when `virt_idx > 0`).
+static inline bool ggml_hexagon_session_handshake_ready(
+        int  virt_idx,
+        bool valid_session,
+        bool valid_handle,
+        bool valid_queue,
+        bool valid_iface) {
+    if (virt_idx < 0) {
+        return false;
+    }
+    return ((virt_idx == 0) || valid_session) &&
+           valid_handle &&
+           valid_queue &&
+           valid_iface;
+}
+
 static constexpr uint64_t GGML_HEXAGON_SPIN_ESCALATE_MS  = 50ULL;
 static constexpr uint64_t GGML_HEXAGON_WAIT_TIMEOUT_MS   = 30000ULL;
 static constexpr uint32_t GGML_HEXAGON_SPIN_CHECK_STRIDE = 4096u;

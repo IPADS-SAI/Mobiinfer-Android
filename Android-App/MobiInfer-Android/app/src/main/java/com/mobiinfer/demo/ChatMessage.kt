@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.graphics.Bitmap
+import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
 
 sealed class ChatMessage {
     abstract val id: Long
@@ -54,7 +55,13 @@ sealed class ChatMessage {
         // Subtle collapsible tool-call chip shown only when optional v0.6 agent
         // tools executed during this turn. Null when all tools are off.
         val toolSummary: String? = null,
-        val toolDetails: String? = null
+        val toolDetails: String? = null,
+        // Per-message memory / KV / n_ctx diagnostics snapshot rendered as the
+        // always-on expandable 2nd metrics line on completed assistant turns.
+        val diagnostics: MessageDiagnosticsSnapshot? = null,
+        // Only a successful terminal event can prove a reply is complete.
+        // Legacy rows and streaming checkpoints still support normal reading and copying.
+        val replyComplete: Boolean = false,
     ) : ChatMessage()
 
     /**
@@ -71,9 +78,9 @@ sealed class ChatMessage {
         val isGenerating: Boolean = false,
         val error: String? = null,
         val elapsedMs: Long? = null,
-        // Set when the image was requested by the language model through the
-        // generate_image tool rather than by the image-mode switch.
-        val requestedByModel: Boolean = false,
+        // true for generate_image, false for a direct draw. Older records
+        // without an explicit source must remain unknown after another save.
+        val requestedByModel: Boolean? = null,
         // The seed that actually produced this picture, kept so a redraw can be
         // made under a different one instead of repeating the same image.
         val seedUsed: Long? = null,
@@ -87,7 +94,9 @@ sealed class ChatMessage {
         // Display name of the checkpoint that actually draws the picture. With
         // the tool flow the selected model is the *language* model, so the
         // card used to be labelled "Qwen3-VL" while MOSS-Image was drawing.
-        val imageModelName: String? = null
+        val imageModelName: String? = null,
+        // Stable checkpoint identity for redraws. A display name is not an ID.
+        val imageModelId: String? = null,
     ) : ChatMessage()
 
     data class WelcomeCard(
@@ -95,14 +104,16 @@ sealed class ChatMessage {
         val isTextOnly: Boolean = false,
         // The home screen is currently in text-to-image mode, so the card
         // suggests image prompts instead of chat ones.
-        val isImageMode: Boolean = false
+        val isImageMode: Boolean = false,
+        // The selected model is MiniMax-H3 video+audio: keep the video entry
+        // card distinct from the image-generation card.
+        val isH3Video: Boolean = false
     ) : ChatMessage()
 
     /**
      * Inline card shown in the chat stream when the user sends a request but the
-     * selected model has not been downloaded yet.  It never uses a dialog: the
-     * card itself offers the download confirmation and, once accepted, turns
-     * into a progress indicator in place.
+     * selected model has not been downloaded yet. The card confirms the
+     * download and then shows its progress in place.
      */
     data class ModelDownloadPrompt(
         override val id: Long,
@@ -110,7 +121,8 @@ sealed class ChatMessage {
         val downloading: Boolean = false,
         val paused: Boolean = false,
         val fraction: Float = 0f,
-        val status: String? = null
+        val status: String? = null,
+        val canStop: Boolean = true,
     ) : ChatMessage()
 }
 
@@ -118,5 +130,10 @@ data class InferenceMetrics(
     val imageProcessingMs: Long?,
     val prefillTokensPerSecond: Double?,
     val decodeTokensPerSecond: Double?,
-    val totalMs: Long
+    val totalMs: Long,
+    val prefillTokens: Int? = null,
+    val decodeTokens: Int? = null,
+    val contextUsedTokens: Int? = null,
+    val contextLimitTokens: Int? = null,
+    val contextFoldSavedTokens: Int? = null,
 )

@@ -1403,13 +1403,21 @@ struct clip_model_loader {
             {
                 std::vector<int> pinpoints;
                 get_arr_int(KEY_IMAGE_GRID_PINPOINTS, pinpoints, false);
-                if (!pinpoints.empty()) {
-                    for (size_t i = 0; i < pinpoints.size(); i += 2) {
-                        hparams.image_res_candidates.push_back({
-                            pinpoints[i],
-                            pinpoints[i+1],
-                        });
+                if (pinpoints.size() % 2 != 0) {
+                    throw std::runtime_error(string_format(
+                        "%s: %s must contain an even number of dimensions, got %zu\n",
+                        __func__, KEY_IMAGE_GRID_PINPOINTS, pinpoints.size()));
+                }
+                for (size_t i = 0; i < pinpoints.size(); i += 2) {
+                    const int width  = pinpoints[i];
+                    const int height = pinpoints[i + 1];
+                    if (width <= 0 || height <= 0 ||
+                        static_cast<int64_t>(width) * height > INT32_MAX) {
+                        throw std::runtime_error(string_format(
+                            "%s: %s contains invalid resolution candidate %d x %d\n",
+                            __func__, KEY_IMAGE_GRID_PINPOINTS, width, height));
                     }
+                    hparams.image_res_candidates.push_back({ width, height });
                 }
             }
 

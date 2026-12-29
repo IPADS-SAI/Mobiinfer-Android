@@ -34,6 +34,41 @@ private fun krea(description: Description, path: String, bytes: Long, steps: Int
     steps, cfg, kreaExtras, kreaSources,
 )
 
+private const val H3_VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
+private const val H3_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
+private const val H3_CLIP = "mmh3-4b-ClipProj-v3.1.safetensors"
+private const val H3_VISION = "mmproj-Qwen3VL-4B-Instruct-F16.gguf"
+private const val H3_ADAPTER = "pi_h3_1_5_2step_adapter.safetensors"
+
+private val h3 = ImagePackage(
+    description = Description.MINIMAX_H3_PI15_Q4,
+    gguf = PackageFile("minimax_h3_fl2va_pruned-Q4_K_M.gguf", bytes = 11_420_663_904L),
+    source = ModelSource(hfRepo = "leejet/MiniMax-H3-GGUF"),
+    steps = 2, cfg = 1f,
+    // The video runtime also uses the map's insertion order for the encoder and video VAE.
+    extraBytes = mapOf(
+        ENCODER to 2_497_281_664L,
+        H3_VIDEO_VAE to 5_207_808_496L,
+        H3_AUDIO_VAE to 605_254_808L,
+        H3_CLIP to 26_256_128L,
+        H3_VISION to 836_180_256L,
+        H3_ADAPTER to 503_383_808L,
+    ),
+    extraSources = mapOf(
+        ENCODER to ExtraFileSource(hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF", remotePath = ENCODER),
+        H3_VIDEO_VAE to ExtraFileSource(hfRepo = "Comfy-Org/MiniMax-H3", remotePath = "vae/$H3_VIDEO_VAE"),
+        H3_AUDIO_VAE to ExtraFileSource(hfRepo = "Comfy-Org/MiniMax-H3", remotePath = "vae/$H3_AUDIO_VAE"),
+        H3_CLIP to ExtraFileSource(hfRepo = "NicoLab28/ClipProj-MiniMax-H3", remotePath = H3_CLIP),
+        H3_VISION to ExtraFileSource(hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF", remotePath = H3_VISION),
+        H3_ADAPTER to ExtraFileSource(
+            hfRepo = "Lakonik/pi-H3", remotePath = "pi_h3_1_5_2step_adapter/diffusion_pytorch_model.safetensors",
+        ),
+    ),
+    audioVaeFileName = H3_AUDIO_VAE,
+    llmVisionFileName = H3_VISION,
+    weightsOverrideFileName = H3_ADAPTER,
+)
+
 internal const val DEFAULT_CHECKPOINT = "sd-moss-image-q4"
 
 internal val imageModels = listOf(
@@ -45,4 +80,5 @@ internal val imageModels = listOf(
         krea(Description.KREA2_TURBO_Q4, "TURBO/Krea-2-Turbo-Q4_K_M.gguf", 7_216_993_376L, 8, 1f)),
     singleModel("sd-krea2-raw-q4", "Krea 2 Raw Q4 (28-step)",
         krea(Description.KREA2_RAW_Q4, "BASE/Krea-2-Base-Q4_K_M.gguf", 7_259_460_832L, 28, 4f)),
+    singleModel("sd-minimax-h3-pi15-q4", "MiniMax-H3 pi-H3 1.5 Q4 (2-step video+audio)", h3),
 )

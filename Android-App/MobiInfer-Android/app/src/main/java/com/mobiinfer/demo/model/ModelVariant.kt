@@ -15,7 +15,7 @@ data class ModelCapabilities(
     val contextLimit: Int? = null,
 )
 
-class ModelFamily(
+data class ModelFamily(
     val id: String,
     val title: String,
     val capabilities: ModelCapabilities = ModelCapabilities(),
@@ -124,6 +124,9 @@ data class ImagePackage(
     val cfg: Float,
     val extraBytes: Map<String, Long>,
     val extraSources: Map<String, ExtraFileSource> = emptyMap(),
+    val audioVaeFileName: String? = null,
+    val llmVisionFileName: String? = null,
+    val weightsOverrideFileName: String? = null,
 ) : ModelPackage {
     override val backends = setOf(RuntimeBackend.NPU_HEXAGON)
     override val quant = ""

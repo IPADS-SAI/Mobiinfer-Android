@@ -20,7 +20,9 @@ private fun miniCpm5Bundle(
 ) = ExternalMoEPackage(
     quant, description, PackageFile("models/minicpm5-les-hexagon.gguf"),
     ModelSource(repo), bytes, layers = 27, tier = tier, label = label,
-    draft = PackageFile("models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf", draftSha, optional = true),
+    draft = PackageFile(
+        "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf", draftSha, optional = true, bytes = 246_415_360L,
+    ),
     expertsSha256 = expertsSha,
 )
 

@@ -297,8 +297,9 @@ void server_slot::release() {
 
         state = SLOT_STATE_IDLE;
 
-        // do not keep context of the child slots - the parent's context is enough
-        if (task->is_child()) {
+        // Child slots share their parent's prefix. A reusable slot must first
+        // commit any deferred accepted rows so the target and draft match.
+        if (task->is_child() || !common_speculative_finish(spec, id)) {
             prompt_clear(false);
         }
 

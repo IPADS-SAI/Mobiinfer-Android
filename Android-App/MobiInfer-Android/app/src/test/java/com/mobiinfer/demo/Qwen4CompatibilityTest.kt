@@ -38,6 +38,13 @@ class Qwen4CompatibilityTest(private val backend: RuntimeBackend) {
             val hasProjector = tiled && id != "$family-q4k"
             assertEquals(id, hasProjector, expected.mmprojOptionalForInference)
             assertEquals(id, !hasProjector, expected.isTextOnly)
+            if (tiled && id in active) {
+                assertEquals(id, 347_373_728L, expected.draftBytes)
+                assertEquals(id, 489_748_896L, expected.mmprojBytes)
+            } else {
+                assertNull(id, expected.draftBytes)
+                assertNull(id, expected.mmprojBytes)
+            }
             assertEquals(id, 262_144, ModelPrefsStore.effectiveMaxContextSizeFor(expected, 11_000L))
             if (tiled) {
                 val cap = ModelPrefsStore.effectiveMaxContextSizeFor(expected, 14_000L, lowVmem = true)

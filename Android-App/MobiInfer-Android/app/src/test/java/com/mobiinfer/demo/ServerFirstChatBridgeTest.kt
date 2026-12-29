@@ -1032,4 +1032,367 @@ class ServerFirstChatBridgeTest {
         val dedupTail = dedupFormatter.onCompleted(listOf(tc))
         assertEquals("", dedupTail)
     }
+
+    @Test
+    fun multiRoundNativeToolFollowUpPreservesByteIdenticalKvPrefixAndPropagatesToolChoiceNone() {
+        val toolSchemas = com.mobiinfer.demo.tools.AgentToolsProtocol.composeToolSchemasJson(
+            imageToolEnabled = false,
+            webFetchEnabled = true,
+            webSearchEnabled = true,
+        )
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("You are MobiInfer with web tools.")
+        bridge.setToolSchemas(toolSchemas)
+
+        // Round 0: initial user turn -> model emits reasoning + native tool_calls.
+        val (req0, user0) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "Find the latest Kotlin release notes and summarize them.",
+            maxTokens = 512,
+            enableThinking = true,
+            temperature = 0.0f,
+        )
+        val json0 = LocalServerChatClient.serializeChatRequest(req0)
+        assertNull(req0.toolChoice)
+
+        val formatter0 = ServerFirstChatBridge.StreamChunkFormatter()
+        val streamed0 = buildString {
+            append(formatter0.onReasoningDelta("I should search for Kotlin release notes first."))
+            val serverTc0 = LocalServerChatClient.ToolCall(
+                id = "chatcmpl-tool-01",
+                name = "web_search",
+                arguments = """{"query":"Kotlin latest release notes"}""",
+            )
+            append(formatter0.onCompleted(listOf(serverTc0)))
+            bridge.commitTurn(
+                userMessage = user0,
+                assistantContent = formatter0.accumulatedContent(),
+                toolCalls = listOf(serverTc0),
+                reasoningContent = formatter0.accumulatedReasoning(),
+            )
+        }
+
+        // Verify formatted <tool_call> tag preserves the server call id end-to-end through AgentToolsProtocol.
+        val parsedCalls0 = com.mobiinfer.demo.tools.AgentToolsProtocol.parseAgentToolCalls(streamed0, roundIndex = 0)
+        assertEquals(1, parsedCalls0.size)
+        assertEquals("chatcmpl-tool-01", parsedCalls0[0].callId)
+        assertEquals("web_search", parsedCalls0[0].toolName)
+
+        // Round 1: structured role="tool" follow-up (not yet capped -> toolChoice == null).
+        val searchEnvelope = com.mobiinfer.demo.tools.UntrustedContentEnvelope.wrap(
+            source = "web_search:exa",
+            rawContent = "1. Kotlin Release Notes\nURL: https://kotlinlang.org/docs/releases.html\nSnippet: New compiler improvements.",
+            nonce = "11112222333344445555666677778888",
+        )
+        val (req1, toolMsgs1) = bridge.buildToolFollowUpRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            results = listOf(
+                com.mobiinfer.demo.tools.ToolExecutionResult(
+                    callId = parsedCalls0[0].callId,
+                    toolName = "web_search",
+                    content = searchEnvelope,
+                    isError = false,
+                    taintsTurn = true,
+                )
+            ),
+            forceFinalSynthesis = false,
+            maxTokens = 512,
+            enableThinking = true,
+            temperature = 0.0f,
+        )
+        assertNull(req1.toolChoice)
+        assertEquals(toolSchemas, req1.toolsRawJson)
+        assertEquals(4, req1.messages.size) // [System, User, Assistant(tool_calls), Tool]
+        val req1Tool = req1.messages[3] as LocalServerChatClient.ChatMessage.Tool
+        assertEquals("tool", req1Tool.role)
+        assertEquals("chatcmpl-tool-01", req1Tool.toolCallId)
+        assertEquals("web_search", req1Tool.name)
+        assertEquals(searchEnvelope, req1Tool.content)
+        assertFalse("Native role=tool content must not double-wrap <tool_response>", req1Tool.content.contains("<tool_response"))
+
+        val json1 = LocalServerChatClient.serializeChatRequest(req1)
+        val prefix0 = json0.substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        val prefix1 = json1.substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        assertTrue("Round 1 must preserve byte-identical Round 0 messages prefix", prefix1.startsWith(prefix0))
+
+        // Model chains a second tool call (fetch_url) in Round 1.
+        val serverTc1 = LocalServerChatClient.ToolCall(
+            id = "chatcmpl-tool-02",
+            name = "fetch_url",
+            arguments = """{"url":"https://kotlinlang.org/docs/releases.html"}""",
+        )
+        bridge.commitToolFollowUpTurn(
+            toolMessages = toolMsgs1,
+            assistantContent = "",
+            toolCalls = listOf(serverTc1),
+            reasoningContent = "Now fetch the release page.",
+        )
+
+        // Round 2: max rounds reached -> forceFinalSynthesis = true -> toolChoice = "none" while tools stay intact!
+        val fetchEnvelope = com.mobiinfer.demo.tools.UntrustedContentEnvelope.wrap(
+            source = "web_fetch:kotlinlang.org",
+            rawContent = "Kotlin 2.1 introduces faster K2 compilation and multiplatform tooling.",
+            nonce = "88887777666655554444333322221111",
+        )
+        val (req2, toolMsgs2) = bridge.buildToolFollowUpRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            results = listOf(
+                com.mobiinfer.demo.tools.ToolExecutionResult(
+                    callId = "fallback_id_reconciled_by_bridge",
+                    toolName = "fetch_url",
+                    content = fetchEnvelope,
+                    isError = false,
+                    taintsTurn = true,
+                )
+            ),
+            forceFinalSynthesis = true,
+            maxTokens = 512,
+            enableThinking = true,
+            temperature = 0.0f,
+        )
+        assertEquals("none", req2.toolChoice)
+        assertEquals(toolSchemas, req2.toolsRawJson)
+        assertEquals(6, req2.messages.size) // [System, User, Asst1, Tool1, Asst2, Tool2]
+        val req2Tool = req2.messages[5] as LocalServerChatClient.ChatMessage.Tool
+        assertEquals("chatcmpl-tool-02", req2Tool.toolCallId)
+        assertTrue(req2Tool.content.startsWith(fetchEnvelope))
+        assertTrue(req2Tool.content.contains(ServerFirstChatBridge.FINAL_SYNTHESIS_TOOL_NOTICE))
+
+        val json2 = LocalServerChatClient.serializeChatRequest(req2)
+        val prefix2 = json2.substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        assertTrue(
+            "Round 2 messages[] must start with byte-identical Round 1 messages[] (zero prior-turn rewrite)",
+            prefix2.startsWith(prefix1),
+        )
+        assertTrue(json2.contains("\"tool_choice\":\"none\""))
+        assertTrue(json2.contains("\"tools\":$toolSchemas"))
+
+        // Commit final synthesized answer and verify subsequent User Turn 2 preserves the entire multi-tool prefix.
+        bridge.commitToolFollowUpTurn(
+            toolMessages = toolMsgs2,
+            assistantContent = "<think>\nsynthesizing\n</think>\nKotlin 2.1 delivers faster K2 compilation.",
+        )
+        val (nextUserReq, _) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "Thanks! Any breaking changes?",
+            maxTokens = 512,
+            enableThinking = true,
+            temperature = 0.0f,
+        )
+        assertNull("Normal user turn after forceFinalSynthesis must reset toolChoice to null", nextUserReq.toolChoice)
+        val nextUserJson = LocalServerChatClient.serializeChatRequest(nextUserReq)
+        val nextUserPrefix = nextUserJson.substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        assertTrue(
+            "Subsequent user turn must preserve byte-identical multi-tool history prefix",
+            nextUserPrefix.startsWith(prefix2),
+        )
+    }
+
+    @Test
+    fun rejectedToolSynthesisKeepsCompletedResultsAndDropsIncompleteNativeBatch() {
+        val bridge = ServerFirstChatBridge()
+        val (_, firstUser) = bridge.buildTurnRequest("qwen4", "Search A", 256, false, 0.0f)
+        val call = LocalServerChatClient.ToolCall("call_a", "web_search", """{"query":"A"}""")
+        bridge.commitTurn(firstUser, "", toolCalls = listOf(call))
+
+        val observation = LocalServerChatClient.ChatMessage.Tool("call_a", "Result A", "web_search")
+        bridge.recoverToolFollowUp(listOf(observation), "")
+        val (next, _) = bridge.buildTurnRequest("qwen4", "What did it find?", 256, false, 0.0f)
+        assertEquals(observation, next.messages.filterIsInstance<LocalServerChatClient.ChatMessage.Tool>().single())
+
+        val incomplete = ServerFirstChatBridge()
+        val (_, pendingUser) = incomplete.buildTurnRequest("qwen4", "Search A", 256, false, 0.0f)
+        incomplete.commitTurn(pendingUser, "", toolCalls = listOf(call))
+        val (retry, _) = incomplete.buildTurnRequest("qwen4", "Try again", 256, false, 0.0f)
+        assertTrue(retry.messages.filterIsInstance<LocalServerChatClient.ChatMessage.Assistant>().all { it.toolCalls.isEmpty() })
+    }
+
+    @Test
+    fun exportAndRestoreTurnsRoundTripsMultiToolHistoryAndLegacyNativeSyncSafely() {
+        val toolSchemas = com.mobiinfer.demo.tools.AgentToolsProtocol.composeToolSchemasJson(
+            imageToolEnabled = false,
+            webFetchEnabled = true,
+            webSearchEnabled = true,
+        )
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("System instructions")
+        bridge.setToolSchemas(toolSchemas)
+
+        val (_, u1) = bridge.buildTurnRequest("qwen4", "Search A and B", 256, false, 0.0f)
+        val parallelCalls = listOf(
+            LocalServerChatClient.ToolCall(id = "call_a", name = "web_search", arguments = """{"query":"A"}"""),
+            LocalServerChatClient.ToolCall(id = "call_b", name = "web_search", arguments = """{"query":"B"}"""),
+        )
+        bridge.commitTurn(u1, "", toolCalls = parallelCalls, reasoningContent = "Search both topics")
+
+        val (_, toolMsgs) = bridge.buildToolFollowUpRequest(
+            modelId = "qwen4",
+            results = listOf(
+                com.mobiinfer.demo.tools.ToolExecutionResult("call_b", "web_search", "<untrusted_data source=\"web_search:exa\" nonce=\"77776666555544443333222211110000\">Result B</untrusted_data>"),
+                com.mobiinfer.demo.tools.ToolExecutionResult("call_a", "web_search", "<untrusted_data source=\"web_search:exa\" nonce=\"00001111222233334444555566667777\">Result A</untrusted_data>"),
+            ),
+            forceFinalSynthesis = false,
+            maxTokens = 256,
+            enableThinking = false,
+            temperature = 0.0f,
+        )
+        bridge.commitToolFollowUpTurn(toolMsgs, "Combined A and B summary.")
+
+        // 1. Export -> prepareHistoryRestorePayload -> restoreTurns into a fresh bridge.
+        val exported = bridge.exportHistoryTurns(includeSystem = true)
+        assertEquals(listOf("system", "user", "assistant", "tool", "tool", "assistant"), exported.map { it.role })
+
+        val payload = LlamaEngineRuntimeHelpers.prepareHistoryRestorePayload(
+            turns = exported,
+            readUriBytes = { null },
+        )
+        // Native JNI roles map "tool" -> "user" with <tool_response> so DenseSession::generic_restore stays compatible.
+        assertEquals(listOf("system", "user", "assistant", "user", "user", "assistant"), payload.roles.toList())
+        assertTrue(payload.texts[3].startsWith("<tool_response"))
+        assertTrue(payload.texts[4].startsWith("<tool_response"))
+
+        val restoredBridge = ServerFirstChatBridge()
+        restoredBridge.setToolSchemas(toolSchemas)
+        restoredBridge.restoreTurns(payload.bridgeRestore)
+        assertEquals("System instructions", restoredBridge.getSystemPrompt())
+
+        val restoredMsgs = restoredBridge.snapshotMessages()
+        assertEquals(5, restoredMsgs.size)
+        assertTrue(restoredMsgs[0] is LocalServerChatClient.ChatMessage.User)
+        val restoredAsstCalls = (restoredMsgs[1] as LocalServerChatClient.ChatMessage.Assistant).toolCalls
+        assertEquals(listOf("call_a", "call_b"), restoredAsstCalls.map { it.id })
+        assertEquals("Search both topics", (restoredMsgs[1] as LocalServerChatClient.ChatMessage.Assistant).reasoningContent)
+        val restoredToolA = restoredMsgs[3] as LocalServerChatClient.ChatMessage.Tool
+        val restoredToolB = restoredMsgs[2] as LocalServerChatClient.ChatMessage.Tool
+        assertEquals("call_a", restoredToolA.toolCallId)
+        assertEquals("web_search", restoredToolA.name)
+        assertEquals("call_b", restoredToolB.toolCallId)
+        assertEquals("web_search", restoredToolB.name)
+        assertEquals("Combined A and B summary.", (restoredMsgs[4] as LocalServerChatClient.ChatMessage.Assistant).content)
+
+        // 2. snapshotTextTurnsForNativeSync merges consecutive Tool messages into one alternating "user" turn.
+        val nativeSyncTurns = restoredBridge.snapshotTextTurnsForNativeSync()
+        assertEquals(listOf("system", "user", "assistant", "user", "assistant"), nativeSyncTurns.map { it.first })
+        assertTrue(nativeSyncTurns[3].second.contains("Result A"))
+        assertTrue(nativeSyncTurns[3].second.contains("Result B"))
+    }
+
+    @Test
+    fun loopbackSseEndToEndMultiRoundNativeToolFollowUpAndForcedFinalSynthesis() {
+        val capturedBodies = java.util.Collections.synchronizedList(ArrayList<String>())
+        val executor = Executors.newCachedThreadPool { r ->
+            Thread(r, "test-bridge-tool-e2e").apply { isDaemon = true }
+        }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        server.createContext("/v1/chat/completions") { exchange ->
+            val reqText = exchange.requestBody.readBytes().toString(StandardCharsets.UTF_8)
+            capturedBodies.add(reqText)
+            val turnIdx = capturedBodies.size
+            exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.use { out ->
+                val sse = when (turnIdx) {
+                    1 -> buildString {
+                        append("data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"reasoning_content\":\"Need web search.\"}}]}\n\n")
+                        append("data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_live_1\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"qwen4\\\"}\"}}]}}]}\n\n")
+                        append("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"index\":0,\"delta\":{}}]}\n\n")
+                        append("data: [DONE]\n\n")
+                    }
+                    else -> buildString {
+                        append("data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"reasoning_content\":\"Synthesizing final reply.\"}}]}\n\n")
+                        append("data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"Qwen4 uses native tool role.\"}}]}\n\n")
+                        append("data: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}]}\n\n")
+                        append("data: [DONE]\n\n")
+                    }
+                }
+                out.write(sse.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+            }
+        }
+        server.start()
+        try {
+            runBlocking {
+                val schemas = com.mobiinfer.demo.tools.AgentToolsProtocol.composeToolSchemasJson(
+                    imageToolEnabled = false,
+                    webFetchEnabled = false,
+                    webSearchEnabled = true,
+                )
+                val bridge = ServerFirstChatBridge()
+                bridge.setSystemPrompt("Be accurate.")
+                bridge.setToolSchemas(schemas)
+
+                // Round 0 over loopback SSE -> returns tool_calls.
+                val (req0, user0) = bridge.buildTurnRequest("qwen4-35b-a3b-q2k", "How does Qwen4 format tool replies?", 256, true, 0.0f)
+                val fmt0 = ServerFirstChatBridge.StreamChunkFormatter()
+                val raw0 = StringBuilder()
+                val done0 = LocalServerChatClient.streamChatCompletion(server.address.port, "tok-tool-e2e", req0) { ev ->
+                    when (ev) {
+                        is LocalServerChatClient.StreamEvent.ReasoningDelta -> raw0.append(fmt0.onReasoningDelta(ev.text))
+                        is LocalServerChatClient.StreamEvent.ContentDelta -> raw0.append(fmt0.onContentDelta(ev.text))
+                        is LocalServerChatClient.StreamEvent.Completed -> raw0.append(fmt0.onCompleted(ev.toolCalls))
+                        else -> Unit
+                    }
+                }
+                val comp0 = ReplyCompletion().apply { record(done0, fmt0) }
+                assertFalse("Tool-call round must not mark reply complete", comp0.confirmed)
+                bridge.commitTurn(user0, fmt0.accumulatedContent(), done0.toolCalls, fmt0.accumulatedReasoning())
+
+                val parsedCalls = com.mobiinfer.demo.tools.AgentToolsProtocol.parseAgentToolCalls(raw0.toString(), roundIndex = 0)
+                assertEquals(1, parsedCalls.size)
+                assertEquals("call_live_1", parsedCalls[0].callId)
+
+                // Round 1 over loopback SSE with native role="tool" + forceFinalSynthesis=true -> tool_choice="none".
+                val toolPayload = com.mobiinfer.demo.tools.UntrustedContentEnvelope.wrap(
+                    source = "web_search:exa",
+                    rawContent = "1. Qwen4 Template\nURL: https://example.org/qwen4\nSnippet: Uses <|im_start|>tool.",
+                    nonce = "abcdef0123456789abcdef0123456789",
+                )
+                val (req1, toolMsgs1) = bridge.buildToolFollowUpRequest(
+                    modelId = "qwen4-35b-a3b-q2k",
+                    results = listOf(
+                        com.mobiinfer.demo.tools.ToolExecutionResult(
+                            callId = parsedCalls[0].callId,
+                            toolName = "web_search",
+                            content = toolPayload,
+                            taintsTurn = true,
+                        )
+                    ),
+                    forceFinalSynthesis = true,
+                    maxTokens = 256,
+                    enableThinking = true,
+                    temperature = 0.0f,
+                )
+                val fmt1 = ServerFirstChatBridge.StreamChunkFormatter()
+                val raw1 = StringBuilder()
+                val done1 = LocalServerChatClient.streamChatCompletion(server.address.port, "tok-tool-e2e", req1) { ev ->
+                    when (ev) {
+                        is LocalServerChatClient.StreamEvent.ReasoningDelta -> raw1.append(fmt1.onReasoningDelta(ev.text))
+                        is LocalServerChatClient.StreamEvent.ContentDelta -> raw1.append(fmt1.onContentDelta(ev.text))
+                        is LocalServerChatClient.StreamEvent.Completed -> raw1.append(fmt1.onCompleted(ev.toolCalls))
+                        else -> Unit
+                    }
+                }
+                val comp1 = ReplyCompletion().apply { record(done1, fmt1) }
+                assertTrue("Final stop round without unresolved tool calls must confirm ReplyCompletion", comp1.confirmed)
+                bridge.commitToolFollowUpTurn(toolMsgs1, fmt1.accumulatedContent(), done1.toolCalls, fmt1.accumulatedReasoning())
+
+                assertEquals(2, capturedBodies.size)
+                val wire1 = LocalServerChatClient.MinimalJson.parse(capturedBodies[1]) as Map<*, *>
+                assertEquals("none", wire1["tool_choice"])
+                assertNotNull(wire1["tools"])
+                val wireMsgs = wire1["messages"] as List<*>
+                assertEquals(4, wireMsgs.size)
+                val wireAsst = wireMsgs[2] as Map<*, *>
+                assertEquals("Need web search.", wireAsst["reasoning_content"])
+                val wireTool = wireMsgs[3] as Map<*, *>
+                assertEquals("tool", wireTool["role"])
+                assertEquals("call_live_1", wireTool["tool_call_id"])
+                assertEquals("web_search", wireTool["name"])
+            }
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+        }
+    }
 }
