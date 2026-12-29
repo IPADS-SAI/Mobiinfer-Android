@@ -1428,9 +1428,6 @@ internal class OmniVoiceSession {
                         val submittedVisionGen = submittedVisionGenerations.remove(res.userSeq)
                         if (!res.ok) {
                             nativeFailed.set(true)
-                            if (remainingLocal == 0) {
-                                modelSpeakingTurnActive.set(false)
-                            }
                             continue
                         }
 
