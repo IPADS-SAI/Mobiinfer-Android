@@ -153,7 +153,7 @@ int test_stage_a_parity(uint8_t * vtcm_base) {
     int32_t * i_vtcm = (int32_t *) (vtcm_base + 1024u * sizeof(float));
     float orig[1024];
 
-    const uint32_t sizes[] = { 1, 2, 17, 31, 33, 63, 65, 129, 255, 257, 511, 513, 514, 700, 1023 };
+    const uint32_t sizes[] = { 1, 2, 17, 31, 33, 63, 65, 129, 255, 257, 511, 513, 514, 530, 544, 700, 1023 };
     const int n_sizes = (int) (sizeof(sizes) / sizeof(sizes[0]));
 
     for (int si = 0; si < n_sizes; ++si) {
@@ -249,7 +249,47 @@ int test_stage_a_parity(uint8_t * vtcm_base) {
         }
     }
 
-    printf("PASS  Stage A argsort_padded_hvx parity (15 non-pow2 sizes x 6 patterns x asc/desc + op_argsort(514) M=1,6)\n");
+    // Also exercise full op_argsort entry point at upper boundary ne00=544, M=1 (K==32 tail-insert path).
+    {
+        const uint32_t M = 1u, ne00 = 544u;
+        float   src_mem[544] __attribute__((aligned(128)));
+        int32_t dst_mem[544] __attribute__((aligned(128)));
+        fill_pattern(src_mem, ne00, 1);
+        memset(dst_mem, 0x55, sizeof(dst_mem));
+        struct htp_sort_vtcm_layout layout;
+        if (!htp_sort_solve_layout(&layout, ne00, M, ne00, 4u, 4u * 1024u * 1024u, false)) {
+            printf("FAIL op_argsort layout solve (ne00=544)\n");
+            return 1;
+        }
+        struct htp_sort_kernel_params kp;
+        memset(&kp, 0, sizeof(kp));
+        kp.n_hvx = layout.n_hvx; kp.order = GGML_SORT_ORDER_DESC; kp.is_top_k = 0u;
+        kp.chunk_elems = layout.chunk_elems; kp.n_chunks = layout.n_chunks;
+        kp.vtcm_size = (uint32_t) layout.total_bytes; kp.merge_elems = layout.merge_elems;
+        kp.n_slots = layout.n_slots; kp.div_ne01 = init_fastdiv_values(M); kp.div_ne01_ne02 = init_fastdiv_values(M);
+        struct htp_tensor t_src; memset(&t_src, 0, sizeof(t_src));
+        t_src.type = HTP_TYPE_F32; t_src.ne[0] = ne00; t_src.ne[1] = M; t_src.ne[2] = 1; t_src.ne[3] = 1;
+        t_src.nb[0] = 4; t_src.nb[1] = ne00 * 4; t_src.nb[2] = t_src.nb[1]; t_src.nb[3] = t_src.nb[2];
+        t_src.data = (uint64_t) (uintptr_t) src_mem;
+        struct htp_tensor t_dst; memset(&t_dst, 0, sizeof(t_dst));
+        t_dst.type = HTP_TYPE_I32; t_dst.ne[0] = ne00; t_dst.ne[1] = M; t_dst.ne[2] = 1; t_dst.ne[3] = 1;
+        t_dst.nb[0] = 4; t_dst.nb[1] = ne00 * 4; t_dst.nb[2] = t_dst.nb[1]; t_dst.nb[3] = t_dst.nb[2];
+        t_dst.data = (uint64_t) (uintptr_t) dst_mem;
+        struct htp_context hctx; memset(&hctx, 0, sizeof(hctx));
+        hctx.vtcm_base = vtcm_base; hctx.vtcm_size = 4u * 1024u * 1024u;
+        hctx.n_hvx = 4u; hctx.n_hvx_div = init_fastdiv_values(4u); hctx.mdev.count = 1u;
+        struct htp_ops_context octx; memset(&octx, 0, sizeof(octx));
+        octx.ctx = &hctx; octx.src[0] = &t_src; octx.dst = &t_dst;
+        memcpy(octx.kernel_params, &kp, sizeof(kp));
+        if (op_argsort(&octx) != HTP_STATUS_OK ||
+            verify_argsort_result("op_argsort(544)", src_mem, dst_mem, ne00, false, false)) {
+            printf("FAIL op_argsort(544)\n");
+            return 1;
+        }
+    }
+
+    printf("PASS  Stage A argsort_padded_hvx parity "
+           "(17 non-pow2 sizes incl. 530/544 x 6 patterns x asc/desc + op_argsort(514,544))\n");
     return 0;
 }
 
