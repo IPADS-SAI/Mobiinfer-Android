@@ -371,6 +371,14 @@ void test_lookahead_momentum_from_lookup() {
     CHECK(prop_only.enabled == false);
     CHECK(prop_only.max_horizons == 1);
     CHECK(prop_only.max_rows == 1);
+
+    // Standalone boolean parser helper semantics
+    CHECK(llama_moe::detail::parse_bool_str("true", false));
+    CHECK(llama_moe::detail::parse_bool_str("YES", false));
+    CHECK(!llama_moe::detail::parse_bool_str("0", true));
+    CHECK(!llama_moe::detail::parse_bool_str("off", true));
+    CHECK(llama_moe::detail::parse_bool_str("garbage", true));
+    CHECK(!llama_moe::detail::parse_bool_str(nullptr, false));
 }
 
 void test_dynamic_reread_isolation() {

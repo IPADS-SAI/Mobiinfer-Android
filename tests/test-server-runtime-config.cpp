@@ -98,14 +98,6 @@ void test_defaults_and_empty_summary() {
     CHECK(cfg.moe_shrunk_draft_pmin == 0.0f);
     CHECK(cfg.moe_shrunk_draft_nmax == 0);
     CHECK(cfg.dflash_swa_skip);
-    CHECK(!cfg.moe_auto_window);
-    CHECK(!cfg.moe_dynamic_window);
-    CHECK(cfg.moe_auto_low_mb == 2000);
-    CHECK(cfg.moe_auto_high_mb == 3500);
-    CHECK(cfg.moe_auto_need_mb == 5400);
-    CHECK(cfg.moe_auto_cooldown_ms == 5000);
-    CHECK(cfg.moe_auto_check_ms == 500);
-    CHECK(cfg.moe_auto_target == 0);
     CHECK(cfg.thermal_guard_enabled == server_runtime_config::k_default_thermal_guard_enabled);
     CHECK(cfg.thermal_guard_min_tokens == 8192);
     CHECK(cfg.thermal_guard_poll_ms == 2000);
@@ -136,14 +128,6 @@ void test_valid_overrides_and_clamping() {
         {"LLAMA_MOE_SHRUNK_DRAFT_PMIN", "0.75"},
         {"LLAMA_MOE_SHRUNK_DRAFT_NMAX", "3"},
         {"LLAMA_DFLASH_SWA_SKIP", "0"},
-        {"LLAMA_MOE_AUTO_WINDOW", "1"},
-        {"LLAMA_MOE_DYNAMIC_WINDOW", "1"},
-        {"LLAMA_MOE_AUTO_LOW_MB", "1500"},
-        {"LLAMA_MOE_AUTO_HIGH_MB", "3000"},
-        {"LLAMA_MOE_AUTO_NEED_MB", "4200"},
-        {"LLAMA_MOE_AUTO_COOLDOWN_MS", "20"},
-        {"LLAMA_MOE_AUTO_CHECK_MS", "10"},
-        {"LLAMA_MOE_AUTO_TARGET", "64"},
         {"LLAMA_THERMAL_GUARD", "true"},
         {"LLAMA_THERMAL_GUARD_MIN_TOKENS", "16384"},
         {"LLAMA_THERMAL_GUARD_POLL_MS", "999999"},
@@ -172,14 +156,6 @@ void test_valid_overrides_and_clamping() {
     CHECK(std::fabs(cfg.moe_shrunk_draft_pmin - 0.75f) < 1e-6f);
     CHECK(cfg.moe_shrunk_draft_nmax == 3);
     CHECK(!cfg.dflash_swa_skip);
-    CHECK(cfg.moe_auto_window);
-    CHECK(cfg.moe_dynamic_window);
-    CHECK(cfg.moe_auto_low_mb == 1500);
-    CHECK(cfg.moe_auto_high_mb == 3000);
-    CHECK(cfg.moe_auto_need_mb == 4200);
-    CHECK(cfg.moe_auto_cooldown_ms == 100);    // floor 100 ms
-    CHECK(cfg.moe_auto_check_ms == 50);        // floor 50 ms
-    CHECK(cfg.moe_auto_target == 64);
     CHECK(cfg.thermal_guard_enabled);
     CHECK(cfg.thermal_guard_min_tokens == 16384);
     CHECK(cfg.thermal_guard_poll_ms == 60000); // cap 60000 ms
@@ -213,7 +189,6 @@ void test_valid_overrides_and_clamping() {
     CHECK(s1.find("moe_prefill_warm_rows=512") != std::string::npos);
     CHECK(s1.find("decode_checkpoint_step=8") != std::string::npos);
     CHECK(s1.find("dflash_swa_skip=0") != std::string::npos);
-    CHECK(s1.find("moe_auto_window=1") != std::string::npos);
     CHECK(s1.find("thermal_min_tokens=16384") != std::string::npos);
     CHECK(s1.find("thermal_poll_ms=60000") != std::string::npos);
     CHECK(s1.find("q4_probe=1") != std::string::npos);
@@ -233,7 +208,6 @@ void test_invalid_values_and_overflow_fallbacks() {
         {"LLAMA_SERVER_DECODE_CHECKPOINT_STEP", "999"},
         {"LLAMA_MOE_SHRUNK_DRAFT_PMIN", "1.5"},
         {"LLAMA_MOE_SHRUNK_DRAFT_NMAX", "-4"},
-        {"LLAMA_MOE_AUTO_LOW_MB", "garbage"},
         {"LLAMA_THERMAL_GUARD", "maybe"},
         {"LLAMA_THERMAL_GUARD_MIN_TOKENS", "-1"},
         {"LLAMA_THERMAL_GUARD_POLL_MS", "xyz"},
@@ -252,7 +226,6 @@ void test_invalid_values_and_overflow_fallbacks() {
     CHECK(cfg.decode_checkpoint_step == 256); // clamped down to 256
     CHECK(cfg.moe_shrunk_draft_pmin == 0.0f); // >1.0 rejected
     CHECK(cfg.moe_shrunk_draft_nmax == 0);    // negative rejected
-    CHECK(cfg.moe_auto_low_mb == 2000);
     CHECK(cfg.thermal_guard_enabled == server_runtime_config::k_default_thermal_guard_enabled);
     CHECK(cfg.thermal_guard_min_tokens == 8192);
     CHECK(cfg.thermal_guard_poll_ms == 2000);
@@ -268,6 +241,20 @@ void test_invalid_values_and_overflow_fallbacks() {
     CHECK(cfg_ov.thermal_guard_min_tokens == (1 << 30));
     CHECK(cfg_ov.thermal_guard_poll_ms == 60000);
     CHECK(cfg_ov.moe_shrunk_draft_pmin == 0.0f);
+
+    // Removed server_runtime_config auto-window env vars have zero effect on server_runtime_config or summary output.
+    const env_map retired = {
+        {"LLAMA_MOE_AUTO_WINDOW", "1"},
+        {"LLAMA_MOE_DYNAMIC_WINDOW", "1"},
+        {"LLAMA_MOE_AUTO_LOW_MB", "1500"},
+        {"LLAMA_MOE_AUTO_HIGH_MB", "3000"},
+        {"LLAMA_MOE_AUTO_NEED_MB", "4200"},
+        {"LLAMA_MOE_AUTO_COOLDOWN_MS", "20"},
+        {"LLAMA_MOE_AUTO_CHECK_MS", "10"},
+        {"LLAMA_MOE_AUTO_TARGET", "64"},
+    };
+    const auto cfg_retired = server_runtime_config::from_lookup(make_lookup(retired));
+    CHECK(cfg_retired.format_summary().empty());
 }
 
 void test_dynamic_reread_isolation_with_scoped_env() {

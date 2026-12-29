@@ -14,7 +14,7 @@
 #include <string>
 
 // Consolidated per-instance runtime configuration for MobiInfer server modules:
-//   - tools/server/server-context.cpp (slot/speculative/auto-window/profiling/debug knobs)
+//   - tools/server/server-context.cpp (slot/speculative/profiling/debug knobs)
 //   - tools/server/server-thermal-guard.h (long-prefill thermal pacing guard)
 //   - tools/server/q4-rs-probe.cpp (on-device Qwen4 RS rollback verification probe)
 //
@@ -29,11 +29,6 @@ struct server_runtime_config {
     using env_lookup_fn = std::function<const char *(const char *)>;
 
     // Defaults (matching prior scattered read sites 1:1)
-    static constexpr int32_t  k_default_auto_low_mb           = 2000;
-    static constexpr int32_t  k_default_auto_high_mb          = 3500;
-    static constexpr int32_t  k_default_auto_need_mb          = 5400;
-    static constexpr int32_t  k_default_auto_cooldown_ms      = 5000;
-    static constexpr int32_t  k_default_auto_check_ms         = 500;
     static constexpr uint32_t k_default_draft_max_ctx         = 32768u;
     static constexpr int32_t  k_default_thermal_min_tokens    = 8192;
     static constexpr int64_t  k_default_thermal_poll_ms       = 2000;
@@ -61,16 +56,6 @@ struct server_runtime_config {
     float    moe_shrunk_draft_pmin  = 0.0f;  // LLAMA_MOE_SHRUNK_DRAFT_PMIN (0=unset, else (0, 1])
     int32_t  moe_shrunk_draft_nmax  = 0;     // LLAMA_MOE_SHRUNK_DRAFT_NMAX (0=unset, else >0)
     bool     dflash_swa_skip        = true;  // LLAMA_DFLASH_SWA_SKIP
-
-    // ── server-context.cpp: MoE auto-window pressure loop ────────────────────
-    bool     moe_auto_window        = false; // LLAMA_MOE_AUTO_WINDOW
-    bool     moe_dynamic_window     = false; // LLAMA_MOE_DYNAMIC_WINDOW
-    int32_t  moe_auto_low_mb        = k_default_auto_low_mb;      // LLAMA_MOE_AUTO_LOW_MB
-    int32_t  moe_auto_high_mb       = k_default_auto_high_mb;     // LLAMA_MOE_AUTO_HIGH_MB
-    int32_t  moe_auto_need_mb       = k_default_auto_need_mb;     // LLAMA_MOE_AUTO_NEED_MB
-    int32_t  moe_auto_cooldown_ms   = k_default_auto_cooldown_ms; // LLAMA_MOE_AUTO_COOLDOWN_MS (>= 100)
-    int32_t  moe_auto_check_ms      = k_default_auto_check_ms;    // LLAMA_MOE_AUTO_CHECK_MS (>= 50)
-    int32_t  moe_auto_target        = 0;                          // LLAMA_MOE_AUTO_TARGET
 
     // ── server-thermal-guard.h: long-prefill thermal pacing ──────────────────
     bool     thermal_guard_enabled    = k_default_thermal_guard_enabled; // LLAMA_THERMAL_GUARD
@@ -138,18 +123,6 @@ struct server_runtime_config {
             cfg.moe_shrunk_draft_nmax = nm;
         }
         cfg.dflash_swa_skip = parse_nonzero_flag(get("LLAMA_DFLASH_SWA_SKIP"), true);
-
-        // MoE auto-window pressure loop
-        cfg.moe_auto_window    = parse_nonzero_flag(get("LLAMA_MOE_AUTO_WINDOW"), false);
-        cfg.moe_dynamic_window = parse_nonzero_flag(get("LLAMA_MOE_DYNAMIC_WINDOW"), false);
-        cfg.moe_auto_low_mb    = parse_int32_exact(get("LLAMA_MOE_AUTO_LOW_MB"), k_default_auto_low_mb);
-        cfg.moe_auto_high_mb   = parse_int32_exact(get("LLAMA_MOE_AUTO_HIGH_MB"), k_default_auto_high_mb);
-        cfg.moe_auto_need_mb   = parse_int32_exact(get("LLAMA_MOE_AUTO_NEED_MB"), k_default_auto_need_mb);
-        cfg.moe_auto_cooldown_ms = std::max<int32_t>(
-            100, parse_int32_exact(get("LLAMA_MOE_AUTO_COOLDOWN_MS"), k_default_auto_cooldown_ms));
-        cfg.moe_auto_check_ms = std::max<int32_t>(
-            50, parse_int32_exact(get("LLAMA_MOE_AUTO_CHECK_MS"), k_default_auto_check_ms));
-        cfg.moe_auto_target = parse_int32_exact(get("LLAMA_MOE_AUTO_TARGET"), 0);
 
         // Thermal pacing guard
         cfg.thermal_guard_enabled = parse_thermal_bool(
@@ -247,30 +220,6 @@ struct server_runtime_config {
         }
         if (!dflash_swa_skip) {
             append("dflash_swa_skip=0");
-        }
-        if (moe_auto_window) {
-            append("moe_auto_window=1");
-            if (moe_dynamic_window) {
-                append("moe_dynamic_window=1");
-            }
-        }
-        if (moe_auto_low_mb != k_default_auto_low_mb) {
-            append("moe_auto_low_mb=" + std::to_string(moe_auto_low_mb));
-        }
-        if (moe_auto_high_mb != k_default_auto_high_mb) {
-            append("moe_auto_high_mb=" + std::to_string(moe_auto_high_mb));
-        }
-        if (moe_auto_need_mb != k_default_auto_need_mb) {
-            append("moe_auto_need_mb=" + std::to_string(moe_auto_need_mb));
-        }
-        if (moe_auto_cooldown_ms != k_default_auto_cooldown_ms) {
-            append("moe_auto_cooldown_ms=" + std::to_string(moe_auto_cooldown_ms));
-        }
-        if (moe_auto_check_ms != k_default_auto_check_ms) {
-            append("moe_auto_check_ms=" + std::to_string(moe_auto_check_ms));
-        }
-        if (moe_auto_target != 0) {
-            append("moe_auto_target=" + std::to_string(moe_auto_target));
         }
         if (thermal_guard_enabled != k_default_thermal_guard_enabled) {
             append(std::string("thermal_guard=") + (thermal_guard_enabled ? "1" : "0"));

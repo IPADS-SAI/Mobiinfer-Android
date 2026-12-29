@@ -2180,6 +2180,73 @@ static void test_lowbit_kv_q4_pair_parsing_and_resolution() {
     }
 }
 
+static void test_nonuniform_chunk_budget_and_128_expert_bank() {
+    // Nonuniform chunk budget must charge the hottest possible assignment.
+    MoeMemoryProbe mixed{};
+    for (int il = 0; il < 40; ++il) {
+        const size_t bytes = (size_t) (il < 2 ? 4 : 1) * 1024 * 1024;
+        mixed.layout.add(il, {1, nullptr, GGML_TYPE_F32, 1, 1, false, bytes, bytes, 1});
+    }
+    mixed.layout.finish();
+    int chunks = 0;
+    const auto geom = mobiinfer::plan_moe_chunks(mixed, 160, 12, 4, true, chunks);
+    CHECK(chunks >= 3 * 40 + 6 && chunks < 133, "nonuniform chunks bounded for mixed layers (got %d)", chunks);
+    CHECK(moe_nonuniform_pool_bytes(mixed, geom, chunks) <= 160 * mixed.layout.slot_bytes,
+          "nonuniform pool bytes fit within budget");
+    CHECK(moe_nonuniform_pool_bytes(mixed, geom, chunks + 1) > 160 * mixed.layout.slot_bytes,
+          "nonuniform pool bytes at chunks+1 exceed budget");
+
+    // Strongly heterogeneous groups have no safe nonuniform count under minimum policy.
+    for (auto & il : mixed.layout.layer_bytes) {
+        il.second = il.first < 20 ? 1024 * 1024 : 4 * 1024 * 1024;
+    }
+    mixed.layout.slot_bytes = 100LL * 1024 * 1024;
+    CHECK(mobiinfer::plan_moe_chunks(mixed, 160, 12, 4, true, chunks).k > 0 && chunks == 0,
+          "strongly heterogeneous groups fall back to uniform (chunks=0)");
+
+    // Uniform layers retain the full 133-chunk nonuniform budget.
+    mixed.layout.layer_bytes.clear();
+    mixed.layout.slot_bytes = 40LL * 1024 * 1024;
+    for (int il = 0; il < 40; ++il) {
+        mixed.layout.layer_bytes[il] = 1024 * 1024;
+    }
+    const auto uniform_geom = mobiinfer::plan_moe_chunks(mixed, 160, 12, 4, true, chunks);
+    CHECK(uniform_geom.k == 4 && chunks == 133, "uniform 40-layer bundle gets k=4 chunks=133");
+
+    // plan_moe_chunks uses layout.layer_bytes.size() (32 & 48 layers) even when
+    // probe.n_active_layers stays at its default 40.
+    for (int n_layers : {32, 48}) {
+        MoeMemoryProbe non40{};
+        CHECK(non40.n_active_layers == 40, "default n_active_layers is 40");
+        for (int il = 0; il < n_layers; ++il) {
+            const size_t bytes = (size_t) (il == 0 ? 2 : 1) * 1024 * 1024;
+            non40.layout.add(il, {1, nullptr, GGML_TYPE_F32, 1, 1, false, bytes, bytes, 1});
+        }
+        non40.layout.finish();
+        int non40_chunks = 0;
+        const auto non40_geom = mobiinfer::plan_moe_chunks(non40, 160, 12, 4, true, non40_chunks);
+        CHECK(non40_geom.k == 4, "non-40 layer count uses k=4");
+        CHECK(non40_chunks >= 3 * n_layers + 6 && non40_chunks < 4 * n_layers,
+              "non-%d layer chunks within bounds (got %d)", n_layers, non40_chunks);
+        CHECK(moe_nonuniform_pool_bytes(non40, non40_geom, non40_chunks) <= 160 * non40.layout.slot_bytes,
+              "non-%d layer nonuniform pool fits budget", n_layers);
+    }
+
+    // 128-expert models default bank to n_expert (128), not hardcoded 256.
+    {
+        MoeMemoryProbe e128{};
+        e128.n_expert = 128;
+        e128.n_expert_used = 8;
+        e128.budget_mb = 10200;
+        e128.phase_reuse = false;
+        set_test_layout(e128, {{48, 128LL * kMiB}});
+        const auto p128 = moe_plan_memory(e128);
+        CHECK(p128.bank == 128, "128-expert model defaults bank to 128 (got %d)", p128.bank);
+        CHECK(p128.bank_bytes == e128.layout.bank_bytes(128LL * p128.prefill_banks),
+              "128-expert bank_bytes matches layout");
+    }
+}
+
 int main() {
     test_minicpm_o55_prefill_budget();
     test_low_vmem_static_window_estimate();
@@ -2202,6 +2269,7 @@ int main() {
     test_draft_zero_kv_and_mix23_alignment();
     test_tq4_tq3_kv_accounting_and_slots();
     test_lowbit_kv_q4_pair_parsing_and_resolution();
+    test_nonuniform_chunk_budget_and_128_expert_bank();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
