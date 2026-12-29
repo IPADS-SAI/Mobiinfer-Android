@@ -657,7 +657,7 @@ internal class ChatPromptExecutionCoordinator(
             }
         }
 
-        val outcome = agentToolsCoordinator.runToolLoop(
+        val outcome = agentToolsCoordinator.runStructuredToolLoop(
             rawUserMessage = rawUserMessage,
             initialModelOutput = initialModelOutput,
             onStatusUpdate = { statusLabel ->
@@ -670,7 +670,7 @@ internal class ChatPromptExecutionCoordinator(
                     updateAiToolActivity(aiMsgId, summary, details)
                 }
             },
-            runFollowUpModelTurn = { followUpPrompt ->
+            runFollowUpModelTurn = { followUpRequest ->
                 withContext(Dispatchers.Main) {
                     updateAiStatus(aiMsgId, null)
                     chatAdapter.updatePrefillStatus(aiMsgId, null)
@@ -688,7 +688,20 @@ internal class ChatPromptExecutionCoordinator(
                     coroutineScope {
                         val roundObserver = startTurnFoldAndPrefillObserver(this, engine, aiMsgId)
                         try {
-                            engine.streamChatPrompt(followUpPrompt, completion = completion)
+                            val roundFlow = if (engine.isServerFirstActive()) {
+                                engine.streamToolFollowUp(
+                                    results = followUpRequest.results,
+                                    forceFinalSynthesis = followUpRequest.forceFinalSynthesis,
+                                    legacyFallbackPrompt = followUpRequest.legacyFollowUpPrompt,
+                                    completion = completion,
+                                )
+                            } else {
+                                engine.streamChatPrompt(
+                                    followUpRequest.legacyFollowUpPrompt,
+                                    completion = completion,
+                                )
+                            }
+                            roundFlow
                                 .catch { err ->
                                     if (err is CancellationException) throw err
                                     roundError = err

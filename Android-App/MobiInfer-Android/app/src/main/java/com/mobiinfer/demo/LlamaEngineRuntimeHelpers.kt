@@ -211,8 +211,13 @@ internal object LlamaEngineRuntimeHelpers {
         val images = ArrayList<ByteArray>()
         val bridgeRestore = ArrayList<Pair<ChatHistoryTurn, List<ByteArray>>>(turns.size)
         turns.forEachIndexed { index, turn ->
-            roles.add(turn.role)
-            texts.add(turn.text)
+            if (turn.role == "tool") {
+                roles.add("user")
+                texts.add(ServerFirstChatBridge.wrapToolContentForLegacyUserTurn(null, turn.text))
+            } else {
+                roles.add(turn.role)
+                texts.add(turn.text)
+            }
             val turnImages = ArrayList<ByteArray>()
             var attached = 0
             for (uriString in turn.imageUris) {

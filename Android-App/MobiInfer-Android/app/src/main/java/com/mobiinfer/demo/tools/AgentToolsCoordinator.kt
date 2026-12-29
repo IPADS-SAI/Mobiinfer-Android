@@ -98,6 +98,12 @@ class AgentToolsEngine(
     private val shellErrorLabel: (Int?) -> String = { code -> code?.let { "Exit code $it" } ?: "Timed out" },
 ) {
 
+    data class FollowUpTurnRequest(
+        val results: List<ToolExecutionResult>,
+        val forceFinalSynthesis: Boolean,
+        val legacyFollowUpPrompt: String,
+    )
+
     sealed class LoopOutcome {
         /** All agent tools are disabled; caller must keep exact legacy behavior. */
         data object PassThrough : LoopOutcome()
@@ -267,6 +273,28 @@ class AgentToolsEngine(
         onStatusUpdate: suspend (toolNames: List<String>) -> Unit = {},
         onTraceUpdated: suspend (List<AgentToolsProtocol.AgentToolTraceEntry>) -> Unit = {},
         runFollowUpModelTurn: suspend (followUpPrompt: String) -> String?,
+    ): LoopOutcome = runStructuredToolLoop(
+        rawUserMessage = rawUserMessage,
+        initialModelOutput = initialModelOutput,
+        consentPrompter = consentPrompter,
+        onStatusUpdate = onStatusUpdate,
+        onTraceUpdated = onTraceUpdated,
+        runFollowUpModelTurn = { req -> runFollowUpModelTurn(req.legacyFollowUpPrompt) },
+    )
+
+    /**
+     * Runs the bounded multi-round agent tool loop delivering structured
+     * [ToolExecutionResult] items, [FollowUpTurnRequest.forceFinalSynthesis]
+     * (`tool_choice = "none"`), and a pre-rendered legacy `<tool_response>`
+     * fallback prompt for non-Server-First JNI backends.
+     */
+    suspend fun runStructuredToolLoop(
+        rawUserMessage: String,
+        initialModelOutput: String,
+        consentPrompter: ToolConsentPrompter?,
+        onStatusUpdate: suspend (toolNames: List<String>) -> Unit = {},
+        onTraceUpdated: suspend (List<AgentToolsProtocol.AgentToolTraceEntry>) -> Unit = {},
+        runFollowUpModelTurn: suspend (FollowUpTurnRequest) -> String?,
     ): LoopOutcome {
         val cfg = activeConfig()
         // Bind both policy and handler to the same grant for all rounds of this turn.
@@ -347,12 +375,17 @@ class AgentToolsEngine(
             )
 
             currentCoroutineContext().ensureActive()
+            val followUpRequest = FollowUpTurnRequest(
+                results = outcome.results,
+                forceFinalSynthesis = outcome.forceFinalSynthesis,
+                legacyFollowUpPrompt = followUpPrompt,
+            )
             // Pause the tool execution wall-clock timer during on-device LLM
             // prefill/decode so slow 35B MoE Thinking inference does not burn
             // the 45s tool budget before Round 2 executes.
             turnState.pauseWallClock(clockNanos())
             val nextOutput = try {
-                runFollowUpModelTurn(followUpPrompt)
+                runFollowUpModelTurn(followUpRequest)
             } finally {
                 turnState.resumeWallClock(clockNanos())
             } ?: break
@@ -489,7 +522,21 @@ internal class AgentToolsCoordinator(
         onStatusUpdate: suspend (String) -> Unit,
         onTraceUpdated: suspend (summary: String, details: String) -> Unit,
         runFollowUpModelTurn: suspend (followUpPrompt: String) -> String?,
-    ): AgentToolsEngine.LoopOutcome = engine.runToolLoop(
+    ): AgentToolsEngine.LoopOutcome = runStructuredToolLoop(
+        rawUserMessage = rawUserMessage,
+        initialModelOutput = initialModelOutput,
+        onStatusUpdate = onStatusUpdate,
+        onTraceUpdated = onTraceUpdated,
+        runFollowUpModelTurn = { req -> runFollowUpModelTurn(req.legacyFollowUpPrompt) },
+    )
+
+    suspend fun runStructuredToolLoop(
+        rawUserMessage: String,
+        initialModelOutput: String,
+        onStatusUpdate: suspend (String) -> Unit,
+        onTraceUpdated: suspend (summary: String, details: String) -> Unit,
+        runFollowUpModelTurn: suspend (AgentToolsEngine.FollowUpTurnRequest) -> String?,
+    ): AgentToolsEngine.LoopOutcome = engine.runStructuredToolLoop(
         rawUserMessage = rawUserMessage,
         initialModelOutput = initialModelOutput,
         consentPrompter = ToolConsentPrompter { request, reason ->
