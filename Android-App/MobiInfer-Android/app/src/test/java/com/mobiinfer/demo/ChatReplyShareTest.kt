@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,7 +11,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-class ReplyFileCoordinatorTest {
+class ChatReplyShareTest {
     @get:Rule val temp = TemporaryFolder()
 
     private fun listStagedFiles(cacheDir: File): List<File> =
@@ -22,7 +23,7 @@ class ReplyFileCoordinatorTest {
             val cacheDir = temp.newFolder()
             var built = false
             var launched = false
-            val result = ReplyFileCoordinator.shareWith(
+            val result = ChatExportCoordinator.shareReplyWith(
                 cacheDir = cacheDir,
                 markdown = "# answer",
                 ownPackage = "com.mobiinfer.demo",
@@ -46,7 +47,7 @@ class ReplyFileCoordinatorTest {
     fun shareDeletesStagedFileWhenStartActivityFailsOrPayloadFailsOrActivityDies() = runBlocking {
         // 1. startActivity / launchChooser throws
         val failedLaunchCache = temp.newFolder()
-        val failedLaunchResult = ReplyFileCoordinator.shareWith(
+        val failedLaunchResult = ChatExportCoordinator.shareReplyWith(
             cacheDir = failedLaunchCache,
             markdown = "# answer",
             ownPackage = "com.mobiinfer.demo",
@@ -61,7 +62,7 @@ class ReplyFileCoordinatorTest {
         // 2. buildPayload (FileProvider URI construction) throws after staging
         val failedUriCache = temp.newFolder()
         var launchedAfterUriFailure = false
-        val failedUriResult = ReplyFileCoordinator.shareWith<File>(
+        val failedUriResult = ChatExportCoordinator.shareReplyWith<File>(
             cacheDir = failedUriCache,
             markdown = "# answer",
             ownPackage = "com.mobiinfer.demo",
@@ -77,7 +78,7 @@ class ReplyFileCoordinatorTest {
         // 3. Activity destroyed before launchChooser
         val deadActivityCache = temp.newFolder()
         var launchedWhileDead = false
-        val deadActivityResult = ReplyFileCoordinator.shareWith(
+        val deadActivityResult = ChatExportCoordinator.shareReplyWith(
             cacheDir = deadActivityCache,
             markdown = "# answer",
             ownPackage = "com.mobiinfer.demo",
@@ -92,10 +93,33 @@ class ReplyFileCoordinatorTest {
     }
 
     @Test
+    fun shareDeletesFileWhenCancelledAfterStaging() = runBlocking {
+        val cacheDir = temp.newFolder()
+        try {
+            ChatExportCoordinator.shareReplyWith(
+                cacheDir = cacheDir,
+                markdown = "# answer",
+                ownPackage = "com.mobiinfer.demo",
+                queryReceivers = { listOf("com.example.notes") },
+                buildPayload = { it },
+                isAlive = { true },
+                launchChooser = { error("Cancelled shares must not launch") },
+                runIo = { stage ->
+                    assertTrue(requireNotNull(stage()).exists())
+                    throw CancellationException("Activity destroyed")
+                },
+            )
+            throw AssertionError("Expected cancellation")
+        } catch (_: CancellationException) {
+            assertTrue(listStagedFiles(cacheDir).isEmpty())
+        }
+    }
+
+    @Test
     fun shareKeepsStagedFileWhenExternalReceiverExistsAndLaunchSucceeds() = runBlocking {
         val cacheDir = temp.newFolder()
         var launchedFile: File? = null
-        val result = ReplyFileCoordinator.shareWith(
+        val result = ChatExportCoordinator.shareReplyWith(
             cacheDir = cacheDir,
             markdown = "# answer\n\nhello",
             ownPackage = "com.mobiinfer.demo",

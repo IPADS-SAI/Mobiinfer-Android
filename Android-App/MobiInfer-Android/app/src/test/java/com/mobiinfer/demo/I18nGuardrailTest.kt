@@ -171,6 +171,27 @@ class I18nGuardrailTest {
     }
 
     @Test
+    fun replyMarkdownActionsAndFeedbackAreTranslatedInAllFourLocales() {
+        val keys = setOf(
+            "reply_file_actions", "reply_share_markdown", "reply_save_markdown", "reply_share_failed",
+            "reply_save_failed", "reply_save_expired", "reply_saved",
+        )
+        val resDir = File(mainDir(), "res")
+        val english = parseStringsXml(File(resDir, "values/strings.xml")).first
+        for (bucket in listOf("values", "values-zh", "values-b+zh+Hant", "values-de")) {
+            val strings = parseStringsXml(File(resDir, "$bucket/strings.xml")).first
+            assertEquals(bucket, keys, strings.keys.filter { it in keys }.toSet())
+            for (key in keys) {
+                val text = strings.getValue(key)
+                assertTrue("$bucket/$key is blank", text.isNotBlank())
+                if (bucket != "values") {
+                    assertFalse("$bucket/$key matches English", text == english.getValue(key))
+                }
+            }
+        }
+    }
+
+    @Test
     fun indexedFormatPlaceholdersMatchAcrossAllLocales() {
         val resDir = File(mainDir(), "res")
         val en = parseStringsBucket(File(resDir, "values")).first

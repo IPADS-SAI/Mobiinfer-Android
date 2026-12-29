@@ -3,13 +3,16 @@ package com.mobiinfer.demo
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.util.Log
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -18,15 +21,45 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Exports the active chat conversation to Markdown via Android's share sheet,
- * staging oversized transcripts into `cacheDir/chat_exports/` via [FileProvider]
- * and falling back safely to Binder-clamped clipboard copy.
+ * Shares a completed assistant reply or the active conversation as Markdown.
+ * Replies and oversized conversations use files staged in `cacheDir/chat_exports/`
+ * via [FileProvider]. Conversations can also use inline text or clipboard copy.
  *
  * Extracted from [MainActivity] with zero bidirectional callbacks.
  */
 internal class ChatExportCoordinator(
     private val activity: AppCompatActivity,
 ) {
+    fun shareReplyMarkdown(markdown: String) {
+        activity.lifecycleScope.launch {
+            val sent = shareReplyWith(
+                cacheDir = activity.cacheDir,
+                markdown = markdown,
+                ownPackage = activity.packageName,
+                queryReceivers = {
+                    val probe = Intent(Intent.ACTION_SEND).apply { type = ReplyFileExport.MIME }
+                    activity.packageManager
+                        .queryIntentActivities(probe, PackageManager.MATCH_DEFAULT_ONLY)
+                        .mapNotNull { it.activityInfo?.packageName }
+                },
+                buildPayload = { target ->
+                    replyShareIntent(activity, target)
+                },
+                isAlive = { !activity.isDestroyed && !activity.isFinishing },
+                launchChooser = { action ->
+                    val chooser = Intent.createChooser(action, activity.getString(R.string.reply_share_markdown))
+                    chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(activity.componentName))
+                    activity.startActivity(chooser)
+                },
+                runIo = { block -> withContext(Dispatchers.IO) { block() } },
+                deleteFile = { file -> withContext(Dispatchers.IO + NonCancellable) { file.delete() } },
+            )
+            if (sent == false && !activity.isDestroyed && !activity.isFinishing) {
+                Toast.makeText(activity, R.string.reply_share_failed, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     fun exportConversationMarkdown(
         messages: List<ChatMessage>,
         modelName: String,
@@ -179,6 +212,59 @@ internal class ChatExportCoordinator(
         private const val TAG = "ChatExportCoordinator"
         private const val EXPORT_DIR_NAME = "chat_exports"
         private const val EXPORT_FILE_PREFIX = "mobiinfer-chat-"
+
+        internal fun replyShareIntent(context: Context, file: File): Intent {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file,
+                ReplyFileExport.FILE_NAME,
+            )
+            return Intent(Intent.ACTION_SEND).apply {
+                type = ReplyFileExport.MIME
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri(ReplyFileExport.FILE_NAME, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+
+        /**
+         * Stages [markdown] only after confirming an external receiver exists,
+         * and deletes any staged file on failure or host teardown.
+         * Returns `true` on launch, `false` on failure, or `null` if host is not alive.
+         */
+        internal suspend fun <T> shareReplyWith(
+            cacheDir: File,
+            markdown: String,
+            ownPackage: String,
+            queryReceivers: () -> List<String>,
+            buildPayload: (File) -> T,
+            isAlive: () -> Boolean,
+            launchChooser: (T) -> Unit,
+            runIo: suspend (suspend () -> T?) -> T? = { it() },
+            deleteFile: suspend (File) -> Unit = { file -> file.delete() },
+        ): Boolean? {
+            var unsharedFile: File? = null
+            try {
+                val payload = runCatchingNonCancellation {
+                    runIo {
+                        if (!ReplyFileExport.hasOtherReceiver(ownPackage, queryReceivers())) {
+                            return@runIo null
+                        }
+                        val staged = ReplyFileExport.stage(cacheDir, markdown)
+                        unsharedFile = staged
+                        buildPayload(staged)
+                    }
+                }.getOrNull() ?: return if (isAlive()) false else null
+                if (!isAlive()) return null
+                val sent = runCatchingNonCancellation { launchChooser(payload) }.isSuccess
+                if (sent) unsharedFile = null
+                return sent
+            } finally {
+                // IO may finish staging just as the lifecycle scope is cancelled.
+                unsharedFile?.let { deleteFile(it) }
+            }
+        }
 
         /**
          * Prunes prior staged `mobiinfer-chat-*` exports inside `cacheDir/chat_exports/`

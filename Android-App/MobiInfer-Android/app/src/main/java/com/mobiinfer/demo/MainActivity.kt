@@ -270,6 +270,7 @@ class MainActivity : AppCompatActivity() {
             activity = this,
             save = ViewModelProvider(this)[PendingReplySave::class.java],
             launchDocument = { name -> createReplyDocument.launch(name) },
+            shareMarkdown = { markdown -> chatExportCoordinator.shareReplyMarkdown(markdown) },
             currentConversation = { currentConversationId },
             loadToken = { conversationLoadToken },
             messages = messages,
@@ -965,7 +966,9 @@ class MainActivity : AppCompatActivity() {
         chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
         chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
         chatAdapter.imageReseedAction = { item -> imageToolCoordinator.imageReseedAction(item) }
-        chatAdapter.onReplyFile = { anchor, row -> replyFileCoordinator.show(anchor, row) }
+        chatAdapter.onReplyFile = { anchor, row, markdown ->
+            replyFileCoordinator.show(anchor, row, markdown)
+        }
         chatAdapter.setOnCopyResponse { response ->
             val message = try {
                 val clipboard = checkNotNull(getSystemService(ClipboardManager::class.java))
