@@ -48,7 +48,8 @@ class H3VideoActivity : AppCompatActivity() {
         private const val VIDEO_FRAMES_66S = 158
         private const val VIDEO_FRAMES_DEFAULT = VIDEO_FRAMES_66S
         private const val VIDEO_FPS = 24
-        private const val VAE_TILE_W = 256
+        // Two 320 px tiles cover the 512 px frame with 128 px of overlap.
+        private const val VAE_TILE_W = 320
         private const val VAE_TILE_H = 288
     }
 

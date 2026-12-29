@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "446e82231059804e1dce955226b98c80c853c139",
+  "source_tree": "a33699c4c2f1a4d36052dfeb66c56c4528b30e58",
   "series_file": "series",
-  "series_sha256": "ed63e4c9c017a09de7b5af1cc88bacbf17d736bd37a414bafff2f615f0dbe927",
+  "series_sha256": "84674f982b6fff18c186cfc7f26a41d524c0f89377ccf4b0ffc8f6ef735b04e6",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -108,6 +108,10 @@
     {
       "name": "109-minimax-h3-htp-block-memory.patch",
       "sha256": "baaf231428e9b49dce061b4d283a9919aba96d2ccede19a0e684ba5ebdeafdf8"
+    },
+    {
+      "name": "110-minimax-h3-short-dit-cuts.patch",
+      "sha256": "abb870ccf592c9cf33c4afa3426e52699c3be7e638fa80591c3c409dc7be6aee"
     }
   ],
   "features": {
