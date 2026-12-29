@@ -147,7 +147,9 @@ inline size_t pool_group_pressure_full_bytes(size_t base_bytes, const std::vecto
                                              size_t fallback_bytes) {
     size_t full = base_bytes;
     for (const auto & group : groups) {
-        full += (size_t) group.target * pool_group_chunk_bytes(group, fallback_bytes);
+        if (group.target > 0) {
+            full += (size_t) group.target * pool_group_chunk_bytes(group, fallback_bytes);
+        }
     }
     return full;
 }

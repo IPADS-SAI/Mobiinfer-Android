@@ -126,6 +126,8 @@ int main() {
         CHECK(pool_group_pressure_full_bytes(base, groups, average) == snapshot - 24 * mib);
         groups[0].target = groups[1].target = 0;
         CHECK(pool_group_pressure_full_bytes(base, groups, average) == base);
+        groups = {{-1, c10}, {2, c10}, {-5, 0}};
+        CHECK(pool_group_pressure_full_bytes(5 * c10, groups, c10) == 7 * c10);
         groups = {{2, c10}, {3, 0}};
         CHECK(pool_group_pressure_full_bytes(5 * c10, groups, c10) == 10 * c10);
 

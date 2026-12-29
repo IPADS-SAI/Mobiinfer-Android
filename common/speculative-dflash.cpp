@@ -756,6 +756,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 pending.pos.back() != llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id)) {
             // A partial rollback invalidates the queued tail. Do not cache it.
             LOG_WRN("%s: deferred DFlash rows do not match the target prefix (seq=%d)\n", __func__, (int) seq_id);
+            pending_inject[seq_id].clear();
             return false;
         }
         return flush_pending_inject(seq_id);

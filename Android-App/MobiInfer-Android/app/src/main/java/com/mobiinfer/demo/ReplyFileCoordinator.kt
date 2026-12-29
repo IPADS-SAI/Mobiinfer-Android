@@ -10,7 +10,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.PopupMenu
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
+import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -77,24 +79,30 @@ internal class ReplyFileCoordinator(
 
     private fun share(markdown: String) {
         activity.lifecycleScope.launch {
-            val intent = withContext(Dispatchers.IO) {
-                runCatchingNonCancellation {
-                    val target = ReplyFileExport.stage(activity.cacheDir, markdown)
+            val sent = shareWith(
+                cacheDir = activity.cacheDir,
+                markdown = markdown,
+                ownPackage = activity.packageName,
+                queryReceivers = {
+                    val probe = Intent(Intent.ACTION_SEND).apply { type = ReplyFileExport.MIME }
+                    activity.packageManager
+                        .queryIntentActivities(probe, PackageManager.MATCH_DEFAULT_ONLY)
+                        .mapNotNull { it.activityInfo?.packageName }
+                },
+                buildPayload = { target ->
                     val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", target)
-                    val action = shareIntent(uri)
-                    val receivers = activity.packageManager.queryIntentActivities(action, PackageManager.MATCH_DEFAULT_ONLY)
-                    action.takeIf {
-                        ReplyFileExport.hasOtherReceiver(activity.packageName, receivers.mapNotNull { it.activityInfo?.packageName })
-                    }
-                }.getOrNull()
-            }
-            if (activity.isDestroyed || activity.isFinishing) return@launch
-            val sent = intent != null && runCatchingNonCancellation {
-                val chooser = Intent.createChooser(intent, activity.getString(R.string.reply_share_markdown))
-                chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(activity.componentName))
-                activity.startActivity(chooser)
-            }.isSuccess
-            if (!sent) showToast(R.string.reply_share_failed)
+                    shareIntent(uri)
+                },
+                isAlive = { !activity.isDestroyed && !activity.isFinishing },
+                launchChooser = { action ->
+                    val chooser = Intent.createChooser(action, activity.getString(R.string.reply_share_markdown))
+                    chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(activity.componentName))
+                    activity.startActivity(chooser)
+                },
+                runIo = { block -> withContext(Dispatchers.IO) { block() } },
+                deleteFile = { file -> withContext(Dispatchers.IO + NonCancellable) { file.delete() } },
+            )
+            if (sent == false) showToast(R.string.reply_share_failed)
         }
     }
 
@@ -104,6 +112,50 @@ internal class ReplyFileCoordinator(
             putExtra(Intent.EXTRA_STREAM, uri)
             clipData = ClipData.newRawUri(ReplyFileExport.FILE_NAME, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        /**
+         * Stages [markdown] only after confirming an external receiver exists,
+         * and deletes any staged file on failure or host teardown.
+         * Returns `true` on launch, `false` on failure, or `null` if host is not alive.
+         */
+        internal suspend fun <T> shareWith(
+            cacheDir: File,
+            markdown: String,
+            ownPackage: String,
+            queryReceivers: () -> List<String>,
+            buildPayload: (File) -> T,
+            isAlive: () -> Boolean,
+            launchChooser: (T) -> Unit,
+            runIo: suspend (suspend () -> Pair<File, T>?) -> Pair<File, T>? = { it() },
+            deleteFile: suspend (File) -> Unit = { file -> file.delete() },
+        ): Boolean? {
+            val staged = runCatchingNonCancellation {
+                runIo {
+                    if (!ReplyFileExport.hasOtherReceiver(ownPackage, queryReceivers())) {
+                        return@runIo null
+                    }
+                    val target = ReplyFileExport.stage(cacheDir, markdown)
+                    try {
+                        target to buildPayload(target)
+                    } catch (t: Throwable) {
+                        target.delete()
+                        throw t
+                    }
+                }
+            }.getOrNull() ?: return if (isAlive()) false else null
+            val (target, payload) = staged
+            if (!isAlive()) {
+                deleteFile(target)
+                return null
+            }
+            val sent = runCatchingNonCancellation {
+                launchChooser(payload)
+            }.isSuccess
+            if (!sent) {
+                deleteFile(target)
+            }
+            return sent
         }
     }
 }
