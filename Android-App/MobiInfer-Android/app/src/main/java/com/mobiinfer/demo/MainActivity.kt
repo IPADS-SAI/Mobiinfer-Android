@@ -468,6 +468,7 @@ class MainActivity : AppCompatActivity() {
             isPendingRestore = { pendingRestore },
             onClearPendingRestore = { pendingRestore = false },
             isImageMode = ::isImageMode,
+            isH3VideoMode = ::isH3VideoMode,
             isBusy = ::isBusy,
             onEnableInput = ::enableInput,
             onRefreshSendButtonState = ::refreshSendButtonState,
@@ -1024,7 +1025,8 @@ class MainActivity : AppCompatActivity() {
             messages.add(
                 ChatMessage.WelcomeCard(
                     isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
-                    isImageMode = selectedModel.isImage && isImageMode()
+                    isImageMode = selectedModel.isImage && isImageMode(),
+                    isH3Video = selectedModel.isH3Video,
                 )
             )
             messageIdCounter = 1L
@@ -1080,7 +1082,8 @@ class MainActivity : AppCompatActivity() {
                 messages.add(
                     ChatMessage.WelcomeCard(
                         isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
-                        isImageMode = selectedModel.isImage && isImageMode()
+                        isImageMode = selectedModel.isImage && isImageMode(),
+                        isH3Video = selectedModel.isH3Video,
                     )
                 )
             }
@@ -1509,7 +1512,8 @@ class MainActivity : AppCompatActivity() {
         messages.add(
             ChatMessage.WelcomeCard(
                 isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
-                isImageMode = selectedModel.isImage && isImageMode()
+                isImageMode = selectedModel.isImage && isImageMode(),
+                isH3Video = selectedModel.isH3Video,
             )
         )
         if (chatMediaCoordinatorDelegate.isInitialized()) {
@@ -1890,6 +1894,9 @@ class MainActivity : AppCompatActivity() {
     private fun isImageMode(): Boolean =
         LlamaEngine.getSelectedModel(applicationContext).isImage
 
+    private fun isH3VideoMode(): Boolean =
+        LlamaEngine.getSelectedModel(applicationContext).isH3Video
+
     /**
      * Re-syncs everything whose answer depends on the selected model: the
      * attachment / deep-thinking buttons, the input hint and, when the model
@@ -1914,8 +1921,9 @@ class MainActivity : AppCompatActivity() {
             btnDocument.isEnabled = false
             clearAttachedDocument()
             clearStagedImage()
-            etInput.setHint(R.string.image_prompt_hint)
-            etInput.contentDescription = getString(R.string.image_prompt_hint)
+            val hint = if (model.isH3Video) R.string.h3_video_main_hint else R.string.image_prompt_hint
+            etInput.setHint(hint)
+            etInput.contentDescription = getString(hint)
         } else {
             btnDocument.visibility = View.VISIBLE
             btnDocument.isEnabled = etInput.isEnabled
@@ -1981,6 +1989,16 @@ class MainActivity : AppCompatActivity() {
         }
         val selected = LlamaEngine.getSelectedModel(applicationContext)
         val rawInput = etInput.text?.toString().orEmpty()
+        if (selected.isH3Video) {
+            // H3 uses its own video+audio generator screen (the imagegen video API).
+            startActivity(
+                Intent(this, H3VideoActivity::class.java)
+                    .putExtra(H3VideoActivity.EXTRA_MODEL_ID, selected.id)
+                    .putExtra(H3VideoActivity.EXTRA_PROMPT, rawInput.trim())
+            )
+            etInput.setText("")
+            return
+        }
         val currentDoc = documentAttachmentCoordinator.attachedDocument
         val imageMode = selected.isImage && isImageMode()
         val defaultDocQuestion = getString(R.string.doc_default_question)

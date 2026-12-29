@@ -18,3 +18,8 @@
 102-sdcpp-android-arm64-physical-cores.patch
 103-hexagon-fa-tail-mask-and-exp-const.patch
 104-hexagon-qk-norm-dma64.patch
+105-minimax-h3-4b-clipproj-overlay.patch
+106-minimax-h3-video-release-te.patch
+107-minimax-h3-htp-out-proj-rescale.patch
+108-minimax-h3-htp-vae-runner-reset.patch
+109-minimax-h3-htp-block-memory.patch

@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "425bcc65fa3eceb6a1a101348be9aa421b24ce52",
+  "source_tree": "446e82231059804e1dce955226b98c80c853c139",
   "series_file": "series",
-  "series_sha256": "a9b0a273ab08a3d1dbbbcb725aea4a619696b30f763ccc7415108231c5cb91fc",
+  "series_sha256": "ed63e4c9c017a09de7b5af1cc88bacbf17d736bd37a414bafff2f615f0dbe927",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -88,6 +88,26 @@
     {
       "name": "104-hexagon-qk-norm-dma64.patch",
       "sha256": "ce986a2050d24d93d310c5e69a5f77cfd85722b0ca471410796ba60737e31a5b"
+    },
+    {
+      "name": "105-minimax-h3-4b-clipproj-overlay.patch",
+      "sha256": "32603b5cda88c11590d9f5d67cf955962e58cdadd38526e2a1e2caf56d2e03d4"
+    },
+    {
+      "name": "106-minimax-h3-video-release-te.patch",
+      "sha256": "823209c630e6801f46b3e7294432f04594219ce9f19672cbd5b928c611fe97f5"
+    },
+    {
+      "name": "107-minimax-h3-htp-out-proj-rescale.patch",
+      "sha256": "f354a7a04d4f0598d9e6a78fb99e678bc118ca4065ec28e1aed680634701477b"
+    },
+    {
+      "name": "108-minimax-h3-htp-vae-runner-reset.patch",
+      "sha256": "c5bfac4217f9ee09ef261d4ef43cddc9496bc50a2cf4500c7f1515e53f3bc2c8"
+    },
+    {
+      "name": "109-minimax-h3-htp-block-memory.patch",
+      "sha256": "baaf231428e9b49dce061b4d283a9919aba96d2ccede19a0e684ba5ebdeafdf8"
     }
   ],
   "features": {

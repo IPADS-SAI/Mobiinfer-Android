@@ -1576,6 +1576,18 @@ class ModelManagerActivity : AppCompatActivity() {
             negativeField.setText(negativeValue)
         }
         updateImageSizeLabel()
+        val h3Button = findViewById<MaterialButton?>(R.id.btn_h3_video)
+        if (h3Button != null) {
+            val selectedH3 = selectedModelForMode()?.takeIf { it.isH3Video }
+            h3Button.visibility = if (selectedH3 != null) View.VISIBLE else View.GONE
+            h3Button.setOnClickListener {
+                val m = selectedModelForMode()?.takeIf { it.isH3Video } ?: return@setOnClickListener
+                startActivity(
+                    Intent(this, H3VideoActivity::class.java)
+                        .putExtra(H3VideoActivity.EXTRA_MODEL_ID, m.id)
+                )
+            }
+        }
     }
 
     private fun updateNegativePromptHint(cfg: Float) {

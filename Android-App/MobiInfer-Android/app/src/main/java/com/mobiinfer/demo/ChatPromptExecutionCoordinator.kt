@@ -48,6 +48,7 @@ internal class ChatPromptExecutionCoordinator(
     private val isPendingRestore: () -> Boolean,
     private val onClearPendingRestore: () -> Unit,
     private val isImageMode: () -> Boolean,
+    private val isH3VideoMode: () -> Boolean,
     private val isBusy: () -> Boolean,
     private val onEnableInput: (Boolean) -> Unit,
     private val onRefreshSendButtonState: () -> Unit,
@@ -238,6 +239,7 @@ internal class ChatPromptExecutionCoordinator(
             messages[welcomeIndex] = ChatMessage.WelcomeCard(
                 isTextOnly = isTextOnly,
                 isImageMode = isImageMode(),
+                isH3Video = isH3VideoMode(),
             )
             chatAdapter.submitList(messages.toList())
         }
