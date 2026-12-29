@@ -86,6 +86,9 @@ inline int omni_duplex_draft_count(int configured, int reply_rows, int batch_row
     return std::max(0, drafts);
 }
 
+
+#ifndef OMNI_LLM_POLICY_ONLY
+
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "vision.h"
@@ -318,3 +321,5 @@ static std::string string_format(const char * fmt, ...) {
 struct omni_context;
 bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string & path,
                                           const std::function<uint64_t()> & available_bytes);
+
+#endif // OMNI_LLM_POLICY_ONLY
