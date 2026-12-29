@@ -1203,7 +1203,6 @@ class ServerFirstChatBridgeTest {
         val incomplete = ServerFirstChatBridge()
         val (_, pendingUser) = incomplete.buildTurnRequest("qwen4", "Search A", 256, false, 0.0f)
         incomplete.commitTurn(pendingUser, "", toolCalls = listOf(call))
-        incomplete.recoverToolFollowUp(emptyList(), "")
         val (retry, _) = incomplete.buildTurnRequest("qwen4", "Try again", 256, false, 0.0f)
         assertTrue(retry.messages.filterIsInstance<LocalServerChatClient.ChatMessage.Assistant>().all { it.toolCalls.isEmpty() })
     }

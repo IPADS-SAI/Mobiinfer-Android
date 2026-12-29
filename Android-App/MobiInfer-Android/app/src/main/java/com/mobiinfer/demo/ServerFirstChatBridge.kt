@@ -469,6 +469,11 @@ internal class ServerFirstChatBridge {
         existingUserMessage: LocalServerChatClient.ChatMessage.User? = null,
     ): Pair<LocalServerChatClient.ChatCompletionRequest, LocalServerChatClient.ChatMessage.User> {
         val userMessage = existingUserMessage ?: run {
+            // A tool round can be cancelled before the follow-up stream starts.
+            // A new user turn must never inherit its unanswered native call.
+            if ((history.lastOrNull() as? LocalServerChatClient.ChatMessage.Assistant)?.toolCalls?.isNotEmpty() == true) {
+                recoverToolFollowUp(emptyList(), "")
+            }
             val images = if (consumePendingImages) {
                 val copy = pendingImageDataUris.toList()
                 pendingImageDataUris.clear()
