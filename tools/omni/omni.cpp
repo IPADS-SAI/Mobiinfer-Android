@@ -6151,7 +6151,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                             // TTS auxiliary weights may wait for the target
                             // embedding width. Load HiFT before that wait.
                             timed(split_vocoder_ms, [&] {
-                                return split_session->t2w.prepare_vocoder(vocoder_gguf, "cpu");
+                                return split_session->t2w.prepare_vocoder(vocoder_gguf, "cpu", first_window);
                             });
                         }
                         return init_tts();
@@ -11653,7 +11653,6 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         }
 
         const int wav_base = stage ? buffered_timing.wav_turn_base : ctx_omni->wav_turn_base;
-        int process_count = 0;
         while (!token_buffer.empty() && (!ctx_omni->duplex_mode || has_pending_speech)) {
             omni::flow::DuplexT2WWindow frame;
             if (ctx_omni->duplex_mode) {

@@ -10410,8 +10410,8 @@ bool Token2Wav::prepare_token2mel_from_cache(const std::string & encoder_gguf,
     return token2mel_prepared_;
 }
 
-bool Token2Wav::prepare_vocoder(const std::string & vocoder_gguf, const std::string & device) {
-    const int first_mel_frames = (first_chunk_tokens() - Token2Mel::kPreLookahead) * Token2Mel::kMelFramesPerToken;
+bool Token2Wav::prepare_vocoder(const std::string & vocoder_gguf, const std::string & device, int first_window) {
+    const int first_mel_frames = (first_window - Token2Mel::kPreLookahead) * Token2Mel::kMelFramesPerToken;
     vocoder_prepared_ = voc_model_.voc_hg2_model_init_from_gguf(
         vocoder_gguf, device, omni_t2w_default_threads(), first_mel_frames);
     return vocoder_prepared_;
@@ -10422,7 +10422,6 @@ bool Token2Wav::finish_prepared_stream() {
         return false;
     }
     token2wav_utils::ensure_hamming_window_2n((int64_t) kSourceCacheLen, voc_speech_window_);
-    voc_model_.voc_hg2_model_reset_stream();
     voc_runner_.model = &voc_model_;
     models_loaded_ = true;
     return true;
@@ -10451,7 +10450,7 @@ bool Token2Wav::load_models(const std::string & encoder_gguf,
         models_loaded_ = false;
         return false;
     }
-    if (!prepare_vocoder(vocoder_gguf, device_vocoder)) {
+    if (!prepare_vocoder(vocoder_gguf, device_vocoder, first_chunk_tokens())) {
         LOG_ERROR( "Token2Wav.load_models: voc_hg2_model_init_from_gguf failed\n");
         models_loaded_ = false;
         return false;

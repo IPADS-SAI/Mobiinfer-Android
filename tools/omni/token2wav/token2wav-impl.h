@@ -2327,7 +2327,8 @@ class Token2Wav {
                                       const std::string & flow_extra_gguf,
                                       const std::string & prompt_cache_gguf,
                                       const std::string & device);
-    bool prepare_vocoder(const std::string & vocoder_gguf, const std::string & device);
+    bool prepare_vocoder(const std::string & vocoder_gguf, const std::string & device,
+                         int first_window = Token2Mel::kDt);
     bool finish_prepared_stream();
 
     bool start_stream_with_prompt_cache_gguf(const std::string & prompt_cache_gguf_path,
