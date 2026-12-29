@@ -3479,9 +3479,8 @@ bool prefill_with_emb_tts(struct omni_context* ctx_omni, common_params* params, 
         return false;
     }
     
-    // Save condition embeddings for first audio token re-forward (if not already saved)
-    // This is needed to match Python's behavior: first audio token re-forwards the condition
-    if (!ctx_omni->tts_condition_saved && n_pos > 0) {
+    // Only simplex replays the saved condition at its first audio token.
+    if (!ctx_omni->duplex_mode && !ctx_omni->tts_condition_saved) {
         ctx_omni->tts_condition_embeddings.resize(n_pos * n_embd);
         std::memcpy(ctx_omni->tts_condition_embeddings.data(), embed, n_pos * n_embd * sizeof(float));
         ctx_omni->tts_condition_length = n_pos;
@@ -3496,9 +3495,15 @@ bool prefill_with_emb_tts(struct omni_context* ctx_omni, common_params* params, 
     const char* save_hidden_states_dir = getenv("TTS_SAVE_HIDDEN_STATES_DIR");
     bool save_all_hidden_states = (save_hidden_states_dir != nullptr);
     
-    const int eff_batch = std::max(1, n_batch);
-    for (int i = 0; i < n_pos; i += eff_batch) {
-        int n_eval = std::min(n_pos - i, eff_batch);
+    llama_pos single_pos;
+    std::vector<llama_pos> positions;
+    const int position_count = std::min(n_pos, n_batch);
+    if (position_count > 1) {
+        positions.resize(position_count);
+    }
+    llama_set_embeddings(ctx_omni->ctx_tts_llama, true);
+    for (int i = 0; i < n_pos; i += n_batch) {
+        const int n_eval = std::min(n_pos - i, n_batch);
         
         llama_batch batch = {};
         batch.n_tokens = int32_t(n_eval);
@@ -3507,15 +3512,11 @@ bool prefill_with_emb_tts(struct omni_context* ctx_omni, common_params* params, 
         // 设置pos值以确保正确的KV cache位置
         // Python: pos_ids = torch.arange(text_start_pos, text_start_pos + condition_length)
         // C++: batch.pos[j] = text_start_pos + i + j (where i is the offset within the current batch)
-        std::vector<llama_pos> pos_vec(n_eval);
-        batch.pos = pos_vec.data();
-        for (int j = 0; j < n_eval; j++) {
-            batch.pos[j] = text_start_pos + i + j;  // Fix: use text_start_pos + i + j instead of *n_past_tts + j
+        batch.pos = n_eval == 1 ? &single_pos : positions.data();
+        for (int j = 0; j < n_eval; ++j) {
+            batch.pos[j] = text_start_pos + i + j;
         }
-        
-        // Enable embeddings output for TTS model (needed for head_code logits calculation)
-        llama_set_embeddings(ctx_omni->ctx_tts_llama, true);
-        
+
         if (llama_decode(ctx_omni->ctx_tts_llama, batch)) {
             LOG_ERR("%s : failed to eval TTS embeddings. pos %d/%d (batch size %d, n_past %d)\n", 
                     __func__, i, n_pos, n_batch, *n_past_tts);
@@ -3593,262 +3594,109 @@ static void save_hidden_states_to_file(const char* filepath, const float* hidden
     fclose(f);
 }
 
-// ========== RAS (Repetition Aware Sampling) Implementation ==========
-// Ported from Python: tts_streaming_generate.py
-// Key idea: Use nucleus sampling (top_p + top_k), but if too many recent tokens repeat,
-// fall back to random sampling to break the pattern.
-
-// Nucleus sampling (top-p + top-k)
-// Returns a sampled token index from the logits
-static int nucleus_sampling_tts(const float* logits, int num_tokens, float top_p, int top_k, std::mt19937& rng) {
-    // 1. Compute softmax probabilities
-    float max_logit = logits[0];
-    for (int i = 1; i < num_tokens; ++i) {
-        if (logits[i] > max_logit) max_logit = logits[i];
-    }
-    
-    std::vector<float> probs(num_tokens);
+// Keep the legacy softmax accumulation order and uniform RNG draw.
+static int random_sampling_tts(float * logits, int count, std::mt19937 & rng) {
+    const float max_logit = *std::max_element(logits, logits + count);
     float sum = 0.0f;
-    for (int i = 0; i < num_tokens; ++i) {
-        probs[i] = expf(logits[i] - max_logit);
-        sum += probs[i];
+    for (int i = 0; i < count; ++i) {
+        logits[i] = expf(logits[i] - max_logit);
+        sum += logits[i];
     }
-    for (int i = 0; i < num_tokens; ++i) {
-        probs[i] /= sum;
-    }
-    
-    // 2. Sort by probability descending
-    std::vector<std::pair<float, int>> sorted_probs;
-    sorted_probs.reserve(num_tokens);
-    for (int i = 0; i < num_tokens; ++i) {
-        sorted_probs.push_back({probs[i], i});
-    }
-    std::sort(sorted_probs.begin(), sorted_probs.end(), 
-              [](const auto& a, const auto& b) { return a.first > b.first; });
-    
-    // 3. Collect tokens within top_p and top_k
-    std::vector<float> filtered_probs;
-    std::vector<int> filtered_indices;
-    float cum_prob = 0.0f;
-    
-    for (const auto& p : sorted_probs) {
-        if (cum_prob < top_p && (int)filtered_probs.size() < top_k) {
-            cum_prob += p.first;
-            filtered_probs.push_back(p.first);
-            filtered_indices.push_back(p.second);
-        } else {
-            break;
-        }
-    }
-    
-    // 4. Renormalize filtered probs
-    float filtered_sum = 0.0f;
-    for (float p : filtered_probs) {
-        filtered_sum += p;
-    }
-    for (float& p : filtered_probs) {
-        p /= filtered_sum;
-    }
-    
-    // 5. Multinomial sampling
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float r = dist(rng);
-    float cum = 0.0f;
-    for (size_t i = 0; i < filtered_probs.size(); ++i) {
-        cum += filtered_probs[i];
-        if (r <= cum) {
-            return filtered_indices[i];
-        }
-    }
-    return filtered_indices.back();  // Fallback
-}
 
-// Random sampling (uniform multinomial from all tokens)
-static int random_sampling_tts(const float* logits, int num_tokens, std::mt19937& rng) {
-    // 1. Compute softmax probabilities
-    float max_logit = logits[0];
-    for (int i = 1; i < num_tokens; ++i) {
-        if (logits[i] > max_logit) max_logit = logits[i];
-    }
-    
-    std::vector<float> probs(num_tokens);
-    float sum = 0.0f;
-    for (int i = 0; i < num_tokens; ++i) {
-        probs[i] = expf(logits[i] - max_logit);
-        sum += probs[i];
-    }
-    for (int i = 0; i < num_tokens; ++i) {
-        probs[i] /= sum;
-    }
-    
-    // 2. Multinomial sampling
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float r = dist(rng);
-    float cum = 0.0f;
-    for (int i = 0; i < num_tokens; ++i) {
-        cum += probs[i];
-        if (r <= cum) {
+    const float r = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+    float cumulative = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        cumulative += logits[i] / sum;
+        if (r <= cumulative) {
             return i;
         }
     }
-    return num_tokens - 1;  // Fallback
+    return count - 1;
 }
 
-// RAS: Repetition Aware Sampling
-// If the sampled token repeats too often in recent history, use random sampling instead
-// 🔧 [与 Python TTSSamplingParams 对齐] (modeling_minicpmo.py line 69-76)
-static int ras_sampling_tts(
-    const float* logits, 
-    int num_tokens, 
-    const std::vector<int>& decoded_tokens,  // Recent tokens (relative indices)
-    std::mt19937& rng,
-    float top_p = 0.85f,   // TTSSamplingParams.top_p = 0.85
-    int top_k = 25,        // TTSSamplingParams.top_k = 25
-    int win_size = 16,     // TTSSamplingParams.win_size = 16
-    float tau_r = 0.1f     // TTSSamplingParams.tau_r = 0.1
-) {
-    // 1. First, do nucleus sampling to get a candidate
-    int top_id = nucleus_sampling_tts(logits, num_tokens, top_p, top_k, rng);
-    
-    // 2. Count how many times this token appears in the recent window
-    int start_idx = std::max(0, (int)decoded_tokens.size() - win_size);
-    int rep_num = 0;
-    for (int i = start_idx; i < (int)decoded_tokens.size(); ++i) {
-        if (decoded_tokens[i] == top_id) {
-            rep_num++;
-        }
-    }
-    
-    // 3. If repetition exceeds threshold, switch to random sampling
-    // Python: if rep_num >= win_size * tau_r
-    if (rep_num >= (int)(win_size * tau_r)) {
-        return random_sampling_tts(logits, num_tokens, rng);
-    }
-    
-    return top_id;
-}
-
-// Apply repetition penalty to logits - matching Python's CustomRepetitionPenaltyLogitsProcessorRepeat
-// Python implementation:
-//   freq = F.one_hot(input_ids, num_tokens).sum(1)  # count frequency
-//   alpha = torch.pow(penalty, freq)
-//   inp = scores.multiply(alpha)  # for negative scores
-//   oth = scores.divide(alpha)    # for positive scores
-//   out = torch.where(scores < 0, inp, oth)
-static void apply_repetition_penalty_tts(
-    float* logits, 
-    int num_tokens,
-    const std::vector<int>& decoded_tokens,  // Recent tokens (relative indices)
-    float penalty,
-    int past_window = 16
-) {
-    if (decoded_tokens.empty() || penalty == 1.0f) {
+void omni_tts_apply_repetition_penalty(float * logits, int count, llama_token audio_bos,
+                                      const std::vector<llama_token> * history, bool simplex) {
+    if (!history) {
         return;
     }
-    
-    // Get the window of recent tokens
-    int start_idx = std::max(0, (int)decoded_tokens.size() - past_window);
-    
-    // Count frequency of each token in the window
-    std::vector<int> freq(num_tokens, 0);
-    for (int i = start_idx; i < (int)decoded_tokens.size(); ++i) {
-        int tok = decoded_tokens[i];
-        if (tok >= 0 && tok < num_tokens) {
-            freq[tok]++;
+
+    // Take the last 8/16 valid audio tokens, counting each token once in simplex.
+    const int window = simplex ? 8 : 16;
+    int tokens[16];
+    int frequencies[16] = {};
+    int unique = 0;
+    int seen = 0;
+    for (auto it = history->rbegin(); it != history->rend() && seen < window; ++it) {
+        const int64_t relative = (int64_t) *it - audio_bos;
+        if (relative < 0 || relative >= count) {
+            continue;
         }
+        ++seen;
+        int * slot = std::find(tokens, tokens + unique, relative);
+        if (slot == tokens + unique) {
+            tokens[unique++] = (int) relative;
+        }
+        ++frequencies[slot - tokens];
     }
-    
-    // Apply penalty: alpha = penalty ^ freq
-    // For positive logits: divide by alpha (makes them smaller, lower probability)
-    // For negative logits: multiply by alpha (makes them more negative, lower probability)
-    for (int i = 0; i < num_tokens; ++i) {
-        if (freq[i] > 0) {
-            float alpha = powf(penalty, (float)freq[i]);
-            if (logits[i] < 0) {
-                logits[i] *= alpha;  // More negative
-            } else {
-                logits[i] /= alpha;  // Smaller positive
-            }
+
+    for (int i = 0; i < unique; ++i) {
+        float & logit = logits[tokens[i]];
+        const float alpha = simplex ? 1.05f : powf(1.05f, (float) frequencies[i]);
+        if (logit >= 0.0f) {
+            logit /= alpha;
+        } else {
+            logit *= alpha;
         }
     }
 }
 
-// Nucleus sampling with min_tokens_to_keep (matching Python's TopPLogitsWarper and TopKLogitsWarper)
-static int nucleus_sampling_with_min_keep_tts(
-    const float* logits, 
-    int num_tokens, 
-    float top_p, 
-    int top_k, 
-    int min_tokens_to_keep,  // Python default: 3
-    std::mt19937& rng
-) {
-    // 1. Compute softmax probabilities
-    float max_logit = logits[0];
-    for (int i = 1; i < num_tokens; ++i) {
-        if (logits[i] > max_logit) max_logit = logits[i];
-    }
-    
-    std::vector<float> probs(num_tokens);
+int omni_tts_sample_nucleus(const float * logits, int count, std::mt19937 & rng,
+                            std::vector<std::pair<float, int>> & candidates) {
+    constexpr float top_p = 0.85f;
+    constexpr int top_k = 25;
+    constexpr int min_keep = 3;
+    const float max_logit = *std::max_element(logits, logits + count);
+    candidates.resize(count);
     float sum = 0.0f;
-    for (int i = 0; i < num_tokens; ++i) {
-        probs[i] = expf(logits[i] - max_logit);
-        sum += probs[i];
+    for (int i = 0; i < count; ++i) {
+        const float weight = expf(logits[i] - max_logit);
+        candidates[i] = {weight, i};
+        sum += weight;
     }
-    for (int i = 0; i < num_tokens; ++i) {
-        probs[i] /= sum;
+    for (auto & candidate : candidates) {
+        candidate.first /= sum;
     }
-    
-    // 2. Sort by probability descending
-    std::vector<std::pair<float, int>> sorted_probs;
-    sorted_probs.reserve(num_tokens);
-    for (int i = 0; i < num_tokens; ++i) {
-        sorted_probs.push_back({probs[i], i});
-    }
-    std::sort(sorted_probs.begin(), sorted_probs.end(), 
-              [](const auto& a, const auto& b) { return a.first > b.first; });
-    
-    // 3. Collect tokens within top_p and top_k, but keep at least min_tokens_to_keep
-    std::vector<float> filtered_probs;
-    std::vector<int> filtered_indices;
-    float cum_prob = 0.0f;
-    
-    for (const auto& p : sorted_probs) {
-        // Always keep min_tokens_to_keep tokens
-        if ((int)filtered_probs.size() < min_tokens_to_keep) {
-            cum_prob += p.first;
-            filtered_probs.push_back(p.first);
-            filtered_indices.push_back(p.second);
-        }
-        // After min_tokens_to_keep, apply top_p and top_k
-        else if (cum_prob < top_p && (int)filtered_probs.size() < top_k) {
-            cum_prob += p.first;
-            filtered_probs.push_back(p.first);
-            filtered_indices.push_back(p.second);
-        } else {
+
+    // Include one extra entry to detect ties across the top-k boundary.
+    const auto descending = [](const auto & a, const auto & b) { return a.first > b.first; };
+    const int prefix = std::min(count, top_k + 1);
+    std::partial_sort(candidates.begin(), candidates.begin() + prefix, candidates.end(), descending);
+    for (int i = 1; i < prefix; ++i) {
+        if (candidates[i - 1].first == candidates[i].first) {
+            // Match the legacy full sort's ordering of equal probabilities.
+            for (int j = 0; j < count; ++j) {
+                candidates[j] = {expf(logits[j] - max_logit) / sum, j};
+            }
+            std::sort(candidates.begin(), candidates.end(), descending);
             break;
         }
     }
-    
-    // 4. Renormalize filtered probs
+
     float filtered_sum = 0.0f;
-    for (float p : filtered_probs) {
-        filtered_sum += p;
+    int keep = 0;
+    while (keep < std::min(count, top_k) && (keep < min_keep || filtered_sum < top_p)) {
+        filtered_sum += candidates[keep++].first;
     }
-    for (float& p : filtered_probs) {
-        p /= filtered_sum;
-    }
-    
-    // 5. Multinomial sampling
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float r = dist(rng);
-    float cum = 0.0f;
-    for (size_t i = 0; i < filtered_probs.size(); ++i) {
-        cum += filtered_probs[i];
-        if (r <= cum) {
-            return filtered_indices[i];
+
+    const float r = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+    float cumulative = 0.0f;
+    for (int i = 0; i < keep; ++i) {
+        cumulative += candidates[i].first / filtered_sum;
+        if (r <= cumulative) {
+            return candidates[i].second;
         }
     }
-    return filtered_indices.back();  // Fallback
+    return candidates[keep - 1].second;
 }
 
 // Accelerated [num_audio_tokens x hidden_size] ([6562 x 768]) TTS head_code projection:
@@ -3884,14 +3732,26 @@ static void compute_tts_head_code_logits(
     }
 }
 
+static bool eval_tts_code(omni_context * ctx, common_params * params, int code, int * n_past) {
+    const int width = ctx->emb_code_hidden_size;
+    float * embedding = ctx->emb_code_weight + (size_t) code * width;
+    if (ctx->emb_code_stored_as_transposed) {
+        auto & row = ctx->tts_code_embedding;
+        row.resize(width);
+        for (int j = 0; j < width; ++j) {
+            row[j] = ctx->emb_code_weight[(size_t) j * ctx->emb_code_vocab_size + code];
+        }
+        embedding = row.data();
+    }
+    return prefill_with_emb_tts(ctx, params, embedding, 1, 1, n_past);
+}
+
 // ==================== 单工版本的 sample_tts_token ====================
 // 直接从 omni_sinplex.cpp 复制，保证单工模式行为完全一致
 // 🔧 [与 Python 对齐] 添加 is_final_text_chunk 参数：
 //    - 非 final chunk：采样到 EOS 时不 prefill，避免污染 KV cache
 //    - final chunk：采样到 EOS 时正常 prefill
 static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past_tts, const std::vector<llama_token> * all_generated_tokens, int token_index_in_chunk, bool force_no_eos = false, bool is_final_text_chunk = false) {
-    const char* logits_debug_dir = getenv("TTS_LOGITS_DEBUG_DIR");
-    
     const int audio_bos_token_id = ctx_omni->tts_audio_bos_token_id;
     const int num_audio_tokens = ctx_omni->head_code_num_audio_tokens > 0 ? ctx_omni->head_code_num_audio_tokens : 6562;
     const int eos_relative_idx = num_audio_tokens - 1;  // EOS token relative index: 6561
@@ -3937,39 +3797,12 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
         return 0;
     }
     
-    std::vector<float> audio_logits(num_audio_tokens, 0.0f);
+    auto & audio_logits = ctx_omni->tts_logits;
+    audio_logits.resize(num_audio_tokens);
     const float * head_code_w = ctx_omni->head_code_weight;
     const int hidden_size = ctx_omni->head_code_hidden_size;
     
     compute_tts_head_code_logits(hidden_state, head_code_w, num_audio_tokens, hidden_size, audio_logits.data());
-    
-    std::mt19937* rng = get_sampler_rng(smpl);
-    std::mt19937 local_rng;
-    if (rng == nullptr) {
-        local_rng = std::mt19937(std::random_device{}());
-        rng = &local_rng;
-    }
-    
-    // 单工版本：使用 all_generated_tokens 做 repetition penalty
-    std::vector<int> decoded_tokens_relative;
-    if (all_generated_tokens != nullptr) {
-        for (llama_token tid : *all_generated_tokens) {
-            int relative_idx = tid - audio_bos_token_id;
-            if (relative_idx >= 0 && relative_idx < num_audio_tokens) {
-                decoded_tokens_relative.push_back(relative_idx);
-            }
-        }
-    }
-    
-    // 🔧 [与 Python streaming 对齐] TTS 采样参数
-    // Python tts_streaming_generate.py 使用：
-    // - temperature (从 TTSSamplingParams 传入，默认 0.8)
-    // - repetition_penalty = 1.05
-    // - window = 8 (recent_ids = logits_token[:, -8:])
-    // - multinomial 采样 (无 top-p/top-k)
-    float temperature = 0.8f;
-    float repetition_penalty = 1.05f;
-    int win_size = 8;  // 🔧 [与 Python 对齐] Python: recent_ids = logits_token[:, -8:]
     
     bool use_argmax = (params->sampling.temp <= 0.0f);
     
@@ -3984,42 +3817,14 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
             }
         }
     } else {
-        // Step 1: 应用 temperature
-        // Python: logits /= self.temperature
-        for (int i = 0; i < num_audio_tokens; ++i) {
-            audio_logits[i] /= temperature;
+        for (float & logit : audio_logits) {
+            logit /= 0.8f;
         }
-        
-        // Step 2: 只有 t > 0 时才应用 repetition penalty
-        // Python: if t > 0: ... recent_ids = logits_token[:, -8:]
-        if (!is_audio_bos && !decoded_tokens_relative.empty()) {
-            // 🔧 [与 Python 对齐] 获取最近 win_size 个 tokens
-            int start_idx = std::max(0, (int)decoded_tokens_relative.size() - win_size);
-            
-            // 🔧 [与 Python 对齐] 使用 bool mask 而不是频率计数
-            // Python: occurred = F.one_hot(recent_ids, ...).sum(dim=1).bool()
-            std::vector<bool> occurred(num_audio_tokens, false);
-            for (int i = start_idx; i < (int)decoded_tokens_relative.size(); ++i) {
-                int tok = decoded_tokens_relative[i];
-                if (tok >= 0 && tok < num_audio_tokens) {
-                    occurred[tok] = true;
-                }
-            }
-            
-            // 🔧 [与 Python 对齐] 应用 repetition penalty
-            // Python: logits = torch.where(occurred & (logits >= 0), logits / penalty, logits)
-            //         logits = torch.where(occurred & (logits < 0), logits * penalty, logits)
-            for (int i = 0; i < num_audio_tokens; ++i) {
-                if (occurred[i]) {
-                    if (audio_logits[i] >= 0) {
-                        audio_logits[i] /= repetition_penalty;
-                    } else {
-                        audio_logits[i] *= repetition_penalty;
-                    }
-                }
-            }
+        if (!is_audio_bos) {
+            omni_tts_apply_repetition_penalty(audio_logits.data(), num_audio_tokens,
+                                             audio_bos_token_id, all_generated_tokens, true);
         }
-        
+
         // Step 3: 如果 force_no_eos=true，将 EOS logit 设为 -inf
         if (force_no_eos) {
             audio_logits[eos_relative_idx] = -std::numeric_limits<float>::infinity();
@@ -4028,6 +3833,11 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
         // Step 4: 🔧 [与 Python 对齐] 使用 multinomial 采样 (无 top-p/top-k)
         // Python: scores = F.softmax(logits, dim=-1)
         //         next_token = torch.multinomial(scores, num_samples=1)
+        auto * rng = get_sampler_rng(smpl);
+        std::optional<std::mt19937> fallback;
+        if (!rng) {
+            rng = &fallback.emplace(std::random_device{}());
+        }
         selected_relative_idx = random_sampling_tts(audio_logits.data(), num_audio_tokens, *rng);
     }
     
@@ -4056,23 +3866,7 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
     
     // 使用 emb_code 获取 embedding，然后通过 prefill_with_emb_tts 输入模型
     if (ctx_omni->emb_code_weight != nullptr && relative_idx >= 0 && relative_idx < ctx_omni->emb_code_vocab_size) {
-        const float * emb_code_w = ctx_omni->emb_code_weight;
-        const int emb_code_hidden_size = ctx_omni->emb_code_hidden_size;
-        const int emb_code_vocab_size = ctx_omni->emb_code_vocab_size;
-        
-        std::vector<float> audio_token_embedding(emb_code_hidden_size);
-        
-        if (ctx_omni->emb_code_stored_as_transposed) {
-            for (int j = 0; j < emb_code_hidden_size; ++j) {
-                audio_token_embedding[j] = emb_code_w[j * emb_code_vocab_size + relative_idx];
-            }
-        } else {
-            for (int j = 0; j < emb_code_hidden_size; ++j) {
-                audio_token_embedding[j] = emb_code_w[relative_idx * emb_code_hidden_size + j];
-            }
-        }
-        
-        if (!prefill_with_emb_tts(ctx_omni, params, audio_token_embedding.data(), 1, 1, n_past_tts)) {
+        if (!eval_tts_code(ctx_omni, params, relative_idx, n_past_tts)) {
             LOG_ERR("TTS simplex: failed to decode audio token embedding\n");
             return 0;
         }
@@ -4149,7 +3943,8 @@ static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_co
     // 3. 使用head_code层计算audio token的logits
     // logits = hidden_state @ head_code_weight
     // hidden_state: (768,), head_code_weight: [6562, 768] (转置后存储) -> logits: (6562,)
-    std::vector<float> audio_logits(num_audio_tokens, 0.0f);
+    auto & audio_logits = ctx_omni->tts_logits;
+    audio_logits.resize(num_audio_tokens);
     const float * head_code_w = ctx_omni->head_code_weight;
     const int hidden_size = ctx_omni->head_code_hidden_size;
     
@@ -4188,56 +3983,6 @@ static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_co
         }
     }
     
-    // 4. 采样流程 - 与 Python MiniCPMTTS.generate() 完全对齐
-    // Python 采样流程:
-    //   1. logits /= temperature (默认 0.8)
-    //   2. if not audio_bos: apply repetition_penalty (penalty=1.05, past_window=16)
-    //   3. if not audio_bos: apply TopP (0.85) + TopK (25) warper (min_tokens_to_keep=3)
-    //   4. softmax + multinomial
-    
-    // Get RNG from sampler
-    std::mt19937* rng = get_sampler_rng(smpl);
-    std::mt19937 local_rng;
-    if (rng == nullptr) {
-        // Fallback to local RNG
-        LOG_WRN("TTS: sampler RNG not available, using local RNG\n");
-        local_rng = std::mt19937(std::random_device{}());
-        rng = &local_rng;
-    }
-    
-    // 🔧 [单双工适配] Collect decoded tokens (relative indices) for repetition penalty
-    // - 双工模式：使用 chunk_generated_tokens（当前 chunk 内的 tokens）
-    //   Python generate_chunk: input_ids_sliced = new_tokens[:, 0:t]
-    // - 单工模式：使用 all_generated_tokens（所有生成的 tokens）
-    //   Python TTSStreamingGenerator: self.all_generated_tokens
-    std::vector<int> decoded_tokens_relative;
-    const std::vector<llama_token> * tokens_for_penalty;
-    if (ctx_omni->duplex_mode) {
-        // 双工模式：优先使用当前 chunk 的 tokens
-        tokens_for_penalty = chunk_generated_tokens ? chunk_generated_tokens : all_generated_tokens;
-    } else {
-        // 单工模式：使用所有生成的 tokens
-        tokens_for_penalty = all_generated_tokens;
-    }
-    if (tokens_for_penalty != nullptr) {
-        for (llama_token tid : *tokens_for_penalty) {
-            // Convert absolute token ID to relative index
-            int relative_idx = tid - audio_bos_token_id;
-            if (relative_idx >= 0 && relative_idx < num_audio_tokens) {
-                decoded_tokens_relative.push_back(relative_idx);
-            }
-        }
-    }
-    
-    // 🔧 [与 Python TTSSamplingParams 对齐] (modeling_minicpmo.py line 69-76)
-    float temperature = 0.8f;       // TTSSamplingParams.temperature = 0.8
-    float top_p = 0.85f;            // TTSSamplingParams.top_p = 0.85
-    int top_k = 25;                 // TTSSamplingParams.top_k = 25
-    float repetition_penalty = 1.05f; // TTSSamplingParams.repetition_penalty = 1.05
-    int win_size = 16;              // TTSSamplingParams.win_size = 16
-    float tau_r = 0.1f;             // TTSSamplingParams.tau_r = 0.1
-    int min_tokens_to_keep = 3;     // Python: TopPLogitsWarper/TopKLogitsWarper default
-    
     // Get temperature from params if specified (for argmax mode)
     bool use_argmax = (params->sampling.temp <= 0.0f);
     
@@ -4253,20 +3998,16 @@ static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_co
             }
         }
     } else {
-        // Step 1: Apply temperature
-        for (int i = 0; i < num_audio_tokens; ++i) {
-            audio_logits[i] /= temperature;
+        for (float & logit : audio_logits) {
+            logit /= 0.8f;
         }
-        
-        // 🔧 [单双工适配] Step 2 & 3: Apply repetition penalty and TopP/TopK
-        // - 双工模式：每个 chunk 的第一个 token 跳过
-        // - 单工模式：只有整个生成过程的第一个 token 跳过
-        if (!skip_processors && !decoded_tokens_relative.empty()) {
-            // Apply repetition penalty (matching Python's CustomRepetitionPenaltyLogitsProcessorRepeat)
-            apply_repetition_penalty_tts(audio_logits.data(), num_audio_tokens, 
-                                        decoded_tokens_relative, repetition_penalty, win_size);
+        if (!skip_processors) {
+            const auto * history = ctx_omni->duplex_mode && chunk_generated_tokens
+                ? chunk_generated_tokens : all_generated_tokens;
+            omni_tts_apply_repetition_penalty(audio_logits.data(), num_audio_tokens,
+                                             audio_bos_token_id, history, false);
         }
-        
+
         // 🔧 [差异1修复] 在采样前阻止 EOS token 被采样
         // Python generate_chunk: if force_no_stop or t < min_new_tokens: logits[:, eos_token] = -torch.inf
         // 这样可以确保在达到 min_new_tokens 之前不会生成 EOS
@@ -4275,15 +4016,13 @@ static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_co
             audio_logits[eos_relative_idx] = -std::numeric_limits<float>::infinity();
         }
         
-        // Step 4: Nucleus sampling with min_tokens_to_keep (matching Python's warpers)
-        selected_relative_idx = nucleus_sampling_with_min_keep_tts(
-            audio_logits.data(), 
-            num_audio_tokens, 
-            top_p,
-            top_k,
-            min_tokens_to_keep,
-            *rng
-        );
+        auto * rng = get_sampler_rng(smpl);
+        std::optional<std::mt19937> fallback;
+        if (!rng) {
+            rng = &fallback.emplace(std::random_device{}());
+        }
+        selected_relative_idx = omni_tts_sample_nucleus(audio_logits.data(), num_audio_tokens,
+                                                       *rng, ctx_omni->tts_candidates);
     }
     
     // 5. 验证采样结果在有效范围内
@@ -4318,30 +4057,7 @@ static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_co
     // 9. 使用emb_code将audio token ID转换为embedding，然后使用prefill_with_emb_tts
     // 这样可以避免token ID超出词汇表范围的问题
     if (ctx_omni->emb_code_weight != nullptr && relative_idx >= 0 && relative_idx < ctx_omni->emb_code_vocab_size) {
-        // Get embedding from emb_code
-        const float * emb_code_w = ctx_omni->emb_code_weight;
-        const int emb_code_hidden_size = ctx_omni->emb_code_hidden_size;
-        const int emb_code_vocab_size = ctx_omni->emb_code_vocab_size;
-        
-        // Allocate embedding buffer
-        std::vector<float> audio_token_embedding(emb_code_hidden_size);
-        
-        if (ctx_omni->emb_code_stored_as_transposed) {
-            // Stored as (hidden_size, num_audio_tokens) = [768, 6562]
-            // Access: embedding[j] = emb_code_weight[j * num_audio_tokens + relative_idx]
-            for (int j = 0; j < emb_code_hidden_size; ++j) {
-                audio_token_embedding[j] = emb_code_w[j * emb_code_vocab_size + relative_idx];
-            }
-        } else {
-            // Stored as (num_audio_tokens, hidden_size) = [6562, 768]
-            // Access: embedding[j] = emb_code_weight[relative_idx * hidden_size + j]
-            for (int j = 0; j < emb_code_hidden_size; ++j) {
-                audio_token_embedding[j] = emb_code_w[relative_idx * emb_code_hidden_size + j];
-            }
-        }
-        
-        // Use prefill_with_emb_tts to decode with embedding instead of token ID
-        if (!prefill_with_emb_tts(ctx_omni, params, audio_token_embedding.data(), 1, 1, n_past_tts)) {
+        if (!eval_tts_code(ctx_omni, params, relative_idx, n_past_tts)) {
             LOG_ERR("TTS: failed to decode audio token embedding\n");
             return 0;
         }
@@ -5088,7 +4804,8 @@ static struct llama_model * llama_init(common_params * params, std::string model
 }
 
 // TTS专用模型加载 - 支持独立的GPU层数设置，并隔离 LLM 的 MoE / Hexagon 配置
-static struct llama_model * llama_init_tts(common_params * params, std::string model_path, int n_gpu_layers_override = -1) {
+static llama_model * llama_init_tts(common_params * params, const std::string & model_path,
+                                    int n_gpu_layers_override, ggml_backend_dev_t vulkan) {
     llama_model_params model_params = common_model_params_to_llama(*params);
     model_params.partial_load = true;  // TTS GGUF contains extra tensors (emb_code, head_code, projector_*) beyond standard llama
 
@@ -5098,23 +4815,17 @@ static struct llama_model * llama_init_tts(common_params * params, std::string m
     model_params.residual_proj_path  = nullptr;
     model_params.residual_proj_scale = 0.0f;
 
-#ifdef __ANDROID__
-    // On Android, default TTS to CPU so it never contends with the LLM's Hexagon HTP0 device.
-    if (n_gpu_layers_override < 0) {
-        n_gpu_layers_override = 0;
-    }
-#endif
-
-    // 如果指定了override值(>=0)，使用它；否则保持与LLM相同的设置
     if (n_gpu_layers_override >= 0) {
         model_params.n_gpu_layers = n_gpu_layers_override;
     }
-    static ggml_backend_dev_t cpu_only_devices[] = { nullptr };
-    if (model_params.n_gpu_layers == 0) {
-        // An explicit empty list disables automatic accelerator discovery.
-        model_params.devices = cpu_only_devices;
+    ggml_backend_dev_t devices[] = { vulkan, nullptr };
+    if (model_params.n_gpu_layers == 0 || vulkan) {
+        // An empty list selects CPU. A Vulkan override excludes target accelerators and placements.
+        model_params.devices = devices;
+        model_params.tensor_buft_overrides = nullptr;
+        model_params.tensor_split = nullptr;
         model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
-        model_params.main_gpu = -1;
+        model_params.main_gpu = vulkan ? 0 : -1;
     }
 
     llama_model * model = llama_load_model_from_file(model_path.c_str(), model_params);
@@ -5148,13 +4859,33 @@ llama_context_params omni_duplex_htp_context_params(llama_context_params params,
     return params;
 }
 
+static int32_t tts_env_int(const char * name, int32_t min, int32_t max, int32_t fallback) {
+    const char * raw = common_runtime_config::raw_env(name);
+    int32_t value;
+    if (common_runtime_config::parse_i32_env(raw, value) && value >= min && value <= max) {
+        return value;
+    }
+    if (raw && *raw) {
+        LOG_WRN("TTS: ignoring invalid %s (expected %d through %d)\n", name, min, max);
+    }
+    return fallback;
+}
+
+int32_t omni_tts_vulkan_layers() {
+    return tts_env_int("OMNI_TTS_N_GPU_LAYERS", 0, INT32_MAX, -1);
+}
+
 llama_context_params omni_tts_context_params(llama_context_params params) {
+    params.embeddings_only = true;
+    params.embeddings = true;
+    params.pooling_type = LLAMA_POOLING_TYPE_NONE;
     params.type_k = GGML_TYPE_F16;
     params.type_v = GGML_TYPE_F16;
     params.n_batch = std::min<uint32_t>(params.n_batch, 512);
     params.n_ubatch = std::min<uint32_t>(params.n_ubatch, 512);
-    params.n_threads = std::clamp<int32_t>(params.n_threads, 1, 4);
-    params.n_threads_batch = std::clamp<int32_t>(params.n_threads_batch, 1, 4);
+    const int32_t threads = tts_env_int("OMNI_TTS_N_THREADS", 1, GGML_MAX_N_THREADS, 0);
+    params.n_threads = threads > 0 ? threads : std::clamp<int32_t>(params.n_threads, 1, 4);
+    params.n_threads_batch = threads > 0 ? threads : std::clamp<int32_t>(params.n_threads_batch, 1, 4);
     return params;
 }
 
@@ -5722,10 +5453,22 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
     int tts_layers = tts_gpu_layers;
 #ifdef __ANDROID__
+    // Keep the backbone on CPU while Token2Mel uses Vulkan and the target uses HTP.
     if (tts_layers < 0) {
         tts_layers = 0;
     }
 #endif
+    ggml_backend_dev_t tts_vulkan = nullptr;
+    if (use_tts && !params->tts_model.empty()) {
+        const int32_t override_layers = omni_tts_vulkan_layers();
+        if (override_layers >= 0) {
+            tts_vulkan = override_layers > 0 ? vulkan0 : nullptr;
+            tts_layers = tts_vulkan ? override_layers : 0;
+            if (override_layers > 0 && !tts_vulkan) {
+                LOG_WRN("TTS: Vulkan0 unavailable, using CPU\n");
+            }
+        }
+    }
     const bool cpu_tts = use_tts && (tts_layers == 0 || (tts_layers < 0 && params->n_gpu_layers == 0));
     const bool vulkan_t2w = dev_t2m_lower == "vulkan" || dev_t2m_lower == "vulkan:0" ||
                             dev_t2m_lower == "vulkan0" || dev_t2m_lower == "vk" || dev_t2m_lower == "vk:0";
@@ -5838,14 +5581,17 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             // 使用TTS专用的模型加载函数，支持独立的GPU层数设置
             // tts_gpu_layers 从 omni_init 参数传入，-1 表示使用与LLM相同的设置
             print_with_timestamp("TTS model: loading with n_gpu_layers=%d\n", tts_layers);
-            ctx_omni->model_tts = llama_init_tts(params, params->tts_model, tts_layers);
+            ctx_omni->model_tts = llama_init_tts(params, params->tts_model, tts_layers, tts_vulkan);
             if (!ctx_omni->model_tts) {
                 LOG_ERR("%s: error: failed to init TTS model from %s\n", __func__, params->tts_model.c_str());
                 return false;
             }
 
             auto tts_ctx_params = omni_tts_context_params(common_context_params_to_llama(*params));
-            tts_ctx_params.n_ctx = params->n_ctx;
+            print_with_timestamp("TTS context: threads=%d batch_threads=%d n_ctx=%u n_batch=%u n_ubatch=%u flash_attn=%s KV=f16\n",
+                                 tts_ctx_params.n_threads, tts_ctx_params.n_threads_batch, tts_ctx_params.n_ctx,
+                                 tts_ctx_params.n_batch, tts_ctx_params.n_ubatch,
+                                 llama_flash_attn_type_name(tts_ctx_params.flash_attn_type));
 
             ctx_omni->ctx_tts_llama = llama_new_context_with_model(ctx_omni->model_tts, tts_ctx_params);
             if (!ctx_omni->ctx_tts_llama) {

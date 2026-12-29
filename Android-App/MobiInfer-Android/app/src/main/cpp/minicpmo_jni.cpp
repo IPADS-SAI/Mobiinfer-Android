@@ -940,7 +940,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             // 3-way heterogeneous offload:
             // - 35B LLM + ViT on Hexagon HTP0
             // - APM Whisper + Token2Wav DiT/encoder on Adreno Vulkan0 (auto-falls back to CPU)
-            // - TTS LLM (tts_gpu_layers = 0) + CausalHiFT vocoder on 4 ARM CPU threads
+            // - TTS LLM and CausalHiFT vocoder default to CPU. omni_init applies
+            //   the OMNI_TTS_N_THREADS and OMNI_TTS_N_GPU_LAYERS overrides for the backbone.
             struct omni_context * ctx = omni_init(
                 handle->params.get(),
                 media_type,

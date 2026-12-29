@@ -427,6 +427,7 @@ extern "C" {
         uint32_t kv_paged_init_pages; // initial resident KV pages (0 = default 1)
         bool     kv_paged;            // enable on-demand paged KV cache allocation
         bool     kv_paged_explicit;   // true when caller explicitly configured kv_paged (overrides LLAMA_KV_PAGED* env)
+        bool     embeddings_only;    // Llama backbone: skip vocabulary projection and return embeddings
     };
 
     struct llama_model_tensor_override {

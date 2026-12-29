@@ -100,7 +100,8 @@ llama_context::llama_context(
         cparams.n_rs_seq = 0;
     }
 
-    cparams.embeddings                  = params.embeddings;
+    cparams.embeddings_only             = params.embeddings_only && model.arch == LLM_ARCH_LLAMA;
+    cparams.embeddings                  = params.embeddings || cparams.embeddings_only;
     cparams.embeddings_masked           = false;
     cparams.embeddings_pre_norm         = false;
     cparams.embeddings_pre_norm_masked  = false;
@@ -824,6 +825,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     }
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
+
+    if (sampler && cparams.embeddings_only) {
+        return false;
+    }
 
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         static bool warned = false;

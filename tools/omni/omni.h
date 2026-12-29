@@ -21,6 +21,7 @@
 #include "omni_async_pipeline.h"
 #include <atomic>
 #include <map>
+#include <random>
 
 // Windows compatibility: pid_t is not defined on MSVC
 #ifdef _WIN32
@@ -419,6 +420,9 @@ struct omni_context {
     struct llama_context * ctx_tts_llama = NULL;
     struct llama_model * model_tts = NULL;
     struct common_sampler * ctx_tts_sampler = NULL;
+    std::vector<float> tts_logits;
+    std::vector<float> tts_code_embedding;
+    std::vector<std::pair<float, int>> tts_candidates;
     
     // struct TTSContext * ctx_tts = NULL;
     struct vocal_ctx * vocal = NULL;
@@ -884,6 +888,12 @@ struct omni_embed * omni_audio_embed_make_with_filename(struct audition_ctx * ct
 // Resolve target KV settings for a new duplex HTP context.
 llama_context_params omni_duplex_htp_context_params(llama_context_params params, const char * kv_override);
 llama_context_params omni_tts_context_params(llama_context_params params);
+// -1 when no Vulkan override was supplied.
+int32_t omni_tts_vulkan_layers();
+int omni_tts_sample_nucleus(const float * logits, int count, std::mt19937 & rng,
+                            std::vector<std::pair<float, int>> & candidates);
+void omni_tts_apply_repetition_penalty(float * logits, int count, llama_token audio_bos,
+                                      const std::vector<llama_token> * history, bool simplex);
 
 // Under the target lock, trim the rejected suffix before publishing the accepted cursor.
 bool omni_commit_verified_prefix(
