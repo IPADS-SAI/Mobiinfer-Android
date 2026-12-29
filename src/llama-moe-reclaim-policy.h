@@ -52,12 +52,20 @@ struct pressure_gate_state {
     int64_t next_restore_us = 0;   // 下一次允许恢复的时间
 };
 
+// Explicit urgent zero-cooldown reclaim (e.g. pre-allocation before lazy
+// mmproj load) bypasses a stale release cooldown left behind by a routine poll.
+inline bool pressure_should_bypass_release_cooldown(int32_t cooldown_ms, int32_t need_mb) {
+    return cooldown_ms == 0 && need_mb > 0;
+}
+
 // low  = MemAvailable 低于释放下沿（调用方统一判据已给出 free_one）
 // high = 当前映射字节低于满额且 headroom 足够（判据已给出 grow_one）
 inline pressure_gate pressure_time_gate(int64_t now_us, const pressure_gate_state & st,
-                                        bool want_release, bool want_restore) {
+                                        bool want_release, bool want_restore,
+                                        bool bypass_release_cooldown = false) {
     if (want_release) {
-        return now_us >= st.next_release_us ? pressure_gate::release : pressure_gate::hold;
+        return (bypass_release_cooldown || now_us >= st.next_release_us)
+                ? pressure_gate::release : pressure_gate::hold;
     }
     if (want_restore) {
         return now_us >= st.next_restore_us ? pressure_gate::restore : pressure_gate::hold;
@@ -66,12 +74,20 @@ inline pressure_gate pressure_time_gate(int64_t now_us, const pressure_gate_stat
 }
 
 // 成功执行一次操作后推进时钟：释放只推 next_release，恢复只推 next_restore。
+// 不把已有更晚的截止时间往回拨（例如紧急 cooldown_ms=0 绕过释放冷却时，
+// 保持原有更晚的常规释放/恢复截止时间不变）。
 inline void pressure_note_release(pressure_gate_state & st, int64_t now_us, int64_t cooldown_us) {
-    st.next_release_us = now_us + (cooldown_us > 0 ? cooldown_us : 0);
+    const int64_t next = now_us + (cooldown_us > 0 ? cooldown_us : 0);
+    if (next > st.next_release_us) {
+        st.next_release_us = next;
+    }
 }
 
 inline void pressure_note_restore(pressure_gate_state & st, int64_t now_us, int64_t gap_us) {
-    st.next_restore_us = now_us + (gap_us > 0 ? gap_us : 0);
+    const int64_t next = now_us + (gap_us > 0 ? gap_us : 0);
+    if (next > st.next_restore_us) {
+        st.next_restore_us = next;
+    }
 }
 
 // ── Non-paging memory pressure policy (Issue #28 B10) ─────────────────────
@@ -93,6 +109,7 @@ struct non_paging_pressure_input {
     int32_t restore_step_mb = 0;
     size_t current_bytes = 0;
     size_t full_bytes = 0;
+    bool bypass_release_cooldown = false;
 };
 
 struct non_paging_pressure_state {
@@ -111,7 +128,8 @@ inline non_paging_decision decide_non_paging_pressure(
     const bool want_release = in.avail_mb < in.low_mb;
     const bool want_restore = !want_release && in.current_bytes < in.full_bytes &&
             in.avail_mb - in.need_mb >= in.high_mb;
-    const auto g = pressure_time_gate(in.now_us, st.gate, want_release, want_restore);
+    const auto g = pressure_time_gate(in.now_us, st.gate, want_release, want_restore,
+            in.bypass_release_cooldown);
     if (g == pressure_gate::release) {
         st.high_since_us = 0;
         return { non_paging_action::release, (size_t) (in.low_mb - in.avail_mb) << 20 };

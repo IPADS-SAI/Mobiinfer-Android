@@ -144,6 +144,8 @@ data class ModelInfo(
      * decoding.
      */
     val draftFileName: String? = null,
+    /** Expected byte size of [draftFileName] when known (used for partial-update UI hints). */
+    val draftBytes: Long? = null,
     /**
      * Optional SHA-256 of [draftFileName] inside a bundle. When an already-
      * downloaded bundle's draft is updated upstream without changing
@@ -207,6 +209,10 @@ data class ModelInfo(
      * image model pulls its text encoder or VAE from separate upstream repos.
      */
     val extraFileSources: Map<String, ExtraFileSource> = emptyMap(),
+    /** MiniMax-H3 auxiliary files stored in extraFiles (indices differ from image models). */
+    val audioVaeFileName: String? = null,
+    val llmVisionFileName: String? = null,
+    val weightsOverrideFileName: String? = null,
     /**
      * Default denoising step count for a text-to-image checkpoint, tied to how
      * the diffusion transformer was trained (8 for the turbo build, 4 for the
@@ -229,6 +235,23 @@ data class ModelInfo(
      * a developer device never collides with an existing HTP-tiled bundle.
      */
     val storageDirName: String? = null,
+    /** Relative to the isolated import directory or an explicitly registered, read-only source. */
+    val localRelativePath: String? = null,
+    val localFiles: List<LocalModelFile> = emptyList(),
+    /** A directly readable single file picked by the user. Never owned by the app. */
+    val localSourcePath: String? = null,
+    /**
+     * Relative directory (POSIX separators, "." for the model root itself) of a
+     * multi-file Hexagon MoE bundle discovered by local scanning. When non-null,
+     * [ModelStorage.modelDirFor] resolves to this bundle root so relative
+     * [ggufFileName], [mmprojFileName], [draftFileName], and [expertsDirectory]
+     * all resolve inside the bundle instead of next to the dense GGUF alone.
+     */
+    val localBundleDir: String? = null,
+    /** GGUF `general.architecture` for scanned local models (e.g. "qwen35"). */
+    val architecture: String? = null,
+    /** Whether the GGUF chat template advertises `enable_thinking` (scanned local models). */
+    val supportsThinkingFromMetadata: Boolean = false,
     /** Registry quantization tag for the verified external-expert bundle (e.g. "Q2_K", "Q3_K", "Q4_0"). */
     val quant: String = "",
     /**
@@ -239,6 +262,8 @@ data class ModelInfo(
      */
     val retired: Boolean = false,
 ) {
+    val isLocal: Boolean get() = localRelativePath != null
+
     /** Effective subdirectory name under `files/models/`. */
     val effectiveDirName: String
         get() = storageDirName ?: id
@@ -290,6 +315,7 @@ data class ModelInfo(
                 expertsLayerCount = 0,
                 expertsManifestSha256 = null,
                 draftFileName = null,
+                draftBytes = null,
                 draftSha256 = null,
                 draftOptionalForInference = false,
                 supplementalDraftSha256 = null,
@@ -345,6 +371,9 @@ data class ModelInfo(
     // width in full, so the automatic elastic ceiling cannot be used here.
     val hasFixedExpertWindow: Boolean
         get() = id == "qwen3-30b-a3b"
+    /** MiniMax-H3 video+audio models (use the video path in imagegen, not generate_image). */
+    val isH3Video: Boolean
+        get() = id.startsWith("sd-minimax-h3")
 
     /** Only the MiniCPM-V 4.7 bundle has the multi-frame video path. */
     val supportsVideo: Boolean
@@ -362,7 +391,13 @@ data class ModelInfo(
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
             id == "sage-a1.5" ||
-            id == "q2k-full"
+            id == "q2k-full" ||
+            architecture?.lowercase()?.let { arch ->
+                arch.startsWith("qwen35") ||
+                    arch.startsWith("qwen3.5") ||
+                    arch.startsWith("qwen3_5") ||
+                    arch.startsWith("qwen4")
+            } == true
 
     /**
      * True for Qwen4-35B-A3B, Qwen3.5-35B-A3B, and MiniCPM5-15B-A2.5B variants
@@ -399,10 +434,17 @@ data class ModelInfo(
             id == "minicpm5-15b-a2.5b-q40" ||
             id == "sage-a1.5" ||
             id == "qwen3-30b-a3b" ||
-            id == "minicpm-v-4_7"
+            id == "minicpm-v-4_7" ||
+            supportsThinkingFromMetadata
 
     fun getDescription(context: Context): String =
-        ModelTextCatalog.resolveDescription(context, descriptionResName)
+        if (isLocal) {
+            listOfNotNull(
+                if (expertsDirectory != null) "Hexagon" else "GGUF", architecture, quant.takeIf { it.isNotBlank() },
+                draftFileName?.let { "DSpark" }, mmprojFileName?.let { "mmproj" },
+                formatApproxStorageSize(installedBytes),
+            ).joinToString(" · ")
+        } else ModelTextCatalog.resolveDescription(context, descriptionResName)
 
     /** Path segment to request on HF/MS for the gguf, falling back to local name. */
     val ggufRemotePath: String
@@ -448,7 +490,7 @@ data class ModelInfo(
 
     /** Total bytes this model occupies on disk once every file is present. */
     val installedBytes: Long
-        get() = if (bundleManifestFile != null) {
+        get() = if (bundleManifestFile != null || isLocal) {
             totalBytes
         } else {
             (ggufBytes ?: 0L) + (mmprojBytes ?: 0L) + (acousticBytes ?: 0L) +
@@ -475,18 +517,20 @@ data class ModelInfo(
             // non-Snapdragon Vulkan GPU / CPU devices.
             ModelInfo(
                 id = "qwen4-35b-a3b-iq2-nl-g16",
-                displayName = "Qwen4-35B-A3B (Pure-NPU IQ2, NPU)",
+                displayName = "Qwen4-35B-A3B (HQ2, NPU)",
                 descriptionResName = "model_desc_qwen4_iq2_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojBytes = 489_748_896L,
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
                 quant = "IQ2_NL_G16",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf",
-                draftSha256 = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e",
-                totalBytes = 24_247_988_197L,
+                draftBytes = 347_373_728L,
+                draftSha256 = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793",
+                totalBytes = 24_277_479_397L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "d2e12b9fcd24dcad716c278fc46546409b5bf9f489a416c05658b2b9fd816e8e",
@@ -510,18 +554,20 @@ data class ModelInfo(
             // live ModelScope repo slug `...-iq2-iq3-mix12`.
             ModelInfo(
                 id = "qwen4-35b-a3b-mix23",
-                displayName = "Qwen4-35B-A3B (Pure-NPU Mix23 · IQ2+IQ3, NPU)",
+                displayName = "Qwen4-35B-A3B (Mix23 · HQ2+HQ3, NPU)",
                 descriptionResName = "model_desc_qwen4_mix23",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojBytes = 489_748_896L,
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
                 quant = "IQ2_IQ3_MIX23",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-iq3-mix12",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf",
-                draftSha256 = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e",
-                totalBytes = 25_455_944_230L,
+                draftBytes = 347_373_728L,
+                draftSha256 = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793",
+                totalBytes = 25_485_435_430L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "23a68b9c83b6b0c3de21540a21bc24cfaaa8d9adf20c43840e778afa93d6bb89",
@@ -534,18 +580,20 @@ data class ModelInfo(
             // Q8_0 vision projector, ~28.3 GB / 26.33 GiB).
             ModelInfo(
                 id = "qwen4-35b-a3b-iq3-nl-g16",
-                displayName = "Qwen4-35B-A3B (Pure-NPU IQ3, NPU)",
+                displayName = "Qwen4-35B-A3B (HQ3, NPU)",
                 descriptionResName = "model_desc_qwen4_iq3_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojBytes = 489_748_896L,
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
                 quant = "IQ3_NL_G16",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq3-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
-                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
-                totalBytes = 28_274_519_707L,
+                draftBytes = 347_373_728L,
+                draftSha256 = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793",
+                totalBytes = 28_304_010_907L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "89177bad60ff3da5a56e70e2fc9432ac894175dd16023f760a1ef1ada00071c4",
@@ -558,18 +606,20 @@ data class ModelInfo(
             // Q8_0 vision projector, ~32.3 GB / 30.08 GiB; recommended for 16 GB+ RAM).
             ModelInfo(
                 id = "qwen4-35b-a3b-iq4-nl",
-                displayName = "Qwen4-35B-A3B (Pure-NPU IQ4, NPU)",
+                displayName = "Qwen4-35B-A3B (HQ4, NPU)",
                 descriptionResName = "model_desc_qwen4_iq4_nl",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojBytes = 489_748_896L,
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
                 quant = "IQ4_NL",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq4-nl",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
-                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
-                totalBytes = 32_301_046_653L,
+                draftBytes = 347_373_728L,
+                draftSha256 = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793",
+                totalBytes = 32_330_537_853L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "0cfd2a0307293c9ce229b96b3e660671fe216d64039bb14c916062e76efd4ff2",
@@ -582,18 +632,20 @@ data class ModelInfo(
             // Q8_0 vision projector, ~38.9 GB / 36.22 GiB; recommended for 16 GB+ RAM).
             ModelInfo(
                 id = "qwen4-35b-a3b-iq5-nl-g16",
-                displayName = "Qwen4-35B-A3B (Pure-NPU IQ5, NPU)",
+                displayName = "Qwen4-35B-A3B (HQ5, NPU)",
                 descriptionResName = "model_desc_qwen4_iq5_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojBytes = 489_748_896L,
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
                 quant = "IQ5_NL_G16",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq5-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
-                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
-                totalBytes = 38_888_282_046L,
+                draftBytes = 347_373_728L,
+                draftSha256 = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793",
+                totalBytes = 38_917_773_246L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "70aa258c6791a1d30e99a11470bb6354d761160fa0b8f38f86622546d6914d9e",
@@ -690,6 +742,7 @@ data class ModelInfo(
                 msRepo = "fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q3k-compact",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf",
+                draftBytes = 246_415_360L,
                 draftSha256 = "d47cd770da04163df462b7df816a8104bd594ac6e896ef05c8755a7650a15b9d",
                 draftOptionalForInference = true,
                 totalBytes = 7_072_318_825L,
@@ -710,6 +763,7 @@ data class ModelInfo(
                 msRepo = "fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q40",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf",
+                draftBytes = 246_415_360L,
                 draftSha256 = "ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57",
                 draftOptionalForInference = true,
                 totalBytes = 8_877_180_247L,
@@ -872,6 +926,7 @@ data class ModelInfo(
                 descriptionResName = "model_desc_krea2_turbo_q4",
                 ggufFileName = "Krea-2-Turbo-Q4_K_M.gguf",
                 ggufRemoteName = "TURBO/Krea-2-Turbo-Q4_K_M.gguf",
+                msRepo = "fengerhu1/KREA-2_GGUFs",
                 hfRepo = "realrebelai/KREA-2_GGUFs",
                 extraFiles = listOf(
                     "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
@@ -891,6 +946,7 @@ data class ModelInfo(
                         remotePath = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
                     ),
                     "wan_2.1_vae.safetensors" to ExtraFileSource(
+                        msRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
                         hfRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
                         remotePath = "split_files/vae/wan_2.1_vae.safetensors"
                     )
@@ -904,6 +960,7 @@ data class ModelInfo(
                 descriptionResName = "model_desc_krea2_raw_q4",
                 ggufFileName = "Krea-2-Base-Q4_K_M.gguf",
                 ggufRemoteName = "BASE/Krea-2-Base-Q4_K_M.gguf",
+                msRepo = "fengerhu1/KREA-2_GGUFs",
                 hfRepo = "realrebelai/KREA-2_GGUFs",
                 extraFiles = listOf(
                     "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
@@ -923,10 +980,69 @@ data class ModelInfo(
                         remotePath = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
                     ),
                     "wan_2.1_vae.safetensors" to ExtraFileSource(
+                        msRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
                         hfRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
                         remotePath = "split_files/vae/wan_2.1_vae.safetensors"
                     )
                 )
+            ),
+            // MiniMax-H3 pi-H3 1.5 2-step (video + stereo audio, 512x288 / 2s baseline).
+            // sdcpp patch 97 adds the 4B ClipProj text encoder and pi-H3 adapter overlay/LoRA;
+            // imagegen's video API drives the DiT + video/audio VAEs on H3.
+            ModelInfo(
+                id = "sd-minimax-h3-pi15-q4",
+                displayName = "MiniMax-H3 pi-H3 1.5 Q4 (2-step video+audio)",
+                descriptionResName = "model_desc_minimax_h3_pi15_q4",
+                ggufFileName = "minimax_h3_fl2va_pruned-Q4_K_M.gguf",
+                hfRepo = "leejet/MiniMax-H3-GGUF",
+                extraFiles = listOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                    "minimax_h3_video_vae_fp16.safetensors",
+                    "minimax_h3_audio_vae_fp32.safetensors",
+                    "mmh3-4b-ClipProj-v3.1.safetensors",
+                    "mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+                    "pi_h3_1_5_2step_adapter.safetensors"
+                ),
+                ggufBytes = 11_420_663_904L,
+                defaultSteps = 2,
+                defaultCfg = 1.0f,
+                extraFileBytes = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to 2_497_281_664L,
+                    "minimax_h3_video_vae_fp16.safetensors" to 5_207_808_496L,
+                    "minimax_h3_audio_vae_fp32.safetensors" to 605_254_808L,
+                    "mmh3-4b-ClipProj-v3.1.safetensors" to 26_256_128L,
+                    "mmproj-Qwen3VL-4B-Instruct-F16.gguf" to 836_180_256L,
+                    "pi_h3_1_5_2step_adapter.safetensors" to 503_383_808L
+                ),
+                extraFileSources = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to ExtraFileSource(
+                        hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        remotePath = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+                    ),
+                    "minimax_h3_video_vae_fp16.safetensors" to ExtraFileSource(
+                        hfRepo = "Comfy-Org/MiniMax-H3",
+                        remotePath = "vae/minimax_h3_video_vae_fp16.safetensors"
+                    ),
+                    "minimax_h3_audio_vae_fp32.safetensors" to ExtraFileSource(
+                        hfRepo = "Comfy-Org/MiniMax-H3",
+                        remotePath = "vae/minimax_h3_audio_vae_fp32.safetensors"
+                    ),
+                    "mmh3-4b-ClipProj-v3.1.safetensors" to ExtraFileSource(
+                        hfRepo = "NicoLab28/ClipProj-MiniMax-H3",
+                        remotePath = "mmh3-4b-ClipProj-v3.1.safetensors"
+                    ),
+                    "mmproj-Qwen3VL-4B-Instruct-F16.gguf" to ExtraFileSource(
+                        hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        remotePath = "mmproj-Qwen3VL-4B-Instruct-F16.gguf"
+                    ),
+                    "pi_h3_1_5_2step_adapter.safetensors" to ExtraFileSource(
+                        hfRepo = "Lakonik/pi-H3",
+                        remotePath = "pi_h3_1_5_2step_adapter/diffusion_pytorch_model.safetensors"
+                    )
+                ),
+                audioVaeFileName = "minimax_h3_audio_vae_fp32.safetensors",
+                llmVisionFileName = "mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+                weightsOverrideFileName = "pi_h3_1_5_2step_adapter.safetensors"
             )
         )
 
@@ -1060,12 +1176,16 @@ data class ModelInfo(
             val active = AVAILABLE_MODELS
                 .filter { it.isSupportedOn(backend) }
                 .map { it.resolvedForBackend(backend) }
-            if (includeInstalledRetired == null) return active
+            val scanned = ScannedModelRegistry.availableModelsFor(backend)
+            if (includeInstalledRetired == null) {
+                return if (scanned.isEmpty()) active else active + scanned
+            }
             val installedRetired = RETIRED_MODELS
                 .filter { it.isSupportedOn(backend) }
                 .map { it.resolvedForBackend(backend) }
                 .filter(includeInstalledRetired)
-            return if (installedRetired.isEmpty()) active else active + installedRetired
+            val visible = if (scanned.isEmpty()) active else active + scanned
+            return if (installedRetired.isEmpty()) visible else visible + installedRetired
         }
 
         /** Default model for [backend]. Non-Snapdragon devices start on compact Qwen3-VL-4B. */
@@ -1092,9 +1212,28 @@ data class ModelInfo(
         ): ModelInfo? {
             if (modelId.isNullOrBlank()) return null
             val pool = if (includeRetired) ALL_KNOWN_MODELS else AVAILABLE_MODELS
-            val raw = pool.firstOrNull { it.id == modelId } ?: return null
+            val raw = pool.firstOrNull { it.id == modelId }
+                ?: ScannedModelRegistry.findById(modelId)
+                ?: legacyScannedModelForId(modelId)
+                ?: return null
             if (!raw.isSupportedOn(backend)) return null
             return raw.resolvedForBackend(backend)
+        }
+
+        /**
+         * Maps the old catalog ids for locally dropped Qwen3.5 GGUFs to the
+         * dynamic scanned entry with the same file name, so an existing
+         * selection survives the switch to pure directory scanning.
+         */
+        private fun legacyScannedModelForId(modelId: String): ModelInfo? {
+            val fileName = when (modelId) {
+                "qwen35-4b" -> "qwen3-5-4B-Q4_K_M.gguf"
+                "qwen35-9b" -> "Qwen3.5-9B-UD-Q4_K_XL.gguf"
+                else -> return null
+            }
+            return ScannedModelRegistry.models().firstOrNull {
+                it.ggufFileName.equals(fileName, ignoreCase = true)
+            }
         }
 
         /**

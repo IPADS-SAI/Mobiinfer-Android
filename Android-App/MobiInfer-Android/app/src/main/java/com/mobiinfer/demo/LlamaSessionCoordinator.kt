@@ -41,6 +41,8 @@ internal class LlamaSessionCoordinator(
     private val restoreHistoryNative: (Array<String>, Array<String>, IntArray, Array<ByteArray>) -> Int,
     private val nativeErrorSuffix: () -> String,
     private val consumePendingPressure: suspend () -> Unit,
+    private val nativeMoeStats: () -> String = { "" },
+    private val setVisionLoadedOnServer: (Boolean) -> Unit = {},
 ) {
     companion object {
         private const val TAG = "LlamaEngine"
@@ -147,6 +149,7 @@ internal class LlamaSessionCoordinator(
         }
         try {
             fullResetNative()
+            syncVisionLoadedFromNativeStats()
         } catch (e: Exception) {
             Log.e(TAG, "fullReset failed", e)
             setState(LlamaState.Error(e))
@@ -164,12 +167,21 @@ internal class LlamaSessionCoordinator(
         consumePendingPressure()
     }
 
+    private fun syncVisionLoadedFromNativeStats() {
+        val statsJson = runCatchingNonCancellation { nativeMoeStats() }.getOrNull()
+        val mmprojLoaded = MemoryPressureController.parseMmprojLoadedFromStats(statsJson)
+        if (mmprojLoaded != null) {
+            setVisionLoadedOnServer(mmprojLoaded)
+        }
+    }
+
     private fun applySystemPromptLocked(
         prompt: String,
         toolEnabled: Boolean,
         toolSchemasOverride: String? = null,
     ) {
         fullResetNative()
+        syncVisionLoadedFromNativeStats()
         lifecycleTracker.recordContextReset("reset_with_system_prompt")
         setAppliedSystemPrompt(null)
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
@@ -243,6 +255,7 @@ internal class LlamaSessionCoordinator(
                 applySystemPromptLocked(systemPrompt, toolEnabled, toolSchemasOverride)
             } else {
                 fullResetNative()
+                syncVisionLoadedFromNativeStats()
                 lifecycleTracker.recordContextReset("reset_and_restore")
                 setAppliedSystemPrompt(null)
             }
@@ -262,7 +275,10 @@ internal class LlamaSessionCoordinator(
         check(isReady()) {
             "Cannot restore conversation in ${currentState().javaClass.simpleName}"
         }
-        restoreTurnsLocked(turns)
+        // The native restore replaces its entire message list, including the system row.
+        restoreTurnsLocked(
+            LlamaEngineRuntimeHelpers.prependSystemPromptTurnIfNeeded(turns, serverFirstBridge.getSystemPrompt())
+        )
         consumePendingPressure()
     }
 

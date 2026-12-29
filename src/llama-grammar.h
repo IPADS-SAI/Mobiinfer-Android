@@ -119,6 +119,8 @@ struct llama_grammar_parser {
 struct llama_grammar_trigger_pattern {
     std::string pattern;
     std::regex  regex;
+    bool        is_literal = false;
+    std::string literal;
 
     size_t find(const std::string & input) const;
 };
@@ -147,7 +149,8 @@ struct llama_grammar {
     std::vector<llama_grammar_trigger_pattern>
                              trigger_patterns;         // Regular expressions that trigger a lazy grammar. Must be a full match of the entire generated
                                                        // string, and the grammar will be given the string from the first match group onwards.
-
+    bool                     trigger_buffer_bounded   = false; // True when all trigger_patterns are plain/escaped literals (no regex anchors/lookbehind)
+    size_t                   trigger_buffer_keep_tail = 0;     // Minimum suffix bytes (max_literal_len - 1) retained across sliding-window trims
 };
 
 //

@@ -8,6 +8,7 @@
 //      n_tokens > llama_n_batch(ctx_dft).
 //   5. Direct helper checks for common_speculative_draft_max_chunk() and
 //      common_speculative_decode_batch_chunked().
+//   6. Dense and sparse parallel draft steps with more live slots than draft rows.
 
 #include "common.h"
 #include "speculative.h"
@@ -209,6 +210,75 @@ static void test_unfiltered_chunking_parity(llama_model * model_tgt, llama_model
     }
 }
 
+// Each live sequence contributes one row per draft step. Even if the draft
+// microbatch fits only a subset, later sequence IDs must get their own turn.
+static void test_parallel_draft(llama_model * model_tgt, llama_model * model_dft, bool sparse) {
+    constexpr llama_seq_id n_seq = 4;
+    std::vector<llama_tokens> reference(n_seq);
+    for (uint32_t ub : { 4u, 2u, 3u, 1u }) {
+        auto cp = llama_context_default_params();
+        cp.n_ctx           = 512;
+        cp.n_batch         = 64;
+        cp.n_ubatch        = 32;
+        cp.n_seq_max       = n_seq;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+        cp.kv_unified      = true;
+        llama_context_ptr target(llama_init_from_model(model_tgt, cp));
+        cp.n_ubatch = ub;
+        llama_context_ptr draft(llama_init_from_model(model_dft, cp));
+        CHECK(target && draft, "init parallel draft contexts (ub=%u)", ub);
+        if (!target || !draft) {
+            return;
+        }
+
+        common_params_speculative sparams;
+        sparams.types              = { COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE };
+        sparams.draft.mparams.path = "synthetic-draft.gguf";
+        sparams.draft.ctx_tgt      = target.get();
+        sparams.draft.ctx_dft      = draft.get();
+        sparams.draft.n_max        = 3;
+        sparams.draft.n_min        = 1;
+        sparams.draft.p_min        = 0.0f;
+        auto * spec = common_speculative_init(sparams, n_seq);
+        CHECK(spec != nullptr, "init parallel draft-simple (ub=%u)", ub);
+        if (!spec) {
+            return;
+        }
+
+        std::vector<llama_tokens> prompts(n_seq), results(n_seq);
+        llama_batch batch = llama_batch_init(2, 0, 1);
+        for (llama_seq_id s = 0; s < n_seq; ++s) {
+            prompts[s] = { 5 + s, 15 + s };
+            common_batch_clear(batch);
+            common_batch_add(batch, prompts[s][0], 0, { s }, false);
+            common_batch_add(batch, prompts[s][1], 1, { s }, true);
+            CHECK(llama_decode(target.get(), batch) == 0, "prefill target seq %d", s);
+            CHECK(common_speculative_process(spec, batch), "prefill draft seq %d (ub=%u)", s, ub);
+            common_speculative_begin(spec, s, prompts[s]);
+            common_speculative_get_draft_params(spec, s) = {
+                !sparse || s != 1, 1 + s % 3, 2, 35 + s, &prompts[s], &results[s], 0.0f,
+            };
+        }
+
+        common_speculative_draft(spec);
+        for (llama_seq_id s = 0; s < n_seq; ++s) {
+            if (sparse && s == 1) {
+                CHECK(results[s].empty(), "idle seq %d did not draft (ub=%u)", s, ub);
+                continue;
+            }
+            CHECK((int) results[s].size() == 1 + s % 3, "draft length for seq %d (ub=%u)", s, ub);
+            if (ub == n_seq) {
+                reference[s] = results[s];
+            } else {
+                CHECK(results[s] == reference[s], "parallel draft matches reference for seq %d (ub=%u)", s, ub);
+            }
+        }
+        llama_batch_free(batch);
+        common_speculative_free(spec);
+    }
+}
+
 static void test_filtered_mixed_seq_chunking(llama_model * model_tgt, llama_model * model_dft_short, uint32_t n_vocab) {
     // 2 sequences, draft safe_ctx = 256 (from model_dft_short n_ctx_train=256), n_batch_dft = 32.
     // Mixed batch has seq 1 suspended (pos >= 256) and seq 0 active with 80 tokens (> n_batch_dft=32).
@@ -394,6 +464,8 @@ int main() {
 
     if (model_tgt && model_dft && model_dft_short) {
         test_unfiltered_chunking_parity(model_tgt.get(), model_dft.get(), n_vocab);
+        test_parallel_draft(model_tgt.get(), model_dft.get(), false);
+        test_parallel_draft(model_tgt.get(), model_dft.get(), true);
         test_filtered_mixed_seq_chunking(model_tgt.get(), model_dft_short.get(), n_vocab);
         test_batch_get_one_and_helpers(model_tgt.get(), model_dft.get(), n_vocab);
     }

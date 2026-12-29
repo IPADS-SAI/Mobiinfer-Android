@@ -194,6 +194,56 @@ int main() {
         CHECK( should_trim_idle_fallback_pool(/*base=*/1,  /*size=*/3, 1500, 1200, 300, 100, 100));
     }
 
+    // ── Urgent zero-cooldown reclaim (cooldown_ms == 0 && need_mb > 0) bypasses an
+    //    active release cooldown without bypassing restore cooldown or rewinding later deadlines.
+    {
+        CHECK( pressure_should_bypass_release_cooldown(/*cooldown_ms=*/0,   /*need_mb=*/980));
+        CHECK( pressure_should_bypass_release_cooldown(/*cooldown_ms=*/0,   /*need_mb=*/1));
+        CHECK(!pressure_should_bypass_release_cooldown(/*cooldown_ms=*/0,   /*need_mb=*/0));
+        CHECK(!pressure_should_bypass_release_cooldown(/*cooldown_ms=*/0,   /*need_mb=*/-10));
+        CHECK(!pressure_should_bypass_release_cooldown(/*cooldown_ms=*/500, /*need_mb=*/980));
+        CHECK(!pressure_should_bypass_release_cooldown(/*cooldown_ms=*/1,   /*need_mb=*/1));
+
+        pressure_gate_state st;
+        const int64_t cooldown_us = 5000 * 1000;
+        pressure_note_release(st, 1000, cooldown_us);
+        pressure_note_restore(st, 1000, cooldown_us);
+        // Active release cooldown blocks routine polls, but urgent bypass allows release.
+        CHECK(pressure_time_gate(2000, st, true, false, false) == pressure_gate::hold);
+        CHECK(pressure_time_gate(2000, st, true, false, true)  == pressure_gate::release);
+        // Urgent release-cooldown bypass must NEVER bypass restore cooldown.
+        CHECK(pressure_time_gate(2000, st, false, true, true)  == pressure_gate::hold);
+        // Recording an urgent zero-cooldown release must not rewind existing later deadlines.
+        pressure_note_release(st, 2000, 0);
+        pressure_note_restore(st, 2000, 0);
+        CHECK(st.next_release_us == 1000 + cooldown_us);
+        CHECK(st.next_restore_us == 1000 + cooldown_us);
+
+        // Non-paging path obeys the same urgent release-cooldown bypass.
+        non_paging_pressure_state pst;
+        pst.gate.next_release_us = 15'000'000;
+        pst.gate.next_restore_us = 15'000'000;
+        pst.high_since_us = 9'000'000;
+        non_paging_pressure_input in;
+        in.now_us = 11'000'000;
+        in.avail_mb = 1272;
+        in.low_mb = 1876;
+        in.high_mb = 2388;
+        in.need_mb = 980;
+        in.current_bytes = 4ull << 30;
+        in.full_bytes = 4ull << 30;
+        in.bypass_release_cooldown = false;
+        CHECK(decide_non_paging_pressure(in, pst).action == non_paging_action::hold);
+        in.bypass_release_cooldown = true;
+        const auto d = decide_non_paging_pressure(in, pst);
+        CHECK(d.action == non_paging_action::release);
+        CHECK(d.target_bytes == ((size_t) (1876 - 1272) << 20));
+        CHECK(pst.high_since_us == 0);
+        note_non_paging_release_result(pst, in.now_us, /*cooldown_us=*/0, /*freed=*/d.target_bytes);
+        CHECK(pst.gate.next_release_us == 15'000'000);
+        CHECK(pst.gate.next_restore_us == 15'000'000);
+    }
+
     std::printf("MOE-RECLAIM-POLICY %s (%d failure(s))\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

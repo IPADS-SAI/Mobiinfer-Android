@@ -580,6 +580,11 @@ class WebFetchToolTest {
             val parsed = tool.parseArgumentsJson("""{"url":"http://127.0.0.1:${server.port}/big","max_chars":1e30}""")
             assertEquals(300, parsed?.maxOutputChars)
 
+            // 1b) Stringified numeric max_chars ("120") is accepted cleanly.
+            val parsedStr = tool.parseArgumentsJson("""{"url":"http://127.0.0.1:${server.port}/big","max_chars":"120"}""")
+            assertEquals(120, parsedStr?.maxOutputChars)
+            assertNull(tool.parseArgumentsJson("""{"url":"http://127.0.0.1:${server.port}/big","max_chars":"0"}"""))
+
             val ok = tool.execute(
                 request = ToolCallRequest(
                     callId = "huge_cap",
@@ -613,6 +618,51 @@ class WebFetchToolTest {
                 assertTrue(res.citations.isEmpty())
             }
             assertEquals(1, hits.get())
+        }
+    }
+
+    @Test
+    fun schemaCapsMaxCharsAt8000AndRuntimeClampsPayloadsToContextSafe12000Max() = runBlocking {
+        val schemaMap = com.mobiinfer.demo.LocalServerChatClient.MinimalJson.parse(
+            AgentToolsProtocol.webFetchToolSchemaJson()
+        ) as Map<*, *>
+        val fnMap = schemaMap["function"] as Map<*, *>
+        val paramsMap = fnMap["parameters"] as Map<*, *>
+        val propsMap = paramsMap["properties"] as Map<*, *>
+        val maxCharsProp = propsMap["max_chars"] as Map<*, *>
+        assertEquals(1L, (maxCharsProp["minimum"] as Number).toLong())
+        assertEquals(8_000L, (maxCharsProp["maximum"] as Number).toLong())
+
+        assertTrue(WebFetchTool.DEFAULT_MAX_OUTPUT_CHARS in 1..8_000)
+        assertEquals(12_000, WebFetchTool.MAX_ALLOWED_OUTPUT_CHARS)
+
+        val defaultTool = WebFetchTool(httpClient = loopbackHttpClient())
+        val omittedArgs = defaultTool.parseArgumentsJson("""{"url":"https://example.com/doc"}""")!!
+        assertEquals(WebFetchTool.DEFAULT_MAX_OUTPUT_CHARS, omittedArgs.maxOutputChars)
+
+        val requested32k = defaultTool.parseArgumentsJson("""{"url":"https://example.com/doc","max_chars":32000}""")!!
+        assertEquals(12_000, requested32k.maxOutputChars)
+
+        LoopbackHttpServer { _ ->
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "text/plain; charset=utf-8"),
+                body = "M".repeat(30_000).toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            val res = defaultTool.execute(
+                request = ToolCallRequest(
+                    callId = "cap_12k",
+                    toolName = WebFetchTool.TOOL_NAME,
+                    argumentsJson = """{"url":"http://127.0.0.1:${server.port}/huge","max_chars":32000}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+            assertFalse(res.isError)
+            // Payload inside <untrusted_data ...>...</untrusted_data> is strictly <= 12_000 chars.
+            assertTrue("Expected clamped payload + envelope < 12_200 chars, got ${res.content.length}", res.content.length < 12_200)
+            assertTrue(res.content.contains(UntrustedContentEnvelope.TRUNCATION_MARKER))
         }
     }
 

@@ -5,7 +5,6 @@ import com.mobiinfer.demo.runCatchingNonCancellation
 import java.util.Locale
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 /**
  * Headless `fetch_url` tool handler composing [SafeHttpClient],
@@ -37,8 +36,10 @@ class WebFetchTool(
 
     companion object {
         const val TOOL_NAME: String = ToolOrchestrator.FETCH_URL_TOOL_NAME
-        const val DEFAULT_MAX_OUTPUT_CHARS: Int = UntrustedContentEnvelope.DEFAULT_MAX_CHARS
-        const val MAX_ALLOWED_OUTPUT_CHARS: Int = 32_000
+        const val DEFAULT_MAX_OUTPUT_CHARS: Int = 6_000
+        const val MAX_ALLOWED_OUTPUT_CHARS: Int = 12_000
+        const val DEFAULT_MAX_CHARS: Int = DEFAULT_MAX_OUTPUT_CHARS
+        const val MAX_MAX_CHARS: Int = MAX_ALLOWED_OUTPUT_CHARS
 
         private const val EXTRACTION_HEADROOM_CHARS: Int = 64
 
@@ -170,34 +171,34 @@ class WebFetchTool(
             )
         }
 
+        val effectiveCap = minOf(config.maxOutputCharsCap, MAX_ALLOWED_OUTPUT_CHARS)
         val effectiveMaxChars = request.maxOutputChars
-            .coerceIn(1, config.maxOutputCharsCap)
+            .coerceIn(1, effectiveCap)
 
         val outcomeAttempt = runCatchingNonCancellation {
-            withContext(ioDispatcher) {
-                val baseCfg = config.httpConfigOverride ?: httpClient.defaultConfig
-                val effectiveBudget = if (remainingBudgetMs != null) {
-                    minOf(baseCfg.totalBudgetMs, remainingBudgetMs).coerceAtLeast(1L)
-                } else {
-                    baseCfg.totalBudgetMs
-                }
-                val httpResult = httpClient.get(
-                    url = request.url,
-                    config = baseCfg.copy(totalBudgetMs = effectiveBudget),
+            val baseCfg = config.httpConfigOverride ?: httpClient.defaultConfig
+            val effectiveBudget = if (remainingBudgetMs != null) {
+                minOf(baseCfg.totalBudgetMs, remainingBudgetMs).coerceAtLeast(1L)
+            } else {
+                baseCfg.totalBudgetMs
+            }
+            val httpResult = httpClient.getSuspend(
+                url = request.url,
+                config = baseCfg.copy(totalBudgetMs = effectiveBudget),
+                dispatcher = ioDispatcher,
+            )
+            when (httpResult) {
+                is SafeHttpClient.Result.Failure -> FetchOutcome.Failure(
+                    safeMessage = mapErrorToSafeMessage(httpResult),
+                    errorCode = httpResult.code,
+                    httpStatus = httpResult.httpStatus,
                 )
-                when (httpResult) {
-                    is SafeHttpClient.Result.Failure -> FetchOutcome.Failure(
-                        safeMessage = mapErrorToSafeMessage(httpResult),
-                        errorCode = httpResult.code,
-                        httpStatus = httpResult.httpStatus,
-                    )
 
-                    is SafeHttpClient.Result.Success -> processResponse(
-                        response = httpResult.response,
-                        maxOutputChars = effectiveMaxChars,
-                        nonce = nonce,
-                    )
-                }
+                is SafeHttpClient.Result.Success -> processResponse(
+                    response = httpResult.response,
+                    maxOutputChars = effectiveMaxChars,
+                    nonce = nonce,
+                )
             }
         }
         val unexpectedError = outcomeAttempt.exceptionOrNull()
@@ -229,14 +230,10 @@ class WebFetchTool(
         val rawMaxChars = parsed["max_chars"] ?: parsed["maxOutputChars"]
         val maxOutputChars = when (rawMaxChars) {
             null -> config.defaultMaxOutputChars
-            is Number -> {
-                val asDouble = rawMaxChars.toDouble()
-                if (!asDouble.isFinite() || asDouble < 1.0) return null
-                if (asDouble >= config.maxOutputCharsCap.toDouble()) {
-                    config.maxOutputCharsCap
-                } else {
-                    asDouble.toInt().coerceIn(1, config.maxOutputCharsCap)
-                }
+            is Number -> parseBoundedMaxChars(rawMaxChars.toDouble()) ?: return null
+            is String -> {
+                val asDouble = rawMaxChars.trim().toDoubleOrNull() ?: return null
+                parseBoundedMaxChars(asDouble) ?: return null
             }
             else -> return null
         }
@@ -245,6 +242,16 @@ class WebFetchTool(
             url = rawUrl,
             maxOutputChars = maxOutputChars,
         )
+    }
+
+    private fun parseBoundedMaxChars(asDouble: Double): Int? {
+        if (!asDouble.isFinite() || asDouble < 1.0) return null
+        val effectiveCap = minOf(config.maxOutputCharsCap, MAX_ALLOWED_OUTPUT_CHARS)
+        return if (asDouble >= effectiveCap.toDouble()) {
+            effectiveCap
+        } else {
+            asDouble.toInt().coerceIn(1, effectiveCap)
+        }
     }
 
     private fun processResponse(

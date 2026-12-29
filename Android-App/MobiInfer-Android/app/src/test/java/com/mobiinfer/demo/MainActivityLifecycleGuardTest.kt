@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -350,7 +351,8 @@ class MainActivityLifecycleGuardTest {
                 selectedModel = minicpm5,
                 candidates = listOf(qwen4, minicpm5),
                 modelPathFor = pathFor,
-            ).id
+                activeBackend = RuntimeBackend.NPU_HEXAGON,
+            )?.id
         )
 
         // Raced selection: caller passed Qwen4 GGUF path while prefs already switched to MiniCPM5.
@@ -361,19 +363,41 @@ class MainActivityLifecycleGuardTest {
                 selectedModel = minicpm5,
                 candidates = listOf(qwen4, minicpm5),
                 modelPathFor = pathFor,
-            ).id
+                activeBackend = RuntimeBackend.NPU_HEXAGON,
+            )?.id
         )
 
-        // Unknown / sideloaded path falls back cleanly to selectedModel.
-        assertEquals(
-            minicpm5.id,
-            MainActivityLifecycleGuard.resolveModelForPath(
-                pathToModel = "/sdcard/custom/sideload.gguf",
-                selectedModel = minicpm5,
-                candidates = listOf(qwen4, minicpm5),
-                modelPathFor = pathFor,
-            ).id
-        )
+        // An unregistered path must never be attributed to the selected model.
+        assertNull(MainActivityLifecycleGuard.resolveModelForPath(
+            "/sdcard/custom/sideload.gguf", minicpm5, listOf(qwen4, minicpm5), pathFor, RuntimeBackend.NPU_HEXAGON,
+        ))
+    }
+
+    @Test fun aLateDownloadCannotSubmitAnOldAttachmentOrOverwriteNewInput() {
+        assertFalse(MainActivityLifecycleGuard.hasNewDraft(null, false, false, false))
+        assertFalse(MainActivityLifecycleGuard.hasNewDraft("", false, false, false))
+        assertTrue(MainActivityLifecycleGuard.hasNewDraft("new draft", false, false, false))
+        assertTrue(MainActivityLifecycleGuard.hasNewDraft("", true, false, false))
+        assertTrue(MainActivityLifecycleGuard.hasNewDraft("", false, true, false))
+        assertTrue(MainActivityLifecycleGuard.hasNewDraft(null, false, false, true))
+    }
+
+    @Test fun resolveModelByDirectoryWithoutGuessingAtMissingOrAmbiguousPaths() {
+        val first = ModelInfo.DEFAULT_MODEL.copy(id = "first", ggufFileName = "model.gguf", storageDirName = "one")
+        val other = first.copy(id = "other", storageDirName = "two")
+        val imported = first.copy(id = "import", localRelativePath = "source.gguf", localSourcePath = "/sdcard/source.gguf")
+        val stale = first.copy(id = "removed")
+        fun lookup(path: String, candidates: List<ModelInfo> = listOf(stale, first, other, imported)) =
+            MainActivityLifecycleGuard.resolveModelForPath(path, other, candidates, { model ->
+                require(model !== stale) { "Invalid local model path" }
+                model.localSourcePath ?: "/models/${model.effectiveDirName}/${model.ggufFileName}"
+            }, RuntimeBackend.NPU_HEXAGON)
+        assertEquals(first, lookup("/models/one/./model.gguf"))
+        assertEquals(other, lookup("/models/two/model.gguf"))
+        assertEquals(imported, lookup("/sdcard/source.gguf"))
+        assertNull(lookup("/models/three/model.gguf"))
+        assertNull(lookup(""))
+        assertNull(lookup("/models/two/model.gguf", listOf(other.copy(id = "ambiguous"), other)))
     }
 
     @Test

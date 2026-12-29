@@ -67,8 +67,7 @@ internal class LocalApiMonitorSheet(
         }
 
         val sheetDialog = BottomSheetDialog(activity)
-        val contentView = LayoutInflater.from(activity)
-            .inflate(R.layout.sheet_local_api_monitor, null, false)
+        val contentView = inflateContent(LayoutInflater.from(activity))
         sheetDialog.setContentView(contentView)
         // Clear default BottomSheet background so our rounded settings_canvas surface shows cleanly.
         sheetDialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
@@ -381,6 +380,12 @@ internal class LocalApiMonitorSheet(
     }
 
     companion object {
+        // Wrapped actions can extend below a short viewport even with no requests.
+        internal fun inflateContent(inflater: LayoutInflater): NestedScrollView =
+            NestedScrollView(inflater.context).apply {
+                inflater.inflate(R.layout.sheet_local_api_monitor, this, true)
+            }
+
         private const val POLL_INTERVAL_MS = 1000L
         private const val MAX_DISPLAY_ROWS = 15
     }

@@ -95,7 +95,8 @@ class ModelPrefsStoreTest {
         assertEquals("context_size_tokens", ModelPrefsStore.KEY_CONTEXT_SIZE)
         assertEquals("moe_elastic_resize_enabled", ModelPrefsStore.KEY_ELASTIC_RESIZE)
         assertEquals("xiaomi_elastic_default_v1_migrated", ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED)
-        assertEquals("xiaomi_npu_mmap_notice_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
+        assertEquals("xiaomi_npu_mmap_notice_v2_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
+        assertEquals("non_npu_compat_notice_shown", ModelPrefsStore.KEY_NON_NPU_NOTICE_SHOWN)
         assertEquals("legacy_snapdragon_compat_notice_shown", ModelPrefsStore.KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN)
         assertEquals("htp_dma_pacing_foreground_enabled", ModelPrefsStore.KEY_DMA_PACING)
         assertEquals("selected_model_id", ModelPrefsStore.KEY_SELECTED_MODEL)
@@ -218,6 +219,70 @@ class ModelPrefsStoreTest {
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "vivo", "vivo"))
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "nubia", "nubia"))
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "", ""))
+    }
+
+    @Test
+    fun nonNpuDeviceNoticeShowsOnceAfterProbeOnlyOnNonLegacyNonNpuDevices() {
+        val fresh = FakeSharedPreferences()
+        // Never prompt before backend probe finishes or when Hexagon NPU is active.
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = false,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "MT6991",
+            )
+        )
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.NPU_HEXAGON,
+                socModel = "SM8850",
+            )
+        )
+        // Legacy Snapdragon 8 Gen 1-3 already gets its own dedicated notice.
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "SM8650",
+            )
+        )
+        // A failed NPU measurement neither presents nor consumes the device notice.
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh, backendProbed = true, activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "SM8750", temporaryFallback = true,
+            )
+        )
+        // Non-Snapdragon (Dimensity/Exynos/Tensor/etc.) on GPU or CPU shows once.
+        assertTrue(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "MT6991",
+            )
+        )
+        assertTrue(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.CPU,
+                socModel = "Exynos 2400",
+            )
+        )
+        ModelPrefsStore.markNonNpuDeviceNoticeShown(fresh)
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "MT6991",
+            )
+        )
     }
 
     @Test
@@ -930,5 +995,16 @@ class ModelPrefsStoreTest {
 
         prefs.edit().putString(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, "corrupt").apply()
         assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+    }
+
+    @Test
+    fun temporaryImageBackendLossLeavesToolPreferenceIntact() {
+        val prefs = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.imageToolRequested(prefs))
+        ModelPrefsStore.setImageToolEnabled(prefs, true)
+        assertFalse(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.GPU_VULKAN))
+        assertFalse(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.CPU))
+        assertTrue(ModelPrefsStore.imageToolRequested(prefs))
+        assertTrue(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.NPU_HEXAGON))
     }
 }

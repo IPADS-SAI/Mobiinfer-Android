@@ -17,6 +17,9 @@ enum htp_get_rows_kernel_type {
     HTP_GET_ROWS_KERNEL_TRANSPOSE,
     HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16,
     HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0,
+    HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q4_0,
+    HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ4_0,
+    HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ3_0,
 };
 
 #define HTP_QSA_POOL_MAX_R          16u
@@ -30,7 +33,7 @@ enum htp_get_rows_kernel_type {
 
 struct htp_get_rows_kernel_params {
     uint8_t  kernel_type;
-    uint8_t  flags;             // EXPAND_ADD: bit0 = parallel_rows
+    uint8_t  flags;             // kernel-specific flags below
     uint32_t n_hvx;
     uint32_t total_tasks;
     uint32_t vtcm_size;
@@ -46,6 +49,7 @@ struct htp_get_rows_kernel_params {
     float    pool_scale;
 };
 
+#define HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1  (1u << 0)
 #define HTP_GET_ROWS_FLAG_EXPAND_PAR_ROWS    (1u << 0)
 #define HTP_GET_ROWS_FLAG_TRANSPOSE_TILED    (1u << 0)
 #define HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT  (1u << 0)
@@ -336,17 +340,19 @@ static inline void htp_get_rows_head_split_vtcm_layout_build_ex(
 
     const size_t src0_row_bytes = htp_tensor_get_row_size(src0_type, D * H);
     const size_t head_bytes     = htp_tensor_get_row_size(dst_type, D);
-    const bool   need_dequant   = (src0_type == HTP_TYPE_Q8_0 && dst_type != HTP_TYPE_Q8_0);
-    const bool   raw_q8_out     = (dst_type == HTP_TYPE_Q8_0);
+    const bool   need_dequant   = ((src0_type == HTP_TYPE_Q8_0 || src0_type == HTP_TYPE_Q4_0 ||
+                                    src0_type == HTP_TYPE_TQ4_0 || src0_type == HTP_TYPE_TQ3_0) && dst_type != src0_type);
+    const bool   raw_quant_out  = (dst_type == HTP_TYPE_Q8_0 || dst_type == HTP_TYPE_Q4_0 ||
+                                   dst_type == HTP_TYPE_TQ4_0 || dst_type == HTP_TYPE_TQ3_0);
     const bool   unaligned_head = (head_bytes & 127u) != 0u;
 
     L->m_chunk            = m_chunk;
     L->src1_bytes         = src1_bytes;
-    // Keep packed Q8_0 rows contiguous in VTCM so sorted runs coalesce into 1D burst DMAs;
+    // Keep packed Q8_0/Q4_0 rows contiguous in VTCM so sorted runs coalesce into 1D burst DMAs;
     // +128B tail pad guarantees unaligned HVX tail loads stay strictly within the VTCM slot.
-    L->src0_row_padded    = raw_q8_out ? src0_row_bytes : ((src0_row_bytes + 127u) & ~127u);
+    L->src0_row_padded    = raw_quant_out ? src0_row_bytes : ((src0_row_bytes + 127u) & ~127u);
     L->src0_slot_bytes    = (((size_t) m_chunk * L->src0_row_padded + 255u) & ~255u)
-                          + ((need_dequant || raw_q8_out) ? 128u : 0u);
+                          + ((need_dequant || raw_quant_out) ? 128u : 0u);
     L->src0_bytes_per_hvx = 2u * L->src0_slot_bytes;
     L->out_head_stride    = (((size_t) m_chunk * head_bytes + 127u) & ~127u)
                           + (unaligned_head ? 128u : 0u);

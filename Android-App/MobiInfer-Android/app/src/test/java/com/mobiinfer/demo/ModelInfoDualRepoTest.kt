@@ -53,13 +53,13 @@ class ModelInfoDualRepoTest {
     @Test
     fun hexagonNpuKeepsTiledReposAndDefaultModel() {
         val iq2DraftFile = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf"
-        val iq2DraftSha = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e"
+        val iq2DraftSha = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793"
         val iq4DraftFile = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf"
-        val iq4DraftSha = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467"
+        val iq4DraftSha = "2c257e824c745217f60f652a453d5ec7073419f1b02eeecf5c45eca819919793"
 
         val def = ModelInfo.defaultModelFor(RuntimeBackend.NPU_HEXAGON)
         assertEquals("qwen4-35b-a3b-iq2-nl-g16", def.id)
-        assertEquals("Qwen4-35B-A3B (Pure-NPU IQ2, NPU)", def.displayName)
+        assertEquals("Qwen4-35B-A3B (HQ2, NPU)", def.displayName)
         assertEquals("model_desc_qwen4_iq2_nl_g16", def.descriptionResName)
         assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-nl-g16", def.msRepo)
         assertEquals("experts-htp-tiled", def.expertsDirectory)
@@ -72,11 +72,11 @@ class ModelInfoDualRepoTest {
         assertEquals("models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf", def.mmprojFileName)
         assertEquals("9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e", def.mmprojSha256)
         assertTrue(def.mmprojOptionalForInference)
-        assertEquals(24_247_988_197L, def.totalBytes)
+        assertEquals(24_277_479_397L, def.totalBytes)
         assertEquals("d2e12b9fcd24dcad716c278fc46546409b5bf9f489a416c05658b2b9fd816e8e", def.expertsManifestSha256)
 
         val mix23 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-mix23", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("Qwen4-35B-A3B (Pure-NPU Mix23 · IQ2+IQ3, NPU)", mix23.displayName)
+        assertEquals("Qwen4-35B-A3B (Mix23 · HQ2+HQ3, NPU)", mix23.displayName)
         assertEquals("model_desc_qwen4_mix23", mix23.descriptionResName)
         assertEquals("models/qwen4-les-hexagon.gguf", mix23.ggufFileName)
         // User-facing name is Mix23 while download slug matches the verified live ModelScope repo.
@@ -85,7 +85,7 @@ class ModelInfoDualRepoTest {
         assertEquals("IQ2_IQ3_MIX23", mix23.quant)
         assertEquals(iq2DraftFile, mix23.draftFileName)
         assertEquals(iq2DraftSha, mix23.draftSha256)
-        assertEquals(25_455_944_230L, mix23.totalBytes)
+        assertEquals(25_485_435_430L, mix23.totalBytes)
         assertEquals("experts-htp-tiled", mix23.expertsDirectory)
         assertEquals(40, mix23.expertsLayerCount)
         assertEquals("23a68b9c83b6b0c3de21540a21bc24cfaaa8d9adf20c43840e778afa93d6bb89", mix23.expertsManifestSha256)
@@ -95,33 +95,33 @@ class ModelInfoDualRepoTest {
         assertTrue(mix23.mmprojOptionalForInference)
 
         val iq3 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("Qwen4-35B-A3B (Pure-NPU IQ3, NPU)", iq3.displayName)
+        assertEquals("Qwen4-35B-A3B (HQ3, NPU)", iq3.displayName)
         assertEquals("model_desc_qwen4_iq3_nl_g16", iq3.descriptionResName)
         assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq3-nl-g16", iq3.msRepo)
         assertEquals("IQ3_NL_G16", iq3.quant)
         assertEquals(iq4DraftFile, iq3.draftFileName)
         assertEquals(iq4DraftSha, iq3.draftSha256)
-        assertEquals(28_274_519_707L, iq3.totalBytes)
+        assertEquals(28_304_010_907L, iq3.totalBytes)
         assertEquals("89177bad60ff3da5a56e70e2fc9432ac894175dd16023f760a1ef1ada00071c4", iq3.expertsManifestSha256)
 
         val iq4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq4-nl", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("Qwen4-35B-A3B (Pure-NPU IQ4, NPU)", iq4.displayName)
+        assertEquals("Qwen4-35B-A3B (HQ4, NPU)", iq4.displayName)
         assertEquals("model_desc_qwen4_iq4_nl", iq4.descriptionResName)
         assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq4-nl", iq4.msRepo)
         assertEquals("IQ4_NL", iq4.quant)
         assertEquals(iq4DraftFile, iq4.draftFileName)
         assertEquals(iq4DraftSha, iq4.draftSha256)
-        assertEquals(32_301_046_653L, iq4.totalBytes)
+        assertEquals(32_330_537_853L, iq4.totalBytes)
         assertEquals("0cfd2a0307293c9ce229b96b3e660671fe216d64039bb14c916062e76efd4ff2", iq4.expertsManifestSha256)
 
         val iq5 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq5-nl-g16", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("Qwen4-35B-A3B (Pure-NPU IQ5, NPU)", iq5.displayName)
+        assertEquals("Qwen4-35B-A3B (HQ5, NPU)", iq5.displayName)
         assertEquals("model_desc_qwen4_iq5_nl_g16", iq5.descriptionResName)
         assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq5-nl-g16", iq5.msRepo)
         assertEquals("IQ5_NL_G16", iq5.quant)
         assertEquals(iq4DraftFile, iq5.draftFileName)
         assertEquals(iq4DraftSha, iq5.draftSha256)
-        assertEquals(38_888_282_046L, iq5.totalBytes)
+        assertEquals(38_917_773_246L, iq5.totalBytes)
         assertEquals("70aa258c6791a1d30e99a11470bb6354d761160fa0b8f38f86622546d6914d9e", iq5.expertsManifestSha256)
 
         val pureNpuTiers = listOf(def, mix23, iq3, iq4, iq5)

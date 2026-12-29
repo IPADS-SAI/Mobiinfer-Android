@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
+    <string name="linux_shell_workspace">Alpine Linux · /workspace</string>
+    <string name="linux_shell_title">Linux Terminal</string>
+    <string name="linux_shell_back">Back</string>
+    <string name="linux_shell_enable">Enable Linux Terminal</string>
+    <string name="linux_shell_checking">Checking installation…</string>
+    <string name="linux_shell_disabled">Linux Terminal is off</string>
+    <string name="linux_shell_downloading">Downloading Alpine · %1$d%%</string>
+    <string name="linux_shell_installing">Verifying and installing…</string>
+    <string name="linux_shell_download_hint">Turn on the switch to download Alpine Linux (4.05 MB).\n\nYou can then run commands offline. Turning it off stops running commands and keeps your files in /workspace.</string>
+    <string name="linux_shell_cached">Alpine Linux is installed. Turn on the switch to use it offline. Your files are in /workspace.</string>
+    <string name="linux_shell_cancel_hint">Keep this screen open. Turn off the switch to cancel.</string>
+    <string name="linux_shell_retry_hint">Check your connection and free space, then retry. Your workspace files are unchanged.</string>
+    <string name="linux_shell_ready">Ready</string>
+    <string name="linux_shell_preparing">Preparing Alpine Linux…</string>
+    <string name="linux_shell_unavailable">Could not prepare Linux</string>
+    <string name="linux_shell_failed">Could not run the command</string>
+    <string name="linux_shell_running">Running…</string>
+    <string name="linux_shell_stopping">Stopping…</string>
+    <string name="linux_shell_stopped">Stopped</string>
+    <string name="linux_shell_timed_out">Timed out after %1$d s</string>
+    <string name="linux_shell_agent_timeout">Command timed out</string>
+    <string name="linux_shell_exit">Exit code %1$d</string>
+    <string name="linux_shell_clear">Clear output</string>
+    <string name="linux_shell_input">Shell command</string>
+    <string name="linux_shell_run">Run</string>
+    <string name="linux_shell_stop">Stop</string>
+    <string name="linux_shell_retry">Retry</string>
+    <string name="linux_shell_invalid">Enter up to 16 KiB of UTF-8 text without null bytes.</string>
+    <string name="linux_shell_truncated">Showing the first 64 KiB of output.</string>
+    <string name="linux_shell_safety">Commands use app permissions. Only run commands you trust.</string>
+    <string name="linux_shell_warning_title">Run with app permissions?</string>
+    <string name="linux_shell_warning">This shell can access the network and read, change or delete MobiInfer data, including chats, models and saved settings. Review pasted commands carefully.\n\nThis warning appears once per visit.</string>
+    <string name="linux_shell_hint">Try pwd or ls -la.\n\nEach run starts a new shell in /workspace. Files persist. Commands stop after 60 seconds or when you leave this screen.</string>
+    <string name="linux_shell_agent">Allow Agent to use the terminal</string>
+    <string name="linux_shell_automatic">Danger mode · Allow all commands</string>
+    <string name="linux_shell_agent_off">With access enabled, the chat Agent can run commands and read their output.</string>
+    <string name="linux_shell_agent_on">Review each command before it runs. Output goes back to the chat model.</string>
+    <string name="linux_shell_automatic_on">All Agent commands run without asking until you switch this off or the app process ends.</string>
+    <string name="linux_shell_automatic_title">Allow all Agent commands?</string>
+    <string name="linux_shell_automatic_warning">In every chat, the Agent can run Linux commands without asking. Commands can use the network and read, change or delete chats, models and settings. The chat model receives the output.\n\nA webpage or file could trick the Agent into running harmful commands. Only enable this for trusted tasks. This mode turns off when the app process ends.</string>
+    <string name="linux_shell_allow_all">Allow all commands</string>
+    <string name="linux_shell_agent_confirm">Run this command in /workspace? It can use the network and read, change or delete app data. The chat model receives the output.\n\n%1$s</string>
+    <string name="linux_shell_busy">Another command is running. Try again when it finishes.</string>
+</resources>

@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Android Auto Backup rules for API < 31.
-     Explicitly exclude private SharedPreferences (Local API key/settings),
+     Saved Local API keys live in noBackupFilesDir.
+     Explicitly exclude private SharedPreferences (including API settings),
      multi-GB model weights, KV snapshots, private chat histories, generated
      images, and diagnostic logs so neither secrets nor large local artifacts
      leave the device via cloud backup. -->
 <full-backup-content>
     <exclude domain="sharedpref" path="." />
     <exclude domain="file" path="models/" />
+    <exclude domain="file" path="imported-models/" />
     <exclude domain="file" path="kv_snapshots/" />
     <exclude domain="file" path="conversations/" />
     <exclude domain="file" path="generated_images/" />
