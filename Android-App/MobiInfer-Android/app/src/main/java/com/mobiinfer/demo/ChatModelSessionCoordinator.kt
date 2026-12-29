@@ -76,6 +76,9 @@ internal class ChatModelSessionCoordinator(
         attachedDoc: DocumentTextExtractor.ExtractedDocument?,
         promptOverride: String?,
     ) -> Unit,
+    private val checkHexagonQuarantine: (Boolean) -> Unit = { settle ->
+        HexagonQuarantineGate.requireReloadAllowed(settleQuiescentFatal = settle)
+    },
 ) {
     var pendingPrompt: String? = null
     var pendingDocument: DocumentTextExtractor.ExtractedDocument? = null
@@ -453,6 +456,11 @@ internal class ChatModelSessionCoordinator(
             try {
                 contextRefreshJobProvider()?.join()
                 model.requireCurrentSelection(ctx)
+                checkHexagonQuarantine(true)
+                if (engine.state.value is LlamaState.Error) {
+                    runCatchingNonCancellation { engine.unloadModel() }
+                    checkHexagonQuarantine(true)
+                }
                 val mmprojArg = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 applyChatSystemPrompt()
@@ -472,7 +480,7 @@ internal class ChatModelSessionCoordinator(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading model", e)
-                if (e !is ModelActivationException) {
+                if (e !is ModelActivationException && e !is HexagonQuarantineGate.ReloadBlockedException) {
                     runCatchingNonCancellation { engine.unloadModel() }
                     engine.resetToInitialized()
                 }
@@ -659,6 +667,7 @@ internal class ChatModelSessionCoordinator(
                 refresh?.join()
                 coroutineContext.ensureActive()
                 selectedForLoad.requireCurrentSelection(appCtx)
+                checkHexagonQuarantine(true)
 
                 if (isModelReady() ||
                     engine.state.value is LlamaState.ModelReady ||
@@ -666,6 +675,7 @@ internal class ChatModelSessionCoordinator(
                 ) {
                     runCatchingNonCancellation { engine.unloadModel() }
                     setModelReady(false)
+                    checkHexagonQuarantine(true)
                 }
                 val mmprojArg = mmprojFile?.takeIf { it.exists() }?.absolutePath
                 loadWeights(ggufFile.absolutePath, mmprojArg)
@@ -732,7 +742,9 @@ internal class ChatModelSessionCoordinator(
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
                 Log.e(TAG, "Inline model load failed", e)
-                if (e !is ModelActivationException) runCatchingNonCancellation { engine.unloadModel() }
+                if (e !is ModelActivationException && e !is HexagonQuarantineGate.ReloadBlockedException) {
+                    runCatchingNonCancellation { engine.unloadModel() }
+                }
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (!ownsSend()) return@withContext
                     isInlineModelLoad = false
@@ -741,7 +753,7 @@ internal class ChatModelSessionCoordinator(
                     if (placeholderId >= 0) onRemoveMessage(placeholderId)
                     imageMessageId?.let { onRemoveMessage(it) }
                     textMessageId?.let { onRemoveMessage(it) }
-                    if (e !is ModelActivationException) {
+                    if (e !is ModelActivationException && e !is HexagonQuarantineGate.ReloadBlockedException) {
                         runCatchingNonCancellation { engine.resetToInitialized() }
                         setModelReady(false)
                     }
