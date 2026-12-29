@@ -1121,6 +1121,17 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-server-omni-safety)
     set_tests_properties(test-server-omni-safety PROPERTIES TIMEOUT 60)
 
+    add_executable(test-omni-jni-safety test-omni-jni-safety.cpp)
+    target_compile_features(test-omni-jni-safety PRIVATE cxx_std_17)
+    target_include_directories(test-omni-jni-safety PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni/voxcpm2)
+    target_link_libraries(test-omni-jni-safety PRIVATE voxcpm2_runtime ggml llama-common Threads::Threads)
+    llama_test(test-omni-jni-safety)
+    set_tests_properties(test-omni-jni-safety PROPERTIES TIMEOUT 60)
+
     add_executable(test-moe-kvsnap-progressive-boot
         test-moe-kvsnap-progressive-boot.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/moe_kvsnap.cpp
@@ -1416,6 +1427,7 @@ set(MOBI_L0_CTESTS
     test-server-moe-prefill-error
     test-server-mtmd-safety
     test-server-omni-safety
+    test-omni-jni-safety
     test-server-paged-kv
     test-server-runtime-config
     test-server-thermal-guard

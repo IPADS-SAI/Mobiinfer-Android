@@ -1375,6 +1375,10 @@ std::vector<float> VoxCPM2Runtime::decode_pool_range_to_waveform(int start_patch
     ggml_set_input(latents_t);
     ggml_tensor * waveform =
         audio_vae.decode(ctx, latents_t, target_sr > 0 ? target_sr : audio_vae.config.output_sample_rate());
+    if (!waveform) {
+        fail("AudioVAE decode graph construction failed");
+        return {};
+    }
 
     ggml_cgraph * graph = ggml_new_graph_custom(ctx, kLargeGraphNodes, false);
     ggml_set_output(waveform);
@@ -1446,6 +1450,10 @@ std::vector<float> VoxCPM2Runtime::decode_patch_streaming(const std::vector<floa
     ggml_set_input(latents_t);
     ggml_tensor * waveform =
         audio_vae.decode_chunk(ctx, latents_t, target_sr > 0 ? target_sr : audio_vae.config.output_sample_rate());
+    if (!waveform) {
+        fail("AudioVAE streaming decode graph construction failed");
+        return {};
+    }
 
     ggml_cgraph * graph = ggml_new_graph_custom(ctx, kLargeGraphNodes, false);
     ggml_set_output(waveform);
@@ -1520,7 +1528,11 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
 
     ggml_tensor * waveform_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(audio.size()));
     ggml_set_input(waveform_t);
-    ggml_tensor * latent      = audio_vae.encode(ctx, waveform_t);
+    ggml_tensor * latent = audio_vae.encode(ctx, waveform_t);
+    if (!latent) {
+        fail("AudioVAE encode graph construction failed");
+        return {};
+    }
     ggml_tensor * patch_major = ggml_cont(ctx, ggml_transpose(ctx, latent));
 
     ggml_cgraph * graph = ggml_new_graph_custom(ctx, kLargeGraphNodes, false);
