@@ -90,6 +90,59 @@ class OmniVoicePresetAndMinutesTest {
     }
 
     @Test
+    fun pickerDiscoversPresetsFromAllInstalledDuplexTiers() {
+        val models = ModelInfo.AVAILABLE_MODELS
+        val hq3 = models.first { it.id == "minicpm-o-5_5-iq3-nl-g16" }
+        val hq4 = models.first { it.id == "minicpm-o-5_5-iq4-nl" }
+        val selectedChat = ModelInfo.DEFAULT_MODEL
+        assertFalse(selectedChat.supportsDuplex)
+        val hq3Dir = temporaryFolder.newFolder("hq3")
+        val hq4Dir = temporaryFolder.newFolder("hq4")
+        for (dir in listOf(hq3Dir, hq4Dir)) {
+            dir.writeCache("prompt_cache-nt3.gguf")
+            dir.writeCache("prompt_bundle_en/prompt_cache.gguf")
+        }
+        hq3Dir.writeCache("prompt_cache-nt3-warm.gguf")
+        hq4Dir.writeCache("prompt_cache-nt3-assistant.gguf")
+        val directories = mapOf(hq3 to hq3Dir, hq4 to hq4Dir)
+
+        val options = OmniVoicePresetRegistry.discoverInstalledOptions(
+            models = listOf(selectedChat, hq3, hq4),
+            isInstalled = { true },
+            token2wavDir = { directories.getValue(it) },
+        )
+        assertEquals(listOf("default", "assistant", "en", "warm"), options.map { it.id })
+        assertEquals(R.string.omni_voice_preset_default_zh, options.first().labelRes)
+
+        val onlyHq4 = OmniVoicePresetRegistry.discoverInstalledOptions(
+            models = listOf(selectedChat, hq3, hq4),
+            isInstalled = { it != hq3 },
+            token2wavDir = { directories.getValue(it) },
+        )
+        assertEquals(listOf("default", "assistant", "en"), onlyHq4.map { it.id })
+    }
+
+    @Test
+    fun pickerLabelsChineseRawBundleWhenItSuppliesTheDefault() {
+        val dir = temporaryFolder.newFolder("token2wav")
+        val model = ModelInfo.AVAILABLE_MODELS.first { it.supportsDuplex }
+        dir.writeCache("prompt_bundle_zh/spk_f32.bin")
+        dir.writeCache("prompt_bundle_zh/prompt_tokens_i32.bin")
+        dir.writeCache("prompt_bundle_zh/prompt_mel_btc_f32.bin")
+        fun label() = OmniVoicePresetRegistry.discoverInstalledOptions(
+            models = listOf(model),
+            isInstalled = { true },
+            token2wavDir = { dir },
+        ).first().labelRes
+
+        assertEquals(R.string.omni_voice_preset_default_zh, label())
+        dir.writeCache("prompt_bundle_en/prompt_cache.gguf")
+        assertEquals(R.string.omni_voice_preset_default, label())
+        dir.writeCache("prompt_cache-nt3.gguf")
+        assertEquals(R.string.omni_voice_preset_default_zh, label())
+    }
+
+    @Test
     fun chineseMarkdownIncludesCallMetadataNotesAndEscapedTranscript() {
         val markdown = MeetingMinutesExporter.buildMarkdown(
             Session(

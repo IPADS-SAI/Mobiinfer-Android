@@ -297,6 +297,17 @@
                     android:text="@string/omni_pill_allow_overlay" />
             </LinearLayout>
 
+            <TextView
+                android:id="@+id/tv_duplex_chat_settings_hint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:paddingHorizontal="4dp"
+                android:text="@string/config_duplex_chat_settings_hint"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="14sp"
+                android:visibility="gone" />
+
             <!-- ============================ Language model ============================ -->
             <LinearLayout
                 android:id="@+id/group_llm_settings"

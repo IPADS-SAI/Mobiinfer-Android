@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
 import java.io.File
 import java.util.Locale
@@ -90,32 +91,70 @@ object OmniVoicePresetRegistry {
         return context.getString(label)
     }
 
+    internal data class PickerOption(val id: String, @StringRes val labelRes: Int? = null)
+
+    internal fun discoverInstalledOptions(
+        models: List<ModelInfo>,
+        isInstalled: (ModelInfo) -> Boolean,
+        token2wavDir: (ModelInfo) -> File?,
+    ): List<PickerOption> {
+        val directories = models.asSequence()
+            .filter { it.supportsDuplex && isInstalled(it) }
+            .mapNotNull(token2wavDir)
+            .distinct()
+            .toList()
+        if (directories.isEmpty()) return emptyList()
+
+        val namedIds = directories.flatMap(::discoverPresets)
+            .map { it.id }
+            .filter { it != DEFAULT_PRESET_ID }
+            .toSortedSet()
+        val defaultLabel = if (directories.all(::usesChineseDefault)) {
+            R.string.omni_voice_preset_default_zh
+        } else {
+            R.string.omni_voice_preset_default
+        }
+        return listOf(PickerOption(DEFAULT_PRESET_ID, defaultLabel)) + namedIds.map { PickerOption(it) }
+    }
+
+    private fun usesChineseDefault(directory: File): Boolean {
+        val root = runCatching { directory.canonicalFile }.getOrNull() ?: return false
+        // Match the native Duplex order for the packaged Chinese cache and raw fallback.
+        val defaultCache = (defaultCacheNames + listOf(
+            "prompt_bundle_en/prompt_cache.gguf",
+            "prompt_cache-nt2.gguf",
+        )).firstOrNull { path ->
+            val cache = File(root, path)
+            isContained(root, cache) && isUsableCache(cache)
+        }
+        if (defaultCache != null) return defaultCache == defaultCacheNames.first()
+        return listOf(root, File(root, "prompt_bundle_en"), File(root, "prompt_bundle_zh"))
+            .firstOrNull { (it == root || isContained(root, it)) && ModelStorage.hasRawToken2WavPrompt(it) }
+            ?.name == "prompt_bundle_zh"
+    }
+
     /** Use an Activity context and the same preferences as the session path resolver. */
-    fun showVoicePresetPickerDialog(
+    internal fun showVoicePresetPickerDialog(
         context: Context,
-        token2wavDir: File,
+        options: List<PickerOption>,
         preferences: SharedPreferences,
-        onPresetSelected: (Preset) -> Unit = {},
     ): AlertDialog {
-        val discovered = discoverPresets(token2wavDir)
-        val presets = if (discovered.none { it.id == DEFAULT_PRESET_ID }) {
-            listOf(Preset(DEFAULT_PRESET_ID, token2wavDir)) + discovered
-        } else discovered
         val dialog = AlertDialog.Builder(context)
             .setTitle(R.string.omni_voice_preset_picker_title)
-        if (discovered.isEmpty()) {
+        if (options.isEmpty()) {
             return dialog.setMessage(R.string.omni_voice_preset_unavailable)
                 .setPositiveButton(android.R.string.ok, null)
                 .show()
         }
-        val selected = effectivePreset(presets, getSelectedPresetId(preferences))
-        val labels = presets.map { displayName(context, it.id) }.toTypedArray()
+        val selectedId = getSelectedPresetId(preferences)
+        val selected = options.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
+        val labels = options.map { option ->
+            option.labelRes?.let(context::getString) ?: displayName(context, option.id)
+        }.toTypedArray()
         return dialog.setNegativeButton(android.R.string.cancel, null)
-            .setSingleChoiceItems(labels, presets.indexOf(selected)) { picker, index ->
-                val preset = presets[index]
-                setSelectedPresetId(preferences, preset.id)
+            .setSingleChoiceItems(labels, selected) { picker, index ->
+                setSelectedPresetId(preferences, options[index].id)
                 picker.dismiss()
-                onPresetSelected(preset)
             }
             .show()
     }

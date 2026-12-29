@@ -974,6 +974,9 @@ object ModelStorage {
     private fun hasNonEmptyFile(dir: File, relPath: String): Boolean =
         isCompleteModelFile(File(dir, relPath))
 
+    internal fun hasRawToken2WavPrompt(dir: File): Boolean =
+        hasRawToken2WavPrompt(dir) { root, path -> completeOmniFile(root, path) != null }
+
     private fun hasRawToken2WavPrompt(dir: File, hasFile: (File, String) -> Boolean): Boolean {
         if (isSymbolicLink(dir) || !hasFile(dir, "spk_f32.bin")) return false
         return (hasFile(dir, "prompt_token_i32.bin") && hasFile(dir, "prompt_feat_f32.bin")) ||

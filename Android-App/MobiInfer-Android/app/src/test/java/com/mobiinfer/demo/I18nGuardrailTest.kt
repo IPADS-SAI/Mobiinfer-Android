@@ -152,6 +152,25 @@ class I18nGuardrailTest {
     }
 
     @Test
+    fun primaryStringsFilesHaveExactKeyAndFormatSpecifierParity() {
+        val resDir = File(mainDir(), "res")
+        val base = parseStringsXml(File(resDir, "values/strings.xml")).first
+        fun specifiers(text: String): List<String> =
+            formatTokenRegex.findAll(text).map { it.value }.sorted().toList()
+
+        for (locale in listOf("values-zh", "values-b+zh+Hant", "values-de")) {
+            val (translations, duplicates) = parseStringsXml(File(resDir, "$locale/strings.xml"))
+            assertEquals("$locale/strings.xml duplicate keys", emptyList<String>(), duplicates)
+            assertEquals("$locale/strings.xml missing keys", emptySet<String>(), base.keys - translations.keys)
+            assertEquals("$locale/strings.xml extra keys", emptySet<String>(), translations.keys - base.keys)
+            val mismatches = base.keys.filter { key ->
+                specifiers(base.getValue(key)) != specifiers(translations.getValue(key))
+            }
+            assertEquals("$locale/strings.xml format specifier mismatches", emptyList<String>(), mismatches)
+        }
+    }
+
+    @Test
     fun indexedFormatPlaceholdersMatchAcrossAllLocales() {
         val resDir = File(mainDir(), "res")
         val en = parseStringsBucket(File(resDir, "values")).first

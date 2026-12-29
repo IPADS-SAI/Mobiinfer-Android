@@ -1027,20 +1027,22 @@ class ModelManagerActivity : AppCompatActivity() {
             if (setup.isVisible) guide()
         }
         findViewById<View>(R.id.btn_omni_voice_preset).setOnClickListener {
-            val model = LlamaEngine.getSelectedModel(applicationContext)
             lifecycleScope.launch {
-                val directory = withContext(Dispatchers.IO) {
+                val options = withContext(Dispatchers.IO) {
                     ModelStorage.ensureDigestCacheLoaded(applicationContext)
-                    ModelStorage.token2wavDirPath(applicationContext, model)?.let(::File)
-                }
-                if (isFinishing || isDestroyed) return@launch
-                if (directory == null) {
-                    Toast.makeText(this@ModelManagerActivity, R.string.omni_voice_preset_unavailable, Toast.LENGTH_SHORT).show()
-                } else {
-                    OmniVoicePresetRegistry.showVoicePresetPickerDialog(
-                        this@ModelManagerActivity, directory, ModelPrefsStore.prefs(this@ModelManagerActivity),
+                    OmniVoicePresetRegistry.discoverInstalledOptions(
+                        models = ModelInfo.availableModelsFor(
+                            backend = RuntimeBackend.NPU_HEXAGON,
+                            includeInstalledRetired = { it.supportsDuplex },
+                        ),
+                        isInstalled = { ModelStorage.modelsExist(applicationContext, it) },
+                        token2wavDir = { ModelStorage.token2wavDirPath(applicationContext, it)?.let(::File) },
                     )
                 }
+                if (isFinishing || isDestroyed) return@launch
+                OmniVoicePresetRegistry.showVoicePresetPickerDialog(
+                    this@ModelManagerActivity, options, ModelPrefsStore.prefs(this@ModelManagerActivity),
+                )
             }
         }
         findViewById<View>(R.id.btn_omni_overlay_permission).setOnClickListener {
@@ -1760,23 +1762,39 @@ class ModelManagerActivity : AppCompatActivity() {
         val probed = LlamaEngine.isBackendProbed()
         val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
         val showNpuContent = selectedTab.requiresNpu && npuSupported
+        val duplexCapability = if (selectedTab == ModelManagerTab.OMNI) {
+            DuplexCapability.resolve(probed, effectiveRuntimeCapabilities())
+        } else null
+        val showDuplexContent = duplexCapability == DuplexCapability.ELIGIBLE ||
+            duplexCapability == DuplexCapability.CROWN_WARNING
         findViewById<View>(R.id.btn_import_model).isVisible = selectedTab.showsLanguageSettings
-        findViewById<View>(R.id.group_omni_settings).isVisible = selectedTab == ModelManagerTab.OMNI
-        findViewById<View>(R.id.group_llm_settings).isVisible = selectedTab.showsLanguageSettings
+        findViewById<View>(R.id.group_omni_settings).isVisible = showDuplexContent
+        findViewById<View>(R.id.tv_duplex_chat_settings_hint).isVisible = showDuplexContent
+        findViewById<View>(R.id.group_llm_settings).isVisible =
+            selectedTab == ModelManagerTab.LLM || showDuplexContent
         findViewById<View>(R.id.group_image_settings).isVisible =
             selectedTab == ModelManagerTab.IMAGE && showNpuContent
         findViewById<View>(R.id.btn_h3_video).isVisible =
             selectedTab == ModelManagerTab.VIDEO && showNpuContent
-        recyclerModels.isVisible = !selectedTab.requiresNpu || showNpuContent
-        findViewById<TextView>(R.id.tv_generation_availability).apply {
-            isVisible = (selectedTab.requiresNpu || selectedTab == ModelManagerTab.OMNI) && !npuSupported
-            if (isVisible) {
-                setText(when {
-                    !probed -> R.string.config_checking_backend
-                    selectedTab == ModelManagerTab.OMNI -> R.string.model_activation_unsupported
-                    else -> R.string.config_generation_requires_npu
-                })
+        recyclerModels.isVisible = when {
+            duplexCapability != null -> showDuplexContent
+            selectedTab.requiresNpu -> showNpuContent
+            else -> true
+        }
+        val availabilityText = when (duplexCapability) {
+            DuplexCapability.CHECKING -> R.string.config_checking_backend
+            DuplexCapability.UNSUPPORTED -> R.string.config_duplex_requires_npu
+            DuplexCapability.CROWN_WARNING -> R.string.config_duplex_crown_warning
+            DuplexCapability.ELIGIBLE -> null
+            null -> when {
+                !selectedTab.requiresNpu || npuSupported -> null
+                !probed -> R.string.config_checking_backend
+                else -> R.string.config_generation_requires_npu
             }
+        }
+        findViewById<TextView>(R.id.tv_generation_availability).apply {
+            isVisible = availabilityText != null
+            availabilityText?.let { setText(it) }
         }
         updateTabToggleStyles()
     }
@@ -1995,7 +2013,11 @@ class ModelManagerActivity : AppCompatActivity() {
         val probed = LlamaEngine.isBackendProbed()
         val activeBackend = LlamaEngine.getActiveBackend()
         val tab = selectedTab
-        val tabAvailable = probed && (!tab.requiresNpu || activeBackend.isHexagonNpu)
+        val tabAvailable = probed && when (tab) {
+            ModelManagerTab.OMNI -> DuplexCapability.resolve(probed, effectiveRuntimeCapabilities()) !=
+                DuplexCapability.UNSUPPORTED
+            else -> !tab.requiresNpu || activeBackend.isHexagonNpu
+        }
         val loadedId = LlamaEngine.loadedModelId
         refreshStatesJob?.cancel()
         refreshStatesJob = lifecycleScope.launch {
