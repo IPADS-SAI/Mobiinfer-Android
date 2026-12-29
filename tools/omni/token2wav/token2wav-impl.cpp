@@ -7239,6 +7239,9 @@ static bool voc_hg2_activate_slot(voc_hg2_model & model, voc_hg2_exec_cache & ca
 
 void voc_hg2_model::voc_hg2_model_set_num_threads(int32_t n_threads) {
     std::lock_guard<std::mutex> lock(exec_mutex_);
+    if (cpu_pool_pinned_) {
+        return;
+    }
     const int32_t previous_threads = num_threads;
     num_threads = n_threads > 0 ? n_threads : omni_t2w_default_threads();
     if (!ggml_backend_is_cpu(backend)) {
@@ -7260,7 +7263,8 @@ void voc_hg2_model::voc_hg2_model_set_num_threads(int32_t n_threads) {
 bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_in,
                                                  const std::string & device,
                                                  int32_t             num_threads_in,
-                                                 int64_t             first_mel_frames) {
+                                                 int64_t             first_mel_frames,
+                                                 const duplex_cpu::stage & cpu_budget) {
     voc_hg2_model_free();
     gguf_path   = gguf_path_in;
     num_threads = num_threads_in > 0 ? num_threads_in : omni_t2w_default_threads();
@@ -7274,6 +7278,16 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
     }
 
     const bool is_cpu = ggml_backend_is_cpu(backend);
+    if (is_cpu && cpu_budget.threads > 0) {
+        cpu_pool_.reset(duplex_cpu::make_pool(cpu_budget));
+        if (cpu_pool_) {
+            cpu_pool_pinned_ = true;
+            num_threads = cpu_budget.threads;
+            ggml_backend_cpu_set_threadpool(backend, cpu_pool_.get());
+            ggml_backend_cpu_set_n_threads(backend, num_threads);
+            std::fprintf(stderr, "Duplex vocoder: %d pinned CPU threads\n", num_threads);
+        }
+    }
     voc_hg2_model_set_num_threads(num_threads);
     if (is_cpu && num_threads > 1) {
         std::fprintf(stderr, "voc_hg2_model: CPU backend using %d threads\n", num_threads);
@@ -7338,6 +7352,7 @@ void voc_hg2_model::voc_hg2_model_free() {
         ggml_backend_free(backend);
         backend = nullptr;
     }
+    cpu_pool_pinned_ = false;
     gguf_path.clear();
     num_threads = 1;
 }
@@ -10419,10 +10434,11 @@ bool Token2Wav::prepare_token2mel_from_cache(const std::string & encoder_gguf,
     return token2mel_prepared_;
 }
 
-bool Token2Wav::prepare_vocoder(const std::string & vocoder_gguf, const std::string & device, int first_window) {
+bool Token2Wav::prepare_vocoder(const std::string & vocoder_gguf, const std::string & device, int first_window,
+                                const duplex_cpu::stage & vocoder_budget) {
     const int first_mel_frames = (first_window - Token2Mel::kPreLookahead) * Token2Mel::kMelFramesPerToken;
     vocoder_prepared_ = voc_model_.voc_hg2_model_init_from_gguf(
-        vocoder_gguf, device, omni_t2w_default_threads(), first_mel_frames);
+        vocoder_gguf, device, omni_t2w_default_threads(), first_mel_frames, vocoder_budget);
     return vocoder_prepared_;
 }
 
@@ -10442,7 +10458,8 @@ bool Token2Wav::load_models(const std::string & encoder_gguf,
                             const std::string & vocoder_gguf,
                             const std::string & device_token2mel,
                             const std::string & device_vocoder,
-                            const std::string & coreml_model_path) {
+                            const std::string & coreml_model_path,
+                            const duplex_cpu::stage & vocoder_budget) {
     models_loaded_ = false;
     token2mel_prepared_ = false;
     stream_call_id_ = 0;
@@ -10459,7 +10476,7 @@ bool Token2Wav::load_models(const std::string & encoder_gguf,
         models_loaded_ = false;
         return false;
     }
-    if (!prepare_vocoder(vocoder_gguf, device_vocoder, first_chunk_tokens())) {
+    if (!prepare_vocoder(vocoder_gguf, device_vocoder, first_chunk_tokens(), vocoder_budget)) {
         LOG_ERROR( "Token2Wav.load_models: voc_hg2_model_init_from_gguf failed\n");
         models_loaded_ = false;
         return false;

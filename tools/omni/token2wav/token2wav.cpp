@@ -109,11 +109,12 @@ bool Token2WavSession::init_from_prompt_cache_gguf(const std::string & encoder_g
                                                    const std::string & device_vocoder,
                                                    int                 n_timesteps,
                                                    float               temperature,
-                                                   const std::string & coreml_model_path) {
+                                                   const std::string & coreml_model_path,
+                                                   const duplex_cpu::stage & vocoder_budget) {
     std::string selected;
     return init_from_prompt_cache_candidates(
         encoder_gguf, flow_matching_gguf, flow_extra_gguf, {prompt_cache_gguf_path},
-        vocoder_gguf, device_token2mel, device_vocoder, n_timesteps, temperature, coreml_model_path, selected);
+        vocoder_gguf, device_token2mel, device_vocoder, n_timesteps, temperature, coreml_model_path, selected, vocoder_budget);
 }
 
 bool Token2WavSession::init_from_prompt_cache_candidates(const std::string & encoder_gguf,
@@ -125,7 +126,8 @@ bool Token2WavSession::init_from_prompt_cache_candidates(const std::string & enc
                                                          const std::string & device_vocoder,
                                                          int n_timesteps, float temperature,
                                                          const std::string & coreml_model_path,
-                                                         std::string & selected) {
+                                                         std::string & selected,
+                                                         const duplex_cpu::stage & vocoder_budget) {
     const auto t0 = std::chrono::steady_clock::now();
     pending_.clear();
     wave_tmp_.clear();
@@ -137,7 +139,7 @@ bool Token2WavSession::init_from_prompt_cache_candidates(const std::string & enc
         }
         if (!models_loaded) {
             if (!t2w.load_models(encoder_gguf, flow_matching_gguf, flow_extra_gguf, vocoder_gguf,
-                                 device_token2mel, device_vocoder, coreml_model_path)) {
+                                 device_token2mel, device_vocoder, coreml_model_path, vocoder_budget)) {
                 return false;
             }
             models_loaded = true;
@@ -169,12 +171,13 @@ bool Token2WavSession::init_from_prompt_bundle(const std::string & encoder_gguf,
                                                const std::string & device_vocoder,
                                                int                 n_timesteps,
                                                float               temperature,
-                                               const std::string & coreml_model_path) {
+                                               const std::string & coreml_model_path,
+                                               const duplex_cpu::stage & vocoder_budget) {
     // 初始化方式第二种（如要更换示例音频使用此接口作为备用）
     pending_.clear();
     wave_tmp_.clear();
     if (!t2w.load_models(encoder_gguf, flow_matching_gguf, flow_extra_gguf, vocoder_gguf, device_token2mel,
-                         device_vocoder, coreml_model_path)) {
+                         device_vocoder, coreml_model_path, vocoder_budget)) {
         return false;
     }
     Token2Mel::PromptBundle pb;

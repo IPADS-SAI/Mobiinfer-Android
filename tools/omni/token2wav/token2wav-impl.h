@@ -2,6 +2,7 @@
 
 
 #include <cstdint>
+#include "../duplex-cpu-budget.h"
 #include "ggml.h"
 #include <functional>
 #include <memory>
@@ -2076,7 +2077,8 @@ struct voc_hg2_model {
     bool voc_hg2_model_init_from_gguf(const std::string & gguf_path_in,
                                       const std::string & device,
                                       int32_t             num_threads_in,
-                                      int64_t             first_mel_frames = 50);
+                                      int64_t             first_mel_frames = 50,
+                                      const duplex_cpu::stage & cpu_budget = {});
     void voc_hg2_model_set_num_threads(int32_t n_threads);
     void voc_hg2_model_free();
 
@@ -2086,6 +2088,7 @@ private:
     friend struct voc_hg2_runner;
     // The backend borrows this pool. Model setup/teardown require exclusive ownership.
     std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> cpu_pool_{nullptr, ggml_threadpool_free};
+    bool cpu_pool_pinned_ = false;
     std::mutex exec_mutex_;
 };
 struct voc_hg2_runner {
@@ -2318,7 +2321,8 @@ class Token2Wav {
                      const std::string & vocoder_gguf,
                      const std::string & device_token2mel    = "gpu",
                      const std::string & device_vocoder      = "gpu",
-                     const std::string & coreml_model_path  = "");
+                     const std::string & coreml_model_path  = "",
+                     const duplex_cpu::stage & vocoder_budget = {});
 
     // Use on a fresh instance. Each preparation method owns a separate
     // component and can run on its own lane. Join both before finishing or
@@ -2329,7 +2333,7 @@ class Token2Wav {
                                       const std::string & prompt_cache_gguf,
                                       const std::string & device);
     bool prepare_vocoder(const std::string & vocoder_gguf, const std::string & device,
-                         int first_window = Token2Mel::kDt);
+                         int first_window = Token2Mel::kDt, const duplex_cpu::stage & vocoder_budget = {});
     bool finish_prepared_stream();
 
     bool start_stream_with_prompt_cache_gguf(const std::string & prompt_cache_gguf_path,
@@ -2406,7 +2410,8 @@ struct Token2WavSession {
                                      const std::string & device_vocoder      = "gpu",
                                      int                 n_timesteps         = 10,
                                      float               temperature         = 1.0f,
-                                     const std::string & coreml_model_path  = "");
+                                     const std::string & coreml_model_path  = "",
+                                     const duplex_cpu::stage & vocoder_budget = {});
 
     bool init_from_prompt_cache_candidates(const std::string & encoder_gguf,
                                            const std::string & flow_matching_gguf,
@@ -2417,7 +2422,8 @@ struct Token2WavSession {
                                            const std::string & device_vocoder,
                                            int n_timesteps, float temperature,
                                            const std::string & coreml_model_path,
-                                           std::string & selected);
+                                           std::string & selected,
+                                           const duplex_cpu::stage & vocoder_budget = {});
 
     bool init_from_prompt_bundle(const std::string & encoder_gguf,
                                  const std::string & flow_matching_gguf,
@@ -2428,7 +2434,8 @@ struct Token2WavSession {
                                  const std::string & device_vocoder      = "gpu",
                                  int                 n_timesteps         = 10,
                                  float               temperature         = 1.0f,
-                                 const std::string & coreml_model_path  = "");
+                                 const std::string & coreml_model_path  = "",
+                                 const duplex_cpu::stage & vocoder_budget = {});
 
     bool feed_tokens(const int32_t * tokens, int64_t n_tokens, bool is_final, std::vector<float> & wave_bt_out);
 

@@ -1,6 +1,7 @@
 #include "omni-impl.h"
 #include "vision.h"
 #include "audition.h"
+#include "duplex-cpu-budget.h"
 #include "omni.h"
 #include "sidecar-paths.h"
 #include "omni_speech_pipeline.h"
@@ -4913,7 +4914,8 @@ static std::mutex omni_tts_threadpools_mutex;
 static std::unordered_map<const omni_context *, OmniTtsThreadpool> omni_tts_threadpools;
 
 static void omni_attach_tts_threadpool(const omni_context * owner, llama_context * tts,
-                                      const common_cpu_params & cpuparams, const llama_context_params & params) {
+                                      const common_cpu_params & cpuparams, const llama_context_params & params,
+                                      const omni::duplex_cpu::stage & budget) {
     const auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     const auto reg = cpu ? ggml_backend_dev_backend_reg(cpu) : nullptr;
     if (!reg) {
@@ -4930,12 +4932,15 @@ static void omni_attach_tts_threadpool(const omni_context * owner, llama_context
     auto tpp = ggml_threadpool_params_from_cpu_params(cpuparams);
     tpp.n_threads = params.n_threads;
     tpp.poll = 0; // Keep idle TTS workers from competing with HTP FastRPC.
-    OmniTtsThreadpool pool(pool_new(&tpp), pool_free);
+    OmniTtsThreadpool pool(budget.threads > 0 ? omni::duplex_cpu::make_pool(budget) : pool_new(&tpp), pool_free);
     if (!pool) {
         LOG_WRN("%s: failed to create persistent TTS threadpool\n", __func__);
         return;
     }
 
+    if (budget.threads > 0) {
+        LOG_INF("Duplex TTS: %d pinned CPU threads\n", budget.threads);
+    }
     std::lock_guard<std::mutex> lock(omni_tts_threadpools_mutex);
     const auto entry = omni_tts_threadpools.emplace(owner, std::move(pool)).first;
     // The shared pool also bounds the workers available to OpenMP batch graphs.
@@ -5575,6 +5580,8 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         ctx_omni->ctx_sampler = common_sampler_init(ctx_omni->model, target_sampling);
         return ctx_omni->ctx_sampler != nullptr;
     };
+    const auto speech_cpu = duplex_mode && cpu_tts && cpu_vocoder && params->numa == GGML_NUMA_STRATEGY_DISABLED
+        ? omni::duplex_cpu::detect() : omni::duplex_cpu::budget{};
     const auto init_tts = [&] {
         if (use_tts && !params->tts_model.empty()) {
             print_with_timestamp("=== omni_init: loading TTS model\n");
@@ -5588,6 +5595,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             }
 
             auto tts_ctx_params = omni_tts_context_params(common_context_params_to_llama(*params));
+            if (speech_cpu.tts.threads > 0) {
+                tts_ctx_params.n_threads = tts_ctx_params.n_threads_batch = speech_cpu.tts.threads;
+            }
             print_with_timestamp("TTS context: threads=%d batch_threads=%d n_ctx=%u n_batch=%u n_ubatch=%u flash_attn=%s KV=f16\n",
                                  tts_ctx_params.n_threads, tts_ctx_params.n_threads_batch, tts_ctx_params.n_ctx,
                                  tts_ctx_params.n_batch, tts_ctx_params.n_ubatch,
@@ -5599,8 +5609,8 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 return false;
             }
 
-            if (tts_ctx_params.n_threads > 0 && tts_layers == 0) {
-                omni_attach_tts_threadpool(ctx_omni, ctx_omni->ctx_tts_llama, params->cpuparams, tts_ctx_params);
+            if (tts_ctx_params.n_threads > 0 && cpu_tts) {
+                omni_attach_tts_threadpool(ctx_omni, ctx_omni->ctx_tts_llama, params->cpuparams, tts_ctx_params, speech_cpu.tts);
             }
 
             // 创建 TTS 的采样器
@@ -5732,7 +5742,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 #endif
             init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_candidates(
                 encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_caches,
-                vocoder_gguf, device_token2mel, device_vocoder, 0, 1.0f, coreml_model_path, prompt_cache_gguf);
+                vocoder_gguf, device_token2mel, device_vocoder, 0, 1.0f, coreml_model_path, prompt_cache_gguf, speech_cpu.vocoder);
 #ifdef __ANDROID__
             loaded_cache = init_ok;
 #endif
@@ -5748,7 +5758,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                                      prompt_bundle_dir.c_str(), bundle_timesteps);
                 init_ok = ctx_omni->token2wav_session->init_from_prompt_bundle(
                         encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_bundle_dir,
-                        vocoder_gguf, device_token2mel, device_vocoder, bundle_timesteps, 1.0f);
+                        vocoder_gguf, device_token2mel, device_vocoder, bundle_timesteps, 1.0f, "", speech_cpu.vocoder);
             }
             // Retry on CPU with the same weights for precision A/B runs.
             bool t2w_used_gpu = init_ok && (
@@ -5765,14 +5775,14 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 ctx_omni->token2wav_session->t2w.set_first_chunk_tokens(first_window);
                 init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_candidates(
                     encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_caches,
-                    vocoder_gguf, "cpu", "cpu", 0, 1.0f, "", prompt_cache_gguf);
+                    vocoder_gguf, "cpu", "cpu", 0, 1.0f, "", prompt_cache_gguf, speech_cpu.vocoder);
 #ifdef __ANDROID__
                 loaded_cache = init_ok;
 #endif
                 if (!init_ok && !prompt_bundle_dir.empty()) {
                     init_ok = ctx_omni->token2wav_session->init_from_prompt_bundle(
                             encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_bundle_dir,
-                            vocoder_gguf, "cpu", "cpu", bundle_timesteps, 1.0f);
+                            vocoder_gguf, "cpu", "cpu", bundle_timesteps, 1.0f, "", speech_cpu.vocoder);
                 }
             }
 
@@ -5970,7 +5980,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                             // TTS auxiliary weights may wait for the target
                             // embedding width. Load HiFT before that wait.
                             timed(split_vocoder_ms, [&] {
-                                return split_session->t2w.prepare_vocoder(vocoder_gguf, "cpu", first_window);
+                                return split_session->t2w.prepare_vocoder(vocoder_gguf, "cpu", first_window, speech_cpu.vocoder);
                             });
                         }
                         return init_tts();

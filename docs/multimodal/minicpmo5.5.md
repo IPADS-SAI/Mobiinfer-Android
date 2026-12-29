@@ -454,12 +454,26 @@ Set `OMNI_T2W_NT=2` to opt into the two-step ODE profile with a matching `token2
 - **Accelerator Partitioning**:
   - **Qwen3.5-MoE 35B-A3B (`models/minicpm-o55-les-hexagon.gguf` + `experts/`)** runs on the **Qualcomm Hexagon NPU (`HTP0`)** with elastic `O_DIRECT` LES expert streaming and per-expert CRC32 verification.
   - **SigLIP VPM and Whisper APM** automatically skip `HTP*` devices and execute on mobile Vulkan GPU / ARM CPU.
-  - **20L Llama TTS and CausalHiFT Token2Wav** are pinned to **ARM CPU** (`tts_gpu_layers = 0`, `token2wav_device = "cpu"`) inside `minicpmo_jni.cpp`, preventing DSP context/HVX contention while streaming 24 kHz audio concurrently with LLM unit decoding.
+  - **20L Llama TTS and the CausalHiFT vocoder** normally run on ARM CPU. JNI requests Vulkan for Token2Mel, which can fall back to CPU.
 - **Catalog Entries (`ModelInfo.kt`)**:
   - `minicpm-o-5_5-q3k` — *MiniCPM-o 5.5 35B-A3B (Q3_K Compact, NPU)* (`~21.5 GB`)
   - `minicpm-o-5_5-q40` — *MiniCPM-o 5.5 35B-A3B (Q4_0, NPU)* (`~26.5 GB`)
 
 Place the Hexagon LES bundle directory (Section 3.2) under the app's model storage root (`<app_files_dir>/models/minicpm-o-5_5-q3k/`).
+
+#### Full-duplex CPU budgets
+
+When a full-duplex speech context starts on Android, Omni reads the calling thread's allowed CPU mask and each allowed CPU's `cpufreq/cpuinfo_max_freq` from sysfs. With at least six usable CPUs and complete frequency data, it gives CPU TTS decode and batch work and the CPU CausalHiFT vocoder separate ggml pools. Each pool assigns one thread per selected CPU, including the graph caller. It leaves both fastest cores free when they form a two-core prime tier. Otherwise, it leaves one core at each end of the frequency ranking free. Both pools stay on the fastest remaining tier when it can supply at least one core per stage. FastRPC and Android audio, UI, and camera threads remain under their existing scheduling policies.
+
+On a 2+6 Oryon topology, each pool gets three performance cores and both prime cores stay available. A 1+5+2 topology gives TTS three and the vocoder two performance cores. With only three performance cores available, TTS gets two and the vocoder one. Equal-frequency CPUs are ordered by descending CPU ID. Set the following environment variables before creating the Omni context.
+
+| Variable | Values and effect |
+| --- | --- |
+| `OMNI_DUPLEX_CPU_AFFINITY` | Unset or `auto` enables detection on Android. `0`, `false`, `off`, or `no` disable it, case-insensitively. `force` also enables it on Linux hosts, lowers the minimum to four usable CPUs, and treats unavailable frequency data as a uniform topology. |
+| `OMNI_DUPLEX_TTS_THREADS` | Maximum threads for the TTS pool. Accepts a decimal integer from 1 to 512, with a default of 3. |
+| `OMNI_DUPLEX_VOCODER_THREADS` | Maximum threads for the CPU vocoder pool. Accepts a decimal integer from 1 to 512, with a default of 3. |
+
+Thread limits are capped by the available cores after reserving headroom and keeping at least one core per stage. Invalid limits use the defaults. CPU Token2Mel and an uncoordinated vocoder still use `TOKEN2WAV_THREADS`. Simplex sessions, non-Android hosts in auto mode, fewer than six usable CPUs in auto mode, and sessions with an explicit NUMA strategy use the existing settings.
 
 ### 5.2 Kotlin Simplex & Full-Duplex Usage Example
 

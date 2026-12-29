@@ -1,5 +1,7 @@
 #include "ggml-cpu.h"
 #include "audition.h"
+#include "duplex-cpu-budget.h"
+#include "ggml-cpu.h"
 #include "omni.h"
 #include "sidecar-paths.h"
 #include "vision.h"
@@ -41,6 +43,10 @@
 #if defined(__SANITIZE_ADDRESS__) || defined(OMNI_TEST_ASAN)
 #  include <sanitizer/asan_interface.h>
 #  define OMNI_TEST_ASAN_ENABLED
+#endif
+
+#if defined(__linux__)
+#include <sched.h>
 #endif
 
 #define CHECK(expr)                                                             \
@@ -244,6 +250,139 @@ static int test_token2mel_cached_estimator() {
     }
     return 0;
 }
+
+static bool check_cpu_budget(const omni::duplex_cpu::budget & budget,
+                             std::vector<int> tts, std::vector<int> vocoder) {
+    if (budget.tts.threads != static_cast<int>(tts.size()) ||
+            budget.vocoder.threads != static_cast<int>(vocoder.size())) {
+        return false;
+    }
+    for (int id = 0; id < GGML_MAX_N_THREADS; ++id) {
+        const bool want_tts = std::find(tts.begin(), tts.end(), id) != tts.end();
+        const bool want_voc = std::find(vocoder.begin(), vocoder.end(), id) != vocoder.end();
+        if ((want_tts && want_voc) || budget.tts.cpumask[id] != want_tts || budget.vocoder.cpumask[id] != want_voc) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int test_duplex_cpu_budget() {
+    using namespace omni::duplex_cpu;
+    const std::vector<core> oryon{
+        {0, 3500000}, {1, 3500000}, {2, 3500000}, {3, 3500000}, {4, 3500000}, {5, 3500000},
+        {6, 4320000}, {7, 4320000},
+    };
+    CHECK(check_cpu_budget(plan(oryon, true), {3, 4, 5}, {0, 1, 2}));
+    CHECK(check_cpu_budget(plan(oryon, false), {}, {}));
+
+    const std::vector<core> one_five_two{{7, 4200}, {6, 3200}, {5, 3200}, {4, 3200},
+                                         {3, 3200}, {2, 3200}, {1, 1800}, {0, 1800}};
+    CHECK(check_cpu_budget(plan(one_five_two, true), {4, 5, 6}, {2, 3}));
+    const std::vector<core> one_three_four{{0, 1700}, {1, 1700}, {2, 1700}, {3, 1700},
+                                           {4, 3000}, {5, 3000}, {6, 3000}, {7, 4000}};
+    CHECK(check_cpu_budget(plan(one_three_four, true), {5, 6}, {4}));
+    const std::vector<core> four_four{{0, 1800}, {1, 1800}, {2, 1800}, {3, 1800},
+                                      {4, 3200}, {5, 3200}, {6, 3200}, {7, 3200}};
+    CHECK(check_cpu_budget(plan(four_four, true), {5, 6}, {4}));
+    const std::vector<core> six{{0, 2000}, {2, 2000}, {4, 2000}, {6, 2000}, {9, 2000}, {15, 3300}};
+    CHECK(check_cpu_budget(plan(six, true), {6, 9}, {2, 4}));
+    const std::vector<core> four{{0, 1800}, {2, 3200}, {5, 3200}, {8, 4000}};
+    CHECK(check_cpu_budget(plan(four, true), {}, {}));
+    CHECK(check_cpu_budget(plan({}, true), {}, {}));
+    CHECK(check_cpu_budget(plan({{0, 1}, {1, 2}, {2, 2}}, true, parse_options("force", nullptr, nullptr)), {}, {}));
+    CHECK(check_cpu_budget(plan(four, false, parse_options("force", nullptr, nullptr)), {5}, {2}));
+    CHECK(check_cpu_budget(plan(oryon, false, parse_options("force", "5", "2")), {2, 3, 4, 5}, {0, 1}));
+
+    for (const char * off : {"0", "false", "off", "NO"}) {
+        CHECK(check_cpu_budget(plan(oryon, true, parse_options(off, "4", "4")), {}, {}));
+    }
+    CHECK(check_cpu_budget(plan(oryon, true, parse_options(nullptr, "1", "2")), {5}, {3, 4}));
+    CHECK(check_cpu_budget(plan(oryon, true, parse_options("auto", "-1", "2extra")), {3, 4, 5}, {0, 1, 2}));
+    CHECK(check_cpu_budget(plan(oryon, true, parse_options("", "999999999999999", "0")), {3, 4, 5}, {0, 1, 2}));
+
+    const std::vector<core> sparse{{-1, 5000}, {GGML_MAX_N_THREADS, 5000}, {17, 2800}, {9, 2800},
+                                  {GGML_MAX_N_THREADS - 1, 2800}, {34, 1600}, {2, 1000}, {6, 4400},
+                                  {6, 4400}};
+    CHECK(check_cpu_budget(plan(sparse, true), {17, GGML_MAX_N_THREADS - 1}, {9}));
+    auto unknown = oryon;
+    unknown[7].max_khz = 0;
+    CHECK(check_cpu_budget(plan(unknown, true), {}, {}));
+    CHECK(check_cpu_budget(plan(unknown, true, parse_options("force", nullptr, nullptr)), {4, 5, 6}, {1, 2, 3}));
+
+    std::vector<core> large;
+    for (int id = 0; id < GGML_MAX_N_THREADS; ++id) {
+        large.push_back({id, 3000});
+    }
+    const auto max = plan(large, true, parse_options(nullptr, "1", std::to_string(GGML_MAX_N_THREADS).c_str()));
+    CHECK(max.tts.threads == 1 && max.tts.cpumask[GGML_MAX_N_THREADS - 2]);
+    CHECK(max.vocoder.threads == GGML_MAX_N_THREADS - 3);
+    for (int id = 0; id < GGML_MAX_N_THREADS; ++id) {
+        CHECK(max.vocoder.cpumask[id] == (id > 0 && id < GGML_MAX_N_THREADS - 2));
+    }
+    return 0;
+}
+
+#if defined(__linux__)
+static int test_duplex_cpu_pool_affinity() {
+    using namespace omni::duplex_cpu;
+    cpu_set_t original;
+    CHECK(sched_getaffinity(0, sizeof(original), &original) == 0);
+    int ids[2];
+    int count = 0;
+    for (int id = 0; id < std::min<int>(CPU_SETSIZE, GGML_MAX_N_THREADS) && count < 2; ++id) {
+        if (CPU_ISSET(id, &original)) {
+            ids[count++] = id;
+        }
+    }
+
+    for (int threads = 1; threads <= count; ++threads) {
+        stage allocation;
+        allocation.threads = threads;
+        for (int i = 0; i < threads; ++i) {
+            allocation.cpumask[ids[i]] = true;
+        }
+        using pool_ptr = std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)>;
+        const pool_ptr pool(make_pool(allocation), ggml_threadpool_free);
+        CHECK(pool);
+
+        struct observation {
+            const stage & allocation;
+            std::array<int, 2> cpu{{-1, -1}};
+        } observed{allocation};
+        const auto capture = [](ggml_tensor *, const ggml_tensor *, int ith, int, void * data) {
+            auto & observation = *static_cast<struct observation *>(data);
+            cpu_set_t active;
+            if (sched_getaffinity(0, sizeof(active), &active) == 0 && CPU_COUNT(&active) == 1) {
+                for (int id = 0; id < std::min<int>(CPU_SETSIZE, GGML_MAX_N_THREADS); ++id) {
+                    if (observation.allocation.cpumask[id] && CPU_ISSET(id, &active)) {
+                        observation.cpu[ith] = id;
+                        break;
+                    }
+                }
+            }
+        };
+        const ggml_context_ptr ctx(ggml_init({128 * 1024, nullptr, false}));
+        auto * graph = ggml_new_graph(ctx.get());
+        auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 16);
+        ggml_build_forward_expand(graph, ggml_map_custom1(ctx.get(), input, capture, threads, &observed));
+        auto cplan = ggml_graph_plan(graph, threads, pool.get());
+        CHECK(cplan.work_size == 0);
+        for (int pass = 0; pass < 2; ++pass) {
+            CHECK(ggml_graph_compute(graph, &cplan) == GGML_STATUS_SUCCESS);
+            CHECK(observed.cpu[0] >= 0);
+            if (threads == 2) {
+                CHECK(observed.cpu[1] >= 0 && observed.cpu[0] != observed.cpu[1]);
+            }
+            cpu_set_t after;
+            CHECK(sched_getaffinity(0, sizeof(after), &after) == 0);
+            CHECK(CPU_EQUAL(&after, &original));
+            observed.cpu.fill(-1);
+        }
+    }
+    return 0;
+}
+#endif
 
 static int test_sidecar_paths() {
     namespace fs = std::filesystem;
@@ -2875,6 +3014,10 @@ int main(int argc, char ** argv) {
     if (test_tts_context_settings() != 0) return 1;
     if (test_tts_sampling_equivalence() != 0) return 1;
     if (test_tts_embeddings_only() != 0) return 1;
+    if (test_duplex_cpu_budget() != 0) return 1;
+#if defined(__linux__)
+    if (test_duplex_cpu_pool_affinity() != 0) return 1;
+#endif
     if (test_first_tts_conditioning_kv_parity() != 0) return 1;
     if (test_duplex_warm_prefix() != 0) return 1;
     if (test_sidecar_paths() != 0) return 1;
