@@ -213,11 +213,13 @@ struct llama_dspine_step_state {
         std::vector<float>           head_scores_buf; // [n_head * n_blocks] for lock-free parallel scoring
         std::vector<int32_t>         order_buf;
         std::vector<std::pair<int32_t, int32_t>> chosen_buf; // (block_idx, n_cells_to_take)
-        int64_t                      prof_calls   = 0;
-        int64_t                      prof_dma_us  = 0;
-        int64_t                      prof_q_us    = 0;
-        int64_t                      prof_sc_us   = 0;
-        int64_t                      prof_tot_us  = 0;
+        int64_t                      prof_calls      = 0;
+        int64_t                      prof_dma_us     = 0;
+        int64_t                      prof_q_us       = 0;
+        int64_t                      prof_sc_us      = 0;
+        int64_t                      prof_tot_us     = 0;
+        size_t                       last_dma_calls  = 0;
+        size_t                       last_dma_bytes  = 0;
     } bm_proxy;
 
     // Host MiniTail-GRU + lm_head reranker scratch buffers (zero per-step heap allocations)
