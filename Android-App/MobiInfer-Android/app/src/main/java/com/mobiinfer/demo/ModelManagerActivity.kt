@@ -553,6 +553,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     if (!isDestroyed && !isFinishing) {
                         renderDeviceCapabilityCard()
                         if (state !is CapabilityCardBinder.ReprobeState.Probing) {
+                            if (selectedTab == ModelManagerTab.OMNI) renderTabContent()
                             refreshImageToolSwitch()
                             if (::modelAdapter.isInitialized) {
                                 modelAdapter.refreshCompatibility()

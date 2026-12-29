@@ -1136,7 +1136,7 @@
     <string name="model_desc_minicpm_o55_hq3">Crown HQ3 für Vollduplex-Anrufe mit Audio und Video, mit IQ3_NL_G16 auf der NPU.</string>
     <string name="model_desc_minicpm_o55_hq4">Crown HQ4 für Vollduplex-Anrufe mit Audio und Video, mit höherer IQ4_NL-Präzision auf der NPU.</string>
     <string name="config_duplex_requires_npu">Duplex-Anrufe erfordern eine Snapdragon Hexagon NPU.</string>
-    <string name="config_duplex_crown_warning">Für Crown werden Hexagon v79 oder neuer und mindestens 12 GB Gesamtspeicher empfohlen. Das 25–29 GB große Modell kann auf diesem Gerät langsam laufen oder beim Start scheitern.</string>
+    <string name="config_duplex_crown_warning">Für Crown werden Hexagon v79 oder neuer und mindestens 12 GB Arbeitsspeicher empfohlen. Das 25–29 GB große Modell kann auf diesem Gerät langsam laufen oder beim Start scheitern.</string>
     <string name="config_duplex_chat_settings_hint">Kontextgröße und Temperatur gelten für den Textchat. Live-Duplex-Anrufe verwenden ein festes Kontextfenster mit 4K Token.</string>
     <string name="omni_voice_preset_default_zh">Chinesisch (Standard)</string>
 </resources>

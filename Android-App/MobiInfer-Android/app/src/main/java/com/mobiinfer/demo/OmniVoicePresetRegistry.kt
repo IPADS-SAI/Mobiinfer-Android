@@ -91,7 +91,7 @@ object OmniVoicePresetRegistry {
         return context.getString(label)
     }
 
-    internal data class PickerOption(val id: String, @StringRes val labelRes: Int? = null)
+    internal data class PickerOption(val id: String, @field:StringRes val labelRes: Int? = null)
 
     internal fun discoverInstalledOptions(
         models: List<ModelInfo>,
