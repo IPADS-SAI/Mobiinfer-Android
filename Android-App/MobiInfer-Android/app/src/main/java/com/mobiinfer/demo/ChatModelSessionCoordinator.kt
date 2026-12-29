@@ -105,6 +105,12 @@ internal class ChatModelSessionCoordinator(
     companion object {
         private const val TAG = "MainActivity"
 
+        internal fun resolveRuntimeReloadPending(
+            consumeReloadPending: Boolean,
+            consume: () -> Boolean,
+            peek: () -> Boolean,
+        ): Boolean = if (consumeReloadPending) consume() else peek()
+
         internal fun resolveToolPromptReloadReason(
             includeToolPromptCheck: Boolean,
             appliedImageTool: Boolean?,
@@ -324,13 +330,18 @@ internal class ChatModelSessionCoordinator(
     fun canReuseLoadedChatModel(
         selected: ModelInfo,
         includeToolPromptCheck: Boolean = true,
+        consumeReloadPending: Boolean = true,
     ): Boolean {
         val appCtx = activity.applicationContext
         if (selected.currentCompatibility().selectedBackend == null) return false
         val reacquired = onEnsureLiveEngineInstance()
         val engineInitialized = isEngineInitialized()
         val engine = if (engineInitialized) engineProvider() else null
-        val budgetReload = LlamaEngine.consumeRuntimeReloadPending(appCtx)
+        val budgetReload = resolveRuntimeReloadPending(
+            consumeReloadPending = consumeReloadPending,
+            consume = { LlamaEngine.consumeRuntimeReloadPending(appCtx) },
+            peek = { ModelPrefsStore.isRuntimeReloadPending(appCtx) },
+        )
         val configStale = if (engine != null) {
             ServerFirstChatBridge.needsRuntimeConfigReload(
                 isModelReady = isModelReady(),
@@ -358,12 +369,14 @@ internal class ChatModelSessionCoordinator(
             appliedAgentFingerprint = lastAgentToolsPromptFingerprint,
             currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
         )
-        CriticalLog.log(
-            "chat",
-            "canReuseLoadedChatModel: isModelReady=${isModelReady()} liveReady=$liveEngineReady reacquired=$reacquired " +
-                "loaded=${LlamaEngine.loadedModelId} selected=${selected.id} budgetReload=$budgetReload " +
-                "configStale=$configStale expectedTool=$lastSystemPromptHadImageTool"
-        )
+        if (consumeReloadPending) {
+            CriticalLog.log(
+                "chat",
+                "canReuseLoadedChatModel: isModelReady=${isModelReady()} liveReady=$liveEngineReady reacquired=$reacquired " +
+                    "loaded=${LlamaEngine.loadedModelId} selected=${selected.id} budgetReload=$budgetReload " +
+                    "configStale=$configStale expectedTool=$lastSystemPromptHadImageTool"
+            )
+        }
         if (promptStaleForTool) {
             CriticalLog.log(
                 "chat",

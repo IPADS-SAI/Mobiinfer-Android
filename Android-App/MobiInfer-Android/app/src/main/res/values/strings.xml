@@ -728,6 +728,15 @@
     <string name="doc_expand_context_action">Expand context to %1$s</string>
     <string name="doc_expand_context_applied_toast">Context expanded to %1$s (applies on next send)</string>
 
+    <!-- Manual context compaction -->
+    <string name="compact_context_action">Compact Context</string>
+    <string name="compact_context_success_toast">Context compacted, freed ~%1$s tokens</string>
+    <string name="compact_context_busy_toast">Wait for the current response to finish before compacting</string>
+    <string name="compact_context_no_model_toast">Load a chat model before compacting context</string>
+    <string name="compact_context_too_short_toast">Not enough conversation history to compact yet</string>
+    <string name="compact_context_already_compact_toast">Context is already compact</string>
+    <string name="compact_context_failed_toast">Failed to compact context</string>
+
     <!-- Conversation Markdown export -->
     <string name="export_chat_markdown">Export Chat (Markdown)</string>
     <string name="export_chat_chooser_title">Export Chat as Markdown</string>

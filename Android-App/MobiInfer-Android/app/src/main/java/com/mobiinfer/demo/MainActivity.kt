@@ -196,6 +196,43 @@ class MainActivity : AppCompatActivity() {
         ChatExportCoordinator(this)
     }
 
+    private val contextCompactionCoordinatorDelegate: Lazy<ContextCompactionCoordinator> = lazy {
+        ContextCompactionCoordinator(
+            activity = this,
+            isBusy = { isBusy() || isVideoProcessingActive() },
+            isChatModelReady = {
+                !isImageMode() &&
+                    ::engine.isInitialized &&
+                    modelSessionCoordinator.canReuseLoadedChatModel(
+                        selected = LlamaEngine.getSelectedModel(applicationContext),
+                        includeToolPromptCheck = false,
+                        consumeReloadPending = false,
+                    )
+            },
+            isEngineReady = { ::engine.isInitialized && engine.isReady },
+            engineProvider = { engine },
+            agentToolsCoordinator = agentToolsCoordinator,
+            currentConversationId = { currentConversationId },
+            currentConversationLoadToken = { conversationLoadToken },
+            currentConversationMessages = { conversationDrawerController.currentConversationMessages() },
+            expectedChatSystemPrompt = ::expectedChatSystemPrompt,
+            chatSystemPrompt = ::chatSystemPrompt,
+            onClearPendingRestore = { pendingRestore = false },
+            onEnableInput = ::enableInput,
+        )
+    }
+    private val contextCompactionCoordinator: ContextCompactionCoordinator by contextCompactionCoordinatorDelegate
+
+    private fun isContextCompacting(): Boolean =
+        contextCompactionCoordinatorDelegate.isInitialized() && contextCompactionCoordinator.isCompacting
+
+    private fun resetManualCompactionState(cancelInFlight: Boolean = false) {
+        if (contextCompactionCoordinatorDelegate.isInitialized()) {
+            if (cancelInFlight) contextCompactionCoordinator.cancel()
+            contextCompactionCoordinator.resetSessionState()
+        }
+    }
+
     private val createReplyDocument = registerForActivityResult(
         ActivityResultContracts.CreateDocument(ReplyFileExport.MIME)
     ) { uri -> replyFileCoordinator.onDocumentChosen(uri) }
@@ -276,6 +313,7 @@ class MainActivity : AppCompatActivity() {
             etInput = etInput,
             isBusyForShare = {
                 isGenerationActive() ||
+                    isContextCompacting() ||
                     isImagePrefillingActive() ||
                     isVideoProcessingActive() ||
                     isDocumentExtracting() ||
@@ -955,6 +993,7 @@ class MainActivity : AppCompatActivity() {
         cancelActiveGeneration()
         cancelActiveImagePrefill()
         cancelImageJob()
+        resetManualCompactionState(cancelInFlight = true)
         conversationLoadJob?.cancel()
         val loadToken = ++conversationLoadToken
         // The selection is global, but leaving an image conversation for a chat
@@ -1091,6 +1130,7 @@ class MainActivity : AppCompatActivity() {
         val replay = conversationDrawerController.historyReplay
         val target = replay.capture() ?: return
         pendingRestore = false
+        resetManualCompactionState()
         if (!::engine.isInitialized) return
         val prev = contextRefreshJob
         enableInput(false)
@@ -1199,6 +1239,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val prev = contextRefreshJob
+        resetManualCompactionState()
         enableInput(false)
         contextRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
             val selfJob = coroutineContext[Job]
@@ -1253,6 +1294,7 @@ class MainActivity : AppCompatActivity() {
                 cancelActiveGeneration()
                 cancelActiveImagePrefill()
                 cancelImageJob()
+                resetManualCompactionState(cancelInFlight = true)
                 conversationLoadJob?.cancel()
                 persistCurrentConversation()
                 conversationDrawerController.forgetHiddenHistory()
@@ -1358,6 +1400,8 @@ class MainActivity : AppCompatActivity() {
         findViewById<ImageButton>(R.id.btn_menu).setOnClickListener {
             refreshConversationList()
             rolePresetSheetController.refreshDrawerBadge()
+            findViewById<View>(R.id.btn_compact_context).alpha =
+                if (contextCompactionCoordinator.canCompactNow()) 1.0f else 0.5f
             drawerLayout.openDrawer(androidx.core.view.GravityCompat.START)
         }
         findViewById<com.google.android.material.button.MaterialButton>(R.id.btn_new_conversation)
@@ -1365,6 +1409,10 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.btn_role_presets).setOnClickListener {
             drawerLayout.closeDrawers()
             rolePresetSheetController.show()
+        }
+        findViewById<View>(R.id.btn_compact_context).setOnClickListener {
+            drawerLayout.closeDrawers()
+            contextCompactionCoordinator.compactActiveConversation()
         }
         findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
             drawerLayout.closeDrawers()
@@ -1475,6 +1523,7 @@ class MainActivity : AppCompatActivity() {
     private fun clearChat() {
         val token = conversationLoadToken
         cancelActiveGeneration()
+        resetManualCompactionState(cancelInFlight = true)
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 engine.clearContext()
@@ -1565,6 +1614,7 @@ class MainActivity : AppCompatActivity() {
                     is LlamaState.Uninitialized,
                     is LlamaState.Initializing -> {
                         isModelReady = false
+                        resetManualCompactionState(cancelInFlight = true)
                         if (modelSessionCoordinatorDelegate.isInitialized()) {
                             modelSessionCoordinator.resetAppliedPromptFingerprints()
                         }
@@ -1589,6 +1639,7 @@ class MainActivity : AppCompatActivity() {
                         isModelReady = true
                         showLoading(false)
                         if (!isGenerationActive() &&
+                            !isContextCompacting() &&
                             contextRefreshJob?.isActive != true &&
                             !isImagePrefillingActive() &&
                             !isInlineModelLoadActive() &&
@@ -1650,10 +1701,12 @@ class MainActivity : AppCompatActivity() {
                     }
                     is LlamaState.UnloadingModel -> {
                         isModelReady = false
+                        resetManualCompactionState(cancelInFlight = true)
                         enableInput(false)
                     }
                     is LlamaState.Error -> {
                         isModelReady = false
+                        resetManualCompactionState(cancelInFlight = true)
                         showLoading(false)
                         enableTextInput()
                     }
@@ -1719,6 +1772,7 @@ class MainActivity : AppCompatActivity() {
     private fun isBusy(): Boolean =
         isImageStackBusy() ||
             isGenerationActive() ||
+            isContextCompacting() ||
             isImagePrefillingActive() ||
             contextRefreshJob?.isActive == true ||
             isLoadingConversation ||
@@ -1746,6 +1800,7 @@ class MainActivity : AppCompatActivity() {
         val text = when {
             ImageLocalApiController.isBusy -> getString(R.string.image_api_busy_interactive_conflict)
             isImageStackBusy() -> getString(R.string.image_generating)
+            isContextCompacting() -> getString(R.string.compact_context_busy_toast)
             isInlineModelLoadActive() -> getString(R.string.model_loading_in_progress)
             isImagePrefillingActive() -> getString(R.string.status_prefilling_image)
             isVideoProcessingActive() -> getString(R.string.toast_wait_video)
@@ -2202,6 +2257,7 @@ class MainActivity : AppCompatActivity() {
                 )
             ) {
                 MainActivityLifecycleGuard.PostModelSwitchAction.CLEAR_CHAT_FOR_NEW_MODEL -> {
+                    resetManualCompactionState(cancelInFlight = true)
                     clearChatUI(retainHistory = true)
                     updateUIForModelType()
                     pendingRestore = currentConversationId != null
@@ -2250,6 +2306,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleForegroundThermalUnload() {
         requestGenerationStop()
         cancelActiveImagePrefill()
+        resetManualCompactionState(cancelInFlight = true)
         isModelReady = false
         showLoading(false)
         if (modelSessionCoordinatorDelegate.isInitialized()) {
@@ -2294,6 +2351,7 @@ class MainActivity : AppCompatActivity() {
             pendingRestore = true
         }
         if (!engineReady || defensiveUnloadHappened) {
+            resetManualCompactionState(cancelInFlight = true)
             isModelReady = false
             showLoading(false)
             if (modelSessionCoordinatorDelegate.isInitialized()) {
@@ -2352,6 +2410,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         requestGenerationStop()
+        resetManualCompactionState(cancelInFlight = true)
         if (modelSessionCoordinatorDelegate.isInitialized()) {
             modelSessionCoordinator.onDestroy()
         }

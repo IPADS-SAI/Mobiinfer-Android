@@ -879,6 +879,36 @@
             </LinearLayout>
 
             <LinearLayout
+                android:id="@+id/btn_compact_context"
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:layout_marginHorizontal="8dp"
+                android:background="@drawable/bg_drawer_footer_row"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="12dp">
+
+                <ImageView
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_compress"
+                    app:tint="@color/settings_text_secondary" />
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="@string/compact_context_action"
+                    android:textColor="@color/settings_text_primary"
+                    android:textSize="13.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/btn_export_conversation"
                 android:layout_width="match_parent"
                 android:layout_height="46dp"

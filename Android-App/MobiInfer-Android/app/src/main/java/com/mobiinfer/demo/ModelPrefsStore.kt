@@ -708,6 +708,13 @@ object ModelPrefsStore {
         }
     }
 
+    /** Non-consuming peek for whether a load-time setting changed since the last load. */
+    fun isRuntimeReloadPending(context: Context): Boolean =
+        isRuntimeReloadPending(prefs(context))
+
+    internal fun isRuntimeReloadPending(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_RUNTIME_RELOAD, false)
+
     /** Returns true once after a load-time setting changed. */
     fun consumeRuntimeReloadPending(context: Context): Boolean =
         consumeRuntimeReloadPending(prefs(context))

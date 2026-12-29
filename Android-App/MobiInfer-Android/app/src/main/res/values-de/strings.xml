@@ -670,6 +670,13 @@
 <string name="storage_preflight_ok">OK</string>
 <string name="doc_expand_context_action">Kontext auf %1$s erweitern</string>
 <string name="doc_expand_context_applied_toast">Kontext auf %1$s erweitert (wird beim nächsten Senden wirksam)</string>
+<string name="compact_context_action">Kontext komprimieren</string>
+<string name="compact_context_success_toast">Kontext komprimiert, ~%1$s Tokens freigegeben</string>
+<string name="compact_context_busy_toast">Warte, bis die aktuelle Antwort abgeschlossen ist</string>
+<string name="compact_context_no_model_toast">Lade zuerst ein Chat-Modell, um den Kontext zu komprimieren</string>
+<string name="compact_context_too_short_toast">Noch zu wenige Gesprächsrunden zum Komprimieren</string>
+<string name="compact_context_already_compact_toast">Der Kontext ist bereits kompakt</string>
+<string name="compact_context_failed_toast">Kontext konnte nicht komprimiert werden</string>
 <string name="export_chat_markdown">Chat exportieren (Markdown)</string>
 <string name="export_chat_chooser_title">Chat als Markdown exportieren</string>
 <string name="export_chat_empty_toast">Der aktuelle Chat ist leer</string>
