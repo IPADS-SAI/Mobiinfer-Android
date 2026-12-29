@@ -1,7 +1,18 @@
 package com.mobiinfer.demo
 
+import java.io.IOException
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -9,6 +20,69 @@ class StoragePreflightTest {
 
     private val mib = 1024L * 1024L
     private val gib = 1024L * 1024L * 1024L
+
+    @Test
+    fun simultaneousHqDownloadsCannotBothReserveTheSameFreeBytes() {
+        val reservations = StoragePreflight.Reservations()
+        val start = CyclicBarrier(2)
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val jobs = listOf(25L, 29L).map { size ->
+                workers.submit<StoragePreflight.Reservation?> {
+                    start.await(3, TimeUnit.SECONDS)
+                    reservations.reserve("same volume", size * gib) { 40L * gib }
+                }
+            }
+            val admitted = jobs.mapNotNull { it.get(3, TimeUnit.SECONDS) }
+            assertEquals(1, admitted.size)
+            admitted.single().close()
+            reservations.reserve("same volume", 29L * gib) { 40L * gib }.use { assertNotNull(it) }
+        } finally {
+            workers.shutdownNow()
+        }
+    }
+
+    @Test
+    fun queuedReservationsAndWrittenPrefixesShareTheVolumeBudget() {
+        val reservations = StoragePreflight.Reservations()
+        val free = 60L * gib
+        val active = requireNotNull(reservations.reserve("volume", 25L * gib) { free })
+        val queued = requireNotNull(reservations.reserve("volume", 29L * gib) { free })
+        active.onDiskDelta(10L * gib)
+        assertEquals(6L * gib, reservations.availableFor("volume", { free - 10L * gib }))
+        assertNull(reservations.reserve("volume", 7L * gib) { free - 10L * gib })
+        reservations.reserve("other volume", 29L * gib) { free }.use { assertNotNull(it) }
+
+        active.onDiskDelta(-10L * gib)
+        assertEquals(6L * gib, reservations.availableFor("volume", { free }))
+        queued.close()
+        assertEquals(35L * gib, reservations.availableFor("volume", { free }))
+        active.close()
+        active.close()
+        assertEquals(free, reservations.availableFor("volume", { free }))
+    }
+
+    @Test
+    fun reservationsReleaseOnFailureAndCancellation() = runBlocking {
+        val reservations = StoragePreflight.Reservations()
+        val free = 40L * gib
+        assertThrows(IOException::class.java) {
+            requireNotNull(reservations.reserve("volume", 25L * gib) { free }).use {
+                throw IOException("Download failed")
+            }
+        }
+        val held = CompletableDeferred<Unit>()
+        val download = launch {
+            requireNotNull(reservations.reserve("volume", 25L * gib) { free }).use {
+                held.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        held.await()
+        assertNull(reservations.reserve("volume", 29L * gib) { free })
+        download.cancelAndJoin()
+        assertEquals(free, reservations.availableFor("volume", { free }))
+    }
 
     @Test
     fun freshDownloadAllowsWhenAvailableMeetsRequiredPlusMarginAndBlocksWhenShort() {

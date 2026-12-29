@@ -159,6 +159,7 @@ object DownloadCleanupHelper {
         var current = throwable
         var depth = 0
         while (current != null && depth < 12) {
+            if ((current as? AppErrorException)?.error == AppError.DownloadOutOfSpace) return true
             val msg = current.message?.lowercase(Locale.ROOT).orEmpty()
             if (msg.contains("enospc") ||
                 msg.contains("no space left") ||

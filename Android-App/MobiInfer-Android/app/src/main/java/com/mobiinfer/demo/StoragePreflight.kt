@@ -2,6 +2,10 @@ package com.mobiinfer.demo
 
 import android.content.Context
 import android.os.StatFs
+import android.system.ErrnoException
+import android.system.Os
+import java.io.Closeable
+import java.io.IOException
 import java.io.File
 import java.util.Locale
 
@@ -28,6 +32,90 @@ object StoragePreflight {
         val availableBytes: Long,
         val deficitBytes: Long
     )
+
+    private val modelReservations = Reservations()
+
+    internal class Reservation internal constructor(
+        private val owner: Reservations,
+        internal val volume: String,
+        internal var remaining: Long,
+    ) : Closeable {
+        /** Positive for bytes written, negative for discarded prefixes. */
+        fun onDiskDelta(bytes: Long) = owner.onDiskDelta(this, bytes)
+
+        override fun close() = owner.release(this)
+    }
+
+    internal class Reservations {
+        private val active = mutableSetOf<Reservation>()
+
+        @Synchronized
+        fun reserve(volume: String, required: Long, available: () -> Long): Reservation? {
+            if (!decideDownloadSpace(required, availableFor(volume, available)).hasEnoughSpace) return null
+            return Reservation(this, volume, required).also { active.add(it) }
+        }
+
+        @Synchronized
+        fun availableFor(volume: String, available: () -> Long, own: Reservation? = null): Long {
+            var unreserved = available()
+            if (unreserved < 0L) return unreserved
+            for (entry in active) {
+                if (entry.volume == volume && entry !== own) {
+                    unreserved = (unreserved - entry.remaining.coerceAtLeast(0L)).coerceAtLeast(0L)
+                }
+            }
+            return unreserved
+        }
+
+        @Synchronized
+        fun ensureRemaining(entry: Reservation, required: Long, available: () -> Long): Boolean {
+            check(entry in active)
+            val remaining = maxOf(entry.remaining, required)
+            if (!decideDownloadSpace(remaining, availableFor(entry.volume, available, entry)).hasEnoughSpace) return false
+            entry.remaining = remaining
+            return true
+        }
+
+        @Synchronized
+        fun onDiskDelta(entry: Reservation, bytes: Long) {
+            if (entry in active) entry.remaining -= bytes
+        }
+
+        @Synchronized
+        fun release(entry: Reservation) {
+            active.remove(entry)
+        }
+    }
+
+    private fun volumeKey(dir: File): String {
+        val canonical = try {
+            dir.canonicalFile
+        } catch (_: IOException) {
+            dir.absoluteFile
+        }
+        val existing = generateSequence(canonical, File::getParentFile).firstOrNull(File::exists) ?: canonical
+        return try {
+            "device:${Os.stat(existing.path).st_dev}"
+        } catch (_: ErrnoException) {
+            "models:${canonical.path}"
+        }
+    }
+
+    internal fun reserveModelDownload(context: Context, model: ModelInfo): Reservation {
+        val root = File(ModelStorage.modelDir(context))
+        val required = remainingForModel(context, model, assumeCopy = false)
+        return modelReservations.reserve(volumeKey(root), required) { readAvailableBytes(root) }
+            ?: throw AppErrorException(AppError.DownloadOutOfSpace)
+    }
+
+    internal fun ensureModelCopySpace(dir: File, reservation: Reservation, required: Long) {
+        if (!modelReservations.ensureRemaining(reservation, required) { readAvailableBytes(dir) }) {
+            throw AppErrorException(AppError.DownloadOutOfSpace)
+        }
+    }
+
+    private fun availableForModelDownload(dir: File): Long =
+        modelReservations.availableFor(volumeKey(dir), { readAvailableBytes(dir) })
 
     /**
      * Computes remaining bytes still to download after accounting for files and
@@ -121,6 +209,15 @@ object StoragePreflight {
         safetyMarginBytes: Long = DEFAULT_SAFETY_MARGIN_BYTES,
         assumeCopy: Boolean = false,
     ): SpaceDecision {
+        val remaining = remainingForModel(context, model, assumeCopy)
+        return decideDownloadSpace(
+            requiredBytes = remaining,
+            availableBytes = availableForModelDownload(File(ModelStorage.modelDir(context))),
+            safetyMarginBytes = safetyMarginBytes,
+        )
+    }
+
+    private fun remainingForModel(context: Context, model: ModelInfo, assumeCopy: Boolean): Long {
         val installed = ModelStorage.modelsExist(context, model)
         val fullDownload = ModelStorage.downloadBytes(context, model)
         val update = if (installed && model.bundleManifestFile != null) {
@@ -130,7 +227,7 @@ object StoragePreflight {
         val totalToFetch = update?.estimatedDownloadBytes ?: (fullDownload - reusable).coerceAtLeast(0L)
         val legacyPartial = if (installed) 0L else ModelStorage.ownDownloadedBytes(context, model) +
             partialUninstalledExtraBytes(context, model)
-        val remaining = remainingModelDownloadBytes(
+        return remainingModelDownloadBytes(
             totalToFetch = totalToFetch,
             stagedBytes = ModelDownloader.stagedBytes(context, model) { file ->
                 if (update?.estimatedDownloadBytes == null) {
@@ -144,12 +241,6 @@ object StoragePreflight {
             legacyPartialBytes = legacyPartial,
             hasInstalledModel = installed,
             pendingCopyBytes = ModelDownloader.pendingCopyBytes(context, model, assumeCopy),
-        )
-        val available = readAvailableBytes(File(ModelStorage.modelDir(context)))
-        return decideDownloadSpace(
-            requiredBytes = remaining,
-            availableBytes = available,
-            safetyMarginBytes = safetyMarginBytes
         )
     }
 
@@ -189,7 +280,9 @@ object StoragePreflight {
         if (model.extraFiles.isEmpty()) return 0L
         var sum = 0L
         for (name in model.extraFiles) {
-            if (ModelStorage.hasExtraFile(context, name)) continue
+            if (ModelStorage.hasExtraFile(context, name) ||
+                ModelPrefsStore.getSharedExtraTmpOwner(context, name) != model.id
+            ) continue
             val base = ModelStorage.extraFilePath(context, name)
             val part = File(base.path + ".part")
             val tmp = File(base.path + ".tmp")

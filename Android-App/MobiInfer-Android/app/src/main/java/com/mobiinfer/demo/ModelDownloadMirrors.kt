@@ -28,6 +28,8 @@ object ModelDownloadMirrors {
 
     private const val HF_BASE_PREFIX = "https://huggingface.co"
     private const val MS_BASE_PREFIX = "https://www.modelscope.cn/models"
+    private val manifestSeparator = Regex("""\s+""")
+    private val sha256Hex = Regex("[0-9a-fA-F]{64}")
 
     /**
      * Returns `true` when overseas/global mirror ordering (`HuggingFace` before
@@ -98,6 +100,25 @@ object ModelDownloadMirrors {
         relativePath = relativePath,
         preferGlobal = preferGlobal,
     )
+
+    internal fun parseChecksumManifest(lines: Sequence<String>): List<Pair<String, String>> {
+        val entries = linkedMapOf<String, String>()
+        for (raw in lines) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            val fields = line.split(manifestSeparator, limit = 2)
+            require(fields.size == 2 && sha256Hex.matches(fields[0])) { "Invalid checksum manifest entry" }
+            val rawPath = fields[1].removePrefix("*")
+            val path = MoePackageVerify.normalizeManifestPath(rawPath)
+            require(path != null && path == path.trim() && encodeRelativePath(path) != null) { "Invalid checksum manifest path: $rawPath" }
+            val digest = fields[0].lowercase(Locale.ROOT)
+            val previous = entries[path]
+            require(previous == null || previous == digest) { "Conflicting SHA-256 entries for $path" }
+            entries[path] = digest
+        }
+        require(entries.isNotEmpty()) { "Checksum manifest has no entries" }
+        return entries.map { (path, sha) -> sha to path }
+    }
 
     /**
      * Tries each ordered manifest mirror source sequentially until one yields
