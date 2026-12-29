@@ -589,6 +589,7 @@
 <string name="update_up_to_date">Du bist auf dem neuesten Stand</string>
 <string name="update_check_failed">Update-Prüfung fehlgeschlagen. Prüfe deine Verbindung.</string>
 <string name="update_available_title">Version %1$s ist verfügbar</string>
+<string name="update_installed_notes_title">Neues in %1$s</string>
 <string name="update_action">Aktualisieren</string>
 <string name="update_later">Später</string>
 <string name="update_size">Download-Größe: %.1f MB</string>

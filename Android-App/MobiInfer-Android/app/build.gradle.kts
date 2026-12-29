@@ -145,7 +145,7 @@ android {
             "string",
             "update_manifest_url",
             providers.gradleProperty("updateManifestUrl")
-                .getOrElse("https://mobiinfer.yiguzhaojin.cn/update.json"),
+                .getOrElse("https://api.gitcode.com/api/v5/repos/YYDH2121/MobiInfer-Android/contents/update.json?ref=ota"),
         )
         buildConfigField("String", "GIT_COMMIT", "\"$buildGitCommit\"")
         buildConfigField(

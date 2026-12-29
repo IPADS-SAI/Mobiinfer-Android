@@ -46,6 +46,7 @@ sealed interface UpdateCheck {
     data object UpToDate : UpdateCheck
     data object Failed : UpdateCheck
     data class Available(val info: UpdateInfo) : UpdateCheck
+    data class Installed(val info: UpdateInfo) : UpdateCheck
 }
 
 /**
@@ -103,7 +104,11 @@ object UpdateChecker {
     /**
      * @param force skip the daily throttle (manual "check for updates").
      */
-    suspend fun check(context: Context, force: Boolean = false): UpdateCheck =
+    suspend fun check(
+        context: Context,
+        force: Boolean = false,
+        includeInstalledNotes: Boolean = false,
+    ): UpdateCheck =
         withContext(Dispatchers.IO) {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val now = System.currentTimeMillis()
@@ -124,6 +129,7 @@ object UpdateChecker {
                 candidateUrls = candidates,
                 fetcher = { url, etag -> fetchManifest(url, etag) },
                 parser = { body -> parse(context, body) },
+                includeInstalledNotes = includeInstalledNotes,
             )
         }
 
@@ -137,6 +143,7 @@ object UpdateChecker {
         parser: (body: String) -> UpdateInfo?,
         logger: (String) -> Unit = { Log.w(TAG, it) },
         raceDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        includeInstalledNotes: Boolean = false,
     ): UpdateCheck {
         currentCoroutineContext().ensureActive()
         if (!force && nowMs - prefs.getLong(KEY_LAST_CHECK, 0L) < CHECK_INTERVAL_MS) {
@@ -199,10 +206,11 @@ object UpdateChecker {
                         remove(etagKey)
                     }
                 }.apply()
-                if (winner.info.versionCode <= installedVersionCode) {
-                    UpdateCheck.UpToDate
-                } else {
-                    UpdateCheck.Available(winner.info)
+                when {
+                    winner.info.versionCode > installedVersionCode -> UpdateCheck.Available(winner.info)
+                    includeInstalledNotes && winner.info.versionCode == installedVersionCode &&
+                        winner.info.notes.isNotBlank() -> UpdateCheck.Installed(winner.info)
+                    else -> UpdateCheck.UpToDate
                 }
             }
             is AttemptOutcome.Failed,
@@ -454,7 +462,16 @@ object UpdateChecker {
      * Anything that is not the expected JSON shape is treated as "no manifest".
      */
     private fun parse(context: Context, body: String): UpdateInfo? = runCatching {
-        val root = JSONObject(body)
+        val response = JSONObject(body)
+        // GitCode's public contents API wraps the JSON file in base64.
+        val root = if (response.optString("encoding") == "base64" &&
+            response.optString("path") == "update.json"
+        ) {
+            val bytes = android.util.Base64.decode(response.getString("content"), android.util.Base64.DEFAULT)
+            JSONObject(bytes.toString(Charsets.UTF_8))
+        } else {
+            response
+        }
         // Debug builds ship from their own channel; the signature check would
         // reject a release APK anyway, so pick the block instead of downloading
         // 30 MB that can never install.
