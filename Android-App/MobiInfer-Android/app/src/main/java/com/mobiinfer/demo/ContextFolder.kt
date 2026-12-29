@@ -208,8 +208,29 @@ object ContextFolder {
             (contextSize.toDouble() * FORCE_SAFE_BUDGET_RATIO).toInt().coerceAtLeast(1),
         )
 
-    private fun preTrimCurrentToolMessageIfNeeded(
-        currentUserMessage: LocalServerChatClient.ChatMessage.User,
+    private fun isCurrentToolFollowUpBatch(messages: List<LocalServerChatClient.ChatMessage>): Boolean {
+        if (messages.isEmpty()) return false
+        val singleUser = messages.singleOrNull() as? LocalServerChatClient.ChatMessage.User
+        if (singleUser != null) return isCurrentToolResponsePrompt(singleUser)
+        return messages.all { it is LocalServerChatClient.ChatMessage.Tool }
+    }
+
+    private fun countTrimmedCurrentToolMessages(
+        original: List<LocalServerChatClient.ChatMessage>,
+        trimmed: List<LocalServerChatClient.ChatMessage>,
+    ): Int {
+        if (original === trimmed) return 0
+        var count = 0
+        for (i in original.indices) {
+            if (i < trimmed.size && original[i] != trimmed[i]) {
+                count++
+            }
+        }
+        return count.coerceAtLeast(1)
+    }
+
+    private fun preTrimCurrentToolMessagesIfNeeded(
+        currentMessages: List<LocalServerChatClient.ChatMessage>,
         stage1EstTokens: Int,
         contextSize: Int,
         triggerTokens: Int,
@@ -217,18 +238,18 @@ object ContextFolder {
         forceSafeBudgetTokens: Int,
         tokenScaleFactor: Float,
         forceCompact: Boolean,
-    ): LocalServerChatClient.ChatMessage.User {
-        if (contextSize <= 0 || !isCurrentToolResponsePrompt(currentUserMessage)) {
-            return currentUserMessage
+    ): List<LocalServerChatClient.ChatMessage> {
+        if (contextSize <= 0 || !isCurrentToolFollowUpBatch(currentMessages)) {
+            return currentMessages
         }
         val preTrimTrigger = if (triggerTokens > 0) minOf(triggerTokens, hardSafeBudgetTokens) else hardSafeBudgetTokens
         if (!forceCompact && (preTrimTrigger <= 0 || stage1EstTokens <= preTrimTrigger)) {
-            return currentUserMessage
+            return currentMessages
         }
-        val currentToolScaled = scaleTokens(estimateMessageTokens(currentUserMessage), tokenScaleFactor)
+        val currentToolScaled = scaleTokens(estimateMessagesTokens(currentMessages), tokenScaleFactor)
         val oversizedThreshold = (contextSize.toDouble() * CURRENT_TOOL_OVERSIZED_RATIO).toInt()
         if (!forceCompact && currentToolScaled <= oversizedThreshold) {
-            return currentUserMessage
+            return currentMessages
         }
         val otherTokens = (stage1EstTokens - currentToolScaled).coerceAtLeast(0)
         val minToolShare = (contextSize.toDouble() * CURRENT_TOOL_MIN_SHARE_RATIO)
@@ -259,7 +280,7 @@ object ContextFolder {
                     .coerceAtLeast(minToolShare)
             }
         }
-        return trimCurrentToolMessageToBudget(currentUserMessage, budgetScaled, tokenScaleFactor)
+        return trimCurrentToolMessagesToBudget(currentMessages, budgetScaled, tokenScaleFactor)
     }
 
     private fun estimateToolOverheadTokens(toolSchemasJson: String?): Int =
@@ -273,17 +294,17 @@ object ContextFolder {
         cleanSystem: String?,
         checkpoint: CompactionCheckpoint,
         tailMessages: List<LocalServerChatClient.ChatMessage>,
-        currentUserMessage: LocalServerChatClient.ChatMessage.User,
+        currentMessages: List<LocalServerChatClient.ChatMessage>,
     ): List<LocalServerChatClient.ChatMessage> {
         val out = ArrayList<LocalServerChatClient.ChatMessage>(
-            3 + checkpoint.preservedMultimodalMessages.size + tailMessages.size + 1,
+            3 + checkpoint.preservedMultimodalMessages.size + tailMessages.size + currentMessages.size,
         )
         if (cleanSystem != null) out.add(LocalServerChatClient.ChatMessage.System(cleanSystem))
         out.add(checkpoint.summaryMessage)
         out.add(checkpoint.ackMessage)
         out.addAll(checkpoint.preservedMultimodalMessages)
         out.addAll(tailMessages)
-        out.add(currentUserMessage)
+        out.addAll(currentMessages)
         return out
     }
 
@@ -297,6 +318,28 @@ object ContextFolder {
         systemPrompt: String?,
         history: List<LocalServerChatClient.ChatMessage>,
         currentUserMessage: LocalServerChatClient.ChatMessage.User,
+        contextSize: Int,
+        policy: ContextCompressionPolicy = ContextCompressionPolicy.DEFAULT,
+        toolSchemasJson: String? = null,
+        existingCheckpoint: CompactionCheckpoint? = null,
+        tokenScaleFactor: Float = 1.0f,
+        forceCompact: Boolean = false,
+    ): LandmarkPlan = planLandmarkCompaction(
+        systemPrompt = systemPrompt,
+        history = history,
+        currentMessages = listOf(currentUserMessage),
+        contextSize = contextSize,
+        policy = policy,
+        toolSchemasJson = toolSchemasJson,
+        existingCheckpoint = existingCheckpoint,
+        tokenScaleFactor = tokenScaleFactor,
+        forceCompact = forceCompact,
+    )
+
+    fun planLandmarkCompaction(
+        systemPrompt: String?,
+        history: List<LocalServerChatClient.ChatMessage>,
+        currentMessages: List<LocalServerChatClient.ChatMessage>,
         contextSize: Int,
         policy: ContextCompressionPolicy = ContextCompressionPolicy.DEFAULT,
         toolSchemasJson: String? = null,
@@ -319,9 +362,9 @@ object ContextFolder {
         }
         val stage1 = foldOlderToolObservations(activeHistory, policy)
         val stage1Messages = if (validCheckpoint != null) {
-            assembleWithCheckpoint(cleanSystem, validCheckpoint, stage1.messages, currentUserMessage)
+            assembleWithCheckpoint(cleanSystem, validCheckpoint, stage1.messages, currentMessages)
         } else {
-            assembleMessages(cleanSystem, stage1.messages, currentUserMessage)
+            assembleMessages(cleanSystem, stage1.messages, currentMessages)
         }
         val stage1EstTokens = scaleTokens(estimateMessagesTokens(stage1Messages) + toolOverheadTokens, tokenScaleFactor)
 
@@ -330,11 +373,11 @@ object ContextFolder {
         val forceSafeBudgetTokens = computeForceSafeBudgetTokens(contextSize, hardSafeBudgetTokens)
         val effectiveSafeBudgetTokens = if (forceCompact) forceSafeBudgetTokens else hardSafeBudgetTokens
 
-        // Mirror fold()'s smart ordering: when an oversized current <tool_response>
+        // Mirror fold()'s smart ordering: when an oversized current tool response
         // alone drives the overflow on a short conversation, budget-trimming it first
         // avoids running LocalLlmContextSummarizer and evicting slot 0's KV cache.
-        val effectiveCurrentUser = preTrimCurrentToolMessageIfNeeded(
-            currentUserMessage = currentUserMessage,
+        val effectiveCurrentMessages = preTrimCurrentToolMessagesIfNeeded(
+            currentMessages = currentMessages,
             stage1EstTokens = stage1EstTokens,
             contextSize = contextSize,
             triggerTokens = triggerTokens,
@@ -343,14 +386,14 @@ object ContextFolder {
             tokenScaleFactor = tokenScaleFactor,
             forceCompact = forceCompact,
         )
-        val effectiveStage1Messages = if (effectiveCurrentUser === currentUserMessage) {
+        val effectiveStage1Messages = if (effectiveCurrentMessages === currentMessages) {
             stage1Messages
         } else if (validCheckpoint != null) {
-            assembleWithCheckpoint(cleanSystem, validCheckpoint, stage1.messages, effectiveCurrentUser)
+            assembleWithCheckpoint(cleanSystem, validCheckpoint, stage1.messages, effectiveCurrentMessages)
         } else {
-            assembleMessages(cleanSystem, stage1.messages, effectiveCurrentUser)
+            assembleMessages(cleanSystem, stage1.messages, effectiveCurrentMessages)
         }
-        val effectiveStage1EstTokens = if (effectiveCurrentUser === currentUserMessage) {
+        val effectiveStage1EstTokens = if (effectiveCurrentMessages === currentMessages) {
             stage1EstTokens
         } else {
             scaleTokens(estimateMessagesTokens(effectiveStage1Messages) + toolOverheadTokens, tokenScaleFactor)
@@ -378,11 +421,22 @@ object ContextFolder {
             stage1
         }
         val turns = groupIntoTurns(aggressiveStage1.messages)
-        val startRecent = if (forceCompact) 0 else policy.recentTurns.coerceAtMost(turns.size)
+        // When appending native role="tool" follow-ups to an in-progress turn, always keep at
+        // least the active trailing turn (`[User, Assistant(tool_calls), ...]`) intact so the
+        // current `Tool` messages remain paired with their originating `Assistant(tool_calls)`.
+        val minKeepRecent = if (
+            currentMessages.firstOrNull() is LocalServerChatClient.ChatMessage.Tool &&
+            turns.isNotEmpty()
+        ) {
+            1
+        } else {
+            0
+        }
+        val startRecent = if (forceCompact) minKeepRecent else policy.recentTurns.coerceIn(minKeepRecent, turns.size)
         var chosenTurns: List<ConversationTurn> = emptyList()
         var chosenCharCap = minOf(MIN_SUMMARY_CHAR_FLOOR, policy.maxSummaryChars)
 
-        for (keepRecent in startRecent downTo 0) {
+        for (keepRecent in startRecent downTo minKeepRecent) {
             val olderCount = (turns.size - keepRecent).coerceAtLeast(0)
             if (olderCount <= 0) continue
             val olderTurns = turns.subList(0, olderCount)
@@ -404,12 +458,12 @@ object ContextFolder {
             if (foldable.isEmpty()) continue
 
             val fixedMsgs = ArrayList<LocalServerChatClient.ChatMessage>(
-                1 + preservedMm.size + recentTurns.sumOf { it.messages.size } + 1,
+                1 + preservedMm.size + recentTurns.sumOf { it.messages.size } + effectiveCurrentMessages.size,
             ).apply {
                 if (cleanSystem != null) add(LocalServerChatClient.ChatMessage.System(cleanSystem))
                 addAll(preservedMm)
                 for (t in recentTurns) addAll(t.messages)
-                add(effectiveCurrentUser)
+                addAll(effectiveCurrentMessages)
             }
             val fixedEst = scaleTokens(estimateMessagesTokens(fixedMsgs) + toolOverheadTokens, tokenScaleFactor)
             val remainingSummaryTokens = (targetBudgetTokens - fixedEst - ackTokens - MESSAGE_FRAMING_EST_TOKENS)
@@ -457,10 +511,34 @@ object ContextFolder {
         existingCheckpoint: CompactionCheckpoint? = null,
         tokenScaleFactor: Float = 1.0f,
         forceCompact: Boolean = false,
+    ): FoldResult = fold(
+        systemPrompt = systemPrompt,
+        history = history,
+        currentMessages = listOf(currentUserMessage),
+        contextSize = contextSize,
+        policy = policy,
+        summarizer = summarizer,
+        toolSchemasJson = toolSchemasJson,
+        existingCheckpoint = existingCheckpoint,
+        tokenScaleFactor = tokenScaleFactor,
+        forceCompact = forceCompact,
+    )
+
+    fun fold(
+        systemPrompt: String?,
+        history: List<LocalServerChatClient.ChatMessage>,
+        currentMessages: List<LocalServerChatClient.ChatMessage>,
+        contextSize: Int,
+        policy: ContextCompressionPolicy = ContextCompressionPolicy.DEFAULT,
+        summarizer: TurnSummarizer? = null,
+        toolSchemasJson: String? = null,
+        existingCheckpoint: CompactionCheckpoint? = null,
+        tokenScaleFactor: Float = 1.0f,
+        forceCompact: Boolean = false,
     ): FoldResult {
         val cleanSystem = systemPrompt?.takeIf { it.isNotBlank() }
         val toolOverheadTokens = estimateToolOverheadTokens(toolSchemasJson)
-        val rawMessages = assembleMessages(cleanSystem, history, currentUserMessage)
+        val rawMessages = assembleMessages(cleanSystem, history, currentMessages)
         val rawUnscaledTokens = estimateMessagesTokens(rawMessages) + toolOverheadTokens
         val originalEstTokens = scaleTokens(rawUnscaledTokens, tokenScaleFactor)
         val triggerTokens = policy.foldTriggerTokens(contextSize)
@@ -496,14 +574,14 @@ object ContextFolder {
         val effectiveSafeBudgetTokens = if (forceCompact) forceSafeBudgetTokens else hardSafeBudgetTokens
 
         if (history.isEmpty()) {
-            if (contextSize > 0 && isCurrentToolResponsePrompt(currentUserMessage)) {
+            if (contextSize > 0 && isCurrentToolFollowUpBatch(currentMessages)) {
                 val emptyHistoryTrigger = if (triggerTokens > 0) {
                     minOf(triggerTokens, hardSafeBudgetTokens)
                 } else {
                     hardSafeBudgetTokens
                 }
                 if (forceCompact || (emptyHistoryTrigger > 0 && originalEstTokens > emptyHistoryTrigger)) {
-                    val currentToolScaled = scaleTokens(estimateMessageTokens(currentUserMessage), tokenScaleFactor)
+                    val currentToolScaled = scaleTokens(estimateMessagesTokens(currentMessages), tokenScaleFactor)
                     val otherTokens = (originalEstTokens - currentToolScaled).coerceAtLeast(0)
                     val targetTotal = if (forceCompact) forceSafeBudgetTokens else emptyHistoryTrigger
                     var toolBudgetScaled = (targetTotal - otherTokens).coerceAtLeast(MIN_CURRENT_TOOL_BUDGET_TOKENS)
@@ -515,20 +593,20 @@ object ContextFolder {
                             (currentToolScaled * 0.70).toInt().coerceAtLeast(MIN_CURRENT_TOOL_BUDGET_TOKENS),
                         )
                     }
-                    val trimmedUser = trimCurrentToolMessageToBudget(
-                        message = currentUserMessage,
+                    val trimmedCurrent = trimCurrentToolMessagesToBudget(
+                        messages = currentMessages,
                         maxScaledTokens = toolBudgetScaled,
                         tokenScaleFactor = tokenScaleFactor,
                     )
-                    if (trimmedUser !== currentUserMessage) {
-                        val trimmedMessages = assembleMessages(cleanSystem, emptyList(), trimmedUser)
+                    if (trimmedCurrent !== currentMessages) {
+                        val trimmedMessages = assembleMessages(cleanSystem, emptyList(), trimmedCurrent)
                         val trimmedUnscaled = estimateMessagesTokens(trimmedMessages) + toolOverheadTokens
                         val trimmedEst = scaleTokens(trimmedUnscaled, tokenScaleFactor)
                         return FoldResult(
                             messages = trimmedMessages,
                             stats = FoldStats(
                                 didFold = true,
-                                foldedToolMessages = 1,
+                                foldedToolMessages = countTrimmedCurrentToolMessages(currentMessages, trimmedCurrent),
                                 originalEstTokens = originalEstTokens,
                                 foldedEstTokens = trimmedEst,
                                 contextSize = contextSize,
@@ -566,9 +644,9 @@ object ContextFolder {
         // outside the most recent `policy.recentToolTurns` tool observations.
         val stage1 = foldOlderToolObservations(activeHistory, policy)
         val stage1Messages = if (validCheckpoint != null) {
-            assembleWithCheckpoint(cleanSystem, validCheckpoint, stage1.messages, currentUserMessage)
+            assembleWithCheckpoint(cleanSystem, validCheckpoint, stage1.messages, currentMessages)
         } else {
-            assembleMessages(cleanSystem, stage1.messages, currentUserMessage)
+            assembleMessages(cleanSystem, stage1.messages, currentMessages)
         }
         val stage1UnscaledTokens = estimateMessagesTokens(stage1Messages) + toolOverheadTokens
         val stage1EstTokens = scaleTokens(stage1UnscaledTokens, tokenScaleFactor)
@@ -599,11 +677,11 @@ object ContextFolder {
             )
         }
 
-        // Smart ordering: when an oversized current <tool_response> accounts for >50% of n_ctx
-        // (or on emergency forceCompact), budget-trim it before Stage-2 so short conversations
+        // Smart ordering: when oversized current tool observation(s) account for >50% of n_ctx
+        // (or on emergency forceCompact), budget-trim them before Stage-2 so short conversations
         // keep earlier turns + KV prefix cache intact when trimming the tool payload already fits.
-        val effectiveCurrentUser = preTrimCurrentToolMessageIfNeeded(
-            currentUserMessage = currentUserMessage,
+        val effectiveCurrentMessages = preTrimCurrentToolMessagesIfNeeded(
+            currentMessages = currentMessages,
             stage1EstTokens = stage1EstTokens,
             contextSize = contextSize,
             triggerTokens = triggerTokens,
@@ -612,12 +690,13 @@ object ContextFolder {
             tokenScaleFactor = tokenScaleFactor,
             forceCompact = forceCompact,
         )
-        val currentToolPreTrimmed = effectiveCurrentUser !== currentUserMessage
+        val currentToolPreTrimmedCount = countTrimmedCurrentToolMessages(currentMessages, effectiveCurrentMessages)
+        val currentToolPreTrimmed = currentToolPreTrimmedCount > 0
         val postPreTrimMessages = if (currentToolPreTrimmed) {
             if (validCheckpoint != null) {
-                assembleWithCheckpoint(cleanSystem, validCheckpoint, stage1.messages, effectiveCurrentUser)
+                assembleWithCheckpoint(cleanSystem, validCheckpoint, stage1.messages, effectiveCurrentMessages)
             } else {
-                assembleMessages(cleanSystem, stage1.messages, effectiveCurrentUser)
+                assembleMessages(cleanSystem, stage1.messages, effectiveCurrentMessages)
             }
         } else {
             stage1Messages
@@ -637,7 +716,7 @@ object ContextFolder {
             (triggerTokens <= 0 || postPreTrimEstTokens <= triggerTokens) &&
             postPreTrimEstTokens <= hardSafeBudgetTokens
         ) {
-            val foldedTools = stage1.foldedCount + if (currentToolPreTrimmed) 1 else 0
+            val foldedTools = stage1.foldedCount + currentToolPreTrimmedCount
             return FoldResult(
                 messages = postPreTrimMessages,
                 stats = FoldStats(
@@ -696,12 +775,12 @@ object ContextFolder {
             if (foldableTurns.isEmpty()) return null
 
             val fixedMessages = ArrayList<LocalServerChatClient.ChatMessage>(
-                1 + preservedMultimodalMessages.size + recentTurns.sumOf { it.messages.size } + 1,
+                1 + preservedMultimodalMessages.size + recentTurns.sumOf { it.messages.size } + effectiveCurrentMessages.size,
             ).apply {
                 if (cleanSystem != null) add(LocalServerChatClient.ChatMessage.System(cleanSystem))
                 addAll(preservedMultimodalMessages)
                 for (t in recentTurns) addAll(t.messages)
-                add(effectiveCurrentUser)
+                addAll(effectiveCurrentMessages)
             }
             val fixedEstTokens = scaleTokens(
                 estimateMessagesTokens(fixedMessages) + toolOverheadTokens,
@@ -741,7 +820,7 @@ object ContextFolder {
                 add(ackMsg)
                 addAll(preservedMultimodalMessages)
                 for (t in recentTurns) addAll(t.messages)
-                add(effectiveCurrentUser)
+                addAll(effectiveCurrentMessages)
             }
             val candidateUnscaledTokens = estimateMessagesTokens(candidateMessages) + toolOverheadTokens
             val candidateEstTokens = scaleTokens(candidateUnscaledTokens, tokenScaleFactor)
@@ -757,7 +836,7 @@ object ContextFolder {
                 messages = candidateMessages,
                 stats = FoldStats(
                     didFold = true,
-                    foldedToolMessages = foldedToolsCount + if (currentToolPreTrimmed) 1 else 0,
+                    foldedToolMessages = foldedToolsCount + currentToolPreTrimmedCount,
                     foldedTurns = totalFoldedTurns.coerceAtLeast(foldableTurns.size),
                     preservedRecentTurns = recentCount,
                     preservedMultimodalTurns = preservedMultimodalTurnCount,
@@ -774,8 +853,10 @@ object ContextFolder {
         }
 
         fun enforceFinalCurrentToolSafetyCap(result: FoldResult): FoldResult {
-            if (contextSize <= 0 || !isCurrentToolResponsePrompt(currentUserMessage)) return result
-            val lastUser = result.messages.lastOrNull() as? LocalServerChatClient.ChatMessage.User ?: return result
+            if (contextSize <= 0 || !isCurrentToolFollowUpBatch(currentMessages)) return result
+            val tailCount = currentMessages.size
+            if (result.messages.size < tailCount) return result
+            val currentTail = result.messages.subList(result.messages.size - tailCount, result.messages.size)
             val currentResultEst = result.stats.foldedEstTokens
             val blindForceRetry = forceCompact &&
                 !currentToolPreTrimmed &&
@@ -784,36 +865,37 @@ object ContextFolder {
             val needsCap = currentResultEst > effectiveSafeBudgetTokens || blindForceRetry
             if (!needsCap) return result
 
-            val lastUserScaled = scaleTokens(estimateMessageTokens(lastUser), tokenScaleFactor)
-            val nonCurrentTokens = (currentResultEst - lastUserScaled).coerceAtLeast(0)
+            val currentTailScaled = scaleTokens(estimateMessagesTokens(currentTail), tokenScaleFactor)
+            val nonCurrentTokens = (currentResultEst - currentTailScaled).coerceAtLeast(0)
             var finalToolBudgetScaled = (effectiveSafeBudgetTokens - nonCurrentTokens)
                 .coerceAtLeast(MIN_CURRENT_TOOL_BUDGET_TOKENS)
             if (forceCompact && currentResultEst <= effectiveSafeBudgetTokens) {
                 finalToolBudgetScaled = minOf(
                     finalToolBudgetScaled,
-                    (lastUserScaled * 0.70).toInt().coerceAtLeast(MIN_CURRENT_TOOL_BUDGET_TOKENS),
+                    (currentTailScaled * 0.70).toInt().coerceAtLeast(MIN_CURRENT_TOOL_BUDGET_TOKENS),
                 )
             }
-            // Trim from the original currentUserMessage to avoid double truncation markers.
-            val finalTrimmed = trimCurrentToolMessageToBudget(
-                message = currentUserMessage,
+            // Trim from the original currentMessages to avoid double truncation markers.
+            val finalTrimmed = trimCurrentToolMessagesToBudget(
+                messages = currentMessages,
                 maxScaledTokens = finalToolBudgetScaled,
                 tokenScaleFactor = tokenScaleFactor,
             )
-            if (finalTrimmed.text.length >= lastUser.text.length) return result
+            if (estimateMessagesTokens(finalTrimmed) >= estimateMessagesTokens(currentTail)) return result
 
             val updatedMessages = ArrayList<LocalServerChatClient.ChatMessage>(result.messages.size).apply {
-                addAll(result.messages.subList(0, result.messages.size - 1))
-                add(finalTrimmed)
+                addAll(result.messages.subList(0, result.messages.size - tailCount))
+                addAll(finalTrimmed)
             }
             val updatedUnscaled = estimateMessagesTokens(updatedMessages) + toolOverheadTokens
             val updatedEst = scaleTokens(updatedUnscaled, tokenScaleFactor)
-            val alreadyCountedCurrentTool = currentToolPreTrimmed
+            val newlyTrimmedCount = countTrimmedCurrentToolMessages(currentMessages, finalTrimmed)
+            val deltaCount = (newlyTrimmedCount - currentToolPreTrimmedCount).coerceAtLeast(0)
             return result.copy(
                 messages = updatedMessages,
                 stats = result.stats.copy(
                     didFold = true,
-                    foldedToolMessages = result.stats.foldedToolMessages + if (alreadyCountedCurrentTool) 0 else 1,
+                    foldedToolMessages = result.stats.foldedToolMessages + deltaCount,
                     originalEstTokens = baselineOriginalEstTokens,
                     foldedEstTokens = updatedEst,
                     unscaledFoldedEstTokens = updatedUnscaled,
@@ -822,14 +904,22 @@ object ContextFolder {
         }
 
         val initialTurns = groupIntoTurns(stage1.messages)
-        val initialRecent = if (forceCompact) 0 else policy.recentTurns.coerceAtMost(initialTurns.size)
+        val minKeepRecent = if (
+            currentMessages.firstOrNull() is LocalServerChatClient.ChatMessage.Tool &&
+            initialTurns.isNotEmpty()
+        ) {
+            1
+        } else {
+            0
+        }
+        val initialRecent = if (forceCompact) minKeepRecent else policy.recentTurns.coerceIn(minKeepRecent, initialTurns.size)
         var bestCandidate: FoldResult? = buildStage2Candidate(stage1.messages, stage1.foldedCount, initialRecent)
 
         // Progressive overflow protection: if keeping all `recentTurns` (or the last
         // verbatim tool output) still leaves the prompt above effectiveSafeBudgetTokens
         // (common on 4K context with long replies or web search results), first fold all
-        // tool observations in history and then step `recentCount` down toward 0 until the
-        // prompt fits safely inside `effectiveSafeBudgetTokens`.
+        // tool observations in history and then step `recentCount` down toward minKeepRecent
+        // until the prompt fits safely inside `effectiveSafeBudgetTokens`.
         if (forceCompact || bestCandidate == null || bestCandidate.stats.foldedEstTokens > effectiveSafeBudgetTokens) {
             val aggressiveStage1 = if (policy.recentToolTurns > 0) {
                 foldOlderToolObservations(activeHistory, policy.copy(recentToolTurns = 0))
@@ -837,9 +927,17 @@ object ContextFolder {
                 stage1
             }
             val aggrTurns = groupIntoTurns(aggressiveStage1.messages)
-            val maxRecent = if (forceCompact) 0 else policy.recentTurns.coerceAtMost(aggrTurns.size)
+            val aggrMinRecent = if (
+                currentMessages.firstOrNull() is LocalServerChatClient.ChatMessage.Tool &&
+                aggrTurns.isNotEmpty()
+            ) {
+                1
+            } else {
+                0
+            }
+            val maxRecent = if (forceCompact) aggrMinRecent else policy.recentTurns.coerceIn(aggrMinRecent, aggrTurns.size)
             val startRecent = if (aggressiveStage1 === stage1) (maxRecent - 1) else maxRecent
-            for (keepRecent in startRecent downTo 0) {
+            for (keepRecent in startRecent downTo aggrMinRecent) {
                 val attempt = buildStage2Candidate(
                     sourceHistory = aggressiveStage1.messages,
                     foldedToolsCount = aggressiveStage1.foldedCount,
@@ -856,9 +954,9 @@ object ContextFolder {
             // when no Stage-2 candidate beat it, keep the aggressive tool fold.
             if (bestCandidate == null && aggressiveStage1.foldedCount > stage1.foldedCount) {
                 val aggrMsgs = if (validCheckpoint != null) {
-                    assembleWithCheckpoint(cleanSystem, validCheckpoint, aggressiveStage1.messages, effectiveCurrentUser)
+                    assembleWithCheckpoint(cleanSystem, validCheckpoint, aggressiveStage1.messages, effectiveCurrentMessages)
                 } else {
-                    assembleMessages(cleanSystem, aggressiveStage1.messages, effectiveCurrentUser)
+                    assembleMessages(cleanSystem, aggressiveStage1.messages, effectiveCurrentMessages)
                 }
                 val aggrUnscaled = estimateMessagesTokens(aggrMsgs) + toolOverheadTokens
                 val aggrEst = scaleTokens(aggrUnscaled, tokenScaleFactor)
@@ -868,7 +966,7 @@ object ContextFolder {
                             messages = aggrMsgs,
                             stats = FoldStats(
                                 didFold = true,
-                                foldedToolMessages = aggressiveStage1.foldedCount + if (currentToolPreTrimmed) 1 else 0,
+                                foldedToolMessages = aggressiveStage1.foldedCount + currentToolPreTrimmedCount,
                                 preservedRecentTurns = aggrTurns.size,
                                 originalEstTokens = baselineOriginalEstTokens,
                                 foldedEstTokens = aggrEst,
@@ -886,7 +984,7 @@ object ContextFolder {
 
         // Monotonicity guard: never emit a Stage-2 fold that increases token count.
         val chosen = if (bestCandidate == null || bestCandidate.stats.foldedEstTokens >= postPreTrimEstTokens) {
-            val foldedTools = stage1.foldedCount + if (currentToolPreTrimmed) 1 else 0
+            val foldedTools = stage1.foldedCount + currentToolPreTrimmedCount
             FoldResult(
                 messages = postPreTrimMessages,
                 stats = FoldStats(
@@ -931,12 +1029,13 @@ object ContextFolder {
                     msg.imageDataUris.size * IMAGE_PLACEHOLDER_EST_TOKENS
             is LocalServerChatClient.ChatMessage.Assistant -> {
                 val contentTokens = msg.content?.let { DocumentTextExtractor.estimateTokens(it) } ?: 0
+                val reasoningTokens = msg.reasoningContent?.let { DocumentTextExtractor.estimateTokens(it) } ?: 0
                 var toolCallTokens = 0
                 for (tc in msg.toolCalls) {
                     toolCallTokens += DocumentTextExtractor.estimateTokens(tc.name) +
                         DocumentTextExtractor.estimateTokens(tc.arguments) + 6
                 }
-                contentTokens + toolCallTokens
+                contentTokens + reasoningTokens + toolCallTokens
             }
             is LocalServerChatClient.ChatMessage.Tool ->
                 DocumentTextExtractor.estimateTokens(msg.content) +
@@ -1355,6 +1454,86 @@ object ContextFolder {
             availableInnerTokens = nextBudget
         }
         return bestText?.let { message.copy(text = it) } ?: message
+    }
+
+    internal fun trimCurrentToolMessagesToBudget(
+        messages: List<LocalServerChatClient.ChatMessage>,
+        maxScaledTokens: Int,
+        tokenScaleFactor: Float = 1.0f,
+    ): List<LocalServerChatClient.ChatMessage> {
+        if (messages.isEmpty() || maxScaledTokens <= 0) return messages
+        val singleUser = messages.singleOrNull() as? LocalServerChatClient.ChatMessage.User
+        if (singleUser != null) {
+            val trimmed = trimCurrentToolMessageToBudget(singleUser, maxScaledTokens, tokenScaleFactor)
+            return if (trimmed === singleUser) messages else listOf(trimmed)
+        }
+        if (!messages.all { it is LocalServerChatClient.ChatMessage.Tool }) return messages
+
+        val maxUnscaledTokens = maxUnscaledTokensForScaledBudget(maxScaledTokens, tokenScaleFactor)
+        val origPerMsgTokens = messages.map { estimateMessageTokens(it) }
+        val origTotalUnscaled = origPerMsgTokens.sum()
+        if (origTotalUnscaled <= maxUnscaledTokens) return messages
+
+        val perMsgBudgets = allocateSpanTokenBudgets(origPerMsgTokens, maxUnscaledTokens)
+        var anyChanged = false
+        val trimmedList = messages.mapIndexed { idx, rawMsg ->
+            val toolMsg = rawMsg as LocalServerChatClient.ChatMessage.Tool
+            val trimmed = trimSingleStructuredToolMessageToBudget(
+                message = toolMsg,
+                maxUnscaledTokens = perMsgBudgets[idx].coerceAtLeast(MIN_CURRENT_TOOL_INNER_TOKENS + MESSAGE_FRAMING_EST_TOKENS),
+            )
+            if (trimmed !== toolMsg) anyChanged = true
+            trimmed
+        }
+        return if (anyChanged) trimmedList else messages
+    }
+
+    private fun trimSingleStructuredToolMessageToBudget(
+        message: LocalServerChatClient.ChatMessage.Tool,
+        maxUnscaledTokens: Int,
+    ): LocalServerChatClient.ChatMessage.Tool {
+        val origUnscaledTokens = estimateMessageTokens(message)
+        if (origUnscaledTokens <= maxUnscaledTokens) return message
+
+        val rawText = message.content
+        val spans = findCurrentToolPayloadSpans(rawText).ifEmpty {
+            val synthesisSuffixIdx = rawText.indexOf("\n\nTool limit reached.")
+            val bodyEnd = if (synthesisSuffixIdx > 0) synthesisSuffixIdx else rawText.length
+            if (bodyEnd > 0) listOf(CurrentToolPayloadSpan(0, bodyEnd)) else emptyList()
+        }
+        if (spans.isEmpty()) return message
+
+        val originalInners = spans.map { rawText.substring(it.innerStart, it.innerEnd) }
+        val originalInnerTokens = originalInners.map { DocumentTextExtractor.estimateTokens(it) }
+        val skeletonText = rebuildWithSpanReplacements(rawText, spans, List(spans.size) { "" })
+        val skeletonTokens = estimateMessageTokens(message.copy(content = skeletonText))
+
+        var availableInnerTokens = (maxUnscaledTokens - skeletonTokens)
+            .coerceAtLeast(MIN_CURRENT_TOOL_INNER_TOKENS * spans.size)
+        var bestText: String? = null
+
+        repeat(4) {
+            val perSpanBudgets = allocateSpanTokenBudgets(originalInnerTokens, availableInnerTokens)
+            val replacements = List(spans.size) { i ->
+                trimPayloadToTokenBudget(originalInners[i], perSpanBudgets[i])
+            }
+            val candidateText = rebuildWithSpanReplacements(rawText, spans, replacements)
+            val candidateTokens = estimateMessageTokens(message.copy(content = candidateText))
+            if (candidateText.length < rawText.length && candidateTokens < origUnscaledTokens) {
+                bestText = candidateText
+            }
+            if (candidateTokens <= maxUnscaledTokens) {
+                return bestText?.let { message.copy(content = it) } ?: message
+            }
+            val overshoot = (candidateTokens - maxUnscaledTokens).coerceAtLeast(8)
+            val nextBudget = (availableInnerTokens - overshoot - 4)
+                .coerceAtLeast(MIN_CURRENT_TOOL_INNER_TOKENS * spans.size)
+            if (nextBudget >= availableInnerTokens) {
+                return bestText?.let { message.copy(content = it) } ?: message
+            }
+            availableInnerTokens = nextBudget
+        }
+        return bestText?.let { message.copy(content = it) } ?: message
     }
 
     private data class Stage1Output(
@@ -2231,14 +2410,14 @@ object ContextFolder {
     private fun assembleMessages(
         systemPrompt: String?,
         history: List<LocalServerChatClient.ChatMessage>,
-        currentUserMessage: LocalServerChatClient.ChatMessage.User,
+        currentMessages: List<LocalServerChatClient.ChatMessage>,
     ): List<LocalServerChatClient.ChatMessage> {
-        val out = ArrayList<LocalServerChatClient.ChatMessage>(history.size + 2)
+        val out = ArrayList<LocalServerChatClient.ChatMessage>(history.size + currentMessages.size + 1)
         if (systemPrompt != null) {
             out.add(LocalServerChatClient.ChatMessage.System(systemPrompt))
         }
         out.addAll(history)
-        out.add(currentUserMessage)
+        out.addAll(currentMessages)
         return out
     }
 }

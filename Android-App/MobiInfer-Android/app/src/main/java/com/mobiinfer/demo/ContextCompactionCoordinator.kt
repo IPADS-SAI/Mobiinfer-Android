@@ -283,53 +283,11 @@ internal class ContextCompactionCoordinator(
             }
         }
 
-        internal fun toBridgeMessages(turns: List<ChatHistoryTurn>): List<LocalServerChatClient.ChatMessage> {
-            val out = ArrayList<LocalServerChatClient.ChatMessage>(turns.size)
-            for (turn in turns) {
-                when (turn.role) {
-                    "user" -> out.add(
-                        LocalServerChatClient.ChatMessage.User(
-                            text = turn.text,
-                            imageDataUris = turn.imageUris,
-                        )
-                    )
-                    "assistant" -> out.add(
-                        LocalServerChatClient.ChatMessage.Assistant(
-                            content = ServerFirstChatBridge.stripThinkBlock(turn.text),
-                        )
-                    )
-                }
-            }
-            return out
-        }
+        internal fun toBridgeMessages(turns: List<ChatHistoryTurn>): List<LocalServerChatClient.ChatMessage> =
+            ServerFirstChatBridge.restoreMessagesFromHistoryTurns(turns)
 
-        internal fun toHistoryTurns(messages: List<LocalServerChatClient.ChatMessage>): List<ChatHistoryTurn> {
-            val out = ArrayList<ChatHistoryTurn>(messages.size)
-            for (msg in messages) {
-                when (msg) {
-                    is LocalServerChatClient.ChatMessage.User -> out.add(
-                        ChatHistoryTurn(
-                            role = "user",
-                            text = msg.text,
-                            imageUris = msg.imageDataUris,
-                        )
-                    )
-                    is LocalServerChatClient.ChatMessage.Assistant -> {
-                        val content = msg.content.orEmpty()
-                        if (content.isNotEmpty()) {
-                            out.add(ChatHistoryTurn(role = "assistant", text = content))
-                        }
-                    }
-                    is LocalServerChatClient.ChatMessage.Tool -> {
-                        if (msg.content.isNotEmpty()) {
-                            out.add(ChatHistoryTurn(role = "user", text = msg.content))
-                        }
-                    }
-                    is LocalServerChatClient.ChatMessage.System -> Unit
-                }
-            }
-            return out
-        }
+        internal fun toHistoryTurns(messages: List<LocalServerChatClient.ChatMessage>): List<ChatHistoryTurn> =
+            ServerFirstChatBridge.messagesToHistoryTurns(messages)
 
         /**
          * Pure, deterministic planner for manual context compaction.
@@ -353,7 +311,9 @@ internal class ContextCompactionCoordinator(
             if (isBusy) return ManualCompactPlan.Blocked(ManualCompactBlockReason.BUSY)
             if (!isChatModelReady) return ManualCompactPlan.Blocked(ManualCompactBlockReason.NO_MODEL_LOADED)
 
-            val nonSystemRawTurns = rawTurns.filter { it.role == "user" || it.role == "assistant" }
+            val nonSystemRawTurns = rawTurns.filter {
+                it.role == "user" || it.role == "assistant" || it.role == "tool"
+            }
             val hasValidExisting = existingCompactedTurns != null &&
                 existingCompactedTurns.isNotEmpty() &&
                 existingCoveredRawTurnCount in 1..nonSystemRawTurns.size

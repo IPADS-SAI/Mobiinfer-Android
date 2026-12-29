@@ -28,7 +28,11 @@ import java.util.UUID
 data class ChatHistoryTurn(
     val role: String,
     val text: String,
-    val imageUris: List<String> = emptyList()
+    val imageUris: List<String> = emptyList(),
+    val toolCallId: String? = null,
+    val toolName: String? = null,
+    val reasoningContent: String? = null,
+    val structuredToolCalls: List<LocalServerChatClient.ToolCall>? = null,
 )
 
 /** Provenance of a conversation's stored title. */

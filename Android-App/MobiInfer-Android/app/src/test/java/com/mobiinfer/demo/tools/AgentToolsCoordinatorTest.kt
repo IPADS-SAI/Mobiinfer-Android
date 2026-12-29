@@ -1115,4 +1115,115 @@ class AgentToolsCoordinatorTest {
             deniedOutcome.traces.map { it.status },
         )
     }
+
+    @Test
+    fun runStructuredToolLoopDeliversNativeToolRoleAndSetsToolChoiceNoneOnCapRound() = runBlocking {
+        val prefs = FakeSharedPreferences()
+        AgentToolsPrefsStore.save(
+            prefs,
+            AgentToolsConfig(webSearchEnabled = true, webFetchEnabled = true),
+        )
+        val engine = AgentToolsEngine(
+            prefsProvider = { prefs },
+            mcpClientManager = McpClientManager(ioDispatcher = Dispatchers.Unconfined),
+            ioDispatcher = Dispatchers.Unconfined,
+            orchestratorConfig = ToolOrchestrator.Config(
+                maxRoundsPerTurn = 2,
+                autoAllowReadOnlyTools = ToolOrchestrator.BUILTIN_READ_ONLY_WEB_TOOLS,
+            ),
+            webSearchHandlerFactory = { _, _ ->
+                ToolHandler { req, ctx ->
+                    ToolExecutionResult(
+                        callId = req.callId,
+                        toolName = req.toolName,
+                        content = UntrustedContentEnvelope.wrap(
+                            source = "web_search:exa",
+                            rawContent = "1. Search Result\nURL: https://example.org/post\nSnippet: Key finding.",
+                            nonce = ctx.turnNonce,
+                        ),
+                        taintsTurn = true,
+                    )
+                }
+            },
+            webFetchHandlerFactory = {
+                ToolHandler { req, ctx ->
+                    ToolExecutionResult(
+                        callId = req.callId,
+                        toolName = req.toolName,
+                        content = UntrustedContentEnvelope.wrap(
+                            source = "web_fetch:example.org",
+                            rawContent = "Full article body from example.org.",
+                            nonce = ctx.turnNonce,
+                        ),
+                        taintsTurn = true,
+                    )
+                }
+            },
+        )
+
+        val bridge = com.mobiinfer.demo.ServerFirstChatBridge()
+        bridge.setSystemPrompt(engine.composeSystemPrompt("Base prompt.", LocaleManager.AppLanguage.EN))
+        val schemas = engine.composeToolSchemasJson(imageToolEnabled = false)
+        bridge.setToolSchemas(schemas)
+
+        val (_, user0) = bridge.buildTurnRequest("qwen4-35b-a3b-q2k", "Research example.org", 512, true, 0.0f)
+        val call1 = LocalServerChatClient.ToolCall(
+            id = "srv_call_1",
+            name = "web_search",
+            arguments = """{"query":"example.org findings"}""",
+        )
+        val initialRawOutput = com.mobiinfer.demo.ServerFirstChatBridge.formatToolCallTag(call1)
+        bridge.commitTurn(user0, "", toolCalls = listOf(call1), reasoningContent = "Step 1: search")
+
+        val serializedRequests = ArrayList<String>()
+        var round = 0
+        val outcome = engine.runStructuredToolLoop(
+            rawUserMessage = "Research example.org",
+            initialModelOutput = initialRawOutput,
+            consentPrompter = null,
+        ) { followUp ->
+            round++
+            val (httpReq, toolMsgs) = bridge.buildToolFollowUpRequest(
+                modelId = "qwen4-35b-a3b-q2k",
+                results = followUp.results,
+                forceFinalSynthesis = followUp.forceFinalSynthesis,
+                maxTokens = 512,
+                enableThinking = true,
+                temperature = 0.0f,
+            )
+            serializedRequests.add(LocalServerChatClient.serializeChatRequest(httpReq))
+            if (round == 1) {
+                assertFalse("Round 1 must not force final synthesis yet", followUp.forceFinalSynthesis)
+                assertNull(httpReq.toolChoice)
+                val call2 = LocalServerChatClient.ToolCall(
+                    id = "srv_call_2",
+                    name = "fetch_url",
+                    arguments = """{"url":"https://example.org/post"}""",
+                )
+                bridge.commitToolFollowUpTurn(toolMsgs, "", toolCalls = listOf(call2), reasoningContent = "Step 2: fetch")
+                com.mobiinfer.demo.ServerFirstChatBridge.formatToolCallTag(call2)
+            } else {
+                assertTrue("Round 2 (maxRoundsPerTurn=2) must force final synthesis", followUp.forceFinalSynthesis)
+                assertEquals("none", httpReq.toolChoice)
+                assertEquals(schemas, httpReq.toolsRawJson)
+                bridge.commitToolFollowUpTurn(toolMsgs, "Synthesized final answer from search and fetch.")
+                "Synthesized final answer from search and fetch."
+            }
+        } as AgentToolsEngine.LoopOutcome.Completed
+
+        assertEquals(2, outcome.roundsExecuted)
+        assertTrue(outcome.stoppedByCap)
+        assertEquals("Synthesized final answer from search and fetch.", outcome.finalRawOutput)
+        assertEquals(2, serializedRequests.size)
+
+        val req1Parsed = LocalServerChatClient.MinimalJson.parse(serializedRequests[0]) as Map<*, *>
+        val req2Parsed = LocalServerChatClient.MinimalJson.parse(serializedRequests[1]) as Map<*, *>
+        assertFalse(req1Parsed.containsKey("tool_choice"))
+        assertEquals("none", req2Parsed["tool_choice"])
+        assertEquals(req1Parsed["tools"], req2Parsed["tools"])
+
+        val req1Prefix = serializedRequests[0].substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        val req2Prefix = serializedRequests[1].substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        assertTrue("Round 2 messages[] must preserve exact Round 1 prefix", req2Prefix.startsWith(req1Prefix))
+    }
 }

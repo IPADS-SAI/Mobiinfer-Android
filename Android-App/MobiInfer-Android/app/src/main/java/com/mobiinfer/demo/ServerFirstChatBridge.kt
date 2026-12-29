@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.tools.AgentToolsProtocol
+import com.mobiinfer.demo.tools.ToolExecutionResult
 
 /**
  * Reason the last completed generation stopped before emitting an EOS token.
@@ -118,20 +119,36 @@ internal class ServerFirstChatBridge {
         tokenCalibrationSamples = 0
         lastBuiltUnscaledEstTokens = 0
         pendingImageDataUris.clear()
-        for ((turn, images) in turns) {
-            when (turn.role) {
-                "system" -> setSystemPrompt(turn.text)
-                "user" -> {
-                    val uris = images.map { encodeImageDataUri(it) }
-                    history.add(LocalServerChatClient.ChatMessage.User(turn.text, uris))
-                }
-                "assistant" -> {
-                    val clean = stripThinkBlock(turn.text)
-                    history.add(LocalServerChatClient.ChatMessage.Assistant(content = clean))
-                }
+        for (turn in turns) {
+            if (turn.first.role == "system") {
+                setSystemPrompt(turn.first.text)
             }
         }
+        val restored = restoreMessagesFromTurnPairs(
+            turns = turns,
+            nextFallbackCallId = { "call_restored_${nextToolCallSeq++}" },
+        )
+        history.addAll(restored)
         committedTurnsPresent = history.isNotEmpty()
+    }
+
+    /**
+     * Snapshots the bridge's committed non-system message list (defensive copy).
+     */
+    internal fun snapshotMessages(): List<LocalServerChatClient.ChatMessage> = history.toList()
+
+    /**
+     * Exports the bridge's current conversation state into [ChatHistoryTurn]
+     * records (preserving `role = "tool"` turns and structured assistant tool-call
+     * tags) suitable for lossless round-tripping through [restoreTurns].
+     */
+    internal fun exportHistoryTurns(includeSystem: Boolean = true): List<ChatHistoryTurn> {
+        val out = ArrayList<ChatHistoryTurn>(history.size + 1)
+        if (includeSystem) {
+            systemPrompt?.let { out.add(ChatHistoryTurn(role = "system", text = it)) }
+        }
+        out.addAll(messagesToHistoryTurns(history))
+        return out
     }
 
     /**
@@ -201,13 +218,19 @@ internal class ServerFirstChatBridge {
                 is LocalServerChatClient.ChatMessage.System -> out.add("system" to msg.content)
                 is LocalServerChatClient.ChatMessage.User -> out.add("user" to msg.text)
                 is LocalServerChatClient.ChatMessage.Assistant -> {
-                    val text = msg.content
-                        ?: msg.toolCalls.firstOrNull()?.let { formatToolCallTag(it) }
-                        ?: ""
+                    val text = formatAssistantTurnText(msg)
                     if (text.isNotEmpty()) out.add("assistant" to text)
                 }
                 is LocalServerChatClient.ChatMessage.Tool -> {
-                    if (msg.content.isNotEmpty()) out.add("user" to msg.content)
+                    if (msg.content.isNotEmpty()) {
+                        val wrapped = wrapToolContentForLegacyUserTurn(msg.name, msg.content)
+                        val prev = out.lastOrNull()
+                        if (prev != null && prev.first == "user") {
+                            out[out.lastIndex] = "user" to "${prev.second}\n$wrapped"
+                        } else {
+                            out.add("user" to wrapped)
+                        }
+                    }
                 }
             }
         }
@@ -266,6 +289,165 @@ internal class ServerFirstChatBridge {
     }
 
     /**
+     * Pre-flights whether a structured `role = "tool"` follow-up round will
+     * trigger a brand-new Stage-2 landmark compaction without mutating [history].
+     */
+    fun planToolFollowUpLandmarkCompaction(
+        toolMessages: List<LocalServerChatClient.ChatMessage.Tool>,
+        contextSize: Int,
+        foldingPolicy: ContextCompressionPolicy = ContextCompressionPolicy.DEFAULT,
+        forceCompact: Boolean = false,
+    ): ContextFolder.LandmarkPlan {
+        if (!foldingPolicy.enabled || history.isEmpty() || contextSize <= 0 || toolMessages.isEmpty()) {
+            return ContextFolder.LandmarkPlan(needsLandmarkCompaction = false)
+        }
+        return ContextFolder.planLandmarkCompaction(
+            systemPrompt = systemPrompt,
+            history = history,
+            currentMessages = toolMessages,
+            contextSize = contextSize,
+            policy = foldingPolicy,
+            toolSchemasJson = toolSchemasJson,
+            existingCheckpoint = activeCheckpoint,
+            tokenScaleFactor = tokenCalibrationScale,
+            forceCompact = forceCompact,
+        )
+    }
+
+    /**
+     * Maps executed tool results onto structured OpenAI `role = "tool"` messages,
+     * pairing `tool_call_id` deterministically against pending `tool_calls` on the
+     * trailing [LocalServerChatClient.ChatMessage.Assistant] in [history].
+     */
+    fun resolveToolFollowUpMessages(
+        results: List<ToolExecutionResult>,
+        forceFinalSynthesis: Boolean = false,
+    ): List<LocalServerChatClient.ChatMessage.Tool> {
+        require(results.isNotEmpty()) { "Tool follow-up results must not be empty" }
+        val pendingCalls = (history.lastOrNull() as? LocalServerChatClient.ChatMessage.Assistant)
+            ?.toolCalls
+            .orEmpty()
+        val usedCallIds = HashSet<String>(pendingCalls.size * 2)
+
+        return results.mapIndexed { idx, result ->
+            val explicitId = result.callId.trim()
+            val resolvedId = when {
+                explicitId.isNotEmpty() && pendingCalls.any { it.id == explicitId } && usedCallIds.add(explicitId) ->
+                    explicitId
+                idx < pendingCalls.size &&
+                    pendingCalls[idx].name.equals(result.toolName, ignoreCase = true) &&
+                    usedCallIds.add(pendingCalls[idx].id) ->
+                    pendingCalls[idx].id
+                else -> {
+                    val byName = pendingCalls.firstOrNull {
+                        it.name.equals(result.toolName, ignoreCase = true) && it.id !in usedCallIds
+                    }
+                    if (byName != null) {
+                        usedCallIds.add(byName.id)
+                        byName.id
+                    } else if (explicitId.isNotEmpty()) {
+                        usedCallIds.add(explicitId)
+                        explicitId
+                    } else {
+                        "call_tool_${nextToolCallSeq++}"
+                    }
+                }
+            }
+            val isLast = idx == results.lastIndex
+            val content = formatStructuredToolResultContent(
+                result = result,
+                appendFinalSynthesisNotice = forceFinalSynthesis && isLast,
+            )
+            LocalServerChatClient.ChatMessage.Tool(
+                toolCallId = resolvedId,
+                content = content,
+                name = result.toolName.trim().takeIf { it.isNotEmpty() },
+            )
+        }
+    }
+
+    /**
+     * Builds the deterministic [LocalServerChatClient.ChatCompletionRequest] for a
+     * structured native `role = "tool"` follow-up round without mutating [history]
+     * until [commitToolFollowUpTurn] is called.
+     *
+     * When [forceFinalSynthesis] is `true`, sets `toolChoice = "none"` while keeping
+     * `toolsRawJson` unchanged so the system-prompt `<tools>` KV prefix cache stays
+     * 100% valid while `llama-server` disables lazy GBNF tool grammar and tool parsing.
+     */
+    fun buildToolFollowUpRequest(
+        modelId: String,
+        results: List<ToolExecutionResult>,
+        forceFinalSynthesis: Boolean = false,
+        maxTokens: Int,
+        enableThinking: Boolean,
+        temperature: Float,
+        contextSize: Int = 0,
+        foldingPolicy: ContextCompressionPolicy = ContextCompressionPolicy.DISABLED,
+        turnSummarizer: ContextFolder.TurnSummarizer? = null,
+        forceCompact: Boolean = false,
+        existingToolMessages: List<LocalServerChatClient.ChatMessage.Tool>? = null,
+    ): Pair<LocalServerChatClient.ChatCompletionRequest, List<LocalServerChatClient.ChatMessage.Tool>> {
+        val toolMessages = existingToolMessages ?: resolveToolFollowUpMessages(
+            results = results,
+            forceFinalSynthesis = forceFinalSynthesis,
+        )
+        require(toolMessages.isNotEmpty()) { "Tool follow-up messages must not be empty" }
+
+        val allMessages: List<LocalServerChatClient.ChatMessage> = if (foldingPolicy.enabled) {
+            val foldResult = ContextFolder.fold(
+                systemPrompt = systemPrompt,
+                history = history,
+                currentMessages = toolMessages,
+                contextSize = contextSize,
+                policy = foldingPolicy,
+                summarizer = turnSummarizer,
+                toolSchemasJson = toolSchemasJson,
+                existingCheckpoint = activeCheckpoint,
+                tokenScaleFactor = tokenCalibrationScale,
+                forceCompact = forceCompact,
+            )
+            lastFoldStats = foldResult.stats
+            pendingCheckpoint = foldResult.checkpoint
+            lastBuiltUnscaledEstTokens = foldResult.stats.unscaledFoldedEstTokens
+            foldResult.messages
+        } else {
+            lastFoldStats = ContextFolder.FoldStats.NO_OP
+            pendingCheckpoint = null
+            val raw = ArrayList<LocalServerChatClient.ChatMessage>(history.size + toolMessages.size + 1).apply {
+                systemPrompt?.let { add(LocalServerChatClient.ChatMessage.System(it)) }
+                addAll(history)
+                addAll(toolMessages)
+            }
+            val toolOverhead = if (toolSchemasJson.isNullOrBlank()) {
+                0
+            } else {
+                ContextFolder.estimateMessageTokens(LocalServerChatClient.ChatMessage.System(toolSchemasJson!!)) + 24
+            }
+            lastBuiltUnscaledEstTokens = ContextFolder.estimateMessagesTokens(raw) + toolOverhead
+            raw
+        }
+
+        val effectiveToolChoice = if (forceFinalSynthesis && !toolSchemasJson.isNullOrBlank()) {
+            TOOL_CHOICE_NONE
+        } else {
+            null
+        }
+        val request = LocalServerChatClient.ChatCompletionRequest(
+            model = modelId,
+            messages = allMessages,
+            maxTokens = maxTokens.takeIf { it > 0 },
+            enableThinking = enableThinking,
+            toolsRawJson = toolSchemasJson,
+            toolChoice = effectiveToolChoice,
+            sampling = buildSamplingOptions(temperature),
+            includeUsage = true,
+            mobiProgress = true,
+        )
+        return request to toolMessages
+    }
+
+    /**
      * Builds the deterministic [LocalServerChatClient.ChatCompletionRequest] for the
      * next user turn without mutating [history] until [commitTurn] is called.
      *
@@ -287,6 +469,11 @@ internal class ServerFirstChatBridge {
         existingUserMessage: LocalServerChatClient.ChatMessage.User? = null,
     ): Pair<LocalServerChatClient.ChatCompletionRequest, LocalServerChatClient.ChatMessage.User> {
         val userMessage = existingUserMessage ?: run {
+            // A tool round can be cancelled before the follow-up stream starts.
+            // A new user turn must never inherit its unanswered native call.
+            if ((history.lastOrNull() as? LocalServerChatClient.ChatMessage.Assistant)?.toolCalls?.isNotEmpty() == true) {
+                recoverToolFollowUp(emptyList(), "")
+            }
             val images = if (consumePendingImages) {
                 val copy = pendingImageDataUris.toList()
                 pendingImageDataUris.clear()
@@ -356,6 +543,7 @@ internal class ServerFirstChatBridge {
         userMessage: LocalServerChatClient.ChatMessage.User,
         assistantContent: String,
         toolCalls: List<LocalServerChatClient.ToolCall> = emptyList(),
+        reasoningContent: String? = null,
     ) {
         val cleanContent = stripThinkBlock(assistantContent)
         if (cleanContent.isEmpty() && toolCalls.isEmpty()) {
@@ -367,14 +555,82 @@ internal class ServerFirstChatBridge {
             activeCheckpoint = candidateCheckpoint
         }
         pendingCheckpoint = null
+        val preservedReasoning = if (toolCalls.isNotEmpty()) {
+            reasoningContent?.trim()?.takeIf { it.isNotEmpty() }
+                ?: extractThinkBlock(assistantContent)
+        } else {
+            null
+        }
         history.add(userMessage)
         history.add(
             LocalServerChatClient.ChatMessage.Assistant(
                 content = cleanContent.ifEmpty { if (toolCalls.isEmpty()) "" else null },
                 toolCalls = toolCalls,
+                reasoningContent = preservedReasoning,
             )
         )
         committedTurnsPresent = true
+    }
+
+    /**
+     * Commits executed `role = "tool"` follow-up messages and the resulting
+     * assistant turn (either another `tool_calls` step or the final synthesized
+     * answer) into [history] without rewriting any earlier committed message.
+     */
+    fun commitToolFollowUpTurn(
+        toolMessages: List<LocalServerChatClient.ChatMessage.Tool>,
+        assistantContent: String,
+        toolCalls: List<LocalServerChatClient.ToolCall> = emptyList(),
+        reasoningContent: String? = null,
+    ) {
+        val cleanContent = stripThinkBlock(assistantContent)
+        if (toolMessages.isEmpty() && cleanContent.isEmpty() && toolCalls.isEmpty()) {
+            pendingCheckpoint = null
+            return
+        }
+        val candidateCheckpoint = pendingCheckpoint
+        if (candidateCheckpoint != null && candidateCheckpoint.coveredHistoryCount in 1..history.size) {
+            activeCheckpoint = candidateCheckpoint
+        }
+        pendingCheckpoint = null
+        history.addAll(toolMessages)
+        if (cleanContent.isNotEmpty() || toolCalls.isNotEmpty()) {
+            val preservedReasoning = if (toolCalls.isNotEmpty()) {
+                reasoningContent?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: extractThinkBlock(assistantContent)
+            } else {
+                null
+            }
+            history.add(
+                LocalServerChatClient.ChatMessage.Assistant(
+                    content = cleanContent.ifEmpty { if (toolCalls.isEmpty()) "" else null },
+                    toolCalls = toolCalls,
+                    reasoningContent = preservedReasoning,
+                )
+            )
+        }
+        committedTurnsPresent = history.isNotEmpty()
+    }
+
+    /** Keep completed tool observations even when the server rejects synthesis. */
+    internal fun recoverToolFollowUp(
+        toolMessages: List<LocalServerChatClient.ChatMessage.Tool>,
+        assistantContent: String,
+    ) {
+        pendingCheckpoint = null
+        val parent = history.lastOrNull() as? LocalServerChatClient.ChatMessage.Assistant ?: return
+        if (parent.toolCalls.isEmpty()) return
+        val expected = parent.toolCalls.map { it.id }.toSet()
+        if (toolMessages.size == expected.size && toolMessages.map { it.toolCallId }.toSet() == expected) {
+            commitToolFollowUpTurn(toolMessages, assistantContent)
+            return
+        }
+        // An incomplete result batch cannot be sent back as native history.
+        history.removeAt(history.lastIndex)
+        if (!parent.content.isNullOrBlank()) {
+            history.add(parent.copy(toolCalls = emptyList(), reasoningContent = null))
+        }
+        committedTurnsPresent = history.isNotEmpty()
     }
 
     /**
@@ -384,6 +640,7 @@ internal class ServerFirstChatBridge {
     class StreamChunkFormatter {
         private var reasoningStarted = false
         private var reasoningClosed = false
+        private val rawReasoning = StringBuilder()
         private val rawContent = StringBuilder()
         internal var hasReasoningAfterContent = false
             private set
@@ -393,6 +650,7 @@ internal class ServerFirstChatBridge {
             // Some templates alternate analysis and visible commentary. Preserve
             // display behavior, but a single thinking block cannot separate them.
             if (rawContent.isNotEmpty()) hasReasoningAfterContent = true
+            rawReasoning.append(delta)
             val out = if (!reasoningStarted) {
                 reasoningStarted = true
                 "<think>\n$delta"
@@ -434,6 +692,8 @@ internal class ServerFirstChatBridge {
         }
 
         fun accumulatedContent(): String = rawContent.toString()
+
+        fun accumulatedReasoning(): String = rawReasoning.toString()
     }
 
     data class TurnPerformanceMetrics(
@@ -465,6 +725,9 @@ internal class ServerFirstChatBridge {
     companion object {
         private const val BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        const val TOOL_CHOICE_NONE: String = "none"
+        internal const val FINAL_SYNTHESIS_TOOL_NOTICE: String =
+            "Tool limit reached. Do not call any more tools. Provide your final answer to the user now based on the tool responses above."
         internal const val CONTEXT_LIMIT_HEADROOM_TOKENS = 32
         internal const val MIN_AUTO_CHAT_MAX_TOKENS = 512
         internal const val MAX_AUTO_CHAT_MAX_TOKENS = 16_384
@@ -788,7 +1051,9 @@ internal class ServerFirstChatBridge {
 
         /**
          * Formats a structured OpenAI [LocalServerChatClient.ToolCall] into the
-         * `<tool_call>{"name":...,"arguments":...}</tool_call>` tag consumed by [ImageTool].
+         * `<tool_call>{"name":...,"arguments":...}</tool_call>` tag consumed by
+         * [ImageTool] and [AgentToolsProtocol]. Preserves `id` when non-blank so
+         * follow-up `role = "tool"` turns carry the exact `tool_call_id`.
          */
         fun formatToolCallTag(tc: LocalServerChatClient.ToolCall): String {
             val trimmedArgs = tc.arguments.trim()
@@ -797,7 +1062,214 @@ internal class ServerFirstChatBridge {
             } else {
                 LocalApiSnippetBuilder.jsonString(trimmedArgs)
             }
-            return "${ImageTool.OPEN}{\"name\":${LocalApiSnippetBuilder.jsonString(tc.name)},\"arguments\":$argsFragment}${ImageTool.CLOSE}"
+            val cleanId = tc.id.trim()
+            val idFragment = if (cleanId.isNotEmpty()) {
+                ",\"id\":${LocalApiSnippetBuilder.jsonString(cleanId)}"
+            } else {
+                ""
+            }
+            return "${ImageTool.OPEN}{\"name\":${LocalApiSnippetBuilder.jsonString(tc.name)}$idFragment,\"arguments\":$argsFragment}${ImageTool.CLOSE}"
+        }
+
+        /**
+         * Formats a [ToolExecutionResult] payload for a structured `role = "tool"`
+         * message without wrapping an outer `<tool_response>` XML tag (since native
+         * templates such as `Qwen3.5` and `Qwen4` emit their own `<tool_response>`
+         * or `<|im_start|>tool` framing), while preserving `<untrusted_data>`
+         * security envelopes verbatim.
+         */
+        fun formatStructuredToolResultContent(
+            result: ToolExecutionResult,
+            appendFinalSynthesisNotice: Boolean = false,
+        ): String {
+            val raw = result.content
+            val base = if (
+                result.isError &&
+                raw.trimStart().startsWith("<untrusted_data", ignoreCase = true) &&
+                !raw.contains("exit_code=", ignoreCase = true)
+            ) {
+                "status=error\n$raw"
+            } else {
+                raw
+            }
+            return if (appendFinalSynthesisNotice) {
+                "$base\n\n$FINAL_SYNTHESIS_TOOL_NOTICE"
+            } else {
+                base
+            }
+        }
+
+        internal fun formatAssistantTurnText(msg: LocalServerChatClient.ChatMessage.Assistant): String {
+            val content = msg.content.orEmpty()
+            if (msg.toolCalls.isEmpty()) return content
+            val callTags = msg.toolCalls.joinToString("\n") { formatToolCallTag(it) }
+            return if (content.isNotBlank()) "$content\n$callTags" else callTags
+        }
+
+        internal fun wrapToolContentForLegacyUserTurn(toolName: String?, content: String): String {
+            val trimmed = content.trimStart()
+            if (trimmed.startsWith(AgentToolsProtocol.TOOL_RESPONSE_OPEN, ignoreCase = true)) {
+                return content
+            }
+            val safeName = sanitizeToolAttr(toolName ?: "tool")
+            return "<tool_response name=\"$safeName\" status=\"ok\">\n$content\n${AgentToolsProtocol.TOOL_RESPONSE_CLOSE}"
+        }
+
+        internal fun messagesToHistoryTurns(
+            messages: List<LocalServerChatClient.ChatMessage>,
+        ): List<ChatHistoryTurn> {
+            val out = ArrayList<ChatHistoryTurn>(messages.size)
+            for (msg in messages) {
+                when (msg) {
+                    is LocalServerChatClient.ChatMessage.User -> out.add(
+                        ChatHistoryTurn(
+                            role = "user",
+                            text = msg.text,
+                            imageUris = msg.imageDataUris,
+                        )
+                    )
+                    is LocalServerChatClient.ChatMessage.Assistant -> {
+                        val formatted = formatAssistantTurnText(msg)
+                        if (formatted.isNotEmpty()) {
+                            out.add(ChatHistoryTurn(
+                                role = "assistant",
+                                text = formatted,
+                                reasoningContent = msg.reasoningContent,
+                                structuredToolCalls = msg.toolCalls,
+                            ))
+                        }
+                    }
+                    is LocalServerChatClient.ChatMessage.Tool -> {
+                        out.add(ChatHistoryTurn(
+                            role = "tool",
+                            text = msg.content,
+                            toolCallId = msg.toolCallId,
+                            toolName = msg.name,
+                        ))
+                    }
+                    is LocalServerChatClient.ChatMessage.System -> Unit
+                }
+            }
+            return out
+        }
+
+        internal fun restoreMessagesFromHistoryTurns(
+            turns: List<ChatHistoryTurn>,
+        ): List<LocalServerChatClient.ChatMessage> {
+            var seq = 1
+            return restoreMessagesFromTurnPairs(
+                turns = turns.map { it to emptyList() },
+                preserveRawImageUris = true,
+                nextFallbackCallId = { "call_restored_${seq++}" },
+            )
+        }
+
+        private fun restoreMessagesFromTurnPairs(
+            turns: List<Pair<ChatHistoryTurn, List<ByteArray>>>,
+            preserveRawImageUris: Boolean = false,
+            nextFallbackCallId: () -> String,
+        ): List<LocalServerChatClient.ChatMessage> {
+            val out = ArrayList<LocalServerChatClient.ChatMessage>(turns.size)
+            var pendingAssistantCalls: List<LocalServerChatClient.ToolCall> = emptyList()
+            val restoredCallIds = HashSet<String>()
+
+            for (idx in turns.indices) {
+                val (turn, images) = turns[idx]
+                when (turn.role) {
+                    "system" -> Unit
+                    "user" -> {
+                        pendingAssistantCalls = emptyList()
+                        restoredCallIds.clear()
+                        val uris = if (preserveRawImageUris) {
+                            turn.imageUris
+                        } else {
+                            images.map { encodeImageDataUri(it) }
+                        }
+                        out.add(LocalServerChatClient.ChatMessage.User(turn.text, uris))
+                    }
+                    "assistant" -> {
+                        val clean = stripThinkBlock(turn.text)
+                        val followedByTool = (idx + 1 < turns.size) && turns[idx + 1].first.role == "tool"
+                        val recoveredCalls = if (followedByTool) {
+                            turn.structuredToolCalls ?: parseStructuredToolCallsForRestore(clean, nextFallbackCallId)
+                        } else {
+                            emptyList()
+                        }
+                        if (recoveredCalls.isNotEmpty()) {
+                            val strippedContent = AgentToolsProtocol.stripToolCalls(clean).trim()
+                            pendingAssistantCalls = recoveredCalls
+                            restoredCallIds.clear()
+                            out.add(
+                                LocalServerChatClient.ChatMessage.Assistant(
+                                    content = strippedContent.ifEmpty { null },
+                                    toolCalls = recoveredCalls,
+                                    reasoningContent = turn.reasoningContent,
+                                )
+                            )
+                        } else {
+                            pendingAssistantCalls = emptyList()
+                            restoredCallIds.clear()
+                            out.add(LocalServerChatClient.ChatMessage.Assistant(content = clean))
+                        }
+                    }
+                    "tool" -> {
+                        val pairedCall = if (turn.toolCallId == null) {
+                            pendingAssistantCalls.firstOrNull { it.id !in restoredCallIds }
+                        } else {
+                            pendingAssistantCalls.firstOrNull { it.id == turn.toolCallId }
+                        }
+                        if (pairedCall == null || !restoredCallIds.add(pairedCall.id)) continue
+                        out.add(
+                            LocalServerChatClient.ChatMessage.Tool(
+                                toolCallId = pairedCall.id,
+                                content = turn.text,
+                                name = turn.toolName ?: pairedCall.name,
+                            )
+                        )
+                    }
+                }
+            }
+            return out
+        }
+
+        private fun parseStructuredToolCallsForRestore(
+            cleanAssistantText: String,
+            nextFallbackCallId: () -> String,
+        ): List<LocalServerChatClient.ToolCall> {
+            val agentCalls = AgentToolsProtocol.parseAgentToolCalls(cleanAssistantText)
+            if (agentCalls.isNotEmpty()) {
+                return agentCalls.map { parsed ->
+                    LocalServerChatClient.ToolCall(
+                        id = parsed.callId.ifBlank { nextFallbackCallId() },
+                        name = parsed.toolName,
+                        arguments = parsed.argumentsJson,
+                    )
+                }
+            }
+            val imageCall = ImageTool.parse(cleanAssistantText)
+            if (imageCall != null) {
+                return listOf(
+                    LocalServerChatClient.ToolCall(
+                        id = nextFallbackCallId(),
+                        name = ImageTool.NAME,
+                        arguments = buildPromptArgumentsJson(imageCall.prompt),
+                    )
+                )
+            }
+            return emptyList()
+        }
+
+        private fun extractThinkBlock(raw: String): String? =
+            AssistantReply.parse(raw).thinking?.trim()?.takeIf { it.isNotEmpty() }
+
+        private fun sanitizeToolAttr(raw: String): String {
+            val sb = StringBuilder(raw.length)
+            for (ch in raw) {
+                if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-' || ch == '.') {
+                    sb.append(ch)
+                }
+            }
+            return sb.toString().ifEmpty { "tool" }
         }
 
         fun toPerformanceMetrics(
