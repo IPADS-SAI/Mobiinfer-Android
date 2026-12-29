@@ -910,19 +910,24 @@ bool omni_tts_queues_empty(struct omni_context * ctx_omni);
 // 停止所有线程（在 join 之前调用）
 void omni_stop_threads(struct omni_context * ctx_omni);
 
+struct OmniDuplexFrameTag {
+    int frame_id;
+    uint64_t generation;
+};
+
 bool stream_prefill(struct omni_context * ctx_omni,
                             std::string aud_fname,
                             std::string img_fname = "",
                             int index = 0,
                             int max_slice_nums = -1,  // -1 表示使用全局设置，>=1 表示本次 prefill 的 slice 数量
-                            std::string text = "");   // 用户文本片段：与 audio/image 同为一种 modality，
-                                                     // 在 index>=1 的用户输入阶段插入到当前 user turn 中。
-                                                     // 不会自动包裹任何 role/special token —— 调用方完全控制其字面值。
+                            std::string text = "",
+                            const OmniDuplexFrameTag * frame = nullptr);
 
 bool stream_decode(struct omni_context * ctx_omni,
                         std::string debug_dir,
                         int round_idx = -1,
-                        bool generate_audio = true);  // Suppress TTS for this decode without changing the session.
+                        bool generate_audio = true,
+                        const OmniDuplexFrameTag * frame = nullptr);
 
 // ============================================================================
 // 高层 Duplex Session API（推荐外部调用方使用）

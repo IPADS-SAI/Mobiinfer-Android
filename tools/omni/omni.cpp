@@ -4957,6 +4957,7 @@ struct DuplexDecodeReq {
     bool               generate_audio = true;
     std::string        debug_dir;
     int                round_idx = -1;
+    int                frame_id = -1;
     uint64_t           generation = 0;
     std::atomic<bool>  done{false};
     std::atomic<bool>  ok{false};
@@ -5018,10 +5019,10 @@ static bool duplex_prefill(omni_context * ctx_omni,
                            const std::string & aud_fname,
                            const std::string & img_fname,
                            int index, int max_slice_nums,
-                           const std::string & user_text = "");
+                           const std::string & user_text, const OmniDuplexFrameTag * tag);
 static bool duplex_decode(omni_context * ctx_omni,
                           const std::string & debug_dir,
-                          int round_idx, bool generate_audio);
+                          int round_idx, bool generate_audio, const OmniDuplexFrameTag * tag);
 
 // 读取 omni_output 互斥
 std::mutex buffer_mutex;
@@ -13563,7 +13564,7 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
         // Wait for the oldest admitted frame to finish both encoders.
         bool prefill_ok = !ctx_omni->system_snapshot_restore_failed &&
                           omni_audio_current(ctx_omni, decode_req->generation);
-        if (prefill_ok && dup->in_flight_prefill.load() > 0) {
+        if (prefill_ok && (decode_req->frame_id >= 0 || dup->in_flight_prefill.load() > 0)) {
             std::unique_ptr<DuplexPrefillPacket> packet;
             const auto wait_start = std::chrono::steady_clock::now();
             {
@@ -13583,8 +13584,15 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                 }
                 if (!ctx_omni->break_event.load() && omni_audio_current(ctx_omni, decode_req->generation) &&
                     !dup->prefill_queue.empty()) {
-                    packet = std::move(dup->prefill_queue.front());
-                    dup->prefill_queue.pop();
+                    const auto & front = *dup->prefill_queue.front();
+                    if (front.generation == decode_req->generation &&
+                        (decode_req->frame_id < 0 || front.index == decode_req->frame_id)) {
+                        packet = std::move(dup->prefill_queue.front());
+                        dup->prefill_queue.pop();
+                    }
+                }
+                if (!packet && decode_req->frame_id >= 0) {
+                    prefill_ok = false;
                 }
             }
             LOG_INF("Omni prefill: llm_packet_wait_ms=%.3f\n",
@@ -13664,7 +13672,7 @@ static bool duplex_prefill(omni_context * ctx_omni,
                            const std::string & aud_fname,
                            const std::string & img_fname,
                            int index, int max_slice_nums,
-                           const std::string & user_text) {
+                           const std::string & user_text, const OmniDuplexFrameTag * tag) {
     if (!ctx_omni || !ctx_omni->duplex) {
         LOG_ERR("duplex_prefill: pipeline not initialized\n");
         return false;
@@ -13680,7 +13688,7 @@ static bool duplex_prefill(omni_context * ctx_omni,
     std::lock_guard<std::mutex> submit(dup->encoder_submit_mtx);
     {
         std::unique_lock<std::mutex> lock(dup->llm_mtx);
-        frame->generation = ctx_omni->audio_generation.load();
+        frame->generation = tag ? tag->generation : ctx_omni->audio_generation.load();
         frame->packet->generation = frame->generation;
         dup->in_flight_cv.wait(lock, [&] {
             return dup->in_flight_prefill < DuplexPipeline::PREFILL_CAP ||
@@ -13709,7 +13717,7 @@ static bool duplex_prefill(omni_context * ctx_omni,
 
 static bool duplex_decode(omni_context * ctx_omni,
                           const std::string & debug_dir,
-                          int round_idx, bool generate_audio) {
+                          int round_idx, bool generate_audio, const OmniDuplexFrameTag * tag) {
     if (!ctx_omni || !ctx_omni->duplex) {
         LOG_ERR("duplex_decode: pipeline not initialized\n");
         return false;
@@ -13723,7 +13731,8 @@ static bool duplex_decode(omni_context * ctx_omni,
     req.generate_audio = generate_audio;
     req.debug_dir = debug_dir;
     req.round_idx = round_idx;
-    req.generation = ctx_omni->audio_generation.load();
+    req.frame_id = tag ? tag->frame_id : -1;
+    req.generation = tag ? tag->generation : ctx_omni->audio_generation.load();
 
     {
         std::unique_lock<std::mutex> lk(dup->llm_mtx);
@@ -13798,7 +13807,7 @@ void omni_start_speech_workers(omni_context * ctx_omni) {
     }
 }
 
-bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text) {
+bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text, const OmniDuplexFrameTag * frame) {
 
     if (!ctx_omni || ctx_omni->session_stop_event.load()) {
         return false;
@@ -13818,7 +13827,7 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
     //   仍沿用下方原逻辑；线程启动点会在原逻辑末尾调用 duplex_start_threads。
     if (ctx_omni->duplex_mode && ctx_omni->async && index > 0
         && ctx_omni->system_prompt_initialized && ctx_omni->duplex != nullptr) {
-        return duplex_prefill(ctx_omni, aud_fname, img_fname, index, max_slice_nums, text);
+        return duplex_prefill(ctx_omni, aud_fname, img_fname, index, max_slice_nums, text, frame);
     }
 
     if (index == 0) {
@@ -14161,7 +14170,7 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
     return !ctx_omni->system_snapshot_restore_failed.load();
 }
 
-bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int round_idx, bool generate_audio) {
+bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int round_idx, bool generate_audio, const OmniDuplexFrameTag * frame) {
     const uint64_t audio_generation = ctx_omni->audio_generation.load();
     const bool emit_tts = generate_audio && ctx_omni->use_tts;
     if (ctx_omni->session_stop_event.load() || ctx_omni->system_snapshot_restore_failed) {
@@ -14174,7 +14183,7 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
     //   test-duplex.cpp）行为与老 stream_decode 一致。
     if (ctx_omni->duplex_mode && ctx_omni->async
         && ctx_omni->system_prompt_initialized && ctx_omni->duplex != nullptr) {
-        return duplex_decode(ctx_omni, debug_dir, round_idx, generate_audio);
+        return duplex_decode(ctx_omni, debug_dir, round_idx, generate_audio, frame);
     }
 
     // NOTE: 不再自动归档旧输出目录，因为这会导致同一 session 中每轮对话的输出被移走
@@ -14935,11 +14944,13 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
 struct OmniDuplexPendingFrame {
     OmniDuplexFrame frame;
     int64_t frame_id;
+    uint64_t generation;
     std::chrono::high_resolution_clock::time_point t_push;
 };
 
 struct OmniDuplexInflightFrame {
     int64_t frame_id;
+    uint64_t generation;
     int64_t user_seq;
     std::chrono::high_resolution_clock::time_point t_push;
     std::chrono::high_resolution_clock::time_point t_prefilled;
@@ -14992,12 +15003,14 @@ static void duplex_session_prefill_worker_func(omni_context * ctx_omni) {
 
         // Submit the frame to both encoder lanes.
         const bool stop_requested = ctx_omni->session_stop_event.load(std::memory_order_acquire);
+        const OmniDuplexFrameTag tag{static_cast<int>(pf.frame_id), pf.generation};
         bool ok = !stop_requested &&
                   stream_prefill(ctx_omni, pf.frame.aud_fname, pf.frame.img_fname,
-                                 (int)pf.frame_id, pf.frame.max_slice_nums, pf.frame.text);
+                                 tag.frame_id, pf.frame.max_slice_nums, pf.frame.text, &tag);
 
         OmniDuplexInflightFrame inf;
         inf.frame_id       = pf.frame_id;
+        inf.generation     = pf.generation;
         inf.user_seq       = pf.frame.user_seq;
         inf.t_push         = pf.t_push;
         inf.t_prefilled    = std::chrono::high_resolution_clock::now();
@@ -15038,7 +15051,8 @@ static void duplex_session_decode_worker_func(omni_context * ctx_omni) {
         } else {
             // 等本帧 LLM 完成
             auto t_dec_start = std::chrono::high_resolution_clock::now();
-            bool ok = stream_decode(ctx_omni, sess->debug_dir, (int)inf.frame_id);
+            const OmniDuplexFrameTag tag{static_cast<int>(inf.frame_id), inf.generation};
+            bool ok = stream_decode(ctx_omni, sess->debug_dir, tag.frame_id, true, &tag);
             auto t_dec_end   = std::chrono::high_resolution_clock::now();
 
             r.ok       = ok;
@@ -15142,8 +15156,8 @@ int64_t omni_duplex_push_frame(struct omni_context * ctx_omni,
 
     OmniDuplexPendingFrame pf;
     pf.frame    = frame;
-    pf.frame_id = sess->frame_id_counter.fetch_add(1) + 1;  // chunk 0 已被 session_begin 占用
     pf.t_push   = std::chrono::high_resolution_clock::now();
+    int64_t frame_id;
 
     {
         std::unique_lock<std::mutex> lk(sess->pending_mtx);
@@ -15151,11 +15165,14 @@ int64_t omni_duplex_push_frame(struct omni_context * ctx_omni,
             return sess->pending_frames.size() < DuplexSession::PENDING_MAX || !sess->running.load();
         });
         if (!sess->running.load()) return -1;
+        frame_id = sess->frame_id_counter.fetch_add(1) + 1; // Index zero is the system prompt.
+        pf.frame_id = frame_id;
+        pf.generation = ctx_omni->audio_generation.load();
         sess->pending_frames.push(std::move(pf));
         sess->in_flight.fetch_add(1);
     }
     sess->pending_cv.notify_all();
-    return pf.frame_id;
+    return frame_id;
 }
 
 bool omni_duplex_wait_next_frame(struct omni_context * ctx_omni,
