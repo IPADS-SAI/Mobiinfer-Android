@@ -60,8 +60,7 @@ internal object RuntimeModelCompatibility {
             }
             return blocked(CompatibilityReasonCode.UNSUPPORTED_BACKEND)
         }
-        // Resolve from the original catalog. resolvedForBackend(HTP) on a
-        // previously resolved standard copy would return the stale copy itself.
+        // Compare with the authoritative binding even for a previously selected copy.
         if (model.standardVariant != null) {
             val expected = ModelInfo.findModelFor(model.id, backend, includeRetired = true)
             if (expected == null || !sameWeights(expected, model)) {
@@ -144,7 +143,7 @@ internal object RuntimeModelCompatibility {
         recommendedVmemTier = if (isImage) CapabilityVmemTier.STANDARD else CapabilityVmemTier.NONE,
         maxContextTokens = if (isImage || isTts) null else maxContextSize,
         modelSizeBytes = ggufBytes,
-        quantization = quant,
+        quantization = weights.quant,
     )
 
     private fun BackendCapability.asSnapshot() = BackendProbeSnapshot(

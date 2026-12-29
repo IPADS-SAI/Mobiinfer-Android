@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.model.ExternalMoEPackage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -83,7 +84,9 @@ class VlmMmprojAndTokensTest {
         val actualSha = MessageDigest.getInstance("SHA-256")
             .digest(mmprojBytes)
             .joinToString("") { "%02x".format(it) }
-        val pinnedModel = qwen4.copy(mmprojSha256 = actualSha)
+        val weights = qwen4.weights as ExternalMoEPackage
+        val pinned = weights.copy(projector = requireNotNull(weights.projector).copy(sha256 = actualSha))
+        val pinnedModel = qwen4.copy(variant = qwen4.variant.copy(packages = listOf(pinned)))
         assertFalse(ModelStorage.hasMmprojUpdateInDir(root, pinnedModel))
     }
 

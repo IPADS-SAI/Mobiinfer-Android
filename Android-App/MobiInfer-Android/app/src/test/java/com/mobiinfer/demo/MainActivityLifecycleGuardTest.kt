@@ -1,5 +1,9 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.model.ModelSource
+import com.mobiinfer.demo.model.PackageFile
+import com.mobiinfer.demo.model.StandardGgufPackage
+import com.mobiinfer.demo.model.singleModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -383,10 +387,18 @@ class MainActivityLifecycleGuardTest {
     }
 
     @Test fun resolveModelByDirectoryWithoutGuessingAtMissingOrAmbiguousPaths() {
-        val first = ModelInfo.DEFAULT_MODEL.copy(id = "first", ggufFileName = "model.gguf", storageDirName = "one")
-        val other = first.copy(id = "other", storageDirName = "two")
-        val imported = first.copy(id = "import", localRelativePath = "source.gguf", localSourcePath = "/sdcard/source.gguf")
-        val stale = first.copy(id = "removed")
+        fun fixture(id: String, dir: String) = ModelInfo(
+            singleModel(id, id, StandardGgufPackage(
+                quant = "Q4_K_M", description = ModelDescriptionKey.LOCAL,
+                gguf = PackageFile("model.gguf"), source = ModelSource(), storageDir = dir,
+                backends = RuntimeBackend.entries.toSet(),
+            )),
+            RuntimeBackend.NPU_HEXAGON,
+        )
+        val first = fixture("first", "one")
+        val other = fixture("other", "two")
+        val imported = fixture("import", "one").copy(localRelativePath = "source.gguf", localSourcePath = "/sdcard/source.gguf")
+        val stale = fixture("removed", "one")
         fun lookup(path: String, candidates: List<ModelInfo> = listOf(stale, first, other, imported)) =
             MainActivityLifecycleGuard.resolveModelForPath(path, other, candidates, { model ->
                 require(model !== stale) { "Invalid local model path" }
@@ -397,7 +409,7 @@ class MainActivityLifecycleGuardTest {
         assertEquals(imported, lookup("/sdcard/source.gguf"))
         assertNull(lookup("/models/three/model.gguf"))
         assertNull(lookup(""))
-        assertNull(lookup("/models/two/model.gguf", listOf(other.copy(id = "ambiguous"), other)))
+        assertNull(lookup("/models/two/model.gguf", listOf(fixture("ambiguous", "two"), other)))
     }
 
     @Test

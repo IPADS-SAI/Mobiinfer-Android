@@ -692,7 +692,9 @@ class CapabilityCardBinderTest {
     fun endToEndRuntimeModelCompatibilityIntegrationWithRealModels() {
         val textModel = ModelInfo.AVAILABLE_MODELS.first { !it.isImage && !it.isTts && it.expertsDirectory == null }
         val imageModel = ModelInfo.AVAILABLE_MODELS.first { it.isImage }
-        val largeLocal = textModel.copy(
+        val largeLocal = localModelInfo(
+            displayName = "Local (Q4_K_M)",
+            ggufFileName = "large.gguf",
             id = "custom-local-gguf",
             localRelativePath = "large.gguf",
             ggufBytes = 15_000_000_000L,

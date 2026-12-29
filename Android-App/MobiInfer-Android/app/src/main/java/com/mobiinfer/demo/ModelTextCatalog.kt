@@ -12,6 +12,7 @@ import androidx.annotation.StringRes
  * reflection, safe under resource shrinking).
  */
 enum class ModelDescriptionKey(val resName: String) {
+    LOCAL("local_import_label"),
     QWEN4_IQ2_NL_G16("model_desc_qwen4_iq2_nl_g16"),
     QWEN4_MIX23("model_desc_qwen4_mix23"),
     QWEN4_IQ3_NL_G16("model_desc_qwen4_iq3_nl_g16"),
@@ -87,6 +88,7 @@ enum class ModelTierLabelKey(val resName: String) {
 object ModelTextCatalog {
     @StringRes
     fun descriptionRes(key: ModelDescriptionKey): Int = when (key) {
+        ModelDescriptionKey.LOCAL -> R.string.local_import_label
         ModelDescriptionKey.QWEN4_IQ2_NL_G16 -> R.string.model_desc_qwen4_iq2_nl_g16
         ModelDescriptionKey.QWEN4_MIX23 -> R.string.model_desc_qwen4_mix23
         ModelDescriptionKey.QWEN4_IQ3_NL_G16 -> R.string.model_desc_qwen4_iq3_nl_g16

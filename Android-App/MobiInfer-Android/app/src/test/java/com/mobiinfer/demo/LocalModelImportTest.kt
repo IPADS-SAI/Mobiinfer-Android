@@ -99,7 +99,7 @@ class LocalModelImportTest {
         Files.createSymbolicLink(link.toPath(), source.toPath())
         assertEquals(direct, resolve(link, listOf(direct)))
         assertNull(resolve(link))
-        assertNull(resolve(source, listOf(direct, direct.copy(id = "ambiguous"))))
+        assertNull(resolve(source, listOf(direct, direct.copy(variant = direct.variant.copy(id = "ambiguous")))))
         assertNull(resolve(temp.newFile("projector.gguf").apply { writeBytes(gguf("clip")) }))
         assertNull(resolve(temp.newFile("draft.gguf").apply { writeBytes(gguf("dspark")) }))
         assertNull(resolve(temp.newFile("broken.gguf").apply { writeBytes(gguf().dropLast(1).toByteArray()) }))

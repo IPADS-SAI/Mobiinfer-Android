@@ -611,7 +611,7 @@ class ModelPrefsStoreTest {
     fun imageCfgUsesTheSliderGridAndKeepsModelOverridesSeparate() {
         val prefs = FakeSharedPreferences()
         val global = ModelInfo.AVAILABLE_MODELS.first { it.defaultCfg == null }
-        val model = global.copy(id = "cfg-test", defaultCfg = 4f)
+        val model = ModelInfo.AVAILABLE_MODELS.first { it.isImage && it.defaultCfg == 4f }
         prefs.edit().putFloat(ModelPrefsStore.KEY_IMAGE_CFG, 12f).apply()
         assertEquals(10f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
         assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
@@ -631,7 +631,7 @@ class ModelPrefsStoreTest {
     fun nonFiniteImageCfgFallsBackOnReadAndCannotOverwriteAValidSetting() {
         val prefs = FakeSharedPreferences()
         val global = ModelInfo.AVAILABLE_MODELS.first { it.defaultCfg == null }
-        val model = global.copy(id = "cfg-test", defaultCfg = 4f)
+        val model = ModelInfo.AVAILABLE_MODELS.first { it.isImage && it.defaultCfg == 4f }
         ModelPrefsStore.setImageGenCfg(prefs, model, 2.5f)
         for (bad in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
             ModelPrefsStore.setImageGenCfg(prefs, model, bad)

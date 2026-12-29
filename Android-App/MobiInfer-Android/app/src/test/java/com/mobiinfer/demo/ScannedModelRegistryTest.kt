@@ -105,7 +105,7 @@ class ScannedModelRegistryTest {
             assertTrue(qwen.isHybridGdn)
             assertTrue(qwen.isTextOnly)
             assertFalse(qwen.hasRemoteSources)
-            assertFalse(qwen.hasDirectUrls)
+            assertNull(qwen.weights.gguf.directUrl)
             assertTrue(qwen.ggufBytes!! > 0L)
 
             val custom = byPath.getValue("custom/a/b/c/model-7b-q4_k_m.gguf")
@@ -184,13 +184,11 @@ class ScannedModelRegistryTest {
 
     @Test
     fun scannedModelIsAvailableAndResolvableForBackend() {
-        val scanned = ModelInfo(
+        val scanned = localModelInfo(
             id = "local-test0001",
             displayName = "Qwen3 8B (Q4_K_M, Local)",
-            descriptionResName = "Local GGUF",
             ggufFileName = "Qwen3-8B-Q4_K_M.gguf",
             ggufBytes = 1234L,
-            storageDirName = "local-test0001",
             quant = "Q4_K_M",
             architecture = "qwen35",
             supportsThinkingFromMetadata = true,
@@ -200,7 +198,7 @@ class ScannedModelRegistryTest {
         try {
             val available = ModelInfo.availableModelsFor(RuntimeBackend.CPU)
             assertTrue(available.any { it.id == scanned.id })
-            assertTrue(available.any { it.id == scanned.id })
+            assertEquals(RuntimeBackend.entries.toSet(), scanned.variant.byBackend.keys)
 
             val resolved = ModelInfo.findModelFor(scanned.id, RuntimeBackend.CPU)
             assertNotNull(resolved)
@@ -217,13 +215,11 @@ class ScannedModelRegistryTest {
 
     @Test
     fun legacyLocalCatalogSelectionResolvesToScannedModelByFileName() {
-        val scanned = ModelInfo(
+        val scanned = localModelInfo(
             id = "local-legacy9b",
             displayName = "Qwen3.5-9B (UD-Q4_K_XL, Local)",
-            descriptionResName = "Local GGUF",
             ggufFileName = "Qwen3.5-9B-UD-Q4_K_XL.gguf",
             ggufBytes = 1234L,
-            storageDirName = "local-legacy9b",
             quant = "UD-Q4_K_XL",
             architecture = "qwen35",
             supportsThinkingFromMetadata = true,
@@ -291,7 +287,11 @@ class ScannedModelRegistryTest {
             val models = ScannedModelRegistry.scanRoot(root)
             assertEquals(2, models.size)
 
+            val snapshot = ScannedModelRegistry.serializeSnapshot(models)
+            assertEquals(models, ScannedModelRegistry.parseSnapshot(snapshot))
             val bundle = models.single { it.localBundleDir != null }
+            assertNull(bundle.bundleManifestFile)
+            assertFalse(bundle.hasRemoteSources)
             assertTrue(bundle.id.startsWith("local-"))
             assertEquals("Qwen3.5-35B-A3B (Q4_K_M, Local)", bundle.displayName)
             assertEquals("Q4_K_M", bundle.quant)
@@ -462,10 +462,9 @@ class ScannedModelRegistryTest {
 
     @Test
     fun scannedLocalBundleResolvesForNpuAndNotForCpu() {
-        val bundle = ModelInfo(
+        val bundle = localModelInfo(
             id = "local-bundle0001",
             displayName = "Qwen3.5-35B-A3B (Q4_K_M, Local)",
-            descriptionResName = "Local NPU bundle",
             ggufFileName = "models/qwen35-les-hexagon.gguf",
             mmprojFileName = "models/mmproj.gguf",
             mmprojOptionalForInference = true,
@@ -475,7 +474,6 @@ class ScannedModelRegistryTest {
             expertsLayerCount = 40,
             draftFileName = "models/dspark.gguf",
             draftOptionalForInference = true,
-            storageDirName = "local-bundle0001",
             quant = "Q4_K_M",
             architecture = "qwen35moe",
             localRelativePath = "custom-b/models/qwen35-les-hexagon.gguf",
@@ -485,6 +483,7 @@ class ScannedModelRegistryTest {
         try {
             val npu = ModelInfo.findModelFor(bundle.id, RuntimeBackend.NPU_HEXAGON)
             assertNotNull(npu)
+            assertEquals(setOf(RuntimeBackend.NPU_HEXAGON), bundle.variant.byBackend.keys)
             assertEquals("experts-htp-tiled", npu!!.expertsDirectory)
             assertEquals("custom-b", npu.localBundleDir)
             assertEquals("models/dspark.gguf", npu.draftFileName)

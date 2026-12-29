@@ -3,6 +3,8 @@ package com.mobiinfer.demo
 import com.mobiinfer.demo.capability.CapabilityBackend
 import com.mobiinfer.demo.capability.CompatibilityReasonCode
 import com.mobiinfer.demo.capability.CompatibilityStatus
+import com.mobiinfer.demo.model.PackageFile
+import com.mobiinfer.demo.model.StandardGgufPackage
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -73,7 +75,9 @@ class RuntimeModelCompatibilityTest {
             selectedSkel = 0, reasonCode = "raw_arch_below_supported_floor"))
         assertTrue(verdict(limited, older).hardBlocked)
         assertTrue(CompatibilityReasonCode.UNSUPPORTED_BACKEND in verdict(limited, older).reasonCodes)
-        assertEquals(CapabilityBackend.CPU, verdict(text.copy(acousticFileName = "voice"), null, probed = false).selectedBackend)
+        val voice = (text.weights as StandardGgufPackage).copy(acoustic = PackageFile("voice"))
+        val tts = text.copy(variant = text.variant.copy(packages = listOf(voice)))
+        assertEquals(CapabilityBackend.CPU, verdict(tts, null, probed = false).selectedBackend)
     }
 
     @Test fun imageSkelsMemoryAndQuarantineDoNotAffectChat() {
@@ -138,7 +142,7 @@ class RuntimeModelCompatibilityTest {
                 assertEquals(raw, wrong)
                 assertNull(verdict(wrong, runtime(backend)).selectedBackend)
                 assertFalse(RuntimeModelCompatibility.sameWeights(raw, file))
-                assertTrue(RuntimeModelCompatibility.sameWeights(file, file.copy(displayName = "old label")))
+                assertTrue(RuntimeModelCompatibility.sameWeights(file, file.copy(variant = file.variant.copy(family = file.family.copy(title = "old label")))))
 
                 // Switching back to HTP must not turn the old standard file
                 // into a direct import or a tiled bundle with the same id.
@@ -225,9 +229,12 @@ class RuntimeModelCompatibilityTest {
     }
 
     @Test fun localGgufWeightSizeOnlyWarnsAndNeverSwitchesBackend() {
+        val localFile = (text.weights as StandardGgufPackage).copy(
+            gguf = text.gguf.copy(bytes = 15_000_000_000L), quant = "Q4_K_M",
+        )
         val direct = text.copy(
-            id = "read-only-local", localRelativePath = "local.gguf", ggufBytes = 15_000_000_000L,
-            quant = "Q4_K_M", architecture = "llama",
+            variant = text.variant.copy(id = "read-only-local", packages = listOf(localFile)),
+            localRelativePath = "local.gguf", architecture = "llama",
         )
         for (backend in listOf(RuntimeBackend.CPU, RuntimeBackend.GPU_VULKAN)) {
             val result = verdict(direct, runtime(backend, gb = 6))

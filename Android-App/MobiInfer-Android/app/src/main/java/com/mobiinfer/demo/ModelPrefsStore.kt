@@ -487,7 +487,7 @@ object ModelPrefsStore {
      * streaming Flash KV context tier on high-RAM devices (Qwen3.5 stays at 128K).
      */
     fun supportsStreamingMillionContext(model: ModelInfo): Boolean =
-        model.supportsUltraLongContext && model.id.startsWith("qwen4-")
+        model.capabilities.streamingMillionContext
 
     /** Uncapped model-level maximum context size (1M for Qwen4, 128K for Qwen3.5, etc.). */
     fun modelMaxContextSize(model: ModelInfo): Int =
@@ -518,7 +518,7 @@ object ModelPrefsStore {
         if (!lowVmem) return ramBounded
         val lowVmemCap = when {
             model.expertsDirectory == null -> MAX_LOW_VMEM_DENSE_CONTEXT_SIZE
-            model.id.startsWith("qwen4-") || model.id.startsWith("qwen35-") -> MAX_LOW_VMEM_HYBRID_CONTEXT_SIZE
+            model.isHybridGdn && model.supportsUltraLongContext -> MAX_LOW_VMEM_HYBRID_CONTEXT_SIZE
             RamTier.fromDecimalMb(totalRamMb) == RamTier.RAM_LE_6G ||
                 RamTier.fromDecimalMb(totalRamMb) == RamTier.RAM_8G -> MAX_LOW_VMEM_ATTN_LOW_RAM_CONTEXT_SIZE
             else -> MAX_LOW_VMEM_ATTN_CONTEXT_SIZE
