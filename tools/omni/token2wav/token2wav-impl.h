@@ -14,6 +14,7 @@
 #include <new>
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
+#include "ggml-cpu.h"
 
 namespace omni {
 namespace flow_matching {
@@ -1938,11 +1939,14 @@ namespace omni {
 namespace vocoder {
 namespace hifigan2 {
 struct hg2_stft16 {
+    static ggml_tensor * build_windowed_frames(ggml_context * ctx, ggml_tensor * x_tb,
+                                               ggml_tensor * window, bool use_cpu_custom_ops);
     static bool hg_stft16_build_graph(ggml_context *            ctx,
                                        const hg2_stft16_params & params,
                                        ggml_tensor *             x_tb,
                                        ggml_tensor **            out_real_ftb,
-                                       ggml_tensor **            out_imag_ftb);
+                                       ggml_tensor **            out_imag_ftb,
+                                       bool                      use_cpu_custom_ops = false);
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -2016,14 +2020,49 @@ namespace vocoder {
 namespace hifigan2 {
 struct hg2_model;
 }
-struct voc_hg2_model;
+struct voc_hg2_exec_cache;
+
+// Graph slots share one arena and execute serially.
+class voc_hg2_cache_keys {
+public:
+    static constexpr int kFirstChunkSlot = 0;
+    static constexpr int kSteadySlot = 1;
+    static constexpr int kDynamicSlot = 2;
+    static constexpr int kNumSlots = 4;
+
+    int find(int64_t T_mel, int64_t Tc);
+    int replacement(int64_t T_mel, int64_t Tc) const;
+    void set(int slot, int64_t T_mel, int64_t Tc);
+    void clear(int slot);
+
+    static constexpr int64_t kFirstTmel = 50;
+    static constexpr int64_t kSteadyTmel = 58;
+    static constexpr int64_t kSteadyTc = 8 * hifigan2::hg2_hift_generator::HG2_SAMPLES_PER_MEL;
+
+private:
+    struct shape {
+        int64_t T_mel = -1;
+        int64_t Tc = -1;
+    };
+    shape slots_[kNumSlots];
+    int next_dynamic_ = kDynamicSlot;
+};
+
+class voc_hg2_graph_binding {
+public:
+    bool bind(ggml_gallocr_t arena, ggml_context * ctx, ggml_cgraph * graph);
+
+private:
+    uint64_t generation_ = 0;
+};
+
 struct voc_hg2_runner;
 struct voc_hg2_model {
     std::string gguf_path;
     ggml_backend_t backend = nullptr;
     ggml_gallocr_t galloc  = nullptr;
     std::shared_ptr<void> weights_owner;
-    std::shared_ptr<void> exec_cache;
+    std::shared_ptr<voc_hg2_exec_cache> exec_cache;
     std::shared_ptr<hifigan2::hg2_model> hg2;
     int32_t num_threads = 1;
     ~voc_hg2_model() { voc_hg2_model_free(); }
@@ -2031,8 +2070,15 @@ struct voc_hg2_model {
                                       const std::string & device,
                                       int32_t             num_threads_in);
     void voc_hg2_model_set_num_threads(int32_t n_threads);
-    void voc_hg2_model_reset_stream();
     void voc_hg2_model_free();
+
+    ggml_threadpool_t cpu_threadpool() const { return cpu_pool_.get(); }
+
+private:
+    friend struct voc_hg2_runner;
+    // The backend borrows this pool. Model setup/teardown require exclusive ownership.
+    std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> cpu_pool_{nullptr, ggml_threadpool_free};
+    std::mutex exec_mutex_;
 };
 struct voc_hg2_runner {
     voc_hg2_model * model = nullptr;
@@ -2046,6 +2092,7 @@ struct voc_hg2_runner {
                              int64_t                    T_mel,
                              std::vector<float> &       out_wave_bt,
                              int64_t &                  out_T_audio) const;
+    // Read at most max_source_samples from the end of the source tensor.
     bool voc_hg2_runner_eval_stream(const std::vector<float> & speech_feat_bct,
                                     int64_t                    T_mel,
                                     const std::vector<float> & cache_source_bt1,
@@ -2053,7 +2100,8 @@ struct voc_hg2_runner {
                                     std::vector<float> &       out_wave_bt,
                                     int64_t &                  out_T_audio,
                                     std::vector<float> &       out_source_bt1,
-                                    int64_t &                  out_T_source) const;
+                                    int64_t &                  out_T_source,
+                                    int64_t                    max_source_samples = INT64_MAX) const;
 };
 }  // namespace vocoder
 }  // namespace omni
@@ -2299,7 +2347,6 @@ class Token2Wav {
     // Persistent scratch buffers reused across push_tokens_window chunks (zero steady-state mallocs).
     std::vector<float> mel_bct_buf_;
     std::vector<float> mel_in_bct_buf_;
-    std::vector<float> voc_out_source_buf_;
     std::vector<float> voc_next_mel_cache_buf_;
     std::vector<float> voc_next_source_cache_buf_;
     std::vector<float> voc_next_speech_cache_buf_;

@@ -18,6 +18,7 @@
 #include "server-listener.h"
 #include "session.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -56,6 +57,224 @@ void check_impl(bool cond, const char * expr, const std::string & msg, int line)
 
 #define CHECK(cond)            check_impl((cond), #cond, "", __LINE__)
 #define CHECK_MSG(cond, msg)   check_impl((cond), #cond, (msg), __LINE__)
+
+void test_vocoder_windowed_frames() {
+    using omni::vocoder::hifigan2::hg2_stft16;
+    using omni::vocoder::hifigan2::hg2_stft16_params;
+    constexpr int64_t N = hg2_stft16_params::HG2_N_FFT;
+    constexpr int64_t hop = hg2_stft16_params::HG2_HOP;
+    constexpr int64_t pad = hg2_stft16_params::HG2_PAD;
+
+    omni::vocoder::voc_hg2_model model;
+    model.backend = ggml_backend_cpu_init();
+    CHECK(model.backend);
+    if (!model.backend) {
+        return;
+    }
+    model.voc_hg2_model_set_num_threads(4);
+    auto * pool = model.cpu_threadpool();
+    CHECK(pool);
+    model.voc_hg2_model_set_num_threads(4);
+    CHECK(model.cpu_threadpool() == pool);
+
+    for (const int64_t length : { 1, 8, 9, 10, 15, 16, 17, 20, 21, 24000, 27840, 27841 }) {
+        const int64_t batches = length < 100 ? 2 : 1;
+        // The reference graph and its results fit alongside the fused graph.
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+            ggml_init({ 16 * 1024 * 1024, nullptr, false }), ggml_free);
+        CHECK(ctx != nullptr);
+        if (!ctx) {
+            return;
+        }
+        auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, length, batches);
+        hg2_stft16_params params;
+        CHECK(params.hg_stft16_params_init(ctx.get()));
+        auto * fused = hg2_stft16::build_windowed_frames(ctx.get(), input, params.window, true);
+        if (length <= pad) {
+            CHECK(fused == nullptr);
+            continue;
+        }
+        auto * reference = hg2_stft16::build_windowed_frames(ctx.get(), input, params.window, false);
+        CHECK(fused && reference);
+        if (!fused || !reference) {
+            return;
+        }
+        const int64_t frame_count = length / hop + 1;
+        CHECK(fused->ne[0] == N && fused->ne[1] == frame_count && fused->ne[2] == batches);
+        CHECK(ggml_are_same_shape(fused, reference));
+        const auto output_bytes = ggml_nbytes(fused);
+        CHECK(output_bytes == ggml_nbytes(reference));
+        if (output_bytes != ggml_nbytes(reference)) {
+            return;
+        }
+
+        auto * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, reference);
+        ggml_build_forward_expand(graph, fused);
+        // Recompute with changed inputs on the same pool, including values that produce signed zero.
+        auto * samples = static_cast<float *>(input->data);
+        for (int run = 0; run < 2; ++run) {
+            for (int64_t i = 0; i < length * batches; ++i) {
+                samples[i] = static_cast<float>((i * 37 + run * 55) % 251 - 125) / 125.0f;
+            }
+            CHECK(ggml_backend_graph_compute(model.backend, graph) == GGML_STATUS_SUCCESS);
+            CHECK_MSG(std::memcmp(reference->data, fused->data, output_bytes) == 0, std::to_string(length));
+            CHECK(model.cpu_threadpool() == pool);
+        }
+
+        if (length == 21) {
+            model.voc_hg2_model_set_num_threads(2);
+            CHECK(model.cpu_threadpool() && model.cpu_threadpool() != pool);
+            CHECK(model.num_threads == 2);
+            CHECK(ggml_backend_graph_compute(model.backend, graph) == GGML_STATUS_SUCCESS);
+            CHECK(std::memcmp(reference->data, fused->data, output_bytes) == 0);
+
+            model.voc_hg2_model_set_num_threads(1);
+            CHECK(!model.cpu_threadpool());
+            CHECK(ggml_backend_graph_compute(model.backend, graph) == GGML_STATUS_SUCCESS);
+            CHECK(std::memcmp(reference->data, fused->data, output_bytes) == 0);
+
+            model.voc_hg2_model_set_num_threads(4);
+            pool = model.cpu_threadpool();
+            CHECK(pool);
+        }
+    }
+    model.voc_hg2_model_free();
+    CHECK(!model.backend && !model.cpu_threadpool());
+}
+
+void test_vocoder_stft_roundtrip() {
+    using namespace omni::vocoder::hifigan2;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({ 4 * 1024 * 1024, nullptr, false }), ggml_free);
+    CHECK(ctx != nullptr);
+    if (!ctx) {
+        return;
+    }
+
+    constexpr int64_t length = 480;
+    auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, length);
+    auto * samples = static_cast<float *>(input->data);
+    for (int64_t i = 0; i < length; ++i) {
+        samples[i] = std::sin(static_cast<float>(i) * 0.071f);
+    }
+    hg2_stft16_params params;
+    CHECK(params.hg_stft16_params_init(ctx.get()));
+
+    auto * graph = ggml_new_graph(ctx.get());
+    auto roundtrip = [&](bool fused) -> ggml_tensor * {
+        ggml_tensor * real = nullptr;
+        ggml_tensor * imag = nullptr;
+        ggml_tensor * wave = nullptr;
+        if (!hg2_stft16::hg_stft16_build_graph(ctx.get(), params, input, &real, &imag, fused) ||
+            !hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real, imag, &wave)) {
+            return nullptr;
+        }
+        wave = ggml_cont(ctx.get(), wave);
+        ggml_build_forward_expand(graph, wave);
+        return wave;
+    };
+
+    auto * reference = roundtrip(false);
+    auto * fused = roundtrip(true);
+    CHECK(reference && fused);
+    if (!reference || !fused) {
+        return;
+    }
+    CHECK(ggml_graph_compute_with_ctx(ctx.get(), graph, 1) == GGML_STATUS_SUCCESS);
+    CHECK(reference->ne[0] == length && ggml_are_same_shape(reference, fused));
+    CHECK(ggml_nbytes(reference) == ggml_nbytes(fused) &&
+          std::memcmp(reference->data, fused->data, ggml_nbytes(reference)) == 0);
+}
+
+void test_vocoder_graph_cache_keys() {
+    using keys = omni::vocoder::voc_hg2_cache_keys;
+    keys cache;
+    CHECK(cache.find(50, 0) == -1);
+    CHECK(cache.replacement(50, 0) == keys::kFirstChunkSlot);
+    cache.set(keys::kFirstChunkSlot, 50, 0);
+    CHECK(cache.replacement(58, 3840) == keys::kSteadySlot);
+    cache.set(keys::kSteadySlot, 58, 3840);
+
+    // Same mel length, different source cache lengths must remain distinct.
+    CHECK(cache.find(58, 0) == -1);
+    const int offline = cache.replacement(58, 0);
+    cache.set(offline, 58, 0);
+    CHECK(cache.find(58, 1920) == -1);
+    const int tail = cache.replacement(58, 1920);
+    CHECK(tail != offline);
+    cache.set(tail, 58, 1920);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(cache.find(58, 1920) == tail);
+        CHECK(cache.find(58, 0) == offline);
+        CHECK(cache.find(50, 0) == keys::kFirstChunkSlot);
+        CHECK(cache.find(58, 3840) == keys::kSteadySlot);
+    }
+    CHECK(cache.find(57, 3840) == -1);
+    CHECK(cache.replacement(57, 3840) == tail);
+    cache.clear(tail); // Simulate a graph build failing after eviction.
+    CHECK(cache.find(58, 1920) == -1);
+    CHECK(cache.find(57, 3840) == -1);
+    cache.set(tail, 57, 3840);
+    CHECK(cache.find(57, 3840) == tail);
+    CHECK(cache.find(58, 0) == offline);
+}
+
+void test_vocoder_graph_arena_growth() {
+    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_cpu_init(), ggml_backend_free);
+    CHECK(backend != nullptr);
+    if (!backend) {
+        return;
+    }
+    std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> arena(
+        ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())), ggml_gallocr_free);
+    CHECK(arena != nullptr);
+    if (!arena) {
+        return;
+    }
+
+    ggml_backend_cpu_set_n_threads(backend.get(), 1);
+    struct slot {
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ ggml_init({ 32768, nullptr, true }), ggml_free };
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), 16, false);
+        ggml_tensor * input;
+        ggml_tensor * output;
+        omni::vocoder::voc_hg2_graph_binding binding;
+
+        explicit slot(int64_t length) {
+            input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, length);
+            ggml_set_input(input);
+            output = ggml_scale(ctx.get(), input, 2.0f);
+            ggml_set_output(output);
+            ggml_build_forward_expand(graph, output);
+        }
+    };
+
+    slot small(128);
+    slot large(16384);
+    auto run = [&](slot & s, float value) {
+        const bool bound = s.binding.bind(arena.get(), s.ctx.get(), s.graph);
+        CHECK(bound);
+        if (!bound) {
+            return;
+        }
+        const std::vector<float> input(ggml_nelements(s.input), value);
+        std::vector<float> output(input.size());
+        ggml_backend_tensor_set(s.input, input.data(), 0, ggml_nbytes(s.input));
+        CHECK(ggml_backend_graph_compute(backend.get(), s.graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(s.output, output.data(), 0, ggml_nbytes(s.output));
+        CHECK(std::all_of(output.begin(), output.end(), [&](float sample) { return sample == value * 2.0f; }));
+    };
+
+    run(small, 1.0f);
+    const auto small_gen = ggml_gallocr_get_alloc_gen(arena.get());
+    run(large, 2.0f);
+    const auto large_gen = ggml_gallocr_get_alloc_gen(arena.get());
+    CHECK(large_gen != small_gen);
+    run(small, 3.0f);
+    run(large, 4.0f);
+    CHECK(ggml_gallocr_get_alloc_gen(arena.get()) == large_gen);
+}
 
 // Heap-allocated fake WebSocket transport. Destroyed immediately after session
 // teardown so ASan immediately flags any dangling use-after-free.
@@ -1018,6 +1237,10 @@ void test_stream_metrics() {
 }
 
 int main() {
+    test_vocoder_windowed_frames();
+    test_vocoder_stft_roundtrip();
+    test_vocoder_graph_cache_keys();
+    test_vocoder_graph_arena_growth();
     test_stream_metrics();
     test_simplex_prefill_barrier();
     test_ws_audio_cb_and_reuse_uaf_stress();

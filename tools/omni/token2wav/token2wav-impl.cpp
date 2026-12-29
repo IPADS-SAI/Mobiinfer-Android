@@ -5734,7 +5734,7 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     ggml_tensor * s_tb          = ggml_reshape_2d(ctx, source_t1_b, Ts, B);
     ggml_tensor * stft_real_ftb = nullptr;
     ggml_tensor * stft_imag_ftb = nullptr;
-    if (!hg2_stft16::hg_stft16_build_graph(ctx, dsp, s_tb, &stft_real_ftb, &stft_imag_ftb)) {
+    if (!hg2_stft16::hg_stft16_build_graph(ctx, dsp, s_tb, &stft_real_ftb, &stft_imag_ftb, use_cpu_custom_ops)) {
         LOG_ERROR( "hg2_hift.build_graph_decode: stft failed\n");
         return false;
     }
@@ -6702,26 +6702,65 @@ bool hg2_source_nsf2::hg_source_nsf2_build_graph(ggml_context * ctx,
 namespace omni {
 namespace vocoder {
 namespace hifigan2 {
-// 构建 stft 计算
-bool hg2_stft16::hg_stft16_build_graph(ggml_context *            ctx,
-                                        const hg2_stft16_params & params,
-                                        ggml_tensor *             x_tb,
-                                        ggml_tensor **            out_real_ftb,
-                                        ggml_tensor **            out_imag_ftb) {
-    if (!ctx || !x_tb || !out_real_ftb || !out_imag_ftb) {
-        return false;
+static void hg_stft16_windowed_frames_cpu(ggml_tensor * dst, int ith, int nth, void *) {
+    constexpr int64_t N = hg2_stft16_params::HG2_N_FFT;
+    constexpr int64_t hop = hg2_stft16_params::HG2_HOP;
+    constexpr int64_t pad = hg2_stft16_params::HG2_PAD;
+    const ggml_tensor * src = dst->src[0];
+    const auto * samples = static_cast<const float *>(src->data);
+    const auto * window = static_cast<const float *>(dst->src[1]->data);
+    auto * frames = static_cast<float *>(dst->data);
+    const int64_t T = src->ne[0];
+    const int64_t frames_per_batch = dst->ne[1];
+    const int64_t total_frames = frames_per_batch * dst->ne[2];
+
+    const int64_t end = total_frames * (ith + 1) / nth;
+    for (int64_t row = total_frames * ith / nth; row < end;) {
+        const int64_t batch = row / frames_per_batch;
+        const float * signal = samples + batch * T;
+        const int64_t batch_end = std::min(end, (batch + 1) * frames_per_batch);
+        int64_t start = (row - batch * frames_per_batch) * hop - pad;
+        for (; row < batch_end; ++row, start += hop) {
+            float * frame = frames + row * N;
+            if (start >= 0 && start + N <= T) {
+                for (int64_t k = 0; k < N; ++k) {
+                    frame[k] = signal[start + k] * window[k];
+                }
+            } else {
+                for (int64_t k = 0; k < N; ++k) {
+                    int64_t sample = start + k;
+                    if (sample < 0) {
+                        sample = -sample;
+                    } else if (sample >= T) {
+                        sample = 2 * (T - 1) - sample;
+                    }
+                    frame[k] = signal[sample] * window[k];
+                }
+            }
+        }
     }
-    if (x_tb->type != GGML_TYPE_F32) {
-        LOG_ERROR( "hg2_stft16_build_graph: expected F32 input\n");
-        return false;
-    }
-    if (!params.window || !params.dft_cos_t || !params.dft_sin_t) {
-        LOG_ERROR( "hg2_stft16_build_graph: params not initialized\n");
-        return false;
-    }
+}
+
+ggml_tensor * hg2_stft16::build_windowed_frames(ggml_context * ctx, ggml_tensor * x_tb,
+                                               ggml_tensor * window, bool use_cpu_custom_ops) {
     const int64_t T = x_tb->ne[0];
     const int64_t B = x_tb->ne[1];
-    (void) T;
+    constexpr int64_t N = hg2_stft16_params::HG2_N_FFT;
+    constexpr int64_t hop = hg2_stft16_params::HG2_HOP;
+    constexpr int64_t pad = hg2_stft16_params::HG2_PAD;
+    // Match ggml_pad_reflect_1d's domain. The 2D layout also makes each batch contiguous.
+    if (T <= pad || x_tb->type != GGML_TYPE_F32 || !ggml_is_matrix(x_tb) || !ggml_is_contiguous(x_tb)) {
+        return nullptr;
+    }
+    if (use_cpu_custom_ops) {
+        ggml_tensor * args[] = { x_tb, window };
+        const int64_t frames = (T + 2 * pad - N) / hop + 1;
+        ggml_tensor * result = ggml_custom_4d(ctx, GGML_TYPE_F32, N, frames, B, 1, args, 2,
+                                             hg_stft16_windowed_frames_cpu, GGML_N_TASKS_MAX, nullptr);
+        ggml_set_name(result, "hg2.stft16.windowed_frames");
+        return result;
+    }
+
     // 对输入做 reflect pad，方便按窗口取帧
     ggml_tensor * x_pad_tb = ggml_pad_reflect_1d(ctx, x_tb, hg2_stft16_params::HG2_PAD, hg2_stft16_params::HG2_PAD);
     x_pad_tb               = ggml_cont(ctx, x_pad_tb);
@@ -6735,13 +6774,42 @@ bool hg2_stft16::hg_stft16_build_graph(ggml_context *            ctx,
     ggml_tensor * frames_ntb = ggml_reshape_3d(ctx, im2col, im2col->ne[0], im2col->ne[1], im2col->ne[2]);
     frames_ntb               = ggml_cont(ctx, frames_ntb);
     // 逐帧乘窗
-    ggml_tensor * window_n11 = ggml_reshape_3d(ctx, params.window, hg2_stft16_params::HG2_N_FFT, 1, 1);
+    ggml_tensor * window_n11 = ggml_reshape_3d(ctx, window, hg2_stft16_params::HG2_N_FFT, 1, 1);
     ggml_tensor * window_ntb = ggml_repeat(ctx, window_n11, frames_ntb);
     ggml_tensor * frames_w   = ggml_mul(ctx, frames_ntb, window_ntb);
     frames_w                 = ggml_cont(ctx, frames_w);
+    return frames_w;
+}
+
+// 构建 stft 计算
+bool hg2_stft16::hg_stft16_build_graph(ggml_context *            ctx,
+                                        const hg2_stft16_params & params,
+                                        ggml_tensor *             x_tb,
+                                        ggml_tensor **            out_real_ftb,
+                                        ggml_tensor **            out_imag_ftb,
+                                        bool                      use_cpu_custom_ops) {
+    if (!ctx || !x_tb || !out_real_ftb || !out_imag_ftb) {
+        return false;
+    }
+    if (x_tb->type != GGML_TYPE_F32) {
+        LOG_ERROR( "hg2_stft16_build_graph: expected F32 input\n");
+        return false;
+    }
+    if (!params.window || !params.dft_cos_t || !params.dft_sin_t) {
+        LOG_ERROR( "hg2_stft16_build_graph: params not initialized\n");
+        return false;
+    }
+    const int64_t B = x_tb->ne[1];
+    ggml_tensor * frames_w = build_windowed_frames(ctx, x_tb, params.window, use_cpu_custom_ops);
+    if (!frames_w) {
+        LOG_ERROR("hg2_stft16_build_graph: invalid reflect-padding input\n");
+        return false;
+    }
     ggml_tensor * frames_2d =
         ggml_reshape_2d(ctx, frames_w, hg2_stft16_params::HG2_N_FFT, frames_w->ne[1] * frames_w->ne[2]);
-    frames_2d = ggml_cont(ctx, frames_2d);
+    if (!use_cpu_custom_ops) {
+        frames_2d = ggml_cont(ctx, frames_2d);
+    }
     // 用预计算的 DFT 矩阵做投影，得到实部和虚部
     ggml_tensor * mm_cos = ggml_mul_mat(ctx, frames_2d, params.dft_cos_t);
     ggml_tensor * mm_sin = ggml_mul_mat(ctx, frames_2d, params.dft_sin_t);
@@ -6917,34 +6985,6 @@ bool hg_read_tensor_2d_tb_f32(ggml_backend_t backend, ggml_tensor * t, std::vect
     return true;
     // 读取张量到 host
 }
-bool hg_read_tensor_3d_tcb_f32(ggml_backend_t backend, ggml_tensor * t, std::vector<float> & out_tcb) {
-    if (!backend || !t || t->type != GGML_TYPE_F32) {
-        return false;
-    }
-    const int64_t T      = t->ne[0];
-    const int64_t C      = t->ne[1];
-    const int64_t B      = t->ne[2];
-    const size_t  nb0    = t->nb[0];
-    const size_t  nb1    = t->nb[1];
-    const size_t  nb2    = t->nb[2];
-    const size_t  nbytes = ggml_nbytes(t);
-    std::vector<uint8_t> raw(nbytes);
-    if (nbytes > 0) {
-        ggml_backend_tensor_get(t, raw.data(), 0, nbytes);
-    }
-    out_tcb.resize((size_t) T * (size_t) C * (size_t) B);
-    for (int64_t b = 0; b < B; ++b) {
-        for (int64_t c = 0; c < C; ++c) {
-            for (int64_t tt = 0; tt < T; ++tt) {
-                const size_t  off = (size_t) tt * nb0 + (size_t) c * nb1 + (size_t) b * nb2;
-                const float * p   = reinterpret_cast<const float *>(raw.data() + off);
-                out_tcb[(size_t) tt + (size_t) T * ((size_t) c + (size_t) C * (size_t) b)] = *p;
-            }
-        }
-    }
-    // 做维度转换
-    return true;
-}
 void hg_tb_to_bt(const std::vector<float> & tb, int64_t T, int64_t B, std::vector<float> & bt_out) {
     bt_out.resize((size_t) B * (size_t) T);
     for (int64_t b = 0; b < B; ++b) {
@@ -6954,15 +6994,8 @@ void hg_tb_to_bt(const std::vector<float> & tb, int64_t T, int64_t B, std::vecto
         }
     }
 }
-void hg_t1b_to_bt1(const std::vector<float> & t1b, int64_t T, int64_t B, std::vector<float> & bt1_out) {
-    bt1_out.resize((size_t) B * (size_t) T);
-    for (int64_t b = 0; b < B; ++b) {
-        for (int64_t t = 0; t < T; ++t) {
-            bt1_out[(size_t) b * (size_t) T + (size_t) t] = t1b[(size_t) t + (size_t) T * (size_t) b];
-        }
-    }
-}
 struct voc_hg2_cached_slot {
+    voc_hg2_graph_binding binding;
     int64_t        T_mel               = -1;
     int64_t        Tc                  = -1;
     ggml_context * ctx                 = nullptr;
@@ -6986,6 +7019,7 @@ struct voc_hg2_cached_slot {
             ggml_free(ctx);
             ctx = nullptr;
         }
+        binding           = {};
         T_mel             = -1;
         Tc                = -1;
         gf                = nullptr;
@@ -7023,20 +7057,74 @@ struct voc_hg2_cached_slot {
     }
 };
 
-struct voc_hg2_exec_cache {
-    // Slot 0: first chunk (T_mel = 50, Tc = 0)
-    // Slot 1: steady-state streaming chunk (T_mel = 58, Tc = 3840)
-    // Slot 2: dynamic fallback for tail / offline shapes
-    static constexpr int kNumSlots       = 3;
-    static constexpr int kFirstChunkSlot = 0;
-    static constexpr int kSteadySlot     = 1;
-    static constexpr int kDynamicSlot    = 2;
+}  // namespace
 
-    std::mutex          mtx;
-    voc_hg2_cached_slot slots[kNumSlots];
-    int                 active_slot = -1;
+struct voc_hg2_exec_cache {
+    voc_hg2_cache_keys keys;
+    voc_hg2_cached_slot slots[voc_hg2_cache_keys::kNumSlots];
+    int active_slot = -1;
 };
 
+bool voc_hg2_graph_binding::bind(ggml_gallocr_t arena, ggml_context * ctx, ggml_cgraph * graph) {
+    if (generation_ == ggml_gallocr_get_alloc_gen(arena)) {
+        return true;
+    }
+    if (generation_ != 0) {
+        // Arena growth invalidates tensor addresses. Clear the slot's metadata before
+        // rebinding, leaving tensors in the model's weight context untouched.
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            t->data = nullptr;
+            t->buffer = nullptr;
+            t->extra = nullptr;
+        }
+        generation_ = 0;
+    }
+    if (!ggml_gallocr_alloc_graph(arena, graph)) {
+        return false;
+    }
+    generation_ = ggml_gallocr_get_alloc_gen(arena);
+    return true;
+}
+
+int voc_hg2_cache_keys::find(int64_t T_mel, int64_t Tc) {
+    for (int i = 0; i < kNumSlots; ++i) {
+        if (slots_[i].T_mel == T_mel && slots_[i].Tc == Tc) {
+            if (i >= kDynamicSlot) {
+                next_dynamic_ = i == kDynamicSlot ? kDynamicSlot + 1 : kDynamicSlot;
+            }
+            return i;
+        }
+    }
+    return -1;
+}
+
+int voc_hg2_cache_keys::replacement(int64_t T_mel, int64_t Tc) const {
+    if (T_mel == kFirstTmel && Tc == 0) {
+        return kFirstChunkSlot;
+    }
+    if (T_mel == kSteadyTmel && Tc == kSteadyTc) {
+        return kSteadySlot;
+    }
+    for (int i = kDynamicSlot; i < kNumSlots; ++i) {
+        if (slots_[i].T_mel < 0) {
+            return i;
+        }
+    }
+    return next_dynamic_;
+}
+
+void voc_hg2_cache_keys::set(int slot, int64_t T_mel, int64_t Tc) {
+    slots_[slot] = { T_mel, Tc };
+    if (slot >= kDynamicSlot) {
+        next_dynamic_ = slot == kDynamicSlot ? kDynamicSlot + 1 : kDynamicSlot;
+    }
+}
+
+void voc_hg2_cache_keys::clear(int slot) {
+    slots_[slot] = {};
+}
+
+namespace {
 static bool voc_hg2_build_cached_slot(voc_hg2_model &       model,
                                       const voc_hg2_runner & runner,
                                       int64_t               T_mel,
@@ -7094,7 +7182,7 @@ static bool voc_hg2_build_cached_slot(voc_hg2_model &       model,
 }
 
 static bool voc_hg2_activate_slot(voc_hg2_model & model, voc_hg2_exec_cache & cache, int slot_idx) {
-    if (slot_idx < 0 || slot_idx >= voc_hg2_exec_cache::kNumSlots) {
+    if (slot_idx < 0 || slot_idx >= voc_hg2_cache_keys::kNumSlots) {
         return false;
     }
     if (cache.active_slot == slot_idx) {
@@ -7104,14 +7192,14 @@ static bool voc_hg2_activate_slot(voc_hg2_model & model, voc_hg2_exec_cache & ca
     if (!slot.ctx || !slot.gf || !model.galloc || !model.backend || !model.hg2) {
         return false;
     }
-    if (!ggml_gallocr_alloc_graph(model.galloc, slot.gf)) {
+    cache.active_slot = -1;
+    if (!slot.binding.bind(model.galloc, slot.ctx, slot.gf)) {
         LOG_ERROR("voc_hg2_activate_slot: ggml_gallocr_alloc_graph failed for T_mel=%lld Tc=%lld\n",
                   (long long) slot.T_mel, (long long) slot.Tc);
-        cache.active_slot = -1;
         return false;
     }
+    // Other slots may have overwritten these addresses in the shared arena.
     if (!slot.upload_consts(model.backend, model.hg2->gen)) {
-        cache.active_slot = -1;
         return false;
     }
     cache.active_slot = slot_idx;
@@ -7120,21 +7208,23 @@ static bool voc_hg2_activate_slot(voc_hg2_model & model, voc_hg2_exec_cache & ca
 }  // namespace
 
 void voc_hg2_model::voc_hg2_model_set_num_threads(int32_t n_threads) {
+    std::lock_guard<std::mutex> lock(exec_mutex_);
+    const int32_t previous_threads = num_threads;
     num_threads = n_threads > 0 ? n_threads : omni_t2w_default_threads();
-    if (backend && !hg_backend_is_device(backend)) {
-        ggml_backend_cpu_set_n_threads(backend, num_threads);
-    }
-}
-
-void voc_hg2_model::voc_hg2_model_reset_stream() {
-    if (!exec_cache || !galloc || !backend || !hg2) {
+    if (!ggml_backend_is_cpu(backend)) {
         return;
     }
-    auto * cache = static_cast<voc_hg2_exec_cache *>(exec_cache.get());
-    std::lock_guard<std::mutex> lk(cache->mtx);
-    if (cache->slots[voc_hg2_exec_cache::kFirstChunkSlot].gf) {
-        (void) voc_hg2_activate_slot(*this, *cache, voc_hg2_exec_cache::kFirstChunkSlot);
+    if (num_threads > 1 && (!cpu_pool_ || previous_threads != num_threads)) {
+        ggml_threadpool_params params = ggml_threadpool_params_default(num_threads);
+        params.poll = 0; // Sleep between graphs instead of competing with LLM decode.
+        auto * pool = ggml_threadpool_new(&params);
+        ggml_backend_cpu_set_threadpool(backend, pool);
+        cpu_pool_.reset(pool);
+    } else if (num_threads == 1 && cpu_pool_) {
+        ggml_backend_cpu_set_threadpool(backend, nullptr);
+        cpu_pool_.reset();
     }
+    ggml_backend_cpu_set_n_threads(backend, num_threads);
 }
 
 bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_in,
@@ -7152,9 +7242,9 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
         return false;
     }
 
-    const bool is_device = hg_backend_is_device(backend);
-    if (!is_device && num_threads > 1) {
-        ggml_backend_cpu_set_n_threads(backend, num_threads);
+    const bool is_cpu = ggml_backend_is_cpu(backend);
+    voc_hg2_model_set_num_threads(num_threads);
+    if (is_cpu && num_threads > 1) {
         std::fprintf(stderr, "voc_hg2_model: CPU backend using %d threads\n", num_threads);
     }
 
@@ -7171,7 +7261,7 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
         voc_hg2_model_free();
         return false;
     }
-    hg2->gen.use_cpu_custom_ops = !is_device;
+    hg2->gen.use_cpu_custom_ops = is_cpu;
 
     weights_owner = loader;
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
@@ -7182,30 +7272,30 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
         return false;
     }
 
-    // Pre-build & pre-reserve persistent compute buffers for both first-chunk (50, 0) and
-    // steady-state (58, 3840) streaming shapes so streaming chunks never malloc/rebuild graphs.
-    auto cache  = std::make_shared<voc_hg2_exec_cache>();
+    // Size the shared arena with the actual steady-state graph, then prepare the first chunk.
+    using keys = voc_hg2_cache_keys;
+    auto cache = std::make_shared<voc_hg2_exec_cache>();
     voc_hg2_runner tmp_runner{ this };
-    constexpr int64_t kFirstTmel  = 50;
-    constexpr int64_t kSteadyTmel = 58;
-    constexpr int64_t kMaxPreTmel = 64;
-    constexpr int64_t kSteadyTc   = 8 * hifigan2::hg2_hift_generator::HG2_SAMPLES_PER_MEL; // 3840
-    {
-        voc_hg2_cached_slot reserve_slot;
-        if (voc_hg2_build_cached_slot(*this, tmp_runner, kMaxPreTmel, kSteadyTc, reserve_slot)) {
-            (void) ggml_gallocr_reserve(galloc, reserve_slot.gf);
-        }
+    if (voc_hg2_build_cached_slot(*this, tmp_runner, keys::kFirstTmel, 0, cache->slots[keys::kFirstChunkSlot])) {
+        cache->keys.set(keys::kFirstChunkSlot, keys::kFirstTmel, 0);
     }
-    (void) voc_hg2_build_cached_slot(*this, tmp_runner, kFirstTmel,  0,         cache->slots[voc_hg2_exec_cache::kFirstChunkSlot]);
-    (void) voc_hg2_build_cached_slot(*this, tmp_runner, kSteadyTmel, kSteadyTc, cache->slots[voc_hg2_exec_cache::kSteadySlot]);
-    if (cache->slots[voc_hg2_exec_cache::kFirstChunkSlot].gf) {
-        (void) voc_hg2_activate_slot(*this, *cache, voc_hg2_exec_cache::kFirstChunkSlot);
+    if (voc_hg2_build_cached_slot(*this, tmp_runner, keys::kSteadyTmel, keys::kSteadyTc, cache->slots[keys::kSteadySlot])) {
+        cache->keys.set(keys::kSteadySlot, keys::kSteadyTmel, keys::kSteadyTc);
+        auto & steady = cache->slots[keys::kSteadySlot];
+        (void) steady.binding.bind(galloc, steady.ctx, steady.gf);
+    }
+    if (cache->slots[keys::kFirstChunkSlot].gf) {
+        (void) voc_hg2_activate_slot(*this, *cache, keys::kFirstChunkSlot);
     }
     exec_cache = std::move(cache);
 
     return true;
 }
 void voc_hg2_model::voc_hg2_model_free() {
+    if (cpu_pool_) {
+        ggml_backend_cpu_set_threadpool(backend, nullptr);
+        cpu_pool_.reset();
+    }
     exec_cache.reset();
     weights_owner.reset();
     hg2.reset();
@@ -7266,7 +7356,8 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
                                                 std::vector<float> &       out_wave_bt,
                                                 int64_t &                  out_T_audio,
                                                 std::vector<float> &       out_source_bt1,
-                                                int64_t &                  out_T_source) const {
+                                                int64_t &                  out_T_source,
+                                                int64_t                    max_source_samples) const {
     if (!model || !model->hg2 || !model->backend || !model->galloc || !model->exec_cache) {
         return false;
     }
@@ -7279,7 +7370,7 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
         LOG_ERROR( "voc_hg2_runner_eval_stream: invalid speech_feat_bct size\n");
         return false;
     }
-    if (Tc < 0) {
+    if (Tc < 0 || max_source_samples < 0) {
         return false;
     }
     if (!(Tc == 0 && cache_source_bt1.empty()) && (int64_t) cache_source_bt1.size() != Tc * B) {
@@ -7287,34 +7378,29 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
         return false;
     }
 
-    auto * cache = static_cast<voc_hg2_exec_cache *>(model->exec_cache.get());
-    std::lock_guard<std::mutex> lk(cache->mtx);
-
-    int target_slot = -1;
-    for (int i = 0; i < voc_hg2_exec_cache::kNumSlots; ++i) {
-        if (cache->slots[i].gf && cache->slots[i].T_mel == T_mel && cache->slots[i].Tc == Tc) {
-            target_slot = i;
-            break;
-        }
-    }
-
+    std::lock_guard<std::mutex> lock(model->exec_mutex_);
+    auto & cache = *model->exec_cache;
+    int target_slot;
     {
         omni::flow::profile::ScopeTimer _t("voc.build_alloc");
+        target_slot = cache.keys.find(T_mel, Tc);
         if (target_slot < 0) {
-            target_slot = voc_hg2_exec_cache::kDynamicSlot;
-            if (cache->active_slot == target_slot) {
-                cache->active_slot = -1;
+            target_slot = cache.keys.replacement(T_mel, Tc);
+            if (cache.active_slot == target_slot) {
+                cache.active_slot = -1;
             }
-            if (!voc_hg2_build_cached_slot(*model, *this, T_mel, Tc, cache->slots[target_slot])) {
+            cache.keys.clear(target_slot);
+            if (!voc_hg2_build_cached_slot(*model, *this, T_mel, Tc, cache.slots[target_slot])) {
                 return false;
             }
+            cache.keys.set(target_slot, T_mel, Tc);
         }
-        if (!voc_hg2_activate_slot(*model, *cache, target_slot)) {
+        if (!voc_hg2_activate_slot(*model, cache, target_slot)) {
             return false;
         }
     }
 
-    const voc_hg2_cached_slot & slot = cache->slots[target_slot];
+    const voc_hg2_cached_slot & slot = cache.slots[target_slot];
     {
         omni::flow::profile::ScopeTimer _t("voc.upload");
         hg_backend_tensor_set(model->backend, slot.speech_upload_tcb, speech_feat_bct.data(),
@@ -7357,23 +7443,14 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
         hg_tb_to_bt(wave_tb, out_T_audio, B, out_wave_bt);
     }
 
-    out_T_source = slot.source_t1_b->ne[0];
-    if (B == 1 && slot.source_t1_b->ne[1] == 1 && slot.source_t1_b->type == GGML_TYPE_F32 &&
-        ggml_is_contiguous(slot.source_t1_b)) {
-        out_source_bt1.resize((size_t) out_T_source);
-        if (out_T_source > 0) {
-            ggml_backend_tensor_get(slot.source_t1_b, out_source_bt1.data(), 0, (size_t) out_T_source * sizeof(float));
-        }
-    } else {
-        std::vector<float> source_tcb;
-        if (!hg_read_tensor_3d_tcb_f32(model->backend, slot.source_t1_b, source_tcb)) {
-            return false;
-        }
-        std::vector<float> source_t1b((size_t) out_T_source);
-        for (int64_t t = 0; t < out_T_source; ++t) {
-            source_t1b[(size_t) t] = source_tcb[(size_t) t];
-        }
-        hg_t1b_to_bt1(source_t1b, out_T_source, B, out_source_bt1);
+    // The graph builder materializes the mono F32 source as a contiguous tensor.
+    const int64_t source_len = slot.source_t1_b->ne[0];
+    out_T_source = std::min(source_len, max_source_samples);
+    out_source_bt1.resize((size_t) out_T_source);
+    if (out_T_source > 0) {
+        ggml_backend_tensor_get(slot.source_t1_b, out_source_bt1.data(),
+                                (size_t) (source_len - out_T_source) * sizeof(float),
+                                (size_t) out_T_source * sizeof(float));
     }
     return true;
 }
@@ -10363,8 +10440,6 @@ bool Token2Wav::start_stream_with_prompt_cache_gguf(const std::string & prompt_c
         return false;
     }
 
-    voc_model_.voc_hg2_model_reset_stream();
-
     if (!t2m_.start_stream_with_prompt_cache_gguf(prompt_cache_gguf_path, n_timesteps, temperature)) {
         LOG_ERROR(
             "Token2Wav.start_stream_with_prompt_cache_gguf: Token2Mel.start_stream_with_prompt_cache_gguf failed\n");
@@ -10385,8 +10460,6 @@ bool Token2Wav::start_stream_with_prompt(const Token2Mel::PromptBundle & prompt,
         LOG_ERROR( "Token2Wav.start_stream_with_prompt: models not loaded\n");
         return false;
     }
-
-    voc_model_.voc_hg2_model_reset_stream();
 
     if (!t2m_.start_stream_with_prompt(prompt, n_timesteps, temperature)) {
         LOG_ERROR( "Token2Wav.start_stream_with_prompt: Token2Mel.start_stream_with_prompt failed\n");
@@ -10468,7 +10541,7 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
     int64_t    out_T_source = 0;
     const auto t_voc0       = clock::now();
     if (!voc_runner_.voc_hg2_runner_eval_stream(mel_in_bct_buf_, T_mel, voc_cache_source_bt1_, voc_Tc_, wave_bt_out,
-                                                out_T_audio, voc_out_source_buf_, out_T_source)) {
+                                                out_T_audio, voc_next_source_cache_buf_, out_T_source, kSourceCacheLen)) {
         LOG_ERROR( "Token2Wav.push_tokens_window: voc_hg2_runner_eval_stream failed\n");
         return false;
     }
@@ -10483,11 +10556,8 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
         voc_mel_cache_bct_.swap(voc_next_mel_cache_buf_);
     }
 
-    {
-        token2wav_utils::crop_t_tail_b1(voc_out_source_buf_, (int64_t) kSourceCacheLen, voc_next_source_cache_buf_);
-        voc_cache_source_bt1_.swap(voc_next_source_cache_buf_);
-        voc_Tc_ = (int64_t) voc_cache_source_bt1_.size();
-    }
+    voc_cache_source_bt1_.swap(voc_next_source_cache_buf_);
+    voc_Tc_ = out_T_source;
 
     {
         token2wav_utils::crop_t_tail_b1(wave_bt_out, (int64_t) kSourceCacheLen, voc_next_speech_cache_buf_);
@@ -10527,7 +10597,6 @@ void Token2Wav::reset_stream() {
     voc_speech_cache_bt_.clear();
     if (models_loaded_) {
         token2wav_utils::ensure_hamming_window_2n((int64_t) kSourceCacheLen, voc_speech_window_);
-        voc_model_.voc_hg2_model_reset_stream();
     } else {
         voc_speech_window_.clear();
     }
