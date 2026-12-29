@@ -46,13 +46,15 @@ object SystemPrompts {
      * default behavior), and returns the localized persona + tool section
      * when the tool is enabled.
      */
+    @JvmOverloads
     fun chatSystemMessage(
         language: LocaleManager.AppLanguage,
         toolEnabled: Boolean,
         defaultWidth: Int,
         defaultHeight: Int,
         defaultSteps: Int,
-        defaultCfg: Float
+        defaultCfg: Float,
+        templateKnowsTools: Boolean = false,
     ): String {
         if (!toolEnabled) return ""
         return systemMessage(
@@ -62,38 +64,47 @@ object SystemPrompts {
             defaultHeight = defaultHeight,
             defaultSteps = defaultSteps,
             defaultCfg = defaultCfg,
+            templateKnowsTools = templateKnowsTools,
         )
     }
 
+    @JvmOverloads
     fun systemMessage(
         language: LocaleManager.AppLanguage,
         toolEnabled: Boolean,
         defaultWidth: Int,
         defaultHeight: Int,
         defaultSteps: Int,
-        defaultCfg: Float
+        defaultCfg: Float,
+        templateKnowsTools: Boolean = false,
     ): String {
         if (!toolEnabled) return base(language)
-        val section = ImageTool.systemPromptSection(
-            defaultWidth = defaultWidth,
-            defaultHeight = defaultHeight,
-            defaultSteps = defaultSteps,
-            defaultCfg = defaultCfg,
-            lora = null
-        )
+        val section = if (templateKnowsTools) {
+            ImageTool.nativeToolPromptHint()
+        } else {
+            ImageTool.systemPromptSection(
+                defaultWidth = defaultWidth,
+                defaultHeight = defaultHeight,
+                defaultSteps = defaultSteps,
+                defaultCfg = defaultCfg,
+                lora = null,
+            )
+        }
         // English tool lines in a non-English prompt are intentional: models
-        // follow tool syntax best in English, and the instruction to answer
+        // follow tool guidance best in English, and the instruction to answer
         // in the user's language is right above it.
         return base(language) + "\n\n" + section
     }
 
+    @JvmOverloads
     fun systemMessage(
         isChinese: Boolean,
         toolEnabled: Boolean,
         defaultWidth: Int,
         defaultHeight: Int,
         defaultSteps: Int,
-        defaultCfg: Float
+        defaultCfg: Float,
+        templateKnowsTools: Boolean = false,
     ): String = systemMessage(
         language = if (isChinese) LocaleManager.AppLanguage.ZH else LocaleManager.AppLanguage.EN,
         toolEnabled = toolEnabled,
@@ -101,6 +112,7 @@ object SystemPrompts {
         defaultHeight = defaultHeight,
         defaultSteps = defaultSteps,
         defaultCfg = defaultCfg,
+        templateKnowsTools = templateKnowsTools,
     )
 
     /**
