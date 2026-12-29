@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
@@ -166,31 +167,43 @@ class AgentToolsEngine(
             .map { it.descriptor }
     }
 
-    fun composeToolSchemasJson(imageToolEnabled: Boolean): String? {
+    fun composeToolSchemasJson(imageToolEnabled: Boolean): String? =
+        selectToolSchemas(imageToolEnabled, contextLength = 0).json
+
+    internal fun selectToolSchemas(
+        imageToolEnabled: Boolean,
+        contextLength: Int,
+    ): AgentToolsProtocol.ToolSchemaSelection {
         val cfg = activeConfig()
-        return AgentToolsProtocol.composeToolSchemasJson(
+        return AgentToolsProtocol.selectToolSchemas(
             imageToolEnabled = imageToolEnabled,
             webFetchEnabled = cfg.webFetchEnabled,
             webSearchEnabled = cfg.webSearchEnabled,
             mcpTools = activeMcpTools(cfg),
             linuxShellEnabled = linuxShellProvider() != null,
             peerAgentEnabled = peerAgentToolProvider() != null,
+            contextLength = contextLength,
         )
     }
 
     fun composeSystemPrompt(
         baseSystemPrompt: String,
         language: LocaleManager.AppLanguage,
+    ): String = composeSystemPrompt(baseSystemPrompt, language, selectToolSchemas(false, 0))
+
+    internal fun composeSystemPrompt(
+        baseSystemPrompt: String,
+        language: LocaleManager.AppLanguage,
+        schemas: AgentToolsProtocol.ToolSchemaSelection,
     ): String {
-        val cfg = activeConfig()
-        val peerActive = peerAgentToolProvider() != null
+        val peerActive = AskPeerAgentTool.TOOL_NAME in schemas.toolNames
         return AgentToolsProtocol.composeSystemPrompt(
             basePrompt = baseSystemPrompt,
             language = language,
-            webFetchEnabled = cfg.webFetchEnabled,
-            webSearchEnabled = cfg.webSearchEnabled,
-            mcpTools = activeMcpTools(cfg),
-            linuxShellEnabled = linuxShellProvider() != null,
+            webFetchEnabled = WebFetchTool.TOOL_NAME in schemas.toolNames,
+            webSearchEnabled = WebSearchTool.TOOL_NAME in schemas.toolNames,
+            mcpTools = schemas.selectedMcpTools,
+            linuxShellEnabled = LinuxShellTool.NAME in schemas.toolNames,
             peerAgentEnabled = peerActive,
             trustedPeers = if (peerActive) trustedPeersProvider() else emptyList(),
         )
@@ -504,6 +517,7 @@ internal class AgentToolsCoordinator(
     private val activity: AppCompatActivity,
     private val engineProvider: () -> LlamaEngine?,
 ) {
+    private var lastMcpBudgetNotice: McpBudgetNotice? = null
     private var activeConsentDialog: AlertDialog? = null
     private val blockedLocalPortsCallback: () -> Set<Int> = ::resolveBlockedLocalPorts
 
@@ -532,13 +546,48 @@ internal class AgentToolsCoordinator(
 
     fun promptFingerprint(): String = engine.promptFingerprint()
 
-    fun composeToolSchemasJson(imageToolEnabled: Boolean): String? =
-        engine.composeToolSchemasJson(imageToolEnabled)
+    fun composeToolSchemasJson(imageToolEnabled: Boolean, showBudgetNotice: Boolean = true): String? {
+        val schemas = selectToolSchemas(imageToolEnabled)
+        if (showBudgetNotice) reportBudget(schemas)
+        return schemas.json
+    }
 
     fun composeSystemPrompt(
         baseSystemPrompt: String,
         language: LocaleManager.AppLanguage,
-    ): String = engine.composeSystemPrompt(baseSystemPrompt, language)
+        imageToolEnabled: Boolean,
+    ): String = engine.composeSystemPrompt(baseSystemPrompt, language, selectToolSchemas(imageToolEnabled))
+
+    private fun selectToolSchemas(imageToolEnabled: Boolean): AgentToolsProtocol.ToolSchemaSelection =
+        engine.selectToolSchemas(imageToolEnabled, engineProvider()?.currentLoadedContextSize ?: 0)
+
+    private data class McpBudgetNotice(val included: Int, val omitted: Int, val budget: Int)
+
+    private fun reportBudget(schemas: AgentToolsProtocol.ToolSchemaSelection) {
+        val notice = if (schemas.omittedMcpTools > 0) {
+            McpBudgetNotice(schemas.includedMcpTools, schemas.omittedMcpTools, schemas.budgetTokens)
+        } else {
+            null
+        }
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed || notice == lastMcpBudgetNotice) {
+                return@runOnUiThread
+            }
+            lastMcpBudgetNotice = notice
+            if (notice != null) {
+                Log.w(
+                    TAG,
+                    "MCP schema budget: includedMcpTools=${notice.included}, omittedMcpTools=${notice.omitted}, " +
+                        "estimatedSchemaTokens=${schemas.estimatedSchemaTokens}, budgetTokens=${notice.budget}",
+                )
+                Toast.makeText(
+                    activity,
+                    activity.getString(R.string.mcp_schema_budget_notice, notice.omitted),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
 
     suspend fun syncAndDiscoverEnabledMcpServers() {
         engine.syncAndDiscoverEnabledMcpServers()

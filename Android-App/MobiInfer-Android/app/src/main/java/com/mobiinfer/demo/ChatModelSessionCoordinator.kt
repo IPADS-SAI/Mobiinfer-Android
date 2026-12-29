@@ -213,9 +213,8 @@ internal class ChatModelSessionCoordinator(
         val template = engine.chatTemplate()
         val templateKnowsTools = SystemPrompts.templateSupportsTools(template)
         recordLoadedModelTemplateSupport(LlamaEngine.loadedModelId, templateKnowsTools)
-        val composedSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
         engine.setToolSchemas(
-            if (templateKnowsTools) composedSchemas else null
+            if (templateKnowsTools) agentToolsCoordinator.composeToolSchemasJson(toolEnabled) else null,
         )
         DebugLogBridge.dump(
             "system-prompt",
@@ -230,18 +229,19 @@ internal class ChatModelSessionCoordinator(
         val ctx = activity.applicationContext
         val language = LocaleManager.currentLanguage(ctx)
         val activeRole = RolePresetStore.getActiveRole(ctx)
+        val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
         val templateKnowsTools = currentLoadedTemplateKnowsTools(LlamaEngine.loadedModelId)
         val base = RolePresetStore.composeBaseSystemPrompt(
             roleSystemPrompt = activeRole?.systemPrompt,
             language = language,
-            imageToolEnabled = LlamaEngine.isImageToolEnabled(ctx),
+            imageToolEnabled = toolEnabled,
             defaultWidth = LlamaEngine.getImageGenWidth(ctx),
             defaultHeight = LlamaEngine.getImageGenHeight(ctx),
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
             defaultCfg = LlamaEngine.getImageGenCfg(ctx),
             templateKnowsTools = templateKnowsTools,
         )
-        return agentToolsCoordinator.composeSystemPrompt(base, language)
+        return agentToolsCoordinator.composeSystemPrompt(base, language, toolEnabled)
     }
 
     fun chatSystemPrompt(): String {
@@ -263,7 +263,6 @@ internal class ChatModelSessionCoordinator(
             "system prompt built: locale=$locale role=$roleTag toolEnabled=$toolEnabled " +
                 "agentTools=${agentToolsCoordinator.isAnyToolEnabled()} " +
                 "hasToolSection=${prompt.contains(ImageTool.NAME)} " +
-                "toolsJson=${agentToolsCoordinator.composeToolSchemasJson(toolEnabled) != null} " +
                 "chars=${prompt.length}"
         )
         return prompt

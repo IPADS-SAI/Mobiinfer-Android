@@ -70,7 +70,7 @@ internal class ContextCompactionCoordinator(
         val appCtx = activity.applicationContext
         val toolEnabled = if (!busyNow && modelReadyNow) LlamaEngine.isImageToolEnabled(appCtx) else false
         val toolSchemasPreview = if (!busyNow && modelReadyNow) {
-            agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+            agentToolsCoordinator.composeToolSchemasJson(toolEnabled, showBudgetNotice = false)
         } else {
             null
         }
@@ -112,7 +112,6 @@ internal class ContextCompactionCoordinator(
                     plan = plan,
                     conversationId = convId,
                     loadToken = loadToken,
-                    systemPrompt = chatSystemPrompt(),
                 )
             }
         }
@@ -127,7 +126,6 @@ internal class ContextCompactionCoordinator(
         plan: ManualCompactPlan.Ready,
         conversationId: String?,
         loadToken: Long,
-        systemPrompt: String,
     ) {
         val appCtx = activity.applicationContext
         val engine = engineProvider()
@@ -143,7 +141,7 @@ internal class ContextCompactionCoordinator(
                     val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
                     engine.resetAndRestoreConversation(
                         turns = plan.compactedTurns,
-                        systemPrompt = systemPrompt,
+                        systemPrompt = chatSystemPrompt(),
                         toolEnabled = toolEnabled,
                         toolSchemasOverride = toolSchemas,
                     )
