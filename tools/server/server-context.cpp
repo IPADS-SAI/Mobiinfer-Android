@@ -2044,7 +2044,9 @@ void server_context_impl::update_slots() {
                         acc_n_seq[k]       = 1;
                         acc_seq_storage[k] = slot.id;
                         acc_seq_ptrs[k]    = &acc_seq_storage[k];
-                        acc_logits[k]      = 0;
+                        // Every verified tree node ran with logits = 1 in update_batch(),
+                        // so target embeddings exist for every accepted node (matches chain_verify).
+                        acc_logits[k]      = 1;
                     }
                     llama_batch batch_acc = {
                         /* .n_tokens = */ path_len,
