@@ -35,8 +35,12 @@ std::string probe_experts_bundle(const std::string & experts_dir,
                                  int & min_quant_group_layers,
                                  nlohmann::json & qwen3_entries);
 
-// Parse Hexagon-supported KV cache type strings ("f16"/"fp16", "q8_0"/"q8").
+// Parse Hexagon-supported KV cache type strings ("f16"/"fp16", "q8_0"/"q8", "tq4_0"/"tq4").
 bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out);
+
+// Probe a GGUF header (no tensor allocation) to verify every attention layer's
+// K and V head dimensions are positive multiples of 128, as required by GGML_TYPE_TQ4_0.
+bool probe_gguf_supports_tq4_kv(const std::string & model_path);
 
 // Reasoning tag markers shared by MoeRuntime streaming & restore.
 inline const std::string kThinkOpen  = "\x3Cthink\x3E";

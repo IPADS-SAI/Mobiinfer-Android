@@ -105,14 +105,14 @@ object MarkdownCodeBlockExtractor {
         return first.substring(0, (maxChars - 1).coerceAtLeast(1)) + "…"
     }
 
-    private data class FenceOpener(
+    internal data class FenceOpener(
         val char: Char,
         val length: Int,
         val indent: Int,
         val language: String,
     )
 
-    private fun parseOpeningFence(line: String): FenceOpener? {
+    internal fun parseOpeningFence(line: String): FenceOpener? {
         val indent = countLeadingSpaces(line)
         if (indent > MAX_FENCE_INDENT || indent >= line.length) return null
 
@@ -135,7 +135,7 @@ object MarkdownCodeBlockExtractor {
         return FenceOpener(char = marker, length = len, indent = indent, language = lang)
     }
 
-    private fun isClosingFence(line: String, fenceChar: Char, minLen: Int): Boolean {
+    internal fun isClosingFence(line: String, fenceChar: Char, minLen: Int): Boolean {
         val indent = countLeadingSpaces(line)
         if (indent > MAX_FENCE_INDENT || indent >= line.length) return false
         if (line[indent] != fenceChar) return false

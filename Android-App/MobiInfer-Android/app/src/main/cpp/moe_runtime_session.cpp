@@ -118,6 +118,30 @@ bool MoeRuntime::setImageTokenLimits(int min_tokens, int max_tokens) {
     return true;
 }
 
+std::string MoeRuntime::chatTemplate() const {
+    if (!impl || !impl->server || !impl->worker.joinable() || !impl->server->get_llama_context()) {
+        return {};
+    }
+    const auto meta = impl->server->get_meta();
+    if (meta.chat_params.tmpls) {
+        std::string src = common_chat_templates_source(meta.chat_params.tmpls.get(), "tool_use");
+        if (src.empty()) {
+            src = common_chat_templates_source(meta.chat_params.tmpls.get());
+        }
+        if (!src.empty()) {
+            return src;
+        }
+    }
+    llama_context * ctx = impl->server->get_llama_context();
+    if (ctx) {
+        const char * raw = llama_model_chat_template(llama_get_model(ctx), /*name=*/nullptr);
+        if (raw != nullptr) {
+            return std::string(raw);
+        }
+    }
+    return {};
+}
+
 void MoeRuntime::setSystemPrompt(const std::string & text) {
     impl->cancel_requested.store(false, std::memory_order_release);
     common_chat_msg msg;
@@ -732,6 +756,9 @@ MoeWindowStats MoeRuntime::moeWindowStats() const {
         }
     } else {
         stats = mobiinfer::populate_moe_window_stats(nullptr, {});
+    }
+    if (stats.has_context && impl->is_moe) {
+        stats.startup_budget_mb = impl->memory_budget_mb;
     }
     stats.active_draft_family = impl->active_draft_family;
     stats.mmproj_loaded = impl->vision_loaded.load(std::memory_order_acquire) ||

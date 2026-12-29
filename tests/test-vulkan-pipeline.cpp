@@ -33,6 +33,18 @@ static_assert(ggml_vk_adreno_fa_rows(1, 64, 128, 128) == 1, "one-row decode");
 static_assert(ggml_vk_adreno_fa_rows(16, 32, 128, 128) == 16, "other subgroup sizes");
 static_assert(ggml_vk_adreno_fa_rows(16, 32, 256, 256) == 8, "existing Qualcomm limit");
 
+static_assert(ggml_vk_select_noncoopmat_matmul_tile(true, 16, 150, true, true, true) ==
+                  ggml_vk_matmul_tile::medium,
+              "ARM Mali narrow long-prefill shape uses medium tile");
+static_assert(ggml_vk_select_noncoopmat_matmul_tile(true, 16, 32, true, true, true) ==
+                  ggml_vk_matmul_tile::small,
+              "ARM Mali short shape keeps small tile");
+static_assert(!ggml_vk_use_medium_for_arm_mali_narrow_long_prefill(true, true, 16, 150),
+              "coopmat2 keeps the existing selection");
+static_assert(ggml_vk_select_noncoopmat_matmul_tile(false, 16, 150, true, true, true) ==
+                  ggml_vk_matmul_tile::small,
+              "non-ARM keeps the existing selection");
+
 struct mock_pipeline {
     std::string name = "test";
     std::atomic<bool> compiled{false};

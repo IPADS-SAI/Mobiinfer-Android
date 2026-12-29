@@ -68,6 +68,7 @@ class TestCheckApkImageLibs(unittest.TestCase):
     def _valid_entries(self) -> dict[str, bytes]:
         entries = {
             "lib/arm64-v8a/libmobiinfer.so": make_elf64_stub(apk_packaging.EM_AARCH64),
+            "lib/arm64-v8a/libmobi_cpu_probe.so": make_elf64_stub(apk_packaging.EM_AARCH64),
             "lib/arm64-v8a/libllama.so": make_elf64_stub(apk_packaging.EM_AARCH64),
             "lib/arm64-v8a/libimagegen.so": make_elf64_stub(apk_packaging.EM_AARCH64),
             "lib/arm64-v8a/libstable-diffusion.so": make_elf64_stub(apk_packaging.EM_AARCH64),
@@ -114,6 +115,7 @@ class TestCheckApkImageLibs(unittest.TestCase):
             apk_clean,
             {
                 "lib/arm64-v8a/libmobiinfer.so": make_elf64_stub(apk_packaging.EM_AARCH64),
+                "lib/arm64-v8a/libmobi_cpu_probe.so": make_elf64_stub(apk_packaging.EM_AARCH64),
                 "lib/arm64-v8a/libllama.so": make_elf64_stub(apk_packaging.EM_AARCH64),
                 "lib/arm64-v8a/libggml-htp-v79.so": make_elf32_skel_stub(0x79),
             },

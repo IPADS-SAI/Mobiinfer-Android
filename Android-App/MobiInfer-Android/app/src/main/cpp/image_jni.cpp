@@ -9,7 +9,7 @@
 // Exposes a minimal API to Kotlin (class com.mobiinfer.demo.ImageEngine):
 //   - nativeCheckCpuSupport() -> String? (null if supported, diagnostic reason if unsupported)
 //   - nativeConfigureRuntime(filesDir, adspLibDir)
-//   - nativeInit(diffusion, llm, vae, tokenizer, nThreads, backend, hexagonArch) -> bool
+//   - nativeInit(diffusion, llm, vae, tokenizer, nThreads, backend, arch, status, ram, vmem, flags) -> bool
 //   - nativeInitEx(..., connectors, moeManifest, moeMode, moeBackend, moeBudgetMb, ...) -> bool
 //   - nativeGenerate(prompt, negative, w, h, steps, cfg, seed, outPng) -> seed
 //     (the seed actually used, or -1 on failure)
@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "android_env_guard.h"
+#include "android_image_policy.h"
 #include "android_prop_registry.h"
 #include "image_policy.h"
 #include "imagegen.h"
@@ -138,7 +139,10 @@ static std::string get_last_error() {
 // imagegen_runtime_config_v1 with zero process-env mutations.
 static std::mutex           g_env_scope_mutex;
 static std::atomic<bool>    g_backend_env_latched{false};
-static std::atomic<int64_t> g_latched_mbuf_dyn_bytes{0};
+// Accessed only while g_ctx_mutex is held.
+static imagegen_policy_resolution_v1 g_latched_policy{};
+static int g_context_tile_ceiling = 0;
+static thread_local bool t_htp_init_failed = false;
 static std::atomic<bool>    g_cut_stride_latched{false};
 
 // Serializes lazy libmobiinfer.so loading, session installation, destruction,
@@ -270,6 +274,7 @@ static JNIEnv * attach_env() {
 
 // Forwards one diagnostic line from the wrapper into pipeline.log.
 static void trace_trampoline(const char * line, void *) {
+    if (line != nullptr && android_image_policy::htp_init_failed(line)) t_htp_init_failed = true;
     crit("%s", line);
 }
 
@@ -364,26 +369,6 @@ static long long memAvailableBytes() {
     return kb > 0 ? kb * 1024LL : 0;
 }
 
-static int64_t totalPhysicalRamBytes() {
-    const long pages = sysconf(_SC_PHYS_PAGES);
-    const long page_size = sysconf(_SC_PAGESIZE);
-    if (pages > 0 && page_size > 0) {
-        return static_cast<int64_t>(pages) * static_cast<int64_t>(page_size);
-    }
-    return 0;
-}
-
-static std::string read_mbuf_prop_override() {
-    return mobiinfer::read_android_imagegen_init_props().mbuf;
-}
-
-struct AndroidImagegenRuntimeSelection {
-    imagegen_policy::ImagegenHexagonEnvPolicy policy;
-    int32_t oppoll      = 0;
-    int32_t profile     = 0;
-    int32_t batch_stats = 0;
-};
-
 static int32_t parse_oppoll_override(const std::string & raw) {
     const int tri = imagegen_policy::parse_tribool_override(raw);
     if (tri >= 0) {
@@ -409,43 +394,23 @@ static int32_t parse_profile_override(const std::string & raw) {
     return 0;
 }
 
-// Resolves all Android imagegen Hexagon runtime options purely in memory for
-// imagegen_runtime_config_v1 / imagegen_init_v2() — zero setenv/unsetenv calls.
-static AndroidImagegenRuntimeSelection resolve_android_imagegen_runtime(
-        const std::string & hexagon_arch,
-        const std::string & prop_mbuf) {
-    AndroidImagegenRuntimeSelection sel;
-    const auto init_props = mobiinfer::read_android_imagegen_init_props();
-    sel.policy = imagegen_policy::resolve_imagegen_hexagon_env(
-            totalPhysicalRamBytes(), hexagon_arch, prop_mbuf, init_props.oppoll_raw);
-    sel.oppoll = parse_oppoll_override(sel.policy.oppoll);
-
-    sel.profile     = parse_profile_override(init_props.profile_raw);
-    sel.batch_stats = (sel.profile > 0) ? 1 : 0;
-    return sel;
-}
-
+// Device budgets come exclusively from the versioned image policy. Keep
+// Android tuning scoped to the image backend, independent of GGML_HEXAGON_*.
 static imagegen_runtime_config_v1 build_android_runtime_config(
-        const AndroidImagegenRuntimeSelection & sel) {
+        const mobiinfer::AndroidImagegenInitPropOverrides & props) {
     imagegen_runtime_config_v1 cfg;
     imagegen_runtime_config_v1_init(&cfg);
-    cfg.hexagon_mbuf          = sel.policy.mbuf.empty() ? nullptr : sel.policy.mbuf.c_str();
     cfg.hexagon_hostbuf       = 1;
     cfg.hexagon_conv2d        = 1;
     cfg.hexagon_parallel_load = 1;
-    // Headroom on the device budget: sdcpp's generic default is 512 MB, which
-    // on a 4 GiB DSP is larger than a whole DiT segment and causes per-step
-    // re-upload. 64 MB keeps all Q4 DiT segments resident while preserving
-    // scratch headroom; failed allocations still surface cleanly as errors.
-    cfg.capacity_margin_mb    = 64;
     // Preferred TE cut stride (automatically clamped to 12 on < 3584 MiB
     // Hexagon budgets inside sdcpp's LLM text encoder).
     cfg.te_cut_stride         = 24;
     // Enables [seg] wstart/sched diagnostics without mutating process env.
     cfg.profile_segments      = 1;
-    cfg.hexagon_oppoll        = sel.oppoll;
-    cfg.hexagon_profile       = sel.profile;
-    cfg.hexagon_batch_stats   = sel.batch_stats;
+    cfg.hexagon_oppoll        = props.oppoll_raw.empty() ? 0 : parse_oppoll_override(props.oppoll_raw);
+    cfg.hexagon_profile       = parse_profile_override(props.profile_raw);
+    cfg.hexagon_batch_stats   = cfg.hexagon_profile > 0 ? 1 : 0;
     return cfg;
 }
 
@@ -463,7 +428,11 @@ static jboolean init_imagegen_locked(
         int64_t moe_budget_mb,
         jint nThreads,
         const std::string & be,
-        const std::string & arch,
+        jint hexagon_arch,
+        jint hexagon_status,
+        jint ram_tier,
+        jint vmem_tier,
+        jint policy_flags,
         bool is_ext_init) {
     release_context_and_moe_locked();
 
@@ -484,7 +453,25 @@ static jboolean init_imagegen_locked(
         return JNI_FALSE;
     }
 
-    const std::string prop_mbuf = read_mbuf_prop_override();
+    imagegen_capability_config_v1 capability;
+    imagegen_capability_config_v1_init(&capability);
+    capability.hexagon_arch = hexagon_arch;
+    capability.hexagon_status = static_cast<uint32_t>(hexagon_status);
+    capability.ram_tier = static_cast<uint32_t>(ram_tier);
+    capability.vmem_tier = static_cast<uint32_t>(vmem_tier);
+    capability.flags = static_cast<uint32_t>(policy_flags);
+    const std::string arch = "v" + std::to_string(hexagon_arch);
+    const auto props = mobiinfer::read_android_imagegen_init_props();
+    const std::string mbuf_override = props.mbuf.empty()
+        ? mobiinfer::android_env_get_string("SD_HEXAGON_MBUF") : props.mbuf;
+    imagegen_runtime_config_v1 rt_cfg = build_android_runtime_config(props);
+    imagegen_policy_resolution_v1 policy;
+    if (!android_image_policy::configure(capability, be, mbuf_override, rt_cfg, policy)) {
+        set_last_error("Image generation requires a ready HTP image backend");
+        return JNI_FALSE;
+    }
+    const std::string effective_mbuf = rt_cfg.hexagon_mbuf ? rt_cfg.hexagon_mbuf : "";
+    const bool first_backend_init = !g_backend_env_latched.load(std::memory_order_acquire);
 
     imagegen_params params{};
     params.diffusion_model_path    = model.c_str();
@@ -552,19 +539,11 @@ static jboolean init_imagegen_locked(
         moe_ptr = &moe;
     }
 
-    const AndroidImagegenRuntimeSelection rt_sel = resolve_android_imagegen_runtime(arch, prop_mbuf);
-    const std::string & effective_mbuf = rt_sel.policy.mbuf;
-    const imagegen_runtime_config_v1 rt_cfg = build_android_runtime_config(rt_sel);
-
-    const bool first_backend_init = !g_backend_env_latched.load(std::memory_order_acquire);
     if (first_backend_init) {
-        crit("imagegen runtime config: arch=%s ram=%lldMB MBUF=%s(%s) oppoll=%d(%s) profile=%d batch_stats=%d",
-             arch.empty() ? "auto" : arch.c_str(),
-             static_cast<long long>(totalPhysicalRamBytes() / imagegen_policy::kMiB),
-             effective_mbuf.empty() ? "arch-default" : effective_mbuf.c_str(),
-             rt_sel.policy.mbuf_overridden ? "override" : "auto",
-             rt_sel.oppoll, rt_sel.policy.oppoll_overridden ? "override" : "auto",
-             rt_sel.profile, rt_sel.batch_stats);
+        crit("imagegen config: arch=%s tier=%u sessions=%u MBUF=%s margin=%d oppoll=%d profile=%d batch_stats=%d",
+             arch.c_str(), policy.effective_vmem_tier, policy.recommended_htp_sessions,
+             effective_mbuf.empty() ? "arch-default" : effective_mbuf.c_str(), rt_cfg.capacity_margin_mb,
+             rt_cfg.hexagon_oppoll, rt_cfg.hexagon_profile, rt_cfg.hexagon_batch_stats);
     }
 
     if (is_ext_init) {
@@ -581,18 +560,21 @@ static jboolean init_imagegen_locked(
               effective_mbuf.empty() ? "default" : effective_mbuf.c_str());
     }
 
+    t_htp_init_failed = false;
     g_ctx = imagegen_init_v2(&params, moe_ptr, &rt_cfg);
     if (g_ctx == nullptr) {
         release_context_and_moe_locked();
-        set_last_error(is_ext_init ? "imagegen_init_v2 (ext) failed" : "new_sd_ctx failed");
+        set_last_error(t_htp_init_failed ? "image_htp_init_failed" :
+                       (is_ext_init ? "imagegen_init_v2 (ext) failed" : "new_sd_ctx failed"));
         LOG_E("imagegen_init_v2 returned null");
         return JNI_FALSE;
     }
 
     if (first_backend_init) {
-        g_latched_mbuf_dyn_bytes.store(rt_sel.policy.mbuf_dyn_bytes, std::memory_order_release);
+        g_latched_policy = policy;
         g_backend_env_latched.store(true, std::memory_order_release);
     }
+    g_context_tile_ceiling = android_image_policy::tile_ceiling(g_latched_policy, policy);
     LOG_I("imagegen model version: %s", imagegen_model_version(g_ctx));
     return JNI_TRUE;
 }
@@ -662,6 +644,15 @@ static jboolean init_video_locked(
 }
 
 
+
+// The JNI guard also contains failures in cleanup or error reporting.
+static void on_image_init_error(const char * message) {
+    std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+    release_context_and_moe_locked();
+    set_last_error(message);
+    LOG_E("imagegen initialization failed: %s", message);
+}
+
 extern "C" {
 
 // Authoritative kernel AT_HWCAP check executed immediately after dlopen("imagegen")
@@ -719,32 +710,20 @@ JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeInit(
         JNIEnv * env, jobject /*thiz*/,
         jstring diffusionModelPath, jstring llmPath, jstring vaePath,
-        jstring tokenizerPath, jint nThreads, jstring backend, jstring hexagonArch) {
-    try {
+        jstring tokenizerPath, jint nThreads, jstring backend, jint hexagonArch,
+        jint hexagonStatus, jint ramTier, jint vmemTier, jint policyFlags) {
+    return jni_guard::jni_catch_all([&]() -> jboolean {
         const std::string model = jstringToStdString(env, diffusionModelPath);
         const std::string llm   = jstringToStdString(env, llmPath);
         const std::string vae   = jstringToStdString(env, vaePath);
         const std::string tok   = jstringToStdString(env, tokenizerPath);
         const std::string be    = jstringToStdString(env, backend);
-        const std::string arch  = jstringToStdString(env, hexagonArch);
 
         std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
         return init_imagegen_locked(
             model, llm, vae, tok, "", "", 0u, "", 0u, 0,
-            nThreads, be, arch, /*is_ext_init=*/false);
-    } catch (const std::exception & e) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error(e.what());
-        LOG_E("imagegen initialization failed: %s", e.what());
-        return JNI_FALSE;
-    } catch (...) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error("unknown imagegen initialization error");
-        LOG_E("unknown imagegen initialization error");
-        return JNI_FALSE;
-    }
+            nThreads, be, hexagonArch, hexagonStatus, ramTier, vmemTier, policyFlags, /*is_ext_init=*/false);
+    }, static_cast<jboolean>(JNI_FALSE), on_image_init_error);
 }
 
 // Extended initializer supporting optional connectors (LLaDA-Image) and
@@ -755,8 +734,9 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         jstring diffusionModelPath, jstring llmPath, jstring vaePath,
         jstring tokenizerPath, jstring connectorsPath,
         jstring moeManifestPath, jint moeMode, jstring moeBackend, jlong moeBudgetMb,
-        jint nThreads, jstring backend, jstring hexagonArch) {
-    try {
+        jint nThreads, jstring backend, jint hexagonArch,
+        jint hexagonStatus, jint ramTier, jint vmemTier, jint policyFlags) {
+    return jni_guard::jni_catch_all([&]() -> jboolean {
         const std::string conn     = jstringToStdString(env, connectorsPath);
         const std::string manifest = jstringToStdString(env, moeManifestPath);
         const std::string mbe      = jstringToStdString(env, moeBackend);
@@ -799,26 +779,13 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         const std::string vae   = jstringToStdString(env, vaePath);
         const std::string tok   = jstringToStdString(env, tokenizerPath);
         const std::string be    = jstringToStdString(env, backend);
-        const std::string arch  = jstringToStdString(env, hexagonArch);
 
         const bool use_ext = !conn.empty() || (mode != SD_MOE_MODE_OFF && !manifest.empty());
         std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
         return init_imagegen_locked(
             model, llm, vae, tok, conn, manifest, mode, mbe, backend_kind, moeBudgetMb,
-            nThreads, be, arch, use_ext);
-    } catch (const std::exception & e) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error(e.what());
-        LOG_E("imagegen extended initialization failed: %s", e.what());
-        return JNI_FALSE;
-    } catch (...) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error("unknown imagegen extended initialization error");
-        LOG_E("unknown imagegen extended initialization error");
-        return JNI_FALSE;
-    }
+            nThreads, be, hexagonArch, hexagonStatus, ramTier, vmemTier, policyFlags, use_ext);
+    }, static_cast<jboolean>(JNI_FALSE), on_image_init_error);
 }
 
 JNIEXPORT jlong JNICALL
@@ -915,11 +882,13 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
             }
             const float overlap_override = mobiinfer::android_prop_parse_float(overlap_raw, 0.0f);
             const long long avail = memAvailableBytes();
-            const int64_t latched_dyn_bytes = g_latched_mbuf_dyn_bytes.load(std::memory_order_acquire);
+            const int64_t latched_dyn_bytes = g_latched_policy.mbuf_dyn_bytes;
 
-            const auto vae_dec = imagegen_policy::resolve_vae_tiling_policy(
+            auto vae_dec = imagegen_policy::resolve_vae_tiling_policy(
                     width, height, avail, latched_dyn_bytes,
                     prop_tiling, env_tiling, tile_size_override, overlap_override);
+            android_image_policy::limit_vae(vae_dec, g_context_tile_ceiling, avail, latched_dyn_bytes,
+                                            tile_size_override, overlap_override);
             gp.vae_tiling       = vae_dec.enabled;
             gp.vae_tile_size    = vae_dec.tile_size;
             gp.vae_tile_overlap = vae_dec.tile_overlap;

@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "410241224dbd10264c913b926501036c1b945730",
+  "source_tree": "446e82231059804e1dce955226b98c80c853c139",
   "series_file": "series",
-  "series_sha256": "ca792c6a75575b4f6090cfc2b60e28e8a824d4f4b78d882a1d192be0a6c35849",
+  "series_sha256": "ed63e4c9c017a09de7b5af1cc88bacbf17d736bd37a414bafff2f615f0dbe927",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -75,26 +75,38 @@
     },
     {
       "name": "101-hexagon-unsupported-revision.patch",
-      "sha256": "4b7ca726728eb4d20e96b749e3b67d16caefd73f21e154ece95ec183dbdbd4a5"
+      "sha256": "d04eba6e6d1708e21598ee99b572bddc94d7be8f8215d85c11e4842dd7a9f4be"
     },
     {
-      "name": "102-minimax-h3-4b-clipproj-overlay.patch",
+      "name": "102-sdcpp-android-arm64-physical-cores.patch",
+      "sha256": "2c005cbd63e029aed92b6151a79f0aff3c233d4ca2b2d77d2f66641831bf870e"
+    },
+    {
+      "name": "103-hexagon-fa-tail-mask-and-exp-const.patch",
+      "sha256": "01df5f402f20823f9e0f58c6d5c44ca0de47f40a3b3f5fb485aecf17287acd36"
+    },
+    {
+      "name": "104-hexagon-qk-norm-dma64.patch",
+      "sha256": "ce986a2050d24d93d310c5e69a5f77cfd85722b0ca471410796ba60737e31a5b"
+    },
+    {
+      "name": "105-minimax-h3-4b-clipproj-overlay.patch",
       "sha256": "32603b5cda88c11590d9f5d67cf955962e58cdadd38526e2a1e2caf56d2e03d4"
     },
     {
-      "name": "103-minimax-h3-video-release-te.patch",
+      "name": "106-minimax-h3-video-release-te.patch",
       "sha256": "823209c630e6801f46b3e7294432f04594219ce9f19672cbd5b928c611fe97f5"
     },
     {
-      "name": "104-minimax-h3-htp-out-proj-rescale.patch",
+      "name": "107-minimax-h3-htp-out-proj-rescale.patch",
       "sha256": "f354a7a04d4f0598d9e6a78fb99e678bc118ca4065ec28e1aed680634701477b"
     },
     {
-      "name": "105-minimax-h3-vae-runner-reset.patch",
+      "name": "108-minimax-h3-htp-vae-runner-reset.patch",
       "sha256": "c5bfac4217f9ee09ef261d4ef43cddc9496bc50a2cf4500c7f1515e53f3bc2c8"
     },
     {
-      "name": "106-minimax-h3-htp-block-memory.patch",
+      "name": "109-minimax-h3-htp-block-memory.patch",
       "sha256": "baaf231428e9b49dce061b4d283a9919aba96d2ccede19a0e684ba5ebdeafdf8"
     }
   ],

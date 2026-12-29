@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
     <!-- Section & status -->
     <string name="agent_tools_title">Agent Tools (Experimental)</string>
     <string name="agent_tools_state_off">Off</string>
@@ -20,6 +20,7 @@
     <string name="agent_tools_search_provider_deepseek">DeepSeek Web Search</string>
     <string name="agent_tools_search_provider_brave">Brave Search</string>
     <string name="agent_tools_search_provider_tavily">Tavily</string>
+    <string name="agent_tools_search_provider_keenable">Keenable</string>
     <string name="agent_tools_search_provider_searxng">SearXNG</string>
     <string name="agent_tools_search_provider_custom">Custom JSON API</string>
     <string name="agent_tools_search_method_label">HTTP method</string>
@@ -78,7 +79,9 @@
     <string name="agent_tools_running_single">Running tool: %1$s…</string>
     <string name="agent_tools_running_multi">Running %1$d tools…</string>
     <string name="agent_tools_chip_single">Tool used: %1$s</string>
+    <string name="agent_tools_chip_single_failed">Tool failed: %1$s (%2$s)</string>
     <string name="agent_tools_chip_multi">Used %1$d tools</string>
+    <string name="agent_tools_chip_multi_with_errors">Used %1$d tools (%2$d failed)</string>
     <string name="agent_tools_consent_title">Confirm Tool Execution</string>
     <string name="agent_tools_consent_message">Tool: %1$s\nRisk: %2$s\nReason: %3$s\n\nArguments:\n%4$s</string>
     <string name="agent_tools_consent_allow">Allow Once</string>

@@ -224,6 +224,20 @@
         android:layout_marginEnd="48dp"
         android:textColor="?attr/colorOnSurfaceVariant"
         android:textSize="11sp"
+        android:lineSpacingExtra="2dp"
+        android:alpha="0.72"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/tv_ai_compaction_badge"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="3dp"
+        android:layout_marginEnd="48dp"
+        android:textColor="?attr/colorOnSurfaceVariant"
+        android:textSize="11sp"
+        android:lineSpacingExtra="2dp"
         android:alpha="0.72"
         android:visibility="gone" />
 
@@ -239,6 +253,7 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_copy_response"
+            android:layout_weight="1"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -259,6 +274,7 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_copy_code"
+            android:layout_weight="1"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -277,6 +293,17 @@
             app:iconPadding="4dp"
             app:iconSize="15dp"
             app:iconTint="?attr/colorPrimary" />
+
+        <androidx.appcompat.widget.AppCompatImageButton
+            android:id="@+id/btn_reply_file"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/reply_file_actions"
+            android:padding="14dp"
+            android:visibility="gone"
+            app:srcCompat="@drawable/ic_share"
+            app:tint="?attr/colorPrimary" />
 
     </LinearLayout>
 

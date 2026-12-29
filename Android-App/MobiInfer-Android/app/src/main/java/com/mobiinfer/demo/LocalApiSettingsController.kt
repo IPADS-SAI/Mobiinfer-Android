@@ -23,6 +23,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.textfield.TextInputLayout
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
@@ -52,7 +53,11 @@ internal class LocalApiSettingsController(
 
     private var localApiLanEndpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
     private var localApiStarting = false
-    private var localApiStartingKey: String? = null
+    private var startingWithKey = false
+    private val keyStore = LocalApiKeyStore(activity.applicationContext)
+    private var useSavedKey = false
+    private var keyBusy = false
+    private var keyError: Int? = null
     private var updatingLocalApiLanSwitch = false
     private var updatingLocalApiThinkingSwitch = false
     private var localApiConfigDialog: AlertDialog? = null
@@ -69,10 +74,16 @@ internal class LocalApiSettingsController(
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: android.text.Editable?) {
-                updateLocalApiLanWarningHint()
+                keyError = null
+                renderKeyControls()
             }
         })
-        updateLocalApiLanWarningHint()
+        activity.findViewById<TextInputLayout>(R.id.local_api_key_container).setEndIconOnClickListener {
+            if (isRunning || isBusy || keyBusy) return@setEndIconOnClickListener
+            if (keyField.text.isNotEmpty()) keyField.text.clear()
+            else if (useSavedKey) updateSavedKey(clear = true)
+        }
+        updateSavedKey(clear = false)
         updatingLocalApiLanSwitch = true
         lanSwitch.isChecked = LlamaEngine.isLocalApiLanEnabled(activity)
         updatingLocalApiLanSwitch = false
@@ -163,6 +174,63 @@ internal class LocalApiSettingsController(
         localApiConfigDialog = null
     }
 
+    private fun updateSavedKey(clear: Boolean) {
+        keyBusy = true
+        keyError = null
+        renderKeyControls()
+        activity.lifecycleScope.launch {
+            try {
+                useSavedKey = withContext(Dispatchers.IO) {
+                    if (clear) keyStore.forget()
+                    keyStore.hasSavedKey()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // An unreadable or partially deleted record still requires authentication.
+                useSavedKey = true
+                keyError = if (clear) R.string.local_api_key_forget_failed else R.string.local_api_key_read_failed
+            }
+            keyBusy = false
+            renderKeyControls()
+        }
+    }
+
+    private fun renderKeyControls() {
+        val stopped = !isRunning && !localApiStarting
+        activity.findViewById<TextInputLayout>(R.id.local_api_key_container).apply {
+            isVisible = stopped
+            isEnabled = stopped && !isBusy && !keyBusy
+            val hasInput = !editText?.text.isNullOrEmpty()
+            hint = activity.getString(if (useSavedKey) R.string.local_api_saved_key else R.string.local_api_key_optional)
+            error = keyError?.let { activity.getString(it) }
+            isEndIconVisible = hasInput || useSavedKey
+            setEndIconContentDescription(if (hasInput) R.string.local_api_clear_input else R.string.local_api_forget_key)
+        }
+        activity.findViewById<View>(R.id.local_api_action).isEnabled = !isBusy && (isRunning || !keyBusy)
+        updateLocalApiLanWarningHint()
+    }
+
+    // Keep the draft in this short operation only. Model loading and rebinds use the encrypted record.
+    private suspend fun prepareCredential(field: EditText): LocalApiKeyStore.Selection? {
+        val draft = field.text.toString()
+        val saved = useSavedKey
+        return try {
+            val credential = withContext(Dispatchers.IO) { keyStore.prepareForStart(draft, saved) }
+            useSavedKey = credential.requiresKey
+            field.text.clear()
+            credential
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: LocalApiKeyStore.InvalidInput) {
+            keyError = R.string.local_api_key_invalid
+            null
+        } catch (_: Exception) {
+            keyError = if (draft.isNotEmpty()) R.string.local_api_key_save_failed else R.string.local_api_key_read_failed
+            null
+        }
+    }
+
     private suspend fun discoverLanEndpointsIfNeeded(
         port: Int,
         bindHost: String,
@@ -206,7 +274,7 @@ internal class LocalApiSettingsController(
                 if (engine.hasActiveLocalApiKey()) {
                     showLocalApiKeyIncludeDialog(preset, label, baseUrl)
                 } else {
-                    copyLocalApiSnippet(preset, label, baseUrl, includeRealApiKey = false)
+                    copyLocalApiSnippet(activity, engine, preset, label, baseUrl, includeRealApiKey = false)
                 }
             }
             .setNegativeButton(R.string.cancel, null)
@@ -229,10 +297,10 @@ internal class LocalApiSettingsController(
             .setTitle(R.string.local_api_copy_key_confirm_title)
             .setMessage(R.string.local_api_copy_key_confirm_message)
             .setPositiveButton(R.string.local_api_copy_with_placeholder) { _, _ ->
-                copyLocalApiSnippet(preset, presetLabel, baseUrl, includeRealApiKey = false)
+                copyLocalApiSnippet(activity, engine, preset, presetLabel, baseUrl, includeRealApiKey = false)
             }
             .setNeutralButton(R.string.local_api_copy_with_real_key) { _, _ ->
-                copyLocalApiSnippet(preset, presetLabel, baseUrl, includeRealApiKey = true)
+                copyLocalApiSnippet(activity, engine, preset, presetLabel, baseUrl, includeRealApiKey = true)
             }
             .setNegativeButton(R.string.cancel, null)
             .create()
@@ -243,42 +311,6 @@ internal class LocalApiSettingsController(
         confirmDialog.show()
     }
 
-    private fun copyLocalApiSnippet(
-        preset: LocalApiSnippetBuilder.ClientPreset,
-        presetLabel: String,
-        baseUrl: String,
-        includeRealApiKey: Boolean,
-    ) {
-        if (activity.isDestroyed || activity.isFinishing) return
-        val model = LlamaEngine.resolveLoadedOrSelectedModel(activity)
-        val modelId = LlamaEngine.loadedModelId ?: model.id
-        val authEnabled = engine.hasActiveLocalApiKey()
-        val apiKey = if (includeRealApiKey && authEnabled) engine.activeLocalApiKey() else null
-        val spec = LocalApiSnippetBuilder.ConfigSpec(
-            baseUrl = baseUrl,
-            modelId = modelId,
-            modelDisplayName = model.displayName,
-            supportsThinking = model.supportsThinking && LlamaEngine.getEnableThinking(activity),
-            contextLimit = LlamaEngine.getContextSize(activity.applicationContext),
-            authEnabled = authEnabled,
-            apiKey = apiKey,
-            includeRealApiKey = includeRealApiKey,
-        )
-        val snippet = LocalApiSnippetBuilder.buildSnippet(preset, spec)
-        val copied = copyLocalApiTextToClipboard(
-            context = activity,
-            label = "MobiInfer $presetLabel",
-            content = snippet,
-            sensitive = includeRealApiKey && authEnabled,
-        )
-        Toast.makeText(
-            activity,
-            if (copied) activity.getString(R.string.local_api_config_copied, presetLabel)
-            else activity.getString(R.string.local_api_config_copy_failed),
-            Toast.LENGTH_SHORT,
-        ).show()
-    }
-
     private fun onLocalApiLanToggled(enabled: Boolean) {
         if (isBusy) return
         LlamaEngine.setLocalApiLanEnabled(activity, enabled)
@@ -287,7 +319,7 @@ internal class LocalApiSettingsController(
             return
         }
         isBusy = true
-        localApiStartingKey = if (engine.hasActiveLocalApiKey()) "set" else null
+        startingWithKey = engine.hasActiveLocalApiKey()
         activity.findViewById<View>(R.id.local_api_action).isEnabled = false
         activity.findViewById<EditText>(R.id.local_api_port).isEnabled = false
         activity.findViewById<EditText>(R.id.local_api_key).isEnabled = false
@@ -305,6 +337,9 @@ internal class LocalApiSettingsController(
                 nextBindHost = engine.localApiBindHostFlow.value
                 if (nextPort > 0) {
                     lanEndpoints = discoverLanEndpointsIfNeeded(nextPort, nextBindHost)
+                } else if (nextPort == LlamaEngine.LOCAL_API_ERR_KEY_UNAVAILABLE) {
+                    keyError = R.string.local_api_key_read_failed
+                    nextPort = 0
                 } else {
                     message = activity.getString(R.string.local_api_start_failed, previousPort)
                     if (nextPort < 0) nextPort = 0
@@ -334,7 +369,7 @@ internal class LocalApiSettingsController(
                 nextPort = 0
             } finally {
                 isBusy = false
-                localApiStartingKey = null
+                startingWithKey = false
                 if (!activity.isDestroyed && !activity.isFinishing) {
                     renderLocalApi(nextPort, message, bindHost = nextBindHost, lanEndpoints = lanEndpoints)
                     if (nextPort == 0) {
@@ -405,7 +440,9 @@ internal class LocalApiSettingsController(
         }
         activity.findViewById<TextView>(R.id.local_api_status).apply {
             val error = if (starting) null else message
-            isVisible = error != null || running
+            // Keep the reserved status slot in the layout so starting/stopping the
+            // server does not move the controls below it.
+            visibility = if (error != null || running) View.VISIBLE else View.INVISIBLE
             if (isVisible) {
                 text = when {
                     error != null -> error
@@ -447,45 +484,41 @@ internal class LocalApiSettingsController(
         }
         val fieldsEditable = !running && !starting && !isBusy
         activity.findViewById<View>(R.id.local_api_port_container).isVisible = !running
-        activity.findViewById<View>(R.id.local_api_key_container).isVisible = !running
         activity.findViewById<EditText>(R.id.local_api_port).isEnabled = fieldsEditable
-        activity.findViewById<EditText>(R.id.local_api_key).isEnabled = fieldsEditable
         activity.findViewById<View>(R.id.local_api_connect_computer).isVisible = running
         activity.findViewById<View>(R.id.local_api_copy_address).isVisible = running
         activity.findViewById<View>(R.id.local_api_copy_config).isVisible = running
         activity.findViewById<MaterialButton>(R.id.local_api_action).apply {
             setText(if (running) R.string.local_api_stop else R.string.local_api_start)
-            isEnabled = !isBusy
         }
-        updateLocalApiLanWarningHint(running = running, starting = starting)
+        renderKeyControls()
     }
 
-    private fun updateLocalApiLanWarningHint(
-        running: Boolean = port > 0,
-        starting: Boolean = localApiStarting,
-    ) {
+    private fun updateLocalApiLanWarningHint() {
         val warningView = activity.findViewById<TextView?>(R.id.local_api_lan_warning) ?: return
-        val activeKey = when {
-            starting -> localApiStartingKey
-            running -> if (engine.hasActiveLocalApiKey()) "set" else null
-            else -> activity.findViewById<EditText?>(R.id.local_api_key)?.text?.toString()
+        val configured = when {
+            localApiStarting -> startingWithKey
+            isRunning -> engine.hasActiveLocalApiKey()
+            else -> useSavedKey
         }
-        val hint = SettingsHintPolicy.resolveLocalApiLanWarning(activeKey)
+        val draft = if (!localApiStarting && !isRunning) {
+            activity.findViewById<EditText>(R.id.local_api_key).text
+        } else null
+        val hint = SettingsHintPolicy.resolveLocalApiLanWarning(draft, configured)
         warningView.setText(SettingsHintPolicy.stringRes(hint))
     }
 
     private fun toggleLocalApi() {
-        if (isBusy) return
+        if (isBusy || (keyBusy && !isRunning)) return
+        val stopping = isRunning
         isBusy = true
         val portField = activity.findViewById<EditText>(R.id.local_api_port)
         val keyField = activity.findViewById<EditText>(R.id.local_api_key)
         val portInput = portField.text.toString()
-        val key = keyField.text.toString()
-        localApiStartingKey = key.trim().takeIf { it.isNotEmpty() }
+        keyError = null
         ViewCompat.getWindowInsetsController(keyField)?.hide(WindowInsetsCompat.Type.ime())
         portField.isEnabled = false
-        keyField.isEnabled = false
-        activity.findViewById<View>(R.id.local_api_action).isEnabled = false
+        renderKeyControls()
         activity.findViewById<MaterialSwitch>(R.id.local_api_lan_switch).isEnabled = false
         activity.findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).isEnabled = false
         activity.lifecycleScope.launch {
@@ -496,7 +529,9 @@ internal class LocalApiSettingsController(
             var requestedPort = LlamaEngine.getLocalApiPort(activity)
             try {
                 nextPort = engine.localApiPort()
-                if (nextPort > 0) {
+                // A concurrent stop (e.g. via notification) must not turn a Stop tap into a start.
+                if (stopping != (nextPort > 0)) return@launch
+                if (stopping) {
                     engine.stopLocalApi()
                     nextPort = 0
                     nextBindHost = LlamaEngine.LOCAL_API_BIND_LOOPBACK
@@ -520,12 +555,15 @@ internal class LocalApiSettingsController(
                     message = activity.getString(R.string.local_api_port_collision, conflictPort)
                     return@launch
                 }
+                LlamaEngine.awaitBackendProbed()
+                val model = LlamaEngine.getSelectedModel(activity)
+                model.requireActivation(activity)
+                val credential = prepareCredential(keyField) ?: return@launch
+                startingWithKey = credential.requiresKey
                 requestedPort = parsedPort
                 LlamaEngine.setLocalApiPort(activity, requestedPort)
                 portField.setText(requestedPort.toString())
 
-                LlamaEngine.awaitBackendProbed()
-                val model = LlamaEngine.getSelectedModel(activity)
                 val localApiEligible =
                     (model.expertsDirectory != null && LlamaEngine.getActiveBackend().isHexagonNpu) ||
                         (model.expertsDirectory == null && !model.isImage && !model.isTts &&
@@ -535,7 +573,9 @@ internal class LocalApiSettingsController(
                     return@launch
                 }
                 if (!withContext(Dispatchers.IO) { LlamaEngine.modelsExist(activity.applicationContext, model) }) {
-                    message = activity.getString(R.string.local_api_model_missing)
+                    message = activity.getString(
+                        if (model.isLocal) R.string.local_import_unavailable else R.string.local_api_model_missing,
+                    )
                     return@launch
                 }
                 val lanEnabled = LlamaEngine.isLocalApiLanEnabled(activity)
@@ -544,7 +584,7 @@ internal class LocalApiSettingsController(
                 message = activity.getString(R.string.local_api_load_failed)
                 engine.prepareLocalApiModel(model)
                 message = activity.getString(R.string.local_api_start_failed, requestedPort)
-                nextPort = engine.startLocalApi(requestedPort, key, lanEnabled = lanEnabled)
+                nextPort = engine.startLocalApi(requestedPort, credential, lanEnabled = lanEnabled)
                 nextBindHost = engine.localApiBindHostFlow.value
                 lanEndpoints = discoverLanEndpointsIfNeeded(nextPort, nextBindHost)
                 if (nextPort > 0 && !activity.isDestroyed && !activity.isFinishing) {
@@ -552,6 +592,10 @@ internal class LocalApiSettingsController(
                 }
                 message = when {
                     nextPort > 0 -> null
+                    nextPort == LlamaEngine.LOCAL_API_ERR_KEY_UNAVAILABLE -> {
+                        keyError = R.string.local_api_key_read_failed
+                        null
+                    }
                     nextPort == LlamaEngine.LOCAL_API_ERR_INVALID_PORT -> activity.getString(R.string.local_api_invalid_port)
                     nextPort == LlamaEngine.LOCAL_API_ERR_UNSUPPORTED -> activity.getString(R.string.local_api_unsupported)
                     else -> activity.getString(R.string.local_api_start_failed, requestedPort)
@@ -559,6 +603,8 @@ internal class LocalApiSettingsController(
                 if (nextPort < 0) nextPort = 0
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: ModelActivationException) {
+                message = e.message
             } catch (e: DualStackBusyException) {
                 Log.w(TAG, "Local API start deferred while image stack is busy: ${e.message}")
                 message = activity.getString(
@@ -575,7 +621,7 @@ internal class LocalApiSettingsController(
                 if (nextPort < 0) nextPort = 0
             } finally {
                 isBusy = false
-                localApiStartingKey = null
+                startingWithKey = false
                 if (!activity.isDestroyed && !activity.isFinishing) {
                     renderLocalApi(nextPort, message, bindHost = nextBindHost, lanEndpoints = lanEndpoints)
                     if (nextPort == 0) {
@@ -588,6 +634,51 @@ internal class LocalApiSettingsController(
 
     private companion object {
         private const val TAG = "ModelManagerActivity"
+    }
+}
+
+internal fun copyLocalApiSnippet(
+    activity: AppCompatActivity,
+    engine: LlamaEngine,
+    preset: LocalApiSnippetBuilder.ClientPreset,
+    presetLabel: String,
+    baseUrl: String,
+    includeRealApiKey: Boolean,
+) {
+    if (activity.isDestroyed || activity.isFinishing) return
+    activity.lifecycleScope.launch {
+        val apiKey = if (includeRealApiKey) engine.readLocalApiKeyForCopy() else null
+        if (activity.isDestroyed || activity.isFinishing) return@launch
+        if (includeRealApiKey && apiKey.isNullOrEmpty()) {
+            Toast.makeText(activity, R.string.local_api_key_read_failed, Toast.LENGTH_SHORT).show()
+            return@launch
+        }
+        val model = LlamaEngine.resolveLoadedOrSelectedModel(activity)
+        val modelId = LlamaEngine.loadedModelId ?: model.id
+        val authEnabled = engine.hasActiveLocalApiKey()
+        val spec = LocalApiSnippetBuilder.ConfigSpec(
+            baseUrl = baseUrl,
+            modelId = modelId,
+            modelDisplayName = model.displayName,
+            supportsThinking = model.supportsThinking && LlamaEngine.getEnableThinking(activity),
+            contextLimit = LlamaEngine.getContextSize(activity.applicationContext),
+            authEnabled = authEnabled,
+            apiKey = apiKey,
+            includeRealApiKey = includeRealApiKey,
+        )
+        val snippet = LocalApiSnippetBuilder.buildSnippet(preset, spec)
+        val copied = copyLocalApiTextToClipboard(
+            context = activity,
+            label = "MobiInfer $presetLabel",
+            content = snippet,
+            sensitive = includeRealApiKey && authEnabled,
+        )
+        Toast.makeText(
+            activity,
+            if (copied) activity.getString(R.string.local_api_config_copied, presetLabel)
+            else activity.getString(R.string.local_api_config_copy_failed),
+            Toast.LENGTH_SHORT,
+        ).show()
     }
 }
 

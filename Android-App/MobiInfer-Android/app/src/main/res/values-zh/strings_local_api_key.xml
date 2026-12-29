@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="local_api_saved_key">API Key（已保存，留空沿用）</string>
+    <string name="local_api_forget_key">清除已保存的 API Key</string>
+    <string name="local_api_clear_input">清除输入</string>
+    <string name="local_api_key_invalid">请输入非空密钥，不能包含控制字符或超出单行 HTTP 请求头长度限制。</string>
+    <string name="local_api_key_save_failed">无法安全保存 API Key，请重试。</string>
+    <string name="local_api_key_read_failed">无法读取已保存的 API Key。请重试，或清除后重新输入。</string>
+    <string name="local_api_key_forget_failed">无法清除已保存的 API Key，请重试。</string>
+</resources>

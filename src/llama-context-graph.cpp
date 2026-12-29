@@ -942,6 +942,8 @@ llm_graph_params llama_context::graph_params(
         /*.a4_aux_rows  =*/ dflash_a4_state.aux_rows,
         /*.a4_block_rows=*/ dflash_a4_state.block_rows,
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
+        /*.dflash_fused_inject_n    =*/ !reserve ? dflash_fused_inject_n : 0,
+        /*.dflash_fused_inject_feat =*/ !reserve && dflash_fused_inject_n > 0 ? &dflash_fused_inject_feat : nullptr,
         /*.greedy_argmax       =*/ !reserve && greedy_argmax_enabled && model.arch != LLM_ARCH_DFLASH && sampling.samplers.empty() && n_outputs > 0,
         /*.embeddings_layer_inp_skip      =*/ !reserve && embeddings_layer_inp_skip,
         /*.embeddings_layer_inp_tail_rows =*/ cparams.embeddings_layer_inp_tail_rows,

@@ -17,10 +17,20 @@ import java.util.Locale
 object DiagnosticReportBuilder {
 
     const val MAX_REPORT_CHARS: Int = 160_000
+    const val CAPABILITY_SCHEMA_VERSION: Int = DeviceCapabilityProfile.SCHEMA_VERSION
+    internal const val CAPABILITY_SECTION_HEADER: String = "## Device Capability Snapshot"
 
     private val URI_SCHEME_REGEX = Regex(
         """(?i)\b(?:content|file)://[^\s"'<>)\]]+"""
     )
+    private val DEVICE_IDENTIFIER_REGEX = Regex(
+        """(?i)\b((?:ro\.(?:boot\.)?serialno|serial(?:_?no|_?number)?|android_id|imei|meid|device_?id)\s*[:=]\s*["']?)([^\s,"'&;}\r\n]+)"""
+    )
+    private val SAFE_UPPER_TOKEN_REGEX = Regex("[^A-Z0-9_-]+")
+    private val SAFE_REASON_TOKEN_REGEX = Regex("[^A-Za-z0-9_.:-]+")
+    private val SAFE_ISA_TOKEN_REGEX = Regex("^[a-z0-9_]{1,16}$")
+    private val SAFE_SOC_CHARS_REGEX = Regex("[^A-Za-z0-9._ /()-]+")
+    private val SAFE_ABI_CHARS_REGEX = Regex("[^A-Za-z0-9_-]+")
     private val LOCAL_UNIX_PATH_REGEX = Regex(
         """(?<![A-Za-z0-9_])/(?:data/(?:user(?:_de)?/\d+|data|local/tmp)|storage/(?:emulated/\d+|self/primary|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4})|sdcard|mnt/(?:user|sdcard|media_rw)|home|Users)/[^\s"'<>),;:\]]+"""
     )
@@ -35,6 +45,39 @@ object DiagnosticReportBuilder {
     )
     private val UNBRACKETED_IPV6_REGEX = Regex(
         """(?<![A-Za-z0-9_:\[])([0-9A-Fa-f:.]{2,}(?:%[A-Za-z0-9._-]+)?)(?![A-Za-z0-9_:\]])"""
+    )
+
+    data class CapabilityBackendSummary(
+        val backend: String,
+        val status: String = "UNKNOWN",
+        val reasonCode: String = "",
+        val selectedSkel: Int = 0,
+        val rawArch: Int = 0,
+    )
+
+    /**
+     * Compact, strictly sanitized device capability summary suitable for
+     * diagnostic exports and crash reports. Never carries local file paths,
+     * device serial numbers, user prompts, or secrets.
+     */
+    data class CapabilitySnapshotHeader(
+        val schemaVersion: Int = CAPABILITY_SCHEMA_VERSION,
+        val source: String = "STATIC_TIER0",
+        val status: String = "UNKNOWN",
+        val ramTier: RamTier = RamTier.UNKNOWN,
+        val vmemTier: VmemTier = VmemTier.NONE,
+        val socModel: String = "Unknown",
+        val sdkInt: Int = 0,
+        val abi: String = "Unknown",
+        val cpuIsa: List<String> = emptyList(),
+        val shippedSkels: List<Int> = emptyList(),
+        val backends: List<CapabilityBackendSummary> = emptyList(),
+        val quarantineSummary: String = "none",
+        val activeBackend: RuntimeBackend? = null,
+        val temporaryFallback: Boolean = false,
+        val retryHtpOnRestart: Boolean = false,
+        val imageSkels: List<Int> = emptyList(),
+        val imageArch: Int? = null,
     )
 
     data class DiagnosticSnapshot(
@@ -64,7 +107,8 @@ object DiagnosticReportBuilder {
         val localApiRunning: Boolean = false,
         val localApiLanEnabled: Boolean = false,
         val generatedAt: String,
-        val recentRequestDiagnostics: List<String> = emptyList()
+        val recentRequestDiagnostics: List<String> = emptyList(),
+        val capabilitySnapshot: CapabilitySnapshotHeader? = null
     )
 
     /**
@@ -74,6 +118,7 @@ object DiagnosticReportBuilder {
     fun sanitizeDiagnosticText(raw: String): String {
         if (raw.isEmpty()) return raw
         var out = RuntimeLogBuffer.redactSensitive(raw)
+        out = DEVICE_IDENTIFIER_REGEX.replace(out) { "${it.groupValues[1]}<redacted-id>" }
         out = URI_SCHEME_REGEX.replace(out, "<redacted-uri>")
         out = LOCAL_UNIX_PATH_REGEX.replace(out, "<redacted-path>")
         out = LOCAL_WINDOWS_PATH_REGEX.replace(out, "<redacted-path>")
@@ -102,15 +147,13 @@ object DiagnosticReportBuilder {
      * Derives a concise physical RAM tier label (e.g., `12 GB tier`, `16 GB tier`).
      */
     fun formatRamTier(totalRamBytes: Long): String {
-        if (totalRamBytes <= 0L) return "Unknown"
-        val gib = totalRamBytes / (1024.0 * 1024.0 * 1024.0)
-        return when {
-            gib >= 20.0 -> "24 GB+ tier"
-            gib >= 14.0 -> "16 GB tier"
-            gib >= 10.5 -> "12 GB tier"
-            gib >= 7.0 -> "8 GB tier"
-            gib >= 5.0 -> "6 GB tier"
-            else -> "<=4 GB tier"
+        return when (RamTier.fromBytes(totalRamBytes)) {
+            RamTier.UNKNOWN -> "Unknown"
+            RamTier.RAM_LE_6G -> "<=6 GB tier"
+            RamTier.RAM_8G -> "8 GB tier"
+            RamTier.RAM_12G -> "12 GB tier"
+            RamTier.RAM_16G -> "16 GB tier"
+            RamTier.RAM_24G_PLUS -> "24 GB+ tier"
         }
     }
 
@@ -121,6 +164,122 @@ object DiagnosticReportBuilder {
         val digits = timestamp.filter { it.isDigit() }.take(14)
         val suffix = digits.ifEmpty { "report" }
         return "mobiinfer-diagnostics-$suffix.txt"
+    }
+
+    /** Never re-read a previous process's cache or infer an active skel from the SoC. */
+    internal fun runtimeCapabilityHeader(
+        runtime: RuntimeCapabilities,
+        lowMemory: Boolean,
+        quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
+    ): CapabilitySnapshotHeader {
+        val profile = runtime.profile
+        val image = runtime.imagePolicy(lowMemory, quarantine)
+        return CapabilitySnapshotHeader(
+            source = if (profile != null) "CURRENT_PROBE" else "PROBE_UNAVAILABLE",
+            status = profile?.status?.name ?: "UNKNOWN",
+            ramTier = RamTier.fromBytes(profile?.ramBytes ?: 0L),
+            vmemTier = image?.vmemTier ?: VmemTier.NONE,
+            socModel = profile?.socModel.orEmpty(),
+            sdkInt = profile?.sdkInt ?: 0,
+            abi = profile?.abi.orEmpty(),
+            shippedSkels = profile?.shippedSkels.orEmpty(),
+            backends = ProbeBackend.entries.map { backend ->
+                val result = profile?.backends?.get(backend)
+                CapabilityBackendSummary(
+                    backend = backend.name,
+                    status = result?.status?.name ?: "UNKNOWN",
+                    reasonCode = result?.reasonCode.orEmpty(),
+                    selectedSkel = result?.selectedSkel ?: 0,
+                    rawArch = result?.rawArch ?: 0,
+                )
+            },
+            quarantineSummary = quarantine.formatSanitizedSummary(),
+            activeBackend = runtime.activeBackend,
+            temporaryFallback = runtime.temporaryFallback,
+            retryHtpOnRestart = runtime.retryHtpOnRestart,
+            imageSkels = runtime.imageSkels.sorted(),
+            imageArch = image?.arch,
+        )
+    }
+
+    fun formatCapabilitySnapshotHeader(header: CapabilitySnapshotHeader): String {
+        val sb = StringBuilder(512)
+        val schema = header.schemaVersion.coerceAtLeast(1)
+        val source = sanitizeUpperToken(header.source, fallback = "STATIC_TIER0")
+        val status = sanitizeUpperToken(header.status, fallback = "UNKNOWN")
+        val soc = sanitizeSocModel(header.socModel)
+        val sdk = header.sdkInt.coerceAtLeast(0)
+        val abi = sanitizeAbiToken(header.abi)
+        val isaList = sanitizeIsaTokens(header.cpuIsa)
+        val skelList = header.shippedSkels.filter { it in 1..999 }.distinct().sorted()
+        val quarantineText = sanitizeQuarantineSummary(header.quarantineSummary)
+
+        sb.append(CAPABILITY_SECTION_HEADER).append('\n')
+        sb.append("- schema_version: ").append(schema)
+            .append(" | source: ").append(source)
+            .append(" | status: ").append(status).append('\n')
+        sb.append("- ram_tier: ").append(header.ramTier.name)
+            .append(" | vmem_tier: ").append(header.vmemTier.name).append('\n')
+        sb.append("- soc_model: ").append(soc)
+            .append(" | sdk_int: ").append(sdk)
+            .append(" | abi: ").append(abi).append('\n')
+        sb.append("- cpu_isa: ")
+            .append(if (isaList.isEmpty()) "unknown" else isaList.joinToString(","))
+            .append('\n')
+        sb.append("- shipped_skels: ")
+            .append(if (skelList.isEmpty()) "none" else skelList.joinToString(",") { "v$it" })
+            .append('\n')
+
+        val sortedBackends = header.backends
+            .mapNotNull { b ->
+                val name = sanitizeUpperToken(b.backend, fallback = "")
+                if (name.isEmpty()) null else b.copy(backend = name)
+            }
+            .sortedBy { it.backend }
+        if (sortedBackends.isEmpty()) {
+            sb.append("- backends: none\n")
+        } else {
+            for (b in sortedBackends) {
+                val st = sanitizeUpperToken(b.status, fallback = "UNKNOWN")
+                val reason = sanitizeReasonToken(b.reasonCode).ifEmpty { "none" }
+                val skel = if (b.selectedSkel > 0) "v${b.selectedSkel}" else "none"
+                sb.append("- backend.").append(b.backend)
+                    .append(": status=").append(st)
+                    .append(" reason_code=").append(reason)
+                    .append(" selected_skel=").append(skel)
+                    .append(" raw_arch=").append(b.rawArch.coerceAtLeast(0))
+                    .append('\n')
+            }
+        }
+        header.activeBackend?.let { active ->
+            sb.append("- active_backend: ").append(active.name)
+                .append(" | temporary_fallback: ").append(header.temporaryFallback)
+                .append(" | retry_htp_on_restart: ").append(header.retryHtpOnRestart).append('\n')
+            sb.append("- image_skels: ").append(header.imageSkels.joinToString(",") { "v$it" }.ifEmpty { "none" })
+                .append(" | image_policy_skel: ").append(header.imageArch?.let { "v$it" } ?: "none").append('\n')
+        }
+        sb.append("- runtime_quarantine: ").append(quarantineText).append('\n')
+        return sb.toString()
+    }
+
+    /**
+     * Idempotently inserts a sanitized capability snapshot section into an
+     * existing report (such as a crash report) right after `## App & Device`
+     * without exceeding [maxChars].
+     */
+    fun attachCapabilitySnapshotHeader(
+        reportText: String,
+        header: CapabilitySnapshotHeader,
+        maxChars: Int = MAX_REPORT_CHARS,
+    ): String {
+        val cleanExisting = sanitizeDiagnosticText(reportText)
+        if (cleanExisting.contains(CAPABILITY_SECTION_HEADER)) {
+            return boundTextSafely(cleanExisting, maxChars)
+        }
+        val section = formatCapabilitySnapshotHeader(header)
+        val merged = insertCapabilitySection(cleanExisting, section)
+        // Never displace the crash itself to make room for an optional header.
+        return if (merged.length <= maxChars) merged else boundTextSafely(cleanExisting, maxChars)
     }
 
     /**
@@ -168,6 +327,14 @@ object DiagnosticReportBuilder {
             "Unknown"
         }
         sb.append("- Memory: ").append(ramSummary).append("\n\n")
+
+        val capabilityHeader = snapshot.capabilitySnapshot ?: CapabilitySnapshotHeader(
+            socModel = snapshot.socName.orEmpty(),
+            sdkInt = snapshot.sdkInt,
+            abi = snapshot.primaryAbi,
+            ramTier = RamTier.fromBytes(snapshot.totalRamBytes),
+        )
+        sb.append(formatCapabilitySnapshotHeader(capabilityHeader)).append('\n')
 
         sb.append("## Runtime & Model\n")
         sb.append("- Backend: ").append(sanitizeSingleLine(snapshot.runtimeBackend).ifEmpty { "Unknown" }).append('\n')
@@ -320,5 +487,83 @@ object DiagnosticReportBuilder {
             .filter { it.code >= 0x20 && it.code != 0x7F }
             .replace(Regex(" {2,}"), " ")
             .trim()
+    }
+
+    private fun sanitizeUpperToken(raw: String?, fallback: String): String {
+        if (raw.isNullOrBlank()) return fallback
+        val sanitized = sanitizeDiagnosticText(raw).trim().uppercase(Locale.US)
+        val cleaned = SAFE_UPPER_TOKEN_REGEX.replace(sanitized, "_").trim('_').take(32)
+        return cleaned.ifEmpty { fallback }
+    }
+
+    private fun sanitizeReasonToken(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val redacted = sanitizeDiagnosticText(raw)
+            .replace("<redacted-path>", "redacted")
+            .replace("<redacted-uri>", "redacted")
+            .replace("<redacted-ip>", "redacted")
+            .replace("<redacted-id>", "redacted")
+            .replace("[REDACTED]", "redacted")
+        return SAFE_REASON_TOKEN_REGEX.replace(redacted.trim(), "_")
+            .trim('_')
+            .take(64)
+    }
+
+    private fun sanitizeSocModel(raw: String?): String {
+        if (raw.isNullOrBlank()) return "Unknown"
+        val redacted = sanitizeSingleLine(raw)
+        if (redacted.contains("<redacted-") || redacted.contains("[REDACTED]")) {
+            return "Unknown"
+        }
+        val cleaned = SAFE_SOC_CHARS_REGEX.replace(redacted, "").trim().take(48)
+        return cleaned.ifEmpty { "Unknown" }
+    }
+
+    private fun sanitizeAbiToken(raw: String?): String {
+        if (raw.isNullOrBlank()) return "Unknown"
+        val redacted = sanitizeSingleLine(raw)
+        if (redacted.contains("<redacted-") || redacted.contains("[REDACTED]")) {
+            return "Unknown"
+        }
+        val cleaned = SAFE_ABI_CHARS_REGEX.replace(redacted, "").trim().take(32)
+        return cleaned.ifEmpty { "Unknown" }
+    }
+
+    private fun sanitizeIsaTokens(rawTokens: Collection<String>): List<String> =
+        rawTokens.asSequence()
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { SAFE_ISA_TOKEN_REGEX.matches(it) }
+            .distinct()
+            .sorted()
+            .take(16)
+            .toList()
+
+    private fun sanitizeQuarantineSummary(raw: String?): String {
+        val cleaned = sanitizeSingleLine(raw).take(256)
+        return cleaned.ifEmpty { "none" }
+    }
+
+    private fun insertCapabilitySection(reportText: String, capabilitySection: String): String {
+        val appDeviceIdx = reportText.indexOf("## App & Device")
+        if (appDeviceIdx < 0) {
+            return capabilitySection + "\n" + reportText
+        }
+        val nextHeaderIdx = reportText.indexOf("\n## ", startIndex = appDeviceIdx + 1)
+        return if (nextHeaderIdx >= 0) {
+            val prefix = reportText.substring(0, nextHeaderIdx).trimEnd('\n')
+            val suffix = reportText.substring(nextHeaderIdx + 1)
+            "$prefix\n\n$capabilitySection\n$suffix"
+        } else {
+            reportText.trimEnd('\n') + "\n\n" + capabilitySection
+        }
+    }
+
+    private fun boundTextSafely(text: String, maxChars: Int): String {
+        val (bounded, _) = ConversationMarkdownExporter.truncateWithNotice(
+            text = text,
+            maxChars = maxChars.coerceAtLeast(256),
+            truncatedNotice = "... [Diagnostic report truncated to size limit]"
+        )
+        return bounded
     }
 }

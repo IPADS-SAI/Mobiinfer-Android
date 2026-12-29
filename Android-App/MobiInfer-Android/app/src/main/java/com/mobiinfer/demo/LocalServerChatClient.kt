@@ -299,12 +299,12 @@ object LocalServerChatClient {
         readTimeoutMs: Int = DEFAULT_STREAM_READ_TIMEOUT_MS,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         onEvent: suspend (StreamEvent) -> Unit,
-    ): StreamEvent.Completed {
+    ): StreamEvent.Completed = withCancellationRaceBoundary {
         val url = buildLoopbackUrl(host, port, PATH_CHAT_COMPLETIONS)
         val cleanToken = sanitizeHeaderValue(internalToken)
         val bodyBytes = serializeChatRequest(request).toByteArray(StandardCharsets.UTF_8)
 
-        return withContext(ioDispatcher) {
+        withContext(ioDispatcher) {
             currentCoroutineContext().ensureActive()
             val conn = (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -383,11 +383,6 @@ object LocalServerChatClient {
                 reader.use { br ->
                     parseSseStream(br, onEvent)
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: IOException) {
-                currentCoroutineContext().ensureActive()
-                throw e
             } finally {
                 cancelHandle?.dispose()
                 try {
@@ -414,8 +409,7 @@ object LocalServerChatClient {
 
     /**
      * Triggers `POST http://127.0.0.1:<port>/v1/internal/vision/prewarm` on the
-     * internal loopback listener so lazy `mmproj` loading + compute warmup run
-     * ahead of Send.
+     * internal loopback listener to load projector weights ahead of Send.
      *
      * Fail-closed on non-loopback [host] or out-of-range [port]; fail-soft on
      * network/HTTP errors (returns `null`). Cooperative cancellation immediately

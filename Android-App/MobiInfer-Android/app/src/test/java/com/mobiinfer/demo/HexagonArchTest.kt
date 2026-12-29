@@ -107,8 +107,15 @@ class HexagonArchTest {
         assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM7550"))
         assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8550"))
         assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8550-AC"))
-        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8475"))
-        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8450"))
+        assertNull(HexagonArch.fromSocModel("SM8475"))
+        assertNull(HexagonArch.fromSocModel("SM8450"))
+        assertNull(HexagonArch.fromSocModel("SM8350"))
+        assertEquals(HexagonArch.V81, HexagonArch.fromSocModel("SM8845"))
+        assertEquals(68, HexagonArch.knownUnsupportedSocArch("SM8350P"))
+        assertEquals(69, HexagonArch.knownUnsupportedSocArch("SM8450-AC"))
+        assertEquals("SM8475", HexagonArch.matchBaseSocToken("SM8475P"))
+        assertEquals("Snapdragon 8+ Gen 1", HexagonArch.displayName("SM8475"))
+        assertEquals("Snapdragon 8 Gen 1", HexagonArch.displayName("SM8450"))
 
         for (nonMatch in listOf("", "   ", "SM85500", "SM88500", "XSM8650", "MT6991", "Exynos 2400", "Tensor G4")) {
             assertNull("Unexpected arch match for '$nonMatch'", HexagonArch.fromSocModel(nonMatch))
@@ -134,6 +141,35 @@ class HexagonArchTest {
         // Falls back cleanly to SoC string before native backend probing completes.
         assertEquals(HexagonArch.V81, HexagonArch.resolve("", "SM8850P"))
         assertEquals(HexagonArch.V79, HexagonArch.resolve("Vulkan GPU (Adreno)", "SM8750-AB"))
+    }
+
+    @Test
+    fun backendVersionMustComeFromHexagonAndCannotPromoteAnUnsupportedProbe() {
+        for (desc in listOf("Vulkan GPU (driver v69)", "CPU (v81)", "driver v73")) {
+            assertNull(desc, HexagonArch.fromBackendDescription(desc))
+            assertEquals(desc, HexagonArch.V79, HexagonArch.resolve(desc, "SM8750"))
+        }
+        for (version in listOf(66, 68, 69, 72, 87)) {
+            val desc = "Hexagon NPU (v$version)"
+            assertNull(desc, HexagonArch.resolve(desc, "SM8550"))
+            assertNull(desc, ImageEngine.resolveHexagonArch("SM8550", backendDescription = desc).first)
+        }
+        assertEquals(HexagonArch.V81, HexagonArch.resolve("HTP0 (v0)", "SM8845"))
+        assertEquals(HexagonArch.V75, HexagonArch.fromBackendDescription("  HTP0 (V75)  "))
+    }
+
+    @Test
+    fun missingSocFallsBackToPropertyAndKeepsLegacyCompatibilityNotices() {
+        for (buildValue in listOf(null, "", "  ", "unknown", " UNKNOWN ")) {
+            val soc = ModelPrefsStore.resolveSocModel(buildValue) { "  qti sm8475-AB " }
+            assertEquals("qti sm8475-AB", soc)
+            assertEquals(ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1, ModelPrefsStore.detectLegacySnapdragonChip(soc))
+            assertNull(HexagonArch.fromSocModel(soc))
+            assertEquals(69, HexagonArch.knownUnsupportedSocArch(soc))
+        }
+        val soc = ModelPrefsStore.resolveSocModel("  sm8845P ") { error("unexpected fallback") }
+        assertEquals(HexagonArch.V81, HexagonArch.fromSocModel(soc))
+        assertEquals("", ModelPrefsStore.resolveSocModel(null) { null })
     }
 
     @Test

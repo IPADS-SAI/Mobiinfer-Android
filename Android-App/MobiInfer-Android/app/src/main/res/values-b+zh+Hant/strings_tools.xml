@@ -20,6 +20,7 @@
     <string name="agent_tools_search_provider_deepseek">DeepSeek 網頁搜尋</string>
     <string name="agent_tools_search_provider_brave">Brave Search</string>
     <string name="agent_tools_search_provider_tavily">Tavily</string>
+    <string name="agent_tools_search_provider_keenable">Keenable</string>
     <string name="agent_tools_search_provider_searxng">SearXNG</string>
     <string name="agent_tools_search_provider_custom">自訂 JSON API</string>
     <string name="agent_tools_search_method_label">HTTP 方法</string>
@@ -78,7 +79,9 @@
     <string name="agent_tools_running_single">正在執行工具：%1$s…</string>
     <string name="agent_tools_running_multi">正在執行 %1$d 個工具…</string>
     <string name="agent_tools_chip_single">已使用工具：%1$s</string>
+    <string name="agent_tools_chip_single_failed">工具執行失敗：%1$s（%2$s）</string>
     <string name="agent_tools_chip_multi">已使用 %1$d 個工具</string>
+    <string name="agent_tools_chip_multi_with_errors">已使用 %1$d 個工具（%2$d 個失敗）</string>
     <string name="agent_tools_consent_title">確認執行工具</string>
     <string name="agent_tools_consent_message">工具：%1$s\n風險等級：%2$s\n原因：%3$s\n\n參數預覽：\n%4$s</string>
     <string name="agent_tools_consent_allow">僅允許本次</string>

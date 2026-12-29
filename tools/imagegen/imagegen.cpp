@@ -1269,3 +1269,28 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
             }
         });
 }
+
+IMAGEGEN_API uint32_t imagegen_resolve_policy_v1(
+        const struct imagegen_capability_config_v1 * cfg,
+        struct imagegen_policy_resolution_v1 * out) {
+    return c_abi_guard::c_abi_catch_all(
+        [&]() -> uint32_t {
+            return imagegen_policy::resolve_capability_policy_v1(cfg, out);
+        },
+        static_cast<uint32_t>(IMAGEGEN_POLICY_ERR_INVALID_ENUM),
+        [](const char * msg) { imagegen_trace("imagegen_resolve_policy_v1 exception: %s", msg); });
+}
+
+IMAGEGEN_API uint32_t imagegen_apply_capability_config_v1(
+        const struct imagegen_capability_config_v1 * cfg,
+        struct imagegen_runtime_config_v1 * runtime_cfg,
+        struct imagegen_policy_resolution_v1 * resolution_out) {
+    return c_abi_guard::c_abi_catch_all(
+        [&]() -> uint32_t {
+            return imagegen_policy::apply_capability_config_v1(cfg, runtime_cfg, resolution_out);
+        },
+        static_cast<uint32_t>(IMAGEGEN_POLICY_ERR_INVALID_ENUM),
+        [](const char * msg) {
+            imagegen_trace("imagegen_apply_capability_config_v1 exception: %s", msg);
+        });
+}

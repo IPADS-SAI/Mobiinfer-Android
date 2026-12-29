@@ -194,6 +194,8 @@ void server_context_impl::update_slots() {
 
     std::vector<server_slot *> generating;
     std::vector<server_slot *> drafting;
+    int32_t n_batch = llama_n_batch(ctx_tgt);
+    int32_t replay_rows = 0;
 
     // determine which slots are generating and drafting
     for (auto & slot : slots) {
@@ -209,6 +211,20 @@ void server_context_impl::update_slots() {
         }
 
         generating.push_back(&slot);
+        replay_rows += (int32_t) slot.spec_draft.size();
+    }
+
+    // A checkpoint replay includes a target-sampled replacement. Never
+    // truncate or split those rows. They fit together because they are a
+    // subset of the previous verification batch. New arrivals can wait.
+    if (replay_rows > 0 && replay_rows + (int32_t) generating.size() > n_batch) {
+        generating.erase(std::remove_if(generating.begin(), generating.end(),
+                [](const server_slot * slot) { return slot->spec_draft.empty(); }), generating.end());
+        slot_batched = generating.front();
+    }
+
+    for (auto * slot_ptr : generating) {
+        auto & slot = *slot_ptr;
 
         // Optional text-only recurrent checkpoints reduce history replay on
         // the next chat turn. Save before drafting or appending batch tokens.
@@ -333,6 +349,44 @@ void server_context_impl::update_slots() {
                 }
             }
         }
+    }
+
+    // All verification logits must come from one target decode. Reserve the
+    // sampled token for every slot and share the remaining rows among fresh
+    // drafts. A zero n_max means unlimited, so disable a slot with no rows.
+    if (!drafting.empty()) {
+        int32_t available = std::max(0, n_batch - replay_rows - (int32_t) generating.size());
+        const size_t n = drafting.size();
+        const int32_t minimum = std::max(1, params_base.speculative.draft.n_min);
+        // Replay slots temporarily drop out of this list. Keep the cursor in
+        // slot IDs. If replay leaves less than a minimum draft, give this
+        // slot first choice again when all verification rows are free.
+        size_t first = 0;
+        if (available > 0) {
+            while (first < n && drafting[first]->id < next_draft_slot) {
+                ++first;
+            }
+            if (first == n) {
+                first = 0;
+            }
+            if (replay_rows == 0 || available >= minimum) {
+                next_draft_slot = drafting[first]->id + 1;
+            }
+        }
+        for (size_t j = 0; j < n; ++j) {
+            auto * slot = drafting[(first + j) % n];
+            auto & dp = common_speculative_get_draft_params(spec.get(), slot->id);
+            // Rotate whole drafts if an even split would leave every slot
+            // below the draft model's configured minimum.
+            const int32_t shares = std::min((int32_t) (n - j), std::max(1, available / minimum));
+            const int32_t share = available / shares + (available % shares != 0);
+            dp.n_max = std::min(dp.n_max, share);
+            dp.drafting = dp.n_max > 0;
+            available -= dp.n_max;
+        }
+        drafting.erase(std::remove_if(drafting.begin(), drafting.end(), [&](const server_slot * slot) {
+            return !common_speculative_get_draft_params(spec.get(), slot->id).drafting;
+        }), drafting.end());
     }
 
     // Pre-arm MoE anchor-token early layers during the speculative draft HTP window (flash I/O idle).
@@ -469,7 +523,6 @@ void server_context_impl::update_slots() {
     }
 
     // process in chunks of params.n_batch
-    int32_t n_batch  = llama_n_batch(ctx_tgt);
     int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
     float  alora_scale       = -1.0f;
@@ -1925,8 +1978,9 @@ void server_context_impl::update_slots() {
             slot.print_timings_tg();
         }
 
-        // speculative decoding - main model sample and accept
-        for (auto & slot : slots) {
+        // Only verify slots actually batched in this iteration.
+        for (auto * slot_ptr : generating) {
+            auto & slot = *slot_ptr;
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() || slot.spec_draft.empty()) {
                 continue;
             }

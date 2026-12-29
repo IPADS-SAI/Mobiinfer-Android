@@ -59,6 +59,9 @@ class SafeHttpClient(
     private val baseSslSocketFactory: SSLSocketFactory = HttpsURLConnection.getDefaultSSLSocketFactory(),
     private val baseHostnameVerifier: HostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier(),
     private val clockNanos: () -> Long = System::nanoTime,
+    private val vpnActiveProvider: () -> Boolean = { false },
+    private val systemProxyActiveProvider: () -> Boolean = ::isJvmSystemHttpProxyConfigured,
+    private val proxyConnectionOpener: ProxyConnectionOpener = DefaultProxyConnectionOpener,
 ) {
 
     companion object {
@@ -66,9 +69,14 @@ class SafeHttpClient(
         const val DEFAULT_MAX_WIRE_BYTES: Long = 2L * 1024L * 1024L
         const val DEFAULT_MAX_DECOMPRESSED_BYTES: Long = 4L * 1024L * 1024L
         const val DEFAULT_CONNECT_TIMEOUT_MS: Int = 10_000
+        const val MULTI_CANDIDATE_CONNECT_TIMEOUT_CAP_MS: Int = 4_000
         const val DEFAULT_READ_TIMEOUT_MS: Int = 15_000
         const val DEFAULT_TOTAL_BUDGET_MS: Long = 25_000L
         const val DEFAULT_USER_AGENT: String = "MobiInfer-Android/0.6"
+
+        internal fun isJvmSystemHttpProxyConfigured(): Boolean =
+            !System.getProperty("https.proxyHost").isNullOrBlank() ||
+                !System.getProperty("http.proxyHost").isNullOrBlank()
 
         private const val READ_BUFFER_BYTES: Int = 8_192
         private const val NANOS_PER_MS: Long = 1_000_000L
@@ -191,6 +199,21 @@ class SafeHttpClient(
             url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
     }
 
+    /**
+     * Injectable system-proxy connection factory used strictly for hardcoded
+     * trusted search API hosts when [Config.useSystemProxyIfTrusted] is enabled
+     * and an Android/JVM system HTTP proxy is active.
+     */
+    fun interface ProxyConnectionOpener {
+        @Throws(IOException::class)
+        fun open(url: URL, target: SsrfGuard.TrustedProxyTarget): HttpURLConnection
+    }
+
+    object DefaultProxyConnectionOpener : ProxyConnectionOpener {
+        override fun open(url: URL, target: SsrfGuard.TrustedProxyTarget): HttpURLConnection =
+            url.openConnection() as HttpURLConnection
+    }
+
     data class Config(
         val ssrfPolicy: SsrfGuard.Policy = SsrfGuard.Policy.remote(),
         val maxRedirects: Int = DEFAULT_MAX_REDIRECTS,
@@ -202,6 +225,18 @@ class SafeHttpClient(
         val allowedContentTypes: Set<String> = DEFAULT_ALLOWED_CONTENT_TYPES,
         val allowJsonSuffixMediaTypes: Boolean = true,
         val userAgent: String = DEFAULT_USER_AGENT,
+        /**
+         * Permits RFC 2544 (`198.18.0.0/15`) and IPv6 Fake-IP (`fc00::/7`)
+         * resolutions ONLY for hardcoded [SsrfGuard.TRUSTED_SEARCH_API_HOSTS]
+         * while [vpnActiveProvider] reports an active VPN transport.
+         */
+        val allowVpnFakeIp: Boolean = false,
+        /**
+         * Routes requests through the system HTTP proxy ONLY for hardcoded
+         * [SsrfGuard.TRUSTED_SEARCH_API_HOSTS] over HTTPS port 443 when
+         * [systemProxyActiveProvider] reports an active system HTTP proxy.
+         */
+        val useSystemProxyIfTrusted: Boolean = false,
     ) {
         init {
             require(maxRedirects >= 0) { "maxRedirects must be non-negative, got $maxRedirects" }
@@ -323,9 +358,28 @@ class SafeHttpClient(
             }
         }
 
+        if (config.useSystemProxyIfTrusted && systemProxyActiveProvider()) {
+            val trustedProxyTarget = SsrfGuard.validateTrustedProxyUrl(url, config.ssrfPolicy)
+            if (trustedProxyTarget != null) {
+                return executeTrustedProxyRequest(
+                    target = trustedProxyTarget,
+                    method = normalizedMethod,
+                    headers = activeHeaders,
+                    requestBody = requestBody,
+                    config = config,
+                )
+            }
+        }
+
+        val effectiveSsrfPolicy = if (config.allowVpnFakeIp && vpnActiveProvider()) {
+            config.ssrfPolicy.copy(allowVpnFakeIpForTrustedHosts = true)
+        } else {
+            config.ssrfPolicy
+        }
+
         val initialValidation = SsrfGuard.validateUrl(
             rawUrl = url,
-            policy = config.ssrfPolicy,
+            policy = effectiveSsrfPolicy,
             dnsResolver = dnsResolver,
         )
         var currentTarget = when (initialValidation) {
@@ -350,10 +404,11 @@ class SafeHttpClient(
             var redirectNextTarget: SsrfGuard.ValidatedTarget? = null
 
             while (candidateIndex < candidateAddresses.size) {
-                val attemptTarget = if (candidateIndex == 0) {
+                val candidateAddress = candidateAddresses[candidateIndex]
+                val attemptTarget = if (candidateAddress.address.contentEquals(currentTarget.pinnedAddress.address)) {
                     currentTarget
                 } else {
-                    currentTarget.copy(pinnedAddress = candidateAddresses[candidateIndex])
+                    currentTarget.copy(pinnedAddress = candidateAddress)
                 }
                 val hasMoreCandidates = candidateIndex + 1 < candidateAddresses.size
 
@@ -365,7 +420,12 @@ class SafeHttpClient(
                     )
                 }
 
-                val hopConnectTimeoutMs = minOf(config.connectTimeoutMs.toLong(), remainingMs)
+                val effectiveConnectLimitMs = if (candidateAddresses.size > 1) {
+                    minOf(config.connectTimeoutMs, MULTI_CANDIDATE_CONNECT_TIMEOUT_CAP_MS)
+                } else {
+                    config.connectTimeoutMs
+                }
+                val hopConnectTimeoutMs = minOf(effectiveConnectLimitMs.toLong(), remainingMs)
                     .toInt()
                     .coerceAtLeast(1)
                 val hopReadTimeoutMs = minOf(config.readTimeoutMs.toLong(), remainingMs)
@@ -418,7 +478,7 @@ class SafeHttpClient(
                         val redirectValidation = SsrfGuard.validateRedirect(
                             currentUri = ensureNonEmptyPath(currentTarget.uri),
                             locationHeader = location,
-                            policy = config.ssrfPolicy,
+                            policy = effectiveSsrfPolicy,
                             dnsResolver = dnsResolver,
                         )
                         val nextTarget = when (redirectValidation) {
@@ -595,11 +655,185 @@ class SafeHttpClient(
     }
 
     /**
+     * Executes a single HTTPS request to a hardcoded trusted search API host
+     * via Android/JVM's configured system HTTP proxy while preserving redirect
+     * refusal, TLS verification, Content-Type allowlisting, wire/decompressed
+     * byte caps, and wall-clock budgets.
+     */
+    private fun executeTrustedProxyRequest(
+        target: SsrfGuard.TrustedProxyTarget,
+        method: String,
+        headers: Map<String, String>,
+        requestBody: ByteArray?,
+        config: Config,
+    ): Result {
+        val deadlineNanos = clockNanos() + config.totalBudgetMs * NANOS_PER_MS
+        val remainingMs = remainingBudgetMs(deadlineNanos)
+        if (remainingMs <= 0L) {
+            return Result.Failure(
+                code = ErrorCode.TIMEOUT,
+                message = "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded",
+            )
+        }
+        val hopConnectTimeoutMs = minOf(config.connectTimeoutMs.toLong(), remainingMs)
+            .toInt()
+            .coerceAtLeast(1)
+        val hopReadTimeoutMs = minOf(config.readTimeoutMs.toLong(), remainingMs)
+            .toInt()
+            .coerceAtLeast(1)
+
+        var connection: HttpURLConnection? = null
+        try {
+            connection = proxyConnectionOpener.open(target.uri.toURL(), target)
+            connection.instanceFollowRedirects = false
+            connection.useCaches = false
+            connection.connectTimeout = hopConnectTimeoutMs
+            connection.readTimeout = hopReadTimeoutMs
+            connection.requestMethod = method
+            connection.setRequestProperty("Accept-Encoding", "gzip, deflate")
+            connection.setRequestProperty("Connection", "close")
+            var hasUserAgent = false
+            for ((name, value) in headers) {
+                if (name.equals("user-agent", ignoreCase = true)) {
+                    hasUserAgent = true
+                }
+                connection.setRequestProperty(name, value)
+            }
+            if (!hasUserAgent && config.userAgent.isNotEmpty()) {
+                connection.setRequestProperty("User-Agent", config.userAgent)
+            }
+            if (requestBody != null && headers.keys.none { it.equals("content-type", ignoreCase = true) }) {
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            if (connection is HttpsURLConnection) {
+                connection.sslSocketFactory = baseSslSocketFactory
+                connection.hostnameVerifier = baseHostnameVerifier
+            }
+
+            if (requestBody != null) {
+                connection.doOutput = true
+                connection.setFixedLengthStreamingMode(requestBody.size)
+                connection.outputStream.use { out ->
+                    out.write(requestBody)
+                }
+            }
+
+            val statusCode = connection.responseCode
+            val responseHeaders = copyResponseHeaders(connection)
+            if (statusCode in REDIRECT_STATUS_CODES) {
+                return Result.Failure(
+                    code = if (config.maxRedirects == 0) ErrorCode.TOO_MANY_REDIRECTS else ErrorCode.INVALID_REDIRECT,
+                    message = "Redirects are not followed on trusted system-proxy requests ($statusCode)",
+                    httpStatus = statusCode,
+                )
+            }
+            if (statusCode !in 200..299) {
+                return Result.Failure(
+                    code = ErrorCode.HTTP_ERROR,
+                    message = "HTTP request failed with status $statusCode",
+                    httpStatus = statusCode,
+                )
+            }
+            val rawContentTypes = extractHeaderValues(connection, responseHeaders, "Content-Type")
+            if (rawContentTypes.size > 1) {
+                return Result.Failure(
+                    code = ErrorCode.DISALLOWED_CONTENT_TYPE,
+                    message = "Response contains multiple Content-Type headers",
+                    httpStatus = statusCode,
+                )
+            }
+            if (method == "HEAD" || statusCode == 204 || statusCode == 205) {
+                val parsedCt = parseContentType(rawContentTypes.firstOrNull())
+                return Result.Success(
+                    Response(
+                        statusCode = statusCode,
+                        finalUrl = target.uri.toString(),
+                        contentType = parsedCt?.mediaType ?: "",
+                        charsetName = (parsedCt?.charset ?: Charsets.UTF_8).name(),
+                        body = "",
+                        wireBytesRead = 0L,
+                        decompressedBytesRead = 0L,
+                        redirectCount = 0,
+                        headers = responseHeaders,
+                    )
+                )
+            }
+            val rawContentType = rawContentTypes.firstOrNull()
+            val parsedContentType = parseContentType(rawContentType)
+            if (parsedContentType == null || !isContentTypeAllowed(parsedContentType.mediaType, config)) {
+                return Result.Failure(
+                    code = ErrorCode.DISALLOWED_CONTENT_TYPE,
+                    message = "Disallowed or missing Content-Type: '${rawContentType ?: ""}'",
+                    httpStatus = statusCode,
+                )
+            }
+            val encoding = parseContentEncoding(connection, responseHeaders)
+                ?: return Result.Failure(
+                    code = ErrorCode.UNSUPPORTED_CONTENT_ENCODING,
+                    message = "Unsupported or nested Content-Encoding",
+                    httpStatus = statusCode,
+                )
+            val declaredLength = connection.getHeaderField("Content-Length")
+                ?.trim()
+                ?.toLongOrNull()
+            if (declaredLength != null && declaredLength > config.maxWireBytes) {
+                return Result.Failure(
+                    code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
+                    message = "Declared Content-Length ($declaredLength) exceeds wire cap (${config.maxWireBytes} bytes)",
+                    httpStatus = statusCode,
+                )
+            }
+            return readBoundedResponse(
+                connection = connection,
+                statusCode = statusCode,
+                finalUrl = target.uri.toString(),
+                parsedContentType = parsedContentType,
+                encoding = encoding,
+                redirectsFollowed = 0,
+                responseHeaders = responseHeaders,
+                config = config,
+                deadlineNanos = deadlineNanos,
+            )
+        } catch (e: BudgetExceededException) {
+            return Result.Failure(
+                code = ErrorCode.TIMEOUT,
+                message = e.message ?: "Request wall-clock budget exceeded",
+            )
+        } catch (e: SocketTimeoutException) {
+            return Result.Failure(
+                code = ErrorCode.TIMEOUT,
+                message = "Network timeout: ${e.message ?: "timed out"}",
+            )
+        } catch (e: WireLimitExceededException) {
+            return Result.Failure(
+                code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
+                message = e.message ?: "Wire byte limit exceeded",
+            )
+        } catch (e: DecompressedLimitExceededException) {
+            return Result.Failure(
+                code = ErrorCode.DECOMPRESSED_SIZE_LIMIT_EXCEEDED,
+                message = e.message ?: "Decompressed byte limit exceeded",
+            )
+        } catch (e: SSLException) {
+            return Result.Failure(
+                code = ErrorCode.NETWORK_ERROR,
+                message = "TLS error: ${e.message ?: "TLS handshake failed"}",
+            )
+        } catch (e: IOException) {
+            return Result.Failure(
+                code = ErrorCode.NETWORK_ERROR,
+                message = "I/O error: ${e.message ?: e.javaClass.simpleName}",
+            )
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    /**
      * Orders already-SSRF-validated addresses for bounded connection fallback:
-     * keeps [SsrfGuard.ValidatedTarget.pinnedAddress] first, then prioritizes
-     * an opposite address family (e.g., IPv4 fallback when the primary IPv6
-     * record is unreachable on IPv4-only Wi-Fi), followed by remaining unique
-     * validated addresses.
+     * prefers IPv4 addresses first on dual-stack hosts so a blackholed IPv6
+     * AAAA record does not stall the first connect attempt on IPv4-only mobile
+     * networks, then falls back to remaining unique validated IPv6 addresses.
      */
     private fun buildCandidateAddresses(target: SsrfGuard.ValidatedTarget): List<InetAddress> {
         val unique = ArrayList<InetAddress>(target.resolvedAddresses.size + 1)
@@ -608,11 +842,13 @@ class SafeHttpClient(
                 unique.add(addr)
             }
         }
-        addIfNew(target.pinnedAddress)
-        val primaryLen = target.pinnedAddress.address.size
-        for (addr in target.resolvedAddresses) {
-            if (addr.address.size != primaryLen) addIfNew(addr)
+        if (target.pinnedAddress.address.size == 4) {
+            addIfNew(target.pinnedAddress)
         }
+        for (addr in target.resolvedAddresses) {
+            if (addr.address.size == 4) addIfNew(addr)
+        }
+        addIfNew(target.pinnedAddress)
         for (addr in target.resolvedAddresses) {
             addIfNew(addr)
         }
