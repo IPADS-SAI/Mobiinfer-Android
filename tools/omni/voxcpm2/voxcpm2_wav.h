@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -11,6 +13,7 @@
 
 #if !defined(_WIN32)
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace voxcpm2 {
@@ -463,10 +466,94 @@ inline bool write_wav_pcm16_stream(
     return write_wav_pcm16_stream_validated(f, pcm, sample_rate, data_bytes, err_out);
 }
 
+#if !defined(_WIN32)
+inline bool write_wav_pcm16_atomic_target(
+        const std::string & target_path,
+        bool preserve_mode,
+        mode_t mode,
+        const std::vector<float> & pcm,
+        int sample_rate,
+        uint32_t data_bytes,
+        std::string * err_out = nullptr) {
+    const size_t slash = target_path.find_last_of('/');
+    const std::string dir =
+        (slash == std::string::npos) ? std::string("./") : target_path.substr(0, slash + 1u);
+    const std::string tmpl = dir + ".voxcpm2_wav_tmp.XXXXXX";
+    std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+    tmpl_buf.push_back('\0');
+
+    const int fd = ::mkstemp(tmpl_buf.data());
+    if (fd < 0) {
+        if (err_out) *err_out = "failed to create temporary WAV output file";
+        return false;
+    }
+    const std::string tmp_path(tmpl_buf.data());
+    if (preserve_mode) {
+        (void) ::fchmod(fd, mode & 0777);
+    }
+
+    FILE * f = ::fdopen(fd, "wb");
+    if (!f) {
+        ::close(fd);
+        ::unlink(tmp_path.c_str());
+        if (err_out) *err_out = "failed to open temporary WAV stream";
+        return false;
+    }
+
+    const bool write_ok = write_wav_pcm16_stream_validated(f, pcm, sample_rate, data_bytes, err_out);
+    const bool close_ok = (std::fclose(f) == 0);
+    if (!write_ok || !close_ok) {
+        if (write_ok && !close_ok && err_out) {
+            *err_out = "failed to close temporary WAV output file";
+        }
+        ::unlink(tmp_path.c_str());
+        return false;
+    }
+
+    if (std::rename(tmp_path.c_str(), target_path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+        if (err_out) *err_out = "failed to commit WAV output file";
+        return false;
+    }
+    if (err_out) {
+        err_out->clear();
+    }
+    return true;
+}
+
+inline bool write_wav_pcm16_direct_no_unlink(
+        const std::string & path,
+        const std::vector<float> & pcm,
+        int sample_rate,
+        uint32_t data_bytes,
+        std::string * err_out = nullptr) {
+    FILE * f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        if (err_out) *err_out = "failed to open WAV output file";
+        return false;
+    }
+    const bool write_ok = write_wav_pcm16_stream_validated(f, pcm, sample_rate, data_bytes, err_out);
+    const bool close_ok = (std::fclose(f) == 0);
+    if (!write_ok || !close_ok) {
+        if (write_ok && !close_ok && err_out) {
+            *err_out = "failed to close WAV output file";
+        }
+        return false;
+    }
+    if (err_out) {
+        err_out->clear();
+    }
+    return true;
+}
+#endif
+
 // Safely write mono float32 PCM as a 16-bit PCM WAV file on disk.
-// Pre-validates inputs and sample finiteness before opening/truncating `path`,
-// checks every fwrite/fflush/fclose return value, and cleans up truncated regular
-// files on I/O failure.
+// Pre-validates inputs and sample finiteness before touching the filesystem.
+// On POSIX, writes new/existing regular files (and symlinks targeting regular
+// files) via a unique same-directory temp file + atomic rename so mid-write
+// failures (EFBIG/ENOSPC) never truncate or remove preexisting files or
+// symlinks. Non-regular targets (e.g. /dev/full, /dev/null) stream directly
+// without ever unlinking the target path on failure.
 inline bool write_wav_pcm16_file(
         const std::string & path,
         const std::vector<float> & pcm,
@@ -483,6 +570,38 @@ inline bool write_wav_pcm16_file(
         return false;
     }
 
+#if !defined(_WIN32)
+    struct stat lst {};
+    if (::lstat(path.c_str(), &lst) != 0) {
+        if (errno != ENOENT) {
+            if (err_out) *err_out = "failed to inspect WAV output path";
+            return false;
+        }
+        return write_wav_pcm16_atomic_target(path, false, 0, pcm, sample_rate, data_bytes, err_out);
+    }
+
+    if (S_ISDIR(lst.st_mode)) {
+        if (err_out) *err_out = "WAV output path is a directory";
+        return false;
+    }
+    if (S_ISREG(lst.st_mode)) {
+        return write_wav_pcm16_atomic_target(path, true, lst.st_mode, pcm, sample_rate, data_bytes, err_out);
+    }
+    if (S_ISLNK(lst.st_mode)) {
+        struct stat tst {};
+        if (::stat(path.c_str(), &tst) == 0 && S_ISREG(tst.st_mode)) {
+            char * resolved = ::realpath(path.c_str(), nullptr);
+            if (resolved) {
+                const std::string resolved_path(resolved);
+                std::free(resolved);
+                return write_wav_pcm16_atomic_target(
+                    resolved_path, true, tst.st_mode, pcm, sample_rate, data_bytes, err_out);
+            }
+        }
+        return write_wav_pcm16_direct_no_unlink(path, pcm, sample_rate, data_bytes, err_out);
+    }
+    return write_wav_pcm16_direct_no_unlink(path, pcm, sample_rate, data_bytes, err_out);
+#else
     FILE * f = std::fopen(path.c_str(), "wb");
     if (!f) {
         if (err_out) *err_out = "failed to open WAV output file";
@@ -495,17 +614,10 @@ inline bool write_wav_pcm16_file(
         if (write_ok && !close_ok && err_out) {
             *err_out = "failed to close WAV output file";
         }
-#if !defined(_WIN32)
-        struct stat st {};
-        if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-            std::remove(path.c_str());
-        }
-#else
-        std::remove(path.c_str());
-#endif
         return false;
     }
     return true;
+#endif
 }
 
 } // namespace voxcpm2

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -27,7 +28,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace {
 
@@ -336,7 +342,118 @@ void test_wav_read_write_safety() {
             std::fclose(ro_f);
         }
         CHECK(!voxcpm2::write_wav_pcm16_stream(nullptr, pcm, 48000, &err));
+
+        // Directory path rejected cleanly.
+        CHECK(!voxcpm2::write_wav_pcm16_file(tmp.dir.string(), pcm, 48000, &err));
     }
+
+#if !defined(_WIN32)
+    // 6. Mid-write EFBIG (RLIMIT_FSIZE=4096) transaction safety:
+    //    - New file fails with zero target file & zero temp debris.
+    //    - Preexisting regular file survives byte-for-byte untouched.
+    //    - Symlink targeting regular file survives as symlink AND target survives byte-for-byte untouched.
+    //    - Symlink targeting /dev/full fails AND symlink survives untouched.
+    //    - Successful write through symlink keeps symlink and atomically updates target.
+    {
+        auto count_tmp_debris = [](const std::filesystem::path & d) -> int {
+            int n = 0;
+            std::error_code ec;
+            for (const auto & entry : std::filesystem::directory_iterator(d, ec)) {
+                const auto name = entry.path().filename().string();
+                if (name.rfind(".voxcpm2_wav_tmp.", 0) == 0) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+
+        const auto tx_dir       = tmp.dir / "tx_fsize";
+        std::error_code ec;
+        std::filesystem::create_directories(tx_dir, ec);
+
+        const auto new_file     = tx_dir / "new_out.wav";
+        const auto existing_wav = tx_dir / "existing_good.wav";
+        const auto sym_target   = tx_dir / "sym_target.wav";
+        const auto sym_link     = tx_dir / "sym_link.wav";
+        const auto sym_devfull  = tx_dir / "sym_devfull.wav";
+
+        {
+            std::ofstream f(existing_wav, std::ios::binary | std::ios::trunc);
+            f << "PREEXISTING_GOOD_AUDIO_DATA";
+        }
+        {
+            std::ofstream f(sym_target, std::ios::binary | std::ios::trunc);
+            f << "SYMLINK_TARGET_ORIGINAL";
+        }
+        std::filesystem::create_symlink(sym_target, sym_link, ec);
+        CHECK_MSG(!ec, "create symlink to regular file");
+        const bool has_devfull = std::filesystem::exists("/dev/full");
+        if (has_devfull) {
+            std::filesystem::create_symlink("/dev/full", sym_devfull, ec);
+        }
+
+        const pid_t pid = ::fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            std::signal(SIGXFSZ, SIG_IGN);
+            struct rlimit rl {};
+            rl.rlim_cur = 4096;
+            rl.rlim_max = 4096;
+            if (::setrlimit(RLIMIT_FSIZE, &rl) != 0) {
+                ::_exit(2);
+            }
+            std::vector<float> big_pcm(8192, 0.25f); // 16,428 bytes > 4096 RLIMIT_FSIZE
+            std::string child_err;
+            int child_fail = 0;
+            if (voxcpm2::write_wav_pcm16_file(new_file.string(), big_pcm, 48000, &child_err)) {
+                child_fail |= 1;
+            }
+            if (voxcpm2::write_wav_pcm16_file(existing_wav.string(), big_pcm, 48000, &child_err)) {
+                child_fail |= 2;
+            }
+            if (voxcpm2::write_wav_pcm16_file(sym_link.string(), big_pcm, 48000, &child_err)) {
+                child_fail |= 4;
+            }
+            if (has_devfull &&
+                voxcpm2::write_wav_pcm16_file(sym_devfull.string(), big_pcm, 48000, &child_err)) {
+                child_fail |= 8;
+            }
+            ::_exit(child_fail);
+        } else if (pid > 0) {
+            int status = 0;
+            CHECK(::waitpid(pid, &status, 0) == pid);
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+            CHECK_MSG(!std::filesystem::exists(new_file), "failed new WAV must not exist");
+            CHECK_MSG(std::filesystem::exists(existing_wav) &&
+                      read_text_file(existing_wav) == "PREEXISTING_GOOD_AUDIO_DATA",
+                      "mid-write EFBIG must leave preexisting WAV byte-for-byte intact");
+            CHECK_MSG(std::filesystem::is_symlink(sym_link),
+                      "mid-write EFBIG must not delete symlink");
+            CHECK_MSG(std::filesystem::exists(sym_target) &&
+                      read_text_file(sym_target) == "SYMLINK_TARGET_ORIGINAL",
+                      "mid-write EFBIG must leave symlink target byte-for-byte intact");
+            if (has_devfull) {
+                CHECK_MSG(std::filesystem::is_symlink(sym_devfull),
+                          "ENOSPC on symlink->/dev/full must not delete symlink");
+            }
+            CHECK_MSG(count_tmp_debris(tx_dir) == 0, "zero temp file debris after failed atomic writes");
+        }
+
+        // Normal overwrite of existing regular file and symlink->regular preserves symlink and updates content.
+        std::vector<float> good_pcm = { 0.5f, -0.5f, 0.25f, -0.25f };
+        std::string err;
+        CHECK_MSG(voxcpm2::write_wav_pcm16_file(existing_wav.string(), good_pcm, 48000, &err), err);
+        auto parsed_exist = voxcpm2::parse_wav_pcm16_file_f32(existing_wav.string());
+        CHECK(parsed_exist.ok() && parsed_exist.pcm.size() == 4u && std::fabs(parsed_exist.pcm[0] - 0.5f) < 1e-3f);
+
+        CHECK_MSG(voxcpm2::write_wav_pcm16_file(sym_link.string(), good_pcm, 24000, &err), err);
+        CHECK_MSG(std::filesystem::is_symlink(sym_link), "successful write through symlink preserves symlink");
+        auto parsed_sym = voxcpm2::parse_wav_pcm16_file_f32(sym_link.string());
+        CHECK(parsed_sym.ok() && parsed_sym.sample_rate == 24000 && parsed_sym.pcm.size() == 4u);
+        CHECK(count_tmp_debris(tx_dir) == 0);
+    }
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -385,6 +502,8 @@ struct FakeBehavior {
     int      step_sleep_us    = 0;
     int      out_sample_rate  = 48000;
     int      ref_sample_rate  = 16000;
+    bool     throw_in_reset   = false;
+    bool     throw_in_free    = false;
 
     std::function<void()> on_init_enter;
     std::function<void(int step)> on_step;
@@ -532,12 +651,18 @@ struct FakeVoxCPM2Runtime {
     void reset_state() {
         assert_alive();
         stats->reset_calls.fetch_add(1, std::memory_order_acq_rel);
+        if (behavior->throw_in_reset) {
+            throw std::runtime_error("simulated reset_state failure");
+        }
     }
 
     void free() {
         bool expected = false;
         if (freed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             stats->total_freed.fetch_add(1, std::memory_order_acq_rel);
+            if (behavior->throw_in_free) {
+                throw std::runtime_error("simulated free failure");
+            }
         }
     }
 
@@ -814,6 +939,108 @@ void test_session_transactions_errors_and_openmp() {
         CHECK(c_fb.generate(q).ok);
         auto lg = MockOmpState::snapshot_log();
         CHECK(lg.size() == 2u && lg[0] == mobiinfer::kAndroidTtsActiveKmpBlocktimeMs && lg[1] == 0);
+    }
+
+    // 12. Extra error-chain & boundary regressions:
+    //     - ensure_process_kmp_init throwing std::exception / unknown int
+    //     - null factory returning nullptr
+    //     - runtime->reset_state() and runtime->free() throwing (no std::terminate)
+    //     - runtime returning invalid sample_rate() (0, -48000, 999, 384001)
+    //     - voxcpm2_resampled_sample_count rejection (1000Hz -> 384000Hz overflow)
+    //     - pre-existing non-zero OpenMP blocktime (50ms) preserved untouched
+    {
+        RuntimeTelemetry s3;
+        auto b3 = std::make_shared<FakeBehavior>();
+
+        // (a) ensure_process_kmp_init throwing std::runtime_error and unknown int
+        for (int kind = 0; kind < 2; ++kind) {
+            mobiinfer::OmniOpenmpHooks bad_kmp_hooks;
+            bad_kmp_hooks.ensure_process_kmp_init = [kind]() {
+                if (kind == 0) throw std::runtime_error("kmp init boom");
+                throw 777;
+            };
+            mobiinfer::OmniSessionController<FakeVoxCPM2Runtime> c_kmp(
+                [&]() { return std::make_unique<FakeVoxCPM2Runtime>(&s3, b3); },
+                bad_kmp_hooks);
+            std::string err;
+            CHECK(!c_kmp.init("lm.gguf", "ac.gguf", &err));
+            CHECK(!err.empty() && !c_kmp.has_runtime());
+        }
+
+        // (b) null factory returning nullptr
+        {
+            mobiinfer::OmniSessionController<FakeVoxCPM2Runtime> c_null_rt(
+                []() -> std::unique_ptr<FakeVoxCPM2Runtime> { return nullptr; });
+            std::string err;
+            CHECK(!c_null_rt.init("lm.gguf", "ac.gguf", &err));
+            CHECK(!err.empty() && !c_null_rt.has_runtime());
+        }
+
+        // (c) invalid output sample_rate, resampled count overflow, pre-existing 50ms blocktime,
+        //     and throwing reset_state() / free()
+        {
+            MockOmpState::reset(50);
+            mobiinfer::OmniOpenmpHooks pre_hooks;
+            pre_hooks.set_blocktime = &MockOmpState::set_bt;
+            pre_hooks.get_blocktime = &MockOmpState::get_bt;
+            pre_hooks.env_get       = [](const char *) -> const char * { return nullptr; };
+
+            mobiinfer::OmniSessionController<FakeVoxCPM2Runtime> c_edge(
+                [&]() { return std::make_unique<FakeVoxCPM2Runtime>(&s3, b3); },
+                pre_hooks);
+            CHECK(c_edge.init("lm.gguf", "ac.gguf"));
+
+            // Pre-existing 50ms blocktime must not be overwritten.
+            mobiinfer::OmniGenerateRequest q;
+            q.text = "keep 50ms";
+            q.output_path = (tmp.dir / "out_keep50.wav").string();
+            CHECK(c_edge.generate(q).ok);
+            CHECK(MockOmpState::snapshot_log().empty() && MockOmpState::get_bt() == 50);
+
+            // Invalid sample_rate() from runtime must fail cleanly without writing WAV.
+            for (int bad_sr : { 0, -48000, 999, 384001 }) {
+                b3->out_sample_rate = bad_sr;
+                q.output_path = (tmp.dir / ("out_badsr_" + std::to_string(bad_sr) + ".wav")).string();
+                auto r = c_edge.generate(q);
+                CHECK(!r.ok && !r.error.empty());
+                CHECK(!std::filesystem::exists(q.output_path));
+            }
+            b3->out_sample_rate = 48000;
+
+            // Resampled sample count overflow rejection (1000 Hz * 100s = 100,000 samples -> 384,000 Hz = 38.4M > 16M cap).
+            {
+                std::vector<int16_t> samples_100k(100'000, 1000);
+                auto raw_1khz = build_raw_wav(1, 1, 1000, 16, samples_100k);
+                const auto p_1khz = tmp.dir / "ref_1khz_100s.wav";
+                write_bytes_file(p_1khz, raw_1khz);
+
+                b3->ref_sample_rate = 384000;
+                const int clones_before = s3.clone_calls.load();
+                mobiinfer::OmniGenerateRequest cq = q;
+                cq.ref_wav_path = p_1khz.string();
+                cq.output_path  = (tmp.dir / "out_resample_reject.wav").string();
+                auto cr = c_edge.generate(cq);
+                CHECK(!cr.ok && !cr.error.empty());
+                CHECK(s3.clone_calls.load() == clones_before);
+                CHECK(!std::filesystem::exists(cq.output_path));
+                b3->ref_sample_rate = 16000;
+            }
+
+            // Throwing reset_state() during error cleanup and throwing free() during teardown must not std::terminate.
+            b3->gen_mode = FakeBehavior::GenMode::FAIL_FALSE;
+            b3->throw_in_reset = true;
+            q.output_path = (tmp.dir / "out_throw_reset.wav").string();
+            CHECK(!c_edge.generate(q).ok);
+            b3->throw_in_reset = false;
+
+            b3->throw_in_free = true;
+            c_edge.free_runtime();
+            CHECK(!c_edge.has_runtime());
+            b3->throw_in_free = false;
+        }
+        CHECK(s3.live_instances.load() == 0);
+        CHECK(s3.total_freed.load() == s3.total_created.load());
+        CHECK(s3.total_destroyed.load() == s3.total_created.load());
     }
 }
 
@@ -1176,22 +1403,28 @@ void test_multithreaded_uaf_and_openmp_stress() {
 // ----------------------------------------------------------------------------
 // Suite 3: AudioVAEModel non-abort error propagation (voxcpm2_audiovae.cpp)
 // ----------------------------------------------------------------------------
-ggml_tensor * make_weight_tensor(ggml_context * ctx, int64_t ne0, int64_t ne1 = 1, int64_t ne2 = 1) {
-    if (ne2 > 1) return ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2);
-    if (ne1 > 1) return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
-    return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
+ggml_tensor * make_weight_tensor(ggml_context * ctx,
+                                 int64_t ne0,
+                                 int64_t ne1 = 1,
+                                 int64_t ne2 = 1,
+                                 ggml_type type = GGML_TYPE_F32) {
+    if (ne2 > 1) return ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
+    if (ne1 > 1) return ggml_new_tensor_2d(ctx, type, ne0, ne1);
+    return ggml_new_tensor_1d(ctx, type, ne0);
 }
 
 void populate_tiny_audiovae(ggml_context * ctx,
                             const std::string & cond_type,
                             VoxCPM2AudioVAEConfig & cfg,
-                            VoxCPM2AudioVAEWeights & w) {
+                            VoxCPM2AudioVAEWeights & w,
+                            int n_dec_blocks = 1,
+                            bool with_sr_out_layer = false) {
     cfg = {};
     cfg.encoder_dim   = 4;
     cfg.latent_dim    = 4;
     cfg.decoder_dim   = 4;
     cfg.encoder_rates = { 2 };
-    cfg.decoder_rates = { 2 };
+    cfg.decoder_rates.assign(static_cast<size_t>(n_dec_blocks), 2);
     cfg.cond_type     = cond_type;
 
     w = {};
@@ -1200,7 +1433,7 @@ void populate_tiny_audiovae(ggml_context * ctx,
     w.encoder_blocks.resize(1);
     auto fill_res = [&](VoxCPM2AudioVAEResidualUnitWeights & r) {
         r.snake1_alpha = make_weight_tensor(ctx, 4);
-        r.conv1_weight = make_weight_tensor(ctx, 7, 1, 4);
+        r.conv1_weight = make_weight_tensor(ctx, 7, 1, 4, GGML_TYPE_F16); // ggml_conv_1d_dw uses F16 kernel
         r.snake2_alpha = make_weight_tensor(ctx, 4);
         r.conv2_weight = make_weight_tensor(ctx, 1, 4, 4);
     };
@@ -1213,24 +1446,31 @@ void populate_tiny_audiovae(ggml_context * ctx,
         eb.conv_weight = make_weight_tensor(ctx, 4, 4, 4);
     }
 
-    w.decoder_model_0_weight    = make_weight_tensor(ctx, 7, 1, 4);
+    w.decoder_model_0_weight    = make_weight_tensor(ctx, 7, 1, 4, GGML_TYPE_F16); // ggml_conv_1d_dw uses F16 kernel
     w.decoder_model_1_weight    = make_weight_tensor(ctx, 1, 4, 4);
     w.decoder_final_snake_alpha = make_weight_tensor(ctx, 4);
     w.decoder_final_conv_weight = make_weight_tensor(ctx, 7, 4, 1);
 
-    w.decoder_blocks.resize(1);
-    auto & db = w.decoder_blocks[0];
-    if (cond_type == "add") {
-        db.sr_cond.cond_embed = make_weight_tensor(ctx, 4, 4);
-    } else {
-        db.sr_cond.scale_embed = make_weight_tensor(ctx, 4, 4);
-        db.sr_cond.bias_embed  = make_weight_tensor(ctx, 4, 4);
+    w.decoder_blocks.resize(static_cast<size_t>(n_dec_blocks));
+    for (int b = 0; b < n_dec_blocks; ++b) {
+        auto & db = w.decoder_blocks[static_cast<size_t>(b)];
+        if (cond_type == "add") {
+            db.sr_cond.cond_embed = make_weight_tensor(ctx, 4, 4);
+        } else {
+            db.sr_cond.scale_embed = make_weight_tensor(ctx, 4, 4);
+            db.sr_cond.bias_embed  = make_weight_tensor(ctx, 4, 4);
+        }
+        if (with_sr_out_layer) {
+            db.sr_cond.out_snake_alpha = make_weight_tensor(ctx, 4);
+            db.sr_cond.out_weight      = make_weight_tensor(ctx, 1, 4, 4);
+            db.sr_cond.out_bias        = make_weight_tensor(ctx, 4);
+        }
+        db.snake_alpha = make_weight_tensor(ctx, 4);
+        db.conv_weight = make_weight_tensor(ctx, 4, 4, 4);
+        fill_res(db.res0);
+        fill_res(db.res1);
+        fill_res(db.res2);
     }
-    db.snake_alpha = make_weight_tensor(ctx, 4);
-    db.conv_weight = make_weight_tensor(ctx, 4, 4, 4);
-    fill_res(db.res0);
-    fill_res(db.res1);
-    fill_res(db.res2);
 }
 
 void test_audiovae_non_abort_error_propagation() {
@@ -1241,26 +1481,109 @@ void test_audiovae_non_abort_error_propagation() {
         return;
     }
 
-    // 1. Valid "scale_bias" and "add" configs initialize and build non-null decode graphs.
-    for (const std::string & valid_cond : { std::string("scale_bias"), std::string("add") }) {
-        VoxCPM2AudioVAEConfig cfg;
-        VoxCPM2AudioVAEWeights w;
-        populate_tiny_audiovae(ctx, valid_cond, cfg, w);
-
-        AudioVAEModel vae;
-        CHECK_MSG(vae.init_manual(cfg, w), "valid cond_type=" + valid_cond + " must initialize");
-
-        ggml_tensor * latents = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 4);
-        ggml_tensor * decoded = vae.decode(ctx, latents, 48000);
-        CHECK_MSG(decoded != nullptr, "valid cond_type=" + valid_cond + " decode must succeed");
-        CHECK(vae.last_decode_sr_cond_tensor != nullptr);
-
-        ggml_tensor * wave = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
-        ggml_tensor * encoded = vae.encode(ctx, wave);
-        CHECK(encoded != nullptr);
+    // 0. Uninitialized (default-constructed) AudioVAEModel must return nullptr cleanly
+    //    on decode() and encode() (never SIGSEGV / GGML_ASSERT SIGABRT!).
+    {
+        AudioVAEModel uninit_vae;
+        ggml_tensor * latents_default = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, uninit_vae.config.latent_dim);
+        ggml_tensor * wave            = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+        CHECK_MSG(uninit_vae.decode(ctx, latents_default, 48000) == nullptr,
+                  "default-constructed AudioVAEModel::decode must return nullptr");
+        CHECK_MSG(uninit_vae.encode(ctx, wave) == nullptr,
+                  "default-constructed AudioVAEModel::encode must return nullptr");
     }
 
-    // 2. Unsupported cond_type rejected cleanly at init_manual (no GGML_ABORT!).
+    // 1. Real CPU backend graph build AND compute for ALL 3 supported cond_types
+    //    ("scale_bias", "scale_bias_init", "add") x with/without sr_cond.out_weight!
+    {
+        ggml_backend_t cpu = ggml_backend_init_by_name("cpu", nullptr);
+        CHECK(cpu != nullptr);
+        if (cpu) {
+            for (const std::string & valid_cond : { std::string("scale_bias"),
+                                                    std::string("scale_bias_init"),
+                                                    std::string("add") }) {
+                for (bool with_out : { false, true }) {
+                    ggml_init_params wp{ 16ull * 1024 * 1024, nullptr, true };
+                    ggml_context * wctx = ggml_init(wp);
+                    CHECK(wctx != nullptr);
+                    if (!wctx) continue;
+
+                    VoxCPM2AudioVAEConfig cfg;
+                    VoxCPM2AudioVAEWeights w;
+                    populate_tiny_audiovae(wctx, valid_cond, cfg, w, /*n_dec_blocks=*/1, with_out);
+
+                    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cpu);
+                    CHECK(wbuf != nullptr);
+                    if (wbuf) {
+                        // Fill all weight tensors with small finite non-zero values (snake alpha != 0).
+                        for (ggml_tensor * t = ggml_get_first_tensor(wctx); t != nullptr; t = ggml_get_next_tensor(wctx, t)) {
+                            const size_t ne = static_cast<size_t>(ggml_nelements(t));
+                            if (t->type == GGML_TYPE_F16) {
+                                std::vector<ggml_fp16_t> vals(ne, ggml_fp32_to_fp16(0.05f));
+                                ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(ggml_fp16_t));
+                            } else {
+                                std::vector<float> vals(ne, 0.05f);
+                                ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(float));
+                            }
+                        }
+
+                        AudioVAEModel vae;
+                        CHECK_MSG(vae.init_manual(cfg, w),
+                                  "valid cond_type=" + valid_cond + " out=" + std::to_string(with_out) + " must init");
+
+                        ggml_init_params gp{ 32ull * 1024 * 1024, nullptr, true };
+                        ggml_context * gctx = ggml_init(gp);
+                        CHECK(gctx != nullptr);
+                        if (gctx) {
+                            ggml_tensor * latents = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 4, 4);
+                            ggml_set_input(latents);
+                            ggml_tensor * decoded = vae.decode(gctx, latents, 48000);
+                            CHECK_MSG(decoded != nullptr,
+                                      "valid cond_type=" + valid_cond + " out=" + std::to_string(with_out) + " decode");
+                            CHECK(vae.last_decode_sr_cond_tensor != nullptr);
+
+                            if (decoded) {
+                                ggml_cgraph * graph = ggml_new_graph_custom(gctx, 8192, false);
+                                ggml_set_output(decoded);
+                                ggml_build_forward_expand(graph, decoded);
+                                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+                                CHECK(galloc != nullptr && ggml_gallocr_reserve(galloc, graph) &&
+                                      ggml_gallocr_alloc_graph(galloc, graph));
+                                std::vector<float> in_lat(16, 0.1f);
+                                ggml_backend_tensor_set(latents, in_lat.data(), 0, in_lat.size() * sizeof(float));
+                                vae.prepare_decode_inputs();
+                                CHECK(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS);
+
+                                std::vector<float> out_wave(static_cast<size_t>(ggml_nelements(decoded)));
+                                ggml_backend_tensor_get(decoded, out_wave.data(), 0, out_wave.size() * sizeof(float));
+                                CHECK(!out_wave.empty());
+                                bool all_finite = true;
+                                for (float v : out_wave) {
+                                    if (!std::isfinite(v)) {
+                                        all_finite = false;
+                                        break;
+                                    }
+                                }
+                                CHECK_MSG(all_finite, "decoded waveform samples must all be finite");
+                                ggml_gallocr_free(galloc);
+                            }
+
+                            ggml_tensor * wave = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, 16);
+                            CHECK(vae.encode(gctx, wave) != nullptr);
+                            ggml_free(gctx);
+                        }
+                        ggml_backend_buffer_free(wbuf);
+                    }
+                    ggml_free(wctx);
+                }
+            }
+            ggml_backend_free(cpu);
+        }
+    }
+
+    // 2. Unsupported cond_type rejected cleanly at init_manual (no GGML_ABORT!),
+    //    rolls back config+weights completely, and subsequent decode()/encode() MUST
+    //    return nullptr cleanly (regression for failed-init null deref).
     {
         VoxCPM2AudioVAEConfig cfg;
         VoxCPM2AudioVAEWeights w;
@@ -1269,6 +1592,13 @@ void test_audiovae_non_abort_error_propagation() {
 
         AudioVAEModel vae;
         CHECK(!vae.init_manual(cfg, w));
+
+        ggml_tensor * latents_4x4 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 4);
+        ggml_tensor * wave        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+        CHECK_MSG(vae.decode(ctx, latents_4x4, 48000) == nullptr,
+                  "decode() after failed init_manual must return nullptr (no SIGSEGV)");
+        CHECK_MSG(vae.encode(ctx, wave) == nullptr,
+                  "encode() after failed init_manual must return nullptr (no SIGABRT)");
     }
 
     // 3. Missing sr_cond tensors rejected cleanly at init_manual (no GGML_ASSERT!).
@@ -1279,6 +1609,7 @@ void test_audiovae_non_abort_error_propagation() {
         w.decoder_blocks[0].sr_cond.bias_embed = nullptr;
         AudioVAEModel vae;
         CHECK(!vae.init_manual(cfg, w));
+        CHECK(vae.decode(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 4), 48000) == nullptr);
 
         populate_tiny_audiovae(ctx, "add", cfg, w);
         w.decoder_blocks[0].sr_cond.cond_embed = nullptr;
@@ -1291,12 +1622,12 @@ void test_audiovae_non_abort_error_propagation() {
         CHECK(!vae.init_manual(cfg, w));
     }
 
-    // 4. Runtime fallback: if config.cond_type is mutated post-init to an unsupported
-    //    type, decode() and decode_chunk() MUST return nullptr without GGML_ABORT!
+    // 4. Runtime fallback: post-init mutations (unsupported cond_type, missing block weights,
+    //    2-block partial failure + recovery in decode_chunk) MUST return nullptr cleanly.
     {
         VoxCPM2AudioVAEConfig cfg;
         VoxCPM2AudioVAEWeights w;
-        populate_tiny_audiovae(ctx, "scale_bias", cfg, w);
+        populate_tiny_audiovae(ctx, "scale_bias", cfg, w, /*n_dec_blocks=*/2);
 
         AudioVAEModel vae;
         CHECK(vae.init_manual(cfg, w));
@@ -1310,20 +1641,43 @@ void test_audiovae_non_abort_error_propagation() {
         // decode_chunk before stream_begin must return nullptr (no GGML_ASSERT).
         CHECK(vae.decode_chunk(ctx, latents, 48000) == nullptr);
 
-        // With CPU backend + stream_begin, decode_chunk on unsupported cond_type returns nullptr cleanly.
+        // With CPU backend + stream_begin: unsupported cond_type & 2-block partial failure + recovery.
         ggml_backend_t cpu = ggml_backend_init_by_name("cpu", nullptr);
         CHECK(cpu != nullptr);
         if (cpu) {
             vae.backend = cpu;
             CHECK(vae.stream_begin());
             CHECK(vae.decode_chunk(ctx, latents, 48000) == nullptr);
+
+            // Restore cond_type, break block 1 bias_embed (block 0 succeeds, block 1 fails).
+            vae.config.cond_type = "scale_bias";
+            ggml_tensor * saved_bias = vae.weights.decoder_blocks[1].sr_cond.bias_embed;
+            vae.weights.decoder_blocks[1].sr_cond.bias_embed = nullptr;
+            CHECK(vae.decode_chunk(ctx, latents, 48000) == nullptr);
+            CHECK(vae.last_decode_sr_cond_tensor == nullptr);
+
+            // Restore block 1 bias_embed -> retry succeeds cleanly!
+            vae.weights.decoder_blocks[1].sr_cond.bias_embed = saved_bias;
+            CHECK(vae.decode_chunk(ctx, latents, 48000) != nullptr);
+
             vae.stream_end();
             vae.backend = nullptr;
             ggml_backend_free(cpu);
         }
 
-        // Invalid input shapes / null args return nullptr cleanly.
+        // Missing block conv weight caught by validate_{decoder,encoder}_weights_ready.
         vae.config.cond_type = "scale_bias";
+        ggml_tensor * saved_dec_conv = vae.weights.decoder_blocks[0].conv_weight;
+        vae.weights.decoder_blocks[0].conv_weight = nullptr;
+        CHECK(vae.decode(ctx, latents, 48000) == nullptr);
+        vae.weights.decoder_blocks[0].conv_weight = saved_dec_conv;
+
+        ggml_tensor * saved_enc_conv = vae.weights.encoder_blocks[0].res0.conv1_weight;
+        vae.weights.encoder_blocks[0].res0.conv1_weight = nullptr;
+        CHECK(vae.encode(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16)) == nullptr);
+        vae.weights.encoder_blocks[0].res0.conv1_weight = saved_enc_conv;
+
+        // Invalid input shapes / null args return nullptr cleanly.
         CHECK(vae.decode(nullptr, latents, 48000) == nullptr);
         CHECK(vae.decode(ctx, nullptr, 48000) == nullptr);
         ggml_tensor * wrong_dim = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 8); // latent_dim=4 != 8

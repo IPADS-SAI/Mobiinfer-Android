@@ -1986,6 +1986,14 @@ bool VoxCPM2Runtime::generate_tokens_streaming(const std::vector<int32_t> &     
         rng.seed(params.seed);
     }
 
+    VoxCPM2GenerateParams effective_params = params;
+    if (params.max_steps >= 200) {
+        const int n_text_tokens    = static_cast<int>(token_ids.size());
+        const int auto_steps       = std::max(15, n_text_tokens * 3 + 15);
+        effective_params.max_steps = std::min(auto_steps, params.max_steps);
+        LOG_INF("VoxCPM2Runtime: auto max_steps=%d (text_tokens=%d)\n", effective_params.max_steps, n_text_tokens);
+    }
+
     std::vector<int32_t> prompt = token_ids;
     if (params.append_audio_start && (prompt.empty() || prompt.back() != kAudioStartToken)) {
         prompt.push_back(kAudioStartToken);
@@ -1993,7 +2001,7 @@ bool VoxCPM2Runtime::generate_tokens_streaming(const std::vector<int32_t> &     
     if (!prefill_tokens(prompt)) {
         return false;
     }
-    return decode_streaming_from_ready_state(params, callback);
+    return decode_streaming_from_ready_state(effective_params, callback);
 }
 
 bool VoxCPM2Runtime::generate_streaming(const std::string &               text,
