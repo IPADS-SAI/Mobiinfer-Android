@@ -587,6 +587,7 @@ object ModelDownloader {
             throw IOException("Downloaded package is missing required files: ${model.id}")
         }
         beforeInstall()
+        if (model.isOmni) OmniWarmSessions.evictAll()
         withContext(NonCancellable) {
             withSharedFilesLocked(context, model) {
                 try {

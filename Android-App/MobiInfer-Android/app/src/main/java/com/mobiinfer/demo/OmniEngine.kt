@@ -153,6 +153,8 @@ class OmniEngine : AutoCloseable {
 
     @Volatile
     private var nativeHandle: Long = 0L
+    private var sidecarView: File? = null
+    @Volatile private var stopRequested = false
 
     @Volatile
     private var persistentAudioListener: AudioChunkListener? = null
@@ -164,6 +166,8 @@ class OmniEngine : AutoCloseable {
 
     val isInitialized: Boolean
         get() = nativeHandle != 0L
+
+    internal val isRestartable: Boolean get() = isInitialized && !stopRequested
 
     fun setAudioChunkListener(listener: AudioChunkListener?) {
         persistentAudioListener = listener
@@ -238,7 +242,11 @@ class OmniEngine : AutoCloseable {
                     Log.e(TAG, "OmniEngine nativeInit failed for llm=$llmPath")
                     false
                 } else {
-                    synchronized(handleLock) { nativeHandle = handle }
+                    this.sidecarView = sidecarView
+                    synchronized(handleLock) {
+                        stopRequested = false
+                        nativeHandle = handle
+                    }
                     true
                 }
             }
@@ -401,7 +409,10 @@ class OmniEngine : AutoCloseable {
     fun requestStop() {
         synchronized(handleLock) {
             val handle = nativeHandle
-            if (handle != 0L) nativeRequestStop(handle)
+            if (handle != 0L) {
+                stopRequested = true
+                nativeRequestStop(handle)
+            }
         }
     }
 

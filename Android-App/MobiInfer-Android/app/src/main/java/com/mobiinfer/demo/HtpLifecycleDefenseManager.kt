@@ -101,14 +101,21 @@ object HtpLifecycleDefenseManager {
         })
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             Api29ThermalHelper.register(application) { status ->
+                OmniWarmSessions.onThermalLevelChanged(status)
                 controller.onThermalStatusChanged(status)
             }
         }
     }
 
-    fun onTrimMemory(level: Int) = controller.onTrimMemory(level)
+    fun onTrimMemory(level: Int) {
+        OmniWarmSessions.onTrimMemory()
+        controller.onTrimMemory(level)
+    }
 
-    fun onLowMemory() = controller.onLowMemory()
+    fun onLowMemory() {
+        OmniWarmSessions.onLowMemory()
+        controller.onLowMemory()
+    }
 
     fun onLocaleRestartInitiated() = controller.onLocaleRestartInitiated()
 
@@ -116,7 +123,10 @@ object HtpLifecycleDefenseManager {
 
     fun onEngineLoaded() = controller.onEngineLoaded()
 
-    fun onEngineUnloadedOrDestroyed() = controller.onEngineUnloadedOrDestroyed()
+    fun onEngineUnloadedOrDestroyed() {
+        OmniWarmSessions.evictAll()
+        controller.onEngineUnloadedOrDestroyed()
+    }
 
     /**
      * Registers the one resident Omni session. The hook runs on a worker and must return
@@ -137,7 +147,10 @@ object HtpLifecycleDefenseManager {
 
     fun onGuardServiceDestroyed() = controller.onGuardServiceDestroyed()
 
-    fun onTaskRemoved(): Boolean = controller.onTaskRemoved()
+    fun onTaskRemoved(): Boolean {
+        OmniWarmSessions.evictAll()
+        return controller.onTaskRemoved()
+    }
 
     internal fun consumePendingReturnUnload(): HtpLifecycleDefenseController.ReturnFromUnloadState? =
         controller.consumePendingReturnState()
@@ -158,6 +171,7 @@ object HtpLifecycleDefenseManager {
                 if (!controller.shouldExecuteAsyncUnload(token, reason)) {
                     return@launch
                 }
+                OmniWarmSessions.evictAll()
                 val llama = LlamaEngine.getInstanceOrNull()
                 if (llama != null && llama.isLoadedForLifecycleDefense() && !isOmniSessionActive()) {
                     try {
@@ -225,6 +239,7 @@ object HtpLifecycleDefenseManager {
         fun register(application: Application, onStatusChanged: (Int) -> Unit) {
             try {
                 val pm = application.getSystemService(PowerManager::class.java) ?: return
+                onStatusChanged(pm.currentThermalStatus)
                 pm.addThermalStatusListener(PowerManager.OnThermalStatusChangedListener { status ->
                     onStatusChanged(status)
                 })

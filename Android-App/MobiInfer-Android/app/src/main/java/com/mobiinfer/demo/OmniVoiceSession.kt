@@ -68,6 +68,9 @@ internal class OmniVoiceSession {
         val onToolCompleted: (toolName: String, displayLabel: String, chatSummary: String) -> Unit = { _, _, _ -> },
         val onAudioLevels: (micLevel: Float, aiLevel: Float, userSpeaking: Boolean, aiSpeaking: Boolean) -> Unit = { _, _, _, _ -> },
         val recentFrameProvider: (() -> ByteArray?)? = null,
+        val adaptiveVisionPending: (() -> Boolean)? = null,
+        val forceAdaptiveFrame: (() -> Unit)? = null,
+        val quickFrameProvider: (suspend () -> ByteArray?)? = null,
         val onTranscriptTurn: ((DuplexTranscriptTurn) -> Unit)? = null,
         val onTranscriptTool: ((Long?, OmniDuplexToolBridge.ExecutionOutcome) -> Unit)? = null,
         val onQuickPromptRejected: (Long, Boolean) -> Unit = { _, _ -> },
@@ -114,6 +117,7 @@ internal class OmniVoiceSession {
 
         fun requestVisionRefresh() {
             if (cameraEnabled.get()) {
+                forceAdaptiveFrame?.invoke()
                 visionRefreshRequested.set(true)
             }
         }
@@ -193,6 +197,7 @@ internal class OmniVoiceSession {
     private val commands = Channel<Command>(capacity = 1)
     private val activePlayback = AtomicReference<VoicePlayback?>(null)
     private val activeEngine = AtomicReference<OmniEngine?>(null)
+    private val engineStopLock = Any()
     private val activeDuplexCall = AtomicReference<DuplexCall?>(null)
 
     fun enqueue(turn: Turn): Boolean = commands.trySend(Command.Simplex(turn)).isSuccess
@@ -211,7 +216,11 @@ internal class OmniVoiceSession {
         activeDuplexCall.get()?.active?.set(false)
         activePlayback.get()?.setEnabled(false)
         val engine = activeEngine.get()
-        if (engine != null) CoroutineScope(Dispatchers.IO).launch { engine.requestStop() }
+        if (engine != null) CoroutineScope(Dispatchers.IO).launch {
+            synchronized(engineStopLock) {
+                if (activeEngine.get() === engine) engine.requestStop()
+            }
+        }
         commands.cancel()
     }
 
@@ -249,7 +258,8 @@ internal class OmniVoiceSession {
         val isFastQ8DuplexVision = isFastQ8DuplexVisionPath(visionPath)
         val expertsDir = model.expertsDirectory?.let { File(directory, it).absolutePath }.orEmpty()
 
-        withBorrowedOrExclusiveLlm(model) {
+        val isolateLlm = ModelStorage.needsIsolatedOmniDraftSearch(directory, model)
+        withBorrowedOrExclusiveLlm(model, allowBorrow = !isolateLlm) {
             currentCoroutineContext().ensureActive()
             val sessionContext = currentCoroutineContext()
             val mainHandler = Handler(Looper.getMainLooper())
@@ -278,14 +288,17 @@ internal class OmniVoiceSession {
                         return
                     }
                     ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
-                    val initialized = engine.init(
-                        modelDir = directory.absolutePath,
+                    val initialized = initOmniEngine(
+                        engine = engine,
+                        context = context,
+                        directory = directory,
+                        model = model,
+                        isolateLlm = isolateLlm,
                         llmPath = llmPath,
                         visionPath = effectiveVision,
                         audioPath = audioPath,
                         ttsPath = ttsPath,
                         expertsDir = expertsDir,
-                        useTts = true,
                         duplexMode = duplexMode,
                         nCtx = if (duplexMode) DUPLEX_CTX_TOKENS else SIMPLEX_CTX_TOKENS,
                         cacheDir = context.cacheDir,
@@ -433,19 +446,32 @@ internal class OmniVoiceSession {
             released.await()
         }
         try {
-            withBorrowedOrExclusiveLlm(model) {
+            val isolateLlm = ModelStorage.needsIsolatedOmniDraftSearch(directory, model)
+            withBorrowedOrExclusiveLlm(
+                model, preserveWarmOmni = !isolateLlm, allowBorrow = !isolateLlm,
+            ) { borrowed ->
                 currentCoroutineContext().ensureActive()
                 val sessionContext = currentCoroutineContext()
                 val mainHandler = Handler(Looper.getMainLooper())
+                val playbackFailed = AtomicBoolean(false)
                 val playback = VoicePlayback(
                     appContext = context.applicationContext,
                     sessionActive = { sessionContext.isActive },
                     initialUsage = AudioAttributes.USAGE_VOICE_COMMUNICATION,
                 ) { error ->
+                    playbackFailed.set(true)
                     Log.e(TAG, "Omni duplex audio playback failed", error)
                     mainHandler.post { if (sessionContext.isActive) onPlaybackError() }
                 }
-                val engine = OmniEngine()
+                val preferences = ModelPrefsStore.prefs(context)
+                val key = WarmSessionKey(
+                    model.id, OmniVoicePresetRegistry.getSelectedPresetId(preferences),
+                    duplexMode = true, visionEnabled = visionPath.isNotEmpty(),
+                )
+                if (borrowed) OmniWarmSessions.evictAll()
+                val (warmGeneration, warmEngine) = OmniWarmSessions.begin(key)
+                val engine = warmEngine ?: OmniEngine()
+                var cleanEnd = false
                 activeEngine.set(engine)
                 activePlayback.set(playback)
                 activeDuplexCall.set(call)
@@ -455,14 +481,17 @@ internal class OmniVoiceSession {
                         call.onInitStage(R.string.omni_vc_connect_loading)
                     }
                     ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
-                    val initialized = engine.init(
-                        modelDir = directory.absolutePath,
+                    val initialized = warmEngine != null || initOmniEngine(
+                        engine = engine,
+                        context = context,
+                        directory = directory,
+                        model = model,
+                        isolateLlm = isolateLlm,
                         llmPath = llmPath,
                         visionPath = visionPath,
                         audioPath = audioPath,
                         ttsPath = ttsPath,
                         expertsDir = expertsDir,
-                        useTts = true,
                         duplexMode = true,
                         nCtx = DUPLEX_CTX_TOKENS,
                         cacheDir = context.cacheDir,
@@ -471,7 +500,7 @@ internal class OmniVoiceSession {
                     )
                     if (!initialized) throw OmniInitException(readProcMemAvailableMiB(), visionPath.isNotEmpty())
                     engine.setAudioChunkListener(playback)
-                    executeDuplexCall(
+                    cleanEnd = executeDuplexCall(
                         context = context,
                         engine = engine,
                         playback = playback,
@@ -485,12 +514,20 @@ internal class OmniVoiceSession {
                     try {
                         call.onPerfStats(engine.getSessionPerfStats(), playback.audioUnderruns)
                     } finally {
+                        synchronized(engineStopLock) { activeEngine.compareAndSet(engine, null) }
+                        activePlayback.compareAndSet(playback, null)
+                        var retained = false
                         try {
-                            engine.close()
-                        } finally {
-                            activeEngine.compareAndSet(engine, null)
-                            activePlayback.compareAndSet(playback, null)
                             playback.close()
+                            if (cleanEnd && !borrowed && !isolateLlm && !playbackFailed.get() && sessionContext.isActive &&
+                                OmniVoicePresetRegistry.getSelectedPresetId(preferences) == key.voicePresetId &&
+                                engine.isRestartable
+                            ) {
+                                // duplexEnd stops queued work. duplexBegin resets the native session before reuse.
+                                retained = OmniWarmSessions.offer(engine, key, warmGeneration)
+                            }
+                        } finally {
+                            if (!retained) engine.close()
                         }
                     }
                 }
@@ -501,7 +538,48 @@ internal class OmniVoiceSession {
         }
     }
 
+    private fun initOmniEngine(
+        engine: OmniEngine,
+        context: Context,
+        directory: File,
+        model: ModelInfo,
+        isolateLlm: Boolean,
+        llmPath: String,
+        visionPath: String,
+        audioPath: String,
+        ttsPath: String,
+        expertsDir: String,
+        duplexMode: Boolean,
+        nCtx: Int,
+        promptCache: String?,
+    ): Boolean {
+        val tts = File(ttsPath)
+        val view = ModelStorage.prepareOmniSidecarView(context.cacheDir, directory, model, tts, isolateLlm)
+        val nativeLlm = if (isolateLlm) File(checkNotNull(view), model.ggufFileName).absolutePath else llmPath
+        var initialized = false
+        try {
+            initialized = engine.init(
+                modelDir = (view ?: directory).absolutePath,
+                llmPath = nativeLlm,
+                visionPath = visionPath,
+                audioPath = audioPath,
+                ttsPath = view?.let { File(it, "tts/${tts.name}").absolutePath } ?: ttsPath,
+                expertsDir = expertsDir,
+                useTts = true,
+                duplexMode = duplexMode,
+                nCtx = nCtx,
+                cacheDir = context.cacheDir,
+                promptCache = promptCache,
+                sidecarView = view,
+            )
+            return initialized
+        } finally {
+            if (!initialized && view != null) ModelStorage.deleteDirectoryTreeSafe(view)
+        }
+    }
+
     private fun requireModelFiles(context: Context, directory: File, model: ModelInfo, requireVision: Boolean) {
+        ModelStorage.ensureDigestCacheLoaded(context)
         val weights = model.weights
         val projector = model.projector
         val filesToCheck = if (!requireVision && weights is ExternalMoEPackage && projector != null) {
@@ -532,11 +610,14 @@ internal class OmniVoiceSession {
 
     private suspend fun withBorrowedOrExclusiveLlm(
         model: ModelInfo,
-        block: suspend () -> Unit,
+        preserveWarmOmni: Boolean = false,
+        allowBorrow: Boolean = true,
+        block: suspend (borrowed: Boolean) -> Unit,
     ) = DualStackArbitrator.withLlmLease(
         isTargetLlmMoe = model.expertsDirectory != null,
         memAvailableBytes = { 0L },
         exclusive = true,
+        preserveWarmOmni = preserveWarmOmni,
     ) {
         val llama = LlamaEngine.getInstanceOrNull()
         suspend fun unloadChatIfLoaded() {
@@ -550,14 +631,15 @@ internal class OmniVoiceSession {
             }
         }
 
-        if (llama == null) {
-            block()
+        if (llama == null || !allowBorrow) {
+            unloadChatIfLoaded()
+            block(false)
         } else {
             val lowMemoryRetry = llama.withBorrowedResidentLlm(model) { canBorrow ->
                 if (!canBorrow) unloadChatIfLoaded()
                 try {
                     // nativeInit discovers the leased runtime by model path and runs native reclaim.
-                    block()
+                    block(canBorrow)
                     false
                 } catch (failure: OmniInitException) {
                     currentCoroutineContext().ensureActive()
@@ -572,22 +654,10 @@ internal class OmniVoiceSession {
                 // Exit the borrow lease before unloading the chat runtime.
                 currentCoroutineContext().ensureActive()
                 unloadChatIfLoaded()
-                block()
+                block(false)
             }
         }
     }
-
-    private fun readProcMemAvailableMiB(): Long = runCatchingNonCancellation {
-        File("/proc/meminfo").useLines { lines ->
-            for (line in lines) {
-                if (line.startsWith("MemAvailable:")) {
-                    val kb = line.substringAfter(':').trim().substringBefore(' ').trim().toLongOrNull()
-                    if (kb != null && kb > 0L) return@useLines kb / 1024L
-                }
-            }
-            -1L
-        }
-    }.getOrDefault(-1L)
 
     @SuppressLint("MissingPermission")
     private suspend fun executeDuplexCall(
@@ -596,8 +666,8 @@ internal class OmniVoiceSession {
         playback: VoicePlayback,
         call: DuplexCall,
         fastDuplexVision1Hz: Boolean,
-    ) {
-        if (!call.active.get()) return
+    ): Boolean {
+        if (!call.active.get()) return false
         currentCoroutineContext().ensureActive()
         withContext(Dispatchers.Main) { call.onInitStage(R.string.omni_vc_connect_audio) }
         val effectivePrompt = call.toolBridge?.buildDuplexSystemPrompt()?.takeIf { call.systemPrompt == DUPLEX_PROMPT }
@@ -609,9 +679,13 @@ internal class OmniVoiceSession {
         )) { "Could not start the full-duplex runtime" }
 
         val audioManager = context.getSystemService(AudioManager::class.java)
+        val focusLost = AtomicBoolean(false)
         val focus = DuplexAudioFocusGuard(
             context,
-            onPermanentLoss = { call.active.set(false) },
+            onPermanentLoss = {
+                focusLost.set(true)
+                call.active.set(false)
+            },
             onTransientPause = {
                 call.focusPaused.set(true)
                 call.micGen.incrementAndGet()
@@ -636,7 +710,7 @@ internal class OmniVoiceSession {
                 .onFailure { Log.w(TAG, "Could not enter communication audio mode", it) }
             val utterances = runCatchingNonCancellation { DuplexUtteranceRecorder(context.cacheDir) }.getOrNull()
             try {
-                executeDuplexAudio(engine, playback, call, fastDuplexVision1Hz, utterances)
+                return executeDuplexAudio(engine, playback, call, fastDuplexVision1Hz, utterances) && !focusLost.get()
             } finally {
                 utterances?.clearAll()
             }
@@ -653,8 +727,8 @@ internal class OmniVoiceSession {
         call: DuplexCall,
         fastDuplexVision1Hz: Boolean,
         utterances: DuplexUtteranceRecorder?,
-    ) {
-        if (!call.active.get()) return
+    ): Boolean {
+        if (!call.active.get()) return false
         currentCoroutineContext().ensureActive()
         val rate = OmniEngine.INPUT_SAMPLE_RATE
         val encoding = AudioFormat.ENCODING_PCM_FLOAT
@@ -680,6 +754,7 @@ internal class OmniVoiceSession {
         val unitChannel = Channel<CapturedAudioUnit>(capacity = 4)
         val bargeInPendingCommit = AtomicBoolean(false)
         val modelSpeakingTurnActive = AtomicBoolean(false)
+        val nativeFailed = AtomicBoolean(false)
         val pendingUnitsInEngine = AtomicInteger(0)
         val lastKnownInFlight = AtomicInteger(0)
         val latestSubmittedFrame = AtomicLong(0)
@@ -691,7 +766,8 @@ internal class OmniVoiceSession {
         val prioritizingQuickPrompt = AtomicBoolean(false)
 
         fun liveVisionDue(now: Long): Boolean =
-            fastDuplexVision1Hz && idleVisionCooldownElapsed(now, lastVisionPushElapsedMs.get(), lastVisionCostMs.get())
+            call.adaptiveVisionPending?.invoke() ?: (fastDuplexVision1Hz &&
+                idleVisionCooldownElapsed(now, lastVisionPushElapsedMs.get(), lastVisionCostMs.get()))
         val lastLatencyMs = AtomicInteger(0)
         val lastEmittedSubtitle = AtomicReference("")
         val latestMicLevelBits = AtomicInteger(0f.toRawBits())
@@ -731,6 +807,7 @@ internal class OmniVoiceSession {
                 throw t
             }
             if (frameId <= 0L) {
+                if (call.active.get()) nativeFailed.set(true)
                 if (hasVision) submittedVisionGenerations.remove(userSeq)
                 decrementFloorZero(pendingUnitsInEngine)
             } else {
@@ -840,6 +917,7 @@ internal class OmniVoiceSession {
                     var lastMuted = call.isMicSuppressed()
                     var unitStartMicGen = call.micGen.get()
 
+                    var quietSpeechFrames = 10
                     while (isActive && call.active.get()) {
                         var frameOffset = 0
                         while (frameOffset < frameSamples && isActive && call.active.get()) {
@@ -940,9 +1018,12 @@ internal class OmniVoiceSession {
                             )
                         prevFrameRms = frameRms
                         if (frameHasSpeechOnset) {
+                            if (quietSpeechFrames >= 10 && call.cameraEnabled.get()) call.forceAdaptiveFrame?.invoke()
+                            quietSpeechFrames = 0
                             sawSpeech = true
                             quietSamples = 0
                         } else {
+                            quietSpeechFrames = minOf(10, quietSpeechFrames + 1)
                             quietSamples += frameSamples
                         }
 
@@ -1072,7 +1153,8 @@ internal class OmniVoiceSession {
                             utterances?.appendPcm(turn, audioUnit, audioUnit.size * 1_000L / rate)
                         }
                         val camEnabled = call.cameraEnabled.get()
-                        val refreshRequested = camEnabled && call.visionRefreshRequested.get()
+                        val refreshRequested = camEnabled && (call.visionRefreshRequested.get() ||
+                            call.adaptiveVisionPending?.invoke() == true)
                         val isSpeakingTurn = modelSpeakingTurnActive.get()
                         val isPlaybackSpeaking = playback.isAiSpeaking(nowElapsedMs)
                         val plan = planDuplexAudioUnitDispatch(
@@ -1086,7 +1168,7 @@ internal class OmniVoiceSession {
                             visionRefreshRequested = refreshRequested,
                             nowElapsedMs = nowElapsedMs,
                             lastVisionPushElapsedMs = lastVisionPushElapsedMs.get(),
-                            fastDuplexVision1Hz = fastDuplexVision1Hz,
+                            fastDuplexVision1Hz = fastDuplexVision1Hz && call.adaptiveVisionPending == null,
                             lastVisionCostMs = lastVisionCostMs.get(),
                         )
                         val wasInitialOpenUnit = !initialOpenUnitSent
@@ -1164,8 +1246,11 @@ internal class OmniVoiceSession {
                             if (!isActive || !call.active.get()) break
                             prioritizingQuickPrompt.set(true)
                             val cameraGeneration = call.camGen.get()
+                            if (call.cameraEnabled.get()) call.forceAdaptiveFrame?.invoke()
                             val captured = if (call.cameraEnabled.get() && prompt.requiresVision) {
-                                runCatchingNonCancellation { call.recentFrameProvider?.invoke() }.getOrNull()
+                                val quickFrame = call.quickFrameProvider
+                                if (quickFrame != null) runCatchingNonCancellation { quickFrame() }.getOrNull()
+                                else runCatchingNonCancellation { call.recentFrameProvider?.invoke() }.getOrNull()
                                     ?: runCatchingNonCancellation { call.frameProvider?.invoke() }.getOrNull()
                             } else null
                             val imageBytes = captured.takeIf {
@@ -1281,6 +1366,7 @@ internal class OmniVoiceSession {
                         lastKnownInFlight.set(inFlight)
                         val submittedVisionGen = submittedVisionGenerations.remove(res.userSeq)
                         if (!res.ok) {
+                            nativeFailed.set(true)
                             if (remainingLocal == 0) {
                                 modelSpeakingTurnActive.set(false)
                             }
@@ -1368,7 +1454,7 @@ internal class OmniVoiceSession {
             runCatchingNonCancellation { aec?.release() }
             runCatchingNonCancellation { ns?.release() }
             runCatchingNonCancellation { recorder.release() }
-            runCatchingNonCancellation { engine.duplexEnd() }
+            engine.duplexEnd()
             try {
                 commitPendingReplyIfAny(interrupted = true)
             } catch (e: CancellationException) {
@@ -1377,6 +1463,7 @@ internal class OmniVoiceSession {
                 Log.w(TAG, "Failed to commit final duplex turn", e)
             }
         }
+        return !nativeFailed.get()
     }
 
     @SuppressLint("MissingPermission")

@@ -1,5 +1,11 @@
 package com.mobiinfer.demo
 
+import android.os.SystemClock
+import android.util.Log
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
 internal data class WarmSessionKey(
     val modelId: String,
     val voicePresetId: String,
@@ -161,3 +167,101 @@ internal class OmniWarmSessionPool<T : Any>(
         const val HOT_LEVEL = 4
     }
 }
+
+// Serialize disposal with lease admission, including a TTL callback that's already running.
+internal object OmniWarmSessions {
+    private val lock = Any()
+    private val timer = Executors.newSingleThreadScheduledExecutor()
+    private var generation = 0L
+    private var inForeground = false
+    private var memoryWatch: java.util.concurrent.ScheduledFuture<*>? = null
+    @Volatile var thermalLevel = 0
+        private set
+
+    private val pool by lazy {
+        OmniWarmSessionPool(
+            scheduler = { delayMs, task ->
+                val future = timer.schedule({ synchronized(lock) { task() } }, delayMs, TimeUnit.MILLISECONDS)
+                OmniWarmSessionPool.TimerHandle { future.cancel(false) }
+            },
+            nowMs = SystemClock::elapsedRealtime,
+            evictFn = { engine: OmniEngine ->
+                try {
+                    engine.close()
+                } catch (error: Exception) {
+                    Log.w("OmniWarmSessions", "Warm Omni teardown failed", error)
+                } finally {
+                    stopMemoryWatch()
+                }
+            },
+        )
+    }
+
+    fun begin(key: WarmSessionKey): Pair<Long, OmniEngine?> = synchronized(lock) {
+        pool.onConfigChanged(key)
+        if (!inForeground || readProcMemAvailableMiB() < 4_096L || thermalLevel >= 4) pool.evictAll()
+        val engine = pool.acquireMatching(key)
+        stopMemoryWatch()
+        generation to engine
+    }
+
+    fun offer(engine: OmniEngine, key: WarmSessionKey, startedAt: Long): Boolean = synchronized(lock) {
+        if (startedAt != generation || !inForeground || thermalLevel >= 4) return false
+        if (!pool.offer(engine, key, readProcMemAvailableMiB(), inForeground, thermalLevel)) return false
+        memoryWatch = timer.scheduleWithFixedDelay({
+            synchronized(lock) {
+                if (readProcMemAvailableMiB() < 4_096L) pool.evictAll()
+            }
+        }, 1L, 1L, TimeUnit.SECONDS)
+        true
+    }
+
+    private fun stopMemoryWatch() {
+        memoryWatch?.cancel(false)
+        memoryWatch = null
+    }
+
+    fun onAppForeground() = synchronized(lock) {
+        inForeground = true
+        pool.onAppForeground()
+    }
+
+    fun onAppBackground() = synchronized(lock) {
+        inForeground = false
+        generation++
+        pool.onAppBackground()
+    }
+
+    fun onThermalLevelChanged(level: Int) = synchronized(lock) {
+        thermalLevel = level
+        if (level >= 4) generation++
+        pool.onThermalLevelChanged(level)
+    }
+
+    fun onConfigChanged() = invalidate { pool.onConfigChanged(null) }
+
+    fun onTrimMemory() = invalidate { pool.onTrimMemory() }
+
+    fun onLowMemory() = invalidate { pool.onLowMemory() }
+
+    fun reclaimForLlm() = invalidate { pool.reclaimForLlm() }
+
+    fun evictAll() = invalidate { pool.evictAll() }
+
+    private inline fun invalidate(action: () -> Unit) = synchronized(lock) {
+        generation++
+        action()
+    }
+}
+
+internal fun readProcMemAvailableMiB(): Long = runCatchingNonCancellation {
+    File("/proc/meminfo").useLines { lines ->
+        for (line in lines) {
+            if (line.startsWith("MemAvailable:")) {
+                val kb = line.substringAfter(':').trim().substringBefore(' ').trim().toLongOrNull()
+                if (kb != null && kb > 0L) return@useLines kb / 1024L
+            }
+        }
+        -1L
+    }
+}.getOrDefault(-1L)

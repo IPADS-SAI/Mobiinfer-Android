@@ -2481,6 +2481,7 @@ class ModelManagerActivity : AppCompatActivity() {
         // deleting a fully downloaded model left its shared-file claims
         // behind, and the last 6 GB claim could then never be released.
         val hadDirectory = ModelStorage.entryExists(dir)
+        if (model.isOmni) OmniWarmSessions.evictAll()
         val deletedDir = hadDirectory && ModelStorage.deleteCatalogDirectory(dir, model)
         ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
         val releasedExtras = releaseOwnedExtras(model)

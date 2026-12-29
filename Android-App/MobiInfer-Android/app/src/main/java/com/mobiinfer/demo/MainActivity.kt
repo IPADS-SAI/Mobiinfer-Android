@@ -747,6 +747,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         lifecycleScope.launch {
             (application as MiniCPMApplication).isInBackground.collect { inBackground ->
+                if (inBackground) OmniWarmSessions.onAppBackground()
                 if (inBackground && navigatingInternalActivity) requestGenerationStop()
                 if (omniVideoCallDelegate.isInitialized()) omniVideoCallController.onBackgroundChanged(inBackground)
             }

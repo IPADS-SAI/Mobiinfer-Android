@@ -31,6 +31,12 @@ class MiniCPMApplication : Application() {
     internal var detectedProcessName: String? = null
         private set
 
+    private val warmConfigListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == ModelPrefsStore.KEY_SELECTED_MODEL || key == OmniVoicePresetRegistry.PREF_SELECTED_PRESET_ID) {
+            OmniWarmSessions.onConfigChanged()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         probeProcess = isProbeProcess()
@@ -58,6 +64,7 @@ class MiniCPMApplication : Application() {
         // Persist sanitized uncaught-exception diagnostics so the next launch
         // can ask the user for explicit consent to upload the crash log.
         CrashReportStore.installUncaughtExceptionHandler(this)
+        ModelPrefsStore.prefs(this).registerOnSharedPreferenceChangeListener(warmConfigListener)
         trackForegroundActivities()
         // Install HTP / DMA-BUF graceful teardown defense lines (swipe-away,
         // background idle/trim unload, and thermal critical pre-emptive unload).
@@ -67,10 +74,12 @@ class MiniCPMApplication : Application() {
     private fun trackForegroundActivities() {
         val tracker = ImageIdleReleaseController.ProcessForegroundTracker(
             onProcessForeground = {
+                OmniWarmSessions.onAppForeground()
                 ImageIdleReleaseController.onForeground()
                 _isInBackground.value = false
             },
             onProcessBackground = {
+                OmniWarmSessions.onAppBackground()
                 ImageIdleReleaseController.onBackground()
                 _isInBackground.value = true
             },

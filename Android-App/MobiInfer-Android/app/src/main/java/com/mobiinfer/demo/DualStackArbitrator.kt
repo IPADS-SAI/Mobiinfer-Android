@@ -634,7 +634,10 @@ object DualStackArbitrator {
         onLlmUnloaded = onLlmUnloaded,
         onBusy = onBusy,
         onUnloadFailed = onUnloadFailed,
-        block = block,
+        block = {
+            OmniWarmSessions.evictAll()
+            block()
+        },
     )
 
     suspend fun <T> withLlmLease(
@@ -643,19 +646,27 @@ object DualStackArbitrator {
         allowImageEviction: Boolean = true,
         memAvailableBytes: () -> Long,
         exclusive: Boolean = false,
+        preserveWarmOmni: Boolean = false,
         block: suspend () -> T,
-    ): T = leaseEngine.withLlmLease(
-        isTargetLlmMoe = isTargetLlmMoe,
-        exposingExternalApi = exposingExternalApi,
-        allowImageEviction = allowImageEviction,
-        memAvailableBytes = memAvailableBytes,
-        isExternalImageBusy = { isProcessImageBusy() },
-        isImageLoaded = { isProcessImageLoaded() },
-        releaseIdleImage = { releaseIdleImageEngineProcessWide() },
-        drainImageTeardown = { drainImageTeardownProcessWide() },
-        exclusive = exclusive,
-        block = block,
-    )
+    ): T {
+        if (!preserveWarmOmni) OmniWarmSessions.reclaimForLlm()
+        return leaseEngine.withLlmLease(
+            isTargetLlmMoe = isTargetLlmMoe,
+            exposingExternalApi = exposingExternalApi,
+            allowImageEviction = allowImageEviction,
+            memAvailableBytes = memAvailableBytes,
+            isExternalImageBusy = { isProcessImageBusy() },
+            isImageLoaded = { isProcessImageLoaded() },
+            releaseIdleImage = { releaseIdleImageEngineProcessWide() },
+            drainImageTeardown = { drainImageTeardownProcessWide() },
+            exclusive = exclusive,
+            block = {
+                // An ending Omni call could have offered its handle while this lease was being acquired.
+                if (!preserveWarmOmni) OmniWarmSessions.reclaimForLlm()
+                block()
+            },
+        )
+    }
 
     private suspend fun releaseIdleImageEngineProcessWide() {
         val engine = ImageEngine.getInstanceOrNull() ?: return

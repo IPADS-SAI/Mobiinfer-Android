@@ -288,6 +288,7 @@ internal class OmniVideoCallController(
         private fun dpInt(v: Int): Int = (v * density).roundToInt()
 
         private fun resolveVisionPath(): String = runCatchingNonCancellation {
+            ModelStorage.ensureDigestCacheLoaded(activity.applicationContext)
             val directory = File(ModelStorage.modelDirFor(activity.applicationContext, model))
             OmniVoiceSession.resolveOmniVisionPath(directory, model)
         }.getOrDefault("")
@@ -638,11 +639,6 @@ internal class OmniVideoCallController(
                 setCameraActive(false)
                 return
             }
-            val visionPath = if (visionLoaded) "" else resolveVisionPath()
-            if (!visionLoaded && visionPath.isEmpty()) {
-                Toast.makeText(activity, R.string.omni_vc_no_vision_toast, Toast.LENGTH_SHORT).show()
-                return
-            }
             if (!hasCameraPermission()) {
                 requestCameraPermission { granted ->
                     if (!closed && duplexCall === call) {
@@ -656,18 +652,26 @@ internal class OmniVideoCallController(
                 return
             }
 
-            micMutedBeforeUpgrade = call.micMuted.get()
-            pendingVisionPath = visionPath
-            upgradingVision = true
-            duplexCall = null
-            subtitleResetJob?.cancel()
-            aiCurrentlySpeaking = false
-            bargeInHintUntilUptimeMs = 0L
-            binding.videoCallDuplexWaveform.updateLevels(0f, 0f, false, false, micMutedBeforeUpgrade)
-            refreshDockControls()
-            refreshDuplexHint()
-            binding.videoCallSubtitleText.setText(R.string.omni_vc_connect_loading)
-            call.active.set(false)
+            activity.lifecycleScope.launch {
+                val visionPath = withContext(Dispatchers.IO) { resolveVisionPath() }
+                if (closed || duplexCall !== call || !call.active.get() || cameraActive) return@launch
+                if (visionPath.isEmpty()) {
+                    Toast.makeText(activity, R.string.omni_vc_no_vision_toast, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                micMutedBeforeUpgrade = call.micMuted.get()
+                pendingVisionPath = visionPath
+                upgradingVision = true
+                duplexCall = null
+                subtitleResetJob?.cancel()
+                aiCurrentlySpeaking = false
+                bargeInHintUntilUptimeMs = 0L
+                binding.videoCallDuplexWaveform.updateLevels(0f, 0f, false, false, micMutedBeforeUpgrade)
+                refreshDockControls()
+                refreshDuplexHint()
+                binding.videoCallSubtitleText.setText(R.string.omni_vc_connect_loading)
+                call.active.set(false)
+            }
         }
 
         private fun showCameraPermissionHint() {
@@ -965,6 +969,11 @@ internal class OmniVideoCallController(
                         null
                     }
                 },
+                adaptiveVisionPending = if (screenShareConsent == null) cameraEngine::hasSubmissionSlot else null,
+                forceAdaptiveFrame = if (screenShareConsent == null) cameraEngine::forceNextFrame else null,
+                quickFrameProvider = if (screenShareConsent == null) {
+                    { if (!closed && cameraActive) cameraEngine.captureJpeg448(waitForSlot = true) else null }
+                } else null,
                 recentFrameProvider = {
                     if (!closed && cameraActive) cameraEngine.recentJpeg() else null
                 },
@@ -1247,6 +1256,19 @@ internal class OmniVideoCallController(
         private var frontId: String? = null
         private var backId: String? = null
         private var cameraId: String? = null
+        private val fpsGate = CameraAdaptiveFpsGate()
+        private val luma = ByteArray(256)
+        private val thumbnailPixels = IntArray(256)
+        private val thumbnail = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        private val submissionSlot = AtomicBoolean(false)
+
+        fun hasSubmissionSlot(): Boolean = submissionSlot.get()
+
+        fun forceNextFrame() = synchronized(fpsGate) {
+            submissionSlot.set(false)
+            fpsGate.forceNextFrame()
+        }
+
         private val captureInProgress = AtomicBoolean(false)
         @Volatile private var lastCapture: CapturedJpeg? = null
         @Volatile private var previewReady = false
@@ -1318,6 +1340,7 @@ internal class OmniVideoCallController(
             camGen.incrementAndGet()
             stop()
             preview.surfaceTextureListener = null
+            thumbnail.recycle()
             workerThread?.quitSafely()
             workerThread = null
             cameraHandler = null
@@ -1332,17 +1355,22 @@ internal class OmniVideoCallController(
             }
         }
 
-        suspend fun captureJpeg448(): ByteArray? {
+        suspend fun captureJpeg448(waitForSlot: Boolean = false): ByteArray? {
             val captureGen = camGen.get()
             if (released || !started || !previewReady) return null
-            recentJpeg()?.let { return it }
-            if (!captureInProgress.compareAndSet(false, true)) return recentJpeg()
+            if (waitForSlot) {
+                withTimeoutOrNull(FRAME_CAPTURE_MAIN_TIMEOUT_MS) {
+                    while (!submissionSlot.get() || captureInProgress.get()) delay(16)
+                }
+            }
+            if (!captureInProgress.compareAndSet(false, true)) return null
             try {
                 val bitmap = withTimeoutOrNull(FRAME_CAPTURE_MAIN_TIMEOUT_MS) {
                     withContext(Dispatchers.Main) {
                         if (released || !started || !previewReady ||
                             camGen.get() != captureGen ||
-                            preview.width <= 0 || preview.height <= 0
+                            preview.width <= 0 || preview.height <= 0 ||
+                            !submissionSlot.compareAndSet(true, false)
                         ) {
                             null
                         } else {
@@ -1363,7 +1391,7 @@ internal class OmniVideoCallController(
                         }
                     }
                 }
-                if (bitmap == null) return recentJpeg()
+                if (bitmap == null) return null
                 val capturedAtMs = SystemClock.elapsedRealtime()
                 val encoded = try {
                     withContext(Dispatchers.IO) {
@@ -1389,6 +1417,10 @@ internal class OmniVideoCallController(
         }
 
         private fun closePreview() {
+            synchronized(fpsGate) {
+                fpsGate.reset()
+                submissionSlot.set(false)
+            }
             generation++
             camGen.incrementAndGet()
             previewReady = false
@@ -1415,8 +1447,22 @@ internal class OmniVideoCallController(
         }
 
         override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {
-            if (!previewReady && captureSession != null) {
-                previewReady = true
+            if (released || !started || captureSession == null) return
+            previewReady = true
+            val capturedAtMs = SystemClock.elapsedRealtime()
+            preview.getBitmap(thumbnail)
+            thumbnail.getPixels(thumbnailPixels, 0, 16, 0, 0, 16, 16)
+            for (i in luma.indices) {
+                val pixel = thumbnailPixels[i]
+                val red = (pixel ushr 16) and 0xff
+                val green = (pixel ushr 8) and 0xff
+                val blue = pixel and 0xff
+                luma[i] = ((77 * red + 150 * green + 29 * blue) ushr 8).toByte()
+            }
+            synchronized(fpsGate) {
+                if (fpsGate.shouldSubmitFrame(luma, capturedAtMs, OmniWarmSessions.thermalLevel)) {
+                    submissionSlot.set(true)
+                }
             }
         }
 
