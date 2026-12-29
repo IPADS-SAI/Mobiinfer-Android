@@ -148,6 +148,30 @@ struct whisper_layer {
     ggml_tensor * mlp_1_b = nullptr;
 };
 
+// Mel projection sums groups of four F32 products into an F64 accumulator.
+struct mel_filter_range {
+    int begin;
+    int end;
+};
+
+static std::vector<mel_filter_range> find_mel_filter_ranges(const float * weights, int n_mel, int n_fft) {
+    std::vector<mel_filter_range> ranges;
+    ranges.reserve(n_mel);
+    for (int row = 0; row < n_mel; ++row, weights += n_fft) {
+        int begin = 0;
+        int end = n_fft;
+        while (begin < end && weights[begin] == 0.0f) {
+            ++begin;
+        }
+        while (end > begin && weights[end - 1] == 0.0f) {
+            --end;
+        }
+        // Retain the original groups, including any zero weights at their edges.
+        ranges.push_back({begin / 4 * 4, std::min((end + 3) / 4 * 4, n_fft)});
+    }
+    return ranges;
+}
+
 struct audition_model {
     omni_model_type model_type = MiniCPM_o;
     audition_hparams hparams;
@@ -171,7 +195,8 @@ struct audition_model {
     ggml_tensor * whisper_proj_2_b = nullptr;
     
     // mel filters data (loaded from gguf file)
-    std::vector<float> whisper_filters_data;
+    whisper_preprocessor::whisper_filters mel_filters{};
+    std::vector<mel_filter_range> mel_filter_ranges;
 
 
     // embeddings
@@ -208,8 +233,15 @@ struct whisper_kv_cache {
     int n_used = 0;            // exact number of cached tokens currently stored
 };
 
+static void clear_whisper_kv_storage(whisper_kv_cache & kv_cache) {
+    if (kv_cache.buffer) {
+        ggml_backend_buffer_clear(kv_cache.buffer, 0);
+    }
+    kv_cache.iter = 0;
+    kv_cache.n_used = 0;
+}
+
 struct audition_graph_cache {
-    ggml_context_ptr context;
     ggml_cgraph * graph = nullptr;
     ggml_tensor * input = nullptr;
     int chunk_tokens = 0;
@@ -224,6 +256,7 @@ struct audition_ctx {
     ggml_context_ptr ctx_data;
 
     std::vector<uint8_t> buf_compute_meta;
+    ggml_context_ptr ctx_compute;
 
     std::vector<ggml_backend_t> backend_ptrs;
     std::vector<ggml_backend_buffer_type_t> backend_buft;
@@ -339,6 +372,9 @@ struct audition_ctx {
         // releasing the graph metadata or replacing tensors referenced by it.
         ggml_backend_sched_reset(sched.get());
         graph_cache = {};
+        if (ctx_compute) {
+            ggml_reset(ctx_compute.get());
+        }
     }
 
     // this function is added so that we don't change too much of the existing code
@@ -366,7 +402,6 @@ struct audition_graph {
     const float eps;
     const float kq_scale;
 
-    ggml_context_ptr ctx0_ptr;
     ggml_context * ctx0;
     ggml_cgraph * gf;
     ggml_tensor * input = nullptr;
@@ -397,13 +432,7 @@ struct audition_graph {
         if (patch_size == 0) {
             throw std::runtime_error("audition_graph: patch_size cannot be zero");
         }
-        struct ggml_init_params params = {
-            /*.mem_size   =*/ ctx->buf_compute_meta.size(),
-            /*.mem_buffer =*/ ctx->buf_compute_meta.data(),
-            /*.no_alloc   =*/ true,
-        };
-        ctx0_ptr.reset(ggml_init(params));
-        ctx0 = ctx0_ptr.get();
+        ctx0 = ctx->ctx_compute.get();
         gf = ggml_new_graph_custom(ctx0, ctx->max_nodes, false);
     }
 
@@ -482,7 +511,8 @@ struct audition_graph {
                 if (kv_cache.n_used + n_tokens > max_ctx_tokens) {
                     LOG_WRN("%s: Whisper KV cache full (n_used=%d + n_tokens=%d > max_ctx=%d), resetting KV cache\n",
                             __func__, kv_cache.n_used, n_tokens, max_ctx_tokens);
-                    audition_whisper_clear_kv_cache(ctx);
+                    // This graph is still being built in the shared arena.
+                    clear_whisper_kv_storage(kv_cache);
                 }
             }
 
@@ -638,32 +668,11 @@ struct audition_graph {
                                      ggml_row_size(kv_cache.k_l[il]->type, n_state_head),
                                      0);
                     
-                    // V cache: physical layout uses transposed storage with row stride = kv_cache.size
-                    // 读取时stride必须与存储时一致！
-                    // 存储时: v_cache_view row_stride = kv_cache.size * elem_size
-                    // 所以读取时也要用同样的stride
-                    const size_t v_read_row_stride = kv_cache.size * ggml_element_size(kv_cache.v_l[il]);
-                    ggml_tensor * V_2d = ggml_view_2d(ctx0, kv_cache.v_l[il],
-                        safe_total_tokens, n_state,
-                        v_read_row_stride,  // row stride 必须与存储时一致
-                        0);  // offset (start from beginning)
-                    
-                    // 关键修复：V_2d是 [T, S]，但内存按T方向连续存储
-                    // 需要先transpose成 [S, T] 并cont，才能正确reshape成 [D, H, T]
-                    // 1. V_2d [T, S] -> transpose -> [S, T] (non-contiguous view)
-                    // 2. cont -> [S, T] contiguous (内存按S方向连续)
-                    // 3. reshape -> [D, H, T] 其中 S = D*H
-                    ggml_tensor * V_2d_t = ggml_cont(ctx0, ggml_transpose(ctx0, V_2d));
-                    // V_2d_t: [n_state, safe_total_tokens] contiguous
-                    
-                    // Reshape from [n_state, safe_total_tokens] to [n_state_head, n_head, safe_total_tokens]
-                    ggml_tensor * V_3d = ggml_reshape_3d(ctx0, V_2d_t, n_state_head, n_head, safe_total_tokens);
-                    // V_3d: [D, H, T] 其中 (d, h, t) 对应原始 V_2d[t, d + h*D]
-                    
-                    // Permute to [n_head, safe_total_tokens, n_state_head] to match non-cache path
-                    V = ggml_cast(ctx0, ggml_permute(ctx0, V_3d, 1, 2, 0, 3), GGML_TYPE_F16);
-                    // V: [H, T, D]
-
+                    // The cache already stores V as [time, head_dim, heads] with
+                    // capacity-sized time rows. Pack it directly in attention order.
+                    const size_t v_stride = kv_cache.size * ggml_element_size(kv_cache.v_l[il]);
+                    V = ggml_cont(ctx0, ggml_view_3d(ctx0, kv_cache.v_l[il],
+                        safe_total_tokens, n_state_head, n_head, v_stride, v_stride * n_state_head, 0));
                 } else {
                     // KV cache not initialized, only use current K and V
                     K = ggml_permute(ctx0,
@@ -753,7 +762,7 @@ struct audition_graph {
 
         ggml_build_forward_expand(gf, cur);
 
-        LOG_INF("%s: Whisper encoder graph built (projector + temporal average pooling, pool_step=%d)\n",
+        LOG_DBG("%s: Whisper encoder graph built (projector + temporal average pooling, pool_step=%d)\n",
                 __func__, hparams.audio_pool_step > 0 ? hparams.audio_pool_step : 5);
         return gf;
     }
@@ -1189,8 +1198,12 @@ struct audition_model_loader {
             if (idx_flt_data >= 0) {
                 const float* filter_data_addr = (const float*)gguf_get_arr_data(ctx_gguf.get(), idx_flt_data);
                 int n_flts = hparams.n_mel_bins * hparams.n_fft;
-                model.whisper_filters_data.resize(n_flts);
-                std::memcpy(model.whisper_filters_data.data(), filter_data_addr, n_flts * sizeof(float));
+                model.mel_filters.n_mel = hparams.n_mel_bins;
+                model.mel_filters.n_fft = hparams.n_fft;
+                model.mel_filters.data.resize(n_flts);
+                std::memcpy(model.mel_filters.data.data(), filter_data_addr, n_flts * sizeof(float));
+                model.mel_filter_ranges = find_mel_filter_ranges(
+                    model.mel_filters.data.data(), hparams.n_mel_bins, hparams.n_fft);
                 LOG_INF("%s: Loaded mel filters: %d mel bins x %d fft bins = %d elements\n", 
                         __func__, hparams.n_mel_bins, hparams.n_fft, n_flts);
             } else {
@@ -1249,12 +1262,18 @@ struct audition_model_loader {
         ctx_audition.buf_compute_meta.resize(ctx_audition.max_nodes * ggml_tensor_overhead()
                 + ggml_graph_overhead_custom(ctx_audition.max_nodes, false));
 
+        ctx_audition.ctx_compute.reset(ggml_init({
+            ctx_audition.buf_compute_meta.size(), ctx_audition.buf_compute_meta.data(), true,
+        }));
+        if (!ctx_audition.ctx_compute) {
+            throw std::runtime_error("Failed to initialize the audio graph context");
+        }
+
         const audition_audio_f32 audio{hparams.warmup_audio_size, hparams.n_mel_bins, {}};
         audition_graph graph(&ctx_audition, audio);
-        ggml_backend_sched_reset(ctx_audition.sched.get());
         const bool reserved = ggml_backend_sched_reserve(ctx_audition.sched.get(), graph.build_whisper());
-        // Reserve may fail after splitting. Reset before releasing the warmup graph either way.
-        ggml_backend_sched_reset(ctx_audition.sched.get());
+        // Reserve may fail after splitting. Invalidate before reusing the arena either way.
+        ctx_audition.invalidate_graph();
         if (!reserved) {
             throw std::runtime_error("Failed to reserve the audio warmup graph");
         }
@@ -1398,23 +1417,7 @@ void audition_audio_f32_free(struct audition_audio_f32 * audio) { if (audio) del
 void audition_audio_f32_batch_free(struct audition_audio_f32_batch * batch) { if (batch) delete batch; }
 
 whisper_preprocessor::whisper_filters audition_get_mel_filters(const struct audition_ctx * ctx) {
-    whisper_preprocessor::whisper_filters filters;
-    
-    if (ctx->model.model_type == MiniCPM_o && !ctx->model.whisper_filters_data.empty()) {
-        filters.n_mel = ctx->model.hparams.n_mel_bins;
-        filters.n_fft = ctx->model.hparams.n_fft;
-        filters.data = ctx->model.whisper_filters_data;
-        
-        LOG_INF("%s: Retrieved mel filters from model: %d mel bins x %d fft bins\n", 
-                __func__, filters.n_mel, filters.n_fft);
-    } else {
-        LOG_ERR("%s: No mel filters data available in model\n", __func__);
-        // 返回空的滤波器，调用者需要检查
-        filters.n_mel = 0;
-        filters.n_fft = 0;
-    }
-    
-    return filters;
+    return ctx->model.mel_filters;
 }
 
 
@@ -1467,33 +1470,25 @@ int audition_n_mmproj_embd(const struct audition_ctx * ctx) {
 //
 // audition forward
 //
-bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const audition_audio_f32_batch * audios_c_ptr, float * vec) {
-    const audition_audio_f32_batch & audios = *audios_c_ptr;
-    int batch_size = audios.entries.size();
-
-    // TODO @ngxson : implement batch size > 1 as a loop
-    //                we don't need true batching support because the cgraph will gonna be big anyway
-    if (batch_size != 1) {
-        return false; // only support batch size of 1
-    }
-    
+static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, audition_audio_f32 & mel,
+                                      bool is_audio, float * vec) {
     // 阶段4：如果是音频且未启用流式模式，自动清空 KV cache
-    if (audios.is_audio && !ctx->whisper_streaming_mode) {
+    if (is_audio && !ctx->whisper_streaming_mode) {
         if (ctx->whisper_kv_cache.buffer != nullptr && ctx->whisper_kv_cache.iter > 0) {
             LOG_INF("%s: Streaming mode disabled, clearing KV cache before encoding\n", __func__);
             audition_whisper_clear_kv_cache(ctx);
         }
     }
     
-    const auto & mel = *audios.entries[0];
     const auto & kv_cache = ctx->whisper_kv_cache;
     auto & cache = ctx->graph_cache;
 
     // Model and backend are fixed for this context, and KV storage replacement
-    // invalidates the cache. The offset determines position and K/V view extents.
+    // invalidates the cache. The offset determines position and K/V view extents,
+    // so sequential chunks rebuild the graph even when the Mel shape is stable.
     const int kv_offset = kv_cache.buffer ? kv_cache.n_used : -1;
     if (!cache.graph || cache.input->ne[0] != mel.nx || cache.input->ne[1] != mel.ny ||
-            cache.kv_offset != kv_offset || cache.is_audio != audios.is_audio) {
+            cache.kv_offset != kv_offset || cache.is_audio != is_audio) {
         ctx->invalidate_graph();
         audition_graph graph(ctx, mel);
         ggml_cgraph * gf = graph.build_whisper();
@@ -1503,11 +1498,11 @@ bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const 
             return false;
         }
         // Graph construction can clear the KV cache at context rollover.
-        cache = {std::move(graph.ctx0_ptr), gf, graph.input, graph.chunk_tokens,
-                 kv_cache.buffer ? kv_cache.n_used : -1, audios.is_audio};
+        cache = {gf, graph.input, graph.chunk_tokens,
+                 kv_cache.buffer ? kv_cache.n_used : -1, is_audio};
     }
 
-    if (audios.is_audio) {
+    if (is_audio) {
         const size_t input_bytes = ggml_nbytes(cache.input);
         if (mel.buf.size() < input_bytes / sizeof(float)) {
             LOG_ERR("%s: mel buffer is smaller than the declared input shape\n", __func__);
@@ -1550,15 +1545,15 @@ bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const 
     ggml_backend_tensor_get(final_out, vec, 0, ggml_nbytes(final_out));
 
     // Update KV counters after the in-graph writes succeed.
-    if (audios.is_audio && ctx->whisper_kv_cache.buffer != nullptr) {
-        const int input_frames = audios.entries[0]->nx;
+    if (is_audio && ctx->whisper_kv_cache.buffer != nullptr) {
+        const int input_frames = mel.nx;
         const int n_tokens = cache.chunk_tokens;
 
         const int current_total_tokens = ctx->whisper_kv_cache.n_used;
         const int new_total_tokens = current_total_tokens + n_tokens;
         const int max_tokens = ctx->whisper_kv_cache.size;
 
-        LOG_INF("%s: Before incrementing KV cache: input_frames=%d, n_tokens=%d, current_iter=%d, current_total=%d, new_total=%d, max_tokens=%d\n",
+        LOG_DBG("%s: Before incrementing KV cache: input_frames=%d, n_tokens=%d, current_iter=%d, current_total=%d, new_total=%d, max_tokens=%d\n",
                 __func__, input_frames, n_tokens, ctx->whisper_kv_cache.iter, current_total_tokens, new_total_tokens, max_tokens);
 
         if (new_total_tokens > max_tokens) {
@@ -1568,13 +1563,13 @@ bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const 
         } else {
             ctx->whisper_kv_cache.n_used = new_total_tokens;
             ctx->whisper_kv_cache.iter++;
-            LOG_INF("%s: KV cache iter incremented to %d (n_used=%d, max_tokens=%d)\n",
+            LOG_DBG("%s: KV cache iter incremented to %d (n_used=%d, max_tokens=%d)\n",
                     __func__, ctx->whisper_kv_cache.iter, ctx->whisper_kv_cache.n_used, max_tokens);
         }
     }
 
     // sanity check (only support batch size of 1 for now)
-    const int expected_n_tokens_out = audition_n_output_tokens(ctx, audios.entries[0].get());
+    const int expected_n_tokens_out = audition_n_output_tokens(ctx, &mel);
     if (n_tokens_out != expected_n_tokens_out) {
         LOG_ERR("%s: expected output %d tokens, got %d\n", 
                 __func__, expected_n_tokens_out, n_tokens_out);
@@ -1600,18 +1595,21 @@ bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const 
         }
     }
     
-    LOG_INF("%s: Final output: %d tokens x %d dims\n", __func__, n_tokens_out, n_embd);
+    LOG_DBG("%s: Final output: %d tokens x %d dims\n", __func__, n_tokens_out, n_embd);
 
     return true;
 }
 
-bool audition_audio_encode(struct audition_ctx * ctx, const int n_threads, audition_audio_f32 * audio, float * vec) {
-    audition_audio_f32_batch audios;
-    audition_audio_f32_ptr audio_copy(audition_audio_f32_init());
-    *audio_copy = *audio;
-    audios.entries.push_back(std::move(audio_copy));
+bool audition_audio_batch_encode(audition_ctx * ctx, int n_threads, const audition_audio_f32_batch * audios,
+                                 float * vec) {
+    if (audios->entries.size() != 1) {
+        return false;
+    }
+    return audition_audio_encode_one(ctx, n_threads, *audios->entries[0], audios->is_audio, vec);
+}
 
-    return audition_audio_batch_encode(ctx, n_threads, &audios, vec);
+bool audition_audio_encode(audition_ctx * ctx, int n_threads, audition_audio_f32 * audio, float * vec) {
+    return audition_audio_encode_one(ctx, n_threads, *audio, true, vec);
 }
 
 
@@ -1727,14 +1725,7 @@ void audition_whisper_clear_kv_cache(struct audition_ctx * ctx) {
     }
 
     ctx->invalidate_graph();
-    auto & kv_cache = ctx->whisper_kv_cache;
-
-    if (kv_cache.buffer) {
-        ggml_backend_buffer_clear(kv_cache.buffer, 0);
-    }
-
-    kv_cache.iter = 0;
-    kv_cache.n_used = 0;
+    clear_whisper_kv_storage(ctx->whisper_kv_cache);
 
     LOG_INF("%s: KV cache cleared\n", __func__);
 }
@@ -1765,13 +1756,17 @@ void audition_reset_streaming_mel_state(struct audition_ctx * ctx) {
 
 namespace whisper_preprocessor {
 
-#define SIN_COS_N_COUNT WHISPER_N_FFT
 namespace {
+constexpr int fft_leaf_size = 25; // 400 / 2 / 2 / 2 / 2
+static_assert(WHISPER_N_FFT == 16 * fft_leaf_size, "Unexpected Whisper FFT size");
+
 struct whisper_global_cache {
     // In FFT, we frequently use sine and cosine operations with the same values.
     // We can use precalculated values to speed up the process.
-    float sin_vals[SIN_COS_N_COUNT];
-    float cos_vals[SIN_COS_N_COUNT];
+    float sin_vals[WHISPER_N_FFT];
+    float cos_vals[WHISPER_N_FFT];
+    float leaf_cos[fft_leaf_size][fft_leaf_size];
+    float leaf_sin[fft_leaf_size][fft_leaf_size];
 
     // Hann window (Use cosf to eliminate difference)
     // ref: https://pytorch.org/docs/stable/generated/torch.hann_window.html
@@ -1780,12 +1775,19 @@ struct whisper_global_cache {
 
     whisper_global_cache() {
         fill_sin_cos_table();
+        for (int n = 0; n < fft_leaf_size; ++n) {
+            for (int k = 0; k < fft_leaf_size; ++k) {
+                const int idx = (k * n % fft_leaf_size) * (WHISPER_N_FFT / fft_leaf_size);
+                leaf_cos[n][k] = cos_vals[idx];
+                leaf_sin[n][k] = sin_vals[idx];
+            }
+        }
         fill_hann_window(sizeof(hann_window)/sizeof(hann_window[0]), true, hann_window);
     }
 
     void fill_sin_cos_table() {
-        for (int i = 0; i < SIN_COS_N_COUNT; i++) {
-            double theta = (2 * M_PI * i) / SIN_COS_N_COUNT;
+        for (int i = 0; i < WHISPER_N_FFT; i++) {
+            double theta = (2 * M_PI * i) / WHISPER_N_FFT;
             sin_vals[i] = sinf(theta);
             cos_vals[i] = cosf(theta);
         }
@@ -1800,92 +1802,68 @@ struct whisper_global_cache {
             output[i] = 0.5 * (1.0 - cosf((2.0 * M_PI * i) / (length + offset)));
         }
     }
-} global_cache;
+};
+const whisper_global_cache global_cache;
 }
 
-// naive Discrete Fourier Transform
-// input is real-valued
-// output is complex-valued
-static void dft(const float* in, int N, float* out) {
-    const int sin_cos_step = SIN_COS_N_COUNT / N;
-
-    for (int k = 0; k < N; k++) {
-        float re = 0;
-        float im = 0;
-
-        for (int n = 0; n < N; n++) {
-            int idx = (k * n * sin_cos_step) % (SIN_COS_N_COUNT); // t = 2*M_PI*k*n/N
-            re += in[n]*global_cache.cos_vals[idx]; // cos(t)
-            im -= in[n]*global_cache.sin_vals[idx]; // sin(t)
+// Strided radix-2 FFT. Each child writes directly into its half of the
+// output, so the butterfly can combine both children in place.
+template<int N, int stride>
+static void fft(const float * in, float * out) {
+    if constexpr (N == fft_leaf_size) {
+        float re[N] = {};
+        float im[N] = {};
+        // Keep summation order per frequency bin and vectorize across bins.
+        for (int n = 0; n < N; ++n) {
+            const float sample = in[n * stride];
+            for (int k = 0; k < N; ++k) {
+                re[k] += sample * global_cache.leaf_cos[n][k];
+                im[k] -= sample * global_cache.leaf_sin[n][k];
+            }
         }
+        for (int k = 0; k < N; ++k) {
+            out[2 * k] = re[k];
+            out[2 * k + 1] = im[k];
+        }
+    } else {
+        constexpr int half = N / 2;
+        fft<half, 2 * stride>(in, out);
+        fft<half, 2 * stride>(in + stride, out + N);
 
-        out[k*2 + 0] = re;
-        out[k*2 + 1] = im;
-    }
-}
-
-// Cooley-Tukey FFT
-// poor man's implementation - use something better
-// input is real-valued
-// output is complex-valued
-static void fft(float* in, int N, float* out) {
-    if (N == 1) {
-        out[0] = in[0];
-        out[1] = 0;
-        return;
-    }
-
-    const int half_N = N / 2;
-    if (N - half_N*2 == 1) {
-        dft(in, N, out);
-        return;
-    }
-
-    float* even = in + N;
-    for (int i = 0; i < half_N; ++i) {
-        even[i]= in[2*i];
-    }
-    float* even_fft = out + 2 * N;
-    fft(even, half_N, even_fft);
-
-    float* odd = even;
-    for (int i = 0; i < half_N; ++i) {
-        odd[i] = in[2*i + 1];
-    }
-    float* odd_fft = even_fft + N;
-    fft(odd, half_N, odd_fft);
-
-    const int sin_cos_step = SIN_COS_N_COUNT / N;
-    for (int k = 0; k < half_N; k++) {
-        int idx = k * sin_cos_step; // t = 2*M_PI*k/N
-        float re = global_cache.cos_vals[idx]; // cos(t)
-        float im = -global_cache.sin_vals[idx]; // sin(t)
-
-        float re_odd = odd_fft[2*k + 0];
-        float im_odd = odd_fft[2*k + 1];
-
-        out[2*k + 0] = even_fft[2*k + 0] + re*re_odd - im*im_odd;
-        out[2*k + 1] = even_fft[2*k + 1] + re*im_odd + im*re_odd;
-
-        out[2*(k + half_N) + 0] = even_fft[2*k + 0] - re*re_odd + im*im_odd;
-        out[2*(k + half_N) + 1] = even_fft[2*k + 1] - re*im_odd - im*re_odd;
+        constexpr int step = WHISPER_N_FFT / N;
+        for (int k = 0; k < half; ++k) {
+            const float re = global_cache.cos_vals[k * step];
+            const float im = -global_cache.sin_vals[k * step];
+            const float even_re = out[2 * k];
+            const float even_im = out[2 * k + 1];
+            const float odd_re = out[N + 2 * k];
+            const float odd_im = out[N + 2 * k + 1];
+            out[2 * k]         = even_re + re * odd_re - im * odd_im;
+            out[2 * k + 1]     = even_im + re * odd_im + im * odd_re;
+            out[N + 2 * k]     = even_re - re * odd_re + im * odd_im;
+            out[N + 2 * k + 1] = even_im - re * odd_im - im * odd_re;
+        }
     }
 }
 
 static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const std::vector<float> & samples,
                                               int n_samples, int frame_size, int frame_step, int n_threads,
-                                              const whisper_filters & filters, whisper_mel & mel) {
-    std::vector<float> fft_in(frame_size * 2, 0.0);
-    std::vector<float> fft_out(frame_size * 2 * 2 * 2);
+                                              const whisper_filters & filters,
+                                              const std::vector<mel_filter_range> & ranges, whisper_mel & mel) {
+    std::array<float, WHISPER_N_FFT> fft_in;
+    std::array<float, 2 * WHISPER_N_FFT> fft_out;
 
-    int n_fft = filters.n_fft;
-    int i = ith;
+    const int n_fft = filters.n_fft;
+    const int first_frame = ith * mel.n_len / n_threads;
+    const int end_frame = (ith + 1) * mel.n_len / n_threads;
+    const int end_nonzero = std::min(n_samples / frame_step + 1, end_frame);
+    int i = first_frame;
 
     // make sure n_fft == 1 + (WHISPER_N_FFT / 2), bin_0 to bin_nyquist
     WHISPER_ASSERT(n_fft == 1 + (frame_size / 2));
 
     // calculate FFT only when fft_in are not all zero
-    for (; i < std::min(n_samples / frame_step + 1, mel.n_len); i += n_threads) {
+    for (; i < end_nonzero; ++i) {
         const int offset = i * frame_step;
 
         // apply Hann window (~10% faster)
@@ -1899,7 +1877,7 @@ static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const
         }
 
         // FFT
-        fft(fft_in.data(), frame_size, fft_out.data());
+        fft<WHISPER_N_FFT, 1>(fft_in.data(), fft_out.data());
 
         // Calculate modulus^2 of complex numbers
         // Use pow(fft_out[2 * j + 0], 2) + pow(fft_out[2 * j + 1], 2) causes inference quality problem? Interesting.
@@ -1907,21 +1885,22 @@ static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const
             fft_out[j] = (fft_out[2 * j + 0] * fft_out[2 * j + 0] + fft_out[2 * j + 1] * fft_out[2 * j + 1]);
         }
 
-        // mel spectrogram
+        // Zero-weight products can be skipped only when the spectrum is finite.
+        const bool finite = std::all_of(fft_out.begin(), fft_out.begin() + n_fft,
+            [](float power) { return std::isfinite(power); });
         for (int j = 0; j < mel.n_mel; j++) {
+            const float * weights = filters.data.data() + j * n_fft;
+            const auto range = finite ? ranges[j] : mel_filter_range{0, n_fft};
             double sum = 0.0;
-            // unroll loop (suggested by GH user @lunixbochs)
-            int k = 0;
-            for (k = 0; k < n_fft - 3; k += 4) {
-                sum +=
-                        fft_out[k + 0] * filters.data[j * n_fft + k + 0] +
-                        fft_out[k + 1] * filters.data[j * n_fft + k + 1] +
-                        fft_out[k + 2] * filters.data[j * n_fft + k + 2] +
-                        fft_out[k + 3] * filters.data[j * n_fft + k + 3];
+            int k = range.begin;
+            for (; k < range.end - 3; k += 4) {
+                sum += fft_out[k]     * weights[k] +
+                       fft_out[k + 1] * weights[k + 1] +
+                       fft_out[k + 2] * weights[k + 2] +
+                       fft_out[k + 3] * weights[k + 3];
             }
-            // handle n_fft remainder
-            for (; k < n_fft; k++) {
-                sum += fft_out[k] * filters.data[j * n_fft + k];
+            for (; k < range.end; ++k) {
+                sum += fft_out[k] * weights[k];
             }
             sum = log10(std::max(sum, 1e-10));
             mel.data[j * mel.n_len + i] = sum;
@@ -1930,7 +1909,7 @@ static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const
 
     // Otherwise fft_out are all zero
     double sum = log10(1e-10);
-    for (; i < mel.n_len; i += n_threads) {
+    for (; i < end_frame; ++i) {
         for (int j = 0; j < mel.n_mel; j++) {
             mel.data[j * mel.n_len + i] = sum;
         }
@@ -1947,6 +1926,7 @@ static bool log_mel_spectrogram(
         const int   n_mel,
         const int   n_threads,
         const whisper_filters & filters,
+        const std::vector<mel_filter_range> & ranges,
         const bool   debug,
         whisper_mel & mel,
         const bool   use_fixed_floor = false,
@@ -1992,11 +1972,11 @@ static bool log_mel_spectrogram(
             workers[iw] = std::thread(
                     log_mel_spectrogram_worker_thread, iw + 1, hann, std::cref(samples_padded),
                     n_samples + stage_2_pad, frame_size, frame_step, n_threads,
-                    std::cref(filters), std::ref(mel));
+                    std::cref(filters), std::cref(ranges), std::ref(mel));
         }
 
         // main thread
-        log_mel_spectrogram_worker_thread(0, hann, samples_padded, n_samples + stage_2_pad, frame_size, frame_step, n_threads, filters, mel);
+        log_mel_spectrogram_worker_thread(0, hann, samples_padded, n_samples + stage_2_pad, frame_size, frame_step, n_threads, filters, ranges, mel);
 
         for (int iw = 0; iw < n_threads - 1; ++iw) {
             workers[iw].join();
@@ -2047,6 +2027,7 @@ static bool preprocess_audio_ex(
         const float * samples,
         size_t n_samples,
         const whisper_filters & filters,
+        const std::vector<mel_filter_range> & ranges,
         std::vector<whisper_mel> & output,
         bool use_fixed_floor,
         double fixed_floor_val,
@@ -2067,6 +2048,7 @@ static bool preprocess_audio_ex(
                 filters.n_mel,
                 4, // n_threads
                 filters,
+                ranges,
                 false, // debug
                 out_full,
                 use_fixed_floor,
@@ -2086,7 +2068,11 @@ bool preprocess_audio(
         size_t n_samples,
         const whisper_filters & filters,
         std::vector<whisper_mel> & output) {
-    return preprocess_audio_ex(samples, n_samples, filters, output, false, -10.0, nullptr);
+    if (n_samples == 0) {
+        return false;
+    }
+    const auto ranges = find_mel_filter_ranges(filters.data.data(), filters.n_mel, filters.n_fft);
+    return preprocess_audio_ex(samples, n_samples, filters, ranges, output, false, -10.0, nullptr);
 }
 
 } // namespace whisper_preprocessor
@@ -2146,7 +2132,7 @@ bool audition_audio_preprocess(
         return false;
     }
     
-    LOG_INF("%s: Decoded audio - sample_rate=%d, n_samples=%zu\n",
+    LOG_DBG("%s: Decoded audio - sample_rate=%d, n_samples=%zu\n",
             __func__, sample_rate, pcm_f32.size());
     
     // Align audio length to multiples of (2 * pool_step * hop_length) samples
@@ -2171,15 +2157,13 @@ bool audition_audio_preprocess(
     }
 
     // ===== 步骤2：获取 Mel 滤波器 =====
-    whisper_preprocessor::whisper_filters filters = audition_get_mel_filters(ctx);
-
-    if (filters.n_mel == 0 || filters.n_fft == 0) {
+    if (!ctx || ctx->model.mel_filters.data.empty()) {
         LOG_ERR("%s: Mel filters not available in model\n", __func__);
         return false;
     }
 
-    LOG_INF("%s: Using mel filters - n_mel=%d, n_fft=%d\n",
-            __func__, filters.n_mel, filters.n_fft);
+    const auto & filters = ctx->model.mel_filters;
+    const auto & ranges = ctx->model.mel_filter_ranges;
 
     // ===== 步骤3：生成 Mel 频谱 =====
     std::vector<whisper_preprocessor::whisper_mel> mel_spec_chunks;
@@ -2195,6 +2179,7 @@ bool audition_audio_preprocess(
             pcm_f32.data(),
             pcm_f32.size(),
             filters,
+            ranges,
             mel_spec_chunks,
             use_fixed_floor,
             -10.0,
@@ -2205,12 +2190,8 @@ bool audition_audio_preprocess(
             ctx->streaming_mel_running_max = next_running_max;
         }
     } else {
-        preprocess_ok = whisper_preprocessor::preprocess_audio(
-            pcm_f32.data(),
-            pcm_f32.size(),
-            filters,
-            mel_spec_chunks
-        );
+        preprocess_ok = whisper_preprocessor::preprocess_audio_ex(
+            pcm_f32.data(), pcm_f32.size(), filters, ranges, mel_spec_chunks, false, -10.0, nullptr);
     }
     
     if (!preprocess_ok || mel_spec_chunks.empty()) {
@@ -2218,7 +2199,7 @@ bool audition_audio_preprocess(
         return false;
     }
     
-    LOG_INF("%s: Generated %zu mel spectrogram chunk(s)\n",
+    LOG_DBG("%s: Generated %zu mel spectrogram chunk(s)\n",
             __func__, mel_spec_chunks.size());
     
     // ===== 步骤4：封装为 audition_audio_f32 =====
@@ -2232,7 +2213,7 @@ bool audition_audio_preprocess(
     
     *out_mel = mel_f32;
     
-    LOG_INF("%s: Mel spectrogram ready - n_len=%d, n_mel=%d, total_size=%zu\n",
+    LOG_DBG("%s: Mel spectrogram ready - n_len=%d, n_mel=%d, total_size=%zu\n",
             __func__, mel_f32->nx, mel_f32->ny, mel_f32->buf.size());
     
     return true;
