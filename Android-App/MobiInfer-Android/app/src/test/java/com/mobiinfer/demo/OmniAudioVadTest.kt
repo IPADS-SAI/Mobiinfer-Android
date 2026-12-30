@@ -318,6 +318,33 @@ class OmniAudioVadTest {
         assertEquals(0L, allocated)
     }
 
+    @Test
+    fun aecPlaybackAllowsNormalSpeechBargeIn40MsWhileRejectingResidualEcho() {
+        val aecVad = OmniAudioVad()
+        val normalAecSpeech = voice(4, 0.011)
+        // Normal AEC-processed speech (0.008..0.015) triggers bargeIn in 2 frames (40 ms).
+        assertFalse(aecVad.processFrame(normalAecSpeech, 0, playing = true, playbackLevel = 0.5f, aecEnabled = true))
+        assertFalse(aecVad.bargeIn)
+        assertTrue(aecVad.processFrame(normalAecSpeech, frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true))
+        assertTrue(aecVad.bargeIn)
+
+        // Residual echo (~0.003) stays rejected even with AEC enabled.
+        val echoVad = OmniAudioVad()
+        val residualEcho = voice(6, 0.003)
+        repeat(6) { frame ->
+            assertFalse(echoVad.processFrame(residualEcho, frame * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true))
+            assertFalse(echoVad.bargeIn)
+        }
+
+        // Without AEC (default aecEnabled = false), conservative guard still rejects 0.011..0.015 speech during playback.
+        val noAecVad = OmniAudioVad()
+        val louderSpeech = voice(6, 0.015)
+        repeat(6) { frame ->
+            assertFalse(noAecVad.processFrame(louderSpeech, frame * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = false))
+            assertFalse(noAecVad.bargeIn)
+        }
+    }
+
     private fun assertClosed(vad: OmniAudioVad, pcm: ShortArray, label: String = "ambient") {
         repeat(pcm.size / frameSize) { frame ->
             assertFalse("$label, frame $frame", vad.processFrame(pcm, frame * frameSize))

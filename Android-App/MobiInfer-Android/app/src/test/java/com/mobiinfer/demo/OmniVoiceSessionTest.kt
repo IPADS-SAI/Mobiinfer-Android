@@ -561,4 +561,65 @@ class OmniVoiceSessionTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun evaluateCaptureSpeechFrame_triggersBargeInDuringInFlightAiTurnAndSkipsCameraGrab() {
+        // AI is generating / between audio chunks (playing == false, so vadBargeIn == false,
+        // but modelSpeakingTurnActive == true): speech onset must barge in immediately and skip camera grab!
+        val midTurnBargeIn = OmniVoiceSession.evaluateCaptureSpeechFrame(
+            vadBargeIn = false,
+            frameHasSpeech = true,
+            prevFrameHasSpeech = false,
+            modelSpeakingTurnActive = true,
+            bargeInPendingCommit = false,
+            quietSpeechFrames = OmniVoiceSession.SPEECH_ONSET_QUIET_FRAMES,
+            cameraEnabled = true,
+        )
+        assertTrue(midTurnBargeIn.triggerBargeIn)
+        assertFalse(midTurnBargeIn.triggerSpeechOnsetCamera)
+        assertEquals(9_600, midTurnBargeIn.bargeInFastFlushSamples)
+
+        // Already pending commit: barge-in fires only once per interrupted turn.
+        val alreadyPending = OmniVoiceSession.evaluateCaptureSpeechFrame(
+            vadBargeIn = true,
+            frameHasSpeech = true,
+            prevFrameHasSpeech = false,
+            modelSpeakingTurnActive = true,
+            bargeInPendingCommit = true,
+            quietSpeechFrames = OmniVoiceSession.SPEECH_ONSET_QUIET_FRAMES,
+            cameraEnabled = true,
+        )
+        assertFalse(alreadyPending.triggerBargeIn)
+
+        // Acoustic playback barge-in (vadBargeIn == true): skips redundant camera grab.
+        val playbackBargeIn = OmniVoiceSession.evaluateCaptureSpeechFrame(
+            vadBargeIn = true,
+            frameHasSpeech = true,
+            prevFrameHasSpeech = true,
+            modelSpeakingTurnActive = false,
+            bargeInPendingCommit = false,
+            quietSpeechFrames = OmniVoiceSession.SPEECH_ONSET_QUIET_FRAMES,
+            cameraEnabled = true,
+        )
+        assertTrue(playbackBargeIn.triggerBargeIn)
+        assertFalse(playbackBargeIn.triggerSpeechOnsetCamera)
+
+        // Idle speech onset (AI not speaking): no barge-in, normal camera grab fires!
+        val idleSpeech = OmniVoiceSession.evaluateCaptureSpeechFrame(
+            vadBargeIn = false,
+            frameHasSpeech = true,
+            prevFrameHasSpeech = false,
+            modelSpeakingTurnActive = false,
+            bargeInPendingCommit = false,
+            quietSpeechFrames = OmniVoiceSession.SPEECH_ONSET_QUIET_FRAMES,
+            cameraEnabled = true,
+        )
+        assertFalse(idleSpeech.triggerBargeIn)
+        assertTrue(idleSpeech.triggerSpeechOnsetCamera)
+
+        // Fast-flush target: 600ms early flush near unit start, capped at 1000ms with >=200ms post-speech.
+        assertEquals(9_600, OmniVoiceSession.computeBargeInFlushTargetSamples(1_600, 9_600, 16_000))
+        assertEquals(14_400, OmniVoiceSession.computeBargeInFlushTargetSamples(11_200, 9_600, 16_000))
+        assertEquals(16_000, OmniVoiceSession.computeBargeInFlushTargetSamples(14_400, 9_600, 16_000))
+    }
 }

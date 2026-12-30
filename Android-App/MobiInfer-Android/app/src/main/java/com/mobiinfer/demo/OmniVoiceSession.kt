@@ -250,6 +250,7 @@ internal class OmniVoiceSession {
         var speechEpoch = 0L
         var mutedAtCapture = false
         var hasSpeech = false
+        var isBargeIn = false
 
         fun appendFrame(frame: FloatArray, start: Int = 0): Int {
             val count = minOf(frame.size - start, samples.size - sampleCount)
@@ -269,6 +270,7 @@ internal class OmniVoiceSession {
                 // Only the capture coroutine removes slots. Returns publish into empty slots.
                 free.set(index, null)
                 unit.sampleCount = 0
+                unit.isBargeIn = false
                 return unit
             }
             error("No duplex capture buffer available")
@@ -1038,6 +1040,8 @@ internal class OmniVoiceSession {
                 null
             }
         }.onFailure { Log.w(TAG, "NoiseSuppressor unavailable", it) }.getOrNull()
+        val aecActive = runCatchingNonCancellation { aec?.enabled == true }.getOrDefault(false) ||
+            recorder.audioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION
 
         val queueCapacity = 4
         val unitPool = CaptureUnitPool(queueCapacity, rate)
@@ -1361,8 +1365,11 @@ internal class OmniVoiceSession {
                     val quietTail = DuplexQuietTail(rate)
                     var lastMuted = call.isMicSuppressed()
                     var unitStartMicGen = call.micGen.get()
+                    var prevFrameHasSpeech = false
+                    var bargeInFastFlushPending = false
+                    var bargeInFlushTargetSamples = rate
 
-                    var quietSpeechFrames = 10
+                    var quietSpeechFrames = SPEECH_ONSET_QUIET_FRAMES
                     while (isActive && call.active.get()) {
                         var frameOffset = 0
                         while (frameOffset < frameSamples && isActive && call.active.get()) {
@@ -1393,13 +1400,23 @@ internal class OmniVoiceSession {
                             preRollRing.clear()
                             vad.reset()
                             unit.sampleCount = 0
+                            unit.isBargeIn = false
                             quietTail.reset()
                             unitStartMicGen = currentMicGen
                             activeSpeechHoldUnits = 0
+                            prevFrameHasSpeech = false
+                            bargeInFastFlushPending = false
+                            bargeInFlushTargetSamples = rate
                         }
+                        val speechDecision: DuplexCaptureSpeechDecision
                         val frameHasSpeech = if (muted) {
                             frameBuf.fill(0f)
                             micPeak.consume()
+                            speechDecision = DuplexCaptureSpeechDecision(
+                                triggerBargeIn = false,
+                                triggerSpeechOnsetCamera = false,
+                                bargeInFastFlushSamples = rate,
+                            )
                             false
                         } else {
                             val nowElapsed = SystemClock.elapsedRealtime()
@@ -1408,33 +1425,58 @@ internal class OmniVoiceSession {
                                 frameBuf,
                                 playing = playing,
                                 playbackLevel = if (playing) playback.currentAiLevel(nowElapsed) else 0f,
+                                aecEnabled = aecActive,
                             )
                             micPeak.offer(computeNormalizedMicLevel(vad.frameRms.toFloat()))
-                            if (vad.bargeIn) {
+                            speechDecision = evaluateCaptureSpeechFrame(
+                                vadBargeIn = vad.bargeIn,
+                                frameHasSpeech = speech,
+                                prevFrameHasSpeech = prevFrameHasSpeech,
+                                modelSpeakingTurnActive = modelSpeakingTurnActive.get(),
+                                bargeInPendingCommit = bargeInPendingCommit.get(),
+                                quietSpeechFrames = quietSpeechFrames,
+                                cameraEnabled = call.cameraEnabled.get(),
+                                sampleRate = rate,
+                            )
+                            if (speechDecision.triggerBargeIn) {
+                                var didTriggerBargeIn = false
                                 synchronized(replyLock) {
-                                    modelSpeakingTurnActive.set(false)
-                                    speechEpoch.incrementAndGet()
-                                    pendingSpeech.clear()
-                                    trailingSilence.clear()
-                                    lastLatencyMs.set(0)
-                                    firstTranscriptFrame.updateAndGet { maxOf(it, latestSubmittedFrame.get() + 1) }
-                                    bargeInPendingCommit.set(true)
-                                    playback.interruptTurn(engine::duplexBargeIn)
+                                    if (!bargeInPendingCommit.get()) {
+                                        didTriggerBargeIn = true
+                                        modelSpeakingTurnActive.set(false)
+                                        speechEpoch.incrementAndGet()
+                                        pendingSpeech.clear()
+                                        trailingSilence.clear()
+                                        lastLatencyMs.set(0)
+                                        firstTranscriptFrame.updateAndGet { maxOf(it, latestSubmittedFrame.get() + 1) }
+                                        bargeInPendingCommit.set(true)
+                                        speechFrame.set(null)
+                                        playback.interruptTurn(engine::duplexBargeIn)
+                                    }
                                 }
-                                launch(Dispatchers.Main) {
-                                    if (call.active.get()) call.onBargeIn()
+                                if (didTriggerBargeIn) {
+                                    bargeInFastFlushPending = true
+                                    bargeInFlushTargetSamples = computeBargeInFlushTargetSamples(
+                                        currentUnitSamples = if (collectingUnit) unit.sampleCount else preRollRing.size,
+                                        fastFlushSamples = speechDecision.bargeInFastFlushSamples,
+                                        maxUnitSamples = rate,
+                                    )
+                                    launch(Dispatchers.Main) {
+                                        if (call.active.get()) call.onBargeIn()
+                                    }
                                 }
                             }
                             speech
                         }
+                        prevFrameHasSpeech = frameHasSpeech
                         latestUserSpeaking.set(frameHasSpeech)
                         if (frameHasSpeech) {
-                            if (quietSpeechFrames >= 10 && call.cameraEnabled.get()) {
+                            if (speechDecision.triggerSpeechOnsetCamera) {
                                 speechOnset.trySend(currentMicGen)
                             }
                             quietSpeechFrames = 0
                         } else {
-                            quietSpeechFrames = minOf(10, quietSpeechFrames + 1)
+                            quietSpeechFrames = minOf(SPEECH_ONSET_QUIET_FRAMES, quietSpeechFrames + 1)
                         }
 
                         quietTail.onFrame(frameHasSpeech, frameSamples)
@@ -1454,13 +1496,23 @@ internal class OmniVoiceSession {
 
                         val copyCount = unit.appendFrame(frameBuf)
                         val quietTailReady = quietTail.isReady(unit.sampleCount)
-                        if (unit.sampleCount >= rate || quietTailReady) {
+                        val flushThreshold = if (bargeInFastFlushPending && quietTail.unitSawSpeech) {
+                            bargeInFlushTargetSamples
+                        } else {
+                            rate
+                        }
+                        if (unit.sampleCount >= flushThreshold || quietTailReady) {
                             val unitHasSpeech = !muted && quietTail.unitSawSpeech
                             unit.micGen = unitStartMicGen
                             unit.speechEpoch = speechEpoch.get()
                             unit.capturedAtMs = SystemClock.elapsedRealtime()
                             unit.mutedAtCapture = muted
                             unit.hasSpeech = unitHasSpeech
+                            unit.isBargeIn = bargeInFastFlushPending && unitHasSpeech
+                            if (bargeInFastFlushPending && unitHasSpeech) {
+                                bargeInFastFlushPending = false
+                                bargeInFlushTargetSamples = rate
+                            }
                             // Keep the trailing pre-roll before transferring ownership to the reader.
                             preRollRing.clear()
                             preRollRing.write(unit.samples, unit.sampleCount)
@@ -1658,12 +1710,12 @@ internal class OmniVoiceSession {
                                 return@synchronized
                             }
                             val now = SystemClock.elapsedRealtime()
-                            val onsetFrame = if (effectiveHasSpeech && !quickPromptActive) {
+                            val onsetFrame = if (effectiveHasSpeech && !quickPromptActive && !captured.isBargeIn) {
                                 speechFrame.getAndSet(null)?.takeIf { it.first == captured.micGen }?.second
                             } else null
                             val forcedCapture = forceVideoCapture(explicitRefresh, onsetFrame != null)
                             val admitted = when {
-                                quickPromptActive -> null
+                                quickPromptActive || captured.isBargeIn -> null
                                 onsetFrame != null || frame != null -> offerVideoFrame(onsetFrame ?: frame, now, forcedCapture)
                                 plan.attachVision && effectiveHasSpeech ->
                                     call.videoFrames.drain(now, isSpeakingOrDecoding(now) || bargeInPendingCommit.get())
@@ -2942,6 +2994,44 @@ internal class OmniVoiceSession {
             if (!allowIncomplete && !hasCompleteSpeechClause(cleanSpoken)) return null
             return OmniDuplexToolBridge.inferSpokenHardwareFallback(cleanSpoken)
         }
+
+        internal data class DuplexCaptureSpeechDecision(
+            val triggerBargeIn: Boolean,
+            val triggerSpeechOnsetCamera: Boolean,
+            val bargeInFastFlushSamples: Int,
+        )
+
+        internal const val SPEECH_ONSET_QUIET_FRAMES = 10
+        internal const val BARGE_IN_FAST_FLUSH_MS = 600
+        internal const val BARGE_IN_MIN_POST_SPEECH_MS = 200
+
+        internal fun evaluateCaptureSpeechFrame(
+            vadBargeIn: Boolean,
+            frameHasSpeech: Boolean,
+            prevFrameHasSpeech: Boolean,
+            modelSpeakingTurnActive: Boolean,
+            bargeInPendingCommit: Boolean,
+            quietSpeechFrames: Int,
+            cameraEnabled: Boolean,
+            sampleRate: Int = OmniEngine.INPUT_SAMPLE_RATE,
+        ): DuplexCaptureSpeechDecision {
+            val speechStartedDuringModelTurn = !prevFrameHasSpeech && frameHasSpeech && modelSpeakingTurnActive
+            val triggerBargeIn = !bargeInPendingCommit && (vadBargeIn || speechStartedDuringModelTurn)
+            val triggerSpeechOnsetCamera = frameHasSpeech && !triggerBargeIn &&
+                quietSpeechFrames >= SPEECH_ONSET_QUIET_FRAMES && cameraEnabled
+            return DuplexCaptureSpeechDecision(
+                triggerBargeIn = triggerBargeIn,
+                triggerSpeechOnsetCamera = triggerSpeechOnsetCamera,
+                bargeInFastFlushSamples = sampleRate * BARGE_IN_FAST_FLUSH_MS / 1_000,
+            )
+        }
+
+        internal fun computeBargeInFlushTargetSamples(
+            currentUnitSamples: Int,
+            fastFlushSamples: Int,
+            maxUnitSamples: Int,
+            minPostBargeInSamples: Int = maxUnitSamples * BARGE_IN_MIN_POST_SPEECH_MS / 1_000,
+        ): Int = minOf(maxUnitSamples, maxOf(fastFlushSamples, currentUnitSamples + minPostBargeInSamples))
 
         internal suspend fun runUtteranceBackfill(
             pendingBackfill: List<Pair<Long, CapturedUtterance>>,

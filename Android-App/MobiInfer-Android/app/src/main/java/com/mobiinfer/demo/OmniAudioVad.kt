@@ -33,9 +33,10 @@ internal class OmniAudioVad {
         offset: Int = 0,
         playing: Boolean = false,
         playbackLevel: Float = 0f,
+        aecEnabled: Boolean = false,
     ): Boolean {
         require(offset >= 0 && offset <= pcm.size - FRAME_SAMPLES)
-        return analyze(playing, playbackLevel) { pcm[offset + it] / 32768.0 }
+        return analyze(playing, playbackLevel, aecEnabled) { pcm[offset + it] / 32768.0 }
     }
 
     /** AudioRecord's normalized float path uses the same detector without a conversion buffer. */
@@ -44,16 +45,22 @@ internal class OmniAudioVad {
         offset: Int = 0,
         playing: Boolean = false,
         playbackLevel: Float = 0f,
+        aecEnabled: Boolean = false,
     ): Boolean {
         require(offset >= 0 && offset <= pcm.size - FRAME_SAMPLES)
-        return analyze(playing, playbackLevel) {
+        return analyze(playing, playbackLevel, aecEnabled) {
             val sample = pcm[offset + it]
             if (sample.isFinite()) sample.coerceIn(-1f, 1f).toDouble() else 0.0
         }
     }
 
     // Inline the sample reader so both representations share the DSP with no per-frame allocations.
-    private inline fun analyze(playing: Boolean, playbackLevel: Float, sampleAt: (Int) -> Double): Boolean {
+    private inline fun analyze(
+        playing: Boolean,
+        playbackLevel: Float,
+        aecEnabled: Boolean,
+        sampleAt: (Int) -> Double,
+    ): Boolean {
         bargeIn = false
         if (playing != playbackActive) {
             // Idle candidates and hangover cannot satisfy the stricter playback guard, or vice versa.
@@ -92,8 +99,16 @@ internal class OmniAudioVad {
         val power = firstHalfPower + secondHalfPower
         frameRms = sqrt(power / FRAME_SAMPLES)
         val level = if (playbackLevel.isFinite()) playbackLevel.coerceIn(0f, 1f) else 0f
-        val absoluteFloor = if (playing) PLAYBACK_MIN_RMS + PLAYBACK_LEVEL_GAIN * level else MIN_SPEECH_RMS
-        val snrRatio = if (playing) PLAYBACK_SNR_RATIO else IDLE_SNR_RATIO
+        val absoluteFloor = when {
+            playing && aecEnabled -> PLAYBACK_AEC_MIN_RMS + PLAYBACK_AEC_LEVEL_GAIN * level
+            playing -> PLAYBACK_MIN_RMS + PLAYBACK_LEVEL_GAIN * level
+            else -> MIN_SPEECH_RMS
+        }
+        val snrRatio = when {
+            playing && aecEnabled -> PLAYBACK_AEC_SNR_RATIO
+            playing -> PLAYBACK_SNR_RATIO
+            else -> IDLE_SNR_RATIO
+        }
         val zcr = crossings.toDouble() / (FRAME_SAMPLES - 1)
         val distributedEnergy = peak <= frameRms * MAX_CREST_FACTOR &&
             minOf(firstHalfPower, secondHalfPower) >= power * MIN_HALF_POWER_SHARE
@@ -102,10 +117,15 @@ internal class OmniAudioVad {
             differencePower >= power * MIN_DIFFERENCE_POWER_RATIO &&
             differencePower <= power * MAX_DIFFERENCE_POWER_RATIO
 
-        val requiredFrames = if (playing) PLAYBACK_ONSET_FRAMES else IDLE_ONSET_FRAMES
+        val requiredFrames = when {
+            playing && aecEnabled -> PLAYBACK_AEC_ONSET_FRAMES
+            playing -> PLAYBACK_ONSET_FRAMES
+            else -> IDLE_ONSET_FRAMES
+        }
         if (candidate) {
             if (candidateFrames < requiredFrames) candidateFrames++
-            if (candidateFrames == requiredFrames) {
+            if (candidateFrames >= requiredFrames) {
+                candidateFrames = requiredFrames
                 bargeIn = playing && hangoverFrames == 0
                 hangoverFrames = HANGOVER_FRAMES
                 return true
@@ -139,6 +159,9 @@ internal class OmniAudioVad {
         private const val PLAYBACK_SNR_RATIO = 2.82
         private const val PLAYBACK_MIN_RMS = 0.012
         private const val PLAYBACK_LEVEL_GAIN = 0.028
+        private const val PLAYBACK_AEC_SNR_RATIO = 2.3
+        private const val PLAYBACK_AEC_MIN_RMS = 0.0055
+        private const val PLAYBACK_AEC_LEVEL_GAIN = 0.010
         private const val MIN_ZCR = 0.009
         private const val MAX_ZCR = 0.32
         // Normalized first-difference energy rejects mains hum and high-frequency hiss.
@@ -148,6 +171,7 @@ internal class OmniAudioVad {
         private const val MIN_HALF_POWER_SHARE = 0.08
         private const val IDLE_ONSET_FRAMES = 2
         private const val PLAYBACK_ONSET_FRAMES = 3
+        private const val PLAYBACK_AEC_ONSET_FRAMES = 2
         private const val HANGOVER_FRAMES = 4
 
         fun hasAudibleSpeech(pcm: ShortArray): Boolean {
