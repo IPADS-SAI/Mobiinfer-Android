@@ -214,6 +214,12 @@ struct WsAudioCallbackState {
         emitted_audio = false;
     }
 
+    template <typename AdvanceGeneration>
+    void transition_response(Transport & transport, std::string id,
+                             std::chrono::steady_clock::time_point start, AdvanceGeneration advance) {
+        transport.with_write_lock([&] { begin_response(std::move(id), advance(), start); });
+    }
+
     void detach() {
         std::lock_guard<std::mutex> lk(mtx);
         detached = true;

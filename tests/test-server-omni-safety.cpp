@@ -18,6 +18,8 @@
 #include "protocol.h"
 #include "server-listener.h"
 #include "session.h"
+#include "common.h"
+#include "test/duplex-model-fixture.h"
 
 #include <algorithm>
 #include <atomic>
@@ -496,6 +498,119 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
 // ----------------------------------------------------------------------------
 // Case 2: decode_thread (octx_mutex) vs /sessions/:id/close serialization race
 // ----------------------------------------------------------------------------
+void test_force_listen_then_next_append_decodes() {
+    ggml_backend_load_all();
+    auto model = make_duplex_hybrid_model();
+    CHECK(model != nullptr);
+    if (!model) return;
+    auto llama_params = llama_context_default_params();
+    llama_params.n_ctx = 4096;
+    llama_params.n_batch = llama_params.n_ubatch = 32;
+    llama_params.n_threads = llama_params.n_threads_batch = 1;
+    llama_context_ptr llm(llama_init_from_model(model.get(), llama_params));
+    CHECK(llm != nullptr);
+    if (!llm) return;
+    common_params params;
+    params.n_ctx = 4096;
+    params.n_batch = 32;
+    params.cpuparams.n_threads = 1;
+    auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+    ctx->owns_model = false;
+    ctx->ctx_llama = llm.get();
+    ctx->model = model.get();
+    ctx->params = &params;
+    ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->async = true;
+    ctx->media_type = 1;
+    ctx->audio_voice_clone_prompt = "<|im_start|>abc abc abc";
+    ctx->audio_assistant_prompt = "<|im_end|>cab cab";
+    ctx->force_listen_count = 1;
+    const bool started = omni_duplex_session_begin(ctx.get(), "", "");
+    CHECK(started);
+    if (!started) return;
+
+    // Each force_listen append skips stream_decode, as in the WS handler.
+    // Exceed the 32-frame admission limit across generations.
+    uint64_t discarded_generation = 0;
+    for (int index = 1; index <= 40; ++index) {
+        discarded_generation = omni_advance_audio_generation(ctx.get());
+        CHECK(stream_prefill(ctx.get(), "", "", index));
+    }
+    omni_advance_audio_generation(ctx.get());
+    CHECK(stream_prefill(ctx.get(), "", "", 41));
+    const OmniDuplexFrameTag discarded{40, discarded_generation};
+    CHECK(!stream_decode(ctx.get(), "", -1, false, &discarded));
+    const int prefix = ctx->n_past;
+    CHECK(stream_decode(ctx.get(), "", -1, false));
+    CHECK(ctx->n_past > prefix);
+    CHECK(ctx->text_queue.size() == 1 && ctx->text_queue.front() == "__IS_LISTEN__");
+}
+
+void test_ws_response_transition_waits_for_committed_pcm() {
+    using namespace std::chrono_literals;
+    httplib::Server server;
+    server.WebSocket("/audio", [&](const httplib::Request &, httplib::ws::WebSocket & ws) {
+        omni_context ctx;
+        WsAudioCallbackState<httplib::ws::WebSocket> audio;
+        audio.ws_lease = std::make_shared<WsTransportLease<httplib::ws::WebSocket>>(&ws);
+        const auto current = [&](uint64_t generation) { return generation == ctx.audio_generation.load(); };
+        const auto advance = [&] { return omni_advance_audio_generation(&ctx); };
+        audio.transition_response(ws, "first", std::chrono::steady_clock::now(), advance);
+        const auto generation = ctx.audio_generation.load();
+        std::promise<void> accepted, resume, attempting;
+        auto ready = accepted.get_future();
+        auto resume_write = resume.get_future();
+        auto attempted = attempting.get_future();
+        auto emit = std::async(std::launch::async, [&] {
+            const float pcm = 0.25f;
+            audio.on_audio_chunk(&pcm, 1, generation, current,
+                [&](auto & transport, const auto &, const auto & id, auto, const auto & accept) {
+                    CHECK(transport.send_if(id, [&] {
+                        const bool allowed = accept();
+                        accepted.set_value();
+                        resume_write.wait();
+                        return allowed;
+                    }));
+                });
+        });
+        const bool inside_write = ready.wait_for(2s) == std::future_status::ready;
+        CHECK(inside_write);
+        auto transition = std::async(std::launch::async, [&] {
+            attempting.set_value();
+            audio.transition_response(ws, "second", std::chrono::steady_clock::now(), advance);
+        });
+        CHECK(attempted.wait_for(2s) == std::future_status::ready);
+        CHECK(transition.wait_for(30ms) == std::future_status::timeout);
+        CHECK(current(generation));
+        resume.set_value();
+        emit.get();
+        transition.get();
+        CHECK(!current(generation));
+        CHECK(ws.send("second"));
+        std::string goodbye;
+        ws.read(goodbye);
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    CHECK(port > 0);
+    if (port <= 0) return;
+    std::thread listener([&] { server.listen_after_bind(); });
+    server.wait_until_ready();
+    {
+        httplib::ws::WebSocketClient client("ws://127.0.0.1:" + std::to_string(port) + "/audio");
+        client.set_connection_timeout(5);
+        client.set_read_timeout(5);
+        const bool connected = client.connect();
+        CHECK(connected);
+        if (connected) {
+            std::string event;
+            CHECK(client.read(event) == httplib::ws::ReadResult::Text && event == "first");
+            CHECK(client.read(event) == httplib::ws::ReadResult::Text && event == "second");
+            client.send("done");
+        }
+    }
+    server.stop();
+    listener.join();
+}
+
 void test_completed_queue_delivers_last_fragment() {
     std::mutex mtx;
     std::condition_variable cv;
@@ -1469,6 +1584,8 @@ int main() {
     test_stream_metrics();
     test_simplex_prefill_barrier();
     test_ws_audio_cb_and_reuse_uaf_stress();
+    test_ws_response_transition_waits_for_committed_pcm();
+    test_force_listen_then_next_append_decodes();
     test_completed_queue_delivers_last_fragment();
     test_decode_vs_close_serialization_race();
     test_session_manager_concurrent_uuids();

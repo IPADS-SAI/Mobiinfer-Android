@@ -803,7 +803,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                         + std::max<int64_t>(0, p.n_ctx - 8192) / 8;
                     const int64_t draft_mib = draft_bytes > 0
                         ? std::max<int64_t>(kDsparkHeadroomMb, draft_bytes / mib + 128) : 0;
-                    const auto profile = omni_paged_moe_profile(avail_mb, reserve_mib, draft_mib, expert_slot_mib);
+                    const auto profile = omni_paged_moe_profile(
+                        avail_mb, reserve_mib, draft_mib, expert_slot_mib, phys_ram, is_video);
                     if (profile.window == 0) {
                         LOG_E("nativeInit: insufficient live memory for paged LES (available=%lld MiB, reserved=%lld MiB, slot=%lld MiB)",
                               static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),

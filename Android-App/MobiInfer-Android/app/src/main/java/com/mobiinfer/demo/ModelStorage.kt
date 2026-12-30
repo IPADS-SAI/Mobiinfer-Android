@@ -417,6 +417,9 @@ object ModelStorage {
     private const val OMNI_SHARED_PATH = "shared/minicpm-o-5_5"
     private const val OMNI_SHARED_TOKEN2WAV_ROOT = "$OMNI_SHARED_PATH/token2wav-bundle"
     private const val OMNI_DELETE_PREFIX = ".token2wav-delete-"
+    private val legacyOmniDeleteStage = Regex(
+        """\.token2wav-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}""",
+    )
     private const val OMNI_VIEW_PREFIX = "omni-sidecars-"
     private val reapedOmniCaches = mutableSetOf<File>()
     internal val omniStorageLock = Any()
@@ -656,19 +659,24 @@ object ModelStorage {
         }
     }
 
-    // A donor-specific staging name identifies the original paths after process death.
-    // Before publication, roll back staged renames. After publication, reap the old bundle.
+    // Before publication, recover staged renames. After publication, reap the old bundle.
     private fun recoverOmniDonorDeletes(
         modelsRoot: File, tokenPath: String, digests: Map<String, String>, checkCancelled: () -> Unit = {},
     ): Boolean {
         val shared = resolveLocalScannedFile(modelsRoot, OMNI_SHARED_PATH) ?: return false
-        if (shared.listFiles().orEmpty().none { it.name.startsWith(OMNI_DELETE_PREFIX) }) return true
         return synchronized(omniStorageLock) {
-            val bundle = File(shared, File(OMNI_SHARED_TOKEN2WAV_ROOT).name)
+            val entries = shared.listFiles().orEmpty()
+            val legacyStages = entries.map { it.name.removeSuffix(".backup") }
+                .filter(legacyOmniDeleteStage::matches).distinct()
+            if (legacyStages.isEmpty() && entries.none { it.name.startsWith(OMNI_DELETE_PREFIX) }) {
+                return@synchronized true
+            }
+            val bundle = resolveLocalScannedFile(shared, File(OMNI_SHARED_TOKEN2WAV_ROOT).name)
+                ?: return@synchronized false
             val donors = ModelInfo.ALL_KNOWN_MODELS.filter(::supportsSharedOmniSidecars)
                 .map { it.effectiveDirName }.distinct()
-            for (name in donors) {
-                val stageName = "$OMNI_DELETE_PREFIX$name"
+            val donorStages = donors.associateBy { "$OMNI_DELETE_PREFIX$it" }
+            for (stageName in donorStages.keys + legacyStages) {
                 val staging = resolveLocalScannedFile(shared, stageName) ?: return@synchronized false
                 val backup = resolveLocalScannedFile(shared, "$stageName.backup") ?: return@synchronized false
                 if (entryExists(backup)) {
@@ -679,15 +687,49 @@ object ModelStorage {
                     }
                 }
                 if (!entryExists(staging)) continue
-                val donor = resolveLocalScannedFile(modelsRoot, name) ?: return@synchronized false
-                for ((path, digest) in digests) {
-                    if (!path.startsWith("$tokenPath/")) continue
+                val stagedPaths = mutableMapOf<String, File>()
+                for (path in digests.keys.filter { it.startsWith("$tokenPath/") }) {
                     checkCancelled()
                     val staged = resolveLocalScannedFile(staging, path) ?: return@synchronized false
-                    if (!entryExists(staged)) continue
+                    if (entryExists(staged)) {
+                        if (verifiedOmniFile(staging, path, digests.getValue(path), checkCancelled) == null) {
+                            return@synchronized false
+                        }
+                        stagedPaths[path] = staged
+                    }
+                }
+                val donorName = donorStages[stageName]
+                val donor = if (donorName != null) {
+                    resolveLocalScannedFile(modelsRoot, donorName) ?: return@synchronized false
+                } else if (verifiedToken2WavDir(staging, tokenPath, digests, checkCancelled) != null) {
+                    bundle
+                } else {
+                    // RC2 did not record the donor. A partial staging tree can
+                    // complete a tier whose remaining Token2Wav files still verify.
+                    donors.firstNotNullOfOrNull { name ->
+                        val root = resolveLocalScannedFile(modelsRoot, name) ?: return@firstNotNullOfOrNull null
+                        val tokenDir = resolveLocalScannedFile(root, tokenPath) ?: return@firstNotNullOfOrNull null
+                        if (stagedPaths.keys.none { !entryExists(File(root, it)) }) return@firstNotNullOfOrNull null
+                        root.takeIf {
+                            hasValidToken2WavDir(tokenDir) { dir, file ->
+                                val path = File(dir, file).relativeTo(root).invariantSeparatorsPath
+                                val digest = digests[path]
+                                val candidate = if (entryExists(File(root, path))) {
+                                    digest?.let { verifiedOmniFile(root, path, it, checkCancelled) }
+                                } else {
+                                    stagedPaths[path]
+                                }
+                                candidate != null && (file != "prompt_cache-nt2.gguf" ||
+                                    (OmniEngine.requestsNt2PromptCache() && GgufMetadataReader.hasNt2PromptCache(candidate)))
+                            }
+                        }
+                    } ?: bundle
+                }
+                for ((path, staged) in stagedPaths) {
+                    checkCancelled()
                     val original = resolveLocalScannedFile(donor, path) ?: return@synchronized false
                     if (entryExists(original)) {
-                        if (!isCompleteModelFile(original) || cachedSha256(original) { checkCancelled() } != digest) {
+                        if (verifiedOmniFile(donor, path, digests.getValue(path), checkCancelled) == null) {
                             return@synchronized false
                         }
                     } else {

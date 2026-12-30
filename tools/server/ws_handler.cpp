@@ -1348,7 +1348,9 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         const auto t_request_start = std::chrono::steady_clock::now();
         response_seq++;
         std::string response_id = session_id + "_resp_" + std::to_string(response_seq);
-        audio_state->begin_response(response_id, omni_advance_audio_generation(octx.get()), t_request_start);
+        audio_state->transition_response(ws, response_id, t_request_start, [&] {
+            return omni_advance_audio_generation(octx.get());
+        });
 
         // Branch: full_duplex vs turn_based. The input shape MUST match the
         // session mode (schema §7.4 / network §7): turn_based MUST carry
@@ -1726,11 +1728,13 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             // force_listen: caller forces this step to LISTEN — skip decoding
             // and immediately report a listen delta, then wait for next input.
             if (parsed_input.force_listen) {
-                send_event(make_listen_delta(
+                if (!send_event(make_listen_delta(
                     session_id, response_id,
                     make_runtime_metrics(octx.get(), prefill_ms, 0.0,
                                          elapsed_ms(t_request_start), 0,
-                                         turn_vision_slices)));
+                                         turn_vision_slices)))) {
+                    goto cleanup;
+                }
                 continue;
             }
 
@@ -1750,14 +1754,15 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             }
 
             const auto t_generate_start = std::chrono::steady_clock::now();
-            std::thread decode_thread([octx, &octx_mutex, &session_mgr, session_id, debug_dir]() {
+            bool decode_ok = false;
+            std::thread decode_thread([octx, &octx_mutex, &session_mgr, session_id, debug_dir, &decode_ok]() {
                 OmniTextDoneGuard done_guard(octx->text_mtx, octx->text_cv, octx->text_done_flag);
                 std::lock_guard<std::mutex> lock(octx_mutex);
                 if (octx->break_event.load() || !session_mgr.is_active(session_id)) {
                     return;
                 }
                 try {
-                    stream_decode(octx.get(), debug_dir, -1);
+                    decode_ok = stream_decode(octx.get(), debug_dir, -1);
                 } catch (const std::exception & e) {
                     LOG_ERR("WS /backend full_duplex stream_decode threw: %s\n", e.what());
                 } catch (...) {
@@ -1831,6 +1836,16 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             }
             if (!session_mgr.is_active(session_id) || octx->break_event.load()) {
                 goto cleanup;
+            }
+            if (!decode_ok) {
+                LOG_WRN("WS /backend discarded full_duplex decode for response %s\n", response_id.c_str());
+                if (!send_event(make_response_done(
+                        session_id, response_id, full_text, "", "decode_failed",
+                        make_runtime_metrics(octx.get(), prefill_ms, elapsed_ms(t_generate_start),
+                                             elapsed_ms(t_request_start), 0, turn_vision_slices)))) {
+                    goto cleanup;
+                }
+                continue;
             }
             double generate_ms = elapsed_ms(t_generate_start);
             {

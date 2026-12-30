@@ -1,6 +1,7 @@
 #include "ggml-cpu.h"
 #include "audition.h"
 #include "duplex-cpu-budget.h"
+#include "duplex-model-fixture.h"
 #include "ggml-cpu.h"
 #include "omni.h"
 #include "sidecar-paths.h"
@@ -1888,6 +1889,38 @@ static int test_rollover_flush_and_expired_marker(bool stall_after_claim) {
     return 0;
 }
 
+static int test_rollover_acknowledged_before_deadline() {
+    using namespace std::chrono_literals;
+    TTSThreadInfo tts{1};
+    omni_context ctx;
+    ctx.tts_thread_info = &tts;
+    ctx.tts_thread_running = true;
+    auto result = std::async(std::launch::async, [&] {
+        return omni_wait_for_speech_marker(&ctx, true, 1500);
+    });
+    std::unique_ptr<LLMOut> marker;
+    {
+        std::unique_lock<std::mutex> lock(tts.mtx);
+        CHECK(tts.cv.wait_for(lock, 1s, [&] { return !tts.queue.empty(); }));
+        marker.reset(tts.queue.front());
+        tts.queue.pop();
+    }
+    {
+        // Publish both acknowledgements on time. Keep the waiter from
+        // reacquiring its mutex until after wait_until's deadline.
+        std::lock_guard<std::mutex> lock(ctx.speek_mtx);
+        auto & ack = *marker->speech_ack;
+        CHECK(std::chrono::steady_clock::now() < ack.deadline);
+        ack.claim = OmniSpeechAck::Claim::claimed;
+        ack.result = true;
+        ack.tts_reset_done = true;
+        ctx.speek_cv.notify_all();
+        std::this_thread::sleep_until(ack.deadline + 10ms);
+    }
+    CHECK(result.get());
+    return 0;
+}
+
 static int test_duplex_frame_admission() {
     using namespace std::chrono_literals;
     DuplexSession session;
@@ -2004,61 +2037,6 @@ static int test_duplex_htp_kv_config() {
     const auto tts = omni_tts_context_params(base);
     CHECK(tts.type_k == GGML_TYPE_F16 && tts.type_v == GGML_TYPE_F16 && !tts.kv_paged_explicit);
     return 0;
-}
-
-static llama_model_ptr make_duplex_hybrid_model() {
-    gguf_context_ptr gguf(gguf_init_empty());
-    gguf_set_val_str(gguf.get(), "general.architecture", "qwen35moe");
-    const std::pair<const char *, uint32_t> dimensions[] = {
-        {"context_length", 4096}, {"embedding_length", 32},
-        {"block_count", 4}, {"full_attention_interval", 4}, {"feed_forward_length", 64},
-        {"attention.head_count", 2}, {"attention.head_count_kv", 1},
-        {"attention.key_length", 16}, {"attention.value_length", 16},
-        {"rope.dimension_count", 16}, {"expert_feed_forward_length", 32},
-        {"expert_shared_feed_forward_length", 32}, {"expert_count", 2}, {"expert_used_count", 1},
-        {"ssm.conv_kernel", 4}, {"ssm.state_size", 16}, {"ssm.time_step_rank", 2},
-        {"ssm.inner_size", 32}, {"ssm.group_count", 1},
-    };
-    for (const auto & entry : dimensions) {
-        const std::string key = std::string("qwen35moe.") + entry.first;
-        gguf_set_val_u32(gguf.get(), key.c_str(), entry.second);
-    }
-    gguf_set_val_f32(gguf.get(), "qwen35moe.attention.layer_norm_rms_epsilon", 1e-5f);
-    const uint32_t sections[] = {4, 2, 2, 0};
-    gguf_set_arr_data(gguf.get(), "qwen35moe.rope.dimension_sections", GGUF_TYPE_UINT32, sections, 4);
-    gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "llama");
-    std::vector<const char *> tokens = {"<unk>", "<s>", "</s>", "▁", "a", "b", "c", "<|im_start|>", "<|im_end|>"};
-    std::vector<int32_t> types = {2, 3, 3, 1, 1, 1, 1, 3, 3};
-    std::array<std::array<char, 7>, 256> bytes{};
-    for (unsigned i = 0; i < bytes.size(); ++i) {
-        std::snprintf(bytes[i].data(), bytes[i].size(), "<0x%02X>", i);
-        tokens.push_back(bytes[i].data());
-        types.push_back(6);
-    }
-    const std::vector<float> scores(tokens.size(), 0.0f);
-    gguf_set_val_u32(gguf.get(), "qwen35moe.vocab_size", tokens.size());
-    gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
-    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
-    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.bos_token_id", 1);
-    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.eos_token_id", 2);
-    gguf_set_val_u32(gguf.get(), "tokenizer.ggml.unknown_token_id", 0);
-
-    ggml_backend_dev_t devices[] = {nullptr};
-    auto params = llama_model_default_params();
-    params.devices = devices;
-    params.n_gpu_layers = 0;
-    uint32_t rng = 12345;
-    return llama_model_ptr(llama_model_init_from_user(gguf.get(),
-        [](ggml_tensor * tensor, void * data) {
-            auto & rng = *static_cast<uint32_t *>(data);
-            std::vector<float> weights(ggml_nelements(tensor));
-            for (auto & weight : weights) {
-                rng = 1664525u * rng + 1013904223u;
-                weight = (int(rng >> 24) - 128) * 0.001f;
-            }
-            ggml_backend_tensor_set(tensor, weights.data(), 0, ggml_nbytes(tensor));
-        }, &rng, params));
 }
 
 static bool write_duplex_audio_fixture(const std::string & path) {
@@ -3092,11 +3070,17 @@ static int test_paged_moe() {
     }
     CHECK(omni_paged_moe_profile(10000, reserve_mib, draft_mib, 88).window < ample.window);
 
-    const auto hq4_cold_video = omni_paged_moe_profile(10226, 6700, 347, 74);
+    constexpr int64_t mib = 1024LL * 1024;
+    constexpr int64_t phone_16gb = 15088 * mib;
+    constexpr int64_t phone_12gb = 12 * 1024 * mib;
+    const auto low_ram_video = omni_paged_moe_profile(10226, 6700, 347, 74, phone_12gb, true);
+    CHECK(low_ram_video.window == 16 && low_ram_video.draft_max == 0 && low_ram_video.backings == 3);
+    CHECK(omni_paged_moe_profile(6700 + 24 * 74 - 1, 6700, 347, 74, phone_12gb, true).window == 0);
+    const auto hq4_cold_video = omni_paged_moe_profile(10226, 6700, 347, 74, phone_16gb, true);
     CHECK(hq4_cold_video.window == 32 && hq4_cold_video.chunk_slots == 8 &&
           hq4_cold_video.backings == 5 && hq4_cold_video.draft_max == 2);
     CHECK(hq4_cold_video.chunk_slots * hq4_cold_video.backings * 74 < hq4_cold_video.budget_mib);
-    const auto hq4_voice = omni_paged_moe_profile(10226, 4500, 347, 74);
+    const auto hq4_voice = omni_paged_moe_profile(10226, 4500, 347, 74, phone_16gb, false);
     CHECK(hq4_voice.window == 56 && hq4_voice.draft_max == 4);
     const auto hq4_24gb_video = omni_paged_moe_profile(17000, 6700, 347, 74);
     CHECK(hq4_24gb_video.window == 120 && hq4_24gb_video.draft_max == 4);
@@ -3333,6 +3317,7 @@ int main(int argc, char ** argv) {
     if (test_speech_workers_reuse_and_ordered_markers() != 0) return 1;
     if (test_rollover_flush_and_expired_marker(false) != 0) return 1;
     if (test_rollover_flush_and_expired_marker(true) != 0) return 1;
+    if (test_rollover_acknowledged_before_deadline() != 0) return 1;
     if (test_duplex_frame_admission() != 0) return 1;
     if (test_tool_call_speech_across_ticks() != 0) return 1;
     if (test_tool_call_speech_quoted_close() != 0) return 1;

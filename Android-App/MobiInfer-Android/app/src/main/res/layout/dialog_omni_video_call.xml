@@ -40,7 +40,7 @@
                     android:layout_height="136dp"
                     android:layout_gravity="center"
                     android:alpha="0.32"
-                    android:background="@drawable/bg_video_call_ctrl_btn" />
+                    android:background="@drawable/bg_video_call_voice_ring" />
 
                 <View
                     android:id="@+id/video_call_voice_inner_ring"
@@ -48,7 +48,7 @@
                     android:layout_height="96dp"
                     android:layout_gravity="center"
                     android:alpha="0.65"
-                    android:background="@drawable/bg_video_call_ctrl_btn" />
+                    android:background="@drawable/bg_video_call_voice_ring" />
 
                 <ImageView
                     android:layout_width="44dp"

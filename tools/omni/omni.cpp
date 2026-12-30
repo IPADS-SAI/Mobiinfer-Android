@@ -1020,16 +1020,6 @@ static void omni_reset_tts_state(omni_context * ctx_omni) {
 using LLMSpeechQueue = OmniStageQueue<LLMOut>;
 using T2WSpeechQueue = OmniStageQueue<T2WOut>;
 
-struct OmniSpeechAck {
-    enum class Claim { pending, claimed, cancelled };
-    std::chrono::steady_clock::time_point deadline;
-
-    // Protected by speek_mtx. Claiming the marker does not extend its deadline.
-    Claim claim = Claim::pending;
-    std::optional<bool> result;
-    bool tts_reset_done = false;
-};
-
 static bool omni_audio_current(omni_context * ctx, uint64_t generation) {
     return generation == ctx->audio_generation.load() && !ctx->session_stop_event.load();
 }
@@ -1125,7 +1115,9 @@ bool omni_wait_for_speech_marker(omni_context * ctx, bool reset_speech, int max_
                    !omni_audio_current(ctx, generation) || !ctx->tts_thread_running;
         };
         const bool completed = ctx->speek_cv.wait_until(lock, deadline, finished);
-        const bool ok = completed && clock::now() < deadline && ack->result.value_or(false) &&
+        // Both workers enforce the deadline when publishing success. The
+        // waiter can reacquire the mutex after that deadline.
+        const bool ok = completed && ack->result.value_or(false) &&
                         omni_audio_current(ctx, generation) && (!reset_speech || ack->tts_reset_done);
         if (!ok) {
             ack->claim = OmniSpeechAck::Claim::cancelled;
@@ -12014,12 +12006,10 @@ static void duplex_stop_threads(omni_context * ctx_omni) {
     if (dup->audio_thread.joinable())  dup->audio_thread.join();
     if (dup->llm_thread.joinable())    dup->llm_thread.join();
 
-    // If the LLM worker stopped before taking its next packet, retire the
-    // completed frames still in its inbox. Each encoder has drained its lane.
-    dup->in_flight_prefill -= (int) dup->prefill_queue.size();
-
     {
         std::lock_guard<std::mutex> lock(ctx_omni->duplex_lifecycle_mtx);
+        // Each encoder has drained its lane. Retire any packets still queued.
+        dup->in_flight_prefill -= (int) dup->prefill_queue.size();
         delete dup;
         ctx_omni->duplex = nullptr;
     }
@@ -13612,6 +13602,22 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 // duplex_decode 进来时 llm_thread 直接 decode 不消费 packet。
 //
 // Each later decode waits for at most one assembled frame before running.
+// Caller holds llm_mtx. Encoders retire obsolete frames still in their lanes.
+static void duplex_discard_stale_prefill(omni_context * ctx, DuplexPipeline & dup) {
+    int discarded = 0;
+    while (!dup.prefill_queue.empty() && !omni_audio_current(ctx, dup.prefill_queue.front()->generation)) {
+        dup.prefill_queue.pop();
+        ++discarded;
+    }
+    if (discarded > 0) {
+        dup.in_flight_prefill.fetch_sub(discarded);
+        dup.in_flight_cv.notify_all();
+    }
+    while (!dup.legacy_frames.empty() && !omni_audio_current(ctx, dup.legacy_frames.front().generation)) {
+        dup.legacy_frames.pop_front();
+    }
+}
+
 static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * params) {
     llama_configure_worker_thread("omni-duplex-llm", llama_worker_class::inference);
     print_with_timestamp("Duplex: llm_thread started (strict 1:1 prefill/decode)\n");
@@ -13673,23 +13679,10 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
 #ifdef __ANDROID__
                 ctx_omni->duplex_perf.interrupt();
 #endif
-                int n_dropped = 0;
-                while (!dup->prefill_queue.empty() &&
-                       !omni_audio_current(ctx_omni, dup->prefill_queue.front()->generation)) {
-                    dup->prefill_queue.pop();
-                    n_dropped++;
-                }
-                if (n_dropped > 0) {
-                    dup->in_flight_prefill.fetch_sub(n_dropped);
-                    dup->in_flight_cv.notify_all();
-                }
-                while (!dup->legacy_frames.empty() &&
-                       !omni_audio_current(ctx_omni, dup->legacy_frames.front().generation)) {
-                    dup->legacy_frames.pop_front();
-                }
+                duplex_discard_stale_prefill(ctx_omni, *dup);
                 if (dup->pending_decode && !omni_audio_current(ctx_omni, dup->pending_decode->generation)) {
-                    dup->pending_decode->done.store(true);
                     dup->pending_decode->ok.store(false);
+                    dup->pending_decode->done.store(true);
                     dup->pending_decode = nullptr;
                     dup->decode_done_cv.notify_all();
                 }
@@ -13740,6 +13733,7 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                         || dup->in_flight_prefill == 0
                         || !dup->running.load()
                         || ctx_omni->break_event.load()
+                        || !omni_audio_current(ctx_omni, decode_req->generation)
                         || ctx_omni->session_stop_event.load(std::memory_order_acquire);
                 });
                 if (!dup->running.load() || ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
@@ -13948,9 +13942,10 @@ static bool duplex_decode(omni_context * ctx_omni,
         });
         if (!dup->running.load() ||
             dup->llm_exited.load(std::memory_order_acquire) ||
-            ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
+            !omni_audio_current(ctx_omni, req.generation)) {
             return false;
         }
+        duplex_discard_stale_prefill(ctx_omni, *dup);
         if (req.frame_id < 0 && !dup->legacy_frames.empty()) {
             const auto & admitted = dup->legacy_frames.front();
             if (admitted.generation != req.generation) {
@@ -15518,6 +15513,13 @@ uint64_t omni_advance_audio_generation(omni_context * ctx) {
         generation = ctx->audio_generation.fetch_add(1) + 1;
     }
     ctx->speek_cv.notify_all();
+    std::lock_guard<std::mutex> lifecycle_lock(ctx->duplex_lifecycle_mtx);
+    if (auto * dup = ctx->duplex) {
+        std::lock_guard<std::mutex> lock(dup->llm_mtx);
+        duplex_discard_stale_prefill(ctx, *dup);
+        dup->llm_cv.notify_all();
+        dup->in_flight_cv.notify_all();
+    }
     return generation;
 }
 

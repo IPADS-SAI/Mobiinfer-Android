@@ -16,13 +16,18 @@ struct OmniPagedMoeProfile {
 // Budget the whole paged window across layers, including the eight lookahead
 // slots. The pager enforces this budget with the allocated chunk sizes.
 inline OmniPagedMoeProfile omni_paged_moe_profile(
-        int64_t available_mib, int64_t reserve_mib, int64_t draft_mib, int64_t expert_slot_mib) {
+        int64_t available_mib, int64_t reserve_mib, int64_t draft_mib, int64_t expert_slot_mib,
+        int64_t physical_ram_bytes = 0, bool is_video = false) {
     if (available_mib <= reserve_mib) {
         return {};
     }
     const int64_t budget = available_mib - reserve_mib;
     if (expert_slot_mib <= 0 || budget < 24 * expert_slot_mib) {
         return {};
+    }
+    if (is_video && physical_ram_bytes > 0 && physical_ram_bytes < 14LL * 1024 * 1024 * 1024) {
+        return {16, 8, 3, 112, 0,
+                static_cast<int>(std::min<int64_t>(budget, INT32_MAX))};
     }
 
     const bool allow_draft = draft_mib > 0 && budget - draft_mib >= 40 * expert_slot_mib;
@@ -99,15 +104,27 @@ inline int omni_duplex_draft_count(int configured, int reply_rows, int batch_row
 #include "omni.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cinttypes>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <sstream>
 #include <vector>
 #include <set>
+
+struct OmniSpeechAck {
+    enum class Claim { pending, claimed, cancelled };
+    std::chrono::steady_clock::time_point deadline;
+
+    // Protected by speek_mtx. Claiming the marker does not extend its deadline.
+    Claim claim = Claim::pending;
+    std::optional<bool> result;
+    bool tts_reset_done = false;
+};
 #include <string>
 #include <memory>
 

@@ -548,6 +548,15 @@ class MiniCpmO55CatalogTest {
 
     @Test
     fun token2wavScanRecoversDonorRenamesAfterProcessDeath() {
+        checkToken2wavScanRecoversRenames(false)
+    }
+
+    @Test
+    fun token2wavScanRecoversLegacyUuidStagingAfterProcessDeath() {
+        checkToken2wavScanRecoversRenames(true)
+    }
+
+    private fun checkToken2wavScanRecoversRenames(legacy: Boolean) {
         val models = tempFolder.newFolder("models")
         val donorModel = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
         val siblingModel = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
@@ -559,7 +568,9 @@ class MiniCpmO55CatalogTest {
         paths.forEach { writeSidecar(donor, it, verified = false) }
         val digests = paths.associateWith { ModelStorage.computeDigest(File(donor, it), "SHA-256") }
         val shared = File(models, "shared/minicpm-o-5_5")
-        val staging = File(shared, ".token2wav-delete-${donor.name}")
+        val stageName = if (legacy) ".token2wav-12345678-1234-4321-9876-123456789abc"
+            else ".token2wav-delete-${donor.name}"
+        val staging = File(shared, stageName)
         val backup = File(shared, "${staging.name}.backup").apply {
             mkdirs()
             File(this, "existing").writeText("backup")
