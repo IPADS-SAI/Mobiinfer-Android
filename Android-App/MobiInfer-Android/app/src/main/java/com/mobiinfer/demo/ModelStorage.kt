@@ -29,9 +29,6 @@ object ModelStorage {
     private const val DIGEST_BUFFER_BYTES = 256 * 1024
     private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
 
-    private const val OMNI_VISION_Q8_0_PAD4320_REL = "vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf"
-    private const val OMNI_VISION_PAD4320_REL = "vision/MiniCPM-o-5-vision-F16-pad4320.gguf"
-    private const val OMNI_VISION_F16_REL = "vision/MiniCPM-o-5-vision-F16.gguf"
     private const val OMNI_AUDIO_Q8_0_REL = "audio/MiniCPM-o-5-audio-Q8_0.gguf"
     private const val OMNI_AUDIO_F16_REL = "audio/MiniCPM-o-5-audio-F16.gguf"
     private const val OMNI_TTS_Q8_0_REL = "tts/MiniCPM-o-5-tts-Q8_0.gguf"
@@ -239,14 +236,7 @@ object ModelStorage {
         if (model.isImage || model.isTts) return null
         val catalogName = model.mmprojFileName
         if (catalogName != null) {
-            val candidates = if (catalogName == OMNI_VISION_F16_REL ||
-                catalogName == OMNI_VISION_PAD4320_REL ||
-                catalogName == OMNI_VISION_Q8_0_PAD4320_REL
-            ) {
-                listOf(OMNI_VISION_Q8_0_PAD4320_REL, OMNI_VISION_PAD4320_REL, OMNI_VISION_F16_REL)
-            } else {
-                listOf(catalogName)
-            }
+            val candidates = model.duplexVisionFiles?.preferred?.takeIf { catalogName in it } ?: listOf(catalogName)
             resolveOmniSidecar(modelRootDir, model, candidates)?.let { return it.absolutePath }
         }
         // Only an explicitly associated projector belongs to a local package.
@@ -259,15 +249,14 @@ object ModelStorage {
         model: ModelInfo,
         precision: String? = System.getenv("OMNI_VISION_PRECISION"),
     ): String? {
-        if (!supportsSharedOmniSidecars(model) || !model.supportsDuplex) {
+        val files = model.duplexVisionFiles
+        if (files == null || !model.supportsDuplex) {
             return resolveEffectiveMmprojPath(modelRootDir, model)
         }
-        val catalogName = model.mmprojFileName ?: return null
-        val declared = catalogName.takeUnless { File(it).name.startsWith("MiniCPM-o-5-vision-4x-", ignoreCase = true) }
         val candidates = when (precision) {
-            "q8_0" -> listOf(OMNI_VISION_Q8_0_PAD4320_REL)
-            "f16" -> listOf(OMNI_VISION_PAD4320_REL)
-            else -> listOfNotNull(OMNI_VISION_Q8_0_PAD4320_REL, OMNI_VISION_PAD4320_REL, declared, OMNI_VISION_F16_REL)
+            "q8_0" -> listOf(files.fastQ8)
+            "f16" -> listOf(files.paddedF16)
+            else -> files.preferred
         }
         return resolveOmniSidecar(modelRootDir, model, candidates)?.absolutePath
     }
@@ -699,9 +688,11 @@ object ModelStorage {
                     }
                 }
                 val donorName = donorStages[stageName]
+                val completeLegacyStage = donorName == null &&
+                    verifiedToken2WavDir(staging, tokenPath, digests, checkCancelled) != null
                 val donor = if (donorName != null) {
                     resolveLocalScannedFile(modelsRoot, donorName) ?: return@synchronized false
-                } else if (verifiedToken2WavDir(staging, tokenPath, digests, checkCancelled) != null) {
+                } else if (completeLegacyStage) {
                     bundle
                 } else {
                     // RC2 did not record the donor. A partial staging tree can
@@ -728,20 +719,41 @@ object ModelStorage {
                 for ((path, staged) in stagedPaths) {
                     checkCancelled()
                     val original = resolveLocalScannedFile(donor, path) ?: return@synchronized false
-                    if (entryExists(original)) {
-                        if (verifiedOmniFile(donor, path, digests.getValue(path), checkCancelled) == null) {
+                    val digest = digests.getValue(path)
+                    if (verifiedOmniFile(donor, path, digest, checkCancelled) != null) continue
+                    original.parentFile?.mkdirs()
+                    if (completeLegacyStage) {
+                        if (!publishRecoveredOmniSidecar(staging, staged, original, digest, checkCancelled)) {
                             return@synchronized false
                         }
-                    } else {
-                        original.parentFile?.mkdirs()
-                        if (!staged.renameTo(original)) return@synchronized false
-                        invalidateDigestCacheUnder(original)
+                    } else if (entryExists(original) || !staged.renameTo(original)) {
+                        return@synchronized false
                     }
+                    invalidateDigestCacheUnder(original)
                 }
                 if (!deleteDirectoryTreeSafe(staging)) return@synchronized false
                 invalidateDigestCacheUnder(staging)
             }
             true
+        }
+    }
+
+    private fun publishRecoveredOmniSidecar(
+        staging: File, staged: File, original: File, digest: String, checkCancelled: () -> Unit,
+    ): Boolean {
+        // Keep the complete stage available until every replacement is published, so an
+        // interrupted recovery can verify the same stage and retry the atomic renames.
+        val replacement = File(staging, ".recover-${java.util.UUID.randomUUID()}")
+        return try {
+            if (!linkOmniSidecar(staged, replacement)) staged.copyTo(replacement)
+            val verified = computeDigest(replacement, "SHA-256") { checkCancelled() } == digest
+            verified && replacement.renameTo(original)
+        } catch (_: IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        } finally {
+            replacement.delete()
         }
     }
 

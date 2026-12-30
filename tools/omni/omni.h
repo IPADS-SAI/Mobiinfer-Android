@@ -916,7 +916,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
 // Stage and publish an encoder without resetting the live session. Idempotent
 // once loaded. The caller must keep the context alive through the operation.
-bool omni_enable_vision(struct omni_context * ctx, const std::string & path);
+bool omni_enable_vision(struct omni_context * ctx, const std::string & path, bool enforce_low_ram_ceiling = false);
 bool omni_vision_loaded(const struct omni_context * ctx);
 
 void omni_free(struct omni_context * ctx_omni);

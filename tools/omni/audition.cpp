@@ -1307,6 +1307,7 @@ struct audition_model_loader {
         if (ctx_audition.whisper_kv_cache.buffer) {
             ctx_audition.graph_meta_size = ggml_used_mem(ctx_audition.ctx_compute.get());
         }
+        ggml_backend_sched_reset(ctx_audition.workspace.get());
         const bool reserved = ggml_backend_sched_reserve(ctx_audition.workspace.get(), gf);
         ctx_audition.share_workspace = reserved && ggml_backend_sched_workspace_is_shareable(ctx_audition.workspace.get());
         ggml_backend_sched_reset(ctx_audition.workspace.get());

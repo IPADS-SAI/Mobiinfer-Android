@@ -5193,7 +5193,8 @@ static uint64_t omni_vision_available_bytes() {
 }
 
 bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string & path,
-                                          const std::function<uint64_t()> & available_bytes) {
+                                          const std::function<uint64_t()> & available_bytes,
+                                          bool enforce_low_ram_ceiling) {
     if (!ctx || !ctx->params || ctx->session_stop_event.load()) {
         return false;
     }
@@ -5232,13 +5233,17 @@ bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string 
         constexpr uint64_t shared_htp_headroom = 2 * 1024ULL * 1024 * 1024;
         const bool has_htp_headroom = available - model_size >= shared_htp_headroom;
         llama_moe_io_telemetry moe{};
-        if (has_htp_headroom) {
+        const bool has_moe_telemetry = (has_htp_headroom || enforce_low_ram_ceiling) &&
             llama_moe_get_io_telemetry(ctx->ctx_llama, &moe);
+        if (enforce_low_ram_ceiling && (!has_moe_telemetry || moe.window_width <= 0 ||
+                moe.window_width > 16 || moe.window_max_rows != 1)) {
+            LOG_WRN("%s: live MoE window exceeds or cannot verify the low-RAM video ceiling\n", __func__);
+            return false;
         }
         // The live voice window can grow before the first frame arrives. Keep
         // projector mappings off its HTP session at wide windows or when the
         // frame graph and camera would have little memory left after staging.
-        const bool share_htp = has_htp_headroom && moe.window_width < 56;
+        const bool share_htp = omni_can_share_vision_htp(has_htp_headroom, has_moe_telemetry, moe.window_width);
         if (!share_htp) {
             LOG_INF("%s: isolating hot vision upgrade (W=%d, post-load estimate=%" PRIu64 " MiB)\n",
                     __func__, moe.window_width, (available - model_size) / (1024 * 1024));
@@ -5261,6 +5266,18 @@ bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string 
             if (ctx->session_stop_event.load()) {
                 return false;
             }
+            const bool staged_on_htp = share_htp && std::strncmp(vision_backend_name(staged.get()), "HTP", 3) == 0;
+            if (staged_on_htp || enforce_low_ram_ceiling) {
+                llama_moe_io_telemetry live{};
+                const bool has_live_telemetry = llama_moe_get_io_telemetry(ctx->ctx_llama, &live);
+                if (!omni_can_share_vision_htp(true, has_live_telemetry, live.window_width) ||
+                        (staged_on_htp && live.window_width > moe.window_width) ||
+                        (enforce_low_ram_ceiling && (live.window_width > 16 || live.window_max_rows != 1))) {
+                    LOG_WRN("%s: live MoE envelope no longer admits the staged vision context (W=%d)\n",
+                            __func__, live.window_width);
+                    return false;
+                }
+            }
             ctx->ctx_vision.store(staged.release(), std::memory_order_release);
         }
         return true;
@@ -5270,8 +5287,8 @@ bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string 
     }
 }
 
-bool omni_enable_vision(omni_context * ctx, const std::string & path) {
-    return omni_enable_vision_with_memory_probe(ctx, path, omni_vision_available_bytes);
+bool omni_enable_vision(omni_context * ctx, const std::string & path, bool enforce_low_ram_ceiling) {
+    return omni_enable_vision_with_memory_probe(ctx, path, omni_vision_available_bytes, enforce_low_ram_ceiling);
 }
 
 struct omni_context * omni_init(struct common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,

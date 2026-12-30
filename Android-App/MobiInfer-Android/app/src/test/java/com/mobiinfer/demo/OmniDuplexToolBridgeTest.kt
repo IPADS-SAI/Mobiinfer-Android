@@ -642,11 +642,11 @@ class OmniDuplexToolBridgeTest {
 
         val f16Duplex = File(visionDir, "MiniCPM-o-5-vision-F16-pad4320.gguf").apply { writeBytes(payload) }
         assertEquals(f16Duplex.absolutePath, OmniVoiceSession.resolveOmniVisionPath(dir, model))
-        assertFalse(OmniVoiceSession.isFastQ8DuplexVisionPath(f16Duplex.absolutePath))
+        assertFalse(model.isFastDuplexVisionPath(f16Duplex.absolutePath))
 
         val q8Duplex = File(visionDir, "MiniCPM-o-5-vision-Q8_0-pad4320.gguf").apply { writeBytes(payload) }
         assertEquals(q8Duplex.absolutePath, OmniVoiceSession.resolveOmniVisionPath(dir, model))
-        assertTrue(OmniVoiceSession.isFastQ8DuplexVisionPath(q8Duplex.absolutePath))
+        assertTrue(model.isFastDuplexVisionPath(q8Duplex.absolutePath))
         assertEquals(f16Duplex.absolutePath, ModelStorage.resolveOmniVideoPath(dir, model, "f16"))
         assertEquals(q8Duplex.absolutePath, ModelStorage.resolveOmniVideoPath(dir, model, "q8_0"))
 

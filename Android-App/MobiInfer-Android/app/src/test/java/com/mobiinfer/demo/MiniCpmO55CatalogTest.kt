@@ -556,6 +556,37 @@ class MiniCpmO55CatalogTest {
         checkToken2wavScanRecoversRenames(true)
     }
 
+    @Test
+    fun token2wavScanReplacesConflictingLegacyBackupWithVerifiedStage() {
+        val models = tempFolder.newFolder("models")
+        val model = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        val modelDir = File(models, model.effectiveDirName)
+        val tokenDir = requireNotNull(model.token2wavDir)
+        val paths = listOf("encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
+            "causal_hift.gguf", "prompt_cache-nt3.gguf").map { "$tokenDir/$it" }
+        val shared = File(models, "shared/minicpm-o-5_5")
+        val stage = File(shared, ".token2wav-12345678-1234-4321-9876-123456789abc")
+        val backup = File(shared, "${stage.name}.backup")
+        val bundle = File(shared, "token2wav-bundle")
+        paths.forEach { writeSidecar(stage, it, verified = false) }
+        val digests = paths.associateWith { ModelStorage.computeDigest(File(stage, it), "SHA-256") }
+        File(backup, paths.first()).apply {
+            parentFile?.mkdirs()
+            writeText("invalid encoder")
+        }
+        File(backup, "existing").writeText("backup")
+
+        repeat(2) {
+            assertEquals(File(bundle, tokenDir), ModelStorage.resolveOmniToken2WavDir(modelDir, model, digests))
+            for ((path, digest) in digests) {
+                assertEquals(digest, ModelStorage.computeDigest(File(bundle, path), "SHA-256"))
+            }
+            assertEquals("backup", File(bundle, "existing").readText())
+            assertFalse(stage.exists())
+            assertFalse(backup.exists())
+        }
+    }
+
     private fun checkToken2wavScanRecoversRenames(legacy: Boolean) {
         val models = tempFolder.newFolder("models")
         val donorModel = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))

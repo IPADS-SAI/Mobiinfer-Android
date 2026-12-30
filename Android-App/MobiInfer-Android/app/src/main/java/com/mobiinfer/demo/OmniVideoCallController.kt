@@ -643,7 +643,7 @@ internal class OmniVideoCallController(
                         Toast.makeText(activity, R.string.omni_vc_no_vision_toast, Toast.LENGTH_SHORT).show()
                         return@launch
                     }
-                    val ready = runCatchingNonCancellation { call.enableVision(path) }
+                    val ready = runCatchingNonCancellation { call.enableVision(path, model) }
                         .onFailure { Log.w(TAG, "Could not enable Vision for the active call", it) }
                         .getOrDefault(false)
                     if (closed || duplexCall !== call || !call.active.get()) return@launch

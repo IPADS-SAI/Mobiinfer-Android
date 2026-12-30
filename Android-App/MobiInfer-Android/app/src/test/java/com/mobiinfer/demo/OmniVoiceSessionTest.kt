@@ -128,6 +128,9 @@ class OmniVoiceSessionTest {
         assertEquals(listOf(failure), rejected)
     }
 
+    private fun duplexVisionModel() =
+        requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
+
     @Test
     fun enablesVisionOnTheSameActiveVoiceCall() = runBlocking {
         val call = OmniVoiceSession.DuplexCall(enableVision = false, firstTurnId = 12)
@@ -141,7 +144,7 @@ class OmniVoiceSessionTest {
             true
         }
 
-        assertTrue(call.enableVision(path))
+        assertTrue(call.enableVision(path, duplexVisionModel()))
         assertEquals(listOf(path), tried)
         assertTrue(call.fastUpgradedVision)
         assertTrue(call.active.get())
@@ -157,13 +160,13 @@ class OmniVoiceSessionTest {
     fun rejectedVisionUpgradePreservesVoiceAndCanBeRetried() = runBlocking {
         val call = OmniVoiceSession.DuplexCall(enableVision = false)
         call.visionEnabler = { false }
-        assertFalse(call.enableVision("bad.gguf"))
+        assertFalse(call.enableVision("bad.gguf", duplexVisionModel()))
         assertTrue(call.active.get())
         assertFalse(call.cameraEnabled.get())
         assertFalse(call.fastUpgradedVision)
 
         call.visionEnabler = { true }
-        assertTrue(call.enableVision("valid.gguf"))
+        assertTrue(call.enableVision("valid.gguf", duplexVisionModel()))
     }
 
     @Test
@@ -173,7 +176,7 @@ class OmniVoiceSessionTest {
             call.active.set(false)
             true
         }
-        assertFalse(call.enableVision("MiniCPM-o-5-vision-Q8_0-pad4320.gguf"))
+        assertFalse(call.enableVision("MiniCPM-o-5-vision-Q8_0-pad4320.gguf", duplexVisionModel()))
         assertFalse(call.cameraEnabled.get())
         assertFalse(call.fastUpgradedVision)
     }

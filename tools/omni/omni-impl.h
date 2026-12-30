@@ -4,6 +4,15 @@
 #include <cstddef>
 #include <cstdint>
 
+inline bool omni_requires_low_ram_video_ceiling(int64_t physical_ram_bytes) {
+    // ci-allow-ram-threshold: DMA64 video admission uses a measured 14 GiB safety cutoff, independent of decimal RAM tiers.
+    return physical_ram_bytes < 14LL * 1024 * 1024 * 1024;
+}
+
+inline bool omni_can_share_vision_htp(bool has_headroom, bool has_moe_telemetry, int window) {
+    return has_headroom && has_moe_telemetry && window > 0 && window < 56;
+}
+
 struct OmniPagedMoeProfile {
     int window;
     int chunk_slots;
@@ -25,7 +34,7 @@ inline OmniPagedMoeProfile omni_paged_moe_profile(
     if (expert_slot_mib <= 0 || budget < 24 * expert_slot_mib) {
         return {};
     }
-    if (is_video && physical_ram_bytes > 0 && physical_ram_bytes < 14LL * 1024 * 1024 * 1024) {
+    if (is_video && omni_requires_low_ram_video_ceiling(physical_ram_bytes)) {
         return {16, 8, 3, 112, 0,
                 static_cast<int>(std::min<int64_t>(budget, INT32_MAX))};
     }
@@ -385,6 +394,7 @@ static std::string string_format(const char * fmt, ...) {
 
 struct omni_context;
 bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string & path,
-                                          const std::function<uint64_t()> & available_bytes);
+                                          const std::function<uint64_t()> & available_bytes,
+                                          bool enforce_low_ram_ceiling = false);
 
 #endif // OMNI_LLM_POLICY_ONLY

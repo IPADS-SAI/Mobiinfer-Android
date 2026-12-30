@@ -108,12 +108,12 @@ internal class OmniVoiceSession {
         internal var fastUpgradedVision = false
             private set
 
-        internal suspend fun enableVision(path: String): Boolean = withContext(Dispatchers.IO) {
+        internal suspend fun enableVision(path: String, model: ModelInfo): Boolean = withContext(Dispatchers.IO) {
             val enable = visionEnabler ?: return@withContext false
             if (!active.get() || !enable(path) || !active.get() || visionEnabler !== enable) {
                 return@withContext false
             }
-            fastUpgradedVision = isFastQ8DuplexVisionPath(path)
+            fastUpgradedVision = model.isFastDuplexVisionPath(path)
             true
         }
 
@@ -311,7 +311,7 @@ internal class OmniVoiceSession {
             startInDuplexWithVision -> resolveOmniVisionPath(directory, model)
             else -> ModelStorage.resolveEffectiveMmprojPath(directory, model).orEmpty()
         }
-        val isFastQ8DuplexVision = isFastQ8DuplexVisionPath(visionPath)
+        val isFastQ8DuplexVision = model.isFastDuplexVisionPath(visionPath)
         val expertsDir = model.expertsDirectory?.let { File(directory, it).absolutePath }.orEmpty()
 
         val isolateLlm = ModelStorage.needsIsolatedOmniDraftSearch(directory, model)
@@ -495,7 +495,7 @@ internal class OmniVoiceSession {
         val llmPath = ModelStorage.modelPath(context, model)
         val audioPath = resolveOmniAudioPath(directory, model)
         val ttsPath = resolveOmniTtsPath(directory, model)
-        val isFastQ8DuplexVision = isFastQ8DuplexVisionPath(visionPath)
+        val isFastQ8DuplexVision = model.isFastDuplexVisionPath(visionPath)
         val expertsDir = model.expertsDirectory?.let { File(directory, it).absolutePath }.orEmpty()
 
         val stageStart = SystemClock.elapsedRealtime()
@@ -2613,9 +2613,6 @@ internal class OmniVoiceSession {
                 ),
             ) ?: File(directory, checkNotNull(model.ttsFileName)).absolutePath
         }
-
-        internal fun isFastQ8DuplexVisionPath(visionPath: String): Boolean =
-            File(visionPath).name.equals("MiniCPM-o-5-vision-Q8_0-pad4320.gguf", ignoreCase = true)
 
         internal fun resolveOmniVisionPath(directory: File, model: ModelInfo): String =
             ModelStorage.resolveOmniVideoPath(directory, model).orEmpty()

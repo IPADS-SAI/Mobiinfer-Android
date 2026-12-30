@@ -118,6 +118,8 @@ struct MiniCpmOHandle {
     struct omni_context *          ctx = nullptr;
     bool                           borrowed_from_llama_engine = false;
     bool                           standalone_htp = false;
+    bool                           enforce_low_ram_video_ceiling = false;
+    bool                           fits_low_ram_video_ceiling = false;
     std::string                    work_dir;
     std::vector<std::string>       temp_files;
 
@@ -785,6 +787,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     standalone_paging = true;
 
                     const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
+                    handle->enforce_low_ram_video_ceiling = omni_requires_low_ram_video_ceiling(phys_ram);
                     constexpr int64_t mib = 1024 * 1024;
                     MoeMemoryProbe probe{};
                     int quant_group_layers = 0;
@@ -811,6 +814,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                               static_cast<long long>(expert_slot_mib));
                         return 0L;
                     }
+                    handle->fits_low_ram_video_ceiling = profile.window == 16 && profile.draft_max == 0;
                     draft_max = profile.draft_max;
                     enable_dspark = draft_max > 0;
 
@@ -1083,10 +1087,17 @@ Java_com_mobiinfer_demo_OmniEngine_nativeEnableVision(
                 LOG_E("nativeEnableVision: Hexagon shared-memory quarantine blocks vision attachment");
                 return JNI_FALSE;
             }
+            const bool borrowed_low_ram_paging = h->borrowed_from_llama_engine &&
+                llama_moe_chunk_resident_chunks(h->ctx->ctx_llama) >= 0 &&
+                omni_requires_low_ram_video_ceiling(mobiinfer::read_total_physical_ram_bytes());
+            if ((h->enforce_low_ram_video_ceiling && !h->fits_low_ram_video_ceiling) || borrowed_low_ram_paging) {
+                LOG_W("nativeEnableVision: the paged voice session does not guarantee the low-RAM video ceiling (W=16, K=0)");
+                return JNI_FALSE;
+            }
             // The target and draft are already resident. The native upgrade checks
             // the selected vision encoder against the live context and budgets its allocation.
             const std::string path = jni_guard::jstring_to_std_string(env, visionPath);
-            return omni_enable_vision(h->ctx, path) ? JNI_TRUE : JNI_FALSE;
+            return omni_enable_vision(h->ctx, path, h->enforce_low_ram_video_ceiling) ? JNI_TRUE : JNI_FALSE;
         },
         JNI_FALSE,
         [](const char * msg) { LOG_E("nativeEnableVision threw: %s", msg); });

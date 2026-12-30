@@ -3076,6 +3076,10 @@ static int test_paged_moe() {
     const auto low_ram_video = omni_paged_moe_profile(10226, 6700, 347, 74, phone_12gb, true);
     CHECK(low_ram_video.window == 16 && low_ram_video.draft_max == 0 && low_ram_video.backings == 3);
     CHECK(omni_paged_moe_profile(6700 + 24 * 74 - 1, 6700, 347, 74, phone_12gb, true).window == 0);
+    for (const int64_t unknown_ram : {0, -1}) {
+        const auto video = omni_paged_moe_profile(10226, 6700, 347, 74, unknown_ram, true);
+        CHECK(video.window == 16 && video.draft_max == 0);
+    }
     const auto hq4_cold_video = omni_paged_moe_profile(10226, 6700, 347, 74, phone_16gb, true);
     CHECK(hq4_cold_video.window == 32 && hq4_cold_video.chunk_slots == 8 &&
           hq4_cold_video.backings == 5 && hq4_cold_video.draft_max == 2);
@@ -3084,6 +3088,15 @@ static int test_paged_moe() {
     CHECK(hq4_voice.window == 56 && hq4_voice.draft_max == 4);
     const auto hq4_24gb_video = omni_paged_moe_profile(17000, 6700, 347, 74);
     CHECK(hq4_24gb_video.window == 120 && hq4_24gb_video.draft_max == 4);
+    return 0;
+}
+
+static int test_hot_vision_htp_admission() {
+    CHECK(!omni_can_share_vision_htp(true, false, 16));
+    CHECK(!omni_can_share_vision_htp(true, true, 0));
+    CHECK(!omni_can_share_vision_htp(true, true, 56));
+    CHECK(!omni_can_share_vision_htp(false, true, 16));
+    CHECK(omni_can_share_vision_htp(true, true, 55));
     return 0;
 }
 
@@ -3308,6 +3321,7 @@ int main(int argc, char ** argv) {
     if (test_parallel_init_env_and_serial_rollback() != 0) return 1;
     if (test_split_token2wav_failure_cleanup() != 0) return 1;
     if (test_verified_prefix_and_tts_kv_isolation() != 0) return 1;
+    if (test_hot_vision_htp_admission() != 0) return 1;
     if (test_voice_vision_upgrade() != 0) return 1;
     if (test_audition_pool2d_parity() != 0) return 1;
     if (test_audition_streaming(nullptr) != 0) return 1;

@@ -1367,6 +1367,7 @@ set(MOBI_L0_CTESTS
     test-dflash-fused-inject-denoise
     test-dflash-swa-sink
     test-dspark-shortlist
+    test-dspark-shortlist-winner
     test-dspine-attn-rot
     test-dspine-bm-sparse
     test-dspine-clsm-dflash
@@ -1455,6 +1456,8 @@ set(MOBI_L0_CTESTS
     test-mtmd-image-preproc
     test-mtmd-bounds
     test-clip-graph-cache
+    test-omni-async-pipeline
+    test-omni-tts-cond-cache
     test-opbuf-mask
     test-paged-kv-cache
     test-perf-timer-mid-decode-sync
