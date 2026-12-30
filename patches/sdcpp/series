@@ -27,3 +27,4 @@
 111-android-imagegen-htp-reproducible-paths.patch
 112-android-openmp-reproducible-paths.patch
 113-hexagon-fa-unmasked-alias-sp-and-direct-sfm.patch
+114-hexagon-fa-unmasked-vtcm.patch
