@@ -1296,12 +1296,12 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 [&](httplib::ws::WebSocket & active_ws,
                     const std::string & sid,
                     const std::string & rid,
-                    std::chrono::steady_clock::time_point resp_start) {
+                    std::chrono::steady_clock::time_point resp_start, const auto & accept_write) {
                     std::string b64 = float32_pcm_to_b64(samples, static_cast<size_t>(n_samples));
                     ProtocolMetrics metrics = make_runtime_metrics(
                         octx_locked.get(), 0.0, 0.0, elapsed_ms(resp_start));
                     json ev = make_audio_delta(sid, rid, b64, metrics);
-                    active_ws.send(ev.dump());
+                    active_ws.send_if(ev.dump(), accept_write);
                 });
         });
 
@@ -1348,13 +1348,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         const auto t_request_start = std::chrono::steady_clock::now();
         response_seq++;
         std::string response_id = session_id + "_resp_" + std::to_string(response_seq);
-        {
-            std::lock_guard<std::mutex> lk(audio_state->mtx);
-            audio_state->response_id = response_id;
-            audio_state->response_generation = octx->audio_generation.load();
-            audio_state->response_start = t_request_start;
-            audio_state->emitted_audio = false;
-        }
+        audio_state->begin_response(response_id, omni_advance_audio_generation(octx.get()), t_request_start);
 
         // Branch: full_duplex vs turn_based. The input shape MUST match the
         // session mode (schema §7.4 / network §7): turn_based MUST carry

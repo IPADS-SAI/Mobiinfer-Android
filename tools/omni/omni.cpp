@@ -1006,7 +1006,7 @@ struct OmniSpeechAck {
     enum class Claim { pending, claimed, cancelled };
     std::chrono::steady_clock::time_point deadline;
 
-    // Protected by speek_mtx. The waiter can cancel until T2W claims rollover.
+    // Protected by speek_mtx. Claiming the marker does not extend its deadline.
     Claim claim = Claim::pending;
     std::optional<bool> result;
     bool tts_reset_done = false;
@@ -1030,7 +1030,8 @@ static void omni_complete_speech_marker(omni_context * ctx, const std::shared_pt
                                         uint64_t generation, bool ok) {
     {
         std::lock_guard<std::mutex> lock(ctx->speek_mtx);
-        ack->result = ok && omni_audio_current(ctx, generation);
+        ack->result = ok && omni_audio_current(ctx, generation) &&
+                      std::chrono::steady_clock::now() < ack->deadline;
     }
     ctx->speek_cv.notify_all();
 }
@@ -1105,16 +1106,12 @@ bool omni_wait_for_speech_marker(omni_context * ctx, bool reset_speech, int max_
             return (ack->result && (!*ack->result || !reset_speech || ack->tts_reset_done)) ||
                    !omni_audio_current(ctx, generation) || !ctx->tts_thread_running;
         };
-        if (!ctx->speek_cv.wait_until(lock, deadline, finished) && reset_speech &&
-            ack->claim == OmniSpeechAck::Claim::claimed) {
-            // Once claimed, both workers must finish before KV rollover can proceed.
-            ctx->speek_cv.wait(lock, finished);
-        }
-        if (ack->claim == OmniSpeechAck::Claim::pending) {
+        const bool completed = ctx->speek_cv.wait_until(lock, deadline, finished);
+        const bool ok = completed && clock::now() < deadline && ack->result.value_or(false) &&
+                        omni_audio_current(ctx, generation) && (!reset_speech || ack->tts_reset_done);
+        if (!ok) {
             ack->claim = OmniSpeechAck::Claim::cancelled;
         }
-        const bool ok = ack->result.value_or(false) && omni_audio_current(ctx, generation) &&
-                        (!reset_speech || ack->tts_reset_done);
         lock.unlock();
         LOG_INF("Omni speech %s: speech_barrier_wait_ms=%.3f\n", reset_speech ? "rollover" : "EOF",
                 std::chrono::duration<double, std::milli>(clock::now() - start).count());
@@ -1207,18 +1204,20 @@ static void omni_process_speech_marker(omni_context * ctx, const LLMOut & marker
             return ack.result.has_value() || !omni_audio_current(ctx, marker.audio_generation) ||
                    !ctx->tts_thread_running;
         };
-        if (!ctx->speek_cv.wait_until(lock, ack.deadline, ready) &&
-            ack.claim == OmniSpeechAck::Claim::claimed) {
-            ctx->speek_cv.wait(lock, ready);
-        }
-        if (!ack.result.value_or(false) || !omni_audio_current(ctx, marker.audio_generation)) {
+        if (!ctx->speek_cv.wait_until(lock, ack.deadline, ready) ||
+            std::chrono::steady_clock::now() >= ack.deadline ||
+            !ack.result.value_or(false) || !omni_audio_current(ctx, marker.audio_generation)) {
             return;
         }
     }
     reset_tts();
-    ctx->set_speech_done(true);
     {
         std::lock_guard<std::mutex> lock(ctx->speek_mtx);
+        if (ack.claim == OmniSpeechAck::Claim::cancelled || !omni_audio_current(ctx, marker.audio_generation) ||
+            std::chrono::steady_clock::now() >= ack.deadline) {
+            return;
+        }
+        ctx->speek_done = true;
         ack.tts_reset_done = true;
     }
     ctx->speek_cv.notify_all();
@@ -7646,6 +7645,7 @@ static bool generate_audio_tokens_local_simplex(
     int tts_n_embd,
     int chunk_idx,
     std::vector<int32_t>& output_audio_tokens,
+    uint64_t audio_generation,
     const std::string& output_dir = "",
     bool is_final_text_chunk = false  // 🔧 [与 Python 对齐] 是否是最后一个 text chunk
 ) {
@@ -7825,6 +7825,7 @@ static bool generate_audio_tokens_local_simplex(
         // 🔧 [与 Python 对齐] 当 buffer >= chunk_size 时，yield 出 chunk_size 个
         while ((int)ctx_omni->tts_token_buffer.size() >= CHUNK_SIZE && ctx_omni->t2w_thread_info) {
             T2WOut *t2w_out = new T2WOut();
+            t2w_out->audio_generation = audio_generation;
             t2w_out->audio_tokens.assign(ctx_omni->tts_token_buffer.begin(), 
                                          ctx_omni->tts_token_buffer.begin() + CHUNK_SIZE);
             t2w_out->is_final = false;
@@ -7921,6 +7922,7 @@ static bool generate_audio_tokens_local_simplex(
                 // yield audio chunks
                 while ((int)ctx_omni->tts_token_buffer.size() >= CHUNK_SIZE && ctx_omni->t2w_thread_info) {
                     T2WOut *t2w_out = new T2WOut();
+                    t2w_out->audio_generation = audio_generation;
                     t2w_out->audio_tokens.assign(ctx_omni->tts_token_buffer.begin(), 
                                                  ctx_omni->tts_token_buffer.begin() + CHUNK_SIZE);
                     t2w_out->is_final = false;
@@ -7954,6 +7956,7 @@ static bool generate_audio_tokens_local_simplex(
     // Python: if finished.all() and text_finished: yield all remaining; buffer = []
     if (is_final_text_chunk && !ctx_omni->tts_token_buffer.empty() && ctx_omni->t2w_thread_info) {
         T2WOut *t2w_out = new T2WOut();
+        t2w_out->audio_generation = audio_generation;
         t2w_out->audio_tokens.assign(ctx_omni->tts_token_buffer.begin(), 
                                      ctx_omni->tts_token_buffer.end());
         t2w_out->is_final = false;  // 注意：这里不设 is_final=true，is_final 由 tts_thread_func 在 llm_finish 时发送
@@ -7974,6 +7977,7 @@ static bool generate_audio_tokens_local_simplex(
     // 单工模式下，T2W 依赖滑动窗口机制，中间 chunk 不需要 flush
     if (ctx_omni->duplex_mode && ctx_omni->t2w_thread_info) {
         T2WOut *t2w_out = new T2WOut();
+        t2w_out->audio_generation = audio_generation;
         t2w_out->audio_tokens.clear();  // 空的 token 列表
         t2w_out->is_final = false;  // Not final (turn not ended)
         t2w_out->is_chunk_end = true;  // 🔧 标记 chunk 结束，T2W 需要 flush buffer
@@ -8638,6 +8642,9 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
     auto & tts = *ctx_omni->tts_thread_info;
     auto * stage = tts.stage.get();
     std::optional<uint64_t> buffered_generation;
+    if (!stage) {
+        buffered_generation = ctx_omni->audio_generation.load();
+    }
     const auto reset_speech = [&] {
         omni_reset_tts_state(ctx_omni);
         last_perf_turn_id = 0;
@@ -8655,6 +8662,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
     while (ctx_omni->tts_thread_running) {
         if (!stage && ctx_omni->tts_barge_reset.exchange(false, std::memory_order_acq_rel)) {
             reset_speech();
+            buffered_generation = ctx_omni->audio_generation.load();
             continue;
         }
 
@@ -8698,6 +8706,12 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                     continue;
                 }
                 audio_generation = ctx_omni->audio_generation.load();
+                if (buffered_generation != audio_generation) {
+                    lock.unlock();
+                    reset_speech();
+                    buffered_generation = audio_generation;
+                    continue;
+                }
             }
 
             if (native ? bool(native->speech_ack) : (!queue.empty() && queue.front()->speech_ack)) {
@@ -9322,6 +9336,17 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
     // 防止在等待 T2W 线程清除 break_event 期间重复递增
     bool break_round_incremented = false;
     bool last_speek_done = false;
+    uint64_t buffered_generation = ctx_omni->audio_generation.load();
+    const auto reset_speech = [&] {
+        omni_reset_tts_state(ctx_omni);
+        llm_finish = false;
+        tts_finish = false;
+        chunk_idx = 0;
+        tts_n_past = 0;
+        audio_tokens.clear();
+        all_audio_tokens.clear();
+        incomplete_bytes.clear();
+    };
 
     // Multi Round Persistent Loop
     while(ctx_omni->tts_thread_running) {
@@ -9374,6 +9399,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
             break_round_incremented = false;
         }
 
+        uint64_t audio_generation = ctx_omni->audio_generation.load();
         std::string llm_text = "";
         // 保存当前chunk的token IDs和hidden states用于TTS条件生成
         std::vector<llama_token> current_chunk_token_ids;
@@ -9404,16 +9430,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                 queue.pop();
                 lock.unlock();
                 ctx_omni->tts_thread_info->cv.notify_all();
-                omni_process_speech_marker(ctx_omni, *marker, [&] {
-                    omni_reset_tts_state(ctx_omni);
-                    llm_finish = false;
-                    tts_finish = false;
-                    chunk_idx = 0;
-                    tts_n_past = 0;
-                    audio_tokens.clear();
-                    all_audio_tokens.clear();
-                    incomplete_bytes.clear();
-                });
+                omni_process_speech_marker(ctx_omni, *marker, reset_speech);
                 continue;
             }
             // 🔧 [关键修复] 每次只处理一个 chunk，不要一次性取出所有
@@ -9424,7 +9441,18 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
             // 
             // Python 逻辑：每次只处理一个 chunk，生成对应的 audio tokens
             if (!queue.empty()) {
-                LLMOut *llm_out = queue.front();
+                std::unique_ptr<LLMOut> llm_out(queue.front());
+                queue.pop();
+                lock.unlock();
+                ctx_omni->tts_thread_info->cv.notify_all();
+                audio_generation = llm_out->audio_generation;
+                if (!omni_audio_current(ctx_omni, audio_generation)) {
+                    continue;
+                }
+                if (buffered_generation != audio_generation) {
+                    reset_speech();
+                    buffered_generation = audio_generation;
+                }
                 llm_finish |= llm_out->llm_finish;
                 // 只取一个 chunk 的数据
                 if (!ctx_omni->speek_done || ctx_omni->duplex_mode) {
@@ -9452,11 +9480,10 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                                         current_chunk_hidden_states.size(),
                                         token_ids_str.c_str());
                 }
-                delete llm_out;
-                queue.pop();
+            } else {
+                lock.unlock();
+                ctx_omni->tts_thread_info->cv.notify_all();
             }
-            lock.unlock();
-            ctx_omni->tts_thread_info->cv.notify_all();
             
             // 🔧 [诊断] 打印取出数据后的关键状态
             print_with_timestamp("TTS: after queue pop - speek_done=%d, llm_finish=%d, llm_text.empty=%d, token_ids.size=%zu\n",
@@ -9546,6 +9573,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
             // 🔧 [修复] Flush tts_token_buffer 中剩余的 tokens 到 T2W
             if (ctx_omni->t2w_thread_info && !ctx_omni->tts_token_buffer.empty()) {
                 T2WOut *t2w_out = new T2WOut();
+                t2w_out->audio_generation = audio_generation;
                 t2w_out->audio_tokens.assign(ctx_omni->tts_token_buffer.begin(), 
                                              ctx_omni->tts_token_buffer.end());
                 t2w_out->is_final = false;  // 先发送剩余 tokens
@@ -9572,6 +9600,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                 }
                 
                 T2WOut *t2w_final = new T2WOut();
+                t2w_final->audio_generation = audio_generation;
                 t2w_final->audio_tokens.clear();
                 t2w_final->is_final = true;
                 t2w_final->round_idx = current_round_idx;  // 🔧 使用递增前的值
@@ -9845,7 +9874,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                 // 🔧 [与 Python 对齐] 传递 is_final_text_chunk，用于 flush buffer
                 tts_gen_success = generate_audio_tokens_local_simplex(ctx_omni, params, merged_embeddings,
                                                 n_tokens_filtered, tts_n_embd, current_chunk_idx,
-                                                audio_tokens, tts_wav_output_dir, is_final_text_chunk);
+                                                audio_tokens, audio_generation, tts_wav_output_dir, is_final_text_chunk);
                 if (tts_gen_success) {
                     tts_success = true;
                     
@@ -9895,6 +9924,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                                         ctx_omni->tts_token_buffer.size());
                     
                     T2WOut *t2w_out = new T2WOut();
+                    t2w_out->audio_generation = audio_generation;
                     if (t2w_out) {
                         t2w_out->audio_tokens.assign(
                             ctx_omni->tts_token_buffer.begin(),
@@ -9937,6 +9967,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                 // 原因：is_final=true 必须发送，否则 T2W 不会 flush 最后的 buffer
                 if (ctx_omni->t2w_thread_info) {
                     T2WOut *t2w_out = new T2WOut();
+                    t2w_out->audio_generation = audio_generation;
                     t2w_out->audio_tokens.clear();  // 空tokens，只是通知final
                     t2w_out->is_final = true;
                     t2w_out->round_idx = current_round_idx;  // 🔧 使用递增前的值
@@ -10338,6 +10369,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                 // Push audio tokens to T2W queue for token2wav processing
                 if (ctx_omni->t2w_thread_info) {
                     T2WOut *t2w_out = new T2WOut();
+                    t2w_out->audio_generation = audio_generation;
                     t2w_out->audio_tokens = audio_token_buffer;  // Copy the 25 tokens
                     t2w_out->is_final = false;  // Not final, more chunks may come
                     t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
@@ -10426,6 +10458,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
             // Push remaining tokens to T2W queue (final chunk)
             if (ctx_omni->t2w_thread_info) {
                 T2WOut *t2w_out = new T2WOut();
+                t2w_out->audio_generation = audio_generation;
                 t2w_out->audio_tokens = audio_token_buffer;  // Copy remaining tokens
                 t2w_out->is_final = (audio_gen_finish || llm_finish);  // Mark as final if generation finished
                 t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
@@ -10533,6 +10566,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
             // T2W 端 buffer 已经累积了所有 tokens，这里只是通知它 flush
             if (ctx_omni->t2w_thread_info && !all_audio_tokens.empty()) {
                 T2WOut *t2w_out = new T2WOut();
+                t2w_out->audio_generation = audio_generation;
                 t2w_out->audio_tokens.clear();  // 空tokens，只是通知final
                 t2w_out->is_final = true;
                 t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
@@ -11040,6 +11074,7 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
         cross_platform_mkdir_p(tts_wav_output_dir);
     }
     
+    uint64_t buffered_generation = ctx_omni->audio_generation.load();
     while (ctx_omni->t2w_thread_running) {
         // 检测打断事件
         if (ctx_omni->t2w_barge_reset.exchange(false) ||
@@ -11065,6 +11100,7 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
             
             // 重置 Python 缓存
             reset_python_t2w_cache(ctx_omni);
+            buffered_generation = ctx_omni->audio_generation.load();
             continue;
         }
         
@@ -11086,6 +11122,18 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
         
         std::unique_ptr<T2WOut> marker;
         const uint64_t audio_generation = ctx_omni->audio_generation.load();
+        if (audio_generation != buffered_generation) {
+            buffered_generation = audio_generation;
+            token_buffer = {4218, 4218, 4218};
+            if (has_pending_speech && ctx_omni->python_t2w_initialized) {
+                lock.unlock();
+                output_ok = reset_python_t2w_cache(ctx_omni);
+                has_pending_speech = false;
+                continue;
+            }
+            has_pending_speech = false;
+            output_ok = true;
+        }
         if (!queue.empty() && queue.front()->speech_ack) {
             marker.reset(queue.front());
             queue.pop();
@@ -11118,7 +11166,7 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
         while (lock.owns_lock() && !queue.empty() && !queue.front()->speech_ack) {
             T2WOut *t2w_out = queue.front();
             queue.pop();
-            if (ctx_omni->duplex_mode && t2w_out->audio_generation != audio_generation) {
+            if (t2w_out->audio_generation != audio_generation) {
                 delete t2w_out;
                 continue;
             }
@@ -11507,13 +11555,6 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                 continue;
             }
             audio_generation = ctx_omni->audio_generation.load();
-            if (audio_generation != buffered_generation) {
-                cv.wait(lock, [&] {
-                    return ctx_omni->t2w_barge_reset.load() || !ctx_omni->t2w_thread_running ||
-                           ctx_omni->session_stop_event.load();
-                });
-                continue;
-            }
         }
         const auto dequeue_time = std::chrono::steady_clock::now();
 
@@ -11583,6 +11624,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             while (!queue.empty() && !queue.front()->speech_ack) {
                 std::unique_ptr<T2WOut> output(queue.front());
                 queue.pop();
+                if (output->audio_generation != audio_generation) {
+                    continue;
+                }
                 perf_turn_id = output->perf_turn_id;
                 oldest_enqueue_time = std::min(oldest_enqueue_time, output->enqueue_time);
                 have_enqueue_time = true;
@@ -15344,6 +15388,20 @@ void omni_duplex_session_end(struct omni_context * ctx_omni) {
         ctx_omni->duplex_session = nullptr;
     }
     print_with_timestamp("omni_duplex_session_end: session destroyed\n");
+}
+
+uint64_t omni_advance_audio_generation(omni_context * ctx) {
+    uint64_t generation;
+    {
+        std::lock_guard<std::mutex> lock(ctx->speek_mtx);
+        if (ctx->tts_thread_info && ctx->tts_thread_info->stage) {
+            ctx->tts_thread_info->stage->bump_generation();
+            ctx->t2w_thread_info->stage->bump_generation();
+        }
+        generation = ctx->audio_generation.fetch_add(1) + 1;
+    }
+    ctx->speek_cv.notify_all();
+    return generation;
 }
 
 bool stop_speek(struct omni_context * ctx_omni){

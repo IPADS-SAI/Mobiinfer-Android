@@ -1057,6 +1057,7 @@ bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
 // The Python Token2Wav backend does not support this operation.
 bool omni_duplex_finish_tts_audio(struct omni_context * ctx_omni, int max_wait_ms = 120000);
 
+uint64_t omni_advance_audio_generation(omni_context * ctx);
 bool stop_speek(struct omni_context * ctx_omni);
 
 bool clean_kvcache(struct omni_context * ctx_omni);

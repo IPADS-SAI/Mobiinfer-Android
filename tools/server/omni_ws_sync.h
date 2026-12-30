@@ -204,6 +204,16 @@ struct WsAudioCallbackState {
     bool emitted_audio = false;
     bool detached = false;
 
+    void begin_response(std::string id, uint64_t generation, std::chrono::steady_clock::time_point start) {
+        std::lock_guard<std::mutex> lk(mtx);
+        response_id = std::move(id);
+        response_generation = generation;
+        response_start = start;
+        accumulate = false;
+        accum.clear();
+        emitted_audio = false;
+    }
+
     void detach() {
         std::lock_guard<std::mutex> lk(mtx);
         detached = true;
@@ -213,7 +223,7 @@ struct WsAudioCallbackState {
 
     // Handle an audio chunk from a T2W thread. If accumulating (non-streaming),
     // appends PCM to `accum`. Otherwise acquires a transport lease and invokes
-    // `send_fn(ws, session_id, response_id, response_start)` if still open.
+    // send_fn with a predicate to run at the transport's serialized write boundary.
     template <typename IsCurrent, typename SendFn>
     void on_audio_chunk(const float * samples, int n_samples, uint64_t generation,
                         IsCurrent && is_current, SendFn && send_fn) {
@@ -244,15 +254,15 @@ struct WsAudioCallbackState {
             return;
         }
 
-        {
+        const auto accept_write = [&] {
             std::lock_guard<std::mutex> lk(mtx);
             if (detached || generation != response_generation || !is_current(generation) ||
                 response_id != resp_id) {
-                return;
+                return false;
             }
             emitted_audio = true;
-        }
-
-        send_fn(*guard.get(), session_id, resp_id, resp_start);
+            return true;
+        };
+        send_fn(*guard.get(), session_id, resp_id, resp_start, accept_write);
     }
 };

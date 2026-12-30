@@ -547,6 +547,38 @@ class MiniCpmO55CatalogTest {
     }
 
     @Test
+    fun token2wavScanRecoversDonorRenamesAfterProcessDeath() {
+        val models = tempFolder.newFolder("models")
+        val donorModel = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
+        val siblingModel = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        val donor = File(models, donorModel.effectiveDirName)
+        val sibling = File(models, siblingModel.effectiveDirName)
+        val tokenDir = requireNotNull(donorModel.token2wavDir)
+        val paths = listOf("encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
+            "causal_hift.gguf", "prompt_cache-nt3.gguf").map { "$tokenDir/$it" }
+        paths.forEach { writeSidecar(donor, it, verified = false) }
+        val digests = paths.associateWith { ModelStorage.computeDigest(File(donor, it), "SHA-256") }
+        val shared = File(models, "shared/minicpm-o-5_5")
+        val staging = File(shared, ".token2wav-delete-${donor.name}")
+        val backup = File(shared, "${staging.name}.backup").apply {
+            mkdirs()
+            File(this, "existing").writeText("backup")
+        }
+        val original = File(donor, paths.first())
+        val staged = File(staging, paths.first()).apply { parentFile?.mkdirs() }
+        assertTrue(original.renameTo(staged))
+        assertFalse(original.exists())
+
+        repeat(2) {
+            assertEquals(File(donor, tokenDir), ModelStorage.resolveOmniToken2WavDir(sibling, siblingModel, digests))
+            assertEquals(digests.getValue(paths.first()), ModelStorage.computeDigest(original, "SHA-256"))
+            assertEquals("backup", File(shared, "token2wav-bundle/existing").readText())
+            assertFalse(staging.exists())
+            assertFalse(backup.exists())
+        }
+    }
+
+    @Test
     fun deletingOneTierMovesVerifiedAssetsAndRollsBackWhenHardLinksAreDenied() {
         val models = tempFolder.newFolder("models")
         val hq3 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))

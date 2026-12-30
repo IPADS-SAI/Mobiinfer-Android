@@ -376,7 +376,10 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
                     [&](FakeWebSocket & active_ws,
                         const std::string & s,
                         const std::string & r,
-                        std::chrono::steady_clock::time_point) {
+                        std::chrono::steady_clock::time_point, const auto & accept_write) {
+                        if (!accept_write()) {
+                            return;
+                        }
                         std::string b64 = float32_pcm_to_b64(samples, static_cast<size_t>(n_samples));
                         active_ws.send(make_audio_delta(s, r, b64).dump());
                     });
@@ -445,33 +448,43 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
         state->accumulate = true;
 
         const float pcm[4] = {0.25f, -0.25f, 0.5f, -0.5f};
-        uint64_t current_generation = 4;
-        state->response_generation = current_generation;
-        const auto is_current = [&](uint64_t generation) { return generation == current_generation; };
-        const auto unexpected_send = [](FakeWebSocket &, const std::string &, const std::string &, std::chrono::steady_clock::time_point) {
+        omni_context ctx;
+        ctx.audio_generation = 3;
+        const auto first = omni_advance_audio_generation(&ctx);
+        state->begin_response("first", first, std::chrono::steady_clock::now());
+        state->accumulate = true;
+        const auto is_current = [&](uint64_t generation) { return generation == ctx.audio_generation.load(); };
+        const auto unexpected_send = [](FakeWebSocket &, const std::string &, const std::string &, auto, const auto &) {
             CHECK_MSG(false, "must not emit invalid or stale audio, or emit while accumulating");
         };
-        state->on_audio_chunk(nullptr, 4, 4, is_current, unexpected_send);
-        state->on_audio_chunk(pcm, 0, 4, is_current, unexpected_send);
-        state->on_audio_chunk(pcm, 4, 3, is_current, unexpected_send);
-        state->on_audio_chunk(pcm, 4, 4, is_current, unexpected_send);
+        state->on_audio_chunk(nullptr, 4, first, is_current, unexpected_send);
+        state->on_audio_chunk(pcm, 0, first, is_current, unexpected_send);
+        state->on_audio_chunk(pcm, 4, first - 1, is_current, unexpected_send);
+        state->on_audio_chunk(pcm, 4, first, is_current, unexpected_send);
         CHECK(state->accum.size() == 4u);
         CHECK(std::fabs(state->accum[2] - 0.5f) < 1e-6f);
-        CHECK(fake_ws->sent.empty());
 
-        // Interrupt after Omni has accepted a chunk but before it reaches the sink.
-        ++current_generation;
-        state->on_audio_chunk(pcm, 4, 4, is_current, unexpected_send);
-        CHECK(state->accum.size() == 4u);
         state->accumulate = false;
-        state->response_id = "next";
-        state->response_generation = current_generation;
-        state->on_audio_chunk(pcm, 4, 4, is_current, unexpected_send);
-        CHECK(!state->emitted_audio);
-        state->on_audio_chunk(pcm, 4, 5, is_current,
-            [](FakeWebSocket &, const std::string &, const std::string & id, std::chrono::steady_clock::time_point) {
-                CHECK(id == "next");
+        uint64_t second = 0;
+        state->on_audio_chunk(pcm, 4, first, is_current,
+            [&](FakeWebSocket &, const std::string &, const std::string & id, auto, const auto & accept_write) {
+                CHECK(id == "first");
+                // Transition while the callback is preparing PCM for its socket write.
+                second = omni_advance_audio_generation(&ctx);
+                state->begin_response("second", second, std::chrono::steady_clock::now());
+                CHECK(!accept_write());
             });
+        CHECK(second == first + 1);
+        CHECK(state->accum.empty());
+        state->on_audio_chunk(pcm, 4, first, is_current, unexpected_send);
+        CHECK(!state->emitted_audio);
+        state->on_audio_chunk(pcm, 4, second, is_current,
+            [](FakeWebSocket & socket, const std::string &, const std::string & id, auto, const auto & accept_write) {
+                if (accept_write()) {
+                    socket.send(id);
+                }
+            });
+        CHECK(fake_ws->sent == std::vector<std::string>{"second"});
         CHECK(state->emitted_audio);
 
         state->detach();

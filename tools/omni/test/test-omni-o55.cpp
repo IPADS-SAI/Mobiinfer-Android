@@ -1806,7 +1806,11 @@ static int test_speech_workers_reuse_and_ordered_markers() {
     return 0;
 }
 
-static int test_rollover_flush_and_expired_marker() {
+static int test_rollover_flush_and_expired_marker(bool stall_after_claim) {
+    using namespace std::chrono_literals;
+    std::promise<void> claimed;
+    std::promise<void> release;
+    auto released = release.get_future();
     int finals = 0;
     bool final_before_reset = false;
     struct Fixture {
@@ -1841,6 +1845,10 @@ static int test_rollover_flush_and_expired_marker() {
     const auto generation = f.ctx.audio_generation.load();
     omni_set_audio_output_cb(&f.ctx, [&, generation](const float *, int count, int, bool final, uint64_t gen) {
         if (final && count == 0 && gen == generation) {
+            if (stall_after_claim) {
+                claimed.set_value();
+                released.wait();
+            }
             ++finals;
             // The service has read the process reply. The reset reply is unread.
             final_before_reset = std::ftell(f.replies.get()) ==
@@ -1857,6 +1865,16 @@ static int test_rollover_flush_and_expired_marker() {
         f.t2w.cv.notify_one();
         // The rollover cannot be claimed while the destination queue is locked.
         CHECK(!omni_wait_for_speech_marker(&f.ctx, true, 10));
+    }
+    if (stall_after_claim) {
+        auto result = std::async(std::launch::async, [&] {
+            return omni_wait_for_speech_marker(&f.ctx, true, 500);
+        });
+        const bool reached_claim = claimed.get_future().wait_for(2s) == std::future_status::ready;
+        const bool bounded = result.wait_for(1s) == std::future_status::ready;
+        release.set_value();
+        CHECK(reached_claim && bounded && !result.get());
+        return 0;
     }
     CHECK(omni_wait_for_speech_marker(&f.ctx, true, 1000));
     CHECK(finals == 1 && final_before_reset);
@@ -3270,7 +3288,8 @@ int main(int argc, char ** argv) {
     if (test_speech_cancellation_is_session_local() != 0) return 1;
     if (test_speech_stage_cancellation() != 0) return 1;
     if (test_speech_workers_reuse_and_ordered_markers() != 0) return 1;
-    if (test_rollover_flush_and_expired_marker() != 0) return 1;
+    if (test_rollover_flush_and_expired_marker(false) != 0) return 1;
+    if (test_rollover_flush_and_expired_marker(true) != 0) return 1;
     if (test_duplex_frame_admission() != 0) return 1;
     if (test_tool_call_speech_across_ticks() != 0) return 1;
     if (test_tool_call_speech_quoted_close() != 0) return 1;

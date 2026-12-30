@@ -416,6 +416,7 @@ object ModelStorage {
 
     private const val OMNI_SHARED_PATH = "shared/minicpm-o-5_5"
     private const val OMNI_SHARED_TOKEN2WAV_ROOT = "$OMNI_SHARED_PATH/token2wav-bundle"
+    private const val OMNI_DELETE_PREFIX = ".token2wav-delete-"
     private const val OMNI_VIEW_PREFIX = "omni-sidecars-"
     private val reapedOmniCaches = mutableSetOf<File>()
     internal val omniStorageLock = Any()
@@ -509,6 +510,8 @@ object ModelStorage {
         checkCancelled: () -> Unit = {},
     ): File? {
         val relative = model.token2wavDir ?: return null
+        val root = installedOmniModelsRoot(directory, model)
+        if (root != null) recoverOmniDonorDeletes(root, relative, digests, checkCancelled)
         val own = if (supportsSharedOmniSidecars(model)) {
             if (isSymbolicLink(directory) || directory.parentFile?.let(::isSymbolicLink) == true) return null
             resolveLocalScannedFile(directory, relative)
@@ -519,7 +522,7 @@ object ModelStorage {
         }
         if (own != null && hasValidToken2WavDir(own)) return own
 
-        val root = installedOmniModelsRoot(directory, model) ?: return null
+        if (root == null) return null
         return omniSidecarRoots(root, directory).firstNotNullOfOrNull { fallback ->
             verifiedToken2WavDir(fallback, relative, digests, checkCancelled)
         }
@@ -653,6 +656,53 @@ object ModelStorage {
         }
     }
 
+    // A donor-specific staging name identifies the original paths after process death.
+    // Before publication, roll back staged renames. After publication, reap the old bundle.
+    private fun recoverOmniDonorDeletes(
+        modelsRoot: File, tokenPath: String, digests: Map<String, String>, checkCancelled: () -> Unit = {},
+    ): Boolean {
+        val shared = resolveLocalScannedFile(modelsRoot, OMNI_SHARED_PATH) ?: return false
+        if (shared.listFiles().orEmpty().none { it.name.startsWith(OMNI_DELETE_PREFIX) }) return true
+        return synchronized(omniStorageLock) {
+            val bundle = File(shared, File(OMNI_SHARED_TOKEN2WAV_ROOT).name)
+            val donors = ModelInfo.ALL_KNOWN_MODELS.filter(::supportsSharedOmniSidecars)
+                .map { it.effectiveDirName }.distinct()
+            for (name in donors) {
+                val stageName = "$OMNI_DELETE_PREFIX$name"
+                val staging = resolveLocalScannedFile(shared, stageName) ?: return@synchronized false
+                val backup = resolveLocalScannedFile(shared, "$stageName.backup") ?: return@synchronized false
+                if (entryExists(backup)) {
+                    if (entryExists(bundle)) {
+                        if (!deleteDirectoryTreeSafe(backup)) return@synchronized false
+                    } else if (!backup.renameTo(bundle)) {
+                        return@synchronized false
+                    }
+                }
+                if (!entryExists(staging)) continue
+                val donor = resolveLocalScannedFile(modelsRoot, name) ?: return@synchronized false
+                for ((path, digest) in digests) {
+                    if (!path.startsWith("$tokenPath/")) continue
+                    checkCancelled()
+                    val staged = resolveLocalScannedFile(staging, path) ?: return@synchronized false
+                    if (!entryExists(staged)) continue
+                    val original = resolveLocalScannedFile(donor, path) ?: return@synchronized false
+                    if (entryExists(original)) {
+                        if (!isCompleteModelFile(original) || cachedSha256(original) { checkCancelled() } != digest) {
+                            return@synchronized false
+                        }
+                    } else {
+                        original.parentFile?.mkdirs()
+                        if (!staged.renameTo(original)) return@synchronized false
+                        invalidateDigestCacheUnder(original)
+                    }
+                }
+                if (!deleteDirectoryTreeSafe(staging)) return@synchronized false
+                invalidateDigestCacheUnder(staging)
+            }
+            true
+        }
+    }
+
     /** Preserve sidecars used by surviving sideloaded tiers before unlinking the donor. */
     internal fun deleteCatalogDirectory(
         directory: File,
@@ -662,7 +712,9 @@ object ModelStorage {
     ): Boolean = synchronized(omniStorageLock) {
         if (!supportsSharedOmniSidecars(model)) return@synchronized deleteDirectoryTreeSafe(directory)
         val modelsRoot = directory.parentFile ?: return@synchronized false
-        if (isSymbolicLink(modelsRoot)) return@synchronized false
+        if (isSymbolicLink(modelsRoot) ||
+            !recoverOmniDonorDeletes(modelsRoot, requireNotNull(model.token2wavDir), digests)
+        ) return@synchronized false
         val siblings = omniSidecarRoots(modelsRoot, directory).filter {
             it.parentFile == modelsRoot && completeOmniFile(it, model.ggufFileName) != null
         }
@@ -693,7 +745,7 @@ object ModelStorage {
         val stageBundle = siblings.any { !hasValidToken2WavDir(File(it, tokenPath)) } &&
             verifiedToken2WavDir(donor, tokenPath, digests) != null &&
             verifiedToken2WavDir(bundle, tokenPath, digests) == null
-        val staging = File(shared, ".token2wav-${java.util.UUID.randomUUID()}")
+        val staging = File(shared, "$OMNI_DELETE_PREFIX${donor.name}")
         val backup = File(shared, "${staging.name}.backup")
         val rollback = ArrayDeque<() -> Boolean>()
         var published = false
