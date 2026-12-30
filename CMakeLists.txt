@@ -23,6 +23,11 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(LLAMA_STANDALONE ON)
 
+    if (ANDROID)
+        include(cmake/reproducible-paths.cmake)
+        mobiinfer_android_reproducible_build("${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+
     include(git-vars)
 
     # configure project version

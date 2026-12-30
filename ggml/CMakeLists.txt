@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 
 project("ggml" C CXX ASM)
 
+if (ANDROID AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/reproducible-paths.cmake")
+    mobiinfer_android_reproducible_build("${CMAKE_CURRENT_SOURCE_DIR}/..")
+endif()
+
 ### GGML Version
 set(GGML_VERSION_MAJOR 0)
 set(GGML_VERSION_MINOR 13)

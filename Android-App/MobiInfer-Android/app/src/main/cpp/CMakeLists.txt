@@ -51,6 +51,12 @@ if(NOT EXISTS ${LLAMA_SRC}/CMakeLists.txt)
 endif()
 message(STATUS "Using llama.cpp-omni source at: ${LLAMA_SRC}")
 
+if(ANDROID)
+    set(_app_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../..")
+    include("${_app_repo_root}/cmake/reproducible-paths.cmake")
+    mobiinfer_android_reproducible_build("${_app_repo_root}" "${LLAMA_SRC}")
+endif()
+
 if(DEFINED MOBIINFER_VULKAN_SDK AND NOT "${MOBIINFER_VULKAN_SDK}" STREQUAL "")
     list(APPEND CMAKE_FIND_ROOT_PATH "${MOBIINFER_VULKAN_SDK}")
 endif()

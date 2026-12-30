@@ -483,6 +483,7 @@ tasks.register("buildGgmlCpu_v86") {
     inputs.property("ndkVersion", android.ndkVersion)
     inputs.property("kleidiaiSrc", System.getenv("KLEIDIAI_SRC") ?: "")
     inputs.file(File(repoRootDir, "CMakeLists.txt"))
+    inputs.file(File(repoRootDir, "cmake/reproducible-paths.cmake"))
     inputs.file(file("src/main/cpp/CMakeLists.txt"))
     inputs.files(fileTree(File(repoRootDir, "ggml")) {
         include("CMakeLists.txt", "cmake/**", "include/**", "src/**")
@@ -587,6 +588,11 @@ tasks.register("buildHtpSkels") {
     val outputsList = htpSkels.map { destDir.resolve("libggml-htp-$it.so") }
 
     inputs.dir(htpSrc)
+    inputs.files(
+        file("../../../cmake/reproducible-paths.cmake"),
+        file("../../../cmake/hexagon-reproducible.cmake"),
+        file("../../../cmake/hexagon-relative-source.py"),
+    )
     inputs.property("htpSkels", htpSkels)
     inputs.property("htpLto", htpLto)
     inputs.property("htpLinkThreads", htpLinkThreads)
@@ -674,6 +680,11 @@ val imageGenEnvGuardFile = file("src/main/cpp/android_env_guard.h")
 val imageGenPropRegistryFile = file("src/main/cpp/android_prop_registry.h")
 val imageGenJniUtf8File = file("src/main/cpp/jni_utf8.h")
 val imageGenRamTierFile = File(imageGenRepoRoot, "common/ram_tier.h")
+val imageGenReproducibleInputs = listOf(
+    "reproducible-paths.cmake",
+    "hexagon-reproducible.cmake",
+    "hexagon-relative-source.py",
+).map { File(imageGenRepoRoot, "cmake/$it") }
 val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
 val imageGenSourceCacheRoot = File(project.layout.buildDirectory.asFile.get(), "imagegen-source")
@@ -721,6 +732,7 @@ val imageGenBuildKey: String = run {
     feedFile("android_prop_registry.h", imageGenPropRegistryFile)
     feedFile("jni_utf8.h", imageGenJniUtf8File)
     feedFile("common/ram_tier.h", imageGenRamTierFile)
+    imageGenReproducibleInputs.forEach { feedFile("cmake:${it.name}", it) }
     digest.digest().joinToString("") { b -> "%02x".format(b) }.take(16)
 }
 
@@ -881,6 +893,7 @@ val buildImageGen = tasks.register("buildImageGen") {
     if (imageGenEnvGuardFile.isFile) inputs.file(imageGenEnvGuardFile)
     if (imageGenJniUtf8File.isFile) inputs.file(imageGenJniUtf8File)
     inputs.file(imageGenRamTierFile)
+    inputs.files(imageGenReproducibleInputs)
     inputs.file(imageGenLockFile)
     if (imageGenPatchesDir.isDirectory) inputs.dir(imageGenPatchesDir)
     outputs.file(imageGenStagedReady)
