@@ -912,6 +912,7 @@ internal class OmniVoiceSession {
             cameraGeneration: Long = call.camGen.get(),
             audioSampleCount: Int = audioPcm16k?.size ?: 0,
             retryOnBackpressure: Boolean = false,
+            visionCapturedElapsedMs: Long = 0L,
         ): Long = synchronized(replyLock) {
             if (!call.active.get()) return@synchronized 0L
             val hasVision = image != null && userSeq > 0L
@@ -944,6 +945,13 @@ internal class OmniVoiceSession {
             } else {
                 latestSubmittedFrame.updateAndGet { maxOf(it, frameId) }
                 lastKnownInFlight.incrementAndGet()
+                if (hasVision && cameraGeneration == call.camGen.get() && call.cameraEnabled.get()) {
+                    val acceptedMs = resolveVisionPushTimestampMs(
+                        capturedAtMs = visionCapturedElapsedMs,
+                        enqueueElapsedMs = SystemClock.elapsedRealtime(),
+                    )
+                    lastVisionPushElapsedMs.updateAndGet { prev -> maxOf(prev, acceptedMs) }
+                }
             }
             frameId
         }
@@ -978,13 +986,14 @@ internal class OmniVoiceSession {
                 ?.takeIf { it.generation == call.camGen.get() && call.cameraEnabled.get() }
         }
 
-        fun pushVideoOnly(frame: OmniVideoFrameCoalescer.Frame) {
+        fun pushVideoOnly(frame: OmniVideoFrameCoalescer.Frame, useEnqueueTimestamp: Boolean = false) {
             if (frame.generation != call.camGen.get() || !call.cameraEnabled.get()) return
             pushDuplexUnitTracked(
                 audioPcm16k = null,
                 image = frame.image,
                 userSeq = visionSeqCounter.incrementAndGet(),
                 cameraGeneration = frame.generation,
+                visionCapturedElapsedMs = if (useEnqueueTimestamp) 0L else frame.capturedAtMs,
             )
         }
 
@@ -994,7 +1003,9 @@ internal class OmniVoiceSession {
             ) return@synchronized
             val now = SystemClock.elapsedRealtime()
             val frame = call.videoFrames.drain(now, isSpeakingOrDecoding(now)) ?: return@synchronized
-            pushVideoOnly(frame)
+            // Deferred coalesced frames were buffered while the engine or AI playback was busy;
+            // stamp enqueue time so cooldown is not backdated into an immediate follow-up push.
+            pushVideoOnly(frame, useEnqueueTimestamp = true)
         }
 
         fun finishTurn(expectedId: Long, interrupted: Boolean): DuplexTranscriptTurn? =
@@ -1412,6 +1423,7 @@ internal class OmniVoiceSession {
                                 userSeq = if (admitted != null) visionSeqCounter.incrementAndGet() else 0L,
                                 cameraGeneration = camGenBeforeCapture,
                                 audioSampleCount = if (audioPayload != null) captured.sampleCount else 0,
+                                visionCapturedElapsedMs = admitted?.capturedAtMs ?: 0L,
                             )
                         }
                     }
@@ -1485,6 +1497,7 @@ internal class OmniVoiceSession {
                                     maxSliceNums = 1,
                                     userSeq = if (admitted != null) visionSeqCounter.incrementAndGet() else -2L,
                                     cameraGeneration = cameraGeneration,
+                                    visionCapturedElapsedMs = admitted?.capturedAtMs ?: 0L,
                                 )
                                 if (id > 0L) {
                                     trailingSilence.clear()
@@ -1589,7 +1602,6 @@ internal class OmniVoiceSession {
                         val latencyMs = computeFrameInferenceMs(res)
                         lastLatencyMs.set(latencyMs)
                         if (submittedVisionGen == call.camGen.get() && call.cameraEnabled.get()) {
-                            lastVisionPushElapsedMs.set(SystemClock.elapsedRealtime())
                             call.visionRefreshRequested.set(false)
                             val encodeMs = res.msEncode.roundToInt().coerceAtLeast(0)
                             val totalVisionCost = (
@@ -2445,6 +2457,17 @@ internal class OmniVoiceSession {
             if (!wasInitialOpenUnit && !hasImageBytes && aiSpeechActive) return null
             return silence
         }
+
+        internal const val MAX_VISION_CAPTURE_STAMP_LAG_MS = 500L
+
+        internal fun resolveVisionPushTimestampMs(capturedAtMs: Long, enqueueElapsedMs: Long): Long =
+            if (capturedAtMs in 1L..enqueueElapsedMs &&
+                enqueueElapsedMs - capturedAtMs <= MAX_VISION_CAPTURE_STAMP_LAG_MS
+            ) {
+                capturedAtMs
+            } else {
+                enqueueElapsedMs
+            }
 
         private fun idleVisionCooldownElapsed(nowMs: Long, lastAcceptedMs: Long, costMs: Int): Boolean {
             val intervalMs = if (costMs in 1..FAST_Q8_VISION_COST_1HZ_CEILING_MS) {

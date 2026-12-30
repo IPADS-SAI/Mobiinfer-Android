@@ -6,6 +6,7 @@ import kotlin.math.sin
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -211,5 +212,152 @@ class OmniVoiceSessionTest {
     fun heldTranscriptPreservesWordsEvenIfTheReplyRepeatsThem() {
         val spokenWords = "Of course! I'd be happy to help."
         assertEquals(spokenWords, OmniVoiceSession.sanitizeHeldTranscript(spokenWords))
+    }
+
+    @Test
+    fun visionPushTimestampPrefersCaptureTimeAndRestores1HzGating() {
+        // Valid capture timestamp <= enqueue time is preserved; invalid/future values fall back to enqueue time.
+        assertEquals(1_000L, OmniVoiceSession.resolveVisionPushTimestampMs(capturedAtMs = 1_000L, enqueueElapsedMs = 1_020L))
+        assertEquals(1_020L, OmniVoiceSession.resolveVisionPushTimestampMs(capturedAtMs = 0L, enqueueElapsedMs = 1_020L))
+        assertEquals(1_020L, OmniVoiceSession.resolveVisionPushTimestampMs(capturedAtMs = -5L, enqueueElapsedMs = 1_020L))
+        assertEquals(1_020L, OmniVoiceSession.resolveVisionPushTimestampMs(capturedAtMs = 1_500L, enqueueElapsedMs = 1_020L))
+
+        // Simulate 10 consecutive 1 Hz speech ticks where each frame completes 500 ms after capture.
+        // Completion-time stamping kills every second frame (500 ms < 950 ms -> 0.5 Hz);
+        // capture/enqueue-time stamping sustains full 1.0 Hz when engine pending == 0.
+        var lastCaptureStamped = 0L
+        var lastCompletionStamped = 0L
+        var admittedCapture = 0
+        var admittedCompletion = 0
+        for (tick in 1..10) {
+            val captureMs = tick * 1_000L
+            val enqueueMs = captureMs + 15L
+            val completeMs = captureMs + 500L
+
+            val planCapture = OmniVoiceSession.planDuplexAudioUnitDispatch(
+                isInitialOpenUnit = tick == 1,
+                hasUserSpeech = true,
+                trailingSilenceAfterSpeech = 0,
+                modelSpeakingTurnActive = false,
+                playbackAiSpeaking = false,
+                pendingUnitsInEngine = 0,
+                cameraEnabled = true,
+                nowElapsedMs = captureMs,
+                lastVisionPushElapsedMs = lastCaptureStamped,
+                fastDuplexVision1Hz = true,
+                lastVisionCostMs = 450,
+            )
+            if (planCapture.attachVision) {
+                admittedCapture++
+                lastCaptureStamped = maxOf(
+                    lastCaptureStamped,
+                    OmniVoiceSession.resolveVisionPushTimestampMs(captureMs, enqueueMs),
+                )
+            }
+
+            val planCompletion = OmniVoiceSession.planDuplexAudioUnitDispatch(
+                isInitialOpenUnit = tick == 1,
+                hasUserSpeech = true,
+                trailingSilenceAfterSpeech = 0,
+                modelSpeakingTurnActive = false,
+                playbackAiSpeaking = false,
+                pendingUnitsInEngine = 0,
+                cameraEnabled = true,
+                nowElapsedMs = captureMs,
+                lastVisionPushElapsedMs = lastCompletionStamped,
+                fastDuplexVision1Hz = true,
+                lastVisionCostMs = 450,
+            )
+            if (planCompletion.attachVision) {
+                admittedCompletion++
+                lastCompletionStamped = completeMs
+            }
+        }
+        assertEquals(5, admittedCompletion)
+        assertEquals(10, admittedCapture)
+
+        // Idle fast-vision 1 Hz path (cost <= 550 ms) also sustains 1.0 Hz under capture-time stamping.
+        var idleStamped = 1_000L
+        var idleAdmitted = 0
+        for (tick in 2..6) {
+            val nowMs = tick * 1_000L
+            val plan = OmniVoiceSession.planDuplexAudioUnitDispatch(
+                isInitialOpenUnit = false,
+                hasUserSpeech = false,
+                trailingSilenceAfterSpeech = 0,
+                modelSpeakingTurnActive = false,
+                playbackAiSpeaking = false,
+                pendingUnitsInEngine = 0,
+                cameraEnabled = true,
+                nowElapsedMs = nowMs,
+                lastVisionPushElapsedMs = idleStamped,
+                fastDuplexVision1Hz = true,
+                lastVisionCostMs = 450,
+            )
+            if (plan.attachVision) {
+                idleAdmitted++
+                idleStamped = OmniVoiceSession.resolveVisionPushTimestampMs(nowMs, nowMs + 20L)
+            }
+        }
+        assertEquals(5, idleAdmitted)
+
+        // Pending backpressure protection still suppresses duplicate vision attachment while in flight.
+        val inFlightPlan = OmniVoiceSession.planDuplexAudioUnitDispatch(
+            isInitialOpenUnit = false,
+            hasUserSpeech = true,
+            trailingSilenceAfterSpeech = 0,
+            modelSpeakingTurnActive = false,
+            playbackAiSpeaking = false,
+            pendingUnitsInEngine = 1,
+            cameraEnabled = true,
+            nowElapsedMs = 3_000L,
+            lastVisionPushElapsedMs = 1_000L,
+            fastDuplexVision1Hz = true,
+            lastVisionCostMs = 450,
+        )
+        assertTrue(inFlightPlan.pushAudio)
+        assertFalse(inFlightPlan.attachVision)
+
+        // Deferred coalesced drain regression: a frame buffered while busy (e.g. captured at t=1000,
+        // drained at t=3000) must stamp enqueue time (3000) instead of backdating cooldown to 1000,
+        // preventing an immediate back-to-back vision push 200 ms later.
+        val coalescer = OmniVideoFrameCoalescer()
+        val bufferedFrame = OmniVideoFrameCoalescer.Frame(
+            image = OmniDuplexImage.Encoded(byteArrayOf(1, 2, 3)),
+            generation = 0L,
+            capturedAtMs = 1_000L,
+        )
+        assertNull(coalescer.offer(bufferedFrame, nowMs = 1_000L, isSpeakingOrDecoding = true, forced = false))
+        val drained = coalescer.drain(nowMs = 3_000L, isSpeakingOrDecoding = false)
+        assertEquals(1_000L, drained?.capturedAtMs)
+        val drainedStamp = OmniVoiceSession.resolveVisionPushTimestampMs(
+            capturedAtMs = drained!!.capturedAtMs,
+            enqueueElapsedMs = 3_000L,
+        )
+        assertEquals(3_000L, drainedStamp)
+        // Exact lag boundary check (<= 500 ms retains capture time; > 500 ms clamps to enqueue time).
+        assertEquals(
+            2_500L,
+            OmniVoiceSession.resolveVisionPushTimestampMs(capturedAtMs = 2_500L, enqueueElapsedMs = 3_000L),
+        )
+        assertEquals(
+            3_000L,
+            OmniVoiceSession.resolveVisionPushTimestampMs(capturedAtMs = 2_499L, enqueueElapsedMs = 3_000L),
+        )
+        val followUpPlan = OmniVoiceSession.planDuplexAudioUnitDispatch(
+            isInitialOpenUnit = false,
+            hasUserSpeech = true,
+            trailingSilenceAfterSpeech = 0,
+            modelSpeakingTurnActive = false,
+            playbackAiSpeaking = false,
+            pendingUnitsInEngine = 0,
+            cameraEnabled = true,
+            nowElapsedMs = 3_200L,
+            lastVisionPushElapsedMs = drainedStamp,
+            fastDuplexVision1Hz = true,
+            lastVisionCostMs = 450,
+        )
+        assertTrue(followUpPlan.pushAudio)
+        assertFalse(followUpPlan.attachVision)
     }
 }
