@@ -1449,6 +1449,8 @@ internal class OmniVoiceSession {
                             bargeInFastFlushPending = false
                             bargeInFlushTargetSamples = rate
                         }
+                        val nowElapsed = SystemClock.elapsedRealtime()
+                        val playing = !muted && playback.isAiSpeaking(nowElapsed)
                         val speechDecision: DuplexCaptureSpeechDecision
                         val frameHasSpeech = if (muted) {
                             frameBuf.fill(0f)
@@ -1460,8 +1462,6 @@ internal class OmniVoiceSession {
                             )
                             false
                         } else {
-                            val nowElapsed = SystemClock.elapsedRealtime()
-                            val playing = playback.isAiSpeaking(nowElapsed)
                             val speech = vad.processFrame(
                                 frameBuf,
                                 playing = playing,
@@ -1521,7 +1521,14 @@ internal class OmniVoiceSession {
                             quietSpeechFrames = minOf(SPEECH_ONSET_QUIET_FRAMES, quietSpeechFrames + 1)
                         }
 
-                        quietTail.onFrame(frameHasSpeech, frameSamples)
+                        quietTail.onFrame(
+                            frameHasSpeech,
+                            frameSamples,
+                            voiceOnly = !muted && !playing && !call.cameraEnabled.get() &&
+                                !call.forceScreenShareFrames && !modelSpeakingTurnActive.get() &&
+                                !bargeInFastFlushPending && !bargeInPendingCommit.get(),
+                            vad = vad,
+                        )
 
                         if (!collectingUnit) {
                             preRollRing.write(frameBuf, frameSamples)
@@ -2825,25 +2832,39 @@ internal class OmniVoiceSession {
 
     internal class DuplexQuietTail(sampleRate: Int) {
         private val requiredQuietSamples = sampleRate * 360 / 1_000
+        private val cleanQuietSamples = sampleRate * 260 / 1_000
         private val flushAlignmentSamples = sampleRate / 10
         private var speechPending = false
+        private var voiceOnlyThroughout = false
+        private var confidentSpeech = false
         private var quietSamples = 0
         var unitSawSpeech = false
             private set
 
-        fun onFrame(hasSpeech: Boolean, sampleCount: Int) {
+        fun onFrame(hasSpeech: Boolean, sampleCount: Int, voiceOnly: Boolean, vad: OmniAudioVad) {
+            // Remember the first of the two onset frames, even across a one-second unit boundary.
+            if (!speechPending && !hasSpeech) {
+                voiceOnlyThroughout = voiceOnly
+                return
+            }
+            voiceOnlyThroughout = voiceOnlyThroughout && voiceOnly
             if (hasSpeech) {
+                if (quietSamples > 0) confidentSpeech = false
+                confidentSpeech = confidentSpeech || vad.confidentVoice
                 speechPending = true
                 unitSawSpeech = true
                 quietSamples = 0
-            } else if (speechPending) {
+            } else {
+                if (!vad.quietFrame) confidentSpeech = false
                 quietSamples += sampleCount
             }
         }
 
-        fun isReady(unitSamples: Int): Boolean =
-            speechPending && quietSamples >= requiredQuietSamples &&
+        fun isReady(unitSamples: Int): Boolean {
+            val required = if (voiceOnlyThroughout && confidentSpeech) cleanQuietSamples else requiredQuietSamples
+            return speechPending && quietSamples >= required &&
                 unitSamples > 0 && unitSamples % flushAlignmentSamples == 0
+        }
 
         fun onUnitFlushed(quietTailReady: Boolean) {
             unitSawSpeech = false
@@ -2853,6 +2874,8 @@ internal class OmniVoiceSession {
 
         fun reset() {
             speechPending = false
+            voiceOnlyThroughout = false
+            confidentSpeech = false
             unitSawSpeech = false
             quietSamples = 0
         }
