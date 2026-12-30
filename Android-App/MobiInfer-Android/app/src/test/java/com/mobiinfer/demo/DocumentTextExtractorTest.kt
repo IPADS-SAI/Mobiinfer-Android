@@ -601,7 +601,7 @@ class DocumentTextExtractorTest {
 
     @Test
     fun chatAdapterDiffDetectsDocumentBadgeChanges() {
-        val diff = ChatAdapter.DiffCallback()
+        val diff = ChatMessageDiffCallback()
         val base = ChatMessage.UserMessage(
             id = 42L,
             text = "Summarize this",

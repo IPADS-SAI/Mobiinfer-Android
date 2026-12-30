@@ -1,14 +1,12 @@
 package com.mobiinfer.demo
 
-import android.content.res.ColorStateList
 import android.util.Log
-import android.view.View
-import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
-import androidx.core.view.ViewCompat
+import com.mobiinfer.demo.ui.home.HomeApiCapsuleState
+import com.mobiinfer.demo.ui.home.HomeCapsuleDotState
+import com.mobiinfer.demo.ui.home.LocalApiCapsuleUiPort
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -25,13 +23,7 @@ import kotlinx.coroutines.launch
  */
 internal class LocalApiStatusCapsule(
     private val activity: AppCompatActivity,
-    private val container: View,
-    private val triggerView: View,
-    private val dotView: View,
-    private val workingProgress: View,
-    private val labelView: TextView,
-    private val copyButton: View,
-    private val stopButton: View,
+    private val uiPort: LocalApiCapsuleUiPort,
     private val engineProvider: () -> LlamaEngine?,
 ) {
     private var currentInfo: LlamaEngine.LocalApiRunningInfo = LlamaEngine.LocalApiRunningInfo()
@@ -54,32 +46,27 @@ internal class LocalApiStatusCapsule(
         onDismissed = { syncPolling() },
     )
 
-    init {
-        triggerView.setOnClickListener {
-            if (currentInfo.shouldShowCapsule) {
-                monitorSheet.show(latestSnapshot)
-                // BottomSheet polls at 1000ms and feeds onSnapshotUpdated; pause duplicate capsule poll.
-                if (monitorSheet.isShowing) {
-                    stopPolling()
-                }
+    fun onTriggerClick() {
+        if (currentInfo.shouldShowCapsule) {
+            monitorSheet.show(latestSnapshot)
+            // BottomSheet polls at 1000ms and feeds onSnapshotUpdated; pause duplicate capsule poll.
+            if (monitorSheet.isShowing) {
+                stopPolling()
             }
         }
-        copyButton.setOnClickListener { showCopyConfigPicker() }
-        stopButton.setOnClickListener { stopLocalApiKeepModel() }
     }
+
+    fun onCopyClick() = showCopyConfigPicker()
+
+    fun onStopClick() = stopLocalApiKeepModel()
 
     fun setActivityResumed(resumed: Boolean) {
         activityResumed = resumed
         monitorSheet.setHostResumed(resumed)
-        if (resumed) {
-            if (currentInfo.shouldShowCapsule) {
-                applyLiveSummary(buildUiState(currentInfo), latestSnapshot)
-            }
-            syncPolling()
-        } else {
-            stopPolling()
-            stopWorkingAnimation()
+        if (currentInfo.shouldShowCapsule) {
+            applyLiveSummary(buildUiState(currentInfo), latestSnapshot)
         }
+        if (resumed) syncPolling() else stopPolling()
     }
 
     fun render(info: LlamaEngine.LocalApiRunningInfo) {
@@ -88,22 +75,17 @@ internal class LocalApiStatusCapsule(
         if (!uiState.visible) {
             latestSnapshot = null
             stopPolling()
-            stopWorkingAnimation()
             dismissDialogs()
-            container.visibility = View.GONE
             stopping = false
+            uiPort.render(HomeApiCapsuleState(visible = false))
             return
         }
-        container.visibility = View.VISIBLE
         applyLiveSummary(uiState, latestSnapshot)
-        stopButton.isEnabled = !stopping
-        copyButton.isEnabled = !stopping
         syncPolling()
     }
 
     fun dismissDialogs() {
         stopPolling()
-        stopWorkingAnimation()
         monitorSheet.dismiss()
         activeDialog?.dismiss()
         activeDialog = null
@@ -158,7 +140,10 @@ internal class LocalApiStatusCapsule(
         uiState: CapsuleUiState,
         snapshot: LocalApiTelemetrySnapshot?,
     ) {
-        if (!uiState.visible) return
+        if (!uiState.visible) {
+            uiPort.render(HomeApiCapsuleState(visible = false))
+            return
+        }
         val templates = LocalApiTelemetry.CapsuleFormatTemplates(
             idle = { ep -> activity.getString(R.string.local_api_capsule_idle, ep) },
             idleWithCount = { ep, count -> activity.getString(R.string.local_api_capsule_idle_count, ep, count) },
@@ -168,34 +153,21 @@ internal class LocalApiStatusCapsule(
             },
             recentError = { ep, code -> activity.getString(R.string.local_api_capsule_recent_error, ep, code) },
         )
-        labelView.text = LocalApiTelemetry.formatCapsuleSummary(uiState.compactEndpoint, snapshot, templates)
-
+        val summary = LocalApiTelemetry.formatCapsuleSummary(uiState.compactEndpoint, snapshot, templates)
         val dotState = LocalApiTelemetry.resolveDotState(snapshot)
-        val dotColorRes = when (dotState) {
-            LocalApiTelemetry.CapsuleDotState.SERVING -> R.color.monitor_dot_serving
-            LocalApiTelemetry.CapsuleDotState.ERROR -> R.color.monitor_dot_error
-            LocalApiTelemetry.CapsuleDotState.IDLE -> R.color.monitor_dot_idle
-        }
-        ViewCompat.setBackgroundTintList(
-            dotView,
-            ColorStateList.valueOf(ContextCompat.getColor(activity, dotColorRes)),
-        )
-        if (dotState == LocalApiTelemetry.CapsuleDotState.SERVING && activityResumed) {
-            dotView.visibility = View.GONE
-            workingProgress.visibility = View.VISIBLE
-            ViewCompat.setBackgroundTintList(
-                container,
-                ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.primary_container)),
+        uiPort.render(
+            HomeApiCapsuleState(
+                visible = true,
+                label = summary,
+                dotState = when (dotState) {
+                    LocalApiTelemetry.CapsuleDotState.SERVING -> HomeCapsuleDotState.Serving
+                    LocalApiTelemetry.CapsuleDotState.ERROR -> HomeCapsuleDotState.Error
+                    LocalApiTelemetry.CapsuleDotState.IDLE -> HomeCapsuleDotState.Idle
+                },
+                working = dotState == LocalApiTelemetry.CapsuleDotState.SERVING && activityResumed,
+                actionsEnabled = !stopping,
             )
-        } else {
-            stopWorkingAnimation()
-        }
-    }
-
-    private fun stopWorkingAnimation() {
-        workingProgress.visibility = View.GONE
-        dotView.visibility = View.VISIBLE
-        ViewCompat.setBackgroundTintList(container, null)
+        )
     }
 
     private fun showCopyConfigPicker() {
@@ -261,8 +233,10 @@ internal class LocalApiStatusCapsule(
         if (stopping) return
         val engine = engineProvider() ?: return
         stopping = true
-        stopButton.isEnabled = false
-        copyButton.isEnabled = false
+        val currentUi = buildUiState(currentInfo)
+        if (currentUi.visible) {
+            applyLiveSummary(currentUi, latestSnapshot)
+        }
         activity.lifecycleScope.launch {
             try {
                 engine.stopLocalApi()

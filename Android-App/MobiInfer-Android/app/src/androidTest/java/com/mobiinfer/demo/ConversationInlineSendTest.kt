@@ -3,17 +3,17 @@ package com.mobiinfer.demo
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
-import android.view.View
 import android.view.inspector.WindowInspector
 import android.widget.Button
-import android.widget.EditText
 import android.widget.ListPopupWindow
 import androidx.lifecycle.Lifecycle
-import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
+import com.mobiinfer.demo.ui.home.HomeChatListCallbacks
+import com.mobiinfer.demo.ui.home.HomeScreenCallbacks
+import com.mobiinfer.demo.ui.home.HomeUiStateHolder
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -67,7 +67,7 @@ class ConversationInlineSendTest {
         val popupField = ChatModelSessionCoordinator::class.java.getDeclaredField("activeModelSelectorPopup")
             .apply { isAccessible = true }
         fun popup(activity: MainActivity) = popupField.get(activity.modelSessionCoordinator) as? ListPopupWindow
-        onActivity { assertTrue(it.findViewById<View>(R.id.btn_model_select).performClick()) }
+        onActivity { it.homeCallbacks().topChrome.onModelSelectClick() }
         await("toolbar model selector") { popup(it)?.isShowing == true }
         onActivity {
             val menu = requireNotNull(popup(it))
@@ -152,7 +152,7 @@ class ConversationInlineSendTest {
             scenario.await("destination history sync") {
                 (field("conversationLoadJob").get(it) as? Job)?.isActive != true &&
                     field("contextRefreshJob").get(it) == null && engine.isReady &&
-                    (field("etInput").get(it) as EditText).isEnabled
+                    it.inputEnabled()
             }
             if (destination == Destination.SAVED) {
                 val replayed = bridge.snapshotTextTurnsForNativeSync().filterNot { it.first == "system" }
@@ -319,7 +319,7 @@ class ConversationInlineSendTest {
             assertEquals(listOf("A 1"), ConversationStore.toHistoryTurns(saved).map { it.text })
             scenario.onActivity {
                 if (failLoad) {
-                    assertEquals(prompt, it.findViewById<EditText>(R.id.et_input).text.toString())
+                    assertEquals(prompt, it.inputText())
                 } else {
                     val image = it.messages().filterIsInstance<ChatMessage.UserMessage>().last()
                     assertEquals(prompt, image.text)
@@ -367,7 +367,7 @@ class ConversationInlineSendTest {
         }
         runBlocking { withTimeout(10_000) { requireNotNull(first).join() } }
         scenario.onActivity {
-            assertEquals(prompt, it.findViewById<EditText>(R.id.et_input).text.toString())
+            assertEquals(prompt, it.inputText())
         }
         val replay = CompletableDeferred<List<ChatHistoryTurn>>()
         scenario.onActivity { activity ->
@@ -411,7 +411,7 @@ class ConversationInlineSendTest {
                 WelcomeAction.KEEP -> Unit
                 // Exercise the UI step after a successful engine clear without loading weights.
                 WelcomeAction.CLEAR -> activity.call("clearChatUI", false)
-                WelcomeAction.NEW_DRAFT -> activity.findViewById<Button>(R.id.btn_new_conversation).performClick()
+                WelcomeAction.NEW_DRAFT -> activity.call("startNewConversation")
             }
         }
         scenario.recreate()
@@ -464,11 +464,11 @@ class ConversationInlineSendTest {
 
     @Test
     fun switchingChatsDetachesTheDownloadCardAndItsPendingSend() = withChats { scenario ->
-        lateinit var cancel: Button
+        lateinit var cancel: () -> Unit
         scenario.onActivity {
             it.modelSessionCoordinator.pendingPrompt = "Pending download in A"
             it.inlineDownloadCoordinator.showDownloadPrompt(LlamaEngine.getSelectedModel(app))
-            cancel = it.bindCancelButton(expectedId = 2L)
+            cancel = it.bindCancelAction(expectedId = 2L)
             it.call("openConversation", b, false, false)
         }
         scenario.awaitChat(b)
@@ -477,7 +477,7 @@ class ConversationInlineSendTest {
             // A stale cancel action must never use card 2 to remove B's message 2
             // or disturb a subsequent send in B.
             it.modelSessionCoordinator.pendingPrompt = "Pending send from B"
-            assertTrue(cancel.performClick())
+            cancel()
             assertEquals("Pending send from B", it.modelSessionCoordinator.pendingPrompt)
             it.modelSessionCoordinator.pendingPrompt = null
         }
@@ -486,36 +486,34 @@ class ConversationInlineSendTest {
     @Test
     fun staleCancelCannotDismissAnotherChatsIdenticalDownloadCard() = withChats(aSize = kept.size) { scenario ->
         val model = LlamaEngine.getSelectedModel(app)
-        lateinit var cancelA: Button
+        lateinit var cancelA: () -> Unit
         scenario.onActivity {
             it.modelSessionCoordinator.pendingPrompt = "Pending download in A"
             it.inlineDownloadCoordinator.showDownloadPrompt(model)
-            cancelA = it.bindCancelButton(expectedId = 5L)
+            cancelA = it.bindCancelAction(expectedId = 5L)
             it.call("openConversation", b, false, false)
         }
         scenario.awaitChat(b)
         scenario.onActivity {
             it.modelSessionCoordinator.pendingPrompt = "Draft in B"
             it.inlineDownloadCoordinator.showDownloadPrompt(model)
-            val cancelB = it.bindCancelButton(expectedId = 5L)
-            assertTrue(cancelA.performClick())
+            val cancelB = it.bindCancelAction(expectedId = 5L)
+            cancelA()
             assertTrue("B's card was removed by A", it.inlineDownloadCoordinator.hasActiveCard)
             assertEquals("Draft in B", it.modelSessionCoordinator.pendingPrompt)
-            assertTrue(cancelB.performClick())
+            cancelB()
             assertFalse(it.inlineDownloadCoordinator.hasActiveCard)
-            assertEquals("Draft in B", it.findViewById<EditText>(R.id.et_input).text.toString())
+            assertEquals("Draft in B", it.inputText())
         }
     }
 
-    // Keep the actual bound callback alive across list updates, independent of holder recycling.
-    private fun MainActivity.bindCancelButton(expectedId: Long): Button {
+    // Keep the actual bound callback alive across list updates, independent of row recycling.
+    private fun MainActivity.bindCancelAction(expectedId: Long): () -> Unit {
         val card = messages().filterIsInstance<ChatMessage.ModelDownloadPrompt>().single()
         assertEquals(expectedId, card.id)
-        val list = findViewById<RecyclerView>(R.id.recycler_chat)
-        val adapter = list.adapter as ChatAdapter
-        val row = layoutInflater.inflate(R.layout.item_download_prompt, list, false)
-        adapter.DownloadPromptViewHolder(row).bind(card)
-        return row.findViewById(R.id.btn_download_cancel)
+        val callbacks = field("homeChatListCallbacks").get(this) as HomeChatListCallbacks
+        val onDownloadAction = requireNotNull(callbacks.onDownloadAction)
+        return { onDownloadAction(card, DownloadAction.CANCEL) }
     }
 
     private fun withChats(aSize: Int = 1, exercise: (ActivityScenario<MainActivity>) -> Unit) {
@@ -557,6 +555,16 @@ class ConversationInlineSendTest {
         MainActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
 
     private fun MainActivity.messages() = field("messages").get(this) as List<*>
+
+    private fun MainActivity.homeUi(): HomeUiStateHolder =
+        field("homeUi").get(this) as HomeUiStateHolder
+
+    private fun MainActivity.homeCallbacks(): HomeScreenCallbacks =
+        field("homeCallbacks").get(this) as HomeScreenCallbacks
+
+    private fun MainActivity.inputText(): String = homeUi().inputText()
+
+    private fun MainActivity.inputEnabled(): Boolean = homeUi().inputBar.input.enabled
 
     private fun MainActivity.call(name: String, vararg args: Any?) {
         val method = MainActivity::class.java.declaredMethods.single {

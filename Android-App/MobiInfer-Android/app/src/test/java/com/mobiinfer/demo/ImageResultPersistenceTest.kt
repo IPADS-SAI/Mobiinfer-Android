@@ -58,7 +58,7 @@ class ImageResultPersistenceTest {
 
     @Test fun adapterRebindsWhenOnlyTheOriginOfAResultChanges() {
         val image = result(tool = false, seed = 77)
-        assertFalse(ChatAdapter.DiffCallback().areContentsTheSame(image, image.copy(requestedByModel = true)))
+        assertFalse(ChatMessageDiffCallback().areContentsTheSame(image, image.copy(requestedByModel = true)))
     }
 
     private fun saveRows(rows: List<ChatMessage>): File =

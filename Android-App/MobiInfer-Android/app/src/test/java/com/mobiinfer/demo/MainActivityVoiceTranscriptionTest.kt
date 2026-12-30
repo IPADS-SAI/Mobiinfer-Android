@@ -61,7 +61,7 @@ class MainActivityVoiceTranscriptionTest {
         assertTrue(restorePendingDraft.contains("pendingPrompt?.let(onRestoreDraftText)"))
         assertTrue(activity.contains("onRestoreDraftText = ::restoreComposerDraft"))
         assertTrue(restoreComposerDraft.indexOf("useVoiceInput = false") in
-            0 until restoreComposerDraft.indexOf("etInput.setText(text)"))
+            0 until restoreComposerDraft.indexOf("homeUi.setInputText(text)"))
         assertTrue(restoreComposerDraft.contains("refreshSendButtonState()"))
     }
 }

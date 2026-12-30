@@ -1,15 +1,12 @@
 package com.mobiinfer.demo
 
 import android.os.SystemClock
-import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.EditText
-import androidx.core.view.GravityCompat
-import androidx.drawerlayout.widget.DrawerLayout
-import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.mobiinfer.demo.ui.home.HomeScreenCallbacks
+import com.mobiinfer.demo.ui.home.HomeUiStateHolder
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -45,36 +42,55 @@ class BulkDeleteDuringModelLoadTest {
                 scenario.onActivity { it.openChat(ids.first()) }
                 await(scenario, "all three chats in the drawer") {
                     currentId() == ids.first() &&
-                        findViewById<RecyclerView>(R.id.recycler_conversations).adapter?.itemCount == ids.size &&
-                        findViewById<View>(R.id.btn_conv_select_mode).isEnabled
+                        homeUi().drawerContent.conversations.size == ids.size &&
+                        homeUi().drawerContent.selection.selectModeEnabled
                 }
                 scenario.onActivity { activity ->
-                    activity.findViewById<DrawerLayout>(R.id.drawer_layout).openDrawer(GravityCompat.START, false)
-                    val select = activity.findViewById<View>(R.id.btn_conv_select_mode)
-                    val all = activity.findViewById<View>(R.id.btn_conv_select_all)
-                    val delete = activity.findViewById<View>(R.id.btn_conv_bulk_delete)
-                    assertTrue(select.performClick())
-                    assertTrue(all.isShown && delete.isShown)
-                    assertFalse(delete.isEnabled)
-                    assertTrue(all.performClick())
-                    assertTrue(delete.isEnabled)
-                    assertTrue(all.performClick())
-                    assertFalse(delete.isEnabled)
-                    assertTrue(all.performClick())
-                    assertTrue(delete.performClick())
+                    activity.homeCallbacks().topChrome.onMenuClick()
+                    assertTrue(activity.homeUi().drawerVisible)
+                    val drawer = activity.homeCallbacks().drawer
+                    val initial = activity.homeUi().drawerContent.selection
+                    assertTrue(initial.selectModeEnabled)
+                    assertFalse(initial.isSelecting)
+
+                    drawer.onToggleSelectMode()
+                    val selecting = activity.homeUi().drawerContent.selection
+                    assertTrue(selecting.isSelecting)
+                    assertTrue(selecting.selectModeEnabled)
+                    assertFalse(selecting.bulkDeleteEnabled)
+
+                    drawer.onToggleSelectAll()
+                    val allSelected = activity.homeUi().drawerContent.selection
+                    assertTrue(allSelected.allChecked)
+                    assertEquals(ids.size, allSelected.checkedCount)
+                    assertTrue(allSelected.bulkDeleteEnabled)
+
+                    drawer.onToggleSelectAll()
+                    val noneSelected = activity.homeUi().drawerContent.selection
+                    assertFalse(noneSelected.allChecked)
+                    assertEquals(0, noneSelected.checkedCount)
+                    assertFalse(noneSelected.bulkDeleteEnabled)
+
+                    drawer.onToggleSelectAll()
+                    val allAgain = activity.homeUi().drawerContent.selection
+                    assertTrue(allAgain.allChecked)
+                    assertTrue(allAgain.bulkDeleteEnabled)
+                    drawer.onBulkDelete()
                 }
                 pressDialogButton("button2")
                 await(scenario, "the cancelled dialog to close") { hasWindowFocus() }
                 assertEquals(ids, ConversationStore.list(app).map { it.id }.toSet())
                 scenario.onActivity { activity ->
-                    val delete = activity.findViewById<View>(R.id.btn_conv_bulk_delete)
-                    assertTrue(delete.isEnabled && delete.performClick())
+                    val selection = activity.homeUi().drawerContent.selection
+                    assertTrue(selection.bulkDeleteEnabled)
+                    assertEquals(ids.size, selection.checkedCount)
+                    activity.homeCallbacks().drawer.onBulkDelete()
                 }
                 pressDialogButton("button1")
                 await(scenario, "a new empty draft after confirmation") {
                     currentId() != null && currentId() !in ids &&
-                        findViewById<RecyclerView>(R.id.recycler_conversations).adapter?.itemCount == 0 &&
-                        !findViewById<View>(R.id.btn_conv_select_mode).isEnabled
+                        homeUi().drawerContent.conversations.isEmpty() &&
+                        !homeUi().drawerContent.selection.selectModeEnabled
                 }
             }
             runBlocking {
@@ -162,7 +178,7 @@ class BulkDeleteDuringModelLoadTest {
                 await(scenario, "the unselected chat B to open") {
                     currentId() == b && chatMessages() == bMessages
                 }
-                scenario.onActivity { it.findViewById<EditText>(R.id.et_input).setText("Unsent text in B") }
+                scenario.onActivity { it.homeUi().setInputText("Unsent text in B") }
                 releaseLoad.complete(Unit)
                 runBlocking { withTimeout(10_000) { checkNotNull(loadJob).join() } }
                 assertTrue("The detached load must finish after the deletion", deliveredLoadResult)
@@ -171,7 +187,7 @@ class BulkDeleteDuringModelLoadTest {
                     assertFalse("The stale load must not prepare a system prompt", preparedPrompt)
                     assertEquals(b, activity.currentId())
                     assertEquals(bMessages, activity.chatMessages())
-                    assertEquals("Unsent text in B", activity.findViewById<EditText>(R.id.et_input).text.toString())
+                    assertEquals("Unsent text in B", activity.homeUi().inputText())
                     activity.call("persistCurrentConversation")
                 }
                 runBlocking {
@@ -232,6 +248,11 @@ class BulkDeleteDuringModelLoadTest {
 
     private fun MainActivity.chatMessages(): List<ChatMessage> =
         (field("messages") as List<*>).filterIsInstance<ChatMessage>()
+
+    private fun MainActivity.homeUi(): HomeUiStateHolder = field("homeUi") as HomeUiStateHolder
+
+    private fun MainActivity.homeCallbacks(): HomeScreenCallbacks =
+        field("homeCallbacks") as HomeScreenCallbacks
 
     private fun MainActivity.field(name: String): Any? =
         javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)

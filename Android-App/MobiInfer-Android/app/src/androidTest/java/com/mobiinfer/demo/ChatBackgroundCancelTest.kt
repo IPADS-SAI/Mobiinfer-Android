@@ -2,12 +2,12 @@ package com.mobiinfer.demo
 
 import android.content.res.Configuration
 import android.os.SystemClock
-import android.view.View
-import android.widget.EditText
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.mobiinfer.demo.ui.home.HomeScreenCallbacks
+import com.mobiinfer.demo.ui.home.HomeUiStateHolder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -144,7 +144,7 @@ class ChatBackgroundCancelTest {
             waitFor(30_000L, "MainActivity resumed with a loaded engine on an awake, unlocked device") {
                 scenario!!.state == Lifecycle.State.RESUMED &&
                     scenario!!.withActivity { activity ->
-                        engine.isReady && activity.findViewById<View>(R.id.et_input).isEnabled
+                        engine.isReady && homeUi(activity).inputBar.input.enabled
                     }
             }
             // The fresh draft lives in the activity until the first message.
@@ -174,8 +174,8 @@ class ChatBackgroundCancelTest {
             // Negative: a second tap while busy must not start a concurrent stream.
             val aiCountBeforeBusyTap = aiMessages(scenario!!).size
             scenario!!.withActivity { activity ->
-                activity.findViewById<EditText>(R.id.et_input).setText("second concurrent prompt must be rejected")
-                activity.findViewById<View>(R.id.btn_send).performClick()
+                homeUi(activity).setInputText("second concurrent prompt must be rejected")
+                sendFromUi(activity)
             }
             assertEquals("busy send must not add a message", aiCountBeforeBusyTap, aiMessages(scenario!!).size)
 
@@ -211,7 +211,7 @@ class ChatBackgroundCancelTest {
             assertFalse(firstAfterCancel.isGenerating)
             assertTrue(
                 "onCompletion must re-enable input",
-                scenario!!.withActivity { it.findViewById<View>(R.id.et_input).isEnabled }
+                scenario!!.withActivity { homeUi(it).inputBar.input.enabled }
             )
             val textAfterCancel = firstAfterCancel.text
 
@@ -219,7 +219,7 @@ class ChatBackgroundCancelTest {
             scenario!!.moveToState(Lifecycle.State.RESUMED)
             waitFor(15_000L, "foreground input restored") {
                 engine.state.value is LlamaState.ModelReady &&
-                    scenario!!.withActivity { it.findViewById<View>(R.id.et_input).isEnabled }
+                    scenario!!.withActivity { homeUi(it).inputBar.input.enabled }
             }
             val secondBaseCount = aiMessages(scenario!!).size
             sendUiPrompt(scenario!!, "Reply with exactly one short word: READY")
@@ -258,7 +258,7 @@ class ChatBackgroundCancelTest {
             waitFor(30_000L, "both replies restored after activity recreation") {
                 scenario!!.state == Lifecycle.State.RESUMED && engine.isReady &&
                     aiMessages(scenario!!).size == secondBaseCount + 1 &&
-                    scenario!!.withActivity { it.findViewById<View>(R.id.et_input).isEnabled }
+                    scenario!!.withActivity { homeUi(it).inputBar.input.enabled }
             }
             val restored = aiMessages(scenario!!)
             assertEquals(newId, scenario!!.withActivity { readField(it, "currentConversationId") })
@@ -326,14 +326,23 @@ class ChatBackgroundCancelTest {
 
     private fun sendUiPrompt(scenario: ActivityScenario<MainActivity>, prompt: String) {
         scenario.withActivity { activity ->
-            val input = activity.findViewById<EditText>(R.id.et_input)
-            val send = activity.findViewById<View>(R.id.btn_send)
-            assertTrue("input must be enabled before sending", input.isEnabled)
-            assertTrue("send button must be enabled", send.isEnabled)
-            input.setText(prompt)
-            assertTrue("send click must be consumed", send.performClick())
+            val ui = homeUi(activity)
+            assertTrue("input must be enabled before sending", ui.inputBar.input.enabled)
+            assertTrue("send button must be enabled", ui.inputBar.sendButton.enabled)
+            ui.setInputText(prompt)
+            sendFromUi(activity)
         }
     }
+
+    private fun sendFromUi(activity: MainActivity) {
+        homeCallbacks(activity).input.onSendClick.invoke()
+    }
+
+    private fun homeUi(activity: MainActivity): HomeUiStateHolder =
+        readField(activity, "homeUi") as HomeUiStateHolder
+
+    private fun homeCallbacks(activity: MainActivity): HomeScreenCallbacks =
+        readField(activity, "homeCallbacks") as HomeScreenCallbacks
 
     private fun waitFor(timeoutMs: Long, what: String, condition: () -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + timeoutMs

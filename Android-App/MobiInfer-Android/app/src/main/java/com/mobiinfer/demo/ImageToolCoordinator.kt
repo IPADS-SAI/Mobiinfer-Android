@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.ChatListUiPort
+
 import android.os.SystemClock
 import android.util.Log
 import android.view.WindowManager
@@ -136,7 +138,7 @@ internal class ImageToolCoordinator(
     private val activity: AppCompatActivity,
     private val imageStackCoordinator: ImageStackLifecycleCoordinator,
     private val messages: MutableList<ChatMessage>,
-    private val chatAdapter: ChatAdapter,
+    private val chatAdapter: ChatListUiPort,
     private val nextMessageId: () -> Long,
     private val currentConversationId: () -> String?,
     private val currentConversationLoadToken: () -> Long,

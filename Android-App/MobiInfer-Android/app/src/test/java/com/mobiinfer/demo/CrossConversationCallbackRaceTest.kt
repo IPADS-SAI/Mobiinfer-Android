@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import android.content.SharedPreferences
 import androidx.appcompat.app.AppCompatActivity
+import com.mobiinfer.demo.ui.home.ChatListUiPort
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -14,7 +15,7 @@ class CrossConversationCallbackRaceTest {
     fun delayedDownloadCardActionsCannotCrossAReusedMessageId() {
         val model = ModelInfo.DEFAULT_MODEL
         val messages = mutableListOf<ChatMessage>()
-        val adapter = allocateWithoutConstructor<ChatAdapter>()
+        val port = FakeChatListPort()
         val removed = mutableListOf<Long>()
         val restoredDrafts = mutableListOf<Boolean>()
         val inputStates = mutableListOf<Boolean>()
@@ -24,7 +25,7 @@ class CrossConversationCallbackRaceTest {
         val coordinator = InlineDownloadCoordinator(
             activity = allocateWithoutConstructor<AppCompatActivity>(),
             messages = messages,
-            chatAdapter = adapter,
+            chatAdapter = port,
             selectedModelId = { model.id },
             nextMessageId = { 8L },
             removeMessage = { removed += it },
@@ -54,12 +55,12 @@ class CrossConversationCallbackRaceTest {
         messages += conversationB
         installActiveCard(coordinator, id = conversationB.id, model = model)
 
-        assertFalse(ChatAdapter.DiffCallback().areContentsTheSame(conversationA, conversationB))
+        assertFalse(ChatMessageDiffCallback().areContentsTheSame(conversationA, conversationB))
         assertFalse(messages.any { it === conversationA })
         assertTrue(messages.any { it === conversationB })
 
         // Deliver every action that a queued holder could have emitted from A.
-        for (action in ChatAdapter.DownloadAction.values()) {
+        for (action in DownloadAction.values()) {
             coordinator.onAction(conversationA, action)
         }
         assertEquals(emptyList<Long>(), removed)
@@ -71,7 +72,7 @@ class CrossConversationCallbackRaceTest {
         // A generation change invalidates the currently displayed card too,
         // even before the adapter has bound any different rows or model id.
         token++
-        for (action in ChatAdapter.DownloadAction.values()) {
+        for (action in DownloadAction.values()) {
             coordinator.onAction(conversationB, action)
         }
         assertTrue(removed.isEmpty())
@@ -83,7 +84,7 @@ class CrossConversationCallbackRaceTest {
 
         // The current card still has a non-empty production callback path. Its
         // cancellation must run exactly once and restore the pending draft.
-        coordinator.onAction(conversationB, ChatAdapter.DownloadAction.CANCEL)
+        coordinator.onAction(conversationB, DownloadAction.CANCEL)
         assertEquals(listOf(8L), removed)
         assertEquals(listOf(true), restoredDrafts)
         assertEquals(listOf(true), inputStates)
@@ -95,12 +96,12 @@ class CrossConversationCallbackRaceTest {
     fun detachedDownloadCardRejectsLateCancelAfterDeleteBeforeReplacement() {
         val model = ModelInfo.DEFAULT_MODEL
         val messages = mutableListOf<ChatMessage>()
-        val adapter = allocateWithoutConstructor<ChatAdapter>()
+        val port = FakeChatListPort()
         var callbackCount = 0
         val coordinator = InlineDownloadCoordinator(
             activity = allocateWithoutConstructor<AppCompatActivity>(),
             messages = messages,
-            chatAdapter = adapter,
+            chatAdapter = port,
             selectedModelId = { model.id },
             nextMessageId = { 11L },
             removeMessage = { callbackCount++ },
@@ -120,7 +121,7 @@ class CrossConversationCallbackRaceTest {
         messages.clear()
         assertFalse(messages.any { it === deleted })
 
-        for (action in ChatAdapter.DownloadAction.values()) {
+        for (action in DownloadAction.values()) {
             coordinator.onAction(deleted, action)
         }
         assertEquals(0, callbackCount)
@@ -362,4 +363,21 @@ class PreferenceBoundsRedTeamTest {
             }
         }
     }
+}
+
+private class FakeChatListPort : ChatListUiPort {
+    override val currentList: List<ChatMessage> = emptyList()
+    override val itemCount: Int = 0
+    override fun submitList(list: List<ChatMessage>, commit: (() -> Unit)?) { commit?.invoke() }
+    override fun notifyItemChanged(position: Int) = Unit
+    override fun setActiveAiMessage(id: Long) = Unit
+    override fun clearActiveAiMessage() = Unit
+    override fun updateStreamingText(id: Long, text: String) = Unit
+    override fun showPendingReply(id: Long, waiting: Boolean) = Unit
+    override fun updatePrefillStatus(id: Long, status: String?) = Unit
+    override fun setActiveDownload(id: Long) = Unit
+    override fun clearActiveDownload() = Unit
+    override fun updateDownloadProgress(id: Long, fraction: Float, status: String?) = Unit
+    override fun updateImageItem(item: ChatMessage.ImageResult, allMessages: List<ChatMessage>?) = Unit
+    override fun refreshImageReseedActions() = Unit
 }

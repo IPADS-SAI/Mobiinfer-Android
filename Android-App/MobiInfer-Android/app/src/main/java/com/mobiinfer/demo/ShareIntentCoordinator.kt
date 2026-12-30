@@ -1,14 +1,13 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.ChatInputPort
+
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.GravityCompat
-import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.lifecycleScope
-import com.google.android.material.textfield.TextInputEditText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -21,8 +20,9 @@ import kotlinx.coroutines.withContext
  */
 internal class ShareIntentCoordinator(
     private val activity: AppCompatActivity,
-    private val drawerLayout: DrawerLayout,
-    private val etInput: TextInputEditText,
+    private val isDrawerOpen: () -> Boolean,
+    private val closeDrawer: () -> Unit,
+    private val inputPort: ChatInputPort,
     private val isBusyForShare: () -> Boolean,
     private val isImageMode: () -> Boolean,
     private val isSelectedModelVisionAvailable: () -> Boolean,
@@ -66,8 +66,8 @@ internal class ShareIntentCoordinator(
 
     private fun applyShareResult(result: ShareIntentParser.ShareResult) {
         if (result is ShareIntentParser.ShareResult.Ignored) return
-        if (drawerLayout.isDrawerOpen(GravityCompat.START)) {
-            drawerLayout.closeDrawer(GravityCompat.START)
+        if (isDrawerOpen()) {
+            closeDrawer()
         }
         when (result) {
             is ShareIntentParser.ShareResult.Ignored -> Unit
@@ -81,10 +81,10 @@ internal class ShareIntentCoordinator(
                     return
                 }
                 result.companionText?.let { companion ->
-                    val existing = etInput.text?.toString().orEmpty()
+                    val existing = inputPort.getText()
                     val (merged, _) = ShareIntentParser.mergeSharedTextIntoDraft(existing, companion)
-                    etInput.setText(merged)
-                    etInput.setSelection(merged.length)
+                    inputPort.setText(merged)
+                    inputPort.moveCursorToEnd()
                 }
                 if (result.skippedCount > 0) {
                     Toast.makeText(
@@ -106,13 +106,13 @@ internal class ShareIntentCoordinator(
                     return
                 }
                 result.companionText?.let { companion ->
-                    val existing = etInput.text?.toString().orEmpty()
+                    val existing = inputPort.getText()
                     val (merged, _) = ImageAttachmentComposerState.resolveShareImageDraft(
                         existingInput = existing,
                         companionText = companion,
                     )
-                    etInput.setText(merged)
-                    etInput.setSelection(merged.length)
+                    inputPort.setText(merged)
+                    inputPort.moveCursorToEnd()
                 }
                 if (result.skippedCount > 0) {
                     Toast.makeText(
@@ -126,11 +126,11 @@ internal class ShareIntentCoordinator(
                 onSharedImage(uri)
             }
             is ShareIntentParser.ShareResult.PlainText -> {
-                val existing = etInput.text?.toString().orEmpty()
+                val existing = inputPort.getText()
                 val (merged, mergedTruncated) =
                     ShareIntentParser.mergeSharedTextIntoDraft(existing, result.text)
-                etInput.setText(merged)
-                etInput.setSelection(merged.length)
+                inputPort.setText(merged)
+                inputPort.moveCursorToEnd()
                 val toastRes = plainTextToastRes(
                     resultTruncated = result.wasTruncated,
                     mergedTruncated = mergedTruncated,

@@ -2,14 +2,11 @@ package com.mobiinfer.demo
 
 import android.content.Intent
 import android.os.SystemClock
-import android.view.View
-import android.widget.Button
 import androidx.lifecycle.Lifecycle
-import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.mobiinfer.demo.ui.home.HomeChatListState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -77,7 +74,7 @@ class ChatDownloadScopeTest {
                     val prompt = downloadCard(it)
                     assertFalse(coordinator.isDownloading)
                     assertFalse(prompt.downloading)
-                    coordinator.onAction(prompt, ChatAdapter.DownloadAction.START)
+                    coordinator.onAction(prompt, DownloadAction.START)
                 }
                 scenario.awaitCard { it.downloading }
 
@@ -86,27 +83,35 @@ class ChatDownloadScopeTest {
                     assertTrue(it.inlineDownloadCoordinator.isDownloading)
                     assertTrue(prompt.downloading)
                     assertEquals(0.3f, prompt.fraction, 0f)
+                    assertTrue(prompt.canStop)
+                    assertFalse(prompt.paused)
                     ModelDownloadController.publishProgress(model.id, "Matching model", 0.4f)
                     ModelDownloadController.publishProgress(otherModelId, "Other model", 0.8f)
                 }
-                instrumentation.waitForIdleSync()
-
-                scenario.onActivity {
-                    val list = it.findViewById<RecyclerView>(R.id.recycler_chat)
-                    val adapter = list.adapter as ChatAdapter
-                    val position = adapter.currentList.indexOfFirst { item ->
-                        item is ChatMessage.ModelDownloadPrompt
+                await("matching transfer progress on the active card") {
+                    var matched = false
+                    scenario.onActivity { activity ->
+                        val state = activity.chatListState()
+                        val card = state.currentList
+                            .filterIsInstance<ChatMessage.ModelDownloadPrompt>()
+                            .single()
+                        val progress = state.latestDownloadProgress
+                        matched = state.activeDownloadId == card.id &&
+                            card.downloading && !card.paused &&
+                            progress != null &&
+                            progress.first == 0.4f &&
+                            progress.second == "Matching model"
                     }
-                    val holder = adapter.createViewHolder(list, adapter.getItemViewType(position))
-                    adapter.bindViewHolder(holder, position)
-                    assertEquals(40, holder.itemView.findViewById<LinearProgressIndicator>(R.id.progress_download).progress)
-                    val pause = holder.itemView.findViewById<Button>(R.id.btn_download_pause)
-                    val cancel = holder.itemView.findViewById<Button>(R.id.btn_download_cancel)
-                    assertEquals(View.VISIBLE, pause.visibility)
-                    assertEquals(View.VISIBLE, cancel.visibility)
-                    assertEquals(it.getString(R.string.model_pause), pause.text.toString())
-                    assertEquals(it.getString(R.string.download_cancel_task), cancel.text.toString())
-                    assertTrue(cancel.performClick())
+                    matched
+                }
+
+                scenario.onActivity { activity ->
+                    val state = activity.chatListState()
+                    val prompt = downloadCard(activity)
+                    val fraction = state.latestDownloadProgress?.first ?: prompt.fraction
+                    assertEquals(40, (fraction * 100f).toInt().coerceIn(0, 100))
+                    assertTrue(prompt.canStop && !prompt.paused)
+                    activity.inlineDownloadCoordinator.onAction(prompt, DownloadAction.CANCEL)
                     assertTrue(ModelDownloadController.isRunning(model.id))
                 }
             }
@@ -118,18 +123,20 @@ class ChatDownloadScopeTest {
         }
     }
 
-    private fun downloadCard(activity: MainActivity): ChatMessage.ModelDownloadPrompt {
-        val list = activity.findViewById<RecyclerView>(R.id.recycler_chat)
-        return (list.adapter as ChatAdapter).currentList.filterIsInstance<ChatMessage.ModelDownloadPrompt>().single()
-    }
+    private fun MainActivity.chatListState(): HomeChatListState =
+        javaClass.getDeclaredField("homeChatListState").apply { isAccessible = true }.get(this)
+            as HomeChatListState
+
+    private fun downloadCard(activity: MainActivity): ChatMessage.ModelDownloadPrompt =
+        activity.chatListState().currentList.filterIsInstance<ChatMessage.ModelDownloadPrompt>().single()
 
     private fun ActivityScenario<MainActivity>.awaitCard(ready: (ChatMessage.ModelDownloadPrompt) -> Boolean) {
         await("download card") {
             var done = false
             onActivity { activity ->
-                val list = activity.findViewById<RecyclerView>(R.id.recycler_chat)
-                val adapter = list.adapter as ChatAdapter
-                val card = adapter.currentList.filterIsInstance<ChatMessage.ModelDownloadPrompt>().singleOrNull()
+                val card = activity.chatListState().currentList
+                    .filterIsInstance<ChatMessage.ModelDownloadPrompt>()
+                    .singleOrNull()
                 done = card != null && ready(card)
             }
             done

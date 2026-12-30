@@ -1,12 +1,15 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.ChatListUiPort
+
+import com.mobiinfer.demo.ui.home.ChatInputPort
+
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import com.google.android.material.textfield.TextInputEditText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -42,9 +45,9 @@ internal sealed interface ChatVideoSource {
  */
 internal class ChatMediaCoordinator(
     private val activity: AppCompatActivity,
-    private val etInput: TextInputEditText,
+    private val inputPort: ChatInputPort,
     private val messages: MutableList<ChatMessage>,
-    private val chatAdapter: ChatAdapter,
+    private val chatAdapter: ChatListUiPort,
     private val nextMessageId: () -> Long,
     private val engineProvider: () -> LlamaEngine,
     private val imageAttachmentCoordinatorProvider: () -> ImageAttachmentCoordinator,
@@ -251,9 +254,9 @@ internal class ChatMediaCoordinator(
     }
 
     fun restorePendingImageToComposer(submission: PendingImageSubmission) {
-        if (submission.rawUserInput.isNotEmpty() && etInput.text.isNullOrEmpty()) {
-            etInput.setText(submission.rawUserInput)
-            etInput.setSelection(submission.rawUserInput.length)
+        if (submission.rawUserInput.isNotEmpty() && inputPort.getText().isEmpty()) {
+            inputPort.setText(submission.rawUserInput)
+            inputPort.moveCursorToEnd()
         }
         submission.stagedPreview?.let { preview ->
             imageAttachmentCoordinatorProvider().restoreStagedImage(preview)

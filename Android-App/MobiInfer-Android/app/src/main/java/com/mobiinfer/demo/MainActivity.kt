@@ -1,7 +1,6 @@
 package com.mobiinfer.demo
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -12,48 +11,43 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.text.Editable
-import android.text.TextWatcher
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
-import android.view.inputmethod.InputMethodManager
-import android.widget.Chronometer
-import android.widget.ImageButton
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat
-import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
-import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
-import com.google.android.material.appbar.AppBarLayout
 import com.google.android.material.bottomsheet.BottomSheetDialog
-import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
-import com.google.android.material.progressindicator.CircularProgressIndicator
-import com.google.android.material.progressindicator.LinearProgressIndicator
-import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.tools.AgentToolsCoordinator
 import com.mobiinfer.demo.tools.AgentToolsPrefsStore
+import com.mobiinfer.demo.ui.home.*
+import io.noties.markwon.Markwon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.combine
@@ -63,17 +57,24 @@ import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var recyclerChat: RecyclerView
-    private lateinit var chatAdapter: ChatAdapter
-    private lateinit var etInput: TextInputEditText
-    private lateinit var btnSend: ImageButton
-    private lateinit var btnImage: ImageButton
-    private lateinit var btnCamera: ImageButton
-    private lateinit var btnOmniVoice: ImageButton
-    private lateinit var btnVideoCall: ImageButton
-    private lateinit var btnOmniVideoCall: ImageButton
-    private lateinit var btnVoiceModeToggle: ImageButton
-    private lateinit var btnHoldToTalk: TextView
+    private lateinit var homeUi: HomeUiStateHolder
+    private lateinit var homeComposeView: ComposeView
+    private lateinit var homeCallbacks: HomeScreenCallbacks
+    private lateinit var homeChatListState: HomeChatListState
+    private lateinit var homeChatListCallbacks: HomeChatListCallbacks
+    private lateinit var homeMarkwon: Markwon
+    private lateinit var homeStreamingMarkwon: Markwon
+    private lateinit var homeScrollController: HomeChatScrollController
+    private lateinit var homeListState: LazyListState
+    private var pendingRestoredListIndex: Int? = null
+    private var pendingRestoredListOffset: Int = 0
+    private var pendingRestoredDrawerOpen: Boolean = false
+    private lateinit var chatListPort: ChatListUiPort
+    private lateinit var chatScrollPort: ChatScrollUiPort
+    private lateinit var inputPort: ChatInputPort
+    private lateinit var modelSelectorAnchor: View
+    private var composerFocused = false
+    private var inputBarBounds = android.graphics.Rect()
     private var duplexComposerModelId: String? = null
     private var useVoiceInput = false
     private val voiceTranscriptions = VoiceTranscriptionQueue()
@@ -81,51 +82,18 @@ class MainActivity : AppCompatActivity() {
         deliverPendingVoiceTranscription()
         if (voiceTranscriptions.isEmpty) restorePendingConversationIfReady()
     }
-    private val recordingHud by lazy { findViewById<View>(R.id.hold_to_talk_hud) }
-    private val recordingLevel by lazy { findViewById<HoldToTalkLevelView>(R.id.hold_to_talk_level) }
-    private val recordingTimer by lazy { findViewById<Chronometer>(R.id.hold_to_talk_timer) }
-    private val recordingHint by lazy { findViewById<TextView>(R.id.hold_to_talk_hint) }
     private var heldVoiceTurn: OmniVoiceSession.Turn? = null
     private var heldVoiceSession: OmniVoiceSession? = null
     private var heldVoiceJob: Job? = null
-    private var holdStartY = 0f
     private var cancelHoldOnRelease = false
     private var recordingCapped = false
     private var omniCallSheet: BottomSheetDialog? = null
-    private lateinit var btnDocument: ImageButton
-    private lateinit var layoutToggles: View
-    private lateinit var btnThink: MaterialButton
-    private lateinit var btnWebSearch: MaterialButton
-    private lateinit var layoutDocumentAttachment: View
-    private lateinit var tvDocumentName: TextView
-    private lateinit var tvDocumentMeta: TextView
-    private lateinit var btnExpandDocumentContext: MaterialButton
-    private lateinit var progressDocumentExtract: LinearProgressIndicator
-    private lateinit var btnRemoveDocument: ImageButton
-    private lateinit var layoutImageAttachment: View
-    private lateinit var ivStagedImageThumb: ImageView
-    private lateinit var progressStagedImage: CircularProgressIndicator
-    private lateinit var tvStagedImageName: TextView
-    private lateinit var tvStagedImageMeta: TextView
-    private lateinit var btnRemoveImage: ImageButton
-    private lateinit var btnModelManager: ImageButton
-    private lateinit var btnModelSelect: ImageButton
-    private lateinit var cardInputBar: View
-    private lateinit var appBarLayout: AppBarLayout
-    private lateinit var tvTitle: TextView
-    private lateinit var tvTitleModel: TextView
-    private lateinit var loadingOverlay: View
-    private lateinit var tvLoadingText: TextView
     private lateinit var localApiStatusCapsule: LocalApiStatusCapsule
     private lateinit var imageApiStatusCapsule: ImageApiStatusCapsule
-    private lateinit var drawerLayout: DrawerLayout
-    private lateinit var recyclerConversations: RecyclerView
 
     private val conversationDrawerController: ConversationDrawerAndPersistenceController by lazy {
         ConversationDrawerAndPersistenceController(
             activity = this,
-            drawerLayout = drawerLayout,
-            recyclerConversations = recyclerConversations,
             messages = messages,
             currentConversationId = { currentConversationId },
             currentConversationLoadToken = { conversationLoadToken },
@@ -146,11 +114,6 @@ class MainActivity : AppCompatActivity() {
     // Set when the UI is showing a conversation whose history still needs to be
     // pushed into the engine (cold start, model reload, or conversation switch).
     private val pendingRestoreState = PendingRestoreState()
-    private val scrollAnchorController = ChatScrollAnchorController(
-        recyclerViewProvider = { if (::recyclerChat.isInitialized) recyclerChat else null },
-        chatAdapterProvider = { chatAdapter },
-        isHostAlive = { !isDestroyed && !isFinishing },
-    )
 
     private lateinit var engine: LlamaEngine
     private var contextRefreshJob: Job? = null
@@ -214,7 +177,7 @@ class MainActivity : AppCompatActivity() {
         InlineDownloadCoordinator(
             activity = this,
             messages = messages,
-            chatAdapter = chatAdapter,
+            chatAdapter = chatListPort,
             nextMessageId = { messageIdCounter++ },
             removeMessage = ::removeMessage,
             scrollToBottom = ::scrollToBottom,
@@ -225,7 +188,7 @@ class MainActivity : AppCompatActivity() {
             },
             onDownloadCompleted = { model -> modelSessionCoordinator.loadModelThenSend(model.id, downloaded = model) },
             currentConversationToken = { conversationLoadToken },
-            onFocusInput = { etInput.requestFocus() },
+            onFocusInput = { homeUi.inputController.requestFocus(showKeyboard = false) },
             selectedModelId = { LlamaEngine.getSelectedModel(applicationContext).id },
         )
     }
@@ -319,11 +282,7 @@ class MainActivity : AppCompatActivity() {
     private val documentAttachmentCoordinator: DocumentAttachmentCoordinator by lazy {
         DocumentAttachmentCoordinator(
             activity = this,
-            layoutDocumentAttachment = layoutDocumentAttachment,
-            tvDocumentName = tvDocumentName,
-            tvDocumentMeta = tvDocumentMeta,
-            btnExpandDocumentContext = btnExpandDocumentContext,
-            progressDocumentExtract = progressDocumentExtract,
+            ui = homeUi.documentUiPort,
             loadedVisionSupportOverride = {
                 val selected = LlamaEngine.getSelectedModel(applicationContext)
                 when {
@@ -349,11 +308,7 @@ class MainActivity : AppCompatActivity() {
     private val imageAttachmentCoordinator: ImageAttachmentCoordinator by lazy {
         ImageAttachmentCoordinator(
             activity = this,
-            layoutImageAttachment = layoutImageAttachment,
-            ivStagedImageThumb = ivStagedImageThumb,
-            progressStagedImage = progressStagedImage,
-            tvStagedImageName = tvStagedImageName,
-            tvStagedImageMeta = tvStagedImageMeta,
+            ui = homeUi.imageUiPort,
             onStateChanged = ::refreshSendButtonState,
         )
     }
@@ -361,8 +316,9 @@ class MainActivity : AppCompatActivity() {
     private val shareIntentCoordinator: ShareIntentCoordinator by lazy {
         ShareIntentCoordinator(
             activity = this,
-            drawerLayout = drawerLayout,
-            etInput = etInput,
+            isDrawerOpen = { homeUi.drawerVisible },
+            closeDrawer = { closeDrawer() },
+            inputPort = inputPort,
             isBusyForShare = {
                 isGenerationActive() ||
                     isContextCompacting() ||
@@ -408,7 +364,7 @@ class MainActivity : AppCompatActivity() {
             activity = this,
             imageStackCoordinator = imageStackCoordinator,
             messages = messages,
-            chatAdapter = chatAdapter,
+            chatAdapter = chatListPort,
             nextMessageId = { messageIdCounter++ },
             currentConversationId = { currentConversationId },
             currentConversationLoadToken = { conversationLoadToken },
@@ -426,12 +382,11 @@ class MainActivity : AppCompatActivity() {
             generationJobProvider = { promptExecutionCoordinatorIfReady()?.generationJob },
             setGenerationJob = { promptExecutionCoordinator.generationJob = it },
             onPrepareComposerForImageDraw = {
-                etInput.text = null
-                etInput.clearFocus()
-                (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-                    .hideSoftInputFromWindow(etInput.windowToken, 0)
+                homeUi.inputController.clearText()
+                homeUi.inputController.clearFocus()
+                homeUi.inputController.hideKeyboard()
                 collapseAppBar()
-                scrollAnchorController.resetForNewOutgoingTurn()
+                chatScrollPort.resetForNewOutgoingTurn()
             },
             onBeginModelFlow = { prompt, requestOverride ->
                 beginModelFlow(prompt, requestOverride)
@@ -450,7 +405,7 @@ class MainActivity : AppCompatActivity() {
             onRestoreHistoryForCurrentConversation = ::restoreHistoryForCurrentConversation,
             onFormatStreamError = ::formatStreamErrorMessage,
             onImageStackIdle = {
-                if (!isDestroyed && !isFinishing && !isBusy() && !isLoadingConversation && !etInput.isEnabled) {
+                if (!isDestroyed && !isFinishing && !isBusy() && !isLoadingConversation && !homeUi.inputBar.input.enabled) {
                     enableInput(true)
                 }
             },
@@ -461,9 +416,9 @@ class MainActivity : AppCompatActivity() {
     private val chatMediaCoordinatorDelegate: Lazy<ChatMediaCoordinator> = lazy {
         ChatMediaCoordinator(
             activity = this,
-            etInput = etInput,
+            inputPort = inputPort,
             messages = messages,
-            chatAdapter = chatAdapter,
+            chatAdapter = chatListPort,
             nextMessageId = { messageIdCounter++ },
             engineProvider = { engine },
             imageAttachmentCoordinatorProvider = { imageAttachmentCoordinator },
@@ -565,10 +520,10 @@ class MainActivity : AppCompatActivity() {
     private val promptExecutionCoordinatorDelegate: Lazy<ChatPromptExecutionCoordinator> = lazy {
         ChatPromptExecutionCoordinator(
             activity = this,
-            etInput = etInput,
+            inputPort = inputPort,
             messages = messages,
-            chatAdapter = chatAdapter,
-            scrollAnchorController = scrollAnchorController,
+            chatAdapter = chatListPort,
+            chatScroll = chatScrollPort,
             conversationDrawerController = conversationDrawerController,
             documentAttachmentCoordinator = documentAttachmentCoordinator,
             agentToolsCoordinator = agentToolsCoordinator,
@@ -616,16 +571,16 @@ class MainActivity : AppCompatActivity() {
             historyReplay = conversationDrawerController.historyReplay,
             hasNewDraft = {
                 MainActivityLifecycleGuard.hasNewDraft(
-                    text = etInput.text,
+                    text = homeUi.inputText(),
                     imageStaged = currentImageStage() !is ImageAttachmentStage.Empty,
                     documentAttached = hasAttachedDocument(),
                     documentExtracting = isDocumentExtracting(),
                 )
             },
-            etInput = etInput,
+            inputPort = inputPort,
             messages = messages,
-            chatAdapter = chatAdapter,
-            scrollAnchorController = scrollAnchorController,
+            chatAdapter = chatListPort,
+            chatScroll = chatScrollPort,
             documentAttachmentCoordinator = documentAttachmentCoordinator,
             agentToolsCoordinator = agentToolsCoordinator,
             inlineDownloadCoordinatorIfReady = {
@@ -708,29 +663,29 @@ class MainActivity : AppCompatActivity() {
         chatMediaCoordinatorDelegate.isInitialized() && chatMediaCoordinator.isProcessingVideo
 
     private fun isDocumentExtracting(): Boolean =
-        ::layoutDocumentAttachment.isInitialized && documentAttachmentCoordinator.isExtractingDocument
+        ::homeUi.isInitialized && documentAttachmentCoordinator.isExtractingDocument
 
     private fun hasAttachedDocument(): Boolean =
-        ::layoutDocumentAttachment.isInitialized && documentAttachmentCoordinator.attachedDocument != null
+        ::homeUi.isInitialized && documentAttachmentCoordinator.attachedDocument != null
 
     private fun clearAttachedDocument() {
-        if (::layoutDocumentAttachment.isInitialized) {
+        if (::homeUi.isInitialized) {
             documentAttachmentCoordinator.clearAttachedDocument()
         }
     }
 
     private fun isImageStaging(): Boolean =
-        ::layoutImageAttachment.isInitialized && imageAttachmentCoordinator.isLoading
+        ::homeUi.isInitialized && imageAttachmentCoordinator.isLoading
 
     private fun currentImageStage(): ImageAttachmentStage =
-        if (::layoutImageAttachment.isInitialized) {
+        if (::homeUi.isInitialized) {
             imageAttachmentCoordinator.stage
         } else {
             ImageAttachmentStage.Empty
         }
 
     private fun clearStagedImage() {
-        if (::layoutImageAttachment.isInitialized) {
+        if (::homeUi.isInitialized) {
             imageAttachmentCoordinator.clearStagedImage()
         }
     }
@@ -739,7 +694,7 @@ class MainActivity : AppCompatActivity() {
         visionAvailable: Boolean,
         imageMode: Boolean = isImageMode(),
     ) {
-        if (::layoutImageAttachment.isInitialized) {
+        if (::homeUi.isInitialized) {
             imageAttachmentCoordinator.clearIfIncompatibleModel(visionAvailable, imageMode)
         }
     }
@@ -787,7 +742,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        setContentView(R.layout.activity_main)
+        homeComposeView = ComposeView(this)
+        setContentView(homeComposeView)
         lifecycleScope.launch {
             (application as MiniCPMApplication).isInBackground.collect { inBackground ->
                 if (inBackground && navigatingInternalActivity) requestGenerationStop()
@@ -795,7 +751,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         updateWindowOrientation(resources.configuration)
-        findViewById<AdaptiveColumnLayout>(R.id.main_column).maxWidthDp = 640
 
         // Edge-to-edge: pad the root content for status/nav bars and the IME
         // so the bottom input bar follows the soft keyboard up. Without this,
@@ -823,6 +778,8 @@ class MainActivity : AppCompatActivity() {
         refreshChatCapabilityToggles(LlamaEngine.getSelectedModel(applicationContext))
         syncSelectedModelUi()
         setupRecyclerView()
+        restoreComposerDraft(savedInstanceState)
+        restoreListAndDrawerState(savedInstanceState)
         lifecycleScope.launch {
             ImageToolCoordinator.detachedResults.collect { draw ->
                 if (currentConversationId != draw.conversationId || isFinishing || isDestroyed) return@collect
@@ -846,6 +803,10 @@ class MainActivity : AppCompatActivity() {
             // (not in the history list) until the user actually sends something.
             openFreshDraft()
         }
+        if (pendingRestoredDrawerOpen) {
+            pendingRestoredDrawerOpen = false
+            openDrawer()
+        }
 
         lifecycleScope.launch {
             HtpLifecycleDefenseManager.thermalUnloadEvents.collect {
@@ -854,6 +815,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         setupClickListeners()
+        attachHomeComposeContent()
         initEngine()
 
         if (savedInstanceState == null) {
@@ -881,70 +843,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun initViews() {
-        recyclerChat = findViewById(R.id.recycler_chat)
-        findViewById<TextView>(R.id.tv_version).text =
-            getString(R.string.version_label, UpdateChecker.installedVersionName(this))
-        etInput = findViewById(R.id.et_input)
-        btnSend = findViewById(R.id.btn_send)
-        btnImage = findViewById(R.id.btn_image)
-        btnCamera = findViewById(R.id.btn_camera)
-        btnOmniVoice = findViewById(R.id.btn_omni_voice)
-        btnVideoCall = findViewById(R.id.btn_video_call)
-        btnOmniVideoCall = findViewById(R.id.btn_omni_video_call)
-        btnVoiceModeToggle = findViewById(R.id.btn_voice_mode_toggle)
-        btnHoldToTalk = findViewById(R.id.btn_hold_to_talk)
-        btnDocument = findViewById(R.id.btn_document)
-        layoutToggles = findViewById(R.id.layout_toggles)
-        btnThink = findViewById(R.id.btn_think)
-        btnWebSearch = findViewById(R.id.btn_web_search)
-        layoutDocumentAttachment = findViewById(R.id.layout_document_attachment)
-        tvDocumentName = findViewById(R.id.tv_document_name)
-        tvDocumentMeta = findViewById(R.id.tv_document_meta)
-        btnExpandDocumentContext = findViewById(R.id.btn_expand_document_context)
-        progressDocumentExtract = findViewById(R.id.progress_document_extract)
-        btnRemoveDocument = findViewById(R.id.btn_remove_document)
-        layoutImageAttachment = findViewById(R.id.layout_image_attachment)
-        ivStagedImageThumb = findViewById(R.id.iv_staged_image_thumb)
-        progressStagedImage = findViewById(R.id.progress_staged_image)
-        tvStagedImageName = findViewById(R.id.tv_staged_image_name)
-        tvStagedImageMeta = findViewById(R.id.tv_staged_image_meta)
-        btnRemoveImage = findViewById(R.id.btn_remove_image)
-        btnModelManager = findViewById(R.id.btn_model_manager)
-        btnModelSelect = findViewById(R.id.btn_model_select)
-        cardInputBar = findViewById(R.id.card_input_bar)
-        appBarLayout = findViewById(R.id.appBarLayout)
-        tvTitle = findViewById(R.id.tv_title)
-        tvTitleModel = findViewById(R.id.tv_title_model)
-        syncSelectedModelUi()
-        loadingOverlay = findViewById(R.id.loading_overlay)
-        tvLoadingText = findViewById(R.id.tv_loading_text)
+        homeUi = HomeUiStateHolder(
+            versionLabel = getString(R.string.version_label, UpdateChecker.installedVersionName(this))
+        )
+        homeUi.onInputTextChanged = { refreshSendButtonState() }
+        inputPort = homeUi.inputController
+        rolePresetSheetController.setDrawerBadgeListener { name ->
+            homeUi.drawerRoleBadge = HomeDrawerRoleBadge(name)
+        }
         localApiStatusCapsule = LocalApiStatusCapsule(
             activity = this,
-            container = findViewById(R.id.layout_local_api_capsule),
-            triggerView = findViewById(R.id.layout_local_api_capsule_trigger),
-            dotView = findViewById(R.id.view_local_api_capsule_dot),
-            workingProgress = findViewById(R.id.pb_local_api_capsule_working),
-            labelView = findViewById(R.id.tv_local_api_capsule_label),
-            copyButton = findViewById(R.id.btn_local_api_capsule_copy),
-            stopButton = findViewById(R.id.btn_local_api_capsule_stop),
+            uiPort = LocalApiCapsuleUiPort { state -> homeUi.localApiCapsule = state },
             engineProvider = { if (::engine.isInitialized) engine else null },
         )
         imageApiStatusCapsule = ImageApiStatusCapsule(
             activity = this,
-            container = findViewById(R.id.layout_image_api_capsule),
-            triggerView = findViewById(R.id.layout_image_api_capsule_trigger),
-            dotView = findViewById(R.id.view_image_api_capsule_dot),
-            workingProgress = findViewById(R.id.pb_image_api_capsule_working),
-            labelView = findViewById(R.id.tv_image_api_capsule_label),
-            copyButton = findViewById(R.id.btn_image_api_capsule_copy),
-            stopButton = findViewById(R.id.btn_image_api_capsule_stop),
+            uiPort = LocalApiCapsuleUiPort { state -> homeUi.imageApiCapsule = state },
         )
         imageApiCapsuleObserverJob?.cancel()
         imageApiCapsuleObserverJob = lifecycleScope.launch {
             ImageLocalApiController.runningInfoFlow.collect { info ->
-                if (::imageApiStatusCapsule.isInitialized) {
-                    imageApiStatusCapsule.render(info)
-                }
+                imageApiStatusCapsule.render(info)
             }
         }
         lifecycleScope.launch {
@@ -954,146 +873,139 @@ class MainActivity : AppCompatActivity() {
                     !isLoadingConversation
                 ) {
                     val restoring = isActivityResumed && restorePendingConversationIfReady()
-                    if (!restoring && !etInput.isEnabled) {
+                    if (!restoring && !homeUi.inputBar.input.enabled) {
                         enableInput(true)
                     }
                 }
             }
         }
-        drawerLayout = findViewById(R.id.drawer_layout)
-        recyclerConversations = findViewById(R.id.recycler_conversations)
-        rolePresetSheetController.bindDrawerViews(
-            icon = findViewById(R.id.iv_drawer_role_icon),
-            badge = findViewById(R.id.tv_drawer_active_role),
+        val content = findViewById<ViewGroup>(android.R.id.content)
+        modelSelectorAnchor = View(this).apply {
+            isFocusable = false
+            isClickable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        content.addView(
+            modelSelectorAnchor,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                (64f * resources.displayMetrics.density).roundToInt(),
+                Gravity.TOP,
+            ),
         )
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (::homeUi.isInitialized && homeUi.drawerVisible) {
+                    closeDrawer()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    isEnabled = true
+                }
+            }
+        })
     }
 
     private fun showLoading(show: Boolean, textRes: Int = R.string.status_loading) {
-        if (show) {
-            tvLoadingText.setText(textRes)
-            loadingOverlay.visibility = View.VISIBLE
+        homeUi.loading = if (show) {
+            HomeScreenLoadingState(visible = true, message = getString(textRes))
         } else {
-            loadingOverlay.visibility = View.GONE
+            HomeScreenLoadingState(visible = false)
         }
     }
 
     private fun setupRecyclerView() {
-        chatAdapter = ChatAdapter(
-            markwon = MarkdownRenderer.create(this),
-            streamingMarkwon = MarkdownRenderer.createStreaming(this),
-            onStreamingRender = ::followStreamingIfAtBottom,
+        homeMarkwon = MarkdownRenderer.create(this)
+        homeStreamingMarkwon = MarkdownRenderer.createStreaming(this)
+        homeListState = LazyListState()
+        homeScrollController = HomeChatScrollController(
+            isHostAlive = { !isDestroyed && !isFinishing },
         )
-        chatAdapter.setCallRecapAction(::runRecapAction)
+        homeChatListState = HomeChatListState(
+            onStreamingRender = { homeScrollController.followStreamingIfAtBottom() },
+        )
+        chatListPort = homeChatListState
+        chatScrollPort = ComposeChatScrollPort(homeScrollController, homeChatListState)
+        homeChatListCallbacks = HomeChatListCallbacks(
+            onSuggestionClick = { suggestion ->
+                if (isVideoProcessingActive()) {
+                    Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
+                } else {
+                    homeUi.setInputText(suggestion)
+                    handleUserInput()
+                }
+            },
+            onSuggestionImageClick = {
+                when {
+                    isBusy() -> explainBusy()
+                    isVideoProcessingActive() ->
+                        Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
+                    else -> {
+                        cancelOmniBackfill()
+                        chatMediaCoordinator.pendingSuggestionImagePrompt = getString(R.string.suggestion_2)
+                        triggerVisionPrewarmIfEligible("suggestion_picker_open")
+                        getMedia.launch(arrayOf("image/*"))
+                    }
+                }
+            },
+            onWelcomeVideoCallClick = { requestOrStartOmniVideoCall() },
+            onWelcomeVoiceCallClick = { requestOrStartOmniVideoCall(startWithCameraOn = false) },
+            onCallRecapAction = ::runRecapAction,
+            onStopClick = {
+                requestGenerationStop()
+                cancelImageJob()
+            },
+            onDownloadAction = { prompt, action ->
+                inlineDownloadCoordinator.onAction(prompt, action)
+            },
+            onImageClick = { path -> ImageViewer.show(this, path) },
+            onImageLongClick = { path -> ImageViewer.saveToGallery(this, path) },
+            onCopyResponse = { response ->
+                val message = try {
+                    val clipboard = checkNotNull(getSystemService(ClipboardManager::class.java))
+                    clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.copy_response), response))
+                    R.string.response_copied
+                } catch (_: RuntimeException) {
+                    R.string.response_copy_failed
+                }
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            },
+            onReplyFile = { anchor, row, markdown ->
+                replyFileCoordinator.show(anchor, row, markdown)
+            },
+            onImageErrorClick = { message ->
+                val clipboard = getSystemService(ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(ClipData.newPlainText("MobiInfer image error", message))
+                Toast.makeText(this, R.string.image_error_copied, Toast.LENGTH_SHORT).show()
+            },
+            imageReseedAction = { item -> imageToolCoordinator.imageReseedAction(item) },
+        )
         lifecycleScope.launch {
             combine(
                 LlamaEngine.backendProbedFlow,
                 LlamaEngine.htpLoadRejectedFlow,
                 LlamaEngine.htpProbeCrashedFallbackFlow,
             ) { probed, _, _ -> probed }.collect { probed ->
-                val index = chatAdapter.currentList.indexOfFirst { it is ChatMessage.WelcomeCard }
-                if (index >= 0) chatAdapter.notifyItemChanged(index)
+                val index = homeChatListState.currentList.indexOfFirst { it is ChatMessage.WelcomeCard }
+                if (index >= 0) homeChatListState.notifyItemChanged(index)
                 if (probed) {
                     deviceCompatibilityNotices.maybeShowNotices()
                 }
             }
         }
-        chatAdapter.setOnStopClick {
-            requestGenerationStop()
-            // A draw is not part of the llama stream: without this the stop
-            // button left the image job running for its full minute.
-            cancelImageJob()
-        }
-        chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
-        chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
-        chatAdapter.imageReseedAction = { item -> imageToolCoordinator.imageReseedAction(item) }
-        chatAdapter.onReplyFile = { anchor, row, markdown ->
-            replyFileCoordinator.show(anchor, row, markdown)
-        }
-        chatAdapter.setOnCopyResponse { response ->
-            val message = try {
-                val clipboard = checkNotNull(getSystemService(ClipboardManager::class.java))
-                clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.copy_response), response))
-                R.string.response_copied
-            } catch (_: RuntimeException) {
-                R.string.response_copy_failed
-            }
-            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-        }
-        chatAdapter.setOnImageErrorClick { message ->
-            val clipboard = getSystemService(ClipboardManager::class.java)
-            clipboard?.setPrimaryClip(ClipData.newPlainText("MobiInfer image error", message))
-            Toast.makeText(this, R.string.image_error_copied, Toast.LENGTH_SHORT).show()
-        }
-        chatAdapter.setOnDownloadAction { prompt, action ->
-            inlineDownloadCoordinator.onAction(prompt, action)
-        }
-        chatAdapter.setOnSuggestionClick { suggestion ->
-            if (isVideoProcessingActive()) {
-                Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
-            } else {
-                etInput.setText(suggestion)
-                handleUserInput()
-            }
-        }
-        chatAdapter.setOnSuggestionImageClick {
-            when {
-                isBusy() -> explainBusy()
-                isVideoProcessingActive() ->
-                    Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
-                else -> {
-                    cancelOmniBackfill()
-                    // Pick the image first; the model is loaded only after the
-                    // user has chosen a file (see ChatMediaCoordinator.handleSelectedMedia()).
-                    chatMediaCoordinator.pendingSuggestionImagePrompt = getString(R.string.suggestion_2)
-                    triggerVisionPrewarmIfEligible("suggestion_picker_open")
-                    getMedia.launch(arrayOf("image/*"))
-                }
-            }
-        }
-        chatAdapter.setOnWelcomeVideoCallClick {
-            requestOrStartOmniVideoCall()
-        }
-        chatAdapter.setOnWelcomeVoiceCallClick {
-            requestOrStartOmniVideoCall(startWithCameraOn = false)
-        }
-
-        // Prevent focused selectable TextViews inside chat bubbles from hijacking
-        // RecyclerView scroll position via bringPointIntoView() during token updates.
-        recyclerChat.layoutManager = object : LinearLayoutManager(this) {
-            override fun requestChildRectangleOnScreen(
-                parent: RecyclerView,
-                child: View,
-                rect: android.graphics.Rect,
-                immediate: Boolean,
-                focusedChildVisible: Boolean,
-            ): Boolean = false
-
-            override fun requestChildRectangleOnScreen(
-                parent: RecyclerView,
-                child: View,
-                rect: android.graphics.Rect,
-                immediate: Boolean,
-            ): Boolean = false
-        }
-        recyclerChat.adapter = chatAdapter
-        (recyclerChat.itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
-        scrollAnchorController.attachScrollListener(recyclerChat)
-
-        cardInputBar.viewTreeObserver.addOnGlobalLayoutListener {
-            recyclerChat.setPadding(
-                recyclerChat.paddingLeft,
-                recyclerChat.paddingTop,
-                recyclerChat.paddingRight,
-                cardInputBar.height
-            )
-        }
-
         setupConversationDrawer()
     }
 
     // -------------------------------------------------------- conversation drawer
 
-    private fun setupConversationDrawer() = conversationDrawerController.setup()
+    private fun setupConversationDrawer() {
+        val controller = conversationDrawerController
+        val port = ComposeConversationDrawerUiPort(
+            onRender = { content -> homeUi.drawerContent = content },
+            onCloseDrawer = { closeDrawer() },
+        )
+        controller.setup(port)
+    }
 
     private fun refreshConversationList() = conversationDrawerController.refreshList()
 
@@ -1116,7 +1028,7 @@ class MainActivity : AppCompatActivity() {
             imageToolCoordinator.cancelImageJob()
             // A tool continuation has no active text reply, but can still own this holder.
             if (promptExecutionCoordinatorIfReady()?.activeReplyMessageId == null) {
-                chatAdapter.clearActiveAiMessage()
+                chatListPort.clearActiveAiMessage()
             }
         }
     }
@@ -1142,6 +1054,9 @@ class MainActivity : AppCompatActivity() {
         resetManualCompactionState(cancelInFlight = true)
         conversationLoadJob?.cancel()
         val loadToken = ++conversationLoadToken
+        if (::homeChatListState.isInitialized) {
+            homeChatListState.setConversationListToken(loadToken)
+        }
         // The selection is global, but leaving an image conversation for a chat
         // one leaves the multi-GB image stack resident with nothing to use it.
         // Drop it when the model that is selected now is not the loaded one.
@@ -1176,7 +1091,7 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             messageIdCounter = 1L
-            chatAdapter.submitList(messages.toList())
+            chatListPort.submitList(messages.toList())
             // Cancellation can return before a native turn finishes writing its state.
             // Keep the reset pending until the resident model is ready again.
             val state = if (::engine.isInitialized) engine.state.value else null
@@ -1207,7 +1122,7 @@ class MainActivity : AppCompatActivity() {
         isLoadingConversation = true
         pendingRestoreState.clearUnconditionally()
         messages.clear()
-        chatAdapter.submitList(emptyList())
+        chatListPort.submitList(emptyList())
         enableInput(false)
         conversationLoadJob = lifecycleScope.launch {
             awaitOmniPostCallReleased()
@@ -1241,7 +1156,8 @@ class MainActivity : AppCompatActivity() {
             messageIdCounter = (loaded.rows.maxOfOrNull { it.id } ?: 0L) + 1L
             imagesCompletedDuringLoad.forEach { addCompletedImage(it) }
             imagesCompletedDuringLoad.clear()
-            chatAdapter.submitList(messages.toList())
+            chatListPort.submitList(messages.toList())
+            restorePendingListScrollIfNeeded()
             conversationDrawerController.submitList(list, currentConversationId)
 
             pendingRestoreState.setPending(restoreContext)
@@ -1352,12 +1268,14 @@ class MainActivity : AppCompatActivity() {
 
     // The fresh-draft path owns the engine reset, including after the last deletion.
     private fun openFreshDraft() {
+        pendingRestoredListIndex = null
+        pendingRestoredListOffset = 0
         openConversation(ConversationStore.newDraftId(), restoreContext = false, isFreshDraft = true)
     }
 
     private fun startNewConversation() {
         openFreshDraft()
-        drawerLayout.closeDrawers()
+        closeDrawer()
     }
 
     private suspend fun prepareFirstTurnContextBeforeImagePrefill(pendingUserMessageId: Long) {
@@ -1528,7 +1446,7 @@ class MainActivity : AppCompatActivity() {
                 clearAttachedDocument()
                 clearStagedImage()
                 messages.clear()
-                chatAdapter.submitList(emptyList())
+                chatListPort.submitList(emptyList())
                 enableInput(false)
                 ++conversationLoadToken
             } else null
@@ -1560,149 +1478,259 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupClickListeners() {
-        btnImage.setOnClickListener {
-            when {
-                isBusy() -> explainBusy()
-                isVideoProcessingActive() ->
-                    Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
-                else -> {
-                    cancelOmniBackfill()
-                    if (chatMediaCoordinatorDelegate.isInitialized()) {
-                        chatMediaCoordinator.pendingSuggestionImagePrompt = null
+        homeCallbacks = HomeScreenCallbacks(
+            topChrome = HomeTopChromeCallbacks(
+                onMenuClick = { openDrawer() },
+                onModelSelectClick = { showModelSelector() },
+                onLanguageClick = {
+                    val languages = LocaleManager.AppLanguage.entries
+                    AlertDialog.Builder(this)
+                        .setTitle(R.string.language_picker_title)
+                        .setSingleChoiceItems(
+                            languages.map { it.displayName }.toTypedArray(),
+                            languages.indexOf(LocaleManager.currentLanguage(this))
+                        ) { dialog, which ->
+                            dialog.dismiss()
+                            localeSync.switchLanguage(this, languages[which])
+                        }
+                        .show()
+                },
+                onSettingsClick = {
+                    navigatingInternalActivity = true
+                    startActivity(Intent(this, ModelManagerActivity::class.java))
+                },
+                onLocalApiTriggerClick = { localApiStatusCapsule.onTriggerClick() },
+                onLocalApiCopyClick = { localApiStatusCapsule.onCopyClick() },
+                onLocalApiStopClick = { localApiStatusCapsule.onStopClick() },
+                onImageApiTriggerClick = { imageApiStatusCapsule.onTriggerClick() },
+                onImageApiCopyClick = { imageApiStatusCapsule.onCopyClick() },
+                onImageApiStopClick = { imageApiStatusCapsule.onStopClick() },
+            ),
+            input = HomeInputBarCallbacks(
+                onInputValueChange = { value -> homeUi.updateInputValue(value) },
+                onInputFocusChanged = { hasFocus ->
+                    composerFocused = hasFocus
+                    if (hasFocus) {
+                        collapseAppBar()
+                        scrollToBottom()
                     }
-                    triggerVisionPrewarmIfEligible("picker_open")
-                    getMedia.launch(arrayOf("image/*", "video/*"))
+                },
+                onThinkClick = {
+                    val next = !LlamaEngine.getEnableThinking(this)
+                    if (::engine.isInitialized) {
+                        engine.setEnableThinking(next)
+                    } else {
+                        LlamaEngine.setEnableThinkingPref(applicationContext, next)
+                    }
+                    refreshThinkButton()
+                },
+                onWebSearchClick = {
+                    val next = !AgentToolsPrefsStore.load(applicationContext).webSearchEnabled
+                    AgentToolsPrefsStore.setWebSearchEnabled(applicationContext, next)
+                    homeUi.updateInput { st -> st.copy(webSearch = st.webSearch.copy(checked = next)) }
+                    unloadForStaleToolPromptIfIdle()
+                },
+                onRemoveDocumentClick = { clearAttachedDocument() },
+                onExpandDocumentContextClick = { homeUi.documentExpandAction?.invoke() },
+                onRemoveImageClick = { clearStagedImage() },
+                onVoiceModeToggleClick = {
+                    if (useVoiceInput) releaseHeldVoiceTurn(discard = true)
+                    useVoiceInput = !useVoiceInput
+                    if (useVoiceInput) hideComposerKeyboard()
+                    refreshSendButtonState()
+                    if (!useVoiceInput && homeUi.inputBar.input.enabled) {
+                        homeUi.inputController.requestFocus(showKeyboard = true)
+                    }
+                },
+                onHoldToTalkStart = {
+                    if (heldVoiceTurn != null) releaseHeldVoiceTurn(discard = true)
+                    val started = startHeldVoiceTurn()
+                    refreshSendButtonState()
+                    started
+                },
+                onHoldToTalkCancelChanged = { cancelled ->
+                    cancelHoldOnRelease = cancelled
+                    updateRecordingHint()
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    refreshSendButtonState()
+                },
+                onHoldToTalkEnd = { cancelled ->
+                    releaseHeldVoiceTurn(discard = cancelled)
+                    refreshSendButtonState()
+                },
+                onHoldToTalkClick = {
+                    if (heldVoiceTurn == null) startHeldVoiceTurn()
+                    else releaseHeldVoiceTurn(discard = false)
+                    refreshSendButtonState()
+                },
+                onDocumentClick = {
+                    when {
+                        isBusy() -> explainBusy()
+                        isDocumentExtracting() ->
+                            Toast.makeText(this, R.string.doc_wait_extracting, Toast.LENGTH_SHORT).show()
+                        else -> {
+                            cancelOmniBackfill()
+                            getDocument.launch(DocumentTextExtractor.PICKER_MIME_TYPES)
+                        }
+                    }
+                },
+                onImageClick = {
+                    when {
+                        isBusy() -> explainBusy()
+                        isVideoProcessingActive() ->
+                            Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
+                        else -> {
+                            cancelOmniBackfill()
+                            if (chatMediaCoordinatorDelegate.isInitialized()) {
+                                chatMediaCoordinator.pendingSuggestionImagePrompt = null
+                            }
+                            triggerVisionPrewarmIfEligible("picker_open")
+                            getMedia.launch(arrayOf("image/*", "video/*"))
+                        }
+                    }
+                },
+                onCameraClick = {
+                    if (isBusy() || isVideoProcessingActive()) {
+                        explainBusy()
+                    } else if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        cancelOmniBackfill()
+                        showLiveCamera()
+                    } else {
+                        cancelOmniBackfill()
+                        requestCameraPermission.launch(Manifest.permission.CAMERA)
+                    }
+                },
+                onOmniVoiceClick = { requestOrStartOmniVoice() },
+                onVideoCallClick = { requestOrStartOmniVideoCall() },
+                onOmniVideoCallClick = { showOmniCallChoices() },
+                onSendClick = {
+                    if (isBusy()) explainBusy() else handleUserInput()
+                },
+                onBarBoundsChanged = { bounds -> inputBarBounds = bounds },
+            ),
+            drawer = object : HomeDrawerCallbacks {
+                override fun onNewConversation() {
+                    startNewConversation()
                 }
-            }
-        }
-        btnCamera.setOnClickListener {
-            if (isBusy() || isVideoProcessingActive()) {
-                explainBusy()
-            } else if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                cancelOmniBackfill()
-                showLiveCamera()
-            } else {
-                cancelOmniBackfill()
-                requestCameraPermission.launch(Manifest.permission.CAMERA)
-            }
-        }
-        btnOmniVoice.setOnClickListener {
-            requestOrStartOmniVoice()
-        }
-        btnVideoCall.setOnClickListener {
-            requestOrStartOmniVideoCall()
-        }
-        btnOmniVideoCall.setOnClickListener { showOmniCallChoices() }
-        setupHoldToTalk()
-        btnDocument.setOnClickListener {
-            when {
-                isBusy() -> explainBusy()
-                isDocumentExtracting() ->
-                    Toast.makeText(this, R.string.doc_wait_extracting, Toast.LENGTH_SHORT).show()
-                else -> {
-                    cancelOmniBackfill()
-                    getDocument.launch(DocumentTextExtractor.PICKER_MIME_TYPES)
-                }
-            }
-        }
-        btnRemoveDocument.setOnClickListener { clearAttachedDocument() }
-        btnRemoveImage.setOnClickListener { clearStagedImage() }
-        etInput.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                refreshSendButtonState()
-            }
-        })
-        btnThink.setOnClickListener {
-            val next = !LlamaEngine.getEnableThinking(this)
-            if (::engine.isInitialized) {
-                engine.setEnableThinking(next)
-            } else {
-                LlamaEngine.setEnableThinkingPref(applicationContext, next)
-            }
-            refreshThinkButton()
-        }
-        btnWebSearch.setOnClickListener {
-            val next = !AgentToolsPrefsStore.load(applicationContext).webSearchEnabled
-            AgentToolsPrefsStore.setWebSearchEnabled(applicationContext, next)
-            btnWebSearch.isChecked = next
-            unloadForStaleToolPromptIfIdle()
-        }
-        findViewById<View>(R.id.btn_language).setOnClickListener {
-            val languages = LocaleManager.AppLanguage.entries
-            AlertDialog.Builder(this)
-                .setTitle(R.string.language_picker_title)
-                .setSingleChoiceItems(
-                    languages.map { it.displayName }.toTypedArray(),
-                    languages.indexOf(LocaleManager.currentLanguage(this))
-                ) { dialog, which ->
-                    dialog.dismiss()
-                    localeSync.switchLanguage(this, languages[which])
-                }
-                .show()
-        }
-        btnSend.setOnClickListener { if (isBusy()) explainBusy() else handleUserInput() }
-        tvTitleModel.setOnClickListener { showModelSelector() }
-        btnModelSelect.setOnClickListener { showModelSelector() }
-        btnModelManager.setOnClickListener {
-            navigatingInternalActivity = true
-            startActivity(Intent(this, ModelManagerActivity::class.java))
-        }
-        findViewById<ImageButton>(R.id.btn_menu).setOnClickListener {
-            refreshConversationList()
-            rolePresetSheetController.refreshDrawerBadge()
-            findViewById<View>(R.id.btn_compact_context).alpha =
-                if (contextCompactionCoordinator.canCompactNow()) 1.0f else 0.5f
-            drawerLayout.openDrawer(androidx.core.view.GravityCompat.START)
-        }
-        findViewById<com.google.android.material.button.MaterialButton>(R.id.btn_new_conversation)
-            .setOnClickListener { startNewConversation() }
-        findViewById<View>(R.id.btn_role_presets).setOnClickListener {
-            drawerLayout.closeDrawers()
-            rolePresetSheetController.show()
-        }
-        findViewById<View>(R.id.btn_compact_context).setOnClickListener {
-            drawerLayout.closeDrawers()
-            cancelBackfillAndRun { contextCompactionCoordinator.compactActiveConversation() }
-        }
-        findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
-            drawerLayout.closeDrawers()
-            if (exportConversationJob?.isActive == true) return@setOnClickListener
-            val conversationId = currentConversationId
-            val messagesSnapshot = messages.toList()
-            val model = LlamaEngine.getSelectedModel(applicationContext)
-        val modelName = if (model.isLocal) ModelFamilyGroup.localizedDisplayName(this, model) else model.displayName
-            val appCtx = applicationContext
-            exportConversationJob = lifecycleScope.launch {
-                val storedMeta = withContext(ConversationStore.ioDispatcher) {
-                    ConversationStore.findMeta(appCtx, conversationId)
-                }
-                if (isDestroyed || isFinishing) return@launch
-                if (currentConversationId != conversationId) return@launch
-                val exportTitle = storedMeta?.takeUnless { ConversationStore.isUntitled(it) }?.title
-                chatExportCoordinator.exportConversationMarkdown(
-                    messages = messagesSnapshot,
-                    modelName = modelName,
-                    conversationTitle = exportTitle,
-                )
-            }
-        }
-        findViewById<View>(R.id.btn_check_update).setOnClickListener {
-            drawerLayout.closeDrawers()
-            otaUpdateCoordinator.checkForUpdates(manual = true)
-        }
 
-        etInput.setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) {
-                collapseAppBar()
-                scrollToBottom()
+                override fun onOpenConversation(conversationId: String) {
+                    conversationDrawerController.onConversationClicked(conversationId)
+                }
+
+                override fun onDeleteConversation(conversationId: String) {
+                    conversationDrawerController.onConversationDeleteClicked(conversationId)
+                }
+
+                override fun onRenameConversation(conversationId: String) {
+                    conversationDrawerController.onConversationRenameClicked(conversationId)
+                }
+
+                override fun onToggleSelectMode() {
+                    conversationDrawerController.onSelectModeClick()
+                }
+
+                override fun onToggleSelectAll() {
+                    conversationDrawerController.onSelectAllClick()
+                }
+
+                override fun onBulkDelete() {
+                    conversationDrawerController.onBulkDeleteClick()
+                }
+
+                override fun onToggleConversationSelection(conversationId: String) {
+                    conversationDrawerController.onConversationSelectionToggled(conversationId)
+                }
+
+                override fun onOpenRolePresets() {
+                    closeDrawer()
+                    rolePresetSheetController.show()
+                }
+
+                override fun onCompactContext() {
+                    closeDrawer()
+                    cancelBackfillAndRun { contextCompactionCoordinator.compactActiveConversation() }
+                }
+
+                override fun onExportConversation() {
+                    closeDrawer()
+                    exportCurrentConversation()
+                }
+
+                override fun onCheckForUpdates() {
+                    closeDrawer()
+                    otaUpdateCoordinator.checkForUpdates(manual = true)
+                }
+            },
+            onDrawerDismissRequest = { closeDrawer() },
+            onDrawerOpenChanged = { open ->
+                if (::homeUi.isInitialized && homeUi.drawerVisible != open) {
+                    homeUi.drawerVisible = open
+                }
+            },
+        )
+    }
+
+    private fun attachHomeComposeContent() {
+        homeComposeView.setContent {
+            HomeScreen(
+                state = homeUi.screenState(),
+                callbacks = homeCallbacks,
+                chatListState = homeChatListState,
+                markwon = homeMarkwon,
+                streamingMarkwon = homeStreamingMarkwon,
+                chatListCallbacks = homeChatListCallbacks,
+                listState = homeListState,
+                scrollController = homeScrollController,
+                isHostAlive = { !isDestroyed && !isFinishing },
+                inputBarController = homeUi.inputController,
+                holdToTalkLevel = homeUi.holdToTalkLevel,
+            )
+        }
+    }
+
+    private fun openDrawer() {
+        refreshConversationList()
+        rolePresetSheetController.refreshDrawerBadge()
+        homeUi.drawerCompactContext =
+            HomeDrawerCompactContextState(contextCompactionCoordinator.canCompactNow())
+        homeUi.drawerVisible = true
+    }
+
+    private fun closeDrawer() {
+        if (::homeUi.isInitialized) {
+            homeUi.drawerVisible = false
+        }
+        conversationDrawerController.onDrawerClosed()
+    }
+
+    private fun exportCurrentConversation() {
+        if (exportConversationJob?.isActive == true) return
+        val conversationId = currentConversationId
+        val messagesSnapshot = messages.toList()
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        val modelName = if (model.isLocal) {
+            ModelFamilyGroup.localizedDisplayName(this, model)
+        } else {
+            model.displayName
+        }
+        val appCtx = applicationContext
+        exportConversationJob = lifecycleScope.launch {
+            val storedMeta = withContext(ConversationStore.ioDispatcher) {
+                ConversationStore.findMeta(appCtx, conversationId)
             }
+            if (isDestroyed || isFinishing) return@launch
+            if (currentConversationId != conversationId) return@launch
+            val exportTitle = storedMeta?.takeUnless { ConversationStore.isUntitled(it) }?.title
+            chatExportCoordinator.exportConversationMarkdown(
+                messages = messagesSnapshot,
+                modelName = modelName,
+                conversationTitle = exportTitle,
+            )
         }
     }
 
     private fun collapseAppBar() {
-        appBarLayout.setExpanded(false, true)
+        // The Compose top bar is fixed and has no collapsible range.
     }
 
     private fun handleActiveRoleChanged(activeRole: RolePreset?) {
@@ -1737,14 +1765,14 @@ class MainActivity : AppCompatActivity() {
     private fun chatSystemPrompt(): String =
         modelSessionCoordinator.chatSystemPrompt()
 
-    private fun followStreamingIfAtBottom() = scrollAnchorController.followStreamingIfAtBottom()
+    private fun followStreamingIfAtBottom() = chatScrollPort.followStreamingIfAtBottom()
 
-    private fun scrollToBottom() = scrollAnchorController.scrollToBottom()
+    private fun scrollToBottom() = chatScrollPort.scrollToBottom()
 
-    private fun cancelBottomSettleAnchor() = scrollAnchorController.cancel()
+    private fun cancelBottomSettleAnchor() = chatScrollPort.cancel()
 
     private fun submitCompletedStreamList() =
-        scrollAnchorController.submitCompletedStreamList(messages.toList())
+        chatScrollPort.submitCompletedStreamList(messages.toList())
 
     private fun showClearChatDialog() {
         ChatDialogs.showClearChatDialog(this, onConfirmed = ::clearChat)
@@ -1756,6 +1784,9 @@ class MainActivity : AppCompatActivity() {
         else conversationDrawerController.forgetHiddenHistory()
         detachInlineSend()
         cancelBottomSettleAnchor()
+        if (::homeChatListState.isInitialized) {
+            homeChatListState.setConversationListToken(Any())
+        }
         messages.clear()
         val selectedModel = LlamaEngine.getSelectedModel(applicationContext)
         messages.add(
@@ -1771,7 +1802,7 @@ class MainActivity : AppCompatActivity() {
         }
         clearAttachedDocument()
         clearStagedImage()
-        chatAdapter.submitList(messages.toList())
+        chatListPort.submitList(messages.toList())
     }
 
     private fun clearChat() {
@@ -1957,19 +1988,19 @@ class MainActivity : AppCompatActivity() {
                     }
                     is LlamaState.PrefillingImage -> {
                         isModelReady = true
-                        // Video prefill keeps etInput enabled so the user can draft a
+                        // Video prefill keeps the composer enabled so the user can draft a
                         // question while frames encode; single-image prefill runs right
                         // after Send, so keep input locked until generation completes.
-                        etInput.isEnabled = isVideoProcessingActive()
-                        btnImage.isEnabled = false
-                        btnCamera.visibility = View.GONE
-                        btnCamera.isEnabled = false
-                        btnOmniVoice.isEnabled = false
-                        btnOmniVoice.alpha = 0.38f
-                        btnVideoCall.isEnabled = false
-                        btnVideoCall.alpha = 0.38f
-                        btnDocument.isEnabled = false
-                        btnDocument.alpha = 0.38f
+                        homeUi.updateInput { st ->
+                            st.copy(
+                                input = st.input.copy(enabled = isVideoProcessingActive()),
+                                imageButton = st.imageButton.copy(enabled = false),
+                                cameraButton = st.cameraButton.copy(visible = false, enabled = false),
+                                omniVoiceButton = st.omniVoiceButton.copy(enabled = false, alpha = 0.38f),
+                                videoCallButton = st.videoCallButton.copy(enabled = false, alpha = 0.38f),
+                                documentButton = st.documentButton.copy(enabled = false, alpha = 0.38f),
+                            )
+                        }
                         refreshSendButtonState()
                     }
                     is LlamaState.UnloadingModel -> {
@@ -1989,16 +2020,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshSendButtonState() {
-        if (!::btnSend.isInitialized || !::etInput.isInitialized) return
+        if (!::homeUi.isInitialized) return
         scheduleVoiceTranscriptionDelivery()
         val busy = MainActivityLifecycleGuard.isComposerBusy(
             coreBusy = isBusy(),
             isVideoProcessing = isVideoProcessingActive(),
-            inputEnabled = etInput.isEnabled,
+            inputEnabled = homeUi.inputBar.input.enabled,
         )
         refreshDuplexComposer(busy)
         val canSend = ImageAttachmentComposerState.canSend(
-            inputText = etInput.text?.toString().orEmpty(),
+            inputText = homeUi.inputText(),
             stage = currentImageStage(),
             hasAttachedDocument = hasAttachedDocument(),
             isImageMode = isImageMode(),
@@ -2008,11 +2039,13 @@ class MainActivity : AppCompatActivity() {
         // Keep the send button clickable on purpose: tapping while busy
         // explains the wait, and tapping while empty explains what is missing
         // instead of looking frozen.
-        btnSend.isEnabled = true
-        btnSend.alpha = when {
+        val alpha = when {
             busy -> 0.38f
             canSend -> 1f
             else -> 0.55f
+        }
+        homeUi.updateInput { st ->
+            st.copy(sendButton = st.sendButton.copy(enabled = true, alpha = alpha))
         }
     }
 
@@ -2026,88 +2059,64 @@ class MainActivity : AppCompatActivity() {
             useVoiceInput = false
             duplexComposerModelId = composerModelId
         }
-
-        btnVoiceModeToggle.isVisible = duplex
-        btnHoldToTalk.isVisible = duplex && useVoiceInput
-        etInput.isVisible = !duplex || !useVoiceInput
-        val showCall = duplex && (useVoiceInput || etInput.text.isNullOrBlank())
-        btnOmniVideoCall.isVisible = showCall
-        btnSend.isVisible = !showCall
-        if (!duplex) return
-
-        btnImage.isVisible = false
-        btnDocument.isVisible = false
-        btnOmniVoice.isVisible = false
-        btnVideoCall.isVisible = false
-        btnVoiceModeToggle.isEnabled = etInput.isEnabled || useVoiceInput
-        btnOmniVideoCall.alpha = if (busy) 0.38f else 1f
-        btnHoldToTalk.isEnabled = heldVoiceTurn != null || !busy
-        btnHoldToTalk.isPressed = heldVoiceTurn != null && !cancelHoldOnRelease
-        val toggleLabel = if (useVoiceInput) R.string.omni_wechat_switch_keyboard else R.string.omni_wechat_switch_voice
-        btnVoiceModeToggle.contentDescription = getString(toggleLabel)
-        btnVoiceModeToggle.setImageResource(if (useVoiceInput) R.drawable.ic_keyboard else R.drawable.ic_mic)
-        val holdLabel = when {
-            heldVoiceTurn != null -> R.string.omni_voice_recording
-            heldVoiceJob?.isCompleted == false -> R.string.omni_voice_processing
-            else -> R.string.omni_wechat_hold
+        val inputEnabledNow = homeUi.inputBar.input.enabled
+        val showCall = duplex && (useVoiceInput || homeUi.inputText().isBlank())
+        val holdStatus = when {
+            heldVoiceTurn != null && cancelHoldOnRelease -> HomeHoldToTalkStatus.RELEASE_TO_CANCEL
+            heldVoiceTurn != null -> HomeHoldToTalkStatus.RELEASE_TO_SEND
+            heldVoiceJob?.isCompleted == false -> HomeHoldToTalkStatus.PROCESSING
+            else -> HomeHoldToTalkStatus.HOLD
         }
-        if (btnHoldToTalk.text != getString(holdLabel)) btnHoldToTalk.setText(holdLabel)
+        homeUi.updateInput { st ->
+            var next = st.copy(
+                voiceModeToggle = HomeVoiceModeToggleUiState(
+                    visible = duplex,
+                    enabled = st.input.enabled || useVoiceInput,
+                    voiceInputActive = useVoiceInput,
+                ),
+                holdToTalk = if (duplex && useVoiceInput) {
+                    HomeHoldToTalkUiState(
+                        status = holdStatus,
+                        enabled = heldVoiceTurn != null || !busy,
+                    )
+                } else {
+                    null
+                },
+                input = st.input.copy(visible = !duplex || !useVoiceInput),
+                omniVideoCallButton = st.omniVideoCallButton.copy(
+                    visible = showCall,
+                    alpha = if (busy) 0.38f else 1f,
+                ),
+                sendButton = st.sendButton.copy(visible = !showCall),
+            )
+            if (duplex) {
+                next = next.copy(
+                    imageButton = next.imageButton.copy(visible = false),
+                    documentButton = next.documentButton.copy(visible = false),
+                    omniVoiceButton = next.omniVoiceButton.copy(visible = false),
+                    videoCallButton = next.videoCallButton.copy(visible = false),
+                    voiceModeToggle = next.voiceModeToggle.copy(
+                        enabled = inputEnabledNow || useVoiceInput,
+                    ),
+                    omniVideoCallButton = next.omniVideoCallButton.copy(
+                        alpha = if (busy) 0.38f else 1f,
+                    ),
+                    holdToTalk = next.holdToTalk?.copy(enabled = heldVoiceTurn != null || !busy),
+                )
+            }
+            next
+        }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
     private fun hideComposerKeyboard() {
-        etInput.clearFocus()
-        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .hideSoftInputFromWindow(etInput.windowToken, 0)
-    }
-
-    @SuppressLint("ClickableViewAccessibility") // Accessibility and keyboard use the separate click action.
-    private fun setupHoldToTalk() {
-        btnVoiceModeToggle.setOnClickListener {
-            if (useVoiceInput) releaseHeldVoiceTurn(discard = true)
-            useVoiceInput = !useVoiceInput
-            if (useVoiceInput) hideComposerKeyboard()
-            refreshSendButtonState()
-            if (!useVoiceInput && etInput.isEnabled && etInput.requestFocus()) {
-                (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-                    .showSoftInput(etInput, InputMethodManager.SHOW_IMPLICIT)
-            }
-        }
-
-        // Keyboard and accessibility clicks toggle recording. Touch uses press and release.
-        btnHoldToTalk.setOnClickListener {
-            if (heldVoiceTurn == null) startHeldVoiceTurn() else releaseHeldVoiceTurn(discard = false)
-            refreshSendButtonState()
-        }
-        ViewCompat.replaceAccessibilityAction(
-            btnHoldToTalk, AccessibilityActionCompat.ACTION_CLICK, getString(R.string.omni_wechat_accessible_hold),
-        ) { view, _ -> view.isEnabled && view.performClick() }
-        btnHoldToTalk.setOnTouchListener { view, event ->
-            if (!view.isEnabled) return@setOnTouchListener false
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    if (heldVoiceTurn != null) releaseHeldVoiceTurn(discard = true)
-                    holdStartY = event.rawY
-                    if (startHeldVoiceTurn()) view.parent.requestDisallowInterceptTouchEvent(true)
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val cancel = holdStartY - event.rawY >= dp(80)
-                    if (heldVoiceTurn == null || cancel == cancelHoldOnRelease) return@setOnTouchListener true
-                    cancelHoldOnRelease = cancel
-                    updateRecordingHint()
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                }
-                MotionEvent.ACTION_UP -> releaseHeldVoiceTurn(discard = holdStartY - event.rawY >= dp(80))
-                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> releaseHeldVoiceTurn(discard = true)
-            }
-            refreshSendButtonState()
-            true
-        }
+        homeUi.inputController.clearFocusAndHideKeyboard()
+        composerFocused = false
     }
 
     private fun startHeldVoiceTurn(): Boolean {
-        if (isBusy() || isVideoProcessingActive() || !etInput.isEnabled) {
+        if (isBusy() || isVideoProcessingActive() || !homeUi.inputBar.input.enabled) {
             explainBusy()
             return false
         }
@@ -2124,12 +2133,22 @@ class MainActivity : AppCompatActivity() {
         val session = OmniVoiceSession()
         heldVoiceTurn = turn
         heldVoiceSession = session
-        recordingLevel.reset()
-        updateRecordingHint()
-        recordingTimer.base = SystemClock.elapsedRealtime()
-        recordingHud.isVisible = true
-        recordingTimer.start()
-        btnHoldToTalk.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        recordingCapped = false
+        cancelHoldOnRelease = false
+        if (::homeUi.isInitialized) {
+            homeUi.updateInput { st ->
+                st.copy(
+                    holdToTalkHud = HomeHoldToTalkHudUiState(
+                        visible = true,
+                        cancelling = false,
+                        capped = false,
+                        startedAtElapsedRealtime = SystemClock.elapsedRealtime(),
+                    )
+                )
+            }
+        }
+        homeUi.holdToTalkLevel.floatValue = 0f
+        window.decorView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         heldVoiceJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
                 session.run(
@@ -2138,17 +2157,14 @@ class MainActivity : AppCompatActivity() {
                     transcribeReplies = false,
                     heldTurn = turn,
                     onMicLevel = { level ->
-                        if (heldVoiceTurn === turn) recordingLevel.updateLevel(level)
+                        if (heldVoiceTurn === turn && ::homeUi.isInitialized) {
+                            homeUi.holdToTalkLevel.floatValue = level
+                        }
                     },
                     onReady = {},
                     onRecordingLimit = {
                         if (heldVoiceTurn === turn) {
                             recordingCapped = true
-                            recordingTimer.stop()
-                            recordingTimer.text = android.text.format.DateUtils.formatElapsedTime(
-                                OmniVoiceSession.MAX_RECORD_SECONDS.toLong(),
-                            )
-                            recordingLevel.reset()
                             updateRecordingHint()
                         }
                     },
@@ -2178,16 +2194,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateRecordingHint() {
-        val cancel = cancelHoldOnRelease
-        val color = if (cancel) com.google.android.material.R.attr.colorError
-            else com.google.android.material.R.attr.colorOnSurface
-        recordingHint.setTextColor(MaterialColors.getColor(recordingHint, color))
-        recordingHint.setText(when {
-            cancel -> R.string.omni_voice_hud_cancel
-            recordingCapped -> R.string.omni_voice_hud_limit
-            else -> R.string.omni_voice_hud_send
-        })
-        recordingLevel.setCanceling(cancel)
+        if (!::homeUi.isInitialized) return
+        if (recordingCapped) homeUi.holdToTalkLevel.floatValue = 0f
+        homeUi.updateInput { st ->
+            st.copy(
+                holdToTalkHud = st.holdToTalkHud.copy(
+                    cancelling = cancelHoldOnRelease,
+                    capped = recordingCapped,
+                )
+            )
+        }
     }
 
     private fun releaseHeldVoiceTurn(discard: Boolean) {
@@ -2197,9 +2213,10 @@ class MainActivity : AppCompatActivity() {
         heldVoiceTurn = null
         cancelHoldOnRelease = false
         recordingCapped = false
-        btnHoldToTalk.parent?.requestDisallowInterceptTouchEvent(false)
-        recordingTimer.stop()
-        recordingHud.isVisible = false
+        if (::homeUi.isInitialized) {
+            homeUi.holdToTalkLevel.floatValue = 0f
+            homeUi.updateInput { st -> st.copy(holdToTalkHud = HomeHoldToTalkHudUiState()) }
+        }
     }
 
     private fun cancelHeldVoiceSession() {
@@ -2304,27 +2321,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun enableInput(enable: Boolean) {
-        etInput.isEnabled = enable
-        if (!enable) {
-            btnImage.isEnabled = false
-            btnCamera.visibility = View.GONE
-            btnCamera.isEnabled = false
-            btnOmniVoice.isEnabled = false
-            btnOmniVoice.alpha = 0.38f
-            btnVideoCall.isEnabled = false
-            btnVideoCall.alpha = 0.38f
-            btnDocument.isEnabled = false
-            btnDocument.alpha = 0.38f
-        } else {
-            val allowVision = isSelectedModelVisionAvailable()
-            btnImage.visibility = if (allowVision) View.VISIBLE else View.GONE
-            btnImage.isEnabled = allowVision
-            updateCameraButton(allowVision)
-            val allowDoc = !isImageMode()
-            btnDocument.visibility = if (allowDoc) View.VISIBLE else View.GONE
-            btnDocument.isEnabled = allowDoc
-            btnDocument.alpha = if (allowDoc) 1f else 0.38f
+        homeUi.updateInput { st ->
+            if (!enable) {
+                st.copy(
+                    input = st.input.copy(enabled = false),
+                    imageButton = st.imageButton.copy(enabled = false),
+                    cameraButton = st.cameraButton.copy(visible = false, enabled = false),
+                    omniVoiceButton = st.omniVoiceButton.copy(enabled = false, alpha = 0.38f),
+                    videoCallButton = st.videoCallButton.copy(enabled = false, alpha = 0.38f),
+                    documentButton = st.documentButton.copy(enabled = false, alpha = 0.38f),
+                )
+            } else {
+                val allowVision = isSelectedModelVisionAvailable()
+                val allowDoc = !isImageMode()
+                st.copy(
+                    input = st.input.copy(enabled = true),
+                    imageButton = st.imageButton.copy(visible = allowVision, enabled = allowVision),
+                    documentButton = st.documentButton.copy(
+                        visible = allowDoc,
+                        enabled = allowDoc,
+                        alpha = if (allowDoc) 1f else 0.38f,
+                    ),
+                )
+            }
         }
+        if (enable) updateCameraButton(isSelectedModelVisionAvailable())
         refreshSendButtonState()
     }
 
@@ -2476,15 +2497,20 @@ class MainActivity : AppCompatActivity() {
      * hidden until its mmproj is actually available.
      */
     private fun enableTextInput() {
-        etInput.isEnabled = true
         val allowVision = isSelectedModelVisionAvailable()
-        btnImage.visibility = if (allowVision) View.VISIBLE else View.GONE
-        btnImage.isEnabled = allowVision
-        updateCameraButton(allowVision)
         val allowDoc = !isImageMode()
-        btnDocument.visibility = if (allowDoc) View.VISIBLE else View.GONE
-        btnDocument.isEnabled = allowDoc
-        btnDocument.alpha = if (allowDoc) 1f else 0.38f
+        homeUi.updateInput { st ->
+            st.copy(
+                input = st.input.copy(enabled = true),
+                imageButton = st.imageButton.copy(visible = allowVision, enabled = allowVision),
+                documentButton = st.documentButton.copy(
+                    visible = allowDoc,
+                    enabled = allowDoc,
+                    alpha = if (allowDoc) 1f else 0.38f,
+                ),
+            )
+        }
+        updateCameraButton(allowVision)
         refreshImageModeUi()
         refreshSendButtonState()
     }
@@ -2507,11 +2533,19 @@ class MainActivity : AppCompatActivity() {
     private fun updateUIForModelType() {
         val model = LlamaEngine.getSelectedModel(applicationContext)
         val isVision = isSelectedModelVisionAvailable(model)
-
-        tvTitle.setText(if (isVision) R.string.app_title else R.string.app_title_text)
+        homeUi.topBar = homeUi.topBar.copy(
+            titleRes = if (isVision) R.string.app_title else R.string.app_title_text
+        )
         syncSelectedModelUi()
-        btnImage.visibility = if (isVision) View.VISIBLE else View.GONE
-        btnImage.isEnabled = isVision && etInput.isEnabled
+        val inputEnabledNow = homeUi.inputBar.input.enabled
+        homeUi.updateInput { st ->
+            st.copy(
+                imageButton = st.imageButton.copy(
+                    visible = isVision,
+                    enabled = isVision && inputEnabledNow,
+                ),
+            )
+        }
         updateCameraButton(isVision)
         clearStagedImageIfIncompatible(visionAvailable = isVision, imageMode = isImageMode())
         // A model switch may cross the chat/image boundary (or pick a different
@@ -2528,19 +2562,22 @@ class MainActivity : AppCompatActivity() {
     private fun syncSelectedModelUi() {
         val model = LlamaEngine.getSelectedModel(applicationContext)
         val modelName = if (model.isLocal) ModelFamilyGroup.localizedDisplayName(this, model) else model.displayName
-        val switchHint = getString(R.string.select_model_named, modelName)
-        tvTitleModel.text = getString(R.string.model_label, modelName)
-        tvTitleModel.contentDescription = switchHint
-        btnModelSelect.contentDescription = switchHint
+        homeUi.topBar = homeUi.topBar.copy(modelName = modelName)
         val showOmniVoice = model.isOmni && !model.isImage && !isOmniDuplexMode(model)
-        btnOmniVoice.visibility = if (showOmniVoice) View.VISIBLE else View.GONE
-        val enableOmniVoice = showOmniVoice && etInput.isEnabled
-        btnOmniVoice.isEnabled = enableOmniVoice
-        btnOmniVoice.alpha = if (enableOmniVoice) 1f else 0.38f
+        val enableOmniVoice = showOmniVoice && homeUi.inputBar.input.enabled
+        homeUi.updateInput { st ->
+            st.copy(
+                omniVoiceButton = st.omniVoiceButton.copy(
+                    visible = showOmniVoice,
+                    enabled = enableOmniVoice,
+                    alpha = if (enableOmniVoice) 1f else 0.38f,
+                )
+            )
+        }
     }
 
     /** Toolbar dropdown that changes [selectedModelId] only (lazy loading). */
-    private fun showModelSelector() = modelSessionCoordinator.showModelSelector(findViewById(R.id.toolbar))
+    private fun showModelSelector() = modelSessionCoordinator.showModelSelector(modelSelectorAnchor)
 
     // ------------------------------------------------------------------
     // Text-to-image (an image checkpoint is the selected model)
@@ -2567,29 +2604,37 @@ class MainActivity : AppCompatActivity() {
      * model reaches the same engine through the generate_image tool.
      */
     private fun refreshImageModeUi() {
-        if (::chatAdapter.isInitialized) chatAdapter.refreshImageReseedActions()
+        if (::chatListPort.isInitialized) chatListPort.refreshImageReseedActions()
         val model = LlamaEngine.getSelectedModel(applicationContext)
         refreshChatCapabilityToggles(model)
         val imageModel = model.isImage
         if (imageModel) {
-            btnImage.visibility = View.GONE
+            homeUi.updateInput { st ->
+                st.copy(
+                    imageButton = st.imageButton.copy(visible = false, enabled = false),
+                    documentButton = st.documentButton.copy(visible = false, enabled = false),
+                    input = st.input.copy(
+                        hintRes = if (model.isH3Video) R.string.h3_video_main_hint else R.string.image_prompt_hint
+                    ),
+                )
+            }
             updateCameraButton(false)
-            btnImage.isEnabled = false
-            btnDocument.visibility = View.GONE
-            btnDocument.isEnabled = false
             clearAttachedDocument()
             clearStagedImage()
-            val hint = if (model.isH3Video) R.string.h3_video_main_hint else R.string.image_prompt_hint
-            etInput.setHint(hint)
-            etInput.contentDescription = getString(hint)
         } else {
+            val inputEnabledNow = homeUi.inputBar.input.enabled
             updateCameraButton(isSelectedModelVisionAvailable(model))
-            btnDocument.visibility = View.VISIBLE
-            btnDocument.isEnabled = etInput.isEnabled
-            btnDocument.alpha = if (etInput.isEnabled) 1f else 0.38f
+            homeUi.updateInput { st ->
+                st.copy(
+                    documentButton = st.documentButton.copy(
+                        visible = true,
+                        enabled = inputEnabledNow,
+                        alpha = if (inputEnabledNow) 1f else 0.38f,
+                    ),
+                    input = st.input.copy(hintRes = R.string.hint_input),
+                )
+            }
             documentAttachmentCoordinator.refitAttachedDocumentIfNeeded()
-            etInput.setHint(R.string.hint_input)
-            etInput.contentDescription = getString(R.string.hint_input)
         }
         refreshSendButtonState()
         refreshWelcomeCard(!isSelectedModelVisionAvailable(model))
@@ -2612,17 +2657,26 @@ class MainActivity : AppCompatActivity() {
     private fun refreshChatCapabilityToggles(model: ModelInfo) {
         val showThinking = model.supportsThinking
         val showWebSearch = shouldShowChatWebSearchToggle(model)
-        btnThink.isVisible = showThinking
-        btnWebSearch.isVisible = showWebSearch
-        layoutToggles.isVisible = showThinking || showWebSearch
-        if (showThinking) refreshThinkButton()
-        btnWebSearch.isChecked = AgentToolsPrefsStore.load(applicationContext).webSearchEnabled
+        val webSearchEnabled = AgentToolsPrefsStore.load(applicationContext).webSearchEnabled
+        homeUi.updateInput { st ->
+            st.copy(
+                think = st.think.copy(
+                    visible = showThinking,
+                    checked = LlamaEngine.getEnableThinking(this),
+                ),
+                webSearch = st.webSearch.copy(
+                    visible = showWebSearch,
+                    checked = webSearchEnabled,
+                ),
+            )
+        }
     }
 
     private fun refreshThinkButton() {
         val on = LlamaEngine.getEnableThinking(this)
-        btnThink.isChecked = on
-        btnThink.alpha = 1f
+        homeUi.updateInput { st ->
+            st.copy(think = st.think.copy(checked = on))
+        }
     }
 
     private fun refreshWelcomeCard(isTextOnly: Boolean) =
@@ -2718,32 +2772,39 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateCameraButton(visionAvailable: Boolean) {
         // Redundant bottom-bar live camera icon stays permanently hidden per UX simplification.
-        btnCamera.visibility = View.GONE
-        btnCamera.isEnabled = false
         val selected = LlamaEngine.getSelectedModel(applicationContext)
         val imageMode = selected.isImage || isImageMode()
         val showOmniVoice = !imageMode && selected.isOmni && !isOmniDuplexMode(selected)
-        btnOmniVoice.visibility = if (showOmniVoice) View.VISIBLE else View.GONE
-        val enableOmniVoice = showOmniVoice && etInput.isEnabled
-        btnOmniVoice.isEnabled = enableOmniVoice
-        btnOmniVoice.alpha = if (enableOmniVoice) 1f else 0.38f
-
+        val inputEnabledNow = homeUi.inputBar.input.enabled
+        val enableOmniVoice = showOmniVoice && inputEnabledNow
         val showVideoCall = !imageMode && !isOmniDuplexMode(selected) &&
             (visionAvailable || selected.isOmni) && selected.supportsDuplex
-        btnVideoCall.visibility = if (showVideoCall) View.VISIBLE else View.GONE
-        val enableVideoCall = showVideoCall && etInput.isEnabled
-        btnVideoCall.isEnabled = enableVideoCall
-        btnVideoCall.alpha = if (enableVideoCall) 1f else 0.38f
+        val enableVideoCall = showVideoCall && inputEnabledNow
+        homeUi.updateInput { st ->
+            st.copy(
+                cameraButton = st.cameraButton.copy(visible = false, enabled = false),
+                omniVoiceButton = st.omniVoiceButton.copy(
+                    visible = showOmniVoice,
+                    enabled = enableOmniVoice,
+                    alpha = if (enableOmniVoice) 1f else 0.38f,
+                ),
+                videoCallButton = st.videoCallButton.copy(
+                    visible = showVideoCall,
+                    enabled = enableVideoCall,
+                    alpha = if (enableVideoCall) 1f else 0.38f,
+                ),
+            )
+        }
     }
 
     private fun showLiveCamera() {
-        if (isFinishing || isDestroyed || isBusy() || isVideoProcessingActive() || !etInput.isEnabled) return
+        if (isFinishing || isDestroyed || isBusy() || isVideoProcessingActive() ||
+            !homeUi.inputBar.input.enabled
+        ) return
         cancelOmniBackfill()
         val model = LlamaEngine.getSelectedModel(applicationContext)
         if (!isSelectedModelVisionAvailable(model) || !model.checkActivation(this)) return
-        etInput.clearFocus()
-        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        hideComposerKeyboard()
         liveCameraSheetController.show(
             videoSupported = model.supportsVideo,
             duplexVideoCallSupported = model.supportsDuplex,
@@ -2808,9 +2869,7 @@ class MainActivity : AppCompatActivity() {
         if (isBusy()) return
         val model = LlamaEngine.getSelectedModel(applicationContext)
         if (!model.isOmni || !model.checkActivation(this)) return
-        etInput.clearFocus()
-        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        hideComposerKeyboard()
         omniConversationId = ensureCurrentConversationId()
         omniVoiceSheetController.show(model, autoStartVideoCall = autoStartVideoCall)
     }
@@ -2827,35 +2886,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun scheduleVoiceTranscriptionDelivery() {
-        if (!::etInput.isInitialized || voiceTranscriptions.isEmpty || !isActivityResumed) return
-        etInput.removeCallbacks(deliverVoiceTranscription)
-        etInput.post(deliverVoiceTranscription)
+        if (!::homeComposeView.isInitialized || voiceTranscriptions.isEmpty || !isActivityResumed) return
+        homeComposeView.removeCallbacks(deliverVoiceTranscription)
+        homeComposeView.post(deliverVoiceTranscription)
     }
 
     private fun restoreComposerDraft(text: String) {
         useVoiceInput = false
-        etInput.setText(text)
-        etInput.setSelection(text.length)
+        homeUi.setInputText(text)
         refreshSendButtonState()
     }
 
     private fun deliverPendingVoiceTranscription() {
-        if (isDestroyed || isFinishing || pendingBackfillAction || !::engine.isInitialized) return
+        if (isDestroyed || isFinishing || pendingBackfillAction || !::engine.isInitialized || !::homeUi.isInitialized) return
         val selected = LlamaEngine.getSelectedModel(applicationContext)
         val delivery = voiceTranscriptions.take(
             resumed = isActivityResumed,
-            composerAvailable = etInput.isEnabled && !isBusy() && !isVideoProcessingActive(),
+            composerAvailable = homeUi.inputBar.input.enabled && !isBusy() && !isVideoProcessingActive(),
             engineState = engine.state.value,
             conversationId = currentConversationId,
             matchesModel = { RuntimeModelCompatibility.sameWeights(it, selected) },
         ) ?: return
-        val existingDraft = etInput.text?.toString().orEmpty()
+        val value = homeUi.inputBar.input.value
+        val existingDraft = value.text
         val transcript = delivery.entry.text
         if (existingDraft.isBlank()) {
             if (delivery.matchesOriginalTarget) {
-                etInput.setText(transcript)
+                homeUi.setInputText(transcript)
                 handleUserInput()
-                if (etInput.text?.toString() == transcript && useVoiceInput) {
+                if (homeUi.inputText() == transcript && useVoiceInput) {
                     // A send rejected before the reload starts can leave the transcript in place.
                     useVoiceInput = false
                     refreshSendButtonState()
@@ -2864,13 +2923,17 @@ class MainActivity : AppCompatActivity() {
                 restoreComposerDraft(transcript)
             }
         } else {
-            val start = etInput.selectionStart.coerceIn(0, existingDraft.length)
+            val start = value.selection.start.coerceIn(0, existingDraft.length)
             val end = if (delivery.matchesOriginalTarget) {
-                etInput.selectionEnd.coerceIn(start, existingDraft.length)
-            } else start
+                value.selection.end.coerceIn(start, existingDraft.length)
+            } else {
+                start
+            }
             useVoiceInput = false
-            etInput.text?.replace(start, end, transcript)
-            etInput.setSelection(start + transcript.length)
+            val updated = existingDraft.replaceRange(start, end, transcript)
+            homeUi.updateInputValue(
+                TextFieldValue(updated, TextRange(start + transcript.length))
+            )
             refreshSendButtonState()
         }
         scheduleVoiceTranscriptionDelivery()
@@ -2883,10 +2946,10 @@ class MainActivity : AppCompatActivity() {
     ): CallTurnMessageIds {
         if (transcript.isBlank() && reply.isBlank()) return CallTurnMessageIds(null, null)
         ensureCurrentConversationId()
-        scrollAnchorController.resetForNewOutgoingTurn()
+        chatScrollPort.resetForNewOutgoingTurn()
         val ids = messages.appendCallTurnMessages(transcript, reply, callRecap) { messageIdCounter++ }
         invalidateConversationReplay()
-        chatAdapter.submitList(messages.toList()) { scrollToBottom() }
+        chatListPort.submitList(messages.toList()) { scrollToBottom() }
         persistCurrentConversation()
         return ids
     }
@@ -2953,7 +3016,9 @@ class MainActivity : AppCompatActivity() {
             )
             if (changedInMessages || changedInHidden) {
                 invalidateConversationReplay()
-                if (changedInMessages) chatAdapter.submitList(messages.toList())
+                if (changedInMessages) {
+                    chatListPort.submitList(messages.toList())
+                }
                 val snapshot = conversationDrawerController.currentConversationMessages()
                 ConversationStore.writeScope.launch {
                     try {
@@ -3065,12 +3130,12 @@ class MainActivity : AppCompatActivity() {
     private fun runRecapAction(session: MeetingMinutesExporter.Session, organize: Boolean) {
         val locale = LocaleManager.currentResourceLocale(this)
         if (organize) {
-            if (isBusy() || !etInput.isEnabled) {
+            if (isBusy() || !homeUi.inputBar.input.enabled) {
                 explainBusy()
                 return
             }
             cancelBackfillAndRun {
-                if (isBusy() || !etInput.isEnabled) {
+                if (isBusy() || !homeUi.inputBar.input.enabled) {
                     explainBusy()
                     return@cancelBackfillAndRun
                 }
@@ -3121,7 +3186,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val selected = LlamaEngine.getSelectedModel(applicationContext)
-        val rawInput = etInput.text?.toString().orEmpty()
+        val rawInput = homeUi.inputText()
         if (selected.isH3Video) {
             // H3 uses its own video+audio generator screen (the imagegen video API).
             startActivity(
@@ -3129,7 +3194,7 @@ class MainActivity : AppCompatActivity() {
                     .putExtra(H3VideoActivity.EXTRA_MODEL_ID, selected.id)
                     .putExtra(H3VideoActivity.EXTRA_PROMPT, rawInput.trim())
             )
-            etInput.setText("")
+            homeUi.inputController.clearText()
             return
         }
         val currentDoc = documentAttachmentCoordinator.attachedDocument
@@ -3181,10 +3246,9 @@ class MainActivity : AppCompatActivity() {
                     LlamaEngine.getMaxContextSize(applicationContext)
                 )
                 clearAttachedDocument()
-                etInput.text = null
-                etInput.clearFocus()
-                (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-                    .hideSoftInputFromWindow(etInput.windowToken, 0)
+                homeUi.inputController.clearText()
+                homeUi.inputController.clearFocus()
+                homeUi.inputController.hideKeyboard()
                 collapseAppBar()
                 chatMediaCoordinator.submitImageMessage(
                     uri = consumed.uri,
@@ -3263,16 +3327,10 @@ class MainActivity : AppCompatActivity() {
     )
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.action == MotionEvent.ACTION_DOWN) {
-            val v = currentFocus
-            if (v is TextInputEditText) {
-                val barRect = android.graphics.Rect()
-                cardInputBar.getGlobalVisibleRect(barRect)
-                if (!barRect.contains(ev.rawX.toInt(), ev.rawY.toInt())) {
-                    v.clearFocus()
-                    val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-                    imm.hideSoftInputFromWindow(v.windowToken, 0)
-                }
+        if (ev.action == MotionEvent.ACTION_DOWN && composerFocused) {
+            if (!inputBarBounds.contains(ev.x.toInt(), ev.y.toInt())) {
+                homeUi.inputController.clearFocusAndHideKeyboard()
+                composerFocused = false
             }
         }
         return super.dispatchTouchEvent(ev)
@@ -3357,7 +3415,7 @@ class MainActivity : AppCompatActivity() {
         updateDmaPaceMode(resumed = true)
         if (localeSync.syncOnResume(this)) return
         val selectedOnResume = LlamaEngine.getSelectedModel(applicationContext)
-        if (::layoutToggles.isInitialized && (selectedOnResume.isTts || !::engine.isInitialized)) {
+        if (::homeUi.isInitialized && (selectedOnResume.isTts || !::engine.isInitialized)) {
             refreshChatCapabilityToggles(selectedOnResume)
         }
         // Re-check: if the model was switched to a TTS model while this
@@ -3438,10 +3496,19 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         hasDiskVision
                     }
-                    tvTitle.setText(if (effectiveVision) R.string.app_title else R.string.app_title_text)
+                    homeUi.topBar = homeUi.topBar.copy(
+                        titleRes = if (effectiveVision) R.string.app_title else R.string.app_title_text
+                    )
                     val showImageBtn = effectiveVision && !isImageMode() && !isOmniDuplexMode(current)
-                    btnImage.visibility = if (showImageBtn) View.VISIBLE else View.GONE
-                    btnImage.isEnabled = showImageBtn && etInput.isEnabled
+                    val inputEnabledNow = homeUi.inputBar.input.enabled
+                    homeUi.updateInput { st ->
+                        st.copy(
+                            imageButton = st.imageButton.copy(
+                                visible = showImageBtn,
+                                enabled = showImageBtn && inputEnabledNow,
+                            )
+                        )
+                    }
                     updateCameraButton(showImageBtn)
                     clearStagedImageIfIncompatible(visionAvailable = effectiveVision, imageMode = isImageMode())
                     refreshWelcomeCard(!effectiveVision)
@@ -3527,7 +3594,75 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         restorableConversationId()?.let { outState.putString(STATE_CURRENT_CONVERSATION, it) }
+        if (::homeUi.isInitialized) {
+            val value = homeUi.inputBar.input.value
+            outState.putString(STATE_INPUT_TEXT, value.text)
+            outState.putInt(STATE_INPUT_SELECTION_START, value.selection.start)
+            outState.putInt(STATE_INPUT_SELECTION_END, value.selection.end)
+            outState.putBoolean(STATE_DRAWER_OPEN, homeUi.drawerVisible)
+        }
+        if (::homeListState.isInitialized) {
+            outState.putInt(STATE_LIST_INDEX, homeListState.firstVisibleItemIndex)
+            outState.putInt(STATE_LIST_OFFSET, homeListState.firstVisibleItemScrollOffset)
+        }
         super.onSaveInstanceState(outState)
+    }
+
+    private fun restoreListAndDrawerState(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) return
+        if (savedInstanceState.containsKey(STATE_LIST_INDEX)) {
+            pendingRestoredListIndex = savedInstanceState
+                .getInt(STATE_LIST_INDEX, 0)
+                .coerceAtLeast(0)
+            pendingRestoredListOffset = savedInstanceState
+                .getInt(STATE_LIST_OFFSET, 0)
+                .coerceAtLeast(0)
+        }
+        pendingRestoredDrawerOpen = savedInstanceState.getBoolean(STATE_DRAWER_OPEN, false)
+    }
+
+    private fun restorePendingListScrollIfNeeded() {
+        val index = pendingRestoredListIndex ?: return
+        val offset = pendingRestoredListOffset
+        pendingRestoredListIndex = null
+        pendingRestoredListOffset = 0
+        if (index <= 0 && offset <= 0) return
+        homeComposeView.post {
+            if (isDestroyed || isFinishing) return@post
+            lifecycleScope.launch {
+                while (!isDestroyed && !isFinishing &&
+                    homeListState.layoutInfo.totalItemsCount == 0
+                ) {
+                    delay(16)
+                }
+                if (isDestroyed || isFinishing) return@launch
+                val lastIndex = (homeListState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                val target = index.coerceIn(0, lastIndex)
+                homeListState.scrollToItem(target, offset)
+                // Markdown/table views can grow after the first measurement and
+                // clamp the initial offset; re-apply once if the row is still at
+                // the same item and the user has not taken over scrolling.
+                delay(200)
+                if (!isDestroyed && !isFinishing && !homeListState.isScrollInProgress &&
+                    homeListState.firstVisibleItemIndex == target &&
+                    homeListState.firstVisibleItemScrollOffset < offset
+                ) {
+                    homeListState.scrollToItem(target, offset)
+                }
+            }
+        }
+    }
+
+    private fun restoreComposerDraft(savedInstanceState: Bundle?) {
+        val text = savedInstanceState?.getString(STATE_INPUT_TEXT) ?: return
+        if (text.isEmpty()) return
+        val start = savedInstanceState
+            .getInt(STATE_INPUT_SELECTION_START, text.length)
+            .coerceIn(0, text.length)
+        val end = savedInstanceState
+            .getInt(STATE_INPUT_SELECTION_END, start)
+            .coerceIn(start, text.length)
+        homeUi.updateInputValue(TextFieldValue(text, TextRange(start, end)))
     }
 
     override fun onPause() {
@@ -3654,6 +3789,12 @@ class MainActivity : AppCompatActivity() {
         private val TAG = MainActivity::class.java.simpleName
         private var activeInstanceCount = 0
         private const val STATE_CURRENT_CONVERSATION = "state_current_conversation"
+        private const val STATE_INPUT_TEXT = "state_input_text"
+        private const val STATE_INPUT_SELECTION_START = "state_input_selection_start"
+        private const val STATE_INPUT_SELECTION_END = "state_input_selection_end"
+        private const val STATE_LIST_INDEX = "state_list_index"
+        private const val STATE_LIST_OFFSET = "state_list_offset"
+        private const val STATE_DRAWER_OPEN = "state_drawer_open"
         // Process-local handoff for trusted locale restarts (never read from external Intents).
         private val pendingLocaleRestoreConversationId =
             java.util.concurrent.atomic.AtomicReference<String?>(null)

@@ -4,17 +4,15 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
-import android.content.res.ColorStateList
 import android.os.Build
 import android.os.PersistableBundle
 import android.util.Log
-import android.view.View
-import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
-import androidx.core.view.ViewCompat
+import com.mobiinfer.demo.ui.home.HomeApiCapsuleState
+import com.mobiinfer.demo.ui.home.HomeCapsuleDotState
+import com.mobiinfer.demo.ui.home.LocalApiCapsuleUiPort
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -28,36 +26,29 @@ import kotlinx.coroutines.withContext
  */
 internal class ImageApiStatusCapsule(
     private val activity: AppCompatActivity,
-    private val container: View,
-    private val triggerView: View,
-    private val dotView: View,
-    private val workingProgress: View,
-    private val labelView: TextView,
-    private val copyButton: View,
-    private val stopButton: View,
+    private val uiPort: LocalApiCapsuleUiPort,
 ) {
     private var currentInfo: ImageLocalApiController.RunningInfo = ImageLocalApiController.RunningInfo()
     private var activeDialog: AlertDialog? = null
     private var stopping = false
 
-    init {
-        triggerView.setOnClickListener {
-            if (currentInfo.running) {
-                val intent = Intent(activity, ModelManagerActivity::class.java).apply {
-                    putExtra(ModelManagerActivity.EXTRA_OPEN_IMAGE_TAB, true)
-                }
-                activity.startActivity(intent)
+    fun onTriggerClick() {
+        if (currentInfo.running) {
+            val intent = Intent(activity, ModelManagerActivity::class.java).apply {
+                putExtra(ModelManagerActivity.EXTRA_OPEN_IMAGE_TAB, true)
             }
+            activity.startActivity(intent)
         }
-        copyButton.setOnClickListener { onCopyCurlClicked() }
-        stopButton.setOnClickListener { stopImageApiAsync() }
     }
+
+    fun onCopyClick() = onCopyCurlClicked()
+
+    fun onStopClick() = stopImageApiAsync()
 
     private fun stopImageApiAsync() {
         if (stopping) return
         stopping = true
-        stopButton.isEnabled = false
-        copyButton.isEnabled = false
+        render(currentInfo)
         val appCtx = activity.applicationContext
         activity.lifecycleScope.launch {
             try {
@@ -84,24 +75,16 @@ internal class ImageApiStatusCapsule(
         currentInfo = info
         if (!info.running || info.port <= 0) {
             dismissDialogs()
-            workingProgress.visibility = View.GONE
-            dotView.visibility = View.VISIBLE
-            ViewCompat.setBackgroundTintList(container, null)
-            container.visibility = View.GONE
             stopping = false
-            stopButton.isEnabled = true
-            copyButton.isEnabled = true
+            uiPort.render(HomeApiCapsuleState(visible = false))
             return
         }
-        container.visibility = View.VISIBLE
-        stopButton.isEnabled = !stopping
-        copyButton.isEnabled = !stopping
         val compactEndpoint = LocalApiStatusCapsule.formatCompactEndpoint(
             displayUrl = info.displayUrl,
             bindHost = info.bindHost,
             port = info.port,
         )
-        labelView.text = when {
+        val label = when {
             info.busy -> activity.getString(R.string.image_api_capsule_generating, compactEndpoint)
             info.totalRequests > 0L -> activity.getString(
                 R.string.image_api_capsule_idle_count,
@@ -110,27 +93,20 @@ internal class ImageApiStatusCapsule(
             )
             else -> activity.getString(R.string.image_api_capsule_idle, compactEndpoint)
         }
-        val dotColorRes = when {
-            info.busy -> R.color.monitor_dot_serving
-            info.lastStatusCode >= 400 -> R.color.monitor_dot_error
-            else -> R.color.monitor_dot_idle
+        val dotState = when {
+            info.busy -> HomeCapsuleDotState.Serving
+            info.lastStatusCode >= 400 -> HomeCapsuleDotState.Error
+            else -> HomeCapsuleDotState.Idle
         }
-        ViewCompat.setBackgroundTintList(
-            dotView,
-            ColorStateList.valueOf(ContextCompat.getColor(activity, dotColorRes)),
-        )
-        if (info.busy) {
-            dotView.visibility = View.GONE
-            workingProgress.visibility = View.VISIBLE
-            ViewCompat.setBackgroundTintList(
-                container,
-                ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.primary_container)),
+        uiPort.render(
+            HomeApiCapsuleState(
+                visible = true,
+                label = label,
+                dotState = dotState,
+                working = info.busy,
+                actionsEnabled = !stopping,
             )
-        } else {
-            workingProgress.visibility = View.GONE
-            dotView.visibility = View.VISIBLE
-            ViewCompat.setBackgroundTintList(container, null)
-        }
+        )
     }
 
     fun dismissDialogs() {

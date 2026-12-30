@@ -263,7 +263,7 @@
     <string name="toast_no_files_to_delete">No files to delete</string>
     <string name="toast_delete_failed">Delete failed: %1$s</string>
 
-    <!-- ChatAdapter -->
+    <!-- Chat list -->
     <string name="thinking_in_progress">Thinking…</string>
     <string name="model_loading_in_progress">Loading model…</string>
     <string name="thinking_process">Thinking</string>
