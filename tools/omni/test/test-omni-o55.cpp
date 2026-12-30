@@ -296,12 +296,15 @@ static int test_duplex_cpu_budget() {
     CHECK(check_cpu_budget(plan(four, false, parse_options("force", nullptr, nullptr)), {5}, {2}));
     CHECK(check_cpu_budget(plan(oryon, false, parse_options("force", "5", "2")), {2, 3, 4, 5}, {0, 1}));
 
-    for (const char * off : {"0", "false", "off", "NO"}) {
+    for (const char * off : {static_cast<const char *>(nullptr), "", "0", "false", "off", "NO", "auto", "invalid"}) {
         CHECK(check_cpu_budget(plan(oryon, true, parse_options(off, "4", "4")), {}, {}));
     }
-    CHECK(check_cpu_budget(plan(oryon, true, parse_options(nullptr, "1", "2")), {5}, {3, 4}));
-    CHECK(check_cpu_budget(plan(oryon, true, parse_options("auto", "-1", "2extra")), {3, 4, 5}, {0, 1, 2}));
-    CHECK(check_cpu_budget(plan(oryon, true, parse_options("", "999999999999999", "0")), {3, 4, 5}, {0, 1, 2}));
+    for (const char * on : {"1", "TRUE", "on", "yes"}) {
+        CHECK(check_cpu_budget(plan(oryon, true, parse_options(on, "1", "2")), {5}, {3, 4}));
+        CHECK(check_cpu_budget(plan(oryon, false, parse_options(on, "1", "2")), {}, {}));
+    }
+    CHECK(check_cpu_budget(plan(oryon, true, parse_options("1", "-1", "2extra")), {3, 4, 5}, {0, 1, 2}));
+    CHECK(check_cpu_budget(plan(oryon, true, parse_options("1", "999999999999999", "0")), {3, 4, 5}, {0, 1, 2}));
 
     const std::vector<core> sparse{{-1, 5000}, {GGML_MAX_N_THREADS, 5000}, {17, 2800}, {9, 2800},
                                   {GGML_MAX_N_THREADS - 1, 2800}, {34, 1600}, {2, 1000}, {6, 4400},
@@ -316,7 +319,7 @@ static int test_duplex_cpu_budget() {
     for (int id = 0; id < GGML_MAX_N_THREADS; ++id) {
         large.push_back({id, 3000});
     }
-    const auto max = plan(large, true, parse_options(nullptr, "1", std::to_string(GGML_MAX_N_THREADS).c_str()));
+    const auto max = plan(large, true, parse_options("1", "1", std::to_string(GGML_MAX_N_THREADS).c_str()));
     CHECK(max.tts.threads == 1 && max.tts.cpumask[GGML_MAX_N_THREADS - 2]);
     CHECK(max.vocoder.threads == GGML_MAX_N_THREADS - 3);
     for (int id = 0; id < GGML_MAX_N_THREADS; ++id) {

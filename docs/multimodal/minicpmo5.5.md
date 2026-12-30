@@ -472,17 +472,17 @@ Place Crown HQ3 in `<app_files_dir>/models/minicpm-o-5_5-iq3-nl-g16/` or Crown H
 
 ##### CPU budgets
 
-When a full-duplex speech context starts on Android, Omni reads the calling thread's allowed CPU mask and each allowed CPU's `cpufreq/cpuinfo_max_freq` from sysfs. With at least six usable CPUs and complete frequency data, it gives CPU TTS decode and batch work and the CPU CausalHiFT vocoder separate ggml pools. Each pool assigns one thread per selected CPU, including the graph caller. It leaves both fastest cores free when they form a two-core prime tier. Otherwise, it leaves one core at each end of the frequency ranking free. Both pools stay on the fastest remaining tier when it can supply at least one core per stage. FastRPC and Android audio, UI, and camera threads remain under their existing scheduling policies.
+By default, Android schedules full-duplex TTS and CausalHiFT threads across the allowed CPUs. With `OMNI_DUPLEX_CPU_AFFINITY=1`, Omni reads the calling thread's allowed CPU mask and each allowed CPU's `cpufreq/cpuinfo_max_freq` from sysfs. With at least six usable CPUs and complete frequency data, it gives CPU TTS decode and batch work and the CPU CausalHiFT vocoder separate ggml pools. Each pool assigns one thread per selected CPU, including the graph caller. It leaves both fastest cores free when they form a two-core prime tier. Otherwise, it leaves one core at each end of the frequency ranking free. Both pools stay on the fastest remaining tier when it can supply at least one core per stage. FastRPC and Android audio, UI, and camera threads remain under their existing scheduling policies.
 
 On a 2+6 Oryon topology, each pool gets three performance cores and both prime cores stay available. A 1+5+2 topology gives TTS three and the vocoder two performance cores. With only three performance cores available, TTS gets two and the vocoder one. Equal-frequency CPUs are ordered by descending CPU ID. Set the following environment variables before creating the Omni context.
 
 | Variable | Values and effect |
 | --- | --- |
-| `OMNI_DUPLEX_CPU_AFFINITY` | Unset or `auto` enables detection on Android. `0`, `false`, `off`, or `no` disable it, case-insensitively. `force` also enables it on Linux hosts, lowers the minimum to four usable CPUs, and treats unavailable frequency data as a uniform topology. |
+| `OMNI_DUPLEX_CPU_AFFINITY` | Disabled by default. Set `1`, `true`, `on`, or `yes` to opt in on Android. `force` also enables it on Linux hosts, lowers the minimum to four usable CPUs, and treats unavailable frequency data as a uniform topology. Values are case-insensitive. |
 | `OMNI_DUPLEX_TTS_THREADS` | Maximum threads for the TTS pool. Accepts a decimal integer from 1 to 512, with a default of 3. |
 | `OMNI_DUPLEX_VOCODER_THREADS` | Maximum threads for the CPU vocoder pool. Accepts a decimal integer from 1 to 512, with a default of 3. |
 
-Thread limits are capped by the available cores after reserving headroom and keeping at least one core per stage. Invalid limits use the defaults. CPU Token2Mel and an uncoordinated vocoder still use `TOKEN2WAV_THREADS`. Simplex sessions, non-Android hosts in auto mode, fewer than six usable CPUs in auto mode, and sessions with an explicit NUMA strategy use the existing settings.
+Thread limits are capped by the available cores after reserving headroom and keeping at least one core per stage. Invalid limits use the defaults. CPU Token2Mel and an uncoordinated vocoder still use `TOKEN2WAV_THREADS`. Simplex sessions and sessions with an explicit NUMA strategy use the existing settings. The standard opt-in requires Android and at least six usable CPUs.
 
 ### 5.2 Kotlin Simplex & Full-Duplex Usage Example
 

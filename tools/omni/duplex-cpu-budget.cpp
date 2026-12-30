@@ -1,11 +1,12 @@
 #include "duplex-cpu-budget.h"
 
 #include "ggml-cpu.h"
-#include "src/llama-thread-affinity.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <string>
 
 #if defined(__linux__)
 #include <sched.h>
@@ -29,10 +30,13 @@ static int read_limit(const char * value, int fallback) {
 
 options parse_options(const char * affinity, const char * tts_threads, const char * vocoder_threads) {
     options result;
-    if (llama_affinity_env_is_false(affinity)) {
-        result.policy = options::mode::disabled;
-    } else if (affinity && std::strcmp(affinity, "force") == 0) {
+    std::string value = affinity ? affinity : "";
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    if (value == "force") {
         result.policy = options::mode::force;
+    } else if (value != "1" && value != "true" && value != "on" && value != "yes") {
+        result.policy = options::mode::disabled;
     }
     result.tts_limit = read_limit(tts_threads, result.tts_limit);
     result.vocoder_limit = read_limit(vocoder_threads, result.vocoder_limit);

@@ -63,20 +63,19 @@ internal class OmniWarmSessionPool<T : Any>(
     private var hot = false
 
     /**
-     * Pass fresh memory, foreground and thermal readings at the end of the call.
+     * Pass fresh memory and thermal readings at the end of the call.
      * If scheduling throws before registration succeeds, ownership stays with the caller.
      */
     fun offer(
         handle: T,
         key: WarmSessionKey,
         memAvailableMiB: Long,
-        appInForeground: Boolean,
         thermalLevel: Int,
     ): Boolean {
         val replaced = synchronized(lock) {
             val reason = when {
                 memAvailableMiB < WARM_SESSION_FLOOR_MIB -> "memory"
-                !appInForeground || !inForeground -> "background"
+                !inForeground -> "background"
                 hot || thermalLevel >= HOT_LEVEL -> "thermal"
                 key != activeKey -> "config"
                 else -> null
@@ -94,7 +93,7 @@ internal class OmniWarmSessionPool<T : Any>(
             previous
         }
         dispose(replaced, "replaced")
-        log("park availableMiB=$memAvailableMiB ttlMs=$ttlMs")
+        log("park accepted availableMiB=$memAvailableMiB ttlMs=$ttlMs")
         return true
     }
 
@@ -233,7 +232,6 @@ internal object OmniWarmSessions {
         Executors.newSingleThreadExecutor { Thread(it, "omni-warm-disposal") },
     )
     private var generation = 0L
-    private var inForeground = false
     private var memoryWatch: java.util.concurrent.ScheduledFuture<*>? = null
     @Volatile var thermalLevel = 0
         private set
@@ -273,7 +271,7 @@ internal object OmniWarmSessions {
             Log.i(WARM_SESSION_TAG, "park rejected reason=invalidated")
             return false
         }
-        if (!pool.offer(engine, key, readProcMemAvailableMiB(), inForeground, thermalLevel)) return false
+        if (!pool.offer(engine, key, readProcMemAvailableMiB(), thermalLevel)) return false
         memoryWatch = timer.scheduleWithFixedDelay({
             synchronized(lock) {
                 pool.onMemoryAvailable(readProcMemAvailableMiB())
@@ -288,12 +286,10 @@ internal object OmniWarmSessions {
     }
 
     fun onAppForeground() = synchronized(lock) {
-        inForeground = true
         pool.onAppForeground()
     }
 
     fun onAppBackground() = synchronized(lock) {
-        inForeground = false
         generation++
         pool.onAppBackground()
     }

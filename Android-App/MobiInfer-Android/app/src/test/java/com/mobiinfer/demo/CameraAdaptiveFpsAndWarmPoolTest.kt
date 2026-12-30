@@ -156,7 +156,6 @@ class CameraAdaptiveFpsAndWarmPoolTest {
     fun rejectsAdmissionBelowFloorInBackgroundWhileHotOrForAnyKeyMismatch() {
         val h = PoolHarness()
         assertFalse(h.offer(memAvailableMiB = 1_199L))
-        assertFalse(h.offer(appInForeground = false))
         assertFalse(h.offer(thermalLevel = 4))
         for (key in changedKeys()) assertFalse(h.offer(key))
         h.pool.onAppBackground()
@@ -166,6 +165,37 @@ class CameraAdaptiveFpsAndWarmPoolTest {
         assertFalse(h.offer())
         assertTrue(h.scheduler.timers.isEmpty())
         assertTrue(h.evicted.isEmpty())
+    }
+
+    @Test
+    fun firstForegroundHangupParksAndNextCallHitsUntilLastActivityStops() {
+        val scheduler = FakeScheduler()
+        val evicted = mutableListOf<Any>()
+        val logs = mutableListOf<String>()
+        val pool = OmniWarmSessionPool<Any>(scheduler, { scheduler.nowMs }, { evicted.add(it) }, log = { logs.add(it) })
+        val tracker = ImageIdleReleaseController.ProcessForegroundTracker(
+            onProcessForeground = pool::onAppForeground,
+            onProcessBackground = pool::onAppBackground,
+        )
+        val engine = Any()
+        pool.onConfigChanged(DEFAULT_KEY)
+        assertFalse(pool.offer(engine, DEFAULT_KEY, 8_235L, 0))
+
+        tracker.onActivityStarted()
+        assertTrue(pool.offer(engine, DEFAULT_KEY, 8_235L, 0))
+        assertTrue(logs.last().startsWith("park accepted availableMiB=8235"))
+        assertSame(engine, pool.acquireMatching(DEFAULT_KEY))
+        assertTrue(logs.last().startsWith("hit "))
+
+        assertTrue(pool.offer(engine, DEFAULT_KEY, 8_235L, 0))
+        tracker.onActivityStopped(isChangingConfigurations = false)
+        assertEquals(listOf(engine), evicted)
+        assertNull(pool.acquireMatching(DEFAULT_KEY))
+        assertFalse(pool.offer(Any(), DEFAULT_KEY, 8_235L, 0))
+        assertEquals("park rejected reason=background availableMiB=8235", logs.last())
+
+        tracker.onActivityStarted()
+        assertTrue(pool.offer(Any(), DEFAULT_KEY, 8_235L, 0))
     }
 
     @Test
@@ -366,7 +396,7 @@ class CameraAdaptiveFpsAndWarmPoolTest {
         try {
             pool.onAppForeground()
             pool.onConfigChanged(DEFAULT_KEY)
-            assertTrue(pool.offer(Any(), DEFAULT_KEY, 1_200, true, 0))
+            assertTrue(pool.offer(Any(), DEFAULT_KEY, 1_200, 0))
             pool.onAppBackground()
             assertTrue(enteredClose.await(5, TimeUnit.SECONDS))
             assertNull(pool.acquireMatching(DEFAULT_KEY))
@@ -509,9 +539,8 @@ class CameraAdaptiveFpsAndWarmPoolTest {
             key: WarmSessionKey = this.key,
             handle: Any = this.handle,
             memAvailableMiB: Long = 1_200L,
-            appInForeground: Boolean = true,
             thermalLevel: Int = 0,
-        ): Boolean = pool.offer(handle, key, memAvailableMiB, appInForeground, thermalLevel)
+        ): Boolean = pool.offer(handle, key, memAvailableMiB, thermalLevel)
     }
 
     private companion object {
