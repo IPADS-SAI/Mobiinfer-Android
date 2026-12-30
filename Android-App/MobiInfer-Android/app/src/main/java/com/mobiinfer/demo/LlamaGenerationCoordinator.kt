@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.channelFlow
@@ -250,6 +251,7 @@ internal class LlamaGenerationCoordinator(
 
         streamLegacyJniTurn(
             collector = collector,
+            completion = completion,
             message = message,
             effectivePredictLength = effectivePredictLength,
             activeContextSize = ctxSize,
@@ -318,6 +320,7 @@ internal class LlamaGenerationCoordinator(
 
         streamLegacyJniTurn(
             collector = collector,
+            completion = completion,
             message = legacyFallbackPrompt,
             effectivePredictLength = effectivePredictLength,
             activeContextSize = ctxSize,
@@ -952,6 +955,7 @@ internal class LlamaGenerationCoordinator(
 
     private suspend fun streamLegacyJniTurn(
         collector: FlowCollector<String>,
+        completion: ReplyCompletion?,
         message: String,
         effectivePredictLength: Int,
         activeContextSize: Int,
@@ -1045,6 +1049,7 @@ internal class LlamaGenerationCoordinator(
                 runCatchingNonCancellation { readPerformanceStatsNative() }.getOrNull()
             )
             val nativeTruncated = runCatchingNonCancellation { wasContextTruncatedNative() }.getOrDefault(false)
+            val nativeDiagnostics = readNativeDiagnosticsSafe()
             requestDiagnosticsStore.recordTurn(
                 requestSeq = reqSeq,
                 path = jniExecPath,
@@ -1056,7 +1061,7 @@ internal class LlamaGenerationCoordinator(
                 contextLimit = activeContextSize,
                 kvSnapshotEnabledFallback = kvSnapEnabledPref,
                 lifecycle = lifecycleDelta,
-                serverDiag = readNativeDiagnosticsSafe(),
+                serverDiag = nativeDiagnostics,
                 fallbackEvalTokens = nativePerf.evalTokens,
                 fallbackPrefillMs = nativePerf.prefillMs,
                 fallbackDecodeTokens = nativePerf.decodeTokens,
@@ -1071,6 +1076,10 @@ internal class LlamaGenerationCoordinator(
                 setVisionLoadedOnServer(true)
                 lifecycleTracker.recordSessionRecreated("vision_reload")
                 localApiCoordinator.restoreListenerAfterVisionReloadLocked()
+            }
+            currentCoroutineContext().ensureActive()
+            if (!isCancelRequested() && jniReplyBuf.isNotBlank()) {
+                completion?.recordNative(jniExecPath, nativeDiagnostics, nativeTruncated)
             }
         } catch (e: CancellationException) {
             Log.i(TAG, "Assistant generation's flow collection cancelled.")

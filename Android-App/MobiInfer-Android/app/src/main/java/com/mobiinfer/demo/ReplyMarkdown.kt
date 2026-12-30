@@ -1,5 +1,8 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.diagnostics.ExecutionPath
+import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
+
 /**
  * One signal per collected reply, including each tool follow-up. The legacy
  * JNI done flag also covers token limits and decode errors. A bare SSE EOF
@@ -14,6 +17,11 @@ internal class ReplyCompletion {
         formatter: ServerFirstChatBridge.StreamChunkFormatter,
     ) {
         confirmed = event?.finishReason == "stop" && event.toolCalls.isEmpty() && !formatter.hasReasoningAfterContent
+    }
+
+    fun recordNative(path: ExecutionPath, diagnostics: ServerRequestDiagnostics?, truncated: Boolean) {
+        confirmed = path == ExecutionPath.DENSE_JNI && diagnostics?.denseEog == true &&
+            !truncated && diagnostics.kvOverflow != "context_limit_truncated"
     }
 }
 
