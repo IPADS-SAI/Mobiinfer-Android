@@ -2010,7 +2010,7 @@ static llama_model_ptr make_duplex_hybrid_model() {
     gguf_context_ptr gguf(gguf_init_empty());
     gguf_set_val_str(gguf.get(), "general.architecture", "qwen35moe");
     const std::pair<const char *, uint32_t> dimensions[] = {
-        {"vocab_size", 9}, {"context_length", 4096}, {"embedding_length", 32},
+        {"context_length", 4096}, {"embedding_length", 32},
         {"block_count", 4}, {"full_attention_interval", 4}, {"feed_forward_length", 64},
         {"attention.head_count", 2}, {"attention.head_count_kv", 1},
         {"attention.key_length", 16}, {"attention.value_length", 16},
@@ -2027,12 +2027,19 @@ static llama_model_ptr make_duplex_hybrid_model() {
     const uint32_t sections[] = {4, 2, 2, 0};
     gguf_set_arr_data(gguf.get(), "qwen35moe.rope.dimension_sections", GGUF_TYPE_UINT32, sections, 4);
     gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "llama");
-    const char * tokens[] = {"<unk>", "<s>", "</s>", "▁", "a", "b", "c", "<|im_start|>", "<|im_end|>"};
-    const float scores[] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-    const int32_t types[] = {2, 3, 3, 1, 1, 1, 1, 3, 3};
-    gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tokens, 9);
-    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores, 9);
-    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types, 9);
+    std::vector<const char *> tokens = {"<unk>", "<s>", "</s>", "▁", "a", "b", "c", "<|im_start|>", "<|im_end|>"};
+    std::vector<int32_t> types = {2, 3, 3, 1, 1, 1, 1, 3, 3};
+    std::array<std::array<char, 7>, 256> bytes{};
+    for (unsigned i = 0; i < bytes.size(); ++i) {
+        std::snprintf(bytes[i].data(), bytes[i].size(), "<0x%02X>", i);
+        tokens.push_back(bytes[i].data());
+        types.push_back(6);
+    }
+    const std::vector<float> scores(tokens.size(), 0.0f);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.vocab_size", tokens.size());
+    gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
     gguf_set_val_u32(gguf.get(), "tokenizer.ggml.bos_token_id", 1);
     gguf_set_val_u32(gguf.get(), "tokenizer.ggml.eos_token_id", 2);
     gguf_set_val_u32(gguf.get(), "tokenizer.ggml.unknown_token_id", 0);
@@ -2243,6 +2250,26 @@ static int test_duplex_warm_prefix() {
     CHECK(warm_logits.size() == cold_logits.size());
     CHECK(std::memcmp(warm_logits.data(), cold_logits.data(), warm_logits.size() * sizeof(float)) == 0);
     CHECK(warm_tokens == cold_tokens && state() == cold_turn);
+
+    // A failed duplex prefill can leave an applied hybrid memory batch
+    // behind. The next media unit must start from the restored prefix.
+    omni_reset_session_for_reuse(ctx.get());
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(stream_prefill(ctx.get(), "", "", 1, 1, "abc"));
+    bool aborted = false;
+    llama_set_abort_callback(llm.get(), [](void * data) {
+        *static_cast<bool *>(data) = true;
+        return true;
+    }, &aborted);
+    CHECK(!stream_decode(ctx.get(), "", -1));
+    llama_set_abort_callback(llm.get(), nullptr, nullptr);
+    CHECK(aborted && !ctx->system_snapshot_restore_failed && state() == prefix);
+    CHECK(ctx->n_past == n_past && ctx->canvas_pos.pos == canvas.pos &&
+          ctx->canvas_pos.text_pos == canvas.text_pos);
+    std::vector<float> recovered_logits;
+    std::vector<llama_token> recovered_tokens;
+    CHECK(continue_turn(4, recovered_logits, recovered_tokens) == 0);
+    CHECK(recovered_logits == cold_logits && recovered_tokens == cold_tokens);
 
     // A failed read must discard the partial restore and run a clean cold prefill.
     omni_reset_session_for_reuse(ctx.get());

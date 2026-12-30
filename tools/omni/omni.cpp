@@ -5123,7 +5123,7 @@ static std::optional<std::string> omni_init_env(const char * name) {
 using vision_handle = std::unique_ptr<vision_ctx, decltype(&vision_free)>;
 
 static vision_handle omni_load_vision(omni_context * ctx_omni, const std::string & path,
-                                      double & lane_htp_ms, double & lane_vk_ms) {
+                                      double & lane_htp_ms, double & lane_vk_ms, bool share_htp) {
     using clock = std::chrono::steady_clock;
     auto elapsed_ms = [](clock::time_point start) {
         return std::chrono::duration<double, std::milli>(clock::now() - start).count();
@@ -5134,7 +5134,8 @@ static vision_handle omni_load_vision(omni_context * ctx_omni, const std::string
     const bool is_pad4320_gguf = (vision_lower.find("pad4320") != std::string::npos);
     const char * htp_vision_env = std::getenv("OMNI_VISION_ALLOW_HTP");
     const bool htp_env_disabled = (htp_vision_env != nullptr && std::strcmp(htp_vision_env, "0") == 0);
-    const bool allow_htp_shared = is_pad4320_gguf && !htp_env_disabled && (ctx_omni->ctx_llama != nullptr);
+    const bool allow_htp_shared = share_htp && is_pad4320_gguf && !htp_env_disabled &&
+                                  ctx_omni->ctx_llama != nullptr;
 
     vision_context_params vparams;
     vparams.use_gpu           = true;
@@ -5236,7 +5237,22 @@ bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string 
 
         double htp_ms = 0;
         double gpu_ms = 0;
-        auto staged = omni_load_vision(ctx, path, htp_ms, gpu_ms);
+        constexpr uint64_t shared_htp_headroom = 2 * 1024ULL * 1024 * 1024;
+        const bool has_htp_headroom = available - model_size >= shared_htp_headroom;
+        llama_moe_io_telemetry moe{};
+        if (ctx->ctx_llama && has_htp_headroom) {
+            std::lock_guard<std::mutex> lock(ctx->llama_mtx);
+            llama_moe_get_io_telemetry(ctx->ctx_llama, &moe);
+        }
+        // The live voice window can grow before the first frame arrives. Keep
+        // projector mappings off its HTP session at wide windows or when the
+        // frame graph and camera would have little memory left after staging.
+        const bool share_htp = has_htp_headroom && moe.window_width < 56;
+        if (!share_htp) {
+            LOG_INF("%s: isolating hot vision upgrade (W=%d, post-load estimate=%" PRIu64 " MiB)\n",
+                    __func__, moe.window_width, (available - model_size) / (1024 * 1024));
+        }
+        auto staged = omni_load_vision(ctx, path, htp_ms, gpu_ms, share_htp);
         if (!staged || vision_n_mmproj_embd(staged.get()) != ctx->llm_n_embd) {
             return false;
         }
@@ -13764,6 +13780,15 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                         const auto fused = duplex_do_prefill_one_fused(ctx_omni, params, packet.get(), hidden_size, failure);
                         prefill_ok = fused.has_value() ? *fused
                             : duplex_do_prefill_one(ctx_omni, params, packet.get(), hidden_size, failure);
+                        if (!prefill_ok && failure.decode_rc != 0 &&
+                            omni_requires_snapshot_rollover(ctx_omni)) {
+                            // A failed graph can advance the recurrent tail during
+                            // memory apply. Partial seq_rm cannot rewind a whole
+                            // prefill ubatch. Restore KV, GDN and both position cursors
+                            // together before accepting another media unit.
+                            llama_synchronize(ctx_omni->ctx_llama);
+                            omni_restore_system_state_snapshot(ctx_omni, /*reset_tts_and_t2w=*/ false);
+                        }
                     }
                 }
 #ifdef __ANDROID__
