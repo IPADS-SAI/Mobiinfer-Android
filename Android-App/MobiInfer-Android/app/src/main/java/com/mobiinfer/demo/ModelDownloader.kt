@@ -257,6 +257,7 @@ object ModelDownloader {
             val sources: List<FileSource>,
             val md5: String?,
             val bytes: Long?,
+            val sha256: String? = null,
             /** Save into `<models>/shared/` instead of the per-model directory. */
             val shared: Boolean = false,
         )
@@ -271,7 +272,7 @@ object ModelDownloader {
             if (sources.isEmpty()) {
                 throw RuntimeException("Model ${model.id} has no $kind download source configured")
             }
-            return FileSpec(file.path, sources, file.md5, file.bytes)
+            return FileSpec(file.path, sources, file.md5, file.bytes, sha256 = file.sha256)
         }
 
         val files = mutableListOf(fileSpec(model.gguf, "GGUF"))
@@ -333,7 +334,8 @@ object ModelDownloader {
             if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
             if (!file.shared) {
                 downloadFileMultiSource(
-                    context, dir, file.name, file.sources, file.md5, sink, expectedBytes = file.bytes,
+                    context, dir, file.name, file.sources, file.md5, sink,
+                    expectedSha256 = file.sha256, expectedBytes = file.bytes,
                 )
                 continue
             }
