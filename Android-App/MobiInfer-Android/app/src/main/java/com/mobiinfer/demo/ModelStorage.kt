@@ -1880,7 +1880,6 @@ object ModelStorage {
             val fingerprint = "$len:$mtime"
             val cached = fileSha256Cache[key]
             if (!bypassCache && cached != null && cached.first == fingerprint) {
-                onBytesRead?.invoke(0L)
                 return cached.second
             }
             sha256ComputeCount.incrementAndGet()
@@ -1917,6 +1916,7 @@ object ModelStorage {
         val expected = model.expertsManifestSha256 ?: return false
         val expertsDir = model.expertsDirectory ?: return false
         val manifest = File(File(modelRootDir, expertsDir), "manifest.json")
+        checkCancelled()
         val digest = cachedSha256(manifest) { checkCancelled() } ?: return false
         return !digest.equals(expected, ignoreCase = true)
     }
@@ -1933,6 +1933,7 @@ object ModelStorage {
         val expected = model.draftSha256 ?: return false
         val draftName = model.draftFileName ?: return false
         val draft = File(modelRootDir, draftName)
+        checkCancelled()
         val digest = cachedSha256(draft) { checkCancelled() } ?: return model.draftOptionalForInference
         return !digest.equals(expected, ignoreCase = true)
     }
@@ -1949,6 +1950,7 @@ object ModelStorage {
         val expected = model.mmprojSha256 ?: return false
         val mmprojName = model.mmprojFileName ?: return false
         val mmproj = File(modelRootDir, mmprojName)
+        checkCancelled()
         val digest = cachedSha256(mmproj) { checkCancelled() } ?: return model.mmprojOptionalForInference
         return !digest.equals(expected, ignoreCase = true)
     }

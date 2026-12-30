@@ -736,6 +736,7 @@ object ModelDownloader {
         expectedBytes: Long? = null,
         beforeWrite: (Long) -> Unit = {},
     ) {
+        sink.checkCancelled()
         val targetFile = File(dir, fileName)
         val tmpFile = File(dir, "$fileName.tmp")
         val legacyPart = File(dir, "$fileName.part")
