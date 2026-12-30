@@ -21,6 +21,7 @@ namespace omni {
 namespace flow_matching {
 class fmDiT;
 class fmFlowMatchingModelLoaderGGUF;
+struct fmPrecomputedStepAda;
 }  // namespace flow_matching
 namespace upsample_encoder_v2 {
 class ueUpsampleConformerEncoderV2;
@@ -99,17 +100,20 @@ class flowCausalMaskedDiffWithXvec {
                                               int                         n_timesteps,
                                               float                       temperature,
                                               flow_matching::fmCFMCache * estimator_cache_out) const;
-    flowInferenceChunkOut build_inference_chunk_graph(ggml_context *                    ctx,
-                                                      ggml_tensor *                     token_ids_tb_i32,
-                                                      ggml_tensor *                     spk_cb_f32,
-                                                      bool                              last_chunk,
-                                                      ggml_tensor *                     conformer_cnn_cache_in,
-                                                      ggml_tensor *                     conformer_att_cache_in,
-                                                      const flow_matching::fmCFMCache * estimator_cache_in,
-                                                      int                               n_timesteps,
-                                                      float                             temperature,
-                                                      flow_matching::fmCFMCache *       estimator_cache_out,
-                                                      bool                              reuse_trimmed_att_cache = false) const;
+    flowInferenceChunkOut build_inference_chunk_graph(
+        ggml_context *                                     ctx,
+        ggml_tensor *                                      token_ids_tb_i32,
+        ggml_tensor *                                      spk_cb_f32,
+        bool                                               last_chunk,
+        ggml_tensor *                                      conformer_cnn_cache_in,
+        ggml_tensor *                                      conformer_att_cache_in,
+        const flow_matching::fmCFMCache *                  estimator_cache_in,
+        int                                                n_timesteps,
+        float                                              temperature,
+        flow_matching::fmCFMCache *                        estimator_cache_out,
+        bool                                               reuse_trimmed_att_cache = false,
+        const std::vector<flow_matching::fmPrecomputedStepAda> * precomputed_ada = nullptr,
+        bool                                               use_flash_attn          = false) const;
     // ANE 路径用：只 build encoder + projector + spk affine，输出 mu / spk_proj / 新 conformer cache。
     // 与 build_inference_chunk_graph 前半段语义完全一致，仅去掉 decoder/CFG/ODE 部分。
     flowEncoderOnlyOut build_inference_chunk_encoder_only_graph(
@@ -196,7 +200,8 @@ class fmAttention {
                                             ggml_tensor *  x,
                                             ggml_tensor *  att_cache,
                                             ggml_tensor *  attn_mask,
-                                            ggml_tensor ** new_att_cache) const;
+                                            ggml_tensor ** new_att_cache,
+                                            bool           use_flash_attn = false) const;
     int dim() const { return dim_; }
     int num_heads() const { return num_heads_; }
     int head_dim() const { return head_dim_; }
@@ -235,6 +240,23 @@ struct ggml_tensor;
 namespace omni {
 namespace flow_matching {
 class fmDiT;
+struct fmPrecomputedStepAda {
+    std::vector<ggml_tensor *> blocks;
+    ggml_tensor *              final_ada = nullptr;
+
+    bool valid(int depth) const {
+        if (depth <= 0 || static_cast<int>(blocks.size()) != depth || final_ada == nullptr) {
+            return false;
+        }
+        for (ggml_tensor * t : blocks) {
+            if (t == nullptr) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
 struct fmCFMCache {
     int n_time    = 0;
     int depth     = 0;
@@ -263,15 +285,34 @@ class fmCausalConditionalCFM {
                                       ggml_tensor *  cond,
                                       int            n_timesteps,
                                       float          temperature) const;
-    ggml_tensor * build_forward_chunk_graph(ggml_context *     ctx,
-                                            ggml_tensor *      mu,
-                                            ggml_tensor *      spks,
-                                            ggml_tensor *      cond,
-                                            int                n_timesteps,
-                                            float              temperature,
-                                            const fmCFMCache * cache_in,
-                                            fmCFMCache *       cache_out,
-                                            bool               reuse_trimmed_att_cache = false) const;
+    ggml_tensor * build_forward_chunk_graph(ggml_context *                          ctx,
+                                            ggml_tensor *                           mu,
+                                            ggml_tensor *                           spks,
+                                            ggml_tensor *                           cond,
+                                            int                                     n_timesteps,
+                                            float                                   temperature,
+                                            const fmCFMCache *                      cache_in,
+                                            fmCFMCache *                            cache_out,
+                                            bool                                    reuse_trimmed_att_cache = false,
+                                            const std::vector<fmPrecomputedStepAda> * precomputed_ada       = nullptr,
+                                            bool                                    use_flash_attn          = false) const;
+    ggml_tensor * build_chunk_cond_cat(ggml_context * ctx,
+                                       ggml_tensor *  mu,
+                                       ggml_tensor *  spks,
+                                       ggml_tensor *  cond) const;
+    ggml_tensor * build_ode_step_graph(ggml_context *               ctx,
+                                       ggml_tensor *                x_in_b1,
+                                       ggml_tensor *                cond_cat,
+                                       ggml_tensor *                t_in,
+                                       int                          step,
+                                       float                        dt,
+                                       const fmCFMCache *           cache_in,
+                                       bool                         keep_att_cache,
+                                       const fmPrecomputedStepAda * precomputed_ada,
+                                       bool                         use_flash_attn,
+                                       ggml_tensor **               step_cnn_out,
+                                       ggml_tensor **               step_att_out) const;
+    static ggml_tensor * tree_concat_tensors(ggml_context * ctx, std::vector<ggml_tensor *> parts, int dim);
   private:
     std::shared_ptr<fmDiT> estimator_;
     float                  inference_cfg_rate_ = 0.7f;
@@ -399,7 +440,9 @@ class fmDiT {
                                                 const std::vector<ggml_tensor *> & prev_att_cache,
                                                 std::vector<ggml_tensor *> &       new_cnn_cache,
                                                 std::vector<ggml_tensor *> &       new_att_cache,
-                                                bool                               build_att_cache = true) const;
+                                                bool                               build_att_cache = true,
+                                                const fmPrecomputedStepAda *       precomputed_ada = nullptr,
+                                                bool                               use_flash_attn  = false) const;
     ggml_tensor * build_blocks_forward_chunk_graph(ggml_context *                     ctx,
                                                    ggml_tensor *                      x,
                                                    ggml_tensor *                      t_embed,
@@ -408,7 +451,9 @@ class fmDiT {
                                                    const std::vector<ggml_tensor *> & prev_att_cache,
                                                    std::vector<ggml_tensor *> &       new_cnn_cache,
                                                    std::vector<ggml_tensor *> &       new_att_cache,
-                                                   bool                               build_att_cache = true) const;
+                                                   bool                               build_att_cache = true,
+                                                   const fmPrecomputedStepAda *       precomputed_ada = nullptr,
+                                                   bool                               use_flash_attn  = false) const;
   private:
     int   in_channels_;
     int   out_channels_;
@@ -470,6 +515,7 @@ class fmDiTBlock {
                             ggml_tensor * fc1_bias,
                             ggml_tensor * fc2_weight,
                             ggml_tensor * fc2_bias);
+    ggml_tensor * build_ada_graph(ggml_context * ctx, ggml_tensor * c) const;
     ggml_tensor * build_forward_graph(ggml_context * ctx,
                                       ggml_tensor *  x,
                                       ggml_tensor *  c,
@@ -481,7 +527,9 @@ class fmDiTBlock {
                                             ggml_tensor *  att_cache,
                                             ggml_tensor *  mask,
                                             ggml_tensor ** new_cnn_cache,
-                                            ggml_tensor ** new_att_cache) const;
+                                            ggml_tensor ** new_att_cache,
+                                            ggml_tensor *  precomputed_ada = nullptr,
+                                            bool           use_flash_attn  = false) const;
     int hidden_size() const { return hidden_size_; }
     int num_heads() const { return num_heads_; }
     int head_dim() const { return head_dim_; }
@@ -517,7 +565,11 @@ class fmFinalLayer {
                         ggml_tensor * ln_bias,
                         ggml_tensor * linear_weight,
                         ggml_tensor * linear_bias);
-    ggml_tensor * build_forward_graph(ggml_context * ctx, ggml_tensor * x, ggml_tensor * c) const;
+    ggml_tensor * build_ada_graph(ggml_context * ctx, ggml_tensor * c) const;
+    ggml_tensor * build_forward_graph(ggml_context * ctx,
+                                      ggml_tensor *  x,
+                                      ggml_tensor *  c,
+                                      ggml_tensor *  precomputed_ada = nullptr) const;
   private:
     int hidden_size_;
     int out_channels_;
@@ -1675,6 +1727,13 @@ class flowGGUFModelRunner {
                         const std::string & device);
     void set_num_threads(int n_threads);
     const std::string & backend_name() const { return loader_.backend_name(); }
+    bool uses_vulkan() const;
+    bool uses_staged_ode() const;
+    bool uses_flash_attn() const;
+    double last_compute_ms() const { return last_compute_ms_; }
+    bool export_live_caches(flowStreamCacheHost & cache_out) const;
+    bool export_rng_state(std::string & state_out) const;
+    bool import_rng_state(const std::string & state_in);
     void set_export_caches_to_host(bool enable) { export_caches_to_host_ = enable; }
     void reset_stream();
     bool setup_cache(const int32_t *       token_bt,
@@ -1688,17 +1747,18 @@ class flowGGUFModelRunner {
                      int                   n_timesteps,
                      float                 temperature,
                      flowStreamCacheHost & cache_out);
-    bool inference_chunk(const int32_t *             token_bt,
-                         int64_t                     B,
-                         int64_t                     T_token,
-                         const float *               spk_bc,
-                         int64_t                     C_spk,
-                         bool                        last_chunk,
-                         const flowStreamCacheHost & cache_in,
-                         int                         n_timesteps,
-                         float                       temperature,
-                         std::vector<float> &        mel_bct_out,
-                         flowStreamCacheHost &       cache_out);
+    bool inference_chunk(const int32_t *                token_bt,
+                         int64_t                        B,
+                         int64_t                        T_token,
+                         const float *                  spk_bc,
+                         int64_t                        C_spk,
+                         bool                           last_chunk,
+                         const flowStreamCacheHost &    cache_in,
+                         int                            n_timesteps,
+                         float                          temperature,
+                         std::vector<float> &           mel_bct_out,
+                         flowStreamCacheHost &          cache_out,
+                         std::unique_lock<std::mutex> * vulkan_lock = nullptr);
     bool init_from_host_caches(const flowStreamCacheHost & cache_host,
                                const float *               spk_bc,
                                int64_t                     B,
@@ -1748,9 +1808,10 @@ class flowGGUFModelRunner {
   private:
     struct streamSession;
     struct streamSessionEncOnly;
-    int  num_threads_           = 1;
-    bool export_caches_to_host_ = true;
-    flowGGUFModelLoader            loader_;
+    int    num_threads_           = 1;
+    bool   export_caches_to_host_ = true;
+    double last_compute_ms_       = 0.0;
+    flowGGUFModelLoader                   loader_;
     std::unique_ptr<streamSession>        sess_;
     std::unique_ptr<streamSessionEncOnly> sess_enc_only_;
 };
@@ -1859,6 +1920,7 @@ namespace omni {
 namespace vocoder {
 namespace hifigan2 {
 struct hg2_snake {
+    static float fast_sin2_f32(float x);
     static ggml_tensor * hg_snake_build_graph(ggml_context * ctx,
                                               ggml_tensor *  x_tcb,
                                               ggml_tensor *  alpha_c,
@@ -2136,7 +2198,7 @@ class Token2Mel {
         int64_t T_prompt_mel   = 0;
     };
 
-    Token2Mel() = default;
+    Token2Mel();
     ~Token2Mel();
 
     Token2Mel(const Token2Mel &)             = delete;
@@ -2159,16 +2221,34 @@ class Token2Mel {
                                              int                 n_timesteps = -1,
                                              float               temperature = -1.0f);
 
-    bool push_tokens(const int32_t * tokens, int64_t n_tokens, bool is_final, std::vector<float> & mel_bct_out);
+    bool push_tokens(const int32_t *                tokens,
+                     int64_t                        n_tokens,
+                     bool                           is_final,
+                     std::vector<float> &           mel_bct_out,
+                     std::unique_lock<std::mutex> * vulkan_lock = nullptr);
 
-    bool push_tokens(const std::vector<int32_t> & tokens, bool is_final, std::vector<float> & mel_bct_out) {
-        return push_tokens(tokens.data(), (int64_t) tokens.size(), is_final, mel_bct_out);
+    bool push_tokens(const std::vector<int32_t> &   tokens,
+                     bool                           is_final,
+                     std::vector<float> &           mel_bct_out,
+                     std::unique_lock<std::mutex> * vulkan_lock = nullptr) {
+        return push_tokens(tokens.data(), (int64_t) tokens.size(), is_final, mel_bct_out, vulkan_lock);
     }
 
     bool reset_stream();
-    void set_num_threads(int n_threads) { runner_.set_num_threads(n_threads); }
+    void set_num_threads(int n_threads) {
+        if (n_threads > 0) {
+            loaded_threads_ = n_threads;
+        }
+        if (runner_) {
+            runner_->set_num_threads(n_threads);
+        }
+    }
 
     bool is_ane_mode() const { return backend_kind_ == Backend::ANE; }
+    bool uses_vulkan() const;
+    bool did_slow_gpu_fallback() const { return slow_gpu_fallback_done_; }
+    static double resolve_slow_gpu_fallback_ms(const char * env_val, double chunk_audio_ms);
+    static int    resolve_step_yield_us(const char * env_enable, const char * env_us);
 
     static constexpr int32_t kMelChannels  = 80;
     static constexpr int32_t kSpkDim       = 192;
@@ -2207,7 +2287,11 @@ class Token2Mel {
     enum class Backend { GGUF, ANE };
 
     bool ensure_ready_for_infer() const;
-    bool infer_one_chunk(const std::vector<int32_t> & chunk_bt, bool last_chunk, std::vector<float> & mel_bct);
+    bool infer_one_chunk(const std::vector<int32_t> &   chunk_bt,
+                         bool                           last_chunk,
+                         std::vector<float> &           mel_bct,
+                         std::unique_lock<std::mutex> * vulkan_lock = nullptr);
+    bool try_fallback_slow_gpu_to_cpu_(std::unique_lock<std::mutex> * vulkan_lock);
     void clear_stream_state_();
 
     // CoreML 路径：encoder via GGUF runner 输出 mu，DiT × n_timesteps 走 CoreML。
@@ -2215,11 +2299,20 @@ class Token2Mel {
     bool infer_one_chunk_ane_(const std::vector<int32_t> & chunk_bt, bool last_chunk,
                               std::vector<float> & mel_bct);
 
-    int                  first_chunk_tokens_ = kDt;
-    Backend             backend_kind_   = Backend::GGUF;
-    flowGGUFModelRunner runner_;
-    bool                model_loaded_   = false;
-    bool                stream_started_ = false;
+    int                                  first_chunk_tokens_ = kDt;
+    Backend                              backend_kind_       = Backend::GGUF;
+    std::unique_ptr<flowGGUFModelRunner> runner_;
+    bool                                 model_loaded_   = false;
+    bool                                 stream_started_ = false;
+
+    std::string encoder_gguf_path_;
+    std::string flow_matching_gguf_path_;
+    std::string flow_extra_gguf_path_;
+    int         loaded_threads_              = 4;
+    int64_t     steady_chunk_count_          = 0;
+    int         slow_gpu_streak_             = 0;
+    bool        slow_gpu_fallback_attempted_ = false;
+    bool        slow_gpu_fallback_done_      = false;
 
     int   n_timesteps_ = 10;
     float temperature_ = 1.0f;
