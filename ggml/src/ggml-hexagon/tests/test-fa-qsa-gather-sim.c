@@ -288,6 +288,72 @@ static void fill_f16_row(uint8_t * dst, uint32_t elems, float amp) {
     }
 }
 
+static void fill_q4_row(uint8_t * dst, uint32_t elems, float amp) {
+    const uint32_t nblk = elems / 32u;
+    for (uint32_t b = 0; b < nblk; ++b) {
+        uint8_t * blk = dst + (size_t) b * 18u;
+        __fp16 d = (__fp16) (0.04f * amp * (0.5f + (float) (xorshift32() & 0xFFu) / 255.0f));
+        memcpy(blk, &d, sizeof(d));
+        for (uint32_t i = 0; i < 16u; ++i) {
+            blk[2u + i] = (uint8_t) (xorshift32() & 0xFFu);
+        }
+    }
+}
+
+static void fill_tq4_row(uint8_t * dst, uint32_t elems, float amp) {
+    const uint32_t nblk = elems / 128u;
+    for (uint32_t b = 0; b < nblk; ++b) {
+        uint8_t * blk = dst + (size_t) b * 66u;
+        for (uint32_t i = 0; i < 64u; ++i) {
+            blk[i] = (uint8_t) (xorshift32() & 0xFFu);
+        }
+        __fp16 d = (__fp16) (0.15f * amp * (0.5f + (float) (xorshift32() & 0xFFu) / 255.0f));
+        memcpy(blk + 64u, &d, sizeof(d));
+    }
+}
+
+static void fill_tq3_row(uint8_t * dst, uint32_t elems, float amp) {
+    const uint32_t nblk = elems / 128u;
+    for (uint32_t b = 0; b < nblk; ++b) {
+        uint8_t * blk = dst + (size_t) b * 50u;
+        for (uint32_t i = 0; i < 48u; ++i) {
+            blk[i] = (uint8_t) (xorshift32() & 0xFFu);
+        }
+        __fp16 d = (__fp16) (0.15f * amp * (0.5f + (float) (xorshift32() & 0xFFu) / 255.0f));
+        memcpy(blk + 48u, &d, sizeof(d));
+    }
+}
+
+static size_t kv_type_nb0(uint32_t type) {
+    switch (type) {
+        case HTP_TYPE_Q8_0:  return sizeof(block_q8_0);
+        case HTP_TYPE_Q4_0:  return 18u;
+        case HTP_TYPE_TQ4_0: return 66u;
+        case HTP_TYPE_TQ3_0: return 50u;
+        default:             return sizeof(__fp16);
+    }
+}
+
+static size_t kv_head_bytes(uint32_t type, uint32_t D) {
+    switch (type) {
+        case HTP_TYPE_Q8_0:  return (size_t) (D / 32u)  * sizeof(block_q8_0);
+        case HTP_TYPE_Q4_0:  return (size_t) (D / 32u)  * 18u;
+        case HTP_TYPE_TQ4_0: return (size_t) (D / 128u) * 66u;
+        case HTP_TYPE_TQ3_0: return (size_t) (D / 128u) * 50u;
+        default:             return (size_t) D * sizeof(__fp16);
+    }
+}
+
+static void fill_kv_row(uint32_t type, uint8_t * dst, uint32_t elems, float amp) {
+    switch (type) {
+        case HTP_TYPE_Q8_0:  fill_q8_row (dst, elems, amp); break;
+        case HTP_TYPE_Q4_0:  fill_q4_row (dst, elems, amp); break;
+        case HTP_TYPE_TQ4_0: fill_tq4_row(dst, elems, amp); break;
+        case HTP_TYPE_TQ3_0: fill_tq3_row(dst, elems, amp); break;
+        default:             fill_f16_row(dst, elems, amp); break;
+    }
+}
+
 // Reference host/CPU head-split gather + concat (bit-identical to op_get_rows HEAD_SPLIT_{Q8_0,F16}+CONCAT)
 static void ref_head_split_gather(
         uint8_t * dst_cat, const uint8_t * src_raw, const uint8_t * src_blk,
@@ -318,59 +384,76 @@ static uint8_t g_v_raw_q8[MAX_KVALLOC * MAX_HKV * MAX_D * 2u]  __attribute__((al
 static uint8_t g_k_raw_f16[MAX_KVALLOC * MAX_HKV * MAX_D * 2u] __attribute__((aligned(128)));
 static uint8_t g_v_raw_f16[MAX_KVALLOC * MAX_HKV * MAX_D * 2u] __attribute__((aligned(128)));
 
+static void populate_raw_kv(
+        uint32_t kv_type, uint32_t D, uint32_t Hkv, uint32_t kv_alloc,
+        uint8_t * dst_raw, size_t raw_nb1, uint8_t * q8_cache, uint8_t * f16_cache) {
+    if (kv_type == HTP_TYPE_Q8_0) {
+        if (!g_q8_raw_inited) {
+            const size_t max_raw_nb1 = (size_t) Hkv * (MAX_D / 32u) * sizeof(block_q8_0);
+            for (uint32_t r = 0; r < 3328u; ++r) {
+                fill_q8_row(g_k_raw_q8 + (size_t) r * max_raw_nb1, MAX_D * Hkv, 0.5f);
+                fill_q8_row(g_v_raw_q8 + (size_t) r * max_raw_nb1, MAX_D * Hkv, 0.5f);
+            }
+            g_q8_raw_inited = true;
+        }
+        if (D == MAX_D) {
+            memcpy(dst_raw, q8_cache, (size_t) kv_alloc * raw_nb1);
+        } else {
+            const size_t src_nb1 = (size_t) Hkv * (MAX_D / 32u) * sizeof(block_q8_0);
+            for (uint32_t r = 0; r < kv_alloc; ++r) {
+                memcpy(dst_raw + (size_t) r * raw_nb1, q8_cache + (size_t) r * src_nb1, raw_nb1);
+            }
+        }
+    } else if (kv_type == HTP_TYPE_F16 && kv_alloc <= 768u) {
+        if (!g_f16_raw_inited) {
+            const size_t max_raw_nb1 = (size_t) Hkv * MAX_D * sizeof(__fp16);
+            for (uint32_t r = 0; r < 768u; ++r) {
+                fill_f16_row(g_k_raw_f16 + (size_t) r * max_raw_nb1, MAX_D * Hkv, 0.5f);
+                fill_f16_row(g_v_raw_f16 + (size_t) r * max_raw_nb1, MAX_D * Hkv, 0.5f);
+            }
+            g_f16_raw_inited = true;
+        }
+        if (D == MAX_D) {
+            memcpy(dst_raw, f16_cache, (size_t) kv_alloc * raw_nb1);
+        } else {
+            const size_t src_nb1 = (size_t) Hkv * MAX_D * sizeof(__fp16);
+            for (uint32_t r = 0; r < kv_alloc; ++r) {
+                memcpy(dst_raw + (size_t) r * raw_nb1, f16_cache + (size_t) r * src_nb1, raw_nb1);
+            }
+        }
+    } else {
+        for (uint32_t r = 0; r < kv_alloc; ++r) {
+            fill_kv_row(kv_type, dst_raw + (size_t) r * raw_nb1, D * Hkv, 0.5f);
+        }
+    }
+}
+
 static int run_case(
         const char * label,
         uint8_t * vtcm_base, size_t vtcm_budget, uint32_t n_hvx,
-        bool is_q8, uint32_t D, uint32_t M, uint32_t N_pre, uint32_t n_valid, uint32_t B_tail,
+        uint32_t k_type, uint32_t v_type, uint32_t D, uint32_t M, uint32_t N_pre, uint32_t n_valid, uint32_t B_tail,
         bool use_sinks, bool emit_stats, bool all_ninf, bool bench_mode) {
-    const uint32_t Hkv      = 2u;
-    const uint32_t G        = 8u;
-    const uint32_t kv_alloc = (N_pre < 512u) ? 768u : 3328u;
-    const uint32_t N_tot    = N_pre + B_tail;
-    const size_t   hb       = is_q8 ? ((D / 32u) * sizeof(block_q8_0)) : (D * sizeof(__fp16));
-    const size_t   raw_nb1  = (size_t) Hkv * hb;
+    const uint32_t Hkv       = 2u;
+    const uint32_t G         = 8u;
+    const uint32_t kv_alloc  = (N_pre < 512u) ? 768u : 3328u;
+    const uint32_t N_tot     = N_pre + B_tail;
+    const size_t   hb_k      = kv_head_bytes(k_type, D);
+    const size_t   hb_v      = kv_head_bytes(v_type, D);
+    const size_t   raw_nb1_k = (size_t) Hkv * hb_k;
+    const size_t   raw_nb1_v = (size_t) Hkv * hb_v;
 
-    // Populate inputs deterministically (cache raw KV pool once per dtype to avoid 17M scalar fills in sim)
+    // Populate inputs deterministically (cache Q8_0/F16 raw KV pools; fill compact Q4/TQ4/TQ3 directly)
     for (uint32_t i = 0; i < G * Hkv * M * D; ++i) g_q_f32[i] = rand_f(0.5f);
     for (uint32_t h = 0; h < G * Hkv; ++h) g_sinks_f32[h] = (h & 1u) ? 1.75f : -1.25f;
-    uint8_t * k_raw_buf = is_q8 ? g_k_raw_q8 : g_k_raw_f16;
-    uint8_t * v_raw_buf = is_q8 ? g_v_raw_q8 : g_v_raw_f16;
-    if (is_q8 && !g_q8_raw_inited) {
-        const size_t max_raw_nb1 = (size_t) Hkv * (MAX_D / 32u) * sizeof(block_q8_0);
-        for (uint32_t r = 0; r < 3328u; ++r) {
-            fill_q8_row(g_k_raw_q8 + (size_t) r * max_raw_nb1, MAX_D * Hkv, 0.5f);
-            fill_q8_row(g_v_raw_q8 + (size_t) r * max_raw_nb1, MAX_D * Hkv, 0.5f);
-        }
-        g_q8_raw_inited = true;
-    } else if (!is_q8 && !g_f16_raw_inited) {
-        const size_t max_raw_nb1 = (size_t) Hkv * MAX_D * sizeof(__fp16);
-        for (uint32_t r = 0; r < 768u; ++r) {
-            fill_f16_row(g_k_raw_f16 + (size_t) r * max_raw_nb1, MAX_D * Hkv, 0.5f);
-            fill_f16_row(g_v_raw_f16 + (size_t) r * max_raw_nb1, MAX_D * Hkv, 0.5f);
-        }
-        g_f16_raw_inited = true;
-    }
-    if (D == MAX_D) {
-        memcpy(g_k_raw, k_raw_buf, (size_t) kv_alloc * raw_nb1);
-        memcpy(g_v_raw, v_raw_buf, (size_t) kv_alloc * raw_nb1);
-    } else {
-        const size_t src_nb1 = is_q8 ? ((size_t) Hkv * (MAX_D / 32u) * sizeof(block_q8_0)) : ((size_t) Hkv * MAX_D * sizeof(__fp16));
-        for (uint32_t r = 0; r < kv_alloc; ++r) {
-            memcpy(g_k_raw + (size_t) r * raw_nb1, k_raw_buf + (size_t) r * src_nb1, raw_nb1);
-            memcpy(g_v_raw + (size_t) r * raw_nb1, v_raw_buf + (size_t) r * src_nb1, raw_nb1);
-        }
-    }
+
+    populate_raw_kv(k_type, D, Hkv, kv_alloc, g_k_raw, raw_nb1_k, g_k_raw_q8, g_k_raw_f16);
+    populate_raw_kv(v_type, D, Hkv, kv_alloc, g_v_raw, raw_nb1_v, g_v_raw_q8, g_v_raw_f16);
+
     if (B_tail > 0u) {
         for (uint32_t h = 0; h < Hkv; ++h) {
             for (uint32_t b = 0; b < B_tail; ++b) {
-                const size_t off = ((size_t) h * B_tail + b) * hb;
-                if (is_q8) {
-                    fill_q8_row(g_k_blk + off, D, 0.5f);
-                    fill_q8_row(g_v_blk + off, D, 0.5f);
-                } else {
-                    fill_f16_row(g_k_blk + off, D, 0.5f);
-                    fill_f16_row(g_v_blk + off, D, 0.5f);
-                }
+                fill_kv_row(k_type, g_k_blk + ((size_t) h * B_tail + b) * hb_k, D, 0.5f);
+                fill_kv_row(v_type, g_v_blk + ((size_t) h * B_tail + b) * hb_v, D, 0.5f);
             }
         }
     }
@@ -409,8 +492,8 @@ static int run_case(
     }
 
     // Reference unfused head-split gather into g_k_cat / g_v_cat
-    ref_head_split_gather(g_k_cat, g_k_raw, B_tail ? g_k_blk : NULL, g_cells_i32, N_pre, B_tail, Hkv, hb);
-    ref_head_split_gather(g_v_cat, g_v_raw, B_tail ? g_v_blk : NULL, g_cells_i32, N_pre, B_tail, Hkv, hb);
+    ref_head_split_gather(g_k_cat, g_k_raw, B_tail ? g_k_blk : NULL, g_cells_i32, N_pre, B_tail, Hkv, hb_k);
+    ref_head_split_gather(g_v_cat, g_v_raw, B_tail ? g_v_blk : NULL, g_cells_i32, N_pre, B_tail, Hkv, hb_v);
 
     const float scale = 1.0f / sqrtf((float) D);
     size_t Br = 0, Bc = 0;
@@ -470,26 +553,36 @@ static int run_case(
     tq.nb[0] = sizeof(float); tq.nb[1] = D * sizeof(float); tq.nb[2] = M * tq.nb[1]; tq.nb[3] = (G * Hkv) * tq.nb[2];
     tq.data  = (dma_addr_t) (uintptr_t) g_q_f32;
 
-    tk_cat.type = is_q8 ? HTP_TYPE_Q8_0 : HTP_TYPE_F16;
+    tk_cat.type = k_type;
     tk_cat.ne[0] = D; tk_cat.ne[1] = N_tot; tk_cat.ne[2] = Hkv; tk_cat.ne[3] = 1;
-    tk_cat.nb[0] = is_q8 ? sizeof(block_q8_0) : sizeof(__fp16);
-    tk_cat.nb[1] = hb; tk_cat.nb[2] = N_tot * hb; tk_cat.nb[3] = Hkv * tk_cat.nb[2];
+    tk_cat.nb[0] = kv_type_nb0(k_type);
+    tk_cat.nb[1] = hb_k; tk_cat.nb[2] = N_tot * hb_k; tk_cat.nb[3] = Hkv * tk_cat.nb[2];
     tk_cat.data  = (dma_addr_t) (uintptr_t) g_k_cat;
-    tv_cat       = tk_cat;
+
+    tv_cat.type = v_type;
+    tv_cat.ne[0] = D; tv_cat.ne[1] = N_tot; tv_cat.ne[2] = Hkv; tv_cat.ne[3] = 1;
+    tv_cat.nb[0] = kv_type_nb0(v_type);
+    tv_cat.nb[1] = hb_v; tv_cat.nb[2] = N_tot * hb_v; tv_cat.nb[3] = Hkv * tv_cat.nb[2];
     tv_cat.data  = (dma_addr_t) (uintptr_t) g_v_cat;
 
-    tk_raw.type = tk_cat.type;
+    tk_raw.type = k_type;
     tk_raw.ne[0] = D * Hkv; tk_raw.ne[1] = kv_alloc; tk_raw.ne[2] = 1; tk_raw.ne[3] = 1;
-    tk_raw.nb[0] = tk_cat.nb[0]; tk_raw.nb[1] = raw_nb1; tk_raw.nb[2] = kv_alloc * raw_nb1; tk_raw.nb[3] = tk_raw.nb[2];
+    tk_raw.nb[0] = tk_cat.nb[0]; tk_raw.nb[1] = raw_nb1_k; tk_raw.nb[2] = kv_alloc * raw_nb1_k; tk_raw.nb[3] = tk_raw.nb[2];
     tk_raw.data  = (dma_addr_t) (uintptr_t) g_k_raw;
-    tv_raw       = tk_raw;
+
+    tv_raw.type = v_type;
+    tv_raw.ne[0] = D * Hkv; tv_raw.ne[1] = kv_alloc; tv_raw.ne[2] = 1; tv_raw.ne[3] = 1;
+    tv_raw.nb[0] = tv_cat.nb[0]; tv_raw.nb[1] = raw_nb1_v; tv_raw.nb[2] = kv_alloc * raw_nb1_v; tv_raw.nb[3] = tv_raw.nb[2];
     tv_raw.data  = (dma_addr_t) (uintptr_t) g_v_raw;
 
-    tk_blk.type = tk_cat.type;
+    tk_blk.type = k_type;
     tk_blk.ne[0] = D; tk_blk.ne[1] = B_tail; tk_blk.ne[2] = Hkv; tk_blk.ne[3] = 1;
-    tk_blk.nb[0] = tk_cat.nb[0]; tk_blk.nb[1] = hb; tk_blk.nb[2] = B_tail * hb; tk_blk.nb[3] = Hkv * tk_blk.nb[2];
+    tk_blk.nb[0] = tk_cat.nb[0]; tk_blk.nb[1] = hb_k; tk_blk.nb[2] = B_tail * hb_k; tk_blk.nb[3] = Hkv * tk_blk.nb[2];
     tk_blk.data  = (dma_addr_t) (uintptr_t) g_k_blk;
-    tv_blk       = tk_blk;
+
+    tv_blk.type = v_type;
+    tv_blk.ne[0] = D; tv_blk.ne[1] = B_tail; tv_blk.ne[2] = Hkv; tv_blk.ne[3] = 1;
+    tv_blk.nb[0] = tv_cat.nb[0]; tv_blk.nb[1] = hb_v; tv_blk.nb[2] = B_tail * hb_v; tv_blk.nb[3] = Hkv * tv_blk.nb[2];
     tv_blk.data  = (dma_addr_t) (uintptr_t) g_v_blk;
 
     tcells.type = HTP_TYPE_I32;
@@ -658,8 +751,8 @@ static int run_case(
                (unsigned long long) ref_dma_bytes,
                (unsigned long long) fus_dma_bytes);
     } else {
-        // In unfused pipeline, 2x GET_ROWS_HEAD_SPLIT also reads & writes 2 * (N_pre * raw_nb1 + B_tail * raw_nb1) = 4x KV bytes!
-        const uint64_t unfused_get_rows_bytes = 4ull * (uint64_t) N_tot * (uint64_t) raw_nb1;
+        // In unfused pipeline, 2x GET_ROWS_HEAD_SPLIT reads & writes 2 * N_tot * (raw_nb1_k + raw_nb1_v) bytes!
+        const uint64_t unfused_get_rows_bytes = 2ull * (uint64_t) N_tot * (uint64_t) (raw_nb1_k + raw_nb1_v);
         const uint64_t unfused_total_bytes    = unfused_get_rows_bytes + ref_dma_bytes;
         printf("  [BENCH ] %-34s ref_FA_cyc=%llu fus_FA_cyc=%llu | DDR_bytes: unfused=%lluB vs fused=%lluB (%.2fx less DDR!)\n",
                label, (unsigned long long) dt_ref, (unsigned long long) dt_fus,
@@ -758,19 +851,29 @@ int main(void) {
 
     // 0-ULP parity suite (exact emulated HMX; use 2 MiB budget on N=300 cases to force multi-chunk on all archs!)
     const size_t mc_vtcm = 2u << 20;
-    run_case("Q8_0 D256 M7 N=57(41)+7 STATS",    vtcm_base, vtcm_budget, n_hvx, true,  256, 7, 57,  41,  7, true,  true,  false, false);
-    run_case("Q8_0 D128 M3 N=300(300)+7 MC",     vtcm_base, mc_vtcm,     n_hvx, true,  128, 3, 300, 300, 7, true,  true,  false, false);
-    run_case("Q8_0 D128 M3 N=300(220)+7 MC-cmp", vtcm_base, mc_vtcm,     n_hvx, true,  128, 3, 300, 220, 7, true,  false, false, false);
-    run_case("Q8_0 D256 M3 N=128(128) no-tail",  vtcm_base, vtcm_budget, n_hvx, true,  256, 3, 128, 128, 0, true,  false, false, false);
-    run_case("F16  D128 M3 N=300(300)+7 MC",     vtcm_base, mc_vtcm,     n_hvx, false, 128, 3, 300, 300, 7, true,  true,  false, false);
-    run_case("F16  D128 M3 N=300(220)+7 MC-cmp", vtcm_base, mc_vtcm,     n_hvx, false, 128, 3, 300, 220, 7, true,  true,  false, false);
-    run_case("Q8_0 D256 M7 N=64 all-ninf edge",  vtcm_base, vtcm_budget, n_hvx, true,  256, 7, 64,  0,   0, true,  true,  true,  false);
+    run_case("Q8_0 D256 M7 N=57(41)+7 STATS",      vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_Q8_0,  HTP_TYPE_Q8_0,  256, 7, 57,  41,  7, true,  true,  false, false);
+    run_case("Q8_0 D128 M3 N=300(300)+7 MC",       vtcm_base, mc_vtcm,     n_hvx, HTP_TYPE_Q8_0,  HTP_TYPE_Q8_0,  128, 3, 300, 300, 7, true,  true,  false, false);
+    run_case("Q8_0 D128 M3 N=300(220)+7 MC-cmp",   vtcm_base, mc_vtcm,     n_hvx, HTP_TYPE_Q8_0,  HTP_TYPE_Q8_0,  128, 3, 300, 220, 7, true,  false, false, false);
+    run_case("Q8_0 D256 M3 N=128(128) no-tail",    vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_Q8_0,  HTP_TYPE_Q8_0,  256, 3, 128, 128, 0, true,  false, false, false);
+    run_case("F16  D128 M3 N=300(300)+7 MC",       vtcm_base, mc_vtcm,     n_hvx, HTP_TYPE_F16,   HTP_TYPE_F16,   128, 3, 300, 300, 7, true,  true,  false, false);
+    run_case("F16  D128 M3 N=300(220)+7 MC-cmp",   vtcm_base, mc_vtcm,     n_hvx, HTP_TYPE_F16,   HTP_TYPE_F16,   128, 3, 300, 220, 7, true,  true,  false, false);
+    run_case("Q4_0 D256 M7 N=57(41)+7 STATS",      vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_Q4_0,  HTP_TYPE_Q4_0,  256, 7, 57,  41,  7, true,  true,  false, false);
+    run_case("TQ4_0 D256 M7 N=57(41)+7 STATS",     vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_TQ4_0, HTP_TYPE_TQ4_0, 256, 7, 57,  41,  7, true,  true,  false, false);
+    run_case("TQ3_0 D256 M7 N=57(41)+7 STATS",     vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_TQ3_0, HTP_TYPE_TQ3_0, 256, 7, 57,  41,  7, true,  true,  false, false);
+    run_case("Q8/Q4 D256 M7 N=57(41)+7 STATS",     vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_Q8_0,  HTP_TYPE_Q4_0,  256, 7, 57,  41,  7, true,  true,  false, false);
+    run_case("TQ4/TQ3 D128 M3 N=300(300)+7 MC",    vtcm_base, mc_vtcm,     n_hvx, HTP_TYPE_TQ4_0, HTP_TYPE_TQ3_0, 128, 3, 300, 300, 7, true,  true,  false, false);
+    run_case("Q8/F16 D256 M7 N=57(41)+7 STATS",    vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_Q8_0,  HTP_TYPE_F16,   256, 7, 57,  41,  7, true,  true,  false, false);
+    run_case("Q8_0 D256 M7 N=64 all-ninf edge",    vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_Q8_0,  HTP_TYPE_Q8_0,  256, 7, 64,  0,   0, true,  true,  true,  false);
     run_negative_guards(vtcm_base, vtcm_budget, n_hvx);
 
-    // Cycle & DDR-byte benchmark on exact DFlashSpine 16K shape (D=256, M=7, N=2048+7, Q8_0) + 4K shape (N=249+7)
-    run_case("BENCH Q8_0 N=2048(val=2048)+7",    vtcm_base, vtcm_budget, n_hvx, true,  256, 7, 2048, 2048, 7, true,  true,  false, true);
-    run_case("BENCH Q8_0 N=2048(val=1200)+7",    vtcm_base, vtcm_budget, n_hvx, true,  256, 7, 2048, 1200, 7, true,  true,  false, true);
-    run_case("BENCH Q8_0 N=249(val=120)+7",      vtcm_base, vtcm_budget, n_hvx, true,  256, 7, 249,  120,  7, true,  false, false, true);
+    // Cycle & DDR-byte benchmark on exact DFlashSpine 16K shape (D=256, M=7, N=2048+7) + 4K shape (N=249+7)
+    run_case("BENCH Q8_0 N=2048(val=2048)+7",      vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_Q8_0,  HTP_TYPE_Q8_0,  256, 7, 2048, 2048, 7, true,  true,  false, true);
+    run_case("BENCH Q8_0 N=2048(val=1200)+7",      vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_Q8_0,  HTP_TYPE_Q8_0,  256, 7, 2048, 1200, 7, true,  true,  false, true);
+    run_case("BENCH Q4_0 N=2048(val=2048)+7",      vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_Q4_0,  HTP_TYPE_Q4_0,  256, 7, 2048, 2048, 7, true,  true,  false, true);
+    run_case("BENCH TQ4_0 N=2048(val=2048)+7",     vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_TQ4_0, HTP_TYPE_TQ4_0, 256, 7, 2048, 2048, 7, true,  true,  false, true);
+    run_case("BENCH TQ3_0 N=2048(val=2048)+7",     vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_TQ3_0, HTP_TYPE_TQ3_0, 256, 7, 2048, 2048, 7, true,  true,  false, true);
+    run_case("BENCH TQ4/TQ3 N=2048(val=2048)+7",   vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_TQ4_0, HTP_TYPE_TQ3_0, 256, 7, 2048, 2048, 7, true,  true,  false, true);
+    run_case("BENCH Q8_0 N=249(val=120)+7",        vtcm_base, vtcm_budget, n_hvx, HTP_TYPE_Q8_0,  HTP_TYPE_Q8_0,  256, 7, 249,  120,  7, true,  false, false, true);
 
     SIM_RELEASE_HVX;
     if (g_failures == 0) {

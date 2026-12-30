@@ -22,6 +22,10 @@ trap 'rm -rf "$TMP"' EXIT
     -I "$GGML_INC" -I "$GGML_SRC" \
     -c "$GGML_SRC/ggml-quants.c" -o "$TMP/ggml-quants.o"
 
+"$CC" -std=gnu11 -O2 -DGGML_VERSION=\"test\" -DGGML_COMMIT=\"test\" \
+    -I "$GGML_INC" -I "$GGML_SRC" \
+    -c "$GGML_SRC/ggml-alloc.c" -o "$TMP/ggml-alloc.o"
+
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
     -DGGML_VERSION=\"test\" -DGGML_COMMIT=\"test\" -D__fp16=uint16_t \
     -I "$GGML_INC" -I "$GGML_SRC" -I "$HEX_DIR" -I "$HEX_DIR/htp" \
@@ -32,7 +36,7 @@ trap 'rm -rf "$TMP"' EXIT
     "$HEX_DIR/htp-kparams-attn.cpp" \
     "$HEX_DIR/htp-kparams-conv.cpp" \
     "$HEX_DIR/htp-opnode.cpp" \
-    "$TMP/ggml.o" "$TMP/ggml-quants.o" \
+    "$TMP/ggml.o" "$TMP/ggml-quants.o" "$TMP/ggml-alloc.o" \
     -lm -lpthread \
     -o "$TMP/test-fa-qsa-gather-fusion"
 
