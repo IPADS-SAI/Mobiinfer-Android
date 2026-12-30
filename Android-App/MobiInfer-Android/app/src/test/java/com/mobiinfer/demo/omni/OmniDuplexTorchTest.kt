@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -115,5 +116,58 @@ class OmniDuplexTorchTest {
         assertEquals(DuplexHardwareActionController.FlashlightResult.OK, controller.setFlashlight(true))
         assertEquals(listOf(true, true, true), requests)
         assertEquals(listOf(true, false, true), changes)
+    }
+
+    @Test
+    fun spokenHardwareFallbackAcceptsChineseConfirmationsAndRejectsQuestionsAndNegations() {
+        val onConfirmations = listOf(
+            "好的，这就帮你把手电筒打开。",
+            "已经打开了手电筒。",
+        )
+        for (text in onConfirmations) {
+            val parsed = OmniDuplexToolBridge.inferSpokenHardwareFallback(text)
+            assertEquals(text, DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT, parsed?.name)
+            assertEquals(text, """{"enabled":true}""", parsed?.argumentsJson)
+        }
+
+        val offConfirmations = listOf(
+            "好的，已帮你把手电筒关掉。",
+            "已经关掉了手电筒。",
+        )
+        for (text in offConfirmations) {
+            val parsed = OmniDuplexToolBridge.inferSpokenHardwareFallback(text)
+            assertEquals(text, DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT, parsed?.name)
+            assertEquals(text, """{"enabled":false}""", parsed?.argumentsJson)
+        }
+
+        val rejectedQuestionsAndSuggestions = listOf(
+            "要打开手电筒吗",
+            "打开手电筒？",
+            "Turn on the flashlight?",
+            "要不要帮你打开手电筒。",
+            "需要我帮你打开手电筒。",
+            "我可以打开手电筒。",
+            "Would you like me to turn on the flashlight.",
+            "Do you want me to turn off the flashlight.",
+            "Should I turn on the flashlight.",
+            "Shall I turn off the flashlight.",
+        )
+        for (text in rejectedQuestionsAndSuggestions) {
+            assertNull("Expected null for question/suggestion: $text", OmniDuplexToolBridge.inferSpokenHardwareFallback(text))
+        }
+
+        val rejectedNegations = listOf(
+            "不要打开手电筒。",
+            "别关掉手电筒。",
+            "不用打开手电筒。",
+            "不需要打开手电筒。",
+            "我没开手电筒，只是说了打开手电筒。",
+            "I won't turn on the flashlight.",
+            "I don't turn off the flashlight.",
+            "I'm not turning on the flashlight.",
+        )
+        for (text in rejectedNegations) {
+            assertNull("Expected null for negation: $text", OmniDuplexToolBridge.inferSpokenHardwareFallback(text))
+        }
     }
 }

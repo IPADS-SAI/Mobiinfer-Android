@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import androidx.annotation.ChecksSdkIntAtLeast
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -2620,7 +2621,7 @@ internal class OmniVoiceSession {
                 val attributes = AudioAttributes.Builder()
                     .setUsage(usage)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && usage == AudioAttributes.USAGE_MEDIA) {
+                if (shouldAllowPlaybackCapture(Build.VERSION.SDK_INT, usage)) {
                     attributes.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_ALL)
                 }
                 val builder = AudioTrack.Builder().setAudioFormat(format).setTransferMode(AudioTrack.MODE_STREAM)
@@ -3033,6 +3034,7 @@ internal class OmniVoiceSession {
         internal fun resolveDuplexVadAecEnabled(useMediaAudio: Boolean, aecAttached: Boolean): Boolean =
             !useMediaAudio && aecAttached
 
+        @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.Q)
         internal fun shouldAllowPlaybackCapture(sdkInt: Int, usage: Int): Boolean =
             sdkInt >= Build.VERSION_CODES.Q && usage == AudioAttributes.USAGE_MEDIA
 

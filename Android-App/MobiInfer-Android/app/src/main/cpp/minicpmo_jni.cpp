@@ -1186,6 +1186,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInitSystemPrompt(
                 h->ctx->session_stop_event.store(true);
                 return JNI_FALSE;
             }
+            h->transcribe_cancelled.store(false, std::memory_order_release);
+            h->ctx->break_event.store(false);
 
             if (!sys_prompt.empty()) {
                 std::string prefix;

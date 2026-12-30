@@ -1421,6 +1421,7 @@ class MainActivity : AppCompatActivity() {
                 // Silence callbacks and detach so queued checkpoints cannot recreate the chat.
                 cancelBottomSettleAnchor()
                 detachInlineSend()
+                cancelOmniBackfill()
                 cancelActiveGeneration()
                 cancelActiveImagePrefill()
                 cancelImageJob()
@@ -2804,61 +2805,82 @@ class MainActivity : AppCompatActivity() {
         val tracked = trackedCallTurns.remove(turnKey) ?: return
         val trackedRecap = trackedCallRecaps[callSessionId]?.takeIf { it.conversationId == tracked.conversationId }
         val appCtx = applicationContext
-        if (currentConversationId == tracked.conversationId && !isDestroyed) {
-            val targetUserId = tracked.userMessageId ?: tracked.resolvedUserMessageId.get().takeIf { it > 0L }
-            val changed = messages.replaceCallTurnTranscript(
+        val convId = tracked.conversationId
+        val oldPlaceholder = tracked.placeholderText
+        val targetUserId = tracked.userMessageId ?: tracked.resolvedUserMessageId.get().takeIf { it > 0L }
+        if (currentConversationId == convId && !isDestroyed && !isLoadingConversation) {
+            val changedInMessages = messages.replaceCallTurnTranscript(
                 userMessageId = targetUserId,
-                placeholderText = tracked.placeholderText,
+                placeholderText = oldPlaceholder,
                 transcript = clean,
                 recapMessageId = trackedRecap?.recapMessageId,
                 updatedRecap = updatedRecap,
             )
-            if (!changed) return
-            pendingRestore = true
-            chatAdapter.submitList(messages.toList())
-            val convId = tracked.conversationId
-            val oldPlaceholder = tracked.placeholderText
-            val snapshot = conversationDrawerController.currentConversationMessages()
-            ConversationStore.writeScope.launch {
-                try {
-                    ConversationStore.save(appCtx, convId, snapshot)
-                    if (ConversationStore.refreshAutoTitleIfPlaceholder(appCtx, convId, snapshot, oldPlaceholder)) {
-                        runOnUiThread {
-                            if (!isDestroyed && !isFinishing) refreshConversationList()
+            val changedInHidden = conversationDrawerController.replaceCallTurnTranscriptInHiddenHistory(
+                userMessageId = targetUserId,
+                placeholderText = oldPlaceholder,
+                transcript = clean,
+                recapMessageId = trackedRecap?.recapMessageId,
+                updatedRecap = updatedRecap,
+            )
+            if (changedInMessages) {
+                pendingRestore = true
+                chatAdapter.submitList(messages.toList())
+                val snapshot = conversationDrawerController.currentConversationMessages()
+                ConversationStore.writeScope.launch {
+                    try {
+                        ConversationStore.save(appCtx, convId, snapshot)
+                        if (ConversationStore.refreshAutoTitleIfPlaceholder(appCtx, convId, snapshot, oldPlaceholder)) {
+                            runOnUiThread {
+                                if (!isDestroyed && !isFinishing) refreshConversationList()
+                            }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not persist backfilled call transcript", e)
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Could not persist backfilled call transcript", e)
                 }
+                return
             }
-        } else {
-            val convId = tracked.conversationId
-            val oldPlaceholder = tracked.placeholderText
-            ConversationStore.writeScope.launch {
-                try {
-                    val saved = ConversationStore.loadOrNull(appCtx, convId) ?: return@launch
-                    val targetUserId = tracked.userMessageId ?: tracked.resolvedUserMessageId.get().takeIf { it > 0L }
-                    val changed = saved.replaceCallTurnTranscript(
-                        userMessageId = targetUserId,
-                        placeholderText = oldPlaceholder,
-                        transcript = clean,
-                        recapMessageId = trackedRecap?.recapMessageId,
-                        updatedRecap = updatedRecap,
-                    )
-                    if (!changed) return@launch
-                    ConversationStore.save(appCtx, convId, saved)
-                    if (ConversationStore.refreshAutoTitleIfPlaceholder(appCtx, convId, saved, oldPlaceholder)) {
-                        runOnUiThread {
-                            if (!isDestroyed && !isFinishing) refreshConversationList()
-                        }
+            if (changedInHidden) {
+                pendingRestore = true
+            }
+        } else if (currentConversationId == convId && !isDestroyed) {
+            // Conversation is reloading; still patch hiddenHistory if present before disk fallback.
+            if (conversationDrawerController.replaceCallTurnTranscriptInHiddenHistory(
+                    userMessageId = targetUserId,
+                    placeholderText = oldPlaceholder,
+                    transcript = clean,
+                    recapMessageId = trackedRecap?.recapMessageId,
+                    updatedRecap = updatedRecap,
+                )
+            ) {
+                pendingRestore = true
+            }
+        }
+        ConversationStore.writeScope.launch {
+            try {
+                val saved = ConversationStore.loadOrNull(appCtx, convId) ?: return@launch
+                val resolvedUserId = tracked.userMessageId ?: tracked.resolvedUserMessageId.get().takeIf { it > 0L }
+                val changed = saved.replaceCallTurnTranscript(
+                    userMessageId = resolvedUserId,
+                    placeholderText = oldPlaceholder,
+                    transcript = clean,
+                    recapMessageId = trackedRecap?.recapMessageId,
+                    updatedRecap = updatedRecap,
+                )
+                if (!changed) return@launch
+                ConversationStore.save(appCtx, convId, saved)
+                if (ConversationStore.refreshAutoTitleIfPlaceholder(appCtx, convId, saved, oldPlaceholder)) {
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing) refreshConversationList()
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Could not persist backfilled call transcript for background conversation", e)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not persist backfilled call transcript for background conversation", e)
             }
         }
     }

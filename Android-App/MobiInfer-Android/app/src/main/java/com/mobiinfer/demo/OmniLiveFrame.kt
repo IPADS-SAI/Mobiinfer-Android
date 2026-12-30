@@ -103,6 +103,10 @@ internal class CameraFrameCrop(
     private val mirror: Boolean,
     aspect: Float,
 ) {
+    init {
+        require(width > 0 && height > 0) { "CameraFrameCrop requires positive dimensions: ${width}x${height}" }
+    }
+
     private val swapsAxes = rotation == 90 || rotation == 270
     private val uprightWidth = if (swapsAxes) height else width
     private val uprightHeight = if (swapsAxes) width else height

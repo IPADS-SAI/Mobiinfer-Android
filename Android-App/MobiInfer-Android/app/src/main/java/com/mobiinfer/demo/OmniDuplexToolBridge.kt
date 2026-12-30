@@ -387,7 +387,7 @@ internal class OmniDuplexToolBridge(
         private const val DUPLEX_PROMPT_ZH_TOOL_ALARM = "- `set_alarm`: 闹钟 (`{\"hour\":0..23,\"minute\":0..59,\"label\":\"...\"}`)"
         private const val DUPLEX_PROMPT_ZH_TOOL_VIBRATE = "- `vibrate_alert`: 震动 (`{\"pattern\":\"gentle|alert|urgent\",\"reason\":\"...\"}`)"
         private const val DUPLEX_PROMPT_ZH_TOOL_CALC = "- `calculate`: 算术 (`{\"expression\":\"...\"}`)"
-        private const val DUPLEX_PROMPT_ZH_WEB_SEARCH = "\n- `web_search`: `{\"query\":\"...\"}` — 后台联网搜索 / live web search."
+        private const val DUPLEX_PROMPT_ZH_WEB_SEARCH = "\n- `web_search`: `{\"query\":\"...\"}` — 后台联网搜索 / live web search.\n  \"帮我查一下今天天气\" / \"Search today's weather\" -> <tool_call>{\"name\":\"web_search\",\"arguments\":{\"query\":\"today weather\"}}</tool_call>好的，这就帮你查一下。"
         private const val DUPLEX_PROMPT_ZH_WEB_FETCH = "\n- `fetch_url`: `{\"url\":\"https://...\"}` — 仅抓取用户明确给出的 URL / fetch explicit user URL."
 
         internal fun formatDuplexSystemPrompt(extraWebTools: String = ""): String = listOf(
@@ -416,13 +416,17 @@ internal class OmniDuplexToolBridge(
 
         internal const val SPOKEN_FALLBACK_SIGNATURE_PREFIX = "spoken_fallback:"
 
-        private const val SPOKEN_TORCH_NEGATION_ZH = "没有,没打,没关,无法,未能,不能,失败,抱歉"
-        private const val SPOKEN_TORCH_ON_ZH = "打开手电筒,开启手电筒,开手电筒,手电筒已打开,手电筒已经打开"
-        private const val SPOKEN_TORCH_OFF_ZH = "关闭手电筒,关掉手电筒,关手电筒,手电筒已关闭,手电筒已经关闭"
+        private const val SPOKEN_TORCH_NEGATION_ZH = "没有,没打,没关,没开,无法,未能,不能,不要,别,不用,不需,失败,抱歉"
+        private const val SPOKEN_TORCH_QUESTION_ZH = "？,吗,要不要,需要我,可以打开"
+        private const val SPOKEN_TORCH_ON_ZH = "打开手电筒,把手电筒打开,打开了手电筒,开启手电筒,开手电筒,手电筒已打开,手电筒已经打开"
+        private const val SPOKEN_TORCH_OFF_ZH = "关闭手电筒,关掉手电筒,把手电筒关掉,关掉了手电筒,关手电筒,手电筒已关闭,手电筒已经关闭"
 
         private val SPOKEN_TORCH_NEGATION_CUES = SPOKEN_TORCH_NEGATION_ZH.split(',') + listOf(
             "sorry", "apologize", "did not", "didn't", "couldn't", "unable",
-            "cannot", "can't", "not turn", "failed",
+            "cannot", "can't", "not turn", "not turning", "won't", "don't", "failed",
+        )
+        private val SPOKEN_TORCH_QUESTION_CUES = SPOKEN_TORCH_QUESTION_ZH.split(',') + listOf(
+            "?", "would you like", "do you want", "should i", "shall i",
         )
         private val SPOKEN_TORCH_ON_CUES = SPOKEN_TORCH_ON_ZH.split(',') + listOf(
             "turning on the flashlight", "turn on the flashlight", "turned on the flashlight",
@@ -436,13 +440,14 @@ internal class OmniDuplexToolBridge(
         /**
          * Deterministic fallback when the duplex model confirms a rear flashlight toggle
          * in natural speech without emitting a `<tool_call>` block. Rejects negations,
-         * apologies, failure reports, and ambiguous statements matching both ON and OFF.
+         * questions/suggestions, apologies, failure reports, and ambiguous statements matching both ON and OFF.
          */
         fun inferSpokenHardwareFallback(spokenText: String): ParsedCall? {
             val cleaned = stripToolCallsForDisplay(spokenText)
             if (cleaned.isEmpty()) return null
             val lower = cleaned.lowercase(Locale.ROOT)
             if (SPOKEN_TORCH_NEGATION_CUES.any { lower.contains(it) }) return null
+            if (SPOKEN_TORCH_QUESTION_CUES.any { lower.contains(it) }) return null
             val wantsOn = SPOKEN_TORCH_ON_CUES.any { lower.contains(it) }
             val wantsOff = SPOKEN_TORCH_OFF_CUES.any { lower.contains(it) }
             if (wantsOn == wantsOff) return null
