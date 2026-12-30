@@ -3039,8 +3039,12 @@ static int test_paged_moe() {
     CHECK(profile_at(reserve_mib + 24 * expert_slot_mib - 1).window == 0);
     const auto low = profile_at(reserve_mib + 24 * expert_slot_mib);
     CHECK(low.window == 16 && low.draft_max == 0);
-    const auto medium = profile_at(reserve_mib + draft_mib + 48 * expert_slot_mib);
-    CHECK(medium.window == 56 && medium.draft_max == 2);
+    CHECK(profile_at(reserve_mib + draft_mib + 40 * expert_slot_mib - 1).draft_max == 0);
+    const auto medium = profile_at(reserve_mib + draft_mib + 40 * expert_slot_mib);
+    CHECK(medium.window == 32 && medium.draft_max == 2);
+    CHECK(profile_at(reserve_mib + draft_mib + 64 * expert_slot_mib - 1).window == 32);
+    const auto large = profile_at(reserve_mib + draft_mib + 64 * expert_slot_mib);
+    CHECK(large.window == 56 && large.draft_max == 4);
     const auto ample = profile_at(reserve_mib + draft_mib + 88 * expert_slot_mib);
     CHECK(ample.window == 80 && ample.draft_max == 4);
     CHECK(profile_at(reserve_mib + draft_mib + 128 * expert_slot_mib).window == 120);
@@ -3052,6 +3056,7 @@ static int test_paged_moe() {
             continue;
         }
         CHECK(p.window + 8 == p.chunk_slots * p.backings && p.backings <= 8);
+        CHECK(p.chunk_slots * p.backings * expert_slot_mib <= p.budget_mib);
         const int required_slots = 8 * (p.draft_max + 1) + 8;
         const int base_chunks = (required_slots + p.chunk_slots - 1) / p.chunk_slots;
         CHECK(base_chunks < p.backings);
@@ -3059,6 +3064,15 @@ static int test_paged_moe() {
         CHECK(p.budget_mib + (p.draft_max > 0 ? draft_mib : 0) + reserve_mib <= available_mib);
     }
     CHECK(omni_paged_moe_profile(10000, reserve_mib, draft_mib, 88).window < ample.window);
+
+    const auto hq4_cold_video = omni_paged_moe_profile(10226, 6700, 347, 74);
+    CHECK(hq4_cold_video.window == 32 && hq4_cold_video.chunk_slots == 8 &&
+          hq4_cold_video.backings == 5 && hq4_cold_video.draft_max == 2);
+    CHECK(hq4_cold_video.chunk_slots * hq4_cold_video.backings * 74 < hq4_cold_video.budget_mib);
+    const auto hq4_voice = omni_paged_moe_profile(10226, 4500, 347, 74);
+    CHECK(hq4_voice.window == 56 && hq4_voice.draft_max == 4);
+    const auto hq4_24gb_video = omni_paged_moe_profile(17000, 6700, 347, 74);
+    CHECK(hq4_24gb_video.window == 120 && hq4_24gb_video.draft_max == 4);
     return 0;
 }
 
@@ -3080,11 +3094,13 @@ static int test_prefill_batch_profile() {
 
 static int test_progressive_boot_window() {
     CHECK(omni_progressive_boot_window(16, true) == 24);
+    CHECK(omni_progressive_boot_window(32, true) == 40);
     CHECK(omni_progressive_boot_window(56, false) == 64);
-    CHECK(omni_progressive_boot_window(56, true) == 64);
-    CHECK(omni_progressive_boot_window(80, true) == 64);
+    CHECK(omni_progressive_boot_window(56, true) == 40);
+    CHECK(omni_progressive_boot_window(80, true) == 40);
     CHECK(omni_progressive_boot_window(80, false) == 88);
-    CHECK(omni_progressive_boot_window(120, true) == 64);
+    CHECK(omni_progressive_boot_window(120, true) == 40);
+    CHECK(omni_progressive_boot_window(160, true) == 40);
     CHECK(omni_progressive_boot_window(160, false) == 88);
     return 0;
 }

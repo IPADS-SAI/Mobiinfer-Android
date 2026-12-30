@@ -25,7 +25,7 @@ inline OmniPagedMoeProfile omni_paged_moe_profile(
         return {};
     }
 
-    const bool allow_draft = draft_mib > 0 && budget - draft_mib >= 48 * expert_slot_mib;
+    const bool allow_draft = draft_mib > 0 && budget - draft_mib >= 40 * expert_slot_mib;
     const int64_t expert_budget = budget - (allow_draft ? draft_mib : 0);
     const int64_t slots = expert_budget / expert_slot_mib;
     const int mib = static_cast<int>(std::min<int64_t>(expert_budget, INT32_MAX));
@@ -38,8 +38,11 @@ inline OmniPagedMoeProfile omni_paged_moe_profile(
     if (slots >= 88) {
         return {80, 22, 4, 192, allow_draft ? 4 : 0, mib};
     }
-    if (slots >= 48) {
-        return {56, 16, 4, 160, allow_draft ? (slots >= 64 ? 4 : 2) : 0, mib};
+    if (slots >= 64) {
+        return {56, 16, 4, 160, allow_draft ? 4 : 0, mib};
+    }
+    if (slots >= 40) {
+        return {32, 8, 5, 144, allow_draft ? 2 : 0, mib};
     }
     return {16, 8, 3, 112, 0, mib};
 }
@@ -59,7 +62,7 @@ inline OmniPrefillBatchProfile omni_prefill_batch_profile(
 }
 
 inline int omni_progressive_boot_window(int window, bool is_video) {
-    const int cap = is_video ? 64 : 88;
+    const int cap = is_video ? 40 : 88;
     return (window > 16 ? std::min(window, cap - 8) : window) + 8;
 }
 

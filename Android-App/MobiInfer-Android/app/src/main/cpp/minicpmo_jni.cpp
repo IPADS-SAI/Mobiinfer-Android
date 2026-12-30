@@ -557,6 +557,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             }
 
             auto handle = std::make_unique<MiniCpmOHandle>();
+            mobiinfer::android_apply_prop_override(
+                handle->env_guard, "debug.mobiinfer.omni_dspark_conf_threshold", "OMNI_DSPARK_CONF_THRESHOLD");
+            mobiinfer::android_apply_prop_override(
+                handle->env_guard, "debug.mobiinfer.omni_tts_first_bundle_tokens", "OMNI_TTS_FIRST_BUNDLE_TOKENS");
 
             // Backend registration caches this setting, including on lazy standalone loads.
             if (!mobiinfer::android_env_is_set("GGML_HEXAGON_OPPOLL") &&
@@ -715,7 +719,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     !set_moe_env("LLAMA_MOE_PREFETCH_QUEUE", "4") ||
                     !set_moe_env("LLAMA_MOE_EXPERT_READY", "1") ||
                     !set_moe_env("LLAMA_MOE_PREFETCH_REFRESH", "1") ||
-                    !set_moe_env("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "1") ||
+                    (!mobiinfer::android_env_is_set("LLAMA_MOE_DECODE_SPLIT_OVERLAP") &&
+                     !set_moe_env("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "1")) ||
                     !set_moe_env("LLAMA_MOE_IO_SUBEXPERT_SPLIT", "2") ||
                     !set_moe_env("LLAMA_MOE_IO_CHUNK_STEAL", "2") ||
                     !set_moe_env("LLAMA_MOE_PREFILL_SORT_READS", "1") ||
@@ -791,9 +796,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                         ? probe.total_expert_bytes / probe.n_expert : 0;
                     const int64_t expert_slot_mib = std::max<int64_t>(44, (slot_bytes + slot_bytes / 10 + mib - 1) / mib);
                     const int64_t dense_bytes = mobiinfer::probe_gguf_resident_dense_bytes(llm_path, true);
+                    // Leave room for the video sidecars and soft memory headroom.
                     const int64_t reserve_mib = std::max<int64_t>(
-                        is_video ? 5400 : 4200,
-                        (dense_bytes + mib - 1) / mib + (is_video ? 3000 : 1800))
+                        is_video ? 6700 : 4500,
+                        (dense_bytes + mib - 1) / mib + (is_video ? 4300 : 2100))
                         + std::max<int64_t>(0, p.n_ctx - 8192) / 8;
                     const int64_t draft_mib = draft_bytes > 0
                         ? std::max<int64_t>(kDsparkHeadroomMb, draft_bytes / mib + 128) : 0;
