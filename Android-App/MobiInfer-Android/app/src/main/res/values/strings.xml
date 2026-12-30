@@ -944,10 +944,9 @@
     <string name="h3_video_prompt_hint">Prompt</string>
     <string name="h3_video_prompt_default">A red sports car drifts around a smoking corner at night, headlights sweeping across wet asphalt, cinematic lighting, motion blur</string>
     <string name="h3_video_generate">Generate video</string>
-    <string name="h3_video_generating">Generating video + audio on Hexagon HTP. Keep the screen on...</string>
+    <string name="h3_video_regenerate">Regenerate</string>
     <string name="h3_video_generating_for">Generating %1$.1fs video + audio on Hexagon HTP (~%2$d min). Keep the screen on...</string>
     <string name="h3_video_generating_short">Generating...</string>
-    <string name="h3_video_loading_prepare">Ready to generate. The chat model and any loaded image model will be unloaded first to make room for the ~21 GB H3 stack.</string>
     <string name="h3_video_ready">%1$s is ready: %2$dx%3$d, %4$.1fs, 2-step video + stereo audio.</string>
     <string name="h3_video_length_label">Clip length</string>
     <string name="h3_video_length_45s">4.5s</string>
@@ -965,6 +964,13 @@
     <string name="h3_video_still_generating">Generation is still running. Keep the screen on.</string>
     <string name="h3_video_prompt_empty">Enter a prompt first.</string>
     <string name="h3_video_save">Save to gallery</string>
+    <string name="h3_video_preview">Video preview</string>
+    <string name="h3_video_play">Play</string>
+    <string name="h3_video_pause">Pause</string>
+    <string name="h3_video_seek">Playback progress</string>
+    <string name="h3_video_mute">Mute</string>
+    <string name="h3_video_unmute">Unmute</string>
+    <string name="h3_video_toggle_controls">Show or hide playback controls</string>
     <string name="h3_video_saved">Video saved to Movies/MobiInfer</string>
     <string name="h3_video_save_failed">Could not save the video</string>
     <string name="h3_video_license_note">Weights are not bundled. MiniMax-H3 is used under the MiniMax H3 Community License for personal, non-commercial testing; you must review and accept the license before downloading.</string>
