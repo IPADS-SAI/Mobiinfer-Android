@@ -6249,6 +6249,20 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
                 common_params params_dft = *params;
                 params_dft.devices               = params_spec.devices;
+                if (params_dft.devices.empty() && ctx_omni->model != nullptr) {
+                    const int32_t n_dev = llama_model_n_devices(ctx_omni->model);
+                    if (n_dev > 0) {
+                        params_dft.devices.reserve(static_cast<size_t>(n_dev) + 1u);
+                        for (int32_t i = 0; i < n_dev; ++i) {
+                            if (ggml_backend_dev_t dev = llama_model_get_device(ctx_omni->model, i)) {
+                                params_dft.devices.push_back(dev);
+                            }
+                        }
+                        if (!params_dft.devices.empty()) {
+                            params_dft.devices.push_back(nullptr);
+                        }
+                    }
+                }
                 params_dft.model                 = params_spec.mparams;
                 params_dft.n_gpu_layers          = params_spec.n_gpu_layers;
                 params_dft.cache_type_k          = params_spec.cache_type_k;
