@@ -2158,6 +2158,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }();
                 const float eff_p_min     = confidence_override.value_or(plan.p_min);
                 const float eff_p_min_ext = plan.p_min_ext;
+                float first_p_min = eff_p_min;
+                if (!confidence_override && rt_cfg.dspark_media_features && plan.p_min == 0.50f) {
+                    // A single proposal pays for B=2 once its acceptance clears
+                    // the verify/B=1 cost ratio. Keep extension rows conservative.
+                    const int window = dp.eff_window_slots;
+                    first_p_min = window >= 56 ? 0.30f : window > 0 && window < 48 ? 0.40f : 0.35f;
+                }
                 const int32_t n_base_pos  = plan.n_base_pos;
                 const float * raw_conf = (eff_p_min > 0.0f || eff_p_min_ext > 0.0f || adapt_len_cfg.enabled)
                     ? llama_get_embeddings_pre_norm(ctx_dft)
@@ -2178,7 +2185,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         const float c = std::clamp(conf[(size_t) idx * n_embd_dec], 0.0f, 1.0f);
                         p_step = c;
                         cum_p *= c;
-                        if (eff_p_min > 0.0f && c < eff_p_min) {
+                        const float cutoff = i == 0 ? first_p_min : eff_p_min;
+                        if (cutoff > 0.0f && c < cutoff) {
                             io.step_pruned_prob[seq_id] = c;
                             break;
                         }

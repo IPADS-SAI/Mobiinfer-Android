@@ -7671,8 +7671,9 @@ struct voc_hg2_cached_slot {
 }  // namespace
 
 struct voc_hg2_exec_cache {
+    static constexpr int kSecondChunkSlot = voc_hg2_cache_keys::kNumSlots;
     voc_hg2_cache_keys keys;
-    voc_hg2_cached_slot slots[voc_hg2_cache_keys::kNumSlots];
+    voc_hg2_cached_slot slots[kSecondChunkSlot + 1];
     int active_slot = -1;
 };
 
@@ -7710,7 +7711,7 @@ int voc_hg2_cache_keys::find(int64_t T_mel, int64_t Tc) {
 }
 
 int voc_hg2_cache_keys::replacement(int64_t T_mel, int64_t Tc) const {
-    if (T_mel == kFirstTmel && Tc == 0) {
+    if (T_mel == kFirstTmel && Tc == 0 && slots_[kFirstChunkSlot].T_mel < 0) {
         return kFirstChunkSlot;
     }
     if (T_mel == kSteadyTmel && Tc == kSteadyTc) {
@@ -7795,7 +7796,7 @@ static bool voc_hg2_build_cached_slot(voc_hg2_model &       model,
 }
 
 static bool voc_hg2_activate_slot(voc_hg2_model & model, voc_hg2_exec_cache & cache, int slot_idx) {
-    if (slot_idx < 0 || slot_idx >= voc_hg2_cache_keys::kNumSlots) {
+    if (slot_idx < 0 || slot_idx > voc_hg2_exec_cache::kSecondChunkSlot) {
         return false;
     }
     if (cache.active_slot == slot_idx) {
@@ -8086,6 +8087,13 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
     if (voc_hg2_build_cached_slot(*this, tmp_runner, first_mel_frames, 0, cache->slots[keys::kFirstChunkSlot])) {
         cache->keys.set(keys::kFirstChunkSlot, first_mel_frames, 0);
     }
+    const int second_slot = voc_hg2_exec_cache::kSecondChunkSlot;
+    if (first_mel_frames < keys::kFirstTmel) {
+        // The second short window prepends the eight mel frames and source
+        // samples retained by the first. Keep its graph through final tails.
+        const int64_t second_mel_frames = first_mel_frames + flow::Token2Wav::kMelCacheLen;
+        (void) voc_hg2_build_cached_slot(*this, tmp_runner, second_mel_frames, keys::kSteadyTc, cache->slots[second_slot]);
+    }
 
     const bool do_vk_warmup = omni_t2w_backend_is_vulkan(backend) &&
                               !omni_t2w_env_is_disabled(std::getenv("OMNI_VOC_WARMUP"));
@@ -8142,6 +8150,14 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
             }
             return cpu_ok;
         }
+        if (cache->slots[second_slot].gf) {
+            double second_ms = 0.0;
+            if (!warm_slot(second_slot, second_ms)) {
+                LOG_ERROR("voc_hg2_model_init_from_gguf: Vulkan second-chunk warmup failed\n");
+                voc_hg2_model_free();
+                return false;
+            }
+        }
         if (cache->slots[keys::kFirstChunkSlot].gf) {
             double first_ms = 0.0;
             if (!warm_slot(keys::kFirstChunkSlot, first_ms)) {
@@ -8154,6 +8170,9 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
         if (cache->slots[keys::kSteadySlot].gf) {
             auto & steady = cache->slots[keys::kSteadySlot];
             (void) steady.binding.bind(galloc, steady.ctx, steady.gf);
+        }
+        if (cache->slots[second_slot].gf) {
+            (void) voc_hg2_activate_slot(*this, *cache, second_slot);
         }
         if (cache->slots[keys::kFirstChunkSlot].gf) {
             (void) voc_hg2_activate_slot(*this, *cache, keys::kFirstChunkSlot);
@@ -8264,7 +8283,9 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
     int target_slot;
     {
         omni::flow::profile::ScopeTimer _t("voc.build_alloc");
-        target_slot = cache.keys.find(T_mel, Tc);
+        const auto & second = cache.slots[voc_hg2_exec_cache::kSecondChunkSlot];
+        target_slot = second.T_mel == T_mel && second.Tc == Tc
+            ? voc_hg2_exec_cache::kSecondChunkSlot : cache.keys.find(T_mel, Tc);
         if (target_slot < 0) {
             target_slot = cache.keys.replacement(T_mel, Tc);
             if (cache.active_slot == target_slot) {

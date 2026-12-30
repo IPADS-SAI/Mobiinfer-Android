@@ -13,6 +13,20 @@ inline bool omni_can_share_vision_htp(bool has_headroom, bool has_moe_telemetry,
     return has_headroom && has_moe_telemetry && window > 0 && window < 56;
 }
 
+inline int64_t omni_paged_moe_reserve_mib(
+        int64_t dense_bytes, int64_t vision_bytes, int n_ctx, bool is_video) {
+    constexpr int64_t mib = 1024 * 1024;
+    const auto round_up_mib = [](int64_t bytes) {
+        return bytes / mib + (bytes % mib != 0);
+    };
+    const int64_t dense_mib = dense_bytes > 0 ? round_up_mib(dense_bytes) : 2400;
+    const int64_t voice_runtime_mib = 2100;
+    // Allow for speech sidecars, KV and runtime buffers, plus camera and memory
+    // headroom in video mode. Use a conservative projector estimate if probing fails.
+    const int64_t video_mib = is_video ? 1300 + (vision_bytes > 0 ? round_up_mib(vision_bytes) : 900) : 0;
+    return dense_mib + voice_runtime_mib + video_mib + std::max<int64_t>(0, n_ctx - 8192LL) / 8;
+}
+
 struct OmniPagedMoeProfile {
     int window;
     int chunk_slots;
@@ -54,6 +68,9 @@ inline OmniPagedMoeProfile omni_paged_moe_profile(
     }
     if (slots >= 64) {
         return {56, 16, 4, 160, allow_draft ? 4 : 0, mib};
+    }
+    if (slots >= 56) {
+        return {48, 8, 7, 160, allow_draft ? 4 : 0, mib};
     }
     if (slots >= 40) {
         return {32, 8, 5, 144, allow_draft ? 2 : 0, mib};
@@ -125,8 +142,8 @@ struct OmniPrefillBatchProfile {
 
 inline OmniPrefillBatchProfile omni_prefill_batch_profile(
         const OmniPagedMoeProfile & profile, bool shared_pf_dec_pool) {
-    if (profile.window >= 80 && shared_pf_dec_pool) {
-        return {1024, 512, 2};
+    if (profile.window >= 32 && shared_pf_dec_pool) {
+        return {profile.window >= 80 ? 1024 : 512, 512, 2};
     }
     return {512, 512, 1};
 }
@@ -194,6 +211,10 @@ inline int omni_duplex_draft_count(int configured, int reply_rows, int batch_row
 #include <sstream>
 #include <vector>
 #include <set>
+
+bool omni_is_end_token(omni_context * ctx, llama_token token);
+bool duplex_do_decode(omni_context * ctx, common_params * params, const std::string & debug_dir,
+                      int round_idx, bool generate_audio, uint64_t perf_turn_id, uint64_t audio_generation);
 
 struct OmniSpeechAck {
     enum class Claim { pending, claimed, cancelled };

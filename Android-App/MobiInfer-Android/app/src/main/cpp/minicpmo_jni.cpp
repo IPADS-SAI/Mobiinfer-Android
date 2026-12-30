@@ -43,6 +43,7 @@
 #include "android_prop_registry.h"
 #include "audition.h"
 #include "common.h"
+#include "common-runtime-config.h"
 #include "ggml-backend.h"
 #include "ggml-hexagon/ggml-hexagon-rpcmem-quarantine.h"
 #include "hexagon_arch.h"
@@ -771,7 +772,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 const bool omni_stage2_allowed =
                     !mobiinfer::android_env_is_set("OMNI_DSP_SLOT_MAP_STAGE2") ||
                     mobiinfer::android_env_is_one("OMNI_DSP_SLOT_MAP_STAGE2");
-
                 handle->enforce_low_ram_video_ceiling = omni_requires_low_ram_video_ceiling(phys_ram);
                 constexpr int64_t mib = 1024 * 1024;
                 MoeMemoryProbe probe{};
@@ -784,11 +784,15 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     ? probe.total_expert_bytes / probe.n_expert : 0;
                 const int64_t expert_slot_mib = std::max<int64_t>(44, (slot_bytes + slot_bytes / 10 + mib - 1) / mib);
                 const int64_t dense_bytes = mobiinfer::probe_gguf_resident_dense_bytes(llm_path, true);
-                // Leave room for the video sidecars, long-context KV growth, and soft memory headroom.
-                const int64_t reserve_mib = std::max<int64_t>(
-                    is_video ? 6700 : 4500,
-                    (dense_bytes + mib - 1) / mib + (is_video ? 4300 : 2100))
-                    + std::max<int64_t>(0, p.n_ctx - 8192) / 8;
+                int64_t vision_bytes = 0;
+                if (is_video && !vision_path.empty()) {
+                    std::error_code error;
+                    const auto size = std::filesystem::file_size(vision_path, error);
+                    if (!error && size <= static_cast<uintmax_t>(INT64_MAX)) {
+                        vision_bytes = static_cast<int64_t>(size);
+                    }
+                }
+                const int64_t reserve_mib = omni_paged_moe_reserve_mib(dense_bytes, vision_bytes, p.n_ctx, is_video);
                 const int64_t draft_mib = draft_bytes > 0
                     ? std::max<int64_t>(kDsparkHeadroomMb, draft_bytes / mib + 128) : 0;
                 const int64_t phys_ram_log_mb = phys_ram >= 0 ? phys_ram / mib : -1;
@@ -873,7 +877,15 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     const auto prefill = omni_prefill_batch_profile(profile, shared_pool_enabled);
                     p.n_batch = prefill.n_batch;
                     p.n_ubatch = prefill.n_ubatch;
-                    if (!set_moe_default("LLAMA_MOE_PREFILL_BANKS", std::to_string(prefill.prefill_banks))) {
+                    constexpr const char * prefill_banks = "LLAMA_MOE_PREFILL_BANKS";
+                    if (!set_moe_default(prefill_banks, std::to_string(prefill.prefill_banks))) {
+                        return 0L;
+                    }
+                    const auto banks = mobiinfer::android_env_get_string(prefill_banks);
+                    int32_t configured_banks = shared_pool_enabled ? 2 : 1;
+                    common_runtime_config::parse_i32_env(banks.c_str(), configured_banks);
+                    if (shared_pool_enabled && configured_banks >= 2 &&
+                        !set_moe_env("LLAMA_MOE_PREFILL_DELTA_INTERLEAVED", "1")) {
                         return 0L;
                     }
                     const bool stage2_paged = omni_stage2_allowed && profile.window >= 32;
