@@ -37,7 +37,7 @@ size_t llama_moe_slot_runtime::impl::layer_expert_bytes(const layer_state & st) 
     return total;
 }
 
-bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_rows) const {
+bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_rows, int batch_rows) const {
     if (layer < 0 || layer >= (int) layers.size()) {
         return false;
     }
@@ -45,7 +45,7 @@ bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_r
     if (!st.enabled) {
         return false;
     }
-    if (n_rows == 1 && env.dsp_stage2_fixed_window && st.stage2_slot_table) {
+    if (batch_rows == 1 && n_rows == 1 && env.dsp_stage2_fixed_window && st.stage2_slot_table) {
         // The regular host map measures consecutive unassisted hits while
         // the layer warms. Verify batches retain split I/O overlap.
         return false;
@@ -84,8 +84,8 @@ bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_r
     return llama_moe::decode_split::should_enable(in);
 }
 
-bool llama_moe_slot_runtime::decode_split_overlap_enabled(int layer, int n_rows) const {
-    return pimpl->decode_split_layer_enabled(layer, n_rows);
+bool llama_moe_slot_runtime::decode_split_overlap_enabled(int layer, int n_rows, int batch_rows) const {
+    return pimpl->decode_split_layer_enabled(layer, n_rows, batch_rows);
 }
 
 ggml_tensor * llama_moe_slot_runtime::build_decode_phase_a(

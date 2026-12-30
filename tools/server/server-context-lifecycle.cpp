@@ -1106,9 +1106,10 @@ server_reset_conversation_result server_context::reset_conversation(
         int32_t                       reclaim_moe_low_mb,
         int32_t                       unload_mmproj_low_mb,
         bool                          wait_if_busy,
-        const std::function<bool()> & should_stop) {
+        const std::function<bool()> & should_stop,
+        std::chrono::steady_clock::time_point deadline) {
     server_reset_conversation_result out{};
-    if (!impl || impl->queue_tasks.is_terminated()) {
+    if (!impl || impl->queue_tasks.is_terminated() || std::chrono::steady_clock::now() >= deadline) {
         return out;
     }
     auto abandoned = std::make_shared<std::atomic<bool>>(false);
@@ -1122,7 +1123,7 @@ server_reset_conversation_result server_context::reset_conversation(
     rd.post_task(std::move(task));
     auto res = rd.next([this, &should_stop]() {
         return impl->queue_tasks.is_terminated() || (should_stop && should_stop());
-    });
+    }, deadline);
     if (!res) {
         abandoned->store(true, std::memory_order_release);
         return out;

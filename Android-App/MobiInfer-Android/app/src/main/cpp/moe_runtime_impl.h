@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -96,6 +97,7 @@ struct MoeRuntime::Impl {
     std::vector<common_chat_msg> messages;
     std::vector<raw_buffer> files;
     std::string pending_media;
+    std::optional<common_chat_msg> pending_user_turn;
     std::string response;
     std::string reasoning;
     bool reasoning_started = false;
@@ -597,6 +599,7 @@ struct MoeRuntime::Impl {
 
     void finish() {
         request_active.store(false, std::memory_order_release);
+        pending_user_turn.reset();
         if (!response.empty() || !reasoning.empty()) {
             common_chat_msg msg;
             msg.role = "assistant";

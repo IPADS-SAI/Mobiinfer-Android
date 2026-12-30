@@ -39,6 +39,7 @@ struct htp_im2col_context {
     uint32_t pe_owb;                               // output-col block size
     uint32_t pe_wb;                                // staged source window width
     uint32_t pe_nbpr;                              // blocks per row
+    uint32_t pe_gather_rows;                       // output patches per gather group
     uint32_t pe_gather_nvec;                       // vectors per gathered patch (KH == 1 blocked path)
 
     // Precomputed dimensions for worker threads
@@ -286,7 +287,7 @@ static void im2col_single_channel_12tap_f16(uint16_t * restrict dst, const float
 
 // KH == 1: each output row is one patch, gathered from the staged [IC][Wb] window with a fixed offset
 // table shifted by s0 per row, then converted with a single copy.
-// scratch holds the offset table followed by the gathered row (both VTCM).
+// scratch holds the offset table followed by one or two gathered rows (both VTCM).
 #define IM2COL_GATHER_COMPUTE_BODY(FNAME, DST_CTYPE, COPY_FN)                                    \
 static void FNAME(                                                                               \
     const struct htp_im2col_context * ictx,                                                      \
@@ -330,11 +331,12 @@ static void FNAME(                                                              
                                                                                                   \
     const HVX_Vector * table = (const HVX_Vector *) scratch;                                                  \
     HVX_Vector * rows = (HVX_Vector *) (scratch + (size_t) ng * 32);                                          \
+    const uint32_t gather_rows = ictx->pe_gather_rows;                                                      \
     const uint32_t row_vec_stride = hex_round_up(ng, 2);                                                      \
     const uint32_t region = IC * Wb * sizeof(float);                                                          \
                                                                                                               \
-    for (uint32_t j = 0; j < nb; j += 2) {                                                                    \
-        const uint32_t count = MIN(2, nb - j);                                                                \
+    for (uint32_t j = 0; j < nb; j += gather_rows) {                                                        \
+        const uint32_t count = MIN(gather_rows, nb - j);                                                    \
         for (uint32_t r = 0; r < count; r++) {                                                                \
             const uint32_t shift = (j + r) * (uint32_t) s0 * sizeof(float);                                   \
             const size_t base = (size_t) ((const uint8_t *) srcb + shift);                                    \
@@ -986,14 +988,25 @@ int op_im2col(struct htp_ops_context * octx) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
+    const uint32_t pth = octx->n_hvx;
+    const size_t vtcm_limit = MIN(octx->ctx->vtcm_size, kparams->vtcm_size);
+    const bool gather = blocked && kparams->KH == 1;
+    uint32_t gather_rows = 2;
     struct htp_im2col_vtcm_layout layout;
-    htp_im2col_vtcm_layout_build(&layout, kparams->src_row_bytes, kparams->dst_row_bytes, kparams->n_hvx,
+    htp_im2col_vtcm_layout_build(&layout, kparams->src_row_bytes, kparams->dst_row_bytes, pth,
                                  htp_im2col_scratch_bytes(kparams->kernel_type, kparams->KH, kparams->patch_stride));
+    if (gather && layout.total_bytes > vtcm_limit) {
+        gather_rows = 1;
+        const uint32_t scratch_bytes = 2 * hex_round_up(kparams->patch_stride, 32) * sizeof(float);
+        htp_im2col_vtcm_layout_build(&layout, kparams->src_row_bytes, kparams->dst_row_bytes, pth, scratch_bytes);
+    }
+    if (layout.total_bytes > vtcm_limit) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
 
     struct htp_im2col_context ictx = { 0 };
     uint8_t * const base = octx->ctx->vtcm_base;
 
-    const uint32_t pth = octx->n_hvx;
     ictx.octx                   = octx;
     ictx.pe_row_base            = row_base;
     ictx.pe_nrows               = nrows;
@@ -1020,6 +1033,7 @@ int op_im2col(struct htp_ops_context * octx) {
     ictx.OH                     = kparams->OH;
     ictx.OW                     = kparams->OW;
     ictx.patch_stride           = kparams->patch_stride;
+    ictx.pe_gather_rows         = gather_rows;
     ictx.pe_gather_nvec         = hex_round_up(kparams->patch_stride, 32) / 32;
 
     // a thread starts at a row, or at an output-col block (possibly mid-row) on the blocked path
@@ -1046,7 +1060,7 @@ int op_im2col(struct htp_ops_context * octx) {
         work_queue_run(octx->ctx->hvx_queue, im2col_patchembed_dma_thread, &ictx, pth);
         return HTP_STATUS_OK;
     } else if (blocked) {
-        if (kparams->KH == 1) {
+        if (gather) {
             ictx.compute = dst->type == HTP_TYPE_F16 ? (void *) im2col_gather_compute_f16
                                                      : (void *) im2col_gather_compute_f32;
         } else {

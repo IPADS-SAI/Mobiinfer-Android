@@ -412,7 +412,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
             ++n_ds_enabled;
             sum_window_slots += layers[(size_t) il].window_width;
             if (sample_exp_bytes == 0) sample_exp_bytes = layer_expert_bytes(layers[(size_t) il]);
-            if (decode_split_layer_enabled(il, probe_rows)) ++n_ds_active;
+            if (decode_split_layer_enabled(il, probe_rows, probe_rows)) ++n_ds_active;
         }
         uint32_t res_num = 0;
         uint32_t res_den = 0;
@@ -458,7 +458,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
                     (int) phys_avg_slots, (int) n_expert,
                     n_expert > 0 ? (100.0 * (double) phys_avg_slots / (double) n_expert) : 0.0,
                     (int) s2_res.streak,
-                    (int) s2_res.max_rows,
+                    (int) stage2_effective_max_rows(),
                     s2_res.warm_promote ? 1 : 0,
                     n_ds_active);
         }

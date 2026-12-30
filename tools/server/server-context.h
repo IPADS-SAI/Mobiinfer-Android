@@ -185,11 +185,13 @@ struct server_context {
     // unload_mmproj_low_mb > 0, deferred mmproj is configured, no HTTP thread
     // or queued task holds the projector, and live MemAvailable is below that
     // watermark, unloads the lazy mmproj back to deferred mode for on-demand reload.
+    // With a finite deadline, only acknowledge results received before it.
     server_reset_conversation_result reset_conversation(
             int32_t                       reclaim_moe_low_mb   = 0,
             int32_t                       unload_mmproj_low_mb = 0,
             bool                          wait_if_busy         = true,
-            const std::function<bool()> & should_stop          = {});
+            const std::function<bool()> & should_stop          = {},
+            std::chrono::steady_clock::time_point deadline    = std::chrono::steady_clock::time_point::max());
 
     // get the underlying draft llama_context (if speculative draft is attached), or nullptr
     // not thread-safe, should only be used from the main thread

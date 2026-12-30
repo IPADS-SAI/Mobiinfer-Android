@@ -1831,7 +1831,7 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<int64_t>  decode_split_io_ns{0};
     std::atomic<int64_t>  decode_split_wait_b_ns{0};
     std::atomic<int64_t>  decode_split_hidden_ns{0};
-    bool decode_split_layer_enabled(int layer, int n_rows) const;
+    bool decode_split_layer_enabled(int layer, int n_rows, int batch_rows) const;
     size_t layer_expert_bytes(const layer_state & st) const;
     void abort_decode_split_layer(int layer);
     void abort_all_decode_split();

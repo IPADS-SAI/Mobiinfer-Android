@@ -257,6 +257,7 @@ struct server_response_reader {
     // Return nullptr if should_stop() is true or a positive wait limit expires.
     // note: if one error is received, it will stop further processing and return error result
     server_task_result_ptr next(const std::function<bool()> & should_stop, int max_wait_seconds = 0);
+    server_task_result_ptr next(const std::function<bool()> & should_stop, std::chrono::steady_clock::time_point deadline);
 
     struct batch_response {
         bool is_terminated = false; // if true, indicates that processing was stopped before all results were received

@@ -2007,7 +2007,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         layer_decode_window, split_experts, split_layout, arch == LLM_ARCH_STEP35, has_loras);
     const bool decode_split_enabled = use_slots && !prefill_split_overlap &&
         dsp_slot_table == nullptr && !dsp_stage2_eligible &&
-        can_decode_split && moe_slots->decode_split_overlap_enabled(il, (int) n_tokens);
+        can_decode_split && moe_slots->decode_split_overlap_enabled(il, (int) n_tokens, (int) ubatch.n_tokens);
     const auto exec_path = llama_moe::route::decide_layer_exec(
         use_slots, prefill_split_overlap, split_experts,
         dsp_slot_table != nullptr, dsp_stage2_eligible, decode_split_enabled);

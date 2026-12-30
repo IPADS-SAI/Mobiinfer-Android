@@ -3927,6 +3927,27 @@ int main() {
                 hyb_srv.stop();
             }
 
+            // A ready response must still be rejected if the caller's deadline
+            // expires between the stop check and the receive.
+            {
+                server_queue tasks;
+                server_response results;
+                server_response_reader reader(tasks, results, /*polling_interval_seconds=*/10);
+                server_task task(SERVER_TASK_TYPE_RESET_CONVERSATION);
+                const int task_id = task.id = reader.get_new_id();
+                reader.post_task(std::move(task));
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+                const auto res = reader.next([&]() {
+                    std::this_thread::sleep_until(deadline);
+                    auto reply = std::make_unique<server_task_result_reset_conversation>();
+                    reply->id = task_id;
+                    reply->ok = true;
+                    results.send(std::move(reply));
+                    return false;
+                }, deadline);
+                CHECK_MSG(!res, "Scenario 14E rejects a successful reset acknowledgment after the deadline");
+            }
+
             // 14E: Real server_context::reset_conversation timeout while slot busy -> clean retry clears KV/GDN
             {
                 server_harness rst_srv;
@@ -3972,9 +3993,15 @@ int main() {
                 }
                 rst_srv.ctx.set_kv_diag_log_cb({});
 
+                const auto reset_start = std::chrono::steady_clock::now();
+                const auto reset_deadline = reset_start + std::chrono::milliseconds(500);
                 const auto res_timeout = rst_srv.ctx.reset_conversation(
-                    0, 0, /*wait_if_busy=*/true, []() { return true; });
-                CHECK_MSG(!res_timeout.ok, "Scenario 14E busy reset_conversation must time out with ok=false");
+                    0, 0, /*wait_if_busy=*/true, {}, reset_deadline);
+                const auto reset_end = std::chrono::steady_clock::now();
+                CHECK_MSG(!res_timeout.ok && !res_timeout.skipped_busy,
+                          "Scenario 14E busy reset_conversation must time out with ok=false");
+                CHECK_MSG(reset_end >= reset_deadline && reset_end - reset_start < std::chrono::seconds(2),
+                          "Scenario 14E reset honors the 500 ms deadline without waiting for a response poll");
 
                 // reset_conversation posts its task before it calls should_stop.
                 bool resume_signaled = false;
@@ -3997,8 +4024,7 @@ int main() {
                 // Retry after the busy slot drains and verify all hybrid state is cleared.
                 const auto dl2 = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
                 const auto res_ok = rst_srv.ctx.reset_conversation(
-                    0, 0, /*wait_if_busy=*/true,
-                    [dl2]() { return std::chrono::steady_clock::now() >= dl2; });
+                    0, 0, /*wait_if_busy=*/true, {}, dl2);
                 CHECK_MSG(res_ok.ok, "Scenario 14E retry reset_conversation after drain must succeed");
                 llama_context * rctx = rst_srv.ctx.get_llama_context();
                 REQUIRE(rctx != nullptr, "Scenario 14E get_llama_context non-null");
