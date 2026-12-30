@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
+#include "moe-provider.h"
 #include "ggml-impl.h"
 #include "quants.h"
 #include "ggml-threading.h"
@@ -549,6 +550,7 @@ struct ggml_threadpool {
     bool         scoped_affinity; // Restore affinity on caller and shared OpenMP workers
 
     enum ggml_status ec;
+    struct ggml_cpu_moe_lease * moe_lease; // worker zero publishes at the MUL_MAT_ID barrier
 };
 
 // Per-thread state
@@ -1686,12 +1688,13 @@ static void ggml_compute_forward_mul_mat_id(
                     }
                     continue;
                 }
-                assert(i02 < n_as);
+                GGML_ASSERT(i02 < n_as);
 
                 MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
                 matrix_row_counts[i02] += 1;
             }
         }
+        params->threadpool->moe_lease = ggml_cpu_moe_begin(src0, src1, ids, matrix_row_counts, nth);
     }
 
     // reset current_chunk
@@ -1702,6 +1705,7 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
+    struct ggml_cpu_moe_lease * lease = params->threadpool->moe_lease;
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
 
@@ -1710,6 +1714,12 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+        if (lease) {
+            const void * cached = ggml_cpu_moe_read(lease, src0, cur_a);
+            if (cached) {
+                src0_cur = (const char *) cached;
+            }
+        }
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -1761,6 +1771,9 @@ static void ggml_compute_forward_mul_mat_id(
 
             current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
         }
+    }
+    if (lease) {
+        ggml_cpu_moe_end(lease);
     }
 }
 
@@ -3525,12 +3538,68 @@ static void ggml_graph_compute_scoped(struct ggml_compute_state * state) {
 #endif
 }
 
+// An isolated [gate, up, SwiGLU, down] split has no remaining CPU work
+// when the expert provider accepts it. Resolve the two branches by their
+// edges, independent of DFS order. A graph view retains the full use counts.
+static bool ggml_cpu_try_moe_split(const struct ggml_cgraph * graph) {
+    struct ggml_tensor * const * n = graph->nodes;
+    const struct ggml_tensor * act = n[2];
+    struct ggml_tensor * down = n[3];
+    if (n[0]->op != GGML_OP_MUL_MAT_ID || n[1]->op != GGML_OP_MUL_MAT_ID ||
+        act->op != GGML_OP_GLU || ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU ||
+        act->op_params[1] || down->op != GGML_OP_MUL_MAT_ID || down->src[1] != act ||
+        !((act->src[0] == n[0] && act->src[1] == n[1]) ||
+          (act->src[0] == n[1] && act->src[1] == n[0]))) {
+        return false;
+    }
+    const struct ggml_tensor * x = n[0]->src[1];
+    const struct ggml_tensor * ids = n[0]->src[2];
+    if (!x || !ids || !x->data || !ids->data || !down->data || x != n[1]->src[1] ||
+        x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        !ggml_is_vector(x) || !ggml_is_vector(ids) || x->ne[0] < 1 || ids->ne[0] < 1 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(ids) || !ggml_is_contiguous(down) ||
+        !ggml_are_same_shape(n[0], n[1]) || !ggml_are_same_shape(n[0], act) ||
+        down->ne[0] != x->ne[0] || !graph->use_counts || !graph->visited_hash_set.size) {
+        return false;
+    }
+    for (int j = 0; j < 4; ++j) {
+        const struct ggml_tensor * t = n[j];
+        if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || t->type != GGML_TYPE_F32 ||
+            t->view_src || (j < 3 && !ggml_node_has_n_uses(graph, j, 1))) {
+            return false;
+        }
+        if (t == act) {
+            continue;
+        }
+        const struct ggml_tensor * w = t->src[0];
+        if (!w || !w->data || !ggml_is_contiguous(w) || t->op_params[0] || t->src[2] != ids ||
+            (j < 2 && w->type != n[0]->src[0]->type) || w->ne[2] != n[0]->src[0]->ne[2] || w->ne[3] != 1 ||
+            w->ne[0] != t->src[1]->ne[0] || w->ne[1] != t->ne[0] ||
+            t->ne[1] != ids->ne[0] || t->ne[2] != 1 || t->ne[3] != 1) {
+            return false;
+        }
+    }
+    for (int64_t i = 0; i < ids->ne[0]; ++i) {
+        int32_t id;
+        memcpy(&id, (const char *) ids->data + i*ids->nb[0], sizeof(id));
+        if (id < 0 || id >= n[0]->src[0]->ne[2]) {
+            return false; // masked rows need the CPU scatter semantics
+        }
+    }
+    return ggml_cpu_moe_fuse(act->src[1], act->src[0], down);
+}
+
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_init();
 
     GGML_ASSERT(cplan);
     GGML_ASSERT(cplan->n_threads > 0);
     GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
+
+    if (cgraph->n_nodes == 4 && !ggml_cpu_disable_fusion && !cplan->use_ref && ggml_cpu_try_moe_split(cgraph)) {
+        return cplan->abort_callback && cplan->abort_callback(cplan->abort_callback_data)
+            ? GGML_STATUS_ABORTED : GGML_STATUS_SUCCESS;
+    }
 
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;

@@ -219,6 +219,13 @@ struct T2WThreadInfo {
     std::chrono::steady_clock::time_point end;
 
     T2WThreadInfo(int maxQueueSize) : MAX_QUEUE_SIZE(maxQueueSize) {}
+
+    ~T2WThreadInfo() {
+        while (!queue.empty()) {
+            delete queue.front();
+            queue.pop();
+        }
+    }
 };
 
 // Projector Semantic: 2-layer MLP (LLM hidden states -> TTS embedding)
@@ -499,6 +506,7 @@ struct omni_context {
     int current_turn_id = 0;
     
     bool async = false;
+    bool apply_cpumask_to_speech = false;
     std::thread llm_thread;
     std::thread tts_thread;
     std::thread t2w_thread;

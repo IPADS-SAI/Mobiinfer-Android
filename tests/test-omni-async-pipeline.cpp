@@ -73,14 +73,17 @@ static void test_rapid_barge_in() {
 
     std::thread producer([&] {
         for (uint64_t gen = 0; gen < turns; ++gen) {
-            await([&] { return bumped.load() == gen; });
             CHECK(queue.push(item(gen, 0)));
             CHECK(queue.push(item(gen, 1)));
             CHECK(queue.push(item(gen, 2, true)));
             auto stale = item(gen, 3);
             CHECK(!queue.push(std::move(stale)));
             CHECK(stale.payload && *stale.payload == 3);
+            // Wait for the post-bump checks before any new push, including the final item.
+            await([&] { return bumped.load() == gen + 1; });
         }
+        // The last EOS must wait for the same post-bump depth check as every other generation.
+        await([&] { return bumped.load() == turns; });
         CHECK(queue.push(item(turns, 4, true)));
     });
 

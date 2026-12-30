@@ -16,10 +16,17 @@ constexpr const char * kRoleSystem    = "system";
 constexpr const char * kRoleUser      = "user";
 constexpr const char * kRoleAssistant = "assistant";
 
+llama_tokens qwen_start_tokens(llama_context * ctx, const std::string & prompt, llama_pos & system) {
+    return tokenize_qwen_start(prompt, system, [ctx](const std::string & text, bool first) {
+        return common_tokenize(ctx, text, first, true);
+    });
+}
+
 } // namespace
 
 void DenseSession::reset_long_term_states(bool clear_kv_cache) {
     chat_msgs_.clear();
+    qwen_text_tail_ = QwenTextTail::fresh;
     system_prompt_position_ = 0;
     current_position_ = 0;
     context_truncated_ = false;
@@ -39,6 +46,17 @@ void DenseSession::reset_short_term_states() {
 
 const char * DenseSession::assistant_turn_prefix() const {
     return mobiinfer::assistant_turn_prefix(minicpmv_version_, enable_thinking_);
+}
+
+bool DenseSession::use_qwen_text_template() const {
+    if (!model_ || is_moe_ || ctx_vision_ || !chat_templates_ ||
+        !tool_schemas_json_.empty() || !tool_schemas_pending_json_.empty() ||
+        !common_chat_templates_was_explicit(chat_templates_.get())) {
+        return false;
+    }
+    char arch[32] = {};
+    const auto n = llama_model_meta_val_str(model_, "general.architecture", arch, sizeof(arch));
+    return n > 0 && size_t(n) < sizeof(arch) && qwen_text_arch(std::string_view(arch, n));
 }
 
 bool DenseSession::shift_context(int required) {
@@ -203,6 +221,18 @@ int DenseSession::apply_system_prompt(const std::string & prompt, bool keep_stat
     const auto omp_bt_guard = callbacks_.make_cpu_openmp_blocktime_guard();
     if (!keep_state) {
         reset_short_term_states();
+    }
+
+    if (current_position_ == 0 && use_qwen_text_template()) {
+        // Qwen3.5 requires a user message. Render both together on the first
+        // turn so Qwen4's effort header is emitted exactly once as well.
+        system_prompt_text_ = prompt;
+        chat_msgs_.clear();
+        common_chat_msg system;
+        system.role = kRoleSystem;
+        system.content = prompt;
+        chat_msgs_.push_back(std::move(system));
+        return 0;
     }
 
     LOGd("%s: System prompt received: \n%s", __func__, prompt.c_str());
@@ -465,7 +495,33 @@ int DenseSession::process_user_prompt(
 
     std::string formatted_user_prompt;
     const bool tool_turn = !tool_schemas_json_.empty() || !tool_schemas_pending_json_.empty();
-    if (ctx_vision_ && tool_turn) {
+    const bool qwen_text = use_qwen_text_template();
+    const bool qwen_start = qwen_text && current_position_ == 0;
+    llama_pos qwen_system = 0;
+    llama_tokens qwen_tokens;
+    if (qwen_text) {
+        std::vector<common_chat_msg> messages;
+        if (qwen_start) {
+            messages = chat_msgs_;
+        }
+        common_chat_msg user;
+        user.role = kRoleUser;
+        user.content = content_for_format;
+        messages.push_back(std::move(user));
+        try {
+            formatted_user_prompt = render_qwen_text(chat_templates_.get(), std::move(messages),
+                                                     enable_thinking_, true, qwen_text_tail_);
+            qwen_tokens = qwen_start ? qwen_start_tokens(context_, formatted_user_prompt, qwen_system)
+                                     : common_tokenize(context_, formatted_user_prompt, false, true);
+        } catch (const std::exception & e) {
+            LOGe("%s: Qwen chat template failed: %s", __func__, e.what());
+            return 2;
+        }
+        if (!qwen_prompt_fits(qwen_tokens.size(), n_ctx_ - kOverflowHeadroom, system_prompt_position_)) {
+            out_illegal_state_err = "Qwen prompt exceeds the available context. Shorten the message or system prompt.";
+            return 1;
+        }
+    } else if (ctx_vision_ && tool_turn) {
         formatted_user_prompt = chat_add_and_format(kRoleUser, content_for_format);
         LOGi("%s: vision user turn rendered through the tool template (%zu chars)",
              __func__, formatted_user_prompt.size());
@@ -497,7 +553,10 @@ int DenseSession::process_user_prompt(
         apply_minicpm5_thinking_suffix(formatted_user_prompt, enable_thinking_);
     }
 
-    if (formatted_user_prompt.size() >= 8 &&
+    if (qwen_text && formatted_user_prompt.size() >= 7 &&
+        formatted_user_prompt.compare(formatted_user_prompt.size() - 7, 7, "<think>") == 0) {
+        cached_token_chars_ = "<think>";
+    } else if (formatted_user_prompt.size() >= 8 &&
         formatted_user_prompt.compare(formatted_user_prompt.size() - 8, 8, "<think>\n") == 0) {
         cached_token_chars_ = "<think>\n";
     }
@@ -536,7 +595,8 @@ int DenseSession::process_user_prompt(
         generation_start_position_ = current_position_;
         mtmd_input_chunks_free(chunks);
     } else {
-        auto user_tokens = common_tokenize(context_, formatted_user_prompt, current_position_ == 0, true);
+        auto user_tokens = qwen_text ? std::move(qwen_tokens)
+                                     : common_tokenize(context_, formatted_user_prompt, current_position_ == 0, true);
         for (auto id : user_tokens) {
             LOGv("token: `%s`\t -> `%d`", common_token_to_piece(context_, id).c_str(), id);
         }
@@ -571,6 +631,12 @@ int DenseSession::process_user_prompt(
     dense_diag_.prefill_ms    = std::max(0.0, (ggml_time_us() - dense_req_start_us) / 1000.0);
     dense_diag_.has_turn      = true;
 
+    if (qwen_text) {
+        if (qwen_start) {
+            system_prompt_position_ = qwen_system;
+        }
+        qwen_text_tail_ = QwenTextTail::open;
+    }
     stop_generation_position_ = current_position_ + n_predict;
     return 0;
 }
@@ -615,7 +681,14 @@ DenseTokenStep DenseSession::generate_next_token() {
     current_position_++;
 
     if (is_eog) {
+        // Set only after the EOG token decoded successfully. Other done
+        // paths (limit, cancellation or failure) must not confirm a reply.
+        dense_diag_.dense_eog = true;
         LOGd("id: %d,\tIS EOG!\nSTOP.", new_token_id);
+        if (qwen_text_tail_ == QwenTextTail::open) {
+            qwen_text_tail_ = QwenTextTail::eog;
+            return { true, {} };
+        }
         std::string assistant_content = assistant_ss_.str();
         const auto think_end = assistant_content.find("</think>");
         if (think_end != std::string::npos) {
@@ -733,8 +806,60 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
         LOGe("%s: chat templates not initialised", __func__);
         return 2;
     }
-    reset_long_term_states();
+    if (use_qwen_text_template()) {
+        // A replay already contains the assistant turns, including their
+        // boundaries. Rendering a generation prompt per user would duplicate them.
+        std::vector<common_chat_msg> messages;
+        bool has_user = false;
+        for (const auto & turn : turns) {
+            if (!turn.images.empty() ||
+                (turn.role != kRoleSystem && turn.role != kRoleUser && turn.role != kRoleAssistant)) {
+                LOGe("%s: cannot replay non-text history with a text-only Qwen model", __func__);
+                return 2;
+            }
+            if (turn.role == kRoleAssistant && turn.text.empty()) {
+                continue;
+            }
+            common_chat_msg msg;
+            msg.role = turn.role;
+            msg.content = turn.text;
+            has_user |= turn.role == kRoleUser;
+            messages.push_back(std::move(msg));
+        }
+        llama_tokens tokens;
+        llama_pos system = 0;
+        if (has_user) {
+            try {
+                const auto prompt = render_qwen_text(chat_templates_.get(), std::move(messages), enable_thinking_, false);
+                tokens = qwen_start_tokens(context_, prompt, system);
+            } catch (const std::exception & e) {
+                LOGe("%s: Qwen history template failed: %s", __func__, e.what());
+                return 2;
+            }
+            if (!qwen_prompt_fits(tokens.size(), n_ctx_ - kOverflowHeadroom)) {
+                LOGe("%s: Qwen history is too long (%zu tokens), retaining the current KV", __func__, tokens.size());
+                return 1;
+            }
+        }
+        reset_long_term_states();
+        if (has_user) {
+            const auto omp_bt_guard = callbacks_.make_cpu_openmp_blocktime_guard();
+            if (decode_tokens_in_batches(tokens, 0, false) != 0) {
+                return 2;
+            }
+            current_position_ = static_cast<llama_pos>(tokens.size());
+            system_prompt_position_ = system;
+            qwen_text_tail_ = QwenTextTail::replayed;
+        } else {
+            chat_msgs_ = std::move(messages);
+        }
+        reset_short_term_states();
+        generation_start_position_ = current_position_;
+        stop_generation_position_ = current_position_;
+        return 0;
+    }
 
+    reset_long_term_states();
     for (const auto & turn : turns) {
         if (turn.role == kRoleUser) {
             for (const auto & image : turn.images) {

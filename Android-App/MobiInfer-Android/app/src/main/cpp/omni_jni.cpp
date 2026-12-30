@@ -1,122 +1,98 @@
 // JNI bridge for VoxCPM2 TTS via llama.cpp-omni voxcpm2_runtime.
 //
 // Exposes a minimal API to Kotlin:
-//   - init(baseLmPath, acousticPath)      -> bool
-//   - generate(text, cfg, tsteps, out)    -> bool
-//   - generateWithClone(text, cfg, tsteps, refWav, out) -> bool
+//   - init(baseLmPath, acousticPath)                    -> bool
+//   - generate(text, cfg, tsteps, refWavPath, outPath)  -> bool
 //   - free()
 
 #include <jni.h>
 #include <android/log.h>
-#include <cstdlib>
 #include <dlfcn.h>
 #include <memory>
+#include <mutex>
 #include <string>
-#include <vector>
 
 #include "android_env_guard.h"
 #include "android_openmp.h"
 #include "android_prop_registry.h"
 #include "jni_guard.h"
+#include "omni_jni_session.h"
 #include "voxcpm2_runtime.h"
-#include "llama.h"
 
 #define TAG "omni_jni"
 #define LOG_I(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOG_E(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-static VoxCPM2Runtime * g_runtime = nullptr;
+namespace {
+
+struct OmniOpenmpSymbols {
+    mobiinfer::ScopedOpenmpBlocktime::SetFn set_bt = nullptr;
+    mobiinfer::ScopedOpenmpBlocktime::GetFn get_bt = nullptr;
+};
+
+static OmniOpenmpSymbols resolve_openmp_symbols() {
+    static std::once_flag once;
+    static OmniOpenmpSymbols syms;
+    std::call_once(once, []() {
+        syms.set_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(
+            dlsym(RTLD_DEFAULT, "kmp_set_blocktime"));
+        syms.get_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(
+            dlsym(RTLD_DEFAULT, "kmp_get_blocktime"));
+    });
+    return syms;
+}
+
+// Initialize KMP_BLOCKTIME=0 once per process (without locking
+// OMP_WAIT_POLICY=PASSIVE unless explicitly overridden to "0") before
+// VoxCPM2/libomp initializes, matching LlamaEngine_init so TTS-first cold
+// start does not leave libomp's default at 20 ms for idle or HTP/MoE threads.
+static void ensure_omni_kmp_blocktime_initialized() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        if (!mobiinfer::android_env_is_set("KMP_BLOCKTIME")) {
+            const auto kmp_pol = mobiinfer::android_apply_kmp_blocktime_init_value(
+                mobiinfer::read_android_kmp_blocktime_prop());
+            const auto syms = resolve_openmp_symbols();
+            if (syms.set_bt) {
+                syms.set_bt(kmp_pol.blocktime_ms);
+            }
+        }
+    });
+}
+
+// Function-local immortal singleton avoids static destruction order races with
+// ggml/llama backend registries during Android process teardown; explicit
+// teardown runs synchronously via nativeOmniFree().
+static mobiinfer::OmniSessionController<VoxCPM2Runtime> & omni_controller() {
+    static auto * controller = []() {
+        const auto syms = resolve_openmp_symbols();
+        mobiinfer::OmniOpenmpHooks hooks;
+        hooks.set_blocktime           = syms.set_bt;
+        hooks.get_blocktime           = syms.get_bt;
+        hooks.read_kmp_blocktime_prop = &mobiinfer::read_android_kmp_blocktime_prop;
+        hooks.env_get                 = &mobiinfer::android_env_get;
+        hooks.ensure_process_kmp_init = &ensure_omni_kmp_blocktime_initialized;
+        return new mobiinfer::OmniSessionController<VoxCPM2Runtime>(
+            []() { return std::make_unique<VoxCPM2Runtime>(); },
+            std::move(hooks));
+    }();
+    return *controller;
+}
 
 static std::string jstringToStdString(JNIEnv * env, jstring jStr) {
     return jni_guard::jstring_to_std_string(env, jStr);
 }
 
-// Read a WAV file as float32 mono PCM.
-static bool readWavF32(const std::string & path, std::vector<float> & pcm, int * sampleRate) {
-    FILE * f = fopen(path.c_str(), "rb");
-    if (!f) {
-        LOG_E("readWavF32: cannot open %s", path.c_str());
-        return false;
-    }
-    // Minimal WAV header parser
-    uint8_t header[44];
-    if (fread(header, 1, 44, f) != 44) {
-        fclose(f);
-        return false;
-    }
-    int16_t numChannels  = header[22] | (header[23] << 8);
-    int32_t sr           = header[24] | (header[25] << 8) | (header[26] << 16) | (header[27] << 24);
-    int16_t bitsPerSample = header[34] | (header[35] << 8);
-    if (sampleRate) *sampleRate = sr;
+} // namespace
 
-    if (bitsPerSample != 16) {
-        LOG_I("readWavF32: unsupported bits-per-sample %d, trying anyway", bitsPerSample);
-    }
+namespace mobiinfer {
 
-    // Read data chunk
-    fseek(f, 0, SEEK_END);
-    long totalSize = ftell(f) - 44;
-    fseek(f, 44, SEEK_SET);
-    int totalSamples = totalSize / (bitsPerSample / 8);
-    if (numChannels > 1) totalSamples /= numChannels;
-
-    pcm.resize(totalSamples);
-    std::vector<int16_t> tmp(totalSamples * numChannels);
-    fread(tmp.data(), sizeof(int16_t), totalSamples * numChannels, f);
-    fclose(f);
-
-    for (int i = 0; i < totalSamples; ++i) {
-        float sum = 0.0f;
-        for (int c = 0; c < numChannels; ++c) {
-            sum += tmp[i * numChannels + c] / 32768.0f;
-        }
-        pcm[i] = sum / numChannels;
-    }
-    return true;
+// Native cancellation hook exposed for C++ callers and follow-up Kotlin wiring.
+void omni_request_cancel() noexcept {
+    omni_controller().request_cancel();
 }
 
-// Write float32 mono PCM as 16-bit WAV.
-static bool writeWavI16(const std::string & path, const std::vector<float> & pcm, int sampleRate) {
-    FILE * f = fopen(path.c_str(), "wb");
-    if (!f) {
-        LOG_E("writeWavI16: cannot create %s", path.c_str());
-        return false;
-    }
-    int32_t dataSize = (int32_t)pcm.size() * 2;
-    int32_t chunkSize = 36 + dataSize;
-
-    // RIFF header
-    fwrite("RIFF", 1, 4, f);
-    fwrite(&chunkSize, 4, 1, f);
-    fwrite("WAVE", 1, 4, f);
-
-    // fmt chunk
-    fwrite("fmt ", 1, 4, f);
-    int32_t fmtSize = 16;
-    fwrite(&fmtSize, 4, 1, f);
-    int16_t audioFormat = 1; // PCM
-    fwrite(&audioFormat, 2, 1, f);
-    int16_t numChannels = 1;
-    fwrite(&numChannels, 2, 1, f);
-    fwrite(&sampleRate, 4, 1, f);
-    int32_t byteRate = sampleRate * numChannels * 2;
-    fwrite(&byteRate, 4, 1, f);
-    int16_t blockAlign = numChannels * 2;
-    fwrite(&blockAlign, 2, 1, f);
-    int16_t bitsPerSample = 16;
-    fwrite(&bitsPerSample, 2, 1, f);
-
-    // data chunk
-    fwrite("data", 1, 4, f);
-    fwrite(&dataSize, 4, 1, f);
-    for (float sample : pcm) {
-        float clamped = std::max(-1.0f, std::min(1.0f, sample));
-        int16_t val = (int16_t)(clamped * 32767.0f);
-        fwrite(&val, 2, 1, f);
-    }
-    fclose(f);
-    return true;
-}
+} // namespace mobiinfer
 
 extern "C" {
 
@@ -126,37 +102,17 @@ Java_com_mobiinfer_demo_TtsEngine_nativeInitOmni(
     jstring baseLmPath, jstring acousticPath) {
     return jni_guard::jni_catch_all(
         [&]() -> jboolean {
-            auto baseLm = jstringToStdString(env, baseLmPath);
-            auto acoustic = jstringToStdString(env, acousticPath);
+            const auto baseLm   = jstringToStdString(env, baseLmPath);
+            const auto acoustic = jstringToStdString(env, acousticPath);
 
             LOG_I("nativeInitOmni: baseLm=%s acoustic=%s", baseLm.c_str(), acoustic.c_str());
 
-            if (g_runtime) {
-                g_runtime->free();
-                delete g_runtime;
-                g_runtime = nullptr;
-            }
-
-            // Initialize KMP_BLOCKTIME=0 (without locking OMP_WAIT_POLICY=PASSIVE
-            // unless explicitly overridden to "0") before VoxCPM2/libomp initializes,
-            // matching LlamaEngine_init so TTS-first cold start does not leave
-            // libomp's process-wide default at 20 ms for idle or HTP/MoE threads.
-            if (!mobiinfer::android_env_is_set("KMP_BLOCKTIME")) {
-                const auto kmp_pol = mobiinfer::android_apply_kmp_blocktime_init_value(
-                    mobiinfer::read_android_kmp_blocktime_prop());
-                if (auto set_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(
-                        dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
-                    set_bt(kmp_pol.blocktime_ms);
-                }
-            }
-
-            auto rt = std::make_unique<VoxCPM2Runtime>();
-            if (!rt->init(baseLm, acoustic, /*n_gpu_layers=*/-1, /*use_gpu_backend=*/false)) {
-                LOG_E("nativeInitOmni: init failed: %s", rt->last_error().c_str());
+            std::string err;
+            if (!omni_controller().init(baseLm, acoustic, &err)) {
+                LOG_E("nativeInitOmni: init failed: %s", err.c_str());
                 return JNI_FALSE;
             }
 
-            g_runtime = rt.release();
             LOG_I("nativeInitOmni: success");
             return JNI_TRUE;
         },
@@ -171,65 +127,26 @@ Java_com_mobiinfer_demo_TtsEngine_nativeTtsGenerate(
     jstring refWavPath, jstring outputPath) {
     return jni_guard::jni_catch_all(
         [&]() -> jboolean {
-            if (!g_runtime) {
-                LOG_E("nativeTtsGenerate: runtime not initialized");
-                return JNI_FALSE;
-            }
+            mobiinfer::OmniGenerateRequest req;
+            req.text                = jstringToStdString(env, text);
+            req.cfg_value           = cfgValue;
+            req.inference_timesteps = timesteps;
+            req.max_steps           = 200;
+            req.ref_wav_path        = jstringToStdString(env, refWavPath);
+            req.output_path         = jstringToStdString(env, outputPath);
 
-            auto txt = jstringToStdString(env, text);
-            auto refPath = jstringToStdString(env, refWavPath);
-            auto outPath = jstringToStdString(env, outputPath);
-
-            VoxCPM2GenerateParams params;
-            params.cfg_value           = cfgValue;
-            params.inference_timesteps = timesteps;
-            params.max_steps           = 200;
-
-            // VoxCPM2 runs 100% on CPU; activate bounded OpenMP barrier spin for
-            // this synthesis call unless kmp_blocktime property overrides it,
-            // and restore 0 ms immediately on exit so idle periods incur zero spin.
-            const auto kmp_pol = mobiinfer::android_resolve_kmp_blocktime_init_policy(
-                mobiinfer::read_android_kmp_blocktime_prop());
-            const auto set_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(
-                dlsym(RTLD_DEFAULT, "kmp_set_blocktime"));
-            const auto get_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(
-                dlsym(RTLD_DEFAULT, "kmp_get_blocktime"));
-            const mobiinfer::ScopedOpenmpBlocktime omp_bt_guard(
-                mobiinfer::android_openmp_can_spin(kmp_pol.explicit_override,
-                    mobiinfer::android_env_get("OMP_WAIT_POLICY")),
-                mobiinfer::kAndroidTtsActiveKmpBlocktimeMs,
-                kmp_pol.blocktime_ms,
-                set_bt,
-                get_bt);
-
-            std::vector<float> waveform;
-
-            if (!refPath.empty()) {
-                // Voice cloning mode
-                std::vector<float> refPcm;
-                if (!readWavF32(refPath, refPcm, nullptr)) {
-                    LOG_E("nativeTtsGenerate: failed to read reference WAV");
-                    return JNI_FALSE;
+            const auto outcome = omni_controller().generate(req);
+            if (!outcome.ok) {
+                if (outcome.cancelled) {
+                    LOG_I("nativeTtsGenerate: cancelled: %s", outcome.error.c_str());
+                } else {
+                    LOG_E("nativeTtsGenerate: failed: %s", outcome.error.c_str());
                 }
-                waveform = g_runtime->generate_with_clone(txt, refPcm, params);
-            } else {
-                waveform = g_runtime->generate(txt, params);
-            }
-
-            if (waveform.empty()) {
-                LOG_E("nativeTtsGenerate: generation produced empty waveform: %s",
-                      g_runtime->last_error().c_str());
-                return JNI_FALSE;
-            }
-
-            int sr = g_runtime->sample_rate();
-            if (!writeWavI16(outPath, waveform, sr)) {
-                LOG_E("nativeTtsGenerate: failed to write output WAV");
                 return JNI_FALSE;
             }
 
             LOG_I("nativeTtsGenerate: success, %zu samples @ %d Hz -> %s",
-                  waveform.size(), sr, outPath.c_str());
+                  outcome.num_samples, outcome.sample_rate, req.output_path.c_str());
             return JNI_TRUE;
         },
         JNI_FALSE,
@@ -242,11 +159,7 @@ Java_com_mobiinfer_demo_TtsEngine_nativeOmniFree(
     jni_guard::jni_catch_all_void(
         [&]() {
             LOG_I("nativeOmniFree");
-            if (g_runtime) {
-                g_runtime->free();
-                delete g_runtime;
-                g_runtime = nullptr;
-            }
+            omni_controller().free_runtime();
         },
         [](const char * msg) { LOG_E("nativeOmniFree threw: %s", msg); });
 }

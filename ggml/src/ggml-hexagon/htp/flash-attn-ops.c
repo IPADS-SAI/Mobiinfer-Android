@@ -1515,14 +1515,20 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         : 1u;
     const size_t stripe_used_bytes    = (size_t) n_rows_q * last_stripe_stride;
     const size_t gather_scratch_bytes = (size_t) n_vg_threads * n_rows_q * 128u;
+    __fp16 * const gather_scratch     = (__fp16 *) ((uint8_t *) vtcm_stripe_scratch + stripe_used_bytes);
+    // HVX vgather requires source and target inside the same 4 MiB VTCM TLB page; if a
+    // retained 128K+ mask spans a 4 MiB boundary, keep single-pass DMA and use the L1D worker.
+    const bool   same_vgather_page    = (gather_scratch_bytes > 0u) &&
+        (((uintptr_t) last_stripe_buf) >> 22) ==
+        (((uintptr_t) gather_scratch + gather_scratch_bytes - 1u) >> 22);
     const bool   use_vgather          = (n_stripes == 1u) &&
         (last_stripe_stride >= 128u) &&
         ((Bc & 1u) == 0u) &&
         ((mask_row_stride & 63u) == 0u) &&
-        (stripe_used_bytes + gather_scratch_bytes <= stripe_scratch_bytes);
+        (stripe_used_bytes + gather_scratch_bytes <= stripe_scratch_bytes) &&
+        same_vgather_page;
 
     if (use_vgather) {
-        __fp16 * const gather_scratch = (__fp16 *) ((uint8_t *) vtcm_stripe_scratch + stripe_used_bytes);
         fa_compact_mask_args_t cargs  = {
             last_stripe_buf, last_stripe_stride, last_col_base, last_col_base + last_stripe_cols,
             n_rows_q, active_mask_dst, gather_scratch,
@@ -7764,7 +7770,12 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     const size_t   ddr_mask_buf_bytes      = (ctx->ddr_spad_size > ddr_used_bytes)
         ? ((ctx->ddr_spad_size - ddr_used_bytes) & ~(size_t) 127u)
         : 0u;
-    const size_t   scan_scratch_bytes      = factx.k_tile_bytes * (factx.pipeline ? 2 : 1);
+    // Reuse the full contiguous Group B/C VTCM scratch (k/v/s/p tiles, row scratch, q_dma —
+    // all dead between sub-blocks and overwritten before compute) instead of only k_tile_bytes *
+    // (pipeline ? 2 : 1), keeping retain_full_mask + batched HVX vgather active past 30K cols.
+    const size_t   scan_scratch_bytes      = (L.off_k_fp16[0] > L.off_k_tiles[0])
+        ? (L.off_k_fp16[0] - L.off_k_tiles[0])
+        : (factx.k_tile_bytes * (factx.pipeline ? 2 : 1));
     const size_t   mask_buf_total_bytes    = L.m_buf_slot_bytes * HMX_FA_DMA_CACHE_SIZE;
     const uint32_t dma_cap                 = dma_queue_capacity(dma_q);
     const uint32_t sparse_max_runs_per_chk = (dma_cap > 16u)

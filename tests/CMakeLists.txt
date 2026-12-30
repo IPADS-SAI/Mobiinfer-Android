@@ -549,6 +549,27 @@ target_compile_features(test-moe-prefetch-runtime PRIVATE cxx_std_17)
 llama_test(test-moe-prefetch-runtime)
 set_tests_properties(test-moe-prefetch-runtime PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-portable test-moe-portable.cpp)
+target_include_directories(test-moe-portable PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(test-moe-portable PRIVATE ggml-base Threads::Threads)
+target_compile_features(test-moe-portable PRIVATE cxx_std_17)
+option(LLAMA_TEST_MOE_VULKAN "Compare portable MoE kernels with CPU on a local Vulkan GPU" OFF)
+if (LLAMA_TEST_MOE_VULKAN)
+    if (NOT TARGET ggml-cpu OR GGML_BACKEND_DL)
+        message(FATAL_ERROR "LLAMA_TEST_MOE_VULKAN requires a linked ggml-cpu backend")
+    endif()
+    find_package(Vulkan REQUIRED)
+    find_program(Vulkan_GLSLC_EXECUTABLE glslc)
+    if (NOT Vulkan_GLSLC_EXECUTABLE)
+        message(FATAL_ERROR "LLAMA_TEST_MOE_VULKAN requires glslc")
+    endif()
+    include(${PROJECT_SOURCE_DIR}/src/llama-moe-portable/vulkan/portable-vulkan.cmake)
+    target_moe_vulkan(test-moe-portable)
+    target_link_libraries(test-moe-portable PRIVATE ggml-cpu)
+endif()
+llama_test(test-moe-portable)
+set_tests_properties(test-moe-portable PROPERTIES TIMEOUT 30)
+
 # `LLAMA_MOE_LIVE_UNION` 的准入决策（纯函数）：不需要模型、后端或线程。
 add_executable(test-moe-live-union test-moe-live-union.cpp)
 target_include_directories(test-moe-live-union PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -773,6 +794,14 @@ target_link_libraries(test-moe-dsp-slot-fastpath PRIVATE ggml Threads::Threads)
 llama_test(test-moe-dsp-slot-fastpath)
 set_tests_properties(test-moe-dsp-slot-fastpath PROPERTIES TIMEOUT 30)
 
+if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+    add_executable(test-ggml-moe-provider test-ggml-moe-provider.cpp)
+    target_link_libraries(test-ggml-moe-provider PRIVATE ggml-cpu ggml-base Threads::Threads)
+    target_compile_features(test-ggml-moe-provider PRIVATE cxx_std_17)
+    llama_test(test-ggml-moe-provider)
+    set_tests_properties(test-ggml-moe-provider PROPERTIES TIMEOUT 30)
+endif()
+
 add_executable(test-moe-adaptive-prefetch test-moe-adaptive-prefetch.cpp)
 target_include_directories(test-moe-adaptive-prefetch PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(test-moe-adaptive-prefetch PRIVATE Threads::Threads)
@@ -909,6 +938,19 @@ if (Python3_Interpreter_FOUND)
     set_property(TEST test-moe-profile-generator APPEND PROPERTY
         ENVIRONMENT "LLAMA_TEST_MOE_PROFILE_PLAN_BIN=$<TARGET_FILE:test-moe-profile-plan>")
 endif()
+
+# The Android memory planner is header-only and needs no JNI or platform SDK.
+add_executable(test-jni-moe-plan
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-moe-plan.cpp)
+target_compile_features(test-jni-moe-plan PRIVATE cxx_std_17)
+llama_test(test-jni-moe-plan)
+set_tests_properties(test-jni-moe-plan PROPERTIES TIMEOUT 10)
+
+add_executable(test-jni-qwen-text
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-qwen-text.cpp)
+target_link_libraries(test-jni-qwen-text PRIVATE llama-common)
+target_compile_features(test-jni-qwen-text PRIVATE cxx_std_17)
+llama_test(test-jni-qwen-text WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
 if (UNIX)
     add_executable(test-android-env-guard test-android-env-guard.cpp)
@@ -1141,6 +1183,17 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     target_link_libraries(test-server-omni-safety PRIVATE omni llama-common cpp-httplib Threads::Threads)
     llama_test(test-server-omni-safety)
     set_tests_properties(test-server-omni-safety PROPERTIES TIMEOUT 60)
+
+    add_executable(test-omni-jni-safety test-omni-jni-safety.cpp)
+    target_compile_features(test-omni-jni-safety PRIVATE cxx_std_17)
+    target_include_directories(test-omni-jni-safety PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni/voxcpm2)
+    target_link_libraries(test-omni-jni-safety PRIVATE voxcpm2_runtime ggml llama-common Threads::Threads)
+    llama_test(test-omni-jni-safety)
+    set_tests_properties(test-omni-jni-safety PROPERTIES TIMEOUT 60)
 
     add_executable(test-moe-kvsnap-progressive-boot
         test-moe-kvsnap-progressive-boot.cpp
@@ -1376,6 +1429,7 @@ set(MOBI_L0_CTESTS
     test-dspine-multiseq
     test-gdn-deferred-commit
     test-gdn-ring-fp16snap
+    test-ggml-moe-provider
     test-grammar-lazy-guard
     test-hexagon-config
     test-hexagon-cpy-q8
@@ -1390,6 +1444,8 @@ set(MOBI_L0_CTESTS
     test-htp-repack-partial
     test-htp-slab-table
     test-jni-c-abi-guard
+    test-jni-moe-plan
+    test-jni-qwen-text
     test-jni-utf8
     test-kv-block-index
     test-kv-cells
@@ -1427,6 +1483,7 @@ set(MOBI_L0_CTESTS
     test-moe-model-spec
     test-moe-pool-ledger
     test-moe-pool-plan
+    test-moe-portable
     test-moe-prefetch-merge
     test-moe-prefetch-merge-fuzz
     test-moe-prefetch-rank-order
@@ -1488,6 +1545,7 @@ set(MOBI_L0_CTESTS
     test-server-moe-prefill-error
     test-server-mtmd-safety
     test-server-omni-safety
+    test-omni-jni-safety
     test-server-paged-kv
     test-server-runtime-config
     test-server-thermal-guard

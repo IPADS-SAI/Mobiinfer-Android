@@ -91,6 +91,7 @@ struct vision_context_params {
     bool allow_htp_shared = false;            // opt-in shared HTP* backend when serialized via compute_mtx
     std::mutex * compute_mtx = nullptr;       // shared mutex serializing HTP* compute against LLM
     ggml_backend_dev_t init_device = nullptr; // pinned accelerator for parallel Omni init
+    std::mutex * vulkan_mtx = nullptr;        // shared mutex serializing Vulkan* init/compute against APM & Token2Wav
 };
 
 

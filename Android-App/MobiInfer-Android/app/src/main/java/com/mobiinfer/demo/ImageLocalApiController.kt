@@ -556,6 +556,86 @@ object ImageLocalApiController {
         }
     }
 
+    internal fun resolveColdCapabilityHttpError(
+        decision: EngineCapabilityArbitrator.ArbitrationDecision,
+        unavailableMessage: String,
+    ): ImageLocalApiServer.HttpError? {
+        if (decision.isPermitted) return null
+        val reasons = decision.reasons
+        return when {
+            decision.status == EngineCapabilityArbitrator.DecisionStatus.PENDING ||
+                EngineCapabilityArbitrator.ArbitrationReason.PROBE_PENDING in reasons ->
+                ImageLocalApiServer.HttpError(
+                    statusCode = 503,
+                    errorType = "server_error",
+                    errorCode = "capability_probe_pending",
+                    message = "Device capability probing is still completing. Please retry shortly.",
+                    retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
+                )
+            EngineCapabilityArbitrator.ArbitrationReason.BACKEND_QUARANTINED in reasons ->
+                ImageLocalApiServer.HttpError(
+                    statusCode = 503,
+                    errorType = "server_error",
+                    errorCode = "image_backend_quarantined",
+                    message = unavailableMessage,
+                    retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
+                )
+            EngineCapabilityArbitrator.ArbitrationReason.PEER_LLM_BUSY in reasons ->
+                ImageLocalApiServer.HttpError(
+                    statusCode = 503,
+                    errorType = "server_error",
+                    errorCode = "llm_busy",
+                    message = "Chat model is actively generating. Please retry shortly.",
+                    retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
+                )
+            EngineCapabilityArbitrator.ArbitrationReason.PEER_TTS_BUSY in reasons ->
+                ImageLocalApiServer.HttpError(
+                    statusCode = 503,
+                    errorType = "server_error",
+                    errorCode = "tts_busy",
+                    message = "TTS model is actively generating. Please retry shortly.",
+                    retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
+                )
+            EngineCapabilityArbitrator.ArbitrationReason.OS_LOW_MEMORY in reasons ||
+                EngineCapabilityArbitrator.ArbitrationReason.AVAILABLE_RAM_BELOW_WINDOW in reasons ->
+                ImageLocalApiServer.HttpError(
+                    statusCode = 503,
+                    errorType = "server_error",
+                    errorCode = "image_memory_constrained",
+                    message = "Available memory is below the safe image generation window. Please retry shortly.",
+                    retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
+                )
+            else ->
+                ImageLocalApiServer.HttpError(
+                    statusCode = 503,
+                    errorType = "server_error",
+                    errorCode = "image_backend_unavailable",
+                    message = unavailableMessage,
+                )
+        }
+    }
+
+    internal fun resolveCoexistenceAction(
+        runtime: RuntimeCapabilities?,
+        memory: EngineCapabilityArbitrator.LiveMemorySignal,
+        llamaLoaded: Boolean,
+        llamaBusy: Boolean,
+        llamaIsMoe: Boolean,
+        llmExternalApiExposed: Boolean,
+        requiredBytes: Long,
+        quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
+    ): DualStackArbitrator.ImageAdmissionAction =
+        EngineCapabilityArbitrator.evaluateImageCoexistenceWithLlm(
+            runtime = runtime,
+            memory = memory,
+            llamaLoaded = llamaLoaded,
+            llamaBusy = llamaBusy,
+            llamaIsMoe = llamaIsMoe,
+            llmExternalApiExposed = llmExternalApiExposed,
+            requiredBytes = requiredBytes,
+            quarantine = quarantine,
+        )
+
     private fun readMemAvailableBytes(context: Context): Long {
         val fromProc = runCatching {
             val file = File("/proc/meminfo")
@@ -651,15 +731,67 @@ object ImageLocalApiController {
                 )
             }
 
-            if (RuntimeCapabilities.awaitImagePolicy(appContext) == null ||
-                model.currentCompatibility().selectedBackend == null
-            ) {
+            val (probed, runtime) = EngineCapabilityArbitrator.awaitRuntimeCapabilities(appContext)
+            val initialMemSignal = EngineCapabilityArbitrator.LiveMemorySignal(
+                availableRamBytes = readMemAvailableBytes(appContext),
+                lowMemory = RuntimeCapabilities.lowMemory(appContext),
+            )
+            val existingEngine = ImageEngine.getInstanceOrNull()
+            val imageAlreadyWarm = existingEngine?.canReuse(session) == true
+            val requiredBytes = if (imageAlreadyWarm) {
+                MemoryBudget.requiredBytesForWarmImageDraw(request.width, request.height)
+            } else {
+                MemoryBudget.requiredBytesForImage(imageStackBytes(model), request.width, request.height)
+            }
+            val unavailableMessage = appContext.getString(R.string.imagegen_backend_unavailable)
+            var arbDecision = EngineCapabilityArbitrator.evaluateImageGen(
+                runtime = runtime,
+                probed = probed,
+                memory = initialMemSignal,
+                stacks = EngineCapabilityArbitrator.snapshotActiveStacks(),
+                imageAlreadyWarm = imageAlreadyWarm,
+                requiredBytes = requiredBytes,
+            )
+            resolveColdCapabilityHttpError(arbDecision, unavailableMessage)?.let { err ->
+                RuntimeLogBuffer.log("image-api", "Cold request rejected: ${arbDecision.formatDiagnosticSummary()}")
+                throw err
+            }
+            if (EngineCapabilityArbitrator.PeerStack.TTS in arbDecision.evictTargets) {
+                if (!TtsEngine.releaseIdleIfUnowned()) {
+                    throw ImageLocalApiServer.HttpError(
+                        statusCode = 503,
+                        errorType = "server_error",
+                        errorCode = "tts_busy",
+                        message = "TTS model is actively generating. Please retry shortly.",
+                        retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
+                    )
+                }
+                arbDecision = EngineCapabilityArbitrator.evaluateImageGen(
+                    runtime = runtime,
+                    probed = probed,
+                    memory = EngineCapabilityArbitrator.LiveMemorySignal(
+                        availableRamBytes = readMemAvailableBytes(appContext),
+                        lowMemory = RuntimeCapabilities.lowMemory(appContext),
+                    ),
+                    stacks = EngineCapabilityArbitrator.snapshotActiveStacks(),
+                    imageAlreadyWarm = imageAlreadyWarm,
+                    requiredBytes = requiredBytes,
+                )
+                resolveColdCapabilityHttpError(arbDecision, unavailableMessage)?.let { err ->
+                    RuntimeLogBuffer.log("image-api", "Post-TTS eviction rejected: ${arbDecision.formatDiagnosticSummary()}")
+                    throw err
+                }
+            }
+            if (model.currentCompatibility().selectedBackend == null) {
                 throw ImageLocalApiServer.HttpError(
                     statusCode = 503,
                     errorType = "server_error",
                     errorCode = "image_backend_unavailable",
-                    message = appContext.getString(R.string.imagegen_backend_unavailable),
+                    message = unavailableMessage,
                 )
+            }
+            if (arbDecision.status == EngineCapabilityArbitrator.DecisionStatus.ADMIT_DEGRADED) {
+                RuntimeLogBuffer.log("image-api", "Admitted with constrained window: ${arbDecision.formatDiagnosticSummary()}")
             }
             val engine = ImageEngine.getInstance(appContext)
             // Reject an unavailable build before memory arbitration can evict chat.
@@ -735,6 +867,26 @@ object ImageLocalApiController {
                 },
             ) {
                 ImageIdleReleaseController.onDrawStarted()
+                // Re-verify live memory & quarantine after any LLM unload inside the lease
+                // so a still-OOM or newly quarantined device fails cleanly before native load.
+                val postLeaseDecision = EngineCapabilityArbitrator.evaluateImageGen(
+                    runtime = LlamaEngine.runtimeCapabilities,
+                    probed = LlamaEngine.isBackendProbed(),
+                    memory = EngineCapabilityArbitrator.LiveMemorySignal(
+                        availableRamBytes = readMemAvailableBytes(appContext),
+                        lowMemory = RuntimeCapabilities.lowMemory(appContext),
+                    ),
+                    stacks = EngineCapabilityArbitrator.ActiveStacksSnapshot(
+                        ttsLoaded = TtsEngine.isLoadedProcessWide(),
+                        ttsBusy = TtsEngine.isBusyProcessWide(),
+                    ),
+                    imageAlreadyWarm = engine.canReuse(session),
+                    requiredBytes = requiredBytes,
+                )
+                resolveColdCapabilityHttpError(postLeaseDecision, unavailableMessage)?.let { err ->
+                    RuntimeLogBuffer.log("image-api", "Post-lease gate rejected: ${postLeaseDecision.formatDiagnosticSummary()}")
+                    throw err
+                }
                 var loadMs = 0L
                 if (!engine.canReuse(session)) {
                     if (engine.isLoaded) {
@@ -896,6 +1048,8 @@ object ImageLocalApiController {
             val llamaIsMoe = llama.isLoadedModelHexagonMoe
             val llmApiExposed = llama.isLocalApiUserExposed
             val memAvailBytes = readMemAvailableBytes(appContext)
+            val lowMemory = RuntimeCapabilities.lowMemory(appContext)
+            val runtime = LlamaEngine.runtimeCapabilities
             val memAvailMb = memAvailBytes / (1024L * 1024L)
             val requiredBytes = if (imageAlreadyWarm) {
                 MemoryBudget.requiredBytesForWarmImageDraw(width, height)
@@ -904,8 +1058,12 @@ object ImageLocalApiController {
             }
             val requiredMb = maxOf(ImageApiMemoryGuard.MIN_MEM_AVAILABLE_WITH_LLM_BYTES, requiredBytes) / (1024L * 1024L)
             return when (
-                ImageApiMemoryGuard.decide(
-                    memAvailableBytes = memAvailBytes,
+                resolveCoexistenceAction(
+                    runtime = runtime,
+                    memory = EngineCapabilityArbitrator.LiveMemorySignal(
+                        availableRamBytes = memAvailBytes,
+                        lowMemory = lowMemory,
+                    ),
                     llamaLoaded = llamaLoaded,
                     llamaBusy = llamaBusy,
                     llamaIsMoe = llamaIsMoe,
@@ -913,25 +1071,25 @@ object ImageLocalApiController {
                     requiredBytes = requiredBytes,
                 )
             ) {
-                ImageApiMemoryGuard.Action.PROCEED -> {
+                DualStackArbitrator.ImageAdmissionAction.PROCEED -> {
                     CriticalLog.log(
                         "image-api",
-                        "MemAvailable=${memAvailMb} MB >= ${requiredMb} MB (warm=$imageAlreadyWarm, moe=$llamaIsMoe); keeping dense chat LLM loaded",
+                        "MemAvailable=${memAvailMb} MB >= ${requiredMb} MB (warm=$imageAlreadyWarm, moe=$llamaIsMoe, hyperos=${runtime?.hyperOsDmaBufCapped == true}); keeping dense chat LLM loaded",
                     )
                     DualStackArbitrator.ImageAdmissionAction.PROCEED
                 }
-                ImageApiMemoryGuard.Action.REJECT_LLM_BUSY -> {
+                DualStackArbitrator.ImageAdmissionAction.REJECT_LLM_BUSY -> {
                     CriticalLog.log(
                         "image-api",
                         "Rejecting image request (503): chat LLM busy (MemAvailable=${memAvailMb} MB, moe=$llamaIsMoe)",
                     )
                     DualStackArbitrator.ImageAdmissionAction.REJECT_LLM_BUSY
                 }
-                ImageApiMemoryGuard.Action.UNLOAD_LLM_FIRST -> {
+                DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST -> {
                     CriticalLog.log(
                         "image-api",
                         "Requiring idle chat LLM unload before image execution " +
-                            "(MemAvailable=${memAvailMb} MB, need=${requiredMb} MB, warm=$imageAlreadyWarm, moe=$llamaIsMoe, llmApi=$llmApiExposed)",
+                            "(MemAvailable=${memAvailMb} MB, need=${requiredMb} MB, warm=$imageAlreadyWarm, moe=$llamaIsMoe, llmApi=$llmApiExposed, hyperos=${runtime?.hyperOsDmaBufCapped == true}, lowMem=$lowMemory)",
                     )
                     DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST
                 }

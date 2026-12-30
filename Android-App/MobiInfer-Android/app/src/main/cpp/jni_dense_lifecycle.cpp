@@ -2,7 +2,9 @@
 
 #include "android_env_guard.h"
 #include "android_prop_bridge.h"
+#include "llama-moe-portable/placement.hpp"
 #include "logging.h"
+#include "local_api_telemetry.h"
 #include "moe_memory.h"
 #include "moe_pressure_bridge.h"
 #include "moe_probe.h"
@@ -79,7 +81,31 @@ void DenseSession::configure_cpu_params(llama_model_params & p, bool pure_mmap) 
     }
 }
 
+// Only direct, oversized standard GGUFs reach this probe. HTP bundles and
+// server_context retain their own weight layout, budget and execution policy.
+static StandardMoePlan inspect_standard_moe(const std::string & path, uint64_t ram,
+                                             size_t vk_free, int context) {
+    try {
+        constexpr size_t mib = 1024 * 1024;
+        portable_moe::ExpertIndex index(path.c_str());
+        const int64_t available = read_proc_mem_available_mb();
+        auto result = plan_standard_moe(ram / mib, available, vk_free / mib,
+                                        index.resident_bytes, context, index.max_experts,
+                                        index.max_expert_bytes, portable_moe::ProviderOptions{}.prefetch_limit);
+        LOGi("Standard MoE: layers=%zu resident=%zuMiB available=%lldMiB vk_free=%zuMiB "
+             "context=%d cache=%zuMiB plan=%s",
+             index.layers.size(), index.resident_bytes / mib, (long long) available, vk_free / mib,
+             context, result.cache_mib, result.vulkan ? "vulkan+cpu" : result.cache_mib ? "cpu" : "mmap");
+        return result;
+    } catch (const std::exception & e) {
+        LOGi("Standard MoE cache unavailable, keeping mmap: %s", e.what());
+        return {};
+    }
+}
+
 int DenseSession::build_backend_load_plan(
+        const std::string & model_path,
+        bool direct_load,
         int64_t file_size,
         bool is_moe,
         RuntimeBackend active_backend,
@@ -128,11 +154,25 @@ int DenseSession::build_backend_load_plan(
         const bool exceeds_gpu_budget = effective_budget > 0 && file_size > 0 &&
             static_cast<uint64_t>(file_size) >= (effective_budget * 50ULL) / 100ULL;
 
-        if (!vk0 || exceeds_gpu_budget) {
-            // On mobile unified-memory GPUs, large 12-23 GiB MoE models cannot
-            // safely pin Vulkan device buffers alongside mmap'd experts (causes
-            // KGSL DMA-BUF exhaustion and per-layer GPU<->CPU sync overhead).
-            // Run directly on CPU with pure zero-copy file-backed mmap instead.
+        if (direct_load && exceeds_gpu_budget) {
+            plan.standard_moe = inspect_standard_moe(model_path, phys_ram, free_mem, requested_context_size_);
+            // Keep the original mmap decision for non-MoE models.
+            if (plan.standard_moe.cache_mib) plan.large_file_mmap = true;
+        }
+        if (vk0 && plan.standard_moe.vulkan) {
+            // Keep expert matrices and large token-indexed tables file-backed.
+            // The ordinary graph still owns routing, activation and reduction.
+            configure_cpu_params(plan.model_params, true);
+            plan.host_weights[0] = {portable_moe::expert_pattern, ggml_backend_cpu_buffer_type()};
+            plan.host_weights[1] = {portable_moe::ple_pattern, ggml_backend_cpu_buffer_type()};
+            plan.devices[0] = vk0;
+            plan.model_params.devices = plan.devices;
+            plan.model_params.n_gpu_layers = 999;
+            plan.model_params.tensor_buft_overrides = plan.host_weights;
+            callbacks_.set_active_backend(RuntimeBackend::GPU_VULKAN,
+                std::string("Vulkan GPU (") + ggml_backend_dev_name(vk0) + ") + MoE cache");
+        } else if (!vk0 || exceeds_gpu_budget) {
+            // Oversized, unrecognized or memory-constrained models stay on mmap.
             configure_cpu_params(plan.model_params, plan.large_file_mmap || exceeds_gpu_budget);
             callbacks_.set_active_backend(
                 RuntimeBackend::CPU,
@@ -162,6 +202,9 @@ int DenseSession::build_backend_load_plan(
         // Pass an explicit empty device list so llama.cpp excludes registered
         // HTP/Vulkan accelerators rather than auto-initializing them.
         configure_cpu_params(plan.model_params, plan.large_file_mmap);
+        if (direct_load && plan.large_file_mmap) {
+            plan.standard_moe = inspect_standard_moe(model_path, phys_ram, 0, requested_context_size_);
+        }
         LOGi("CPU fallback load: n_gpu_layers=0 use_mmap=1 pure_mmap=%d devices=CPU_ONLY",
              plan.large_file_mmap ? 1 : 0);
     }
@@ -177,6 +220,8 @@ int DenseSession::load_direct_model(const std::string & model_path, BackendLoadP
         configure_cpu_params(cpu_params, plan.large_file_mmap);
         model = llama_model_load_from_file(model_path.c_str(), cpu_params);
         if (model) {
+            plan.active_backend = RuntimeBackend::CPU;
+            plan.standard_moe.vulkan = false;
             callbacks_.set_active_backend(
                 RuntimeBackend::CPU,
                 plan.large_file_mmap ? "CPU (ARM KleidiAI, mmap)" : "CPU (ARM KleidiAI)");
@@ -188,6 +233,35 @@ int DenseSession::load_direct_model(const std::string & model_path, BackendLoadP
         return 2;
     }
     model_ = model;
+    hybrid_moe_ = plan.standard_moe.vulkan && callbacks_.get_active_backend() == RuntimeBackend::GPU_VULKAN;
+    if (plan.standard_moe.cache_mib) {
+        try {
+            portable_moe::ProviderOptions options;
+            options.cache_mib = plan.standard_moe.cache_mib;
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+            if (hybrid_moe_) {
+                // Split execution is opt-in until there is cross-device latency data.
+                const auto policy = read_android_moe_vulkan_experts_prop();
+                if (policy.empty() || policy == "fused") options.vulkan = portable_moe::VulkanMode::fused;
+                if (policy == "overlap") options.vulkan = portable_moe::VulkanMode::overlap;
+            }
+#endif
+            auto provider = std::make_unique<portable_moe::Provider>(model_path.c_str(), options);
+            const size_t projections = provider->bind(model_);
+            if (projections) {
+                experts_ = std::move(provider);
+                batch_size_ = std::min(batch_size_, 32);
+                LOGi("Standard MoE: bound=%zu budget=%zuMiB readers=%zu prefetch=%zu vulkan_experts=%s",
+                     projections, options.cache_mib, options.readers, options.prefetch_limit,
+                     options.vulkan == portable_moe::VulkanMode::overlap ? "overlap" :
+                     options.vulkan == portable_moe::VulkanMode::fused ? "fused" : "off");
+            } else {
+                LOGw("Standard MoE CPU: incompatible projections, using original mmap weights");
+            }
+        } catch (const std::exception & e) {
+            LOGw("Standard MoE CPU: using original mmap weights: %s", e.what());
+        }
+    }
     loaded_model_path_ = model_path;
     loaded_mmproj_path_.clear();
     LOGi("%s: Model loaded successfully on %s!", __func__,
@@ -339,6 +413,12 @@ llama_context * DenseSession::init_context(llama_model * model, int n_ctx) {
         ctx_params.type_v = resolved_kv;
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
+    if (hybrid_moe_) {
+        // Prevent MUL_MAT_ID from migrating the mapped expert tensors to Vulkan.
+        ctx_params.op_offload = false;
+        // Quantized V still requires flash attention after KV preference resolution.
+        if (resolved_kv == GGML_TYPE_F16) ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    }
     RuntimeKvPagedConfig kv_paged_cfg{};
     dense_sampling_override_ = {};
     if (!loaded_model_path_.empty()) {
@@ -444,14 +524,14 @@ int DenseSession::prepare() {
             ctx_vision_ = nullptr;
         }
         if (model_) {
+            experts_.reset();
             llama_model_free(model_);
             model_ = nullptr;
         }
         callbacks_.set_active_backend(RuntimeBackend::CPU, "CPU (ARM KleidiAI)");
         llama_model_params cpu_params = llama_model_default_params();
-        cpu_params.n_gpu_layers = 0;
-        cpu_params.devices = cpu_only_devices_;
-        cpu_params.use_mmap = true;
+        configure_cpu_params(cpu_params, hybrid_moe_);
+        hybrid_moe_ = false;
         model_ = llama_model_load_from_file(loaded_model_path_.c_str(), cpu_params);
         if (model_) {
             if (!loaded_mmproj_path_.empty()) {
@@ -569,6 +649,24 @@ void DenseSession::unload() {
     llama_batch_free(batch_);
     batch_ = {};
     llama_free(context_);
+    if (experts_) {
+        const auto c = experts_->counters();
+        LOGi("Standard MoE stats: groups=%llu selected=%llu hits=%llu demand=%llu predicted=%llu "
+             "useful=%llu reads=%llu errors=%llu fallbacks=%llu wait_ms=%.2f",
+             (unsigned long long) c.groups, (unsigned long long) c.selected, (unsigned long long) c.hits,
+             (unsigned long long) c.demand, (unsigned long long) c.predictions, (unsigned long long) c.useful,
+             (unsigned long long) c.reads, (unsigned long long) c.errors, (unsigned long long) c.fallbacks,
+             c.wait_us / 1000);
+        const auto & gpu = c.gpu;
+        LOGi("Vulkan MoE stats: fused=%llu split=%llu early=%llu checks=%llu max_relative_l2=%.7g "
+             "declined=%llu errors=%llu submissions=%llu waits=%llu uploaded_bytes=%llu",
+             (unsigned long long) gpu.fused, (unsigned long long) gpu.split,
+             (unsigned long long) gpu.early_experts, (unsigned long long) gpu.checks, gpu.max_relative_l2,
+             (unsigned long long) gpu.declined, (unsigned long long) gpu.errors,
+             (unsigned long long) gpu.submissions, (unsigned long long) gpu.waits, (unsigned long long) gpu.bytes);
+        experts_.reset();
+    }
+    hybrid_moe_ = false;
     llama_model_free(model_);
     context_ = nullptr;
     model_ = nullptr;

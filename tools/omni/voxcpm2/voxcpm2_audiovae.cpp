@@ -150,6 +150,69 @@ static bool any_sr_conditioning(const std::vector<VoxCPM2AudioVAEDecoderBlockWei
                        [](const VoxCPM2AudioVAEDecoderBlockWeights & block) { return block.sr_cond.active(); });
 }
 
+static bool is_supported_sr_cond_type(const std::string & cond_type) {
+    return cond_type == "scale_bias" || cond_type == "scale_bias_init" || cond_type == "add";
+}
+
+static bool residual_unit_weights_present(const VoxCPM2AudioVAEResidualUnitWeights & w) {
+    return all_present({ w.snake1_alpha, w.conv1_weight, w.snake2_alpha, w.conv2_weight });
+}
+
+static bool validate_encoder_weights_ready(const VoxCPM2AudioVAEConfig & cfg,
+                                           const VoxCPM2AudioVAEWeights & w) {
+    if (cfg.encoder_rates.empty() || !w.encoder_block_0_weight || !w.encoder_fc_mu_weight) {
+        LOG_ERR("AudioVAEModel: encoder weights are not initialized\n");
+        return false;
+    }
+    if (static_cast<int>(w.encoder_blocks.size()) != cfg.num_encoder_blocks()) {
+        LOG_ERR("AudioVAEModel: encoder block count mismatch\n");
+        return false;
+    }
+    for (size_t i = 0; i < w.encoder_blocks.size(); ++i) {
+        if (cfg.encoder_rates[i] <= 0) {
+            LOG_ERR("AudioVAEModel: encoder block %zu has non-positive stride %d\n", i, cfg.encoder_rates[i]);
+            return false;
+        }
+        const auto & blk = w.encoder_blocks[i];
+        if (!blk.snake_alpha || !blk.conv_weight ||
+            !residual_unit_weights_present(blk.res0) ||
+            !residual_unit_weights_present(blk.res1) ||
+            !residual_unit_weights_present(blk.res2)) {
+            LOG_ERR("AudioVAEModel: encoder block %zu has missing required weights\n", i);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool validate_decoder_weights_ready(const VoxCPM2AudioVAEConfig & cfg,
+                                           const VoxCPM2AudioVAEWeights & w) {
+    if (cfg.decoder_rates.empty() || !w.decoder_model_0_weight || !w.decoder_model_1_weight ||
+        !w.decoder_final_snake_alpha || !w.decoder_final_conv_weight) {
+        LOG_ERR("AudioVAEModel: decoder weights are not initialized\n");
+        return false;
+    }
+    if (static_cast<int>(w.decoder_blocks.size()) != cfg.num_decoder_blocks()) {
+        LOG_ERR("AudioVAEModel: decoder block count mismatch\n");
+        return false;
+    }
+    for (size_t i = 0; i < w.decoder_blocks.size(); ++i) {
+        if (cfg.decoder_rates[i] <= 0) {
+            LOG_ERR("AudioVAEModel: decoder block %zu has non-positive stride %d\n", i, cfg.decoder_rates[i]);
+            return false;
+        }
+        const auto & blk = w.decoder_blocks[i];
+        if (!blk.snake_alpha || !blk.conv_weight ||
+            !residual_unit_weights_present(blk.res0) ||
+            !residual_unit_weights_present(blk.res1) ||
+            !residual_unit_weights_present(blk.res2)) {
+            LOG_ERR("AudioVAEModel: decoder block %zu has missing required weights\n", i);
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int VoxCPM2AudioVAEConfig::hop_length() const {
@@ -332,6 +395,35 @@ bool AudioVAEModel::validate_weights() const {
         LOG_ERR("AudioVAEModel: block count mismatch\n");
         return false;
     }
+    if (any_sr_conditioning(weights.decoder_blocks)) {
+        if (!is_supported_sr_cond_type(config.cond_type)) {
+            LOG_ERR("AudioVAEModel: unsupported sample-rate conditioning type '%s'\n",
+                    config.cond_type.c_str());
+            return false;
+        }
+        for (size_t i = 0; i < weights.decoder_blocks.size(); ++i) {
+            const auto & sr_cond = weights.decoder_blocks[i].sr_cond;
+            if (!sr_cond.active()) {
+                continue;
+            }
+            if (config.cond_type == "scale_bias" || config.cond_type == "scale_bias_init") {
+                if (!sr_cond.scale_embed || !sr_cond.bias_embed) {
+                    LOG_ERR("AudioVAEModel: decoder block %zu missing scale_embed/bias_embed for cond_type '%s'\n",
+                            i, config.cond_type.c_str());
+                    return false;
+                }
+            } else if (config.cond_type == "add") {
+                if (!sr_cond.cond_embed) {
+                    LOG_ERR("AudioVAEModel: decoder block %zu missing cond_embed for cond_type 'add'\n", i);
+                    return false;
+                }
+            }
+            if (sr_cond.out_weight && !sr_cond.out_snake_alpha) {
+                LOG_ERR("AudioVAEModel: decoder block %zu missing out_snake_alpha for sr_cond output layer\n", i);
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -386,7 +478,7 @@ bool AudioVAEModel::init_manual(const VoxCPM2AudioVAEConfig & cfg, const VoxCPM2
     config  = cfg;
     weights = manual_weights;
     if (!validate_weights()) {
-        weights = {};
+        free();
         return false;
     }
     return true;
@@ -532,14 +624,22 @@ ggml_tensor * AudioVAEModel::sample_rate_condition_forward(ggml_context *       
     if (!w.active()) {
         return x;
     }
-
-    GGML_ASSERT(sr_bucket != nullptr);
-    GGML_ASSERT(sr_bucket->type == GGML_TYPE_I32);
+    if (!ctx || !x) {
+        LOG_ERR("AudioVAEModel: sample_rate_condition_forward received null context or input tensor\n");
+        return nullptr;
+    }
+    if (!sr_bucket || sr_bucket->type != GGML_TYPE_I32) {
+        LOG_ERR("AudioVAEModel: sample-rate conditioning requires an I32 bucket tensor\n");
+        return nullptr;
+    }
 
     ggml_tensor * conditioned = x;
     if (config.cond_type == "scale_bias" || config.cond_type == "scale_bias_init") {
-        GGML_ASSERT(w.scale_embed != nullptr);
-        GGML_ASSERT(w.bias_embed != nullptr);
+        if (!w.scale_embed || !w.bias_embed) {
+            LOG_ERR("AudioVAEModel: missing scale_embed/bias_embed for cond_type '%s'\n",
+                    config.cond_type.c_str());
+            return nullptr;
+        }
         ggml_tensor * scale    = ggml_get_rows(ctx, w.scale_embed, sr_bucket);
         ggml_tensor * bias     = ggml_get_rows(ctx, w.bias_embed, sr_bucket);
         scale                  = cast_like(ctx, scale, conditioned);
@@ -549,17 +649,25 @@ ggml_tensor * AudioVAEModel::sample_rate_condition_forward(ggml_context *       
         conditioned            = ggml_add(ctx, ggml_mul(ctx, conditioned, ggml_repeat(ctx, scale_3d, conditioned)),
                                           ggml_repeat(ctx, bias_3d, conditioned));
     } else if (config.cond_type == "add") {
-        GGML_ASSERT(w.cond_embed != nullptr);
+        if (!w.cond_embed) {
+            LOG_ERR("AudioVAEModel: missing cond_embed for cond_type 'add'\n");
+            return nullptr;
+        }
         ggml_tensor * cond    = ggml_get_rows(ctx, w.cond_embed, sr_bucket);
         cond                  = cast_like(ctx, cond, conditioned);
         ggml_tensor * cond_3d = ggml_reshape_3d(ctx, cond, 1, cond->ne[0], 1);
         conditioned           = ggml_add(ctx, conditioned, ggml_repeat(ctx, cond_3d, conditioned));
     } else {
-        GGML_ABORT("unsupported VoxCPM2 AudioVAE sample-rate conditioning type");
+        LOG_ERR("AudioVAEModel: unsupported sample-rate conditioning type '%s'\n",
+                config.cond_type.c_str());
+        return nullptr;
     }
 
     if (w.out_weight) {
-        GGML_ASSERT(w.out_snake_alpha != nullptr);
+        if (!w.out_snake_alpha) {
+            LOG_ERR("AudioVAEModel: missing out_snake_alpha for sr_cond output layer\n");
+            return nullptr;
+        }
         conditioned = voxcpm2_snake(ctx, conditioned, w.out_snake_alpha);
         conditioned = causal_conv1d(ctx, conditioned, w.out_weight, w.out_bias, 1, 1, 1, 0);
     }
@@ -572,6 +680,9 @@ ggml_tensor * AudioVAEModel::decoder_block_forward(ggml_context *               
                                                    ggml_tensor *                              sr_bucket,
                                                    int                                        stride) const {
     x = sample_rate_condition_forward(ctx, x, w.sr_cond, sr_bucket);
+    if (!x) {
+        return nullptr;
+    }
     x = voxcpm2_snake(ctx, x, w.snake_alpha);
     x = causal_transpose_conv1d(ctx, x, w.conv_weight, w.conv_bias, stride, static_cast<int>(std::ceil(stride / 2.0f)),
                                 stride % 2);
@@ -582,8 +693,13 @@ ggml_tensor * AudioVAEModel::decoder_block_forward(ggml_context *               
 }
 
 ggml_tensor * AudioVAEModel::encode(ggml_context * ctx, ggml_tensor * waveform) const {
-    GGML_ASSERT(ctx != nullptr);
-    GGML_ASSERT(waveform != nullptr);
+    if (!ctx || !waveform) {
+        LOG_ERR("AudioVAEModel: encode received null context or waveform tensor\n");
+        return nullptr;
+    }
+    if (!validate_encoder_weights_ready(config, weights)) {
+        return nullptr;
+    }
 
     ggml_tensor * x = waveform;
     if (ggml_n_dims(x) == 1) {
@@ -591,7 +707,10 @@ ggml_tensor * AudioVAEModel::encode(ggml_context * ctx, ggml_tensor * waveform) 
     } else if (ggml_n_dims(x) == 2) {
         x = ggml_reshape_3d(ctx, x, x->ne[0], x->ne[1], 1);
     }
-    GGML_ASSERT(x->ne[1] == 1);
+    if (x->ne[1] != 1) {
+        LOG_ERR("AudioVAEModel: encode expects mono waveform (got ne[1]=%" PRId64 ")\n", x->ne[1]);
+        return nullptr;
+    }
 
     x = causal_conv1d(ctx, x, weights.encoder_block_0_weight, weights.encoder_block_0_bias, 7, 1, 1, 3);
     for (int i = 0; i < config.num_encoder_blocks(); ++i) {
@@ -602,18 +721,26 @@ ggml_tensor * AudioVAEModel::encode(ggml_context * ctx, ggml_tensor * waveform) 
 }
 
 ggml_tensor * AudioVAEModel::decode(ggml_context * ctx, ggml_tensor * latents, int target_sr) {
-    GGML_ASSERT(ctx != nullptr);
-    GGML_ASSERT(latents != nullptr);
-
     last_decode_sr_cond_tensor = nullptr;
     last_decode_sr_bucket      = 0;
+
+    if (!ctx || !latents) {
+        LOG_ERR("AudioVAEModel: decode received null context or latents tensor\n");
+        return nullptr;
+    }
+    if (!validate_decoder_weights_ready(config, weights)) {
+        return nullptr;
+    }
 
     ggml_tensor * x = latents;
     if (ggml_n_dims(x) == 2) {
         x = ggml_reshape_3d(ctx, x, x->ne[0], x->ne[1], 1);
     }
-    GGML_ASSERT(x->ne[1] == config.latent_dim);
-    GGML_ASSERT(x->ne[2] == 1);
+    if (x->ne[1] != config.latent_dim || x->ne[2] != 1) {
+        LOG_ERR("AudioVAEModel: decode expects latents shape [T, %d, 1], got [%" PRId64 ", %" PRId64 ", %" PRId64 "]\n",
+                config.latent_dim, x->ne[0], x->ne[1], x->ne[2]);
+        return nullptr;
+    }
 
     x = causal_conv1d_dw(ctx, x, weights.decoder_model_0_weight, weights.decoder_model_0_bias, 1, 1, 3);
     x = causal_conv1d(ctx, x, weights.decoder_model_1_weight, weights.decoder_model_1_bias, 1, 1, 1, 0);
@@ -630,6 +757,11 @@ ggml_tensor * AudioVAEModel::decode(ggml_context * ctx, ggml_tensor * latents, i
     for (int i = 0; i < config.num_decoder_blocks(); ++i) {
         x = decoder_block_forward(ctx, x, weights.decoder_blocks[static_cast<size_t>(i)], sr_bucket,
                                   config.decoder_rates[static_cast<size_t>(i)]);
+        if (!x) {
+            last_decode_sr_cond_tensor = nullptr;
+            last_decode_sr_bucket      = 0;
+            return nullptr;
+        }
     }
 
     x = voxcpm2_snake(ctx, x, weights.decoder_final_snake_alpha);
@@ -668,12 +800,18 @@ bool AudioVAEModel::stream_begin() {
 }
 
 ggml_tensor * AudioVAEModel::decode_chunk(ggml_context * ctx, ggml_tensor * latents, int target_sr) {
-    GGML_ASSERT(stream.begun);
+    if (!stream.begun) {
+        LOG_ERR("AudioVAEModel: decode_chunk called before stream_begin\n");
+        return nullptr;
+    }
     stream.cursor = 0;
     stream.updates.clear();
     stream.active = true;
     ggml_tensor * out = decode(ctx, latents, target_sr);
     stream.active     = false;
+    if (!out) {
+        stream.updates.clear();
+    }
     return out;
 }
 
