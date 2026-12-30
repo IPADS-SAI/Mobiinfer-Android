@@ -11,15 +11,18 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
+import android.widget.Chronometer
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -72,11 +75,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnHoldToTalk: TextView
     private var duplexComposerModelId: String? = null
     private var useVoiceInput = false
+    private val voiceTranscriptions = VoiceTranscriptionQueue()
+    private val deliverVoiceTranscription = Runnable { deliverPendingVoiceTranscription() }
+    private val recordingHud by lazy { findViewById<View>(R.id.hold_to_talk_hud) }
+    private val recordingLevel by lazy { findViewById<HoldToTalkLevelView>(R.id.hold_to_talk_level) }
+    private val recordingTimer by lazy { findViewById<Chronometer>(R.id.hold_to_talk_timer) }
+    private val recordingHint by lazy { findViewById<TextView>(R.id.hold_to_talk_hint) }
     private var heldVoiceTurn: OmniVoiceSession.Turn? = null
     private var heldVoiceSession: OmniVoiceSession? = null
     private var heldVoiceJob: Job? = null
     private var holdStartY = 0f
     private var cancelHoldOnRelease = false
+    private var recordingCapped = false
     private var omniCallSheet: BottomSheetDialog? = null
     private lateinit var btnDocument: ImageButton
     private lateinit var btnThink: MaterialButton
@@ -184,7 +194,7 @@ class MainActivity : AppCompatActivity() {
     private val otaUpdateCoordinator: OtaUpdateCoordinator by lazy {
         OtaUpdateCoordinator(
             activity = this,
-            isBusy = ::isBusy,
+            isBusy = { isBusy() || isOmniPostCallFinishing() },
             launchInstallPermission = { intent -> installPermissionLauncher.launch(intent) },
         )
     }
@@ -493,9 +503,11 @@ class MainActivity : AppCompatActivity() {
     private val omniVoiceSheetDelegate = lazy {
         OmniVoiceSheetController(
             activity = this,
-            onTranscription = ::sendVoiceTranscription,
+            onTranscription = { text, model -> sendVoiceTranscription(text, omniConversationId, model) },
             onSpokenReply = ::appendCallTurn,
-            onToolActivity = ::appendCallTurn,
+            onUserTurnTranscribed = ::onCallUserTurnTranscribed,
+            onUserTurnBackfillFallback = ::onCallUserTurnBackfillFallback,
+            onToolActivity = { _, summary -> appendCallTurn("", summary) },
             onSessionStateChanged = ::refreshSendButtonState,
             onRecap = ::appendCallRecap,
         )
@@ -505,7 +517,9 @@ class MainActivity : AppCompatActivity() {
         OmniVideoCallController(
             activity = this,
             onSpokenReply = ::appendCallTurn,
-            onToolActivity = ::appendCallTurn,
+            onUserTurnTranscribed = ::onCallUserTurnTranscribed,
+            onUserTurnBackfillFallback = ::onCallUserTurnBackfillFallback,
+            onToolActivity = { _, summary -> appendCallTurn("", summary) },
             onRecap = ::appendCallRecap,
             onSessionStateChanged = ::refreshSendButtonState,
             onTranscriptFinished = ::scrollToBottom,
@@ -622,9 +636,11 @@ class MainActivity : AppCompatActivity() {
             onEnsureLiveEngineInstance = ::ensureLiveEngineInstance,
             onClearAttachedDocument = ::clearAttachedDocument,
             onCollapseAppBar = ::collapseAppBar,
+            onRestoreDraftText = ::restoreComposerDraft,
             onEnableInput = ::enableInput,
             onShowLoading = { show -> showLoading(show) },
             onToolbarModelSelected = {
+                cancelOmniBackfill()
                 syncSelectedModelUi()
                 if (inlineDownloadCoordinatorDelegate.isInitialized()) {
                     inlineDownloadCoordinator.onModelSelectionChanged(LlamaEngine.getSelectedModel(applicationContext).id)
@@ -1000,6 +1016,7 @@ class MainActivity : AppCompatActivity() {
                 isVideoProcessingActive() ->
                     Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
                 else -> {
+                    cancelOmniBackfill()
                     // Pick the image first; the model is loaded only after the
                     // user has chosen a file (see ChatMediaCoordinator.handleSelectedMedia()).
                     chatMediaCoordinator.pendingSuggestionImagePrompt = getString(R.string.suggestion_2)
@@ -1091,6 +1108,7 @@ class MainActivity : AppCompatActivity() {
         // it keeps running against a cleared message list (wasted compute, and
         // the new chat's input stays disabled until it finishes). The draw goes
         // with it: its result would otherwise land in the new conversation.
+        cancelOmniBackfill()
         cancelBottomSettleAnchor()
         detachInlineSend()
         cancelActiveGeneration()
@@ -1217,7 +1235,7 @@ class MainActivity : AppCompatActivity() {
     private fun persistDuringStreaming() = conversationDrawerController.persistDuringStreaming()
 
     private fun restorePendingConversationIfReady(): Boolean {
-        if (!pendingRestore || isGenerationActive() || !::engine.isInitialized ||
+        if (!pendingRestore || isGenerationActive() || isOmniPostCallFinishing() || !::engine.isInitialized ||
             !MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
                 engineLoadedModelId = loadedModelId,
@@ -1330,6 +1348,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun clearEngineContext() {
         if (!::engine.isInitialized) return
+        if (isOmniPostCallFinishing()) {
+            cancelOmniBackfill()
+            pendingRestore = true
+            return
+        }
         if (engine.state.value !is LlamaState.ModelReady ||
             !MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
@@ -1398,6 +1421,7 @@ class MainActivity : AppCompatActivity() {
                 // Silence callbacks and detach so queued checkpoints cannot recreate the chat.
                 cancelBottomSettleAnchor()
                 detachInlineSend()
+                cancelOmniBackfill()
                 cancelActiveGeneration()
                 cancelActiveImagePrefill()
                 cancelImageJob()
@@ -1448,6 +1472,7 @@ class MainActivity : AppCompatActivity() {
                 isVideoProcessingActive() ->
                     Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
                 else -> {
+                    cancelOmniBackfill()
                     if (chatMediaCoordinatorDelegate.isInitialized()) {
                         chatMediaCoordinator.pendingSuggestionImagePrompt = null
                     }
@@ -1460,8 +1485,10 @@ class MainActivity : AppCompatActivity() {
             if (isBusy() || isVideoProcessingActive()) {
                 explainBusy()
             } else if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                cancelOmniBackfill()
                 showLiveCamera()
             } else {
+                cancelOmniBackfill()
                 requestCameraPermission.launch(Manifest.permission.CAMERA)
             }
         }
@@ -1478,7 +1505,10 @@ class MainActivity : AppCompatActivity() {
                 isBusy() -> explainBusy()
                 isDocumentExtracting() ->
                     Toast.makeText(this, R.string.doc_wait_extracting, Toast.LENGTH_SHORT).show()
-                else -> getDocument.launch(DocumentTextExtractor.PICKER_MIME_TYPES)
+                else -> {
+                    cancelOmniBackfill()
+                    getDocument.launch(DocumentTextExtractor.PICKER_MIME_TYPES)
+                }
             }
         }
         btnRemoveDocument.setOnClickListener { clearAttachedDocument() }
@@ -1530,7 +1560,7 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<View>(R.id.btn_compact_context).setOnClickListener {
             drawerLayout.closeDrawers()
-            contextCompactionCoordinator.compactActiveConversation()
+            cancelBackfillAndRun { contextCompactionCoordinator.compactActiveConversation() }
         }
         findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
             drawerLayout.closeDrawers()
@@ -1641,34 +1671,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearChat() {
-        val token = conversationLoadToken
-        cancelActiveGeneration()
-        resetManualCompactionState(cancelInFlight = true)
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                engine.clearContext()
-                withContext(Dispatchers.Main) {
-                    if (token != conversationLoadToken) return@withContext
-                    clearChatUI(retainHistory = false)
-                    persistCurrentConversation()
-                    Toast.makeText(this@MainActivity, R.string.clear_chat_toast, Toast.LENGTH_SHORT).show()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: DualStackBusyException) {
-                Log.i(TAG, "clearChat deferred while image stack is busy: ${e.message}")
-                withContext(Dispatchers.Main) {
-                    val msg = if (ImageLocalApiController.isBusy) {
-                        getString(R.string.image_api_busy_interactive_conflict)
-                    } else {
-                        getString(R.string.chat_image_busy_conflict)
+        cancelBackfillAndRun {
+            val token = conversationLoadToken
+            cancelActiveGeneration()
+            resetManualCompactionState(cancelInFlight = true)
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    engine.clearContext()
+                    withContext(Dispatchers.Main) {
+                        if (token != conversationLoadToken) return@withContext
+                        clearChatUI(retainHistory = false)
+                        persistCurrentConversation()
+                        Toast.makeText(this@MainActivity, R.string.clear_chat_toast, Toast.LENGTH_SHORT).show()
                     }
-                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error clearing context", e)
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, getString(R.string.toast_clear_chat_failed, e.message), Toast.LENGTH_SHORT).show()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: DualStackBusyException) {
+                    Log.i(TAG, "clearChat deferred while image stack is busy: ${e.message}")
+                    withContext(Dispatchers.Main) {
+                        val msg = if (ImageLocalApiController.isBusy) {
+                            getString(R.string.image_api_busy_interactive_conflict)
+                        } else {
+                            getString(R.string.chat_image_busy_conflict)
+                        }
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error clearing context", e)
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity, getString(R.string.toast_clear_chat_failed, e.message), Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -1843,7 +1875,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshSendButtonState() {
         if (!::btnSend.isInitialized || !::etInput.isInitialized) return
-        val busy = isBusy() || isVideoProcessingActive() || !etInput.isEnabled
+        scheduleVoiceTranscriptionDelivery()
+        val busy = MainActivityLifecycleGuard.isComposerBusy(
+            coreBusy = isBusy(),
+            isVideoProcessing = isVideoProcessingActive(),
+            inputEnabled = etInput.isEnabled,
+        )
         refreshDuplexComposer(busy)
         val canSend = ImageAttachmentComposerState.canSend(
             inputText = etInput.text?.toString().orEmpty(),
@@ -1895,8 +1932,7 @@ class MainActivity : AppCompatActivity() {
         btnVoiceModeToggle.contentDescription = getString(toggleLabel)
         btnVoiceModeToggle.setImageResource(if (useVoiceInput) R.drawable.ic_keyboard else R.drawable.ic_mic)
         val holdLabel = when {
-            heldVoiceTurn != null && cancelHoldOnRelease -> R.string.omni_wechat_release_cancel
-            heldVoiceTurn != null -> R.string.omni_wechat_release_send
+            heldVoiceTurn != null -> R.string.omni_voice_recording
             heldVoiceJob?.isCompleted == false -> R.string.omni_voice_processing
             else -> R.string.omni_wechat_hold
         }
@@ -1944,6 +1980,8 @@ class MainActivity : AppCompatActivity() {
                     val cancel = holdStartY - event.rawY >= dp(80)
                     if (heldVoiceTurn == null || cancel == cancelHoldOnRelease) return@setOnTouchListener true
                     cancelHoldOnRelease = cancel
+                    updateRecordingHint()
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
                 MotionEvent.ACTION_UP -> releaseHeldVoiceTurn(discard = holdStartY - event.rawY >= dp(80))
                 MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> releaseHeldVoiceTurn(discard = true)
@@ -1964,30 +2002,46 @@ class MainActivity : AppCompatActivity() {
             requestHoldToTalkPermission.launch(Manifest.permission.RECORD_AUDIO)
             return false
         }
+        cancelOmniBackfill()
 
         val conversationId = currentConversationId
-        val turn = OmniVoiceSession.Turn(reply = true)
+        val turn = OmniVoiceSession.Turn(reply = false)
         val session = OmniVoiceSession()
         heldVoiceTurn = turn
         heldVoiceSession = session
+        recordingLevel.reset()
+        updateRecordingHint()
+        recordingTimer.base = SystemClock.elapsedRealtime()
+        recordingHud.isVisible = true
+        recordingTimer.start()
+        btnHoldToTalk.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         heldVoiceJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
                 session.run(
                     context = applicationContext,
                     model = model,
-                    transcribeReplies = true,
+                    transcribeReplies = false,
                     heldTurn = turn,
+                    onMicLevel = { level ->
+                        if (heldVoiceTurn === turn) recordingLevel.updateLevel(level)
+                    },
                     onReady = {},
+                    onRecordingLimit = {
+                        if (heldVoiceTurn === turn) {
+                            recordingCapped = true
+                            recordingTimer.stop()
+                            recordingTimer.text = android.text.format.DateUtils.formatElapsedTime(
+                                OmniVoiceSession.MAX_RECORD_SECONDS.toLong(),
+                            )
+                            recordingLevel.reset()
+                            updateRecordingHint()
+                        }
+                    },
+                    beforeAcquireEngine = ::awaitOmniPostCallReleased,
                     onProcessing = ::refreshSendButtonState,
                     onShort = { Toast.makeText(this@MainActivity, R.string.omni_voice_short, Toast.LENGTH_SHORT).show() },
                     onPlaybackError = {},
-                    onResult = { reply, transcript ->
-                        if (currentConversationId == conversationId && !isFinishing && !isDestroyed &&
-                            RuntimeModelCompatibility.sameWeights(model, LlamaEngine.getSelectedModel(applicationContext))
-                        ) {
-                            appendSpokenReply(transcript.orEmpty(), reply)
-                        }
-                    },
+                    onResult = { transcript, _ -> sendVoiceTranscription(transcript, conversationId, model) },
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -2007,13 +2061,29 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
+    private fun updateRecordingHint() {
+        val cancel = cancelHoldOnRelease
+        val color = if (cancel) com.google.android.material.R.attr.colorError
+            else com.google.android.material.R.attr.colorOnSurface
+        recordingHint.setTextColor(MaterialColors.getColor(recordingHint, color))
+        recordingHint.setText(when {
+            cancel -> R.string.omni_voice_hud_cancel
+            recordingCapped -> R.string.omni_voice_hud_limit
+            else -> R.string.omni_voice_hud_send
+        })
+        recordingLevel.setCanceling(cancel)
+    }
+
     private fun releaseHeldVoiceTurn(discard: Boolean) {
-        heldVoiceTurn?.let { turn ->
-            if (discard) turn.discarded.set(true)
-            turn.held.set(false)
-        }
+        val turn = heldVoiceTurn ?: return
+        if (discard) turn.discarded.set(true)
+        turn.held.set(false)
         heldVoiceTurn = null
         cancelHoldOnRelease = false
+        recordingCapped = false
+        btnHoldToTalk.parent?.requestDisallowInterceptTouchEvent(false)
+        recordingTimer.stop()
+        recordingHud.isVisible = false
     }
 
     private fun cancelHeldVoiceSession() {
@@ -2155,11 +2225,66 @@ class MainActivity : AppCompatActivity() {
             ImageLocalApiController.isInteractiveEngineActive() ||
             DualStackArbitrator.isImageActive
 
-    /** True while a draw, image prefill, context refresh, or stream owns the chat. */
+    private var pendingBackfillYieldToken = 0L
+
+    private fun isOmniCallActive(): Boolean =
+        (omniVoiceSheetDelegate.isInitialized() && omniVoiceSheetController.isCallActive) ||
+            (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isCallActive)
+
+    private fun isOmniPostCallFinishing(): Boolean =
+        (omniVoiceSheetDelegate.isInitialized() && omniVoiceSheetController.isPostCallFinishing) ||
+            (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isPostCallFinishing)
+
+    private fun cancelOmniBackfill() {
+        if (omniVoiceSheetDelegate.isInitialized() && omniVoiceSheetController.isPostCallFinishing) {
+            omniVoiceSheetController.cancelBackfill()
+        }
+        if (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isPostCallFinishing) {
+            omniVideoCallController.cancelBackfill()
+        }
+    }
+
+    private fun onOmniPostCallReleased(action: () -> Unit) {
+        val waitVideo = omniVideoCallDelegate.isInitialized() && omniVideoCallController.isPostCallFinishing
+        val waitVoice = omniVoiceSheetDelegate.isInitialized() && omniVoiceSheetController.isPostCallFinishing
+        val next: () -> Unit = {
+            if (!isFinishing && !isDestroyed) action()
+        }
+        when {
+            waitVideo && waitVoice -> omniVideoCallController.onReleased {
+                omniVoiceSheetController.onReleased(next)
+            }
+            waitVideo -> omniVideoCallController.onReleased(next)
+            waitVoice -> omniVoiceSheetController.onReleased(next)
+            else -> next()
+        }
+    }
+
+    private fun cancelBackfillAndRun(action: () -> Unit) {
+        if (!isOmniPostCallFinishing()) {
+            action()
+            return
+        }
+        val token = ++pendingBackfillYieldToken
+        cancelOmniBackfill()
+        onOmniPostCallReleased {
+            if (token == pendingBackfillYieldToken) action()
+        }
+    }
+
+    private suspend fun awaitOmniPostCallReleased() {
+        if (!isOmniPostCallFinishing()) return
+        kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
+            onOmniPostCallReleased {
+                if (cont.isActive) cont.resumeWith(Result.success(Unit))
+            }
+        }
+    }
+
+    /** True while a draw, image prefill, context refresh, active call, or stream owns the chat. */
     private fun isBusy(): Boolean =
         heldVoiceJob?.isCompleted == false ||
-            (omniVoiceSheetDelegate.isInitialized() && omniVoiceSheetController.isActive) ||
-            (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isActive) ||
+            isOmniCallActive() ||
             isImageStackBusy() ||
             isGenerationActive() ||
             isContextCompacting() ||
@@ -2171,7 +2296,9 @@ class MainActivity : AppCompatActivity() {
             isDefaultModelLoadActive()
 
     private fun triggerVisionPrewarmIfEligible(reason: String) {
-        if (!isModelReady || !::engine.isInitialized || isBusy() || isVideoProcessingActive() || isImageMode()) {
+        if (!isModelReady || !::engine.isInitialized || isBusy() || isOmniPostCallFinishing() ||
+            isVideoProcessingActive() || isImageMode()
+        ) {
             return
         }
         val selected = LlamaEngine.visionPrewarmTarget(applicationContext) ?: return
@@ -2180,21 +2307,41 @@ class MainActivity : AppCompatActivity() {
         }
         engine.prewarmVisionAsync(
             reason = reason,
-            isCallerBusy = isBusy() || isVideoProcessingActive(),
+            isCallerBusy = isBusy() || isOmniPostCallFinishing() || isVideoProcessingActive(),
             isImageMode = isImageMode(),
         )
     }
 
     /** Says why a send was not accepted instead of swallowing it. */
     private fun explainBusy() {
-        val text = when {
-            ImageLocalApiController.isBusy -> getString(R.string.image_api_busy_interactive_conflict)
-            isImageStackBusy() -> getString(R.string.image_generating)
-            isContextCompacting() -> getString(R.string.compact_context_busy_toast)
-            isInlineModelLoadActive() -> getString(R.string.model_loading_in_progress)
-            isImagePrefillingActive() -> getString(R.string.status_prefilling_image)
-            isVideoProcessingActive() -> getString(R.string.toast_wait_video)
-            else -> getString(R.string.thinking_in_progress)
+        val reason = MainActivityLifecycleGuard.resolveBusyReason(
+            imageApiBusy = ImageLocalApiController.isBusy,
+            imageStackBusy = isImageStackBusy(),
+            contextCompacting = isContextCompacting(),
+            inlineModelLoading = isInlineModelLoadActive(),
+            imagePrefilling = isImagePrefillingActive(),
+            videoProcessing = isVideoProcessingActive(),
+            coreBusy = isBusy(),
+            omniPostCallFinishing = isOmniPostCallFinishing(),
+        )
+        val text = when (reason) {
+            MainActivityLifecycleGuard.BusyReason.IMAGE_API_CONFLICT ->
+                getString(R.string.image_api_busy_interactive_conflict)
+            MainActivityLifecycleGuard.BusyReason.IMAGE_STACK ->
+                getString(R.string.image_generating)
+            MainActivityLifecycleGuard.BusyReason.CONTEXT_COMPACTING ->
+                getString(R.string.compact_context_busy_toast)
+            MainActivityLifecycleGuard.BusyReason.INLINE_MODEL_LOAD ->
+                getString(R.string.model_loading_in_progress)
+            MainActivityLifecycleGuard.BusyReason.IMAGE_PREFILLING ->
+                getString(R.string.status_prefilling_image)
+            MainActivityLifecycleGuard.BusyReason.VIDEO_PROCESSING ->
+                getString(R.string.toast_wait_video)
+            MainActivityLifecycleGuard.BusyReason.OMNI_BACKFILL_FINISHING ->
+                getString(R.string.omni_call_backfill_finishing)
+            MainActivityLifecycleGuard.BusyReason.THINKING,
+            MainActivityLifecycleGuard.BusyReason.NONE,
+            -> getString(R.string.thinking_in_progress)
         }
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
     }
@@ -2468,6 +2615,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showLiveCamera() {
         if (isFinishing || isDestroyed || isBusy() || isVideoProcessingActive() || !etInput.isEnabled) return
+        cancelOmniBackfill()
         val model = LlamaEngine.getSelectedModel(applicationContext)
         if (!isSelectedModelVisionAvailable(model) || !model.checkActivation(this)) return
         etInput.clearFocus()
@@ -2491,8 +2639,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private data class TrackedCallTurn(
+        val conversationId: String,
+        val userMessageId: Long?,
+        val placeholderText: String,
+        val resolvedUserMessageId: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(0L),
+    )
+
+    private data class TrackedCallRecap(
+        val conversationId: String,
+        val recapMessageId: Long?,
+    )
+
+    private val trackedCallTurns = LinkedHashMap<String, TrackedCallTurn>()
+    private val trackedCallRecaps = LinkedHashMap<Long, TrackedCallRecap>()
+
     private fun showOmniVideoCall(request: OmniCallRequest, screenConsent: Intent? = null) {
-        if (isFinishing || isDestroyed || isBusy() || isVideoProcessingActive()) return
+        if (isFinishing || isDestroyed || isVideoProcessingActive()) return
+        if (isOmniPostCallFinishing()) {
+            cancelBackfillAndRun { showOmniVideoCall(request, screenConsent) }
+            return
+        }
+        if (isBusy()) return
         val model = LlamaEngine.getSelectedModel(applicationContext)
         if (!RuntimeModelCompatibility.sameWeights(request.model, model) || !model.checkActivation(this)) return
         if (request.shareScreen && screenConsent == null) {
@@ -2509,7 +2677,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showOmniVoice(autoStartVideoCall: Boolean = false) {
-        if (isFinishing || isDestroyed || isBusy() || isVideoProcessingActive()) return
+        if (isFinishing || isDestroyed || isVideoProcessingActive()) return
+        if (isOmniPostCallFinishing()) {
+            cancelBackfillAndRun { showOmniVoice(autoStartVideoCall) }
+            return
+        }
+        if (isBusy()) return
         val model = LlamaEngine.getSelectedModel(applicationContext)
         if (!model.isOmni || !model.checkActivation(this)) return
         etInput.clearFocus()
@@ -2519,43 +2692,196 @@ class MainActivity : AppCompatActivity() {
         omniVoiceSheetController.show(model, autoStartVideoCall = autoStartVideoCall)
     }
 
-    private fun sendVoiceTranscription(transcript: String) {
-        if (isFinishing || isDestroyed || !isActivityResumed) return
-        val existingDraft = etInput.text?.toString().orEmpty()
-        if (existingDraft.isBlank()) {
-            etInput.setText(transcript)
-            handleUserInput()
-        } else {
-            val start = etInput.selectionStart.coerceIn(0, existingDraft.length)
-            val end = etInput.selectionEnd.coerceIn(start, existingDraft.length)
-            etInput.text?.replace(start, end, transcript)
-            etInput.setSelection(start + transcript.length)
-        }
+    private fun sendVoiceTranscription(transcript: String, conversationId: String?, model: ModelInfo) {
+        if (isDestroyed || isFinishing || transcript.isBlank()) return
+        voiceTranscriptions.add(VoiceTranscriptionQueue.Entry(transcript, conversationId, model))
+        scheduleVoiceTranscriptionDelivery()
     }
 
-    private fun appendSpokenReply(transcript: String, reply: String) =
-        appendCallMessages(transcript, reply)
+    private fun scheduleVoiceTranscriptionDelivery() {
+        if (!::etInput.isInitialized || voiceTranscriptions.isEmpty || !isActivityResumed) return
+        etInput.removeCallbacks(deliverVoiceTranscription)
+        etInput.post(deliverVoiceTranscription)
+    }
+
+    private fun restoreComposerDraft(text: String) {
+        useVoiceInput = false
+        etInput.setText(text)
+        etInput.setSelection(text.length)
+        refreshSendButtonState()
+    }
+
+    private fun deliverPendingVoiceTranscription() {
+        if (isDestroyed || isFinishing || !::engine.isInitialized) return
+        val selected = LlamaEngine.getSelectedModel(applicationContext)
+        val delivery = voiceTranscriptions.take(
+            resumed = isActivityResumed,
+            composerAvailable = etInput.isEnabled && !isBusy() && !isVideoProcessingActive(),
+            engineState = engine.state.value,
+            conversationId = currentConversationId,
+            matchesModel = { RuntimeModelCompatibility.sameWeights(it, selected) },
+        ) ?: return
+        val existingDraft = etInput.text?.toString().orEmpty()
+        val transcript = delivery.entry.text
+        if (existingDraft.isBlank()) {
+            if (delivery.matchesOriginalTarget) {
+                etInput.setText(transcript)
+                handleUserInput()
+                if (etInput.text?.toString() == transcript && useVoiceInput) {
+                    // A send rejected before the reload starts can leave the transcript in place.
+                    useVoiceInput = false
+                    refreshSendButtonState()
+                }
+            } else {
+                restoreComposerDraft(transcript)
+            }
+        } else {
+            val start = etInput.selectionStart.coerceIn(0, existingDraft.length)
+            val end = if (delivery.matchesOriginalTarget) {
+                etInput.selectionEnd.coerceIn(start, existingDraft.length)
+            } else start
+            useVoiceInput = false
+            etInput.text?.replace(start, end, transcript)
+            etInput.setSelection(start + transcript.length)
+            refreshSendButtonState()
+        }
+        scheduleVoiceTranscriptionDelivery()
+    }
 
     private fun appendCallMessages(
         transcript: String,
         reply: String,
         callRecap: MeetingMinutesExporter.Session? = null,
-    ) {
-        if (transcript.isBlank() && reply.isBlank()) return
+    ): CallTurnMessageIds {
+        if (transcript.isBlank() && reply.isBlank()) return CallTurnMessageIds(null, null)
         scrollAnchorController.resetForNewOutgoingTurn()
-        messages.appendCallTurnMessages(transcript, reply, callRecap) { messageIdCounter++ }
+        val ids = messages.appendCallTurnMessages(transcript, reply, callRecap) { messageIdCounter++ }
         // Next text turn replays the saved timeline, including the exchanges handled by Omni.
         pendingRestore = true
         chatAdapter.submitList(messages.toList()) { scrollToBottom() }
         persistCurrentConversation()
+        return ids
     }
 
-    private fun appendCallTurn(transcript: String, reply: String) {
+    private fun appendCallTurn(transcript: String, reply: String, turnKey: String? = null) {
         val id = omniConversationId ?: return
         if (currentConversationId == id && !isDestroyed) {
-            appendSpokenReply(transcript, reply)
+            val ids = appendCallMessages(transcript, reply)
+            if (turnKey != null && transcript.isNotBlank()) {
+                if (trackedCallTurns.size >= 64) trackedCallTurns.remove(trackedCallTurns.keys.first())
+                trackedCallTurns[turnKey] = TrackedCallTurn(id, ids.userMessageId, transcript)
+            }
         } else {
-            appendToCallConversation(id, transcript, reply)
+            val tracked = if (turnKey != null && transcript.isNotBlank()) {
+                if (trackedCallTurns.size >= 64) trackedCallTurns.remove(trackedCallTurns.keys.first())
+                TrackedCallTurn(id, null, transcript).also { trackedCallTurns[turnKey] = it }
+            } else null
+            appendToCallConversation(id, transcript, reply, onUserMessageId = { userId ->
+                tracked?.resolvedUserMessageId?.set(userId)
+            })
+        }
+    }
+
+    private fun onCallUserTurnBackfillFallback(
+        turnKey: String,
+        fallbackLabel: String,
+    ) {
+        onCallUserTurnTranscribed(
+            turnKey = turnKey,
+            transcript = fallbackLabel,
+            callSessionId = 0L,
+            updatedRecap = null,
+        )
+    }
+
+    private fun onCallUserTurnTranscribed(
+        turnKey: String,
+        transcript: String,
+        callSessionId: Long,
+        updatedRecap: MeetingMinutesExporter.Session?,
+    ) {
+        val clean = transcript.trim()
+        if (clean.isEmpty()) return
+        val tracked = trackedCallTurns.remove(turnKey) ?: return
+        val trackedRecap = trackedCallRecaps[callSessionId]?.takeIf { it.conversationId == tracked.conversationId }
+        val appCtx = applicationContext
+        val convId = tracked.conversationId
+        val oldPlaceholder = tracked.placeholderText
+        val targetUserId = tracked.userMessageId ?: tracked.resolvedUserMessageId.get().takeIf { it > 0L }
+        if (currentConversationId == convId && !isDestroyed && !isLoadingConversation) {
+            val changedInMessages = messages.replaceCallTurnTranscript(
+                userMessageId = targetUserId,
+                placeholderText = oldPlaceholder,
+                transcript = clean,
+                recapMessageId = trackedRecap?.recapMessageId,
+                updatedRecap = updatedRecap,
+            )
+            val changedInHidden = conversationDrawerController.replaceCallTurnTranscriptInHiddenHistory(
+                userMessageId = targetUserId,
+                placeholderText = oldPlaceholder,
+                transcript = clean,
+                recapMessageId = trackedRecap?.recapMessageId,
+                updatedRecap = updatedRecap,
+            )
+            if (changedInMessages) {
+                pendingRestore = true
+                chatAdapter.submitList(messages.toList())
+                val snapshot = conversationDrawerController.currentConversationMessages()
+                ConversationStore.writeScope.launch {
+                    try {
+                        ConversationStore.save(appCtx, convId, snapshot)
+                        if (ConversationStore.refreshAutoTitleIfPlaceholder(appCtx, convId, snapshot, oldPlaceholder)) {
+                            runOnUiThread {
+                                if (!isDestroyed && !isFinishing) refreshConversationList()
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not persist backfilled call transcript", e)
+                    }
+                }
+                return
+            }
+            if (changedInHidden) {
+                pendingRestore = true
+            }
+        } else if (currentConversationId == convId && !isDestroyed) {
+            // Conversation is reloading; still patch hiddenHistory if present before disk fallback.
+            if (conversationDrawerController.replaceCallTurnTranscriptInHiddenHistory(
+                    userMessageId = targetUserId,
+                    placeholderText = oldPlaceholder,
+                    transcript = clean,
+                    recapMessageId = trackedRecap?.recapMessageId,
+                    updatedRecap = updatedRecap,
+                )
+            ) {
+                pendingRestore = true
+            }
+        }
+        ConversationStore.writeScope.launch {
+            try {
+                val saved = ConversationStore.loadOrNull(appCtx, convId) ?: return@launch
+                val resolvedUserId = tracked.userMessageId ?: tracked.resolvedUserMessageId.get().takeIf { it > 0L }
+                val changed = saved.replaceCallTurnTranscript(
+                    userMessageId = resolvedUserId,
+                    placeholderText = oldPlaceholder,
+                    transcript = clean,
+                    recapMessageId = trackedRecap?.recapMessageId,
+                    updatedRecap = updatedRecap,
+                )
+                if (!changed) return@launch
+                ConversationStore.save(appCtx, convId, saved)
+                if (ConversationStore.refreshAutoTitleIfPlaceholder(appCtx, convId, saved, oldPlaceholder)) {
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing) refreshConversationList()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not persist backfilled call transcript for background conversation", e)
+            }
         }
     }
 
@@ -2564,13 +2890,18 @@ class MainActivity : AppCompatActivity() {
         transcript: String,
         reply: String,
         recap: MeetingMinutesExporter.Session? = null,
+        onUserMessageId: ((Long) -> Unit)? = null,
     ) {
         val context = applicationContext
         ConversationStore.writeScope.launch {
             try {
                 val saved = ConversationStore.load(context, id)
                 var nextId = (saved.maxOfOrNull { it.id } ?: 0L) + 1L
-                if (transcript.isNotBlank()) saved.add(ChatMessage.UserMessage(id = nextId++, text = transcript))
+                if (transcript.isNotBlank()) {
+                    val userId = nextId++
+                    saved.add(ChatMessage.UserMessage(id = userId, text = transcript))
+                    onUserMessageId?.invoke(userId)
+                }
                 if (reply.isNotBlank()) saved.add(ChatMessage.AiMessage(
                     id = nextId, text = reply, replyComplete = true, callRecap = recap,
                 ))
@@ -2583,11 +2914,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun appendCallRecap(summary: String, session: MeetingMinutesExporter.Session) {
+    private fun appendCallRecap(
+        summary: String,
+        session: MeetingMinutesExporter.Session,
+        callSessionId: Long,
+    ) {
         val id = omniConversationId ?: return
         val recap = MeetingMinutesExporter.boundedSession(session)
-        if (currentConversationId == id && !isDestroyed) appendCallMessages("", summary, recap)
-        else appendToCallConversation(id, "", summary, recap)
+        if (currentConversationId == id && !isDestroyed) {
+            val ids = appendCallMessages("", summary, recap)
+            if (trackedCallRecaps.size >= 16) trackedCallRecaps.remove(trackedCallRecaps.keys.first())
+            trackedCallRecaps[callSessionId] = TrackedCallRecap(id, ids.aiMessageId)
+        } else {
+            if (trackedCallRecaps.size >= 16) trackedCallRecaps.remove(trackedCallRecaps.keys.first())
+            trackedCallRecaps[callSessionId] = TrackedCallRecap(id, null)
+            appendToCallConversation(id, "", summary, recap)
+        }
     }
 
     private fun runRecapAction(session: MeetingMinutesExporter.Session, organize: Boolean) {
@@ -2597,10 +2939,16 @@ class MainActivity : AppCompatActivity() {
                 explainBusy()
                 return
             }
-            val selected = LlamaEngine.getSelectedModel(applicationContext)
-            if (selected.isImage || selected.isTts || selected.isH3Video || !selected.checkActivation(this)) return
-            val prompt = MeetingMinutesExporter.buildLlmMinutesPrompt(session, locale)
-            if (canReuseLoadedChatModel(selected)) sendPrompt(prompt) else beginModelFlow(prompt)
+            cancelBackfillAndRun {
+                if (isBusy() || !etInput.isEnabled) {
+                    explainBusy()
+                    return@cancelBackfillAndRun
+                }
+                val selected = LlamaEngine.getSelectedModel(applicationContext)
+                if (selected.isImage || selected.isTts || selected.isH3Video || !selected.checkActivation(this)) return@cancelBackfillAndRun
+                val prompt = MeetingMinutesExporter.buildLlmMinutesPrompt(session, locale)
+                if (canReuseLoadedChatModel(selected)) sendPrompt(prompt) else beginModelFlow(prompt)
+            }
         } else {
             val exported = MeetingMinutesExporter.copyMarkdownToClipboard(
                 this, MeetingMinutesExporter.buildMarkdown(session, locale),
@@ -2636,6 +2984,10 @@ class MainActivity : AppCompatActivity() {
     private fun handleUserInput() {
         if (isVideoProcessingActive()) {
             Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (isOmniPostCallFinishing()) {
+            cancelBackfillAndRun { handleUserInput() }
             return
         }
         val selected = LlamaEngine.getSelectedModel(applicationContext)
@@ -2914,6 +3266,7 @@ class MainActivity : AppCompatActivity() {
             inlineDownloadCoordinator.onModelSelectionChanged(selectedOnResume.id)
         }
         if (LlamaEngine.consumeModelSwitched(applicationContext)) {
+            cancelOmniBackfill()
             val hasVisibleTurns = messages.any {
                 it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
             }
@@ -2971,6 +3324,7 @@ class MainActivity : AppCompatActivity() {
         if (!defensiveUnloadInProgress && !prepareChatAfterSettingsLoad()) {
             restorePendingConversationIfReady()
         }
+        scheduleVoiceTranscriptionDelivery()
     }
 
     private fun handleForegroundThermalUnload() {
@@ -3071,7 +3425,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         omniCallSheet?.dismiss()
-        cancelHeldVoiceSession()
+        releaseHeldVoiceTurn(discard = true)
         if (liveCameraSheetDelegate.isInitialized()) liveCameraSheetController.dismiss()
         if (omniVoiceSheetDelegate.isInitialized()) omniVoiceSheetController.dismiss()
         if (omniVideoCallDelegate.isInitialized() && !omniVideoCallController.keepsRunningInBackground) {
@@ -3145,12 +3499,21 @@ class MainActivity : AppCompatActivity() {
         }
         if (shouldDestroySharedEngines && ::engine.isInitialized) {
             val sharedEngine = engine
-            if (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isActive) {
-                omniVideoCallController.onReleased {
+            val videoActive = omniVideoCallDelegate.isInitialized() && omniVideoCallController.isActive
+            val voiceActive = omniVoiceSheetDelegate.isInitialized() && omniVoiceSheetController.isActive
+            when {
+                videoActive && voiceActive -> omniVideoCallController.onReleased {
+                    omniVoiceSheetController.onReleased {
+                        if (activeInstanceCount == 0) sharedEngine.destroy()
+                    }
+                }
+                videoActive -> omniVideoCallController.onReleased {
                     if (activeInstanceCount == 0) sharedEngine.destroy()
                 }
-            } else {
-                sharedEngine.destroy()
+                voiceActive -> omniVoiceSheetController.onReleased {
+                    if (activeInstanceCount == 0) sharedEngine.destroy()
+                }
+                else -> sharedEngine.destroy()
             }
         }
         super.onDestroy()
@@ -3163,5 +3526,34 @@ class MainActivity : AppCompatActivity() {
         // Process-local handoff for trusted locale restarts (never read from external Intents).
         private val pendingLocaleRestoreConversationId =
             java.util.concurrent.atomic.AtomicReference<String?>(null)
+    }
+}
+
+/** Holds completed voice input until the current composer can dispatch it. */
+internal class VoiceTranscriptionQueue {
+    data class Entry(val text: String, val conversationId: String?, val model: ModelInfo)
+    data class Delivery(val entry: Entry, val matchesOriginalTarget: Boolean)
+
+    private val pending = ArrayDeque<Entry>()
+    val isEmpty: Boolean get() = pending.isEmpty()
+
+    fun add(entry: Entry) {
+        pending.addLast(entry)
+    }
+
+    fun take(
+        resumed: Boolean,
+        composerAvailable: Boolean,
+        engineState: LlamaState,
+        conversationId: String?,
+        matchesModel: (ModelInfo) -> Boolean,
+    ): Delivery? {
+        if (!resumed || !composerAvailable) return null
+        when (engineState) {
+            LlamaState.Initialized, LlamaState.ModelReady, is LlamaState.Error -> Unit
+            else -> return null
+        }
+        val entry = pending.removeFirstOrNull() ?: return null
+        return Delivery(entry, entry.conversationId == conversationId && matchesModel(entry.model))
     }
 }

@@ -5,15 +5,25 @@
     <string name="omni_share_call_subtitle">通话时可共享其他应用或屏幕</string>
     <string name="omni_recap_spoken">语音发言（%1$.1f 秒）</string>
     <string name="omni_recap_duration">时长 · %1$.1f 秒</string>
+    <string name="omni_recap_duration_short">%1$d 秒</string>
     <string name="omni_recap_turns">轮数 · %1$d</string>
+    <string name="omni_recap_turns_short">%1$d 轮</string>
     <string name="omni_recap_interrupted">打断次数 · %1$d</string>
     <string name="omni_recap_notes">笔记</string>
     <string name="omni_recap_tools">工具结果</string>
     <string name="omni_recap_throughput">预填充 %1$s · 解码 %2$s tok/s</string>
+    <string name="omni_recap_perf_compact">%1$s tok/s · 预填充 %2$s · %3$d 欠载</string>
     <string name="omni_recap_audio">DSpark %1$s · TTS RTF %2$s · T2W RTF %3$s</string>
     <string name="omni_recap_underruns">音频欠载 · %1$d</string>
     <string name="omni_recap_copy_failed">无法复制通话纪要。</string>
     <string name="advanced_inference_expanded">已展开</string>
     <string name="advanced_inference_collapsed">已折叠</string>
     <string name="omni_vc_fetch_link">读取链接</string>
+    <string name="omni_duplex_media_audio_title">通话媒体通道（允许录屏内录）</string>
+    <string name="omni_duplex_media_audio_subtitle">默认关闭（通话通道，支持硬件消回声与灵敏打断）；开启后切到媒体通道，允许系统录屏内录 AI 声音。</string>
+    <string name="omni_duplex_barge_in_sensitivity_title">实时打断灵敏度</string>
+    <string name="omni_duplex_barge_in_sensitivity_subtitle">调节 AI 播音时开口打断的触发门槛：环境嘈杂或外放易误触时选「防误触」。</string>
+    <string name="omni_duplex_barge_in_sensitivity_high">高灵敏</string>
+    <string name="omni_duplex_barge_in_sensitivity_balanced">标准</string>
+    <string name="omni_duplex_barge_in_sensitivity_low">防误触</string>
 </resources>

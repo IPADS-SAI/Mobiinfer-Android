@@ -189,8 +189,11 @@ static bool check_live_rgb(vision_ctx * ctx) {
     CHECK(vision_live_rgb24_size(448, 448) == 602112);
     CHECK(vision_live_rgb24_size(448, 252) == 338688);
     CHECK(vision_live_rgb24_size(252, 448) == 338688);
-    CHECK(vision_live_rgb24_size(449, 1) == 0);
-    CHECK(vision_live_rgb24_size(1, 449) == 0);
+    CHECK(vision_live_rgb24_size(400, 896) == 1075200);
+    CHECK(vision_live_rgb24_size(896, 896) == 2408448);
+    CHECK(vision_live_rgb24_size(1024, 1024) == 3145728);
+    CHECK(vision_live_rgb24_size(1025, 448) == 0);
+    CHECK(vision_live_rgb24_size(448, 1025) == 0);
     CHECK(vision_live_rgb24_size(-1, 4) == 0);
     CHECK(vision_live_rgb24_size(4, 0) == 0);
 

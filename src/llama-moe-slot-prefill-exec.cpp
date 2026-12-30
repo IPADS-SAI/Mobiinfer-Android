@@ -271,6 +271,7 @@ std::vector<int32_t> build_tail_prefill_pf_request(
 
     llama_moe::prefill_io::tail_pf_budget_params params;
     params.n_rows         = n_rows;
+    params.n_used_row     = n_used_row;
     params.budget_mult    = self.env.prefill_pf_budget_mult;
     const bool tgt_rec    = target >= 0 && (uint32_t) target < self.model.hparams.n_layer &&
                             self.model.hparams.is_recurrent((uint32_t) target);
@@ -584,7 +585,7 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
     pbs.experts    = std::move(experts);
     pbs.full_slots = std::move(slots);
 
-    if (layer == first_moe_layer && n_rows >= 192) {
+    if (layer == first_moe_layer && n_rows >= 24) {
         pf_l0_last_mask = requested;
     }
     if (n_rows >= 256 && n_expert > 0) {
@@ -865,7 +866,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
     demand_miss_sum.fetch_add((uint64_t) n_miss, std::memory_order_relaxed);
     install_ns.fetch_add(wait_ns, std::memory_order_relaxed);
 
-    if (layer == first_moe_layer && n_rows >= 192) {
+    if (layer == first_moe_layer && n_rows >= 24) {
         pf_l0_last_mask = requested;
     }
     if (n_rows >= 256 && n_expert > 0) {

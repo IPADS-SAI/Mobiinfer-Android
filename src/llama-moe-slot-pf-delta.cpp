@@ -236,7 +236,7 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
 
 
 
-void llama_moe_slot_runtime::impl::release_pf_delta_pool() {
+size_t llama_moe_slot_runtime::impl::release_pf_delta_pool() {
     // Signal async prealloc cancel first, drain any in-flight prefill workers
     // that may be writing into delta chunks, then join the prealloc thread
     // BEFORE checking pf_delta_in_use so neither worker can race teardown or
@@ -245,10 +245,10 @@ void llama_moe_slot_runtime::impl::release_pf_delta_pool() {
     drain_prefill_workers(true);
     join_pf_delta_prealloc(/*cancel=*/true);
     if (!pf_delta_pool_active) {
-        return;
+        return 0;
     }
     if (!pf_delta_in_use.load(std::memory_order_acquire)) {
-        return;
+        return 0;
     }
     // Synchronize DSP BEFORE returning borrowed chunks or unmapping/freeing owned
     // delta buffers so no in-flight HTP op can read an unmapped/reused buffer.
@@ -312,6 +312,7 @@ void llama_moe_slot_runtime::impl::release_pf_delta_pool() {
                 (unsigned long long) pf_direct_cold_fills.load(std::memory_order_relaxed),
                 (unsigned long long) pf_delta_streamed.load(std::memory_order_relaxed));
     }
+    return freed_bytes;
 }
 
 
@@ -672,6 +673,7 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::compute_pf_delta_target_chunk
         return targets;
     }
     std::vector<std::vector<int32_t>> layer_targets(pf_delta_groups.size());
+    std::vector<int32_t> min_resident_dec(pf_delta_groups.size(), INT32_MAX);
     const bool verify_slot = verify_slot_enabled();
     for (size_t il = 0; il < layers.size(); ++il) {
         const auto & st = layers[il];
@@ -702,11 +704,15 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::compute_pf_delta_target_chunk
         const int32_t chunks = llama_moe::compute_pf_delta_layer_target_chunks(
             n_expert, backed_dec_cache, allow_cold_fill, pf_delta_chunk_slots);
         layer_targets[(size_t) dgid].push_back(chunks);
+        if (chunks > 0) {
+            min_resident_dec[(size_t) dgid] = std::min(min_resident_dec[(size_t) dgid], backed_dec_cache);
+        }
     }
     const int32_t top_k = model.hparams.n_expert_used;
     for (size_t dgid = 0; dgid < pf_delta_groups.size(); ++dgid) {
+        const int32_t res_slots = (min_resident_dec[dgid] == INT32_MAX) ? 0 : min_resident_dec[dgid];
         targets[dgid] = llama_moe::pf_delta_prealloc_bank_target(
-            layer_targets[dgid], n_banks, pf_delta_chunk_slots, n_rows, top_k);
+            layer_targets[dgid], n_banks, pf_delta_chunk_slots, n_rows, top_k, n_expert, res_slots);
     }
     return targets;
 }
@@ -745,7 +751,8 @@ void llama_moe_slot_runtime::impl::prepare_pf_delta_for_graph(bool is_prefill, i
             : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
         const bool interleaved = env.prefill_delta_interleaved && n_banks > 1;
         auto targets = compute_pf_delta_target_chunks(
-            /*base_only=*/false, interleaved ? n_banks : 1, interleaved ? n_rows : 0);
+            /*base_only=*/false, interleaved ? n_banks : 1,
+            llama_moe::pf_delta_resolve_target_rows(interleaved, env.pf_delta_retain, n_rows));
         bool any_deficit = false;
         {
             std::lock_guard<std::mutex> dlock(pf_delta_mutex);
@@ -986,7 +993,7 @@ void llama_moe_slot_runtime::impl::join_pf_delta_prealloc(bool cancel) {
     pf_delta_prealloc_active.store(false, std::memory_order_release);
 }
 
-void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
+void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async(int32_t n_rows) {
     if (!env.prefill_delta_prealloc || !pf_delta_pool_active ||
         pf_delta_groups.empty() || pf_delta_chunk_slots <= 0 ||
         n_expert <= 0 || !prefill_pf_active()) {
@@ -997,7 +1004,8 @@ void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
         : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
     const bool interleaved = env.prefill_delta_interleaved && n_banks > 1;
     std::vector<int32_t> target_chunks_by_group = compute_pf_delta_target_chunks(
-        /*base_only=*/false, interleaved ? n_banks : 1, /*n_rows=*/0);
+        /*base_only=*/false, interleaved ? n_banks : 1,
+        llama_moe::pf_delta_resolve_target_rows(interleaved, env.pf_delta_retain, n_rows));
     bool any_needed = false;
     for (int32_t chunks : target_chunks_by_group) {
         if (chunks > 0) {

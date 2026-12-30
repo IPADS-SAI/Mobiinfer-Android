@@ -303,13 +303,19 @@ class OmniScreenShareEngine(
 
 internal data class ScreenCaptureSize(val width: Int, val height: Int)
 
+internal const val OMNI_SCREEN_SHARE_MAX_EDGE = 896
+
 private const val CAPTURE_ALIGNMENT = 8
 private const val RGBA_BYTES_PER_PIXEL = 4
 private const val SCREEN_THUMBNAIL_EDGE = 16
 internal const val SCREEN_THUMBNAIL_BYTES = SCREEN_THUMBNAIL_EDGE * SCREEN_THUMBNAIL_EDGE
 
 /** Scales down without upscaling, except for the minimum aligned size of eight pixels per side. */
-internal fun computeCaptureSize(displayWidth: Int, displayHeight: Int, maxLongEdge: Int = OMNI_LIVE_FRAME_MAX_EDGE): ScreenCaptureSize {
+internal fun computeCaptureSize(
+    displayWidth: Int,
+    displayHeight: Int,
+    maxLongEdge: Int = OMNI_SCREEN_SHARE_MAX_EDGE,
+): ScreenCaptureSize {
     require(displayWidth > 0 && displayHeight > 0)
     require(maxLongEdge >= CAPTURE_ALIGNMENT)
     val longEdge = maxOf(displayWidth, displayHeight)

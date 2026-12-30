@@ -75,6 +75,17 @@ class DuplexUtteranceRecorder(
         turn.voicedSamples += minOf(accepted.toLong(), reportedVoicedSamples).toInt()
     }
 
+    @Synchronized
+    fun currentDurationMs(turnId: Int): Long {
+        retained[turnId]?.let { return it.durationMs }
+        val turn = active?.takeIf { it.id == turnId } ?: return 0L
+        return if (turn.voicedSamples >= MIN_VOICED_MS * SAMPLES_PER_MS) {
+            turn.size.toLong() / SAMPLES_PER_MS
+        } else {
+            0L
+        }
+    }
+
     /** Serializes the current turn and returns its handle, or null on short capture or I/O failure. */
     @Synchronized
     fun finishTurn(turnId: Int): CapturedUtterance? {

@@ -136,6 +136,33 @@ static ggml_hexagon_stage2_replay_status ggml_hexagon_stage2_replay_batches(
     return ggml_hexagon_stage2_replay_status::OK;
 }
 
+// Validate a mid-graph Stage-2 rebuild after `on_miss` mutated slab/buffer
+// mappings (e.g. paged DMA64 chunk alloc/evict). Ensures the rebuilt compute
+// node vector preserves the exact `HTP_OP_MOE_MAP_SLOTS` node at
+// `miss_node_idx` and computes the strictly advancing suffix resume cursor
+// `miss_node_idx + 1`. Fails closed (`false`) on any mismatch.
+template<typename TensorPtr, typename OpcodeAtFn, typename TensorAtFn>
+static inline bool ggml_hexagon_stage2_validate_rebuild_resume(
+        uint32_t     miss_node_idx,
+        TensorPtr    expected_miss_tensor,
+        size_t       rebuilt_node_count,
+        OpcodeAtFn && opcode_at,
+        TensorAtFn && tensor_at,
+        uint32_t     moe_map_opcode,
+        size_t &     out_resume_cursor) {
+    if (!expected_miss_tensor || miss_node_idx >= rebuilt_node_count) {
+        return false;
+    }
+    if ((uint32_t) opcode_at(miss_node_idx) != moe_map_opcode) {
+        return false;
+    }
+    if (tensor_at(miss_node_idx) != expected_miss_tensor) {
+        return false;
+    }
+    out_resume_cursor = (size_t) miss_node_idx + 1u;
+    return true;
+}
+
 // Compact a compiled opbatch suffix `[start_op, n_ops)` into a self-contained
 // wire slice containing ONLY the `h_bufs` and `h_tens` referenced by remaining
 // ops, preserving ascending buffer/tensor order and remapping `src[]`/`dst[]`/

@@ -174,6 +174,7 @@ struct llama_moe_env_config {
     bool        prefill_adaptive_io       = true;  // LLAMA_MOE_PREFILL_ADAPTIVE_IO (UFS-aware all_rows/topk + early L0)
     bool        prefill_delta_prealloc    = true;  // LLAMA_MOE_PREFILL_DELTA_PREALLOC (async ION delta-bank prealloc)
     bool        prefill_delta_interleaved = false; // LLAMA_MOE_PREFILL_DELTA_INTERLEAVED (opt-in interleaved target-bounded dual-bank prealloc)
+    bool        pf_delta_retain           = false; // LLAMA_MOE_PF_DELTA_RETAIN (retain prefill delta pool across decode steps when MemAvailable >= soft_floor)
     bool        prefill_all_rows_present  = false; // LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS explicit override
     int         prefill_all_rows_val      = 512;
     bool        prefill_pf_topk_present   = false; // LLAMA_MOE_PREFILL_PREFETCH_TOPK explicit override

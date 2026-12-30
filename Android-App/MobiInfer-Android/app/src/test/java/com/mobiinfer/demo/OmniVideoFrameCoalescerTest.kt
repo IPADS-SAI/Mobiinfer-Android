@@ -65,6 +65,20 @@ class OmniVideoFrameCoalescerTest {
     }
 
     @Test
+    fun routineTicksDeferWhileRefreshAndSpeechOnsetCanBypassBusy() {
+        val policy = OmniVideoFrameCoalescer()
+        val routine = frame(10)
+        val onset = frame(20)
+        val refresh = frame(30)
+
+        assertNull(policy.offer(routine, 10, true, OmniVoiceSession.forceVideoCapture(explicitRefresh = false)))
+        assertSame(onset, policy.offer(onset, 20, true, OmniVoiceSession.forceVideoCapture(false, speechOnset = true)))
+        assertSame(refresh, policy.offer(refresh, 30, true, OmniVoiceSession.forceVideoCapture(explicitRefresh = true)))
+        assertNull(policy.drain(31, false))
+        assertEquals(2L, policy.snapshot().forcedImmediate)
+    }
+
+    @Test
     fun olderExplicitCaptureDoesNotClearNewerDeferredFrame() {
         val policy = OmniVideoFrameCoalescer()
         val deferred = frame(20)

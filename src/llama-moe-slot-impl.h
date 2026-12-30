@@ -23,6 +23,7 @@
 //   - src/llama-moe-slot-dsp.cpp          (DSP Stage-1/Stage-2 slot tables, full-resident identity preload/re-entry)
 
 #include "llama-moe-slot-detail.h"
+#include "llama-moe-dsp-slot-plan.h"
 
 struct llama_moe_slot_runtime::impl {
     using moe_io_pool = llama_moe_detail::moe_io_pool;
@@ -283,7 +284,7 @@ struct llama_moe_slot_runtime::impl {
         return n_ids > 0 && n_ids <= (int64_t) stage2_max_ids;
     }
 
-    bool    stage2_step_active = false;
+    std::atomic<bool> stage2_step_active{false};
     int32_t stage2_step_n_rows = 0;
     uint64_t stage2_steps_run = 0;
     uint64_t stage2_decode_steps = 0;
@@ -517,6 +518,28 @@ struct llama_moe_slot_runtime::impl {
             if (!k8_missing) return true;
             const int32_t group = slot < 0 ? -1 : slot / k8_group_width;
             return group >= 0 && group < k8_backings && !(k8_missing & (1u << group));
+        }
+
+        int32_t backed_window_slots() const {
+            if (window_width <= 0) {
+                return 0;
+            }
+            if (!k8_missing || k8_backings <= 0 || k8_group_width <= 0) {
+                return window_width;
+            }
+            int32_t backed = 0;
+            for (int32_t g = 0; g < k8_backings; ++g) {
+                if ((k8_missing & (1u << g)) != 0u) {
+                    continue;
+                }
+                const int32_t lo = g * k8_group_width;
+                if (lo >= window_width) {
+                    break;
+                }
+                const int32_t hi = std::min<int32_t>(window_width, lo + k8_group_width);
+                backed += (hi - lo);
+            }
+            return backed;
         }
         // Called with the layer lock by both demand and prefetch. Bank-mode
         // slots do not use decode-window backing metadata.
@@ -1150,6 +1173,13 @@ struct llama_moe_slot_runtime::impl {
     void sync_pf_dsp();
     void reset_pf_delta_cursors();
     void init_dsp_slot_tables();
+    bool layer_stage2_window_meets_floor(const layer_state & st, bool check_backed = true) const {
+        return llama_moe::stage2_window_meets_floor(
+            chunk_paging,
+            env.dsp_stage2_fixed_window,
+            st.window_width,
+            check_backed ? st.backed_window_slots() : -1);
+    }
     llama_moe::startup_preload_mode plan_startup_preload(std::vector<size_t> & out_eligible_layers) const;
     bool can_full_resident_identity() const;
     bool try_preload_full_resident_identity();
@@ -1162,11 +1192,12 @@ struct llama_moe_slot_runtime::impl {
     bool probe_stage2_backend_custom_support(ggml_backend_dev_t dev, int32_t max_ids) const;
     void release_protected_layer_locked();
     void invalidate_dsp_fastpath_layer(layer_state & st);
-    void invalidate_dsp_stage1_preserve_stage2_layer(layer_state & st);
+    void invalidate_dsp_stage1_preserve_stage2_layer(layer_state & st, bool stage2_floor_was_met = true);
     void invalidate_all_dsp_fastpath();
     bool try_activate_dsp_fastpath_locked(layer_state & st, int layer);
     void init_shared_pf_routes();
-    void release_pf_delta_pool();
+    size_t release_pf_delta_pool();
+    void release_or_quiesce_pf_delta_for_paging_op();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
     std::vector<int32_t> compute_pf_delta_target_chunks(bool base_only = false, int n_banks = 1, int32_t n_rows = 0) const;
@@ -1199,7 +1230,7 @@ struct llama_moe_slot_runtime::impl {
             const std::vector<pending_install> & pending,
             bool window_mode) noexcept;
     void discard_layer_transient_state(int layer) noexcept;
-    void prealloc_pf_delta_pool_async();
+    void prealloc_pf_delta_pool_async(int32_t n_rows = 0);
     void join_pf_delta_prealloc(bool cancel);
     bool resolve_pf_delta_slot_locked(
             const layer_state & st, size_t il, int32_t dgid, int bank_id, int32_t delta_slot,

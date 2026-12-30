@@ -5,15 +5,25 @@
     <string name="omni_share_call_subtitle">Während des Anrufs eine App oder den Bildschirm teilen</string>
     <string name="omni_recap_spoken">Sprachbeitrag (%1$.1f s)</string>
     <string name="omni_recap_duration">Dauer · %1$.1f s</string>
+    <string name="omni_recap_duration_short">%1$d s</string>
     <string name="omni_recap_turns">Beiträge · %1$d</string>
+    <string name="omni_recap_turns_short">%1$d Runden</string>
     <string name="omni_recap_interrupted">Unterbrochen · %1$d</string>
     <string name="omni_recap_notes">Notizen</string>
     <string name="omni_recap_tools">Werkzeugergebnisse</string>
     <string name="omni_recap_throughput">Prefill %1$s · Dekodierung %2$s Tok/s</string>
+    <string name="omni_recap_perf_compact">%1$s Tok/s · Prefill %2$s · %3$d Unterläufe</string>
     <string name="omni_recap_audio">DSpark %1$s · TTS RTF %2$s · T2W RTF %3$s</string>
     <string name="omni_recap_underruns">Audiopuffer-Unterläufe · %1$d</string>
     <string name="omni_recap_copy_failed">Anrufzusammenfassung konnte nicht kopiert werden.</string>
     <string name="advanced_inference_expanded">Ausgeklappt</string>
     <string name="advanced_inference_collapsed">Eingeklappt</string>
     <string name="omni_vc_fetch_link">Link abrufen</string>
+    <string name="omni_duplex_media_audio_title">Medien-Audio (Bildschirmaufnahme erlauben)</string>
+    <string name="omni_duplex_media_audio_subtitle">Standardmäßig aus (Anruf-Audio mit Hardware-Echounterdrückung). Ein für Medien-Audio bei Bildschirmaufnahmen.</string>
+    <string name="omni_duplex_barge_in_sensitivity_title">Unterbrechungs-Empfindlichkeit</string>
+    <string name="omni_duplex_barge_in_sensitivity_subtitle">Steuert, wie leicht Ihre Stimme die KI-Wiedergabe unterbricht.</string>
+    <string name="omni_duplex_barge_in_sensitivity_high">Hoch</string>
+    <string name="omni_duplex_barge_in_sensitivity_balanced">Standard</string>
+    <string name="omni_duplex_barge_in_sensitivity_low">Niedrig</string>
 </resources>

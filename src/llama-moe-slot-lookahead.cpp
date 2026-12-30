@@ -23,11 +23,27 @@ bool llama_moe_slot_runtime::prefill_cache_warmed() const {
     return false;
 }
 
+bool llama_moe_slot_runtime::has_prefill_l0_mask() const {
+    if (!pimpl || pimpl->n_expert <= 0 || (int) pimpl->pf_l0_last_mask.size() != pimpl->n_expert) {
+        return false;
+    }
+    int n_set = 0;
+    for (uint8_t v : pimpl->pf_l0_last_mask) {
+        if (v && ++n_set >= 16) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
     if (pimpl && pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
         return;
     }
     if (n_rows <= lookahead_prefetch_max_rows() || !pimpl->prefill_pf_active()) {
+        return;
+    }
+    if (n_rows < 192 && !has_prefill_l0_mask()) {
         return;
     }
     const int l0 = pimpl->first_moe_layer;
@@ -96,6 +112,9 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
         }
     }
     if (pf_all.size() < 16) {
+        if (n_rows < 192) {
+            return;
+        }
         pf_all.resize((size_t) pimpl->n_expert);
         for (int32_t e = 0; e < pimpl->n_expert; ++e) {
             pf_all[(size_t) e] = e;
@@ -112,7 +131,7 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
     // incrementally in parallel with Layer 0 UFS I/O (no-op when already full).
     if (pimpl->pf_delta_pool_active && pimpl->env.prefill_delta_prealloc &&
         !pimpl->pf_delta_prealloc_active.load(std::memory_order_acquire)) {
-        pimpl->prealloc_pf_delta_pool_async();
+        pimpl->prealloc_pf_delta_pool_async(n_rows);
     }
     auto l0_prio = llama_moe::snapshot_prev_chunk_priority(
         pimpl->layers[(size_t) l0].pf_prev_chunk_freq, pimpl->n_expert);

@@ -546,4 +546,107 @@ class MainActivityLifecycleGuardTest {
             )
         )
     }
+
+    @Test
+    fun postCallBackfillNeverDisablesComposerOrShowsThinkingToast() {
+        // Post-call backfill alone leaves coreBusy=false -> composer & call buttons stay enabled!
+        assertFalse(
+            MainActivityLifecycleGuard.isComposerBusy(
+                coreBusy = false,
+                isVideoProcessing = false,
+                inputEnabled = true,
+            )
+        )
+        assertTrue(
+            MainActivityLifecycleGuard.isComposerBusy(
+                coreBusy = true,
+                isVideoProcessing = false,
+                inputEnabled = true,
+            )
+        )
+
+        // If explainBusy is ever evaluated when only backfill is running, it MUST NOT map to THINKING.
+        assertEquals(
+            MainActivityLifecycleGuard.BusyReason.OMNI_BACKFILL_FINISHING,
+            MainActivityLifecycleGuard.resolveBusyReason(
+                imageApiBusy = false,
+                imageStackBusy = false,
+                contextCompacting = false,
+                inlineModelLoading = false,
+                imagePrefilling = false,
+                videoProcessing = false,
+                coreBusy = false,
+                omniPostCallFinishing = true,
+            )
+        )
+        // Genuine active generation / call still maps to THINKING.
+        assertEquals(
+            MainActivityLifecycleGuard.BusyReason.THINKING,
+            MainActivityLifecycleGuard.resolveBusyReason(
+                imageApiBusy = false,
+                imageStackBusy = false,
+                contextCompacting = false,
+                inlineModelLoading = false,
+                imagePrefilling = false,
+                videoProcessing = false,
+                coreBusy = true,
+                omniPostCallFinishing = false,
+            )
+        )
+        // Specific busy causes keep priority over THINKING and backfill.
+        assertEquals(
+            MainActivityLifecycleGuard.BusyReason.IMAGE_STACK,
+            MainActivityLifecycleGuard.resolveBusyReason(
+                imageApiBusy = false,
+                imageStackBusy = true,
+                contextCompacting = false,
+                inlineModelLoading = false,
+                imagePrefilling = false,
+                videoProcessing = false,
+                coreBusy = true,
+                omniPostCallFinishing = true,
+            )
+        )
+    }
+
+    @Test
+    fun interactiveActionDuringBackfillCancelsBackfillAndWaitsCleanly() {
+        // User taps Send / Call / Minutes / Clear Chat during post-call backfill:
+        // cancel backfill + wait for NPU release (never BLOCK_BUSY).
+        assertEquals(
+            MainActivityLifecycleGuard.BackfillYieldDecision.CANCEL_BACKFILL_AND_WAIT,
+            MainActivityLifecycleGuard.resolveBackfillYieldAction(
+                coreBusy = false,
+                omniPostCallFinishing = true,
+                needsNpuRelease = true,
+            )
+        )
+        // Non-NPU immediate UI action can proceed right away after cancelling backfill.
+        assertEquals(
+            MainActivityLifecycleGuard.BackfillYieldDecision.PROCEED_NOW,
+            MainActivityLifecycleGuard.resolveBackfillYieldAction(
+                coreBusy = false,
+                omniPostCallFinishing = true,
+                needsNpuRelease = false,
+            )
+        )
+        // True active call or generation still blocks as busy.
+        assertEquals(
+            MainActivityLifecycleGuard.BackfillYieldDecision.BLOCK_BUSY,
+            MainActivityLifecycleGuard.resolveBackfillYieldAction(
+                coreBusy = true,
+                omniPostCallFinishing = false,
+                needsNpuRelease = true,
+            )
+        )
+        // Fully idle proceeds immediately.
+        assertEquals(
+            MainActivityLifecycleGuard.BackfillYieldDecision.PROCEED_NOW,
+            MainActivityLifecycleGuard.resolveBackfillYieldAction(
+                coreBusy = false,
+                omniPostCallFinishing = false,
+                needsNpuRelease = true,
+            )
+        )
+    }
 }

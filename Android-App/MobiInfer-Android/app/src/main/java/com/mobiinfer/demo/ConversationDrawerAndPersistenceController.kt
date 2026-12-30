@@ -159,6 +159,30 @@ internal class ConversationDrawerAndPersistenceController(
         hiddenHistory = emptyList()
     }
 
+    internal fun replaceCallTurnTranscriptInHiddenHistory(
+        userMessageId: Long?,
+        placeholderText: String,
+        transcript: String,
+        recapMessageId: Long? = null,
+        updatedRecap: MeetingMinutesExporter.Session? = null,
+    ): Boolean {
+        if (hiddenHistory.isEmpty()) return false
+        val updated = hiddenHistory.toMutableList()
+        if (!updated.replaceCallTurnTranscript(
+                userMessageId = userMessageId,
+                placeholderText = placeholderText,
+                transcript = transcript,
+                recapMessageId = recapMessageId,
+                updatedRecap = updatedRecap,
+            )
+        ) {
+            return false
+        }
+        hiddenHistory = updated
+        historyReplay.clear()
+        return true
+    }
+
     fun addCompletedImage(result: ChatMessage.ImageResult, beforeAiId: Long?): Boolean {
         val rows = hiddenHistory + messages
         if (rows.any { it is ChatMessage.ImageResult && it.pngPath == result.pngPath }) return false

@@ -44,15 +44,20 @@ extern "C" {
 #define HTP_MM_MOE_OCCUPANCY_MAX_TOKENS 160
 
 // Minimum average live rows per HMX M tile to keep the HMX plan.
-// IQ3_NL unpacks split 2+1 bit indices and expands each 32x64 block to two FP16
-// tiles. IQ4_NL uses a single nibble LUT and expands each 32x32 block to one.
-// Give IQ3_NL one more row to amortize that setup. These are conservative
-// dispatch cutoffs for sparse batches, separate from the token-count policy.
+// IQ3_NL and IQ{2,3,5}_NL_G16 unpack split/group-16 indices and expand each 32x64
+// block to two FP16 tiles. IQ4_NL uses a single nibble LUT and expands each 32x32
+// block to one. Give 32x64 split-bit / g16 formats one more row to amortize that
+// setup. All listed types have compact-Q8 HVX fallback kernels in matmul-ops.c.
+// These are conservative dispatch cutoffs for sparse batches, separate from the
+// token-count policy.
 static inline uint32_t htp_mm_moe_hmx_min_live_rows(int weight_type) {
     switch (weight_type) {
-        case HTP_TYPE_IQ3_NL: return 8;
-        case HTP_TYPE_IQ4_NL: return 7;
-        default:             return 0;
+        case HTP_TYPE_IQ2_NL_G16:
+        case HTP_TYPE_IQ3_NL:
+        case HTP_TYPE_IQ3_NL_G16:
+        case HTP_TYPE_IQ5_NL_G16: return 8;
+        case HTP_TYPE_IQ4_NL:     return 7;
+        default:                  return 0;
     }
 }
 

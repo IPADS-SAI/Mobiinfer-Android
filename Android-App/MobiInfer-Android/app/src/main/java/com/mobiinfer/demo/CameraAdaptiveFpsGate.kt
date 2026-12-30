@@ -32,6 +32,9 @@ internal class CameraAdaptiveFpsGate(
     private var staticCadence = false
     private var thermalThrottled = false
     private var forcePending = false
+    private var forceSamplePending = false
+    private var idleListening = false
+    private var lastVisionCostMs = 0L
     private var acceptedFrames = 0L
     private var skippedFrames = 0L
 
@@ -42,6 +45,11 @@ internal class CameraAdaptiveFpsGate(
         val acceptedFrames: Long,
         val skippedFrames: Long,
     )
+
+    /** Bypasses the sampler cadence once per force request, even if thermal limits defer submission. */
+    @Synchronized
+    fun isSampleDue(elapsedMs: Long, intervalMs: Long): Boolean =
+        forceSamplePending || elapsedMs >= intervalMs
 
     /**
      * Takes row-major unsigned luma bytes. The caller may reuse its input buffer as soon as
@@ -59,8 +67,8 @@ internal class CameraAdaptiveFpsGate(
         luma.copyInto(previous)
         lastSampleMs = capturedAtMs
 
-        val wake = forcePending || (staticCadence && moving)
-        forcePending = false
+        val wake = forcePending || (!idleListening && staticCadence && moving)
+        forceSamplePending = false
         if (wake || moving) {
             staticStreak = 0
             staticCadence = false
@@ -71,6 +79,7 @@ internal class CameraAdaptiveFpsGate(
         }
 
         if ((wake && !thermalThrottled) || lastAcceptedMs < 0L || capturedAtMs - lastAcceptedMs >= intervalMs()) {
+            forcePending = false
             lastAcceptedMs = capturedAtMs
             acceptedFrames++
             return true
@@ -103,6 +112,17 @@ internal class CameraAdaptiveFpsGate(
         staticStreak = 0
         staticCadence = false
         forcePending = true
+        forceSamplePending = true
+    }
+
+    @Synchronized
+    fun recordVisionCostMs(costMs: Long) {
+        lastVisionCostMs = costMs.coerceAtLeast(0L)
+    }
+
+    @Synchronized
+    fun setIdleListening(idle: Boolean) {
+        idleListening = idle
     }
 
     @Synchronized
@@ -112,7 +132,9 @@ internal class CameraAdaptiveFpsGate(
         staticStreak = 0
         staticCadence = false
         forcePending = false
+        forceSamplePending = false
         thermalThrottled = false
+        lastVisionCostMs = 0L
         acceptedFrames = 0L
         skippedFrames = 0L
     }
@@ -121,8 +143,20 @@ internal class CameraAdaptiveFpsGate(
     fun snapshot(): Stats =
         Stats(intervalMs(), staticStreak, forcePending, acceptedFrames, skippedFrames)
 
+    companion object {
+        fun forLiveVideo() = CameraAdaptiveFpsGate(
+            threshold = 8,
+            blockThreshold = 20,
+            staticIntervalMs = 5_000L,
+        ).apply { setIdleListening(true) }
+    }
+
     private fun intervalMs(): Long {
-        val sceneInterval = if (staticCadence) staticIntervalMs else minIntervalMs
+        val sceneInterval = when {
+            staticCadence -> staticIntervalMs
+            idleListening -> maxOf(minIntervalMs, 2_500L, (lastVisionCostMs * 2.5).toLong())
+            else -> minIntervalMs
+        }
         return if (thermalThrottled) maxOf(sceneInterval, 3_000L) else sceneInterval
     }
 }

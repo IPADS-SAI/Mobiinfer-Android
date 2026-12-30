@@ -1061,4 +1061,40 @@ class ModelPrefsStoreTest {
         assertTrue(ModelPrefsStore.imageToolRequested(prefs))
         assertTrue(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.NPU_HEXAGON))
     }
+
+    @Test
+    fun duplexMediaAudioDefaultsOffAndPersistsWithoutTriggeringReload() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("omni_duplex_media_audio", ModelPrefsStore.KEY_OMNI_DUPLEX_MEDIA_AUDIO)
+        assertFalse(ModelPrefsStore.getDuplexMediaAudioEnabled(prefs))
+
+        ModelPrefsStore.setDuplexMediaAudioEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.getDuplexMediaAudioEnabled(prefs))
+        assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+
+        ModelPrefsStore.setDuplexMediaAudioEnabled(prefs, false)
+        assertFalse(ModelPrefsStore.getDuplexMediaAudioEnabled(prefs))
+        assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+    }
+
+    @Test
+    fun duplexBargeInSensitivityDefaultsBalancedPersistsRoundTripAndFallsBackSafely() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("omni_duplex_barge_in_sensitivity", ModelPrefsStore.KEY_OMNI_DUPLEX_BARGE_IN_SENSITIVITY)
+        assertEquals(DuplexBargeInSensitivity.BALANCED, ModelPrefsStore.getDuplexBargeInSensitivity(prefs))
+
+        for (level in DuplexBargeInSensitivity.values()) {
+            ModelPrefsStore.setDuplexBargeInSensitivity(prefs, level)
+            assertEquals(level.prefValue, prefs.getString(ModelPrefsStore.KEY_OMNI_DUPLEX_BARGE_IN_SENSITIVITY, null))
+            assertEquals(level, ModelPrefsStore.getDuplexBargeInSensitivity(prefs))
+            assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        }
+
+        // Unknown / corrupted stored strings fall back cleanly to BALANCED.
+        prefs.edit().putString(ModelPrefsStore.KEY_OMNI_DUPLEX_BARGE_IN_SENSITIVITY, "unknown").apply()
+        assertEquals(DuplexBargeInSensitivity.BALANCED, ModelPrefsStore.getDuplexBargeInSensitivity(prefs))
+        assertEquals(DuplexBargeInSensitivity.HIGH, DuplexBargeInSensitivity.fromPrefValue("  HIGH "))
+        assertEquals(DuplexBargeInSensitivity.LOW, DuplexBargeInSensitivity.fromPrefValue("Low"))
+        assertEquals(DuplexBargeInSensitivity.BALANCED, DuplexBargeInSensitivity.fromPrefValue(null))
+    }
 }

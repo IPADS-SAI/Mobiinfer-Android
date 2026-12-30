@@ -7671,8 +7671,9 @@ struct voc_hg2_cached_slot {
 }  // namespace
 
 struct voc_hg2_exec_cache {
+    static constexpr int kSecondChunkSlot = voc_hg2_cache_keys::kNumSlots;
     voc_hg2_cache_keys keys;
-    voc_hg2_cached_slot slots[voc_hg2_cache_keys::kNumSlots];
+    voc_hg2_cached_slot slots[kSecondChunkSlot + 1];
     int active_slot = -1;
 };
 
@@ -7710,7 +7711,7 @@ int voc_hg2_cache_keys::find(int64_t T_mel, int64_t Tc) {
 }
 
 int voc_hg2_cache_keys::replacement(int64_t T_mel, int64_t Tc) const {
-    if (T_mel == kFirstTmel && Tc == 0) {
+    if (T_mel == kFirstTmel && Tc == 0 && slots_[kFirstChunkSlot].T_mel < 0) {
         return kFirstChunkSlot;
     }
     if (T_mel == kSteadyTmel && Tc == kSteadyTc) {
@@ -7795,7 +7796,7 @@ static bool voc_hg2_build_cached_slot(voc_hg2_model &       model,
 }
 
 static bool voc_hg2_activate_slot(voc_hg2_model & model, voc_hg2_exec_cache & cache, int slot_idx) {
-    if (slot_idx < 0 || slot_idx >= voc_hg2_cache_keys::kNumSlots) {
+    if (slot_idx < 0 || slot_idx > voc_hg2_exec_cache::kSecondChunkSlot) {
         return false;
     }
     if (cache.active_slot == slot_idx) {
@@ -8086,6 +8087,13 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
     if (voc_hg2_build_cached_slot(*this, tmp_runner, first_mel_frames, 0, cache->slots[keys::kFirstChunkSlot])) {
         cache->keys.set(keys::kFirstChunkSlot, first_mel_frames, 0);
     }
+    const int second_slot = voc_hg2_exec_cache::kSecondChunkSlot;
+    if (first_mel_frames < keys::kFirstTmel) {
+        // The second short window prepends the eight mel frames and source
+        // samples retained by the first. Keep its graph through final tails.
+        const int64_t second_mel_frames = first_mel_frames + flow::Token2Wav::kMelCacheLen;
+        (void) voc_hg2_build_cached_slot(*this, tmp_runner, second_mel_frames, keys::kSteadyTc, cache->slots[second_slot]);
+    }
 
     const bool do_vk_warmup = omni_t2w_backend_is_vulkan(backend) &&
                               !omni_t2w_env_is_disabled(std::getenv("OMNI_VOC_WARMUP"));
@@ -8142,6 +8150,14 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
             }
             return cpu_ok;
         }
+        if (cache->slots[second_slot].gf) {
+            double second_ms = 0.0;
+            if (!warm_slot(second_slot, second_ms)) {
+                LOG_ERROR("voc_hg2_model_init_from_gguf: Vulkan second-chunk warmup failed\n");
+                voc_hg2_model_free();
+                return false;
+            }
+        }
         if (cache->slots[keys::kFirstChunkSlot].gf) {
             double first_ms = 0.0;
             if (!warm_slot(keys::kFirstChunkSlot, first_ms)) {
@@ -8154,6 +8170,9 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
         if (cache->slots[keys::kSteadySlot].gf) {
             auto & steady = cache->slots[keys::kSteadySlot];
             (void) steady.binding.bind(galloc, steady.ctx, steady.gf);
+        }
+        if (cache->slots[second_slot].gf) {
+            (void) voc_hg2_activate_slot(*this, *cache, second_slot);
         }
         if (cache->slots[keys::kFirstChunkSlot].gf) {
             (void) voc_hg2_activate_slot(*this, *cache, keys::kFirstChunkSlot);
@@ -8264,7 +8283,9 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
     int target_slot;
     {
         omni::flow::profile::ScopeTimer _t("voc.build_alloc");
-        target_slot = cache.keys.find(T_mel, Tc);
+        const auto & second = cache.slots[voc_hg2_exec_cache::kSecondChunkSlot];
+        target_slot = second.T_mel == T_mel && second.Tc == Tc
+            ? voc_hg2_exec_cache::kSecondChunkSlot : cache.keys.find(T_mel, Tc);
         if (target_slot < 0) {
             target_slot = cache.keys.replacement(T_mel, Tc);
             if (cache.active_slot == target_slot) {
@@ -11946,21 +11967,168 @@ void crop_t_tail_b1(const std::vector<float> & in_bt, int64_t keep_T, std::vecto
     std::memcpy(out_bt.data(), src, (size_t) keep_T * sizeof(float));
 }
 
+void ensure_hann_crossfade_window(int64_t fade_len, std::vector<float> & window_out) {
+    window_out.clear();
+    if (fade_len <= 0) {
+        return;
+    }
+    window_out.resize((size_t) fade_len);
+    if (fade_len == 1) {
+        window_out[0] = 0.5f;
+        return;
+    }
+    const double pi    = std::acos(-1.0);
+    const double denom = (double) (fade_len - 1);
+    for (int64_t i = 0; i < fade_len; ++i) {
+        window_out[(size_t) i] = (float) (0.5 * (1.0 - std::cos(pi * (double) i / denom)));
+    }
+    window_out[0]                       = 0.0f;
+    window_out[(size_t) (fade_len - 1)] = 1.0f;
+}
+
 void ensure_hamming_window_2n(int64_t n, std::vector<float> & window_out) {
-    // Hamming window for overlap-add crossfade.
+    // Centered exact-zero-edge 20 ms Hann crossfade weights [w_in(0..n-1), w_out(0..n-1)]
+    // with w_in + w_out === 1.0 (eliminates both the 160 ms comb-filter zone and the
+    // 0.08 Hamming endpoint amplitude step).
     window_out.clear();
     if (n <= 0) {
         return;
     }
-    const int64_t N     = 2 * n;
-    const double  denom = (N > 1) ? (double) (N - 1) : 1.0;
-    const double  pi    = std::acos(-1.0);
+    const int64_t fade_len = std::min<int64_t>(n, Token2Wav::kCrossfadeLen);
+    const int64_t start    = (n - fade_len) / 2;
+    const int64_t end      = start + fade_len;
+    std::vector<float> ramp;
+    ensure_hann_crossfade_window(fade_len, ramp);
 
-    window_out.resize((size_t) N);
-    for (int64_t i = 0; i < N; ++i) {
-        const double a         = 2.0 * pi * (double) i / denom;
-        window_out[(size_t) i] = (float) (0.54 - 0.46 * std::cos(a));
+    window_out.resize((size_t) (2 * n));
+    for (int64_t i = 0; i < n; ++i) {
+        float w_in;
+        if (i < start) {
+            w_in = 0.0f;
+        } else if (i < end) {
+            w_in = ramp[(size_t) (i - start)];
+        } else {
+            w_in = 1.0f;
+        }
+        window_out[(size_t) i]       = w_in;
+        window_out[(size_t) (i + n)] = 1.0f - w_in;
     }
+}
+
+int64_t wsola_fade_in_out_b1(std::vector<float> &       wave_inout,
+                             const std::vector<float> & prev_tail,
+                             const std::vector<float> & fade_window,
+                             std::vector<float> &       scratch_buf,
+                             int64_t                    overlap_n,
+                             int64_t                    max_lag) {
+    if (overlap_n <= 0) {
+        return 0;
+    }
+    const int64_t M = (int64_t) wave_inout.size();
+    if ((int64_t) prev_tail.size() < overlap_n || M < overlap_n) {
+        return 0;
+    }
+    const int64_t L = fade_window.empty()
+        ? std::min<int64_t>(overlap_n, Token2Wav::kCrossfadeLen)
+        : std::min<int64_t>(overlap_n, (int64_t) fade_window.size());
+    if (L <= 0) {
+        return 0;
+    }
+    const int64_t start_prev  = (overlap_n - L) / 2;
+    const int64_t lag_cap     = std::max<int64_t>(0, max_lag);
+    const int64_t max_neg_lag = std::min<int64_t>(lag_cap, start_prev);
+    const int64_t max_pos_lag = std::max<int64_t>(
+        0, std::min<int64_t>({lag_cap, overlap_n - (start_prev + L), M - overlap_n}));
+
+    const float * a = prev_tail.data() + start_prev;
+    const float * b = wave_inout.data();
+
+    auto compute_ncc = [&](int64_t lag, int64_t stride) -> float {
+        const float * cand = b + (start_prev + lag);
+        double dot = 0.0;
+        double ea  = 0.0;
+        double eb  = 0.0;
+        for (int64_t i = 0; i < L; i += stride) {
+            const double av = a[i];
+            const double bv = cand[i];
+            dot += av * bv;
+            ea  += av * av;
+            eb  += bv * bv;
+        }
+        if (ea <= 1e-8 || eb <= 1e-8) {
+            return 0.0f;
+        }
+        const double denom = std::sqrt(ea * eb);
+        return denom > 0.0 ? (float) (dot / denom) : 0.0f;
+    };
+
+    int64_t best_lag = 0;
+    if (max_neg_lag > 0 || max_pos_lag > 0) {
+        const float inv_lag_cap = lag_cap > 0 ? 1.0f / (float) lag_cap : 0.0f;
+        // Mild proximity bias (<=1% across +-6 ms) prefers the closest pitch period on ties.
+        const auto lag_score = [&](float ncc, int64_t lag) -> float {
+            return ncc - 0.01f * (float) std::llabs(lag) * inv_lag_cap;
+        };
+
+        // Stage 1: coarse search (lag step 2, sample stride 2).
+        int64_t coarse_lag   = 0;
+        float   coarse_score = lag_score(compute_ncc(0, 2), 0);
+        for (int64_t lag = -max_neg_lag; lag <= max_pos_lag; lag += 2) {
+            const float score = lag_score(compute_ncc(lag, 2), lag);
+            if (score > coarse_score) {
+                coarse_score = score;
+                coarse_lag   = lag;
+            }
+        }
+        // Stage 2: fine search (+-2 around coarse optimum, full sample resolution).
+        const float ncc_at_0 = compute_ncc(0, 1);
+        float       best_ncc = ncc_at_0;
+        float       best_score = lag_score(ncc_at_0, 0);
+        const int64_t fine_lo = std::max<int64_t>(-max_neg_lag, coarse_lag - 2);
+        const int64_t fine_hi = std::min<int64_t>(max_pos_lag, coarse_lag + 2);
+        for (int64_t lag = fine_lo; lag <= fine_hi; ++lag) {
+            const float ncc   = (lag == 0) ? ncc_at_0 : compute_ncc(lag, 1);
+            const float score = lag_score(ncc, lag);
+            if (score > best_score) {
+                best_score = score;
+                best_ncc   = ncc;
+                best_lag   = lag;
+            }
+        }
+        // Keep lag=0 on unvoiced/silence or when already aligned.
+        if (best_ncc <= 0.25f || best_ncc <= ncc_at_0 + 1e-4f) {
+            best_lag = 0;
+        }
+    }
+
+    const int64_t start_cur = start_prev + best_lag;
+    const int64_t M_out     = M - best_lag;
+    const bool    use_local_ramp = (int64_t) fade_window.size() != L;
+    std::vector<float> local_ramp;
+    const float * w_ptr = fade_window.data();
+    if (use_local_ramp) {
+        ensure_hann_crossfade_window(L, local_ramp);
+        w_ptr = local_ramp.data();
+    }
+
+    scratch_buf.resize((size_t) M_out);
+    if (start_prev > 0) {
+        std::memcpy(scratch_buf.data(), prev_tail.data(), (size_t) start_prev * sizeof(float));
+    }
+    for (int64_t i = 0; i < L; ++i) {
+        const float w = w_ptr[(size_t) i];
+        scratch_buf[(size_t) (start_prev + i)] =
+            prev_tail[(size_t) (start_prev + i)] * (1.0f - w) + wave_inout[(size_t) (start_cur + i)] * w;
+    }
+    const int64_t tail_src = start_cur + L;
+    const int64_t tail_len = M - tail_src;
+    if (tail_len > 0) {
+        std::memcpy(scratch_buf.data() + (size_t) (start_prev + L),
+                    wave_inout.data() + (size_t) tail_src,
+                    (size_t) tail_len * sizeof(float));
+    }
+    wave_inout.swap(scratch_buf);
+    return best_lag;
 }
 
 void fade_in_out_b1(std::vector<float> &       wave_inout,
@@ -11973,9 +12141,65 @@ void fade_in_out_b1(std::vector<float> &       wave_inout,
     if ((int64_t) prev_tail.size() < n || (int64_t) wave_inout.size() < n || (int64_t) window_2n.size() < 2 * n) {
         return;
     }
-    for (int64_t i = 0; i < n; ++i) {
-        wave_inout[(size_t) i] =
-            wave_inout[(size_t) i] * window_2n[(size_t) i] + prev_tail[(size_t) i] * window_2n[(size_t) (i + n)];
+    std::vector<float> ramp;
+    std::vector<float> scratch;
+    ensure_hann_crossfade_window(std::min<int64_t>(n, Token2Wav::kCrossfadeLen), ramp);
+    wsola_fade_in_out_b1(wave_inout, prev_tail, ramp, scratch, n, Token2Wav::kWsolaMaxLag);
+}
+
+void apply_dc_blocker_and_soft_clip_b1(std::vector<float> & wave_inout,
+                                       float &              dc_x_prev,
+                                       float &              dc_y_prev) {
+    constexpr float kDcAlpha   = 0.995f;
+    constexpr float kKnee      = 0.92f;
+    constexpr float kHeadroom  = 0.0799f;  // C1 continuous at +-0.92, strictly bounded in (-1.0, 1.0)
+    constexpr float kInvHead   = 1.0f / kHeadroom;
+
+    float xp = std::isfinite(dc_x_prev) ? dc_x_prev : 0.0f;
+    float yp = std::isfinite(dc_y_prev) ? dc_y_prev : 0.0f;
+    for (float & sample : wave_inout) {
+        const float x = std::isfinite(sample) ? sample : 0.0f;
+        const float y = x - xp + kDcAlpha * yp;
+        xp = x;
+        yp = y;
+        const float ay = std::fabs(y);
+        if (ay <= kKnee) {
+            sample = y;
+        } else {
+            const float clipped = kKnee + kHeadroom * std::tanh((ay - kKnee) * kInvHead);
+            sample = std::copysign(clipped, y);
+        }
+    }
+    dc_x_prev = xp;
+    dc_y_prev = yp;
+}
+
+void apply_edge_fade_b1(std::vector<float> & wave_inout,
+                        bool                 fade_in,
+                        bool                 fade_out,
+                        int64_t              fade_samples) {
+    const int64_t n = (int64_t) wave_inout.size();
+    if (n <= 0 || fade_samples <= 0 || (!fade_in && !fade_out)) {
+        return;
+    }
+    const int64_t len   = std::min<int64_t>(n, fade_samples);
+    const double  pi    = std::acos(-1.0);
+    const double  denom = (len > 1) ? (double) (len - 1) : 1.0;
+
+    if (fade_in) {
+        for (int64_t i = 0; i < len; ++i) {
+            const float g = (len > 1) ? (float) (0.5 * (1.0 - std::cos(pi * (double) i / denom))) : 0.0f;
+            wave_inout[(size_t) i] *= g;
+        }
+        wave_inout[0] = 0.0f;
+    }
+    if (fade_out) {
+        const int64_t base = n - len;
+        for (int64_t i = 0; i < len; ++i) {
+            const float g = (len > 1) ? (float) (0.5 * (1.0 + std::cos(pi * (double) i / denom))) : 0.0f;
+            wave_inout[(size_t) (base + i)] *= g;
+        }
+        wave_inout[(size_t) (n - 1)] = 0.0f;
     }
 }
 
@@ -12133,6 +12357,9 @@ bool Token2Wav::finish_prepared_stream() {
         }
     }
     token2wav_utils::ensure_hamming_window_2n((int64_t) kSourceCacheLen, voc_speech_window_);
+    token2wav_utils::ensure_hann_crossfade_window((int64_t) kCrossfadeLen, voc_fade_window_);
+    dc_x_prev_ = 0.0f;
+    dc_y_prev_ = 0.0f;
     voc_runner_.model = voc_model_.get();
     models_loaded_    = true;
     return true;
@@ -12163,6 +12390,9 @@ bool Token2Wav::load_models(const std::string & encoder_gguf,
     voc_Tc_ = 0;
     voc_speech_cache_bt_.clear();
     voc_speech_window_.clear();
+    voc_fade_window_.clear();
+    dc_x_prev_ = 0.0f;
+    dc_y_prev_ = 0.0f;
 
     const int n_threads = omni_t2w_default_threads();
     voc_loaded_threads_ = n_threads;
@@ -12242,7 +12472,10 @@ bool Token2Wav::start_stream_with_prompt_cache_gguf(const std::string & prompt_c
     voc_cache_source_bt1_.clear();
     voc_Tc_ = 0;
     voc_speech_cache_bt_.clear();
+    dc_x_prev_ = 0.0f;
+    dc_y_prev_ = 0.0f;
     token2wav_utils::ensure_hamming_window_2n((int64_t) kSourceCacheLen, voc_speech_window_);
+    token2wav_utils::ensure_hann_crossfade_window((int64_t) kCrossfadeLen, voc_fade_window_);
 
     if (!models_loaded_) {
         LOG_ERROR( "Token2Wav.start_stream_with_prompt_cache_gguf: models not loaded\n");
@@ -12263,7 +12496,10 @@ bool Token2Wav::start_stream_with_prompt(const Token2Mel::PromptBundle & prompt,
     voc_cache_source_bt1_.clear();
     voc_Tc_ = 0;
     voc_speech_cache_bt_.clear();
+    dc_x_prev_ = 0.0f;
+    dc_y_prev_ = 0.0f;
     token2wav_utils::ensure_hamming_window_2n((int64_t) kSourceCacheLen, voc_speech_window_);
+    token2wav_utils::ensure_hann_crossfade_window((int64_t) kCrossfadeLen, voc_fade_window_);
 
     if (!models_loaded_) {
         LOG_ERROR( "Token2Wav.start_stream_with_prompt: models not loaded\n");
@@ -12394,7 +12630,9 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
     const auto t_voc1 = clock::now();
 
     if (!voc_speech_cache_bt_.empty()) {
-        token2wav_utils::fade_in_out_b1(wave_bt_out, voc_speech_cache_bt_, voc_speech_window_, (int64_t) kSourceCacheLen);
+        token2wav_utils::wsola_fade_in_out_b1(
+            wave_bt_out, voc_speech_cache_bt_, voc_fade_window_, voc_splice_buf_,
+            (int64_t) kSourceCacheLen, (int64_t) kWsolaMaxLag);
     }
 
     {
@@ -12412,6 +12650,11 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
 
     out_T_audio = emitted_samples(static_cast<int64_t>(wave_bt_out.size()), is_final);
     wave_bt_out.resize(static_cast<size_t>(out_T_audio));
+
+    if (!wave_bt_out.empty()) {
+        token2wav_utils::apply_dc_blocker_and_soft_clip_b1(wave_bt_out, dc_x_prev_, dc_y_prev_);
+        token2wav_utils::apply_edge_fade_b1(wave_bt_out, is_first, is_final, (int64_t) kEdgeFadeLen);
+    }
 
     if (!is_final && vocoder_uses_vulkan() && !voc_slow_gpu_fallback_attempted_) {
         const int64_t chunk_idx = voc_steady_chunk_count_++;
@@ -12459,10 +12702,14 @@ bool Token2Wav::reset_stream() {
     voc_cache_source_bt1_.clear();
     voc_Tc_ = 0;
     voc_speech_cache_bt_.clear();
+    dc_x_prev_ = 0.0f;
+    dc_y_prev_ = 0.0f;
     if (models_loaded_) {
         token2wav_utils::ensure_hamming_window_2n((int64_t) kSourceCacheLen, voc_speech_window_);
+        token2wav_utils::ensure_hann_crossfade_window((int64_t) kCrossfadeLen, voc_fade_window_);
     } else {
         voc_speech_window_.clear();
+        voc_fade_window_.clear();
     }
     return restored;
 }

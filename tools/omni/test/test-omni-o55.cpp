@@ -8,6 +8,8 @@
 #include "vision.h"
 #include "omni-impl.h"
 #include "common.h"
+#include "sampling.h"
+#include "speculative.h"
 #include "omni_speech_pipeline.h"
 #include "tts-condition-graph.h"
 #include "token2wav/token2wav-impl.h"
@@ -31,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <fstream>
@@ -3503,7 +3506,8 @@ static int test_duplex_frame_admission() {
 }
 
 static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int width = 32,
-                                         int layers = 1, int heads = 1, int ffn_width = 0) {
+                                         int layers = 1, int heads = 1, int ffn_width = 0,
+                                         bool extra_eog = false) {
     gguf_context_ptr gguf(gguf_init_empty());
     if (!gguf) {
         return nullptr;
@@ -3522,6 +3526,10 @@ static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int 
     for (int i = 6; i < vocab_size; ++i) {
         token_storage.push_back("token_" + std::to_string(i));
     }
+    if (extra_eog) {
+        token_storage.at(4) = "<|im_end|>";
+        token_storage.at(5) = "<|endoftext|>";
+    }
     std::vector<const char *> tokens;
     for (const auto & token : token_storage) {
         tokens.push_back(token.c_str());
@@ -3530,6 +3538,9 @@ static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int 
     std::vector<int32_t> types(vocab_size, 1);
     types[0] = 2;
     types[1] = types[2] = 3;
+    if (extra_eog) {
+        types[4] = types[5] = 3;
+    }
     gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
     gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
     gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
@@ -3546,6 +3557,182 @@ static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int 
             std::vector<float> weights(ggml_nelements(tensor), *static_cast<float *>(data));
             ggml_backend_tensor_set(tensor, weights.data(), 0, ggml_nbytes(tensor));
         }, &weight, params));
+}
+
+static int test_simplex_eog() {
+    llama_backend_init();
+    auto model = make_kv_test_model(0.03f, 6, 32, 1, 1, 0, true);
+    CHECK(model);
+    const auto * vocab = llama_model_get_vocab(model.get());
+    omni_context ctx;
+    ctx.model = model.get();
+    ctx.special_token_eos = llama_vocab_eos(vocab);
+    ctx.special_token_tts_eos = 1;
+    ctx.duplex_mode = false;
+    CHECK(ctx.special_token_eos == 2);
+    CHECK(omni_is_end_token(&ctx, 1));
+    CHECK(omni_is_end_token(&ctx, 2));
+    CHECK(!omni_is_end_token(&ctx, 3));
+    for (const llama_token eog : {4, 5}) {
+        CHECK(llama_vocab_is_eog(vocab, eog));
+        CHECK(omni_is_end_token(&ctx, eog));
+    }
+    ctx.duplex_mode = true;
+    CHECK(!omni_is_end_token(&ctx, 4));
+    CHECK(!omni_is_end_token(&ctx, 5));
+    return 0;
+}
+
+static int test_duplex_verify_and_unit_close() {
+    llama_backend_init();
+    auto model = make_kv_test_model(0.03f, 12);
+    CHECK(model);
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx = 256;
+    cparams.n_batch = cparams.n_ubatch = 32;
+    cparams.n_threads = cparams.n_threads_batch = 1;
+    cparams.no_perf = false;
+
+    // Token 5 is SPEAK. This earlier occurrence gives the n-gram draft
+    // four tokens beyond the first spoken anchor in the next reply.
+    llama_tokens prompt{1, 3, 5, 3, 3, 3, 3, 3, 3, 3};
+    constexpr llama_token listen_token = 4;
+    constexpr llama_token chunk_eos = 8;
+    constexpr llama_token turn_eos = 9;
+    constexpr llama_token forced_listen_failure = -2;
+    constexpr llama_token forced_listen_no_snapshot = -3;
+    for (const auto end_token :
+         {listen_token, turn_eos, chunk_eos, LLAMA_TOKEN_NULL, forced_listen_failure, forced_listen_no_snapshot}) {
+        const bool listen = end_token == listen_token;
+        const bool token_cap = end_token == LLAMA_TOKEN_NULL;
+        const bool no_snapshot = end_token == forced_listen_no_snapshot;
+        const bool fail_close = end_token == forced_listen_failure || no_snapshot;
+        cparams.n_ubatch = fail_close ? 1 : 32;
+        llama_context_ptr target(llama_init_from_model(model.get(), cparams));
+        CHECK(target);
+        CHECK(llama_decode(target.get(), llama_batch_get_one(prompt.data(), prompt.size())) == 0);
+        llama_synchronize(target.get());
+        llama_perf_context_reset(target.get());
+
+        common_params params;
+        params.n_ctx = 4096;
+        params.n_predict = token_cap ? 5 : 64;
+        params.sampling.temp = 0;
+        params.sampling.logit_bias = {{end_token == turn_eos ? turn_eos : 3, 100.0f}};
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE};
+        params.speculative.ngram_simple.size_n = 2;
+        params.speculative.ngram_simple.size_m = 4;
+        params.speculative.draft.n_max = 4;
+        common_sampler_ptr sampler(common_sampler_init(model.get(), params.sampling));
+        common_speculative_ptr spec(common_speculative_init(params.speculative, 1));
+        CHECK(sampler && spec);
+
+        TTSThreadInfo tts(8);
+        tts.stage = std::make_unique<OmniStageQueue<LLMOut>>(8);
+        omni_context ctx;
+        ctx.model = model.get();
+        ctx.ctx_llama = target.get();
+        ctx.ctx_sampler = sampler.get();
+        ctx.ctx_spec = spec.get();
+        ctx.duplex_mode = ctx.duplex_slot_protocol = ctx.ls_binary_mode = true;
+        ctx.special_token_listen = listen_token;
+        ctx.special_token_speak = 5;
+        ctx.slot_token_ai_spoken_end = 6;
+        ctx.special_token_unit_end = 7;
+        ctx.special_token_chunk_eos = chunk_eos;
+        ctx.special_token_turn_eos = turn_eos;
+        ctx.special_token_eos = 2;
+        ctx.force_listen_count = 0;
+        ctx.ls_speak_threshold = 1.0f;
+        ctx.current_turn_ended = listen;
+        ctx.n_past = prompt.size();
+        ctx.spec_prompt_tokens = prompt;
+        ctx.max_new_speak_tokens_per_chunk = 25;
+        ctx.use_tts = !listen;
+        ctx.tts_thread_info = &tts;
+
+        if (fail_close) {
+            ctx.force_listen_count = 1;
+            ctx.tts_thread_info = nullptr;
+            if (no_snapshot) {
+                ctx.ctx_spec = nullptr;
+            } else {
+                ctx.system_snapshot_n_past = ctx.n_past;
+                ctx.system_snapshot_canvas_pos = {ctx.n_past, ctx.n_past};
+                ctx.system_snapshot_spec_tokens = prompt;
+                auto & snapshot = ctx.system_state_snapshot;
+                snapshot.resize(llama_state_seq_get_size(target.get(), 0));
+                CHECK(!snapshot.empty());
+                CHECK(llama_state_seq_get_data(target.get(), snapshot.data(), snapshot.size(), 0) == snapshot.size());
+            }
+
+            struct {
+                const int & n_past;
+                int fail_at;
+                bool aborted = false;
+            } fault{ctx.n_past, ctx.n_past + 2};
+            llama_set_abort_callback(target.get(), [](void * data) {
+                auto & state = *static_cast<decltype(fault) *>(data);
+                state.aborted = state.n_past >= state.fail_at;
+                return state.aborted;
+            }, &fault);
+            CHECK(!duplex_do_decode(&ctx, &params, "", -1, false, 0, 0));
+            llama_set_abort_callback(target.get(), nullptr, nullptr);
+            CHECK(fault.aborted && ctx.audio_generation == 1);
+            CHECK(ctx.text_queue.empty() && ctx.text_done_flag);
+            CHECK(ctx.system_snapshot_restore_failed == no_snapshot);
+            if (!no_snapshot) {
+                CHECK(ctx.n_past == (int) prompt.size());
+                CHECK(ctx.canvas_pos.pos == ctx.n_past && ctx.canvas_pos.text_pos == ctx.n_past);
+                CHECK(llama_memory_seq_pos_max(llama_get_memory(target.get()), 0) == ctx.n_past - 1);
+                CHECK(ctx.spec_suspended && ctx.spec_prompt_tokens.empty());
+            }
+            continue;
+        }
+
+        CHECK(duplex_do_decode(&ctx, &params, "", -1, !listen, 0, 0));
+        llama_synchronize(target.get());
+        CHECK(ctx.ended_with_listen == listen);
+        const int added = token_cap ? params.n_predict + 2 : listen ? 3 : end_token == turn_eos ? 4 : 29;
+        CHECK(ctx.n_past == (int) prompt.size() + added);
+        CHECK(ctx.canvas_pos.pos == ctx.n_past && ctx.canvas_pos.text_pos == ctx.n_past);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(target.get()), 0) == ctx.n_past - 1);
+        CHECK(ctx.spec_prompt_tokens.size() == (size_t) ctx.n_past);
+        CHECK(ctx.spec_prompt_tokens[ctx.n_past - 3] == (token_cap ? 3 : end_token));
+        CHECK(ctx.spec_prompt_tokens[ctx.n_past - 2] == 6 && ctx.spec_prompt_tokens.back() == 7);
+        if (token_cap) {
+            CHECK(ctx.current_turn_ended && !ctx.text_queue.empty() && ctx.text_queue.back() == "__END_OF_TURN__");
+            CHECK(tts.stage->telemetry().depth == 1);
+            const auto item = tts.stage->pop();
+            CHECK(item && item->payload->token_ids == std::vector<llama_token>(4, 3));
+            CHECK(item->payload->llm_finish && item->payload->is_end_of_turn);
+        } else if (listen) {
+            CHECK(llama_perf_context(target.get()).n_p_eval == 3);
+            CHECK(tts.stage->telemetry().depth == 0);
+        } else if (end_token == turn_eos) {
+            CHECK(llama_perf_context(target.get()).n_p_eval == 3);
+            CHECK(tts.stage->telemetry().depth == 1);
+            const auto item = tts.stage->pop();
+            CHECK(item && item->payload->token_ids.empty());
+            CHECK(item->payload->llm_finish && item->payload->is_end_of_turn);
+            CHECK(ctx.current_turn_ended && !ctx.slide_last_was_listen);
+
+            // Live turn_id=5->6 regression: a LISTEN tick immediately following TURN_EOS
+            // must NOT enqueue a second empty is_end_of_turn flush to TTS.
+            CHECK(duplex_do_decode(&ctx, &params, "", -1, true, 0, 0));
+            CHECK(ctx.ended_with_listen && ctx.slide_last_was_listen);
+            CHECK(tts.stage->telemetry().depth == 0);
+        } else {
+            CHECK(llama_perf_context(target.get()).n_p_eval >= 8);
+            CHECK(tts.stage->telemetry().depth == 4);
+            for (const size_t size : {7, 7, 7, 4}) {
+                const auto item = tts.stage->pop();
+                CHECK(item && item->payload->token_ids == std::vector<llama_token>(size, 3));
+                CHECK(item->payload->hidden_states.size() == size * 32);
+            }
+        }
+    }
+    return 0;
 }
 
 static int test_duplex_htp_kv_config() {
@@ -5347,7 +5534,10 @@ static int test_paged_moe() {
     CHECK(profile_at(reserve_mib + draft_mib + 40 * expert_slot_mib - 1).draft_max == 0);
     const auto medium = profile_at(reserve_mib + draft_mib + 40 * expert_slot_mib);
     CHECK(medium.window == 32 && medium.draft_max == 2);
-    CHECK(profile_at(reserve_mib + draft_mib + 64 * expert_slot_mib - 1).window == 32);
+    CHECK(profile_at(reserve_mib + draft_mib + 56 * expert_slot_mib - 1).window == 32);
+    const auto intermediate = profile_at(reserve_mib + draft_mib + 56 * expert_slot_mib);
+    CHECK(intermediate.window == 48 && intermediate.draft_max == 4);
+    CHECK(profile_at(reserve_mib + draft_mib + 64 * expert_slot_mib - 1).window == 48);
     const auto large = profile_at(reserve_mib + draft_mib + 64 * expert_slot_mib);
     CHECK(large.window == 56 && large.draft_max == 4);
     const auto ample = profile_at(reserve_mib + draft_mib + 88 * expert_slot_mib);
@@ -5380,10 +5570,38 @@ static int test_paged_moe() {
         const auto video = omni_paged_moe_profile(10226, 6700, 347, 74, unknown_ram, true);
         CHECK(video.window == 16 && video.draft_max == 0);
     }
-    const auto hq4_cold_video = omni_paged_moe_profile(10226, 6700, 347, 74, phone_16gb, true);
+    CHECK(omni_paged_moe_reserve_mib(0, 0, 8192, true) == 6700);
+    CHECK(omni_paged_moe_reserve_mib(0, 0, 8192, false) == 4500);
+    CHECK(omni_paged_moe_reserve_mib(1600 * mib, 0, 8192, false) == 4500);
+    CHECK(omni_paged_moe_reserve_mib(2500 * mib, 0, 8192, false) == 4600);
+    CHECK(omni_paged_moe_reserve_mib(1850 * mib, 0, 8192, true) == 6700);
+    CHECK(omni_paged_moe_reserve_mib(1850 * mib, -1, 8192, true) == 6700);
+    constexpr int64_t hq4_dense = 2400 * mib;
+    const auto hq4_reserve = omni_paged_moe_reserve_mib(hq4_dense, 900 * mib, 8192, true);
+    const auto hq4_cold_video = omni_paged_moe_profile(10226, hq4_reserve, 347, 74, phone_16gb, true, hq4_dense);
     CHECK(hq4_cold_video.window == 32 && hq4_cold_video.chunk_slots == 8 &&
           hq4_cold_video.backings == 5 && hq4_cold_video.draft_max == 2);
     CHECK(hq4_cold_video.chunk_slots * hq4_cold_video.backings * 74 < hq4_cold_video.budget_mib);
+    CHECK(omni_prefill_batch_profile(hq4_cold_video, true).prefill_banks == 2);
+    // Widening would otherwise be possible with this cold-start memory reading.
+    CHECK(omni_paged_moe_profile(13000, hq4_reserve, 347, 74, phone_16gb, true, hq4_dense).window == 32);
+    CHECK(omni_paged_moe_profile(13000, 6700, 347, 74, phone_16gb, true).window == 32);
+    constexpr int64_t hq3_dense = 1850 * mib - 1;
+    constexpr int64_t hq3_vision = 550 * mib - 1;
+    const auto hq3_reserve = omni_paged_moe_reserve_mib(hq3_dense, hq3_vision, 8192, true);
+    CHECK(hq3_reserve == 5800);
+    CHECK(omni_paged_moe_reserve_mib(1850 * mib, hq3_vision, 9216, true) == 5928);
+    const auto hq3_cold_video = omni_paged_moe_profile(9469, hq3_reserve, 347, 59, phone_16gb, true, hq3_dense);
+    CHECK(hq3_cold_video.window == 48 && hq3_cold_video.draft_max == 4);
+    CHECK((hq3_cold_video.window + 8) * 59 <= hq3_cold_video.budget_mib);
+    CHECK(omni_prefill_batch_profile(hq3_cold_video, true).prefill_banks == 2);
+    const auto hq3_lighter = omni_paged_moe_reserve_mib(1600 * mib, hq3_vision, 8192, true);
+    CHECK(hq3_lighter == 5550);
+    const auto hq3_larger_window = omni_paged_moe_profile(9469, hq3_lighter, 347, 55, phone_16gb, true, 1600 * mib);
+    CHECK(hq3_larger_window.window == 56 && hq3_larger_window.draft_max == 4);
+    CHECK(omni_prefill_batch_profile(hq3_larger_window, true).prefill_banks == 2);
+    CHECK(omni_prefill_delta_maps(hq3_cold_video, 256, 2) == 64);
+    CHECK(omni_prefill_delta_maps(hq3_larger_window, 256, 2) == 32);
     const auto hq4_voice = omni_paged_moe_profile(10226, 4500, 347, 74, phone_16gb, false);
     CHECK(hq4_voice.window == 56 && hq4_voice.draft_max == 4);
     const auto hq4_24gb_video = omni_paged_moe_profile(17000, 6700, 347, 74);
@@ -5402,10 +5620,15 @@ static int test_hot_vision_htp_admission() {
 
 static int test_prefill_batch_profile() {
     OmniPagedMoeProfile profile{};
-    profile.window = 79;
+    profile.window = 31;
     const auto smaller_window = omni_prefill_batch_profile(profile, true);
     CHECK(smaller_window.n_batch == 512 && smaller_window.n_ubatch == 512 && smaller_window.prefill_banks == 1);
 
+    for (const int window : {32, 48, 56, 79}) {
+        profile.window = window;
+        const auto shared = omni_prefill_batch_profile(profile, true);
+        CHECK(shared.n_batch == 512 && shared.n_ubatch == 512 && shared.prefill_banks == 2);
+    }
     profile.window = 80;
     const auto shared = omni_prefill_batch_profile(profile, true);
     CHECK(shared.n_batch == 1024 && shared.n_ubatch == 512 && shared.prefill_banks == 2);
@@ -5419,13 +5642,24 @@ static int test_prefill_batch_profile() {
 static int test_progressive_boot_window() {
     CHECK(omni_progressive_boot_window(16, true) == 24);
     CHECK(omni_progressive_boot_window(32, true) == 40);
+    CHECK(omni_progressive_boot_window(40, true) == 40);
+    CHECK(omni_progressive_boot_window(48, true) == 56);
     CHECK(omni_progressive_boot_window(56, false) == 64);
-    CHECK(omni_progressive_boot_window(56, true) == 40);
-    CHECK(omni_progressive_boot_window(80, true) == 40);
+    CHECK(omni_progressive_boot_window(56, true) == 64);
+    CHECK(omni_progressive_boot_window(80, true) == 64);
     CHECK(omni_progressive_boot_window(80, false) == 88);
-    CHECK(omni_progressive_boot_window(120, true) == 40);
-    CHECK(omni_progressive_boot_window(160, true) == 40);
+    CHECK(omni_progressive_boot_window(120, true) == 64);
+    CHECK(omni_progressive_boot_window(160, true) == 64);
     CHECK(omni_progressive_boot_window(160, false) == 88);
+
+    constexpr int64_t k12GiB = 12LL * 1024 * 1024 * 1024;
+    constexpr int64_t k16GiB = 16LL * 1024 * 1024 * 1024;
+    CHECK(omni_duplex_graph_cache_size(true, 8500, k16GiB) == 16);
+    CHECK(omni_duplex_graph_cache_size(true, 7000, k16GiB) == 16);
+    CHECK(omni_duplex_graph_cache_size(true, 6999, k16GiB) == 8);
+    CHECK(omni_duplex_graph_cache_size(true, 8500, k12GiB) == 8);
+    CHECK(omni_duplex_graph_cache_size(false, 8500, k16GiB) == 8);
+    CHECK(omni_duplex_graph_cache_size(true, 7500, 0) == 16);
     return 0;
 }
 
@@ -5460,16 +5694,32 @@ static int test_duplex_t2w_first_window() {
     using namespace omni::flow;
     constexpr size_t full = Token2Mel::kDt;
     constexpr size_t overlap = Token2Mel::kPreLookahead;
-    CHECK(first_chunk_tokens(nullptr) == 16);
+    // Steady 28-token (25 main + 3 lookahead) window is the default; explicit overrides in [16, 28] remain honored.
+    CHECK(first_chunk_tokens(nullptr) == (int) full);
     for (const char * bad : {"", "15", "29", "-16", "16x", " 16", "99999999999999999999"}) {
-        CHECK(first_chunk_tokens(bad) == 16);
+        CHECK(first_chunk_tokens(bad) == (int) full);
     }
     for (int window = 16; window <= 28; ++window) {
         CHECK(first_chunk_tokens(std::to_string(window).c_str()) == window);
         CHECK(!duplex_t2w_ready_to_enqueue(window - overlap - 1, window));
         CHECK(duplex_t2w_ready_to_enqueue(window - overlap, window));
-        CHECK(duplex_t2w_ready_to_enqueue(window - overlap + Token2Mel::kChunkMain, window));
+        const auto ramp = duplex_t2w_fast_start_windows(window) * (window - overlap);
+        CHECK(duplex_t2w_ready_to_enqueue(ramp + Token2Mel::kChunkMain, window));
     }
+    std::vector<size_t> enqueues_steady;
+    for (size_t generated = 0; generated <= 100; ++generated) {
+        if (duplex_t2w_ready_to_enqueue(generated, (int) full)) {
+            enqueues_steady.push_back(generated);
+        }
+    }
+    CHECK((enqueues_steady == std::vector<size_t>{25, 50, 75, 100}));
+    std::vector<size_t> enqueues;
+    for (size_t generated = 0; generated <= 100; ++generated) {
+        if (duplex_t2w_ready_to_enqueue(generated, 16)) {
+            enqueues.push_back(generated);
+        }
+    }
+    CHECK((enqueues == std::vector<size_t>{13, 26, 51, 76}));
     CHECK(duplex_t2w_window(15, 16, false).tokens == 0);
     CHECK(duplex_t2w_window(27, full, false).tokens == 0);
     CHECK(Token2Mel::valid_mel_frames(16, 16, false) == 26);
@@ -5479,13 +5729,14 @@ static int test_duplex_t2w_first_window() {
         for (const size_t first : {size_t{16}, full}) {
             // Exercise every EOF position, including the carried lookahead alone.
             size_t buffered = overlap;
-            size_t window = first;
+            int fast_start_remaining = duplex_t2w_fast_start_windows(first);
             size_t emitted_pcm = 0;
             size_t cached_mel = 0;
             for (size_t generated = 0; generated <= speech; ++generated) {
                 if (generated > 0) {
                     ++buffered;
                 }
+                const size_t window = fast_start_remaining > 0 ? first : full;
                 const auto frame = duplex_t2w_window(buffered, window, generated == speech);
                 if (frame.tokens == 0) {
                     continue;
@@ -5498,7 +5749,9 @@ static int test_duplex_t2w_first_window() {
                     (cached_mel + mel) * Token2Wav::kSamplesPerMel, frame.final);
                 cached_mel = Token2Wav::kMelCacheLen;
                 buffered -= frame.advance;
-                window = full;
+                if (!frame.final && fast_start_remaining > 0) {
+                    --fast_start_remaining;
+                }
             }
             CHECK(buffered == 0);
             CHECK(emitted_pcm == (speech + overlap) * Token2Mel::kMelFramesPerToken * Token2Wav::kSamplesPerMel);
@@ -5523,14 +5776,19 @@ static int test_t2w_nt2_cache_selection() {
 
     const auto nt2 = (dir / "prompt_cache-nt2.gguf").string();
     const auto nt3 = (dir / "prompt_cache-nt3.gguf").string();
+    const auto nt4 = (dir / "prompt_cache-nt4.gguf").string();
+    const auto nt6 = (dir / "prompt_cache-nt6.gguf").string();
     const auto legacy = (dir / "prompt_cache.gguf").string();
-    const auto resolve = [&](const char * cache_override, const char * nt) {
-        for (const auto & path : t2w_prompt_cache_candidates(dir.string(), true, cache_override, nt)) {
+    const auto resolve_mode = [&](bool duplex, const char * cache_override, const char * nt) {
+        for (const auto & path : t2w_prompt_cache_candidates(dir.string(), duplex, cache_override, nt)) {
             if (t2w_prompt_cache_is_usable(path)) {
                 return path;
             }
         }
         return std::string{};
+    };
+    const auto resolve = [&](const char * cache_override, const char * nt) {
+        return resolve_mode(true, cache_override, nt);
     };
     const auto write_cache = [&](const std::string & path, int steps) {
         const ggml_context_ptr ctx(ggml_init({8192, nullptr, false}));
@@ -5563,6 +5821,25 @@ static int test_t2w_nt2_cache_selection() {
     CHECK(resolve("", "2") == nt2);
     CHECK(resolve("nt2", "") == nt2);
     CHECK(resolve("nt3", "2") == nt3);
+    // Duplex default order is nt4 -> nt3 -> nt6 -> prompt_cache.gguf; explicit overrides remain honored.
+    CHECK(write_cache(nt4, 4));
+    CHECK(write_cache(nt6, 6));
+    CHECK(resolve("", "") == nt4);
+    CHECK(resolve("", "3") == nt3);
+    CHECK(resolve("", "4") == nt4);
+    CHECK(resolve("", "6") == nt6);
+    CHECK(resolve("nt4", "") == nt4);
+    CHECK(resolve("nt3", "") == nt3);
+    CHECK(resolve("nt6", "") == nt6);
+    CHECK(resolve("", "2") == nt2);
+    // Non-duplex default order remains nt6 -> nt4 -> nt3.
+    CHECK(resolve_mode(false, "", "") == nt6);
+    CHECK(fs::remove(nt4));
+    CHECK(resolve("", "") == nt3);
+    CHECK(fs::remove(nt3));
+    CHECK(resolve("", "") == nt6);
+    CHECK(write_cache(nt3, 3));
+    CHECK(fs::remove(nt6));
     std::ofstream(nt2 + ".part").put('x');
     CHECK(resolve("", "2") == nt3);
     CHECK(fs::remove(nt2 + ".part"));
@@ -5572,6 +5849,125 @@ static int test_t2w_nt2_cache_selection() {
     CHECK(resolve("", "2") == legacy);
     CHECK(fs::remove(legacy));
     CHECK(resolve("", "2").empty());
+    return 0;
+}
+
+static int test_t2w_dsp_smoothness() {
+    using namespace omni::flow;
+    using namespace omni::flow::token2wav_utils;
+    constexpr int64_t overlap = Token2Wav::kSourceCacheLen;  // 3840 (160 ms)
+    constexpr int64_t fade_len = Token2Wav::kCrossfadeLen;   // 480 (20 ms)
+    constexpr int64_t max_lag = Token2Wav::kWsolaMaxLag;     // 144 (+-6 ms)
+
+    // 1. Exact-zero-edge Hann crossfade window & unity sum.
+    std::vector<float> hann;
+    ensure_hann_crossfade_window(fade_len, hann);
+    CHECK((int64_t) hann.size() == fade_len);
+    CHECK(hann.front() == 0.0f && hann.back() == 1.0f);
+    for (int64_t i = 0; i < fade_len; ++i) {
+        CHECK(std::isfinite(hann[(size_t) i]));
+        CHECK(hann[(size_t) i] >= 0.0f && hann[(size_t) i] <= 1.0f);
+        if (i > 0) {
+            CHECK(hann[(size_t) i] >= hann[(size_t) (i - 1)] - 1e-6f);
+        }
+    }
+    std::vector<float> win2n;
+    ensure_hamming_window_2n(overlap, win2n);
+    CHECK((int64_t) win2n.size() == 2 * overlap);
+    CHECK(win2n[0] == 0.0f && win2n[(size_t) overlap] == 1.0f);
+    CHECK(win2n[(size_t) (overlap - 1)] == 1.0f && win2n[(size_t) (2 * overlap - 1)] == 0.0f);
+    for (int64_t i = 0; i < overlap; ++i) {
+        CHECK(std::fabs((win2n[(size_t) i] + win2n[(size_t) (i + overlap)]) - 1.0f) < 1e-6f);
+    }
+
+    // 2. WSOLA phase micro-alignment on synthetic shifted sine waves (+37 and -41 samples).
+    constexpr double pi = 3.14159265358979323846;
+    const double omega = 2.0 * pi * 220.0 / (double) Token2Wav::kSampleRate;  // 220 Hz voiced pitch (~109-sample period)
+    for (const int64_t shift : {int64_t{0}, int64_t{37}, int64_t{-41}}) {
+        std::vector<float> prev_tail((size_t) overlap);
+        for (int64_t i = 0; i < overlap; ++i) {
+            prev_tail[(size_t) i] = (float) (0.5 * std::sin(omega * (double) i));
+        }
+        const int64_t wave_len = overlap + 24000;
+        std::vector<float> wave((size_t) wave_len);
+        for (int64_t i = 0; i < wave_len; ++i) {
+            // Delayed by `shift` samples => wave[i + shift] == sin(omega * i).
+            wave[(size_t) i] = (float) (0.5 * std::sin(omega * (double) (i - shift)));
+        }
+        std::vector<float> tail_before(wave.end() - overlap, wave.end());
+        std::vector<float> scratch;
+        const int64_t lag = wsola_fade_in_out_b1(wave, prev_tail, hann, scratch, overlap, max_lag);
+        CHECK(lag == shift);
+        CHECK((int64_t) wave.size() == wave_len - shift);
+        // Entire spliced region must match the continuous ideal sine wave (zero phase cancellation / buzz).
+        for (int64_t i = 0; i < (int64_t) wave.size(); ++i) {
+            const float expected = (float) (0.5 * std::sin(omega * (double) i));
+            CHECK(std::isfinite(wave[(size_t) i]));
+            CHECK(std::fabs(wave[(size_t) i] - expected) < 1e-4f);
+        }
+        // Tail preserved bit-for-bit so next chunk's voc_speech_cache_bt_ stays aligned with mel cache.
+        for (int64_t i = 0; i < overlap; ++i) {
+            CHECK(wave[wave.size() - (size_t) overlap + (size_t) i] == tail_before[(size_t) i]);
+        }
+    }
+
+    // 3. Silence stays at lag=0 (never randomly shifts) and short edge lengths never OOB.
+    {
+        std::vector<float> zeros_tail((size_t) overlap, 0.0f);
+        std::vector<float> zeros_wave((size_t) (overlap + 480), 0.0f);
+        std::vector<float> scratch;
+        CHECK(wsola_fade_in_out_b1(zeros_wave, zeros_tail, hann, scratch, overlap, max_lag) == 0);
+        CHECK((int64_t) zeros_wave.size() == overlap + 480);
+
+        std::vector<float> short_wave((size_t) (overlap - 10), 0.1f);
+        CHECK(wsola_fade_in_out_b1(short_wave, zeros_tail, hann, scratch, overlap, max_lag) == 0);
+        CHECK((int64_t) short_wave.size() == overlap - 10);
+    }
+
+    // 4. Soft-clip limiter (identity <= 0.92, strictly |y| < 1.0 above, NaN/Inf sanitized) + DC blocker convergence.
+    {
+        float xp = 0.0f;
+        float yp = 0.0f;
+        std::vector<float> dc_signal(2400, 0.25f);
+        apply_dc_blocker_and_soft_clip_b1(dc_signal, xp, yp);
+        CHECK(std::fabs(dc_signal.back()) < 0.002f);
+
+        // Continuity across chunks (carrying xp/yp) and peak limiting.
+        xp = 0.0f;
+        yp = 0.0f;
+        std::vector<float> peaks = {0.0f, 0.5f, -0.92f, 0.92f, 1.5f, -2.5f, 100.0f, -1e6f,
+                                    std::numeric_limits<float>::quiet_NaN(),
+                                    std::numeric_limits<float>::infinity()};
+        apply_dc_blocker_and_soft_clip_b1(peaks, xp, yp);
+        for (float v : peaks) {
+            CHECK(std::isfinite(v));
+            CHECK(std::fabs(v) < 1.0f);
+        }
+
+        // Verify identity inside [-0.92, +0.92] when DC state is at zero.
+        xp = 0.0f;
+        yp = 0.0f;
+        std::vector<float> mid = {0.42f};
+        apply_dc_blocker_and_soft_clip_b1(mid, xp, yp);
+        CHECK(std::fabs(mid[0] - 0.42f) < 1e-6f);
+    }
+
+    // 5. 6 ms (144-sample) edge fade-in & fade-out de-click ramp.
+    {
+        std::vector<float> buf(600, 0.8f);
+        apply_edge_fade_b1(buf, true, true, Token2Wav::kEdgeFadeLen);
+        CHECK(buf.front() == 0.0f);
+        CHECK(buf.back() == 0.0f);
+        CHECK(std::fabs(buf[300] - 0.8f) < 1e-6f);
+        for (int64_t i = 1; i < Token2Wav::kEdgeFadeLen; ++i) {
+            CHECK(buf[(size_t) i] >= buf[(size_t) (i - 1)] - 1e-6f);
+        }
+        // Short buffer (< fade_samples) handled safely with zero NaN/OOB.
+        std::vector<float> tiny(32, 0.5f);
+        apply_edge_fade_b1(tiny, true, true, Token2Wav::kEdgeFadeLen);
+        CHECK(tiny.front() == 0.0f && tiny.back() == 0.0f);
+        CHECK(tiny[16] > 0.0f && std::isfinite(tiny[16]));
+    }
     return 0;
 }
 
@@ -5601,6 +5997,9 @@ int main(int argc, char ** argv) {
     if (test_dspark_htp_pinning() != 0) return 1;
     if (test_prefill_and_verify_limits() != 0) return 1;
     if (test_duplex_t2w_first_window() != 0) return 1;
+    if (test_t2w_dsp_smoothness() != 0) return 1;
+    if (test_simplex_eog() != 0) return 1;
+    if (test_duplex_verify_and_unit_close() != 0) return 1;
     if (test_t2w_nt2_cache_selection() != 0) return 1;
     if (test_duplex_htp_kv_config() != 0) return 1;
     if (test_tts_context_settings() != 0) return 1;

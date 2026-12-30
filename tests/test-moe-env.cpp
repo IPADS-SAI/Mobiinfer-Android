@@ -83,6 +83,7 @@ static void clear_test_envs() {
         "LLAMA_MOE_PREFILL_SPLIT",
         "LLAMA_MOE_PREFILL_DEC_RAM_HIT",
         "LLAMA_MOE_PREFILL_PF_BUDGET",
+        "LLAMA_MOE_PF_DELTA_RETAIN",
         "LLAMA_MOE_CHUNK_PAGING",
         "LLAMA_MOE_CHUNK_SLOTS",
         "LLAMA_MOE_CHUNK_MAX_MAPS",
@@ -463,6 +464,27 @@ static void test_checked_int_parsing() {
     clear_test_envs();
 }
 
+static void test_pf_delta_retain_env() {
+    clear_test_envs();
+    {
+        const llama_moe_env_config def_cfg = llama_moe_env_config::from_env();
+        EXPECT_TRUE(!def_cfg.pf_delta_retain);
+        EXPECT_TRUE(def_cfg.format_summary().find("pf_delta_retain=1") == std::string::npos);
+    }
+    set_env("LLAMA_MOE_PF_DELTA_RETAIN", "1");
+    {
+        const llama_moe_env_config on_cfg = llama_moe_env_config::from_env();
+        EXPECT_TRUE(on_cfg.pf_delta_retain);
+        EXPECT_TRUE(on_cfg.format_summary().find("pf_delta_retain=1") != std::string::npos);
+    }
+    set_env("LLAMA_MOE_PF_DELTA_RETAIN", "0");
+    {
+        const llama_moe_env_config off_cfg = llama_moe_env_config::from_env();
+        EXPECT_TRUE(!off_cfg.pf_delta_retain);
+    }
+    clear_test_envs();
+}
+
 int main() {
     test_primitives();
     test_per_instance_isolation();
@@ -470,6 +492,7 @@ int main() {
     test_live_hooks();
     test_case_insensitive_false_tokens();
     test_checked_int_parsing();
+    test_pf_delta_retain_env();
 
     if (g_failures == 0) {
         std::printf("test-moe-env: ALL PASSED\n");

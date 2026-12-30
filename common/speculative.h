@@ -93,6 +93,9 @@ struct common_speculative_draft_params {
     // cross-request MoE slot-cache miss counters so repeated identical requests execute
     // identical verify batch sizes (B = k + 1) and produce bit-identical greedy outputs.
     bool deterministic = false;
+
+    // Enable the duplex DSpark confidence policy for this draft request.
+    bool duplex_first_row_p_min_cal = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

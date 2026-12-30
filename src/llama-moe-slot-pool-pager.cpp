@@ -162,7 +162,14 @@ size_t llama_moe_slot_runtime::impl::k8_alloc_pool_chunk(size_t il, int32_t pl, 
         st.shared_chunks[(size_t) chunk] = pc.slots.get();
     }
     pool_clear_chunk_slots(st, il, chunk);
+    const bool stage2_floor_before = layer_stage2_window_meets_floor(st, /*check_backed=*/true);
     st.k8_missing &= (uint8_t) ~(1u << chunk);
+    if (!stage2_floor_before && layer_stage2_window_meets_floor(st, /*check_backed=*/true) &&
+        env.dsp_slot_map_stage2 && st.stage2_slot_table != nullptr &&
+        (env.dsp_slot_map_stage2_streak == 0 ||
+         env.decode_split_overlap != llama_moe::decode_split::mode::off)) {
+        dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+    }
     chunk_pool_ledger.owner[il][(size_t) chunk] = idx;
     pager->apply_alloc(pl, chunk, chunk_paging_age);
     chunk_paging_alloc_failures = 0;
@@ -250,7 +257,7 @@ bool llama_moe_slot_runtime::impl::borrow_cold_slot(size_t il, int group, int & 
         invalidate_dsp_fastpath_layer(st);
     }
     mark_stage2_table_dirty(st);
-    if (stage2_step_active && st.stage2_slot_table) {
+    if (stage2_step_active.load(std::memory_order_acquire) && st.stage2_slot_table) {
         sync_stage2_slot_table_locked(st);
     }
     prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
@@ -320,7 +327,7 @@ int llama_moe_slot_runtime::impl::take_cold_offer(int il, int lo, int hi, uint64
             invalidate_dsp_fastpath_layer(donor);
         }
         mark_stage2_table_dirty(donor);
-        if (stage2_step_active && donor.stage2_slot_table) {
+        if (stage2_step_active.load(std::memory_order_acquire) && donor.stage2_slot_table) {
             sync_stage2_slot_table_locked(donor);
         }
         prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
@@ -487,11 +494,15 @@ size_t llama_moe_slot_runtime::impl::k8_release_pool_chunk(size_t il, int32_t ch
     if (!k8_change_peers(arena, (size_t) chunk, {})) {
         return 0;
     }
+    const bool stage2_floor_before = layer_stage2_window_meets_floor(st, /*check_backed=*/true);
     st.k8_missing |= (uint8_t) (1u << chunk);
     st.dec_warmed_wide.store(false, std::memory_order_release);
-    invalidate_dsp_stage1_preserve_stage2_layer(st);
+    invalidate_dsp_stage1_preserve_stage2_layer(st, stage2_floor_before);
     pool_clear_chunk_slots(st, il, chunk);
     mark_stage2_table_dirty(st);
+    if (stage2_step_active.load(std::memory_order_acquire) && st.stage2_slot_table) {
+        sync_stage2_slot_table_locked(st);
+    }
     chunk_pool_ledger.owner[il][(size_t) chunk] = -1;
     auto * shared = st.shared_chunks[(size_t) chunk];
     if (shared) {
@@ -652,7 +663,14 @@ size_t llama_moe_slot_runtime::impl::k8_alloc_chunk_impl(size_t il, int32_t chun
     part.buf = nullptr;
     part.ctx = nullptr;
     arena.bytes += bytes;
+    const bool stage2_floor_before = layer_stage2_window_meets_floor(st, /*check_backed=*/true);
     st.k8_missing &= (uint8_t) ~(1u << chunk);
+    if (!stage2_floor_before && layer_stage2_window_meets_floor(st, /*check_backed=*/true) &&
+        env.dsp_slot_map_stage2 && st.stage2_slot_table != nullptr &&
+        (env.dsp_slot_map_stage2_streak == 0 ||
+         env.decode_split_overlap != llama_moe::decode_split::mode::off)) {
+        dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+    }
     if (st.manager && st.k8_group_width > 0) {
         const int32_t per = st.k8_group_width;
         const int32_t win = st.window_width > 0 ? st.window_width : pager->slots_per_layer();
@@ -662,6 +680,27 @@ size_t llama_moe_slot_runtime::impl::k8_alloc_chunk_impl(size_t il, int32_t chun
     chunk_paging_alloc_failures = 0;
     recompute_window_bytes();
     return bytes;
+}
+
+
+
+void llama_moe_slot_runtime::impl::release_or_quiesce_pf_delta_for_paging_op() {
+    bool has_pf_borrowed = false;
+    if (!chunk_pool.empty()) {
+        std::lock_guard<std::recursive_mutex> plock(chunk_pool_mutex);
+        has_pf_borrowed = !chunk_pool_ledger.pf_borrowed.empty();
+    }
+    const int64_t avail_kb = env.pf_delta_retain ? (int64_t) pressure_read_avail_kb() : 0;
+    const int64_t soft_floor_kb = env.pf_delta_retain
+        ? llama_moe::pf_delta_prealloc_safety_floor_kb(
+              chunk_paging_grow_floor_kb, effective_pf_delta_shrink_low_kb())
+        : 0;
+    if (llama_moe::pf_delta_should_release_for_chunk_paging_op(
+            env.pf_delta_retain, has_pf_borrowed, avail_kb, soft_floor_kb)) {
+        release_pf_delta_pool();
+    } else {
+        join_pf_delta_prealloc(/*cancel=*/true);
+    }
 }
 
 
@@ -684,7 +723,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
     }
     lookahead.drain();
     drain_prefill_workers(true);
-    release_pf_delta_pool();
+    release_or_quiesce_pf_delta_for_paging_op();
     std::lock_guard<std::mutex> lock(st.mutex);
     // floor/protected/hot 检查都在 pager；这里再做一次防御，避免页表与账本漂移。
     if (!pager->can_free(pl, chunk, chunk_paging_age)) {
@@ -750,9 +789,10 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
         *p = {};   // 值初始化同时清掉 part::premap_backing
         arena.bytes -= bytes;
     }
+    const bool stage2_floor_before = layer_stage2_window_meets_floor(st, /*check_backed=*/true);
     st.k8_missing |= (uint8_t) (1u << chunk);
     st.dec_warmed_wide.store(false, std::memory_order_release);
-    invalidate_dsp_stage1_preserve_stage2_layer(st);
+    invalidate_dsp_stage1_preserve_stage2_layer(st, stage2_floor_before);
     if (st.manager) {
         st.manager->set_slot_backed_range(chunk * per, hi, false);
     }
@@ -767,6 +807,9 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
         st.slot_age[(size_t) s] = 0;
     }
     mark_stage2_table_dirty(st);
+    if (stage2_step_active.load(std::memory_order_acquire) && st.stage2_slot_table) {
+        sync_stage2_slot_table_locked(st);
+    }
     prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
             [&](const prewarm_place & v) { return v.layer == (int32_t) il && v.slot / per == chunk; }),
             prewarm_placed.end());
@@ -816,7 +859,7 @@ size_t llama_moe_slot_runtime::impl::chunk_paging_alloc_next() {
     // 队列静默时调用，这里只是不再依赖调用方）。
     lookahead.drain();
     drain_prefill_workers(true);
-    release_pf_delta_pool();
+    release_or_quiesce_pf_delta_for_paging_op();
     const int32_t n = pager->n_layers();
     const int32_t chunks = pager->chunks_per_layer();
     if (n <= 0) {
@@ -901,7 +944,7 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
     }
     lookahead.drain();
     drain_prefill_workers(true);
-    release_pf_delta_pool();
+    release_or_quiesce_pf_delta_for_paging_op();
     struct tick_scope {
         bool & active;
         ~tick_scope() { active = false; }
@@ -1108,6 +1151,10 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
     }
     if (progressive_boot.pending() && !chunk_paging_alloc_blocked && !chunk_paging_test_no_tick_grow &&
         ops < chunk_paging_ops_max && (!deadline || now_ns() < deadline)) {
+        if (pf_delta_in_use.load(std::memory_order_acquire) ||
+            pf_delta_prealloc_active.load(std::memory_order_acquire)) {
+            release_pf_delta_pool();
+        }
         const int32_t tick_boot_cap = std::min<int32_t>(2, std::max<int32_t>(1, chunk_paging_ops_max - ops));
         const int32_t rem_ms = deadline > 0
                 ? (int32_t) std::max<int64_t>(1, (deadline - now_ns()) / 1000000LL)
@@ -1217,7 +1264,20 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
     if (!in_shared_tick) {
         lookahead.drain();
         drain_prefill_workers(true);
-        join_pf_delta_prealloc(/*cancel=*/true);
+        bool has_pf_borrowed = false;
+        {
+            std::lock_guard<std::recursive_mutex> plock(chunk_pool_mutex);
+            has_pf_borrowed = !chunk_pool_ledger.pf_borrowed.empty();
+        }
+        if (llama_moe::pf_delta_should_release_for_progressive_boot(
+                in_shared_tick,
+                pf_delta_in_use.load(std::memory_order_acquire),
+                pf_delta_prealloc_active.load(std::memory_order_acquire),
+                has_pf_borrowed)) {
+            release_pf_delta_pool();
+        } else {
+            join_pf_delta_prealloc(/*cancel=*/true);
+        }
     }
     const int32_t limit = max_chunks > 0 ? max_chunks : chunk_paging_boot_step_chunks;
     const int64_t chunk_kb = (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024);

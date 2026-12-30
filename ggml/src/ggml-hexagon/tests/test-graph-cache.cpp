@@ -842,6 +842,89 @@ static void test_stage2_compiled_replay() {
         expect(st == ggml_hexagon_stage2_replay_status::ON_MISS_FAILED, true,
                "on_miss failure fails closed");
     }
+
+    // 14f. Paged DMA64 mid-graph slab/buf gen change recovery & rebuild validation.
+    {
+        // Simulate a 25-node graph where node 3 (t_l0), node 10 (t_l1), node 20 (t_l2)
+        // are HTP_OP_MOE_MAP_SLOTS, and compiled replay hits GEN_CHANGED_MID_GRAPH at node 3.
+        ggml_hexagon_stage2_replay_diag diag{};
+        auto st = ggml_hexagon_stage2_replay_batches(
+                batches, 25, refs, kOpMoeMap,
+                []() {},
+                [&](const mock_compiled_batch &, uint32_t, bool & miss_pending, uint32_t & miss_packed, bool &) {
+                    miss_pending = true;
+                    miss_packed  = pack_miss(1, 3);
+                },
+                [](const mock_tensor *, uint32_t, bool & gen_changed) {
+                    gen_changed = true;
+                    return true;
+                },
+                &diag);
+        expect(st == ggml_hexagon_stage2_replay_status::GEN_CHANGED_MID_GRAPH, true,
+               "compiled replay reports GEN_CHANGED_MID_GRAPH");
+        expect_size((size_t) diag.miss_node_idx, 3, "diag records exact missed node_idx=3");
+
+        const mock_tensor * miss_t = ggml_hexagon_find_moe_slot_map_ref(refs, diag.miss_node_idx);
+        expect(miss_t == &t_l0, true, "captured miss_tensor before cache clear matches t_l0");
+
+        std::vector<uint32_t>            rebuilt_opcodes(25, kOpOther);
+        std::vector<const mock_tensor *> rebuilt_tensors(25, nullptr);
+        rebuilt_opcodes[3]  = kOpMoeMap; rebuilt_tensors[3]  = &t_l0;
+        rebuilt_opcodes[10] = kOpMoeMap; rebuilt_tensors[10] = &t_l1;
+        rebuilt_opcodes[20] = kOpMoeMap; rebuilt_tensors[20] = &t_l2;
+
+        size_t resume_cursor = 0;
+        bool ok = ggml_hexagon_stage2_validate_rebuild_resume(
+                diag.miss_node_idx, miss_t, rebuilt_opcodes.size(),
+                [&](uint32_t i) { return rebuilt_opcodes[i]; },
+                [&](uint32_t i) { return rebuilt_tensors[i]; },
+                kOpMoeMap, resume_cursor);
+        expect(ok, true, "valid rebuild after gen change passes validation");
+        expect_size(resume_cursor, 4, "resume cursor strictly advances to miss_node_idx + 1 (4)");
+
+        // Second mid-graph gen change at node 20 (last MOE_MAP node) advances to 21.
+        ok = ggml_hexagon_stage2_validate_rebuild_resume(
+                20u, &t_l2, rebuilt_opcodes.size(),
+                [&](uint32_t i) { return rebuilt_opcodes[i]; },
+                [&](uint32_t i) { return rebuilt_tensors[i]; },
+                kOpMoeMap, resume_cursor);
+        expect(ok && resume_cursor == 21u, true, "second gen change advances cursor to 21");
+
+        // Tail-node miss (miss_node_idx == node_count - 1) advances to node_count (clean completion).
+        rebuilt_opcodes[24] = kOpMoeMap; rebuilt_tensors[24] = &t_l2;
+        ok = ggml_hexagon_stage2_validate_rebuild_resume(
+                24u, &t_l2, rebuilt_opcodes.size(),
+                [&](uint32_t i) { return rebuilt_opcodes[i]; },
+                [&](uint32_t i) { return rebuilt_tensors[i]; },
+                kOpMoeMap, resume_cursor);
+        expect(ok && resume_cursor == 25u, true, "tail-node gen change advances cursor to node_count");
+
+        // Fail-closed negative cases:
+        expect(!ggml_hexagon_stage2_validate_rebuild_resume(
+                3u, static_cast<const mock_tensor *>(nullptr), rebuilt_opcodes.size(),
+                [&](uint32_t i) { return rebuilt_opcodes[i]; },
+                [&](uint32_t i) { return rebuilt_tensors[i]; },
+                kOpMoeMap, resume_cursor),
+               true, "null expected_miss_tensor fails closed");
+        expect(!ggml_hexagon_stage2_validate_rebuild_resume(
+                25u, &t_l0, rebuilt_opcodes.size(),
+                [&](uint32_t i) { return rebuilt_opcodes[i]; },
+                [&](uint32_t i) { return rebuilt_tensors[i]; },
+                kOpMoeMap, resume_cursor),
+               true, "out-of-range miss_node_idx fails closed");
+        expect(!ggml_hexagon_stage2_validate_rebuild_resume(
+                4u, &t_l0, rebuilt_opcodes.size(),
+                [&](uint32_t i) { return rebuilt_opcodes[i]; },
+                [&](uint32_t i) { return rebuilt_tensors[i]; },
+                kOpMoeMap, resume_cursor),
+               true, "wrong opcode at miss_node_idx fails closed");
+        expect(!ggml_hexagon_stage2_validate_rebuild_resume(
+                3u, &t_l1, rebuilt_opcodes.size(),
+                [&](uint32_t i) { return rebuilt_opcodes[i]; },
+                [&](uint32_t i) { return rebuilt_tensors[i]; },
+                kOpMoeMap, resume_cursor),
+               true, "mismatched tensor pointer at miss_node_idx fails closed");
+    }
 }
 
 static void test_stage2_suffix_compaction() {

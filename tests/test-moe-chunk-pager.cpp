@@ -30,6 +30,7 @@
 //      有界 token 循环均正常；全窗填满后不再增长/回收
 #include "../src/llama-moe-chunk-pager.h"
 #include "../src/llama-moe-paging-pressure.h"
+#include "../src/llama-moe-progressive-boot.h"
 #include "../src/llama-moe-shared-pf-pool.h"
 
 #include <climits>
@@ -2877,6 +2878,84 @@ int main() {
             const auto plan = decide_paging_pressure(in);
             CHECK(plan.restore_watermark_ok);
             CHECK(paging_motion_restores(plan.motion));
+        }
+        // 7) P1-2: pressure_step() re-reads avail_kb after release_pf_delta_pool().
+        //    Before releasing 320 MiB of retained delta chunks, avail=1350 MiB < low=1500 MiB
+        //    would trigger release_chunks (evicting resident Decode MoE chunks); after refreshing
+        //    avail to 1670 MiB, decide_paging_pressure sees hold & pf_delta_pressure_resolved_after_release
+        //    returns true so zero resident Decode chunks are evicted.
+        {
+            auto in = make_input(/*pool_mode=*/false);
+            in.avail_kb = 1350LL * 1024;
+            in.low_mb   = 1500;
+            in.high_mb  = 1850;
+            in.need_mb  = 0;
+            in.shrink_low_explicit = true;
+            in.configured_watermarks.shrink_low_kb = 1500LL * 1024;
+            in.configured_watermarks.grow_high_kb  = 1850LL * 1024;
+            const auto plan_before = decide_paging_pressure(in);
+            CHECK(plan_before.motion == paging_motion::release_chunks);
+
+            const size_t delta_freed = 320ULL * 1024 * 1024;
+            in.avail_kb += (int64_t) (delta_freed / 1024);
+            const auto plan_after = decide_paging_pressure(in);
+            CHECK(plan_after.motion == paging_motion::hold);
+            CHECK(pf_delta_pressure_resolved_after_release(delta_freed, in.avail_kb, plan_after.low_eff_kb));
+        }
+
+        // 8) P1-3: progressive_boot_step() releasing retained delta chunks prevents premature
+        //    ram_stopped permanent budget clamp when delta ION occupied headroom above boot_reserve_kb.
+        {
+            const int64_t chunk_kb = 40LL * 1024;
+            const int64_t boot_reserve_kb = 1850LL * 1024;
+            // Control: without releasing 320 MiB retained delta (avail=1620 < 1850), run_step hits ram_stopped immediately.
+            {
+                progressive_boot_state blocked_boot;
+                std::vector<std::vector<bool>> res_grid(2, std::vector<bool>(3, false));
+                res_grid[0][0] = true;
+                res_grid[1][0] = true;
+                blocked_boot.arm({ {0, 1}, {1, 1}, {0, 2}, {1, 2} }, /*target_chunks=*/6, /*now_ns_val=*/0);
+                int64_t live_avail_kb = 1620LL * 1024;
+                const auto step = blocked_boot.run_step(
+                    /*max_chunks=*/2, /*max_ms=*/0,
+                    [&](int32_t pl, int32_t g) { return res_grid[(size_t) pl][(size_t) g]; },
+                    [&]() { return live_avail_kb - chunk_kb >= boot_reserve_kb; },
+                    [&](int32_t pl, int32_t g) -> size_t {
+                        res_grid[(size_t) pl][(size_t) g] = true;
+                        live_avail_kb -= chunk_kb;
+                        return (size_t) chunk_kb * 1024;
+                    },
+                    []() -> int64_t { return 0; });
+                CHECK(step.ram_stopped);
+                CHECK(step.allocated_chunks == 0);
+                CHECK(!blocked_boot.pending());
+            }
+            // Fix: releasing 320 MiB retained delta raises avail to 1940 MiB -> both chunks allocate cleanly with !ram_stopped.
+            {
+                progressive_boot_state boot;
+                std::vector<std::vector<bool>> res_grid(2, std::vector<bool>(3, false));
+                res_grid[0][0] = true;
+                res_grid[1][0] = true;
+                boot.arm({ {0, 1}, {1, 1}, {0, 2}, {1, 2} }, /*target_chunks=*/6, /*now_ns_val=*/0);
+                int64_t live_avail_kb = 1620LL * 1024;
+                CHECK(pf_delta_should_release_for_progressive_boot(
+                        /*in_shared_tick=*/false, /*pf_delta_in_use=*/true,
+                        /*pf_delta_prealloc_active=*/false, /*has_pf_borrowed=*/true));
+                live_avail_kb += 320LL * 1024; // 1940 MiB -> enough for 2 x 40 MiB chunks above 1850 MiB reserve
+                const auto step = boot.run_step(
+                    /*max_chunks=*/2, /*max_ms=*/0,
+                    [&](int32_t pl, int32_t g) { return res_grid[(size_t) pl][(size_t) g]; },
+                    [&]() { return live_avail_kb - chunk_kb >= boot_reserve_kb; },
+                    [&](int32_t pl, int32_t g) -> size_t {
+                        res_grid[(size_t) pl][(size_t) g] = true;
+                        live_avail_kb -= chunk_kb;
+                        return (size_t) chunk_kb * 1024;
+                    },
+                    []() -> int64_t { return 0; });
+                CHECK(!step.ram_stopped);
+                CHECK(step.allocated_chunks == 2);
+                CHECK(boot.pending());
+            }
         }
     }
 
