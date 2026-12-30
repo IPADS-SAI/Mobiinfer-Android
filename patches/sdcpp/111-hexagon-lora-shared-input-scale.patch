@@ -1,0 +1,81 @@
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index af5cf08..68b512b 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -212,9 +212,10 @@ ggml_tensor* ggml_ext_linear(ggml_context* ctx,
+                              ggml_tensor* w,
+                              ggml_tensor* b,
+                              bool force_prec_f32,
+-                             float scale) {
++                             float scale,
++                             ggml_tensor* scaled_input) {
+     if (scale != 1.f) {
+-        x = ggml_ext_scale(ctx, x, scale);
++        x = scaled_input ? scaled_input : ggml_ext_scale(ctx, x, scale);
+     }
+     if (x->ne[2] * x->ne[3] > 1024) {
+         // workaround: avoid ggml cuda error
+diff --git a/src/core/ggml_extend.h b/src/core/ggml_extend.h
+index dbcf912..4a58233 100644
+--- a/src/core/ggml_extend.h
++++ b/src/core/ggml_extend.h
+@@ -70,7 +70,8 @@ ggml_tensor* ggml_ext_linear(ggml_context* ctx,
+                              ggml_tensor* w,
+                              ggml_tensor* b,
+                              bool force_prec_f32 = false,
+-                             float scale         = 1.f);
++                             float scale         = 1.f,
++                             ggml_tensor* scaled_input = nullptr);
+
+ ggml_tensor* ggml_ext_linear_i8_tensorwise(ggml_context* ctx,
+                                            ggml_tensor* x,
+diff --git a/src/model/adapter/lora.hpp b/src/model/adapter/lora.hpp
+index b2657a3..de5b4b6 100644
+--- a/src/model/adapter/lora.hpp
++++ b/src/model/adapter/lora.hpp
+@@ -624,7 +624,8 @@ struct LoraModel : public GGMLRunner {
+                               ggml_tensor* x,
+                               ggml_tensor* model_weight,
+                               WeightAdapter::ForwardParams forward_params,
+-                              const std::string& model_tensor_name) {
++                              const std::string& model_tensor_name,
++                              ggml_tensor* scaled_input = nullptr) {
+         ggml_tensor* out_diff = nullptr;
+         int index             = 0;
+
+@@ -850,7 +851,8 @@ struct LoraModel : public GGMLRunner {
+
+             ggml_tensor* lx;
+             if (!is_conv2d) {
+-                lx = ggml_ext_linear(ctx, x, lora_down, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
++                lx = ggml_ext_linear(ctx, x, lora_down, nullptr, forward_params.linear.force_prec_f32,
++                                     forward_params.linear.scale, scaled_input);
+                 if (lora_mid) {
+                     lx = ggml_ext_linear(ctx, lx, lora_mid, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
+                 }
+@@ -1092,8 +1094,14 @@ public:
+             b = patch_weight(ctx, backend, b, prefix + "bias", false);
+         }
+         ggml_tensor* out;
++        ggml_tensor* scaled_input = nullptr;
+         if (forward_params.op_type == ForwardParams::op_type_t::OP_LINEAR) {
+-            out = ggml_ext_linear(ctx, x, w, b, forward_params.linear.force_prec_f32, forward_params.linear.scale);
++            // The base projection and LoRA down projection use the same scaled activation.
++            if (forward_params.linear.scale != 1.f && !lora_models.empty() && sd_backend_is(backend, "HTP")) {
++                scaled_input = ggml_ext_scale(ctx, x, forward_params.linear.scale);
++            }
++            out = ggml_ext_linear(ctx, x, w, b, forward_params.linear.force_prec_f32,
++                                  forward_params.linear.scale, scaled_input);
+         } else {  // OP_CONV2D
+             out = ggml_ext_conv_2d(ctx,
+                                    x,
+@@ -1111,7 +1119,8 @@ public:
+                                    forward_params.conv2d.scale);
+         }
+         for (auto& lora_model : lora_models) {
+-            ggml_tensor* out_diff = lora_model->get_out_diff(ctx, backend, x, w, forward_params, prefix + "weight");
++            ggml_tensor* out_diff = lora_model->get_out_diff(ctx, backend, x, w, forward_params,
++                                                              prefix + "weight", scaled_input);
+             if (out_diff == nullptr) {
+                 continue;
+             }
