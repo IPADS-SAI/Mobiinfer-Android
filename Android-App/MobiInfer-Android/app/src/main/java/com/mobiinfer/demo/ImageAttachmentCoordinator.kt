@@ -1,11 +1,9 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.ImageAttachmentUiPort
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
-import android.view.View
-import android.widget.ImageView
-import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -34,11 +32,7 @@ internal data class ConsumedStagedImage(
  */
 internal class ImageAttachmentCoordinator(
     private val activity: AppCompatActivity,
-    private val layoutImageAttachment: View,
-    private val ivStagedImageThumb: ImageView,
-    private val progressStagedImage: View,
-    private val tvStagedImageName: TextView,
-    private val tvStagedImageMeta: TextView,
+    private val ui: ImageAttachmentUiPort,
     private val onStateChanged: () -> Unit = {},
 ) {
     private val state = ImageAttachmentComposerState()
@@ -60,14 +54,11 @@ internal class ImageAttachmentCoordinator(
 
     fun stageImage(uri: Uri, fromShare: Boolean = false) {
         previewJob?.cancel()
-        detachThumbnailOnly()
+        stagedPreviewBitmap = null
         stagedUri = uri
 
         val token = state.beginStaging(uri.toString(), fromShare = fromShare)
-        layoutImageAttachment.visibility = View.VISIBLE
-        progressStagedImage.visibility = View.VISIBLE
-        tvStagedImageName.text = activity.getString(R.string.image_attachment_loading)
-        tvStagedImageMeta.text = ""
+        ui.showLoading(activity.getString(R.string.image_attachment_loading))
         onStateChanged()
 
         val targetThumbPx = computeThumbnailTargetPx()
@@ -139,11 +130,10 @@ internal class ImageAttachmentCoordinator(
         previewJob = null
         // Detach from ImageView without recycling so PendingImageSubmission can
         // restore the preview if download/load is cancelled or fails.
-        ivStagedImageThumb.setImageDrawable(null)
+        ui.clearThumbnail()
         stagedUri = null
         stagedPreviewBitmap = null
-        layoutImageAttachment.visibility = View.GONE
-        progressStagedImage.visibility = View.GONE
+        ui.hide()
         onStateChanged()
         return ConsumedStagedImage(uri = uri, spec = spec, previewBitmap = bitmap)
     }
@@ -163,7 +153,7 @@ internal class ImageAttachmentCoordinator(
         previewJob?.cancel()
         previewJob = null
         val changed = state.clear()
-        val hadUi = layoutImageAttachment.visibility != View.GONE || stagedPreviewBitmap != null
+        val hadUi = ui.isShowing() || stagedPreviewBitmap != null
         resetChipUi()
         if (changed || hadUi) {
             onStateChanged()
@@ -181,15 +171,11 @@ internal class ImageAttachmentCoordinator(
     }
 
     private fun renderReadyChip(spec: StagedImageSpec, thumbnail: Bitmap?) {
-        layoutImageAttachment.visibility = View.VISIBLE
-        progressStagedImage.visibility = View.GONE
-        if (thumbnail != null && !thumbnail.isRecycled) {
-            ivStagedImageThumb.setImageBitmap(thumbnail)
-        } else {
-            ivStagedImageThumb.setImageDrawable(null)
-        }
-        tvStagedImageName.text = spec.displayName
-        tvStagedImageMeta.text = formatStagedMeta(spec)
+        ui.showReady(
+            name = spec.displayName,
+            meta = formatStagedMeta(spec),
+            thumbnail = thumbnail,
+        )
     }
 
     private fun formatStagedMeta(spec: StagedImageSpec): String {
@@ -205,15 +191,14 @@ internal class ImageAttachmentCoordinator(
     private fun detachThumbnailOnly() {
         // Clear ImageView binding before dropping reference; avoid recycling a
         // bitmap that RenderThread may still reference in the current frame.
-        ivStagedImageThumb.setImageDrawable(null)
+        ui.clearThumbnail()
         stagedPreviewBitmap = null
     }
 
     private fun resetChipUi() {
         detachThumbnailOnly()
         stagedUri = null
-        layoutImageAttachment.visibility = View.GONE
-        progressStagedImage.visibility = View.GONE
+        ui.hide()
     }
 
     private fun computeThumbnailTargetPx(): Int {

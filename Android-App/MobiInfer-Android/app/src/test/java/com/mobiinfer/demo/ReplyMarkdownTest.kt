@@ -86,8 +86,8 @@ class ReplyMarkdownTest {
         assertNull(old.snapshot("A", 3, listOf(answer)))
         assertNull(old.snapshot("A", 1, listOf(rebound)))
         assertNull(old.snapshot("A", 1, emptyList()))
-        assertFalse(ChatAdapter.DiffCallback().areContentsTheSame(answer, rebound))
-        assertFalse(ChatAdapter.DiffCallback().areContentsTheSame(answer.copy(replyComplete = false), answer))
+        assertFalse(ChatMessageDiffCallback().areContentsTheSame(answer, rebound))
+        assertFalse(ChatMessageDiffCallback().areContentsTheSame(answer.copy(replyComplete = false), answer))
         assertNotNull(ReplyFileTarget(rebound, "B", 2, requireNotNull(ReplyMarkdown.extract(rebound))).snapshot("B", 2, listOf(rebound)))
     }
 

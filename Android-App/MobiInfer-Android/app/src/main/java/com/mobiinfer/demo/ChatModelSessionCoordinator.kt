@@ -1,5 +1,11 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.ChatScrollUiPort
+
+import com.mobiinfer.demo.ui.home.ChatListUiPort
+
+import com.mobiinfer.demo.ui.home.ChatInputPort
+
 import android.content.Context.INPUT_METHOD_SERVICE
 import android.util.Log
 import android.view.View
@@ -8,7 +14,6 @@ import android.widget.ListPopupWindow
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.imagegen.SystemPrompts
 import com.mobiinfer.demo.tools.AgentToolsCoordinator
@@ -34,10 +39,10 @@ internal class ChatModelSessionCoordinator(
     private val activity: AppCompatActivity,
     private val historyReplay: ConversationReplay,
     private val hasNewDraft: () -> Boolean,
-    private val etInput: TextInputEditText,
+    private val inputPort: ChatInputPort,
     private val messages: MutableList<ChatMessage>,
-    private val chatAdapter: ChatAdapter,
-    private val scrollAnchorController: ChatScrollAnchorController,
+    private val chatAdapter: ChatListUiPort,
+    private val chatScroll: ChatScrollUiPort,
     private val documentAttachmentCoordinator: DocumentAttachmentCoordinator,
     private val agentToolsCoordinator: AgentToolsCoordinator,
     private val inlineDownloadCoordinatorIfReady: () -> InlineDownloadCoordinator?,
@@ -528,10 +533,9 @@ internal class ChatModelSessionCoordinator(
         pendingDocument = attachedDoc
         pendingImageRequest = imageRequest
         chatMediaCoordinatorIfReady()?.clearPendingMedia()
-        etInput.text = null
-        etInput.clearFocus()
-        (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        inputPort.clearText()
+        inputPort.clearFocus()
+        inputPort.hideKeyboard()
         onCollapseAppBar()
 
         if (!installed) {
@@ -573,11 +577,10 @@ internal class ChatModelSessionCoordinator(
             imageToolCoordinatorProvider().beginImageGeneration(pendingText, request, selectedForLoad)
             return null
         }
-        scrollAnchorController.resetForNewOutgoingTurn()
+        chatScroll.resetForNewOutgoingTurn()
         isInlineModelLoad = true
         onEnableInput(false)
-        (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        inputPort.hideKeyboard()
 
         val ggufFile = File(LlamaEngine.modelPath(appCtx, selectedForLoad))
         val mmprojFile = LlamaEngine.resolveEffectiveMmprojPath(appCtx, selectedForLoad)?.let { File(it) }
@@ -667,7 +670,7 @@ internal class ChatModelSessionCoordinator(
                     )
                     chatAdapter.setActiveAiMessage(placeholderId)
                     chatAdapter.submitList(messages.toList()) {
-                        scrollAnchorController.scrollToBottom()
+                        chatScroll.scrollToBottom()
                     }
                 }
 

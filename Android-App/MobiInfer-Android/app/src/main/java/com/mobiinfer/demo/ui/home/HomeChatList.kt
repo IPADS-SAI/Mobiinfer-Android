@@ -1,0 +1,2491 @@
+package com.mobiinfer.demo.ui.home
+
+import android.graphics.Bitmap
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.ColorStateList
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.text.Layout
+import android.text.SpannableString
+import android.text.Spanned
+import android.util.LruCache
+import android.util.TypedValue
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.AppCompatImageButton
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.selection.TextSelectionColors
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.ripple
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.mobiinfer.demo.AiMetricsLabels
+import com.mobiinfer.demo.AssistantReply
+import com.mobiinfer.demo.ChatMessage
+import com.mobiinfer.demo.ChatMessageDiffCallback
+import com.mobiinfer.demo.DownloadAction
+import com.mobiinfer.demo.ImageOutput
+import com.mobiinfer.demo.LlamaEngine
+import com.mobiinfer.demo.MarkdownCodeBlockExtractor
+import com.mobiinfer.demo.MarkdownEscape
+import com.mobiinfer.demo.MarkdownTablePrewarmer
+import com.mobiinfer.demo.MeetingMinutesExporter
+import com.mobiinfer.demo.R
+import com.mobiinfer.demo.ReplyMarkdown
+import com.mobiinfer.demo.StreamingTableMarkdown
+import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
+import com.mobiinfer.demo.formatAiMetricsLayout
+import com.mobiinfer.demo.resolveChipsetLabel
+import io.noties.markwon.Markwon
+import io.noties.markwon.ext.tables.TablePlugin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/**
+ * Compose implementation of the homepage chat list and its message rows.
+ *
+ * Boundaries kept from the legacy implementation:
+ * - Sending, stopping, downloading, image generation, persistence, model
+ *   selection and conversation ownership stay in MainActivity and the existing
+ *   coordinators. This file only renders state and forwards callbacks.
+ * - [HomeChatListState] mirrors the previous adapter's outward update surface
+ *   (submitList, active AI/download/image rows, live prefill/stream text).
+ *   It keeps the 66 ms streaming throttle, per-message live overrides and
+ *   identity checks around callbacks that used to rely on RecyclerView
+ *   rebinding (DownloadPrompt actions, finished ImageResult reseed, AI reply
+ *   export/recap, clear/reload races). The state holder is meant to be owned
+ *   by the Activity/coordinators on the main thread, just like the previous adapter.
+ * - [HomeChatListCallbacks] covers every callback previously installed through
+ *   the previous adapter's setters/properties. Callers pass the exact message instance
+ *   where the old code did (download card prompt, image result row, AI row), so
+ *   InlineDownloadCoordinator's `messages.none { it === prompt }`,
+ *   ImageToolCoordinator's reseed target checks and ReplyFileCoordinator's
+ *   identity/token checks keep rejecting stale clicks.
+ * - Markdown rendering stays on Markwon inside an isolated AndroidView
+ *   TextView. [MarkdownTextView] preserves the full and streaming renderer
+ *   split, StreamingTableMarkdown splitting, MarkdownTablePrewarmer, table
+ *   scheduled-row cleanup, selectability during streaming, and the
+ *   `onStreamingRender` (follow-bottom) invocation points. The caller owns the
+ *   two Markwon instances exactly like the previous adapter's constructor arguments.
+ *
+ * Conversation state: callers should call [HomeChatListState.setConversationListToken]
+ * when switching conversations or reloading history. Item keys include that
+ * token so recycled rows from another load cannot keep a stale selection /
+ * expand / image-decode state; message ids alone remain the identity used by
+ * ChatMessageDiffCallback. Even without the explicit token, replacing a list
+ * with a disjoint id set bumps the key epoch automatically.
+ */
+
+/**
+ * All click/copy callbacks previously wired with the previous adapter.setOnXxx(),
+ * setCallRecapAction(), onReplyFile and imageReseedAction.
+ */
+@Stable
+internal data class HomeChatListCallbacks(
+    val onSuggestionClick: ((String) -> Unit)? = null,
+    val onSuggestionImageClick: (() -> Unit)? = null,
+    val onWelcomeVideoCallClick: (() -> Unit)? = null,
+    val onWelcomeVoiceCallClick: (() -> Unit)? = null,
+    val onCallRecapAction: (MeetingMinutesExporter.Session, Boolean) -> Unit = { _, _ -> },
+    val onStopClick: (() -> Unit)? = null,
+    val onDownloadAction: ((ChatMessage.ModelDownloadPrompt, DownloadAction) -> Unit)? = null,
+    val onImageClick: ((String) -> Unit)? = null,
+    val onImageLongClick: ((String) -> Unit)? = null,
+    val onCopyResponse: ((String) -> Unit)? = null,
+    val onReplyFile: ((View, ChatMessage.AiMessage, String) -> Unit)? = null,
+    val onImageErrorClick: ((String) -> Unit)? = null,
+    val imageReseedAction: ((ChatMessage.ImageResult) -> (() -> Unit)?)? = null,
+)
+
+/**
+ * State holder for [HomeChatList], API-compatible with the parts of the previous adapter
+ * that coordinators call. Most methods must be called on the main thread, as
+ * was already required for ListAdapter.
+ */
+@Stable
+internal class HomeChatListState(
+    val onStreamingRender: () -> Unit = {},
+) : ChatListUiPort {
+    private companion object {
+        // Coalesce bursts of tokens into a single text update, matching
+        // legacy streaming render interval.
+        const val STREAM_RENDER_INTERVAL_MS = 66L
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val diffCallback = ChatMessageDiffCallback()
+
+    // Message order and per-id snapshots. Updating one id only invalidates that
+    // item's Composition scope; streaming/live rows do not resubmit the list.
+    private val order = mutableStateListOf<Long>()
+    private val itemsById = mutableStateMapOf<Long, ChatMessage>()
+    private val itemRevisions = mutableStateMapOf<Long, Long>()
+
+    private val conversationEpochState = mutableStateOf(0L)
+    private var lastConversationToken: Any? = null
+
+    // ---- active assistant row (mirrors the previous adapter active holder/id) ----
+    private val activeAiIdState = mutableStateOf(-1L)
+    private val renderedStreamTextState = mutableStateOf<String?>(null)
+    private val streamRenderVersionState = mutableStateOf(0L)
+    private val streamBindVersionState = mutableStateOf(0L)
+    private val pendingWaitingState = mutableStateOf<Boolean?>(null)
+    private val livePrefillActiveState = mutableStateOf(false)
+    private val livePrefillValueState = mutableStateOf<String?>(null)
+    private var activeAiBoundId = -1L
+    private var latestStreamText: String? = null
+    private var streamRenderScheduled = false
+    private var lastStreamRenderAt = 0L
+    private val flushStreamRunnable = Runnable { flushStreamRenderNow() }
+
+    // ---- active download row ----
+    private val activeDownloadIdState = mutableStateOf(-1L)
+    private val latestDownloadProgressState = mutableStateOf<Pair<Float, String?>?>(null)
+
+    // ---- live image rows ----
+    // Newest progress/preview per generating ImageResult id. A row reads this
+    // map in place instead of waiting for a list resubmission (previous adapter
+    // planted these into bound holders and throttled fallback rebinds; Compose
+    // state updates repaint only the affected row, so the fallback rebind
+    // throttle is unnecessary here).
+    private val liveImageStates = mutableStateMapOf<Long, ChatMessage.ImageResult>()
+    private val imageProgressFloors = mutableStateMapOf<Long, Float>()
+
+    override val currentList: List<ChatMessage>
+        get() = order.mapNotNull { itemsById[it] }
+
+    override val itemCount: Int
+        get() = order.size
+
+    internal val orderedIds: List<Long>
+        get() = order
+
+    internal val conversationEpoch: Long
+        get() = conversationEpochState.value
+
+    internal fun itemForId(id: Long): ChatMessage? = itemsById[id]
+
+    internal fun revisionOf(id: Long): Long = itemRevisions[id] ?: 0L
+
+    internal fun isCurrentInstance(item: ChatMessage): Boolean = itemsById[item.id] === item
+
+    /** Clears per-item selection/expand/decode state when a new conversation load starts. */
+    fun setConversationListToken(token: Any?) {
+        if (token == lastConversationToken) return
+        lastConversationToken = token
+        conversationEpochState.value = conversationEpochState.value + 1L
+    }
+
+    private fun bumpRevision(id: Long) {
+        itemRevisions[id] = (itemRevisions[id] ?: 0L) + 1L
+    }
+
+    private fun bumpConversationEpoch() {
+        conversationEpochState.value = conversationEpochState.value + 1L
+    }
+
+    /**
+     * Replaces the displayed snapshot. Mirrors ListAdapter.submitList(list,
+     * commitCallback): the callback runs on the main thread after the state is
+     * updated. Unlike DiffUtil there is no background diff step, so callers
+     * needing post-layout work should still use their scroll coordinator's
+     * pre-draw/frame hook.
+     */
+    override fun submitList(list: List<ChatMessage>, commit: (() -> Unit)?) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { submitList(list, commit) }
+            return
+        }
+        val previousActiveId = activeAiIdState.value
+        val previousActive = if (previousActiveId >= 0L) itemsById[previousActiveId] else null
+        val newIds = list.map { it.id }
+        val newActive = if (previousActiveId >= 0L) {
+            list.firstOrNull { it.id == previousActiveId }
+        } else {
+            null
+        }
+        val activeRebound = previousActive is ChatMessage.AiMessage &&
+            newActive is ChatMessage.AiMessage &&
+            previousActive !== newActive &&
+            (!diffCallback.areItemsTheSame(previousActive, newActive) ||
+                !diffCallback.areContentsTheSame(previousActive, newActive))
+
+        // A pending-reply override lives in the bound holder; a rebind clears
+        // it in the legacy code. Use the exact ChatMessageDiffCallback rules so
+        // a status/waiting/loading change clears it while in-place text updates
+        // do not.
+        if (pendingWaitingState.value != null) {
+            if (newActive !is ChatMessage.AiMessage || activeRebound) {
+                pendingWaitingState.value = null
+            }
+        }
+
+        val oldIds = order.toList()
+        if (oldIds.isNotEmpty() && newIds.isNotEmpty() && oldIds.none { it in newIds }) {
+            // Wholesale replacement (conversation switch) without an explicit
+            // token still resets per-item composition state.
+            bumpConversationEpoch()
+        }
+
+        val newIdSet = newIds.toHashSet()
+        for (item in list) {
+            val old = itemsById[item.id]
+            if (old !== item) {
+                // SnapshotStateMap skips writes for equal values; drop the old
+                // instance first so identity checks still observe the new row.
+                if (old != null && old == item) {
+                    itemsById.remove(item.id)
+                }
+                itemsById[item.id] = item
+                bumpRevision(item.id)
+            }
+            if (item is ChatMessage.ImageResult) {
+                if (item.isGenerating) {
+                    if (item.progress >= 0f) {
+                        val floor = imageProgressFloors[item.id] ?: 0f
+                        imageProgressFloors[item.id] =
+                            maxOf(floor, item.progress.coerceIn(0f, 1f))
+                    }
+                } else {
+                    // Bound finished rows drop their live overlay in the old
+                    // onBindViewHolder; doing it at submission is equivalent
+                    // and avoids a stale preview frame outliving the row.
+                    liveImageStates.remove(item.id)
+                    imageProgressFloors.remove(item.id)
+                }
+            }
+        }
+
+        val removedIds = itemsById.keys.filter { it !in newIdSet }
+        for (id in removedIds) {
+            itemsById.remove(id)
+            itemRevisions.remove(id)
+            liveImageStates.remove(id)
+            imageProgressFloors.remove(id)
+        }
+
+        val orderChanged =
+            order.size != newIds.size || order.indices.any { order[it] != newIds[it] }
+        if (orderChanged) {
+            order.clear()
+            order.addAll(newIds)
+        }
+        if (activeRebound &&
+            activeAiBoundId == previousActiveId &&
+            newActive is ChatMessage.AiMessage &&
+            newActive.isGenerating
+        ) {
+            // Legacy onBindViewHolder() for the active generating row feeds
+            // latestStreamText into bind() and calls onStreamingRender().
+            val latest = latestStreamText
+            if (latest != null) {
+                renderedStreamTextState.value = latest
+                streamBindVersionState.value = streamBindVersionState.value + 1L
+            }
+        }
+        commit?.invoke()
+    }
+
+    /** Equivalent to the previous adapter notifyItemChanged; used for WelcomeCard refresh. */
+    override fun notifyItemChanged(position: Int) {
+        val id = order.getOrNull(position) ?: return
+        bumpRevision(id)
+    }
+
+    override fun setActiveAiMessage(id: Long) {
+        if (id == activeAiIdState.value) return
+        clearActiveAiMessage()
+        activeAiIdState.value = id
+    }
+
+    override fun clearActiveAiMessage() {
+        mainHandler.removeCallbacks(flushStreamRunnable)
+        latestStreamText = null
+        streamRenderScheduled = false
+        lastStreamRenderAt = 0L
+        activeAiIdState.value = -1L
+        activeAiBoundId = -1L
+        renderedStreamTextState.value = null
+        pendingWaitingState.value = null
+        livePrefillActiveState.value = false
+        livePrefillValueState.value = null
+    }
+
+    override fun updateStreamingText(id: Long, text: String) {
+        if (id != activeAiIdState.value || text == latestStreamText) return
+        latestStreamText = text
+        if (activeAiBoundId != id || streamRenderScheduled) return
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = now - lastStreamRenderAt
+        if (lastStreamRenderAt == 0L || elapsed >= STREAM_RENDER_INTERVAL_MS) {
+            flushStreamRenderNow()
+        } else {
+            streamRenderScheduled = true
+            mainHandler.postDelayed(flushStreamRunnable, STREAM_RENDER_INTERVAL_MS - elapsed)
+        }
+    }
+
+    private fun flushStreamRenderNow() {
+        streamRenderScheduled = false
+        val text = latestStreamText ?: return
+        if (activeAiIdState.value == -1L || activeAiBoundId != activeAiIdState.value) return
+        lastStreamRenderAt = SystemClock.elapsedRealtime()
+        // The first rendered token replaces the showPending() placeholder.
+        pendingWaitingState.value = null
+        renderedStreamTextState.value = text
+        streamRenderVersionState.value = streamRenderVersionState.value + 1L
+    }
+
+    override fun showPendingReply(id: Long, waiting: Boolean) {
+        if (id != activeAiIdState.value) return
+        if (activeAiBoundId != id) {
+            // Legacy fallback: holder not bound yet -> notifyItemChanged, which
+            // rebinds with the normal item rather than the pending override.
+            bumpRevision(id)
+            return
+        }
+        pendingWaitingState.value = waiting
+    }
+
+    override fun updatePrefillStatus(id: Long, status: String?) {
+        if (id != activeAiIdState.value) return
+        livePrefillActiveState.value = true
+        livePrefillValueState.value = status
+    }
+
+    internal fun onAiItemBound(id: Long) {
+        if (activeAiIdState.value != id) return
+        activeAiBoundId = id
+        val latest = latestStreamText
+        if (latest != null) {
+            renderedStreamTextState.value = latest
+            streamBindVersionState.value = streamBindVersionState.value + 1L
+        }
+    }
+
+    internal fun onAiItemUnbound(id: Long) {
+        if (activeAiBoundId != id) return
+        activeAiBoundId = -1L
+        renderedStreamTextState.value = null
+        pendingWaitingState.value = null
+    }
+
+    val activeAiId: Long
+        get() = activeAiIdState.value
+
+    val renderedStreamText: String?
+        get() = renderedStreamTextState.value
+
+    val streamRenderVersion: Long
+        get() = streamRenderVersionState.value
+
+    val streamBindVersion: Long
+        get() = streamBindVersionState.value
+
+    val pendingWaiting: Boolean?
+        get() = pendingWaitingState.value
+
+    val livePrefillActive: Boolean
+        get() = livePrefillActiveState.value
+
+    val livePrefillValue: String?
+        get() = livePrefillValueState.value
+
+    internal fun latestStreamTextSnapshot(): String? = latestStreamText
+
+    internal fun hasPendingLiveStreamText(id: Long): Boolean =
+        id == activeAiIdState.value && latestStreamText != null
+
+    override fun setActiveDownload(id: Long) {
+        clearActiveDownload()
+        activeDownloadIdState.value = id
+    }
+
+    override fun clearActiveDownload() {
+        activeDownloadIdState.value = -1L
+        latestDownloadProgressState.value = null
+    }
+
+    override fun updateDownloadProgress(id: Long, fraction: Float, status: String?) {
+        if (id == activeDownloadIdState.value) {
+            latestDownloadProgressState.value = fraction to status
+        }
+    }
+
+    val activeDownloadId: Long
+        get() = activeDownloadIdState.value
+
+    val latestDownloadProgress: Pair<Float, String?>?
+        get() = latestDownloadProgressState.value
+
+    /**
+     * Newest display state of a generating image row: the live map has the
+     * merged progress/preview and the floor prevents a stale snapshot from
+     * lowering the bar within one draw (matching ImageResultViewHolder's
+     * maxProgress high-water mark).
+     */
+    internal fun displayImageItem(item: ChatMessage.ImageResult): ChatMessage.ImageResult {
+        if (!item.isGenerating) return item
+        val live = liveImageStates[item.id] ?: item
+        val floor = imageProgressFloors[item.id] ?: 0f
+        val progress = if (live.progress < 0f) {
+            live.progress
+        } else {
+            maxOf(live.progress, floor).coerceIn(0f, 1f)
+        }
+        return if (progress == live.progress) live else live.copy(progress = progress)
+    }
+
+    override fun updateImageItem(item: ChatMessage.ImageResult, allMessages: List<ChatMessage>?) {
+        // allMessages is retained for signature compatibility with the previous adapter;
+        // live Compose state replaces the "plant into caller list + submitList"
+        // fallback that throttled rebinds while a row was unbound.
+        val known = liveImageStates[item.id]
+        val merged = if (known != null && known.isGenerating && item.isGenerating) {
+            item.copy(
+                progress = maxOf(item.progress, known.progress).coerceIn(0f, 1f),
+                previewBitmap = item.previewBitmap ?: known.previewBitmap,
+            )
+        } else {
+            item
+        }
+        if (merged.isGenerating) {
+            liveImageStates[item.id] = merged
+            if (merged.progress >= 0f) {
+                val floor = imageProgressFloors[item.id] ?: 0f
+                imageProgressFloors[item.id] = maxOf(floor, merged.progress.coerceIn(0f, 1f))
+            }
+        } else {
+            liveImageStates.remove(item.id)
+            imageProgressFloors.remove(item.id)
+        }
+    }
+
+    /** Selection or installed weights can change without any message changing. */
+    override fun refreshImageReseedActions() {
+        for (id in order) {
+            val item = itemsById[id]
+            if (item is ChatMessage.ImageResult && !item.isGenerating) {
+                bumpRevision(id)
+            }
+        }
+    }
+
+    internal fun onListDetached() {
+        // Mirrors the previous adapter detach handling: active AI tracking
+        // and the active image holder are dropped; download id/progress stay
+        // for the next bind to pick up.
+        clearActiveAiMessage()
+    }
+}
+
+@Composable
+internal fun HomeChatList(
+    state: HomeChatListState,
+    markwon: Markwon,
+    streamingMarkwon: Markwon = markwon,
+    callbacks: HomeChatListCallbacks = HomeChatListCallbacks(),
+    modifier: Modifier = Modifier,
+    listState: LazyListState = rememberLazyListState(),
+    contentPadding: PaddingValues = PaddingValues(),
+) {
+    val epoch = state.conversationEpoch
+    val orderedIds = state.orderedIds
+    val tablePlugin = remember(markwon) { markwon.getPlugin(TablePlugin::class.java) }
+    DisposableEffect(state) {
+        onDispose { state.onListDetached() }
+    }
+    LazyColumn(
+        state = listState,
+        modifier = modifier,
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.Top,
+    ) {
+        items(
+            items = orderedIds,
+            key = { id -> "$epoch:$id" },
+        ) { id ->
+            val item = state.itemForId(id)
+            if (item != null) {
+                val revision = state.revisionOf(id)
+                when (item) {
+                    is ChatMessage.WelcomeCard -> WelcomeCardItem(item, revision, callbacks)
+                    is ChatMessage.UserMessage -> UserMessageItem(item)
+                    is ChatMessage.AiMessage -> AiMessageItem(
+                        item = item,
+                        revision = revision,
+                        state = state,
+                        callbacks = callbacks,
+                        markwon = markwon,
+                        streamingMarkwon = streamingMarkwon,
+                        tablePlugin = tablePlugin,
+                    )
+                    is ChatMessage.ModelDownloadPrompt -> DownloadPromptItem(item, state, callbacks)
+                    is ChatMessage.ImageResult -> ImageResultItem(item, revision, state, callbacks)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- palette
+
+@Immutable
+private data class ChatColors(
+    val primary: Color,
+    val onPrimary: Color,
+    val primaryContainer: Color,
+    val onPrimaryContainer: Color,
+    val secondaryContainer: Color,
+    val onSecondaryContainer: Color,
+    val onSurface: Color,
+    val surfaceVariant: Color,
+    val onSurfaceVariant: Color,
+    val outline: Color,
+    val error: Color,
+    val surfaceContainerHighest: Color,
+    val videoBadgeScrim: Color,
+    val monitorBadgeOkBg: Color,
+    val welcomeChipsetStandard: Color,
+    val welcomeChipsetSupported: Color,
+)
+
+@Composable
+private fun chatColors(): ChatColors = ChatColors(
+    primary = colorResource(R.color.primary),
+    onPrimary = colorResource(R.color.on_primary),
+    primaryContainer = colorResource(R.color.primary_container),
+    onPrimaryContainer = colorResource(R.color.on_primary_container),
+    secondaryContainer = colorResource(R.color.secondary_container),
+    onSecondaryContainer = colorResource(R.color.on_secondary_container),
+    onSurface = colorResource(R.color.on_surface),
+    surfaceVariant = colorResource(R.color.surface_variant),
+    onSurfaceVariant = colorResource(R.color.on_surface_variant),
+    outline = colorResource(R.color.outline),
+    error = colorResource(R.color.error),
+    surfaceContainerHighest = colorResource(R.color.surface_container_highest),
+    videoBadgeScrim = colorResource(R.color.video_badge_scrim),
+    monitorBadgeOkBg = colorResource(R.color.monitor_badge_ok_bg),
+    welcomeChipsetStandard = colorResource(R.color.welcome_chipset_standard),
+    welcomeChipsetSupported = colorResource(R.color.welcome_chipset_supported),
+)
+
+@Composable
+private fun rememberChatSelectionColors(primary: Color): TextSelectionColors =
+    remember(primary) {
+        TextSelectionColors(
+            handleColor = primary,
+            backgroundColor = primary.copy(alpha = 0.40f),
+        )
+    }
+
+// ---------------------------------------------------------------- welcome card
+
+private data class WelcomeChipset(
+    val chip: String,
+    val status: String,
+    val summary: String,
+    val probing: Boolean,
+    val standard: Boolean,
+)
+
+@Composable
+private fun WelcomeCardItem(
+    item: ChatMessage.WelcomeCard,
+    revision: Long,
+    callbacks: HomeChatListCallbacks,
+) {
+    val context = LocalContext.current
+    val colors = chatColors()
+
+    val probed by LlamaEngine.backendProbedFlow.collectAsState(
+        initial = LlamaEngine.backendProbedFlow.value,
+    )
+    val htpRejected by LlamaEngine.htpLoadRejectedFlow.collectAsState(
+        initial = LlamaEngine.htpLoadRejectedFlow.value,
+    )
+    val htpProbeCrashed by LlamaEngine.htpProbeCrashedFallbackFlow.collectAsState(
+        initial = LlamaEngine.htpProbeCrashedFallbackFlow.value,
+    )
+
+    val chipset = remember(
+        context,
+        revision,
+        probed,
+        htpRejected,
+        htpProbeCrashed,
+        item.isImageMode,
+        item.isH3Video,
+    ) {
+        if (item.isImageMode || item.isH3Video) {
+            null
+        } else {
+            val isMediaTek = LlamaEngine.isMediaTekDevice()
+            val chip = resolveChipsetLabel(
+                soc = LlamaEngine.deviceSocModel,
+                backendDescription = LlamaEngine.getActiveBackendDescription(),
+                isMediaTek = isMediaTek,
+            )
+            if (chip == null) {
+                null
+            } else {
+                val probing = !probed && !isMediaTek
+                val standard =
+                    htpProbeCrashed || htpRejected || !LlamaEngine.getActiveBackend().isHexagonNpu
+                val status = context.getString(
+                    when {
+                        probing -> R.string.home_chipset_checking
+                        htpProbeCrashed -> R.string.htp_probe_crashed_fallback
+                        htpRejected -> R.string.home_chipset_htp_rejected
+                        LlamaEngine.willRetryHtpProbeOnRestart() ->
+                            R.string.home_chipset_temporary_fallback
+                        standard -> R.string.home_chipset_standard
+                        else -> R.string.home_chipset_htp
+                    },
+                )
+                WelcomeChipset(
+                    chip = chip,
+                    status = status,
+                    summary = context.getString(R.string.home_chipset_summary, chip, status),
+                    probing = probing,
+                    standard = standard,
+                )
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (item.isImageMode || item.isH3Video) {
+            Icon(
+                painter = painterResource(
+                    if (item.isH3Video) R.drawable.ic_play_arrow else R.drawable.ic_image,
+                ),
+                contentDescription = null,
+                tint = colors.primary,
+                modifier = Modifier.size(48.dp),
+            )
+        }
+        if (chipset != null) {
+            val annotated = buildAnnotatedString {
+                append(chipset.summary)
+                val chipStart = chipset.summary.indexOf(chipset.chip)
+                val statusStart = chipset.summary.lastIndexOf(chipset.status)
+                if (chipStart >= 0) {
+                    addStyle(
+                        SpanStyle(color = colors.primary),
+                        chipStart,
+                        chipStart + chipset.chip.length,
+                    )
+                }
+                if (!chipset.probing && statusStart >= 0) {
+                    val statusColor = if (chipset.standard) {
+                        colors.welcomeChipsetStandard
+                    } else {
+                        colors.welcomeChipsetSupported
+                    }
+                    addStyle(
+                        SpanStyle(color = statusColor),
+                        statusStart,
+                        statusStart + chipset.status.length,
+                    )
+                }
+            }
+            Text(
+                text = annotated,
+                modifier = Modifier.fillMaxWidth(),
+                color = colors.onSurfaceVariant,
+                fontSize = 14.sp,
+                lineHeight = 19.sp,
+                textAlign = TextAlign.Center,
+            )
+        }
+
+        // Legacy tv_welcome_title always has layout_marginTop="16dp".
+        Spacer(Modifier.height(16.dp))
+
+        when {
+            item.isH3Video -> {
+                WelcomeHeader(
+                    title = stringResource(R.string.welcome_title_h3_video),
+                    description = stringResource(R.string.welcome_desc_h3_video),
+                    colors = colors,
+                )
+                val s1 = stringResource(R.string.suggestion_h3_video_1)
+                val s2 = stringResource(R.string.suggestion_h3_video_2)
+                WelcomeSuggestionRow(
+                    firstText = s1,
+                    secondText = s2,
+                    firstIcon = R.drawable.ic_play_arrow,
+                    secondIcon = R.drawable.ic_play_arrow,
+                    colors = colors,
+                    onFirst = { callbacks.onSuggestionClick?.invoke(s1) },
+                    onSecond = { callbacks.onSuggestionClick?.invoke(s2) },
+                )
+            }
+            item.isImageMode -> {
+                WelcomeHeader(
+                    title = stringResource(R.string.welcome_title_image),
+                    description = stringResource(R.string.welcome_desc_image),
+                    colors = colors,
+                )
+                val s1 = stringResource(R.string.suggestion_image_1)
+                val s2 = stringResource(R.string.suggestion_image_2)
+                WelcomeSuggestionRow(
+                    firstText = s1,
+                    secondText = s2,
+                    firstIcon = R.drawable.ic_image,
+                    secondIcon = R.drawable.ic_image,
+                    colors = colors,
+                    onFirst = { callbacks.onSuggestionClick?.invoke(s1) },
+                    onSecond = { callbacks.onSuggestionClick?.invoke(s2) },
+                )
+            }
+            item.isOmniDuplex -> {
+                WelcomeHeader(
+                    title = stringResource(R.string.welcome_title),
+                    description = stringResource(R.string.welcome_desc),
+                    colors = colors,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 28.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DuplexCtaButton(
+                        text = stringResource(R.string.welcome_duplex_video_cta),
+                        iconRes = R.drawable.ic_videocam,
+                        colors = colors,
+                        modifier = Modifier.weight(1f).padding(end = 6.dp),
+                        onClick = { callbacks.onWelcomeVideoCallClick?.invoke() },
+                    )
+                    DuplexCtaButton(
+                        text = stringResource(R.string.welcome_duplex_voice_cta),
+                        iconRes = R.drawable.ic_mic,
+                        colors = colors,
+                        modifier = Modifier.weight(1f).padding(start = 6.dp),
+                        onClick = { callbacks.onWelcomeVoiceCallClick?.invoke() },
+                    )
+                }
+            }
+            item.isTextOnly -> {
+                WelcomeHeader(
+                    title = stringResource(R.string.welcome_title_text),
+                    description = stringResource(R.string.welcome_desc_text),
+                    colors = colors,
+                )
+                val prompt1 = stringResource(R.string.suggestion_1_prompt)
+                val prompt2 = stringResource(R.string.suggestion_text_prompt)
+                WelcomeSuggestionRow(
+                    firstText = stringResource(R.string.suggestion_1),
+                    secondText = stringResource(R.string.suggestion_1_text),
+                    firstIcon = R.drawable.ic_lightbulb,
+                    secondIcon = R.drawable.ic_lightbulb,
+                    colors = colors,
+                    onFirst = { callbacks.onSuggestionClick?.invoke(prompt1) },
+                    onSecond = { callbacks.onSuggestionClick?.invoke(prompt2) },
+                )
+            }
+            else -> {
+                WelcomeHeader(
+                    title = stringResource(R.string.welcome_title),
+                    description = stringResource(R.string.welcome_desc),
+                    colors = colors,
+                )
+                val prompt1 = stringResource(R.string.suggestion_1_prompt)
+                WelcomeSuggestionRow(
+                    firstText = stringResource(R.string.suggestion_1),
+                    secondText = stringResource(R.string.suggestion_2),
+                    firstIcon = R.drawable.ic_lightbulb,
+                    secondIcon = R.drawable.ic_image,
+                    colors = colors,
+                    onFirst = { callbacks.onSuggestionClick?.invoke(prompt1) },
+                    onSecond = { callbacks.onSuggestionImageClick?.invoke() },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WelcomeHeader(
+    title: String,
+    description: String,
+    colors: ChatColors,
+) {
+    Text(
+        text = title,
+        color = colors.onSurface,
+        fontSize = 20.sp,
+        lineHeight = 24.sp,
+        fontWeight = FontWeight.Bold,
+        textAlign = TextAlign.Center,
+    )
+    Text(
+        text = description,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 9.dp, start = 16.dp, end = 16.dp, bottom = 0.33f.dp),
+        color = colors.onSurfaceVariant,
+        fontSize = 14.sp,
+        lineHeight = 18.33.sp,
+        textAlign = TextAlign.Center,
+    )
+}
+
+@Composable
+private fun WelcomeSuggestionRow(
+    firstText: String,
+    secondText: String,
+    firstIcon: Int,
+    secondIcon: Int,
+    colors: ChatColors,
+    onFirst: () -> Unit,
+    onSecond: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 28.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SuggestionButton(
+            text = firstText,
+            iconRes = firstIcon,
+            colors = colors,
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            onClick = onFirst,
+        )
+        SuggestionButton(
+            text = secondText,
+            iconRes = secondIcon,
+            colors = colors,
+            modifier = Modifier.weight(1f).padding(start = 8.dp),
+            onClick = onSecond,
+        )
+    }
+}
+
+@Composable
+private fun SuggestionButton(
+    text: String,
+    iconRes: Int,
+    colors: ChatColors,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    OutlinedButton(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, colors.outline),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = Color.Transparent,
+            contentColor = colors.primary,
+        ),
+        contentPadding = PaddingValues(horizontal = 24.dp, vertical = 6.dp),
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = null,
+            tint = colors.primary,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = text,
+            color = colors.primary,
+            fontSize = 13.sp,
+            lineHeight = 17.2.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 0.00714286.em,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun DuplexCtaButton(
+    text: String,
+    iconRes: Int,
+    colors: ChatColors,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    OutlinedButton(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, colors.outline),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = Color.Transparent,
+            contentColor = colors.primary,
+        ),
+        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = null,
+            tint = colors.primary,
+            modifier = Modifier.size(16.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = text,
+            color = colors.primary,
+            fontSize = 12.sp,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 0.00714286.em,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+// ---------------------------------------------------------------- user message
+
+@Composable
+private fun UserMessageItem(item: ChatMessage.UserMessage) {
+    val colors = chatColors()
+    val imageDesc = stringResource(R.string.image_desc)
+    val imageBitmap = item.imageBitmap
+    val selectionColors = rememberChatSelectionColors(colors.primary)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.TopEnd,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 48.dp),
+            contentAlignment = Alignment.TopEnd,
+        ) {
+            Column(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(colors.primaryContainer)
+                    .padding(12.dp),
+            ) {
+                if (imageBitmap != null) {
+                    val image = remember(imageBitmap) { imageBitmap.asImageBitmap() }
+                    Box(modifier = Modifier.padding(bottom = 8.dp)) {
+                        Box(modifier = Modifier.size(200.dp)) {
+                            Image(
+                                bitmap = image,
+                                contentDescription = imageDesc,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            if (item.isVideo) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.videoBadgeScrim)
+                                        .padding(10.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_play_arrow),
+                                        contentDescription = imageDesc,
+                                        tint = Color.White,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (imageBitmap != null && item.isPrefilling) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp)
+                            .height(4.dp),
+                        color = colors.primary,
+                        trackColor = colors.surfaceVariant,
+                    )
+                }
+
+                if (imageBitmap != null) {
+                    Text(
+                        text = item.imageInfo ?: "",
+                        modifier = Modifier.padding(bottom = 4.dp),
+                        color = colors.onPrimaryContainer.copy(alpha = 0.7f),
+                        fontSize = 11.sp,
+                        lineHeight = 13.sp,
+                    )
+                }
+
+                val documentName = item.documentName
+                if (!documentName.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .padding(bottom = 6.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(colors.secondaryContainer)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_document),
+                            contentDescription = null,
+                            tint = colors.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = documentName,
+                                modifier = Modifier.widthIn(max = 220.dp),
+                                color = colors.onSecondaryContainer,
+                                fontSize = 13.sp,
+                                lineHeight = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val documentMeta = item.documentMeta
+                            if (!documentMeta.isNullOrBlank()) {
+                                Text(
+                                    text = documentMeta,
+                                    modifier = Modifier
+                                        .widthIn(max = 220.dp)
+                                        .alpha(0.78f),
+                                    color = colors.onSecondaryContainer,
+                                    fontSize = 11.sp,
+                                    lineHeight = 13.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (item.text.isNotBlank()) {
+                    CompositionLocalProvider(LocalTextSelectionColors provides selectionColors) {
+                        SelectionContainer {
+                            Text(
+                                text = item.text,
+                                color = colors.onPrimaryContainer,
+                                fontSize = 15.sp,
+                                lineHeight = 21.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- download card
+
+@Composable
+private fun DownloadPromptItem(
+    item: ChatMessage.ModelDownloadPrompt,
+    state: HomeChatListState,
+    callbacks: HomeChatListCallbacks,
+) {
+    val colors = chatColors()
+    val activeDownloadId = state.activeDownloadId
+    val liveProgress = if (activeDownloadId == item.id && item.downloading && !item.paused) {
+        state.latestDownloadProgress
+    } else {
+        null
+    }
+    val fraction = liveProgress?.first ?: item.fraction
+    val status = if (liveProgress != null) liveProgress.second else item.status
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.primaryContainer)
+            .padding(16.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.model_download_prompt, item.modelName),
+            modifier = Modifier.fillMaxWidth(),
+            color = colors.onSurface,
+            fontSize = 14.sp,
+            lineHeight = 17.sp,
+        )
+        if (item.downloading && status != null) {
+            Text(
+                text = status,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                color = colors.onSurfaceVariant,
+                fontSize = 12.sp,
+                lineHeight = 14.sp,
+            )
+        }
+        if (item.downloading) {
+            val percent = (fraction * 100f).toInt().coerceIn(0, 100)
+            LinearProgressIndicator(
+                progress = { percent / 100f },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .height(4.dp),
+                color = colors.primary,
+                trackColor = colors.surfaceVariant,
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (item.downloading && !item.paused && item.canStop) {
+                DownloadTextButton(
+                    text = stringResource(R.string.model_pause),
+                    colors = colors,
+                    onClick = {
+                        callbacks.onDownloadAction?.invoke(item, DownloadAction.PAUSE)
+                    },
+                )
+            }
+            if (!item.downloading || item.paused || item.canStop) {
+                DownloadTextButton(
+                    text = stringResource(
+                        if (item.downloading) R.string.download_cancel_task
+                        else R.string.model_download_cancel,
+                    ),
+                    colors = colors,
+                    onClick = {
+                        callbacks.onDownloadAction?.invoke(item, DownloadAction.CANCEL)
+                    },
+                )
+            }
+            if (item.downloading && item.paused) {
+                DownloadTextButton(
+                    text = stringResource(R.string.model_resume),
+                    colors = colors,
+                    onClick = {
+                        callbacks.onDownloadAction?.invoke(item, DownloadAction.START)
+                    },
+                )
+            }
+            if (!item.downloading) {
+                Button(
+                    onClick = {
+                        callbacks.onDownloadAction?.invoke(item, DownloadAction.START)
+                    },
+                    modifier = Modifier.padding(start = 8.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.primary,
+                        contentColor = colors.onPrimary,
+                    ),
+                ) {
+                    Text(stringResource(R.string.model_download_confirm))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadTextButton(
+    text: String,
+    colors: ChatColors,
+    onClick: () -> Unit,
+) {
+    TextButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(20.dp),
+        colors = ButtonDefaults.textButtonColors(
+            containerColor = Color.Transparent,
+            contentColor = colors.primary,
+        ),
+    ) {
+        Text(text)
+    }
+}
+
+// ---------------------------------------------------------------- AI message
+
+@Composable
+private fun AiMessageItem(
+    item: ChatMessage.AiMessage,
+    revision: Long,
+    state: HomeChatListState,
+    callbacks: HomeChatListCallbacks,
+    markwon: Markwon,
+    streamingMarkwon: Markwon,
+    tablePlugin: TablePlugin?,
+) {
+    val context = LocalContext.current
+    val colors = chatColors()
+
+    val activeAiId = state.activeAiId
+    val isActiveGenerating = item.isGenerating && item.id == activeAiId
+
+    // Mirrors the previous adapter bound-holder tracking: activeAiHolder is set even
+    // when the whole bubble is momentarily hidden (waitingForImage + blank).
+    DisposableEffect(item.id, isActiveGenerating) {
+        if (isActiveGenerating) state.onAiItemBound(item.id)
+        onDispose {
+            if (isActiveGenerating) state.onAiItemUnbound(item.id)
+        }
+    }
+
+    // The previous adapter called onStreamingRender after flush() rendered new text,
+    // after onBind with a pending live text, and after a thinking-header toggle
+    // during generation. Run it after this composition's AndroidView update so
+    // the follow-bottom hook sees the new content.
+    val streamRenderVersion = if (isActiveGenerating) state.streamRenderVersion else 0L
+    val streamBindVersion = if (isActiveGenerating) state.streamBindVersion else 0L
+    LaunchedEffect(
+        item.id,
+        isActiveGenerating,
+        streamRenderVersion,
+        streamBindVersion,
+    ) {
+        if (isActiveGenerating && state.hasPendingLiveStreamText(item.id)) {
+            state.onStreamingRender()
+        }
+    }
+
+    val pending = if (isActiveGenerating) state.pendingWaiting else null
+    val liveText = if (isActiveGenerating) {
+        state.renderedStreamText ?: state.latestStreamTextSnapshot()
+    } else {
+        null
+    }
+    val effectiveText = liveText ?: item.text
+    val parsed = remember(effectiveText, item.isGenerating) {
+        AssistantReply.parse(effectiveText, item.isGenerating)
+    }
+
+    // Expand once when live thinking first appears; preserve user toggles
+    // afterwards, keyed by message id like boundMessageId.
+    var thinkingAutoExpanded by remember(item.id) { mutableStateOf(false) }
+    var thinkingExpanded by remember(item.id) { mutableStateOf(false) }
+    var toolActivityExpanded by remember(item.id) { mutableStateOf(false) }
+
+    val modelName = remember(item.id, revision) {
+        val appContext = context.applicationContext
+        appContext?.let { LlamaEngine.getSelectedModel(it).displayName }.orEmpty()
+    }
+
+    // Legacy bind receives item.copy(text = latestStreamText) for the active
+    // generating row; remember that bind-snapshot emptiness so in-place token
+    // updates do not flip hideWholeBubble / status-row visibility mid-stream.
+    val bindTextIsEmpty = remember(item.id, revision, isActiveGenerating) {
+        val boundText = if (isActiveGenerating) {
+            state.latestStreamTextSnapshot() ?: item.text
+        } else {
+            item.text
+        }
+        boundText.isEmpty()
+    }
+
+    val hideWholeBubble = item.waitingForImage && bindTextIsEmpty
+    if (hideWholeBubble && pending == null) return
+
+    if (pending != null) {
+        // Mirrors AiMessageViewHolder.showPending(): the bubble becomes
+        // visible with the spinner row and an empty text line, no metrics /
+        // actions / tables. The status line and stop action stay reachable.
+        val pendingTextHeight = with(LocalDensity.current) { 21.sp.toDp() }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            AiModelLabel(text = modelName, colors = colors)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 48.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(colors.surfaceVariant)
+                        .padding(12.dp),
+                ) {
+                    PrefillStatusRow(
+                        text = stringResource(
+                            if (pending) R.string.tool_generating_image_short
+                            else R.string.thinking_in_progress,
+                        ),
+                        liveUpdate = false,
+                        colors = colors,
+                    )
+                    val pendingStatus = item.status
+                    if (!pendingStatus.isNullOrBlank()) {
+                        Text(
+                            text = pendingStatus,
+                            modifier = Modifier
+                                .padding(bottom = 6.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                            color = colors.onSurfaceVariant.copy(alpha = 0.8f),
+                            fontSize = 13.sp,
+                            lineHeight = 15.sp,
+                        )
+                    }
+                    // showPending sets tvText.text="" + VISIBLE; reserve the
+                    // same one-line height for the growing bubble.
+                    Spacer(Modifier.height(pendingTextHeight))
+                }
+            }
+            if (item.isGenerating && !item.isLoadingPlaceholder) {
+                StopGeneratingAction(
+                    callbacks = callbacks,
+                    colors = colors,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        return
+    }
+
+    val showStatusInPrefillSpinner = item.isGenerating &&
+        bindTextIsEmpty &&
+        !item.isLoadingPlaceholder &&
+        !item.waitingForImage &&
+        !item.status.isNullOrBlank()
+    val statusLineVisible = !item.status.isNullOrBlank() && !showStatusInPrefillSpinner
+
+    val hasThinking = parsed.thinking != null
+    val normalizedThinking = parsed.thinking?.let(MarkdownEscape::normalizeResponseText)
+    val normalizedAnswer = parsed.answer.takeIf { it.isNotBlank() }
+        ?.let(MarkdownEscape::normalizeResponseText)
+    val answerPlan = remember(normalizedAnswer, item.isGenerating) {
+        normalizedAnswer?.let { StreamingTableMarkdown.plan(it, item.isGenerating) }
+    }
+    val prefillVisible = item.isGenerating &&
+        !hasThinking &&
+        parsed.answer.isBlank() &&
+        !statusLineVisible
+
+    val statusLineText = item.status
+    val basePrefillText = if (showStatusInPrefillSpinner) {
+        statusLineText.orEmpty()
+    } else {
+        stringResource(
+            when {
+                item.waitingForImage -> R.string.tool_generating_image_short
+                item.isLoadingPlaceholder -> R.string.model_loading_in_progress
+                else -> R.string.thinking_in_progress
+            },
+        )
+    }
+    val livePrefill = isActiveGenerating && prefillVisible && state.livePrefillActive
+    val prefillText = if (livePrefill) {
+        state.livePrefillValue?.takeIf { it.isNotBlank() }
+            ?: stringResource(R.string.thinking_in_progress)
+    } else {
+        basePrefillText
+    }
+
+    val liveThinking = hasThinking && parsed.isThinking
+    val thinkingExpandedVisual = thinkingExpanded || (liveThinking && !thinkingAutoExpanded)
+    SideEffect {
+        if (liveThinking && !thinkingAutoExpanded) {
+            thinkingAutoExpanded = true
+            thinkingExpanded = true
+        }
+    }
+
+    val thinkingWithTables = !item.isGenerating
+    val thinkingRenderer = if (thinkingWithTables) markwon else streamingMarkwon
+
+    val metricsLabels = remember(context) { buildAiMetricsLabels(context) }
+    val renderedMetrics = formatAiMetricsLayout(
+        isGenerating = item.isGenerating,
+        metrics = item.metrics,
+        diagnostics = item.diagnostics,
+        labels = metricsLabels,
+    )
+    val metricsText = renderedMetrics.metricsText
+    val compactionBadgeText = renderedMetrics.compactionBadgeText
+
+    val answerText = normalizedAnswer
+    val actionsVisible = !item.isGenerating && answerText != null && answerText.isNotBlank()
+    val recap = item.callRecap?.takeUnless { item.isGenerating }
+    val codeBlocks = remember(answerText, actionsVisible) {
+        if (answerText != null && actionsVisible) {
+            MarkdownCodeBlockExtractor.extract(answerText)
+        } else {
+            emptyList()
+        }
+    }
+    val exportMarkdown = if (actionsVisible && answerText != null && callbacks.onReplyFile != null) {
+        ReplyMarkdown.extract(item, answerText)
+    } else {
+        null
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        AiModelLabel(text = modelName, colors = colors)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 48.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(colors.surfaceVariant)
+                    .padding(12.dp),
+            ) {
+                if (prefillVisible) {
+                    PrefillStatusRow(
+                        text = prefillText,
+                        liveUpdate = livePrefill,
+                        colors = colors,
+                    )
+                }
+
+                if (hasThinking && normalizedThinking != null) {
+                    Row(
+                        modifier = Modifier
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {
+                                    if (liveThinking) thinkingAutoExpanded = true
+                                    thinkingExpanded = !thinkingExpandedVisual
+                                    if (item.isGenerating) state.onStreamingRender()
+                                },
+                            )
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (thinkingExpandedVisual) "▾" else "▸",
+                            color = colors.onSurfaceVariant.copy(alpha = 0.6f),
+                            fontSize = 13.sp,
+                            lineHeight = 13.sp,
+                        )
+                        Text(
+                            text = stringResource(
+                                if (parsed.isThinking) R.string.thinking_in_progress
+                                else R.string.thinking_process,
+                            ),
+                            modifier = Modifier.padding(start = 4.dp),
+                            color = colors.onSurfaceVariant.copy(alpha = 0.6f),
+                            fontSize = 13.sp,
+                            lineHeight = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    if (thinkingExpandedVisual) {
+                        MarkdownTextView(
+                            markdown = normalizedThinking,
+                            renderer = thinkingRenderer,
+                            useTables = thinkingWithTables,
+                            tablePlugin = tablePlugin,
+                            isGenerating = item.isGenerating,
+                            color = colors.onSurfaceVariant,
+                            fontSizeSp = 13f,
+                            lineSpacingMultiplier = 1.15f,
+                            viewAlpha = 0.7f,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 4.dp, top = 4.dp, bottom = 8.dp),
+                        )
+                    }
+                    if (!parsed.answer.isBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .padding(bottom = 8.dp)
+                                .fillMaxWidth()
+                                .height(0.5.dp)
+                                .background(colors.onSurfaceVariant.copy(alpha = 0.15f)),
+                        )
+                    }
+                }
+
+                val toolSummary = item.toolSummary
+                if (!toolSummary.isNullOrBlank()) {
+                    val detailsText = item.toolDetails.orEmpty()
+                    val hasDetails = detailsText.isNotBlank()
+                    val toolExpandedVisual = hasDetails && toolActivityExpanded
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(colors.monitorBadgeOkBg)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {
+                                        if (hasDetails) {
+                                            toolActivityExpanded = !toolActivityExpanded
+                                        }
+                                    },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (toolExpandedVisual) "▾" else "▸",
+                                color = colors.onSurfaceVariant,
+                                fontSize = 11.5.sp,
+                                lineHeight = 12.sp,
+                            )
+                            Text(
+                                text = toolSummary,
+                                modifier = Modifier.padding(start = 4.dp),
+                                color = colors.onSurfaceVariant,
+                                fontSize = 11.5.sp,
+                                lineHeight = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        if (toolExpandedVisual) {
+                            val selectionColors = rememberChatSelectionColors(colors.primary)
+                            CompositionLocalProvider(
+                                LocalTextSelectionColors provides selectionColors,
+                            ) {
+                                SelectionContainer {
+                                    Text(
+                                        text = detailsText,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 4.dp, top = 4.dp)
+                                            .alpha(0.82f),
+                                        color = colors.onSurfaceVariant,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 16.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (statusLineVisible) {
+                    Text(
+                        text = statusLineText.orEmpty(),
+                        modifier = Modifier
+                            .padding(bottom = 6.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                        color = colors.onSurfaceVariant.copy(alpha = 0.8f),
+                        fontSize = 13.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+
+                if (normalizedAnswer != null) {
+                    val plan = answerPlan ?: StreamingTableMarkdown.plan(
+                        normalizedAnswer,
+                        item.isGenerating,
+                    )
+                    MarkdownTextView(
+                        markdown = plan.committedText,
+                        renderer = if (plan.useTablePlugin) markwon else streamingMarkwon,
+                        useTables = plan.useTablePlugin,
+                        tablePlugin = tablePlugin,
+                        isGenerating = item.isGenerating,
+                        color = colors.onSurfaceVariant,
+                        fontSizeSp = 15f,
+                        lineSpacingMultiplier = 1.2f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                val pendingTail = answerPlan?.pendingTailText
+                if (pendingTail != null) {
+                    Text(
+                        text = pendingTail,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 2.dp),
+                        color = colors.onSurfaceVariant,
+                        fontSize = 15.sp,
+                        lineHeight = 21.sp,
+                    )
+                }
+            }
+        }
+
+        if (metricsText != null) {
+            Text(
+                text = metricsText,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, top = 5.dp, end = 48.dp),
+                color = colors.onSurfaceVariant.copy(alpha = 0.72f),
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+            )
+        }
+        if (compactionBadgeText != null) {
+            Text(
+                text = compactionBadgeText,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, top = 3.dp, end = 48.dp),
+                color = colors.onSurfaceVariant.copy(alpha = 0.72f),
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+            )
+        }
+
+        if (actionsVisible && answerText != null) {
+            Row(
+                modifier = Modifier.padding(start = 4.dp, top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ChatTextAction(
+                    text = stringResource(
+                        if (recap != null) R.string.omni_meeting_minutes_copy_markdown
+                        else R.string.copy_response,
+                    ),
+                    iconRes = R.drawable.ic_copy,
+                    iconSize = 15.dp,
+                    iconSpacing = 4.dp,
+                    fontSize = 12.sp,
+                    lineHeight = 14.sp,
+                    minHeight = 36.dp,
+                    contentPadding = PaddingValues(
+                        start = 8.dp,
+                        top = 4.dp,
+                        end = 10.dp,
+                        bottom = 4.dp,
+                    ),
+                    colors = colors,
+                    onClick = {
+                        if (recap != null) {
+                            callbacks.onCallRecapAction(recap, false)
+                        } else {
+                            callbacks.onCopyResponse?.invoke(answerText)
+                        }
+                    },
+                )
+                if (recap != null) {
+                    ChatTextAction(
+                        text = stringResource(R.string.omni_meeting_minutes_organize),
+                        fontSize = 12.sp,
+                        lineHeight = 15.sp,
+                        minHeight = 40.dp,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        colors = colors,
+                        onClick = { callbacks.onCallRecapAction(recap, true) },
+                    )
+                }
+                if (codeBlocks.isNotEmpty()) {
+                    val copyCodeText = if (codeBlocks.size == 1) {
+                        stringResource(R.string.copy_code)
+                    } else {
+                        stringResource(R.string.copy_code_count, codeBlocks.size)
+                    }
+                    ChatTextAction(
+                        text = copyCodeText,
+                        iconRes = R.drawable.ic_copy,
+                        iconSize = 15.dp,
+                        iconSpacing = 4.dp,
+                        fontSize = 12.sp,
+                        lineHeight = 14.sp,
+                        minHeight = 36.dp,
+                        contentPadding = PaddingValues(
+                            start = 8.dp,
+                            top = 4.dp,
+                            end = 10.dp,
+                            bottom = 4.dp,
+                        ),
+                        colors = colors,
+                        onClick = {
+                            if (codeBlocks.size == 1) {
+                                copyCodeBlock(context, codeBlocks[0])
+                            } else {
+                                showCodeBlockPicker(context, codeBlocks)
+                            }
+                        },
+                    )
+                }
+                val onReplyFile = callbacks.onReplyFile
+                if (exportMarkdown != null && onReplyFile != null) {
+                    ReplyFileButton(
+                        item = item,
+                        exportMarkdown = exportMarkdown,
+                        onReplyFile = onReplyFile,
+                        state = state,
+                    )
+                }
+            }
+        }
+
+        if (item.isGenerating && !item.isLoadingPlaceholder) {
+            StopGeneratingAction(
+                callbacks = callbacks,
+                colors = colors,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun StopGeneratingAction(
+    callbacks: HomeChatListCallbacks,
+    colors: ChatColors,
+    modifier: Modifier = Modifier,
+) {
+    ChatTextAction(
+        text = stringResource(R.string.stop_generating),
+        iconRes = R.drawable.ic_pause,
+        iconSize = 16.dp,
+        iconSpacing = 8.dp,
+        fontSize = 13.sp,
+        lineHeight = 15.sp,
+        minHeight = 40.dp,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        colors = colors,
+        modifier = modifier,
+        onClick = { callbacks.onStopClick?.invoke() },
+    )
+}
+
+@Composable
+private fun AiModelLabel(text: String, colors: ChatColors) {
+    Text(
+        text = text,
+        modifier = Modifier.padding(start = 6.dp, bottom = 4.dp),
+        color = colors.onSurfaceVariant.copy(alpha = 0.62f),
+        fontSize = 12.sp,
+        lineHeight = 14.sp,
+        fontWeight = FontWeight.Bold,
+    )
+}
+
+@Composable
+private fun PrefillStatusRow(
+    text: String,
+    liveUpdate: Boolean,
+    colors: ChatColors,
+) {
+    val prefillAlpha = remember { Animatable(1f) }
+    var lastLiveText by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(text, liveUpdate) {
+        if (liveUpdate) {
+            if (lastLiveText != null && lastLiveText != text) {
+                prefillAlpha.snapTo(0.45f)
+                prefillAlpha.animateTo(1f, animationSpec = tween(180))
+            } else {
+                prefillAlpha.snapTo(1f)
+            }
+            lastLiveText = text
+        } else {
+            prefillAlpha.snapTo(1f)
+            // Keep the current base text so the first live progress string that
+            // actually differs gets the legacy 0.45 -> 1 fade.
+            lastLiveText = text
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier.size(20.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                color = colors.primary,
+                trackColor = Color.Transparent,
+                strokeWidth = 2.dp,
+            )
+        }
+        Text(
+            text = text,
+            modifier = Modifier
+                .padding(start = 8.dp)
+                .alpha(prefillAlpha.value)
+                .semantics { liveRegion = LiveRegionMode.Polite },
+            color = colors.onSurfaceVariant,
+            fontSize = 13.sp,
+            lineHeight = 15.sp,
+        )
+    }
+}
+
+@Composable
+private fun ChatTextAction(
+    text: String,
+    onClick: () -> Unit,
+    colors: ChatColors,
+    modifier: Modifier = Modifier,
+    iconRes: Int? = null,
+    iconSize: Dp = 15.dp,
+    iconSpacing: Dp = 4.dp,
+    fontSize: TextUnit = 12.sp,
+    lineHeight: TextUnit = 14.sp,
+    minHeight: Dp = 36.dp,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+    fontWeight: FontWeight = FontWeight.Medium,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    Row(
+        modifier = modifier
+            .defaultMinSize(minHeight = minHeight)
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(color = colors.primary.copy(alpha = 0.12f)),
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(contentPadding),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        if (iconRes != null) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = colors.primary,
+                modifier = Modifier.size(iconSize),
+            )
+            Spacer(Modifier.width(iconSpacing))
+        }
+        Text(
+            text = text,
+            color = colors.primary,
+            fontSize = fontSize,
+            lineHeight = lineHeight,
+            fontWeight = fontWeight,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+// ---------------------------------------------------------------- image result
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ImageResultItem(
+    item: ChatMessage.ImageResult,
+    revision: Long,
+    state: HomeChatListState,
+    callbacks: HomeChatListCallbacks,
+) {
+    val context = LocalContext.current
+    val colors = chatColors()
+    val imageDesc = stringResource(R.string.image_result_desc)
+
+    val displayed = state.displayImageItem(item)
+
+    val decodePath = if (!displayed.isGenerating && displayed.error == null) {
+        displayed.pngPath
+    } else {
+        null
+    }
+    var decodedBitmap by remember(displayed.id, decodePath, revision) {
+        mutableStateOf(decodePath?.let { ImageResultImageLoader.cached(it) })
+    }
+    LaunchedEffect(displayed.id, decodePath, revision) {
+        val path = decodePath ?: return@LaunchedEffect
+        if (decodedBitmap != null) return@LaunchedEffect
+        val decoded = withContext(Dispatchers.IO) { ImageResultImageLoader.load(path) }
+        decodedBitmap = decoded
+    }
+
+    val imageAvailable = !displayed.isGenerating &&
+        displayed.error == null &&
+        decodePath != null &&
+        decodedBitmap != null
+    val redrawAction = remember(displayed, revision, state.conversationEpoch, imageAvailable) {
+        if (imageAvailable) callbacks.imageReseedAction?.invoke(displayed) else null
+    }
+
+    val params = buildList {
+        displayed.paramsText?.let { add(it) }
+        displayed.elapsedMs?.let {
+            add(context.getString(R.string.image_result_elapsed, formatDuration(it)))
+        }
+    }
+    val paramsText = params.joinToString(" · ")
+    val showParams = params.isNotEmpty() && !displayed.isGenerating && displayed.error == null
+    val modelLabel = displayed.imageModelName ?: imageDesc
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = modelLabel,
+            modifier = Modifier.padding(start = 6.dp, bottom = 4.dp),
+            color = colors.onSurfaceVariant.copy(alpha = 0.62f),
+            fontSize = 12.sp,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 48.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(colors.surfaceVariant)
+                    .padding(8.dp),
+            ) {
+                if (displayed.isGenerating) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        val fraction = displayed.progress
+                        if (fraction < 0f) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp),
+                                color = colors.primary,
+                                trackColor = colors.surfaceVariant,
+                            )
+                        } else {
+                            val percent = (fraction * 100f).toInt().coerceIn(0, 100)
+                            LinearProgressIndicator(
+                                progress = { percent / 100f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp),
+                                color = colors.primary,
+                                trackColor = colors.surfaceVariant,
+                            )
+                        }
+                        Text(
+                            text = displayed.stage
+                                ?: stringResource(R.string.image_stage_loading),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                            color = colors.onSurfaceVariant,
+                            fontSize = 13.sp,
+                            lineHeight = 15.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+
+                val shownBitmap = if (displayed.isGenerating) {
+                    displayed.previewBitmap
+                } else if (displayed.error == null) {
+                    decodedBitmap
+                } else {
+                    null
+                }
+                if (shownBitmap != null) {
+                    val imageBitmap = remember(shownBitmap) { shownBitmap.asImageBitmap() }
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val ratio = if (shownBitmap.width > 0 && shownBitmap.height > 0) {
+                            shownBitmap.width.toFloat() / shownBitmap.height.toFloat()
+                        } else {
+                            1f
+                        }
+                        val imageHeight = (maxWidth.value / ratio)
+                            .coerceAtMost(420f)
+                            .coerceAtLeast(1f)
+                            .dp
+                        val imageModifier = if (imageAvailable && decodePath != null) {
+                            val path = decodePath
+                            Modifier
+                                .fillMaxWidth()
+                                .height(imageHeight)
+                                .combinedClickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = { callbacks.onImageClick?.invoke(path) },
+                                    onLongClick = { callbacks.onImageLongClick?.invoke(path) },
+                                )
+                        } else {
+                            Modifier
+                                .fillMaxWidth()
+                                .height(imageHeight)
+                        }
+                        Image(
+                            bitmap = imageBitmap,
+                            contentDescription = imageDesc,
+                            contentScale = ContentScale.Fit,
+                            modifier = imageModifier,
+                        )
+                    }
+                }
+
+                if (imageAvailable && decodePath != null) {
+                    val path = decodePath
+                    Text(
+                        text = stringResource(R.string.image_result_hint),
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .padding(top = 4.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { callbacks.onImageClick?.invoke(path) },
+                            )
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        color = colors.primary,
+                        fontSize = 11.sp,
+                        lineHeight = 13.sp,
+                    )
+                    if (redrawAction != null) {
+                        val interactionSource = remember { MutableInteractionSource() }
+                        Text(
+                            text = stringResource(R.string.image_reseed_action),
+                            modifier = Modifier
+                                .align(Alignment.End)
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable(
+                                    interactionSource = interactionSource,
+                                    indication = ripple(
+                                        color = colors.primary.copy(alpha = 0.12f),
+                                    ),
+                                    onClick = {
+                                        if (state.isCurrentInstance(displayed)) {
+                                            redrawAction.invoke()
+                                        }
+                                    },
+                                )
+                                .padding(horizontal = 6.dp, vertical = 8.dp),
+                            color = colors.primary,
+                            fontSize = 12.sp,
+                            lineHeight = 14.sp,
+                        )
+                    }
+                }
+
+                val error = displayed.error
+                if (!displayed.isGenerating && error != null) {
+                    Text(
+                        text = context.getString(R.string.image_error, error) + "\n" +
+                            context.getString(R.string.image_copy_error),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { callbacks.onImageErrorClick?.invoke(error) },
+                            )
+                            .padding(8.dp),
+                        color = colors.error,
+                        fontSize = 13.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+            }
+        }
+        if (showParams) {
+            Text(
+                text = paramsText,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, top = 5.dp, end = 48.dp),
+                color = colors.onSurfaceVariant.copy(alpha = 0.72f),
+                fontSize = 11.sp,
+                lineHeight = 13.sp,
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------- markdown
+
+private val EMPTY_SPANNED: Spanned = SpannableString("")
+
+private class MarkdownSlot(private val tablePlugin: TablePlugin?) {
+    private var attachedView: TextView? = null
+    private var lastMarkdown: String? = null
+    private var lastUseTables: Boolean = false
+    private var lastRenderer: Markwon? = null
+
+    fun render(
+        textView: TextView,
+        markdown: String,
+        renderer: Markwon,
+        useTables: Boolean,
+        isGenerating: Boolean,
+    ) {
+        if (attachedView !== textView) {
+            unscheduleOldView()
+            attachedView = textView
+            lastMarkdown = null
+            lastUseTables = false
+            lastRenderer = null
+        }
+        syncTextSelectability(textView, isGenerating)
+        if (lastUseTables && !useTables) {
+            tablePlugin?.beforeSetText(textView, EMPTY_SPANNED)
+        }
+        if (markdown == lastMarkdown && useTables == lastUseTables && renderer === lastRenderer) {
+            return
+        }
+        MarkdownTablePrewarmer.setMarkdownWithPrewarmedTables(
+            markwon = renderer,
+            textView = textView,
+            markdown = markdown,
+        )
+        lastMarkdown = markdown
+        lastUseTables = useTables
+        lastRenderer = renderer
+    }
+
+    fun release() {
+        unscheduleOldView()
+        attachedView = null
+        lastMarkdown = null
+        lastUseTables = false
+        lastRenderer = null
+    }
+
+    private fun unscheduleOldView() {
+        val view = attachedView ?: return
+        if (lastUseTables) {
+            tablePlugin?.beforeSetText(view, EMPTY_SPANNED)
+        }
+    }
+}
+
+private fun syncTextSelectability(view: TextView, isGenerating: Boolean) {
+    // Keep selectable/focusable mode disabled while streaming so touching the
+    // growing bubble to scroll never gives the TextView focus or triggers
+    // Editor.bringPointIntoView() scroll-hijacking on every update. Restore
+    // selectability whenever generation ends, even when the final Markdown
+    // equals the last committed streaming snapshot.
+    if (isGenerating) {
+        if (view.isFocused) {
+            view.clearFocus()
+        }
+        if (view.isTextSelectable) {
+            view.setTextIsSelectable(false)
+        }
+    } else if (!view.isTextSelectable) {
+        view.setTextIsSelectable(true)
+    }
+}
+
+@Composable
+private fun MarkdownTextView(
+    markdown: String,
+    renderer: Markwon,
+    useTables: Boolean,
+    tablePlugin: TablePlugin?,
+    isGenerating: Boolean,
+    color: Color,
+    fontSizeSp: Float,
+    lineSpacingMultiplier: Float,
+    viewAlpha: Float = 1f,
+    modifier: Modifier = Modifier,
+) {
+    val slot = remember(tablePlugin) { MarkdownSlot(tablePlugin) }
+    DisposableEffect(slot) {
+        onDispose { slot.release() }
+    }
+    AndroidView(
+        modifier = modifier,
+        factory = { context ->
+            TextView(context).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+                breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
+                setLineSpacing(0f, lineSpacingMultiplier)
+                setTextColor(color.toArgb())
+                alpha = viewAlpha
+                setTextIsSelectable(true)
+                text = ""
+            }
+        },
+        update = { view ->
+            val colorArgb = color.toArgb()
+            view.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
+            view.setLineSpacing(0f, lineSpacingMultiplier)
+            if (view.currentTextColor != colorArgb) {
+                view.setTextColor(colorArgb)
+            }
+            if (view.alpha != viewAlpha) {
+                view.alpha = viewAlpha
+            }
+            slot.render(
+                textView = view,
+                markdown = markdown,
+                renderer = renderer,
+                useTables = useTables,
+                isGenerating = isGenerating,
+            )
+        },
+    )
+}
+
+// ---------------------------------------------------------------- reply file button
+
+/**
+ * Kept as an AppCompatImageButton inside the Compose row because
+ * ReplyFileCoordinator.show() needs a real attached View anchor for its
+ * PopupMenu and checks anchor.tag === row. This preserves the legacy 48dp
+ * borderless button and popup anchor position.
+ */
+@Composable
+private fun ReplyFileButton(
+    item: ChatMessage.AiMessage,
+    exportMarkdown: String,
+    onReplyFile: (View, ChatMessage.AiMessage, String) -> Unit,
+    state: HomeChatListState,
+    modifier: Modifier = Modifier,
+) {
+    val colors = chatColors()
+    val replyFileDescription = stringResource(R.string.reply_file_actions)
+    AndroidView(
+        modifier = modifier.size(48.dp),
+        factory = { context ->
+            AppCompatImageButton(context).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                val pad = (14f * context.resources.displayMetrics.density).toInt()
+                setPadding(pad, pad, pad, pad)
+                this.contentDescription = replyFileDescription
+                val tv = TypedValue()
+                if (context.theme.resolveAttribute(
+                        android.R.attr.selectableItemBackgroundBorderless,
+                        tv,
+                        true,
+                    )
+                ) {
+                    setBackgroundResource(tv.resourceId)
+                }
+            }
+        },
+        update = { view ->
+            view.tag = item
+            view.setImageResource(R.drawable.ic_share)
+            view.imageTintList = ColorStateList.valueOf(colors.primary.toArgb())
+            view.contentDescription = replyFileDescription
+            view.setOnClickListener { anchor ->
+                if (anchor.tag === item && state.isCurrentInstance(item)) {
+                    onReplyFile(anchor, item, exportMarkdown)
+                }
+            }
+        },
+        onRelease = { view ->
+            view.setOnClickListener(null)
+            view.tag = null
+        },
+    )
+}
+
+// ---------------------------------------------------------------- helpers
+
+private fun buildAiMetricsLabels(context: Context): AiMetricsLabels {
+    val sep = context.getString(R.string.metric_separator)
+    return AiMetricsLabels(
+        separator = sep,
+        formatImageTime = { dur -> context.getString(R.string.metric_image_time, dur) },
+        formatPrefillRate = { tps -> context.getString(R.string.metric_prefill, tps) },
+        formatDecodeRate = { tps -> context.getString(R.string.metric_decode, tps) },
+        formatTotal = { dur -> context.getString(R.string.metric_total, dur) },
+        formatLegacyPrefillTokens = { tok ->
+            context.getString(R.string.metric_prefill_tokens, tok)
+        },
+        formatLegacyDecodeTokens = { tok ->
+            context.getString(R.string.metric_decode_tokens, tok)
+        },
+        formatCompactionSaved = { saved ->
+            context.getString(R.string.metric_context_folded_saved, saved)
+        },
+        formatDuration = ::formatDuration,
+        summaryLabels = MessageDiagnosticsSnapshot.SummaryLabels(
+            separator = sep,
+            formatRamDelta = { size -> context.getString(R.string.diag_footer_ram_delta, size) },
+            formatRssFallback = { size ->
+                context.getString(R.string.diag_footer_rss_fallback, size)
+            },
+            formatContext = { used, cap, pct ->
+                context.getString(R.string.diag_footer_context, used, cap, pct)
+            },
+            formatNCtx = { eff -> context.getString(R.string.diag_footer_n_ctx, eff) },
+            formatNCtxClamped = { eff, req ->
+                context.getString(R.string.diag_footer_n_ctx_clamped, eff, req)
+            },
+        ),
+    )
+}
+
+private fun formatDuration(milliseconds: Long): String =
+    String.format(java.util.Locale.getDefault(), "%.1fs", milliseconds / 1000.0)
+
+/**
+ * Copy-code affordance was self-contained in the previous adapter (clipboard + Toast +
+ * multi-block picker). It is UI-local and has no coordinator callback, so it
+ * is ported here verbatim instead of inventing a new Activity responsibility.
+ */
+private fun copyCodeBlock(context: Context, block: MarkdownCodeBlockExtractor.CodeBlock) {
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    clipboard?.setPrimaryClip(ClipData.newPlainText("Code", block.code))
+    val toastText = if (block.language.isNotBlank()) {
+        context.getString(R.string.code_copied_with_lang, block.language)
+    } else {
+        context.getString(R.string.code_copied)
+    }
+    Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+}
+
+private fun showCodeBlockPicker(
+    context: Context,
+    blocks: List<MarkdownCodeBlockExtractor.CodeBlock>,
+) {
+    val activity = findActivity(context)
+    if (activity != null && (activity.isFinishing || activity.isDestroyed)) return
+    val genericLabel = context.getString(R.string.copy_code_generic_label)
+    val labels = blocks.map { block ->
+        val title = MarkdownCodeBlockExtractor.formatBlockLabel(block, genericLabel)
+        val preview = MarkdownCodeBlockExtractor.firstLinePreview(block.code)
+        if (preview.isNotEmpty()) "$title · $preview" else title
+    }.toTypedArray()
+    AlertDialog.Builder(context)
+        .setTitle(R.string.copy_code_picker_title)
+        .setItems(labels) { _, which ->
+            blocks.getOrNull(which)?.let { copyCodeBlock(context, it) }
+        }
+        .setNegativeButton(android.R.string.cancel, null)
+        .show()
+}
+
+private fun findActivity(context: Context): Activity? {
+    var current: Context? = context
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return current as? Activity
+}
+
+private object ImageResultImageLoader {
+    private val cache = LruCache<String, Bitmap>(6)
+
+    fun cached(path: String): Bitmap? = cache.get(path)
+
+    fun load(path: String): Bitmap? =
+        cache.get(path) ?: runCatching { ImageOutput.decodeForDisplay(path) }
+            .getOrNull()
+            ?.also { cache.put(path, it) }
+}

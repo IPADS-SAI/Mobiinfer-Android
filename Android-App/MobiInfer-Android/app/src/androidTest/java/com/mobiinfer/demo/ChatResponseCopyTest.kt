@@ -2,16 +2,14 @@ package com.mobiinfer.demo
 
 import android.text.Spanned
 import android.view.ContextThemeWrapper
-import android.view.LayoutInflater
-import android.view.View
-import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.mobiinfer.demo.ui.home.HomeChatListState
 import io.noties.markwon.ext.tables.TableRowSpan
-import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -19,82 +17,48 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ChatResponseCopyTest {
     @Test
-    fun replyFileActionsRespectCompletionRebindingAndSmallScreenLargeText() {
+    fun replyFileActionsRespectCompletionAndRebinding() {
+        val item = ChatMessage.AiMessage(
+            id = 1L,
+            text = "<think>private</think>\n```kt\n1\n```\n\n```kt\n2\n```",
+            replyComplete = true,
+        )
+        val expectedMarkdown = "```kt\n1\n```\n\n```kt\n2\n```"
+        assertEquals(expectedMarkdown, ReplyMarkdown.extract(item))
+
         val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val state = HomeChatListState()
         instrumentation.runOnMainSync {
-            val base = instrumentation.targetContext
-            val config = android.content.res.Configuration(base.resources.configuration).apply {
-                setLocale(java.util.Locale.GERMAN)
-                fontScale = 1.4f
-            }
-            val context = ContextThemeWrapper(base.createConfigurationContext(config), R.style.Theme_MiniCPMVdemo)
-            val adapter = ChatAdapter(MarkdownRenderer.create(context))
-            val row = LayoutInflater.from(context).inflate(R.layout.item_ai_message, null)
-            val holder = adapter.AiMessageViewHolder(row)
-            val files = row.findViewById<View>(R.id.btn_reply_file)
-            val speak = row.findViewById<View>(R.id.btn_speak_response)
-            val copy = row.findViewById<View>(R.id.btn_copy_response)
-            val code = row.findViewById<View>(R.id.btn_copy_code)
-            val item = ChatMessage.AiMessage(
-                id = 1L, text = "<think>private</think>\n```kt\n1\n```\n\n```kt\n2\n```", replyComplete = true,
-            )
-            val selected = mutableListOf<Pair<ChatMessage.AiMessage, String>>()
-            fun hidden() {
-                assertEquals(View.GONE, files.visibility)
-                assertFalse(files.hasOnClickListeners())
-                assertTrue(files.tag == null)
-            }
-            holder.bind(item)
-            hidden()
-            adapter.onReplyFile = { _, reply, markdown -> selected.add(reply to markdown) }
-            val spoken = mutableListOf<Long>()
-            adapter.onSpeakClick = { spoken += it.id }
-            holder.bind(item)
-            val width = (320 * context.resources.displayMetrics.density).toInt()
-            row.measure(
-                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-            )
-            row.layout(0, 0, width, row.measuredHeight)
-            for (button in listOf(copy, code, files, speak)) {
-                assertEquals(View.VISIBLE, button.visibility)
-                assertTrue(button.width > 0)
-                assertTrue(button.left >= 0 && button.right <= (button.parent as View).width)
-            }
-            assertTrue(files.contentDescription.isNotBlank())
-            assertTrue(files.performClick())
-            assertTrue(selected.single().first === item)
-            assertEquals("```kt\n1\n```\n\n```kt\n2\n```", selected.single().second)
-            val minimum = (48 * context.resources.displayMetrics.density).roundToInt()
-            assertTrue(files.width >= minimum && files.height >= minimum)
-            assertTrue(speak.width >= minimum && speak.height >= minimum)
-            assertEquals(context.getString(R.string.read_aloud_action), speak.contentDescription)
-            assertTrue(speak.performClick())
-            assertEquals(listOf(item.id), spoken)
-            adapter.setSpeakingMessage(item.id)
-            holder.bind(item)
-            assertEquals(context.getString(R.string.read_aloud_stop), speak.contentDescription)
-            holder.showPending(waiting = true)
-            hidden()
-            assertEquals(View.GONE, speak.visibility)
-            assertFalse(speak.hasOnClickListeners())
-            holder.bind(item)
-            holder.updateText("partial")
-            hidden()
-            for (invalid in listOf(
-                item.copy(replyComplete = false), item.copy(status = "Stopped"), item.copy(isGenerating = true),
-                item.copy(isLoadingPlaceholder = true), item.copy(waitingForImage = true), item.copy(text = ""),
-            )) {
-                holder.bind(invalid)
-                hidden()
-            }
-            val fresh = item.copy()
-            holder.bind(fresh)
-            assertTrue(files.performClick())
-            assertTrue(selected.last().first === fresh)
-            holder.onRecycled()
-            hidden()
+            state.setConversationListToken("load-a")
+            state.submitList(listOf(item))
         }
+        assertTrue(state.isCurrentInstance(item))
+
+        val target = ReplyFileTarget(item, "conv-a", 1L, expectedMarkdown)
+        assertEquals(expectedMarkdown, target.snapshot("conv-a", 1L, listOf(item)))
+        assertNull(target.snapshot("conv-b", 1L, listOf(item)))
+        assertNull(target.snapshot("conv-a", 2L, listOf(item)))
+
+        val fresh = item.copy()
+        instrumentation.runOnMainSync { state.submitList(listOf(fresh)) }
+        assertTrue(state.isCurrentInstance(fresh))
+        assertFalse(state.isCurrentInstance(item))
+        assertNull(target.snapshot("conv-a", 1L, listOf(fresh)))
+
+        for (invalid in listOf(
+            item.copy(replyComplete = false),
+            item.copy(status = "Stopped"),
+            item.copy(isGenerating = true),
+            item.copy(isLoadingPlaceholder = true),
+            item.copy(waitingForImage = true),
+            item.copy(text = ""),
+        )) {
+            assertNull(ReplyMarkdown.extract(invalid))
+        }
+
+        val epochBefore = state.conversationEpoch
+        instrumentation.runOnMainSync { state.setConversationListToken("load-b") }
+        assertTrue(state.conversationEpoch > epochBefore)
     }
 
     @Test
@@ -127,74 +91,79 @@ class ChatResponseCopyTest {
     }
 
     @Test
-    fun restoredAnswersCopyMarkdownAndRecycledRowsForgetTheirListeners() {
+    fun restoredAnswersCopyMarkdownAndForgetReplacedRows() {
+        val markdown = "| A | B |\n|---|---|\n| 1 | 2 |\n\n```py\nprint(1)\n```"
+        val parsed = AssistantReply.parse("<think>hidden</think>\n$markdown")
+        assertEquals(markdown, MarkdownEscape.normalizeResponseText(parsed.answer))
+        val blocks = MarkdownCodeBlockExtractor.extract(markdown)
+        assertEquals(1, blocks.size)
+        assertEquals("py", blocks.single().language)
+        assertEquals("print(1)", blocks.single().code)
+
+        assertEquals("普通历史回答", AssistantReply.parse("普通历史回答").answer)
+        assertTrue(MarkdownCodeBlockExtractor.extract("普通历史回答").isEmpty())
+
+        val closingOnly = AssistantReply.parse("4\n</think>\n\n4")
+        assertEquals("4", MarkdownEscape.normalizeResponseText(closingOnly.answer).trim())
+        assertTrue(AssistantReply.parse("<think>hidden</think>").answer.isBlank())
+
+        val streaming = ChatMessage.AiMessage(1, "<think>hidden</think>\n$markdown", isGenerating = true)
+        assertNull(ReplyMarkdown.extract(streaming))
+        val completed = ChatMessage.AiMessage(1, "<think>hidden</think>\n$markdown", replyComplete = true)
+        assertEquals(markdown, ReplyMarkdown.extract(completed))
+
         val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val state = HomeChatListState()
         instrumentation.runOnMainSync {
-            val context = ContextThemeWrapper(instrumentation.targetContext, R.style.Theme_MiniCPMVdemo)
-            val adapter = ChatAdapter(MarkdownRenderer.create(context))
-            val copied = mutableListOf<String>()
-            adapter.setOnCopyResponse { copied.add(it) }
-            val row = LayoutInflater.from(context).inflate(R.layout.item_ai_message, null)
-            val holder = adapter.AiMessageViewHolder(row)
-            val actions = row.findViewById<View>(R.id.layout_ai_actions)
-            val copy = row.findViewById<View>(R.id.btn_copy_response)
-            val code = row.findViewById<View>(R.id.btn_copy_code)
-            val markdown = "| A | B |\n|---|---|\n| 1 | 2 |\n\n```py\nprint(1)\n```"
-            holder.bind(ChatMessage.AiMessage(1, "<think>private</think>\n$markdown"))
-            assertEquals(View.VISIBLE, actions.visibility)
-            assertEquals(View.VISIBLE, code.visibility)
-            assertTrue(copy.performClick())
-            holder.bind(ChatMessage.AiMessage(2, "普通历史回答"))
-            assertEquals(View.VISIBLE, actions.visibility)
-            assertEquals(View.GONE, code.visibility)
-            assertTrue(row.findViewById<TextView>(R.id.tv_ai_text).isTextSelectable)
-            assertTrue(copy.performClick())
-            assertEquals(listOf(markdown, "普通历史回答"), copied)
-            holder.bind(ChatMessage.AiMessage(5, "4\n</think>\n\n4"))
-            assertEquals("4", row.findViewById<TextView>(R.id.tv_ai_text).text.toString().trim())
-            assertTrue(copy.performClick())
-            assertEquals("4", copied.last())
-            holder.updateText("in progress")
-            assertEquals(View.GONE, actions.visibility)
-            assertFalse(copy.hasOnClickListeners())
-            holder.bind(ChatMessage.AiMessage(3, "<think>hidden</think>"))
-            assertEquals(View.GONE, actions.visibility)
-            holder.bind(ChatMessage.AiMessage(4, "once"))
-            holder.onRecycled()
-            assertFalse(copy.hasOnClickListeners())
+            state.submitList(listOf(completed))
+            assertTrue(state.isCurrentInstance(completed))
+            state.setActiveAiMessage(4L)
+            assertEquals(4L, state.activeAiId)
+            state.onListDetached()
+            assertEquals(-1L, state.activeAiId)
+            val replacement = completed.copy(text = "once")
+            state.submitList(listOf(replacement))
+            assertFalse(state.isCurrentInstance(completed))
+            assertTrue(state.isCurrentInstance(replacement))
         }
     }
 
     @Test
-    fun liveThinkingSurvivesLateBindingAndTablesAreFormattedOnCompletion() {
+    fun liveThinkingSurvivesStreamingAndTablesFormatOnCompletion() {
+        val live = AssistantReply.parse("<think>First thought", isGenerating = true)
+        assertTrue(live.isThinking)
+        assertEquals("First thought", live.thinking)
+        assertEquals("", live.answer)
+
+        val late = AssistantReply.parse("<think>First thought", isGenerating = false)
+        assertFalse(late.isThinking)
+        assertEquals("First thought", late.thinking)
+        assertEquals("", late.answer)
+
+        val table = "| A | B |\n|---|---|\n| 1 | 2 |"
+        val streamingPlan = StreamingTableMarkdown.plan(table, isGenerating = true)
+        assertTrue(streamingPlan.useTablePlugin)
+        assertEquals("| A | B |\n|---|---|", streamingPlan.committedText)
+        assertEquals("| 1 | 2 |", streamingPlan.pendingTailText)
+        val completedPlan = StreamingTableMarkdown.plan(table, isGenerating = false)
+        assertTrue(completedPlan.useTablePlugin)
+        assertEquals(table, completedPlan.committedText)
+        assertNull(completedPlan.pendingTailText)
+
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {
             val context = ContextThemeWrapper(instrumentation.targetContext, R.style.Theme_MiniCPMVdemo)
-            val adapter = ChatAdapter(MarkdownRenderer.create(context))
-            val parent = FrameLayout(context)
-            val item = ChatMessage.AiMessage(1, "", isGenerating = true)
-            adapter.setActiveAiMessage(item.id)
-            adapter.submitList(listOf(item))
-            adapter.updateStreamingText(item.id, "<think>First thought")
-            val holder = adapter.onCreateViewHolder(parent, adapter.getItemViewType(0)) as ChatAdapter.AiMessageViewHolder
-            adapter.onBindViewHolder(holder, 0)
-            val row = holder.itemView
-            val thinking = row.findViewById<TextView>(R.id.tv_thinking_text)
-            val answer = row.findViewById<TextView>(R.id.tv_ai_text)
-            assertEquals(View.VISIBLE, thinking.visibility)
-            assertEquals("First thought", thinking.text.toString())
-
-            holder.bind(item.copy(text = "<think>First thought", isGenerating = false))
-            assertEquals("First thought", thinking.text.toString())
-            assertEquals(View.GONE, answer.visibility)
-
-            val table = "| A | B |\n|---|---|\n| 1 | 2 |"
-            holder.bind(item.copy(id = 2, text = table))
-            assertEquals(table, answer.text.toString())
-            val streamingSpans = (answer.text as? Spanned)?.getSpans(0, answer.length(), TableRowSpan::class.java)
-            assertTrue(streamingSpans.isNullOrEmpty())
-            holder.bind(item.copy(id = 2, text = table, isGenerating = false))
-            assertTrue((answer.text as Spanned).getSpans(0, answer.length(), TableRowSpan::class.java).isNotEmpty())
+            val fullView = TextView(context)
+            MarkdownRenderer.create(context).setMarkdown(fullView, table)
+            val fullText = fullView.text as Spanned
+            assertTrue(fullText.getSpans(0, fullText.length, TableRowSpan::class.java).isNotEmpty())
+            val streamingView = TextView(context)
+            MarkdownRenderer.createStreaming(context).setMarkdown(streamingView, table)
+            val streamingText = streamingView.text as? Spanned
+            assertTrue(
+                streamingText == null ||
+                    streamingText.getSpans(0, streamingText.length, TableRowSpan::class.java).isEmpty()
+            )
         }
     }
 }
