@@ -1148,7 +1148,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInitSystemPrompt(
 JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_OmniEngine_nativePrefillUnit(
     JNIEnv * env, jobject /* thiz */,
-    jlong handlePtr, jfloatArray audioPcm16k, jint audioSampleCount, jbyteArray imageBytes,
+    jlong handlePtr, jfloatArray audioPcm16k, jbyteArray imageBytes,
     jstring text, jint unitIndex, jboolean isEnd) {
     return jni_guard::jni_catch_all(
         [&]() -> jboolean {
