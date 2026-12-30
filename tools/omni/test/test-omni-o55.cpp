@@ -3725,7 +3725,7 @@ static int test_duplex_verify_and_unit_close() {
         } else {
             CHECK(llama_perf_context(target.get()).n_p_eval >= 8);
             CHECK(tts.stage->telemetry().depth == 4);
-            for (const size_t size : {4, 7, 7, 7}) {
+            for (const size_t size : {7, 7, 7, 4}) {
                 const auto item = tts.stage->pop();
                 CHECK(item && item->payload->token_ids == std::vector<llama_token>(size, 3));
                 CHECK(item->payload->hidden_states.size() == size * 32);

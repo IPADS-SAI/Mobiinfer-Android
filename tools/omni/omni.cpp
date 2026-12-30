@@ -8533,9 +8533,11 @@ static bool generate_audio_tokens_local(
     const int audio_bos_token_id = ctx_omni->tts_audio_bos_token_id;
     const int num_audio_tokens = ctx_omni->head_code_num_audio_tokens > 0 ? ctx_omni->head_code_num_audio_tokens : 6562;
     // 🔧 [单双工适配] max_audio_tokens:
-    // - 双工模式: 26 (与 Python 对齐，max_token_per_chunk = 25 + 1)
+    // - 双工模式: 非末块 25 (对齐官方 modeling_minicpmo.py: for t in range(26) 返回 new_tokens[:, 0:t]，
+    //   即最多 25 个有效 audio token，不把多余的第 26 个 token 写进 KV 或发给 Token2Wav)；
+    //   末块 (is_end_of_turn=true) 最多 26 步直到 EOS。
     // - 单工模式: 500 (允许更长的生成，靠 EOS 结束)
-    const int max_audio_tokens_per_chunk = ctx_omni->duplex_mode ? 26 : 500;
+    const int max_audio_tokens_per_chunk = ctx_omni->duplex_mode ? (is_end_of_turn ? 26 : 25) : 500;
     print_with_timestamp("TTS Local: mode=%s, max_audio_tokens=%d\n", 
                          ctx_omni->duplex_mode ? "duplex" : "simplex", max_audio_tokens_per_chunk);
     
@@ -8612,12 +8614,13 @@ static bool generate_audio_tokens_local(
     if (max_audio_tokens == 0) {
         return false;
     }
-    if (ctx_omni->tts_all_generated_tokens.empty()) {
-        // Start the first audio token from fresh KV, even if an earlier chunk
-        // produced no audio tokens. The sampler can use this prefill's last row.
+    if (chunk_idx == 0) {
+        // Start the first chunk of a turn from fresh KV. Do NOT clear KV on
+        // chunk_idx > 0 when chunk 0 emitted 0 audio tokens (early EOS), or
+        // chunk 0's text conditioning ("屏幕") is erased before chunk 1 speaks it.
         llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
         if (!mem || !llama_memory_seq_rm(mem, 0, 0, -1)) {
-            LOG_ERR("TTS Local: failed to clear KV for first audio token\n");
+            LOG_ERR("TTS Local: failed to clear KV for first chunk\n");
             return false;
         }
         n_past_tts = 0;
@@ -8657,14 +8660,12 @@ static bool generate_audio_tokens_local(
     std::vector<llama_token> chunk_generated_tokens;
     
     // 🔧 [单双工适配] min_new_tokens 逻辑
-    // - 双工模式: 与 Python streaming_generate 对齐
-    //   max_token_per_chunk = 25 + 1  # 26
-    //   min_token_per_chunk = 25 + 1  # 26
-    //   if end_of_turn: min_token_per_chunk = 0
+    // - 双工模式: 与官方 MiniCPM-o 5.5 utils.py generate_tts_chunk 对齐:
+    //   min_new_tokens = 0 if end_of_turn or host.tts_text_start_pos == 0 else max_new_token
+    //   首块 (chunk_idx == 0) 允许自然提前 EOS，避免首词只有 1-2 token 时被强行拉长/重复。
     // - 单工模式: 设置最小 100 个 tokens，防止 TTS 过早生成 EOS
-    //   10 个中文字约需要 100-150 个 audio tokens (每字 10-15 tokens)
-    const int min_new_tokens = ctx_omni->duplex_mode ? 
-        (is_end_of_turn ? 0 : 26) : 
+    const int min_new_tokens = ctx_omni->duplex_mode ?
+        ((is_end_of_turn || chunk_idx == 0) ? 0 : max_audio_tokens_per_chunk) :
         100;  // 🔧 单工模式：至少生成 100 个 tokens 防止过早 EOS
     
     const int first_window = ctx_omni->t2w_first_window;
@@ -9197,23 +9198,23 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                                 accumulated_is_end_of_turn ? 1 : 0,
                                 llm_text.size());
             
-            if (ctx_omni->speek_done && llm_finish) {
-                if (ctx_omni->duplex_mode && !current_chunk_token_ids.empty()) {
-                    // 新一轮 SPEAK：重置 TTS 状态，防止上轮残留污染
-                    if (chunk_idx > 0) {
-                        chunk_idx = 0;
-                        tts_n_past = 0;
-                        audio_tokens.clear();
-                        llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
-                        if (mem) {
-                            llama_memory_seq_rm(mem, 0, 0, -1);
-                        }
-                        ctx_omni->tts_n_past_accumulated = 0;
-                        ctx_omni->clear_tts_history();
-                        ctx_omni->tts_condition_saved = false;
+            if (ctx_omni->speek_done && !current_chunk_token_ids.empty()) {
+                if (ctx_omni->duplex_mode && turn_eos_flushed && chunk_idx > 0) {
+                    // Previous turn already flushed; ensure clean TTS state for the new turn.
+                    chunk_idx = 0;
+                    tts_n_past = 0;
+                    audio_tokens.clear();
+                    llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
+                    if (mem) {
+                        llama_memory_seq_rm(mem, 0, 0, -1);
                     }
-                    ctx_omni->set_speech_done(false);
-                } else if (ctx_omni->duplex_mode && accumulated_is_end_of_turn) {
+                    ctx_omni->tts_n_past_accumulated = 0;
+                    ctx_omni->clear_tts_history();
+                    ctx_omni->tts_condition_saved = false;
+                }
+                ctx_omni->set_speech_done(false);
+            } else if (ctx_omni->speek_done && llm_finish) {
+                if (ctx_omni->duplex_mode && accumulated_is_end_of_turn) {
                     ctx_omni->set_speech_done(false);
                     print_with_timestamp("TTS Duplex: is_end_of_turn=true, will call TTS to flush buffer\n");
                 } else {
@@ -9562,6 +9563,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                     ctx_omni->tts_n_past_accumulated = 0;
                     ctx_omni->clear_tts_history();
                     ctx_omni->tts_condition_saved = false;
+                    chunk_idx = 0;
                     tts_n_past = 0;
                     audio_tokens.clear();
                     all_audio_tokens.clear();
@@ -9632,6 +9634,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             ctx_omni->tts_n_past_accumulated = 0;
             ctx_omni->clear_tts_history();
             ctx_omni->tts_condition_saved = false;
+            chunk_idx = 0;
             tts_n_past = 0;
             audio_tokens.clear();
             all_audio_tokens.clear();
@@ -13236,7 +13239,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     if (!omni_audio_current(ctx_omni, audio_generation)) {
         return false;
     }
-    int32_t first_bundle_tokens = 4;
+    int32_t first_bundle_tokens = 7;
     int32_t configured_bundle_tokens;
     if (common_runtime_config::parse_i32_env(
             common_runtime_config::raw_env("OMNI_TTS_FIRST_BUNDLE_TOKENS"), configured_bundle_tokens)) {
