@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
@@ -19,6 +20,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.display.DisplayManager
+import android.media.Image
+import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -26,6 +29,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
+import android.view.PixelCopy
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
@@ -57,6 +61,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -142,12 +147,18 @@ internal class OmniVideoCallController(
         private val binding = DialogOmniVideoCallBinding.inflate(activity.layoutInflater)
         private val dialog = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         private val session = OmniVoiceSession()
-        private val hardware = DuplexHardwareActionController(
+        private val hardware: DuplexHardwareActionController = DuplexHardwareActionController(
             activity.applicationContext,
             isFrontCameraActive = { cameraActive && cameraEngine.isFront },
             isRearCameraActive = { cameraActive && !cameraEngine.isFront },
             applyCamera2Torch = { cameraEngine.applyTorch(it) },
         )
+        init {
+            hardware.onTorchStateChanged = {
+                activity.runOnUiThread { if (!closed) refreshDockControls() }
+            }
+        }
+
         private val toolBridge = OmniDuplexToolBridge(appContext = activity.applicationContext, hardware = hardware)
         private val startedAt = System.currentTimeMillis()
         private var endedElapsed = 0L
@@ -190,6 +201,7 @@ internal class OmniVideoCallController(
                 if (background) {
                     cameraBeforeBackground = cameraActive
                     if (cameraBeforeBackground) setCameraActive(false)
+                    else hardware.turnOffFlashlightSafely()
                 } else if (cameraBeforeBackground && visionLoaded && hasCameraPermission() && !closed) {
                     cameraBeforeBackground = false
                     setCameraActive(true)
@@ -242,13 +254,14 @@ internal class OmniVideoCallController(
         private var visionLoaded = false
         private var visionUpgradeJob: Job? = null
         private var fatalDialog: AlertDialog? = null
-        private val cameraEngine = FullscreenDuplexCamera(
+        private val cameraEngine: FullscreenDuplexCamera = FullscreenDuplexCamera(
             preview = binding.videoCallPreview,
             preferFront = preferFrontCamera,
             onFlipAvailabilityChanged = { canFlip ->
                 canFlipCamera = canFlip
                 refreshDockControls()
             },
+            onPreviewClosed = hardware::onCameraPreviewClosed,
         )
 
         private var duplexCall: OmniVoiceSession.DuplexCall? = null
@@ -589,10 +602,13 @@ internal class OmniVideoCallController(
 
         private fun showToolConfirmation(outcome: OmniDuplexToolBridge.ExecutionOutcome) {
             binding.videoCallToolCard.maxLines = 4
+            val failed = outcome.errorCode != null
             showToolCard(
-                text = activity.getString(R.string.omni_vc_tool_completed, outcome.preview.ifBlank { outcome.toolName }),
-                textColor = COLOR_TOOL_DONE_TEXT,
-                iconRes = R.drawable.ic_vc_check,
+                text = if (failed) outcome.displayLabel else activity.getString(
+                    R.string.omni_vc_tool_completed, outcome.preview.ifBlank { outcome.toolName },
+                ),
+                textColor = if (failed) COLOR_HINT_AMBER else COLOR_TOOL_DONE_TEXT,
+                iconRes = if (failed) R.drawable.ic_vc_bolt else R.drawable.ic_vc_check,
                 autoHideDelayMs = 6_500L,
             )
         }
@@ -709,13 +725,15 @@ internal class OmniVideoCallController(
 
         private fun refreshDockControls() {
             binding.vcCameraCol.isVisible = screenShareConsent == null
-            binding.vcTorchCol.isVisible = cameraActive && cameraEngine.hasRearFlash()
+            val torchEnabled = hardware.isTorchEnabled
+            val hasFlash = if (cameraActive) cameraEngine.hasRearFlash() else hardware.hasRearFlash()
+            binding.vcTorchCol.isVisible = torchEnabled || (screenShareConsent == null && hasFlash)
             setButtonIconTint(binding.btnVcTorch, Color.WHITE)
-            binding.btnVcTorch.isActivated = hardware.isTorchEnabled
-            binding.btnVcTorch.setImageResource(if (hardware.isTorchEnabled) R.drawable.ic_flashlight_off
+            binding.btnVcTorch.isActivated = torchEnabled
+            binding.btnVcTorch.setImageResource(if (torchEnabled) R.drawable.ic_flashlight_off
                 else R.drawable.ic_flashlight_on)
             binding.btnVcTorch.contentDescription = activity.getString(
-                if (hardware.isTorchEnabled) R.string.duplex_hardware_turn_flashlight_off
+                if (torchEnabled) R.string.duplex_hardware_turn_flashlight_off
                 else R.string.duplex_hardware_turn_flashlight_on,
             )
             val connected = duplexCall?.active?.get() == true
@@ -1065,10 +1083,14 @@ internal class OmniVideoCallController(
                 },
                 onTranscriptTool = { turnId, outcome ->
                     recordToolOutcome(turnId, outcome)
-                    if (!closed) showToolConfirmation(outcome)
+                    if (!closed) {
+                        refreshDockControls()
+                        showToolConfirmation(outcome)
+                    }
                 },
                 onAudioLevels = { micLevel, aiLevel, userSpeaking, aiSpeaking ->
                     if (!closed) {
+                        cameraEngine.setIdleListening(!userSpeaking && !aiSpeaking)
                         val muted = duplexCall?.micMuted?.get() == true
                         binding.videoCallDuplexWaveform.updateLevels(
                             micLevel = micLevel,
@@ -1079,8 +1101,8 @@ internal class OmniVideoCallController(
                         )
                         if (!cameraActive && animationsEnabled()) {
                             val energy = maxOf(if (muted) 0f else micLevel, aiLevel).coerceIn(0f, 1f)
-                            val outerScale = 1f + 0.16f * energy
-                            val innerScale = 1f + 0.09f * energy
+                            val outerScale = 1f + 0.30f * energy
+                            val innerScale = 1f + 0.17f * energy
                             binding.videoCallVoiceOuterRing.scaleX = outerScale
                             binding.videoCallVoiceOuterRing.scaleY = outerScale
                             binding.videoCallVoiceInnerRing.scaleX = innerScale
@@ -1090,6 +1112,7 @@ internal class OmniVideoCallController(
                 },
                 onVisionFrameSynced = { frameSeq, encodeMs, _ ->
                     if (!closed && cameraActive && frameSeq > 0L) {
+                        if (encodeMs > 0) cameraEngine.recordVisionCostMs(encodeMs.toLong())
                         binding.videoCallVisionBadge.text = if (encodeMs > 0) {
                             activity.getString(R.string.omni_vc_vision_synced_ms, frameSeq, encodeMs)
                         } else {
@@ -1221,6 +1244,7 @@ internal class OmniVideoCallController(
         private val preview: TextureView,
         private val preferFront: Boolean,
         private val onFlipAvailabilityChanged: (Boolean) -> Unit,
+        private val onPreviewClosed: () -> Unit,
     ) : TextureView.SurfaceTextureListener, DisplayManager.DisplayListener {
         private val cameraManager = activity.getSystemService(CameraManager::class.java)
         private val displayManager = activity.getSystemService(DisplayManager::class.java)
@@ -1253,17 +1277,24 @@ internal class OmniVideoCallController(
         private var frontId: String? = null
         private var backId: String? = null
         private var cameraId: String? = null
-        private val fpsGate = CameraAdaptiveFpsGate()
-        private val luma = ByteArray(256)
-        private val thumbnailPixels = IntArray(256)
-        private val thumbnail = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        private val fpsGate = CameraAdaptiveFpsGate.forLiveVideo()
         private val submissionSlot = CameraCaptureSlot()
-        private val frameSampler = OmniCameraFrameSampler()
+        private var readyFrame: CapturedRgb? = null
+        private var frameRequest = 0L
+        @Volatile private var analysisStream: AnalysisStream? = null
+        @Volatile private var frameView: CameraFrameView? = null
 
         fun hasSubmissionSlot(): Boolean = submissionSlot.canClaim(null)
 
+        fun setIdleListening(idle: Boolean) = fpsGate.setIdleListening(idle)
+
+        fun recordVisionCostMs(costMs: Long) = fpsGate.recordVisionCostMs(costMs)
+
         fun forceNextFrame() = synchronized(fpsGate) {
-            if (submissionSlot.clearRoutineSlot()) fpsGate.forceNextFrame()
+            if (submissionSlot.clearRoutineSlot()) {
+                frameRequest++
+                fpsGate.forceNextFrame()
+            }
         }
 
         @Volatile private var lastCapture: CapturedRgb? = null
@@ -1336,8 +1367,6 @@ internal class OmniVideoCallController(
             camGen.incrementAndGet()
             stop()
             preview.surfaceTextureListener = null
-            thumbnail.recycle()
-            frameSampler.release()
             workerThread?.quitSafely()
             workerThread = null
             cameraHandler = null
@@ -1352,62 +1381,75 @@ internal class OmniVideoCallController(
             }
         }
 
-        suspend fun captureRgb448(forQuickPrompt: Boolean = false): OmniDuplexImage.RawRgb? =
-            withContext(Dispatchers.Main.immediate) {
-                val captureGen = camGen.get()
-                fun isCurrent() = !released && started && previewReady && camGen.get() == captureGen
-                if (!isCurrent()) return@withContext null
-                val reservation = if (forQuickPrompt) {
-                    synchronized(fpsGate) {
-                        val owner = submissionSlot.reserveForced() ?: return@withContext null
-                        fpsGate.forceNextFrame()
-                        owner
-                    }
-                } else null
+        suspend fun captureRgb448(forQuickPrompt: Boolean = false): OmniDuplexImage.RawRgb? {
+            val captureGen = camGen.get()
+            fun isCurrent() = !released && started && camGen.get() == captureGen
+            val reservation = if (forQuickPrompt) {
+                synchronized(fpsGate) {
+                    if (!isCurrent()) return null
+                    val owner = submissionSlot.reserveForced() ?: return null
+                    frameRequest++
+                    fpsGate.forceNextFrame()
+                    owner
+                }
+            } else null
 
-                try {
-                    if (reservation != null) {
-                        val ready = withTimeoutOrNull(FRAME_CAPTURE_MAIN_TIMEOUT_MS) {
-                            while (isCurrent() && !submissionSlot.canClaim(reservation)) delay(16)
-                            isCurrent()
-                        }
-                        if (ready != true) return@withContext null
+            try {
+                if (reservation != null) {
+                    val ready = withTimeoutOrNull(FORCED_CAPTURE_TIMEOUT_MS) {
+                        while (isCurrent() && !submissionSlot.canClaim(reservation)) delay(16L)
+                        isCurrent()
                     }
-                    // Claim on main, alongside TextureView access and camera generation changes.
-                    if (!isCurrent() || preview.width <= 0 || preview.height <= 0 ||
-                        !submissionSlot.claim(reservation)
-                    ) return@withContext null
-
+                    if (ready != true) return null
+                }
+                return synchronized(fpsGate) {
+                    if (!isCurrent() || !submissionSlot.claim(reservation)) return@synchronized null
                     try {
-                        val capturedAtMs = SystemClock.elapsedRealtime()
-                        val frame = runCatchingNonCancellation {
-                            frameSampler.capture(preview, mirror = isFront, isCurrent = ::isCurrent)
-                        }.getOrNull() ?: return@withContext null
-                        lastCapture = CapturedRgb(frame, captureGen, capturedAtMs)
-                        frame
+                        val frame = readyFrame
+                        readyFrame = null
+                        if (frame?.generation != captureGen) return@synchronized null
+                        lastCapture = frame
+                        frame.image
                     } finally {
                         submissionSlot.finishCapture()
                     }
-                } finally {
-                    if (reservation != null) submissionSlot.releaseForced(reservation)
+                }
+            } finally {
+                if (reservation != null) synchronized(fpsGate) {
+                    if (isCurrent()) frameRequest++
+                    submissionSlot.releaseForced(reservation)
                 }
             }
+        }
 
         private fun closePreview() {
+            generation++
             synchronized(fpsGate) {
+                camGen.incrementAndGet()
+                readyFrame = null
+                lastCapture = null
+                frameView = null
                 fpsGate.reset()
                 submissionSlot.reset()
             }
-            generation++
-            camGen.incrementAndGet()
             previewReady = false
             previewRequest = null
+            val hadCaptureSession = captureSession != null
             runCatchingNonCancellation { captureSession?.close() }
             captureSession = null
             runCatchingNonCancellation { camera?.close() }
             camera = null
+            closeAnalysisStream()
             runCatchingNonCancellation { surface?.release() }
             surface = null
+            if (hadCaptureSession) onPreviewClosed()
+        }
+
+        private fun closeAnalysisStream() {
+            val stream = analysisStream ?: return
+            analysisStream = null
+            // Close on the listener's handler after any borrowed planes have been consumed.
+            stream.handler.post { stream.reader?.close() }
         }
 
         override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
@@ -1426,19 +1468,108 @@ internal class OmniVideoCallController(
         override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {
             if (released || !started || captureSession == null) return
             previewReady = true
-            val capturedAtMs = SystemClock.elapsedRealtime()
-            preview.getBitmap(thumbnail)
-            thumbnail.getPixels(thumbnailPixels, 0, 16, 0, 0, 16, 16)
-            for (i in luma.indices) {
-                val pixel = thumbnailPixels[i]
-                val red = (pixel ushr 16) and 0xff
-                val green = (pixel ushr 8) and 0xff
-                val blue = pixel and 0xff
-                luma[i] = ((77 * red + 150 * green + 29 * blue) ushr 8).toByte()
+            val stream = analysisStream ?: return
+            val source = surface ?: return
+            val size = previewSize ?: return
+            stream.requestFallback(source, size, sensorOrientation % 180 != 0)
+        }
+
+        private inner class AnalysisStream(
+            val handler: Handler,
+            val reader: ImageReader?,
+            private val captureGen: Long,
+        ) {
+            private val luma = ByteArray(fpsGate.thumbnailSize * fpsGate.thumbnailSize)
+            private var lastSampleMs = -SAMPLE_INTERVAL_MS
+            @Volatile private var lastReaderFrameMs = SystemClock.elapsedRealtime()
+            // Fallback requests originate on Main and complete on the camera handler.
+            private var lastFallbackMs = -FALLBACK_INTERVAL_MS
+            private val copyPending = AtomicBoolean(false)
+
+            private fun isCurrent(): Boolean = analysisStream === this && camGen.get() == captureGen
+
+            fun onImageAvailable(source: ImageReader) {
+                if (!isCurrent()) return
+                val image = source.acquireLatestImage() ?: return
+                try {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastSampleMs < SAMPLE_INTERVAL_MS) return
+                    val view = frameView ?: return
+                    val crop = view.cropImage(image)
+                    val yuv = CameraYuvFrame(image)
+                    crop.sampleLuma(luma, fpsGate.thumbnailSize, yuv::luma)
+                    lastReaderFrameMs = now
+                    sample(view, crop, now, yuv::rgb)
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "Could not sample camera analysis frame", e)
+                } finally {
+                    image.close()
+                }
             }
-            synchronized(fpsGate) {
-                if (fpsGate.shouldSubmitFrame(luma, capturedAtMs, OmniWarmSessions.thermalLevel)) {
-                    submissionSlot.frameReady()
+
+            fun requestFallback(surface: Surface, previewSize: Size, sensorSwapsAxes: Boolean) {
+                val now = SystemClock.elapsedRealtime()
+                if (!needsFallback(now) || now - lastFallbackMs < FALLBACK_INTERVAL_MS ||
+                    !copyPending.compareAndSet(false, true)
+                ) return
+                lastFallbackMs = now
+                val size = if (sensorSwapsAxes) liveCameraSize(previewSize.height, previewSize.width)
+                    else liveCameraSize(previewSize.width, previewSize.height)
+                if (!handler.post { copyPreview(surface, size) }) copyPending.set(false)
+            }
+
+            private fun needsFallback(now: Long): Boolean =
+                reader == null || now - lastReaderFrameMs >= READER_STARTUP_GRACE_MS
+
+            private fun copyPreview(surface: Surface, size: ScreenCaptureSize) {
+                if (!isCurrent() || !needsFallback(SystemClock.elapsedRealtime())) {
+                    copyPending.set(false)
+                    return
+                }
+                val bitmap = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
+                try {
+                    PixelCopy.request(surface, bitmap, { result ->
+                        try {
+                            val now = SystemClock.elapsedRealtime()
+                            val view = frameView
+                            if (result == PixelCopy.SUCCESS && isCurrent() && needsFallback(now) && view != null) {
+                                val crop = view.cropPreviewCopy(size.width, size.height)
+                                val pixels = IntArray(size.width * size.height)
+                                bitmap.getPixels(pixels, 0, size.width, 0, 0, size.width, size.height)
+                                fun rgb(x: Int, y: Int) = pixels[y * size.width + x]
+                                crop.sampleLuma(luma, fpsGate.thumbnailSize) { x, y ->
+                                    val rgb = rgb(x, y)
+                                    (77 * ((rgb ushr 16) and 0xff) + 150 * ((rgb ushr 8) and 0xff) +
+                                        29 * (rgb and 0xff)) ushr 8
+                                }
+                                sample(view, crop, now, ::rgb)
+                            }
+                        } finally {
+                            bitmap.recycle()
+                            copyPending.set(false)
+                        }
+                    }, handler)
+                } catch (_: IllegalArgumentException) {
+                    // The preview surface can be destroyed while PixelCopy is starting.
+                    bitmap.recycle()
+                    copyPending.set(false)
+                }
+            }
+
+            private fun sample(view: CameraFrameView, crop: CameraFrameCrop, now: Long, rgb: (Int, Int) -> Int) {
+                lastSampleMs = now
+                val request = synchronized(fpsGate) {
+                    if (!isCurrent() || frameView != view ||
+                        !fpsGate.shouldSubmitFrame(luma, now, OmniWarmSessions.thermalLevel)
+                    ) return
+                    frameRequest
+                }
+                val frame = CapturedRgb(crop.packRgb(rgb), captureGen, now)
+                synchronized(fpsGate) {
+                    if (isCurrent() && request == frameRequest) {
+                        readyFrame = frame
+                        submissionSlot.frameReady()
+                    }
                 }
             }
         }
@@ -1470,6 +1601,8 @@ internal class OmniVideoCallController(
                 val sizes = map.getOutputSizes(SurfaceTexture::class.java)
                 if (sizes.isNullOrEmpty()) return
                 val size = chooseBestPreviewSize(sizes)
+                val yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888)
+                val analysisSize = chooseAnalysisSize(yuvSizes.orEmpty())
                 previewSize = size
                 updateTransform()
                 texture.setDefaultBufferSize(size.width, size.height)
@@ -1481,7 +1614,7 @@ internal class OmniVideoCallController(
                             return
                         }
                         camera = device
-                        startPreview(device, target, opening)
+                        startPreview(device, target, opening, analysisSize)
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
@@ -1522,36 +1655,64 @@ internal class OmniVideoCallController(
                 ?: sizes.minBy { it.width.toLong() * it.height.toLong() }
         }
 
+        private fun chooseAnalysisSize(sizes: Array<out Size>): Size? {
+            val byArea = compareBy<Size> { it.width.toLong() * it.height }
+            return sizes.filter {
+                minOf(it.width, it.height) >= OMNI_LIVE_FRAME_MAX_EDGE &&
+                    it.width.toLong() * it.height <= MAX_PREVIEW_PIXELS
+            }.minWithOrNull(byArea) ?: sizes.filter {
+                it.width.toLong() * it.height <= 640L * 480L
+            }.maxWithOrNull(byArea)
+        }
+
         @Suppress("DEPRECATION")
-        private fun startPreview(device: CameraDevice, target: Surface, opening: Int) {
+        private fun startPreview(device: CameraDevice, target: Surface, opening: Int, analysisSize: Size?) {
             val handler = cameraHandler ?: return
+            val reader = analysisSize?.let { size ->
+                runCatchingNonCancellation {
+                    ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
+                }.getOrNull()
+            }
+            val stream = AnalysisStream(handler, reader, camGen.get())
+            analysisStream = stream
+
+            fun retryPreviewOnly() {
+                if (opening != generation || analysisStream !== stream) return
+                closeAnalysisStream()
+                if (reader != null) startPreview(device, target, opening, analysisSize = null)
+                else closePreview()
+            }
+
             try {
-                device.createCaptureSession(listOf(target), object : CameraCaptureSession.StateCallback() {
+                reader?.setOnImageAvailableListener(stream::onImageAvailable, handler)
+                val outputs = listOfNotNull(target, reader?.surface)
+                device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(configured: CameraCaptureSession) {
-                        if (opening != generation || released || !started) {
+                        if (opening != generation || analysisStream !== stream || released || !started) {
                             configured.close()
                             return
                         }
-                        captureSession = configured
                         try {
                             val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                                .apply { addTarget(target) }
-                            previewRequest = request
+                                .apply { outputs.forEach(::addTarget) }
                             configured.setRepeatingRequest(request.build(), null, handler)
+                            captureSession = configured
+                            previewRequest = request
                             onFlipAvailabilityChanged(frontId != null && backId != null)
                         } catch (_: Exception) {
-                            if (opening == generation) closePreview()
+                            configured.close()
+                            retryPreviewOnly()
                         }
                     }
 
                     override fun onConfigureFailed(configured: CameraCaptureSession) {
                         configured.close()
-                        if (opening == generation) closePreview()
+                        retryPreviewOnly()
                     }
                 }, mainHandler)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to configure full-screen video call camera session", e)
-                closePreview()
+                retryPreviewOnly()
             }
         }
 
@@ -1562,6 +1723,19 @@ internal class OmniVideoCallController(
             if (width <= 0f || height <= 0f) return
             val rotation = preview.display?.rotation ?: Surface.ROTATION_0
             transformRotation = rotation
+            val relativeRotation = (sensorOrientation + (if (isFront) rotation else -rotation) * 90 + 360) % 360
+            val view = CameraFrameView(relativeRotation, isFront, width / height, (360 - rotation * 90) % 360)
+            synchronized(fpsGate) {
+                if (frameView != view) {
+                    frameView = view
+                    readyFrame = null
+                    lastCapture = null
+                    frameRequest++
+                    // Keep a quick prompt reservation while replacing its pre-rotation frame.
+                    submissionSlot.invalidateFrame()
+                    fpsGate.forceNextFrame()
+                }
+            }
             val sensorSwapsAxes = sensorOrientation % 180 != 0
             val displaySwapsAxes = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270
             val bufferWidth = if (sensorSwapsAxes) size.height else size.width
@@ -1578,9 +1752,28 @@ internal class OmniVideoCallController(
         }
     }
 
+    private data class CameraFrameView(
+        val rotation: Int,
+        val mirror: Boolean,
+        val aspect: Float,
+        val displayRotation: Int,
+    ) {
+        fun cropImage(image: Image): CameraFrameCrop {
+            val rect = image.cropRect
+            return CameraFrameCrop(rect.left, rect.top, rect.width(), rect.height(), rotation, mirror, aspect)
+        }
+
+        // PixelCopy applies the queued preview buffer's sensor transform, including front mirroring.
+        fun cropPreviewCopy(width: Int, height: Int): CameraFrameCrop =
+            CameraFrameCrop(0, 0, width, height, displayRotation, mirror = false, aspect = aspect)
+    }
+
     private companion object {
         const val TAG = "OmniVideoCall"
-        const val FRAME_CAPTURE_MAIN_TIMEOUT_MS = 200L
+        const val FORCED_CAPTURE_TIMEOUT_MS = 500L
+        const val SAMPLE_INTERVAL_MS = 200L
+        const val FALLBACK_INTERVAL_MS = 250L
+        const val READER_STARTUP_GRACE_MS = 500L
         const val RECENT_FRAME_REUSE_MS = 800L
         const val MIN_HD_PREVIEW_PIXELS = 960L * 540L
         const val MAX_PREVIEW_PIXELS = 1280L * 960L
@@ -1644,6 +1837,11 @@ internal class CameraCaptureSlot {
     @Synchronized
     fun reset() {
         forcedOwner = null
+        ready = false
+    }
+
+    @Synchronized
+    fun invalidateFrame() {
         ready = false
     }
 
