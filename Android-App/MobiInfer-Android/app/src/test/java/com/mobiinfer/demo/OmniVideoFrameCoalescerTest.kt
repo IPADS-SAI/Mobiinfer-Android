@@ -42,6 +42,18 @@ class OmniVideoFrameCoalescerTest {
     }
 
     @Test
+    fun capacityLimitDefersEvenForcedOrOverdueFramesUntilLatestCanDrain() {
+        val policy = OmniVideoFrameCoalescer(maxDeferralMs = 100)
+        val latest = frame(300)
+        assertNull(policy.offer(frame(0), 0, true, forced = true, hasCapacity = false))
+        assertNull(policy.offer(frame(150), 150, true, hasCapacity = false))
+        assertNull(policy.offer(latest, 300, false, hasCapacity = false))
+        assertSame(latest, policy.drain(301, false))
+        assertNull(policy.drain(302, false))
+        assertEquals(OmniVideoFrameCoalescer.Snapshot(1, 2, 3, 0, 0), policy.snapshot())
+    }
+
+    @Test
     fun forcedCaptureBypassesBusyAndSupersedesOlderBackgroundFrame() {
         val policy = OmniVideoFrameCoalescer()
         val explicit = frame(20)
