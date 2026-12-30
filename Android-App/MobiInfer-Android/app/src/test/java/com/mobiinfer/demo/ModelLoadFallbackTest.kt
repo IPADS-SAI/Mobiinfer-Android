@@ -29,9 +29,15 @@ class ModelLoadFallbackTest {
 
     private val events = mutableListOf<String>()
 
+    @Test fun nativeUnloadReportsWhetherTheCallerMayRetry() {
+        val unload = LlamaEngine::class.java.getDeclaredMethod("unload", java.lang.Boolean.TYPE)
+        assertTrue(java.lang.reflect.Modifier.isNative(unload.modifiers))
+        assertEquals(java.lang.Boolean.TYPE, unload.returnType)
+    }
+
     private suspend fun load(
         candidates: ModelExecutionCandidates.Plan = plan(gpu, cpu),
-        release: () -> Unit = {},
+        release: () -> Boolean = { true },
         allowed: Boolean = true,
         attempt: ModelLoadFallback.Attempt.() -> Unit,
     ) = ModelLoadFallback.run(
@@ -122,11 +128,25 @@ class ModelLoadFallbackTest {
     @Test fun cancellationDuringCleanupStopsBeforeRetry() = runBlocking {
         val result = runCatching {
             coroutineScope {
-                load(release = { cancel() }) { throw NativeLoadException(prepare, 1, "allocation failed") }
+                load(release = { cancel(); true }) { throw NativeLoadException(prepare, 1, "allocation failed") }
             }
         }.exceptionOrNull()
         assertTrue(result is CancellationException)
         assertEquals(listOf("GPU_VULKAN:1", "release"), events)
+    }
+
+    @Test fun deferredOrUnconfirmedNativeReleaseStopsBeforeReadmission() = runBlocking {
+        val failure = NativeLoadException(prepare, 1, "allocation failed")
+        val result = runCatching { load(release = { false }) { throw failure } }.exceptionOrNull()
+        assertSame(failure, result)
+        assertEquals(listOf("GPU_VULKAN:1", "release"), events)
+    }
+
+    @Test fun permanentDspQuarantineOverridesRecoverableErrorHints() = runBlocking {
+        val failure = LlamaEngine.HtpLoadException(model, 5, "backend unavailable, restart required")
+        val result = runCatching { load(plan(htp, cpu)) { throw failure } }.exceptionOrNull()
+        assertSame(failure, result)
+        assertEquals(listOf("NPU_HEXAGON:3"), events)
     }
 
     @Test fun failedReleaseAndNewlyQuarantinedCandidatesStopRetry() = runBlocking {

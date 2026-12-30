@@ -1242,7 +1242,7 @@ class LlamaEngine private constructor(
     private external fun wasContextTruncatedNative(): Boolean
     private external fun fullReset()
     private external fun nativeCancelGeneration()
-    private external fun unload()
+    private external fun unload(forRetry: Boolean = false): Boolean
     private external fun shutdown()
     private external fun nativePressureStep(
         lowMb: Int,
@@ -1547,8 +1547,9 @@ class LlamaEngine private constructor(
                     release = {
                         // Stay in LoadingModel and hold the same dispatcher and lease throughout.
                         needsUnload = false
-                        withNativeTimeout("release failed load", PREPARE_TIMEOUT_SECONDS) { unload() }
-                        _mmprojLoaded = false
+                        withNativeTimeout("release failed load", PREPARE_TIMEOUT_SECONDS) {
+                            unload(forRetry = true)
+                        }.also { released -> if (released) _mmprojLoaded = false }
                     },
                     stillAdmitted = { next ->
                         !destroyed.get() && nativeLoaded && !_nativeCallTimedOut &&

@@ -58,7 +58,10 @@ class ModelExecutionCandidatesTest {
         val attempted = mutableListOf<Int>()
         val selected = ModelLoadFallback.run(
             plan = original,
-            release = { assertEquals(listOf(1), attempted) },
+            release = {
+                assertEquals(listOf(1), attempted)
+                true
+            },
             stillAdmitted = { it in plan(qwen, gpu).admitted },
             onRetry = { _, _ -> },
         ) {

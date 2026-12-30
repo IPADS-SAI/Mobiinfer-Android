@@ -7,7 +7,7 @@ import kotlinx.coroutines.ensureActive
 internal object ModelLoadFallback {
     suspend fun run(
         plan: ModelExecutionCandidates.Plan,
-        release: () -> Unit,
+        release: () -> Boolean,
         stillAdmitted: (RuntimeBackend) -> Boolean,
         onRetry: (NativeLoadException, RuntimeBackend) -> Unit,
         attempt: Attempt.() -> Unit,
@@ -23,9 +23,9 @@ internal object ModelLoadFallback {
             currentCoroutineContext().ensureActive()
             val next = plan.admitted.getOrNull(1) ?: throw error
             if (!first.canRecover(error)) throw error
-            release()
+            val released = release()
             currentCoroutineContext().ensureActive()
-            if (!stillAdmitted(next)) throw error
+            if (!released || !stillAdmitted(next)) throw error
             onRetry(error, next)
             currentCoroutineContext().ensureActive()
             try {
@@ -49,6 +49,7 @@ internal object ModelLoadFallback {
             if (loadedOn != null && loadedOn != backend) return false
             val (stage, code) = error.failure
             if (stage == AppError.LoadStage.VISION) return false // native mmproj already retries on CPU
+            if (stage == AppError.LoadStage.MODEL && code == 5) return false // permanent DSP quarantine
             val detail = error.message.orEmpty().lowercase()
             // The direct Vulkan loader and context builder each own a CPU retry.
             // The embedded server likewise runs its own retry during prepare.
