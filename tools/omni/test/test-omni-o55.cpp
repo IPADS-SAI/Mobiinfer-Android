@@ -2,7 +2,6 @@
 #include "audition.h"
 #include "duplex-cpu-budget.h"
 #include "duplex-model-fixture.h"
-#include "ggml-cpu.h"
 #include "omni.h"
 #include "sidecar-paths.h"
 #include "vision.h"
@@ -4829,10 +4828,14 @@ static int test_rollover_releases_llama_mtx_during_speech_drain() {
             f.t2w.cv.notify_one();
         }
 
-        std::unique_lock<std::mutex> llama_lock(f.ctx.llama_mtx);
+        std::promise<void> locked_in_worker;
         auto rollover_fut = std::async(std::launch::async, [&] {
-            return omni_reset_speech_for_rollover(&f.ctx, &llama_lock, 2000);
+            std::unique_lock<std::mutex> llama_lock(f.ctx.llama_mtx);
+            locked_in_worker.set_value();
+            const bool ok = omni_reset_speech_for_rollover(&f.ctx, &llama_lock, 2000);
+            return ok && llama_lock.owns_lock();
         });
+        CHECK(locked_in_worker.get_future().wait_for(2s) == std::future_status::ready);
 
         CHECK(in_callback.get_future().wait_for(2s) == std::future_status::ready);
         // If llama_mtx were still held across drain, locking it here would deadlock.
@@ -4843,7 +4846,6 @@ static int test_rollover_releases_llama_mtx_during_speech_drain() {
         release_callback.set_value();
         CHECK(rollover_fut.wait_for(2s) == std::future_status::ready);
         CHECK(rollover_fut.get());
-        CHECK(llama_lock.owns_lock());
     }
 
     // 2. Timeout path: returns false and restores llama_lock ownership cleanly.
@@ -4875,18 +4877,21 @@ static int test_rollover_releases_llama_mtx_during_speech_drain() {
             f.t2w.queue.push(tail.release());
             f.t2w.cv.notify_one();
         }
-        std::unique_lock<std::mutex> llama_lock(f.ctx.llama_mtx);
+        std::promise<void> locked_in_worker;
         auto rollover_fut = std::async(std::launch::async, [&] {
-            return omni_reset_speech_for_rollover(&f.ctx, &llama_lock, 80);
+            std::unique_lock<std::mutex> llama_lock(f.ctx.llama_mtx);
+            locked_in_worker.set_value();
+            const bool ok = omni_reset_speech_for_rollover(&f.ctx, &llama_lock, 80);
+            return !ok && llama_lock.owns_lock();
         });
+        CHECK(locked_in_worker.get_future().wait_for(2s) == std::future_status::ready);
         CHECK(in_callback.get_future().wait_for(2s) == std::future_status::ready);
         {
             std::unique_lock<std::mutex> vit_lock(f.ctx.llama_mtx, std::defer_lock);
             CHECK(vit_lock.try_lock());
         }
         CHECK(rollover_fut.wait_for(1s) == std::future_status::ready);
-        CHECK(!rollover_fut.get());
-        CHECK(llama_lock.owns_lock());
+        CHECK(rollover_fut.get());
         release_callback.set_value();
     }
 
@@ -4919,15 +4924,18 @@ static int test_rollover_releases_llama_mtx_during_speech_drain() {
             f.t2w.queue.push(tail.release());
             f.t2w.cv.notify_one();
         }
-        std::unique_lock<std::mutex> llama_lock(f.ctx.llama_mtx);
+        std::promise<void> locked_in_worker;
         auto rollover_fut = std::async(std::launch::async, [&] {
-            return omni_reset_speech_for_rollover(&f.ctx, &llama_lock, 5000);
+            std::unique_lock<std::mutex> llama_lock(f.ctx.llama_mtx);
+            locked_in_worker.set_value();
+            const bool ok = omni_reset_speech_for_rollover(&f.ctx, &llama_lock, 5000);
+            return !ok && llama_lock.owns_lock();
         });
+        CHECK(locked_in_worker.get_future().wait_for(2s) == std::future_status::ready);
         CHECK(in_callback.get_future().wait_for(2s) == std::future_status::ready);
         CHECK(stop_speek(&f.ctx));
         CHECK(rollover_fut.wait_for(500ms) == std::future_status::ready);
-        CHECK(!rollover_fut.get());
-        CHECK(llama_lock.owns_lock());
+        CHECK(rollover_fut.get());
         CHECK(f.ctx.audio_generation.load() == gen + 1);
         release_callback.set_value();
     }
@@ -6076,6 +6084,973 @@ static int test_t2w_dsp_smoothness() {
     return 0;
 }
 
+static std::shared_ptr<vision_image_u8> make_valid_test_rgb(uint8_t tag) {
+    auto img = std::make_shared<vision_image_u8>();
+    img->nx = 16;
+    img->ny = 16;
+    img->buf.assign(static_cast<size_t>(img->nx) * img->ny * 3, tag);
+    return img;
+}
+
+static int test_duplex_vision_budget_env_and_fallback() {
+    CHECK(omni_resolve_duplex_vision_budget_ms(400, nullptr) == 400);
+    CHECK(omni_resolve_duplex_vision_budget_ms(400, "") == 400);
+    CHECK(omni_resolve_duplex_vision_budget_ms(400, "invalid") == 400);
+    CHECK(omni_resolve_duplex_vision_budget_ms(400, "0") == 0);
+    CHECK(omni_resolve_duplex_vision_budget_ms(400, "-1") == -1);
+    CHECK(omni_resolve_duplex_vision_budget_ms(400, "-50") == -1);
+    CHECK(omni_resolve_duplex_vision_budget_ms(400, "750") == 750);
+    CHECK(omni_resolve_duplex_vision_budget_ms(400, "999999") == 60000);
+    CHECK(omni_resolve_duplex_vision_budget_ms(-5, nullptr) == -1);
+    CHECK(omni_resolve_duplex_vision_budget_ms(90000, nullptr) == 60000);
+    return 0;
+}
+
+static int test_duplex_audio_first_slow_vision_zero_block() {
+    using clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    auto model = make_duplex_hybrid_model();
+    CHECK(model && llama_model_is_hybrid(model.get()));
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx = 4096;
+    cparams.n_batch = cparams.n_ubatch = 32;
+    cparams.n_threads = cparams.n_threads_batch = 1;
+    llama_context_ptr llm(llama_init_from_model(model.get(), cparams));
+    CHECK(llm);
+    const int hidden = llama_model_n_embd(model.get());
+    CHECK(hidden > 0);
+
+    // 1. Audio-first zero blocking with 800 ms slow vision on audio+image frames.
+    {
+        common_params config;
+        config.n_ctx = 4096;
+        config.n_batch = 32;
+        config.n_predict = 2;
+        config.cpuparams.n_threads = 1;
+        auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+        ctx->owns_model = false;
+        ctx->params = &config;
+        ctx->ctx_llama = llm.get();
+        ctx->model = model.get();
+        ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->async = true;
+        ctx->force_listen_count = 16;
+        ctx->duplex_vision_budget_ms = 400;
+        ctx->audio_voice_clone_prompt = "<|im_start|>abc";
+        ctx->audio_assistant_prompt = "<|im_end|>";
+
+        std::atomic<bool> stop_sleep{false};
+        std::atomic<int> vision_calls{0};
+        std::atomic<int> vision_done{0};
+        omni_duplex_set_encoder_hooks(
+            ctx.get(),
+            [&](const std::string &, const vision_image_u8 * rgb, int,
+                std::vector<std::vector<float>> & out, OmniVisionGridInfo * grid, double * ms_out) -> bool {
+                vision_calls.fetch_add(1, std::memory_order_acq_rel);
+                const auto deadline = clock::now() + 800ms;
+                while (!stop_sleep.load(std::memory_order_acquire) && clock::now() < deadline) {
+                    std::this_thread::sleep_for(10ms);
+                }
+                const float val = rgb && !rgb->buf.empty() ? (rgb->buf[0] / 255.0f) : 0.25f;
+                out.assign(1, std::vector<float>(static_cast<size_t>(hidden), val));
+                if (grid) {
+                    *grid = {1, 1, 0, 0, 0, 0};
+                }
+                if (ms_out) {
+                    *ms_out = 800.0;
+                }
+                vision_done.fetch_add(1, std::memory_order_acq_rel);
+                return true;
+            },
+            [&](const std::string &, int h, std::vector<float> & out) -> bool {
+                std::this_thread::sleep_for(5ms);
+                out.assign(static_cast<size_t>(h) * 2, 0.125f);
+                return true;
+            });
+
+        CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+        const auto t0 = clock::now();
+        for (int i = 1; i <= 3; ++i) {
+            OmniDuplexFrame frame;
+            frame.aud_fname = "synthetic_audio.wav";
+            frame.raw_rgb = make_valid_test_rgb(static_cast<uint8_t>(i * 10));
+            frame.user_seq = i;
+            CHECK(omni_duplex_push_frame(ctx.get(), frame) == i);
+        }
+        for (int i = 1; i <= 3; ++i) {
+            OmniDuplexFrameResult res{};
+            CHECK(omni_duplex_wait_next_frame(ctx.get(), &res, 2000));
+            CHECK(res.ok && res.user_seq == i);
+        }
+        const double audio_wall_ms =
+            std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+        // All 3 audio units must complete well before the 800 ms slow vision frame finishes.
+        CHECK(audio_wall_ms < 500.0);
+
+        // Wait for the slow 800 ms vision frame to finish, then verify the next audio frame attaches it.
+        const auto wait_deadline = clock::now() + 3s;
+        while (vision_done.load(std::memory_order_acquire) < 1 && clock::now() < wait_deadline) {
+            std::this_thread::sleep_for(10ms);
+        }
+        CHECK(vision_done.load(std::memory_order_acquire) >= 1);
+        OmniDuplexFrame follow;
+        follow.aud_fname = "synthetic_audio.wav";
+        follow.user_seq = 4;
+        CHECK(omni_duplex_push_frame(ctx.get(), follow) == 4);
+        OmniDuplexFrameResult follow_res{};
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &follow_res, 2000));
+        CHECK(follow_res.ok && follow_res.user_seq == 4);
+
+        OmniDuplexVisionStats stats{};
+        CHECK(omni_duplex_get_vision_stats(ctx.get(), &stats));
+        CHECK(stats.encoded >= 1 && stats.attached >= 1);
+
+        // 2. Pure vision-only frame (800 ms) immediately preempted when an audio frame arrives.
+        const auto t_preempt = clock::now();
+        OmniDuplexFrame vid_only;
+        vid_only.raw_rgb = make_valid_test_rgb(99);
+        vid_only.user_seq = 5;
+        CHECK(omni_duplex_push_frame(ctx.get(), vid_only) == 5);
+        std::this_thread::sleep_for(20ms);
+        OmniDuplexFrame urgent_aud;
+        urgent_aud.aud_fname = "urgent_speech.wav";
+        urgent_aud.user_seq = 6;
+        CHECK(omni_duplex_push_frame(ctx.get(), urgent_aud) == 6);
+        OmniDuplexFrameResult r5{}, r6{};
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r5, 2000));
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r6, 2000));
+        CHECK(r5.ok && r5.user_seq == 5 && r6.ok && r6.user_seq == 6);
+        const double preempt_ms =
+            std::chrono::duration<double, std::milli>(clock::now() - t_preempt).count();
+        CHECK(preempt_ms < 500.0);
+
+        stop_sleep.store(true, std::memory_order_release);
+        omni_prepare_for_reuse(ctx.get());
+        omni_duplex_set_encoder_hooks(ctx.get(), nullptr, nullptr);
+    }
+
+    // 3. Opt-out legacy sync fallback (duplex_vision_budget_ms = -1) still waits synchronously for VPM.
+    {
+        llama_memory_clear(llama_get_memory(llm.get()), true);
+        common_params config;
+        config.n_ctx = 4096;
+        config.n_batch = 32;
+        config.n_predict = 2;
+        config.cpuparams.n_threads = 1;
+        auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+        ctx->owns_model = false;
+        ctx->params = &config;
+        ctx->ctx_llama = llm.get();
+        ctx->model = model.get();
+        ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->async = true;
+        ctx->force_listen_count = 4;
+        ctx->duplex_vision_budget_ms = -1;
+        ctx->audio_voice_clone_prompt = "<|im_start|>abc";
+        ctx->audio_assistant_prompt = "<|im_end|>";
+
+        omni_duplex_set_encoder_hooks(
+            ctx.get(),
+            [&](const std::string &, const vision_image_u8 *, int,
+                std::vector<std::vector<float>> & out, OmniVisionGridInfo * grid, double * ms_out) -> bool {
+                std::this_thread::sleep_for(140ms);
+                out.assign(1, std::vector<float>(static_cast<size_t>(hidden), 0.5f));
+                if (grid) *grid = {1, 1, 0, 0, 0, 0};
+                if (ms_out) *ms_out = 140.0;
+                return true;
+            },
+            [&](const std::string &, int h, std::vector<float> & out) -> bool {
+                out.assign(static_cast<size_t>(h), 0.25f);
+                return true;
+            });
+
+        CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+        const auto t_sync = clock::now();
+        OmniDuplexFrame frame;
+        frame.aud_fname = "sync_audio.wav";
+        frame.raw_rgb = make_valid_test_rgb(7);
+        frame.user_seq = 1;
+        CHECK(omni_duplex_push_frame(ctx.get(), frame) == 1);
+        OmniDuplexFrameResult res{};
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &res, 3000));
+        const double sync_ms =
+            std::chrono::duration<double, std::milli>(clock::now() - t_sync).count();
+        CHECK(res.ok && sync_ms >= 120.0);
+        OmniDuplexVisionStats stats{};
+        CHECK(omni_duplex_get_vision_stats(ctx.get(), &stats));
+        CHECK(stats.encoded == 1 && stats.attached == 1);
+        omni_prepare_for_reuse(ctx.get());
+        omni_duplex_set_encoder_hooks(ctx.get(), nullptr, nullptr);
+    }
+    return 0;
+}
+
+static int test_duplex_vision_drop_stale_and_monotonic() {
+    using clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    auto model = make_duplex_hybrid_model();
+    CHECK(model);
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx = 4096;
+    cparams.n_batch = cparams.n_ubatch = 32;
+    cparams.n_threads = cparams.n_threads_batch = 1;
+    llama_context_ptr llm(llama_init_from_model(model.get(), cparams));
+    CHECK(llm);
+    const int hidden = llama_model_n_embd(model.get());
+
+    // 1. High-frequency burst (20 frames) while frame 1 holds vision_thread:
+    //    only frame 1 and latest frame 21 are encoded; intermediate stale frames are overwritten without blocking.
+    {
+        common_params config;
+        config.n_ctx = 4096;
+        config.n_batch = 32;
+        config.n_predict = 2;
+        config.cpuparams.n_threads = 1;
+        auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+        ctx->owns_model = false;
+        ctx->params = &config;
+        ctx->ctx_llama = llm.get();
+        ctx->model = model.get();
+        ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->async = true;
+        ctx->force_listen_count = 32;
+        ctx->duplex_vision_budget_ms = 0;
+        ctx->audio_voice_clone_prompt = "<|im_start|>abc";
+        ctx->audio_assistant_prompt = "<|im_end|>";
+
+        std::promise<void> first_entered;
+        std::promise<void> release_first;
+        auto release_fut = release_first.get_future().share();
+        std::mutex rec_mtx;
+        std::vector<uint8_t> encoded_tags;
+        std::atomic<bool> signalled{false};
+
+        omni_duplex_set_encoder_hooks(
+            ctx.get(),
+            [&](const std::string &, const vision_image_u8 * rgb, int,
+                std::vector<std::vector<float>> & out, OmniVisionGridInfo * grid, double * ms_out) -> bool {
+                const uint8_t tag = (rgb && !rgb->buf.empty()) ? rgb->buf[0] : 0;
+                if (!signalled.exchange(true, std::memory_order_acq_rel)) {
+                    first_entered.set_value();
+                    release_fut.wait();
+                }
+                {
+                    std::lock_guard<std::mutex> lk(rec_mtx);
+                    encoded_tags.push_back(tag);
+                }
+                out.assign(1, std::vector<float>(static_cast<size_t>(hidden), 0.25f));
+                if (grid) *grid = {1, 1, 0, 0, 0, 0};
+                if (ms_out) *ms_out = 5.0;
+                return true;
+            },
+            [&](const std::string &, int h, std::vector<float> & out) -> bool {
+                out.assign(static_cast<size_t>(h), 0.125f);
+                return true;
+            });
+
+        CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+        // Submit frame 1 and wait until vision_thread is inside the hook for frame 1.
+        OmniDuplexFrame f1;
+        f1.aud_fname = "a.wav";
+        f1.raw_rgb = make_valid_test_rgb(1);
+        f1.user_seq = 1;
+        CHECK(omni_duplex_push_frame(ctx.get(), f1) == 1);
+        CHECK(first_entered.get_future().wait_for(2s) == std::future_status::ready);
+
+        // Burst 20 visual frames (tags 2..21) while frame 1 is blocked.
+        for (int i = 2; i <= 21; ++i) {
+            OmniDuplexFrame f;
+            f.aud_fname = "a.wav";
+            f.raw_rgb = make_valid_test_rgb(static_cast<uint8_t>(i));
+            f.user_seq = i;
+            CHECK(omni_duplex_push_frame(ctx.get(), f) == i);
+        }
+        // Drain all 21 audio results while frame 1 vision is STILL blocked (proves zero HOL stall!).
+        for (int i = 1; i <= 21; ++i) {
+            OmniDuplexFrameResult r{};
+            CHECK(omni_duplex_wait_next_frame(ctx.get(), &r, 3000));
+            CHECK(r.ok && r.user_seq == i);
+        }
+        release_first.set_value();
+
+        const auto deadline = clock::now() + 2s;
+        while (clock::now() < deadline) {
+            std::lock_guard<std::mutex> lk(rec_mtx);
+            if (encoded_tags.size() >= 2) break;
+            std::this_thread::sleep_for(5ms);
+        }
+        std::this_thread::sleep_for(40ms);
+        {
+            std::lock_guard<std::mutex> lk(rec_mtx);
+            CHECK(encoded_tags.size() == 2);
+            CHECK(encoded_tags[0] == 1 && encoded_tags[1] == 21);
+        }
+        OmniDuplexVisionStats stats{};
+        CHECK(omni_duplex_get_vision_stats(ctx.get(), &stats));
+        CHECK(stats.overwritten_stale == 19);
+        omni_prepare_for_reuse(ctx.get());
+        omni_duplex_set_encoder_hooks(ctx.get(), nullptr, nullptr);
+    }
+
+    // 2. Pre-encode stale timeout drop (vision_budget_ms = 60), non-finite NaN/+Inf rejection,
+    //    thrown exception containment, and explicit vision quick-prompt protection.
+    {
+        llama_memory_clear(llama_get_memory(llm.get()), true);
+        common_params config;
+        config.n_ctx = 4096;
+        config.n_batch = 32;
+        config.n_predict = 2;
+        config.cpuparams.n_threads = 1;
+        auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+        ctx->owns_model = false;
+        ctx->params = &config;
+        ctx->ctx_llama = llm.get();
+        ctx->model = model.get();
+        ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->async = true;
+        ctx->force_listen_count = 32;
+        ctx->duplex_vision_budget_ms = 60;
+        ctx->ctx_sampler = common_sampler_init(model.get(), config.sampling);
+        CHECK(ctx->ctx_sampler != nullptr);
+        ctx->audio_voice_clone_prompt = "<|im_start|>abc";
+        ctx->audio_assistant_prompt = "<|im_end|>";
+
+        std::promise<void> hold_entered;
+        std::promise<void> hold_release;
+        auto hold_fut = hold_release.get_future().share();
+        std::mutex rec_mtx;
+        std::vector<uint8_t> seen_tags;
+
+        omni_duplex_set_encoder_hooks(
+            ctx.get(),
+            [&](const std::string &, const vision_image_u8 * rgb, int,
+                std::vector<std::vector<float>> & out, OmniVisionGridInfo * grid, double * ms_out) -> bool {
+                const uint8_t tag = (rgb && !rgb->buf.empty()) ? rgb->buf[0] : 0;
+                {
+                    std::lock_guard<std::mutex> lk(rec_mtx);
+                    seen_tags.push_back(tag);
+                }
+                if (tag == 10) {
+                    hold_entered.set_value();
+                    hold_fut.wait();
+                } else if (tag == 30) {
+                    out.assign(1, std::vector<float>(static_cast<size_t>(hidden), std::numeric_limits<float>::quiet_NaN()));
+                    if (grid) *grid = {1, 1, 0, 0, 0, 0};
+                    return true;
+                } else if (tag == 31) {
+                    out.assign(1, std::vector<float>(static_cast<size_t>(hidden), std::numeric_limits<float>::infinity()));
+                    if (grid) *grid = {1, 1, 0, 0, 0, 0};
+                    return true;
+                } else if (tag == 32) {
+                    throw std::runtime_error("simulated vision encoder exception");
+                }
+                out.assign(1, std::vector<float>(static_cast<size_t>(hidden), 0.25f));
+                if (grid) *grid = {1, 1, 0, 0, 0, 0};
+                if (ms_out) *ms_out = 4.0;
+                return true;
+            },
+            [&](const std::string &, int h, std::vector<float> & out) -> bool {
+                out.assign(static_cast<size_t>(h), 0.125f);
+                return true;
+            });
+
+        CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+        // Tag 10 holds vision_thread; submit tag 20, sleep 120 ms (> 60 ms budget), release tag 10 -> tag 20 dropped pre-encode!
+        OmniDuplexFrame f10;
+        f10.aud_fname = "a.wav";
+        f10.raw_rgb = make_valid_test_rgb(10);
+        f10.user_seq = 10;
+        CHECK(omni_duplex_push_frame(ctx.get(), f10) == 1);
+        CHECK(hold_entered.get_future().wait_for(2s) == std::future_status::ready);
+
+        OmniDuplexFrame f20;
+        f20.aud_fname = "a.wav";
+        f20.raw_rgb = make_valid_test_rgb(20);
+        f20.user_seq = 20;
+        CHECK(omni_duplex_push_frame(ctx.get(), f20) == 2);
+        std::this_thread::sleep_for(120ms);
+        hold_release.set_value();
+
+        OmniDuplexFrameResult r{};
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r, 2000) && r.ok);
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r, 2000) && r.ok);
+
+        const auto exp_deadline = clock::now() + 2s;
+        OmniDuplexVisionStats stats{};
+        while (clock::now() < exp_deadline) {
+            CHECK(omni_duplex_get_vision_stats(ctx.get(), &stats));
+            if (stats.expired_before_encode >= 1) break;
+            std::this_thread::sleep_for(5ms);
+        }
+        CHECK(stats.expired_before_encode >= 1);
+        {
+            std::lock_guard<std::mutex> lk(rec_mtx);
+            CHECK(std::find(seen_tags.begin(), seen_tags.end(), uint8_t(20)) == seen_tags.end());
+        }
+
+        // Non-finite NaN (30), +Inf (31), and thrown exception (32) are rejected cleanly and wake event waiters.
+        for (uint8_t bad_tag : {uint8_t(30), uint8_t(31), uint8_t(32)}) {
+            OmniDuplexFrame ev;
+            ev.raw_rgb = make_valid_test_rgb(bad_tag);
+            ev.text = "ocr_prompt";
+            ev.user_seq = bad_tag;
+            CHECK(omni_duplex_push_frame(ctx.get(), ev) > 0);
+            OmniDuplexFrameResult ev_res{};
+            CHECK(omni_duplex_wait_next_frame(ctx.get(), &ev_res, 2000));
+            CHECK(ev_res.ok && ev_res.user_seq == bad_tag);
+        }
+        CHECK(omni_duplex_get_vision_stats(ctx.get(), &stats));
+        CHECK(stats.encode_errors >= 3);
+
+        // Next valid explicit vision event succeeds cleanly after failures.
+        OmniDuplexFrame good_ev;
+        good_ev.raw_rgb = make_valid_test_rgb(40);
+        good_ev.text = "ocr_ok";
+        good_ev.user_seq = 40;
+        CHECK(omni_duplex_push_frame(ctx.get(), good_ev) > 0);
+        OmniDuplexFrameResult good_res{};
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &good_res, 2000));
+        CHECK(good_res.ok && good_res.user_seq == 40);
+        CHECK(omni_duplex_get_vision_stats(ctx.get(), &stats));
+        const uint64_t attached_after_good_ev = stats.attached;
+        CHECK(attached_after_good_ev >= 1);
+
+        // Preceding slow audio frame must NOT steal ready_event_vision from an explicit OCR event,
+        // and a trailing normal camera frame must NOT overwrite ready_event_vision either.
+        omni_duplex_set_encoder_hooks(
+            ctx.get(),
+            [hidden](const std::string &, const vision_image_u8 * rgb, int,
+                     std::vector<std::vector<float>> & chunks, OmniVisionGridInfo * grid, double * vpm_ms) -> bool {
+                chunks.clear();
+                const float marker = rgb && !rgb->buf.empty() ? static_cast<float>(rgb->buf[0]) * 0.001f : 0.01f;
+                chunks.emplace_back(static_cast<size_t>(hidden), marker);
+                if (grid) {
+                    *grid = {1, 1, 0, 0};
+                }
+                if (vpm_ms) {
+                    *vpm_ms = 1.0;
+                }
+                return true;
+            },
+            [](const std::string &, int hidden_sz, std::vector<float> & out) -> bool {
+                std::this_thread::sleep_for(35ms);
+                out.assign(static_cast<size_t>(hidden_sz), 0.02f);
+                return true;
+            });
+
+        OmniDuplexFrame slow_aud;
+        slow_aud.aud_fname = "slow_audio_before_ocr.wav";
+        slow_aud.user_seq = 41;
+        OmniDuplexFrame protected_ocr;
+        protected_ocr.raw_rgb = make_valid_test_rgb(42);
+        protected_ocr.text = "ocr_protected";
+        protected_ocr.user_seq = 42;
+        OmniDuplexFrame trailing_cam;
+        trailing_cam.aud_fname = "trailing_audio.wav";
+        trailing_cam.raw_rgb = make_valid_test_rgb(43);
+        trailing_cam.user_seq = 43;
+
+        CHECK(omni_duplex_push_frame(ctx.get(), slow_aud) > 0);
+        CHECK(omni_duplex_push_frame(ctx.get(), protected_ocr) > 0);
+        std::this_thread::sleep_for(10ms); // let OCR event finish VPM before slow_aud finishes APM
+        CHECK(omni_duplex_push_frame(ctx.get(), trailing_cam) > 0);
+
+        OmniDuplexFrameResult r41{}, r42{}, r43{};
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r41, 2000));
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r42, 2000));
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r43, 2000));
+        CHECK(r41.ok && r41.user_seq == 41);
+        CHECK(r42.ok && r42.user_seq == 42);
+        CHECK(r43.ok && r43.user_seq == 43);
+        CHECK(omni_duplex_get_vision_stats(ctx.get(), &stats));
+        // Both protected_ocr (via ready_event_vision) and trailing_cam (via ready_vision) attached cleanly.
+        CHECK(stats.attached >= attached_after_good_ev + 2);
+
+        omni_prepare_for_reuse(ctx.get());
+        omni_duplex_set_encoder_hooks(ctx.get(), nullptr, nullptr);
+    }
+
+    // 3. Attack 4a & Attack 4b: explicit vision events must survive concurrent lossy camera
+    //    overwrites while in-flight (no premature completion wakeup) and back-to-back event
+    //    submissions while vision_thread is busy (FIFO event queue + per-seq ready storage).
+    {
+        llama_memory_clear(llama_get_memory(llm.get()), true);
+        common_params config;
+        config.n_ctx = 4096;
+        config.n_batch = 64;
+        config.n_predict = 2;
+        config.cpuparams.n_threads = 1;
+        constexpr int kEventVisionTokens = 12;
+        std::promise<void> ev51_entered;
+        std::promise<void> ev51_release;
+        auto ev51_fut = ev51_release.get_future().share();
+        std::promise<void> blk60_entered;
+        std::promise<void> blk60_release;
+        auto blk60_fut = blk60_release.get_future().share();
+        std::atomic<bool> ev51_released_once{false};
+        std::atomic<bool> blk60_released_once{false};
+        std::atomic<bool> ev51_done{false};
+        std::atomic<int>  ev61_encoded{0};
+        std::atomic<int>  ev62_encoded{0};
+
+        // Declare ctx after hook-captured state so ctx's omni_free joins vision_thread
+        // before any captured promise/atomic leaves scope, even on early CHECK failure.
+        auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+        ctx->owns_model = false;
+        ctx->params = &config;
+        ctx->ctx_llama = llm.get();
+        ctx->model = model.get();
+        ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->async = true;
+        ctx->force_listen_count = 32;
+        ctx->duplex_vision_budget_ms = 400;
+        ctx->ctx_sampler = common_sampler_init(model.get(), config.sampling);
+        CHECK(ctx->ctx_sampler != nullptr);
+        ctx->audio_voice_clone_prompt = "<|im_start|>abc";
+        ctx->audio_assistant_prompt = "<|im_end|>";
+
+        struct PromiseUnblockGuard {
+            std::promise<void> & p1;
+            std::atomic<bool> & f1;
+            std::promise<void> & p2;
+            std::atomic<bool> & f2;
+            ~PromiseUnblockGuard() {
+                if (!f1.exchange(true)) p1.set_value();
+                if (!f2.exchange(true)) p2.set_value();
+            }
+        } unblock_guard{ev51_release, ev51_released_once, blk60_release, blk60_released_once};
+
+        omni_duplex_set_encoder_hooks(
+            ctx.get(),
+            [&](const std::string &, const vision_image_u8 * rgb, int,
+                std::vector<std::vector<float>> & out, OmniVisionGridInfo * grid, double * ms_out) -> bool {
+                const uint8_t tag = (rgb && !rgb->buf.empty()) ? rgb->buf[0] : 0;
+                int n_vis_tokens = 1;
+                if (tag == 51) {
+                    ev51_entered.set_value();
+                    ev51_fut.wait_for(2s);
+                    std::this_thread::sleep_for(25ms);
+                    n_vis_tokens = kEventVisionTokens;
+                    ev51_done.store(true, std::memory_order_release);
+                } else if (tag == 60) {
+                    blk60_entered.set_value();
+                    blk60_fut.wait_for(2s);
+                } else if (tag == 61) {
+                    ev61_encoded.fetch_add(1, std::memory_order_acq_rel);
+                    n_vis_tokens = kEventVisionTokens;
+                } else if (tag == 62) {
+                    ev62_encoded.fetch_add(1, std::memory_order_acq_rel);
+                    n_vis_tokens = kEventVisionTokens;
+                }
+                out.assign(1, std::vector<float>(static_cast<size_t>(n_vis_tokens * hidden), 0.25f));
+                if (grid) *grid = {n_vis_tokens, 1, 0, 0, 0, 0};
+                if (ms_out) *ms_out = (tag == 51) ? 51.0 : 2.0;
+                return true;
+            },
+            [&](const std::string &, int h, std::vector<float> & out) -> bool {
+                out.assign(static_cast<size_t>(h), 0.125f);
+                return true;
+            });
+
+        CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+        const int n_past_init = ctx->n_past;
+
+        // Attack 4a: explicit vision event ev51 is in-flight while two camera frames overwrite
+        // vision_pending. Overwriting cam52 must NEVER wake ev51 early or drop ev51's image.
+        OmniDuplexFrame ev51;
+        ev51.raw_rgb = make_valid_test_rgb(51);
+        ev51.text = "ocr_attack_4a";
+        ev51.user_seq = 51;
+        CHECK(omni_duplex_push_frame(ctx.get(), ev51) > 0);
+        CHECK(ev51_entered.get_future().wait_for(2s) == std::future_status::ready);
+
+        OmniDuplexFrame cam52;
+        cam52.aud_fname = "cam52.wav";
+        cam52.raw_rgb = make_valid_test_rgb(52);
+        cam52.user_seq = 52;
+        OmniDuplexFrame cam53;
+        cam53.aud_fname = "cam53.wav";
+        cam53.raw_rgb = make_valid_test_rgb(53);
+        cam53.user_seq = 53;
+        CHECK(omni_duplex_push_frame(ctx.get(), cam52) > 0);
+        CHECK(omni_duplex_push_frame(ctx.get(), cam53) > 0);
+        std::this_thread::sleep_for(25ms);
+        if (!ev51_released_once.exchange(true)) ev51_release.set_value();
+
+        OmniDuplexFrameResult r51{}, r52{}, r53{};
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r51, 3000));
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r52, 3000));
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r53, 3000));
+        CHECK(r51.ok && r51.user_seq == 51);
+        CHECK(ev51_done.load(std::memory_order_acquire));
+        CHECK(r51.n_past_after - n_past_init >= kEventVisionTokens);
+        CHECK(r52.ok && r52.user_seq == 52);
+        CHECK(r53.ok && r53.user_seq == 53);
+
+        // Attack 4b: vision_thread is busy encoding blk60 when two explicit vision events (ev61, ev62)
+        // plus a trailing camera frame arrive back-to-back. Both ev61 and ev62 must encode & attach.
+        OmniDuplexFrame blk60;
+        blk60.aud_fname = "blk60.wav";
+        blk60.raw_rgb = make_valid_test_rgb(60);
+        blk60.user_seq = 60;
+        CHECK(omni_duplex_push_frame(ctx.get(), blk60) > 0);
+        CHECK(blk60_entered.get_future().wait_for(2s) == std::future_status::ready);
+
+        OmniDuplexFrame ev61;
+        ev61.raw_rgb = make_valid_test_rgb(61);
+        ev61.text = "ocr_ev1";
+        ev61.user_seq = 61;
+        OmniDuplexFrame ev62;
+        ev62.raw_rgb = make_valid_test_rgb(62);
+        ev62.text = "ocr_ev2";
+        ev62.user_seq = 62;
+        OmniDuplexFrame cam63;
+        cam63.aud_fname = "cam63.wav";
+        cam63.raw_rgb = make_valid_test_rgb(63);
+        cam63.user_seq = 63;
+        CHECK(omni_duplex_push_frame(ctx.get(), ev61) > 0);
+        CHECK(omni_duplex_push_frame(ctx.get(), ev62) > 0);
+        CHECK(omni_duplex_push_frame(ctx.get(), cam63) > 0);
+        if (!blk60_released_once.exchange(true)) blk60_release.set_value();
+
+        OmniDuplexFrameResult r60{}, r61{}, r62{}, r63{};
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r60, 3000));
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r61, 3000));
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r62, 3000));
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r63, 3000));
+        CHECK(r60.ok && r60.user_seq == 60);
+        CHECK(r61.ok && r61.user_seq == 61);
+        CHECK(r62.ok && r62.user_seq == 62);
+        CHECK(r63.ok && r63.user_seq == 63);
+        CHECK(ev61_encoded.load(std::memory_order_acquire) == 1);
+        CHECK(ev62_encoded.load(std::memory_order_acquire) == 1);
+        CHECK(r61.n_past_after - r60.n_past_after >= kEventVisionTokens);
+        CHECK(r62.n_past_after - r61.n_past_after >= kEventVisionTokens);
+
+        omni_prepare_for_reuse(ctx.get());
+        omni_duplex_set_encoder_hooks(ctx.get(), nullptr, nullptr);
+    }
+    return 0;
+}
+
+static int test_duplex_barge_in_cascade_three_points() {
+    using clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    // Point 1: Mid-TTS-LLM generation abort via TtsAbortGuard + stop_speek, zero stale leak, clean recovery.
+    {
+        llama_backend_init();
+        constexpr int tts_width = 768;
+        constexpr int tts_vocab = 64;
+        constexpr int audio_vocab = 6562;
+        auto tts_model = make_kv_test_model(0.002f, tts_vocab, tts_width, 1, 4, tts_width);
+        CHECK(tts_model);
+        auto tparams = llama_context_default_params();
+        tparams.n_ctx = 256;
+        tparams.n_batch = tparams.n_ubatch = 16;
+        tparams.n_threads = tparams.n_threads_batch = 1;
+        llama_context_ptr tts_lctx(llama_init_from_model(tts_model.get(), omni_tts_context_params(tparams)));
+        CHECK(tts_lctx);
+
+        common_params params;
+        params.n_ctx = 256;
+        params.n_batch = 16;
+        params.sampling.temp = 0.8f;
+
+        TTSThreadInfo tts{8};
+        T2WThreadInfo t2w{25};
+        omni_context ctx;
+        ctx.params = &params;
+        ctx.model_tts = tts_model.get();
+        ctx.ctx_tts_llama = tts_lctx.get();
+        ctx.tts_thread_info = &tts;
+        ctx.t2w_thread_info = &t2w;
+        ctx.duplex_mode = true;
+        ctx.async = true;
+        ctx.use_tts = true;
+        ctx.tts_audio_bos_token_id = 10;
+        ctx.tts_text_eos_token_id = 2;
+        ctx.base_output_dir = (std::filesystem::temp_directory_path() /
+            ("test-omni-barge-tts-" + std::to_string(clock::now().time_since_epoch().count()))).string();
+
+        std::vector<float> emb_text(tts_vocab * tts_width, 0.05f);
+        std::vector<float> emb_code(audio_vocab * tts_width, 0.05f);
+        std::vector<float> head_code(tts_width * audio_vocab, 0.02f);
+        std::vector<float> proj_w1(tts_width * tts_width, 0.01f);
+        std::vector<float> proj_b1(tts_width, 0.0f);
+        std::vector<float> proj_w2(tts_width * tts_width, 0.01f);
+        std::vector<float> proj_b2(tts_width, 0.0f);
+
+        ctx.emb_text_weight = emb_text.data();
+        ctx.emb_text_vocab_size = tts_vocab;
+        ctx.emb_text_hidden_size = tts_width;
+        ctx.tts_emb_text_vocab_size = tts_vocab;
+        ctx.emb_code_weight = emb_code.data();
+        ctx.emb_code_vocab_size = audio_vocab;
+        ctx.emb_code_hidden_size = tts_width;
+        ctx.head_code_weight = head_code.data();
+        ctx.head_code_hidden_size = tts_width;
+        ctx.head_code_num_audio_tokens = audio_vocab;
+        ctx.projector_semantic_linear1_weight = proj_w1.data();
+        ctx.projector_semantic_linear1_bias = proj_b1.data();
+        ctx.projector_semantic_linear2_weight = proj_w2.data();
+        ctx.projector_semantic_linear2_bias = proj_b2.data();
+        ctx.projector_semantic_input_dim = tts_width;
+        ctx.projector_semantic_output_dim = tts_width;
+
+        struct Cleanup {
+            omni_context & ctx;
+            std::string dir;
+            ~Cleanup() {
+                omni_prepare_for_reuse(&ctx);
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+        } cleanup{ctx, ctx.base_output_dir};
+
+        std::atomic<uint64_t> min_allowed_gen{0};
+        std::atomic<int> stale_leaks{0};
+        omni_set_audio_output_cb(&ctx, [&](const float *, int, int, bool, uint64_t gen) {
+            if (gen < min_allowed_gen.load(std::memory_order_acquire)) {
+                stale_leaks.fetch_add(1, std::memory_order_acq_rel);
+            }
+        });
+
+        omni_start_speech_workers(&ctx);
+        CHECK(tts.stage != nullptr && t2w.stage != nullptr);
+        const uint64_t gen0 = ctx.audio_generation.load();
+        for (int c = 0; c < 4; ++c) {
+            auto out = std::make_unique<LLMOut>();
+            out->audio_generation = gen0;
+            out->text = "hello";
+            out->token_ids = {3, 4, 5};
+            out->hidden_states.assign(3 * tts_width, 0.1f);
+            out->n_embd = tts_width;
+            out->llm_finish = (c == 3);
+            out->is_end_of_turn = (c == 3);
+            (void) tts.stage->try_push({gen0, out->is_end_of_turn, std::move(out)});
+        }
+
+        // Wait until TTS starts producing tokens, then fire barge-in mid-TTS-LLM.
+        const auto tts_start_deadline = clock::now() + 2s;
+        while (ctx.published_tts_length.load(std::memory_order_relaxed) == 0 &&
+               clock::now() < tts_start_deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        min_allowed_gen.store(gen0 + 1, std::memory_order_release);
+        CHECK(stop_speek(&ctx));
+        const uint64_t gen1 = ctx.audio_generation.load();
+        CHECK(gen1 == gen0 + 1);
+        // Queued gen0 chunks must have been discarded immediately in O(1).
+        CHECK(tts.stage->telemetry().depth == 0);
+        CHECK(t2w.stage->telemetry().depth == 0);
+
+        // Next generation (gen1) must recover and cleanly run TTS-LLM without stale state.
+        auto next_turn = std::make_unique<LLMOut>();
+        next_turn->audio_generation = gen1;
+        next_turn->text = "world";
+        next_turn->token_ids = {3, 4};
+        next_turn->hidden_states.assign(2 * tts_width, 0.1f);
+        next_turn->n_embd = tts_width;
+        next_turn->llm_finish = false;
+        next_turn->is_end_of_turn = false;
+        CHECK(tts.stage->push({gen1, false, std::move(next_turn)}));
+        auto next_end = std::make_unique<LLMOut>();
+        next_end->audio_generation = gen1;
+        next_end->text = "";
+        next_end->llm_finish = true;
+        next_end->is_end_of_turn = true;
+        CHECK(tts.stage->push({gen1, true, std::move(next_end)}));
+
+        bool saw_gen1_tokens = false;
+        const auto gen1_deadline = clock::now() + 3s;
+        while (clock::now() < gen1_deadline) {
+            if (ctx.published_tts_length.load(std::memory_order_relaxed) > 0) {
+                saw_gen1_tokens = true;
+            }
+            if (saw_gen1_tokens && tts.stage->telemetry().depth == 0 && ctx.speek_done.load()) {
+                break;
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        CHECK(saw_gen1_tokens);
+        CHECK(stale_leaks.load(std::memory_order_acquire) == 0);
+    }
+
+    // Point 2: Mid-Token2Wav window + queue barge-in with deterministic pipe fixture,
+    //          verifying 0 stale callbacks after stop_speek and immediate gen+1 recovery.
+    {
+        std::promise<void> in_t2w_cb;
+        std::promise<void> release_t2w_cb;
+        auto release_fut = release_t2w_cb.get_future().share();
+        std::atomic<bool> saw_gen0_cb{false};
+        std::atomic<int> stale_after_barge{0};
+        std::atomic<int> gen1_final_callbacks{0};
+        std::atomic<bool> barge_done{false};
+
+        struct T2WFixture {
+            TTSThreadInfo tts{8};
+            T2WThreadInfo t2w{25};
+            omni_context ctx;
+            std::unique_ptr<FILE, decltype(&std::fclose)> commands{std::tmpfile(), std::fclose};
+            std::unique_ptr<FILE, decltype(&std::fclose)> replies{std::tmpfile(), std::fclose};
+            std::filesystem::path output = std::filesystem::temp_directory_path() /
+                ("test-omni-barge-t2w-" + std::to_string(clock::now().time_since_epoch().count()));
+
+            T2WFixture() {
+                ctx.tts_thread_info = &tts;
+                ctx.t2w_thread_info = &t2w;
+                ctx.duplex_mode = true;
+                ctx.use_python_token2wav = true;
+                ctx.base_output_dir = output.string();
+            }
+            ~T2WFixture() {
+                omni_prepare_for_reuse(&ctx);
+                std::error_code ec;
+                std::filesystem::remove_all(output, ec);
+            }
+        } f;
+
+        CHECK(f.commands && f.replies);
+        f.ctx.python_t2w_stdin = f.commands.get();
+        f.ctx.python_t2w_stdout = f.replies.get();
+        f.ctx.python_t2w_initialized = true;
+        for (int line = 0; line < 8; ++line) {
+            std::fputs("{\"status\":\"ok\",\"audio_duration\":0}\n", f.replies.get());
+        }
+        std::rewind(f.replies.get());
+
+        const uint64_t gen0 = f.ctx.audio_generation.load();
+        omni_set_audio_output_cb(&f.ctx, [&](const float *, int, int, bool is_final, uint64_t g) {
+            if (g == gen0) {
+                if (barge_done.load(std::memory_order_acquire)) {
+                    stale_after_barge.fetch_add(1, std::memory_order_acq_rel);
+                } else if (!saw_gen0_cb.exchange(true, std::memory_order_acq_rel)) {
+                    in_t2w_cb.set_value();
+                    release_fut.wait();
+                }
+            } else if (g == gen0 + 1 && is_final) {
+                gen1_final_callbacks.fetch_add(1, std::memory_order_acq_rel);
+            }
+        });
+
+        omni_start_speech_workers(&f.ctx);
+        {
+            std::lock_guard<std::mutex> lock(f.t2w.mtx);
+            for (int i = 0; i < 3; ++i) {
+                auto chunk = std::make_unique<T2WOut>();
+                chunk->audio_generation = gen0;
+                chunk->audio_tokens.assign(28, 100 + i);
+                chunk->is_final = (i == 0);
+                f.t2w.queue.push(chunk.release());
+            }
+            f.t2w.cv.notify_one();
+        }
+        CHECK(in_t2w_cb.get_future().wait_for(2s) == std::future_status::ready);
+        CHECK(stop_speek(&f.ctx));
+        barge_done.store(true, std::memory_order_release);
+        release_t2w_cb.set_value();
+
+        const uint64_t gen1 = f.ctx.audio_generation.load();
+        CHECK(gen1 == gen0 + 1);
+        // Submit gen1 final chunk and confirm clean recovery with zero stale gen0 leak.
+        {
+            std::lock_guard<std::mutex> lock(f.t2w.mtx);
+            auto next = std::make_unique<T2WOut>();
+            next->audio_generation = gen1;
+            next->audio_tokens = {7, 8, 9};
+            next->is_final = true;
+            f.t2w.queue.push(next.release());
+            f.t2w.cv.notify_one();
+        }
+        const auto recover_deadline = clock::now() + 2s;
+        while (gen1_final_callbacks.load(std::memory_order_acquire) < 1 && clock::now() < recover_deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        CHECK(gen1_final_callbacks.load(std::memory_order_acquire) == 1);
+        CHECK(stale_after_barge.load(std::memory_order_acquire) == 0);
+    }
+
+    // Point 3: Rapid multi-barge-in + rollover window + DuplexSession concurrent stress
+    //          (verifying zero deadlock, zero UAF, zero lost break_event, clean next-turn recovery).
+    {
+        auto model = make_duplex_hybrid_model();
+        CHECK(model);
+        auto cparams = llama_context_default_params();
+        cparams.n_ctx = 4096;
+        cparams.n_batch = cparams.n_ubatch = 32;
+        cparams.n_threads = cparams.n_threads_batch = 1;
+        llama_context_ptr llm(llama_init_from_model(model.get(), cparams));
+        CHECK(llm);
+        const int hidden = llama_model_n_embd(model.get());
+
+        common_params config;
+        config.n_ctx = 4096;
+        config.n_batch = 32;
+        config.n_predict = 2;
+        config.cpuparams.n_threads = 1;
+        auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+        ctx->owns_model = false;
+        ctx->params = &config;
+        ctx->ctx_llama = llm.get();
+        ctx->model = model.get();
+        ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->async = true;
+        ctx->force_listen_count = 100;
+        ctx->duplex_vision_budget_ms = 200;
+        ctx->audio_voice_clone_prompt = "<|im_start|>abc";
+        ctx->audio_assistant_prompt = "<|im_end|>";
+
+        omni_duplex_set_encoder_hooks(
+            ctx.get(),
+            [&](const std::string &, const vision_image_u8 *, int,
+                std::vector<std::vector<float>> & out, OmniVisionGridInfo * grid, double * ms_out) -> bool {
+                std::this_thread::sleep_for(15ms);
+                out.assign(1, std::vector<float>(static_cast<size_t>(hidden), 0.25f));
+                if (grid) *grid = {1, 1, 0, 0, 0, 0};
+                if (ms_out) *ms_out = 15.0;
+                return true;
+            },
+            [&](const std::string &, int h, std::vector<float> & out) -> bool {
+                std::this_thread::sleep_for(3ms);
+                out.assign(static_cast<size_t>(h), 0.125f);
+                return true;
+            });
+
+        CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+        for (int iter = 0; iter < 16; ++iter) {
+            OmniDuplexFrame frame;
+            frame.aud_fname = "a.wav";
+            frame.raw_rgb = make_valid_test_rgb(static_cast<uint8_t>(iter + 1));
+            frame.user_seq = iter + 1;
+            const int64_t fid = omni_duplex_push_frame(ctx.get(), frame);
+            if (iter % 2 == 0) {
+                // Double rapid barge-in + concurrent non-threaded rollover attempt on stale gen.
+                const uint64_t stale_gen = ctx->audio_generation.load();
+                CHECK(stop_speek(ctx.get()));
+                CHECK(stop_speek(ctx.get()));
+                std::unique_lock<std::mutex> ll(ctx->llama_mtx);
+                CHECK(!omni_reset_speech_for_rollover(ctx.get(), &ll, 200, stale_gen));
+                CHECK(ll.owns_lock());
+            }
+            if (fid > 0) {
+                OmniDuplexFrameResult r{};
+                CHECK(omni_duplex_wait_next_frame(ctx.get(), &r, 3000));
+                CHECK(r.frame_id == fid);
+            }
+        }
+        // After rapid barge-in burst, a fresh post-barge-in turn must succeed cleanly.
+        OmniDuplexFrame final_frame;
+        final_frame.aud_fname = "final_recover.wav";
+        final_frame.user_seq = 999;
+        const int64_t final_fid = omni_duplex_push_frame(ctx.get(), final_frame);
+        CHECK(final_fid > 0);
+        OmniDuplexFrameResult final_res{};
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &final_res, 3000));
+        CHECK(final_res.ok && final_res.user_seq == 999);
+
+        omni_prepare_for_reuse(ctx.get());
+        omni_duplex_set_encoder_hooks(ctx.get(), nullptr, nullptr);
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc == 4 && std::strcmp(argv[1], "--audition-stream") == 0) {
         ggml_backend_load_all();
@@ -6154,6 +7129,10 @@ int main(int argc, char ** argv) {
 #endif
     if (test_context_and_draft_threadpool_asymmetric_batch() != 0) return 1;
     if (test_duplex_frame_admission() != 0) return 1;
+    if (test_duplex_vision_budget_env_and_fallback() != 0) return 1;
+    if (test_duplex_audio_first_slow_vision_zero_block() != 0) return 1;
+    if (test_duplex_vision_drop_stale_and_monotonic() != 0) return 1;
+    if (test_duplex_barge_in_cascade_three_points() != 0) return 1;
     if (test_tool_call_speech_across_ticks() != 0) return 1;
     if (test_tool_call_speech_quoted_close() != 0) return 1;
     if (test_canvas_mrope_1d() != 0) return 1;
