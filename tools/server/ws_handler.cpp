@@ -1283,14 +1283,20 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     std::weak_ptr<omni_context> octx_weak = octx;
     omni_set_audio_output_cb(
         octx.get(),
-        [audio_state, octx_weak](const float * samples, int n_samples, int /*sample_rate*/, bool /*is_final*/, uint64_t /*generation*/) {
+        [audio_state, octx_weak](const float * samples, int n_samples, int /*sample_rate*/, bool /*is_final*/, uint64_t generation) {
+            auto octx_locked = octx_weak.lock();
+            if (!octx_locked) {
+                return;
+            }
             audio_state->on_audio_chunk(
-                samples, n_samples,
+                samples, n_samples, generation,
+                [&](uint64_t g) {
+                    return g == octx_locked->audio_generation.load() && !octx_locked->session_stop_event.load();
+                },
                 [&](httplib::ws::WebSocket & active_ws,
                     const std::string & sid,
                     const std::string & rid,
                     std::chrono::steady_clock::time_point resp_start) {
-                    auto octx_locked = octx_weak.lock();
                     std::string b64 = float32_pcm_to_b64(samples, static_cast<size_t>(n_samples));
                     ProtocolMetrics metrics = make_runtime_metrics(
                         octx_locked.get(), 0.0, 0.0, elapsed_ms(resp_start));
@@ -1344,7 +1350,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         std::string response_id = session_id + "_resp_" + std::to_string(response_seq);
         {
             std::lock_guard<std::mutex> lk(audio_state->mtx);
-            audio_state->response_id = response_id; // update for audio callback
+            audio_state->response_id = response_id;
+            audio_state->response_generation = octx->audio_generation.load();
             audio_state->response_start = t_request_start;
             audio_state->emitted_audio = false;
         }

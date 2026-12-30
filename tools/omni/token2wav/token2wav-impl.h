@@ -1642,6 +1642,10 @@ struct flowStreamCacheHost {
     std::vector<uint8_t> estimator_att_cache;
     std::vector<int64_t> estimator_att_ne;
     int n_timesteps = 0;
+    // Upload the baseline to tensors whose shapes match the host cache.
+    bool upload(ggml_backend_t backend, ggml_tensor * conf_cnn, ggml_tensor * conf_att,
+                ggml_tensor * est_cnn, ggml_tensor * est_att) const;
+
     void clear() {
         conformer_cnn_cache.clear();
         conformer_cnn_ne.clear();
@@ -2161,7 +2165,7 @@ class Token2Mel {
         return push_tokens(tokens.data(), (int64_t) tokens.size(), is_final, mel_bct_out);
     }
 
-    void reset_stream();
+    bool reset_stream();
     void set_num_threads(int n_threads) { runner_.set_num_threads(n_threads); }
 
     bool is_ane_mode() const { return backend_kind_ == Backend::ANE; }
@@ -2358,7 +2362,7 @@ class Token2Wav {
         return push_tokens_window(tokens.data(), (int64_t) tokens.size(), is_final, wave_bt_out, out_T_audio);
     }
 
-    void reset_stream();
+    bool reset_stream();
     void set_num_threads(int n_threads);
 
     void set_first_chunk_tokens(int tokens) { t2m_.set_first_chunk_tokens(tokens); }
@@ -2470,7 +2474,7 @@ struct Token2WavSession {
         return feed_tokens(tokens.data(), (int64_t) tokens.size(), is_final, on_audio_chunk);
     }
 
-    void reset();
+    bool reset();
 
     Token2Wav t2w;
 

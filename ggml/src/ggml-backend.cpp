@@ -615,17 +615,19 @@ static ggml_backend_event_synchronize_checked_t ggml_backend_get_event_synchroni
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_event_synchronize_checked"));
 }
 
-enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
-    enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
-    const ggml_backend_synchronize_checked_t sync_checked = ggml_backend_get_synchronize_checked(backend);
-    if (sync_checked != NULL) {
-        if (!sync_checked(backend) && err == GGML_STATUS_SUCCESS) {
-            err = GGML_STATUS_FAILED;
-        }
-    } else {
-        ggml_backend_synchronize(backend);
+bool ggml_backend_synchronize_status(ggml_backend_t backend) {
+    const auto sync_checked = ggml_backend_get_synchronize_checked(backend);
+    if (sync_checked) {
+        return sync_checked(backend);
     }
-    return err;
+    ggml_backend_synchronize(backend);
+    return true;
+}
+
+enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    const enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
+    const bool synchronized = ggml_backend_synchronize_status(backend);
+    return !synchronized && err == GGML_STATUS_SUCCESS ? GGML_STATUS_FAILED : err;
 }
 
 enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph) {

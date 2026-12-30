@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -194,6 +195,7 @@ template <typename Transport>
 struct WsAudioCallbackState {
     std::string session_id;
     std::string response_id;
+    uint64_t response_generation = 0;
     std::shared_ptr<WsTransportLease<Transport>> ws_lease;
     std::mutex mtx;
     std::chrono::steady_clock::time_point response_start = std::chrono::steady_clock::now();
@@ -212,8 +214,9 @@ struct WsAudioCallbackState {
     // Handle an audio chunk from a T2W thread. If accumulating (non-streaming),
     // appends PCM to `accum`. Otherwise acquires a transport lease and invokes
     // `send_fn(ws, session_id, response_id, response_start)` if still open.
-    template <typename SendFn>
-    void on_audio_chunk(const float * samples, int n_samples, SendFn && send_fn) {
+    template <typename IsCurrent, typename SendFn>
+    void on_audio_chunk(const float * samples, int n_samples, uint64_t generation,
+                        IsCurrent && is_current, SendFn && send_fn) {
         if (samples == nullptr || n_samples <= 0) {
             return;
         }
@@ -222,7 +225,7 @@ struct WsAudioCallbackState {
         std::chrono::steady_clock::time_point resp_start;
         {
             std::lock_guard<std::mutex> lk(mtx);
-            if (detached) {
+            if (detached || generation != response_generation || !is_current(generation)) {
                 return;
             }
             if (accumulate) {
@@ -243,7 +246,8 @@ struct WsAudioCallbackState {
 
         {
             std::lock_guard<std::mutex> lk(mtx);
-            if (detached) {
+            if (detached || generation != response_generation || !is_current(generation) ||
+                response_id != resp_id) {
                 return;
             }
             emitted_audio = true;

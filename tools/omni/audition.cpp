@@ -403,6 +403,18 @@ struct audition_ctx {
                (model.whisper_e_conv_2_w->ne[0] % 2 == 0);
     }
 
+    int64_t conv_output_tokens(int frames) const {
+        return frames > 0 ? (int64_t(frames) + conv_padding_frames() + 1) / 2 : 0;
+    }
+
+    int pool_step() const {
+        return model.hparams.audio_pool_step > 0 ? model.hparams.audio_pool_step : 5;
+    }
+
+    int output_tokens(int frames) const {
+        return conv_output_tokens(frames) / pool_step();
+    }
+
     int max_context_tokens() const {
         const int limit = std::min(model.hparams.n_ctx, (int) model.whisper_e_pe->ne[1]);
         return whisper_kv_cache.buffer ? std::min(limit, whisper_kv_cache.size) : limit;
@@ -518,7 +530,8 @@ struct audition_graph {
         
         {
             // sequence length after conv
-            const int n_tokens = (int)cur->ne[0];
+            const int n_tokens = ctx->conv_output_tokens(n_frames);
+            GGML_ASSERT(cur->ne[0] == n_tokens);
             chunk_tokens = n_tokens;
             if (n_tokens <= 0) {
                 throw std::runtime_error("build_whisper: n_tokens after conv2 must be positive");
@@ -753,7 +766,7 @@ struct audition_graph {
             cur = ggml_mul_mat(ctx0, model.whisper_proj_2_w, cur);
             cur = ggml_add(ctx0, cur, model.whisper_proj_2_b);
 
-            const int pool_step = hparams.audio_pool_step > 0 ? hparams.audio_pool_step : 5;
+            const int pool_step = ctx->pool_step();
             if (pool_step > 1) {
                 cur = ggml_cpy(ctx0,
                     ggml_permute(ctx0, cur, 1, 0, 2, 3),  // [embd, tokens] -> [tokens, embd]
@@ -765,14 +778,15 @@ struct audition_graph {
                 cur = ggml_reshape_2d(ctx0, cur, cur->ne[0], cur->ne[2]);
                 cur = ggml_cpy(ctx0,
                     ggml_permute(ctx0, cur, 1, 0, 2, 3),  // [tokens, embd] -> [embd, tokens]
-                    ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[1], cur->ne[0]));
+                    ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[1], ctx->output_tokens(n_frames)));
             }
         }
+        GGML_ASSERT(cur->ne[1] == ctx->output_tokens(n_frames));
 
         ggml_build_forward_expand(gf, cur);
 
         LOG_DBG("%s: Whisper encoder graph built (projector + temporal average pooling, pool_step=%d)\n",
-                __func__, hparams.audio_pool_step > 0 ? hparams.audio_pool_step : 5);
+                __func__, ctx->pool_step());
         return gf;
     }
 
@@ -1448,35 +1462,7 @@ whisper_preprocessor::whisper_filters audition_get_mel_filters(const struct audi
 // audition query
 //
 int audition_n_output_tokens(const struct audition_ctx * ctx, struct audition_audio_f32 * audio) {
-    const auto & params = ctx->model.hparams;
-
-    // for models with fixed size image, the input image is already pre-processed and resized to square
-    int patch_size = params.patch_size;
-    int n_patches = (audio->nx / patch_size) * (audio->ny / patch_size);
-
-    omni_model_type proj = ctx->model_type();
-
-    switch (proj) {
-        case MiniCPM_o:
-            {
-                // Whisper encoder output token count:
-                // 1. Input: mel frames = audio->nx
-                // 2. Conv1 (k=3, s=1, p=1): L_1 = audio->nx
-                // 3. Conv2 (k=3, s=2, p=1): L_cnn = (audio->nx - 1) / 2 + 1 (0 if audio->nx == 0)
-                // 4. AvgPool1d (k=pool_step, s=pool_step, p=0): (L_cnn - pool_step) / pool_step + 1
-                const int n_tokens_after_conv = audio->nx > 0 ? (audio->nx - 1) / 2 + 1 : 0;
-                const int pool_step = params.audio_pool_step > 0 ? params.audio_pool_step : 5;
-                if (n_tokens_after_conv < pool_step) {
-                    n_patches = 0;
-                } else {
-                    n_patches = (n_tokens_after_conv - pool_step) / pool_step + 1;
-                }
-            } break;
-        default:
-            GGML_ABORT("unsupported projector type");
-    }
-
-    return n_patches;
+    return ctx->output_tokens(audio->nx);
 }
 
 int audition_n_mmproj_embd(const struct audition_ctx * ctx) {
@@ -1494,7 +1480,14 @@ int audition_n_mmproj_embd(const struct audition_ctx * ctx) {
 // audition forward
 //
 static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, audition_audio_f32 & mel,
-                                      bool is_audio, float * vec) {
+                                      bool is_audio, float * vec, size_t capacity) {
+    const int rows = ctx->output_tokens(mel.nx);
+    const int width = audition_n_mmproj_embd(ctx);
+    if (!vec || rows <= 0 || width <= 0 || capacity / size_t(width) < size_t(rows)) {
+        LOG_ERR("%s: insufficient destination space for the audio embeddings\n", __func__);
+        return false;
+    }
+
     // 阶段4：如果是音频且未启用流式模式，自动清空 KV cache
     if (is_audio && !ctx->whisper_streaming_mode) {
         if (ctx->whisper_kv_cache.buffer != nullptr && ctx->whisper_kv_cache.iter > 0) {
@@ -1505,7 +1498,7 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
     
     auto & kv_cache = ctx->whisper_kv_cache;
     const int max_tokens = ctx->max_context_tokens();
-    const int64_t chunk_tokens = (int64_t(mel.nx) + ctx->conv_padding_frames() + 1) / 2;
+    const int64_t chunk_tokens = ctx->conv_output_tokens(mel.nx);
     if (mel.nx <= 0 || chunk_tokens > max_tokens) {
         throw std::runtime_error("Audio chunk must fit in the encoder context");
     }
@@ -1620,9 +1613,21 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
 
     // Consume the output before any KV clear can invalidate the graph.
     ggml_tensor * final_out = ggml_graph_node(cache.graph, -1);
-    const int n_embd = final_out->ne[0];
-    const int n_tokens_out = final_out->ne[1];
-    ggml_backend_tensor_get(final_out, vec, 0, ggml_nbytes(final_out));
+    if (final_out->type != GGML_TYPE_F32 || final_out->ne[0] != width || final_out->ne[1] != rows ||
+        ggml_nbytes(final_out) / sizeof(float) > capacity) {
+        LOG_ERR("%s: invalid audio output shape or capacity\n", __func__);
+        return false;
+    }
+    const auto backend = ggml_backend_sched_get_tensor_backend(sched, final_out);
+    if (!backend) {
+        return false;
+    }
+    ggml_backend_tensor_get_async(backend, final_out, vec, 0, ggml_nbytes(final_out));
+    if (!ggml_backend_synchronize_status(backend)) {
+        ctx->invalidate_graphs();
+        LOG_ERR("%s: audio embedding readback failed\n", __func__);
+        return false;
+    }
 
     // Update KV counters after the in-graph writes succeed.
     if (is_audio && ctx->whisper_kv_cache.buffer != nullptr) {
@@ -1648,48 +1653,19 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
         }
     }
 
-    // sanity check (only support batch size of 1 for now)
-    const int expected_n_tokens_out = audition_n_output_tokens(ctx, &mel);
-    if (n_tokens_out != expected_n_tokens_out) {
-        LOG_ERR("%s: expected output %d tokens, got %d\n", 
-                __func__, expected_n_tokens_out, n_tokens_out);
-        
-        // 🔧 [安全检查] 如果输出 0 tokens，返回 false 而不是 abort
-        if (n_tokens_out == 0) {
-            LOG_WRN("%s: audio encoding produced 0 tokens, returning false\n", __func__);
-            return false;
-        }
-        
-        // 🔧 [修复] 由于 pooling 边界的舍入误差，允许 ±1 token 的差异
-        // 这种情况在处理非整数秒的音频时很常见
-        const int diff = abs(n_tokens_out - expected_n_tokens_out);
-        if (diff <= 1) {
-            LOG_WRN("%s: token count mismatch within tolerance (expected=%d, got=%d, diff=%d), continuing\n",
-                    __func__, expected_n_tokens_out, n_tokens_out, diff);
-            // 继续执行，不 abort
-        } else {
-            // 差异超过 1 个 token，可能是严重问题
-            LOG_ERR("%s: token count mismatch exceeds tolerance (expected=%d, got=%d, diff=%d)\n",
-                    __func__, expected_n_tokens_out, n_tokens_out, diff);
-            GGML_ABORT("Invalid number of output tokens");
-        }
-    }
-    
-    LOG_DBG("%s: Final output: %d tokens x %d dims\n", __func__, n_tokens_out, n_embd);
-
     return true;
 }
 
 bool audition_audio_batch_encode(audition_ctx * ctx, int n_threads, const audition_audio_f32_batch * audios,
-                                 float * vec) {
+                                 float * vec, size_t capacity) {
     if (audios->entries.size() != 1) {
         return false;
     }
-    return audition_audio_encode_one(ctx, n_threads, *audios->entries[0], audios->is_audio, vec);
+    return audition_audio_encode_one(ctx, n_threads, *audios->entries[0], audios->is_audio, vec, capacity);
 }
 
-bool audition_audio_encode(audition_ctx * ctx, int n_threads, audition_audio_f32 * audio, float * vec) {
-    return audition_audio_encode_one(ctx, n_threads, *audio, true, vec);
+bool audition_audio_encode(audition_ctx * ctx, int n_threads, audition_audio_f32 * audio, float * vec, size_t capacity) {
+    return audition_audio_encode_one(ctx, n_threads, *audio, true, vec, capacity);
 }
 
 
@@ -1824,13 +1800,6 @@ void audition_reset_streaming_mel_state(struct audition_ctx * ctx) {
     LOG_INF("%s: streaming mel state reset\n", __func__);
 }
 
-static bool audition_prefix_transfer_ok(ggml_backend_t backend) {
-    const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-    const auto checked = reinterpret_cast<ggml_backend_synchronize_checked_t>(
-        ggml_backend_reg_get_proc_address(reg, "ggml_backend_synchronize_checked"));
-    return !checked || checked(backend);
-}
-
 bool audition_capture_prefix_state(const audition_ctx * ctx, audition_prefix_state & state, size_t max_bytes) {
     const auto & cache = ctx->whisper_kv_cache;
     const size_t width = ctx->model.hparams.n_embd;
@@ -1855,7 +1824,7 @@ bool audition_capture_prefix_state(const audition_ctx * ctx, audition_prefix_sta
             ggml_backend_tensor_get(cache.k_l[il], dst, 0, layer_bytes);
             ggml_backend_tensor_get_2d(cache.v_l[il], dst + layer_bytes, 0, row_bytes, width, v_stride, row_bytes);
         }
-        if (!audition_prefix_transfer_ok(ctx->backend)) {
+        if (!ggml_backend_synchronize_status(ctx->backend)) {
             return false;
         }
     }
@@ -1884,7 +1853,7 @@ bool audition_restore_prefix_state(audition_ctx * ctx, const audition_prefix_sta
             ggml_backend_tensor_set(cache.k_l[il], src, 0, layer_bytes);
             ggml_backend_tensor_set_2d(cache.v_l[il], src + layer_bytes, 0, row_bytes, width, v_stride, row_bytes);
         }
-        if (!audition_prefix_transfer_ok(ctx->backend)) {
+        if (!ggml_backend_synchronize_status(ctx->backend)) {
             audition_whisper_clear_kv_cache(ctx);
             audition_reset_streaming_mel_state(ctx);
             return false;

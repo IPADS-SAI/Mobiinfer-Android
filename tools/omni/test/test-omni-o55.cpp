@@ -25,6 +25,7 @@
 #include <optional>
 #include <chrono>
 #include <cmath>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +35,7 @@
 #include <fstream>
 #include <future>
 #include <vector>
+#include <utility>
 
 #if defined(__has_feature)
 #  if __has_feature(address_sanitizer)
@@ -498,7 +500,7 @@ static int test_installed_sidecars(const std::string & root) {
         const int tokens = audition_n_output_tokens(ctx.get(), &mel);
         CHECK(tokens > 0);
         std::vector<float> embedding(size_t(tokens) * audition_n_mmproj_embd(ctx.get()));
-        CHECK(audition_audio_encode(ctx.get(), 8, &mel, embedding.data()));
+        CHECK(audition_audio_encode(ctx.get(), 8, &mel, embedding.data(), embedding.size()));
         CHECK(finite(embedding));
         std::printf("CPU Q8_0 audio: %d tokens, finite embeddings\n", tokens);
     }
@@ -721,7 +723,7 @@ static int test_audition_pool2d_parity() {
     return 0;
 }
 
-static bool write_audition_fixture(const char * path) {
+static bool write_audition_fixture(const char * path, int conv2_kernel = 3) {
     constexpr int state = 64;
     constexpr int mel_bins = 16;
     constexpr int positions = 153;
@@ -758,7 +760,7 @@ static bool write_audition_fixture(const char * path) {
     tensor("encoder.positional_embedding", {state, positions});
     tensor("encoder.conv1.weight", {3, mel_bins, state});
     tensor("encoder.conv1.bias", {1, state});
-    tensor("encoder.conv2.weight", {3, state, state});
+    tensor("encoder.conv2.weight", {conv2_kernel, state, state});
     tensor("encoder.conv2.bias", {1, state});
     tensor("encoder.ln_post.weight", {state}, 1.0f);
     tensor("encoder.ln_post.bias", {state});
@@ -785,6 +787,110 @@ static bool write_audition_fixture(const char * path) {
     tensor("audio_projector.linear2.weight", {state, 32});
     tensor("audio_projector.linear2.bias", {32});
     return gguf_write_to_file(gguf.get(), path, false);
+}
+
+// Inject a transfer failure after graph computation using a CPU-backed device.
+struct CheckedCpuTransfer {
+    ggml_backend_reg reg;
+    ggml_backend_device device;
+    bool fail_readback = false;
+    bool transfer_failed = false;
+
+    CheckedCpuTransfer() : reg(*ggml_backend_cpu_reg()),
+        device(*ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        device.reg = &reg;
+        reg.context = this;
+        device.iface.init_backend = [](ggml_backend_dev_t dev, const char *) {
+            auto * backend = ggml_backend_cpu_init();
+            backend->device = dev;
+            backend->iface.get_tensor_async = [](ggml_backend_t b, const ggml_tensor * t, void * dst,
+                                                  size_t offset, size_t size) {
+                auto & self = *static_cast<CheckedCpuTransfer *>(b->device->reg->context);
+                if (self.fail_readback) {
+                    self.transfer_failed = true;
+                    self.fail_readback = false;
+                } else {
+                    ggml_backend_tensor_get(t, dst, offset, size);
+                }
+            };
+            return backend;
+        };
+        reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+            if (std::strcmp(name, "ggml_backend_synchronize_checked") == 0) {
+                const ggml_backend_synchronize_checked_t checked = [](ggml_backend_t b) {
+                    auto & self = *static_cast<CheckedCpuTransfer *>(b->device->reg->context);
+                    return !std::exchange(self.transfer_failed, false);
+                };
+                return reinterpret_cast<void *>(checked);
+            }
+            return ggml_backend_reg_get_proc_address(ggml_backend_cpu_reg(), name);
+        };
+    }
+};
+
+static int test_audition_output_capacity_and_readback() {
+    const auto path = std::filesystem::temp_directory_path() /
+        ("test-omni-apm-capacity-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".gguf");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup{path};
+    CHECK(write_audition_fixture(path.string().c_str(), 4));
+    CheckedCpuTransfer fault;
+    audition_context_params params{false, GGML_LOG_LEVEL_ERROR};
+    params.init_device = &fault.device;
+    std::unique_ptr<audition_ctx, decltype(&audition_free)> ctx(
+        audition_init(path.string().c_str(), params), audition_free);
+    CHECK(ctx);
+    audition_audio_f32 mel{8, 16, std::vector<float>(8 * 16, 0.25f)};
+    CHECK(audition_n_output_tokens(ctx.get(), &mel) == 1);
+    const size_t width = audition_n_mmproj_embd(ctx.get());
+    std::vector<float> short_output(width - 1, -9.f);
+    CHECK(!audition_audio_encode(ctx.get(), 1, &mel, short_output.data(), short_output.size()));
+    CHECK(std::all_of(short_output.begin(), short_output.end(), [](float x) { return x == -9.f; }));
+
+    std::vector<float> output(width, -9.f);
+    fault.fail_readback = true;
+    CHECK(!audition_audio_encode(ctx.get(), 1, &mel, output.data(), output.size()));
+    CHECK(!fault.fail_readback);
+    audition_prefix_state state;
+    CHECK(audition_capture_prefix_state(ctx.get(), state, 1 << 20));
+    CHECK(state.n_used == 0 && state.iter == 0);
+    CHECK(audition_audio_encode(ctx.get(), 1, &mel, output.data(), output.size()));
+    CHECK(audition_capture_prefix_state(ctx.get(), state, 1 << 20));
+    CHECK(state.n_used == 5 && state.iter == 1);
+    return 0;
+}
+
+static int test_token2mel_host_cache_upload_retry() {
+    CheckedCpuTransfer fault;
+    ggml_backend_ptr backend(ggml_backend_dev_init(&fault.device, nullptr));
+    ggml_context_ptr ctx(ggml_init({4 * ggml_tensor_overhead(), nullptr, true}));
+    std::array<ggml_tensor *, 4> caches;
+    for (auto & cache : caches) {
+        cache = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, 4);
+    }
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    CHECK(buf);
+
+    omni::flow::flowStreamCacheHost host;
+    host.conformer_cnn_cache = {1, 2, 3, 4};
+    host.conformer_att_cache = {5, 6, 7, 8};
+    host.estimator_cnn_cache = {9, 10, 11, 12};
+    host.estimator_att_cache = {13, 14, 15, 16};
+    const auto upload = [&] { return host.upload(backend.get(), caches[0], caches[1], caches[2], caches[3]); };
+    fault.transfer_failed = true;
+    CHECK(!upload());
+    ggml_backend_buffer_clear(buf.get(), 0);
+    CHECK(upload());
+    for (size_t i = 0; i < caches.size(); ++i) {
+        std::array<uint8_t, 4> restored;
+        ggml_backend_tensor_get(caches[i], restored.data(), 0, restored.size());
+        for (size_t j = 0; j < restored.size(); ++j) {
+            CHECK(restored[j] == 1 + i * restored.size() + j);
+        }
+    }
+    return 0;
 }
 
 static int test_audition_streaming(ggml_backend_dev_t device, const char * dump_path = nullptr) {
@@ -826,7 +932,7 @@ static int test_audition_streaming(ggml_backend_dev_t device, const char * dump_
     }
     auto encode = [&](size_t i, double & time_ms) {
         const auto start = clock::now();
-        const bool ok = audition_audio_encode(ctx.get(), 1, &inputs[i], output.data());
+        const bool ok = audition_audio_encode(ctx.get(), 1, &inputs[i], output.data(), output.size());
         time_ms += std::chrono::duration<double, std::milli>(clock::now() - start).count();
         if (dump.is_open()) {
             dump.write(reinterpret_cast<const char *>(output.data()), reference[i].size() * sizeof(float));
@@ -1662,6 +1768,7 @@ static int test_speech_workers_reuse_and_ordered_markers() {
     } f;
 
     for (int cycle = 0; cycle < 3; ++cycle) {
+        f.ctx.tts_n_past_accumulated = 7;
         omni_start_speech_workers(&f.ctx);
         CHECK(f.tts.stage && f.t2w.stage);
         const auto gen = f.ctx.audio_generation.load();
@@ -1673,17 +1780,19 @@ static int test_speech_workers_reuse_and_ordered_markers() {
             return f.t2w.stage->push({gen, false, std::move(tail)});
         };
 
-        // EOF must see the earlier pending tokens and fail to flush without
-        // a model. Rollover clears the pending tail before the next EOF.
-        CHECK(queue_tail());
-        CHECK(!omni_wait_for_speech_marker(&f.ctx, false, 1000));
-        CHECK(omni_wait_for_speech_marker(&f.ctx, true, 1000));
+        CHECK(!omni_wait_for_speech_marker(&f.ctx, true, 0));
         CHECK(omni_wait_for_speech_marker(&f.ctx, false, 1000));
-        CHECK(omni_tts_queues_empty(&f.ctx));
+        CHECK(f.ctx.tts_n_past_accumulated == 7);
+        CHECK(omni_wait_for_speech_marker(&f.ctx, true, 1000));
+        CHECK(f.ctx.tts_n_past_accumulated == 0);
         CHECK(queue_tail());
+        // Both EOF and rollover must try to flush the pending tail.
+        CHECK(!omni_wait_for_speech_marker(&f.ctx, false, 1000));
+        CHECK(!omni_wait_for_speech_marker(&f.ctx, true, 1000));
         CHECK(stop_speek(&f.ctx));
         f.ctx.break_event = false;
         CHECK(omni_wait_for_speech_marker(&f.ctx, false, 1000));
+        CHECK(omni_tts_queues_empty(&f.ctx));
         CHECK(f.ctx.audio_generation == gen + 1);
 
         omni_prepare_for_reuse(&f.ctx);
@@ -1691,6 +1800,97 @@ static int test_speech_workers_reuse_and_ordered_markers() {
         CHECK(!f.tts.stage && !f.t2w.stage);
         CHECK(!f.ctx.session_stop_event && !f.ctx.break_event);
     }
+    return 0;
+}
+
+static int test_rollover_flush_and_expired_marker() {
+    int finals = 0;
+    bool final_before_reset = false;
+    struct Fixture {
+        TTSThreadInfo tts{1};
+        T2WThreadInfo t2w{25};
+        omni_context ctx;
+        std::unique_ptr<FILE, decltype(&std::fclose)> commands{std::tmpfile(), std::fclose};
+        std::unique_ptr<FILE, decltype(&std::fclose)> replies{std::tmpfile(), std::fclose};
+        std::filesystem::path output = std::filesystem::temp_directory_path() /
+            ("test-omni-rollover-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+
+        Fixture() {
+            ctx.tts_thread_info = &tts;
+            ctx.t2w_thread_info = &t2w;
+            ctx.duplex_mode = true;
+            ctx.use_python_token2wav = true;
+            ctx.base_output_dir = output.string();
+        }
+        ~Fixture() {
+            omni_prepare_for_reuse(&ctx);
+            std::error_code ec;
+            std::filesystem::remove_all(output, ec);
+        }
+    } f;
+    CHECK(f.commands && f.replies);
+    f.ctx.python_t2w_stdin = f.commands.get();
+    f.ctx.python_t2w_stdout = f.replies.get();
+    f.ctx.python_t2w_initialized = true;
+    std::fputs("{\"status\":\"ok\",\"audio_duration\":0}\n{\"status\":\"ok\"}\n", f.replies.get());
+    std::rewind(f.replies.get());
+
+    const auto generation = f.ctx.audio_generation.load();
+    omni_set_audio_output_cb(&f.ctx, [&, generation](const float *, int count, int, bool final, uint64_t gen) {
+        if (final && count == 0 && gen == generation) {
+            ++finals;
+            // The service has read the process reply. The reset reply is unread.
+            final_before_reset = std::ftell(f.replies.get()) ==
+                long(std::strlen("{\"status\":\"ok\",\"audio_duration\":0}\n"));
+        }
+    });
+    omni_start_speech_workers(&f.ctx);
+    {
+        std::lock_guard<std::mutex> lock(f.t2w.mtx);
+        auto tail = std::make_unique<T2WOut>();
+        tail->audio_generation = generation;
+        tail->audio_tokens = {42};
+        f.t2w.queue.push(tail.release());
+        f.t2w.cv.notify_one();
+        // The rollover cannot be claimed while the destination queue is locked.
+        CHECK(!omni_wait_for_speech_marker(&f.ctx, true, 10));
+    }
+    CHECK(omni_wait_for_speech_marker(&f.ctx, true, 1000));
+    CHECK(finals == 1 && final_before_reset);
+    std::rewind(f.commands.get());
+    char command[8192];
+    CHECK(std::fgets(command, sizeof(command), f.commands.get()));
+    CHECK(std::strstr(command, "\"cmd\":\"process\"") && std::strstr(command, "\"last_chunk\":true"));
+    CHECK(std::fgets(command, sizeof(command), f.commands.get()));
+    CHECK(std::strstr(command, "\"cmd\":\"reset\""));
+    CHECK(!std::fgets(command, sizeof(command), f.commands.get()));
+    return 0;
+}
+
+static int test_duplex_frame_admission() {
+    using namespace std::chrono_literals;
+    DuplexSession session;
+    session.running = true;
+    omni_context ctx;
+    ctx.duplex_session = &session;
+
+    for (size_t i = 0; i < DuplexSession::PENDING_MAX; ++i) {
+        CHECK(omni_duplex_push_frame(&ctx, {}) == int64_t(i + 1));
+    }
+    auto blocked = std::async(std::launch::async, [&] { return omni_duplex_push_frame(&ctx, {}); });
+    const bool waited = blocked.wait_for(30ms) == std::future_status::timeout;
+    stop_speek(&ctx);
+    const bool woke_on_interrupt = blocked.wait_for(250ms) == std::future_status::ready;
+    // Release a slot even if the cancellation fails to wake the waiter.
+    {
+        std::lock_guard<std::mutex> lock(session.pending_mtx);
+        session.pending_frames.pop();
+    }
+    session.pending_cv.notify_all();
+    CHECK(blocked.get() == -1);
+    CHECK(waited && woke_on_interrupt);
+    CHECK(omni_duplex_push_frame(&ctx, {}) == int64_t(DuplexSession::PENDING_MAX + 1));
+    CHECK(session.pending_frames.back().generation == ctx.audio_generation.load());
     return 0;
 }
 
@@ -2055,6 +2255,16 @@ static int test_duplex_warm_prefix() {
     const int before_vision_change = prefill_count();
     CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
     CHECK(prefill_count() > before_vision_change && ctx->duplex_prefix_key && ctx->duplex_prefix_key->vision_loaded);
+
+    // Both frame entry points must validate live RGB before an encoder sees it.
+    for (auto rgb : {vision_image_u8{2, 2, std::vector<uint8_t>(11)},
+                     vision_image_u8{INT_MAX, INT_MAX, {1}},
+                     vision_image_u8{0, 2, {}}}) {
+        OmniDuplexFrame frame;
+        frame.raw_rgb = std::make_shared<vision_image_u8>(std::move(rgb));
+        CHECK(omni_duplex_push_frame(ctx.get(), frame) == -1);
+        CHECK(!stream_prefill(ctx.get(), "", "", 1, 1, "", nullptr, frame.raw_rgb));
+    }
 
     omni_reset_session_for_reuse(ctx.get());
     const auto audio_path = (dir / "audio.gguf").string();
@@ -3045,6 +3255,7 @@ int main(int argc, char ** argv) {
     if (test_concurrent_backend_registration() != 0) return 1;
     if (test_audio_final_marker_retains_originating_generation() != 0) return 1;
     if (test_token2mel_cached_estimator() != 0) return 1;
+    if (test_token2mel_host_cache_upload_retry() != 0) return 1;
     if (test_parallel_init_coordinator() != 0) return 1;
     if (test_parallel_init_env_and_serial_rollback() != 0) return 1;
     if (test_split_token2wav_failure_cleanup() != 0) return 1;
@@ -3052,9 +3263,12 @@ int main(int argc, char ** argv) {
     if (test_voice_vision_upgrade() != 0) return 1;
     if (test_audition_pool2d_parity() != 0) return 1;
     if (test_audition_streaming(nullptr) != 0) return 1;
+    if (test_audition_output_capacity_and_readback() != 0) return 1;
     if (test_speech_cancellation_is_session_local() != 0) return 1;
     if (test_speech_stage_cancellation() != 0) return 1;
     if (test_speech_workers_reuse_and_ordered_markers() != 0) return 1;
+    if (test_rollover_flush_and_expired_marker() != 0) return 1;
+    if (test_duplex_frame_admission() != 0) return 1;
     if (test_tool_call_speech_across_ticks() != 0) return 1;
     if (test_tool_call_speech_quoted_close() != 0) return 1;
     if (test_canvas_mrope_1d() != 0) return 1;

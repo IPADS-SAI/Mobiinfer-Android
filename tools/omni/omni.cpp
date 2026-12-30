@@ -1003,12 +1003,27 @@ using LLMSpeechQueue = OmniStageQueue<LLMOut>;
 using T2WSpeechQueue = OmniStageQueue<T2WOut>;
 
 struct OmniSpeechAck {
-    // Accessed under speek_mtx, also used by generation cancellation.
+    enum class Claim { pending, claimed, cancelled };
+    std::chrono::steady_clock::time_point deadline;
+
+    // Protected by speek_mtx. The waiter can cancel until T2W claims rollover.
+    Claim claim = Claim::pending;
     std::optional<bool> result;
+    bool tts_reset_done = false;
 };
 
 static bool omni_audio_current(omni_context * ctx, uint64_t generation) {
     return generation == ctx->audio_generation.load() && !ctx->session_stop_event.load();
+}
+
+static bool omni_claim_speech_rollover(omni_context * ctx, OmniSpeechAck & ack, uint64_t generation) {
+    std::lock_guard<std::mutex> lock(ctx->speek_mtx);
+    if (ack.claim != OmniSpeechAck::Claim::pending || std::chrono::steady_clock::now() >= ack.deadline ||
+        !omni_audio_current(ctx, generation) || ctx->generation_interrupted() || !ctx->tts_thread_running) {
+        return false;
+    }
+    ack.claim = OmniSpeechAck::Claim::claimed;
+    return true;
 }
 
 static void omni_complete_speech_marker(omni_context * ctx, const std::shared_ptr<OmniSpeechAck> & ack,
@@ -1066,6 +1081,7 @@ bool omni_wait_for_speech_marker(omni_context * ctx, bool reset_speech, int max_
         }
         marker->audio_generation = generation;
         const auto ack = std::make_shared<OmniSpeechAck>();
+        ack->deadline = deadline;
         marker->speech_ack = ack;
         if (stage) {
             if (!omni_push_speech(*stage, {generation, !reset_speech, std::move(marker)}, deadline)) {
@@ -1085,10 +1101,20 @@ bool omni_wait_for_speech_marker(omni_context * ctx, bool reset_speech, int max_
         }
 
         std::unique_lock<std::mutex> lock(ctx->speek_mtx);
-        ctx->speek_cv.wait_until(lock, deadline, [&] {
-            return ack->result.has_value() || !omni_audio_current(ctx, generation) || !ctx->tts_thread_running;
-        });
-        const bool ok = ack->result.value_or(false) && omni_audio_current(ctx, generation);
+        const auto finished = [&] {
+            return (ack->result && (!*ack->result || !reset_speech || ack->tts_reset_done)) ||
+                   !omni_audio_current(ctx, generation) || !ctx->tts_thread_running;
+        };
+        if (!ctx->speek_cv.wait_until(lock, deadline, finished) && reset_speech &&
+            ack->claim == OmniSpeechAck::Claim::claimed) {
+            // Once claimed, both workers must finish before KV rollover can proceed.
+            ctx->speek_cv.wait(lock, finished);
+        }
+        if (ack->claim == OmniSpeechAck::Claim::pending) {
+            ack->claim = OmniSpeechAck::Claim::cancelled;
+        }
+        const bool ok = ack->result.value_or(false) && omni_audio_current(ctx, generation) &&
+                        (!reset_speech || ack->tts_reset_done);
         lock.unlock();
         LOG_INF("Omni speech %s: speech_barrier_wait_ms=%.3f\n", reset_speech ? "rollover" : "EOF",
                 std::chrono::duration<double, std::milli>(clock::now() - start).count());
@@ -1098,16 +1124,19 @@ bool omni_wait_for_speech_marker(omni_context * ctx, bool reset_speech, int max_
     }
 }
 
-// TTS owns its KV and forwards the marker after its last queued chunk. The
-// Token2Wav worker then resets its own stream, including its local lookahead.
+// TTS forwards the marker after its last queued chunk. Token2Wav finalizes
+// its buffered speech and resets its stream before the TTS KV is reset.
 static bool omni_reset_speech_for_rollover(omni_context * ctx_omni) {
     if (!ctx_omni->tts_thread.joinable()) {
-        omni_reset_tts_state(ctx_omni);
-        if (!ctx_omni->t2w_thread.joinable() && ctx_omni->token2wav_session) {
-            ctx_omni->token2wav_session->reset();
-            ctx_omni->token2wav_buffer = {4218, 4218, 4218};
+        if (ctx_omni->t2w_thread.joinable()) {
+            return false;
         }
-        return !ctx_omni->t2w_thread.joinable();
+        if (ctx_omni->token2wav_session && !ctx_omni->token2wav_session->reset()) {
+            return false;
+        }
+        ctx_omni->token2wav_buffer = {4218, 4218, 4218};
+        omni_reset_tts_state(ctx_omni);
+        return true;
     }
     return omni_wait_for_speech_marker(ctx_omni, true, 10000);
 }
@@ -1121,11 +1150,14 @@ static void omni_forward_speech_marker(omni_context * ctx_omni, const LLMOut & m
         return;
     }
     if (!ctx_omni->t2w_thread_info || !ctx_omni->t2w_thread.joinable()) {
-        if (marker.reset_speech && ctx_omni->token2wav_session) {
-            ctx_omni->token2wav_session->reset();
-            ctx_omni->token2wav_buffer = {4218, 4218, 4218};
+        if (!marker.reset_speech ||
+            !omni_claim_speech_rollover(ctx_omni, *marker.speech_ack, marker.audio_generation)) {
+            complete(false);
+            return;
         }
-        complete(marker.reset_speech);
+        const bool ok = !ctx_omni->token2wav_session || ctx_omni->token2wav_session->reset();
+        ctx_omni->token2wav_buffer = {4218, 4218, 4218};
+        complete(ok);
         return;
     }
     try {
@@ -1135,7 +1167,8 @@ static void omni_forward_speech_marker(omni_context * ctx_omni, const LLMOut & m
         out->reset_speech = marker.reset_speech;
         auto & t2w = *ctx_omni->t2w_thread_info;
         if (t2w.stage) {
-            if (!omni_push_speech(*t2w.stage, {marker.audio_generation, !marker.reset_speech, std::move(out)})) {
+            if (!omni_push_speech(*t2w.stage, {marker.audio_generation, true, std::move(out)},
+                                  marker.speech_ack->deadline)) {
                 complete(false);
             }
             return;
@@ -1159,6 +1192,36 @@ static void omni_forward_speech_marker(omni_context * ctx_omni, const LLMOut & m
     } catch (const std::bad_alloc &) {
         complete(false);
     }
+}
+
+template <typename ResetFn>
+static void omni_process_speech_marker(omni_context * ctx, const LLMOut & marker, ResetFn reset_tts) {
+    omni_forward_speech_marker(ctx, marker);
+    if (!marker.reset_speech) {
+        return;
+    }
+    auto & ack = *marker.speech_ack;
+    {
+        std::unique_lock<std::mutex> lock(ctx->speek_mtx);
+        const auto ready = [&] {
+            return ack.result.has_value() || !omni_audio_current(ctx, marker.audio_generation) ||
+                   !ctx->tts_thread_running;
+        };
+        if (!ctx->speek_cv.wait_until(lock, ack.deadline, ready) &&
+            ack.claim == OmniSpeechAck::Claim::claimed) {
+            ctx->speek_cv.wait(lock, ready);
+        }
+        if (!ack.result.value_or(false) || !omni_audio_current(ctx, marker.audio_generation)) {
+            return;
+        }
+    }
+    reset_tts();
+    ctx->set_speech_done(true);
+    {
+        std::lock_guard<std::mutex> lock(ctx->speek_mtx);
+        ack.tts_reset_done = true;
+    }
+    ctx->speek_cv.notify_all();
 }
 
 // The caller owns the LLM context. The warm reset has already emptied memory.
@@ -1984,15 +2047,23 @@ struct omni_embed * omni_audio_embed_make_with_bytes(audition_ctx * ctx_audio, i
     // 分配空间
     int n_embd = audition_n_mmproj_embd(ctx_audio);
     int n_tokens = audition_n_output_tokens(ctx_audio, res_auds);
-    std::vector<float> output_buffer(n_embd * n_tokens);
+    if (n_embd <= 0 || n_tokens <= 0 || size_t(n_tokens) > std::vector<float>().max_size() / size_t(n_embd)) {
+        audition_audio_f32_free(res_auds);
+        return nullptr;
+    }
+    std::vector<float> output_buffer(size_t(n_embd) * n_tokens);
     
-    if (!audition_audio_encode(ctx_audio, n_threads, res_auds, output_buffer.data())) {
+    if (!audition_audio_encode(ctx_audio, n_threads, res_auds, output_buffer.data(), output_buffer.size())) {
         LOG_ERR("%s: cannot encode audio, aborting\n", __func__);
         audition_audio_f32_free(res_auds);
         return NULL;
     }
     // printf("omni_audio_embed_make_with_bytes 4 :\n");
     auto result = (omni_embed*)malloc(sizeof(omni_embed));
+    if (!result) {
+        audition_audio_f32_free(res_auds);
+        return nullptr;
+    }
     result->embed = (float *)malloc(output_buffer.size() * sizeof(float));
     if (!result->embed) {
         free(result);
@@ -8612,10 +8683,6 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                 if (!omni_audio_current(ctx_omni, audio_generation)) {
                     continue;
                 }
-                if (buffered_generation != audio_generation) {
-                    reset_speech();
-                    buffered_generation = audio_generation;
-                }
                 native = std::move(item->payload);
                 accumulated_is_end_of_turn = item->is_final && !native->speech_ack;
             } else {
@@ -8641,15 +8708,18 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                     lock.unlock();
                     tts.cv.notify_all();
                 }
-                if (omni_audio_current(ctx_omni, marker->audio_generation) && marker->reset_speech) {
+                omni_process_speech_marker(ctx_omni, *marker, [&] {
                     reset_speech();
-                    ctx_omni->set_speech_done(true);
-                }
-                omni_forward_speech_marker(ctx_omni, *marker);
+                    buffered_generation = marker->audio_generation;
+                });
                 continue;
             }
 
             if (native) {
+                if (buffered_generation != audio_generation) {
+                    reset_speech();
+                    buffered_generation = audio_generation;
+                }
                 timing = native->timing;
                 perf_turn_id = native->perf_turn_id;
                 llm_finish |= native->llm_finish;
@@ -9334,16 +9404,16 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                 queue.pop();
                 lock.unlock();
                 ctx_omni->tts_thread_info->cv.notify_all();
-                omni_reset_tts_state(ctx_omni);
-                llm_finish = false;
-                tts_finish = false;
-                chunk_idx = 0;
-                tts_n_past = 0;
-                audio_tokens.clear();
-                all_audio_tokens.clear();
-                incomplete_bytes.clear();
-                ctx_omni->set_speech_done(true);
-                omni_forward_speech_marker(ctx_omni, *marker);
+                omni_process_speech_marker(ctx_omni, *marker, [&] {
+                    omni_reset_tts_state(ctx_omni);
+                    llm_finish = false;
+                    tts_finish = false;
+                    chunk_idx = 0;
+                    tts_n_past = 0;
+                    audio_tokens.clear();
+                    all_audio_tokens.clear();
+                    incomplete_bytes.clear();
+                });
                 continue;
             }
             // 🔧 [关键修复] 每次只处理一个 chunk，不要一次性取出所有
@@ -10961,6 +11031,8 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
     int last_round_idx = ctx_omni->simplex_round_idx;
     std::string tts_wav_output_dir = get_wav_output_dir();
     int wav_idx = 0;
+    bool has_pending_speech = false;
+    bool output_ok = true;
     const int sample_rate = 24000;  // Python Token2Wav 输出采样率
     
     // 确保输出目录存在
@@ -10977,6 +11049,8 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
                 ctx_omni->break_event = false;
             }
             token_buffer = {4218, 4218, 4218};
+            has_pending_speech = false;
+            output_ok = true;
             wav_idx = 0;
             
             if (!ctx_omni->duplex_mode) {
@@ -11010,24 +11084,38 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
             continue;
         }
         
-        if (!queue.empty() && queue.front()->reset_speech) {
-            std::unique_ptr<T2WOut> marker(queue.front());
+        std::unique_ptr<T2WOut> marker;
+        const uint64_t audio_generation = ctx_omni->audio_generation.load();
+        if (!queue.empty() && queue.front()->speech_ack) {
+            marker.reset(queue.front());
             queue.pop();
             lock.unlock();
-            token_buffer = {4218, 4218, 4218};
-            const bool ok = !ctx_omni->python_t2w_initialized || reset_python_t2w_cache(ctx_omni);
-            omni_complete_speech_marker(ctx_omni, marker->speech_ack, marker->audio_generation, ok);
+            if (!marker->reset_speech || marker->audio_generation != audio_generation ||
+                !omni_claim_speech_rollover(ctx_omni, *marker->speech_ack, audio_generation)) {
+                omni_complete_speech_marker(ctx_omni, marker->speech_ack, marker->audio_generation, false);
+                continue;
+            }
+        }
+        const auto complete_rollover = [&] {
+            bool ok = output_ok && omni_audio_current(ctx_omni, audio_generation);
+            if (ok) {
+                ok = !ctx_omni->python_t2w_initialized || reset_python_t2w_cache(ctx_omni);
+                token_buffer = {4218, 4218, 4218};
+                has_pending_speech = false;
+                output_ok = true;
+            }
+            omni_complete_speech_marker(ctx_omni, marker->speech_ack, audio_generation, ok);
+        };
+        if (marker && !has_pending_speech) {
+            complete_rollover();
             continue;
         }
 
-        // Get all available tokens from queue
         std::vector<llama_token> new_tokens;
-        const uint64_t audio_generation = ctx_omni->audio_generation.load();
-        bool is_final = false;
+        bool is_final = bool(marker);
         bool is_chunk_end = false;
-        int received_round_idx = -1;  // 🔧 从队列中获取的 round_idx
-        
-        while (!queue.empty() && !queue.front()->reset_speech) {
+        int received_round_idx = -1;
+        while (lock.owns_lock() && !queue.empty() && !queue.front()->speech_ack) {
             T2WOut *t2w_out = queue.front();
             queue.pop();
             if (ctx_omni->duplex_mode && t2w_out->audio_generation != audio_generation) {
@@ -11044,7 +11132,9 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
             delete t2w_out;
         }
         
-        lock.unlock();
+        if (lock.owns_lock()) {
+            lock.unlock();
+        }
         
         if (new_tokens.empty() && !is_chunk_end && !is_final) {
             continue;
@@ -11064,9 +11154,13 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
         
         // Add new tokens to buffer
         token_buffer.insert(token_buffer.end(), new_tokens.begin(), new_tokens.end());
+        has_pending_speech |= !new_tokens.empty();
         
         // 检查 Python 服务是否初始化
         if (!ctx_omni->python_t2w_initialized) {
+            if (marker) {
+                omni_complete_speech_marker(ctx_omni, marker->speech_ack, audio_generation, false);
+            }
             continue;
         }
         
@@ -11084,7 +11178,14 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
         // 这会导致下一个 turn 的音频和上一个 turn 的尾音混在一起
         if (is_final && token_buffer.empty()) {
             print_with_timestamp("T2W(Python): is_final=true but token_buffer empty, calling reset directly\n");
-            reset_python_t2w_cache(ctx_omni);
+            if (marker) {
+                output_ok &= omni_dispatch_audio(ctx_omni, nullptr, 0, sample_rate, true, audio_generation);
+                complete_rollover();
+            } else {
+                reset_python_t2w_cache(ctx_omni);
+                has_pending_speech = false;
+                output_ok = true;
+            }
             // 不需要处理 token_buffer，直接继续等待下一个消息
             continue;
         }
@@ -11105,6 +11206,7 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
             if (process_python_t2w_tokens(ctx_omni, window, is_last_window, wav_path, inference_time_ms, audio_duration)) {
                 if (audio_generation != ctx_omni->audio_generation.load() || ctx_omni->session_stop_event.load()) {
                     std::remove(wav_path.c_str());
+                    output_ok = false;
                     break;
                 }
                 // Audio output callback (for WS protocol) — read the WAV and pass float32 samples
@@ -11124,7 +11226,10 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
                                             24000, is_last_window, audio_generation);
                     } else {
                         LOG_ERR("Python T2W: failed to read WAV data chunk from %s\n", wav_path.c_str());
+                        output_ok = false;
                     }
+                } else if (is_last_window && audio_duration <= 0) {
+                    output_ok &= omni_dispatch_audio(ctx_omni, nullptr, 0, sample_rate, true, audio_generation);
                 }
 
                 if (audio_duration > 0) {
@@ -11147,6 +11252,7 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
                 }
             } else {
                 LOG_ERR("T2W(Python): process 失败\n");
+                output_ok = false;
             }
             
             // Slide window
@@ -11188,8 +11294,12 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
                     
                     token_buffer = {4218, 4218, 4218};
                     
-                    // 重置 Python 缓存
-                    reset_python_t2w_cache(ctx_omni);
+                    // The rollover marker owns the reset after the final callback.
+                    if (!marker) {
+                        reset_python_t2w_cache(ctx_omni);
+                        has_pending_speech = false;
+                        output_ok = true;
+                    }
                     
                     if (!ctx_omni->duplex_mode) {
                         wav_idx = 0;
@@ -11204,6 +11314,9 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
                 }
                 break;
             }
+        }
+        if (marker) {
+            complete_rollover();
         }
     }
     
@@ -11303,8 +11416,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             if (ctx_omni->token2wav_use_vulkan) {
                 lock.lock();
             }
-            ctx_omni->token2wav_session->reset();
+            return ctx_omni->token2wav_session->reset();
         }
+        return true;
     };
 
     auto mark_generation_done = [&](int last_wav_idx, uint64_t generation) {
@@ -11327,13 +11441,14 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
     
     uint64_t buffered_generation = ctx_omni->audio_generation.load();
     const auto reset_buffer = [&] {
-        reset_t2w();
+        const bool ok = reset_t2w();
         token_buffer = {4218, 4218, 4218};
         has_pending_speech = false;
         buffered_turn_id = 0;
         buffered_timing = {};
         first_window = true;
         output_ok = true;
+        return ok;
     };
     while (ctx_omni->t2w_thread_running) {
         // 🔧 [P0-打断检测] 检测 t2w_barge_reset / break_event 并清空队列
@@ -11376,11 +11491,6 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             audio_generation = item->generation;
             if (!omni_audio_current(ctx_omni, audio_generation)) {
                 continue;
-            }
-            if (buffered_generation != audio_generation) {
-                reset_buffer();
-                buffered_generation = audio_generation;
-                wav_idx = 0;
             }
         } else {
             lock.lock();
@@ -11426,14 +11536,31 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                 omni_complete_speech_marker(ctx_omni, marker->speech_ack, marker->audio_generation, false);
                 continue;
             }
-            if (marker->reset_speech) {
-                reset_buffer();
-                omni_complete_speech_marker(ctx_omni, marker->speech_ack, audio_generation, true);
+            if (marker->reset_speech &&
+                !omni_claim_speech_rollover(ctx_omni, *marker->speech_ack, audio_generation)) {
+                omni_complete_speech_marker(ctx_omni, marker->speech_ack, audio_generation, false);
                 continue;
             }
             eof = std::move(marker->speech_ack);
         }
 
+        const bool rollover = marker && marker->reset_speech;
+        if (buffered_generation != audio_generation) {
+            buffered_generation = audio_generation;
+            wav_idx = 0;
+            const bool ok = reset_buffer();
+            if (eof) {
+                omni_complete_speech_marker(ctx_omni, eof, audio_generation, ok);
+                continue;
+            }
+        }
+        const auto complete_marker = [&] {
+            bool ok = output_ok && omni_audio_current(ctx_omni, audio_generation);
+            if (rollover && ok) {
+                ok = reset_buffer();
+            }
+            omni_complete_speech_marker(ctx_omni, eof, audio_generation, ok);
+        };
         std::vector<llama_token> new_tokens;
         bool is_final = eof && has_pending_speech;
         bool is_chunk_end = false;
@@ -11474,7 +11601,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
 
         if (new_tokens.empty() && !is_chunk_end && !is_final) {
             if (eof) {
-                omni_complete_speech_marker(ctx_omni, eof, audio_generation, output_ok);
+                complete_marker();
             }
             continue;
         }
@@ -11487,7 +11614,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         const int effective_round_idx = ctx_omni->duplex_mode ? -1 :
             (received_round_idx >= 0 ? received_round_idx : ctx_omni->simplex_round_idx);
 
-        if (!ctx_omni->duplex_mode && effective_round_idx != last_round_idx) {
+        if (!eof && !ctx_omni->duplex_mode && effective_round_idx != last_round_idx) {
             print_with_timestamp("T2W线程(C++): 轮次切换 (%d -> %d)，更新输出目录\n",
                                 last_round_idx, effective_round_idx);
             
@@ -11545,6 +11672,16 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         }
 
         const int wav_base = stage ? buffered_timing.wav_turn_base : ctx_omni->wav_turn_base;
+        if (eof && is_final && token_buffer.empty()) {
+            output_ok &= omni_dispatch_audio(ctx_omni, nullptr, 0, sample_rate, true, audio_generation);
+            mark_generation_done(wav_idx > 0 ? wav_base + wav_idx - 1 : -1, audio_generation);
+            if (!rollover) {
+                const bool flushed = output_ok;
+                output_ok = reset_buffer() && flushed;
+            }
+            complete_marker();
+            continue;
+        }
         while (!token_buffer.empty() && (!ctx_omni->duplex_mode || has_pending_speech)) {
             omni::flow::DuplexT2WWindow frame;
             if (ctx_omni->duplex_mode) {
@@ -11679,7 +11816,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                     mark_generation_done(last_wav_idx, audio_generation);
 
                     // Reset Token2WavSession on turn end (restores prompt_cache_base_ cleanly)
-                    reset_t2w();
+                    if (!rollover && !reset_t2w()) {
+                        output_ok = false;
+                    }
                     // 重新初始化buffer（3个静音token作为前缀）
                     token_buffer = {4218, 4218, 4218};
                     first_window = true;
@@ -11718,7 +11857,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         }
 #endif
         if (eof) {
-            omni_complete_speech_marker(ctx_omni, eof, audio_generation, output_ok);
+            complete_marker();
         }
     }
 
@@ -13762,6 +13901,14 @@ static std::optional<OmniDuplexPrefixKey> omni_make_duplex_prefix_key(
     return key;
 }
 
+static bool valid_live_rgb(const vision_image_u8 * rgb, const std::string & img_fname) {
+    if (!rgb) {
+        return true;
+    }
+    const size_t size = vision_live_rgb24_size(rgb->nx, rgb->ny);
+    return img_fname.empty() && size != 0 && rgb->buf.size() == size;
+}
+
 bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text, const OmniDuplexFrameTag * frame,
                     std::shared_ptr<const vision_image_u8> raw_rgb) {
 
@@ -13769,7 +13916,7 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
         return false;
     }
     auto * vision = ctx_omni->ctx_vision.load(std::memory_order_acquire);
-    if ((raw_rgb || !img_fname.empty()) && !vision) {
+    if (!valid_live_rgb(raw_rgb.get(), img_fname) || ((raw_rgb || !img_fname.empty()) && !vision)) {
         return false;
     }
     if (index != 0 && ctx_omni->system_snapshot_restore_failed) {
@@ -14901,50 +15048,6 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
 // 1:1 配对配合，确保 KV cache 严格按 push 顺序写入。
 // ============================================================================
 
-struct OmniDuplexPendingFrame {
-    OmniDuplexFrame frame;
-    int64_t frame_id;
-    uint64_t generation;
-    std::chrono::high_resolution_clock::time_point t_push;
-};
-
-struct OmniDuplexInflightFrame {
-    int64_t frame_id;
-    uint64_t generation;
-    int64_t user_seq;
-    std::chrono::high_resolution_clock::time_point t_push;
-    std::chrono::high_resolution_clock::time_point t_prefilled;
-    bool prefill_failed;
-};
-
-struct DuplexSession {
-    std::atomic<bool> running{false};
-    std::string debug_dir;
-
-    // pending: push_frame -> prefill_worker
-    std::queue<OmniDuplexPendingFrame> pending_frames;
-    std::mutex pending_mtx;
-    std::condition_variable pending_cv;
-    static constexpr size_t PENDING_MAX = 64;
-
-    // decode_pending: prefill_worker -> decode_worker
-    std::queue<OmniDuplexInflightFrame> decode_pending;
-    std::mutex decode_mtx;
-    std::condition_variable decode_cv;
-    bool prefill_exited = false; // Protected by decode_mtx.
-
-    // done: decode_worker -> wait_next_frame
-    std::queue<OmniDuplexFrameResult> done_results;
-    std::mutex done_mtx;
-    std::condition_variable done_cv;
-
-    std::atomic<int64_t> frame_id_counter{0};
-    std::atomic<int>     in_flight{0};   // push 但还未出 done_results 的帧数
-
-    std::thread prefill_worker;
-    std::thread decode_worker;
-};
-
 static void duplex_session_prefill_worker_func(omni_context * ctx_omni) {
     DuplexSession * sess = ctx_omni->duplex_session;
     while (true) {
@@ -15112,14 +15215,12 @@ int64_t omni_duplex_push_frame(struct omni_context * ctx_omni,
                                const OmniDuplexFrame & frame) {
     if (!ctx_omni || !ctx_omni->duplex_session) return -1;
     if ((frame.raw_rgb || !frame.img_fname.empty()) && !omni_vision_loaded(ctx_omni)) return -1;
-    if (frame.raw_rgb) {
-        const size_t size = vision_live_rgb24_size(frame.raw_rgb->nx, frame.raw_rgb->ny);
-        if (size == 0 || frame.raw_rgb->buf.size() != size || !frame.img_fname.empty()) return -1;
-    }
+    if (!valid_live_rgb(frame.raw_rgb.get(), frame.img_fname)) return -1;
     DuplexSession * sess = ctx_omni->duplex_session;
     if (!sess->running.load()) return -1;
 
     OmniDuplexPendingFrame pf;
+    pf.generation = ctx_omni->audio_generation.load();
     pf.frame    = frame;
     pf.t_push   = std::chrono::high_resolution_clock::now();
     int64_t frame_id;
@@ -15127,12 +15228,12 @@ int64_t omni_duplex_push_frame(struct omni_context * ctx_omni,
     {
         std::unique_lock<std::mutex> lk(sess->pending_mtx);
         sess->pending_cv.wait(lk, [&]{
-            return sess->pending_frames.size() < DuplexSession::PENDING_MAX || !sess->running.load();
+            return sess->pending_frames.size() < DuplexSession::PENDING_MAX || !sess->running.load() ||
+                   !omni_audio_current(ctx_omni, pf.generation);
         });
-        if (!sess->running.load()) return -1;
+        if (!sess->running.load() || !omni_audio_current(ctx_omni, pf.generation)) return -1;
         frame_id = sess->frame_id_counter.fetch_add(1) + 1; // Index zero is the system prompt.
         pf.frame_id = frame_id;
-        pf.generation = ctx_omni->audio_generation.load();
         sess->pending_frames.push(std::move(pf));
         sess->in_flight.fetch_add(1);
     }
@@ -15296,6 +15397,10 @@ bool stop_speek(struct omni_context * ctx_omni){
         ctx_omni->t2w_thread_info->cv.notify_all();
     }
     std::lock_guard<std::mutex> lock(ctx_omni->duplex_lifecycle_mtx);
+    if (auto * sess = ctx_omni->duplex_session) {
+        std::lock_guard<std::mutex> wait_lock(sess->pending_mtx);
+        sess->pending_cv.notify_all();
+    }
     if (auto * dup = ctx_omni->duplex) {
         // Pair publication with the wait mutex even when the queue was empty.
         std::lock_guard<std::mutex> wait_lock(dup->llm_mtx);

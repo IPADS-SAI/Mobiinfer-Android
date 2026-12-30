@@ -355,6 +355,7 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
         CHECK(session_mgr.activate(sid, octx));
         audio_state->session_id = sid;
         audio_state->response_id = sid + "_resp_1";
+        audio_state->response_generation = octx->audio_generation.load();
         audio_state->accumulate = (iter % 3 == 0);
 
         session_mgr.set_close_callback(sid, [ws_lease, sid]() {
@@ -368,9 +369,10 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
 
         omni_set_audio_output_cb(
             octx.get(),
-            [audio_state](const float * samples, int n_samples, int /*sr*/, bool /*is_final*/, uint64_t /*generation*/) {
+            [audio_state, ctx = octx.get()](const float * samples, int n_samples, int /*sr*/, bool /*is_final*/, uint64_t generation) {
                 audio_state->on_audio_chunk(
-                    samples, n_samples,
+                    samples, n_samples, generation,
+                    [&](uint64_t g) { return g == ctx->audio_generation.load(); },
                     [&](FakeWebSocket & active_ws,
                         const std::string & s,
                         const std::string & r,
@@ -443,18 +445,34 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
         state->accumulate = true;
 
         const float pcm[4] = {0.25f, -0.25f, 0.5f, -0.5f};
-        state->on_audio_chunk(nullptr, 4, [&](FakeWebSocket &, const std::string &, const std::string &, std::chrono::steady_clock::time_point) {
-            CHECK_MSG(false, "must not emit on null samples");
-        });
-        state->on_audio_chunk(pcm, 0, [&](FakeWebSocket &, const std::string &, const std::string &, std::chrono::steady_clock::time_point) {
-            CHECK_MSG(false, "must not emit on zero samples");
-        });
-        state->on_audio_chunk(pcm, 4, [&](FakeWebSocket &, const std::string &, const std::string &, std::chrono::steady_clock::time_point) {
-            CHECK_MSG(false, "must not emit while accumulating");
-        });
+        uint64_t current_generation = 4;
+        state->response_generation = current_generation;
+        const auto is_current = [&](uint64_t generation) { return generation == current_generation; };
+        const auto unexpected_send = [](FakeWebSocket &, const std::string &, const std::string &, std::chrono::steady_clock::time_point) {
+            CHECK_MSG(false, "must not emit invalid or stale audio, or emit while accumulating");
+        };
+        state->on_audio_chunk(nullptr, 4, 4, is_current, unexpected_send);
+        state->on_audio_chunk(pcm, 0, 4, is_current, unexpected_send);
+        state->on_audio_chunk(pcm, 4, 3, is_current, unexpected_send);
+        state->on_audio_chunk(pcm, 4, 4, is_current, unexpected_send);
         CHECK(state->accum.size() == 4u);
         CHECK(std::fabs(state->accum[2] - 0.5f) < 1e-6f);
         CHECK(fake_ws->sent.empty());
+
+        // Interrupt after Omni has accepted a chunk but before it reaches the sink.
+        ++current_generation;
+        state->on_audio_chunk(pcm, 4, 4, is_current, unexpected_send);
+        CHECK(state->accum.size() == 4u);
+        state->accumulate = false;
+        state->response_id = "next";
+        state->response_generation = current_generation;
+        state->on_audio_chunk(pcm, 4, 4, is_current, unexpected_send);
+        CHECK(!state->emitted_audio);
+        state->on_audio_chunk(pcm, 4, 5, is_current,
+            [](FakeWebSocket &, const std::string &, const std::string & id, std::chrono::steady_clock::time_point) {
+                CHECK(id == "next");
+            });
+        CHECK(state->emitted_audio);
 
         state->detach();
         ws_lease->detach_and_wait();

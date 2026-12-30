@@ -8190,6 +8190,15 @@ struct flowGGUFModelRunner::streamSessionEncOnly {
         *this = streamSessionEncOnly();
     }
 };
+bool flowStreamCacheHost::upload(ggml_backend_t backend, ggml_tensor * conf_cnn, ggml_tensor * conf_att,
+                                 ggml_tensor * est_cnn, ggml_tensor * est_att) const {
+    backend_tensor_set(backend, conf_cnn, conformer_cnn_cache.data(), conformer_cnn_cache.size());
+    backend_tensor_set(backend, conf_att, conformer_att_cache.data(), conformer_att_cache.size());
+    backend_tensor_set(backend, est_cnn, estimator_cnn_cache.data(), estimator_cnn_cache.size());
+    backend_tensor_set(backend, est_att, estimator_att_cache.data(), estimator_att_cache.size());
+    return ggml_backend_synchronize_status(backend);
+}
+
 struct flowGGUFModelRunner::streamSession {
     ggml_context *        ctx = nullptr;
     ggml_gallocr_t        galloc = nullptr;
@@ -8238,6 +8247,16 @@ struct flowGGUFModelRunner::streamSession {
             matches(conf_att_cache, host.conformer_att_ne, host.conformer_att_cache) &&
             matches(est_cnn_cache, host.estimator_cnn_ne, host.estimator_cnn_cache) &&
             matches(est_att_cache, host.estimator_att_ne, host.estimator_att_cache);
+    }
+
+    bool upload_host_caches(ggml_backend_t backend, const flowStreamCacheHost & host) {
+        backend_tensor_set(backend, spk_cb, spk_cb_buf.data(), spk_cb_buf.size() * sizeof(float));
+        if (!host.upload(backend, conf_cnn_cache, conf_att_cache, est_cnn_cache, est_att_cache)) {
+            LOG_ERROR("%s: failed to upload Token2Mel prompt caches\n", __func__);
+            clear();
+            return false;
+        }
+        return true;
     }
 
     void clear() {
@@ -9162,17 +9181,8 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         }
     }
     runner_bc_to_cb(spk_bc, B, 192, sess_->spk_cb_buf);
-    backend_tensor_set(loader_.backend(), sess_->spk_cb, sess_->spk_cb_buf.data(), sess_->spk_cb_buf.size() * sizeof(float));
-    backend_tensor_set(loader_.backend(), sess_->conf_cnn_cache, cache_host.conformer_cnn_cache.data(),
-                                     cache_host.conformer_cnn_cache.size());
-    backend_tensor_set(loader_.backend(), sess_->conf_att_cache, cache_host.conformer_att_cache.data(),
-                                     cache_host.conformer_att_cache.size());
-    backend_tensor_set(loader_.backend(), sess_->est_cnn_cache, cache_host.estimator_cnn_cache.data(),
-                                     cache_host.estimator_cnn_cache.size());
-    backend_tensor_set(loader_.backend(), sess_->est_att_cache, cache_host.estimator_att_cache.data(),
-                                     cache_host.estimator_att_cache.size());
-    if (runner_backend_is_device(loader_.backend())) {
-        ggml_backend_synchronize(loader_.backend());
+    if (!sess_->upload_host_caches(loader_.backend(), cache_host)) {
+        return false;
     }
     if (runner_backend_is_device(loader_.backend())) {
         const int32_t pad_token = 4218;
@@ -9184,15 +9194,9 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
             sess_->clear();
             return false;
         }
-        backend_tensor_set(loader_.backend(), sess_->conf_cnn_cache,
-                                         cache_host.conformer_cnn_cache.data(), cache_host.conformer_cnn_cache.size());
-        backend_tensor_set(loader_.backend(), sess_->conf_att_cache,
-                                         cache_host.conformer_att_cache.data(), cache_host.conformer_att_cache.size());
-        backend_tensor_set(loader_.backend(), sess_->est_cnn_cache, cache_host.estimator_cnn_cache.data(),
-                                         cache_host.estimator_cnn_cache.size());
-        backend_tensor_set(loader_.backend(), sess_->est_att_cache, cache_host.estimator_att_cache.data(),
-                                         cache_host.estimator_att_cache.size());
-        ggml_backend_synchronize(loader_.backend());
+        if (!sess_->upload_host_caches(loader_.backend(), cache_host)) {
+            return false;
+        }
     }
     sess_->noise_gen.seed(42);
     return true;
@@ -9216,19 +9220,7 @@ bool flowGGUFModelRunner::restore_host_caches(const flowStreamCacheHost & cache_
     }
     sess_->temperature = temperature;
     runner_bc_to_cb(spk_bc, B, 192, sess_->spk_cb_buf);
-    backend_tensor_set(loader_.backend(), sess_->spk_cb, sess_->spk_cb_buf.data(), sess_->spk_cb_buf.size() * sizeof(float));
-    backend_tensor_set(loader_.backend(), sess_->conf_cnn_cache, cache_host.conformer_cnn_cache.data(),
-                       cache_host.conformer_cnn_cache.size());
-    backend_tensor_set(loader_.backend(), sess_->conf_att_cache, cache_host.conformer_att_cache.data(),
-                       cache_host.conformer_att_cache.size());
-    backend_tensor_set(loader_.backend(), sess_->est_cnn_cache, cache_host.estimator_cnn_cache.data(),
-                       cache_host.estimator_cnn_cache.size());
-    backend_tensor_set(loader_.backend(), sess_->est_att_cache, cache_host.estimator_att_cache.data(),
-                       cache_host.estimator_att_cache.size());
-    if (runner_backend_is_device(loader_.backend())) {
-        ggml_backend_synchronize(loader_.backend());
-    }
-    return true;
+    return sess_->upload_host_caches(loader_.backend(), cache_host);
 }
 
 }  // namespace flow
@@ -10213,7 +10205,7 @@ void Token2Mel::clear_stream_state_() {
     ane_valid_cache_len_ = 0;
 }
 
-void Token2Mel::reset_stream() {
+bool Token2Mel::reset_stream() {
     if (model_loaded_ && has_prompt_cache_base_ && !prompt_cache_base_.empty() &&
         (int64_t) spk_bc_base_.size() == (int64_t) kSpkDim) {
         n_timesteps_ = n_timesteps_base_;
@@ -10229,14 +10221,14 @@ void Token2Mel::reset_stream() {
             cache_in_.conformer_att_ne    = prompt_cache_base_.conformer_att_ne;
             cache_in_.n_timesteps         = n_timesteps_base_;
             stream_started_               = start_stream_ane_(prompt_cache_base_);
-            return;
+            return stream_started_;
         }
 
         if (runner_.restore_host_caches(prompt_cache_base_, spk_bc_base_.data(), 1, n_timesteps_base_,
                                         temperature_base_, first_chunk_tokens_)) {
             cache_in_.clear();
             stream_started_ = true;
-            return;
+            return stream_started_;
         }
     }
     // A failed upload can be retried on the next reset using the same baseline.
@@ -10244,6 +10236,7 @@ void Token2Mel::reset_stream() {
     cache_in_.clear();
     spk_bc_.clear();
     stream_started_ = false;
+    return false;
 }
 
 bool Token2MelSession::init_from_prompt_bundle(const std::string & encoder_gguf,
@@ -10652,9 +10645,9 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
     return true;
 }
 
-void Token2Wav::reset_stream() {
+bool Token2Wav::reset_stream() {
     stream_call_id_ = 0;
-    t2m_.reset_stream();
+    const bool restored = t2m_.reset_stream();
     voc_mel_cache_bct_.clear();
     voc_cache_source_bt1_.clear();
     voc_Tc_ = 0;
@@ -10664,6 +10657,7 @@ void Token2Wav::reset_stream() {
     } else {
         voc_speech_window_.clear();
     }
+    return restored;
 }
 
 }  // namespace flow

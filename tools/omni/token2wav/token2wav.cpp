@@ -307,11 +307,11 @@ bool Token2WavSession::feed_tokens(const int32_t *              tokens,
     return true;
 }
 
-void Token2WavSession::reset() {
+bool Token2WavSession::reset() {
     // 清空 pending，并将流式缓存恢复到初始 prompt cache（多轮对话无音色漂移）
     pending_.clear();
     wave_tmp_.clear();
-    t2w.reset_stream();
+    return t2w.reset_stream();
 }
 
 }  // namespace flow

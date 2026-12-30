@@ -93,6 +93,7 @@ inline int omni_duplex_draft_count(int configured, int reply_rows, int batch_row
 #include "ggml-backend.h"
 #include "vision.h"
 #include "audition.h"
+#include "omni.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -106,6 +107,50 @@ inline int omni_duplex_draft_count(int configured, int reply_rows, int batch_row
 #include <set>
 #include <string>
 #include <memory>
+
+struct OmniDuplexPendingFrame {
+    OmniDuplexFrame frame;
+    int64_t frame_id;
+    uint64_t generation;
+    std::chrono::high_resolution_clock::time_point t_push;
+};
+
+struct OmniDuplexInflightFrame {
+    int64_t frame_id;
+    uint64_t generation;
+    int64_t user_seq;
+    std::chrono::high_resolution_clock::time_point t_push;
+    std::chrono::high_resolution_clock::time_point t_prefilled;
+    bool prefill_failed;
+};
+
+struct DuplexSession {
+    std::atomic<bool> running{false};
+    std::string debug_dir;
+
+    // pending: push_frame -> prefill_worker
+    std::queue<OmniDuplexPendingFrame> pending_frames;
+    std::mutex pending_mtx;
+    std::condition_variable pending_cv;
+    static constexpr size_t PENDING_MAX = 64;
+
+    // decode_pending: prefill_worker -> decode_worker
+    std::queue<OmniDuplexInflightFrame> decode_pending;
+    std::mutex decode_mtx;
+    std::condition_variable decode_cv;
+    bool prefill_exited = false; // Protected by decode_mtx.
+
+    // done: decode_worker -> wait_next_frame
+    std::queue<OmniDuplexFrameResult> done_results;
+    std::mutex done_mtx;
+    std::condition_variable done_cv;
+
+    std::atomic<int64_t> frame_id_counter{0};
+    std::atomic<int>     in_flight{0};   // push 但还未出 done_results 的帧数
+
+    std::thread prefill_worker;
+    std::thread decode_worker;
+};
 
 #define KEY_FTYPE               "general.file_type"
 #define KEY_NAME                "general.name"
