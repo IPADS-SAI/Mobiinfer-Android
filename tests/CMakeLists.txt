@@ -1526,6 +1526,7 @@ set(MOBI_L0_CTESTS
     test-paged-kv-cache
     test-perf-timer-mid-decode-sync
     test-quant-int64-offsets
+    test-quantize-fns
     test-qwen35-q80-paged-kv
     test-qwen4-128k-context
     test-qwen4-1m-qsa-bounds

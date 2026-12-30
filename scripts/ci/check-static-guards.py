@@ -361,7 +361,6 @@ UPSTREAM_NON_L0_CTESTS = frozenset({
     "test-mtmd-c-api",
     "test-opt",
     "test-peg-parser",
-    "test-quantize-fns",
     "test-quantize-perf",
     "test-quantize-q1-0-weighted",
     "test-reasoning-budget",
