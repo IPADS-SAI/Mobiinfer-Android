@@ -43,7 +43,13 @@ internal class OtaUpdateCoordinator(
         }
         activity.lifecycleScope.launch {
             when (val result = UpdateChecker.check(activity, force = manual)) {
-                is UpdateCheck.Available -> showUpdateDialog(result.info)
+                is UpdateCheck.Available -> {
+                    val effectiveSize = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        ApkUpdater.findMatchingPatch(activity, result.info)?.patchSizeBytes
+                            ?: result.info.sizeBytes
+                    }
+                    showUpdateDialog(result.info, effectiveSize)
+                }
                 UpdateCheck.UpToDate -> if (manual && !activity.isFinishing && !activity.isDestroyed) {
                     Toast.makeText(activity, R.string.update_up_to_date, Toast.LENGTH_SHORT).show()
                 }
@@ -81,7 +87,7 @@ internal class OtaUpdateCoordinator(
         updateProgressDialog = null
     }
 
-    private fun showUpdateDialog(info: UpdateInfo) {
+    private fun showUpdateDialog(info: UpdateInfo, displaySizeBytes: Long = info.sizeBytes) {
         if (activity.isFinishing || activity.isDestroyed) return
         if (updatePrompt?.isShowing == true) return
         val mandatory = isMandatoryUpdate(
@@ -90,7 +96,7 @@ internal class OtaUpdateCoordinator(
         )
         val message = formatUpdateMessage(
             notes = info.notes,
-            sizeBytes = info.sizeBytes,
+            sizeBytes = displaySizeBytes,
             formatSizeMb = { mb -> activity.getString(R.string.update_size, mb) },
         )
         val density = activity.resources.displayMetrics.density
