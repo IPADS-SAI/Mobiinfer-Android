@@ -104,6 +104,7 @@ static inline void htp_trace_event_stop(struct htp_thread_trace * tr, int evt, u
 #define HTP_DMA_H
 typedef uint64_t dma_addr_t;
 #define DMA_MAX_NROWS 0xFFFFu
+#define DMA_MAX_SIZE_24B 0x00FFFFFFu
 #if __HVX_ARCH__ < 75
 #define DMA_MAX_2D_ROW_SIZE 0xFFFFu
 #define DMA_MAX_2D_STRIDE   0xFFFFu
