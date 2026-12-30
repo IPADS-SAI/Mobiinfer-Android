@@ -1087,6 +1087,12 @@ if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
     target_compile_features(test-omni-tts-cond-cache PRIVATE cxx_std_17)
     llama_test(test-omni-tts-cond-cache)
     set_tests_properties(test-omni-tts-cond-cache PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
+
+    add_executable(test-omni-audio-precision test-omni-audio-precision.cpp)
+    target_link_libraries(test-omni-audio-precision PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-audio-precision PRIVATE cxx_std_17)
+    llama_test(test-omni-audio-precision)
+    set_tests_properties(test-omni-audio-precision PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
 endif()
 
 if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
@@ -1514,6 +1520,7 @@ set(MOBI_L0_CTESTS
     test-mtmd-bounds
     test-clip-graph-cache
     test-omni-async-pipeline
+    test-omni-audio-precision
     test-omni-tts-cond-cache
     test-opbuf-mask
     test-paged-kv-cache
