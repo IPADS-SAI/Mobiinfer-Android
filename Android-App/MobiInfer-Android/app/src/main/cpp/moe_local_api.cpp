@@ -1,6 +1,7 @@
 // Embedded OpenAI-compatible Local API route registration, bearer auth,
 // internal vision prewarm endpoint, and telemetry for MoeRuntime.
 
+#include "cross_dso_json_error.h"
 #include "moe_runtime_impl.h"
 
 #include <nlohmann/json.hpp>
@@ -253,10 +254,13 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const mo
                 });
                 return finish(std::move(res));
             } catch (const std::exception & e) {
+                const bool is_json_err = mobiinfer::is_nlohmann_json_exception(e);
                 auto res = std::make_unique<server_http_res>();
-                res->status = 500;
+                res->status = is_json_err ? 400 : 500;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
-                    {"error", format_error_response(e.what(), ERROR_TYPE_SERVER)}
+                    {"error", format_error_response(
+                        e.what(),
+                        is_json_err ? ERROR_TYPE_INVALID_REQUEST : ERROR_TYPE_SERVER)}
                 });
                 return finish(std::move(res));
             } catch (...) {

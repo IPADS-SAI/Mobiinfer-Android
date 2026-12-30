@@ -1,0 +1,7 @@
+{
+    global:
+        Java_com_mobiinfer_demo_*;
+        JNI_On*;
+    local:
+        *;
+};
