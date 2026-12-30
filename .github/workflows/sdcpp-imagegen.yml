@@ -102,6 +102,9 @@ jobs:
       - name: Run Hexagon image memory policy test against patched image ggml
         run: bash ggml/src/ggml-hexagon/tests/run-memory-policy-test.sh
 
+      - name: Run Hexagon image unmasked FlashAttention AliasSP layout test
+        run: bash ggml/src/ggml-hexagon/tests/run-sdcpp-fa-unmasked-layout-test.sh
+
       - name: Run physical core detection test against patched sdcpp
         run: bash tools/imagegen/run-physical-cores-test.sh
 

@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "5088233547fa0013a5e22ef040f60f546e5dc068",
+  "source_tree": "0630b844b26a12844742251e7a191e0811d11ada",
   "series_file": "series",
-  "series_sha256": "9b5d9b4db80221a3f33687566cf05080eeac8913c7701600776e0b6c2cdd53ff",
+  "series_sha256": "6b764a47fb42f8b23b83aafbd5c33fed5b391f72c8842f62e583fe83c5160a32",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -120,6 +120,10 @@
     {
       "name": "112-android-openmp-reproducible-paths.patch",
       "sha256": "c8296fee851665f848cdd14478f7868da621c9d445750f006fdb67d8f4114413"
+    },
+    {
+      "name": "113-hexagon-fa-unmasked-alias-sp-and-direct-sfm.patch",
+      "sha256": "dc43748d8c10141fb9bae51bc8cc15a5141489b834bce51ebf93960d3a222311"
     }
   ],
   "features": {
