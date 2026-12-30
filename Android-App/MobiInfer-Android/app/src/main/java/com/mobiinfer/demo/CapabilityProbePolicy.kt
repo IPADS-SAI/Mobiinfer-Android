@@ -82,4 +82,73 @@ internal object CapabilityProbePolicy {
 
     fun temporaryFallback(profile: DeviceCapabilityProfile?, active: RuntimeBackend): Boolean =
         !active.isHexagonNpu && !unsupportedHtp(profile)
+
+    /**
+     * True when the isolated `:probe_htp` service failed transiently (e.g., OEM
+     * background-process restriction, binder death, or timeout on a non-excluded
+     * Qualcomm SoC) and the main process should still attempt its crash-guarded
+     * `init(..., allowHtp = true)` path instead of hiding all NPU models.
+     */
+    fun shouldAttemptInProcessHtpFallback(
+        profile: DeviceCapabilityProfile?,
+        initAllowHtp: Boolean,
+        mediaTek: Boolean,
+    ): Boolean {
+        if (!initAllowHtp || mediaTek) return false
+        if (ready(profile, ProbeBackend.HEXAGON)) return false
+        if (unsupportedHtp(profile)) return false
+        val hex = profile?.backends?.get(ProbeBackend.HEXAGON)
+        if (hex?.reasonCode == "hexagon_policy_disabled" || hex?.reasonCode == "no_compatible_skel") {
+            return false
+        }
+        if (profile != null && HexagonArch.knownUnsupportedSocArch(profile.socModel) != null) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * When `:probe_htp` failed transiently but the crash-guarded main-process
+     * `init()` succeeded on `NPU_HEXAGON`, promote the in-memory profile's
+     * HEXAGON entry to READY using the live probed backend description so
+     * `RuntimeCapabilities.admitted(HEXAGON)`, `imagePolicy()`,
+     * `DuplexCapability`, and `ModelManagerActivity` stay consistent.
+     */
+    fun reconcileInProcessHtpProfile(
+        profile: DeviceCapabilityProfile?,
+        probedBackend: RuntimeBackend,
+        probedDesc: String,
+        fallbackTier0: () -> DeviceCapabilityProfile,
+    ): DeviceCapabilityProfile? {
+        if (!probedBackend.isHexagonNpu) return profile
+        if (ready(profile, ProbeBackend.HEXAGON)) return profile
+        val base = profile ?: fallbackTier0()
+        val arch = HexagonArch.archVersionFromBackendDescription(probedDesc)
+            ?.takeIf { it >= VmemTier.MIN_SUPPORTED_HEXAGON_ARCH && it <= VmemTier.MAX_SUPPORTED_HEXAGON_ARCH }
+            ?: base.shippedSkels.maxOrNull()?.takeIf { it >= VmemTier.MIN_SUPPORTED_HEXAGON_ARCH }
+            ?: return profile
+        val selected = if (arch in base.shippedSkels) {
+            arch
+        } else {
+            base.shippedSkels.filter { it <= arch }.maxOrNull() ?: return profile
+        }
+        val existing = base.backends[ProbeBackend.HEXAGON]
+        val promoted = BackendCapability(
+            status = CapabilityStatus.READY,
+            reasonCode = "",
+            smokeOps = listOf("ADD_F32_64x64"),
+            failedOps = emptyList(),
+            rawArch = maxOf(existing?.rawArch ?: 0, arch),
+            selectedSkel = selected,
+            nHvx = maxOf(existing?.nHvx ?: 0, 4),
+            nHmx = existing?.nHmx ?: 0,
+            vtcmBytes = existing?.vtcmBytes ?: 0L,
+            capabilitiesMask = existing?.capabilitiesMask ?: 0L,
+        )
+        return base.copy(
+            source = "PROBED",
+            status = CapabilityStatus.READY,
+            reasonCode = "",
+        ).withBackends(base.backends + (ProbeBackend.HEXAGON to promoted))
+    }
 }
