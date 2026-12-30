@@ -108,7 +108,6 @@ private:
 
 constexpr int32_t kVideoBorrowHeadroomMb = 2600;
 constexpr int32_t kDsparkHeadroomMb = 320;
-constexpr int64_t kVideoStandaloneHtpMinMb = 5000;
 
 struct MiniCpmOHandle {
     // Declared first so env_guard outlives ctx/params and restores process env last.
@@ -767,45 +766,54 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     return 0L;
                 }
 
+                const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
+                handle->enforce_low_ram_video_ceiling = omni_requires_low_ram_video_ceiling(phys_ram);
+                constexpr int64_t mib = 1024 * 1024;
+                MoeMemoryProbe probe{};
+                int quant_group_layers = 0;
+                nlohmann::json unused_entries;
+                mobiinfer::probe_experts_bundle(experts_dir, probe, quant_group_layers, unused_entries);
+                // Include padding and keep the measured MiniCPM-o packed size as
+                // a floor when bundle metadata cannot describe the allocation.
+                const int64_t slot_bytes = probe.n_expert > 0
+                    ? probe.total_expert_bytes / probe.n_expert : 0;
+                const int64_t expert_slot_mib = std::max<int64_t>(44, (slot_bytes + slot_bytes / 10 + mib - 1) / mib);
+                const int64_t dense_bytes = mobiinfer::probe_gguf_resident_dense_bytes(llm_path, true);
+                // Leave room for the video sidecars, long-context KV growth, and soft memory headroom.
+                const int64_t reserve_mib = std::max<int64_t>(
+                    is_video ? 6700 : 4500,
+                    (dense_bytes + mib - 1) / mib + (is_video ? 4300 : 2100))
+                    + std::max<int64_t>(0, p.n_ctx - 8192) / 8;
+                const int64_t draft_mib = draft_bytes > 0
+                    ? std::max<int64_t>(kDsparkHeadroomMb, draft_bytes / mib + 128) : 0;
+                const int64_t phys_ram_log_mb = phys_ram >= 0 ? phys_ram / mib : -1;
+
                 if (!dma64) {
-                    const int64_t minimum_mb = is_video ? kVideoStandaloneHtpMinMb : 3200;
-                    if ((is_video || avail_mb >= 0) && avail_mb < minimum_mb) {
-                        LOG_E("nativeInit: insufficient memory for fixed-window Hexagon LES");
+                    const auto profile = omni_fixed_window_moe_profile(
+                        avail_mb, reserve_mib, draft_mib, expert_slot_mib, phys_ram, is_video);
+                    if (profile.window == 0) {
+                        LOG_E("nativeInit: insufficient memory for fixed-window Hexagon LES (avail_mb=%lld reserve_mib=%lld slot_mib=%lld is_video=%d)",
+                              static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
+                              static_cast<long long>(expert_slot_mib), is_video ? 1 : 0);
                         return 0L;
                     }
-                    const int64_t budget_mb = avail_mb > 0 ? avail_mb - 4200 : 2200;
-                    enable_dspark = enable_dspark && !is_video && budget_mb >= 2100;
-                    draft_max = enable_dspark ? 2 : 0;
+                    handle->fits_low_ram_video_ceiling = profile.window == 16 && profile.draft_max == 0;
+                    draft_max = profile.draft_max;
+                    enable_dspark = draft_max > 0;
                     handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
                     if (!set_moe_env("LLAMA_MOE_CHUNK_PAGING", "0") ||
-                        !set_moe_env("LLAMA_MOE_DECODE_WINDOW", is_video ? "16" : "48") ||
+                        !set_moe_env("LLAMA_MOE_DECODE_WINDOW", std::to_string(profile.window)) ||
                         !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(draft_max + 1))) {
                         return 0L;
                     }
-                    LOG_I("nativeInit: using fixed-window Hexagon LES");
+                    LOG_I("nativeInit: using fixed-window Hexagon LES (phys_ram_mb=%lld avail_mb=%lld reserve_mib=%lld slot_mib=%lld draft_mib=%lld is_video=%d W=%d DSpark K=%d)",
+                          static_cast<long long>(phys_ram_log_mb),
+                          static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
+                          static_cast<long long>(expert_slot_mib), static_cast<long long>(draft_mib),
+                          is_video ? 1 : 0, profile.window, draft_max);
                 } else {
                     standalone_paging = true;
 
-                    const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
-                    handle->enforce_low_ram_video_ceiling = omni_requires_low_ram_video_ceiling(phys_ram);
-                    constexpr int64_t mib = 1024 * 1024;
-                    MoeMemoryProbe probe{};
-                    int quant_group_layers = 0;
-                    nlohmann::json unused_entries;
-                    mobiinfer::probe_experts_bundle(experts_dir, probe, quant_group_layers, unused_entries);
-                    // Include padding and keep the measured MiniCPM-o packed size as
-                    // a floor when bundle metadata cannot describe the allocation.
-                    const int64_t slot_bytes = probe.n_expert > 0
-                        ? probe.total_expert_bytes / probe.n_expert : 0;
-                    const int64_t expert_slot_mib = std::max<int64_t>(44, (slot_bytes + slot_bytes / 10 + mib - 1) / mib);
-                    const int64_t dense_bytes = mobiinfer::probe_gguf_resident_dense_bytes(llm_path, true);
-                    // Leave room for the video sidecars and soft memory headroom.
-                    const int64_t reserve_mib = std::max<int64_t>(
-                        is_video ? 6700 : 4500,
-                        (dense_bytes + mib - 1) / mib + (is_video ? 4300 : 2100))
-                        + std::max<int64_t>(0, p.n_ctx - 8192) / 8;
-                    const int64_t draft_mib = draft_bytes > 0
-                        ? std::max<int64_t>(kDsparkHeadroomMb, draft_bytes / mib + 128) : 0;
                     const auto profile = omni_paged_moe_profile(
                         avail_mb, reserve_mib, draft_mib, expert_slot_mib, phys_ram, is_video);
                     if (profile.window == 0) {
@@ -1091,7 +1099,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeEnableVision(
                 llama_moe_chunk_resident_chunks(h->ctx->ctx_llama) >= 0 &&
                 omni_requires_low_ram_video_ceiling(mobiinfer::read_total_physical_ram_bytes());
             if ((h->enforce_low_ram_video_ceiling && !h->fits_low_ram_video_ceiling) || borrowed_low_ram_paging) {
-                LOG_W("nativeEnableVision: the paged voice session does not guarantee the low-RAM video ceiling (W=16, K=0)");
+                LOG_W("nativeEnableVision: the active voice session does not guarantee the low-RAM video ceiling (W=16, K=0)");
                 return JNI_FALSE;
             }
             // The target and draft are already resident. The native upgrade checks

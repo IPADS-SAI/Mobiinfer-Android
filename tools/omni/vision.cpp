@@ -264,9 +264,13 @@ struct vision_ctx {
 
     vision_ctx(vision_context_params & ctx_params) {
         debug_graph = std::getenv("Omni_DEBUG_GRAPH") != nullptr;
-        compute_mtx = ctx_params.compute_mtx;
-        const bool allow_htp = ctx_params.allow_htp_shared && (compute_mtx != nullptr);
-        if (ctx_params.allow_htp_shared && compute_mtx == nullptr) {
+        auto has_prefix = [](const char * name, const char * prefix) {
+            return name != nullptr && std::strncmp(name, prefix, std::strlen(prefix)) == 0;
+        };
+        std::mutex * htp_mtx = ctx_params.compute_mtx;
+        std::mutex * vk_mtx = ctx_params.vulkan_mtx;
+        const bool allow_htp = ctx_params.allow_htp_shared && (htp_mtx != nullptr);
+        if (ctx_params.allow_htp_shared && htp_mtx == nullptr) {
             LOG_WRN("%s: allow_htp_shared requested without compute_mtx; keeping HTP isolated\n", __func__);
         }
 
@@ -277,11 +281,14 @@ struct vision_ctx {
         }
         if (ctx_params.init_device) {
             std::unique_lock<std::mutex> lock;
-            if (std::strncmp(ggml_backend_dev_name(ctx_params.init_device), "HTP", 3) == 0) {
+            const char * dev_name = ggml_backend_dev_name(ctx_params.init_device);
+            if (has_prefix(dev_name, "HTP")) {
                 if (!allow_htp) {
                     throw std::runtime_error("pinned HTP Vision device requires shared compute mutex");
                 }
-                lock = std::unique_lock<std::mutex>(*compute_mtx);
+                lock = std::unique_lock<std::mutex>(*htp_mtx);
+            } else if (has_prefix(dev_name, "Vulkan") && vk_mtx != nullptr) {
+                lock = std::unique_lock<std::mutex>(*vk_mtx);
             }
             backend = ggml_backend_dev_init(ctx_params.init_device, nullptr);
             if (!backend) {
@@ -292,12 +299,14 @@ struct vision_ctx {
             if (backend_name != nullptr && backend_name[0] != '\0') {
                 ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name);
                 const char * dev_name = dev ? ggml_backend_dev_name(dev) : nullptr;
-                if (dev_name && std::strncmp(dev_name, "HTP", 3) == 0 && !allow_htp) {
+                if (has_prefix(dev_name, "HTP") && !allow_htp) {
                     LOG_WRN("%s: refusing Hexagon device %s for encoder isolation\n", __func__, dev_name);
                 } else if (dev) {
                     std::unique_lock<std::mutex> lk;
-                    if (compute_mtx != nullptr && dev_name && std::strncmp(dev_name, "HTP", 3) == 0) {
-                        lk = std::unique_lock<std::mutex>(*compute_mtx);
+                    if (htp_mtx != nullptr && has_prefix(dev_name, "HTP")) {
+                        lk = std::unique_lock<std::mutex>(*htp_mtx);
+                    } else if (vk_mtx != nullptr && has_prefix(dev_name, "Vulkan")) {
+                        lk = std::unique_lock<std::mutex>(*vk_mtx);
                     }
                     backend = ggml_backend_dev_init(dev, nullptr);
                 }
@@ -312,8 +321,8 @@ struct vision_ctx {
                         continue;
                     }
                     const char * dev_name = ggml_backend_dev_name(dev);
-                    if (dev_name != nullptr && std::strncmp(dev_name, "HTP", 3) == 0) {
-                        std::lock_guard<std::mutex> lk(*compute_mtx);
+                    if (has_prefix(dev_name, "HTP")) {
+                        std::lock_guard<std::mutex> lk(*htp_mtx);
                         ggml_backend_t b = ggml_backend_dev_init(dev, nullptr);
                         if (b) {
                             LOG_INF("%s: sharing %s for vision backend (serialized via shared compute_mtx)\n",
@@ -328,17 +337,21 @@ struct vision_ctx {
                 // Enumerate devices explicitly and skip Qualcomm Hexagon HTP* devices
                 // (which report GGML_BACKEND_DEVICE_TYPE_GPU) so vision does not collide
                 // with the LLM's HTP0 session on Snapdragon Android; falls back to Vulkan or CPU.
-                auto init_non_htp_by_type = [](enum ggml_backend_dev_type target_type) -> ggml_backend_t {
+                auto init_non_htp_by_type = [&](enum ggml_backend_dev_type target_type) -> ggml_backend_t {
                     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
                         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
                         if (!dev || ggml_backend_dev_type(dev) != target_type) {
                             continue;
                         }
                         const char * dev_name = ggml_backend_dev_name(dev);
-                        if (dev_name != nullptr && std::strncmp(dev_name, "HTP", 3) == 0) {
+                        if (has_prefix(dev_name, "HTP")) {
                             LOG_INF("%s: skipping %s for vision backend (avoiding HTP collision with LLM)\n",
                                     __func__, dev_name);
                             continue;
+                        }
+                        std::unique_lock<std::mutex> lk;
+                        if (vk_mtx != nullptr && has_prefix(dev_name, "Vulkan")) {
+                            lk = std::unique_lock<std::mutex>(*vk_mtx);
                         }
                         ggml_backend_t b = ggml_backend_dev_init(dev, nullptr);
                         if (b) {
@@ -356,11 +369,32 @@ struct vision_ctx {
 
         backend_owner.reset(backend);
         if (backend) {
-            LOG_INF("%s: vision using %s backend\n", __func__, ggml_backend_name(backend));
+            const char * bname = ggml_backend_name(backend);
+            if (has_prefix(bname, "CPU")) {
+                compute_mtx = nullptr;
+            } else if (has_prefix(bname, "HTP")) {
+                compute_mtx = htp_mtx;
+            } else if (has_prefix(bname, "Vulkan")) {
+                if (vk_mtx != nullptr) {
+                    compute_mtx = vk_mtx;
+                    LOG_INF("%s: sharing %s for vision backend (serialized via vulkan_mtx)\n",
+                            __func__, bname);
+                } else if (!ctx_params.allow_htp_shared && htp_mtx != nullptr) {
+                    compute_mtx = htp_mtx;
+                    LOG_INF("%s: sharing %s for vision backend (serialized via compute_mtx)\n",
+                            __func__, bname);
+                } else {
+                    compute_mtx = nullptr;
+                }
+            } else {
+                compute_mtx = !ctx_params.allow_htp_shared ? htp_mtx : nullptr;
+            }
+            LOG_INF("%s: vision using %s backend\n", __func__, bname);
             backend_ptrs.push_back(backend);
             backend_buft.push_back(ggml_backend_get_default_buffer_type(backend));
         } else {
             backend = backend_cpu;
+            compute_mtx = nullptr;
             LOG_INF("%s: vision using CPU backend\n", __func__);
         }
 

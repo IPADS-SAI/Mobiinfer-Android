@@ -61,6 +61,62 @@ inline OmniPagedMoeProfile omni_paged_moe_profile(
     return {16, 8, 3, 112, 0, mib};
 }
 
+struct OmniFixedWindowMoeProfile {
+    int window;
+    int draft_max;
+};
+
+// Size fixed-window (!dma64) Hexagon LES from live MemAvailable, probed model
+// memory (dense weights + sidecars + KV context scaling), draft size, packed
+// expert slot width, and physical RAM. Low-RAM devices (< 14 GiB) always keep
+// the conservative W=16, DSpark=OFF video ceiling, while 16 GiB+ devices scale
+// W and DSpark dynamically by actual expert slot and reserve headroom.
+inline OmniFixedWindowMoeProfile omni_fixed_window_moe_profile(
+        int64_t available_mib, int64_t reserve_mib, int64_t draft_mib, int64_t expert_slot_mib,
+        int64_t physical_ram_bytes, bool is_video) {
+    constexpr int64_t kVideoMinAvailMib       = 5000;
+    constexpr int64_t kAudioMinAvailMib       = 3200;
+    constexpr int64_t kFullDraftSafetyCushion = 2048;
+    const int64_t minimum_mib = is_video ? kVideoMinAvailMib : kAudioMinAvailMib;
+    if ((is_video || available_mib >= 0) && available_mib < minimum_mib) {
+        return {0, 0};
+    }
+
+    if (!is_video) {
+        const int64_t budget_mib = available_mib > 0 ? available_mib - 4200 : 2200;
+        const bool allow_draft = draft_mib > 0 && budget_mib >= std::max<int64_t>(2100, draft_mib);
+        return {48, allow_draft ? 2 : 0};
+    }
+
+    if (omni_requires_low_ram_video_ceiling(physical_ram_bytes)) {
+        return {16, 0};
+    }
+
+    if (expert_slot_mib <= 0 || available_mib <= reserve_mib) {
+        return {16, 0};
+    }
+    const int64_t budget = available_mib - reserve_mib;
+    // Fixed window allocates W cache slots + 8 lookahead prefetch slots per layer.
+    const int64_t wide_window_mib   = 56 * expert_slot_mib;
+    const int64_t medium_window_mib = 40 * expert_slot_mib;
+    if (budget >= wide_window_mib) {
+        int draft_k = 0;
+        if (draft_mib > 0) {
+            const int64_t post_draft_budget = budget - draft_mib;
+            if (post_draft_budget >= wide_window_mib + kFullDraftSafetyCushion) {
+                draft_k = 4;
+            } else if (post_draft_budget >= wide_window_mib) {
+                draft_k = 2;
+            }
+        }
+        return {48, draft_k};
+    }
+    if (budget >= medium_window_mib) {
+        return {32, 0};
+    }
+    return {16, 0};
+}
+
 struct OmniPrefillBatchProfile {
     int n_batch;
     int n_ubatch;

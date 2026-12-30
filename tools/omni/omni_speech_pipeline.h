@@ -2,6 +2,8 @@
 
 #include "omni.h"
 
+#include <optional>
+
 struct LLMOut {
     OmniSpeechTiming timing;
     uint64_t perf_turn_id = 0;
@@ -23,6 +25,10 @@ struct LLMOut {
     bool is_end_of_turn = false;
 };
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 struct TTSThreadInfo {
     const int MAX_QUEUE_SIZE;
     std::queue<LLMOut*> queue;
@@ -35,8 +41,81 @@ struct TTSThreadInfo {
     int n_past = 0;
 
     TTSThreadInfo(int maxQueueSize) : MAX_QUEUE_SIZE(maxQueueSize) {}
+
+    ~TTSThreadInfo() {
+        while (!queue.empty()) {
+            delete queue.front();
+            queue.pop();
+        }
+    }
 };
 
-// Internal speech worker entry points shared by the model-free lifecycle test.
+// Internal speech worker & affinity entry points shared by the model-free lifecycle tests.
 void omni_start_speech_workers(omni_context * ctx);
-bool omni_wait_for_speech_marker(omni_context * ctx, bool reset_speech, int max_wait_ms);
+bool omni_wait_for_speech_marker(omni_context * ctx, bool reset_speech, int max_wait_ms,
+                                 std::optional<uint64_t> expected_generation = std::nullopt);
+bool omni_reset_speech_for_rollover(omni_context * ctx, std::unique_lock<std::mutex> * llama_lock = nullptr,
+                                    int max_wait_ms = 10000,
+                                    std::optional<uint64_t> expected_generation = std::nullopt);
+bool omni_apply_cpumask_to_current_thread(const bool * cpumask, bool mask_valid);
+
+// Return true only when the requested cpumask has enough cores to host the
+// active CPU speech stages without oversubscribing narrow non-prime clusters
+// (e.g., 4 TTS + 4 vocoder OpenMP threads contending on 6 non-prime cores).
+inline bool omni_should_apply_cpumask_to_speech(
+        const bool * cpumask, bool mask_valid,
+        bool duplex_mode, bool cpu_tts, bool cpu_vocoder,
+        int tts_threads, int vocoder_threads) {
+    if (!mask_valid || cpumask == nullptr) {
+        return false;
+    }
+    int enabled_cpus = 0;
+    for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
+        if (cpumask[i]) {
+            ++enabled_cpus;
+        }
+    }
+    if (enabled_cpus <= 0) {
+        return false;
+    }
+    const int safe_tts = std::max(0, tts_threads);
+    const int safe_voc = std::max(0, vocoder_threads);
+    if (duplex_mode && cpu_tts && cpu_vocoder) {
+        return enabled_cpus >= std::max(1, safe_tts) + std::max(1, safe_voc);
+    }
+    const int required = cpu_tts ? safe_tts : (cpu_vocoder ? safe_voc : 1);
+    return enabled_cpus >= std::max(1, required);
+}
+
+class OmniScopedCpuAffinity {
+public:
+    OmniScopedCpuAffinity(const bool * cpumask, bool mask_valid) {
+#if defined(__linux__)
+        if (mask_valid && cpumask != nullptr && sched_getaffinity(0, sizeof(saved_), &saved_) == 0) {
+            restore_ = omni_apply_cpumask_to_current_thread(cpumask, mask_valid);
+        }
+#else
+        (void) cpumask;
+        (void) mask_valid;
+#endif
+    }
+
+    ~OmniScopedCpuAffinity() {
+#if defined(__linux__)
+        if (restore_) {
+            (void) sched_setaffinity(0, sizeof(saved_), &saved_);
+        }
+#endif
+    }
+
+    bool active() const { return restore_; }
+
+    OmniScopedCpuAffinity(const OmniScopedCpuAffinity &) = delete;
+    OmniScopedCpuAffinity & operator=(const OmniScopedCpuAffinity &) = delete;
+
+private:
+#if defined(__linux__)
+    cpu_set_t saved_{};
+#endif
+    bool restore_ = false;
+};
