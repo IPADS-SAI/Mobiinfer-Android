@@ -196,7 +196,6 @@ internal class ImageApiSettingsController(
         if (activity.isDestroyed || activity.isFinishing) return
         val modelId = imageApiInfo.loadedModelId
             ?: ImageLocalApiController.resolveDefaultImageModelFrom(activity.applicationContext, imageApiInstalledModels)?.id
-            ?: ModelInfo.DEFAULT_IMAGE_MODEL_ID
         val authEnabled = ImageLocalApiController.hasActiveApiKey()
         val apiKey = if (includeRealApiKey && authEnabled) ImageLocalApiController.activeApiKey() else null
         val snippet = ImageApiSnippetBuilder.buildCurlCommand(

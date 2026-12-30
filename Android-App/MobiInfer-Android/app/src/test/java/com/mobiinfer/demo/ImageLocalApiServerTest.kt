@@ -621,6 +621,18 @@ class ImageLocalApiServerTest {
     }
 
     @Test
+    fun imageApiSnippetLetsServerChooseWhenNoCheckpointIsKnown() {
+        val curl = ImageApiSnippetBuilder.buildCurlCommand(
+            ImageApiSnippetBuilder.Spec(
+                baseUrl = "http://127.0.0.1:8081/v1",
+                modelId = null,
+            )
+        )
+        assertFalse(curl.contains("\"model\":"))
+        assertTrue(curl.contains("\"prompt\":"))
+    }
+
+    @Test
     fun foregroundServiceHelpersParseActionsAndFormatNotificationText() {
         assertEquals(
             ImageApiForegroundService.ServiceAction.START,

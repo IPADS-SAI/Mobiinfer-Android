@@ -15,7 +15,7 @@ object ImageApiSnippetBuilder {
 
     data class Spec(
         val baseUrl: String,
-        val modelId: String,
+        val modelId: String?,
         val size: String = DEFAULT_SIZE,
         val authEnabled: Boolean = false,
         val apiKey: String? = null,
@@ -33,14 +33,18 @@ object ImageApiSnippetBuilder {
 
     fun buildCurlCommand(spec: Spec): String {
         val endpoint = formatGenerationsUrl(spec.baseUrl)
-        val modelId = spec.modelId.trim().ifEmpty { ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+        val modelId = spec.modelId?.trim().orEmpty()
         val size = ImageLocalApiServer.parseValidSize(spec.size)
             ?.let { (w, h) -> "${w}x$h" }
             ?: DEFAULT_SIZE
         val payload = buildString {
-            append("{\"model\":")
-            append(LocalApiSnippetBuilder.jsonString(modelId))
-            append(",\"prompt\":")
+            append('{')
+            if (modelId.isNotEmpty()) {
+                append("\"model\":")
+                append(LocalApiSnippetBuilder.jsonString(modelId))
+                append(',')
+            }
+            append("\"prompt\":")
             append(LocalApiSnippetBuilder.jsonString(DEFAULT_PROMPT))
             append(",\"size\":")
             append(LocalApiSnippetBuilder.jsonString(size))

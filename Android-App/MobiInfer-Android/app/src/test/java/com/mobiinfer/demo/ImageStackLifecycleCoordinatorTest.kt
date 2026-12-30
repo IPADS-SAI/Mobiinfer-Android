@@ -12,6 +12,205 @@ import org.junit.Test
 
 class ImageStackLifecycleCoordinatorTest {
 
+    private val chatModel = ModelInfo.DEFAULT_MODEL
+    private val fp16 = imageModel("sd-moss-image-fp16")
+    private val q4 = imageModel(ModelInfo.DEFAULT_IMAGE_MODEL_ID)
+    private val krea = imageModel("sd-krea2-turbo-q4")
+    private val h3 = ModelInfo.AVAILABLE_MODELS.first { it.isH3Video }
+
+    @Test
+    fun missingWeightsWithoutPermissionAbortPreparationWithoutDownloading() = runBlocking {
+        val result = ensureImageWeights(modelsExist = false, allowDownload = false) {
+            error("Missing weights must never trigger an unapproved download")
+        }
+        assertEquals(ImageWeightsPreparation.Missing, result)
+    }
+
+    @Test
+    fun approvedMissingWeightsInvokeDownloaderAndReportItsResult() = runBlocking {
+        for (succeeds in listOf(true, false)) {
+            var downloads = 0
+            val result = ensureImageWeights(modelsExist = false, allowDownload = true) {
+                downloads++
+                succeeds
+            }
+            assertEquals(1, downloads)
+            assertEquals(
+                if (succeeds) ImageWeightsPreparation.Ready else ImageWeightsPreparation.DownloadFailed,
+                result,
+            )
+        }
+    }
+
+    @Test
+    fun installedWeightsSkipDownloaderRegardlessOfPermission() = runBlocking {
+        for (allowDownload in listOf(false, true)) {
+            val result = ensureImageWeights(modelsExist = true, allowDownload = allowDownload) {
+                error("Installed weights must never trigger a download")
+            }
+            assertEquals(ImageWeightsPreparation.Ready, result)
+        }
+    }
+
+    @Test
+    fun imageToolUsesInstalledWeightsWithoutPromptingOrAuthorizingDownload() = runBlocking {
+        val decision = resolveImageToolDownload(
+            modelsExist = true,
+            isInteractive = { true },
+            downloadStatus = { error("Installed weights do not need a download status") },
+            confirmDownload = { error("Installed weights do not need confirmation") },
+        )
+        assertEquals(ImageToolDownloadDecision.UseInstalled, decision)
+        assertFalse(decision.allowDownload)
+    }
+
+    @Test
+    fun imageToolRejectsMissingWeightsInBackgroundWithoutPrompting() = runBlocking {
+        val decision = resolveImageToolDownload(
+            modelsExist = false,
+            isInteractive = { false },
+            downloadStatus = { ModelDownloadController.Status.Idle },
+            confirmDownload = { error("Background work must never prompt") },
+        )
+        assertEquals(ImageToolDownloadDecision.DownloadRequired, decision)
+        assertFalse(decision.allowDownload)
+    }
+
+    @Test
+    fun imageToolRequiresConsentToDownloadMissingWeights() = runBlocking {
+        for (confirmed in listOf(false, true)) {
+            var prompts = 0
+            val decision = resolveImageToolDownload(
+                modelsExist = false,
+                isInteractive = { true },
+                downloadStatus = { ModelDownloadController.Status.Idle },
+                confirmDownload = {
+                    prompts++
+                    confirmed
+                },
+            )
+            assertEquals(1, prompts)
+            assertEquals(
+                if (confirmed) ImageToolDownloadDecision.DownloadConfirmed else ImageToolDownloadDecision.Cancelled,
+                decision,
+            )
+            assertEquals(confirmed, decision.allowDownload)
+        }
+    }
+
+    @Test
+    fun imageToolDiscardsConfirmationIfHostStopsBeingInteractive() = runBlocking {
+        var interactive = true
+        val decision = resolveImageToolDownload(
+            modelsExist = false,
+            isInteractive = { interactive },
+            downloadStatus = { ModelDownloadController.Status.Idle },
+            confirmDownload = {
+                interactive = false
+                true
+            },
+        )
+        assertEquals(ImageToolDownloadDecision.Cancelled, decision)
+        assertFalse(decision.allowDownload)
+    }
+
+    @Test
+    fun imageToolLeavesRunningAndPausedDownloadsToModelManagement() = runBlocking {
+        val progress = LlamaEngine.Companion.DownloadProgress("paused", 40L, 100L)
+        val statuses = listOf(
+            ModelDownloadController.Status.Running(q4.id, "Downloading", 0.4f) to
+                ImageToolDownloadDecision.DownloadRunning,
+            ModelDownloadController.Status.Paused(q4.id, progress) to ImageToolDownloadDecision.DownloadPaused,
+        )
+        for ((status, expected) in statuses) {
+            val decision = resolveImageToolDownload(
+                modelsExist = false,
+                isInteractive = { true },
+                downloadStatus = { status },
+                confirmDownload = { error("Existing download must be managed in Model Management") },
+            )
+            assertEquals(expected, decision)
+            assertFalse(decision.allowDownload)
+        }
+    }
+
+    @Test
+    fun chatDrawingReusesInstalledFp16() {
+        assertEquals(fp16, resolveToolModel(chatModel, listOf(fp16)))
+    }
+
+    @Test
+    fun chatDrawingPrefersInstalledDefaultOverEarlierFp16() {
+        assertEquals(q4, resolveToolModel(chatModel, listOf(fp16, q4)) { it == fp16 })
+    }
+
+    @Test
+    fun chatDrawingSkipsInstalledH3AndFallsBackToDefault() {
+        assertEquals(q4, resolveToolModel(chatModel, listOf(h3)))
+    }
+
+    @Test
+    fun chatDrawingFallsBackToDefaultWithNoInstalledModels() {
+        assertEquals(q4, resolveToolModel(chatModel, emptyList()))
+    }
+
+    @Test
+    fun selectedStillImageModelTakesPriorityWithoutScanningInstalledModels() {
+        assertEquals(
+            krea,
+            ImageStackLifecycleCoordinator.resolveImageModelForTool(
+                selected = krea,
+                installed = { error("The selected still-image model should be used directly") },
+                isCompatible = { error("Activation checks the selected model before generation") },
+            ),
+        )
+    }
+
+    @Test
+    fun selectedH3DoesNotOverrideInstalledStillImageModel() {
+        assertEquals(fp16, resolveToolModel(h3, listOf(fp16, h3)))
+    }
+
+    @Test
+    fun compatibleInstalledCheckpointWinsAmongNonDefaultModels() {
+        assertEquals(krea, resolveToolModel(chatModel, listOf(fp16, krea)) { it == krea })
+    }
+
+    @Test
+    fun installedNonDefaultModelsUseCatalogOrderWhenCompatibilityIsEqual() {
+        val installed = listOf(fp16, krea)
+        assertEquals(fp16, resolveToolModel(chatModel, installed))
+        assertEquals(fp16, resolveToolModel(chatModel, installed) { false })
+    }
+
+    @Test
+    fun localApiUsesSelectedModelOnlyWhenInstalled() {
+        assertEquals(krea, resolveApiModel(krea.id, listOf(fp16, q4, krea)))
+        assertEquals(q4, resolveApiModel(krea.id, listOf(fp16, q4)))
+    }
+
+    @Test
+    fun localApiSharesInstalledStillImagePreference() {
+        assertEquals(fp16, resolveApiModel(chatModel.id, listOf(fp16)))
+        assertEquals(krea, resolveApiModel(h3.id, listOf(fp16, krea, h3)) { it == krea })
+        assertNull(resolveApiModel(h3.id, listOf(h3)))
+        assertNull(resolveApiModel(chatModel.id, emptyList()))
+    }
+
+    private fun imageModel(id: String): ModelInfo = ModelInfo.AVAILABLE_MODELS.first { it.id == id }
+
+    private fun resolveToolModel(
+        selected: ModelInfo,
+        installed: List<ModelInfo>,
+        isCompatible: (ModelInfo) -> Boolean = { true },
+    ): ModelInfo = ImageStackLifecycleCoordinator.resolveImageModelForTool(selected, { installed }, isCompatible)
+
+    private fun resolveApiModel(
+        selectedId: String,
+        installed: List<ModelInfo>,
+        isCompatible: (ModelInfo) -> Boolean = { true },
+    ): ModelInfo? = ImageLocalApiController.resolveInstalledDefaultImageModel(selectedId, installed, isCompatible)
+
     @Test
     fun lateImageApiCallbacksCannotOverwriteSamePortRestartOrStop() {
         val first = ImageLocalApiController.RunningInfo(running = true, port = 8080, epoch = 1)
