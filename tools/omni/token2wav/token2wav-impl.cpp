@@ -210,10 +210,16 @@ static int64_t omni_t2w_fm_att_cache_max_t() {
 }
 
 static bool omni_t2w_backend_supports_flash_attn(ggml_backend_t backend, int head_dim) {
-    if (omni_t2w_env_is_disabled(std::getenv("OMNI_T2W_FLASH_ATTN"))) {
+    const char * env = std::getenv("OMNI_T2W_FLASH_ATTN");
+    if (omni_t2w_env_is_disabled(env)) {
         return false;
     }
     if (!backend || head_dim <= 0 || (head_dim % 8) != 0) {
+        return false;
+    }
+    // On CPU, F32-KV flash_attn_ext is slightly slower than GEMM softmax on short
+    // DiT chunks; default to device backends unless explicitly opted in via env.
+    if (ggml_backend_is_cpu(backend) && !omni_t2w_env_is_enabled(env)) {
         return false;
     }
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
@@ -236,6 +242,10 @@ static bool omni_t2w_backend_supports_flash_attn(ggml_backend_t backend, int hea
     const bool ok = ggml_backend_dev_supports_op(dev, fa);
     ggml_free(ctx);
     return ok;
+}
+
+bool omni::flow::token2wav_backend_supports_flash_attn(ggml_backend_t backend, int head_dim) {
+    return omni_t2w_backend_supports_flash_attn(backend, head_dim);
 }
 
 void omni::flow::token2wav_load_backends() {
@@ -475,6 +485,7 @@ ggml_tensor * flow_build_token_embedding_ctb(ggml_context * ctx,
     ggml_tensor * emb_3d = ggml_reshape_3d(ctx, emb_2d, input_size, T, B);
     return ggml_cont(ctx, emb_3d);
 }
+}  // namespace
 // 用于对spk向量做L2归一化(CB)
 ggml_tensor * flow_build_l2_normalize_cb(ggml_context * ctx, ggml_tensor * x_cb, float eps) {
     if (ctx == nullptr || x_cb == nullptr) {
@@ -489,6 +500,7 @@ ggml_tensor * flow_build_l2_normalize_cb(ggml_context * ctx, ggml_tensor * x_cb,
     ggml_tensor * y        = ggml_div(ctx, x_cb, denom_cb);
     return ggml_cont(ctx, y);
 }
+namespace {
 // 用于给CB矩阵加bias
 ggml_tensor * flow_build_add_bias_2d(ggml_context * ctx, ggml_tensor * y_cb, ggml_tensor * bias_c) {
     if (ctx == nullptr || y_cb == nullptr) {
@@ -973,14 +985,27 @@ ggml_tensor * fmAttention::build_forward_chunk_graph(ggml_context * ctx,
                                    v_total->nb[1], v_total->nb[2], v_total->nb[3],
                                    static_cast<size_t>(drop) * v_total->nb[1]);
         }
-        ggml_tensor * fa = ggml_flash_attn_ext(ctx, q_fa, k_total, v_total, nullptr,
+        // Vulkan flash_attn_ext enforces storage-buffer offset alignment
+        // (Vulkan spec guarantees minStorageBufferOffsetAlignment <= 256 B).
+        // Materialize only views whose offset is not 256-byte aligned (zero-cost
+        // no-op for production D=64 shapes where every slice is 256 B aligned).
+        auto ensure_fa_aligned = [ctx](ggml_tensor * t) -> ggml_tensor * {
+            if (t && t->view_src != nullptr && (t->view_offs % 256) != 0) {
+                return ggml_cont(ctx, t);
+            }
+            return t;
+        };
+        ggml_tensor * q_fa_in = ensure_fa_aligned(q_fa);
+        ggml_tensor * k_fa_in = ensure_fa_aligned(k_total);
+        ggml_tensor * v_fa_in = ensure_fa_aligned(v_total);
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx, q_fa_in, k_fa_in, v_fa_in, nullptr,
                                                fm_attn_attn_scale(D), 0.0f, 0.0f);
         ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
         // fa output layout is [D, H, dt, B] contiguous -> zero-copy reshape to [D*H, dt, B].
         ggml_tensor * merged = ggml_reshape_3d(ctx, fa, static_cast<int64_t>(D) * H, dt, B);
         ggml_tensor * y      = build_linear(ctx, merged, proj_weight_, proj_bias_);
         if (new_att_cache) {
-            *new_att_cache = ggml_concat(ctx, k_total, v_total, 0);
+            *new_att_cache = ggml_concat(ctx, k_fa_in, v_fa_in, 0);
         }
         return y;
     }
@@ -2384,6 +2409,11 @@ bool fmFlowMatchingModelLoaderGGUF::load_from_file(const std::string & gguf_path
             return false;
         }
     }
+    if (!ggml_backend_synchronize_status(backend_)) {
+        LOG_ERROR("fmFlowMatchingModelLoaderGGUF: backend transfer failed while loading %s\n", gguf_path.c_str());
+        reset();
+        return false;
+    }
     return true;
 }
 // Phase 2.3: build fused QKV weight/bias for all `depth` DiT blocks.
@@ -2401,7 +2431,9 @@ bool fmFlowMatchingModelLoaderGGUF::build_fused_qkv(int depth, int dim) {
         return false;
     }
     if (!fused_qkv_.empty()) {
-        return static_cast<int>(fused_qkv_.size()) == depth;
+        return static_cast<int>(fused_qkv_.size()) == depth &&
+               fused_qkv_[0].weight != nullptr &&
+               fused_qkv_[0].weight->ne[0] == static_cast<int64_t>(dim);
     }
     const int64_t D  = static_cast<int64_t>(dim);
     const int64_t D3 = 3 * D;
@@ -2512,6 +2544,12 @@ bool fmFlowMatchingModelLoaderGGUF::build_fused_qkv(int depth, int dim) {
         ggml_tensor * b = local_fused[static_cast<size_t>(i)].bias;
         ggml_backend_tensor_set(w, host_w.data(), 0, host_w.size());
         ggml_backend_tensor_set(b, host_b.data(), 0, 3 * seg_b_bytes);
+    }
+    if (!ggml_backend_synchronize_status(backend_)) {
+        LOG_ERROR("fmFlowMatchingModelLoaderGGUF::build_fused_qkv: backend transfer failed\n");
+        free_backend_buffer(local_buf);
+        free_ggml_context(local_ctx);
+        return false;
     }
     ctx_fused_ = local_ctx;
     buf_fused_ = local_buf;
@@ -8314,6 +8352,10 @@ bool runner_read_tensor_bytes(ggml_backend_t backend, ggml_tensor * t, std::vect
     const size_t n = ggml_nbytes(t);
     out.resize(n);
     ggml_backend_tensor_get(t, out.data(), 0, n);
+    if (!ggml_backend_synchronize_status(backend)) {
+        out.clear();
+        return false;
+    }
     return true;
 }
 void runner_bc_to_cb(const float * bc, int64_t B, int64_t C, std::vector<float> & cb_out) {
@@ -8412,7 +8454,7 @@ void runner_collect_enc_stream_pos(ggml_context *                               
 }
 // Give immutable leaves a dedicated arena range across all graphs in the
 // session. INPUT allocates them before scratch, and OUTPUT prevents reuse.
-bool runner_bind_stream_graphs(ggml_gallocr_t arena, ggml_cgraph * graph,
+bool runner_bind_stream_graphs(ggml_backend_t backend, ggml_gallocr_t arena, ggml_cgraph * graph,
                                const std::vector<runner_constant_input> & constants) {
     for (const auto & input : constants) {
         ggml_set_input(input.tensor);
@@ -8426,7 +8468,7 @@ bool runner_bind_stream_graphs(ggml_gallocr_t arena, ggml_cgraph * graph,
             ggml_backend_tensor_set(input.tensor, input.host_data.data(), 0, input.host_data.size() * sizeof(float));
         }
     }
-    return true;
+    return !backend || ggml_backend_synchronize_status(backend);
 }
 
 ggml_tensor * runner_collect_cfm_inputs(ggml_context * ctx, int call_id, int n_timesteps,
@@ -8521,13 +8563,13 @@ static bool runner_use_staged_ode(ggml_backend_t backend) {
     return backend != nullptr && !omni_t2w_backend_is_cuda(backend);
 }
 
-static bool runner_precompute_dit_ada(ggml_backend_t                                     backend,
-                                      const std::shared_ptr<flow_matching::fmDiT> &      estimator,
-                                      int64_t                                            B_total,
-                                      int                                                n_timesteps,
-                                      ggml_context * &                                   out_ada_ctx,
-                                      ggml_backend_buffer_t &                            out_ada_buf,
-                                      std::vector<flow_matching::fmPrecomputedStepAda> & out_ada) {
+bool runner_precompute_dit_ada(ggml_backend_t                                     backend,
+                               const std::shared_ptr<flow_matching::fmDiT> &      estimator,
+                               int64_t                                            B_total,
+                               int                                                n_timesteps,
+                               ggml_context * &                                   out_ada_ctx,
+                               ggml_backend_buffer_t &                            out_ada_buf,
+                               std::vector<flow_matching::fmPrecomputedStepAda> & out_ada) {
     out_ada.clear();
     if (out_ada_buf) {
         ggml_backend_buffer_free(out_ada_buf);
@@ -8625,6 +8667,11 @@ static bool runner_precompute_dit_ada(ggml_backend_t                            
         std::vector<float> t_vals(static_cast<size_t>(B_total), t_span[static_cast<size_t>(s)]);
         ggml_backend_tensor_set(t_inputs[static_cast<size_t>(s)], t_vals.data(), 0, t_vals.size() * sizeof(float));
     }
+    if (!ggml_backend_synchronize_status(backend)) {
+        ggml_gallocr_free(tmp_galloc);
+        ggml_free(tmp_ctx);
+        return false;
+    }
 
     if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
         ggml_gallocr_free(tmp_galloc);
@@ -8683,6 +8730,10 @@ static bool runner_precompute_dit_ada(ggml_backend_t                            
         }
     }
 
+    if (ok && !ggml_backend_synchronize_status(backend)) {
+        ok = false;
+    }
+
     ggml_gallocr_free(tmp_galloc);
     ggml_free(tmp_ctx);
     if (!ok) {
@@ -8697,6 +8748,11 @@ static bool runner_precompute_dit_ada(ggml_backend_t                            
     }
     for (const auto & item : uploads) {
         ggml_backend_tensor_set(item.first, item.second.data(), 0, item.second.size() * sizeof(float));
+    }
+    if (!ggml_backend_synchronize_status(backend)) {
+        ggml_backend_buffer_free(local_buf);
+        ggml_free(local_ctx);
+        return false;
     }
 
     out_ada_ctx = local_ctx;
@@ -9026,10 +9082,11 @@ struct flowGGUFModelRunner::streamSession {
             return st == GGML_STATUS_SUCCESS;
         }
 
-        const int yield_us = Token2Mel::resolve_step_yield_us(
+        const bool is_vulkan = omni_t2w_backend_is_vulkan(backend);
+        const int  yield_us  = Token2Mel::resolve_step_yield_us(
             std::getenv("OMNI_T2W_STEP_YIELD"), std::getenv("OMNI_T2W_STEP_YIELD_US"));
         auto yield_vulkan_lock = [&]() -> bool {
-            if (!vulkan_lock || !vulkan_lock->owns_lock() || yield_us < 0) {
+            if (!is_vulkan || !vulkan_lock || !vulkan_lock->owns_lock() || yield_us < 0) {
                 return true;
             }
             if (!ggml_backend_synchronize_status(backend)) {
@@ -9145,7 +9202,8 @@ bool flowGGUFModelRunner::export_live_caches(flowStreamCacheHost & cache_out) co
     if (!runner_read_tensor_bytes(loader_.backend(), sess_->conf_cnn_cache, cache_out.conformer_cnn_cache) ||
         !runner_read_tensor_bytes(loader_.backend(), sess_->conf_att_cache, cache_out.conformer_att_cache) ||
         !runner_read_tensor_bytes(loader_.backend(), sess_->est_cnn_cache, cache_out.estimator_cnn_cache) ||
-        !runner_read_tensor_bytes(loader_.backend(), sess_->est_att_cache, cache_out.estimator_att_cache)) {
+        !runner_read_tensor_bytes(loader_.backend(), sess_->est_att_cache, cache_out.estimator_att_cache) ||
+        !ggml_backend_synchronize_status(loader_.backend())) {
         cache_out.clear();
         return false;
     }
@@ -9369,7 +9427,7 @@ bool flowGGUFModelRunner::setup_cache(const int32_t *       token_bt,
         }
         runner_collect_enc_stream_pos(sess_->ctx, loader_.encoder(), constants);
         sess_->noise_setup = runner_collect_cfm_inputs(sess_->ctx, sess_->call_id_setup, n_timesteps, constants);
-        if (!runner_bind_stream_graphs(sess_->galloc, gf_alloc, constants)) {
+        if (!runner_bind_stream_graphs(loader_.backend(), sess_->galloc, gf_alloc, constants)) {
             sess_->clear();
             return false;
         }
@@ -9392,18 +9450,9 @@ bool flowGGUFModelRunner::setup_cache(const int32_t *       token_bt,
     }
     cache_out.n_timesteps = n_timesteps;
     if (export_caches_to_host_) {
-        cache_out.conformer_cnn_ne = { sess_->conf_cnn_cache->ne[0], sess_->conf_cnn_cache->ne[1],
-                                       sess_->conf_cnn_cache->ne[2] };
-        cache_out.conformer_att_ne = { sess_->conf_att_cache->ne[0], sess_->conf_att_cache->ne[1],
-                                       sess_->conf_att_cache->ne[2], sess_->conf_att_cache->ne[3] };
-        cache_out.estimator_cnn_ne = { sess_->est_cnn_cache->ne[0], sess_->est_cnn_cache->ne[1],
-                                       sess_->est_cnn_cache->ne[2], sess_->est_cnn_cache->ne[3] };
-        cache_out.estimator_att_ne = { sess_->est_att_cache->ne[0], sess_->est_att_cache->ne[1],
-                                       sess_->est_att_cache->ne[2], sess_->est_att_cache->ne[3] };
-        runner_read_tensor_bytes(loader_.backend(), sess_->conf_cnn_cache, cache_out.conformer_cnn_cache);
-        runner_read_tensor_bytes(loader_.backend(), sess_->conf_att_cache, cache_out.conformer_att_cache);
-        runner_read_tensor_bytes(loader_.backend(), sess_->est_cnn_cache, cache_out.estimator_cnn_cache);
-        runner_read_tensor_bytes(loader_.backend(), sess_->est_att_cache, cache_out.estimator_att_cache);
+        if (!export_live_caches(cache_out)) {
+            return false;
+        }
     }
     return true;
 }
@@ -9524,11 +9573,17 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *                token_b
         const int64_t Bb = feat->ne[2];
         sess_->feat_ctb_buf.resize((size_t) C * (size_t) T * (size_t) Bb);
         ggml_backend_tensor_get(feat, sess_->feat_ctb_buf.data(), 0, sess_->feat_ctb_buf.size() * sizeof(float));
+        if (!ggml_backend_synchronize_status(loader_.backend())) {
+            mel_bct_out.clear();
+            sess_->noise_gen = saved_noise_gen;
+            return false;
+        }
         runner_ctb_to_bct(sess_->feat_ctb_buf, C, T, Bb, mel_bct_out);
     }
     cache_out.n_timesteps = n_timesteps;
     if (export_caches_to_host_) {
         if (!export_live_caches(cache_out)) {
+            mel_bct_out.clear();
             return false;
         }
     }
@@ -9681,7 +9736,7 @@ bool flowGGUFModelRunner::inference_chunk_encoder_only(const int32_t *          
         }
         std::vector<runner_constant_input> constants;
         runner_collect_enc_stream_pos(s.ctx, loader_.encoder(), constants);
-        if (!runner_bind_stream_graphs(s.galloc, gf_alloc, constants)) {
+        if (!runner_bind_stream_graphs(loader_.backend(), s.galloc, gf_alloc, constants)) {
             s.clear();
             return false;
         }
@@ -9715,6 +9770,10 @@ bool flowGGUFModelRunner::inference_chunk_encoder_only(const int32_t *          
         const int64_t      Bb  = mu_t->ne[2];
         std::vector<float> mu_ctb((size_t) C * (size_t) T * (size_t) Bb);
         ggml_backend_tensor_get(mu_t, mu_ctb.data(), 0, mu_ctb.size() * sizeof(float));
+        if (!ggml_backend_synchronize_status(loader_.backend())) {
+            mu_bct_out.clear();
+            return false;
+        }
         runner_ctb_to_bct(mu_ctb, C, T, Bb, mu_bct_out);
     }
     // 下载 spk_proj (C=80, B) → (B, C=80)
@@ -9723,6 +9782,11 @@ bool flowGGUFModelRunner::inference_chunk_encoder_only(const int32_t *          
         const int64_t      Bb = s.out_spk_proj_cb->ne[1];
         std::vector<float> cb_v((size_t) C * (size_t) Bb);
         ggml_backend_tensor_get(s.out_spk_proj_cb, cb_v.data(), 0, cb_v.size() * sizeof(float));
+        if (!ggml_backend_synchronize_status(loader_.backend())) {
+            mu_bct_out.clear();
+            spk_proj_b80_out.clear();
+            return false;
+        }
         runner_cb_to_bc(cb_v, C, Bb, spk_proj_b80_out);
     }
     // export 新 conformer cache
@@ -9731,8 +9795,13 @@ bool flowGGUFModelRunner::inference_chunk_encoder_only(const int32_t *          
                                                  s.conf_cnn_cache->ne[2] };
         cache_out_conformer.conformer_att_ne = { s.conf_att_cache->ne[0], s.conf_att_cache->ne[1],
                                                  s.conf_att_cache->ne[2], s.conf_att_cache->ne[3] };
-        runner_read_tensor_bytes(loader_.backend(), s.conf_cnn_cache, cache_out_conformer.conformer_cnn_cache);
-        runner_read_tensor_bytes(loader_.backend(), s.conf_att_cache, cache_out_conformer.conformer_att_cache);
+        if (!runner_read_tensor_bytes(loader_.backend(), s.conf_cnn_cache, cache_out_conformer.conformer_cnn_cache) ||
+            !runner_read_tensor_bytes(loader_.backend(), s.conf_att_cache, cache_out_conformer.conformer_att_cache)) {
+            mu_bct_out.clear();
+            spk_proj_b80_out.clear();
+            cache_out_conformer.clear();
+            return false;
+        }
     }
     return true;
 }
@@ -9964,7 +10033,7 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
             return false;
         }
         runner_collect_enc_stream_pos(sess_->ctx, loader_.encoder(), constants);
-        if (!runner_bind_stream_graphs(sess_->galloc, gf_alloc, constants)) {
+        if (!runner_bind_stream_graphs(loader_.backend(), sess_->galloc, gf_alloc, constants)) {
             sess_->clear();
             return false;
         }
@@ -10618,6 +10687,35 @@ bool Token2Mel::ensure_ready_for_infer() const {
     return true;
 }
 
+bool Token2Mel::transition_vulkan_to_cpu_locked(std::unique_lock<std::mutex> * vulkan_lock,
+                                                const std::function<bool()> &  build_cpu_unlocked,
+                                                const std::function<void()> &  commit_and_destroy_vulkan_locked) {
+    const bool had_lock = vulkan_lock && vulkan_lock->owns_lock();
+    // Release vulkan_lock while loading CPU weights from storage so Vulkan APM is not stalled.
+    if (had_lock) {
+        vulkan_lock->unlock();
+    }
+    const bool ready = build_cpu_unlocked ? build_cpu_unlocked() : false;
+    if (!ready) {
+        if (had_lock) {
+            vulkan_lock->lock();
+        }
+        return false;
+    }
+    // Serialize Vulkan runner teardown under vulkan_lock so ggml_vk_cleanup never races
+    // with concurrent Vulkan APM execution, then release the lock for the CPU stream.
+    if (had_lock) {
+        vulkan_lock->lock();
+        if (commit_and_destroy_vulkan_locked) {
+            commit_and_destroy_vulkan_locked();
+        }
+        vulkan_lock->unlock();
+    } else if (commit_and_destroy_vulkan_locked) {
+        commit_and_destroy_vulkan_locked();
+    }
+    return true;
+}
+
 bool Token2Mel::try_fallback_slow_gpu_to_cpu_(std::unique_lock<std::mutex> * vulkan_lock) {
     if (slow_gpu_fallback_attempted_ || !runner_ || !uses_vulkan()) {
         return false;
@@ -10634,34 +10732,38 @@ bool Token2Mel::try_fallback_slow_gpu_to_cpu_(std::unique_lock<std::mutex> * vul
         return false;
     }
 
-    // Release vulkan_lock before loading CPU weights from storage so Vulkan APM is not stalled.
-    if (vulkan_lock && vulkan_lock->owns_lock()) {
-        vulkan_lock->unlock();
-    }
-
-    auto cpu_runner = std::make_unique<flowGGUFModelRunner>();
-    cpu_runner->set_num_threads(loaded_threads_);
-    const bool loaded =
-        cpu_runner->load_from_gguf(encoder_gguf_path_, flow_matching_gguf_path_, flow_extra_gguf_path_, "cpu");
-    if (loaded) {
-        cpu_runner->set_num_threads(loaded_threads_);
-        cpu_runner->set_export_caches_to_host(false);
-    }
-    const bool ready = loaded &&
-                       cpu_runner->init_from_host_caches(live_cache, spk_bc_.data(), 1, n_timesteps_, temperature_,
-                                                         first_chunk_tokens_) &&
-                       cpu_runner->import_rng_state(rng_state);
+    auto         cpu_runner = std::make_unique<flowGGUFModelRunner>();
+    const double slow_ms    = runner_->last_compute_ms();
+    const bool   switched   = transition_vulkan_to_cpu_locked(
+        vulkan_lock,
+        [&]() -> bool {
+            cpu_runner->set_num_threads(loaded_threads_);
+            const bool loaded =
+                cpu_runner->load_from_gguf(encoder_gguf_path_, flow_matching_gguf_path_, flow_extra_gguf_path_, "cpu");
+            if (loaded) {
+                cpu_runner->set_num_threads(loaded_threads_);
+                cpu_runner->set_export_caches_to_host(false);
+            }
+            return loaded &&
+                   cpu_runner->init_from_host_caches(live_cache, spk_bc_.data(), 1, n_timesteps_, temperature_,
+                                                     first_chunk_tokens_) &&
+                   cpu_runner->import_rng_state(rng_state);
+        },
+        [&]() {
+            auto old_runner         = std::move(runner_);
+            runner_                 = std::move(cpu_runner);
+            slow_gpu_fallback_done_ = true;
+            old_runner.reset();
+        });
     slow_gpu_fallback_attempted_ = true;
-    if (!ready) {
+    if (!switched) {
         LOG_ERROR("Token2Mel: slow-GPU CPU fallback failed; keeping Vulkan runner intact\n");
         return false;
     }
 
     std::fprintf(stderr,
                  "[Token2Mel] slow Vulkan GPU detected (%.1f ms/chunk); switched live stream to CPU (%d threads)\n",
-                 runner_->last_compute_ms(), loaded_threads_);
-    runner_                 = std::move(cpu_runner);
-    slow_gpu_fallback_done_ = true;
+                 slow_ms, loaded_threads_);
     return true;
 }
 
@@ -11493,6 +11595,21 @@ bool Token2Wav::start_stream_with_prompt(const Token2Mel::PromptBundle & prompt,
     return true;
 }
 
+void Token2Wav::sync_vulkan_lock_for_stage(std::unique_lock<std::mutex> * vulkan_lock,
+                                           bool                           had_vulkan_lock,
+                                           bool                           stage_uses_vulkan) {
+    if (!vulkan_lock) {
+        return;
+    }
+    if (!stage_uses_vulkan) {
+        if (vulkan_lock->owns_lock()) {
+            vulkan_lock->unlock();
+        }
+    } else if (had_vulkan_lock && !vulkan_lock->owns_lock()) {
+        vulkan_lock->lock();
+    }
+}
+
 bool Token2Wav::push_tokens_window(const int32_t *      tokens,
                                    int64_t              n_tokens,
                                    bool                 is_final,
@@ -11518,26 +11635,21 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
     const int64_t cid      = stream_call_id_++;
     const bool    is_first = (cid == 0);
 
+    const bool had_vulkan_lock = vulkan_lock && vulkan_lock->owns_lock();
+
     // When Token2Mel does not execute on Vulkan (e.g. CPU or slow-GPU fallback), release vulkan_mtx
     // immediately so Vulkan APM does not stall behind CPU Token2Mel.
-    if (vulkan_lock && vulkan_lock->owns_lock() && !t2m_.uses_vulkan()) {
-        vulkan_lock->unlock();
-    }
+    sync_vulkan_lock_for_stage(vulkan_lock, had_vulkan_lock, t2m_.uses_vulkan());
 
     const auto t_t2m0 = clock::now();
     if (!t2m_.push_tokens(tokens, n_tokens, is_final, mel_bct_buf_, vulkan_lock)) {
         LOG_ERROR("Token2Wav.push_tokens_window: Token2Mel.push_tokens failed\n");
         return false;
     }
-    // The CPU vocoder operates on completed host mel data. Keep Vulkan
-    // serialized for a GPU vocoder, and let Vulkan APM proceed during CPU HiFT.
-    if (ggml_backend_is_cpu(voc_model_.backend)) {
-        if (vulkan_lock && vulkan_lock->owns_lock()) {
-            vulkan_lock->unlock();
-        }
-    } else if (vulkan_lock && !vulkan_lock->owns_lock()) {
-        vulkan_lock->lock();
-    }
+    // The CPU (or non-Vulkan) vocoder operates on completed host mel data.
+    // Keep Vulkan serialized only when the vocoder itself runs on Vulkan and
+    // the caller originally entered holding vulkan_lock.
+    sync_vulkan_lock_for_stage(vulkan_lock, had_vulkan_lock, omni_t2w_backend_is_vulkan(voc_model_.backend));
     const auto   t_t2m1 = clock::now();
     const double t2m_ms = std::chrono::duration<double, std::milli>(t_t2m1 - t_t2m0).count();
 

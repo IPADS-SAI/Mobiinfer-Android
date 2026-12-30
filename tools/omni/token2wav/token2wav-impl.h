@@ -31,6 +31,15 @@ namespace flow {
 
 // Complete backend registration before starting Omni init workers.
 void token2wav_load_backends();
+bool token2wav_backend_supports_flash_attn(ggml_backend_t backend, int head_dim);
+ggml_tensor * flow_build_l2_normalize_cb(ggml_context * ctx, ggml_tensor * x_cb, float eps);
+bool runner_precompute_dit_ada(ggml_backend_t                                     backend,
+                               const std::shared_ptr<flow_matching::fmDiT> &      estimator,
+                               int64_t                                            B_total,
+                               int                                                n_timesteps,
+                               ggml_context * &                                   out_ada_ctx,
+                               ggml_backend_buffer_t &                            out_ada_buf,
+                               std::vector<flow_matching::fmPrecomputedStepAda> & out_ada);
 
 class flowCausalMaskedDiffWithXvec;
 class flowExtraModelLoaderGGUF;
@@ -2249,6 +2258,9 @@ class Token2Mel {
     bool did_slow_gpu_fallback() const { return slow_gpu_fallback_done_; }
     static double resolve_slow_gpu_fallback_ms(const char * env_val, double chunk_audio_ms);
     static int    resolve_step_yield_us(const char * env_enable, const char * env_us);
+    static bool   transition_vulkan_to_cpu_locked(std::unique_lock<std::mutex> * vulkan_lock,
+                                                  const std::function<bool()> &  build_cpu_unlocked,
+                                                  const std::function<void()> &  commit_and_destroy_vulkan_locked);
 
     static constexpr int32_t kMelChannels  = 80;
     static constexpr int32_t kSpkDim       = 192;
@@ -2460,6 +2472,9 @@ class Token2Wav {
 
     void set_first_chunk_tokens(int tokens) { t2m_.set_first_chunk_tokens(tokens); }
     int first_chunk_tokens() const { return t2m_.first_chunk_tokens(); }
+    static void sync_vulkan_lock_for_stage(std::unique_lock<std::mutex> * vulkan_lock,
+                                           bool                           had_vulkan_lock,
+                                           bool                           stage_uses_vulkan);
 
     static constexpr int32_t kSampleRate = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLING_RATE;
     static constexpr int32_t kMelCacheLen    = 8;
