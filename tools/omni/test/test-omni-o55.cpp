@@ -5760,6 +5760,61 @@ static int test_duplex_t2w_first_window() {
     return 0;
 }
 
+// The producer sends the tail as one packet. It can cross a short window
+// boundary before the full graph consumes the remainder.
+static int test_duplex_t2w_packets() {
+    using namespace omni::flow;
+    constexpr size_t overlap = Token2Mel::kPreLookahead;
+    constexpr size_t packet = Token2Mel::kChunkMain;
+    CHECK(!duplex_t2w_enqueue_mid_chunk(25, 28, true));
+    CHECK(!duplex_t2w_enqueue_mid_chunk(25, 28, false)); // earlier packet may have ended early
+    CHECK(duplex_t2w_enqueue_mid_chunk(13, 16, false));
+    CHECK(!duplex_t2w_enqueue_mid_chunk(13, 16, true));
+    CHECK(duplex_t2w_enqueue_mid_chunk(26, 16, false));
+    CHECK(duplex_t2w_enqueue_mid_chunk(51, 16, false));
+
+    for (int first = 16; first <= 28; ++first) {
+        for (size_t chunks = 0; chunks <= 6; ++chunks) {
+            for (size_t tail = chunks ? 0 : 1; tail <= 26; ++tail) {
+                size_t buffered = overlap, sent = 0, pcm = 0, cache = 0;
+                int remaining = duplex_t2w_fast_start_windows(first);
+                int finals = 0;
+                const size_t nonfinal = chunks * packet;
+                const size_t total = nonfinal + tail;
+                for (size_t i = 1; i <= nonfinal + 1; ++i) {
+                    const bool end = i > nonfinal;
+                    if (!end) {
+                        const bool boundary = i % packet == 0;
+                        const bool early = duplex_t2w_enqueue_mid_chunk(i, first, boundary);
+                        CHECK(!boundary || !early);
+                        if (!boundary && !early) continue;
+                    }
+                    const size_t next = end ? total : i;
+                    buffered += next - sent;
+                    sent = next;
+                    while (buffered) {
+                        const size_t width = remaining ? first : Token2Mel::kDt;
+                        const auto frame = duplex_t2w_window(buffered, width, end);
+                        if (!frame.tokens) break;
+                        CHECK(frame.advance > 0 && frame.advance <= buffered);
+                        CHECK(!frame.final || end);
+                        const size_t mel = Token2Mel::valid_mel_frames(
+                            frame.final ? Token2Mel::kDt : width, frame.tokens, frame.final);
+                        pcm += Token2Wav::emitted_samples((cache + mel) * Token2Wav::kSamplesPerMel, frame.final);
+                        cache = Token2Wav::kMelCacheLen;
+                        buffered -= frame.advance;
+                        if (!frame.final && remaining) --remaining;
+                        finals += frame.final;
+                    }
+                }
+                CHECK(buffered == 0 && finals == 1);
+                CHECK(pcm == (total + overlap) * Token2Mel::kMelFramesPerToken * Token2Wav::kSamplesPerMel);
+            }
+        }
+    }
+    return 0;
+}
+
 static int test_t2w_nt2_cache_selection() {
     using namespace omni::flow;
     namespace fs = std::filesystem;
@@ -5997,6 +6052,7 @@ int main(int argc, char ** argv) {
     if (test_dspark_htp_pinning() != 0) return 1;
     if (test_prefill_and_verify_limits() != 0) return 1;
     if (test_duplex_t2w_first_window() != 0) return 1;
+    if (test_duplex_t2w_packets() != 0) return 1;
     if (test_t2w_dsp_smoothness() != 0) return 1;
     if (test_simplex_eog() != 0) return 1;
     if (test_duplex_verify_and_unit_close() != 0) return 1;

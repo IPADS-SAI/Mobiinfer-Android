@@ -8669,7 +8669,7 @@ static bool generate_audio_tokens_local(
         100;  // 🔧 单工模式：至少生成 100 个 tokens 防止过早 EOS
     
     const int first_window = ctx_omni->t2w_first_window;
-    const bool fast_start = ctx_omni->duplex_mode && first_window < omni::flow::Token2Mel::kDt;
+    const bool cpp_duplex = ctx_omni->duplex_mode && !ctx_omni->use_python_token2wav;
     std::vector<int32_t> stream_buffer;
     bool generation_ok = true;
 
@@ -8746,8 +8746,9 @@ static bool generate_audio_tokens_local(
         audio_work.finish();
 
         // Let the final T2W window drain the turn's tail in one flush.
-        const bool ready = fast_start
-            ? omni::flow::duplex_t2w_ready_to_enqueue(ctx_omni->tts_all_generated_tokens.size(), first_window)
+        const bool ready = cpp_duplex
+            ? omni::flow::duplex_t2w_enqueue_mid_chunk(
+                ctx_omni->tts_all_generated_tokens.size(), first_window, is_eos || t + 1 == max_audio_tokens)
             : stream_buffer.size() >= omni::flow::Token2Mel::kChunkMain;
         if (ready && !stream_buffer.empty() && ctx_omni->t2w_thread_info && !is_end_of_turn) {
             auto t2w_out = std::make_unique<T2WOut>();
