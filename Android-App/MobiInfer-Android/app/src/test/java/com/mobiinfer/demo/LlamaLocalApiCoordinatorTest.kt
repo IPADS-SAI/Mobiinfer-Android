@@ -45,6 +45,13 @@ class LlamaLocalApiCoordinatorTest {
         var stopForegroundCalls = 0
 
         val model = ModelInfo.ALL_KNOWN_MODELS.first()
+        var runtimeCapabilities: RuntimeCapabilities? = null
+        var backendProbed: Boolean = true
+        val quarantine = RuntimeBackendQuarantine()
+        var memorySignal = EngineCapabilityArbitrator.LiveMemorySignal.UNKNOWN
+        var activeStacks = EngineCapabilityArbitrator.ActiveStacksSnapshot()
+        var evictIdlePeersHandler: (Set<EngineCapabilityArbitrator.PeerStack>) -> Boolean = { it.isEmpty() }
+        val evictedPeerCalls = mutableListOf<Set<EngineCapabilityArbitrator.PeerStack>>()
 
         val coordinator = LlamaLocalApiCoordinator(
             isNativeLoaded = { nativeLoaded },
@@ -98,6 +105,15 @@ class LlamaLocalApiCoordinatorTest {
             logInfo = {},
             logWarn = { _, _ -> },
             logRuntime = {},
+            runtimeCapabilitiesProvider = { runtimeCapabilities },
+            isBackendProbed = { backendProbed },
+            quarantine = quarantine,
+            readMemorySignal = { memorySignal },
+            readActiveStacks = { activeStacks },
+            evictIdlePeers = { targets ->
+                evictedPeerCalls += targets
+                evictIdlePeersHandler(targets)
+            },
         )
     }
 
@@ -294,5 +310,168 @@ class LlamaLocalApiCoordinatorTest {
         h.nativeTimedOut = true
         assertEquals("", h.coordinator.localApiInternalTokenOnDispatcher())
         assertEquals(LocalApiTelemetrySnapshot.EMPTY, h.coordinator.getLocalApiTelemetry())
+    }
+
+    private fun readyRuntime(
+        ramBytes: Long = 16_000_000_000L,
+        hyperOs: Boolean = false,
+        activeBackend: RuntimeBackend = RuntimeBackend.NPU_HEXAGON,
+    ): RuntimeCapabilities {
+        val hex = BackendCapability(
+            status = CapabilityStatus.READY,
+            rawArch = 81,
+            selectedSkel = 81,
+            nHvx = 6,
+            nHmx = 1,
+            smokeOps = listOf("ADD_F32_64x64"),
+        )
+        val vk = BackendCapability(
+            status = CapabilityStatus.READY,
+            apiVersion = 1L,
+            smokeOps = listOf("RMS_NORM_F32_64", "MUL_MAT_VEC_Q4_K_256"),
+        )
+        val profile = DeviceCapabilityProfile(
+            cacheFingerprint = "local-api-fp",
+            sdkInt = 35,
+            abi = "arm64-v8a",
+            socModel = "SM8850",
+            ramBytes = ramBytes,
+            shippedSkels = listOf(79, 81),
+        ).withBackends(mapOf(ProbeBackend.HEXAGON to hex, ProbeBackend.VULKAN to vk))
+        return RuntimeCapabilities(
+            profile = profile,
+            enabledMask = CapabilityProbePolicy.readyMask(profile),
+            activeBackend = activeBackend,
+            temporaryFallback = false,
+            retryHtpOnRestart = false,
+            imageSkels = setOf(81),
+            hyperOsDmaBufCapped = hyperOs,
+        )
+    }
+
+    @Test
+    fun capabilityPendingAndQuarantineGateStartRebindAndSilentLoopback() {
+        val h = Harness()
+        h.runtimeCapabilities = readyRuntime()
+
+        // 1. Pending probe rejects start cleanly with ZERO native rebinds.
+        h.backendProbed = false
+        assertEquals(
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_CAPABILITY_PENDING,
+            h.coordinator.startLocalApiOnDispatcher(8080, select("k"), lanEnabled = false),
+        )
+        assertTrue(h.rebindCalls.isEmpty())
+        assertFalse(h.coordinator.isUserExposed)
+
+        // 2. Quarantined Hexagon rejects start AND blocks silent loopback bind.
+        h.backendProbed = true
+        h.quarantine.quarantine(
+            RuntimeBackendQuarantine.Backend.HEXAGON,
+            RuntimeBackendQuarantine.ReasonCodes.DSP_FATAL_TIMEOUT_0XC,
+        )
+        assertEquals(
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_BACKEND_QUARANTINED,
+            h.coordinator.startLocalApiOnDispatcher(8080, select("k"), lanEnabled = false),
+        )
+        assertEquals(0, h.coordinator.ensureSilentLoopbackListenerLocked())
+        assertTrue(h.rebindCalls.isEmpty())
+
+        // 3. Clearing quarantine recovers start cleanly.
+        h.quarantine.clear(RuntimeBackendQuarantine.Backend.HEXAGON)
+        assertEquals(8080, h.coordinator.startLocalApiOnDispatcher(8080, select("k"), lanEnabled = true))
+        assertTrue(h.coordinator.isUserExposed)
+
+        // 4. Mid-session quarantine during LAN toggle tears down exposed listener cleanly.
+        h.quarantine.quarantine(
+            RuntimeBackendQuarantine.Backend.HEXAGON,
+            RuntimeBackendQuarantine.ReasonCodes.DMABUF_OOM,
+        )
+        val rebindCountBefore = h.rebindCalls.size
+        assertEquals(
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_BACKEND_QUARANTINED,
+            h.coordinator.restartLocalApiForLanChangeOnDispatcher(lanEnabled = false),
+        )
+        assertFalse(h.coordinator.isUserExposed)
+        assertEquals(0, h.coordinator.localApiPortFlow.value)
+        assertEquals(rebindCountBefore, h.rebindCalls.size)
+        assertTrue(h.stopNativeCalls >= 1)
+    }
+
+    @Test
+    fun hyperOsMemoryWindowAndPeerEvictionArbitrateLocalApiExposure() {
+        val gib = 1024L * 1024L * 1024L
+        val h = Harness()
+        h.runtimeCapabilities = readyRuntime(ramBytes = 16_000_000_000L, hyperOs = true)
+
+        // Below HyperOS 1 GiB headroom floor -> rejected deterministically without binding.
+        h.memorySignal = EngineCapabilityArbitrator.LiveMemorySignal(
+            availableRamBytes = 800L * 1024L * 1024L,
+            lowMemory = false,
+        )
+        assertEquals(
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_MEMORY_CONSTRAINED,
+            h.coordinator.startLocalApiOnDispatcher(8080, select("k"), lanEnabled = true),
+        )
+        assertTrue(h.rebindCalls.isEmpty())
+
+        // Busy TTS peer -> rejected without eviction or native bind.
+        h.memorySignal = EngineCapabilityArbitrator.LiveMemorySignal(availableRamBytes = 4L * gib, lowMemory = false)
+        h.activeStacks = EngineCapabilityArbitrator.ActiveStacksSnapshot(ttsLoaded = true, ttsBusy = true)
+        assertEquals(
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_PEER_STACK_BUSY,
+            h.coordinator.startLocalApiOnDispatcher(8080, select("k"), lanEnabled = true),
+        )
+        assertTrue(h.evictedPeerCalls.isEmpty())
+        assertTrue(h.rebindCalls.isEmpty())
+
+        // Idle TTS peer on HyperOS -> evicted cleanly before LAN bind, admitted as ADMIT_DEGRADED.
+        h.activeStacks = EngineCapabilityArbitrator.ActiveStacksSnapshot(ttsLoaded = true, ttsBusy = false)
+        h.evictIdlePeersHandler = { targets ->
+            if (EngineCapabilityArbitrator.PeerStack.TTS in targets) {
+                h.activeStacks = EngineCapabilityArbitrator.ActiveStacksSnapshot()
+                true
+            } else {
+                false
+            }
+        }
+        assertEquals(8080, h.coordinator.startLocalApiOnDispatcher(8080, select("k"), lanEnabled = true))
+        assertEquals(listOf(setOf(EngineCapabilityArbitrator.PeerStack.TTS)), h.evictedPeerCalls)
+        assertEquals(
+            EngineCapabilityArbitrator.DecisionStatus.ADMIT_DEGRADED,
+            h.coordinator.lastArbitrationDecision?.status,
+        )
+        assertTrue(
+            EngineCapabilityArbitrator.ArbitrationReason.LAN_EXPOSURE_CONSTRAINED in
+                h.coordinator.lastArbitrationDecision?.reasons.orEmpty(),
+        )
+    }
+
+    @Test
+    fun lowRamHexagonMoeAndVulkanQuarantineEnforceBackendSpecificGates() {
+        val h = Harness()
+        h.runtimeCapabilities = readyRuntime(ramBytes = 6_000_000_000L)
+        assertEquals(
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_MEMORY_CONSTRAINED,
+            h.coordinator.startLocalApiOnDispatcher(8080, select("k"), lanEnabled = false),
+        )
+        assertTrue(h.rebindCalls.isEmpty())
+
+        // Dense embedded server on Vulkan respects Vulkan quarantine independently of Hexagon.
+        val vk = Harness().apply {
+            loadedModelIsMoe = false
+            isLoadedHexagonNpu = false
+            isDenseUsingEmbeddedServer = true
+            runtimeCapabilities = readyRuntime(activeBackend = RuntimeBackend.GPU_VULKAN)
+        }
+        vk.quarantine.quarantine(
+            RuntimeBackendQuarantine.Backend.VULKAN,
+            RuntimeBackendQuarantine.ReasonCodes.VULKAN_DEVICE_LOST,
+        )
+        assertEquals(
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_BACKEND_QUARANTINED,
+            vk.coordinator.startLocalApiOnDispatcher(8080, select("k"), lanEnabled = false),
+        )
+        vk.quarantine.clearAll()
+        assertEquals(8080, vk.coordinator.startLocalApiOnDispatcher(8080, select("k"), lanEnabled = false))
     }
 }

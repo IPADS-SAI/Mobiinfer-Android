@@ -14,6 +14,7 @@ import android.widget.ImageButton
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -25,6 +26,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.slider.Slider
 import com.google.android.material.textfield.TextInputEditText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -37,6 +39,35 @@ class TtsActivity : AppCompatActivity() {
     companion object {
         private val TAG = TtsActivity::class.java.simpleName
         private var activeInstanceCount = 0
+
+        @StringRes
+        internal fun resolveArbitrationFeedbackRes(
+            decision: EngineCapabilityArbitrator.ArbitrationDecision?,
+        ): Int? {
+            if (decision == null) return null
+            val reasons = decision.reasons
+            return when {
+                EngineCapabilityArbitrator.ArbitrationReason.UNSUPPORTED_ABI in reasons ||
+                    EngineCapabilityArbitrator.ArbitrationReason.SDK_TOO_LOW in reasons ->
+                    R.string.model_activation_unsupported
+                EngineCapabilityArbitrator.ArbitrationReason.PEER_IMAGE_BUSY in reasons ->
+                    R.string.image_api_busy_interactive_conflict
+                EngineCapabilityArbitrator.ArbitrationReason.PEER_LLM_BUSY in reasons ||
+                    EngineCapabilityArbitrator.ArbitrationReason.BACKEND_QUARANTINED in reasons ||
+                    EngineCapabilityArbitrator.ArbitrationReason.RUNTIME_UNAVAILABLE in reasons ->
+                    R.string.model_activation_temporary
+                EngineCapabilityArbitrator.ArbitrationReason.PROBE_PENDING in reasons ->
+                    R.string.model_activation_checking
+                EngineCapabilityArbitrator.ArbitrationReason.RAM_TIER_TOO_LOW in reasons ||
+                    EngineCapabilityArbitrator.ArbitrationReason.RAM_TIER_CONSTRAINED in reasons ||
+                    EngineCapabilityArbitrator.ArbitrationReason.HYPEROS_DMABUF_CAPPED in reasons ||
+                    EngineCapabilityArbitrator.ArbitrationReason.OS_LOW_MEMORY in reasons ||
+                    EngineCapabilityArbitrator.ArbitrationReason.AVAILABLE_RAM_BELOW_WINDOW in reasons ->
+                    R.string.model_activation_large_weights
+                !decision.isPermitted -> R.string.tts_model_load_failed
+                else -> null
+            }
+        }
     }
 
     private lateinit var etText: TextInputEditText
@@ -219,13 +250,21 @@ class TtsActivity : AppCompatActivity() {
                 // Load model on IO thread
                 withContext(Dispatchers.Default) {
                     val ok = engine.loadModel()
+                    val decision = engine.lastArbitrationDecision
                     withContext(Dispatchers.Main) {
                         if (!ok) {
-                            Toast.makeText(this@TtsActivity,
-                                R.string.tts_model_load_failed, Toast.LENGTH_LONG).show()
+                            val resId = resolveArbitrationFeedbackRes(decision) ?: R.string.tts_model_load_failed
+                            Toast.makeText(this@TtsActivity, resId, Toast.LENGTH_LONG).show()
+                        } else if (decision?.status == EngineCapabilityArbitrator.DecisionStatus.ADMIT_DEGRADED) {
+                            resolveArbitrationFeedbackRes(decision)?.let { advisoryRes ->
+                                tvStatus.visibility = View.VISIBLE
+                                tvStatus.setText(advisoryRes)
+                            }
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error in loadTtsModels", e)
             }
@@ -273,7 +312,18 @@ class TtsActivity : AppCompatActivity() {
                         btnGenerate.isEnabled = true
                         btnGenerate.setText(R.string.tts_generate)
                         progressGenerate.visibility = View.GONE
-                        tvStatus.visibility = View.GONE
+                        val decision = engine.lastArbitrationDecision
+                        val advisoryRes = if (decision?.status == EngineCapabilityArbitrator.DecisionStatus.ADMIT_DEGRADED) {
+                            resolveArbitrationFeedbackRes(decision)
+                        } else {
+                            null
+                        }
+                        if (advisoryRes != null) {
+                            tvStatus.visibility = View.VISIBLE
+                            tvStatus.setText(advisoryRes)
+                        } else {
+                            tvStatus.visibility = View.GONE
+                        }
                     }
                     is TtsState.Generating -> {
                         isGenerating = true
@@ -285,11 +335,17 @@ class TtsActivity : AppCompatActivity() {
                     }
                     is TtsState.Error -> {
                         isGenerating = false
-                        btnGenerate.isEnabled = true
+                        btnGenerate.isEnabled = engine.isLoaded
                         btnGenerate.setText(R.string.tts_generate)
                         progressGenerate.visibility = View.GONE
                         tvStatus.visibility = View.VISIBLE
-                        tvStatus.text = getString(R.string.tts_error, state.exception.message)
+                        val ex = state.exception
+                        if (ex is TtsArbitrationException) {
+                            val resId = resolveArbitrationFeedbackRes(ex.decision) ?: R.string.tts_model_load_failed
+                            tvStatus.setText(resId)
+                        } else {
+                            tvStatus.text = getString(R.string.tts_error, ex.message)
+                        }
                     }
                 }
             }

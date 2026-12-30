@@ -12,6 +12,7 @@ import android.view.View
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
+import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -341,7 +342,12 @@ internal class LocalApiSettingsController(
                     keyError = R.string.local_api_key_read_failed
                     nextPort = 0
                 } else {
-                    message = activity.getString(R.string.local_api_start_failed, previousPort)
+                    val mappedRes = resolveLocalApiErrorRes(nextPort)
+                    message = if (mappedRes != null) {
+                        activity.getString(mappedRes)
+                    } else {
+                        activity.getString(R.string.local_api_start_failed, previousPort)
+                    }
                     if (nextPort < 0) nextPort = 0
                 }
             } catch (e: CancellationException) {
@@ -555,30 +561,87 @@ internal class LocalApiSettingsController(
                     message = activity.getString(R.string.local_api_port_collision, conflictPort)
                     return@launch
                 }
-                LlamaEngine.awaitBackendProbed()
+                val (probed, runtime) = EngineCapabilityArbitrator.awaitRuntimeCapabilities(activity)
+                if (!probed) {
+                    message = activity.getString(R.string.model_activation_checking)
+                    return@launch
+                }
                 val model = LlamaEngine.getSelectedModel(activity)
                 model.requireActivation(activity)
+                val isHexagonBackend = LlamaEngine.getActiveBackend().isHexagonNpu
+                val isTargetMoe = model.expertsDirectory != null
+                val denseEmbedded = !isTargetMoe && !model.isImage && !model.isTts &&
+                    (LlamaEngine.denseServerFirstEnabled || engine.isDenseUsingEmbeddedServer)
+                val localApiEligible = (isTargetMoe && isHexagonBackend) || denseEmbedded
+                if (!localApiEligible) {
+                    message = activity.getString(R.string.local_api_unsupported)
+                    return@launch
+                }
+                val lanEnabled = LlamaEngine.isLocalApiLanEnabled(activity)
+                var arbDecision = withContext(Dispatchers.IO) {
+                    EngineCapabilityArbitrator.evaluateLocalServer(
+                        runtime = runtime,
+                        probed = probed,
+                        isLoadedHexagonNpu = isHexagonBackend,
+                        loadedModelIsMoe = isTargetMoe,
+                        denseUsingEmbeddedServer = denseEmbedded,
+                        exposingExternal = true,
+                        lanEnabled = lanEnabled,
+                        memory = EngineCapabilityArbitrator.sampleLiveMemory(activity),
+                        stacks = EngineCapabilityArbitrator.snapshotActiveStacks(),
+                    )
+                }
+                if (arbDecision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST &&
+                    EngineCapabilityArbitrator.PeerStack.TTS in arbDecision.evictTargets
+                ) {
+                    val ttsReleased = TtsEngine.releaseIdleIfUnowned()
+                    if (!ttsReleased) {
+                        message = activity.getString(R.string.model_activation_temporary)
+                        return@launch
+                    }
+                    arbDecision = withContext(Dispatchers.IO) {
+                        EngineCapabilityArbitrator.evaluateLocalServer(
+                            runtime = runtime,
+                            probed = probed,
+                            isLoadedHexagonNpu = isHexagonBackend,
+                            loadedModelIsMoe = isTargetMoe,
+                            denseUsingEmbeddedServer = denseEmbedded,
+                            exposingExternal = true,
+                            lanEnabled = lanEnabled,
+                            memory = EngineCapabilityArbitrator.sampleLiveMemory(activity),
+                            stacks = EngineCapabilityArbitrator.snapshotActiveStacks(),
+                        )
+                    }
+                }
+                // Idle ImageEngine eviction is owned atomically by DualStackArbitrator.withLlmLease
+                // inside prepareLocalApiModel/startLocalApi; block every other non-permitted outcome here.
+                val onlyIdleImagePending =
+                    arbDecision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST &&
+                        arbDecision.evictTargets == setOf(EngineCapabilityArbitrator.PeerStack.IMAGE)
+                if (!arbDecision.isPermitted ||
+                    (arbDecision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST && !onlyIdleImagePending)
+                ) {
+                    RuntimeLogBuffer.log("local-api", "Start gated by capability arbitrator: ${arbDecision.formatDiagnosticSummary()}")
+                    val errRes = resolveArbitrationErrorRes(arbDecision) ?: R.string.local_api_unsupported
+                    message = activity.getString(errRes)
+                    return@launch
+                }
+                if (arbDecision.status == EngineCapabilityArbitrator.DecisionStatus.ADMIT_DEGRADED) {
+                    RuntimeLogBuffer.log("local-api", "Start admitted with constrained window: ${arbDecision.formatDiagnosticSummary()}")
+                }
+
                 val credential = prepareCredential(keyField) ?: return@launch
                 startingWithKey = credential.requiresKey
                 requestedPort = parsedPort
                 LlamaEngine.setLocalApiPort(activity, requestedPort)
                 portField.setText(requestedPort.toString())
 
-                val localApiEligible =
-                    (model.expertsDirectory != null && LlamaEngine.getActiveBackend().isHexagonNpu) ||
-                        (model.expertsDirectory == null && !model.isImage && !model.isTts &&
-                            (LlamaEngine.denseServerFirstEnabled || engine.isDenseUsingEmbeddedServer))
-                if (!localApiEligible) {
-                    message = activity.getString(R.string.local_api_unsupported)
-                    return@launch
-                }
                 if (!withContext(Dispatchers.IO) { LlamaEngine.modelsExist(activity.applicationContext, model) }) {
                     message = activity.getString(
                         if (model.isLocal) R.string.local_import_unavailable else R.string.local_api_model_missing,
                     )
                     return@launch
                 }
-                val lanEnabled = LlamaEngine.isLocalApiLanEnabled(activity)
                 nextBindHost = LlamaEngine.localApiBindHost(lanEnabled)
                 renderLocalApi(0, starting = true, bindHost = nextBindHost, lanEndpoints = emptyList())
                 message = activity.getString(R.string.local_api_load_failed)
@@ -598,7 +661,8 @@ internal class LocalApiSettingsController(
                     }
                     nextPort == LlamaEngine.LOCAL_API_ERR_INVALID_PORT -> activity.getString(R.string.local_api_invalid_port)
                     nextPort == LlamaEngine.LOCAL_API_ERR_UNSUPPORTED -> activity.getString(R.string.local_api_unsupported)
-                    else -> activity.getString(R.string.local_api_start_failed, requestedPort)
+                    else -> resolveLocalApiErrorRes(nextPort)?.let { activity.getString(it) }
+                        ?: activity.getString(R.string.local_api_start_failed, requestedPort)
                 }
                 if (nextPort < 0) nextPort = 0
             } catch (e: CancellationException) {
@@ -632,8 +696,49 @@ internal class LocalApiSettingsController(
         }
     }
 
-    private companion object {
+    internal companion object {
         private const val TAG = "ModelManagerActivity"
+
+        @StringRes
+        internal fun resolveLocalApiErrorRes(errorCode: Int): Int? = when (errorCode) {
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_CAPABILITY_PENDING -> R.string.model_activation_checking
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_BACKEND_QUARANTINED -> R.string.model_activation_temporary
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_MEMORY_CONSTRAINED -> R.string.model_activation_large_weights
+            LlamaLocalApiCoordinator.LOCAL_API_ERR_PEER_STACK_BUSY ->
+                if (ImageLocalApiController.isBusy) {
+                    R.string.image_api_busy_interactive_conflict
+                } else {
+                    R.string.chat_image_busy_conflict
+                }
+            LlamaEngine.LOCAL_API_ERR_INVALID_PORT -> R.string.local_api_invalid_port
+            LlamaEngine.LOCAL_API_ERR_UNSUPPORTED -> R.string.local_api_unsupported
+            else -> null
+        }
+
+        @StringRes
+        internal fun resolveArbitrationErrorRes(
+            decision: EngineCapabilityArbitrator.ArbitrationDecision,
+        ): Int? = when {
+            decision.status == EngineCapabilityArbitrator.DecisionStatus.PENDING ->
+                R.string.model_activation_checking
+            EngineCapabilityArbitrator.ArbitrationReason.BACKEND_QUARANTINED in decision.reasons ||
+                EngineCapabilityArbitrator.ArbitrationReason.PEER_TTS_BUSY in decision.reasons ->
+                R.string.model_activation_temporary
+            EngineCapabilityArbitrator.ArbitrationReason.PEER_IMAGE_BUSY in decision.reasons ->
+                if (ImageLocalApiController.isBusy) {
+                    R.string.image_api_busy_interactive_conflict
+                } else {
+                    R.string.chat_image_busy_conflict
+                }
+            EngineCapabilityArbitrator.ArbitrationReason.OS_LOW_MEMORY in decision.reasons ||
+                EngineCapabilityArbitrator.ArbitrationReason.AVAILABLE_RAM_BELOW_WINDOW in decision.reasons ||
+                EngineCapabilityArbitrator.ArbitrationReason.VMEM_TIER_NONE in decision.reasons ||
+                EngineCapabilityArbitrator.ArbitrationReason.RAM_TIER_TOO_LOW in decision.reasons ->
+                R.string.model_activation_large_weights
+            EngineCapabilityArbitrator.ArbitrationReason.BACKEND_NOT_ADMITTED in decision.reasons ->
+                R.string.local_api_unsupported
+            else -> null
+        }
     }
 }
 
