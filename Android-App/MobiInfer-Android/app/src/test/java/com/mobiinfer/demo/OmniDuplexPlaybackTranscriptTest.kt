@@ -50,12 +50,13 @@ class OmniDuplexPlaybackTranscriptTest {
     }
 
     @Test
-    fun playbackQueueTracksQueuedFramesAndFinalMarker() {
+    fun playbackQueueTracksQueuedFramesAndFinalMarkerAcrossMultipleTurns() {
         val queue = OmniVoiceSession.PlaybackQueue(capacity = 4)
         val gen = queue.current()
         assertEquals(0L, queue.queuedFrames(gen))
         assertFalse(queue.hasFinal(gen))
 
+        // Turn 1: two PCM chunks + empty final marker.
         assertTrue(queue.offer(gen, FloatArray(9_360), 24_000, isFinal = false))
         assertEquals(9_360L, queue.queuedFrames(gen))
         assertFalse(queue.hasFinal(gen))
@@ -68,12 +69,86 @@ class OmniDuplexPlaybackTranscriptTest {
         checkNotNull(queue.poll(gen))
         assertEquals(12_480L, queue.queuedFrames(gen))
         assertTrue(queue.hasFinal(gen))
+        checkNotNull(queue.poll(gen))
+        assertEquals(0L, queue.queuedFrames(gen))
+        assertTrue(queue.hasFinal(gen))
+        val turn1Final = checkNotNull(queue.poll(gen))
+        assertTrue(turn1Final.isFinal)
+        // Draining Turn 1 on the SAME Generation must clear hasFinal()!
+        assertFalse(queue.hasFinal(gen))
+
+        // Turn 2 on the SAME Generation (normal drained turn without discard()):
+        // must still enforce 480 ms prefill and 720 ms post-pause rebuffer hysteresis!
+        val buffer = PlaybackBuffer()
+        assertTrue(queue.offer(gen, FloatArray(9_360), 24_000, isFinal = false))
+        val turn2Chunk1 = checkNotNull(queue.poll(gen))
+        assertFalse(turn2Chunk1.isFinal)
+        assertFalse(queue.hasFinal(gen))
+        assertEquals(
+            Action.WAIT,
+            buffer.onPacket(
+                bufferedFrames = turn2Chunk1.samples.size.toLong() + queue.queuedFrames(gen),
+                isFinal = turn2Chunk1.isFinal || queue.hasFinal(gen),
+                packetWritten = false,
+            ),
+        )
+        assertTrue(queue.offer(gen, FloatArray(12_480), 24_000, isFinal = false))
+        assertEquals(
+            Action.PLAY,
+            buffer.onPacket(
+                bufferedFrames = turn2Chunk1.samples.size.toLong() + queue.queuedFrames(gen),
+                isFinal = turn2Chunk1.isFinal || queue.hasFinal(gen),
+                packetWritten = false,
+            ),
+        )
+        assertEquals(Action.PAUSE, buffer.onIdle(OmniVoiceSession.PLAYBACK_PAUSE_CUSHION_FRAMES.toLong()))
+        assertTrue(buffer.rebuffering)
+        assertEquals(
+            Action.WAIT,
+            buffer.onPacket(
+                bufferedFrames = OmniVoiceSession.PLAYBACK_PREFILL_FRAMES,
+                isFinal = queue.hasFinal(gen),
+                packetWritten = false,
+            ),
+        )
+        assertEquals(
+            Action.PLAY,
+            buffer.onPacket(
+                bufferedFrames = OmniVoiceSession.PLAYBACK_REBUFFER_FRAMES,
+                isFinal = queue.hasFinal(gen),
+                packetWritten = false,
+            ),
+        )
 
         queue.discard()
         assertEquals(0L, queue.queuedFrames(gen))
         assertFalse(queue.hasFinal(gen))
         assertEquals(0L, queue.queuedFrames(queue.current()))
         assertFalse(queue.hasFinal(queue.current()))
+    }
+
+    @Test
+    fun playbackContinuityStatsTracksPausesAndResetsCleanly() {
+        val stats = OmniVoiceSession.PlaybackContinuityStats()
+        stats.onPlay(1_000L)
+        assertEquals(1_000L, stats.playStartedMs)
+        assertEquals(0, stats.pauseCount)
+        assertEquals(0L, stats.totalPauseMs)
+        assertEquals(0L, stats.maxPauseMs)
+
+        stats.onPause(1_500L)
+        stats.onPlay(1_720L)
+        stats.onPause(2_700L)
+        stats.onPlay(3_050L)
+        assertEquals(2, stats.pauseCount)
+        assertEquals(570L, stats.totalPauseMs)
+        assertEquals(350L, stats.maxPauseMs)
+
+        stats.reset()
+        assertEquals(0, stats.pauseCount)
+        assertEquals(0L, stats.totalPauseMs)
+        assertEquals(0L, stats.maxPauseMs)
+        assertEquals(0L, stats.playStartedMs)
     }
 
     @Test

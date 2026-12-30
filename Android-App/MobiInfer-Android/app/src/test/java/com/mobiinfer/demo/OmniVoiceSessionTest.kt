@@ -464,6 +464,56 @@ class OmniVoiceSessionTest {
         )
         assertTrue(followUpPlan.pushAudio)
         assertFalse(followUpPlan.attachVision)
+
+        // Active AI speaking turns must suppress non-forced periodic video frame attachment
+        // (preventing 1.2s VPM+prefill HTP0 stalls mid-reply), while keeping explicit refresh allowed.
+        val duringModelSpeak = OmniVoiceSession.planDuplexAudioUnitDispatch(
+            isInitialOpenUnit = false,
+            hasUserSpeech = true,
+            trailingSilenceAfterSpeech = 0,
+            modelSpeakingTurnActive = true,
+            playbackAiSpeaking = false,
+            pendingUnitsInEngine = 0,
+            cameraEnabled = true,
+            visionRefreshRequested = false,
+            nowElapsedMs = 8_000L,
+            lastVisionPushElapsedMs = 1_000L,
+            fastDuplexVision1Hz = true,
+        )
+        assertTrue(duringModelSpeak.pushAudio)
+        assertFalse(duringModelSpeak.attachVision)
+
+        val duringPlaybackSpeak = OmniVoiceSession.planDuplexAudioUnitDispatch(
+            isInitialOpenUnit = false,
+            hasUserSpeech = true,
+            trailingSilenceAfterSpeech = 0,
+            modelSpeakingTurnActive = false,
+            playbackAiSpeaking = true,
+            pendingUnitsInEngine = 0,
+            cameraEnabled = true,
+            visionRefreshRequested = false,
+            nowElapsedMs = 8_000L,
+            lastVisionPushElapsedMs = 1_000L,
+            fastDuplexVision1Hz = true,
+        )
+        assertTrue(duringPlaybackSpeak.pushAudio)
+        assertFalse(duringPlaybackSpeak.attachVision)
+
+        val forcedDuringSpeak = OmniVoiceSession.planDuplexAudioUnitDispatch(
+            isInitialOpenUnit = false,
+            hasUserSpeech = true,
+            trailingSilenceAfterSpeech = 0,
+            modelSpeakingTurnActive = true,
+            playbackAiSpeaking = true,
+            pendingUnitsInEngine = 0,
+            cameraEnabled = true,
+            visionRefreshRequested = true,
+            nowElapsedMs = 8_000L,
+            lastVisionPushElapsedMs = 1_000L,
+            fastDuplexVision1Hz = true,
+        )
+        assertTrue(forcedDuringSpeak.pushAudio)
+        assertTrue(forcedDuringSpeak.attachVision)
     }
 
     @Test

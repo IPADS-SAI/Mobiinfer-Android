@@ -1618,7 +1618,9 @@ internal class OmniVoiceSession {
                         val now = SystemClock.elapsedRealtime()
                         if (onsetMicGen != null && onsetMicGen == call.micGen.get() && !call.isMicSuppressed()) {
                             speechFrame.set(null)
-                            captureVideoFrame(refreshCamera = true)?.let { speechFrame.set(onsetMicGen to it) }
+                            if (!modelSpeakingTurnActive.get() && !playback.isAiSpeaking(now)) {
+                                captureVideoFrame(refreshCamera = true)?.let { speechFrame.set(onsetMicGen to it) }
+                            }
                             continue
                         }
 
@@ -1752,14 +1754,17 @@ internal class OmniVoiceSession {
                                 return@synchronized
                             }
                             val now = SystemClock.elapsedRealtime()
-                            val onsetFrame = if (effectiveHasSpeech && !quickPromptActive && !captured.isBargeIn) {
+                            val aiSpeechActive = modelSpeakingTurnActive.get() || playback.isAiSpeaking(now)
+                            val onsetFrame = if (effectiveHasSpeech && !quickPromptActive && !captured.isBargeIn &&
+                                (!aiSpeechActive || explicitRefresh)
+                            ) {
                                 speechFrame.getAndSet(null)?.takeIf { it.first == captured.micGen }?.second
                             } else null
                             val forcedCapture = forceVideoCapture(explicitRefresh, onsetFrame != null)
                             val admitted = when {
                                 quickPromptActive || captured.isBargeIn -> null
                                 onsetFrame != null || frame != null -> offerVideoFrame(onsetFrame ?: frame, now, forcedCapture)
-                                plan.attachVision && effectiveHasSpeech ->
+                                plan.attachVision && effectiveHasSpeech && (!aiSpeechActive || explicitRefresh) ->
                                     call.videoFrames.drain(now, isSpeakingOrDecoding(now) || bargeInPendingCommit.get())
                                         ?.takeIf { it.generation == call.camGen.get() && call.cameraEnabled.get() }
                                 else -> null
@@ -1773,7 +1778,7 @@ internal class OmniVoiceSession {
                                 wasInitialOpenUnit = wasInitialOpenUnit,
                                 hasUserSpeech = effectiveHasSpeech,
                                 hasImageBytes = admitted != null,
-                                aiSpeechActive = modelSpeakingTurnActive.get() || playback.isAiSpeaking(now),
+                                aiSpeechActive = aiSpeechActive,
                             )
                             pushDuplexUnitTracked(
                                 audioPcm16k = audioPayload,
@@ -2191,7 +2196,7 @@ internal class OmniVoiceSession {
             internal val size = AtomicInteger()
             internal val dropped = AtomicInteger()
             internal val queuedFrames = AtomicLong(0L)
-            internal val finalQueued = AtomicBoolean(false)
+            internal val finalPackets = AtomicInteger(0)
         }
 
         private val playbackGen = AtomicReference(Generation(0))
@@ -2219,7 +2224,7 @@ internal class OmniVoiceSession {
                 generation.queuedFrames.addAndGet(pcm.size.toLong())
             }
             if (isFinal) {
-                generation.finalQueued.set(true)
+                generation.finalPackets.incrementAndGet()
             }
             generation.packets.add(Packet(pcm, sampleRate, isFinal))
             return true
@@ -2232,6 +2237,9 @@ internal class OmniVoiceSession {
             if (packet.samples.isNotEmpty()) {
                 generation.queuedFrames.addAndGet(-packet.samples.size.toLong())
             }
+            if (packet.isFinal) {
+                generation.finalPackets.updateAndGet { (it - 1).coerceAtLeast(0) }
+            }
             return packet.takeIf { current() === generation }
         }
 
@@ -2239,7 +2247,46 @@ internal class OmniVoiceSession {
             if (current() === generation) generation.queuedFrames.get().coerceAtLeast(0L) else 0L
 
         fun hasFinal(generation: Generation): Boolean =
-            current() === generation && generation.finalQueued.get()
+            current() === generation && generation.finalPackets.get() > 0
+    }
+
+    internal class PlaybackContinuityStats {
+        var pauseCount = 0
+            private set
+        var totalPauseMs = 0L
+            private set
+        var maxPauseMs = 0L
+            private set
+        var playStartedMs = 0L
+            private set
+        private var pausedAtMs = 0L
+
+        fun onPlay(nowElapsedMs: Long) {
+            if (playStartedMs == 0L) {
+                playStartedMs = nowElapsedMs
+            }
+            if (pausedAtMs > 0L) {
+                val pauseMs = (nowElapsedMs - pausedAtMs).coerceAtLeast(0L)
+                totalPauseMs += pauseMs
+                maxPauseMs = maxOf(maxPauseMs, pauseMs)
+                pausedAtMs = 0L
+            }
+        }
+
+        fun onPause(nowElapsedMs: Long) {
+            pauseCount++
+            if (pausedAtMs == 0L) {
+                pausedAtMs = nowElapsedMs
+            }
+        }
+
+        fun reset() {
+            pauseCount = 0
+            totalPauseMs = 0L
+            maxPauseMs = 0L
+            playStartedMs = 0L
+            pausedAtMs = 0L
+        }
     }
 
     internal class PlaybackBuffer {
@@ -2331,6 +2378,7 @@ internal class OmniVoiceSession {
         private var track: AudioTrack? = null
         private var trackUsage: Int = initialUsage
         private var underrunsAtStart: Int? = null
+        private val continuity = PlaybackContinuityStats()
         private val writer = Thread(::writeAudio, "omni-audio-writer").apply { start() }
 
         fun setEnabled(value: Boolean) {
@@ -2490,6 +2538,7 @@ internal class OmniVoiceSession {
                                 PlaybackBuffer.Action.PAUSE -> {
                                     // Keep the remaining PCM and playback head for the next burst.
                                     checkNotNull(player).pause()
+                                    continuity.onPause(SystemClock.elapsedRealtime())
                                     audibleGeneration.set(-1L)
                                 }
                                 else -> Unit
@@ -2558,7 +2607,9 @@ internal class OmniVoiceSession {
                         val finalPending = current.isFinal || queue.hasFinal(generation)
                         if (buffer.onPacket(totalBuffered, finalPending, pcmWritten && current.isFinal) == PlaybackBuffer.Action.PLAY) {
                             checkNotNull(player).play()
-                            lastProgressMs = SystemClock.elapsedRealtime()
+                            val nowMs = SystemClock.elapsedRealtime()
+                            continuity.onPlay(nowMs)
+                            lastProgressMs = nowMs
                             audibleGeneration.set(generation.id)
                         }
                         if (pcmWritten) {
@@ -2607,7 +2658,10 @@ internal class OmniVoiceSession {
             (writtenFrames.get() - playbackHead(player)).coerceAtLeast(0L)
 
         private fun finishTurn(reason: String, dropped: Int, discard: Boolean = true) {
-            val player = track ?: return
+            val player = track ?: run {
+                continuity.reset()
+                return
+            }
             audibleGeneration.set(-1L)
             hardwareDrain.set(null)
             lastAudioWriteElapsedMs.set(0L)
@@ -2617,9 +2671,13 @@ internal class OmniVoiceSession {
                     player.pause()
                     player.flush()
                 }
-                Log.i("OmniPerf", "AudioTrack turn=$reason underruns=${player.underrunCount - baseline} droppedPackets=$dropped")
+                Log.i(
+                    "OmniPerf",
+                    "AudioTrack turn=$reason pauses=${continuity.pauseCount} pause_ms=${continuity.totalPauseMs} max_pause_ms=${continuity.maxPauseMs} underruns=${player.underrunCount - baseline} droppedPackets=$dropped",
+                )
                 underrunsAtStart = null
             }
+            continuity.reset()
             clearLevelRing()
         }
 
@@ -2983,6 +3041,8 @@ internal class OmniVoiceSession {
 
             // 2. Active user speech: reset 2-unit trailing pause and attach vision (1 Hz / 1.0 s when
             //    fast Q8_0 16x 64-tok duplex vision is active, else every 2.5 s) when safePending == 0.
+            //    Suppress non-forced video while AI is actively speaking so a 69-token video prefill
+            //    does not freeze HTP0 and starve TTS/T2W audio mid-reply.
             if (hasUserSpeech) {
                 if (safePending >= 2) {
                     return DuplexUnitDispatchPlan(
@@ -2991,10 +3051,12 @@ internal class OmniVoiceSession {
                         deferSpeech = true,
                     )
                 }
+                val aiSpeaking = modelSpeakingTurnActive || playbackAiSpeaking
                 val visionCooldownReady = visionRefreshRequested ||
                     lastVisionPushElapsedMs <= 0L ||
                     (nowElapsedMs - lastVisionPushElapsedMs) >= speechVisionMinIntervalMs
-                val shouldAttachVision = cameraEnabled && safePending == 0 && visionCooldownReady
+                val shouldAttachVision = cameraEnabled && safePending == 0 && visionCooldownReady &&
+                    (!aiSpeaking || visionRefreshRequested)
                 return DuplexUnitDispatchPlan(
                     pushAudio = true,
                     attachVision = shouldAttachVision,
