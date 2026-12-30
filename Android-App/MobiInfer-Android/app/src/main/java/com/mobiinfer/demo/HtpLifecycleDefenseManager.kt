@@ -84,6 +84,9 @@ object HtpLifecycleDefenseManager {
             } catch (_: RuntimeException) {
             }
         },
+        // RunAffinityLease stores monotonic-ns deadlines; this controller uses a
+        // monotonic-ms clock (System.nanoTime() / 1_000_000 in production).
+        keepWarmUntilMs = { RunAffinityLease.keepWarmUntilNs(RunStackKind.LLM) / 1_000_000L },
     )
 
     fun install(application: Application) {
