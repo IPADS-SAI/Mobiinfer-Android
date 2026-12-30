@@ -12,9 +12,10 @@ internal object ModelExecutionCandidates {
     class Plan(
         val verdict: CompatibilityVerdict,
         private val vulkanAdmitted: Boolean,
+        val admitted: List<RuntimeBackend>,
     ) {
         fun nativeLoadCode(backend: RuntimeBackend): Int {
-            check(verdict.selectedBackend == CapabilityBackend.fromWire(backend.name))
+            check(backend in admitted)
             return if (backend.isHexagonNpu && !vulkanAdmitted) HTP_WITHOUT_VULKAN else backend.nativeLoadCode
         }
     }
@@ -50,7 +51,7 @@ internal object ModelExecutionCandidates {
                 checkAlternative(model, RuntimeBackend.GPU_VULKAN, runtime, sdkInt, abi, quarantine)
                     ?.selectedBackend == CapabilityBackend.VULKAN
         } else checks.any { it.selectedBackend == CapabilityBackend.VULKAN }
-        return Plan(verdict, vulkanAdmitted)
+        return Plan(verdict, vulkanAdmitted, checks.mapNotNull { it.runtimeBackend }.distinct())
     }
 
     private fun select(checks: List<CompatibilityVerdict>): CompatibilityVerdict {

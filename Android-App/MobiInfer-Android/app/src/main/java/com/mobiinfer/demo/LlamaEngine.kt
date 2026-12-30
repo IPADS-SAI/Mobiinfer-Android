@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.system.Os
 import android.util.Log
@@ -1471,9 +1472,7 @@ class LlamaEngine private constructor(
                 "A previous native call timed out. Restart the app before loading a model."
             }
             val executionPlan = modelInfo.currentExecutionPlan()
-            val plannedBackend = executionPlan.verdict.requireActivation(context)
-            val requestedBackend = executionPlan.nativeLoadCode(plannedBackend)
-            val lowVmem = plannedBackend.isHexagonNpu && isLowVmemDevice()
+            val firstBackend = executionPlan.verdict.requireActivation(context)
             if (_state.value is LlamaState.Error && nativeLoaded) {
                 // Recover from a previous load or generation failure by tearing down
                 // any leftover native context/runtime before starting a fresh load.
@@ -1495,6 +1494,7 @@ class LlamaEngine private constructor(
             check(!ModelDownloadController.isChangingModelFiles(modelInfo.id)) {
                 context.getString(R.string.toast_downloading)
             }
+            var needsUnload = false
             try {
                 Log.i(TAG, "Checking access to model file... \n$pathToModel")
                 File(pathToModel).let {
@@ -1535,71 +1535,108 @@ class LlamaEngine private constructor(
                 loadedMemoryBudgetMb = effectiveBudgetMb
                 loadedRequestedContextSize = requestedContextSize
                 loadedContextSize = requestedContextSize
-                loadedKvPaged = PrefillProgress.usesPagedKvCache(requestedContextSize, lowVmem)
-                val visionPreset = getVisionResolutionPreset(context)
-                val (imageMinTok, imageMaxTok) = VisionResolutionPreset.resolveTokenLimits(
-                    model = modelInfo,
-                    preset = visionPreset,
-                    lowVmem = lowVmem,
-                )
-                setImageTokenLimitsNative(imageMinTok, imageMaxTok)
-                visionPrefillCoordinator.recordAppliedTokenLimits(imageMinTok, imageMaxTok)
-                setElasticResizeEnabledNative(elasticEnabled)
-                setEnableThinkingNative(getEnableThinking(context))
-                setSamplingTemperatureNative(getSamplingTemperature(context))
-                syncResidualProjectionForModelLocked(modelInfo, plannedBackend)
-                ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
-                lastPressureTier = 0
-                preLoadMemAvailableMb = MessageDiagnosticsSnapshot.readProcMemAvailableMb()
-                withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
-                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize, requestedBackend)
-                }.let {
-                    if (it != 0) throw modelLoadFailure(AppError.LoadStage.MODEL, it, "Failed to load model (code: $it)${nativeErrorSuffix()}")
-                }
-
-                if (pathToMmproj != null) {
-                    Log.i(TAG, "Checking access to mmproj file... \n$pathToMmproj")
-                    File(pathToMmproj).let {
-                        require(it.exists()) { "mmproj file not found: $pathToMmproj" }
-                        require(it.isFile) { "Not a valid mmproj file: $pathToMmproj" }
-                        require(it.canRead()) { "Cannot read mmproj file: $pathToMmproj" }
-                    }
-
-                    val sliceCap = getImageMaxSliceNums(context)
-                    Log.i(TAG, "Loading mmproj (image_max_slice_nums=$sliceCap)... \n$pathToMmproj")
-                    if (modelInfo.mmprojFileName == null) {
-                        RuntimeLogBuffer.log(
-                            "vision",
-                            "Loading sideloaded mmproj: ${File(pathToMmproj).name} (image_tokens=${modelInfo.imageMinTokens}..${modelInfo.imageMaxTokens})"
-                        )
-                    }
-                    withNativeTimeout("load mmproj", LOAD_TIMEOUT_SECONDS) {
-                        loadMmproj(pathToMmproj, sliceCap)
+                val plannedBackend = ModelLoadFallback.run(
+                    plan = executionPlan,
+                    release = {
+                        // Stay in LoadingModel and hold the same dispatcher and lease throughout.
+                        needsUnload = false
+                        withNativeTimeout("release failed load", PREPARE_TIMEOUT_SECONDS) { unload() }
+                        _mmprojLoaded = false
+                    },
+                    stillAdmitted = { next ->
+                        !destroyed.get() && nativeLoaded && !_nativeCallTimedOut &&
+                            !ModelDownloadController.isChangingModelFiles(modelInfo.id) &&
+                            next in modelInfo.currentExecutionPlan().admitted
+                    },
+                    onRetry = { error, next ->
+                        val detail = "Model load fallback: model=${modelInfo.id} stage=${error.failure.stage} " +
+                            "code=${error.failure.code} from=$firstBackend to=$next released=true"
+                        Log.w(TAG, detail, error)
+                        RuntimeLogBuffer.log("model", detail)
+                        CriticalLog.log("llama", detail)
+                    },
+                ) {
+                    val requestedBackend = executionPlan.nativeLoadCode(backend)
+                    val lowVmem = backend.isHexagonNpu && isLowVmemDevice()
+                    loadedKvPaged = PrefillProgress.usesPagedKvCache(requestedContextSize, lowVmem)
+                    val visionPreset = getVisionResolutionPreset(context)
+                    val (imageMinTok, imageMaxTok) = VisionResolutionPreset.resolveTokenLimits(
+                        model = modelInfo,
+                        preset = visionPreset,
+                        lowVmem = lowVmem,
+                    )
+                    setImageTokenLimitsNative(imageMinTok, imageMaxTok)
+                    visionPrefillCoordinator.recordAppliedTokenLimits(imageMinTok, imageMaxTok)
+                    setElasticResizeEnabledNative(elasticEnabled)
+                    setEnableThinkingNative(getEnableThinking(context))
+                    setSamplingTemperatureNative(getSamplingTemperature(context))
+                    syncResidualProjectionForModelLocked(modelInfo, backend)
+                    ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
+                    lastPressureTier = 0
+                    preLoadMemAvailableMb = MessageDiagnosticsSnapshot.readProcMemAvailableMb()
+                    val allowFault = hasFallback && BuildConfig.DEBUG &&
+                        (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                    if (allowFault) ModelLoadFault.check(context.filesDir, modelInfo.id, backend, "BEFORE_LOAD")
+                    needsUnload = true
+                    withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
+                        load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize, requestedBackend)
                     }.let {
-                        if (it != 0) {
-                            if (modelInfo.mmprojFileName != null && !modelInfo.mmprojOptionalForInference) {
-                                throw NativeLoadException(AppError.LoadStage.VISION, it, "Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
+                        if (it != 0) throw modelLoadFailure(AppError.LoadStage.MODEL, it, "Failed to load model (code: $it)${nativeErrorSuffix()}")
+                    }
+
+                    if (hasFallback) {
+                        loadedOn = RuntimeBackend.fromNativeCode(nativeGetActiveBackend())
+                        if (allowFault && loadedOn == backend) ModelLoadFault.check(context.filesDir, modelInfo.id, backend, "MODEL")
+                    }
+
+                    if (pathToMmproj != null) {
+                        Log.i(TAG, "Checking access to mmproj file... \n$pathToMmproj")
+                        File(pathToMmproj).let {
+                            require(it.exists()) { "mmproj file not found: $pathToMmproj" }
+                            require(it.isFile) { "Not a valid mmproj file: $pathToMmproj" }
+                            require(it.canRead()) { "Cannot read mmproj file: $pathToMmproj" }
+                        }
+
+                        val sliceCap = getImageMaxSliceNums(context)
+                        Log.i(TAG, "Loading mmproj (image_max_slice_nums=$sliceCap)... \n$pathToMmproj")
+                        if (modelInfo.mmprojFileName == null) {
+                            RuntimeLogBuffer.log(
+                                "vision",
+                                "Loading sideloaded mmproj: ${File(pathToMmproj).name} (image_tokens=${modelInfo.imageMinTokens}..${modelInfo.imageMaxTokens})"
+                            )
+                        }
+                        withNativeTimeout("load mmproj", LOAD_TIMEOUT_SECONDS) {
+                            loadMmproj(pathToMmproj, sliceCap)
+                        }.let {
+                            if (it != 0) {
+                                if (modelInfo.mmprojFileName != null && !modelInfo.mmprojOptionalForInference) {
+                                    throw NativeLoadException(AppError.LoadStage.VISION, it, "Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
+                                }
+                                Log.w(TAG, "Failed to load mmproj (code: $it)${nativeErrorSuffix()}, continuing without vision support")
+                            } else {
+                                _mmprojLoaded = true
+                                // Upstream master mtmd dropped mtmd_get_minicpmv_version, so the
+                                // native side can no longer auto-detect which MiniCPM-V family
+                                // an mmproj belongs to.  Push the version down from Kotlin based
+                                // on the selected ModelInfo id; native uses this to (a) flip
+                                // n_ctx to V46_CONTEXT_SIZE on prepare() and (b) pick the right
+                                // assistant-turn prefix.  Mirrors iOS opt-r1, which routes the
+                                // same hint through the MBMtmd bridge / MTMDParams.
+                                val mv = inferMinicpmvVersion(modelInfo)
+                                setMinicpmvVersionNative(mv)
+                                Log.i(TAG, "mmproj loaded successfully! minicpmv_version=$mv")
                             }
-                            Log.w(TAG, "Failed to load mmproj (code: $it)${nativeErrorSuffix()}, continuing without vision support")
-                        } else {
-                            _mmprojLoaded = true
-                            // Upstream master mtmd dropped mtmd_get_minicpmv_version, so the
-                            // native side can no longer auto-detect which MiniCPM-V family
-                            // an mmproj belongs to.  Push the version down from Kotlin based
-                            // on the selected ModelInfo id; native uses this to (a) flip
-                            // n_ctx to V46_CONTEXT_SIZE on prepare() and (b) pick the right
-                            // assistant-turn prefix.  Mirrors iOS opt-r1, which routes the
-                            // same hint through the MBMtmd bridge / MTMDParams.
-                            val mv = inferMinicpmvVersion(modelInfo)
-                            setMinicpmvVersionNative(mv)
-                            Log.i(TAG, "mmproj loaded successfully! minicpmv_version=$mv")
                         }
                     }
-                }
 
-                withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
-                    if (it != 0) throw modelLoadFailure(AppError.LoadStage.PREPARE, it, "Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
+                    if (allowFault && loadedOn == backend) {
+                        ModelLoadFault.check(context.filesDir, modelInfo.id, backend, "PREPARE")
+                    }
+                    withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
+                        if (it != 0) throw modelLoadFailure(AppError.LoadStage.PREPARE, it, "Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
+                    }
                 }
+                val lowVmem = plannedBackend.isHexagonNpu && isLowVmemDevice()
                 val statsJson = runCatchingNonCancellation { nativeMoeStats() }.getOrNull()
                 val authoritativeContextSize = MemoryPressureController.parseContextSizeFromStats(
                     statsJson = statsJson,
@@ -1695,7 +1732,7 @@ class LlamaEngine private constructor(
                 RuntimeLogBuffer.log("model", "Load failed (${modelInfo.id}): ${e.message}")
                 CriticalLog.log("llama", "loadModel failed (${modelInfo.id}): ${e.message}")
                 detachPressureOwner()
-                if (e !is LlamaEngineRuntimeHelpers.NativeCallTimeoutException && nativeLoaded) {
+                if (needsUnload && nativeLoaded && !_nativeCallTimedOut) {
                     runCatchingNonCancellation { unload() }
                         .onFailure { Log.w(TAG, "unload after loadModel failure failed", it) }
                 }

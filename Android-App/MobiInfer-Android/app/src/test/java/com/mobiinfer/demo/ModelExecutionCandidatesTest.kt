@@ -5,6 +5,7 @@ import com.mobiinfer.demo.capability.CompatibilityReasonCode
 import com.mobiinfer.demo.capability.CompatibilityStatus
 import com.mobiinfer.demo.model.StandardGgufPackage
 import com.mobiinfer.demo.model.definitions.PORTABLE_DEFAULT_ID
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -50,6 +51,30 @@ class ModelExecutionCandidatesTest {
         assertEquals(listOf(CapabilityBackend.HEXAGON, CapabilityBackend.VULKAN, CapabilityBackend.CPU),
             admitted(qwen, npu))
         assertEquals(listOf(CapabilityBackend.CPU), admitted(qwen, gpu.copy(activeBackend = RuntimeBackend.CPU)))
+    }
+
+    @Test fun sameGgufRetriesOnlyAdmittedBackendWithoutChangingTheNextLoad() = runBlocking {
+        val original = plan(qwen, gpu)
+        val attempted = mutableListOf<Int>()
+        val selected = ModelLoadFallback.run(
+            plan = original,
+            release = { assertEquals(listOf(1), attempted) },
+            stillAdmitted = { it in plan(qwen, gpu).admitted },
+            onRetry = { _, _ -> },
+        ) {
+            attempted += original.nativeLoadCode(backend)
+            assertSame(qwen.weights, qwen.variant.byBackend[backend])
+            if (backend == RuntimeBackend.GPU_VULKAN) {
+                loadedOn = backend
+                throw NativeLoadException(AppError.LoadStage.PREPARE, 1, "VK_ERROR_OUT_OF_DEVICE_MEMORY")
+            }
+        }
+        assertEquals(listOf(1, 0), attempted)
+        assertEquals(RuntimeBackend.CPU, selected)
+        assertEquals(CapabilityBackend.VULKAN, plan(qwen, gpu).verdict.selectedBackend)
+        val shardsOnly = plan(tiled, npu)
+        assertEquals(listOf(RuntimeBackend.NPU_HEXAGON), shardsOnly.admitted)
+        assertTrue(runCatching { shardsOnly.nativeLoadCode(RuntimeBackend.CPU) }.isFailure)
     }
 
     @Test fun disabledFailedAndQuarantinedBackendsAreNeverProposed() {

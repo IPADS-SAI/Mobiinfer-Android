@@ -51,7 +51,7 @@ internal fun ModelInfo.requireCurrentSelection(context: Context) {
 internal fun ModelInfo.requireActivation(context: Context): RuntimeBackend =
     currentCompatibility().requireActivation(context)
 
-private val CompatibilityVerdict.runtimeBackend: RuntimeBackend?
+internal val CompatibilityVerdict.runtimeBackend: RuntimeBackend?
     get() = when (selectedBackend) {
         CapabilityBackend.HEXAGON -> RuntimeBackend.NPU_HEXAGON
         CapabilityBackend.VULKAN -> RuntimeBackend.GPU_VULKAN
