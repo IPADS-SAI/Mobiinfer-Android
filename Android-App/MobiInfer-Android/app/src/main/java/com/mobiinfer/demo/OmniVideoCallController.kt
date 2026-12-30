@@ -1110,9 +1110,13 @@ internal class OmniVideoCallController(
                         }
                     }
                 },
+                onVisionCostMs = { costMs ->
+                    if (!closed && cameraActive && screenShare == null) {
+                        cameraEngine.recordVisionCostMs(costMs)
+                    }
+                },
                 onVisionFrameSynced = { frameSeq, encodeMs, _ ->
                     if (!closed && cameraActive && frameSeq > 0L) {
-                        if (encodeMs > 0) cameraEngine.recordVisionCostMs(encodeMs.toLong())
                         binding.videoCallVisionBadge.text = if (encodeMs > 0) {
                             activity.getString(R.string.omni_vc_vision_synced_ms, frameSeq, encodeMs)
                         } else {

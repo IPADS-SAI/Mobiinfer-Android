@@ -83,7 +83,7 @@ internal class OmniVoiceSession {
         val firstTurnId: Long = 1L,
         val onPerfStats: (String, Int) -> Unit = { _, _ -> },
         val forceScreenShareFrames: Boolean = false,
-
+        val onVisionCostMs: (Long) -> Unit = {},
     ) {
         val active = AtomicBoolean(true)
         private val toolTurns = LinkedHashMap<Long, OmniDuplexToolBridge.Turn>()
@@ -138,6 +138,23 @@ internal class OmniVoiceSession {
 
         fun bumpCameraGeneration(): Long =
             camGen.incrementAndGet().also(videoFrames::advanceGeneration)
+
+        /** Publish a native vision completion on the main thread for the current camera generation. */
+        internal fun publishVisionCompletion(
+            result: OmniDuplexFrameResult,
+            submittedGeneration: Long,
+        ): Int? {
+            if (!active.get() || !cameraEnabled.get() || submittedGeneration != camGen.get() ||
+                !result.ok || result.userSeq <= 0L
+            ) return null
+
+            val encodeMs = result.msEncode.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+            val prefillMs = result.msPrefill.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+            val totalVisionCost = (encodeMs + prefillMs).roundToInt()
+            onVisionCostMs(totalVisionCost.toLong())
+            onVisionFrameSynced(result.userSeq, encodeMs.roundToInt(), result.inFlight.coerceAtLeast(0))
+            return totalVisionCost
+        }
 
         fun requestVisionRefresh() {
             if (cameraEnabled.get()) {
@@ -1100,11 +1117,12 @@ internal class OmniVoiceSession {
 
                 fun dispatchNewToolCalls(candidateText: String, turnId: Long) {
                     val bridge = call.toolBridge ?: return
-                    if (!hasToolCallStart(candidateText)) return
+                    val completedCalls = completedToolCallsForDispatch(candidateText)
+                    if (completedCalls.isEmpty()) return
                     val newToolCalls = ArrayList<OmniDuplexToolBridge.ParsedCall>(1)
                     val claims = synchronized(replyLock) {
                         if (transcript.turnId != turnId || bargeInPendingCommit.get()) return
-                        for (parsed in OmniDuplexToolBridge.extractCompleteCalls(candidateText)) {
+                        for (parsed in completedCalls) {
                             if (dispatchedTools.add(parsed.signature)) {
                                 toolNames.add(parsed.name)
                                 newToolCalls.add(parsed)
@@ -1677,23 +1695,19 @@ internal class OmniVoiceSession {
                             }
                             transcript.turnId to replyBuilder.toString()
                         }
-                        val inFlight = res.inFlight.coerceAtLeast(0)
                         val submittedVisionGen = submittedVisionGenerations.remove(res.userSeq)
                         if (!res.ok) continue
 
                         val latencyMs = computeFrameInferenceMs(res)
                         lastLatencyMs.set(latencyMs)
-                        if (submittedVisionGen == call.camGen.get() && call.cameraEnabled.get()) {
-                            val encodeMs = res.msEncode.roundToInt().coerceAtLeast(0)
-                            val totalVisionCost = (
-                                (if (res.msEncode.isFinite() && res.msEncode > 0.0) res.msEncode else 0.0) +
-                                    (if (res.msPrefill.isFinite() && res.msPrefill > 0.0) res.msPrefill else 0.0)
-                                ).roundToInt().coerceAtLeast(0)
-                            lastVisionCostMs.set(totalVisionCost)
-                            withContext(Dispatchers.Main) {
-                                if (call.active.get()) {
-                                    call.onVisionFrameSynced(res.userSeq, encodeMs, inFlight)
-                                }
+                        if (submittedVisionGen != null && submittedVisionGen == call.camGen.get() &&
+                            call.cameraEnabled.get()
+                        ) {
+                            val totalVisionCost = withContext(Dispatchers.Main) {
+                                call.publishVisionCompletion(res, submittedVisionGen)
+                            }
+                            if (totalVisionCost != null) {
+                                lastVisionCostMs.set(totalVisionCost)
                             }
                         }
 
@@ -2717,8 +2731,12 @@ internal class OmniVoiceSession {
         internal fun forceVideoCapture(explicitRefresh: Boolean, speechOnset: Boolean = false): Boolean =
             explicitRefresh || speechOnset
 
-        internal fun hasToolCallStart(text: String): Boolean =
-            text.contains("<tool_call>") || text.contains("<|tool_call_start|>") || text.contains("<function")
+        internal fun completedToolCallsForDispatch(text: String): List<OmniDuplexToolBridge.ParsedCall> {
+            if (!text.contains("</tool_call>") && !text.contains("<|tool_call_end|>") && !text.contains("</function>")) {
+                return emptyList()
+            }
+            return OmniDuplexToolBridge.extractCompleteCalls(text)
+        }
 
         internal fun mergeLiveSubtitle(committedClean: String, liveClean: String): String {
             if (liveClean.isEmpty()) return committedClean

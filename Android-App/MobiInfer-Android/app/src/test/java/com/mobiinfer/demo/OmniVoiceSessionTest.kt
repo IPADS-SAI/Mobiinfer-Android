@@ -231,11 +231,47 @@ class OmniVoiceSessionTest {
     }
 
     @Test
-    fun toolPrefilterLetsSupportedStartsReachTheParser() {
-        assertTrue(OmniVoiceSession.hasToolCallStart("<tool_call>{"))
-        assertTrue(OmniVoiceSession.hasToolCallStart("<|tool_call_start|>["))
-        assertTrue(OmniVoiceSession.hasToolCallStart("<function name="))
-        assertFalse(OmniVoiceSession.hasToolCallStart("I turned on the flashlight."))
+    fun toolDispatchWaitsForEachSupportedClosingTag() {
+        val calls = listOf(
+            """<tool_call>{"name":"toggle_flashlight","arguments":{"enabled":true}}""" to "</tool_call>",
+            "<|tool_call_start|>[toggle_flashlight(enabled=1)]" to "<|tool_call_end|>",
+            """<function name="toggle_flashlight"><param name="enabled">on</param>""" to "</function>",
+        )
+        for ((partial, close) in calls) {
+            val text = "Turning on the flashlight. $partial"
+            assertTrue(OmniVoiceSession.completedToolCallsForDispatch(text).isEmpty())
+            val parsed = OmniVoiceSession.completedToolCallsForDispatch(text + close).single()
+            assertEquals("toggle_flashlight", parsed.name)
+            assertEquals("""{"enabled":true}""", parsed.argumentsJson)
+        }
+    }
+
+    @Test
+    fun nativeVisionCompletionFeedsEncodeAndPrefillCostToIdleGate() {
+        val gate = CameraAdaptiveFpsGate.forLiveVideo()
+        val costs = mutableListOf<Long>()
+        val call = OmniVoiceSession.DuplexCall(
+            enableVision = true,
+            onVisionCostMs = {
+                costs.add(it)
+                gate.recordVisionCostMs(it)
+            },
+        )
+        val generation = call.camGen.get()
+        val result = OmniDuplexFrameResult(
+            hasFrame = true, ok = true, userSeq = 1L, frameId = 1L, isSpeak = false,
+            text = "", nPast = 0, msEncode = 10.0, msPrefill = 1_250.0,
+            msDecode = 400.0, msTotal = 1_660.0, inFlight = 0,
+        )
+
+        assertEquals(2_500L, gate.snapshot().intervalMs)
+        call.publishVisionCompletion(result.copy(ok = false), generation)
+        assertTrue(costs.isEmpty())
+        assertEquals(1_260, call.publishVisionCompletion(result, generation))
+        assertEquals(3_150L, gate.snapshot().intervalMs)
+        call.bumpCameraGeneration()
+        call.publishVisionCompletion(result, generation)
+        assertEquals(listOf(1_260L), costs)
     }
 
     @Test
