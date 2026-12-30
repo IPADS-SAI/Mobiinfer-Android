@@ -39,6 +39,9 @@ data class ExtraFileSource(
     val remotePath: String,
 )
 
+internal fun shouldShowChatWebSearchToggle(model: ModelInfo?): Boolean =
+    model != null && !model.isImage && !model.isH3Video && !model.isTts
+
 /** One selected tier on one backend. No independent copies of the package metadata. */
 data class ModelInfo(
     val variant: ModelVariant,
@@ -165,7 +168,7 @@ data class ModelInfo(
     val supportsVideo get() = capabilities.video
     val isHybridGdn get() = capabilities.hybridGdn
     val supportsUltraLongContext get() = capabilities.ultraLongContext
-    val supportsThinking get() = capabilities.thinking
+    val supportsThinking get() = capabilities.thinking && !isImage && !isH3Video && !isTts
     val maxContextSize get() = capabilities.contextLimit ?: when {
         supportsUltraLongContext -> LlamaEngine.MAX_ULTRA_LONG_CONTEXT_SIZE
         isHybridGdn -> LlamaEngine.MAX_LONG_CONTEXT_SIZE
