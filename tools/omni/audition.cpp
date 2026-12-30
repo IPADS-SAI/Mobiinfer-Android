@@ -1480,7 +1480,8 @@ int audition_n_mmproj_embd(const struct audition_ctx * ctx) {
 // audition forward
 //
 static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, audition_audio_f32 & mel,
-                                      bool is_audio, float * vec, size_t capacity) {
+                                      bool is_audio, float * vec, size_t capacity,
+                                      std::mutex * vulkan_mtx = nullptr) {
     const int rows = ctx->output_tokens(mel.nx);
     const int width = audition_n_mmproj_embd(ctx);
     if (!vec || rows <= 0 || width <= 0 || capacity / size_t(width) < size_t(rows)) {
@@ -1579,10 +1580,6 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
         prepared = &cache;
     }
     auto & cache = *prepared;
-    if (is_audio) {
-        ggml_backend_tensor_set(cache.input, mel.buf.data(), 0, ggml_nbytes(cache.input));
-    }
-
     // set input per projector
     switch (ctx->model.model_type) {
         case MiniCPM_o:
@@ -1604,6 +1601,15 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
     }
 
     auto * sched = cache.sched ? cache.sched.get() : ctx->workspace.get();
+    const auto encoder_device = ggml_backend_get_device(ctx->backend);
+    const char * encoder_device_name = encoder_device ? ggml_backend_dev_name(encoder_device) : nullptr;
+    std::unique_lock<std::mutex> vulkan_lock;
+    if (vulkan_mtx && encoder_device_name && std::strncmp(encoder_device_name, "Vulkan", 6) == 0) {
+        vulkan_lock = std::unique_lock<std::mutex>(*vulkan_mtx);
+    }
+    if (is_audio) {
+        ggml_backend_tensor_set(cache.input, mel.buf.data(), 0, ggml_nbytes(cache.input));
+    }
     auto status = ggml_backend_sched_graph_compute(sched, cache.graph);
     if (status != GGML_STATUS_SUCCESS) {
         ctx->invalidate_graphs();
@@ -1627,6 +1633,10 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
         ctx->invalidate_graphs();
         LOG_ERR("%s: audio embedding readback failed\n", __func__);
         return false;
+    }
+
+    if (vulkan_lock.owns_lock()) {
+        vulkan_lock.unlock();
     }
 
     // Update KV counters after the in-graph writes succeed.
@@ -1664,8 +1674,9 @@ bool audition_audio_batch_encode(audition_ctx * ctx, int n_threads, const auditi
     return audition_audio_encode_one(ctx, n_threads, *audios->entries[0], audios->is_audio, vec, capacity);
 }
 
-bool audition_audio_encode(audition_ctx * ctx, int n_threads, audition_audio_f32 * audio, float * vec, size_t capacity) {
-    return audition_audio_encode_one(ctx, n_threads, *audio, true, vec, capacity);
+bool audition_audio_encode(audition_ctx * ctx, int n_threads, audition_audio_f32 * audio, float * vec, size_t capacity,
+                           std::mutex * vulkan_mtx) {
+    return audition_audio_encode_one(ctx, n_threads, *audio, true, vec, capacity, vulkan_mtx);
 }
 
 

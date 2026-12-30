@@ -484,8 +484,10 @@ internal class OmniVoiceSession {
         model: ModelInfo,
         call: DuplexCall,
         visionPath: String,
+        foregroundServiceMs: Long = 0,
         onPlaybackError: () -> Unit = {},
     ) = withContext(Dispatchers.IO) {
+        val validateStart = SystemClock.elapsedRealtime()
         withContext(Dispatchers.Main) { call.onInitStage(R.string.omni_vc_connect_checking) }
         model.requireActivation(context)
         val directory = File(ModelStorage.modelDirFor(context, model))
@@ -496,6 +498,13 @@ internal class OmniVoiceSession {
         val isFastQ8DuplexVision = isFastQ8DuplexVisionPath(visionPath)
         val expertsDir = model.expertsDirectory?.let { File(directory, it).absolutePath }.orEmpty()
 
+        val stageStart = SystemClock.elapsedRealtime()
+        val validateMs = stageStart - validateStart
+        val logCallEntry = {
+            Log.i(TAG, "Omni call entry fgs_ms=$foregroundServiceMs validate_ms=$validateMs " +
+                "stage_ms=${SystemClock.elapsedRealtime() - stageStart}")
+            Unit
+        }
         val sessionJob = checkNotNull(currentCoroutineContext()[Job])
         val released = CountDownLatch(1)
         HtpLifecycleDefenseManager.registerOmniSession {
@@ -543,6 +552,7 @@ internal class OmniVoiceSession {
                         call.onInitStage(R.string.omni_vc_connect_loading)
                     }
                     ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
+                    if (warmEngine != null) logCallEntry()
                     val initialized = warmEngine != null || initOmniEngine(
                         engine = engine,
                         context = context,
@@ -557,6 +567,7 @@ internal class OmniVoiceSession {
                         duplexMode = true,
                         nCtx = DUPLEX_CTX_TOKENS,
                         promptCache = OmniVoicePresetRegistry.selectedOverride(context, directory, model),
+                        onStaged = logCallEntry,
                     )
                     if (!initialized) throw OmniInitException(readProcMemAvailableMiB(), visionPath.isNotEmpty())
                     engine.setAudioChunkListener(playback)
@@ -613,6 +624,7 @@ internal class OmniVoiceSession {
         duplexMode: Boolean,
         nCtx: Int,
         promptCache: String?,
+        onStaged: () -> Unit = {},
     ): Boolean {
         val tts = File(ttsPath)
         val audio = audioPath.takeIf(String::isNotEmpty)?.let(::File)
@@ -633,6 +645,12 @@ internal class OmniVoiceSession {
         val nativeLlm = if (isolateLlm) File(checkNotNull(view), model.ggufFileName).absolutePath else llmPath
         var initialized = false
         try {
+            val effectivePromptCache = if (view != null && promptCache != null) {
+                val source = checkNotNull(token2wavSource)
+                val staged = File(view, checkNotNull(model.token2wavDir))
+                OmniVoicePresetRegistry.stagePromptCache(source, staged, File(promptCache)).absolutePath
+            } else promptCache
+            onStaged()
             initialized = engine.init(
                 modelDir = (view ?: directory).absolutePath,
                 llmPath = nativeLlm,
@@ -644,11 +662,7 @@ internal class OmniVoiceSession {
                 duplexMode = duplexMode,
                 nCtx = nCtx,
                 cacheDir = context.cacheDir,
-                promptCache = if (view != null && promptCache != null) {
-                    val source = checkNotNull(token2wavSource)
-                    val staged = File(view, checkNotNull(model.token2wavDir))
-                    OmniVoicePresetRegistry.stagePromptCache(source, staged, File(promptCache)).absolutePath
-                } else promptCache,
+                promptCache = effectivePromptCache,
                 sidecarView = view,
             )
             return initialized
@@ -676,7 +690,12 @@ internal class OmniVoiceSession {
         } else {
             model
         }
-        check(ModelStorage.modelsExist(context, filesToCheck) && ModelStorage.modelsExistInDir(directory, filesToCheck)) {
+        val exists = if (filesToCheck.isLocal || filesToCheck.extraFiles.isNotEmpty()) {
+            ModelStorage.modelsExist(context, filesToCheck) && ModelStorage.modelsExistInDir(directory, filesToCheck)
+        } else {
+            ModelStorage.modelsExistInDir(directory, filesToCheck)
+        }
+        check(exists) {
             "Required Omni model files are missing"
         }
     }

@@ -15,6 +15,7 @@
 #include <sstream>
 #include <vector>
 #include <memory>
+#include <mutex>
 
 //
 // tensor name constants
@@ -173,7 +174,8 @@ struct audition_audio_f32_batch * audition_audio_f32_batch_init(void);
 
 bool audition_audio_preprocess  (struct audition_ctx * ctx, struct audition_audio_u8 * audio, struct audition_audio_f32 ** out_mel);
 // Destination capacity is measured in floats.
-bool audition_audio_encode      (struct audition_ctx * ctx, int n_threads, struct audition_audio_f32 * audio, float * vec, size_t capacity);
+bool audition_audio_encode      (struct audition_ctx * ctx, int n_threads, struct audition_audio_f32 * audio, float * vec, size_t capacity,
+                                 std::mutex * vulkan_mtx = nullptr);
 bool audition_audio_batch_encode(struct audition_ctx * ctx, int n_threads, const struct audition_audio_f32_batch * audios, float * vec, size_t capacity);
 
 void audition_whisper_init_kv_cache(struct audition_ctx * ctx, int n_state, int n_layer, int n_audio_ctx);

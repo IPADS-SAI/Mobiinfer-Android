@@ -296,7 +296,8 @@ struct OmniDuplexPerf {
         uint64_t id = 0;
         const char * outcome = nullptr;
         double vpm_ms = 0, apm_ms = 0, prefill_ms = 0, decode_ms = 0;
-        double draft_ms = 0, verify_ms = 0, tts_wait_ms = 0;
+        double draft_ms = 0, verify_ms = 0, b1_ms = 0, tts_wait_ms = 0;
+        int64_t b1_calls = 0, verify_calls = 0;
         double tts_ms = 0, tts_audio_ms = 0, t2w_ms = 0, audio_ms = 0;
         int64_t silent_elided = 0, prefill_tok = 0, decode_tok = 0;
         int64_t dspark_drafted = 0, dspark_accepted = 0, vpm_frames = 0;
@@ -660,7 +661,6 @@ struct omni_context {
     std::mutex llama_mtx;
 
     // Serializes APM GPU encode and Token2Wav Vulkan DiT inference on shared mobile GPU (Vulkan0)
-    bool audio_use_gpu = false;
     bool token2wav_use_vulkan = false;
     std::mutex vulkan_mtx;
     

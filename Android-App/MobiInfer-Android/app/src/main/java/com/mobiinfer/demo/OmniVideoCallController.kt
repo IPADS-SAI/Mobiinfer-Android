@@ -891,7 +891,9 @@ internal class OmniVideoCallController(
         }
 
         suspend fun runSession() {
+            var foregroundServiceMs = 0L
             if (screenShareConsent == null) {
+                val startedAt = SystemClock.elapsedRealtime()
                 foregroundServiceRequested = true
                 val started = kotlinx.coroutines.suspendCancellableCoroutine<Result<Boolean>> { continuation ->
                     OmniScreenShareService.startAndAwaitForeground(
@@ -900,6 +902,7 @@ internal class OmniVideoCallController(
                         if (continuation.isActive) continuation.resumeWith(Result.success(result))
                     }
                 }
+                foregroundServiceMs = SystemClock.elapsedRealtime() - startedAt
                 canUseBackgroundAudio = started.getOrDefault(false)
                 updateFloating()
             }
@@ -908,11 +911,13 @@ internal class OmniVideoCallController(
             } else ""
             if (screenShareConsent != null) {
                 check(visionPath.isNotEmpty()) { activity.getString(R.string.omni_vc_no_vision_toast) }
+                val startedAt = SystemClock.elapsedRealtime()
                 canUseBackgroundAudio = kotlinx.coroutines.suspendCancellableCoroutine<Boolean> { continuation ->
                     checkNotNull(screenShare).start(android.app.Activity.RESULT_OK, screenShareConsent) { result ->
                         if (continuation.isActive) continuation.resumeWith(result)
                     }
                 }
+                foregroundServiceMs = SystemClock.elapsedRealtime() - startedAt
                 updateFloating()
             }
             if (startWithCameraOn) {
@@ -925,10 +930,10 @@ internal class OmniVideoCallController(
                 }
             }
 
-            if (!closed) runCall(visionPath)
+            if (!closed) runCall(visionPath, foregroundServiceMs)
         }
 
-        private suspend fun runCall(visionPath: String) {
+        private suspend fun runCall(visionPath: String, foregroundServiceMs: Long) {
             lateinit var call: OmniVoiceSession.DuplexCall
             call = OmniVoiceSession.DuplexCall(
                 enableVision = visionPath.isNotEmpty(),
@@ -1105,6 +1110,7 @@ internal class OmniVideoCallController(
                 model = model,
                 call = call,
                 visionPath = visionPath,
+                foregroundServiceMs = foregroundServiceMs,
                 onPlaybackError = {
                     if (!closed) {
                         Toast.makeText(
