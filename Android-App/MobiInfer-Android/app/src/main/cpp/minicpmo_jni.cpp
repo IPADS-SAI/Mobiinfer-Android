@@ -772,13 +772,17 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 MoeMemoryProbe probe{};
                 int quant_group_layers = 0;
                 nlohmann::json unused_entries;
-                mobiinfer::probe_experts_bundle(experts_dir, probe, quant_group_layers, unused_entries);
+                bool unused_compact_q3k = false;
+                mobiinfer::probe_experts_bundle(experts_dir, probe, quant_group_layers,
+                                                unused_entries, unused_compact_q3k);
                 // Include padding and keep the measured MiniCPM-o packed size as
                 // a floor when bundle metadata cannot describe the allocation.
                 const int64_t slot_bytes = probe.n_expert > 0
                     ? probe.total_expert_bytes / probe.n_expert : 0;
                 const int64_t expert_slot_mib = std::max<int64_t>(44, (slot_bytes + slot_bytes / 10 + mib - 1) / mib);
-                const int64_t dense_bytes = mobiinfer::probe_gguf_resident_dense_bytes(llm_path, true);
+                uint32_t unused_qwen35_file_type = 0;
+                const int64_t dense_bytes = mobiinfer::probe_gguf_resident_dense_bytes(
+                    llm_path, true, unused_qwen35_file_type);
                 // Leave room for the video sidecars, long-context KV growth, and soft memory headroom.
                 const int64_t reserve_mib = std::max<int64_t>(
                     is_video ? 6700 : 4500,
