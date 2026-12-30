@@ -505,7 +505,7 @@ object ModelPrefsStore {
         soc: String = currentSocModel(),
         backendDescription: String = LlamaEngine.getActiveBackendDescription(),
     ): Boolean = lowVmem && model.backend.isHexagonNpu && !model.isLocal &&
-        model.id == "qwen3-vl-4b-instruct" && model.ggufFileName == "Qwen3VL-4B-Instruct-Q4_K_M.gguf" &&
+        model.capabilities.v75ExtendedContext && model.ggufFileName == "Qwen3VL-4B-Instruct-Q4_K_M.gguf" &&
         soc == "SM8650" && HexagonArch.fromBackendDescription(backendDescription) == HexagonArch.V75
 
     // Keep experimental 8K opt-in even if a different model saved a large global window.

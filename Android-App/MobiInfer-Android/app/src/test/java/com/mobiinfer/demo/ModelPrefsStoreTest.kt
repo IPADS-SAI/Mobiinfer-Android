@@ -564,6 +564,8 @@ class ModelPrefsStoreTest {
             ModelPrefsStore.usesQwen3VlV75Context(candidate, lowVmem, soc, backend)
 
         assertTrue(supported())
+        val disabled = model.capabilities.copy(v75ExtendedContext = false)
+        assertFalse(supported(model.copy(variant = model.variant.copy(capabilities = disabled))))
         assertFalse(supported(soc = "SM8635"))
         assertFalse(supported(backend = "Hexagon NPU (v73)"))
         assertFalse(supported(lowVmem = false))

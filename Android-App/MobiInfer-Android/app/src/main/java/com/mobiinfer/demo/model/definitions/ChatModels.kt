@@ -92,5 +92,6 @@ internal val singleModels = listOf(
             projector = PackageFile("mmproj-Qwen3VL-4B-Instruct-F16.gguf", bytes = 836_180_256L),
             backends = setOf(RuntimeBackend.NPU_HEXAGON, RuntimeBackend.GPU_VULKAN, RuntimeBackend.CPU),
         ),
+        ModelCapabilities(v75ExtendedContext = true),
     ),
 )
