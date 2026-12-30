@@ -194,4 +194,17 @@ class StreamingTableMarkdownTest {
         assertEquals(mismatch, pMis.committedText)
         assertNull(pMis.pendingTailText)
     }
+
+    @Test
+    fun pipeLessTextWithFencesAndQuotesKeepsFullStreamingPlan() {
+        val text = buildString {
+            append("Intro <tag> and \"quoted\" prose\n```kotlin\nval x = 1\n```\n")
+            repeat(40) { append("- plain bullet with no table syntax\n") }
+        }
+        assertFalse('|' in text)
+        val plan = StreamingTableMarkdown.plan(text, isGenerating = true)
+        assertFalse(plan.useTablePlugin)
+        assertEquals(text, plan.committedText)
+        assertNull(plan.pendingTailText)
+    }
 }
