@@ -581,6 +581,9 @@ bool htp_kparams_solve_repeat_get_rows(
         return false;
     }
     const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
+    if (!tiled && htp_tensor_get_row_size(wtype, ne00) == 0u) {
+        return false;
+    }
 
     if (tiled) {
         kparams->kernel_type = HTP_GET_ROWS_KERNEL_TILED;
@@ -1712,6 +1715,9 @@ bool htp_kparams_solve_get_rows_transpose(
         }
         if ((wtype == GGML_TYPE_TQ4_0 || wtype == GGML_TYPE_TQ3_0) &&
             (src0->ne[0] < 128 || (src0->ne[0] % 128) != 0)) {
+            return false;
+        }
+        if (htp_tensor_get_row_size(wtype, (uint32_t) D) == 0u) {
             return false;
         }
     }
