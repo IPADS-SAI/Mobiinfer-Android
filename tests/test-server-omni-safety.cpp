@@ -33,6 +33,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -1383,6 +1384,108 @@ void test_stream_metrics() {
     CHECK(ctx.published_tts_length.load() == 0);
 }
 
+// ----------------------------------------------------------------------------
+// Case 8: session.init duplex options are validated at both payload levels
+// ----------------------------------------------------------------------------
+void test_session_init_duplex_config_parsing() {
+    auto make_init = [](const json & payload) {
+        json msg = json::object();
+        msg["type"] = "session.init";
+        msg["payload"] = payload;
+        return parse_session_init(msg);
+    };
+    auto one = [](const char * key, const json & value) {
+        json o = json::object();
+        o[key] = value;
+        return o;
+    };
+
+    // Omitted or null fields keep defaults and do not claim an explicit override.
+    {
+        ParsedSessionInit init = make_init(json::object());
+        CHECK(init.ok);
+        CHECK(init.session_config.ls_decision_mode == "auto");
+        CHECK(std::fabs(init.session_config.ls_speak_threshold - 0.3f) < 1e-6f);
+        CHECK(init.session_config.duplex_slot_protocol == -1);
+        CHECK(!init.session_config.has_ls_decision_mode);
+        CHECK(!init.session_config.has_ls_speak_threshold);
+        CHECK(!init.session_config.has_duplex_slot_protocol);
+
+        json nulls = json::object();
+        nulls["ls_decision_mode"] = nullptr;
+        nulls["ls_speak_threshold"] = nullptr;
+        nulls["duplex_slot_protocol"] = nullptr;
+        SessionConfig cfg;
+        std::string err;
+        CHECK(parse_session_config(nulls, cfg, err));
+        CHECK(!cfg.has_ls_decision_mode && !cfg.has_ls_speak_threshold && !cfg.has_duplex_slot_protocol);
+    }
+
+    // Payload-level values are accepted; payload.config overrides them.
+    {
+        json payload = json::object();
+        payload["ls_decision_mode"] = "binary";
+        payload["ls_speak_threshold"] = 0.25;
+        payload["duplex_slot_protocol"] = 1;
+        ParsedSessionInit init = make_init(payload);
+        CHECK(init.ok);
+        CHECK(init.session_config.ls_decision_mode == "binary");
+        CHECK(std::fabs(init.session_config.ls_speak_threshold - 0.25f) < 1e-6f);
+        CHECK(init.session_config.duplex_slot_protocol == 1);
+        CHECK(init.session_config.has_ls_decision_mode);
+        CHECK(init.session_config.has_ls_speak_threshold);
+        CHECK(init.session_config.has_duplex_slot_protocol);
+
+        json cfg = json::object();
+        cfg["ls_decision_mode"] = "logit_bias";
+        cfg["ls_speak_threshold"] = 1.0;
+        cfg["duplex_slot_protocol"] = 0;
+        payload["config"] = cfg;
+        ParsedSessionInit overridden = make_init(payload);
+        CHECK(overridden.ok);
+        CHECK(overridden.session_config.ls_decision_mode == "logit_bias");
+        CHECK(std::fabs(overridden.session_config.ls_speak_threshold - 1.0f) < 1e-6f);
+        CHECK(overridden.session_config.duplex_slot_protocol == 0);
+    }
+
+    // Invalid types, enum values, bounds, and integers must be rejected.
+    const std::vector<json> invalid = {
+        one("ls_decision_mode", "AUTO"),
+        one("ls_decision_mode", 1),
+        one("ls_speak_threshold", -0.01),
+        one("ls_speak_threshold", 1.01),
+        one("ls_speak_threshold", "0.25"),
+        one("duplex_slot_protocol", 2),
+        one("duplex_slot_protocol", -2),
+        one("duplex_slot_protocol", 1.0),
+        one("duplex_slot_protocol", true),
+        one("duplex_slot_protocol", json(std::numeric_limits<uint64_t>::max())),
+        one("duplex_slot_protocol", json(std::numeric_limits<int64_t>::min())),
+        one("duplex_slot_protocol", json(std::numeric_limits<int64_t>::max())),
+    };
+    for (const json & obj : invalid) {
+        SessionConfig cfg;
+        std::string err;
+        CHECK_MSG(!parse_session_config(obj, cfg, err), obj.dump());
+        CHECK(!err.empty());
+    }
+
+    // Out-of-range integers must never narrow into an allowed -1/0/1 value.
+    {
+        json payload = json::object();
+        payload["duplex_slot_protocol"] = json(std::numeric_limits<uint64_t>::max());
+        ParsedSessionInit init = make_init(payload);
+        CHECK(!init.ok);
+        CHECK(!init.error.empty());
+
+        json nested = json::object();
+        nested["config"] = payload;
+        ParsedSessionInit nested_init = make_init(nested);
+        CHECK(!nested_init.ok);
+        CHECK(!nested_init.error.empty());
+    }
+}
+
 static void test_short_t2w_vocoder_seam() {
     using omni::flow::Token2Wav;
     using namespace omni::flow::token2wav_utils;
@@ -1593,6 +1696,7 @@ int main() {
     test_http_server_exception_handler();
     test_stream_early_exit_and_disconnect_no_deadlock();
     test_session_uninitialized_window_blocks_omni_init();
+    test_session_init_duplex_config_parsing();
     test_hift_snake_cast();
     test_causal_hift_pcm();
 

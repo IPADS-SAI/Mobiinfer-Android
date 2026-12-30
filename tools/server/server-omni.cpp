@@ -118,10 +118,22 @@ static bool parse_http_duplex_object(const json & obj, HttpDuplexOptions & out, 
             error = "invalid duplex_slot_protocol (expected integer: -1, 0, or 1)";
             return false;
         }
-        const int proto = obj.at("duplex_slot_protocol").get<int>();
-        if (proto != -1 && proto != 0 && proto != 1) {
-            error = "invalid duplex_slot_protocol: " + std::to_string(proto) + " (expected -1, 0, or 1)";
-            return false;
+        const auto & raw_proto = obj.at("duplex_slot_protocol");
+        int proto = 0;
+        if (raw_proto.is_number_unsigned()) {
+            const auto proto_u = raw_proto.get<uint64_t>();
+            if (proto_u > 1) {
+                error = "invalid duplex_slot_protocol: " + std::to_string(proto_u) + " (expected -1, 0, or 1)";
+                return false;
+            }
+            proto = static_cast<int>(proto_u);
+        } else {
+            const auto proto_s = raw_proto.get<int64_t>();
+            if (proto_s < -1 || proto_s > 1) {
+                error = "invalid duplex_slot_protocol: " + std::to_string(proto_s) + " (expected -1, 0, or 1)";
+                return false;
+            }
+            proto = static_cast<int>(proto_s);
         }
         out.duplex_slot_protocol = proto;
         out.has_duplex_slot_protocol = true;
