@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_vc_hint_listening">双方向通話オン · 撮影しながら話したり、頼みごとをしたりできます</string>
+    <string name="omni_vc_chip_note">映像を見ながらメモ</string>
+    <string name="omni_vc_hint_listening_voice">双方向音声オン · いつでも話しかけたり、割り込んだりできます</string>
+    <string name="omni_vc_chip_note_voice">メモを取る</string>
+    <string name="omni_vc_label_torch">ライト</string>
+</resources>

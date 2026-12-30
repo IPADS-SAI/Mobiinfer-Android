@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_vc_hint_listening">Both channels live · Film, chat, and assign tasks anytime</string>
+    <string name="omni_vc_chip_note">Note from scene</string>
+    <string name="omni_vc_hint_listening_voice">Full-duplex voice active · speak anytime</string>
+    <string name="omni_vc_chip_note_voice">Take note</string>
+    <string name="omni_vc_label_torch">Flash</string>
+</resources>

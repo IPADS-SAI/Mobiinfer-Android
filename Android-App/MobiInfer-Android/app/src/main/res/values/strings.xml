@@ -1164,7 +1164,6 @@
     <string name="error_inference_missing_file">Required model files are missing. Check the model in Model Manager.</string>
     <string name="error_inference_htp">The Hexagon NPU could not initialize. Check device compatibility.</string>
     <string name="omni_vc_hint_connecting">Connecting…</string>
-    <string name="omni_vc_hint_listening">Both channels live · Film, chat, and assign tasks anytime</string>
     <string name="omni_vc_hint_ai_speaking">AI is speaking · Your mic stays live — speak anytime to interrupt</string>
     <string name="omni_vc_hint_barge_in">Interrupted AI live · Listening to you…</string>
     <string name="omni_vc_hint_mic_muted">Microphone muted · Tap Mute below to resume barge-in</string>
@@ -1176,7 +1175,6 @@
     <string name="omni_vc_subtitle_listening_voice">Speak anytime…</string>
     <string name="omni_vc_subtitle_speaking">%1$s</string>
     <string name="omni_vc_latency_ms">%1$d ms</string>
-    <string name="omni_vc_chip_note">Note from scene</string>
     <string name="omni_vc_chip_ocr">Copy scene text</string>
     <string name="omni_vc_chip_status">Time &amp; battery</string>
     <string name="omni_vc_prompt_note">Please observe the current camera view along with our recent conversation, organize a concise note using save_chat_note, and tell me aloud.</string>

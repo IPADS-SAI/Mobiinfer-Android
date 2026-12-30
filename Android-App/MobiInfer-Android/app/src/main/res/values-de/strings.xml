@@ -1098,7 +1098,6 @@
     <string name="error_inference_missing_file">Erforderliche Modelldateien fehlen. Prüfen Sie das Modell in der Modellverwaltung.</string>
     <string name="error_inference_htp">Die Hexagon-NPU konnte nicht initialisiert werden. Prüfen Sie die Gerätekompatibilität.</string>
     <string name="omni_vc_hint_connecting">Verbindung wird aufgebaut…</string>
-    <string name="omni_vc_hint_listening">Beide Kanäle aktiv · Filmen, sprechen &amp; Aufgaben starten</string>
     <string name="omni_vc_hint_ai_speaking">KI spricht · Dein Mikro bleibt offen — jederzeit unterbrechen</string>
     <string name="omni_vc_hint_barge_in">KI live unterbrochen · Höre dir zu…</string>
     <string name="omni_vc_hint_mic_muted">Mikrofon stumm · Unten tippen, um wieder zu sprechen</string>
@@ -1110,7 +1109,6 @@
     <string name="omni_vc_subtitle_listening_voice">Sprich jederzeit drauflos…</string>
     <string name="omni_vc_subtitle_speaking">%1$s</string>
     <string name="omni_vc_latency_ms">%1$d ms</string>
-    <string name="omni_vc_chip_note">Szenen-Notiz</string>
     <string name="omni_vc_chip_ocr">Text kopieren</string>
     <string name="omni_vc_chip_status">Zeit &amp; Akku</string>
     <string name="omni_vc_prompt_note">Bitte beobachte das aktuelle Kamerabild zusammen mit unserem Gespräch, speichere eine kurze Notiz mit save_chat_note und fasse sie mündlich zusammen.</string>

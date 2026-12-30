@@ -1162,7 +1162,6 @@
     <string name="error_inference_missing_file">缺少必要的模型檔案。請在模型管理中檢查。</string>
     <string name="error_inference_htp">Hexagon NPU 初始化失敗。請檢查裝置相容性。</string>
     <string name="omni_vc_hint_connecting">正在接通…</string>
-    <string name="omni_vc_hint_listening">雙向通道已開啟 · 邊拍邊聊，隨時吩咐辦事</string>
     <string name="omni_vc_hint_ai_speaking">AI 正在播報 · 你的麥克風保持收音，隨時開口打斷</string>
     <string name="omni_vc_hint_barge_in">已即時打斷 AI · 正在聽你說…</string>
     <string name="omni_vc_hint_mic_muted">麥克風已靜音 · 點擊下方靜音鍵恢復隨時打斷</string>
@@ -1174,7 +1173,6 @@
     <string name="omni_vc_subtitle_listening_voice">直接開口說話…</string>
     <string name="omni_vc_subtitle_speaking">%1$s</string>
     <string name="omni_vc_latency_ms">%1$d ms</string>
-    <string name="omni_vc_chip_note">邊看邊記筆記</string>
     <string name="omni_vc_chip_ocr">擷取畫面文字至剪貼簿</string>
     <string name="omni_vc_chip_status">播報時間與電量</string>
     <string name="omni_vc_prompt_note">請觀察目前畫面並結合剛才對話，用 save_chat_note 幫我整理一條簡潔筆記，同時口頭告訴我。</string>

@@ -378,7 +378,6 @@ internal class OmniVideoCallController(
                 result.errorMessageResId?.let { Toast.makeText(activity, it, Toast.LENGTH_SHORT).show() }
                 refreshDockControls()
             }
-            binding.btnVcCamera.isVisible = screenShareConsent == null
             binding.btnVcCamera.setOnClickListener {
                 toggleCameraLive()
             }
@@ -388,6 +387,7 @@ internal class OmniVideoCallController(
                     hardware.turnOffFlashlightSafely()
                     duplexCall?.bumpCameraGeneration()
                     cameraEngine.flip()
+                    refreshDockControls()
                 }
             }
 
@@ -434,6 +434,7 @@ internal class OmniVideoCallController(
             bindStartIcon(binding.chipVcNote, R.drawable.ic_vc_note, COLOR_CHIP_ICON, sizeDp = 15, paddingDp = 5)
             bindStartIcon(binding.chipVcOcr, R.drawable.ic_vc_copy, COLOR_CHIP_ICON, sizeDp = 15, paddingDp = 5)
             bindStartIcon(binding.chipVcStatus, R.drawable.ic_vc_status, COLOR_CHIP_ICON, sizeDp = 15, paddingDp = 5)
+            bindStartIcon(binding.chipVcLink, R.drawable.ic_vc_link, COLOR_CHIP_ICON, sizeDp = 15, paddingDp = 5)
             bindStartIcon(
                 binding.videoCallSubtitleText,
                 R.drawable.ic_vc_duplex_arrows,
@@ -682,6 +683,7 @@ internal class OmniVideoCallController(
             }
             refreshStageAndHudForCameraState()
             refreshDockControls()
+            refreshDuplexHint()
             if (!aiCurrentlySpeaking && callConnectedElapsedMs > 0L) showListeningSubtitle()
         }
 
@@ -706,7 +708,8 @@ internal class OmniVideoCallController(
         }
 
         private fun refreshDockControls() {
-            binding.btnVcTorch.isVisible = cameraActive && cameraEngine.hasRearFlash()
+            binding.vcCameraCol.isVisible = screenShareConsent == null
+            binding.vcTorchCol.isVisible = cameraActive && cameraEngine.hasRearFlash()
             setButtonIconTint(binding.btnVcTorch, Color.WHITE)
             binding.btnVcTorch.isActivated = hardware.isTorchEnabled
             binding.btnVcTorch.setImageResource(if (hardware.isTorchEnabled) R.drawable.ic_flashlight_off
@@ -719,15 +722,20 @@ internal class OmniVideoCallController(
             binding.btnVcMute.isEnabled = connected
             binding.btnVcCamera.isEnabled = connected && visionUpgradeJob?.isActive != true
             binding.chipVcNote.isEnabled = connected
+            binding.chipVcNote.setText(
+                if (cameraActive || isSharing) R.string.omni_vc_chip_note else R.string.omni_vc_chip_note_voice,
+            )
             binding.chipVcOcr.isVisible = cameraActive && visionLoaded
             binding.chipVcOcr.isEnabled = connected && cameraActive && visionLoaded
             binding.chipVcStatus.isEnabled = connected
+            binding.chipVcLink.isEnabled = connected
             val controlsAlpha = if (connected) 1f else 0.45f
             binding.btnVcMute.alpha = controlsAlpha
             binding.btnVcCamera.alpha = controlsAlpha
             binding.chipVcNote.alpha = controlsAlpha
             binding.chipVcOcr.alpha = controlsAlpha
             binding.chipVcStatus.alpha = controlsAlpha
+            binding.chipVcLink.alpha = controlsAlpha
             val muted = duplexCall?.micMuted?.get() == true
             binding.btnVcMute.isSelected = muted
             binding.btnVcMute.setImageResource(if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic)
@@ -746,7 +754,7 @@ internal class OmniVideoCallController(
             binding.btnVcCamera.setImageResource(
                 if (camOff) R.drawable.ic_videocam_off else R.drawable.ic_videocam,
             )
-            setButtonIconTint(binding.btnVcCamera, if (camOff) COLOR_ICON_DARK else Color.WHITE)
+            setButtonIconTint(binding.btnVcCamera, if (camOff) COLOR_ICON_MUTED else Color.WHITE)
             val camDesc = activity.getString(
                 if (camOff) R.string.omni_vc_btn_camera_on else R.string.omni_vc_btn_camera_off,
             )
@@ -836,7 +844,9 @@ internal class OmniVideoCallController(
                 binding.videoCallDuplexHint.setTextColor(COLOR_HINT_EMERALD)
                 bindStartIcon(binding.videoCallDuplexHint, R.drawable.ic_vc_duplex_arrows, COLOR_HINT_EMERALD)
             } else {
-                binding.videoCallDuplexHint.setText(R.string.omni_vc_hint_listening)
+                binding.videoCallDuplexHint.setText(
+                    if (cameraActive) R.string.omni_vc_hint_listening else R.string.omni_vc_hint_listening_voice,
+                )
                 binding.videoCallDuplexHint.setTextColor(COLOR_HINT_DEFAULT)
                 bindStartIcon(binding.videoCallDuplexHint, R.drawable.ic_vc_duplex_arrows, COLOR_HINT_DEFAULT)
             }
@@ -1574,8 +1584,7 @@ internal class OmniVideoCallController(
 
         const val COLOR_DOT_CONNECTING = 0xFFF59E0B.toInt()
         const val COLOR_DOT_LIVE = 0xFF34D399.toInt()
-        const val COLOR_ICON_DARK = 0xFF0B0F17.toInt()
-        const val COLOR_ICON_MUTED = 0xFFDC2626.toInt()
+        const val COLOR_ICON_MUTED = 0xFFFCA5A5.toInt()
 
         const val COLOR_HINT_DEFAULT = 0xFFE2E8F0.toInt()
         const val COLOR_HINT_EMERALD = 0xFF6EE7B7.toInt()

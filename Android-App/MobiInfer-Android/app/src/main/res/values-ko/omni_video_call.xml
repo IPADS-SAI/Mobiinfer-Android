@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_vc_hint_listening">양방향 통화 켜짐 · 촬영하며 대화하고 요청할 수 있어요</string>
+    <string name="omni_vc_chip_note">보면서 메모</string>
+    <string name="omni_vc_hint_listening_voice">양방향 음성 켜짐 · 언제든 말하거나 끼어들 수 있어요</string>
+    <string name="omni_vc_chip_note_voice">메모 작성</string>
+    <string name="omni_vc_label_torch">플래시</string>
+</resources>
