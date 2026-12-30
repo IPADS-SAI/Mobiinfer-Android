@@ -55,12 +55,12 @@ static void assert_disjoint_intervals(const MemIntervalList & ivs, const char * 
 
 static void verify_layout_invariants(
         size_t G, size_t DK, size_t DV, size_t Br, size_t Bc,
-        size_t n_threads, bool pipeline, bool is_q_fp32, bool has_sinks,
+        size_t n_threads, bool pipeline, bool is_q_fp32, bool has_mask, bool has_sinks,
         size_t n_heads, bool unmasked_direct, const char * label) {
     struct hmx_fa_vtcm_layout L;
     std::memset(&L, 0xaa, sizeof(L));
     hmx_fa_vtcm_layout_build_ex(&L, G, DK, DV, Br, Bc, n_threads, pipeline,
-                                is_q_fp32, has_sinks, n_heads, unmasked_direct);
+                                is_q_fp32, has_mask, has_sinks, n_heads, unmasked_direct);
 
     const size_t g_br        = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
     const size_t k_tile_size = hex_align_up(Bc * DK * 2, HTP_FA_HMX_TILE_SIZE);
@@ -69,8 +69,9 @@ static void verify_layout_invariants(
     const size_t q_dma_size  = hex_align_up(g_br * DK * (is_q_fp32 ? 4 : 2), 128);
     const size_t k_dma_size  = hex_align_up(Bc * hex_round_up(DK * 2, 128), 128);
     const size_t v_dma_size  = hex_align_up(Bc * hex_round_up(DV * 2, 128), 128);
+    const bool   alloc_mask  = has_mask && !unmasked_direct;
     const size_t row_vec_sz  = unmasked_direct ? 0 : hex_align_up(Bc * 2, 256);
-    const size_t m_buf_size  = unmasked_direct ? 0 : (L.m_buf_slot_bytes * HMX_FA_DMA_CACHE_SIZE);
+    const size_t m_buf_size  = alloc_mask ? (L.m_buf_slot_bytes * HMX_FA_DMA_CACHE_SIZE) : 0;
     const size_t slopes_sz   = unmasked_direct ? 0 : hex_align_up(g_br * 2, 128);
 
     assert(L.pipeline == pipeline);
@@ -94,14 +95,22 @@ static void verify_layout_invariants(
         assert(L.m_line_bytes == 0);
         assert(L.m_buf_slot_bytes == 0);
     } else {
-        // Legacy layout must be byte-for-byte identical to hmx_fa_vtcm_layout_build.
-        struct hmx_fa_vtcm_layout L_legacy;
-        std::memset(&L_legacy, 0x55, sizeof(L_legacy));
-        hmx_fa_vtcm_layout_build(&L_legacy, G, DK, DV, Br, Bc, n_threads, pipeline,
-                                 is_q_fp32, has_sinks, n_heads);
-        assert(std::memcmp(&L, &L_legacy, sizeof(L)) == 0);
+        if (has_mask) {
+            // Legacy masked layout must be byte-for-byte identical to hmx_fa_vtcm_layout_build.
+            struct hmx_fa_vtcm_layout L_legacy;
+            std::memset(&L_legacy, 0x55, sizeof(L_legacy));
+            hmx_fa_vtcm_layout_build(&L_legacy, G, DK, DV, Br, Bc, n_threads, pipeline,
+                                     is_q_fp32, has_sinks, n_heads);
+            assert(std::memcmp(&L, &L_legacy, sizeof(L)) == 0);
+            assert(L.off_mask_buf > 0);
+        } else {
+            // Non-direct unmasked layout (e.g. ALiBi/softcap) reclaims unused mask storage.
+            assert(L.off_mask_buf == 0);
+            assert(L.mask_buf_row_stride == 0);
+            assert(L.m_line_bytes == 0);
+            assert(L.m_buf_slot_bytes == 0);
+        }
         assert(L.off_p_tiles[0] != L.off_s_tiles[0]);
-        assert(L.off_mask_buf > 0);
         assert(L.off_row_bufs > 0);
         assert(L.off_slopes > 0);
     }
@@ -151,7 +160,9 @@ static void verify_layout_invariants(
         live_b.push("s_rowmax", L.off_s_rowmax, L.off_s_rowmax + L.col_vec_bytes);
         live_b.push("p_rowsum", L.off_p_rowsum, L.off_p_rowsum + L.col_vec_bytes);
         live_b.push("row_bufs", L.off_row_bufs, L.off_row_bufs + row_vec_sz * 2 * n_threads);
-        live_b.push("mask_buf", L.off_mask_buf, L.off_mask_buf + m_buf_size);
+        if (alloc_mask) {
+            live_b.push("mask_buf", L.off_mask_buf, L.off_mask_buf + m_buf_size);
+        }
         live_b.push("slopes",   L.off_slopes,   L.off_slopes + slopes_sz);
     }
     if (has_sinks) {
@@ -178,7 +189,9 @@ static void verify_layout_invariants(
     live_c.push("hmx_scales_id", L.off_hmx_scales_id, L.off_hmx_scales_id + 256);
     live_c.push("hmx_scales_qk", L.off_hmx_scales_qk, L.off_hmx_scales_qk + 256);
     if (!unmasked_direct) {
-        live_c.push("mask_buf", L.off_mask_buf, L.off_mask_buf + m_buf_size);
+        if (alloc_mask) {
+            live_c.push("mask_buf", L.off_mask_buf, L.off_mask_buf + m_buf_size);
+        }
         live_c.push("slopes",   L.off_slopes,   L.off_slopes + slopes_sz);
     }
     if (has_sinks) {
@@ -242,16 +255,33 @@ int main() {
         size_t mask_Br = 0, mask_Bc = 0;
         const int r_mask = hmx_fa_find_chunk_size_ex(
             &mask_Br, &mask_Bc, c.G, c.DK, c.DV, c.qo, c.kv, budget,
-            c.n_threads, c.is_q_fp32, c.has_sinks, c.n_heads, false);
+            c.n_threads, c.is_q_fp32, true, c.has_sinks, c.n_heads, false);
         assert(r_mask == 0);
         assert(mask_Br == base_Br);
         assert(mask_Bc == base_Bc);
+
+        // Non-direct unmasked path (e.g. softcap/ALiBi with mask == NULL) must reclaim
+        // mask VTCM cleanly without overlapping intervals.
+        size_t nondir_Br = 0, nondir_Bc = 0;
+        const int r_nondir = hmx_fa_find_chunk_size_ex(
+            &nondir_Br, &nondir_Bc, c.G, c.DK, c.DV, c.qo, c.kv, budget,
+            c.n_threads, c.is_q_fp32, false, c.has_sinks, c.n_heads, false);
+        assert(r_nondir == 0);
+        const size_t nondir_kv_blks = (c.kv + nondir_Bc - 1) / nondir_Bc;
+        const bool   nondir_pipe    = (nondir_kv_blks >= FA_MIN_KV_BLOCKS && c.n_threads >= 2);
+        const size_t nondir_act_t   = nondir_pipe ? c.n_threads : 1;
+        const size_t need_nondir    = hmx_fa_compute_vtcm_usage_ex(
+            c.G, c.DK, c.DV, nondir_Br, nondir_Bc, nondir_act_t, nondir_pipe,
+            c.is_q_fp32, false, c.has_sinks, c.n_heads, false);
+        assert(need_nondir <= budget);
+        verify_layout_invariants(c.G, c.DK, c.DV, nondir_Br, nondir_Bc, nondir_act_t, nondir_pipe,
+                                 c.is_q_fp32, false, c.has_sinks, c.n_heads, false, c.name);
 
         // Unmasked direct path must lock Bc strictly and expand Br
         size_t opt_Br = 0, opt_Bc = 0;
         const int r_opt = hmx_fa_find_chunk_size_ex(
             &opt_Br, &opt_Bc, c.G, c.DK, c.DV, c.qo, c.kv, budget,
-            c.n_threads, c.is_q_fp32, c.has_sinks, c.n_heads, true);
+            c.n_threads, c.is_q_fp32, false, c.has_sinks, c.n_heads, true);
         assert(r_opt == 0);
         assert(opt_Bc == base_Bc);  // STRICT Bc LOCK!
         assert(opt_Br >= c.min_opt_br);
@@ -263,7 +293,7 @@ int main() {
 
         const size_t need_opt = hmx_fa_compute_vtcm_usage_ex(
             c.G, c.DK, c.DV, opt_Br, opt_Bc, act_t, pipe,
-            c.is_q_fp32, c.has_sinks, c.n_heads, true);
+            c.is_q_fp32, false, c.has_sinks, c.n_heads, true);
         assert(need_opt <= budget);
 
         const size_t need_base = hmx_fa_compute_vtcm_usage(
@@ -271,15 +301,22 @@ int main() {
             c.is_q_fp32, c.has_sinks, c.n_heads);
         assert(need_base <= budget);
 
-        // Same (Br, Bc) compact layout must strictly save VTCM over legacy layout
+        // Same (Br, Bc) unmasked non-direct layout must strictly save mask VTCM over masked layout
+        const size_t need_same_nomask = hmx_fa_compute_vtcm_usage_ex(
+            c.G, c.DK, c.DV, base_Br, base_Bc, act_t, pipe,
+            c.is_q_fp32, false, c.has_sinks, c.n_heads, false);
+        assert(need_same_nomask < need_base);
+
+        // Same (Br, Bc) compact layout must strictly save VTCM over both masked and non-direct unmasked layouts
         const size_t need_same_compact = hmx_fa_compute_vtcm_usage_ex(
             c.G, c.DK, c.DV, base_Br, base_Bc, act_t, pipe,
-            c.is_q_fp32, c.has_sinks, c.n_heads, true);
-        assert(need_same_compact < need_base);
+            c.is_q_fp32, false, c.has_sinks, c.n_heads, true);
+        assert(need_same_compact < need_same_nomask);
 
-        // Verify zero buffer overlap on BOTH legacy and compact layouts
-        verify_layout_invariants(c.G, c.DK, c.DV, base_Br, base_Bc, act_t, pipe, c.is_q_fp32, c.has_sinks, c.n_heads, false, c.name);
-        verify_layout_invariants(c.G, c.DK, c.DV, opt_Br,  opt_Bc,  act_t, pipe, c.is_q_fp32, c.has_sinks, c.n_heads, true,  c.name);
+        // Verify zero buffer overlap on masked, non-direct unmasked, and compact layouts
+        verify_layout_invariants(c.G, c.DK, c.DV, base_Br, base_Bc, act_t, pipe, c.is_q_fp32, true,  c.has_sinks, c.n_heads, false, c.name);
+        verify_layout_invariants(c.G, c.DK, c.DV, base_Br, base_Bc, act_t, pipe, c.is_q_fp32, false, c.has_sinks, c.n_heads, false, c.name);
+        verify_layout_invariants(c.G, c.DK, c.DV, opt_Br,  opt_Bc,  act_t, pipe, c.is_q_fp32, false, c.has_sinks, c.n_heads, true,  c.name);
 
         std::printf("  %-24s | base=(%4zu,%4zu) qb=%2zu -> opt=(%4zu,%4zu) qb=%2zu | vtcm=%.2f/%.0f MiB | PASS\n",
                     c.name, base_Br, base_Bc, (c.qo + base_Br - 1) / base_Br,
@@ -291,33 +328,33 @@ int main() {
         size_t Br = 0, Bc = 0;
         // Too tiny VTCM (64 KiB) must cleanly fail (-1) for both legacy and compact
         const int r_tiny = hmx_fa_find_chunk_size_ex(
-            &Br, &Bc, 1, 128, 128, 1024, 1024, 64u * 1024u, 6, true, false, 24, true);
+            &Br, &Bc, 1, 128, 128, 1024, 1024, 64u * 1024u, 6, true, false, false, 24, true);
         assert(r_tiny == -1);
 
         // Tight VTCM strictly between compact minimum and legacy minimum: legacy fails, compact rescues cleanly
         const size_t min_base = hmx_fa_compute_vtcm_usage(1, 128, 128, 32, 64, 6, true, true, false, 24);
-        const size_t min_opt  = hmx_fa_compute_vtcm_usage_ex(1, 128, 128, 32, 64, 6, true, true, false, 24, true);
+        const size_t min_opt  = hmx_fa_compute_vtcm_usage_ex(1, 128, 128, 32, 64, 6, true, true, false, false, 24, true);
         assert(min_opt < min_base);
         const size_t rescue_budget = min_opt + (min_base - min_opt) / 2;
         const int r_base_tight = hmx_fa_find_chunk_size(
             &Br, &Bc, 1, 128, 128, 1024, 1024, rescue_budget, 6, true, false, 24);
         assert(r_base_tight == -1);
         const int r_opt_tight = hmx_fa_find_chunk_size_ex(
-            &Br, &Bc, 1, 128, 128, 1024, 1024, rescue_budget, 6, true, false, 24, true);
+            &Br, &Bc, 1, 128, 128, 1024, 1024, rescue_budget, 6, true, false, false, 24, true);
         assert(r_opt_tight == 0);
         const bool pipe_tight = ((1024 + Bc - 1) / Bc >= FA_MIN_KV_BLOCKS);
-        assert(hmx_fa_compute_vtcm_usage_ex(1, 128, 128, Br, Bc, pipe_tight ? 6 : 1, pipe_tight, true, false, 24, true) <= rescue_budget);
-        verify_layout_invariants(1, 128, 128, Br, Bc, pipe_tight ? 6 : 1, pipe_tight, true, false, 24, true, "tight_vtcm_rescue");
+        assert(hmx_fa_compute_vtcm_usage_ex(1, 128, 128, Br, Bc, pipe_tight ? 6 : 1, pipe_tight, true, false, false, 24, true) <= rescue_budget);
+        verify_layout_invariants(1, 128, 128, Br, Bc, pipe_tight ? 6 : 1, pipe_tight, true, false, false, 24, true, "tight_vtcm_rescue");
 
         // Low-VTCM case (1.5 MiB, D=256, G=4): baseline fails or fits tightly, compact succeeds cleanly
         const size_t low_budget = 1536u * 1024u;
         const int r_low = hmx_fa_find_chunk_size_ex(
-            &Br, &Bc, 4, 256, 256, 512, 512, low_budget, 4, true, false, 16, true);
+            &Br, &Bc, 4, 256, 256, 512, 512, low_budget, 4, true, false, false, 16, true);
         assert(r_low == 0);
         const bool pipe = ((512 + Bc - 1) / Bc >= FA_MIN_KV_BLOCKS);
-        const size_t need = hmx_fa_compute_vtcm_usage_ex(4, 256, 256, Br, Bc, pipe ? 4 : 1, pipe, true, false, 16, true);
+        const size_t need = hmx_fa_compute_vtcm_usage_ex(4, 256, 256, Br, Bc, pipe ? 4 : 1, pipe, true, false, false, 16, true);
         assert(need <= low_budget);
-        verify_layout_invariants(4, 256, 256, Br, Bc, pipe ? 4 : 1, pipe, true, false, 16, true, "low_vtcm_fallback");
+        verify_layout_invariants(4, 256, 256, Br, Bc, pipe ? 4 : 1, pipe, true, false, false, 16, true, "low_vtcm_fallback");
 
         // Invalid args to hmx_fa_expand_br_for_locked_bc must fail cleanly
         assert(hmx_fa_expand_br_for_locked_bc(&Br, 0, 1, 128, 128, 1024, 1024, 8u << 20, 6, true, false, 24) == -1);
