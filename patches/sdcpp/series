@@ -26,3 +26,4 @@
 110-minimax-h3-short-dit-cuts.patch
 111-android-imagegen-htp-reproducible-paths.patch
 112-android-openmp-reproducible-paths.patch
+113-hexagon-fa-unmasked-alias-sp-and-direct-sfm.patch
