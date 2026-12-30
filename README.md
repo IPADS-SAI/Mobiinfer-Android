@@ -202,9 +202,10 @@ adb install -r MobiInfer-Android-<version>.apk
 下载完成后，选中模型并开始对话。支持视觉输入的模型还可以附图提问。要确认实际使用的后端，请在模型加载完成后查看诊断日志中的 `Ready: … on CPU` 或 `Ready: … on GPU_VULKAN` 等记录。反馈兼容性问题时，请附上机型、应用版本、模型、实际后端、上下文长度和性能自测结果，隐去私人内容。
 
 ### 交流与问题反馈
-MobiInfer正在持续迭代中，欢迎大家加入**内测微信群**向我们反馈问题，也欢迎大家交流端侧技术。
+MobiInfer正在持续迭代中，欢迎大家加入**微信交流群**向我们反馈问题，也欢迎大家交流端侧技术。
 
-<img width="450" height="680" alt="image" src="https://github.com/user-attachments/assets/390f8f47-2312-4228-871b-9fb71e28e210" />
+<img width="450" height="680" alt="image" src="https://github.com/user-attachments/assets/69c4cf3a-532b-4f9e-add4-33f9a144d5e2" />
+
 
 ---
 
