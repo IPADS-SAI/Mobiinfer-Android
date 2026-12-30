@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 inline bool omni_requires_low_ram_video_ceiling(int64_t physical_ram_bytes) {
     // ci-allow-ram-threshold: DMA64 video admission uses a measured 14 GiB safety cutoff, independent of decimal RAM tiers.
@@ -59,6 +60,37 @@ inline OmniPagedMoeProfile omni_paged_moe_profile(
         return {32, 8, 5, 144, allow_draft ? 2 : 0, mib};
     }
     return {16, 8, 3, 112, 0, mib};
+}
+
+inline int64_t omni_paged_video_admission(int64_t available_mib, int limit_mib) {
+    return limit_mib > 0 ? std::min<int64_t>(available_mib, limit_mib) : available_mib;
+}
+
+// Compare allocations under the same live-memory ceiling without overriding
+// low-RAM, long-context or missing-draft admission.
+inline OmniPagedMoeProfile omni_paged_video_profile(
+        int64_t admitted, int64_t reserve_mib, int64_t draft_mib, int64_t expert_slot_mib,
+        int64_t physical_ram_bytes, const std::string & policy) {
+    const auto p = omni_paged_moe_profile(admitted, reserve_mib, draft_mib, expert_slot_mib, physical_ram_bytes, true);
+    if (p.window != 32 || p.draft_max != 2) {
+        return p;
+    }
+    // With live-union paging, K=0 has one base chunk per layer, K=2 has
+    // three. Allow one base mapping and up to three growth mappings per
+    // layer, plus the pager's eight-map reserve. W always excludes lookahead.
+    constexpr int maps = 40 * (1 + 3) + 8;
+    if (policy == "experts") {
+        const auto wide = omni_paged_moe_profile(admitted, reserve_mib, 0, expert_slot_mib, physical_ram_bytes, true);
+        if (wide.window >= 56) {
+            return {56, 16, 4, maps, 0, wide.budget_mib};
+        }
+    } else if (policy == "no-draft") {
+        // Four 10-slot chunks retain all 40 slots without K=2's base maps.
+        return {32, 10, 4, maps, 0, p.budget_mib};
+    } else if (policy == "balanced" && p.budget_mib / expert_slot_mib >= 48) {
+        return {40, 8, 6, maps, 2, p.budget_mib};
+    }
+    return p;
 }
 
 struct OmniFixedWindowMoeProfile {

@@ -449,6 +449,21 @@ For C++ GGUF duplex speech, `OMNI_T2W_FIRST_CHUNK_TOKENS` sets the first window 
 Set `OMNI_T2W_NT=2` to opt into the two-step ODE profile with a matching `token2wav-gguf/prompt_cache-nt2.gguf`. If the two-step cache is unavailable or fails validation, the engine tries `prompt_cache-nt3.gguf` and then `prompt_cache.gguf` before the other installed defaults. `OMNI_T2W_PROMPT_CACHE` takes precedence for explicit profile and voice selections.
 
 
+#### Optional DMA64 video memory policies
+
+For standalone Android video with paged Hexagon experts, `OMNI_PAGED_VIDEO_POLICY` selects how to spend the memory available at initialization. These options apply only when the default plan would admit a 32-slot decode window with a two-token DSpark draft. The pager also needs eight lookahead slots.
+
+| Policy | Decode window | Draft limit | When to use |
+|---|---:|---:|---|
+| `auto` (default) | 32 | 2 | Keep the existing memory tiers. |
+| `balanced` | 40 | 2 | Keep DSpark and use a wider cache if 48 slots fit after reserving the draft. |
+| `experts` | 56 | 0 | Trade DSpark for more experts only if 64 slots fit without the draft. |
+| `no-draft` | 32 | 0 | Disable verification at the same target width, with four 10-slot chunks per layer. |
+
+Unsupported policies or insufficient space for a wider window keep the original plan. Physical residency can change during progressive boot or under memory pressure. Compare the `paged LES` admission log with the `paged video telemetry` snapshots at initialization and duplex end. Each resident chunk contains `CS` slots. The counters are cumulative for the context.
+
+For repeatable comparisons, `OMNI_PAGED_VIDEO_LIMIT_MIB` caps the available memory used by the planner **before** system and model reservations. The planner always uses the lower of the cap and live available memory. Only values from 1 to 65,536 MiB set a cap. A small cap can prevent initialization. The corresponding Android debug properties are `debug.mobiinfer.omni_paged_video_policy` and `debug.mobiinfer.omni_paged_video_limit_mib`. Changes take effect on the next engine load. The boot request is 40 slots including lookahead. With 16-slot chunks it rounds up to 48 slots per layer. Borrowed engines, fixed windows and voice-only sessions retain their existing policies.
+
 ### 5.1 Architecture & Hardware Isolation on Snapdragon
 
 - **Strict JNI Separation**: `OmniEngine` (`minicpmo_jni.cpp`) is isolated from `LlamaEngine` (text/VLM) and `TtsEngine` (VoxCPM2) so existing engine lifecycles and JNI signatures remain untouched.

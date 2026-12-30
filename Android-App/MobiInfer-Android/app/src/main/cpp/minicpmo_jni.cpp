@@ -109,6 +109,20 @@ private:
 constexpr int32_t kVideoBorrowHeadroomMb = 2600;
 constexpr int32_t kDsparkHeadroomMb = 320;
 
+// Read residency only at init and after stopping the duplex workers.
+static void log_paged_video(llama_context * ctx, const char * phase) {
+    llama_moe_io_telemetry io{};
+    if (!ctx || !llama_moe_get_io_telemetry(ctx, &io)) {
+        return;
+    }
+    LOG_I("paged video telemetry phase=%s unique=%lld miss=%lld wait_ns=%lld read_bytes=%lld "
+          "width=%d rows=%d resident_chunks=%d mapped_bytes=%zu boot_pending=%d",
+          phase, static_cast<long long>(io.total_unique), static_cast<long long>(io.total_miss),
+          static_cast<long long>(io.total_wait_ns), static_cast<long long>(io.total_pread_bytes),
+          io.window_width, io.window_max_rows, llama_moe_chunk_resident_chunks(ctx),
+          llama_moe_chunk_paging_mapped_bytes(ctx), llama_moe_progressive_boot_pending(ctx) ? 1 : 0);
+}
+
 struct MiniCpmOHandle {
     // Declared first so env_guard outlives ctx/params and restores process env last.
     mobiinfer::ScopedEnvGuard      env_guard;
@@ -119,6 +133,7 @@ struct MiniCpmOHandle {
     bool                           standalone_htp = false;
     bool                           enforce_low_ram_video_ceiling = false;
     bool                           fits_low_ram_video_ceiling = false;
+    bool                           paged_video = false;
     std::string                    work_dir;
     std::vector<std::string>       temp_files;
 
@@ -814,11 +829,24 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 } else {
                     standalone_paging = true;
 
-                    const auto profile = omni_paged_moe_profile(
-                        avail_mb, reserve_mib, draft_mib, expert_slot_mib, phys_ram, is_video);
+                    if (is_video) {
+                        mobiinfer::android_apply_prop_override(
+                            handle->env_guard, "debug.mobiinfer.omni_paged_video_policy", "OMNI_PAGED_VIDEO_POLICY");
+                        mobiinfer::android_apply_prop_override(
+                            handle->env_guard, "debug.mobiinfer.omni_paged_video_limit_mib", "OMNI_PAGED_VIDEO_LIMIT_MIB");
+                    }
+                    const auto policy = is_video
+                        ? mobiinfer::android_env_get_string("OMNI_PAGED_VIDEO_POLICY") : std::string{};
+                    const int limit_mib = is_video
+                        ? mobiinfer::android_env_get_int_bounded("OMNI_PAGED_VIDEO_LIMIT_MIB", 0, 1, 65536) : 0;
+                    const int64_t admitted_mib = omni_paged_video_admission(avail_mb, limit_mib);
+                    const auto profile = is_video
+                        ? omni_paged_video_profile(admitted_mib, reserve_mib, draft_mib, expert_slot_mib,
+                                                   phys_ram, policy)
+                        : omni_paged_moe_profile(avail_mb, reserve_mib, draft_mib, expert_slot_mib, phys_ram);
                     if (profile.window == 0) {
                         LOG_E("nativeInit: insufficient live memory for paged LES (available=%lld MiB, reserved=%lld MiB, slot=%lld MiB)",
-                              static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
+                              static_cast<long long>(admitted_mib), static_cast<long long>(reserve_mib),
                               static_cast<long long>(expert_slot_mib));
                         return 0L;
                     }
@@ -871,9 +899,13 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                          !set_moe_default("LLAMA_MOE_BOOT_STEP_CHUNKS", "8"))) {
                         return 0L;
                     }
-                    LOG_I("nativeInit: paged LES available=%lld MiB reserve=%lld MiB W=%d(+8) CS=%d K8=%d budget=%d MiB DSpark K=%d",
-                          static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
-                          profile.window, profile.chunk_slots, profile.backings, profile.budget_mib, draft_max);
+                    LOG_I("nativeInit: paged LES available=%lld MiB reserve=%lld MiB W=%d(+8) CS=%d K8=%d budget=%d MiB DSpark K=%d "
+                          "live_mib=%lld slot_mib=%lld draft_mib=%lld policy=%s",
+                          static_cast<long long>(admitted_mib),
+                          static_cast<long long>(reserve_mib), profile.window, profile.chunk_slots, profile.backings,
+                          profile.budget_mib, draft_max, static_cast<long long>(avail_mb),
+                          static_cast<long long>(expert_slot_mib), static_cast<long long>(draft_mib),
+                          policy == "experts" || policy == "no-draft" || policy == "balanced" ? policy.c_str() : "auto");
                     LOG_I("nativeInit: paged Hexagon LES configured (slot_bank=%d phys_ram_mb=%lld avail_mb=%lld)",
                           p.moe_slot_bank,
                           static_cast<long long>(phys_ram / (1024LL * 1024LL)),
@@ -1026,6 +1058,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 }
             }
 
+            handle->paged_video = standalone_paging && is_video;
+            if (handle->paged_video) {
+                log_paged_video(ctx->ctx_llama, "init");
+            }
             if (is_video && !omni_vision_loaded(ctx)) {
                 LOG_E("nativeInit: required vision encoder initialization failed");
                 return 0L;
@@ -1711,6 +1747,9 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexEnd(
             omni_request_stop(h->ctx);
             std::lock_guard<std::mutex> lock(h->mtx);
             omni_prepare_for_reuse(h->ctx);
+            if (h->paged_video) {
+                log_paged_video(h->ctx->ctx_llama, "stats");
+            }
             h->duplex_in_flight.store(0, std::memory_order_release);
             return JNI_TRUE;
         },

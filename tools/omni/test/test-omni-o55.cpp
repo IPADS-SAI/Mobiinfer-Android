@@ -4917,6 +4917,64 @@ static int test_paged_moe() {
     return 0;
 }
 
+static int test_paged_video_budget() {
+    constexpr int64_t high_ram = 15088LL << 20;
+    constexpr int reserve = 6700;
+    constexpr int slot = 58;
+    constexpr int draft = 347;
+    const auto at = [&](int available, const char * policy, int limit = 0) {
+        return omni_paged_video_profile(omni_paged_video_admission(available, limit),
+                                        reserve, draft, slot, high_ram, policy);
+    };
+    const int crossover = reserve + 64 * slot;
+    const int middle = reserve + draft + 48 * slot;
+    const auto standard = at(crossover, "auto");
+    CHECK(standard.window == 32 && standard.draft_max == 2);
+    const auto capped = at(16000, "no-draft", crossover);
+    CHECK(capped.window == 32 && capped.draft_max == 0 && capped.budget_mib == standard.budget_mib);
+    const auto experts = at(crossover, "experts");
+    CHECK(experts.window == 56 && !experts.draft_max && experts.budget_mib == 64 * slot);
+    CHECK(experts.max_maps == 168 && experts.chunk_slots == 16 && experts.backings == 4);
+    CHECK(capped.max_maps == 168 && capped.chunk_slots == 10 && capped.backings == 4);
+    CHECK(at(crossover - 1, "experts", 16000).window == 32);
+    CHECK(at(crossover - 1, "experts", 16000).draft_max == 2);
+    CHECK(at(middle - 1, "balanced").window == 32);
+    const auto balanced = at(middle, "balanced");
+    CHECK(balanced.window == 40 && balanced.draft_max == 2 && balanced.chunk_slots == 8);
+    CHECK(balanced.backings == 6 && balanced.max_maps == 168);
+    CHECK(omni_progressive_boot_window(balanced.window, true) == 40);
+    CHECK(at(crossover + draft, "balanced").window == 56);
+    CHECK(at(-1, "balanced", 16000).window == 0);
+    CHECK(omni_paged_video_admission(crossover, 0) == crossover);
+    CHECK(omni_paged_video_admission(crossover, -1) == crossover);
+    CHECK(omni_paged_video_admission(crossover - 1, crossover) == crossover - 1);
+    CHECK(at(16000, "balanced", reserve + 24 * slot - 1).window == 0);
+    for (const char * policy : {"", "other", "auto", "balanced", "experts", "no-draft"}) {
+        for (const int64_t ram : {0LL, -1LL, 12LL << 30}) {
+            const auto low = omni_paged_video_profile(crossover, reserve, draft, slot, ram, policy);
+            CHECK(low.window == 16 && low.draft_max == 0);
+        }
+        CHECK(omni_paged_video_profile(crossover, reserve, 0, slot, high_ram, policy).window == 56);
+        CHECK(omni_paged_video_profile(crossover, reserve, draft, 0, high_ram, policy).window == 0);
+        const std::string name = policy;
+        const bool changed = name == "balanced" || name == "experts" || name == "no-draft";
+        for (int available = reserve; available <= 18000; ++available) {
+            const auto p = at(available, policy);
+            const auto base = omni_paged_moe_profile(available, reserve, draft, slot, high_ram, true);
+            if (base.window != 32 || base.draft_max != 2 || !changed) {
+                CHECK(p.window == base.window && p.draft_max == base.draft_max && p.budget_mib == base.budget_mib);
+            }
+            if (!p.window) {
+                continue;
+            }
+            CHECK(p.chunk_slots * p.backings == p.window + 8 && p.backings <= 8);
+            CHECK((p.window + 8) * slot <= p.budget_mib);
+            CHECK(reserve + p.budget_mib + (p.draft_max ? draft : 0) <= available);
+        }
+    }
+    return 0;
+}
+
 static int test_hot_vision_htp_admission() {
     CHECK(!omni_can_share_vision_htp(true, false, 16));
     CHECK(!omni_can_share_vision_htp(true, true, 0));
@@ -5121,6 +5179,7 @@ int main(int argc, char ** argv) {
         return result;
     }
     if (test_paged_moe() != 0) return 1;
+    if (test_paged_video_budget() != 0) return 1;
     if (test_fixed_window_moe_profile() != 0) return 1;
     if (test_prefill_batch_profile() != 0) return 1;
     if (test_progressive_boot_window() != 0) return 1;
