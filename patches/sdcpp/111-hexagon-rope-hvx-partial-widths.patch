@@ -1,0 +1,25 @@
+--- a/ggml/src/ggml-hexagon/htp/rope-apply-ops.c
++++ b/ggml/src/ggml-hexagon/htp/rope-apply-ops.c
+@@ -128,4 +128,22 @@
+         hvx_vmemu(ob + j) = o1;
+     }
++    if (half_dim == 24 || half_dim == 48) {
++        // Read the final vector within the full row and rotate the second
++        // half's remaining lanes to the front. Neither load crosses the row.
++        const uint32_t tail = half_dim - j;
++        const uint32_t rotate = (epv - tail) * sizeof(float);
++        const HVX_Vector va = hvx_vmemu(a + j);
++        const HVX_Vector vb = Q6_V_vror_VR(hvx_vmemu(src + 2 * half_dim - epv), rotate);
++        const HVX_Vector vc = hvx_vmemu(cosv + j);
++        const HVX_Vector vs = Q6_V_vror_VR(hvx_vmemu(cosv + 2 * half_dim - epv), rotate);
++
++        const HVX_Vector o0 = hvx_vec_sub_f32_f32(hvx_vec_mul_f32_f32(va, vc),
++                                                  hvx_vec_mul_f32_f32(vb, vs));
++        const HVX_Vector o1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(va, vs),
++                                                  hvx_vec_mul_f32_f32(vb, vc));
++        hvx_vec_store_u(oa + j, tail * sizeof(float), o0);
++        hvx_vec_store_u(ob + j, tail * sizeof(float), o1);
++        return;
++    }
+     for (; j < half_dim; j++) {
+         const float c = cosv[j];

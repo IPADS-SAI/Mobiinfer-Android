@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "a33699c4c2f1a4d36052dfeb66c56c4528b30e58",
+  "source_tree": "7a96afab62139eac93cd483259800772d2aada0c",
   "series_file": "series",
-  "series_sha256": "84674f982b6fff18c186cfc7f26a41d524c0f89377ccf4b0ffc8f6ef735b04e6",
+  "series_sha256": "c521ac0550252ba2d5e23af12da9ffe08b30a321907500cf8f2c251bfa73a151",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -112,6 +112,10 @@
     {
       "name": "110-minimax-h3-short-dit-cuts.patch",
       "sha256": "abb870ccf592c9cf33c4afa3426e52699c3be7e638fa80591c3c409dc7be6aee"
+    },
+    {
+      "name": "111-hexagon-rope-hvx-partial-widths.patch",
+      "sha256": "fe1630859aa5b5bb68aaf68cc56dec53f0a4419f2f38234c8748bd31a133a235"
     }
   ],
   "features": {
