@@ -64,7 +64,8 @@ void map_custom_stage2_cpu_fallback(
 
 bool llama_moe_slot_runtime::impl::layer_stage2_bypasses_lookahead(
         const layer_state & st, int32_t step_n_rows) const {
-    if (!st.enabled || st.slab_released || !st.stage2_slot_table || !st.stage2_hit_log) {
+    if (!st.enabled || st.slab_released || !st.stage2_slot_table || !st.stage2_hit_log ||
+        !layer_stage2_window_meets_floor(st, /*check_backed=*/true)) {
         return false;
     }
     return llama_moe::stage2_bypasses_lookahead(
@@ -74,7 +75,8 @@ bool llama_moe_slot_runtime::impl::layer_stage2_bypasses_lookahead(
         st.stage2_hot.load(std::memory_order_acquire),
         env.dsp_slot_map_stage2_streak,
         stage2_effective_max_rows(),
-        step_n_rows);
+        step_n_rows,
+        /*window_meets_floor=*/true);
 }
 
 bool llama_moe_slot_runtime::impl::probe_stage2_backend_custom_support(
@@ -131,8 +133,9 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
     stage2_n_tables = 0;
 
     const bool want_s1 = env.dsp_slot_fastpath;
-    // A miss can remap a paged backing. Stage-2's packed suffix refers to
-    // the old mappings, and the Hexagon replay path rejects that change.
+    // When FIXED_WINDOW=1 is requested, restrict Stage-2 to fixed non-paged
+    // windows; adaptive paged DMA64 uses FIXED_WINDOW=0 with safe mid-graph
+    // slab/buffer rebuild recovery and the W >= 32 floor.
     bool want_s2 = env.dsp_slot_map_stage2 &&
         (!env.dsp_stage2_fixed_window || (!chunk_paging && !has_k8_split()));
     if ((!want_s1 && !want_s2) || decode_window <= 0 || n_expert <= 0 ||
@@ -183,11 +186,37 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
             want_s2 = false;
             moe_log("dsp-slot-stage2: disabled (layers span %zu backend buffer types; multi-HTP rejects GGML_OP_CUSTOM)",
                     s2_distinct_bufts);
-        } else if (s2_dev && !probe_stage2_backend_custom_support(s2_dev, max_ids)) {
-            want_s2 = false;
-            const char * dname = ggml_backend_dev_name(s2_dev);
-            moe_log("dsp-slot-stage2: disabled (backend '%s' rejects GGML_OP_CUSTOM MOE_MAP_SLOTS)",
-                    dname ? dname : "unknown");
+        } else if (s2_dev) {
+            // Also fail closed if the model itself splits non-MoE layers or output
+            // across >1 device of the same backend registry (e.g. HTP0 + HTP1),
+            // even if all MoE layers happened to land on HTP0.
+            ggml_backend_reg_t s2_reg = ggml_backend_dev_backend_reg(s2_dev);
+            bool model_spans_multi_dev = false;
+            if (s2_reg) {
+                for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+                    ggml_backend_dev_t ld = model.dev_layer((int) il);
+                    if (ld && ld != s2_dev && ggml_backend_dev_backend_reg(ld) == s2_reg) {
+                        model_spans_multi_dev = true;
+                        break;
+                    }
+                }
+                if (!model_spans_multi_dev) {
+                    ggml_backend_dev_t od = model.dev_output();
+                    if (od && od != s2_dev && ggml_backend_dev_backend_reg(od) == s2_reg) {
+                        model_spans_multi_dev = true;
+                    }
+                }
+            }
+            if (model_spans_multi_dev) {
+                want_s2 = false;
+                moe_log("dsp-slot-stage2: disabled (model spans multiple %s devices; Stage-2 requires single-session HTP0)",
+                        ggml_backend_reg_name(s2_reg));
+            } else if (!probe_stage2_backend_custom_support(s2_dev, max_ids)) {
+                want_s2 = false;
+                const char * dname = ggml_backend_dev_name(s2_dev);
+                moe_log("dsp-slot-stage2: disabled (backend '%s' rejects GGML_OP_CUSTOM MOE_MAP_SLOTS)",
+                        dname ? dname : "unknown");
+            }
         }
     }
 
@@ -205,7 +234,9 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
             continue;
         }
         const bool e_s1 = want_s1 && st.window_width >= n_expert;
-        const bool e_s2 = want_s2 && st.window_width > 0 && st.window_width <= INT16_MAX && max_ids > 0;
+        const bool e_s2 = want_s2 &&
+                          layer_stage2_window_meets_floor(st, /*check_backed=*/false) &&
+                          st.window_width <= INT16_MAX && max_ids > 0;
         if (!e_s1 && !e_s2) {
             continue;
         }
@@ -259,7 +290,8 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
                     ggml_format_name(tbl, "moe_dsp_slot_table.%zu", il);
                     st.dsp_slot_table = tbl;
                 }
-                if (want_s2 && st.window_width > 0 && st.window_width <= INT16_MAX && max_ids > 0) {
+                if (want_s2 && layer_stage2_window_meets_floor(st, /*check_backed=*/false) &&
+                    st.window_width <= INT16_MAX && max_ids > 0) {
                     ggml_tensor * tbl16 = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I16, n_expert);
                     ggml_format_name(tbl16, "moe_dsp_slot_table16.%zu", il);
                     ggml_tensor * hlog  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, max_ids);
@@ -383,17 +415,34 @@ void llama_moe_slot_runtime::impl::invalidate_dsp_fastpath_layer(layer_state & s
     mark_stage2_table_dirty(st);
 }
 
-void llama_moe_slot_runtime::impl::invalidate_dsp_stage1_preserve_stage2_layer(layer_state & st) {
+void llama_moe_slot_runtime::impl::invalidate_dsp_stage1_preserve_stage2_layer(
+        layer_state & st, bool stage2_floor_was_met) {
     // Single-chunk paging release invalidates Stage-1 (which requires all n_expert
     // slots resident), but Stage-2 safely maps unbacked/evicted slots to -1
     // (HTP_MOE_SLOT_MISS) via sync_stage2_slot_table_locked() without dropping
-    // stage2_hot or triggering a 12-15 ms full graph rebuild.
+    // stage2_hot or triggering a 12-15 ms full graph rebuild — UNLESS the chunk
+    // release dropped backed slots below the adaptive paged floor (W >= 32), in
+    // which case Stage-2 must demote and bump dsp_fastpath_gen so the next step
+    // rebuilds cleanly (dropping ffn_moe_slots_dsp2 / re-enabling decode_split).
     bool changed = st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel);
     if (st.full_resident_identity_ready.exchange(false, std::memory_order_acq_rel)) {
         changed = true;
     }
     if (full_resident_identity_active.exchange(false, std::memory_order_acq_rel)) {
         changed = true;
+    }
+    if (chunk_paging && !env.dsp_stage2_fixed_window &&
+        !layer_stage2_window_meets_floor(st, /*check_backed=*/true)) {
+        const bool was_hot = st.stage2_hot.exchange(false, std::memory_order_acq_rel);
+        if (was_hot ||
+            (stage2_floor_was_met && env.dsp_slot_map_stage2 && st.stage2_slot_table != nullptr &&
+             (env.dsp_slot_map_stage2_streak == 0 ||
+              env.decode_split_overlap != llama_moe::decode_split::mode::off))) {
+            changed = true;
+        }
+        st.stage2_want_hot.store(false, std::memory_order_release);
+        st.stage2_hit_streak  = 0;
+        st.stage2_miss_streak = 0;
     }
     if (changed) {
         dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
@@ -1016,7 +1065,8 @@ bool llama_moe_slot_runtime::layer_dsp_stage2_eligible(int layer, int n_rows) co
         return false;
     }
     const auto & st = pimpl->layers[(size_t) layer];
-    if (!st.enabled || st.slab_released || st.window_width <= 0 ||
+    if (!st.enabled || st.slab_released ||
+        !pimpl->layer_stage2_window_meets_floor(st, /*check_backed=*/true) ||
         !st.stage2_slot_table || !st.stage2_hit_log ||
         st.stage2_desc.magic != GGML_HEXAGON_MOE_SLOT_MAP_MAGIC ||
         !st.stage2_desc.runtime_ctx) {
@@ -1078,7 +1128,9 @@ bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
     // keeps cold warm-up steps on full lookahead-overlapped CPU map_custom with 0 drain!
     int32_t n_active_s2 = 0;
     for (const auto & st : pimpl->layers) {
-        if (!st.enabled || st.slab_released || !st.stage2_slot_table || !st.stage2_hit_log) {
+        if (!st.enabled || st.slab_released ||
+            !pimpl->layer_stage2_window_meets_floor(st, /*check_backed=*/true) ||
+            !st.stage2_slot_table || !st.stage2_hit_log) {
             continue;
         }
         if (pimpl->env.dsp_slot_map_stage2_streak == 0 ||
@@ -1108,7 +1160,9 @@ bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
 
     const int32_t sentinel = -1;
     for (auto & st : pimpl->layers) {
-        if (!st.enabled || st.slab_released || !st.stage2_slot_table || !st.stage2_hit_log) {
+        if (!st.enabled || st.slab_released ||
+            !pimpl->layer_stage2_window_meets_floor(st, /*check_backed=*/true) ||
+            !st.stage2_slot_table || !st.stage2_hit_log) {
             continue;
         }
         if (pimpl->env.dsp_slot_map_stage2_streak > 0 &&
@@ -1136,17 +1190,17 @@ bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
         }
     }
 
-    pimpl->stage2_step_active = true;
+    pimpl->stage2_step_active.store(true, std::memory_order_release);
     pimpl->stage2_step_n_rows = n_rows;
     return true;
 }
 
 void llama_moe_slot_runtime::end_stage2_step(bool ok) {
-    if (!pimpl || !pimpl->stage2_step_active) {
+    if (!pimpl || !pimpl->stage2_step_active.load(std::memory_order_acquire)) {
         return;
     }
     const int32_t n_rows = pimpl->stage2_step_n_rows;
-    pimpl->stage2_step_active = false;
+    pimpl->stage2_step_active.store(false, std::memory_order_release);
     pimpl->stage2_step_n_rows = 0;
 
     // Release any selected-expert pins held by a layer that bailed out to CPU miss handling.
@@ -1171,10 +1225,9 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
                 if (!st.enabled || !st.stage2_hit_log) {
                     continue;
                 }
-                if (pimpl->env.dsp_slot_map_stage2_streak > 0 &&
-                    !st.stage2_hot.load(std::memory_order_acquire)) {
-                    continue;
-                }
+                // Rely on the -1 hit_log sentinel rather than st.stage2_hot: a donor
+                // layer that hit on DSP earlier in the step may be demoted mid-step
+                // by a later layer's chunk release and must still replay/reset its log.
                 if (uint8_t * hptr = pimpl->host_data(st.stage2_hit_log)) {
                     int32_t first_id = -1;
                     std::memcpy(&first_id, hptr, sizeof(first_id));

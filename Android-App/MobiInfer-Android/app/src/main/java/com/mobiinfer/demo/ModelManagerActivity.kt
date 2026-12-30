@@ -1051,6 +1051,28 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<View>(R.id.btn_omni_overlay_permission).setOnClickListener {
             startActivity(OmniFloatingOverlayController.buildOverlayPermissionIntent(this))
         }
+        val mediaAudioSwitch = findViewById<MaterialSwitch>(R.id.switch_omni_duplex_media_audio)
+        mediaAudioSwitch.isChecked = ModelPrefsStore.getDuplexMediaAudioEnabled(this)
+        mediaAudioSwitch.setOnCheckedChangeListener { _, enabled ->
+            ModelPrefsStore.setDuplexMediaAudioEnabled(this, enabled)
+        }
+        val bargeInButtons: List<Pair<DuplexBargeInSensitivity, MaterialButton>> = listOf(
+            DuplexBargeInSensitivity.HIGH to findViewById(R.id.btn_omni_barge_in_high),
+            DuplexBargeInSensitivity.BALANCED to findViewById(R.id.btn_omni_barge_in_balanced),
+            DuplexBargeInSensitivity.LOW to findViewById(R.id.btn_omni_barge_in_low),
+        )
+        fun renderBargeInSensitivity(selected: DuplexBargeInSensitivity) {
+            for ((level, button) in bargeInButtons) {
+                styleContextPresetButton(button, level == selected)
+            }
+        }
+        renderBargeInSensitivity(ModelPrefsStore.getDuplexBargeInSensitivity(this))
+        for ((level, button) in bargeInButtons) {
+            button.setOnClickListener {
+                ModelPrefsStore.setDuplexBargeInSensitivity(this, level)
+                renderBargeInSensitivity(level)
+            }
+        }
     }
 
     private fun setupAdvancedAccordion() {

@@ -253,11 +253,67 @@ static void test_stage2_residency_and_lookahead_bypass() {
           "invalid step_n_rows<=0 MUST NOT bypass lookahead");
 }
 
+static void test_stage2_adaptive_paged_window_floor() {
+    using namespace llama_moe;
+
+    CHECK(kStage2AdaptivePagedMinWindow == 32,
+          "adaptive paged Stage-2 minimum window floor must be 32");
+
+    // Zero or negative window always rejected.
+    CHECK(!stage2_window_meets_floor(false, false, 0, 0), "W=0 non-paged rejected");
+    CHECK(!stage2_window_meets_floor(true,  false, 0, 0), "W=0 paged rejected");
+    CHECK(!stage2_window_meets_floor(true,  true,  0, 0), "W=0 fixed rejected");
+    CHECK(!stage2_window_meets_floor(true,  false, -8, -1), "W<0 rejected");
+
+    // Adaptive paged mode (chunk_paging=true, fixed_window=false) enforces W >= 32
+    // for both configured window_width and runtime backed_slots.
+    CHECK(!stage2_window_meets_floor(true, false, 16, -1),
+          "paged W=16 (low-RAM video) rejected at init");
+    CHECK(!stage2_window_meets_floor(true, false, 16, 16),
+          "paged W=16 backed=16 rejected at runtime");
+    CHECK(!stage2_window_meets_floor(true, false, 31, 31),
+          "paged W=31 rejected below 32 floor");
+    CHECK(stage2_window_meets_floor(true, false, 32, -1),
+          "paged W=32 allowed at init");
+    CHECK(stage2_window_meets_floor(true, false, 32, 32),
+          "paged W=32 backed=32 allowed at runtime");
+    CHECK(stage2_window_meets_floor(true, false, 48, -1),
+          "paged W=48 allowed at init (progressive boot)");
+    CHECK(!stage2_window_meets_floor(true, false, 48, 16),
+          "paged W=48 shrunk/booting at backed=16 rejected until backed >= 32");
+    CHECK(!stage2_window_meets_floor(true, false, 48, 31),
+          "paged W=48 backed=31 rejected below 32 floor");
+    CHECK(stage2_window_meets_floor(true, false, 48, 32),
+          "paged W=48 backed=32 allowed at runtime");
+    CHECK(stage2_window_meets_floor(true, false, 120, 96),
+          "paged W=120 backed=96 allowed");
+
+    // Non-paged or fixed-window mode retains W > 0 semantics (e.g. tiny fixtures W=24, fixed video W=16).
+    CHECK(stage2_window_meets_floor(false, false, 24, 24),
+          "non-paged W=24 allowed");
+    CHECK(stage2_window_meets_floor(false, true, 16, 16),
+          "fixed-window W=16 allowed");
+    CHECK(stage2_window_meets_floor(true, true, 16, 16),
+          "FIXED_WINDOW=1 does not enforce adaptive paged 32 floor");
+
+    // P1: streak==0 lookahead bypass MUST honor the runtime backed-slots floor
+    // (window_width=48 >= 32 but backed_slots=16 < 32 must NOT suppress lookahead).
+    const bool floor_shrunk = stage2_window_meets_floor(true, false, 48, 16);
+    const bool floor_backed = stage2_window_meets_floor(true, false, 48, 32);
+    CHECK(!stage2_bypasses_lookahead(true, true, false, 0, 1, 1, floor_shrunk),
+          "streak=0 with W=48 but backed=16 (< 32) MUST NOT suppress lookahead");
+    CHECK(!stage2_bypasses_lookahead(true, true, true, 2, 1, 1, floor_shrunk),
+          "streak=2 with W=48 but backed=16 (< 32) MUST NOT suppress lookahead");
+    CHECK(stage2_bypasses_lookahead(true, true, false, 0, 1, 1, floor_backed),
+          "streak=0 with W=48 and backed=32 (>= 32) bypasses lookahead");
+}
+
 int main() {
     test_single_and_multi_htp_grouping();
     test_second_device_oom_fail_closed_cleanup();
     test_stage2_auto_policy();
     test_stage2_residency_and_lookahead_bypass();
+    test_stage2_adaptive_paged_window_floor();
     std::printf("test-moe-dsp-slot-tables: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

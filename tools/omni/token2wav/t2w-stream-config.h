@@ -10,23 +10,32 @@
 namespace omni::flow {
 
 constexpr int kFastStartWindow = Token2Mel::kMinFirstChunkTokens;
+constexpr int kDefaultFirstWindow = Token2Mel::kDt;
+constexpr int kFastStartWindows = 2;
+
+constexpr int duplex_t2w_fast_start_windows(int first_window) {
+    return first_window < Token2Mel::kDt ? kFastStartWindows : 0;
+}
 
 // The setting counts the complete window, including the three lookahead tokens.
+// Default to the full steady 28-token (25 main + 3 lookahead) window so Chunk 1
+// emits ~840 ms PCM (>= 480 ms prefill) without an early 13+13 crossfade seam.
+// Explicit OMNI_T2W_FIRST_CHUNK_TOKENS overrides in [16, 28] remain supported.
 inline int first_chunk_tokens(const char * value) {
     if (!value || !*value) {
-        return kFastStartWindow;
+        return kDefaultFirstWindow;
     }
     int tokens = 0;
     for (const char * digit = value; *digit; ++digit) {
         if (*digit < '0' || *digit > '9') {
-            return kFastStartWindow;
+            return kDefaultFirstWindow;
         }
         tokens = tokens * 10 + (*digit - '0');
         if (tokens > Token2Mel::kDt) {
-            return kFastStartWindow;
+            return kDefaultFirstWindow;
         }
     }
-    return tokens >= kFastStartWindow ? tokens : kFastStartWindow;
+    return tokens >= kFastStartWindow ? tokens : kDefaultFirstWindow;
 }
 
 struct DuplexT2WWindow {
@@ -48,7 +57,11 @@ inline DuplexT2WWindow duplex_t2w_window(size_t buffered, size_t window, bool fi
 
 inline bool duplex_t2w_ready_to_enqueue(size_t total, int first_window) {
     const size_t first_hop = first_window - Token2Mel::kPreLookahead;
-    return total >= first_hop && (total - first_hop) % Token2Mel::kChunkMain == 0;
+    const size_t ramp = duplex_t2w_fast_start_windows(first_window) * first_hop;
+    if (total == 0) {
+        return false;
+    }
+    return total <= ramp ? total % first_hop == 0 : (total - ramp) % Token2Mel::kChunkMain == 0;
 }
 
 inline bool t2w_requests_nt2(const std::string & cache_override, const std::string & nt) {

@@ -41,6 +41,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <vector>
 #include <set>
 #include <thread>
@@ -379,7 +380,7 @@ static OmniTokenType get_token_type(struct omni_context * ctx, llama_token token
 }
 
 // 检查是否是会话/轮次结束 token
-static bool is_end_token(struct omni_context * ctx, llama_token token) {
+bool omni_is_end_token(struct omni_context * ctx, llama_token token) {
     OmniTokenType type = get_token_type(ctx, token);
     
     if (ctx->duplex_mode) {
@@ -393,11 +394,10 @@ static bool is_end_token(struct omni_context * ctx, llama_token token) {
             type == OmniTokenType::CHUNK_EOS ||   // <|chunk_eos|> 结束当前 chunk
             type == OmniTokenType::CHUNK_TTS_EOS; // <|chunk_tts_eos|> 结束当前 TTS chunk
     } else {
-        // 单工流式 TTS 模式: 
-        // Python (ChunkPrefillChunkGenerate): terminators=["<|tts_eos|>", "<|im_end|>", "</s>"]
-        // 🔧 [与旧版本对齐] 单工模式下只检查主要终止 token，避免误判
-        return type == OmniTokenType::TTS_EOS ||      // <|tts_eos|>
-               type == OmniTokenType::EOS;            // </s> 或 <|endoftext|>
+        const auto * vocab = ctx->model ? llama_model_get_vocab(ctx->model) : nullptr;
+        // The vocabulary includes <|im_end|> and other EOG tokens distinct from EOS.
+        return token >= 0 && (type == OmniTokenType::TTS_EOS || type == OmniTokenType::EOS ||
+                              (vocab && llama_vocab_is_eog(vocab, token)));
     }
 }
 
@@ -2646,14 +2646,7 @@ static const char * llama_loop(struct omni_context * ctx_omni, common_params *pa
 // 修改sample_with_hidden来返回token ID（通过引用参数）
 // 🔧 [双工模式] 支持 listen_prob_scale 参数，增加 <|listen|> 的采样概率
 // 🔧 [双工模式] 支持 forbidden_token_ids，禁止采样 <|tts_pad|> 等 token
-static const char * sample_with_hidden_and_token(
-        struct common_sampler * smpl,
-        struct omni_context * ctx_omni,
-        common_params * params,
-        int * n_past,
-        float *& hidden_states,
-        llama_token & token_id,
-        int decode_step_idx = -1) {
+static llama_token sample_omni_token(common_sampler * smpl, omni_context * ctx_omni, int decode_step_idx) {
     float * logits = llama_get_logits_ith(ctx_omni->ctx_llama, -1);
 
     llama_token id = -1;
@@ -2696,8 +2689,14 @@ static const char * sample_with_hidden_and_token(
     if (!use_binary_ls_step0) {
         id = common_sampler_sample(smpl, ctx_omni->ctx_llama, -1);
     }
-    token_id = id;
     common_sampler_accept(smpl, id, true);
+    return id;
+}
+
+static const char * sample_with_hidden_and_token(
+        common_sampler * smpl, omni_context * ctx_omni, common_params * params,
+        int * n_past, float *& hidden_states, llama_token & token_id, int decode_step_idx) {
+    const llama_token id = token_id = sample_omni_token(smpl, ctx_omni, decode_step_idx);
     static std::string ret;
     if (llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)), id)) {
         ret = "</s>";
@@ -7886,12 +7885,14 @@ static std::string omni_spoken_piece(std::string piece) {
 
 static int omni_collect_spoken_token(omni_context * ctx_omni, llama_token id, const char * piece,
                                     const float * hidden, int n_embd, std::vector<llama_token> & ids,
-                                    std::vector<float> & rows, std::string & spoken_text) {
+                                    std::vector<float> & rows, std::string & spoken_text,
+                                    std::vector<size_t> * piece_lengths = nullptr) {
     std::lock_guard<std::mutex> lock(ctx_omni->text_mtx);
     auto & state = ctx_omni->tool_call_parse_state;
     const auto type = get_token_type(ctx_omni, id);
     if (ctx_omni->generation_interrupted() || type == OmniTokenType::TURN_EOS ||
-        type == OmniTokenType::TTS_EOS || type == OmniTokenType::EOS || type == OmniTokenType::LISTEN) {
+        type == OmniTokenType::TTS_EOS || type == OmniTokenType::EOS || type == OmniTokenType::LISTEN ||
+        (!ctx_omni->duplex_mode && omni_is_end_token(ctx_omni, id))) {
         state = {};
         return 0;
     }
@@ -7913,6 +7914,9 @@ static int omni_collect_spoken_token(omni_context * ctx_omni, llama_token id, co
         ids.push_back(token);
         rows.insert(rows.end(), row, row + n_embd);
         spoken_text += text;
+        if (piece_lengths) {
+            piece_lengths->push_back(text.size());
+        }
         if (ctx_omni->duplex_mode && !text.empty()) {
             if (ctx_omni->live_duplex_reset_on_next_speak ||
                 (ctx_omni->slide_last_was_listen.load() && !ctx_omni->live_duplex_is_speaking)) {
@@ -8529,9 +8533,11 @@ static bool generate_audio_tokens_local(
     const int audio_bos_token_id = ctx_omni->tts_audio_bos_token_id;
     const int num_audio_tokens = ctx_omni->head_code_num_audio_tokens > 0 ? ctx_omni->head_code_num_audio_tokens : 6562;
     // 🔧 [单双工适配] max_audio_tokens:
-    // - 双工模式: 26 (与 Python 对齐，max_token_per_chunk = 25 + 1)
+    // - 双工模式: 非末块 25 (对齐官方 modeling_minicpmo.py: for t in range(26) 返回 new_tokens[:, 0:t]，
+    //   即最多 25 个有效 audio token，不把多余的第 26 个 token 写进 KV 或发给 Token2Wav)；
+    //   末块 (is_end_of_turn=true) 最多 26 步直到 EOS。
     // - 单工模式: 500 (允许更长的生成，靠 EOS 结束)
-    const int max_audio_tokens_per_chunk = ctx_omni->duplex_mode ? 26 : 500;
+    const int max_audio_tokens_per_chunk = ctx_omni->duplex_mode ? (is_end_of_turn ? 26 : 25) : 500;
     print_with_timestamp("TTS Local: mode=%s, max_audio_tokens=%d\n", 
                          ctx_omni->duplex_mode ? "duplex" : "simplex", max_audio_tokens_per_chunk);
     
@@ -8608,12 +8614,13 @@ static bool generate_audio_tokens_local(
     if (max_audio_tokens == 0) {
         return false;
     }
-    if (ctx_omni->tts_all_generated_tokens.empty()) {
-        // Start the first audio token from fresh KV, even if an earlier chunk
-        // produced no audio tokens. The sampler can use this prefill's last row.
+    if (chunk_idx == 0) {
+        // Start the first chunk of a turn from fresh KV. Do NOT clear KV on
+        // chunk_idx > 0 when chunk 0 emitted 0 audio tokens (early EOS), or
+        // chunk 0's text conditioning ("屏幕") is erased before chunk 1 speaks it.
         llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
         if (!mem || !llama_memory_seq_rm(mem, 0, 0, -1)) {
-            LOG_ERR("TTS Local: failed to clear KV for first audio token\n");
+            LOG_ERR("TTS Local: failed to clear KV for first chunk\n");
             return false;
         }
         n_past_tts = 0;
@@ -8653,14 +8660,12 @@ static bool generate_audio_tokens_local(
     std::vector<llama_token> chunk_generated_tokens;
     
     // 🔧 [单双工适配] min_new_tokens 逻辑
-    // - 双工模式: 与 Python streaming_generate 对齐
-    //   max_token_per_chunk = 25 + 1  # 26
-    //   min_token_per_chunk = 25 + 1  # 26
-    //   if end_of_turn: min_token_per_chunk = 0
+    // - 双工模式: 与官方 MiniCPM-o 5.5 utils.py generate_tts_chunk 对齐:
+    //   min_new_tokens = 0 if end_of_turn or host.tts_text_start_pos == 0 else max_new_token
+    //   首块 (chunk_idx == 0) 允许自然提前 EOS，避免首词只有 1-2 token 时被强行拉长/重复。
     // - 单工模式: 设置最小 100 个 tokens，防止 TTS 过早生成 EOS
-    //   10 个中文字约需要 100-150 个 audio tokens (每字 10-15 tokens)
-    const int min_new_tokens = ctx_omni->duplex_mode ? 
-        (is_end_of_turn ? 0 : 26) : 
+    const int min_new_tokens = ctx_omni->duplex_mode ?
+        ((is_end_of_turn || chunk_idx == 0) ? 0 : max_audio_tokens_per_chunk) :
         100;  // 🔧 单工模式：至少生成 100 个 tokens 防止过早 EOS
     
     const int first_window = ctx_omni->t2w_first_window;
@@ -9043,7 +9048,6 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
     
     // 🔧 [修复重复生成问题] 标志位：当前 turn 是否已经执行过 turn_eos flush
     bool turn_eos_flushed = false;
-    uint64_t last_perf_turn_id = 0;
 
     auto & tts = *ctx_omni->tts_thread_info;
     auto * stage = tts.stage.get();
@@ -9053,7 +9057,6 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
     }
     const auto reset_speech = [&] {
         omni_reset_tts_state(ctx_omni);
-        last_perf_turn_id = 0;
         turn_eos_flushed = false;
         llm_finish = false;
         tts_finish = false;
@@ -9181,10 +9184,9 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             if (!omni_audio_current(ctx_omni, audio_generation)) {
                 continue;
             }
-            if (perf_turn_id != last_perf_turn_id) {
-                turn_eos_flushed = false;
-                last_perf_turn_id = perf_turn_id;
-            }
+            // Only reset turn_eos_flushed when real speech tokens arrive (in the has_llm_data
+            // branch below); resetting on perf_turn_id alone allows a trailing empty LISTEN tick
+            // after TURN_EOS to re-enter the empty flush path on a cleared TTS KV cache.
 
             // 双工模式：如果有新数据，继续处理
             // 🔧 [关键诊断] 每次取出 LLMOut 后都打印状态
@@ -9196,23 +9198,23 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                                 accumulated_is_end_of_turn ? 1 : 0,
                                 llm_text.size());
             
-            if (ctx_omni->speek_done && llm_finish) {
-                if (ctx_omni->duplex_mode && !current_chunk_token_ids.empty()) {
-                    // 新一轮 SPEAK：重置 TTS 状态，防止上轮残留污染
-                    if (chunk_idx > 0) {
-                        chunk_idx = 0;
-                        tts_n_past = 0;
-                        audio_tokens.clear();
-                        llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
-                        if (mem) {
-                            llama_memory_seq_rm(mem, 0, 0, -1);
-                        }
-                        ctx_omni->tts_n_past_accumulated = 0;
-                        ctx_omni->clear_tts_history();
-                        ctx_omni->tts_condition_saved = false;
+            if (ctx_omni->speek_done && !current_chunk_token_ids.empty()) {
+                if (ctx_omni->duplex_mode && turn_eos_flushed && chunk_idx > 0) {
+                    // Previous turn already flushed; ensure clean TTS state for the new turn.
+                    chunk_idx = 0;
+                    tts_n_past = 0;
+                    audio_tokens.clear();
+                    llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
+                    if (mem) {
+                        llama_memory_seq_rm(mem, 0, 0, -1);
                     }
-                    ctx_omni->set_speech_done(false);
-                } else if (ctx_omni->duplex_mode && accumulated_is_end_of_turn) {
+                    ctx_omni->tts_n_past_accumulated = 0;
+                    ctx_omni->clear_tts_history();
+                    ctx_omni->tts_condition_saved = false;
+                }
+                ctx_omni->set_speech_done(false);
+            } else if (ctx_omni->speek_done && llm_finish) {
+                if (ctx_omni->duplex_mode && accumulated_is_end_of_turn) {
                     ctx_omni->set_speech_done(false);
                     print_with_timestamp("TTS Duplex: is_end_of_turn=true, will call TTS to flush buffer\n");
                 } else {
@@ -9561,6 +9563,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                     ctx_omni->tts_n_past_accumulated = 0;
                     ctx_omni->clear_tts_history();
                     ctx_omni->tts_condition_saved = false;
+                    chunk_idx = 0;
                     tts_n_past = 0;
                     audio_tokens.clear();
                     all_audio_tokens.clear();
@@ -9570,9 +9573,24 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             }
             continue;
         } else if (ctx_omni->duplex_mode && accumulated_is_end_of_turn) {
-            // turn 结束但没有新数据，调用 TTS flush buffer
-            if (turn_eos_flushed) {
-                print_with_timestamp("TTS Duplex: turn_eos already flushed, skipping TTS generation\n");
+            // turn 结束但没有新数据：仅在 TTS 仍有未 flush 的上下文时生成收尾 audio token；
+            // 若已 flush 或 TTS KV 为空（例如 TURN_EOS 后的 LISTEN 或无正文空轮次），
+            // 禁止在空 KV 上调用 generate_audio_tokens_local，避免幻觉出 26-token (1.16s) 尾音。
+            if (turn_eos_flushed || ctx_omni->tts_n_past_accumulated == 0) {
+                print_with_timestamp("TTS Duplex: skipping empty end-of-turn flush (turn_eos_flushed=%d, tts_n_past=%d)\n",
+                                     turn_eos_flushed ? 1 : 0, ctx_omni->tts_n_past_accumulated);
+                if (ctx_omni->t2w_thread_info) {
+                    auto t2w_out = std::make_unique<T2WOut>();
+                    t2w_out->perf_turn_id = perf_turn_id;
+                    t2w_out->audio_generation = audio_generation;
+                    t2w_out->timing = timing;
+                    t2w_out->audio_tokens.clear();
+                    t2w_out->is_final = true;
+                    t2w_out->is_chunk_end = false;
+                    t2w_out->round_idx = -1;
+                    omni_enqueue_duplex_audio(ctx_omni, std::move(t2w_out));
+                }
+                turn_eos_flushed = true;
             } else {
                 print_with_timestamp("TTS Duplex: no LLM data but is_end_of_turn=true, calling TTS to flush buffer\n");
                 
@@ -9616,6 +9634,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             ctx_omni->tts_n_past_accumulated = 0;
             ctx_omni->clear_tts_history();
             ctx_omni->tts_condition_saved = false;
+            chunk_idx = 0;
             tts_n_past = 0;
             audio_tokens.clear();
             all_audio_tokens.clear();
@@ -11822,7 +11841,8 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
     // Token2Wav sliding window parameters
     constexpr size_t CHUNK_SIZE = omni::flow::Token2Mel::kChunkMain;
     constexpr size_t WINDOW_SIZE = omni::flow::Token2Mel::kDt;
-    bool first_window = true;
+    const int fast_start_windows = omni::flow::duplex_t2w_fast_start_windows(ctx_omni->t2w_first_window);
+    int fast_start_remaining = fast_start_windows;
     
     // Buffer to accumulate tokens (for sliding window)
     // Python: buffer = [4218] * 3  # 预先放入3个前缀静音token
@@ -11904,7 +11924,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         has_pending_speech = false;
         buffered_turn_id = 0;
         buffered_timing = {};
-        first_window = true;
+        fast_start_remaining = fast_start_windows;
         output_ok = true;
         return ok;
     };
@@ -12139,7 +12159,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         while (!token_buffer.empty() && (!ctx_omni->duplex_mode || has_pending_speech)) {
             omni::flow::DuplexT2WWindow frame;
             if (ctx_omni->duplex_mode) {
-                const size_t window_size = first_window ? ctx_omni->t2w_first_window : WINDOW_SIZE;
+                const size_t window_size = fast_start_remaining > 0 ? ctx_omni->t2w_first_window : WINDOW_SIZE;
                 frame = omni::flow::duplex_t2w_window(token_buffer.size(), window_size, is_final);
             } else if (token_buffer.size() >= WINDOW_SIZE || is_final || is_chunk_end) {
                 frame = {std::min(token_buffer.size(), WINDOW_SIZE), std::min(token_buffer.size(), CHUNK_SIZE),
@@ -12259,7 +12279,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             }
             
             token_buffer.erase(token_buffer.begin(), token_buffer.begin() + frame.advance);
-            first_window = false;
+            if (!is_last_window && fast_start_remaining > 0) {
+                --fast_start_remaining;
+            }
 
             if (is_last_window) {
                 // 🔧 [与 Python 对齐] 只有 is_final（轮次结束）时才重置
@@ -12275,7 +12297,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                     }
                     // 重新初始化buffer（3个静音token作为前缀）
                     token_buffer = {4218, 4218, 4218};
-                    first_window = true;
+                    fast_start_remaining = fast_start_windows;
                     has_pending_speech = false;
                     buffered_turn_id = 0;
                     
@@ -13212,12 +13234,12 @@ static bool duplex_do_prefill_one(omni_context * ctx_omni, common_params * param
 // 因为新路径下 ctx_llama 已由 llm 线程独占。
 // 返回 false 表示内部异常或被 break 打断。
 // ---------------------------------------------------------------------------
-static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                              const std::string & debug_dir, int round_idx, bool generate_audio, uint64_t perf_turn_id, uint64_t audio_generation) {
     if (!omni_audio_current(ctx_omni, audio_generation)) {
         return false;
     }
-    int32_t first_bundle_tokens = 4;
+    int32_t first_bundle_tokens = 7;
     int32_t configured_bundle_tokens;
     if (common_runtime_config::parse_i32_env(
             common_runtime_config::raw_env("OMNI_TTS_FIRST_BUNDLE_TOKENS"), configured_bundle_tokens)) {
@@ -13247,6 +13269,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
     int spec_drafted_total = 0;
     int spec_accepted_total = 0;
+    const auto & spec_types = params->speculative.types;
+    const bool use_dspark = std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
+                           != spec_types.end();
 #ifdef __ANDROID__
     int perf_decode_tok = 0;
     bool perf_final_queued = false;
@@ -13256,9 +13281,6 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     const auto elapsed_ms = [](std::chrono::steady_clock::time_point start) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     };
-    const auto & spec_types = params->speculative.types;
-    const bool perf_dspark = std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
-                             != spec_types.end();
     const auto finish_perf = [&](const char * outcome) {
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::high_resolution_clock::now() - t_dec_begin).count();
@@ -13271,7 +13293,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             turn.verify_calls += verify_calls;
             turn.b1_ms += b1_ms;
             turn.tts_wait_ms += tts_wait_ms;
-            if (perf_dspark) {
+            if (use_dspark) {
                 turn.dspark_drafted += spec_drafted_total;
                 turn.dspark_accepted += spec_accepted_total;
             }
@@ -13327,7 +13349,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         if (!omni_restore_system_state_snapshot(ctx_omni, /*reset_tts_and_t2w=*/ false)) {
             ctx_omni->system_snapshot_restore_failed = true;
         }
-        omni_suspend_draft(ctx_omni);
+        if (ctx_omni->ctx_spec) {
+            omni_suspend_draft(ctx_omni);
+        }
     };
 
     const auto eval_unit_close = [&](llama_token prefix) {
@@ -13346,11 +13370,18 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         }
         const int batch_rows = omni_prefill_batch_rows(target_batch,
             moe_rows > 0 ? std::min(target_ubatch, moe_rows) : target_ubatch);
-        return eval_tokens(ctx_omni, params, std::move(tokens), batch_rows, &ctx_omni->n_past);
+        if (!eval_tokens(ctx_omni, params, std::move(tokens), batch_rows, &ctx_omni->n_past)) {
+            // The caller holds llama_mtx. Earlier close slices may already
+            // have advanced KV, Canvas positions and speculative history.
+            recover_verify_failure();
+            return false;
+        }
+        return true;
     };
 
+    const int max_tgt_len = params->n_predict < 0 ? params->n_ctx : params->n_predict;
     // ---- force_listen：会话开局强制 LISTEN N 次 ----
-    if (ctx_omni->force_listen_used < ctx_omni->force_listen_count) {
+    if (max_tgt_len > 0 && ctx_omni->force_listen_used < ctx_omni->force_listen_count) {
         ctx_omni->force_listen_used++;
         {
             std::lock_guard<std::mutex> llama_lock(ctx_omni->llama_mtx);
@@ -13392,7 +13423,6 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     }
 
     // ---- 采样主循环（搬自老 stream_decode duplex 分支） ----
-    const int max_tgt_len = params->n_predict < 0 ? params->n_ctx : params->n_predict;
     bool llm_finish                  = false;
     bool decode_ok                   = true;
     bool local_is_end_of_turn        = false;
@@ -13416,13 +13446,120 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         return common_token_to_piece(ctx_omni->ctx_llama, id);
     };
 
-    std::string response;
+    const auto sample_anchor = [&] {
+        if (has_pending_tok) {
+            has_pending_tok = false;
+            common_sampler_accept(ctx_omni->ctx_sampler, pending_tok, true);
+            return pending_tok;
+        }
+        if (last_valid_logit_row < 0) {
+            return sample_omni_token(ctx_omni->ctx_sampler, ctx_omni, chunk_decode_step);
+        }
+        if (float * logits = llama_get_logits_ith(ctx_omni->ctx_llama, last_valid_logit_row)) {
+            omni_apply_duplex_step_logit_masks(ctx_omni, logits, chunk_decode_step);
+        }
+        const llama_token id = common_sampler_sample(ctx_omni->ctx_sampler, ctx_omni->ctx_llama, last_valid_logit_row);
+        common_sampler_accept(ctx_omni->ctx_sampler, id, true);
+        return id;
+    };
+
     const auto interrupted = [&] {
         return ctx_omni->generation_interrupted() || !omni_audio_current(ctx_omni, audio_generation);
     };
     auto * speech_queue = emit_tts && ctx_omni->tts_thread_info ? ctx_omni->tts_thread_info->stage.get() : nullptr;
-    for (int il = 0; il < max_tgt_len; ) {
-        auto decode_work = LLMSpeechQueue::measure_work(speech_queue, LLMSpeechQueue::Stage::producer);
+    struct Bundle {
+        std::string response;
+        std::vector<llama_token> ids;
+        std::vector<float> hidden;
+        std::string spoken_text;
+        int n_past = 0;
+    };
+    const auto publish_bundle = [&](Bundle & bundle, bool llm_finish, bool local_is_end_of_turn) {
+        auto & response = bundle.response;
+        // 清理 response 中的特殊结束 token
+        {
+            static const std::vector<std::string> end_tokens = {
+                "<|tts_eos|>", "</s>", "<|listen|>", "<|turn_eos|>",
+                "<|chunk_eos|>", "<|chunk_tts_eos|>"
+            };
+            for (const auto & t : end_tokens) {
+                size_t p = response.find(t);
+                if (p != std::string::npos) response = response.substr(0, p);
+            }
+            static const std::vector<std::string> inline_tokens = {
+                "<|speak|>", "<think>", "</think>"
+            };
+            for (const auto & tok : inline_tokens) {
+                size_t pos = response.find(tok);
+                while (pos != std::string::npos) {
+                    response.erase(pos, tok.length());
+                    pos = response.find(tok);
+                }
+            }
+        }
+
+        // 推送到 text_queue（SSE / pollResult）
+        if (!response.empty()) {
+            std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
+            ctx_omni->publish_kv_length();
+            ctx_omni->text_queue.push_back(response);
+            ctx_omni->text_cv.notify_all();
+        }
+
+
+#ifdef __ANDROID__
+        perf_eot |= local_is_end_of_turn;
+#endif
+        // 推送到 TTS queue（仅在存在有效口语 token 或需收尾 flush 时推送）
+        if (emit_tts && ctx_omni->tts_thread_info
+            && (!bundle.ids.empty() || local_is_end_of_turn))
+        {
+            auto llm_out = std::make_unique<LLMOut>();
+            llm_out->perf_turn_id    = perf_turn_id;
+            llm_out->timing          = {ctx_omni->stream_decode_start_time, ctx_omni->wav_turn_base};
+            llm_out->audio_generation = audio_generation;
+            llm_out->text            = std::move(bundle.spoken_text);
+            llm_out->n_past          = bundle.n_past;
+            llm_out->llm_finish      = llm_finish;
+            llm_out->debug_dir       = debug_dir;
+            llm_out->token_ids       = std::move(bundle.ids);
+            llm_out->hidden_states   = std::move(bundle.hidden);
+            llm_out->n_embd          = llm_n_embd;
+            llm_out->is_end_of_turn  = local_is_end_of_turn;
+#ifdef __ANDROID__
+            perf_final_queued |= local_is_end_of_turn && ctx_omni->t2w_thread_info &&
+                                 !ctx_omni->use_python_token2wav;
+            const auto tts_wait_start = std::chrono::steady_clock::now();
+#endif
+
+            auto & tts = *ctx_omni->tts_thread_info;
+            if (tts.stage) {
+                if (!omni_push_speech(*tts.stage, {audio_generation, local_is_end_of_turn, std::move(llm_out)})) {
+                    return false;
+                }
+            } else {
+                std::unique_lock<std::mutex> lock(tts.mtx);
+                ctx_omni->tts_thread_info->cv.wait(lock, [&]{
+                    return !ctx_omni->tts_thread_running || interrupted() ||
+                        ctx_omni->tts_thread_info->queue.size() < (size_t)ctx_omni->tts_thread_info->MAX_QUEUE_SIZE;
+                });
+                if (!ctx_omni->tts_thread_running || interrupted()) {
+                    return false;
+                }
+                tts.queue.push(llm_out.get());
+                llm_out.release();
+                lock.unlock();
+                tts.cv.notify_all();
+            }
+#ifdef __ANDROID__
+            tts_wait_ms += elapsed_ms(tts_wait_start);
+#endif
+        }
+
+        return true;
+    };
+
+    for (int il = 0; ; ) {
         if (interrupted()) {
             {
                 std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
@@ -13435,19 +13572,71 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             break;
         }
 
-        response.clear();
-        int jl = 0;
+        Bundle bundle;
+        std::vector<Bundle> pending_bundles;
+        std::vector<size_t> piece_lengths;
         int total_tokens_generated = 0;
-        std::vector<llama_token> chunk_token_ids;
-        std::string             tts_spoken_text;
-        std::vector<float>       chunk_hidden_states;
-        local_is_end_of_turn     = false;
-        const int cur_step_size  = (il == 0) ? first_bundle_tokens : 7;
+        const auto remaining_tokens = [&] {
+            return max_tgt_len - il - total_tokens_generated;
+        };
+        local_is_end_of_turn = false;
+        int cur_step_size = il == 0 ? first_bundle_tokens : 7;
+        bool unit_closed = false;
+
+        const auto publish_pending = [&] {
+            for (auto & pending : pending_bundles) {
+                if (interrupted() || !publish_bundle(pending, false, false)) {
+                    return false;
+                }
+            }
+            pending_bundles.clear();
+            return true;
+        };
+
+        const auto stage_full_bundles = [&](int token_past) {
+            // Tool-call parsing can release multiple held pieces on one row.
+            // Split the token IDs, hidden rows and text at the same boundary.
+            while (bundle.ids.size() >= (size_t) cur_step_size) {
+                if (bundle.ids.size() == (size_t) cur_step_size &&
+                    (chunk_limit_reached || remaining_tokens() <= 0)) {
+                    break;
+                }
+                if (bundle.ids.size() == (size_t) cur_step_size) {
+                    bundle.n_past = token_past;
+                    pending_bundles.push_back(std::move(bundle));
+                    bundle = {};
+                    piece_lengths.clear();
+                    il += total_tokens_generated;
+                    total_tokens_generated = 0;
+                    cur_step_size = 7;
+                    break;
+                }
+                Bundle next;
+                const auto id_end = bundle.ids.begin() + cur_step_size;
+                const auto hidden_end = bundle.hidden.begin() + (size_t) cur_step_size * llm_n_embd;
+                const auto pieces_end = piece_lengths.begin() + cur_step_size;
+                const size_t text_end = std::accumulate(piece_lengths.begin(), pieces_end, size_t{0});
+                next.ids.assign(bundle.ids.begin(), id_end);
+                next.hidden.assign(bundle.hidden.begin(), hidden_end);
+                next.spoken_text = bundle.spoken_text.substr(0, text_end);
+                next.response = std::move(bundle.response);
+                next.n_past = token_past;
+                bundle.ids.erase(bundle.ids.begin(), id_end);
+                bundle.hidden.erase(bundle.hidden.begin(), hidden_end);
+                bundle.spoken_text.erase(0, text_end);
+                piece_lengths.erase(piece_lengths.begin(), pieces_end);
+                bundle.response.clear();
+                pending_bundles.push_back(std::move(next));
+                il += total_tokens_generated;
+                total_tokens_generated = 0;
+                cur_step_size = 7;
+            }
+        };
 
         // Shared bit-exact per-token commit logic used by both B=1 and multi-token DSpark verify
         auto commit_decoded_token = [&](llama_token sampled_token,
                                         const char * tmp,
-                                        const float * hidden_row) -> bool {
+                                        const float * hidden_row, int token_past) -> bool {
             chunk_decode_step++;
             total_tokens_generated++;
 #ifdef __ANDROID__
@@ -13456,8 +13645,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
             const int spoken = omni_collect_spoken_token(
                 ctx_omni, sampled_token, tmp, hidden_row, llm_n_embd,
-                chunk_token_ids, chunk_hidden_states, tts_spoken_text);
-            jl += spoken;
+                bundle.ids, bundle.hidden, bundle.spoken_text, &piece_lengths);
             current_chunk_tokens += spoken;
             if (max_chunk_tokens > 0 && current_chunk_tokens >= max_chunk_tokens) {
                 chunk_limit_reached = true;
@@ -13481,13 +13669,13 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     ctx_omni->live_duplex_reset_on_next_speak = true;
                 }
             } else if (token_type == OmniTokenType::LISTEN) {
-                if (!ctx_omni->slide_last_was_listen.load()) {
+                if (!ctx_omni->slide_last_was_listen.load() && !ctx_omni->current_turn_ended.load()) {
                     local_is_end_of_turn = true;
                     print_with_timestamp("Duplex decode: LISTEN after SPEAK, flush TTS\n");
                 }
             }
 
-            if (is_end_token(ctx_omni, sampled_token)) {
+            if (omni_is_end_token(ctx_omni, sampled_token)) {
                 llm_finish = true;
 
                 if (token_type == OmniTokenType::TURN_EOS
@@ -13503,12 +13691,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     ctx_omni->slide_last_was_listen = true;
                     {
                         std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
-                        ctx_omni->publish_kv_length();
                         ctx_omni->live_duplex_spoken_text.clear();
                         ctx_omni->live_duplex_is_speaking = false;
                         ctx_omni->live_duplex_reset_on_next_speak = false;
-                        ctx_omni->text_queue.push_back("__IS_LISTEN__");
-                        ctx_omni->text_cv.notify_all();
                     }
                 } else {
                     ctx_omni->slide_last_was_listen = false;
@@ -13516,14 +13701,19 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 return false;  // do not append end token to response
             }
 
-            response += std::string(tmp);
+            bundle.response += tmp;
+            stage_full_bundles(token_past);
             return true;
         };
 
-        while (jl < cur_step_size && total_tokens_generated < 96 && !llm_finish
-               && !interrupted()
-               && !chunk_limit_reached)
+        while (bundle.ids.size() < (size_t) cur_step_size && total_tokens_generated < 96 && !llm_finish
+               && remaining_tokens() > 0 && !interrupted() && !chunk_limit_reached)
         {
+            if (!publish_pending()) {
+                decode_ok = false;
+                break;
+            }
+            auto decode_work = LLMSpeechQueue::measure_work(speech_queue, LLMSpeechQueue::Stage::producer);
             if (snapshot_rollover && ctx_omni->n_past >= sample_limit) {
                 // Leave room to close the live unit. The next prefill can
                 // reclaim KV without losing the frame that drives this reply.
@@ -13533,34 +13723,36 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 break;
             }
 
-            // Step 0 ALWAYS runs on the untouched B=1 path so MiniCPM-o 5.5's binary
-            // <|listen|> vs <|speak|> decision (decode_step_idx == 0) is 100% preserved.
+            // Preserve the step-0 binary decision and avoid requesting a
+            // hidden row for tokens that can be evaluated with the unit close.
             if (chunk_decode_step == 0 || ctx_omni->ctx_spec == nullptr || ctx_omni->spec_suspended) {
-                const char * tmp = nullptr;
-                float *      hidden_states = nullptr;
-                llama_token  sampled_token = 0;
-
-                {
-                    std::lock_guard<std::mutex> llama_lock(ctx_omni->llama_mtx);
+                std::unique_lock<std::mutex> llama_lock(ctx_omni->llama_mtx);
+                const llama_token sampled_token = sample_anchor();
+                const std::string piece = token_to_piece_str(sampled_token);
+                float * hidden_states = nullptr;
+                bool eval_ok;
+                if (omni_is_end_token(ctx_omni, sampled_token)) {
+                    if (!eval_unit_close(sampled_token)) {
+                        return fail_decode();
+                    }
+                    eval_ok = unit_closed = true;
+                } else {
 #ifdef __ANDROID__
                     const auto b1_start = std::chrono::steady_clock::now();
                     ++b1_calls;
 #endif
-                    tmp = llama_loop_with_hidden_and_token(
-                        ctx_omni, params, ctx_omni->ctx_sampler,
-                        ctx_omni->n_past, hidden_states, sampled_token, chunk_decode_step);
+                    eval_ok = eval_id_with_hidden(ctx_omni, params, sampled_token, &ctx_omni->n_past, hidden_states);
 #ifdef __ANDROID__
                     b1_ms += elapsed_ms(b1_start);
 #endif
-                    last_valid_logit_row = -1;
-                    has_pending_tok      = false;
                 }
+                last_valid_logit_row = -1;
+                has_pending_tok = false;
+                llama_lock.unlock();
 
-                const bool keep_going = commit_decoded_token(sampled_token, tmp, hidden_states);
-                if (hidden_states != nullptr) {
-                    free(hidden_states);
-                    hidden_states = nullptr;
-                }
+                const bool keep_going = commit_decoded_token(
+                    sampled_token, eval_ok ? piece.c_str() : nullptr, hidden_states, ctx_omni->n_past);
+                free(hidden_states);
                 if (!keep_going) {
                     break;
                 }
@@ -13572,7 +13764,8 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             {
                 std::unique_lock<std::mutex> llama_lock(ctx_omni->llama_mtx);
 
-                const int reply_rows = std::min(cur_step_size - jl, 96 - total_tokens_generated);
+                const int remaining_chunk = max_chunk_tokens > 0 ? max_chunk_tokens - current_chunk_tokens : 96;
+                const int reply_rows = std::min({remaining_chunk, 96 - total_tokens_generated, remaining_tokens()});
                 // Shorten verification at the live unit boundary. Start KV
                 // rollover only on the next unit when snapshot protection is on.
                 const int kv_rows = snapshot_rollover
@@ -13585,22 +13778,16 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     break;
                 }
 
-                llama_token anchor_tok = 0;
-                if (has_pending_tok) {
-                    anchor_tok      = pending_tok;
-                    has_pending_tok = false;
-                } else {
-                    float * logits0 = llama_get_logits_ith(ctx_omni->ctx_llama, last_valid_logit_row);
-                    if (logits0 != nullptr) {
-                        omni_apply_duplex_step_logit_masks(ctx_omni, logits0, chunk_decode_step);
+                const llama_token anchor_tok = sample_anchor();
+                if (omni_is_end_token(ctx_omni, anchor_tok)) {
+                    const std::string piece = token_to_piece_str(anchor_tok);
+                    if (!eval_unit_close(anchor_tok)) {
+                        return fail_decode();
                     }
-                    anchor_tok = common_sampler_sample(
-                        ctx_omni->ctx_sampler, ctx_omni->ctx_llama, last_valid_logit_row);
-                }
-                common_sampler_accept(ctx_omni->ctx_sampler, anchor_tok, true);
-
-                if (is_end_token(ctx_omni, anchor_tok)) {
-                    n_draft_req = 0;
+                    unit_closed = true;
+                    llama_lock.unlock();
+                    commit_decoded_token(anchor_tok, piece.c_str(), nullptr, ctx_omni->n_past);
+                    break;
                 }
 
                 OmniCanvasPosState start_pos_state = ctx_omni->canvas_pos;
@@ -13626,6 +13813,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     dp.prompt        = &ctx_omni->spec_prompt_tokens;
                     dp.result        = &draft_tokens;
                     dp.p_min         = params->speculative.draft.p_min;
+                    if (use_dspark) {
+                        dp.duplex_first_row_p_min_cal = true;
+                        dp.eff_window_slots = llama_context_get_pressure_stats(ctx_omni->ctx_llama).moe_window_slots_cur;
+                    }
                     dp.deterministic = spec_deterministic;
 
                     llama_moe_prefetch_anchor(ctx_omni->ctx_llama, &anchor_tok, 1);
@@ -13652,7 +13843,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     }
                     if (ctx_omni->duplex_slot_protocol) {
                         const auto terminal = std::find_if(draft_tokens.begin(), draft_tokens.end(),
-                            [&](llama_token token) { return is_end_token(ctx_omni, token); });
+                            [&](llama_token token) { return omni_is_end_token(ctx_omni, token); });
                         if (terminal != draft_tokens.end()) {
                             draft_tokens.erase(terminal + 1, draft_tokens.end());
                         }
@@ -13677,7 +13868,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     llama_lock.unlock();
 
                     const bool keep_going = commit_decoded_token(
-                        anchor_tok, eval_ok ? piece.c_str() : nullptr, hidden_states);
+                        anchor_tok, eval_ok ? piece.c_str() : nullptr, hidden_states, ctx_omni->n_past);
                     if (hidden_states != nullptr) {
                         free(hidden_states);
                         hidden_states = nullptr;
@@ -13766,15 +13957,16 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                         n_draft_acc = i;
                     }
 
-                    const bool keep_going = commit_decoded_token(cur_tok, piece.c_str(), emb_row);
+                    const bool keep_going = commit_decoded_token(
+                        cur_tok, piece.c_str(), emb_row, ctx_omni->n_past + i + 1);
                     if (!keep_going) {
                         stopped_on_tok       = true;
                         has_pending_tok      = false;
                         last_valid_logit_row = i;
                         break;
                     }
-                    if (jl >= cur_step_size || total_tokens_generated >= 96 ||
-                        chunk_limit_reached || interrupted()) {
+                    if (bundle.ids.size() >= (size_t) cur_step_size || remaining_tokens() <= 0 ||
+                        total_tokens_generated >= 96 || chunk_limit_reached || interrupted()) {
                         has_pending_tok      = false;
                         last_valid_logit_row = i;
                         break;
@@ -13827,99 +14019,35 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             llm_finish = true;
             current_chunk_tokens = 0;
         }
-        if (llm_finish) {
+        if (remaining_tokens() <= 0 && !ctx_omni->ended_with_listen) {
+            llm_finish = true;
+            local_is_end_of_turn = true;
+            ctx_omni->current_turn_ended = true;
+            std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
+            ctx_omni->live_duplex_reset_on_next_speak = true;
+        }
+        if (llm_finish && !unit_closed) {
             std::lock_guard<std::mutex> llama_lock(ctx_omni->llama_mtx);
             if (!eval_unit_close(force_chunk_end ? ctx_omni->special_token_chunk_eos : -1)) {
                 return fail_decode();
             }
         }
 
+        if (!publish_pending()) {
+            decode_ok = false;
+            break;
+        }
         il += total_tokens_generated;
 
-        // 清理 response 中的特殊结束 token
-        {
-            static const std::vector<std::string> end_tokens = {
-                "<|tts_eos|>", "</s>", "<|listen|>", "<|turn_eos|>",
-                "<|chunk_eos|>", "<|chunk_tts_eos|>"
-            };
-            for (const auto & t : end_tokens) {
-                size_t p = response.find(t);
-                if (p != std::string::npos) response = response.substr(0, p);
-            }
-            static const std::vector<std::string> inline_tokens = {
-                "<|speak|>", "<think>", "</think>"
-            };
-            for (const auto & tok : inline_tokens) {
-                size_t pos = response.find(tok);
-                while (pos != std::string::npos) {
-                    response.erase(pos, tok.length());
-                    pos = response.find(tok);
-                }
-            }
-        }
-
-        // 推送到 text_queue（SSE / pollResult）
-        if (!response.empty()) {
+        if (ctx_omni->ended_with_listen) {
             std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
             ctx_omni->publish_kv_length();
-            ctx_omni->text_queue.push_back(response);
+            ctx_omni->text_queue.push_back("__IS_LISTEN__");
             ctx_omni->text_cv.notify_all();
         }
-
-
-#ifdef __ANDROID__
-        perf_eot |= local_is_end_of_turn;
-#endif
-        decode_work.finish();
-        // 推送到 TTS queue（仅在存在有效口语 token 或需收尾 flush 时推送）
-        if (emit_tts && ctx_omni->tts_thread_info
-            && (!chunk_token_ids.empty() || local_is_end_of_turn))
-        {
-            auto llm_out = std::make_unique<LLMOut>();
-            llm_out->perf_turn_id    = perf_turn_id;
-            llm_out->timing          = {ctx_omni->stream_decode_start_time, ctx_omni->wav_turn_base};
-            llm_out->audio_generation = audio_generation;
-            llm_out->text            = std::move(tts_spoken_text);
-            llm_out->n_past          = ctx_omni->n_past;
-            llm_out->llm_finish      = llm_finish;
-            llm_out->debug_dir       = debug_dir;
-            llm_out->token_ids       = std::move(chunk_token_ids);
-            llm_out->hidden_states   = std::move(chunk_hidden_states);
-            llm_out->n_embd          = llm_n_embd;
-            llm_out->is_end_of_turn  = local_is_end_of_turn;
-#ifdef __ANDROID__
-            perf_final_queued |= local_is_end_of_turn && ctx_omni->t2w_thread_info &&
-                                 !ctx_omni->use_python_token2wav;
-            const auto tts_wait_start = std::chrono::steady_clock::now();
-#endif
-
-            auto & tts = *ctx_omni->tts_thread_info;
-            if (tts.stage) {
-                if (!omni_push_speech(*tts.stage, {audio_generation, local_is_end_of_turn, std::move(llm_out)})) {
-                    decode_ok = false;
-                    break;
-                }
-            } else {
-                std::unique_lock<std::mutex> lock(tts.mtx);
-                ctx_omni->tts_thread_info->cv.wait(lock, [&]{
-                    return !ctx_omni->tts_thread_running || interrupted() ||
-                        ctx_omni->tts_thread_info->queue.size() < (size_t)ctx_omni->tts_thread_info->MAX_QUEUE_SIZE;
-                });
-                if (!ctx_omni->tts_thread_running || interrupted()) {
-                    decode_ok = false;
-                    break;
-                }
-                tts.queue.push(llm_out.get());
-                llm_out.release();
-                lock.unlock();
-                tts.cv.notify_all();
-            }
-#ifdef __ANDROID__
-            tts_wait_ms += elapsed_ms(tts_wait_start);
-#endif
-        }
-
-        if (llm_finish) break;
+        bundle.n_past = ctx_omni->n_past;
+        decode_ok = publish_bundle(bundle, llm_finish, local_is_end_of_turn);
+        if (!decode_ok || llm_finish) break;
     }
 
     // ---- 推送轮次结束标记 ----
@@ -14756,6 +14884,10 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
                 print_with_timestamp("stream_prefill(index=%d): processing user audio: %s\n", index, aud_fname.c_str());
                 auto * embeds = omni_encode_audio_file_locked(ctx_omni, ctx_omni->params->cpuparams.n_threads, aud_fname);
                 if (embeds != nullptr && embeds->n_pos > 0) {
+                    if (ctx_omni->generation_interrupted()) {
+                        omni_embed_free(embeds);
+                        return false;
+                    }
                     print_with_timestamp("stream_prefill(index=%d): user audio embedding: n_pos=%d\n", index, embeds->n_pos);
                     const bool use_slot_proto = ctx_omni->duplex_mode && ctx_omni->duplex_slot_protocol;
                     if (use_slot_proto) {
@@ -15184,16 +15316,16 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
                         //   不应触发 is_end_of_turn（否则 TTS 会错误地添加 text_eos_embed 并生成杂音）。
                         // 注意：slide_last_was_listen 由 LISTEN 分支末尾更新（见下方 9386 行附近），
                         // 此处读到的是"上一个 chunk 结束时的状态"，正好用于判断。
-                        if (!ctx_omni->slide_last_was_listen.load()) {
+                        if (!ctx_omni->slide_last_was_listen.load() && !ctx_omni->current_turn_ended.load()) {
                             local_is_end_of_turn = true;
                             print_with_timestamp("LLM Duplex: LISTEN detected after SPEAK, set is_end_of_turn=true to flush TTS buffer\n");
                         } else {
-                            print_with_timestamp("LLM Duplex: LISTEN during listen state, skip flush\n");
+                            print_with_timestamp("LLM Duplex: LISTEN during listen/ended state, skip flush\n");
                         }
                     }
                 }
                 
-                if (is_end_token(ctx_omni, sampled_token)){
+                if (omni_is_end_token(ctx_omni, sampled_token)){
                     llm_finish = true;
                     
                     // 🔧 [与 Python 对齐] 设置 llm_generation_done 标志

@@ -944,6 +944,10 @@
     <string name="omni_voice_recording">Aufnahme läuft…</string>
     <string name="omni_voice_processing">Audio wird verarbeitet…</string>
     <string name="omni_voice_short">Aufnahme zu kurz. Bitte erneut versuchen.</string>
+    <string name="omni_voice_hud_send">Loslassen zum Senden · Hochwischen zum Abbrechen</string>
+    <string name="omni_voice_hud_limit">Maximale Dauer erreicht · Loslassen zum Senden</string>
+    <string name="omni_voice_hud_cancel">Loslassen zum Abbrechen</string>
+    <string name="omni_voice_no_speech">Keine Sprache erkannt. Gehen Sie näher ans Mikrofon und versuchen Sie es erneut.</string>
     <string name="omni_voice_error">Omni-Sprachsitzung fehlgeschlagen. Modelldateien prüfen und eine laufende lokale API beenden.</string>
     <string name="omni_voice_playback_error">Die Sprachantwort konnte nicht wiedergegeben werden.</string>
     <string name="omni_chat_unavailable">Dieses Omni-Modell benötigt einen eigenen Konversationsmodus.</string>
@@ -1067,6 +1071,9 @@
     <string name="omni_voice_video_call_title">Live-Videoanruf (Vollduplex)</string>
     <string name="live_camera_video_call">Live-Videoanruf (Sehen &amp; Sprechen / Unterbrechen)</string>
     <string name="omni_video_call_transcript_tag">[Live-Videoanruf]</string>
+    <string name="omni_call_turn_transcribing">Sprache wird transkribiert…</string>
+    <string name="omni_call_turn_voice_message">Sprachnachricht (%1$.1f s)</string>
+    <string name="omni_call_backfill_finishing">Anruftranskript wird abgeschlossen…</string>
     <string name="omni_duplex_tool_running">Hintergrundaufgabe läuft: %1$s…</string>
     <string name="omni_duplex_tool_done">Abgeschlossen: %1$s</string>
     <string name="omni_duplex_tool_chat_tag">[Hintergrundaufgabe · %1$s]</string>

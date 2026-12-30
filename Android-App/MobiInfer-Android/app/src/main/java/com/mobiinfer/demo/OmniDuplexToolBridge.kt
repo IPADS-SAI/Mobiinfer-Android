@@ -9,6 +9,7 @@ import android.os.BatteryManager
 import android.provider.AlarmClock
 import com.mobiinfer.demo.tools.AgentToolsEngine
 import com.mobiinfer.demo.tools.AgentToolsPrefsStore
+import com.mobiinfer.demo.tools.AgentToolsProtocol
 import com.mobiinfer.demo.tools.ConsentDecision
 import com.mobiinfer.demo.tools.McpProtocol
 import com.mobiinfer.demo.tools.McpToolClassifier
@@ -122,35 +123,18 @@ internal class OmniDuplexToolBridge(
         val cfg = agentToolsEngine.activeConfig()
         val extraWebTools = buildString {
             if (cfg.webSearchEnabled) {
-                append("\n- `web_search`: arguments `{\"query\":\"...\"}` — search the live web in the background.")
+                append(DUPLEX_PROMPT_ZH_WEB_SEARCH)
             }
             if (cfg.webFetchEnabled) {
-                append("\n- `fetch_url`: arguments `{\"url\":\"https://...\"}` — fetch a web page only when the exact URL appeared in explicit user text.")
+                append(DUPLEX_PROMPT_ZH_WEB_FETCH)
             }
             for (mcp in agentToolsEngine.activeMcpTools(cfg)) {
                 if (mcp.risk == McpToolClassifier.ToolRisk.READ_ONLY) {
-                    append("\n- `${mcp.namespacedName}`: ${mcp.description.take(120)}")
+                    append("\n- `${mcp.namespacedName}`: ${mcp.description.take(80)}")
                 }
             }
         }
-        return """
-Streaming Omni Conversation. You are in a live full-duplex voice/video call with the user.
-Keep spoken replies natural, concise, and conversational in the user's language.
-You can work in the background WHILE talking! Whenever the user asks you to record a note/todo, copy text/code/OCR to clipboard, check time/battery, set a timer or alarm, calculate, or search/fetch info:
-1. First say a brief natural acknowledgement in the user's language (for example: "Sure, I'll handle that in the background while we keep talking") so the user hears immediate voice feedback.
-2. Right after your spoken words, emit `<tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call>`. Never read JSON aloud.
-3. When you later receive `<tool_response>...</tool_response>`, naturally summarize the result by voice.
-
-Available background tools:
-- `save_chat_note`: arguments `{"title":"short title","content":"markdown note / todo / summary"}` — saves a structured note or todo card directly into the user's chat history.
-- `copy_to_clipboard`: arguments `{"text":"content to copy","label":"optional label"}` — copies text, code, or camera OCR text to the phone clipboard.
-- `get_device_status`: arguments `{}` — reads current local date, time, weekday, and phone battery percentage.
-- `set_timer`: arguments `{"seconds":300,"label":"optional label"}`. Seconds must be an integer from 1 to 86400. Opens Clock with the timer details.
-- `set_alarm`: arguments `{"hour":7,"minute":30,"label":"optional label"}`. Use integer hour 0 to 23 and minute 0 to 59 in local time. Opens Clock with the alarm details.
-- `toggle_flashlight`: arguments `{"enabled":true}`. Change the rear flashlight when explicitly requested.
-- `vibrate_alert`: arguments `{"pattern":"gentle","reason":"optional reason"}`. Patterns: gentle, alert, urgent.
-- `calculate`: arguments `{"expression":"(8.50 + 3.25) / 2"}`. Use at most 256 characters with decimals, parentheses, unary minus, and +, -, *, /, or %.$extraWebTools
-""".trimIndent()
+        return formatDuplexSystemPrompt(extraWebTools)
     }
 
     /**
@@ -286,7 +270,7 @@ Available background tools:
         }
 
         DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT -> {
-            val enabled = DuplexHardwareActionController.parseToggleFlashlightArguments(args)
+            val enabled = parseTorchBoolean(args.opt("enabled"))
                 ?: invalidArgument("enabled", "boolean")
             val result = withContext(Dispatchers.Main.immediate) {
                 beforeSideEffect()
@@ -385,8 +369,140 @@ Available background tools:
         private const val TOOL_FETCH_URL = "fetch_url"
         private val USER_URL = Regex("""(?i)(?<![\w:/])https?://[^\s<>"']+""")
 
+        // Intentional non-UI Chinese LLM prompt & spoken hardware fallback constants (not displayed in UI).
+        private const val DUPLEX_PROMPT_ZH_LANG_TOP = "语言规则（最高优先级）：严格跟随用户说话的语言回复！用户说中文时必须全程使用自然简洁的简体中文回答，绝对不要回复英文；用户说英文时用英文回答。"
+        private const val DUPLEX_PROMPT_ZH_LANG_BOTTOM = "再次提醒：用户说中文时务必全程用中文回复，绝不切换成英文。"
+        private const val DUPLEX_PROMPT_ZH_HEADER = "Streaming Omni Conversation. 实时全双工语音/视频通话中，保持口语简洁自然。"
+        private const val DUPLEX_PROMPT_ZH_TOOL_INTRO = "调用后台工具时："
+        private const val DUPLEX_PROMPT_ZH_TOOL_STEP1 = "1. 先输出 `<tool_call>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</tool_call>`（系统会自动过滤，不会朗读 JSON），紧接着再用用户的语言简短口头确认。"
+        private const val DUPLEX_PROMPT_ZH_TOOL_STEP2 = "2. 收到 `<tool_response>` 后，用用户的语言简短口头汇报结果。"
+        private const val DUPLEX_PROMPT_ZH_TOOLS_HEADING = "工具 / Tools:"
+        private const val DUPLEX_PROMPT_ZH_TOOL_TORCH = "- `toggle_flashlight`: 开关后置手电筒 (`{\"enabled\":true|false}`)"
+        private const val DUPLEX_PROMPT_ZH_TORCH_ON_EX = "  \"帮我打开手电筒\" / \"Turn on the flashlight\" -> <tool_call>{\"name\":\"toggle_flashlight\",\"arguments\":{\"enabled\":true}}</tool_call>好的，这就帮你打开手电筒。"
+        private const val DUPLEX_PROMPT_ZH_TORCH_OFF_EX = "  \"帮我关掉手电筒\" / \"Turn off the flashlight\" -> <tool_call>{\"name\":\"toggle_flashlight\",\"arguments\":{\"enabled\":false}}</tool_call>好的，已帮你关掉手电筒。"
+        private const val DUPLEX_PROMPT_ZH_TOOL_NOTE = "- `save_chat_note`: 保存笔记/待办 (`{\"title\":\"...\",\"content\":\"...\"}`)"
+        private const val DUPLEX_PROMPT_ZH_TOOL_CLIP = "- `copy_to_clipboard`: 复制文字/代码/OCR (`{\"text\":\"...\",\"label\":\"...\"}`)"
+        private const val DUPLEX_PROMPT_ZH_TOOL_STATUS = "- `get_device_status`: 查时间与电量 (`{}`)"
+        private const val DUPLEX_PROMPT_ZH_TOOL_TIMER = "- `set_timer`: 倒计时 (`{\"seconds\":1..86400,\"label\":\"...\"}`)"
+        private const val DUPLEX_PROMPT_ZH_TOOL_ALARM = "- `set_alarm`: 闹钟 (`{\"hour\":0..23,\"minute\":0..59,\"label\":\"...\"}`)"
+        private const val DUPLEX_PROMPT_ZH_TOOL_VIBRATE = "- `vibrate_alert`: 震动 (`{\"pattern\":\"gentle|alert|urgent\",\"reason\":\"...\"}`)"
+        private const val DUPLEX_PROMPT_ZH_TOOL_CALC = "- `calculate`: 算术 (`{\"expression\":\"...\"}`)"
+        private const val DUPLEX_PROMPT_ZH_WEB_SEARCH = "\n- `web_search`: `{\"query\":\"...\"}` — 后台联网搜索 / live web search.\n  \"帮我查一下今天天气\" / \"Search today's weather\" -> <tool_call>{\"name\":\"web_search\",\"arguments\":{\"query\":\"today weather\"}}</tool_call>好的，这就帮你查一下。"
+        private const val DUPLEX_PROMPT_ZH_WEB_FETCH = "\n- `fetch_url`: `{\"url\":\"https://...\"}` — 仅抓取用户明确给出的 URL / fetch explicit user URL."
+
+        internal fun formatDuplexSystemPrompt(extraWebTools: String = ""): String = listOf(
+            DUPLEX_PROMPT_ZH_LANG_TOP,
+            "Language rule (highest priority): ALWAYS match the user's spoken language. Reply ONLY in Simplified Chinese when the user speaks Chinese, and in English only when the user speaks English.",
+            "",
+            DUPLEX_PROMPT_ZH_HEADER,
+            DUPLEX_PROMPT_ZH_TOOL_INTRO,
+            DUPLEX_PROMPT_ZH_TOOL_STEP1,
+            DUPLEX_PROMPT_ZH_TOOL_STEP2,
+            "",
+            DUPLEX_PROMPT_ZH_TOOLS_HEADING,
+            DUPLEX_PROMPT_ZH_TOOL_TORCH,
+            DUPLEX_PROMPT_ZH_TORCH_ON_EX,
+            DUPLEX_PROMPT_ZH_TORCH_OFF_EX,
+            DUPLEX_PROMPT_ZH_TOOL_NOTE,
+            DUPLEX_PROMPT_ZH_TOOL_CLIP,
+            DUPLEX_PROMPT_ZH_TOOL_STATUS,
+            DUPLEX_PROMPT_ZH_TOOL_TIMER,
+            DUPLEX_PROMPT_ZH_TOOL_ALARM,
+            DUPLEX_PROMPT_ZH_TOOL_VIBRATE,
+            DUPLEX_PROMPT_ZH_TOOL_CALC + extraWebTools,
+            "",
+            DUPLEX_PROMPT_ZH_LANG_BOTTOM,
+        ).joinToString("\n")
+
+        internal const val SPOKEN_FALLBACK_SIGNATURE_PREFIX = "spoken_fallback:"
+
+        private const val SPOKEN_TORCH_NEGATION_ZH = "没有,没打,没关,没开,无法,未能,不能,不要,别,不用,不需,失败,抱歉"
+        private const val SPOKEN_TORCH_QUESTION_ZH = "？,吗,要不要,需要我,可以打开"
+        private const val SPOKEN_TORCH_ON_ZH = "打开手电筒,把手电筒打开,打开了手电筒,开启手电筒,开手电筒,手电筒已打开,手电筒已经打开"
+        private const val SPOKEN_TORCH_OFF_ZH = "关闭手电筒,关掉手电筒,把手电筒关掉,关掉了手电筒,关手电筒,手电筒已关闭,手电筒已经关闭"
+
+        private val SPOKEN_TORCH_NEGATION_CUES = SPOKEN_TORCH_NEGATION_ZH.split(',') + listOf(
+            "sorry", "apologize", "did not", "didn't", "couldn't", "unable",
+            "cannot", "can't", "not turn", "not turning", "won't", "don't", "failed",
+        )
+        private val SPOKEN_TORCH_QUESTION_CUES = SPOKEN_TORCH_QUESTION_ZH.split(',') + listOf(
+            "?", "would you like", "do you want", "should i", "shall i",
+        )
+        private val SPOKEN_TORCH_ON_CUES = SPOKEN_TORCH_ON_ZH.split(',') + listOf(
+            "turning on the flashlight", "turn on the flashlight", "turned on the flashlight",
+            "flashlight is now on", "switching on the flashlight",
+        )
+        private val SPOKEN_TORCH_OFF_CUES = SPOKEN_TORCH_OFF_ZH.split(',') + listOf(
+            "turning off the flashlight", "turn off the flashlight", "turned off the flashlight",
+            "flashlight is now off", "switching off the flashlight",
+        )
+
+        /**
+         * Deterministic fallback when the duplex model confirms a rear flashlight toggle
+         * in natural speech without emitting a `<tool_call>` block. Rejects negations,
+         * questions/suggestions, apologies, failure reports, and ambiguous statements matching both ON and OFF.
+         */
+        fun inferSpokenHardwareFallback(spokenText: String): ParsedCall? {
+            val cleaned = stripToolCallsForDisplay(spokenText)
+            if (cleaned.isEmpty()) return null
+            val lower = cleaned.lowercase(Locale.ROOT)
+            if (SPOKEN_TORCH_NEGATION_CUES.any { lower.contains(it) }) return null
+            if (SPOKEN_TORCH_QUESTION_CUES.any { lower.contains(it) }) return null
+            val wantsOn = SPOKEN_TORCH_ON_CUES.any { lower.contains(it) }
+            val wantsOff = SPOKEN_TORCH_OFF_CUES.any { lower.contains(it) }
+            if (wantsOn == wantsOff) return null
+            return if (wantsOn) {
+                ParsedCall(
+                    signature = "${SPOKEN_FALLBACK_SIGNATURE_PREFIX}${DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT}:true",
+                    name = DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT,
+                    argumentsJson = """{"enabled":true}""",
+                )
+            } else {
+                ParsedCall(
+                    signature = "${SPOKEN_FALLBACK_SIGNATURE_PREFIX}${DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT}:false",
+                    name = DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT,
+                    argumentsJson = """{"enabled":false}""",
+                )
+            }
+        }
+
         private const val TOOL_CALL_OPEN_PREFIX = "<tool_call>"
         private const val TOOL_CALL_CLOSE = "</tool_call>"
+
+        private val alternateToolBlock = Regex(
+            """<\|tool_call_start\|>[\s\S]*?<\|tool_call_end\|>|<function\s[^>]*>(?:<!\[CDATA\[[\s\S]*?\]\]>|[^<]++|<(?!\!\[CDATA\[|/function>))*+</function>""",
+        )
+
+        private class JsonQuotes {
+            private var closing: Char? = null
+            private var escaped = false
+            val inString: Boolean get() = closing != null
+
+            fun needsEscaping(ch: Char): Boolean = !escaped && closing == '”' && ch == '"'
+
+            fun normalize(ch: Char): Char {
+                if (inString) {
+                    when {
+                        escaped -> escaped = false
+                        ch == '\\' -> escaped = true
+                        ch == closing -> {
+                            closing = null
+                            return '"'
+                        }
+                    }
+                    return ch
+                }
+                return when (ch) {
+                    '"', '“' -> {
+                        closing = if (ch == '“') '”' else '"'
+                        '"'
+                    }
+                    '：' -> ':'
+                    '，' -> ','
+                    else -> ch
+                }
+            }
+        }
 
         private data class ToolBlock(val start: Int, val payloadStart: Int, val close: Int)
 
@@ -396,18 +512,11 @@ Available background tools:
                 val start = text.indexOf(TOOL_CALL_OPEN_PREFIX, offset)
                 if (start < 0) break
                 val payload = start + TOOL_CALL_OPEN_PREFIX.length
-                var quoted = false
-                var escaped = false
+                val quotes = JsonQuotes()
                 var end = payload
                 while (end < text.length) {
-                    val ch = text[end]
-                    if (!quoted && text.startsWith(TOOL_CALL_CLOSE, end)) break
-                    when {
-                        escaped -> escaped = false
-                        quoted && ch == '\\' -> escaped = true
-                        ch == '"' -> quoted = !quoted
-                    }
-                    end++
+                    if (!quotes.inString && text.startsWith(TOOL_CALL_CLOSE, end)) break
+                    quotes.normalize(text[end++])
                 }
                 val close = if (end == text.length) -1 else end
                 yield(ToolBlock(start, payload, close))
@@ -422,37 +531,73 @@ Available background tools:
             return title.take(60) + "\n" + firstLine.take(100) + if (firstLine.length > 100) "…" else ""
         }
 
-        /** Extracts all complete `<tool_call>{...}</tool_call>` blocks from accumulated duplex text. */
+        /** Extracts only closed tool blocks from accumulated duplex text. */
         fun extractCompleteCalls(rawText: String): List<ParsedCall> {
-            if (!rawText.contains("<tool_call>")) return emptyList()
             val out = ArrayList<ParsedCall>(2)
-            for (block in toolBlocks(rawText)) {
-                if (block.close < 0) break
-                val inner = rawText.substring(block.payloadStart, block.close).trim()
-                val firstBrace = inner.indexOf('{')
-                val lastBrace = inner.lastIndexOf('}')
-                if (firstBrace < 0 || lastBrace <= firstBrace) continue
-                val payload = inner.substring(firstBrace, lastBrace + 1)
-                val obj = runCatchingNonCancellation {
-                    LocalServerChatClient.MinimalJson.parse(payload) as? Map<*, *>
-                }.getOrNull() ?: continue
-                val name = (obj["name"] as? String)?.trim().orEmpty()
-                if (name.isEmpty()) continue
-                val rawArgs = if (obj.containsKey("arguments")) obj["arguments"] else emptyMap<String, Any>()
-                val canonicalArgs = if (rawArgs is String) {
-                    rawArgs
-                } else {
-                    runCatchingNonCancellation { McpProtocol.toJson(rawArgs) }.getOrDefault("null")
+            fun appendAlternate(start: Int, end: Int) {
+                for (match in alternateToolBlock.findAll(rawText.substring(start, end))) {
+                    for (call in AgentToolsProtocol.parseAgentToolCalls(match.value)) {
+                        out.add(parsedCall(call.toolName, call.argumentsJson))
+                    }
                 }
-                out.add(
-                    ParsedCall(
-                        signature = "$name:$canonicalArgs",
-                        name = name,
-                        argumentsJson = canonicalArgs,
-                    ),
-                )
             }
+            var offset = 0
+            for (block in toolBlocks(rawText)) {
+                appendAlternate(offset, block.start)
+                if (block.close < 0) return out
+                val inner = rawText.substring(block.payloadStart, block.close)
+                parseStandardCall(inner)?.let(out::add) ?: appendAlternate(block.payloadStart, block.close)
+                offset = block.close + TOOL_CALL_CLOSE.length
+            }
+            appendAlternate(offset, rawText.length)
             return out
+        }
+
+        private fun parseStandardCall(inner: String): ParsedCall? {
+            val firstBrace = inner.indexOf('{')
+            val lastBrace = inner.lastIndexOf('}')
+            if (firstBrace < 0 || lastBrace <= firstBrace) return null
+            val quotes = JsonQuotes()
+            val normalized = buildString(lastBrace - firstBrace + 1) {
+                for (i in firstBrace..lastBrace) {
+                    val ch = inner[i]
+                    if (quotes.needsEscaping(ch)) append('\\')
+                    append(quotes.normalize(ch))
+                }
+            }
+            val obj = runCatchingNonCancellation {
+                LocalServerChatClient.MinimalJson.parse(AgentToolsProtocol.stripTrailingCommas(normalized)) as? Map<*, *>
+            }.getOrNull() ?: return null
+            val name = (obj["name"] as? String)?.trim().orEmpty()
+            if (name.isEmpty()) return null
+            val rawArgs = if (obj.containsKey("arguments")) obj["arguments"] else emptyMap<String, Any>()
+            val args = if (rawArgs is String) rawArgs else McpProtocol.toJson(rawArgs)
+            return parsedCall(name, args)
+        }
+
+        private fun parsedCall(name: String, args: String): ParsedCall {
+            val normalized = if (name == DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT) {
+                val enabled = runCatchingNonCancellation {
+                    parseTorchBoolean(parseArguments(args).opt("enabled"))
+                }.getOrNull()
+                if (enabled == null) args else """{"enabled":$enabled}"""
+            } else args
+            return ParsedCall("$name:$normalized", name, normalized)
+        }
+
+        private fun parseTorchBoolean(value: Any?): Boolean? = when (value) {
+            is Boolean -> value
+            is Number -> when (value.toDouble()) {
+                1.0 -> true
+                0.0 -> false
+                else -> null
+            }
+            is String -> when (value.trim().lowercase(Locale.ROOT)) {
+                "true", "on", "1", "\u5f00", "\u958b" -> true
+                "false", "off", "0", "\u5173", "\u95dc" -> false
+                else -> null
+            }
+            else -> null
         }
 
         /** Strips complete and in-progress `<tool_call>` blocks so UI subtitles only show natural speech. */
@@ -466,6 +611,7 @@ Available background tools:
                 }
                 append(rawText, offset, rawText.length)
             }
+            cleaned = alternateToolBlock.replace(cleaned, "")
             val lastAngle = cleaned.lastIndexOf('<')
             if (lastAngle >= 0 && cleaned.length - lastAngle < TOOL_CALL_OPEN_PREFIX.length) {
                 val tail = cleaned.substring(lastAngle)

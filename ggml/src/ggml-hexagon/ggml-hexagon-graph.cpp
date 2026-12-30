@@ -1085,6 +1085,96 @@ static void ggml_hexagon_bw_decode_add_htp_node(ggml_hexagon_bw_decode_hint & hi
                                     t->src[0]->ne, t->src[1]->ne, nullptr);
 }
 
+static bool hexagon_session_build_graph_entry(
+        ggml_hexagon_session *      sess,
+        ggml_cgraph *               graph,
+        ggml_hexagon_cached_graph & out_entry) {
+    out_entry = ggml_hexagon_cached_graph{};
+
+    ggml_hexagon_graph_repack(graph, sess);
+
+    htp_fusion_tag_graph(graph);
+
+    size_t n_compute = 0;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        if (ggml_hexagon_op_is_compute(graph->nodes[i])) {
+            ++n_compute;
+        }
+    }
+    out_entry.nodes.reserve(n_compute);
+
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_tensor * n = graph->nodes[i];
+        if (!ggml_hexagon_op_is_compute(n)) {
+            continue;
+        }
+
+        if (n->op == GGML_OP_ADD) {
+            htp_opnode winner;
+            if (try_fuse_dspark_winner(sess, graph, i, winner)) {
+                ggml_hexagon_oppoll_add_htp_node(out_entry.oppoll_hint, winner);
+                ggml_hexagon_bw_decode_add_htp_node(out_entry.bw_hint, winner);
+                out_entry.nodes.push_back(std::move(winner));
+                i += HTP_DSPARK_WINNER_NODES - 1;
+                continue;
+            }
+        }
+
+        const htp_op_code opcode = htp_op_remap(n);
+        if (opcode == HTP_OP_INVALID) {
+            GGML_LOG_ERROR("ggml-hex: %s graph-compute %s is not supported\n", sess->c_name(), ggml_op_desc(n));
+            sess->set_nonfatal_error(HTP_STATUS_NO_SUPPORT);
+            return false;
+        }
+
+        htp_opnode node(opcode, n);
+        if (!htp_kparams_solve(sess, node)) {
+            GGML_LOG_ERROR("ggml-hex: %s graph-compute kparams solve failed for %s\n", sess->c_name(), ggml_op_desc(n));
+            sess->set_nonfatal_error(HTP_STATUS_INVAL_PARAMS);
+            return false;
+        }
+
+        if (opcode == HTP_OP_MOE_MAP_SLOTS) {
+            const auto * desc = ggml_hexagon_get_moe_slot_map_desc(n);
+            if (!desc || out_entry.nodes.size() > 0xFFFFu) {
+                GGML_LOG_ERROR("ggml-hex: %s invalid Stage-2 MOE_MAP_SLOTS node descriptor\n", sess->c_name());
+                sess->set_nonfatal_error(HTP_STATUS_INVAL_PARAMS);
+                return false;
+            }
+            memset(node.params, 0, sizeof(node.params));
+            node.params[0] = desc->layer;
+            node.params[1] = (int32_t) out_entry.nodes.size();
+            node.params[2] = (int32_t) desc->n_slots;
+            node.params[3] = (int32_t) ggml_nelements(n);
+            out_entry.has_moe_slot_map = true;
+            out_entry.moe_slot_map_nodes.push_back({ (uint32_t) out_entry.nodes.size(), n });
+        } else if (opcode == HTP_OP_GATED_DELTA_NET) {
+            if ((node.kparams<htp_gdn_kernel_params>()->flags & HTP_GDN_FLAG_TREE_VERIFY) != 0u) {
+                out_entry.has_dynamic_tree = true;
+            }
+        } else if (opcode == HTP_OP_SSM_CONV) {
+            if ((node.kparams<htp_ssm_conv_kernel_params>()->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) != 0u) {
+                out_entry.has_dynamic_tree = true;
+            }
+        }
+
+        if (ggml_hexagon_opnode_try_slab(node)) {
+            if (!ggml_hexagon_opnode_solve_slab_kparams(node)) {
+                sess->set_nonfatal_error(HTP_STATUS_INVAL_PARAMS);
+                return false;
+            }
+        }
+
+        ggml_hexagon_oppoll_add_htp_node(out_entry.oppoll_hint, node);
+        ggml_hexagon_bw_decode_add_htp_node(out_entry.bw_hint, node);
+
+        out_entry.nodes.push_back(std::move(node));
+    }
+
+    out_entry.node_count = out_entry.nodes.size();
+    return true;
+}
+
 // C++ graph preparation may allocate. Only the checked backend callback below
 // converts the opaque backend handle and translates exceptions to ggml_status.
 static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, ggml_cgraph * graph) {
@@ -1154,87 +1244,9 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
             rtt_prep_t0_ns = ggml_hexagon_rtt_now_ns();
         }
 
-        ggml_hexagon_graph_repack(graph, sess);
-
-        htp_fusion_tag_graph(graph);
-
-        size_t n_compute = 0;
-        for (int i = 0; i < graph->n_nodes; ++i) {
-            if (ggml_hexagon_op_is_compute(graph->nodes[i])) {
-                ++n_compute;
-            }
+        if (!hexagon_session_build_graph_entry(sess, graph, local_entry)) {
+            return GGML_STATUS_FAILED;
         }
-        local_entry.nodes.reserve(n_compute);
-
-        for (int i = 0; i < graph->n_nodes; ++i) {
-            ggml_tensor * n = graph->nodes[i];
-            if (!ggml_hexagon_op_is_compute(n)) {
-                continue;
-            }
-
-            if (n->op == GGML_OP_ADD) {
-                htp_opnode winner;
-                if (try_fuse_dspark_winner(sess, graph, i, winner)) {
-                    ggml_hexagon_oppoll_add_htp_node(local_entry.oppoll_hint, winner);
-                    ggml_hexagon_bw_decode_add_htp_node(local_entry.bw_hint, winner);
-                    local_entry.nodes.push_back(std::move(winner));
-                    i += HTP_DSPARK_WINNER_NODES - 1;
-                    continue;
-                }
-            }
-
-            const htp_op_code opcode = htp_op_remap(n);
-            if (opcode == HTP_OP_INVALID) {
-                GGML_LOG_ERROR("ggml-hex: %s graph-compute %s is not supported\n", sess->c_name(), ggml_op_desc(n));
-                sess->set_nonfatal_error(HTP_STATUS_NO_SUPPORT);
-                return GGML_STATUS_FAILED;
-            }
-
-            htp_opnode node(opcode, n);
-            if (!htp_kparams_solve(sess, node)) {
-                GGML_LOG_ERROR("ggml-hex: %s graph-compute kparams solve failed for %s\n", sess->c_name(), ggml_op_desc(n));
-                sess->set_nonfatal_error(HTP_STATUS_INVAL_PARAMS);
-                return GGML_STATUS_FAILED;
-            }
-
-            if (opcode == HTP_OP_MOE_MAP_SLOTS) {
-                const auto * desc = ggml_hexagon_get_moe_slot_map_desc(n);
-                if (!desc || local_entry.nodes.size() > 0xFFFFu) {
-                    GGML_LOG_ERROR("ggml-hex: %s invalid Stage-2 MOE_MAP_SLOTS node descriptor\n", sess->c_name());
-                    sess->set_nonfatal_error(HTP_STATUS_INVAL_PARAMS);
-                    return GGML_STATUS_FAILED;
-                }
-                memset(node.params, 0, sizeof(node.params));
-                node.params[0] = desc->layer;
-                node.params[1] = (int32_t) local_entry.nodes.size();
-                node.params[2] = (int32_t) desc->n_slots;
-                node.params[3] = (int32_t) ggml_nelements(n);
-                local_entry.has_moe_slot_map = true;
-                local_entry.moe_slot_map_nodes.push_back({ (uint32_t) local_entry.nodes.size(), n });
-            } else if (opcode == HTP_OP_GATED_DELTA_NET) {
-                if ((node.kparams<htp_gdn_kernel_params>()->flags & HTP_GDN_FLAG_TREE_VERIFY) != 0u) {
-                    local_entry.has_dynamic_tree = true;
-                }
-            } else if (opcode == HTP_OP_SSM_CONV) {
-                if ((node.kparams<htp_ssm_conv_kernel_params>()->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) != 0u) {
-                    local_entry.has_dynamic_tree = true;
-                }
-            }
-
-            if (ggml_hexagon_opnode_try_slab(node)) {
-                if (!ggml_hexagon_opnode_solve_slab_kparams(node)) {
-                    sess->set_nonfatal_error(HTP_STATUS_INVAL_PARAMS);
-                    return GGML_STATUS_FAILED;
-                }
-            }
-
-            ggml_hexagon_oppoll_add_htp_node(local_entry.oppoll_hint, node);
-            ggml_hexagon_bw_decode_add_htp_node(local_entry.bw_hint, node);
-
-            local_entry.nodes.push_back(std::move(node));
-        }
-
-        local_entry.node_count = local_entry.nodes.size();
 
         if (graph->uid != 0) {
             entry_ptr = sess->graph_cache.put_mut(graph->uid, std::move(local_entry));
@@ -1358,6 +1370,14 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
     // handle ONLY layer `il` on CPU and resume seamlessly at `miss_idx + 1`
     // (layer `il`'s MUL_MAT_ID) with zero recomputation of layers 0..il-1 or
     // layer `il`'s attention/GDN/router.
+    if (sess->mdev.count > 1 || !sess->dev_ctx || sess->dev_ctx->dev_id != 0) {
+        GGML_LOG_ERROR("ggml-hex: %s Stage-2 MOE_MAP_SLOTS requires single-session HTP0 (mdev=%u dev_id=%d)\n",
+                       sess->c_name(), (unsigned) sess->mdev.count,
+                       sess->dev_ctx ? sess->dev_ctx->dev_id : -1);
+        sess->set_nonfatal_error(HTP_STATUS_NO_SUPPORT);
+        return GGML_STATUS_FAILED;
+    }
+
     sess->flush_sync();
     if (sess->moe_miss_pending) {
         sess->moe_miss_pending = false;
@@ -1368,12 +1388,58 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
         return GGML_STATUS_FAILED;
     }
 
+    // Recover cleanly when `on_miss` mutates slab/buffer mappings mid-graph
+    // (e.g. paged DMA64 chunk alloc/evict): discard all stale compiled batches,
+    // op_batch descriptors, and cached opnodes so zero dangling DMA64 VAs can
+    // survive, rebuild fresh opnodes from `graph` against the new slab/buffer
+    // generations, validate the exact missed node, and resume at `miss_idx + 1`.
+    auto recover_stage2_gen_change = [&](uint32_t miss_node_idx,
+                                         const ggml_tensor * miss_tensor,
+                                         uint64_t slab_after,
+                                         uint64_t buf_after,
+                                         size_t & out_cursor) -> bool {
+        sess->op_batch->reset();
+        sess->compile_sink = nullptr;
+        sess->graph_cache.clear();
+        sess->cached_slab_gen = slab_after;
+        sess->cached_buf_gen  = buf_after;
+
+        ggml_hexagon_cached_graph rebuilt;
+        if (!hexagon_session_build_graph_entry(sess, graph, rebuilt)) {
+            return false;
+        }
+        size_t resume_cursor = 0;
+        if (!ggml_hexagon_stage2_validate_rebuild_resume(
+                miss_node_idx,
+                miss_tensor,
+                rebuilt.nodes.size(),
+                [&](uint32_t idx) { return (uint32_t) rebuilt.nodes[idx].opcode; },
+                [&](uint32_t idx) { return rebuilt.nodes[idx].node; },
+                (uint32_t) HTP_OP_MOE_MAP_SLOTS,
+                resume_cursor)) {
+            GGML_LOG_ERROR("ggml-hex: %s Stage-2 mid-graph rebuild mismatch at node_idx=%u/%zu; failing closed\n",
+                           sess->c_name(), (unsigned) miss_node_idx, rebuilt.nodes.size());
+            sess->last_error = HTP_STATUS_INTERNAL_ERR;
+            return false;
+        }
+        local_entry = std::move(rebuilt);
+        entry_ptr   = &local_entry;
+        nodes_ptr   = &local_entry.nodes;
+        out_cursor  = resume_cursor;
+        HEX_VERBOSE("ggml-hex: %s Stage-2 mid-graph slab/buf gen change at node_idx=%u; rebuilt %zu nodes, resuming at cursor=%zu\n",
+                    sess->c_name(), (unsigned) miss_node_idx, nodes_ptr->size(), out_cursor);
+        return true;
+    };
+
     const bool can_use_compiled_stage2 =
         compiled_replay_allowed &&
         graph->uid != 0 &&
         entry_ptr != &local_entry &&
         entry_ptr->node_count > 0 &&
         !entry_ptr->has_dynamic_tree;
+
+    size_t cursor = 0;
+    bool recovered_from_compiled = false;
 
     if (can_use_compiled_stage2 && entry_ptr->compiled_valid) {
         ggml_hexagon_stage2_replay_diag diag{};
@@ -1426,27 +1492,33 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
         if (replay_status == ggml_hexagon_stage2_replay_status::OK) {
             return GGML_STATUS_SUCCESS;
         }
-        if (replay_status == ggml_hexagon_stage2_replay_status::INVALID_MISS_PAYLOAD ||
-            replay_status == ggml_hexagon_stage2_replay_status::MISSING_SLOT_MAP_REF) {
-            GGML_LOG_ERROR("ggml-hex: %s invalid Stage-2 compiled HTP_STATUS_MOE_MISS batch=%zu rel_op=%u abs_op=%u/%u node_idx=%u/%zu\n",
-                           sess->c_name(), diag.batch_idx, (unsigned) diag.miss_rel_op,
-                           (unsigned) diag.miss_abs_op, (unsigned) diag.batch_n_ops,
-                           (unsigned) diag.miss_node_idx, entry_ptr->node_count);
-            sess->last_error = HTP_STATUS_INTERNAL_ERR;
-        } else if (replay_status == ggml_hexagon_stage2_replay_status::GEN_CHANGED_MID_GRAPH) {
-            GGML_LOG_ERROR("ggml-hex: %s Stage-2 on_miss mutated slab/buffer mappings mid-graph at node_idx=%u; invalidating graph cache\n",
-                           sess->c_name(), (unsigned) diag.miss_node_idx);
-            sess->graph_cache.clear();
-            sess->cached_slab_gen = g_hexagon_slab_binding_gen.load(std::memory_order_acquire);
-            sess->cached_buf_gen  = g_hexagon_buffer_gen.load(std::memory_order_acquire);
-            sess->last_error = HTP_STATUS_INTERNAL_ERR;
-        } else if (replay_status == ggml_hexagon_stage2_replay_status::ON_MISS_FAILED) {
-            sess->last_error = HTP_STATUS_INTERNAL_ERR;
+        if (replay_status == ggml_hexagon_stage2_replay_status::GEN_CHANGED_MID_GRAPH) {
+            // Capture miss_tensor BEFORE graph_cache.clear() frees entry_ptr.
+            const ggml_tensor * miss_tensor = ggml_hexagon_find_moe_slot_map_ref(
+                    entry_ptr->moe_slot_map_nodes, diag.miss_node_idx);
+            const uint64_t slab_after = g_hexagon_slab_binding_gen.load(std::memory_order_acquire);
+            const uint64_t buf_after  = g_hexagon_buffer_gen.load(std::memory_order_acquire);
+            if (!recover_stage2_gen_change(diag.miss_node_idx, miss_tensor, slab_after, buf_after, cursor)) {
+                return GGML_STATUS_FAILED;
+            }
+            recovered_from_compiled = true;
+        } else {
+            if (replay_status == ggml_hexagon_stage2_replay_status::INVALID_MISS_PAYLOAD ||
+                replay_status == ggml_hexagon_stage2_replay_status::MISSING_SLOT_MAP_REF) {
+                GGML_LOG_ERROR("ggml-hex: %s invalid Stage-2 compiled HTP_STATUS_MOE_MISS batch=%zu rel_op=%u abs_op=%u/%u node_idx=%u/%zu\n",
+                               sess->c_name(), diag.batch_idx, (unsigned) diag.miss_rel_op,
+                               (unsigned) diag.miss_abs_op, (unsigned) diag.batch_n_ops,
+                               (unsigned) diag.miss_node_idx, entry_ptr->node_count);
+                sess->last_error = HTP_STATUS_INTERNAL_ERR;
+            } else if (replay_status == ggml_hexagon_stage2_replay_status::ON_MISS_FAILED) {
+                sess->last_error = HTP_STATUS_INTERNAL_ERR;
+            }
+            return GGML_STATUS_FAILED;
         }
-        return GGML_STATUS_FAILED;
     }
 
-    const bool can_capture_compiled_stage2 = can_use_compiled_stage2 && sess->op_batch->empty();
+    bool can_capture_compiled_stage2 =
+        !recovered_from_compiled && can_use_compiled_stage2 && sess->op_batch->empty();
 
     struct stage2_compile_sink_guard {
         ggml_hexagon_session * sess;
@@ -1459,13 +1531,11 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
         sess->compile_sink = &entry_ptr->compiled_batches;
     }
 
-    const auto & nodes = *nodes_ptr;
-    size_t cursor = 0;
     bool has_carried = false;
     htp_opnode carried_node;
     while (true) {
-        if (has_carried || cursor < nodes.size()) {
-            const htp_opnode & node = has_carried ? carried_node : nodes[cursor];
+        if (has_carried || cursor < nodes_ptr->size()) {
+            const htp_opnode & node = has_carried ? carried_node : (*nodes_ptr)[cursor];
             if (!has_carried) {
                 sess->prepare_node_buffers(node);
             }
@@ -1508,9 +1578,13 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
                     sess->op_batch->try_fuse_qsa_lightning_indexer();
                 } else if (opt_opfusion && node.opcode == HTP_OP_DIV) {
                     sess->op_batch->try_fuse_moe_router();
+                } else if (opt_opfusion && node.opcode == HTP_OP_FLASH_ATTN_EXT) {
+                    sess->op_batch->try_fuse_fa_qsa_gather(/*after_qsa_stats=*/false);
                 } else if (opt_opfusion && node.opcode == HTP_OP_CONCAT) {
                     if (!sess->op_batch->try_fuse_topk_concat()) {
-                        sess->op_batch->try_fuse_fa_qsa_stats();
+                        if (sess->op_batch->try_fuse_fa_qsa_stats()) {
+                            sess->op_batch->try_fuse_fa_qsa_gather(/*after_qsa_stats=*/true);
+                        }
                     }
                 } else if (opt_opfusion && node.opcode == HTP_OP_GLU_SIGMOID) {
                     sess->op_batch->try_fuse_cont_glu_sigmoid();
@@ -1559,13 +1633,13 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
                 const uint32_t miss_node_idx = htp_moe_unpack_miss_node_idx(packed);
                 const uint32_t miss_abs_op   = slice_start + miss_rel_op;
                 if (miss_abs_op >= sess->op_batch->n_ops ||
-                    miss_node_idx >= nodes.size() ||
-                    nodes[miss_node_idx].opcode != HTP_OP_MOE_MAP_SLOTS ||
+                    miss_node_idx >= nodes_ptr->size() ||
+                    (*nodes_ptr)[miss_node_idx].opcode != HTP_OP_MOE_MAP_SLOTS ||
                     sess->op_batch->h_ops[miss_abs_op].opcode != HTP_OP_MOE_MAP_SLOTS ||
                     (uint32_t) sess->op_batch->h_ops[miss_abs_op].params[1] != miss_node_idx) {
                     GGML_LOG_ERROR("ggml-hex: %s invalid HTP_STATUS_MOE_MISS rel_op=%u abs_op=%u/%u node_idx=%u/%zu\n",
                                    sess->c_name(), (unsigned) miss_rel_op, (unsigned) miss_abs_op,
-                                   (unsigned) sess->op_batch->n_ops, (unsigned) miss_node_idx, nodes.size());
+                                   (unsigned) sess->op_batch->n_ops, (unsigned) miss_node_idx, nodes_ptr->size());
                     sess->op_batch->reset();
                     if (can_capture_compiled_stage2) {
                         entry_ptr->compiled_batches.clear();
@@ -1573,7 +1647,7 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
                     sess->last_error = HTP_STATUS_INTERNAL_ERR;
                     return GGML_STATUS_FAILED;
                 }
-                const ggml_tensor * miss_tensor = nodes[miss_node_idx].node;
+                const ggml_tensor * miss_tensor = (*nodes_ptr)[miss_node_idx].node;
                 const auto * desc = ggml_hexagon_get_moe_slot_map_desc(miss_tensor);
                 if (!desc || !desc->on_miss || !miss_tensor->src[1]) {
                     GGML_LOG_ERROR("ggml-hex: %s missing Stage-2 miss callback at node_idx=%u\n",
@@ -1628,15 +1702,13 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
                 const uint64_t slab_after = g_hexagon_slab_binding_gen.load(std::memory_order_acquire);
                 const uint64_t buf_after  = g_hexagon_buffer_gen.load(std::memory_order_acquire);
                 if (slab_after != slab_before || buf_after != buf_before) {
-                    GGML_LOG_ERROR("ggml-hex: %s Stage-2 on_miss mutated slab/buffer mappings mid-graph at node_idx=%u; aborting batch\n",
-                                   sess->c_name(), (unsigned) miss_node_idx);
-                    sess->op_batch->reset();
-                    sess->compile_sink = nullptr;
-                    sess->graph_cache.clear();
-                    sess->cached_slab_gen = slab_after;
-                    sess->cached_buf_gen  = buf_after;
-                    sess->last_error = HTP_STATUS_INTERNAL_ERR;
-                    return GGML_STATUS_FAILED;
+                    can_capture_compiled_stage2 = false;
+                    if (!recover_stage2_gen_change(miss_node_idx, miss_tensor, slab_after, buf_after, cursor)) {
+                        return GGML_STATUS_FAILED;
+                    }
+                    has_carried  = false;
+                    carried_node = htp_opnode();
+                    break;
                 }
                 slice_start = miss_abs_op + 1;
                 continue;
@@ -1867,7 +1939,6 @@ static std::vector<int> ggml_hexagon_graph_optimize_reorder(const std::vector<no
 }
 
 void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgraph * gf, ggml_backend_graph_optimize_params * params) {
-    GGML_UNUSED(params);
     if (!backend || !backend->context || !gf) {
         return;
     }
@@ -1912,6 +1983,10 @@ void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgraph * g
                     gf->nodes[j++] = fused;
                 }
             }
+        }
+
+        if (params && params->add_alloc_dep && opt_opfusion && htp_session_mdev_count(sess) <= 1) {
+            htp_fusion_collect_fa_qsa_gather_alloc_deps(gf, params->add_alloc_dep, params->user_data);
         }
     } catch (const std::exception & exc) {
         GGML_LOG_ERROR("ggml-hex: %s graph-optimize exception: %s\n", sess->c_name(), exc.what());

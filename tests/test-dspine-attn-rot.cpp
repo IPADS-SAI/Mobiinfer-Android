@@ -30,6 +30,8 @@
 #include "llama-cpp.h"
 #include "llama.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
+
 #include "../src/llama-arch.h"
 #include "../src/llama-context.h"
 #include "../src/llama-ext.h"
@@ -149,7 +151,7 @@ static gguf_context_ptr build_synth_qwen4_gguf() {
     ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       uint32_t(4));
     ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    uint32_t(8));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(16));
     std::vector<uint32_t> comp_ratios(n_layer, 0);
     comp_ratios[3] = 4;
@@ -496,6 +498,138 @@ static double cosine_sim(const std::vector<float> & a, const std::vector<float> 
     return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
 }
 
+static const char * mock_htp0_dev_name(ggml_backend_dev_t) { return "HTP0"; }
+
+// Verify dspine-graph.cpp preserves native K/V dtypes independently on HTP (without executing
+// CPU compute on quantized ggml_concat) while keeping non-HTP and v_trans=true on F16.
+static void verify_htp_native_kv_graph_types(
+        const llama_model * model_tgt,
+        const llama_model * model_dft,
+        ggml_type           type_k,
+        ggml_type           type_v,
+        bool                tgt_fa,
+        bool                mock_htp,
+        ggml_type           exp_k,
+        ggml_type           exp_v) {
+    scoped_env env_fa("LLAMA_DSPINE_QSA_FA", "2");
+
+    llama_context_params ct_p = llama_context_default_params();
+    ct_p.n_ctx           = 128;
+    ct_p.n_batch         = 32;
+    ct_p.n_ubatch        = 32;
+    ct_p.n_threads       = 2;
+    ct_p.n_threads_batch = 2;
+    ct_p.type_k          = type_k;
+    ct_p.type_v          = type_v;
+    ct_p.flash_attn_type = tgt_fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    llama_context_ptr ctx_tgt(llama_init_from_model(const_cast<llama_model *>(model_tgt), ct_p));
+    CHECK(ctx_tgt != nullptr);
+
+    llama_context_params cd_p = llama_context_default_params();
+    cd_p.n_ctx           = 128;
+    cd_p.n_batch         = 16;
+    cd_p.n_ubatch        = 16;
+    cd_p.n_threads       = 2;
+    cd_p.n_threads_batch = 2;
+    cd_p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cd_p.ctx_other       = ctx_tgt.get();
+    llama_context_ptr ctx_dft(llama_init_from_model(const_cast<llama_model *>(model_dft), cd_p));
+    CHECK(ctx_dft != nullptr);
+    CHECK(llama_dspine_warmup(ctx_dft.get()));
+
+    auto & st = ctx_dft->dspine_step();
+    st.active        = true;
+    st.n_seq         = 1;
+    st.use_ext_clsm  = false;
+    st.has_gdn_state = true;
+    st.qsa_fa_mode   = 2;
+    st.qsa_n_kv      = 12;
+    st.qsa_n_kv_cap  = 57;
+    st.n_prop_active = 7;
+
+    llama_token    dummy_tok     = 3;
+    llama_pos      dummy_pos     = 12;
+    int32_t        dummy_nseq    = 1;
+    llama_seq_id   dummy_sid     = 0;
+    llama_seq_id * dummy_sid_ptr = &dummy_sid;
+    int8_t         dummy_out     = 1;
+
+    llama_ubatch ubatch = {};
+    ubatch.n_tokens     = 1;
+    ubatch.n_seq_tokens = 1;
+    ubatch.n_seqs       = 1;
+    ubatch.n_seqs_unq   = 1;
+    ubatch.token        = &dummy_tok;
+    ubatch.pos          = &dummy_pos;
+    ubatch.n_seq_id     = &dummy_nseq;
+    ubatch.seq_id       = &dummy_sid_ptr;
+    ubatch.seq_id_unq   = &dummy_sid;
+    ubatch.output       = &dummy_out;
+
+    llm_graph_result res(ctx_dft->graph_max_nodes(1));
+    llm_graph_params gparams = {};
+    gparams.arch                 = model_dft->arch;
+    gparams.ctx                  = ctx_dft.get();
+    gparams.hparams              = model_dft->hparams;
+    gparams.cparams              = ctx_dft->get_cparams();
+    gparams.ubatch               = ubatch;
+    gparams.gtype                = LLM_GRAPH_TYPE_DECODER;
+    gparams.dspine_active        = true;
+    gparams.dspine_n_seq         = 1;
+    gparams.dspine_n_prop_active = 7;
+    gparams.dspine_qsa_n_kv      = 57;
+    gparams.dspine_use_ext_clsm  = false;
+    gparams.dspine_has_gdn_state = true;
+    gparams.dspine_qsa_fa_mode   = 2;
+    gparams.dspine_qsa_rot_k_n   = st.qsa_rot_k_n;
+    gparams.dspine_qsa_rot_v_n   = st.qsa_rot_v_n;
+    gparams.n_outputs            = 1;
+    gparams.res                  = &res;
+
+    auto * mem_hyb = dynamic_cast<const llama_memory_hybrid_idx *>(ctx_tgt->get_memory());
+    CHECK(mem_hyb != nullptr && mem_hyb->get_mem_attn() != nullptr);
+    const llama_kv_cache * tgt_kv = mem_hyb->get_mem_attn();
+    ggml_tensor * k_raw0 = tgt_kv->get_k_raw(3);
+    CHECK(k_raw0 != nullptr && k_raw0->buffer != nullptr);
+
+    ggml_backend_device mock_dev = {};
+    mock_dev.iface.get_name = mock_htp0_dev_name;
+    ggml_backend_buffer_type_t wq_buft = model_dft->layers[0].wq->buffer->buft;
+    ggml_backend_buffer_type_t kv_buft = k_raw0->buffer->buft;
+    ggml_backend_dev_t saved_wq_dev = wq_buft->device;
+    ggml_backend_dev_t saved_kv_dev = kv_buft->device;
+    if (mock_htp) {
+        wq_buft->device = &mock_dev;
+        kv_buft->device = &mock_dev;
+    }
+
+    ggml_cgraph * gf = model_dft->build_graph(gparams);
+
+    wq_buft->device = saved_wq_dev;
+    kv_buft->device = saved_kv_dev;
+    st.active       = false;
+
+    CHECK(gf != nullptr);
+    int n_fa = 0;
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * n = ggml_graph_node(gf, i);
+        if (n->op == GGML_OP_FLASH_ATTN_EXT) {
+            CHECK(n->src[1] != nullptr && n->src[2] != nullptr);
+            CHECK(n->src[1]->type == exp_k);
+            CHECK(n->src[2]->type == exp_v);
+            if (mock_htp) {
+                CHECK(n->src[1]->op == GGML_OP_CONCAT && n->src[2]->op == GGML_OP_CONCAT);
+                CHECK(n->src[1]->src[0]->type == exp_k && n->src[1]->src[1]->type == exp_k);
+                CHECK(n->src[2]->src[0]->type == exp_v && n->src[2]->src[1]->type == exp_v);
+            }
+            ++n_fa;
+        }
+    }
+    // 2 layers: L0 (gmode=0, 1 FA) + L1 (gmode=2, 2 FA) = 3 FA nodes
+    CHECK(n_fa == 3);
+}
+
 } // namespace
 
 int main() {
@@ -627,6 +761,52 @@ int main() {
             cosine_sim(vtr_fa2.h_raw, ref_fa2.h_raw), cosine_sim(vtr_fa2.p1_logits, ref_fa2.p1_logits));
     CHECK(cosine_sim(vtr_fa2.h_raw, ref_fa2.h_raw) > 0.999);
     CHECK(vtr_fa2.tokens == ref_fa2.tokens);
+
+    // 8. TurboQuant TQ4_0/TQ4_0, TQ3_0/TQ3_0, and asymmetric Q8_0/Q4_0, TQ4_0/TQ3_0 rotated parity
+    const auto tq4_fa2 = run_case(model_tgt.get(), model_dft.get(), GGML_TYPE_TQ4_0, GGML_TYPE_TQ4_0, true, 2, false, h_prev, aux_prev, bnd34, bnd38);
+    const auto tq4_fa0 = run_case(model_tgt.get(), model_dft.get(), GGML_TYPE_TQ4_0, GGML_TYPE_TQ4_0, true, 0, false, h_prev, aux_prev, bnd34, bnd38);
+    CHECK(tq4_fa2.rot_k_n == 256 && tq4_fa2.rot_v_n == 64 && tq4_fa2.has_rot_buf);
+    std::printf("[TQ4_0/TQ4_0  ] FA2 vs F16: cos_h=%.6f | FA2 vs FA0: cos_h=%.6f cos_l=%.6f\n",
+            cosine_sim(tq4_fa2.h_raw, ref_fa2.h_raw),
+            cosine_sim(tq4_fa2.h_raw, tq4_fa0.h_raw), cosine_sim(tq4_fa2.p1_logits, tq4_fa0.p1_logits));
+    CHECK(cosine_sim(tq4_fa2.h_raw, ref_fa2.h_raw) > 0.99);
+    CHECK(cosine_sim(tq4_fa2.h_raw, tq4_fa0.h_raw) > 0.9999);
+    CHECK(cosine_sim(tq4_fa2.p1_logits, tq4_fa0.p1_logits) > 0.9999);
+
+    const auto tq3_fa2 = run_case(model_tgt.get(), model_dft.get(), GGML_TYPE_TQ3_0, GGML_TYPE_TQ3_0, true, 2, false, h_prev, aux_prev, bnd34, bnd38);
+    const auto tq3_fa0 = run_case(model_tgt.get(), model_dft.get(), GGML_TYPE_TQ3_0, GGML_TYPE_TQ3_0, true, 0, false, h_prev, aux_prev, bnd34, bnd38);
+    CHECK(tq3_fa2.rot_k_n == 256 && tq3_fa2.rot_v_n == 64 && tq3_fa2.has_rot_buf);
+    std::printf("[TQ3_0/TQ3_0  ] FA2 vs F16: cos_h=%.6f | FA2 vs FA0: cos_h=%.6f cos_l=%.6f\n",
+            cosine_sim(tq3_fa2.h_raw, ref_fa2.h_raw),
+            cosine_sim(tq3_fa2.h_raw, tq3_fa0.h_raw), cosine_sim(tq3_fa2.p1_logits, tq3_fa0.p1_logits));
+    CHECK(cosine_sim(tq3_fa2.h_raw, ref_fa2.h_raw) > 0.98);
+    CHECK(cosine_sim(tq3_fa2.h_raw, tq3_fa0.h_raw) > 0.9999);
+    CHECK(cosine_sim(tq3_fa2.p1_logits, tq3_fa0.p1_logits) > 0.9999);
+
+    const auto asym_fa2 = run_case(model_tgt.get(), model_dft.get(), GGML_TYPE_TQ4_0, GGML_TYPE_TQ3_0, true, 2, false, h_prev, aux_prev, bnd34, bnd38);
+    const auto asym_fa0 = run_case(model_tgt.get(), model_dft.get(), GGML_TYPE_TQ4_0, GGML_TYPE_TQ3_0, true, 0, false, h_prev, aux_prev, bnd34, bnd38);
+    CHECK(asym_fa2.rot_k_n == 256 && asym_fa2.rot_v_n == 64 && asym_fa2.has_rot_buf);
+    std::printf("[TQ4_0/TQ3_0  ] FA2 vs F16: cos_h=%.6f | FA2 vs FA0: cos_h=%.6f cos_l=%.6f\n",
+            cosine_sim(asym_fa2.h_raw, ref_fa2.h_raw),
+            cosine_sim(asym_fa2.h_raw, asym_fa0.h_raw), cosine_sim(asym_fa2.p1_logits, asym_fa0.p1_logits));
+    CHECK(cosine_sim(asym_fa2.h_raw, ref_fa2.h_raw) > 0.98);
+    CHECK(cosine_sim(asym_fa2.h_raw, asym_fa0.h_raw) > 0.9999);
+    CHECK(cosine_sim(asym_fa2.p1_logits, asym_fa0.p1_logits) > 0.9999);
+
+    // 9. HTP native K/V dtype preservation contract in dspine-graph.cpp (symmetric, asymmetric, v_trans, non-HTP)
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_F16,   GGML_TYPE_F16,   true,  true,  GGML_TYPE_F16,   GGML_TYPE_F16);
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0,  true,  true,  GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0);
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_Q4_0,  GGML_TYPE_Q4_0,  true,  true,  GGML_TYPE_Q4_0,  GGML_TYPE_Q4_0);
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_TQ4_0, GGML_TYPE_TQ4_0, true,  true,  GGML_TYPE_TQ4_0, GGML_TYPE_TQ4_0);
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_TQ3_0, GGML_TYPE_TQ3_0, true,  true,  GGML_TYPE_TQ3_0, GGML_TYPE_TQ3_0);
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_Q8_0,  GGML_TYPE_Q4_0,  true,  true,  GGML_TYPE_Q8_0,  GGML_TYPE_Q4_0);
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_Q8_0,  GGML_TYPE_TQ4_0, true,  true,  GGML_TYPE_Q8_0,  GGML_TYPE_TQ4_0);
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_TQ4_0, GGML_TYPE_TQ3_0, true,  true,  GGML_TYPE_TQ4_0, GGML_TYPE_TQ3_0);
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_Q8_0,  GGML_TYPE_F16,   true,  true,  GGML_TYPE_Q8_0,  GGML_TYPE_F16);
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_F16,   GGML_TYPE_Q8_0,  true,  true,  GGML_TYPE_F16,   GGML_TYPE_Q8_0);
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_Q8_0,  GGML_TYPE_F16,   false, true,  GGML_TYPE_Q8_0,  GGML_TYPE_F16); // v_trans=true keeps V=F16
+    verify_htp_native_kv_graph_types(model_tgt.get(), model_dft.get(), GGML_TYPE_Q4_0,  GGML_TYPE_Q4_0,  true,  false, GGML_TYPE_F16,   GGML_TYPE_F16); // non-HTP stays F16
+    std::printf("[HTP graph KV ] 12/12 native & fallback KV graph dtype checks: PASS\n");
 
     std::remove(dft_path.c_str());
     llama_backend_free();

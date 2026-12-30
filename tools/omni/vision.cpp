@@ -1974,7 +1974,7 @@ void vision_free(vision_ctx * ctx) {
 // vision processor
 //
 size_t vision_live_rgb24_size(int width, int height) {
-    constexpr int max_edge = 448;
+    constexpr int max_edge = 1024;
     if (width <= 0 || height <= 0 || width > max_edge || height > max_edge) {
         return 0;
     }

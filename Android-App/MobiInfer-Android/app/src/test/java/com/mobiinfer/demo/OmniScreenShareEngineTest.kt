@@ -59,9 +59,12 @@ class OmniScreenShareEngineTest {
 
     @Test
     fun captureSizePreservesOrientationAndScalesDownToAlignedBounds() {
+        val phoneScreen = computeCaptureSize(1440, 3168)
+        assertEquals(ScreenCaptureSize(400, 896), phoneScreen)
+
         val portrait = computeCaptureSize(1264, 2780)
         val landscape = computeCaptureSize(2780, 1264)
-        assertEquals(ScreenCaptureSize(200, 448), portrait)
+        assertEquals(ScreenCaptureSize(400, 896), portrait)
         assertEquals(ScreenCaptureSize(portrait.height, portrait.width), landscape)
         assertTrue(abs(portrait.width - portrait.height * 1264.0 / 2780) < 8)
         assertTrue(abs(landscape.height - landscape.width * 1264.0 / 2780) < 8)
@@ -69,13 +72,13 @@ class OmniScreenShareEngineTest {
         val square = computeCaptureSize(1440, 1440)
         val small = computeCaptureSize(113, 67)
         val tiny = computeCaptureSize(5, 7)
-        assertEquals(ScreenCaptureSize(448, 448), square)
+        assertEquals(ScreenCaptureSize(896, 896), square)
         assertEquals(ScreenCaptureSize(112, 64), small)
         assertEquals(ScreenCaptureSize(8, 8), tiny)
         assertEquals(ScreenCaptureSize(224, 496), computeCaptureSize(1264, 2780, maxLongEdge = 503))
 
-        for (size in listOf(portrait, landscape, square, small, tiny)) {
-            assertTrue(size.width in 1..448 && size.height in 1..448)
+        for (size in listOf(phoneScreen, portrait, landscape, square, small, tiny)) {
+            assertTrue(size.width in 1..OMNI_SCREEN_SHARE_MAX_EDGE && size.height in 1..OMNI_SCREEN_SHARE_MAX_EDGE)
             assertEquals(0, size.width % 8)
             assertEquals(0, size.height % 8)
         }

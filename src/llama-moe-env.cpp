@@ -511,6 +511,13 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
         cfg.dsp_slot_map_stage2_streak = std::max(1, cfg.dsp_slot_map_stage2_streak);
         cfg.dsp_slot_map_stage2_warm_promote = false;
     }
+    if (const char * omni_s2 = get_raw("OMNI_DSP_SLOT_MAP_STAGE2");
+        omni_s2 && *omni_s2 && is_false_token(omni_s2)) {
+        // Explicit Omni kill switch always wins over debug.mobiinfer.moe_dsp_slot_map_stage2,
+        // including in adaptive paged mode (LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW=0).
+        cfg.dsp_slot_map_stage2_explicit = true;
+        cfg.dsp_slot_map_stage2          = false;
+    }
     {
         const std::string p = get_prop("debug.mobiinfer.moe_decode_split_overlap");
         const char * raw_split = !p.empty() ? p.c_str() : get_raw("LLAMA_MOE_DECODE_SPLIT_OVERLAP");
@@ -546,6 +553,7 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.prefill_adaptive_io = get_flag("LLAMA_MOE_PREFILL_ADAPTIVE_IO", true);
     cfg.prefill_delta_prealloc    = get_flag("LLAMA_MOE_PREFILL_DELTA_PREALLOC", true);
     cfg.prefill_delta_interleaved = get_flag("LLAMA_MOE_PREFILL_DELTA_INTERLEAVED", false);
+    cfg.pf_delta_retain           = get_flag("LLAMA_MOE_PF_DELTA_RETAIN", false);
     if (const char * ar = get_raw("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS"); ar && *ar) {
         char * end = nullptr;
         const long parsed = std::strtol(ar, &end, 10);
@@ -838,6 +846,9 @@ std::string llama_moe_env_config::format_summary() const {
     }
     if (!prefill_adaptive_io) {
         append("prefill_adaptive_io=0");
+    }
+    if (pf_delta_retain) {
+        append("pf_delta_retain=1");
     }
     if (prefill_all_rows_present) {
         append("prefill_all_rows=" + std::to_string(prefill_all_rows_val));
