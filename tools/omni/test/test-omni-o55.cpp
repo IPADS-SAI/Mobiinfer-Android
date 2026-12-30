@@ -5050,6 +5050,21 @@ static int test_duplex_t2w_second_window() {
         CHECK(schedule.window(0) == 16);
         CHECK(schedule.window(1) == static_cast<size_t>(second));
         CHECK(schedule.window(2) == full);
+        const size_t second_end = second == 16 ? 26 : 38;
+        for (size_t total = 0; total <= second_end + 25; ++total) {
+            CHECK(schedule.ready_to_enqueue(total) ==
+                  (total == 13 || total == second_end || total == second_end + 25));
+        }
+
+        // A full 26-token packet can itself carry EOS. With the three
+        // prefix tokens it drains as a short hop and a 16-token *final*
+        // window. The latter must render its lookahead, not retain it.
+        const auto first = duplex_t2w_window(26 + overlap, schedule.window(0), true);
+        CHECK(!first.final && first.advance == 13);
+        const auto tail = duplex_t2w_window(26 + overlap - first.advance, schedule.window(1), true);
+        CHECK(tail.final && tail.tokens == 16 && tail.advance == 16);
+        CHECK(Token2Mel::valid_mel_frames(full, tail.tokens, true) == 32);
+
         // Normal packets can stream before their 26th token. An entire
         // final packet arrives in one push and can drain several windows.
         for (size_t speech = 1; speech <= 156; ++speech) {
