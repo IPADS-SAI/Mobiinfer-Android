@@ -436,6 +436,95 @@ int main() {
     CHECK(max_abs_diff(exp_mr4.logits_full2_last, ref_mr4.logits_full2_last) < 1e-4f,
           "explicit max_rows=4 full2 logits match ref");
 
+    // Case 4: OMNI_DSP_SLOT_MAP_STAGE2=0 kill-switch disables Stage-2 even when
+    // LLAMA_MOE_DSP_SLOT_MAP_STAGE2=1 and LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW=0.
+    {
+        ScopedEnv e_fw("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "0");
+        ScopedEnv e_omni_kill("OMNI_DSP_SLOT_MAP_STAGE2", "0");
+        DecodeOutcome kill_mr1;
+        CHECK(run_sequence(model_path, experts_dir, "1", "1", "0", kill_mr1),
+              "OMNI_DSP_SLOT_MAP_STAGE2=0 kill-switch run");
+        CHECK(kill_mr1.dsp2_on_single == 0 && kill_mr1.dsp2_on_cropped2 == 0 && kill_mr1.dsp2_on_full2 == 0,
+              "OMNI_DSP_SLOT_MAP_STAGE2=0 must emit 0 dsp2 ops (got %d/%d/%d)",
+              kill_mr1.dsp2_on_single, kill_mr1.dsp2_on_cropped2, kill_mr1.dsp2_on_full2);
+        CHECK(max_abs_diff(kill_mr1.logits_single, ref_mr1.logits_single) < 1e-4f,
+              "kill-switch single logits match ref");
+    }
+
+    // Case 5: Adaptive Stage-2 (FIXED_WINDOW=0, STREAK=1) alongside
+    // LLAMA_MOE_DECODE_SPLIT_OVERLAP=1 must not let decode_split intercept
+    // single-token warmup steps, allowing hot layers to graduate cleanly to
+    // Stage-2 with reference-matching logits.
+    {
+        ScopedEnv e_win("LLAMA_MOE_DECODE_WINDOW", "24");
+        ScopedEnv e_mr("LLAMA_MOE_WINDOW_MAX_ROWS", "4");
+        ScopedEnv e_fw("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "0");
+        ScopedEnv e_s2("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "1");
+        ScopedEnv e_st("LLAMA_MOE_DSP_STAGE2_STREAK", "1");
+        ScopedEnv e_ds("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "1");
+        ScopedEnv e_la("LLAMA_MOE_LOOKAHEAD_PREFETCH", "0");
+        ScopedEnv e_pfq("LLAMA_MOE_PREFETCH_QUEUE", "0");
+        ScopedEnv e_io("LLAMA_MOE_IO_THREADS", "2");
+        ScopedEnv e_sh("LLAMA_MOE_SHARED_DECODE", "0");
+        ScopedEnv e_fp("LLAMA_MOE_DSP_SLOT_FASTPATH", "0");
+
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers       = 0;
+        mparams.use_mmap           = false;
+        mparams.moe_experts_path   = experts_dir.c_str();
+        mparams.moe_slot_bank      = 32;
+
+        llama_model_ptr model(llama_model_load_from_file(model_path.c_str(), mparams));
+        CHECK(model != nullptr, "Case 5 model load");
+        if (model) {
+            EvalProbe probe;
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = (uint32_t) kNCtx;
+            cparams.n_batch         = 16;
+            cparams.n_ubatch        = 16;
+            cparams.n_threads       = 2;
+            cparams.n_threads_batch = 2;
+            cparams.cb_eval         = eval_probe_cb;
+            cparams.cb_eval_user_data = &probe;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            CHECK(ctx != nullptr, "Case 5 ctx init");
+            if (ctx) {
+                int max_dsp2_seen = 0;
+                // Run enough single-token steps on repeated tokens so all 3 layers hit
+                // streak>=1 and cross the graduation interval (step 16 / >=4 grads).
+                for (int step = 0; step < 20; ++step) {
+                    probe.reset();
+                    llama_batch batch = llama_batch_init(1, 0, 1);
+                    batch.n_tokens     = 1;
+                    batch.token[0]     = (llama_token) (1 + (step % 2));
+                    batch.pos[0]       = (llama_pos) step;
+                    batch.n_seq_id[0]  = 1;
+                    batch.seq_id[0][0] = 0;
+                    batch.logits[0]    = 1;
+                    const int rc = llama_decode(ctx.get(), batch);
+                    llama_batch_free(batch);
+                    CHECK(rc == 0, "Case 5 decode step %d failed", step);
+                    if (step == 1) {
+                        const float * l = llama_get_logits_ith(ctx.get(), 0);
+                        CHECK(l != nullptr, "Case 5 logits null at step 1");
+                        if (l) {
+                            std::vector<float> got(l, l + kNVocab);
+                            CHECK(max_abs_diff(got, ref_mr1.logits_single) < 1e-4f,
+                                  "Case 5 step 1 logits match ref (diff=%g)",
+                                  max_abs_diff(got, ref_mr1.logits_single));
+                        }
+                    }
+                    if (probe.dsp2_count > max_dsp2_seen) {
+                        max_dsp2_seen = probe.dsp2_count;
+                    }
+                }
+                CHECK(max_dsp2_seen > 0,
+                      "Case 5 adaptive Stage-2 with DECODE_SPLIT_OVERLAP=1 must graduate (max_dsp2=%d)",
+                      max_dsp2_seen);
+            }
+        }
+    }
+
     llama_backend_free();
     std::printf("test-moe-stage2-lifecycle: %s (%d failure(s))\n",
                 g_failures == 0 ? "PASS" : "FAIL", g_failures);

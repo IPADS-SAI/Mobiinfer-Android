@@ -755,16 +755,13 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     LOG_E("nativeInit: Hexagon LES requires DMA64 on v85 or an unknown SoC");
                     return 0L;
                 }
-                // A paged expert miss can invalidate the packed Stage-2 replay batch.
-                const bool single_htp_session = mobiinfer::htp_session_count() == 1 ||
-                    ggml_backend_dev_by_name("HTP1") == nullptr;
-                const bool stage2 = single_htp_session && !dma64 &&
-                    (!mobiinfer::android_env_is_set("OMNI_DSP_SLOT_MAP_STAGE2") ||
-                     mobiinfer::android_env_is_one("OMNI_DSP_SLOT_MAP_STAGE2"));
-                if (!set_moe_env("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "1") ||
-                    !set_moe_env("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", stage2 ? "1" : "0")) {
-                    return 0L;
-                }
+                // Standalone Omni pins p.devices = {htp0, nullptr} (single HTP0
+                // session even when the Hexagon registry enumerates HTP1).
+                // Allow Stage-2 on both fixed-window and paged DMA64 (W >= 32),
+                // honoring OMNI_DSP_SLOT_MAP_STAGE2=0 as an unconditional kill switch.
+                const bool omni_stage2_allowed =
+                    !mobiinfer::android_env_is_set("OMNI_DSP_SLOT_MAP_STAGE2") ||
+                    mobiinfer::android_env_is_one("OMNI_DSP_SLOT_MAP_STAGE2");
 
                 const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
                 handle->enforce_low_ram_video_ceiling = omni_requires_low_ram_video_ceiling(phys_ram);
@@ -789,6 +786,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 const int64_t phys_ram_log_mb = phys_ram >= 0 ? phys_ram / mib : -1;
 
                 if (!dma64) {
+                    if (!set_moe_env("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "1") ||
+                        !set_moe_env("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", omni_stage2_allowed ? "1" : "0")) {
+                        return 0L;
+                    }
                     const auto profile = omni_fixed_window_moe_profile(
                         avail_mb, reserve_mib, draft_mib, expert_slot_mib, phys_ram, is_video);
                     if (profile.window == 0) {
@@ -865,15 +866,24 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     if (!set_moe_default("LLAMA_MOE_PREFILL_BANKS", std::to_string(prefill.prefill_banks))) {
                         return 0L;
                     }
+                    const bool stage2_paged = omni_stage2_allowed && profile.window >= 32;
+                    if (!set_moe_env("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "0") ||
+                        !set_moe_env("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", stage2_paged ? "1" : "0") ||
+                        (stage2_paged &&
+                         (!set_moe_default("LLAMA_MOE_DSP_STAGE2_STREAK", "2") ||
+                          !set_moe_default("LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", "0")))) {
+                        return 0L;
+                    }
                     if (profile.window > 16 &&
                         (!set_moe_default("LLAMA_MOE_PROGRESSIVE_BOOT", "1") ||
                          !set_moe_default("LLAMA_MOE_BOOT_WINDOW", std::to_string(omni_progressive_boot_window(profile.window, is_video))) ||
                          !set_moe_default("LLAMA_MOE_BOOT_STEP_CHUNKS", "8"))) {
                         return 0L;
                     }
-                    LOG_I("nativeInit: paged LES available=%lld MiB reserve=%lld MiB W=%d(+8) CS=%d K8=%d budget=%d MiB DSpark K=%d",
+                    LOG_I("nativeInit: paged LES available=%lld MiB reserve=%lld MiB W=%d(+8) CS=%d K8=%d budget=%d MiB DSpark K=%d stage2=%d",
                           static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
-                          profile.window, profile.chunk_slots, profile.backings, profile.budget_mib, draft_max);
+                          profile.window, profile.chunk_slots, profile.backings, profile.budget_mib, draft_max,
+                          stage2_paged ? 1 : 0);
                     LOG_I("nativeInit: paged Hexagon LES configured (slot_bank=%d phys_ram_mb=%lld avail_mb=%lld)",
                           p.moe_slot_bank,
                           static_cast<long long>(phys_ram / (1024LL * 1024LL)),

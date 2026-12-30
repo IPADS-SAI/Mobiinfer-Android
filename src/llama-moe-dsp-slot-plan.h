@@ -119,6 +119,31 @@ inline int32_t resolve_stage2_phys_avg_slots(const stage2_residency_input & in) 
     return eff > 0 ? eff : 0;
 }
 
+// Minimum window width (and backed slots under chunk paging) required for
+// adaptive paged Stage-2 DSP slot mapping (FIXED_WINDOW=0). Small windows
+// (e.g. W=16 low-RAM video mode) miss too frequently for DSP-side mapping
+// to outperform CPU lookahead + decode-split I/O overlap.
+inline constexpr int32_t kStage2AdaptivePagedMinWindow = 32;
+
+inline bool stage2_window_meets_floor(
+        bool    chunk_paging,
+        bool    fixed_window,
+        int32_t window_width,
+        int32_t backed_slots = -1) {
+    if (window_width <= 0) {
+        return false;
+    }
+    if (chunk_paging && !fixed_window) {
+        if (window_width < kStage2AdaptivePagedMinWindow) {
+            return false;
+        }
+        if (backed_slots >= 0 && backed_slots < kStage2AdaptivePagedMinWindow) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Single source of truth for whether Stage-2 DSP slot mapping should bypass
 // speculative lookahead I/O for a layer on a step of `step_n_rows` rows.
 // Multi-row steps exceeding `effective_max_rows` (e.g. DFlash2 M=6 when Stage-2
@@ -129,8 +154,9 @@ inline bool stage2_bypasses_lookahead(
         bool    layer_stage2_hot,
         int32_t stage2_streak,
         int32_t effective_max_rows,
-        int32_t step_n_rows) {
-    if (!stage2_enabled || !has_stage2_tables || effective_max_rows <= 0) {
+        int32_t step_n_rows,
+        bool    window_meets_floor = true) {
+    if (!stage2_enabled || !has_stage2_tables || !window_meets_floor || effective_max_rows <= 0) {
         return false;
     }
     if (step_n_rows <= 0 || step_n_rows > effective_max_rows) {
