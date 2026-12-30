@@ -81,6 +81,8 @@ static void test_rapid_barge_in() {
             CHECK(!queue.push(std::move(stale)));
             CHECK(stale.payload && *stale.payload == 3);
         }
+        // The last EOS must wait for the same post-bump depth check as every other generation.
+        await([&] { return bumped.load() == turns; });
         CHECK(queue.push(item(turns, 4, true)));
     });
 
