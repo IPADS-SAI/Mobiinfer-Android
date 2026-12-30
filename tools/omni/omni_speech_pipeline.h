@@ -50,7 +50,20 @@ struct TTSThreadInfo {
     }
 };
 
-// Internal speech worker & affinity entry points shared by the model-free lifecycle tests.
+struct OmniDuplexVisionStats {
+    uint64_t submitted = 0;
+    uint64_t encoded = 0;
+    uint64_t attached = 0;
+    uint64_t overwritten_stale = 0;
+    uint64_t expired_before_encode = 0;
+    uint64_t superseded_after_encode = 0;
+    uint64_t expired_ready = 0;
+    uint64_t cancelled_generation = 0;
+    uint64_t encode_errors = 0;
+    uint64_t monotonic_clamps = 0;
+};
+
+// Internal speech worker, duplex vision policy & affinity entry points shared by lifecycle tests.
 void omni_start_speech_workers(omni_context * ctx);
 bool omni_wait_for_speech_marker(omni_context * ctx, bool reset_speech, int max_wait_ms,
                                  std::optional<uint64_t> expected_generation = std::nullopt);
@@ -58,6 +71,11 @@ bool omni_reset_speech_for_rollover(omni_context * ctx, std::unique_lock<std::mu
                                     int max_wait_ms = 10000,
                                     std::optional<uint64_t> expected_generation = std::nullopt);
 bool omni_apply_cpumask_to_current_thread(const bool * cpumask, bool mask_valid);
+int  omni_resolve_duplex_vision_budget_ms(int configured_budget_ms, const char * env_override);
+bool omni_duplex_get_vision_stats(const omni_context * ctx, OmniDuplexVisionStats * out);
+void omni_duplex_set_encoder_hooks(omni_context * ctx,
+                                   omni_duplex_vision_encode_hook_t vision_hook,
+                                   omni_duplex_audio_encode_hook_t audio_hook);
 
 // Return true only when the requested cpumask has enough cores to host the
 // active CPU speech stages without oversubscribing narrow non-prime clusters

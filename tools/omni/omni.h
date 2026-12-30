@@ -297,6 +297,19 @@ struct projector_model {
 // A final callback with zero samples marks the end of audio for the turn.
 using audio_output_cb_t = std::function<void(const float * samples, int n_samples, int sample_rate, bool is_final, uint64_t generation)>;
 
+// Optional internal encoder hooks (nullptr in production; used by host concurrency tests).
+using omni_duplex_vision_encode_hook_t = std::function<bool(
+    const std::string & img_fname,
+    const vision_image_u8 * raw_rgb,
+    int max_slice_nums,
+    std::vector<std::vector<float>> & vision_embed_out,
+    OmniVisionGridInfo * grid_out,
+    double * encode_ms_out)>;
+using omni_duplex_audio_encode_hook_t = std::function<bool(
+    const std::string & aud_fname,
+    int hidden_size,
+    std::vector<float> & audio_embed_out)>;
+
 #ifdef __ANDROID__
 struct OmniDuplexPerf {
     struct Turn {
@@ -608,6 +621,17 @@ struct omni_context {
     // TTS 采样温度（与 Python TTSSamplingParams.temperature 对齐，默认 0.8）
     // 通过 /v1/stream/update_session_config 的 "tts_temperature" 字段透传
     float tts_temperature = 0.8f;
+
+    // Audio-first duplex vision Drop-stale budget (ms).
+    // > 0: non-blocking audio + latest-frame-wins vision slot with stale cutoff (default 400 ms).
+    //   0: pure zero-wait async vision attachment without pre-encode stale timeout.
+    // < 0: legacy strict synchronous VPM/APM rendezvous fallback.
+    int duplex_vision_budget_ms = 400;
+
+    // Optional internal encoder hooks (nullptr in production; used by host concurrency tests).
+    std::atomic<bool> duplex_vision_hook_active{false};
+    omni_duplex_vision_encode_hook_t duplex_vision_encode_hook;
+    omni_duplex_audio_encode_hook_t  duplex_audio_encode_hook;
 
     // 是否启用双工模式
     // simplex: 单工模式，用户说完后模型回复，回复完用户再说
