@@ -167,7 +167,7 @@ jobs:
           persist-credentials: false
       - name: Ensure Python test dependencies
         run: |
-          python3 -c 'import numpy, yaml' 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-numpy python3-yaml)
+          python3 -c 'import numpy, yaml, tqdm' 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-numpy python3-yaml python3-tqdm)
       - run: bash scripts/run-regression-suite.sh --tier L0 --skip-android --skip-cpp
 
   android:
