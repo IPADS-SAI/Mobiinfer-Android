@@ -50,6 +50,7 @@ import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.tools.AgentToolsCoordinator
+import com.mobiinfer.demo.tools.AgentToolsPrefsStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -89,7 +90,9 @@ class MainActivity : AppCompatActivity() {
     private var recordingCapped = false
     private var omniCallSheet: BottomSheetDialog? = null
     private lateinit var btnDocument: ImageButton
+    private lateinit var layoutToggles: View
     private lateinit var btnThink: MaterialButton
+    private lateinit var btnWebSearch: MaterialButton
     private lateinit var layoutDocumentAttachment: View
     private lateinit var tvDocumentName: TextView
     private lateinit var tvDocumentMeta: TextView
@@ -148,6 +151,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var engine: LlamaEngine
     private var contextRefreshJob: Job? = null
+    private var isToolPromptUnloading = false
 
     private var isModelReady = false
     /** Single source of truth for the model currently resident in [LlamaEngine]. */
@@ -798,6 +802,7 @@ class MainActivity : AppCompatActivity() {
         LlamaEngine.migrateLegacyLayoutIfNeeded(applicationContext)
 
         initViews()
+        refreshChatCapabilityToggles(LlamaEngine.getSelectedModel(applicationContext))
         syncSelectedModelUi()
         setupRecyclerView()
         lifecycleScope.launch {
@@ -871,7 +876,9 @@ class MainActivity : AppCompatActivity() {
         btnVoiceModeToggle = findViewById(R.id.btn_voice_mode_toggle)
         btnHoldToTalk = findViewById(R.id.btn_hold_to_talk)
         btnDocument = findViewById(R.id.btn_document)
+        layoutToggles = findViewById(R.id.layout_toggles)
         btnThink = findViewById(R.id.btn_think)
+        btnWebSearch = findViewById(R.id.btn_web_search)
         layoutDocumentAttachment = findViewById(R.id.layout_document_attachment)
         tvDocumentName = findViewById(R.id.tv_document_name)
         tvDocumentMeta = findViewById(R.id.tv_document_meta)
@@ -1522,8 +1529,18 @@ class MainActivity : AppCompatActivity() {
         })
         btnThink.setOnClickListener {
             val next = !LlamaEngine.getEnableThinking(this)
-            engine.setEnableThinking(next)
+            if (::engine.isInitialized) {
+                engine.setEnableThinking(next)
+            } else {
+                LlamaEngine.setEnableThinkingPref(applicationContext, next)
+            }
             refreshThinkButton()
+        }
+        btnWebSearch.setOnClickListener {
+            val next = !AgentToolsPrefsStore.load(applicationContext).webSearchEnabled
+            AgentToolsPrefsStore.setWebSearchEnabled(applicationContext, next)
+            btnWebSearch.isChecked = next
+            unloadForStaleToolPromptIfIdle()
         }
         findViewById<View>(R.id.btn_language).setOnClickListener {
             val languages = LocaleManager.AppLanguage.entries
@@ -2290,6 +2307,7 @@ class MainActivity : AppCompatActivity() {
             isContextCompacting() ||
             isImagePrefillingActive() ||
             contextRefreshJob?.isActive == true ||
+            isToolPromptUnloading ||
             isLoadingConversation ||
             isInlineModelLoadActive() ||
             isQuietReloadActive() ||
@@ -2362,9 +2380,6 @@ class MainActivity : AppCompatActivity() {
         btnDocument.visibility = if (allowDoc) View.VISIBLE else View.GONE
         btnDocument.isEnabled = allowDoc
         btnDocument.alpha = if (allowDoc) 1f else 0.38f
-        val supportsThinking = LlamaEngine.getSelectedModel(applicationContext).supportsThinking
-        btnThink.visibility = if (supportsThinking) View.VISIBLE else View.GONE
-        if (supportsThinking) refreshThinkButton()
         refreshImageModeUi()
         refreshSendButtonState()
     }
@@ -2394,10 +2409,6 @@ class MainActivity : AppCompatActivity() {
         btnImage.isEnabled = isVision && etInput.isEnabled
         updateCameraButton(isVision)
         clearStagedImageIfIncompatible(visionAvailable = isVision, imageMode = isImageMode())
-        btnThink.visibility = if (model.supportsThinking) View.VISIBLE else View.GONE
-        if (model.supportsThinking) {
-            refreshThinkButton()
-        }
         // A model switch may cross the chat/image boundary (or pick a different
         // image checkpoint): drop the stale image engine and re-sync the UI.
         if (imageStackCoordinator.loadedImageModelId != null &&
@@ -2443,7 +2454,7 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Re-syncs everything whose answer depends on the selected model: the
-     * attachment / deep-thinking buttons, the input hint and, when the model
+     * attachment and chat capability buttons, the input hint and, when the model
      * is a text-to-image checkpoint, the image prompt placeholder.
      *
      * There is deliberately no separate "text to image" switch: an image
@@ -2453,12 +2464,9 @@ class MainActivity : AppCompatActivity() {
     private fun refreshImageModeUi() {
         if (::chatAdapter.isInitialized) chatAdapter.refreshImageReseedActions()
         val model = LlamaEngine.getSelectedModel(applicationContext)
+        refreshChatCapabilityToggles(model)
         val imageModel = model.isImage
         if (imageModel) {
-            // sdcpp takes text only and has no reasoning channel, but the deep
-            // thinking button belongs to the chat flow: leave both of its
-            // visibility rules alone (they follow model support) so the button
-            // never disappears just because a picture model is selected.
             btnImage.visibility = View.GONE
             updateCameraButton(false)
             btnImage.isEnabled = false
@@ -2495,6 +2503,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateAiStatus(id: Long, status: String?) =
         promptExecutionCoordinator.updateAiStatus(id, status)
+
+    private fun refreshChatCapabilityToggles(model: ModelInfo) {
+        val showThinking = model.supportsThinking
+        val showWebSearch = shouldShowChatWebSearchToggle(model)
+        btnThink.isVisible = showThinking
+        btnWebSearch.isVisible = showWebSearch
+        layoutToggles.isVisible = showThinking || showWebSearch
+        if (showThinking) refreshThinkButton()
+        btnWebSearch.isChecked = AgentToolsPrefsStore.load(applicationContext).webSearchEnabled
+    }
 
     private fun refreshThinkButton() {
         val on = LlamaEngine.getEnableThinking(this)
@@ -3165,6 +3183,49 @@ class MainActivity : AppCompatActivity() {
         engine.updateElasticCoResidency(coResident)
     }
 
+    private fun unloadForStaleToolPromptIfIdle() {
+        // The send path checks the prompt fingerprints again if chat is busy now.
+        if (!::engine.isInitialized || !isModelReady || !engine.isReady ||
+            !modelSessionCoordinatorDelegate.isInitialized() || engine.hasPendingSettingsChatSetup ||
+            isBusy() || isVideoProcessingActive() || isOmniPostCallFinishing()
+        ) return
+
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        if (!LlamaEngine.hasLoadedWeights(model)) return
+
+        val reloadReason = ChatModelSessionCoordinator.resolveToolPromptReloadReason(
+            includeToolPromptCheck = true,
+            appliedImageTool = modelSessionCoordinator.lastSystemPromptHadImageTool,
+            currentImageTool = LlamaEngine.isImageToolEnabled(applicationContext),
+            appliedAgentFingerprint = modelSessionCoordinator.lastAgentToolsPromptFingerprint,
+            currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
+        )
+        val toastRes = when (reloadReason) {
+            ChatModelSessionCoordinator.ToolPromptReloadReason.NONE -> return
+            ChatModelSessionCoordinator.ToolPromptReloadReason.IMAGE_TOOL_ONLY ->
+                R.string.config_reload_for_prompt
+            ChatModelSessionCoordinator.ToolPromptReloadReason.AGENT_TOOLS ->
+                R.string.config_reload_for_tools
+        }
+
+        isToolPromptUnloading = true
+        refreshSendButtonState()
+        lifecycleScope.launch {
+            try {
+                val unloaded = runCatchingNonCancellation { engine.unloadModel() }.isSuccess &&
+                    !LlamaEngine.hasLoadedWeights(model)
+                if (unloaded) {
+                    isModelReady = false
+                    modelSessionCoordinator.resetAppliedPromptFingerprints()
+                    Toast.makeText(this@MainActivity, toastRes, Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                isToolPromptUnloading = false
+                refreshSendButtonState()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         val returningFromInternal = navigatingInternalActivity
@@ -3183,9 +3244,13 @@ class MainActivity : AppCompatActivity() {
         }
         updateDmaPaceMode(resumed = true)
         if (localeSync.syncOnResume(this)) return
+        val selectedOnResume = LlamaEngine.getSelectedModel(applicationContext)
+        if (::layoutToggles.isInitialized && (selectedOnResume.isTts || !::engine.isInitialized)) {
+            refreshChatCapabilityToggles(selectedOnResume)
+        }
         // Re-check: if the model was switched to a TTS model while this
         // activity was in the background, redirect to TtsActivity.
-        if (shouldRedirectToTts()) {
+        if (selectedOnResume.isTts) {
             startActivity(Intent(this, TtsActivity::class.java))
             finish()
             return
@@ -3209,58 +3274,11 @@ class MainActivity : AppCompatActivity() {
             imageStackCoordinator.releaseImageEngine()
         }
         refreshImageModeUi()
-        // The generate_image toggle changes the system prompt, which is only
-        // read when a model is loaded: drop the resident model so the next
-        // request picks the new prompt up.
-        if (!isGenerationActive() && isModelReady &&
-            LlamaEngine.hasLoadedWeights(LlamaEngine.getSelectedModel(applicationContext))
-        ) {
-            val appliedTool = if (modelSessionCoordinatorDelegate.isInitialized()) {
-                modelSessionCoordinator.lastSystemPromptHadImageTool
-            } else {
-                null
-            }
-            val appliedAgentFingerprint = if (modelSessionCoordinatorDelegate.isInitialized()) {
-                modelSessionCoordinator.lastAgentToolsPromptFingerprint
-            } else {
-                null
-            }
-            val reloadReason = ChatModelSessionCoordinator.resolveToolPromptReloadReason(
-                includeToolPromptCheck = true,
-                appliedImageTool = appliedTool,
-                currentImageTool = LlamaEngine.isImageToolEnabled(applicationContext),
-                appliedAgentFingerprint = appliedAgentFingerprint,
-                currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
-            )
-            if (reloadReason != ChatModelSessionCoordinator.ToolPromptReloadReason.NONE) {
-                val toastRes = when (reloadReason) {
-                    ChatModelSessionCoordinator.ToolPromptReloadReason.IMAGE_TOOL_ONLY ->
-                        R.string.config_reload_for_prompt
-                    ChatModelSessionCoordinator.ToolPromptReloadReason.AGENT_TOOLS ->
-                        R.string.config_reload_for_tools
-                    ChatModelSessionCoordinator.ToolPromptReloadReason.NONE ->
-                        R.string.config_reload_for_tools
-                }
-                lifecycleScope.launch {
-                    runCatchingNonCancellation { engine.unloadModel() }
-                    isModelReady = false
-                    if (modelSessionCoordinatorDelegate.isInitialized()) {
-                        modelSessionCoordinator.lastAgentToolsPromptFingerprint = null
-                    }
-                    Toast.makeText(
-                        this@MainActivity,
-                        toastRes,
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
-        }
         // Selection is lazy: a model switch (here or on the model manager page)
         // only updates the title/selection. The engine keeps whatever model it
         // currently has until the next request, which then unloads + loads the
         // selected model. loadedModelId is read strictly from LlamaEngine so
         // handleUserInput() always detects loadedModelId != selected.id.
-        val selectedOnResume = LlamaEngine.getSelectedModel(applicationContext)
         if (returningFromInternal) syncSelectedModelUi()
         if (inlineDownloadCoordinatorDelegate.isInitialized()) {
             inlineDownloadCoordinator.onModelSelectionChanged(selectedOnResume.id)
@@ -3295,9 +3313,6 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             val selected = selectedOnResume
-            if (selected.supportsThinking) {
-                refreshThinkButton()
-            }
             if (returningFromInternal && !selected.isImage && !selected.isTts) {
                 lifecycleScope.launch {
                     val hasDiskVision = withContext(Dispatchers.IO) {
@@ -3321,8 +3336,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        if (!defensiveUnloadInProgress && !prepareChatAfterSettingsLoad()) {
-            restorePendingConversationIfReady()
+        if (!defensiveUnloadInProgress) {
+            unloadForStaleToolPromptIfIdle()
+            if (!isToolPromptUnloading && !prepareChatAfterSettingsLoad()) {
+                restorePendingConversationIfReady()
+            }
         }
         scheduleVoiceTranscriptionDelivery()
     }

@@ -135,6 +135,7 @@
     <string name="image_attachment_hint">輸入問題後點選傳送，或留空直接傳送預設描述</string>
     <string name="image_attachment_meta_with_dims">%1$s · %2$s</string>
     <string name="think_toggle">深度思考</string>
+    <string name="web_search_toggle">網頁搜尋</string>
     <string name="send">傳送</string>
     <string name="stop_generating">終止生成</string>
     <string name="metric_image_time">圖片處理 %1$s</string>

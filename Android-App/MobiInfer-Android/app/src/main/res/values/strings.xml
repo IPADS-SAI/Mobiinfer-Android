@@ -137,6 +137,7 @@
     <string name="image_attachment_hint">Type a question to send, or leave empty for default description</string>
     <string name="image_attachment_meta_with_dims">%1$s · %2$s</string>
     <string name="think_toggle">Deep Thinking</string>
+    <string name="web_search_toggle">Web Search</string>
     <string name="send">Send</string>
     <string name="stop_generating">Stop</string>
     <string name="metric_image_time">Image processing %1$s</string>

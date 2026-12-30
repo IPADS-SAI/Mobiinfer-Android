@@ -67,8 +67,8 @@ internal class WebSearchSettingsSelection {
 }
 
 /**
- * UI and lifecycle controller for the opt-in Agent Tools (Web Fetch, Web Search,
- * and Streamable HTTP MCP Servers) settings section inside [ModelManagerActivity].
+ * UI and lifecycle controller for the Agent Tools settings section inside
+ * [ModelManagerActivity]. Web Search is enabled from the chat composer.
  *
  * Security & Android invariants:
  * - All toggles default OFF (`AgentToolsPrefsStore`).
@@ -85,7 +85,7 @@ internal class AgentToolsSettingsController(
 ) {
     private var currentConfig: AgentToolsConfig = AgentToolsConfig()
     private val search = WebSearchSettingsSelection()
-    private var updatingSwitches: Boolean = false
+    private var updatingWebFetchSwitch = false
 
     private var activeDialog: AlertDialog? = null
     private val discoveryJobs = HashMap<String, Job>()
@@ -105,15 +105,8 @@ internal class AgentToolsSettingsController(
 
         val webFetchSwitch = activity.findViewById<MaterialSwitch>(R.id.switch_agent_web_fetch)
         webFetchSwitch.setOnCheckedChangeListener { _, enabled ->
-            if (updatingSwitches) return@setOnCheckedChangeListener
+            if (updatingWebFetchSwitch) return@setOnCheckedChangeListener
             AgentToolsPrefsStore.setWebFetchEnabled(activity.applicationContext, enabled)
-            refresh()
-        }
-
-        val webSearchSwitch = activity.findViewById<MaterialSwitch>(R.id.switch_agent_web_search)
-        webSearchSwitch.setOnCheckedChangeListener { _, enabled ->
-            if (updatingSwitches) return@setOnCheckedChangeListener
-            AgentToolsPrefsStore.setWebSearchEnabled(activity.applicationContext, enabled)
             refresh()
         }
 
@@ -152,15 +145,11 @@ internal class AgentToolsSettingsController(
 
         renderHeaderSummary()
 
-        updatingSwitches = true
+        updatingWebFetchSwitch = true
         activity.findViewById<MaterialSwitch>(R.id.switch_agent_web_fetch).isChecked =
             currentConfig.webFetchEnabled
-        activity.findViewById<MaterialSwitch>(R.id.switch_agent_web_search).isChecked =
-            currentConfig.webSearchEnabled
-        updatingSwitches = false
+        updatingWebFetchSwitch = false
 
-        val searchConfigGroup = activity.findViewById<View>(R.id.layout_agent_web_search_config)
-        searchConfigGroup.isVisible = currentConfig.webSearchEnabled
         search.refresh(currentConfig.toWebSearchProviderConfig(), afterSearchSave)?.let(::bindSearchFields)
 
         renderMcpServersList()

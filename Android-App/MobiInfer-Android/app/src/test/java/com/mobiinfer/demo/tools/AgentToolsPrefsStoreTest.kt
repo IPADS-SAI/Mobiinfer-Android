@@ -1,6 +1,7 @@
 package com.mobiinfer.demo.tools
 
 import android.content.SharedPreferences
+import com.mobiinfer.demo.ChatModelSessionCoordinator
 import com.mobiinfer.demo.WebSearchSettingsSelection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -94,6 +95,30 @@ class AgentToolsPrefsStoreTest {
         assertFalse(cfg.hasAnyEnabledTool)
         assertEquals(0, cfg.enabledFeatureCount)
         assertEquals("", cfg.capabilityFingerprint())
+    }
+
+    @Test
+    fun webSearchToggleMarksAppliedPromptStaleInBothDirections() {
+        val prefs = FakeSharedPreferences()
+        val disabled = AgentToolsPrefsStore.load(prefs).capabilityFingerprint()
+        AgentToolsPrefsStore.setWebSearchEnabled(prefs, true)
+        val enabled = AgentToolsPrefsStore.load(prefs).capabilityFingerprint()
+        AgentToolsPrefsStore.setWebSearchEnabled(prefs, false)
+        val disabledAgain = AgentToolsPrefsStore.load(prefs).capabilityFingerprint()
+
+        assertEquals(disabled, disabledAgain)
+        for ((applied, current) in listOf(disabled to enabled, enabled to disabledAgain)) {
+            assertEquals(
+                ChatModelSessionCoordinator.ToolPromptReloadReason.AGENT_TOOLS,
+                ChatModelSessionCoordinator.resolveToolPromptReloadReason(
+                    includeToolPromptCheck = true,
+                    appliedImageTool = false,
+                    currentImageTool = false,
+                    appliedAgentFingerprint = applied,
+                    currentAgentFingerprint = current,
+                ),
+            )
+        }
     }
 
     @Test
