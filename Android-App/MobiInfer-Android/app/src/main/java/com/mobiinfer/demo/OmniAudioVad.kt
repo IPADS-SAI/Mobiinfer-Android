@@ -33,6 +33,16 @@ internal class OmniAudioVad {
     private var candidateFrames = 0
     private var hangoverFrames = 0
 
+    // Only confirmed voice at least 12 dB above the floor qualifies for an earlier flush.
+    // processFrame() also reports hangover, which is not new evidence of speech.
+    val confidentVoice: Boolean
+        get() = !playbackActive && candidateFrames == IDLE_ONSET_FRAMES &&
+            frameRms >= 4 * maxOf(MIN_SPEECH_RMS, noiseFloorRms)
+
+    // A possible first syllable has not passed onset debounce yet. Keep the full tail for it.
+    val quietFrame: Boolean
+        get() = candidateFrames == 0 && maxOf(frameRms, noiseFloorRms) < MAX_QUIET_RMS
+
     fun reset() {
         noiseFloorRms = INITIAL_NOISE_RMS
         frameRms = 0.0
@@ -194,6 +204,7 @@ internal class OmniAudioVad {
         private const val NOISE_RISE_ALPHA = 0.035
         private const val NOISE_FALL_ALPHA = 0.015
         private const val MIN_SPEECH_RMS = 0.0025
+        private const val MAX_QUIET_RMS = 0.005
         private const val IDLE_SNR_RATIO = 2.0
         private const val PLAYBACK_SNR_RATIO = 2.82
         private const val PLAYBACK_MIN_RMS = 0.012
