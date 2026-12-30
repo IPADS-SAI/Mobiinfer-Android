@@ -433,7 +433,7 @@ run_tier_l0() {
             "python3 -B -m unittest -v Android-App/MobiInfer-Android/tools/linux-shell/test_prepare.py"
         # tools/moe/test_solve_k.py is excluded (stale import format_vs_base/plan_scenario absent from solve_k.py).
         run_check L0 "tools_moe_unittests" \
-            "python3 -B -m unittest -v tools/moe/test_analyze_host_bubbles.py tools/moe/test_analyze_rtt.py tools/moe/test_fw_probe.py tools/moe/test_gate_diff.py tools/moe/test_pack_hexagon.py tools/moe/test_reorder_experts_hotcold.py tools/moe/test_sdcpp_experts.py tools/moe/test_strip_experts.py tools/moe/test_verify_io.py"
+            "python3 -B -m unittest -v tools/moe/test_analyze_host_bubbles.py tools/moe/test_analyze_rtt.py tools/moe/test_fw_probe.py tools/moe/test_gate_diff.py tools/moe/test_pack_hexagon.py tools/moe/test_reorder_experts_hotcold.py tools/moe/test_rounding_audit.py tools/moe/test_sdcpp_experts.py tools/moe/test_strip_experts.py tools/moe/test_verify_io.py"
         run_check L0 "tools_moe_bench_unittests" \
             "cd tools/moe/bench && python3 -B -m unittest discover -s . -p 'test_*.py' -v"
         run_check L0 "tools_moe_ptq_unittests" \
