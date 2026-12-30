@@ -4992,9 +4992,11 @@ static int test_duplex_t2w_first_window() {
     }
     for (int window = 16; window <= 28; ++window) {
         CHECK(first_chunk_tokens(std::to_string(window).c_str()) == window);
-        CHECK(!duplex_t2w_ready_to_enqueue(window - overlap - 1, window));
-        CHECK(duplex_t2w_ready_to_enqueue(window - overlap, window));
-        CHECK(duplex_t2w_ready_to_enqueue(window - overlap + Token2Mel::kChunkMain, window));
+        const DuplexT2WSchedule schedule{window, second_chunk_tokens(nullptr, window)};
+        CHECK(schedule.second == full);
+        CHECK(!schedule.ready_to_enqueue(window - overlap - 1));
+        CHECK(schedule.ready_to_enqueue(window - overlap));
+        CHECK(schedule.ready_to_enqueue(window - overlap + Token2Mel::kChunkMain));
     }
     CHECK(duplex_t2w_window(15, 16, false).tokens == 0);
     CHECK(duplex_t2w_window(27, full, false).tokens == 0);
@@ -5028,6 +5030,64 @@ static int test_duplex_t2w_first_window() {
             }
             CHECK(buffered == 0);
             CHECK(emitted_pcm == (speech + overlap) * Token2Mel::kMelFramesPerToken * Token2Wav::kSamplesPerMel);
+        }
+    }
+    return 0;
+}
+
+static int test_duplex_t2w_second_window() {
+    using namespace omni::flow;
+    constexpr size_t overlap = Token2Mel::kPreLookahead;
+    constexpr int full = Token2Mel::kDt;
+    for (const char * bad : {"", "15", "17", "19", "25", "28", " 16", "16x", "-19", "016"}) {
+        CHECK(second_chunk_tokens(bad, 16) == full);
+    }
+    for (int first = 17; first <= full; ++first) {
+        CHECK(second_chunk_tokens("16", first) == full);
+    }
+    for (int second : {16, full}) {
+        const DuplexT2WSchedule schedule{16, second_chunk_tokens(std::to_string(second).c_str(), 16)};
+        CHECK(schedule.window(0) == 16);
+        CHECK(schedule.window(1) == static_cast<size_t>(second));
+        CHECK(schedule.window(2) == full);
+        // Normal packets can stream before their 26th token. An entire
+        // final packet arrives in one push and can drain several windows.
+        for (size_t speech = 1; speech <= 156; ++speech) {
+            const size_t streaming = speech / 26 * 26;
+            size_t buffered = overlap;
+            size_t windows = 0;
+            size_t samples = 0;
+            size_t final_count = 0;
+            for (size_t total = 1; total <= streaming + 1; ++total) {
+                const bool flush = total > streaming;
+                buffered += flush ? speech - streaming : 1;
+                if (!flush) {
+                    const bool ready = schedule.ready_to_enqueue(total);
+                    CHECK(ready == (buffered == schedule.window(windows)));
+                    if (!ready && total % 26 != 0) {
+                        continue;
+                    }
+                }
+                while (buffered) {
+                    const auto frame = duplex_t2w_window(buffered, schedule.window(windows), flush);
+                    if (!frame.tokens) {
+                        CHECK(!flush);
+                        break;
+                    }
+                    CHECK(frame.final == (flush && buffered <= full));
+                    CHECK(frame.advance + (frame.final ? 0 : overlap) == frame.tokens);
+                    const size_t mel = Token2Mel::valid_mel_frames(
+                        frame.final ? full : schedule.window(windows), frame.tokens, frame.final);
+                    CHECK(mel == frame.advance * Token2Mel::kMelFramesPerToken);
+                    const size_t cache = windows ? Token2Wav::kMelCacheLen : 0;
+                    samples += Token2Wav::emitted_samples((cache + mel) * Token2Wav::kSamplesPerMel, frame.final);
+                    buffered -= frame.advance;
+                    final_count += frame.final;
+                    ++windows;
+                }
+            }
+            CHECK(final_count == 1 && buffered == 0);
+            CHECK(samples == (speech + overlap) * Token2Mel::kMelFramesPerToken * Token2Wav::kSamplesPerMel);
         }
     }
     return 0;
@@ -5127,6 +5187,7 @@ int main(int argc, char ** argv) {
     if (test_dspark_htp_pinning() != 0) return 1;
     if (test_prefill_and_verify_limits() != 0) return 1;
     if (test_duplex_t2w_first_window() != 0) return 1;
+    if (test_duplex_t2w_second_window() != 0) return 1;
     if (test_t2w_nt2_cache_selection() != 0) return 1;
     if (test_duplex_htp_kv_config() != 0) return 1;
     if (test_tts_context_settings() != 0) return 1;

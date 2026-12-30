@@ -2153,7 +2153,8 @@ struct voc_hg2_model {
                                       const std::string & device,
                                       int32_t             num_threads_in,
                                       int64_t             first_mel_frames = 50,
-                                      const duplex_cpu::stage & cpu_budget = {});
+                                      const duplex_cpu::stage & cpu_budget = {},
+                                      bool repeat_first_window = false);
     void voc_hg2_model_set_num_threads(int32_t n_threads);
     void voc_hg2_model_free();
 
@@ -2470,7 +2471,8 @@ class Token2Wav {
     bool reset_stream();
     void set_num_threads(int n_threads);
 
-    void set_first_chunk_tokens(int tokens) { t2m_.set_first_chunk_tokens(tokens); }
+    void set_first_chunk_tokens(int tokens);
+    int second_chunk_tokens() const { return t2m_.is_ane_mode() ? Token2Mel::kDt : second_chunk_tokens_; }
     int first_chunk_tokens() const { return t2m_.first_chunk_tokens(); }
     static void sync_vulkan_lock_for_stage(std::unique_lock<std::mutex> * vulkan_lock,
                                            bool                           had_vulkan_lock,
@@ -2487,6 +2489,7 @@ class Token2Wav {
 
   private:
     Token2Mel t2m_;
+    int second_chunk_tokens_ = Token2Mel::kDt;
 
     omni::vocoder::voc_hg2_model  voc_model_{};
     omni::vocoder::voc_hg2_runner voc_runner_{};

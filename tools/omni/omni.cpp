@@ -6103,6 +6103,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
     const auto publish_token2wav = [&](bool use_vulkan) {
         ctx_omni->t2w_first_window = ctx_omni->token2wav_session->t2w.first_chunk_tokens();
+        ctx_omni->t2w_second_window = ctx_omni->token2wav_session->t2w.second_chunk_tokens();
         ctx_omni->token2wav_initialized = true;
         ctx_omni->token2wav_use_vulkan  = use_vulkan;
         // Initialize token2wav buffer with 3 silence tokens (4218) as Python does
@@ -8663,8 +8664,8 @@ static bool generate_audio_tokens_local(
         (is_end_of_turn ? 0 : 26) : 
         100;  // 🔧 单工模式：至少生成 100 个 tokens 防止过早 EOS
     
-    const int first_window = ctx_omni->t2w_first_window;
-    const bool fast_start = ctx_omni->duplex_mode && first_window < omni::flow::Token2Mel::kDt;
+    const omni::flow::DuplexT2WSchedule schedule{ctx_omni->t2w_first_window, ctx_omni->t2w_second_window};
+    const bool fast_start = ctx_omni->duplex_mode && schedule.first < omni::flow::Token2Mel::kDt;
     std::vector<int32_t> stream_buffer;
     bool generation_ok = true;
 
@@ -8741,8 +8742,10 @@ static bool generate_audio_tokens_local(
         audio_work.finish();
 
         // Let the final T2W window drain the turn's tail in one flush.
+        // A 13 + 13 hop pair ends exactly at the 26-token packet boundary.
+        // Send that payload with its chunk marker below, saving an empty queue item.
         const bool ready = fast_start
-            ? omni::flow::duplex_t2w_ready_to_enqueue(ctx_omni->tts_all_generated_tokens.size(), first_window)
+            ? t + 1 < max_audio_tokens && schedule.ready_to_enqueue(ctx_omni->tts_all_generated_tokens.size())
             : stream_buffer.size() >= omni::flow::Token2Mel::kChunkMain;
         if (ready && !stream_buffer.empty() && ctx_omni->t2w_thread_info && !is_end_of_turn) {
             auto t2w_out = std::make_unique<T2WOut>();
@@ -11822,7 +11825,8 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
     // Token2Wav sliding window parameters
     constexpr size_t CHUNK_SIZE = omni::flow::Token2Mel::kChunkMain;
     constexpr size_t WINDOW_SIZE = omni::flow::Token2Mel::kDt;
-    bool first_window = true;
+    const omni::flow::DuplexT2WSchedule schedule{ctx_omni->t2w_first_window, ctx_omni->t2w_second_window};
+    size_t window_index = 0;
     
     // Buffer to accumulate tokens (for sliding window)
     // Python: buffer = [4218] * 3  # 预先放入3个前缀静音token
@@ -11904,7 +11908,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         has_pending_speech = false;
         buffered_turn_id = 0;
         buffered_timing = {};
-        first_window = true;
+        window_index = 0;
         output_ok = true;
         return ok;
     };
@@ -12139,8 +12143,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         while (!token_buffer.empty() && (!ctx_omni->duplex_mode || has_pending_speech)) {
             omni::flow::DuplexT2WWindow frame;
             if (ctx_omni->duplex_mode) {
-                const size_t window_size = first_window ? ctx_omni->t2w_first_window : WINDOW_SIZE;
-                frame = omni::flow::duplex_t2w_window(token_buffer.size(), window_size, is_final);
+                frame = omni::flow::duplex_t2w_window(token_buffer.size(), schedule.window(window_index), is_final);
             } else if (token_buffer.size() >= WINDOW_SIZE || is_final || is_chunk_end) {
                 frame = {std::min(token_buffer.size(), WINDOW_SIZE), std::min(token_buffer.size(), CHUNK_SIZE),
                          is_final && token_buffer.size() <= WINDOW_SIZE};
@@ -12259,7 +12262,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             }
             
             token_buffer.erase(token_buffer.begin(), token_buffer.begin() + frame.advance);
-            first_window = false;
+            ++window_index;
 
             if (is_last_window) {
                 // 🔧 [与 Python 对齐] 只有 is_final（轮次结束）时才重置
@@ -12275,7 +12278,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                     }
                     // 重新初始化buffer（3个静音token作为前缀）
                     token_buffer = {4218, 4218, 4218};
-                    first_window = true;
+                    window_index = 0;
                     has_pending_speech = false;
                     buffered_turn_id = 0;
                     

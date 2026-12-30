@@ -1,6 +1,7 @@
 
 
 #include "token2wav-impl.h"
+#include "t2w-stream-config.h"
 #include "token2wav-profile.h"
 
 #include <atomic>
@@ -7614,7 +7615,8 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
                                                  const std::string & device,
                                                  int32_t             num_threads_in,
                                                  int64_t             first_mel_frames,
-                                                 const duplex_cpu::stage & cpu_budget) {
+                                                 const duplex_cpu::stage & cpu_budget,
+                                                 bool repeat_first_window) {
     voc_hg2_model_free();
     gguf_path   = gguf_path_in;
     num_threads = num_threads_in > 0 ? num_threads_in : omni_t2w_default_threads();
@@ -7678,6 +7680,16 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
         cache->keys.set(keys::kSteadySlot, keys::kSteadyTmel, keys::kSteadyTc);
         auto & steady = cache->slots[keys::kSteadySlot];
         (void) steady.binding.bind(galloc, steady.ctx, steady.gf);
+    }
+    if (repeat_first_window) {
+        // The second short window includes HiFT overlap, unlike the first.
+        // Prebuild in a replaceable slot without growing the graph cache.
+        const auto mel = first_mel_frames + omni::flow::Token2Wav::kMelCacheLen;
+        auto & second = cache->slots[keys::kDynamicSlot];
+        if (voc_hg2_build_cached_slot(*this, tmp_runner, mel, keys::kSteadyTc, second)) {
+            cache->keys.set(keys::kDynamicSlot, mel, keys::kSteadyTc);
+            (void) second.binding.bind(galloc, second.ctx, second.gf);
+        }
     }
     if (cache->slots[keys::kFirstChunkSlot].gf) {
         (void) voc_hg2_activate_slot(*this, *cache, keys::kFirstChunkSlot);
@@ -11499,11 +11511,17 @@ bool Token2Wav::prepare_token2mel_from_cache(const std::string & encoder_gguf,
     return token2mel_prepared_;
 }
 
+void Token2Wav::set_first_chunk_tokens(int tokens) {
+    t2m_.set_first_chunk_tokens(tokens);
+    second_chunk_tokens_ = omni::flow::second_chunk_tokens(std::getenv("OMNI_T2W_SECOND_CHUNK_TOKENS"), tokens);
+}
+
 bool Token2Wav::prepare_vocoder(const std::string & vocoder_gguf, const std::string & device, int first_window,
                                 const duplex_cpu::stage & vocoder_budget) {
     const int first_mel_frames = (first_window - Token2Mel::kPreLookahead) * Token2Mel::kMelFramesPerToken;
     vocoder_prepared_ = voc_model_.voc_hg2_model_init_from_gguf(
-        vocoder_gguf, device, omni_t2w_default_threads(), first_mel_frames, vocoder_budget);
+        vocoder_gguf, device, omni_t2w_default_threads(), first_mel_frames, vocoder_budget,
+        second_chunk_tokens_ < Token2Mel::kDt && second_chunk_tokens_ == first_window);
     return vocoder_prepared_;
 }
 
