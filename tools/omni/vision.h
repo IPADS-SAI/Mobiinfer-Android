@@ -143,3 +143,26 @@ const char * vision_backend_name(const struct vision_ctx * ctx);
 void vision_set_coreml_model_path(struct vision_ctx * ctx, const char * coreml_model_path);
 bool vision_coreml_warmup(struct vision_ctx * ctx);
 bool vision_image_batch_encode_coreml(struct vision_ctx * ctx, const struct vision_image_f32_batch * imgs, float * vec);
+
+// Cooperative shared-HTP baton + stage-yield hooks (replaces coarse compute_mtx when set).
+struct vision_htp_yield_hooks {
+    void * user_data = nullptr;
+    void (*acquire)(void * user_data) = nullptr;
+    bool (*should_yield)(void * user_data) = nullptr;
+    void (*yield)(void * user_data) = nullptr;
+    void (*release)(void * user_data) = nullptr;
+    // Target number of compute stages per frame (0 = auto / OMNI_VISION_HTP_STAGES,
+    // default 1 = monolithic inside LLM UFS bubbles; >=2 = opt-in FLOP-balanced staging).
+    int max_stages = 0;
+};
+
+struct vision_lock_wait_stats {
+    uint64_t acquires = 0;
+    uint64_t wait_ns_sum = 0;
+    uint64_t wait_ns_max = 0;
+};
+
+void vision_set_htp_yield_hooks(struct vision_ctx * ctx, const struct vision_htp_yield_hooks * hooks);
+int  vision_parse_htp_stages_env(const char * raw, int max_stages);
+void vision_get_lock_wait_stats(const struct vision_ctx * ctx, struct vision_lock_wait_stats * out);
+void vision_reset_lock_wait_stats(struct vision_ctx * ctx);

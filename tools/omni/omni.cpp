@@ -557,10 +557,152 @@ void omni_apply_duplex_step_logit_masks(
     }
 }
 
+static void omni_sync_htp_contexts(struct omni_context * ctx_omni) {
+    if (!ctx_omni) {
+        return;
+    }
+    if (ctx_omni->ctx_llama != nullptr) {
+        llama_synchronize(ctx_omni->ctx_llama);
+    }
+    if (ctx_omni->ctx_dft != nullptr) {
+        llama_synchronize(ctx_omni->ctx_dft);
+    }
+}
+
+static void omni_sync_htp_backends_mid_graph(struct omni_context * ctx_omni) {
+    if (!ctx_omni) {
+        return;
+    }
+    if (ctx_omni->ctx_llama != nullptr) {
+        llama_moe_sync_htp_backends(ctx_omni->ctx_llama);
+    }
+    if (ctx_omni->ctx_dft != nullptr) {
+        llama_moe_sync_htp_backends(ctx_omni->ctx_dft);
+    }
+}
+
+static std::mutex & omni_llama_ctx_registry_mtx() {
+    static std::mutex mtx;
+    return mtx;
+}
+
+static std::unordered_map<const llama_context *, omni_context *> & omni_llama_ctx_registry() {
+    static std::unordered_map<const llama_context *, omni_context *> reg;
+    return reg;
+}
+
+static void omni_register_llama_context(struct omni_context * ctx_omni) {
+    if (!ctx_omni || !ctx_omni->ctx_llama) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(omni_llama_ctx_registry_mtx());
+    omni_llama_ctx_registry()[ctx_omni->ctx_llama] = ctx_omni;
+}
+
+static void omni_unregister_llama_context(struct omni_context * ctx_omni) {
+    if (!ctx_omni || !ctx_omni->ctx_llama) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(omni_llama_ctx_registry_mtx());
+    auto & reg = omni_llama_ctx_registry();
+    auto it = reg.find(ctx_omni->ctx_llama);
+    if (it != reg.end() && it->second == ctx_omni) {
+        reg.erase(it);
+    }
+}
+
+static struct omni_context * omni_find_context_for_llama(const llama_context * ctx_llama) {
+    if (!ctx_llama) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(omni_llama_ctx_registry_mtx());
+    auto & reg = omni_llama_ctx_registry();
+    auto it = reg.find(ctx_llama);
+    return it != reg.end() ? it->second : nullptr;
+}
+
+static OmniHtpLlmGuard omni_make_htp_llm_guard(
+        struct omni_context * ctx_omni,
+        bool enable_bubble_yield = true) {
+    const bool enabled = ctx_omni != nullptr && ctx_omni->htp_bubble_yield_enabled;
+    return OmniHtpLlmGuard(
+        ctx_omni ? &ctx_omni->htp_arbiter : nullptr,
+        enabled,
+        enable_bubble_yield,
+        [ctx_omni]() { omni_sync_htp_contexts(ctx_omni); },
+        [ctx_omni]() { omni_sync_htp_backends_mid_graph(ctx_omni); });
+}
+
+static void omni_attach_vision_htp_arbiter(struct omni_context * ctx_omni, struct vision_ctx * vctx) {
+    if (!ctx_omni || !vctx) {
+        return;
+    }
+    const char * bname = vision_backend_name(vctx);
+    const bool is_htp = (bname != nullptr && std::strncmp(bname, "HTP", 3) == 0);
+    if (!is_htp || !ctx_omni->htp_bubble_yield_enabled || ctx_omni->ctx_llama == nullptr) {
+        vision_set_htp_yield_hooks(vctx, nullptr);
+        return;
+    }
+    vision_htp_yield_hooks hooks{};
+    hooks.user_data    = &ctx_omni->htp_arbiter;
+    hooks.acquire      = [](void * ud) { static_cast<OmniHtpArbiter *>(ud)->acquire_vision(); };
+    hooks.should_yield = [](void * ud) -> bool { return static_cast<OmniHtpArbiter *>(ud)->should_yield_vision(); };
+    hooks.yield        = [](void * ud) { static_cast<OmniHtpArbiter *>(ud)->yield_vision(); };
+    hooks.release      = [](void * ud) { static_cast<OmniHtpArbiter *>(ud)->release_vision(); };
+    hooks.max_stages   = 0;
+    vision_set_htp_yield_hooks(vctx, &hooks);
+    print_with_timestamp("Vision: attached fine-grained HTP arbiter on %s (bubble_yield=1)\n", bname);
+}
+
+static void omni_log_htp_arbiter_stats(const struct omni_context * ctx_omni, const char * tag) {
+    if (!ctx_omni) {
+        return;
+    }
+    const auto s = ctx_omni->htp_arbiter.stats();
+    vision_lock_wait_stats vw{};
+    if (const vision_ctx * vctx = ctx_omni->ctx_vision.load(std::memory_order_acquire)) {
+        vision_get_lock_wait_stats(vctx, &vw);
+    }
+    if (s.vit_acquires > 0 || s.llm_bubble_yields > 0 || vw.acquires > 0) {
+        const uint64_t vit_acq = s.vit_acquires > 0 ? s.vit_acquires : vw.acquires;
+        const double vit_wait_avg_ms = s.vit_acquires > 0
+            ? ((double) s.vit_wait_ns_sum / 1e6 / (double) s.vit_acquires)
+            : (vw.acquires > 0 ? ((double) vw.wait_ns_sum / 1e6 / (double) vw.acquires) : 0.0);
+        const double vit_wait_max_ms = s.vit_acquires > 0
+            ? ((double) s.vit_wait_ns_max / 1e6)
+            : ((double) vw.wait_ns_max / 1e6);
+        const double llm_wait_avg_ms = s.llm_acquires > 0
+            ? ((double) s.llm_wait_ns_sum / 1e6 / (double) s.llm_acquires)
+            : 0.0;
+        const double llm_reacq_avg_ms = s.llm_bubble_yields > 0
+            ? ((double) s.llm_bubble_reacquire_ns_sum / 1e6 / (double) s.llm_bubble_yields)
+            : 0.0;
+        print_with_timestamp(
+            "[prof] htp_arbiter(%s): bubble_yield=%d vit_acq=%llu vit_wait_avg=%.2fms vit_wait_max=%.2fms "
+            "llm_acq=%llu llm_wait_avg=%.2fms llm_wait_max=%.2fms "
+            "llm_bubble_yields=%llu llm_reacq_avg=%.2fms llm_reacq_max=%.2fms "
+            "vit_stage_yields=%llu vit_stage_wait_sum=%.2fms\n",
+            tag ? tag : "end",
+            ctx_omni->htp_bubble_yield_enabled ? 1 : 0,
+            (unsigned long long) vit_acq,
+            vit_wait_avg_ms,
+            vit_wait_max_ms,
+            (unsigned long long) s.llm_acquires,
+            llm_wait_avg_ms,
+            (double) s.llm_wait_ns_max / 1e6,
+            (unsigned long long) s.llm_bubble_yields,
+            llm_reacq_avg_ms,
+            (double) s.llm_bubble_reacquire_ns_max / 1e6,
+            (unsigned long long) s.vit_stage_yields,
+            (double) s.vit_stage_wait_ns_sum / 1e6);
+    }
+}
+
 static void omni_speculative_reset(struct omni_context * ctx_omni) {
     if (!ctx_omni) {
         return;
     }
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
     ctx_omni->spec_suspended = false;
     ctx_omni->spec_prompt_tokens.clear();
     if (ctx_omni->ctx_dft != nullptr) {
@@ -575,6 +717,10 @@ static void omni_speculative_reset(struct omni_context * ctx_omni) {
 }
 
 static void omni_suspend_draft(struct omni_context * ctx_omni) {
+    if (!ctx_omni || ctx_omni->ctx_spec == nullptr) {
+        return;
+    }
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
     common_speculative_get_draft_params(ctx_omni->ctx_spec, 0) = {};
     common_speculative_begin(ctx_omni->ctx_spec, 0, {});
     omni_speculative_reset(ctx_omni);
@@ -591,6 +737,7 @@ static void omni_speculative_shift_kv(
     if (!ctx_omni || ctx_omni->ctx_spec == nullptr || ctx_omni->spec_suspended) {
         return;
     }
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
     if (!common_speculative_finish(ctx_omni->ctx_spec, 0)) {
         omni_suspend_draft(ctx_omni);
         return;
@@ -630,6 +777,7 @@ static void omni_speculative_process_tokens(
     if (!ctx_omni || ctx_omni->ctx_spec == nullptr || ctx_omni->spec_suspended || tokens == nullptr || pos_1d == nullptr || n_tokens <= 0) {
         return;
     }
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/true);
 
     llama_seq_id seq_zero = 0;
     std::vector<int32_t> n_seq_id((size_t) n_tokens, 1);
@@ -660,6 +808,7 @@ bool omni_commit_verified_prefix(
         const llama_batch & verified,
         int32_t n_committed,
         OmniCanvasPosState start) {
+    auto htp_guard = omni_make_htp_llm_guard(&ctx, /*enable_bubble_yield=*/false);
     const llama_pos end = start.pos + n_committed;
     if (n_committed < verified.n_tokens) {
         auto * memory = llama_get_memory(ctx.ctx_llama);
@@ -702,6 +851,7 @@ static void omni_speculative_process_embd_slice(
     if (llama_model_target_layer_ids_n(model_dft) == 0 && !llama_model_is_dspine(model_dft)) {
         return;
     }
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/true);
     const bool dft_is_mrope = (omni_model_n_pos_per_embd(model_dft) > 1);
     if (!dft_is_mrope) {
         for (int32_t i = 1; i < n_tokens; ++i) {
@@ -958,6 +1108,7 @@ static void omni_save_system_state_snapshot(struct omni_context * ctx_omni) {
         ctx_omni->system_snapshot_spec_tokens.clear();
         return;
     }
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
     const size_t snap_size = llama_state_seq_get_size(ctx_omni->ctx_llama, 0);
     if (snap_size == 0) {
         ctx_omni->system_state_snapshot.clear();
@@ -1295,6 +1446,7 @@ static void omni_process_speech_marker(omni_context * ctx, const LLMOut & marker
 
 // The caller owns the LLM context. The warm reset has already emptied memory.
 static bool omni_load_system_sequence(omni_context * ctx_omni, bool warm_begin) {
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
     if (ctx_omni->ctx_spec) {
         // An empty begin discards deferred DSpark feature rows. A begin with
         // the saved prompt may flush them into the freshly restored draft KV.
@@ -1432,8 +1584,12 @@ static bool prefill_with_emb_pos(
     }
 
     const int eff_batch = omni_prefill_batch_rows(n_batch, (int) llama_n_batch(ctx_omni->ctx_llama));
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/true);
     std::vector<llama_pos> pos_slice;
     for (int i = 0; i < n_pos; i += eff_batch) {
+        if (i > 0) {
+            htp_guard.yield_if_contended();
+        }
         int n_eval = std::min(n_pos - i, eff_batch);
         llama_batch batch = {};
         batch.n_tokens = int32_t(n_eval);
@@ -1468,12 +1624,17 @@ static bool prefill_with_emb_pos(
 // omni mtmd embed
 //
 bool omni_eval_embed(llama_context * ctx_llama, const struct omni_embed * omni_embed, int n_batch, int * n_past) {
+    omni_context * ctx_omni = omni_find_context_for_llama(ctx_llama);
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/true);
     const struct llama_model * model = llama_get_model(ctx_llama);
     const int n_embd         = llama_model_n_embd(model);
     const int n_pos_per_embd = omni_model_n_pos_per_embd(model);
     OmniCanvasPosState local_pos{ *n_past, *n_past };
 
     for (int i = 0; i < omni_embed->n_pos; i += n_batch) {
+        if (i > 0) {
+            htp_guard.yield_if_contended();
+        }
         int n_eval = omni_embed->n_pos - i;
         if (n_eval > n_batch) {
             n_eval = n_batch;
@@ -1511,7 +1672,11 @@ static bool prefill_with_emb(struct omni_context * ctx_omni, common_params * par
     }
 
     const int eff_batch = std::max(1, n_batch);
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/true);
     for (int i = 0; i < n_pos; i += eff_batch) {
+        if (i > 0) {
+            htp_guard.yield_if_contended();
+        }
         int n_eval = std::min(n_pos - i, eff_batch);
         llama_batch batch = {};
         batch.n_tokens = int32_t(n_eval);
@@ -1568,7 +1733,11 @@ bool prefill_emb_with_hidden(struct omni_context * ctx_omni, common_params * par
     int tokens_processed = 0;
 
     const int eff_batch = std::max(1, n_batch);
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/true);
     for (int i = 0; i < n_pos; i += eff_batch) {
+        if (i > 0) {
+            htp_guard.yield_if_contended();
+        }
         int n_eval = std::min(n_pos - i, eff_batch);
 
         llama_batch batch = {};
@@ -2296,16 +2465,19 @@ static bool kv_cache_slide_window(struct omni_context* ctx_omni, common_params* 
                     }
                     n_discard = keep_from - ctx_omni->n_keep;
                 }
-                llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
-                if (mem) {
-                    if (!llama_memory_seq_rm(mem, 0, ctx_omni->n_keep, keep_from)) {
-                        return OmniPrefillFailure::fail(failure, "kv_seq_rm_failed");
+                {
+                    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
+                    llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
+                    if (mem) {
+                        if (!llama_memory_seq_rm(mem, 0, ctx_omni->n_keep, keep_from)) {
+                            return OmniPrefillFailure::fail(failure, "kv_seq_rm_failed");
+                        }
+                        llama_memory_seq_add(mem, 0, keep_from, ctx_omni->n_past, -n_discard);
+                    } else {
+                        return OmniPrefillFailure::fail(failure, "missing_kv_memory");
                     }
-                    llama_memory_seq_add(mem, 0, keep_from, ctx_omni->n_past, -n_discard);
-                } else {
-                    return OmniPrefillFailure::fail(failure, "missing_kv_memory");
+                    omni_speculative_shift_kv(ctx_omni, ctx_omni->n_keep, keep_from, old_n_past, -n_discard);
                 }
-                omni_speculative_shift_kv(ctx_omni, ctx_omni->n_keep, keep_from, old_n_past, -n_discard);
                 ctx_omni->n_past -= n_discard;
                 // 没有可信的 round boundary 了，清空以避免后续按错位的 boundary 切割
                 ctx_omni->round_start_positions.clear();
@@ -2348,16 +2520,19 @@ static bool kv_cache_slide_window(struct omni_context* ctx_omni, common_params* 
                     }
                     n_discard = keep_from - ctx_omni->n_keep;
                 }
-                llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
-                if (mem) {
-                    if (!llama_memory_seq_rm(mem, 0, ctx_omni->n_keep, keep_from)) {
-                        return OmniPrefillFailure::fail(failure, "kv_seq_rm_failed");
+                {
+                    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
+                    llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
+                    if (mem) {
+                        if (!llama_memory_seq_rm(mem, 0, ctx_omni->n_keep, keep_from)) {
+                            return OmniPrefillFailure::fail(failure, "kv_seq_rm_failed");
+                        }
+                        llama_memory_seq_add(mem, 0, keep_from, ctx_omni->n_past, -n_discard);
+                    } else {
+                        return OmniPrefillFailure::fail(failure, "missing_kv_memory");
                     }
-                    llama_memory_seq_add(mem, 0, keep_from, ctx_omni->n_past, -n_discard);
-                } else {
-                    return OmniPrefillFailure::fail(failure, "missing_kv_memory");
+                    omni_speculative_shift_kv(ctx_omni, ctx_omni->n_keep, keep_from, old_n_past, -n_discard);
                 }
-                omni_speculative_shift_kv(ctx_omni, ctx_omni->n_keep, keep_from, old_n_past, -n_discard);
                 ctx_omni->n_past -= n_discard;
 
                 std::vector<int> new_rounds;
@@ -2433,23 +2608,26 @@ static bool kv_cache_slide_window(struct omni_context* ctx_omni, common_params* 
         }
     }
 
-    llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
-    if (!mem || !llama_memory_seq_rm(mem, 0, ctx_omni->n_keep, delete_end_pos)) {
-        return OmniPrefillFailure::fail(failure, "kv_seq_rm_failed");
-    }
-    llama_memory_seq_add(mem, 0, delete_end_pos, ctx_omni->n_past, -n_discard);
-    std::vector<int> new_rounds;
-    for (int pos : ctx_omni->round_start_positions) {
-        if (pos >= delete_end_pos) {
-            new_rounds.push_back(pos - n_discard);
+    {
+        auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
+        llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
+        if (!mem || !llama_memory_seq_rm(mem, 0, ctx_omni->n_keep, delete_end_pos)) {
+            return OmniPrefillFailure::fail(failure, "kv_seq_rm_failed");
         }
-    }
-    ctx_omni->round_start_positions = std::move(new_rounds);
+        llama_memory_seq_add(mem, 0, delete_end_pos, ctx_omni->n_past, -n_discard);
+        std::vector<int> new_rounds;
+        for (int pos : ctx_omni->round_start_positions) {
+            if (pos >= delete_end_pos) {
+                new_rounds.push_back(pos - n_discard);
+            }
+        }
+        ctx_omni->round_start_positions = std::move(new_rounds);
 
-    int old_n_past = ctx_omni->n_past;
-    omni_speculative_shift_kv(ctx_omni, ctx_omni->n_keep, delete_end_pos, old_n_past, -n_discard);
-    ctx_omni->n_past -= n_discard;
-    print_with_timestamp("⚠️ KV Cache 滑动窗口完成: n_past %d→%d\n", old_n_past, ctx_omni->n_past);
+        int old_n_past = ctx_omni->n_past;
+        omni_speculative_shift_kv(ctx_omni, ctx_omni->n_keep, delete_end_pos, old_n_past, -n_discard);
+        ctx_omni->n_past -= n_discard;
+        print_with_timestamp("⚠️ KV Cache 滑动窗口完成: n_past %d→%d\n", old_n_past, ctx_omni->n_past);
+    }
     return true;
 }
 
@@ -2468,7 +2646,11 @@ static bool eval_tokens(struct omni_context* ctx_omni, common_params* params, st
         ctx_omni->canvas_pos = {0, 0};
     }
 
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/true);
     for (int i = 0; i < N; i += n_batch) {
+        if (i > 0) {
+            htp_guard.yield_if_contended();
+        }
         int n_eval = (int) tokens.size() - i;
         if (n_eval > n_batch) {
             n_eval = n_batch;
@@ -2540,7 +2722,11 @@ static bool eval_tokens_with_hidden(struct omni_context* ctx_omni, common_params
 
     int tokens_processed = 0;
 
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/true);
     for (int i = 0; i < N; i += n_batch) {
+        if (i > 0) {
+            htp_guard.yield_if_contended();
+        }
         int n_eval = (int) tokens.size() - i;
         if (n_eval > n_batch) {
             n_eval = n_batch;
@@ -2614,8 +2800,12 @@ static bool eval_string_with_hidden(struct omni_context * ctx_omni, common_param
 }
 
 static const char * sample(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past) {
-    const llama_token id = common_sampler_sample(smpl, ctx_omni->ctx_llama, -1);
-    common_sampler_accept(smpl, id, true);
+    llama_token id = -1;
+    {
+        auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
+        id = common_sampler_sample(smpl, ctx_omni->ctx_llama, -1);
+        common_sampler_accept(smpl, id, true);
+    }
     static std::string ret;
     if (llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)), id)) {
         ret = "</s>";
@@ -2627,8 +2817,12 @@ static const char * sample(struct common_sampler * smpl, struct omni_context * c
 }
 
 static const char * sample_with_hidden(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past, float *& hidden_states) {
-    const llama_token id = common_sampler_sample(smpl, ctx_omni->ctx_llama, -1);
-    common_sampler_accept(smpl, id, true);
+    llama_token id = -1;
+    {
+        auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
+        id = common_sampler_sample(smpl, ctx_omni->ctx_llama, -1);
+        common_sampler_accept(smpl, id, true);
+    }
     static std::string ret;
     if (llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)), id)) {
         ret = "</s>";
@@ -2654,50 +2848,53 @@ static const char * sample_with_hidden_and_token(
         float *& hidden_states,
         llama_token & token_id,
         int decode_step_idx = -1) {
-    float * logits = llama_get_logits_ith(ctx_omni->ctx_llama, -1);
-
     llama_token id = -1;
-    bool use_binary_ls_step0 = false;
+    {
+        auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
+        float * logits = llama_get_logits_ith(ctx_omni->ctx_llama, -1);
 
-    // 🔧 [双工模式] 在采样前调整 logits
-    if (ctx_omni->duplex_mode && logits != nullptr) {
-        if (ctx_omni->ls_binary_mode &&
-            ctx_omni->special_token_listen >= 0 &&
-            ctx_omni->special_token_speak >= 0 &&
-            decode_step_idx == 0) {
-            const float logit_listen = logits[ctx_omni->special_token_listen];
-            const float logit_speak  = logits[ctx_omni->special_token_speak];
-            const bool mid_turn_locked = !ctx_omni->current_turn_ended.load(std::memory_order_acquire);
-            const bool interrupted     = ctx_omni->generation_interrupted();
-            const bool choose_speak = omni_binary_listen_speak_decide(
-                logit_listen, logit_speak, ctx_omni->ls_speak_threshold,
-                mid_turn_locked, interrupted);
-            id = choose_speak ? ctx_omni->special_token_speak : ctx_omni->special_token_listen;
-            if (choose_speak) {
-                ctx_omni->current_turn_ended = false;
+        bool use_binary_ls_step0 = false;
+
+        // 🔧 [双工模式] 在采样前调整 logits
+        if (ctx_omni->duplex_mode && logits != nullptr) {
+            if (ctx_omni->ls_binary_mode &&
+                ctx_omni->special_token_listen >= 0 &&
+                ctx_omni->special_token_speak >= 0 &&
+                decode_step_idx == 0) {
+                const float logit_listen = logits[ctx_omni->special_token_listen];
+                const float logit_speak  = logits[ctx_omni->special_token_speak];
+                const bool mid_turn_locked = !ctx_omni->current_turn_ended.load(std::memory_order_acquire);
+                const bool interrupted     = ctx_omni->generation_interrupted();
+                const bool choose_speak = omni_binary_listen_speak_decide(
+                    logit_listen, logit_speak, ctx_omni->ls_speak_threshold,
+                    mid_turn_locked, interrupted);
+                id = choose_speak ? ctx_omni->special_token_speak : ctx_omni->special_token_listen;
+                if (choose_speak) {
+                    ctx_omni->current_turn_ended = false;
+                }
+                use_binary_ls_step0 = true;
             }
-            use_binary_ls_step0 = true;
+            omni_apply_duplex_step_logit_masks(ctx_omni, logits, decode_step_idx);
         }
-        omni_apply_duplex_step_logit_masks(ctx_omni, logits, decode_step_idx);
-    }
 
-    // 🔧 [Length Penalty] 调整 EOS token 的 logit 值（单工模式）
-    if (!ctx_omni->duplex_mode && ctx_omni->length_penalty != 1.0f && ctx_omni->special_token_tts_eos >= 0) {
-        if (logits != nullptr) {
-            float eos_logit = logits[ctx_omni->special_token_tts_eos];
-            if (eos_logit > 0) {
-                logits[ctx_omni->special_token_tts_eos] = eos_logit / ctx_omni->length_penalty;
-            } else {
-                logits[ctx_omni->special_token_tts_eos] = eos_logit * ctx_omni->length_penalty;
+        // 🔧 [Length Penalty] 调整 EOS token 的 logit 值（单工模式）
+        if (!ctx_omni->duplex_mode && ctx_omni->length_penalty != 1.0f && ctx_omni->special_token_tts_eos >= 0) {
+            if (logits != nullptr) {
+                float eos_logit = logits[ctx_omni->special_token_tts_eos];
+                if (eos_logit > 0) {
+                    logits[ctx_omni->special_token_tts_eos] = eos_logit / ctx_omni->length_penalty;
+                } else {
+                    logits[ctx_omni->special_token_tts_eos] = eos_logit * ctx_omni->length_penalty;
+                }
             }
         }
-    }
 
-    if (!use_binary_ls_step0) {
-        id = common_sampler_sample(smpl, ctx_omni->ctx_llama, -1);
+        if (!use_binary_ls_step0) {
+            id = common_sampler_sample(smpl, ctx_omni->ctx_llama, -1);
+        }
+        token_id = id;
+        common_sampler_accept(smpl, id, true);
     }
-    token_id = id;
-    common_sampler_accept(smpl, id, true);
     static std::string ret;
     if (llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)), id)) {
         ret = "</s>";
@@ -4519,6 +4716,7 @@ bool sliding_window_drop_tokens_from_cache(struct omni_context * ctx_omni, int l
     }
     
     // 1) 删除 [preserve, preserve + length) 区间的 KV
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
     bool success = llama_memory_seq_rm(mem, 0, preserve, preserve + length);
     
     if (success) {
@@ -5420,6 +5618,9 @@ static vision_handle omni_load_vision(omni_context * ctx_omni, const std::string
     // 🔧 [batch encode 开关] 由 common_params 控制（默认关闭）
     if (ctx_vision) {
         vision_set_batch_encode(ctx_vision.get(), ctx_omni->params->vpm_batch_encode);
+        if (used_shared_htp) {
+            omni_attach_vision_htp_arbiter(ctx_omni, ctx_vision.get());
+        }
     }
 
     // Set CoreML model path if available (for vision ANE acceleration)
@@ -6070,6 +6271,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         return ctx_omni->ctx_audio != nullptr;
     };
 
+    bool vision_used_shared_htp = false;
     const auto init_vision = [&](bool shared_htp, ggml_backend_dev_t pinned) {
         vision_context_params vparams;
         vparams.allow_htp_shared = shared_htp;
@@ -6078,9 +6280,11 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         vparams.vulkan_mtx = &ctx_omni->vulkan_mtx;
 
         ctx_omni->ctx_vision = vision_init(params->vpm_model.c_str(), vparams);
+        vision_used_shared_htp = false;
         if (ctx_omni->ctx_vision) {
             const char * backend_name = vision_backend_name(ctx_omni->ctx_vision);
             if (shared_htp && backend_name && std::strncmp(backend_name, "HTP", 3) == 0) {
+                vision_used_shared_htp = true;
                 print_with_timestamp("Vision: loaded pad4320 projector on %s (shared_htp=1)\n",
                                      backend_name);
             } else if (backend_name && std::strncmp(backend_name, "Vulkan", 6) == 0) {
@@ -6092,6 +6296,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     };
     const auto fallback_vision = [&] {
         LOG_WRN("omni_init: shared HTP Vision init failed, retrying on non-HTP fallback\n");
+        vision_used_shared_htp = false;
         if (init_vision(false, parallel ? vulkan0 : nullptr) || !parallel) {
             return true;
         }
@@ -6502,10 +6707,14 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     }
 
     // All lanes have joined. Assemble the session and then publish it.
+    ctx_omni->htp_bubble_yield_enabled = omni_htp_bubble_yield_enabled_from_env();
     ctx_omni->omni_emb.resize((size_t)(64 + 10 + 1) * (size_t) ctx_omni->llm_n_embd);
     ctx_omni->audio_emb.resize((size_t)(10 + 1) * (size_t) ctx_omni->llm_n_embd);
     if (ctx_omni->ctx_vision) {
         vision_set_batch_encode(ctx_omni->ctx_vision, params->vpm_batch_encode);
+        if (vision_used_shared_htp) {
+            omni_attach_vision_htp_arbiter(ctx_omni, ctx_omni->ctx_vision.load(std::memory_order_acquire));
+        }
         if (!params->vision_coreml_model_path.empty()) {
             struct stat coreml_stat;
             if (stat(params->vision_coreml_model_path.c_str(), &coreml_stat) == 0) {
@@ -6859,6 +7068,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     // reasoning budgets. Publish that change once the lane readers are done.
     params->sampling.backend_sampling = target_sampling.backend_sampling;
     ctx_omni->params = params;
+    omni_register_llama_context(ctx_omni);
     return pending.release();
 } catch (const std::exception & e) {
     LOG_ERR("omni_init failed: %s\n", e.what());
@@ -7140,6 +7350,7 @@ void omni_reset_session_for_reuse(omni_context * ctx_omni) {
     ctx_omni->t2w_barge_reset = false;
 
     if (ctx_omni->ctx_llama) {
+        auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
         llama_synchronize(ctx_omni->ctx_llama);
         // On a hit the snapshot overwrites all live rows. A miss clears data
         // before the first decode, including the recurrent backend buffers.
@@ -7251,6 +7462,7 @@ void omni_free(struct omni_context * ctx_omni) {
         ctx_omni->params->speculative.draft.ctx_tgt = nullptr;
     }
 
+    omni_unregister_llama_context(ctx_omni);
     // 🔧 [单双工适配] 只有在拥有模型时才释放 LLM model 和 context
     // 如果是外部传入的模型（模型复用），则不释放
     if (ctx_omni->owns_model) {
@@ -7335,6 +7547,7 @@ void omni_set_language(struct omni_context * ctx_omni, const std::string & lang)
 
 static void process_audio(struct omni_context * ctx_omni, struct omni_embed * embeds, common_params * params, bool save_spk_emb=false) {
     LOG_INF("%s: audio token past: %d\n", __func__, ctx_omni->n_past);
+    auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/true);
     omni_eval_embed(ctx_omni->ctx_llama, embeds, params->n_batch, &ctx_omni->n_past);
     LOG_INF("%s: audio token past after eval: %d\n", __func__, ctx_omni->n_past);
 }
@@ -12380,6 +12593,7 @@ static void duplex_stop_threads(omni_context * ctx_omni) {
     if (dup->vision_thread.joinable()) dup->vision_thread.join();
     if (dup->audio_thread.joinable())  dup->audio_thread.join();
     if (dup->llm_thread.joinable())    dup->llm_thread.join();
+    omni_log_htp_arbiter_stats(ctx_omni, "duplex_stop");
 
     {
         std::lock_guard<std::mutex> lock(ctx_omni->duplex_lifecycle_mtx);
@@ -13585,6 +13799,8 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     break;
                 }
 
+                auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/true);
+
                 llama_token anchor_tok = 0;
                 if (has_pending_tok) {
                     anchor_tok      = pending_tok;
@@ -13674,6 +13890,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     last_valid_logit_row = -1;
                     has_pending_tok      = false;
                     const std::string piece = eval_ok ? token_to_piece_str(anchor_tok) : std::string();
+                    htp_guard.release();
                     llama_lock.unlock();
 
                     const bool keep_going = commit_decoded_token(
@@ -14173,7 +14390,10 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                             // memory apply. Partial seq_rm cannot rewind a whole
                             // prefill ubatch. Restore KV, GDN and both position cursors
                             // together before accepting another media unit.
-                            llama_synchronize(ctx_omni->ctx_llama);
+                            {
+                                auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
+                                llama_synchronize(ctx_omni->ctx_llama);
+                            }
                             omni_restore_system_state_snapshot(ctx_omni, /*reset_tts_and_t2w=*/ false);
                         }
                     }
@@ -14610,6 +14830,7 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
                 audition_reset_streaming_mel_state(ctx_omni->ctx_audio);
             }
             if (ctx_omni->duplex_prefix_key) {
+                auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
                 llama_memory_clear(llama_get_memory(ctx_omni->ctx_llama), /*data=*/ true);
             }
             omni_discard_system_state_snapshot(ctx_omni);
@@ -16034,6 +16255,7 @@ bool clean_kvcache(struct omni_context * ctx_omni) {
                              ctx_omni->n_keep, ctx_omni->n_past, ctx_omni->n_keep);
 
         // 获取 memory 对象并清理 KV cache
+        auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
         llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
         if (!mem || !llama_memory_seq_rm(mem, 0, ctx_omni->n_keep, ctx_omni->n_past)) {
             LOG_ERR("omni: failed to trim KV to the system prefix\n");
