@@ -147,6 +147,29 @@ internal data class CallTurnMessageIds(
     val aiMessageId: Long?,
 )
 
+internal data class DuplexTurnChatBubble(
+    val userText: String,
+    val expectBackfill: Boolean,
+)
+
+/**
+ * Resolves the initial user bubble text for a committed duplex call turn.
+ * Non-speech AI turns (such as tool-response follow-ups) omit the user bubble completely.
+ */
+internal fun resolveDuplexTurnChatBubble(
+    turn: OmniVoiceSession.DuplexTranscriptTurn,
+    transcribingPlaceholder: String,
+): DuplexTurnChatBubble {
+    val explicit = turn.explicitUserText.trim()
+    if (explicit.isNotEmpty()) return DuplexTurnChatBubble(explicit, expectBackfill = false)
+    val prompt = turn.promptLabel.trim()
+    if (prompt.isNotEmpty()) return DuplexTurnChatBubble(prompt, expectBackfill = false)
+    if (turn.userSpeechDurationMs > 0L && turn.reply.isNotBlank()) {
+        return DuplexTurnChatBubble(transcribingPlaceholder, expectBackfill = true)
+    }
+    return DuplexTurnChatBubble("", expectBackfill = false)
+}
+
 internal fun MutableList<ChatMessage>.appendCallTurnMessages(
     transcript: String,
     reply: String,

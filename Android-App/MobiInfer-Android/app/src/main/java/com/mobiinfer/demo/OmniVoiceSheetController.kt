@@ -48,6 +48,10 @@ internal class OmniVoiceSheetController(
         callSessionId: Long,
         updatedRecap: MeetingMinutesExporter.Session?,
     ) -> Unit = { _, _, _, _ -> },
+    private val onUserTurnBackfillFallback: (
+        turnKey: String,
+        fallbackLabel: String,
+    ) -> Unit = { _, _ -> },
     private val onToolActivity: (tag: String, summary: String) -> Unit = { _, _ -> },
     private val onSessionStateChanged: () -> Unit,
     private val onRecap: (String, MeetingMinutesExporter.Session, Long) -> Unit,
@@ -125,7 +129,7 @@ internal class OmniVoiceSheetController(
             hardware = hardware,
             onCommitNoteToChat = { title, body ->
                 onToolActivity(
-                    activity.getString(R.string.omni_duplex_tool_chat_tag, title),
+                    "",
                     "**$title**\n$body".trim(),
                 )
             },
@@ -356,22 +360,24 @@ internal class OmniVoiceSheetController(
                         updatedSession,
                     )
                 },
+                onUserTurnBackfillFallback = { turnId, durationMs ->
+                    onUserTurnBackfillFallback(
+                        "${recap.callSessionId}:$turnId",
+                        activity.getString(R.string.omni_call_turn_voice_message, durationMs / 1_000.0),
+                    )
+                },
                 onTranscriptTurn = { turn ->
                     recap.formatter.recordTurn(DuplexRecapTurn(
-                        turn.id.toInt(), turn.explicitUserText, turn.userSpeechDurationMs,
+                        turn.id.toInt(), turn.explicitUserText.takeIf(String::isNotBlank), turn.userSpeechDurationMs,
                         turn.reply, emptyList(), turn.interrupted,
                     ))
-                    if (turn.reply.isNotBlank()) {
-                        val tagRes = if (autoStartVideoCall || useLiveCamera) {
-                            R.string.omni_video_call_transcript_tag
-                        } else {
-                            R.string.omni_voice_duplex_transcript_tag
-                        }
-                        onSpokenReply(
-                            activity.getString(tagRes),
-                            turn.reply,
-                            "${recap.callSessionId}:${turn.id}",
-                        )
+                    val bubble = resolveDuplexTurnChatBubble(
+                        turn = turn,
+                        transcribingPlaceholder = activity.getString(R.string.omni_call_turn_transcribing),
+                    )
+                    if (bubble.userText.isNotBlank() || turn.reply.isNotBlank()) {
+                        val turnKey = if (bubble.expectBackfill) "${recap.callSessionId}:${turn.id}" else null
+                        onSpokenReply(bubble.userText, turn.reply, turnKey)
                     }
                 },
                 onToolRunning = { toolName ->
@@ -394,10 +400,7 @@ internal class OmniVoiceSheetController(
                         binding.sheetVoiceToolBanner.isVisible = true
                     }
                     if (toolName != OmniDuplexToolBridge.TOOL_SAVE_NOTE && chatSummary.isNotBlank()) {
-                        onToolActivity(
-                            activity.getString(R.string.omni_duplex_tool_chat_tag, toolName),
-                            chatSummary,
-                        )
+                        onToolActivity("", chatSummary)
                     }
                 },
             )

@@ -497,4 +497,68 @@ class OmniVoiceSessionTest {
             ),
         )
     }
+
+    @Test
+    fun runUtteranceBackfill_transcribesNewestFirstAndFallsBackOnBlankErrorOrCancel() = runBlocking {
+        val tempDir = java.nio.file.Files.createTempDirectory("omni-backfill-test").toFile()
+        try {
+            fun wav(name: String) = java.io.File(tempDir, name).apply { writeText("RIFF") }
+            val captures = listOf(
+                1L to CapturedUtterance(1, wav("t1.wav"), 1_500L, 100L),
+                4L to CapturedUtterance(4, wav("t4.wav"), 2_000L, 200L),
+                7L to CapturedUtterance(7, wav("t7.wav"), 2_500L, 300L),
+                9L to CapturedUtterance(9, wav("t9.wav"), 3_000L, 400L),
+            )
+            val attemptedOrder = mutableListOf<Long>()
+            val transcribed = mutableListOf<Pair<Long, String>>()
+            val fallbacks = mutableListOf<Pair<Long, Long>>()
+            val discarded = mutableListOf<Int>()
+
+            // Case 1: Newest-first order, blank ASR and thrown error trigger fallback instead of hanging.
+            OmniVoiceSession.runUtteranceBackfill(
+                pendingBackfill = captures,
+                isCancelled = { false },
+                canTranscribe = { true },
+                transcribe = { capture ->
+                    attemptedOrder.add(capture.turnId.toLong())
+                    when (capture.turnId) {
+                        9 -> "读一下文档"
+                        7 -> "<|listen|>" // sanitizes to blank -> fallback
+                        4 -> throw IllegalStateException("asr error")
+                        1 -> "你现在看到了什么"
+                        else -> ""
+                    }
+                },
+                discard = { discarded.add(it) },
+                onTranscribed = { turnId, text -> transcribed.add(turnId to text) },
+                onFallback = { turnId, dur -> fallbacks.add(turnId to dur) },
+            )
+
+            assertEquals(listOf(9L, 7L, 4L, 1L), attemptedOrder)
+            assertEquals(listOf(9L to "读一下文档", 1L to "你现在看到了什么"), transcribed)
+            assertEquals(listOf(7L to 2_500L, 4L to 2_000L), fallbacks)
+            assertEquals(listOf(9, 7, 4, 1), discarded)
+
+            // Case 2: Cancel mid-backfill emits fallback for every unresolved older turn.
+            val cancelledTranscribed = mutableListOf<Pair<Long, String>>()
+            val cancelledFallbacks = mutableListOf<Pair<Long, Long>>()
+            var cancelAfterFirst = false
+            OmniVoiceSession.runUtteranceBackfill(
+                pendingBackfill = captures.take(2),
+                isCancelled = { cancelAfterFirst },
+                canTranscribe = { true },
+                transcribe = { capture ->
+                    cancelAfterFirst = true
+                    "turn-${capture.turnId}"
+                },
+                discard = {},
+                onTranscribed = { turnId, text -> cancelledTranscribed.add(turnId to text) },
+                onFallback = { turnId, dur -> cancelledFallbacks.add(turnId to dur) },
+            )
+            assertEquals(listOf(4L to "turn-4"), cancelledTranscribed)
+            assertEquals(listOf(1L to 1_500L), cancelledFallbacks)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

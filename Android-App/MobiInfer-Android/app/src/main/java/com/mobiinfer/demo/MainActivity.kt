@@ -506,7 +506,8 @@ class MainActivity : AppCompatActivity() {
             onTranscription = { text, model -> sendVoiceTranscription(text, omniConversationId, model) },
             onSpokenReply = ::appendCallTurn,
             onUserTurnTranscribed = ::onCallUserTurnTranscribed,
-            onToolActivity = { tag, summary -> appendCallTurn(tag, summary) },
+            onUserTurnBackfillFallback = ::onCallUserTurnBackfillFallback,
+            onToolActivity = { _, summary -> appendCallTurn("", summary) },
             onSessionStateChanged = ::refreshSendButtonState,
             onRecap = ::appendCallRecap,
         )
@@ -517,7 +518,8 @@ class MainActivity : AppCompatActivity() {
             activity = this,
             onSpokenReply = ::appendCallTurn,
             onUserTurnTranscribed = ::onCallUserTurnTranscribed,
-            onToolActivity = { tag, summary -> appendCallTurn(tag, summary) },
+            onUserTurnBackfillFallback = ::onCallUserTurnBackfillFallback,
+            onToolActivity = { _, summary -> appendCallTurn("", summary) },
             onRecap = ::appendCallRecap,
             onSessionStateChanged = ::refreshSendButtonState,
             onTranscriptFinished = ::scrollToBottom,
@@ -2540,6 +2542,7 @@ class MainActivity : AppCompatActivity() {
         val conversationId: String,
         val userMessageId: Long?,
         val placeholderText: String,
+        val resolvedUserMessageId: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(0L),
     )
 
     private data class TrackedCallRecap(
@@ -2674,12 +2677,26 @@ class MainActivity : AppCompatActivity() {
                 trackedCallTurns[turnKey] = TrackedCallTurn(id, ids.userMessageId, transcript)
             }
         } else {
-            if (turnKey != null && transcript.isNotBlank()) {
+            val tracked = if (turnKey != null && transcript.isNotBlank()) {
                 if (trackedCallTurns.size >= 64) trackedCallTurns.remove(trackedCallTurns.keys.first())
-                trackedCallTurns[turnKey] = TrackedCallTurn(id, null, transcript)
-            }
-            appendToCallConversation(id, transcript, reply)
+                TrackedCallTurn(id, null, transcript).also { trackedCallTurns[turnKey] = it }
+            } else null
+            appendToCallConversation(id, transcript, reply, onUserMessageId = { userId ->
+                tracked?.resolvedUserMessageId?.set(userId)
+            })
         }
+    }
+
+    private fun onCallUserTurnBackfillFallback(
+        turnKey: String,
+        fallbackLabel: String,
+    ) {
+        onCallUserTurnTranscribed(
+            turnKey = turnKey,
+            transcript = fallbackLabel,
+            callSessionId = 0L,
+            updatedRecap = null,
+        )
     }
 
     private fun onCallUserTurnTranscribed(
@@ -2690,12 +2707,13 @@ class MainActivity : AppCompatActivity() {
     ) {
         val clean = transcript.trim()
         if (clean.isEmpty()) return
-        val tracked = trackedCallTurns[turnKey] ?: return
+        val tracked = trackedCallTurns.remove(turnKey) ?: return
         val trackedRecap = trackedCallRecaps[callSessionId]?.takeIf { it.conversationId == tracked.conversationId }
         val appCtx = applicationContext
         if (currentConversationId == tracked.conversationId && !isDestroyed) {
+            val targetUserId = tracked.userMessageId ?: tracked.resolvedUserMessageId.get().takeIf { it > 0L }
             val changed = messages.replaceCallTurnTranscript(
-                userMessageId = tracked.userMessageId,
+                userMessageId = targetUserId,
                 placeholderText = tracked.placeholderText,
                 transcript = clean,
                 recapMessageId = trackedRecap?.recapMessageId,
@@ -2727,8 +2745,9 @@ class MainActivity : AppCompatActivity() {
             ConversationStore.writeScope.launch {
                 try {
                     val saved = ConversationStore.loadOrNull(appCtx, convId) ?: return@launch
+                    val targetUserId = tracked.userMessageId ?: tracked.resolvedUserMessageId.get().takeIf { it > 0L }
                     val changed = saved.replaceCallTurnTranscript(
-                        userMessageId = tracked.userMessageId,
+                        userMessageId = targetUserId,
                         placeholderText = oldPlaceholder,
                         transcript = clean,
                         recapMessageId = trackedRecap?.recapMessageId,
@@ -2755,13 +2774,18 @@ class MainActivity : AppCompatActivity() {
         transcript: String,
         reply: String,
         recap: MeetingMinutesExporter.Session? = null,
+        onUserMessageId: ((Long) -> Unit)? = null,
     ) {
         val context = applicationContext
         ConversationStore.writeScope.launch {
             try {
                 val saved = ConversationStore.load(context, id)
                 var nextId = (saved.maxOfOrNull { it.id } ?: 0L) + 1L
-                if (transcript.isNotBlank()) saved.add(ChatMessage.UserMessage(id = nextId++, text = transcript))
+                if (transcript.isNotBlank()) {
+                    val userId = nextId++
+                    saved.add(ChatMessage.UserMessage(id = userId, text = transcript))
+                    onUserMessageId?.invoke(userId)
+                }
                 if (reply.isNotBlank()) saved.add(ChatMessage.AiMessage(
                     id = nextId, text = reply, replyComplete = true, callRecap = recap,
                 ))

@@ -29,12 +29,12 @@ class DuplexUtteranceRecapTest {
         val card = DuplexCallRecapFormatter().formatCallSummary(DuplexCallMode.VOICE, 0, perf = summary)
         assertEquals(
             """
-            Voice call · Duration: 12.5s · Turns: 0
-            Prefill 200.0 · Decode 20.0 tok/s
-            DSpark 50.0% · TTS RTF 0.20 · T2W RTF 0.30 · Audio underruns: 3
+            Voice call · 13s · 0 turns
+            20.0 tok/s · Prefill 200.0 · 3 underruns
             """.trimIndent(),
             card,
         )
+        assertTrue(card.lines().size <= 2)
     }
 
     @Test
@@ -183,21 +183,46 @@ class DuplexUtteranceRecapTest {
     }
 
     @Test
-    fun summaryDeduplicatesNotesAndToolsAndIncludesInterruptedTurns() {
+    fun summaryStaysCompactTwoLinesWhileSessionPreservesFullToolsAndTurns() {
         val first = DuplexRecapTurn(1, null, 400, "Partial answer", listOf("Search", ""), true)
         val second = DuplexRecapTurn(2, "Take a photo", 0, "Done", listOf(" Search ", "Camera"), false)
         val formatter = DuplexCallRecapFormatter(listOf(first, first, second))
 
-        assertEquals(
-            """
-            Video call · Duration: 42.6s · Turns: 2 · Interrupted turns: 1
-            Notes: Discussed the route
-            Tools: Search · Camera
-            """.trimIndent(),
-            formatter.formatCallSummary(DuplexCallMode.VIDEO, 42_600, listOf("Discussed the route", "", " Discussed the route ")),
+        val compactNoPerf = formatter.formatCallSummary(
+            DuplexCallMode.VIDEO,
+            42_600,
+            listOf("Discussed the route", "", " Discussed the route "),
+        )
+        assertEquals("Video call · 43s · 2 turns", compactNoPerf)
+        assertEquals(1, compactNoPerf.lines().size)
+
+        val compactWithPerf = formatter.formatCallSummary(
+            DuplexCallMode.VIDEO,
+            94_700,
+            perf = DuplexCallPerfSummary(
+                durationMs = 94_700,
+                prefillTps = 60.1,
+                decodeTps = 12.0,
+                dsparkAcceptRate = 0.5,
+                ttsRtf = 0.2,
+                t2wRtf = 0.3,
+                audioUnderruns = 0,
+            ),
         )
         assertEquals(
-            "Voice call · Duration: 0.0s · Turns: 0",
+            "Video call · 95s · 2 turns\n12.0 tok/s · Prefill 60.1 · 0 underruns",
+            compactWithPerf,
+        )
+        assertEquals(2, compactWithPerf.lines().size)
+
+        // Structured session still retains all turns and deduplicated tool summaries for Markdown export.
+        val session = formatter.buildSession(DuplexCallMode.VIDEO, 42_600, 1_000L)
+        assertEquals(2, session.turns.size)
+        assertEquals(listOf("Search"), session.turns[0].toolSummaries)
+        assertEquals(listOf("Search", "Camera"), session.turns[1].toolSummaries)
+
+        assertEquals(
+            "Voice call · 0s · 0 turns",
             DuplexCallRecapFormatter().formatCallSummary(DuplexCallMode.VOICE, 0),
         )
     }

@@ -78,6 +78,10 @@ internal class OmniVideoCallController(
         callSessionId: Long,
         updatedRecap: MeetingMinutesExporter.Session?,
     ) -> Unit = { _, _, _, _ -> },
+    private val onUserTurnBackfillFallback: (
+        turnKey: String,
+        fallbackLabel: String,
+    ) -> Unit = { _, _ -> },
     private val onToolActivity: (tag: String, summary: String) -> Unit = { _, _ -> },
     private val onSessionStateChanged: () -> Unit,
     private val onTranscriptFinished: () -> Unit,
@@ -554,7 +558,7 @@ internal class OmniVideoCallController(
                 val spokenRequest =
                     "${activity.getString(R.string.omni_vc_report_status)}\n${outcome.duplexEventPayload}"
                 if (closed || !call.sendQuickPrompt(spokenRequest, chipLabel, requestId = statusGen, toolOutcome = outcome)) {
-                    recordToolOutcome(null, outcome, chipLabel)
+                    recordToolOutcome(null, outcome)
                     if (!closed && statusGen == quickToolPromptGen) showToolConfirmation(outcome)
                 }
             }
@@ -610,7 +614,7 @@ internal class OmniVideoCallController(
                     )
                 }.getOrNull() ?: return@launch
                 if (!closed && capturedGen == quickToolPromptGen) showToolConfirmation(outcome)
-                recordToolOutcome(turn.id, outcome, chipLabel)
+                recordToolOutcome(turn.id, outcome)
             }
         }
 
@@ -642,19 +646,11 @@ internal class OmniVideoCallController(
         private fun recordToolOutcome(
             turnId: Long?,
             outcome: OmniDuplexToolBridge.ExecutionOutcome,
-            label: String = when (outcome.toolName) {
-                OmniDuplexToolBridge.TOOL_SAVE_NOTE -> activity.getString(R.string.omni_vc_chip_note)
-                OmniDuplexToolBridge.TOOL_COPY_CLIPBOARD -> activity.getString(R.string.omni_vc_chip_ocr)
-                OmniDuplexToolBridge.TOOL_DEVICE_STATUS -> activity.getString(R.string.omni_vc_chip_status)
-                else -> outcome.toolName
-            },
         ) {
             if (outcome.chatSummary.isBlank() || outcome.errorCode == "duplicate_action") return
             val recapId = (turnId ?: nextTurnId).toInt()
             recap.recordTurn(DuplexRecapTurn(recapId, null, 0L, "", listOf(outcome.chatSummary), false))
-            val tag = activity.getString(R.string.omni_duplex_tool_chat_tag, label)
-            val linkedTag = if (turnId == null) tag else activity.getString(R.string.omni_vc_turn_tag, tag, turnId)
-            onToolActivity(linkedTag, outcome.chatSummary)
+            onToolActivity("", outcome.chatSummary)
         }
 
         private fun toggleCameraLive() {
@@ -1163,6 +1159,12 @@ internal class OmniVideoCallController(
                     }
                     onUserTurnTranscribed("$callSessionId:$turnId", transcript, callSessionId, updatedSession)
                 },
+                onUserTurnBackfillFallback = { turnId, durationMs ->
+                    onUserTurnBackfillFallback(
+                        "$callSessionId:$turnId",
+                        activity.getString(R.string.omni_call_turn_voice_message, durationMs / 1_000.0),
+                    )
+                },
             )
             session.runDuplexCall(
                 context = activity.applicationContext,
@@ -1188,18 +1190,13 @@ internal class OmniVideoCallController(
             recap.recordTurn(DuplexRecapTurn(turn.id.toInt(), turn.explicitUserText.takeIf(String::isNotBlank),
                 turn.userSpeechDurationMs,
                 turn.reply, emptyList(), turn.interrupted))
-            val tagRes = if (turn.video) {
-                R.string.omni_video_call_transcript_tag
-            } else {
-                R.string.omni_voice_duplex_transcript_tag
-            }
-            val tag = activity.getString(R.string.omni_vc_turn_tag, activity.getString(tagRes), turn.id)
-            val label = turn.promptLabel.takeIf(String::isNotBlank)?.let { "$tag $it" } ?: tag
-            if (turn.reply.isNotBlank() || turn.promptLabel.isNotBlank()) {
-                val turnKey = if (turn.promptLabel.isBlank() && turn.explicitUserText.isBlank()) {
-                    "$callSessionId:${turn.id}"
-                } else null
-                onSpokenReply(label, turn.reply, turnKey)
+            val bubble = resolveDuplexTurnChatBubble(
+                turn = turn,
+                transcribingPlaceholder = activity.getString(R.string.omni_call_turn_transcribing),
+            )
+            if (bubble.userText.isNotBlank() || turn.reply.isNotBlank()) {
+                val turnKey = if (bubble.expectBackfill) "$callSessionId:${turn.id}" else null
+                onSpokenReply(bubble.userText, turn.reply, turnKey)
             }
             if (!closed) completePendingQuickToolIfNeeded(turn)
         }

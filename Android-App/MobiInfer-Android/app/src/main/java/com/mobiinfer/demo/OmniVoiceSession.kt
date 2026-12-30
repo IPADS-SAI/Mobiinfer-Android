@@ -92,6 +92,7 @@ internal class OmniVoiceSession {
         val onVisionCostMs: (Long) -> Unit = {},
         val onCallEnded: () -> Unit = {},
         val onUserTurnTranscribed: (turnId: Long, transcript: String) -> Unit = { _, _ -> },
+        val onUserTurnBackfillFallback: (turnId: Long, durationMs: Long) -> Unit = { _, _ -> },
         val onBackfillStateChanged: (Boolean) -> Unit = {},
     ) {
         val active = AtomicBoolean(true)
@@ -899,6 +900,7 @@ internal class OmniVoiceSession {
         val retainedUtterances = LinkedHashMap<Long, CapturedUtterance>()
         val callOk: Boolean
         val teardownOk: Boolean
+        var backfillHandled = false
         try {
             try {
                 check(focus.request()) { "Could not acquire call audio focus" }
@@ -926,15 +928,39 @@ internal class OmniVoiceSession {
             withContext(NonCancellable + Dispatchers.Main) { call.onCallEnded() }
 
             val pendingBackfill = synchronized(retainedUtterances) { retainedUtterances.entries.map { it.key to it.value } }
-            if (callOk && teardownOk && !focusLost.get() && engine.isRestartable &&
-                pendingBackfill.isNotEmpty() && !backfillCancelled.get()
-            ) {
-                transcribeRetainedUtterances(engine, call, utterances, pendingBackfill)
+            backfillHandled = true
+            if (pendingBackfill.isNotEmpty()) {
+                val canTranscribe = callOk && teardownOk && !focusLost.get() &&
+                    engine.isRestartable && !backfillCancelled.get()
+                if (canTranscribe) {
+                    transcribeRetainedUtterances(engine, call, utterances, pendingBackfill)
+                } else {
+                    emitBackfillFallbacks(call, utterances, pendingBackfill)
+                }
             }
         } finally {
+            if (!backfillHandled) {
+                val remaining = synchronized(retainedUtterances) { retainedUtterances.entries.map { it.key to it.value } }
+                if (remaining.isNotEmpty()) {
+                    emitBackfillFallbacks(call, utterances, remaining)
+                }
+            }
             utterances?.clearAll()
         }
         return callOk && teardownOk && !focusLost.get()
+    }
+
+    private suspend fun emitBackfillFallbacks(
+        call: DuplexCall,
+        utterances: DuplexUtteranceRecorder?,
+        pendingBackfill: List<Pair<Long, CapturedUtterance>>,
+    ) {
+        for ((turnId, capture) in pendingBackfill.asReversed()) {
+            utterances?.discardTurn(capture.turnId)
+            withContext(NonCancellable + Dispatchers.Main) {
+                call.onUserTurnBackfillFallback(turnId, capture.durationMs)
+            }
+        }
     }
 
     private suspend fun transcribeRetainedUtterances(
@@ -948,29 +974,25 @@ internal class OmniVoiceSession {
         try {
             coroutineScope {
                 val job = launch(Dispatchers.IO) {
-                    for ((turnId, capture) in pendingBackfill) {
-                        if (backfillCancelled.get() || !isActive || !engine.isRestartable) break
-                        if (!capture.wavFile.isFile) {
-                            utterances?.discardTurn(capture.turnId)
-                            continue
-                        }
-                        val raw = try {
+                    runUtteranceBackfill(
+                        pendingBackfill = pendingBackfill,
+                        isCancelled = { backfillCancelled.get() || !isActive },
+                        canTranscribe = { engine.isRestartable },
+                        transcribe = { capture ->
                             engine.transcribeWav(capture.wavFile, TRANSCRIBE_PROMPT, maxTokens = 96)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Post-call ASR backfill failed for turn=$turnId", e)
-                            ""
-                        } finally {
-                            utterances?.discardTurn(capture.turnId)
-                        }
-                        val clean = sanitizeHeldTranscript(raw)
-                        if (clean.isNotBlank()) {
+                        },
+                        discard = { utterances?.discardTurn(it) },
+                        onTranscribed = { turnId, clean ->
                             withContext(Dispatchers.Main) {
                                 call.onUserTurnTranscribed(turnId, clean)
                             }
-                        }
-                    }
+                        },
+                        onFallback = { turnId, durationMs ->
+                            withContext(NonCancellable + Dispatchers.Main) {
+                                call.onUserTurnBackfillFallback(turnId, durationMs)
+                            }
+                        },
+                    )
                 }
                 activeBackfillJob.set(job)
                 try {
@@ -1194,6 +1216,7 @@ internal class OmniVoiceSession {
 
         suspend fun publishTurn(turn: DuplexTranscriptTurn?) {
             if (turn == null) return
+            val liveDurationMs = utterances?.currentDurationMs(turn.id.toInt()) ?: 0L
             val capture = utterances?.finishTurn(turn.id.toInt())
             val retainForBackfill = capture != null &&
                 turn.reply.isNotBlank() &&
@@ -1208,6 +1231,11 @@ internal class OmniVoiceSession {
                 val callback = call.onTranscriptTurn
                 if (callback != null) callback(turn.copy(userSpeechDurationMs = capture?.durationMs ?: 0L))
                 else if (turn.reply.isNotBlank()) call.onTurnCommitted(turn.reply)
+                if (capture == null && liveDurationMs > 0L &&
+                    turn.reply.isNotBlank() && turn.promptLabel.isBlank() && turn.explicitUserText.isBlank()
+                ) {
+                    call.onUserTurnBackfillFallback(turn.id, liveDurationMs)
+                }
             }
         }
 
@@ -1215,6 +1243,7 @@ internal class OmniVoiceSession {
             val partialTurn = synchronized(replyLock) {
                 if (transcript.turnId != turnId) return
                 transcript.snapshot(reply, interrupted = true)
+                    .copy(userSpeechDurationMs = utterances?.currentDurationMs(turnId.toInt()) ?: 0L)
             }
             call.onSpeaking(partialTurn, latencyMs)
         }
@@ -2912,6 +2941,54 @@ internal class OmniVoiceSession {
             if (cleanSpoken.isEmpty()) return null
             if (!allowIncomplete && !hasCompleteSpeechClause(cleanSpoken)) return null
             return OmniDuplexToolBridge.inferSpokenHardwareFallback(cleanSpoken)
+        }
+
+        internal suspend fun runUtteranceBackfill(
+            pendingBackfill: List<Pair<Long, CapturedUtterance>>,
+            isCancelled: () -> Boolean,
+            canTranscribe: () -> Boolean,
+            transcribe: suspend (CapturedUtterance) -> String,
+            discard: (Int) -> Unit,
+            onTranscribed: suspend (turnId: Long, transcript: String) -> Unit,
+            onFallback: suspend (turnId: Long, durationMs: Long) -> Unit,
+        ) {
+            val reversed = pendingBackfill.asReversed()
+            val resolved = HashSet<Long>(reversed.size)
+            try {
+                for ((turnId, capture) in reversed) {
+                    if (isCancelled() || !canTranscribe()) break
+                    if (!capture.wavFile.isFile) {
+                        discard(capture.turnId)
+                        resolved.add(turnId)
+                        onFallback(turnId, capture.durationMs)
+                        continue
+                    }
+                    val raw = try {
+                        transcribe(capture)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        runCatchingNonCancellation { Log.w(TAG, "Post-call ASR backfill failed for turn=$turnId", e) }
+                        ""
+                    } finally {
+                        discard(capture.turnId)
+                    }
+                    val clean = sanitizeHeldTranscript(raw)
+                    resolved.add(turnId)
+                    if (clean.isNotBlank()) {
+                        onTranscribed(turnId, clean)
+                    } else {
+                        onFallback(turnId, capture.durationMs)
+                    }
+                }
+            } finally {
+                for ((turnId, capture) in reversed) {
+                    if (turnId !in resolved) {
+                        discard(capture.turnId)
+                        onFallback(turnId, capture.durationMs)
+                    }
+                }
+            }
         }
 
         internal fun mergeLiveSubtitle(committedClean: String, liveClean: String): String {

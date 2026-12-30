@@ -106,12 +106,60 @@ class OmniCallHistoryTest {
     }
 
     @Test
-    fun resolveRefreshedAutoTitle_replacesCallPlaceholderAutoTitleWithoutTouchingCustom() {
-        val placeholder = "[Live Video Call] · Turn 1"
-        val messages = listOf<ChatMessage>(
-            ChatMessage.UserMessage(id = 1L, text = "帮我看看这份合同的主要条款"),
-            ChatMessage.AiMessage(id = 2L, text = "好的，我来看一下。", replyComplete = true),
+    fun resolveDuplexTurnChatBubble_omitsUserBubbleForNonSpeechTurnsAndUsesPlaceholderForSpoken() {
+        val placeholder = "语音转写中…"
+
+        // Tool-response follow-up (userSpeechDurationMs == 0): AI bubble only, no fake purple user bubble.
+        val toolFollowUp = OmniVoiceSession.DuplexTranscriptTurn(
+            id = 3L,
+            reply = "手电筒已经为你打开了。",
+            promptLabel = "",
+            video = true,
+            interrupted = false,
+            dispatchedTools = emptySet(),
+            requestId = 0L,
+            userSpeechDurationMs = 0L,
         )
+        val followUpBubble = resolveDuplexTurnChatBubble(toolFollowUp, placeholder)
+        assertEquals("", followUpBubble.userText)
+        assertEquals(false, followUpBubble.expectBackfill)
+
+        val messages = mutableListOf<ChatMessage>()
+        var nextId = 1L
+        val followUpIds = messages.appendCallTurnMessages(followUpBubble.userText, toolFollowUp.reply, null) { nextId++ }
+        assertNull(followUpIds.userMessageId)
+        assertEquals(1, messages.size)
+        assertEquals(ChatMessage.AiMessage(id = 1L, text = "手电筒已经为你打开了。", replyComplete = true), messages[0])
+
+        // Tool activity record passes empty transcript: AI line only, no fake user bubble.
+        val toolIds = messages.appendCallTurnMessages("", "Flashlight on", null) { nextId++ }
+        assertNull(toolIds.userMessageId)
+        assertEquals(2, messages.size)
+        assertEquals(ChatMessage.AiMessage(id = 2L, text = "Flashlight on", replyComplete = true), messages[1])
+
+        // Real spoken turn (userSpeechDurationMs > 0): friendly transcribing placeholder + backfill tracked.
+        val spokenTurn = toolFollowUp.copy(id = 4L, reply = "我看到一份文档。", userSpeechDurationMs = 2_000L)
+        val spokenBubble = resolveDuplexTurnChatBubble(spokenTurn, placeholder)
+        assertEquals(placeholder, spokenBubble.userText)
+        assertEquals(true, spokenBubble.expectBackfill)
+
+        // Explicit quick prompt / link keeps user text without backfill.
+        val explicitTurn = toolFollowUp.copy(id = 5L, explicitUserText = "https://example.com")
+        assertEquals(DuplexTurnChatBubble("https://example.com", expectBackfill = false),
+            resolveDuplexTurnChatBubble(explicitTurn, placeholder))
+        val chipTurn = toolFollowUp.copy(id = 6L, promptLabel = "Save note")
+        assertEquals(DuplexTurnChatBubble("Save note", expectBackfill = false),
+            resolveDuplexTurnChatBubble(chipTurn, placeholder))
+    }
+
+    @Test
+    fun resolveRefreshedAutoTitle_keepsFirstTurnTitleUnderNewestFirstBackfill() {
+        val placeholder = "语音转写中…"
+        val messages = mutableListOf<ChatMessage>()
+        var nextId = 1L
+        val turn1 = messages.appendCallTurnMessages(placeholder, "我看到你的电脑屏幕。", null) { nextId++ }
+        val turn2 = messages.appendCallTurnMessages(placeholder, "好的，已打开手电筒。", null) { nextId++ }
+
         val autoMeta = ConversationMeta(
             id = "c1",
             title = ConversationStore.formatAutoTitle(placeholder),
@@ -119,14 +167,23 @@ class OmniCallHistoryTest {
             updatedAt = 1L,
             titleSource = ConversationTitleSource.AUTO,
         )
+
+        // Newest turn (Turn 2) finishes transcribing first: must NOT hijack auto-title.
+        messages.replaceCallTurnTranscript(turn2.userMessageId, placeholder, "你能帮我打开手电筒吗？")
+        assertNull(ConversationStore.resolveRefreshedAutoTitle(autoMeta, messages, placeholder))
+
+        // Earliest turn (Turn 1) finishes transcribing last: auto-title refreshes to Turn 1's real speech!
+        messages.replaceCallTurnTranscript(turn1.userMessageId, placeholder, "你现在看到了什么")
         assertEquals(
-            "帮我看看这份合同的主要条款",
+            "你现在看到了什么",
             ConversationStore.resolveRefreshedAutoTitle(autoMeta, messages, placeholder),
         )
 
+        // Custom user title is never overwritten.
         val customMeta = autoMeta.copy(titleSource = ConversationTitleSource.CUSTOM)
         assertNull(ConversationStore.resolveRefreshedAutoTitle(customMeta, messages, placeholder))
 
+        // Earlier real text prompt title is never overwritten.
         val earlierTurnMeta = autoMeta.copy(title = "之前的文字提问")
         assertNull(ConversationStore.resolveRefreshedAutoTitle(earlierTurnMeta, messages, placeholder))
     }

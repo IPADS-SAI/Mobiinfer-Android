@@ -59,6 +59,9 @@ data class DuplexRecapStrings(
     val perfUnderruns: String = "Audio underruns: %d",
     val tools: String = "Tools",
     val locale: Locale = Locale.ROOT,
+    val durationShort: String = "%ds",
+    val turnCountShort: String = "%d turns",
+    val perfCompact: String = "%1\$s tok/s · Prefill %2\$s · %3\$d underruns",
 )
 
 /** Stores committed turns in timeline order and returns immutable turn values for display. */
@@ -109,46 +112,35 @@ class DuplexCallRecapFormatter(
     fun formatCallSummary(
         mode: DuplexCallMode,
         durationMs: Long,
-        keyNotes: List<String> = emptyList(),
+        @Suppress("UNUSED_PARAMETER") keyNotes: List<String> = emptyList(),
         perf: DuplexCallPerfSummary? = null,
     ): String = buildString {
+        val durationSec = ((perf?.durationMs ?: durationMs).coerceAtLeast(0L) + 500L) / 1_000L
         append(when (mode) {
             DuplexCallMode.VIDEO -> strings.videoCall
             DuplexCallMode.VOICE -> strings.voiceCall
             DuplexCallMode.SCREEN_SHARE -> strings.screenShare
         })
         append(" · ")
-        append(String.format(strings.locale, strings.duration, (perf?.durationMs ?: durationMs).coerceAtLeast(0L) / 1_000.0))
+        append(String.format(strings.locale, strings.durationShort, durationSec))
         append(" · ")
-        append(String.format(strings.locale, strings.turnCount, timeline.size))
-        val interrupted = timeline.values.count { it.interrupted }
-        if (interrupted > 0) {
-            append(" · ").append(String.format(strings.locale, strings.interruptedCount, interrupted))
-        }
+        append(String.format(strings.locale, strings.turnCountShort, timeline.size))
         if (perf != null) {
             fun metric(value: Double?, format: String) =
                 value?.let { String.format(strings.locale, format, it) } ?: "—"
             append('\n')
-            append(String.format(strings.locale, strings.perfThroughput,
-                metric(perf.prefillTps, "%.1f"), metric(perf.decodeTps, "%.1f")))
-            append('\n')
-            append(String.format(strings.locale, strings.perfAudio,
-                metric(perf.dsparkAcceptRate?.times(100), "%.1f%%"),
-                metric(perf.ttsRtf, "%.2f"), metric(perf.t2wRtf, "%.2f")))
-            append(" · ")
-            append(String.format(strings.locale, strings.perfUnderruns, perf.audioUnderruns))
+            append(String.format(
+                strings.locale,
+                strings.perfCompact,
+                metric(perf.decodeTps, "%.1f"),
+                metric(perf.prefillTps, "%.1f"),
+                perf.audioUnderruns,
+            ))
         }
-        appendSection(strings.notes, cleanEntries(keyNotes))
-        appendSection(strings.tools, cleanEntries(timeline.values.flatMap { it.toolSummaries }))
     }
 
     private fun cleanEntries(entries: List<String>): List<String> =
         java.util.Collections.unmodifiableList(entries.map { it.trim() }.filter { it.isNotEmpty() }.distinct())
-
-    private fun StringBuilder.appendSection(title: String, entries: List<String>) {
-        if (entries.isEmpty()) return
-        append('\n').append(title).append(": ").append(entries.joinToString(" · "))
-    }
 }
 
 internal fun localizedDuplexCallRecap(context: Context): DuplexCallRecapFormatter =
@@ -167,6 +159,9 @@ internal fun localizedDuplexCallRecap(context: Context): DuplexCallRecapFormatte
             perfAudio = context.getString(R.string.omni_recap_audio),
             perfUnderruns = context.getString(R.string.omni_recap_underruns),
             locale = context.resources.configuration.locales[0],
+            durationShort = context.getString(R.string.omni_recap_duration_short),
+            turnCountShort = context.getString(R.string.omni_recap_turns_short),
+            perfCompact = context.getString(R.string.omni_recap_perf_compact),
         ),
     )
 
