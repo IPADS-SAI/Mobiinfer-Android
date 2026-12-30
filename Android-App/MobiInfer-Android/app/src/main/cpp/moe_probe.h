@@ -14,9 +14,12 @@
 
 namespace mobiinfer {
 
+int minicpm5_vulkan_ubatch(const std::string & model_path);
+
 // Measure resident dense tensor bytes in a GGUF file (excluding external experts
 // and unused trailing nextn_predict_layers).
-int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, bool has_external_experts);
+int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, bool has_external_experts,
+                                        uint32_t & qwen35_35b_file_type);
 
 struct DraftGgufMeta {
     std::string arch;
@@ -29,11 +32,12 @@ struct DraftGgufMeta {
 DraftGgufMeta probe_gguf_draft_meta(const std::string & draft_path);
 
 // Probe manifest.json and layer_NNN.bin files inside an unpacked MoE experts
-// directory, populating `probe`, `min_quant_group_layers`, and `qwen3_entries`.
+// directory, populating `probe`, `min_quant_group_layers`, and `qwen_entries`.
 std::string probe_experts_bundle(const std::string & experts_dir,
                                  MoeMemoryProbe & probe,
                                  int & min_quant_group_layers,
-                                 nlohmann::json & qwen3_entries);
+                                 nlohmann::json & qwen_entries,
+                                 bool & compact_q3k);
 
 // Parse Hexagon-supported KV cache type strings ("f16"/"fp16", "q8_0"/"q8", "tq4_0"/"tq4").
 bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out);

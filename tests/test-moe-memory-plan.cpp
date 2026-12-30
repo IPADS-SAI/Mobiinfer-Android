@@ -1,5 +1,6 @@
 #include "moe-memory-fixture.h"
 #include "moe_qwen3_static.h"
+#include "moe_qwen35_v75.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1375,10 +1376,31 @@ static void test_minicpm5_15b_moe() {
 
         auto lv = make_mc5(8500, 12, 216268800LL, /*elastic=*/false, 4096);
         lv.low_vmem = true;
+        lv.draft_n_max = 0;
         const auto plan_lv = moe_plan_memory(lv);
         CHECK(plan_lv.bank == 16 && plan_lv.ubatch == 1 && plan_lv.cache_slots == 16 && plan_lv.prefetch == 0,
               "MiniCPM5 low_vmem top-16 legal (bank=%d ubatch=%d cache=%d pf=%d)",
               plan_lv.bank, plan_lv.ubatch, plan_lv.cache_slots, plan_lv.prefetch);
+
+        lv.low_vmem_cache_slots = 24;
+        const auto widened = moe_plan_memory(lv);
+        CHECK(widened.cache_slots == 24 && widened.total_slots == 24 &&
+              widened.bank == plan_lv.bank && widened.ubatch == plan_lv.ubatch && widened.prefetch == 0 &&
+              widened.estimated_bytes == plan_lv.estimated_bytes + 8 * plan_lv.slot_bytes,
+              "MiniCPM5 decode window grows independently of the prefill bank and stays in the budget accounting");
+
+        lv.budget_mb = static_cast<int>((widened.estimated_bytes - 1) / kDecMB);
+        CHECK(moe_plan_memory(lv).cache_slots == plan_lv.cache_slots,
+              "MiniCPM5 falls back to the baseline window when the wider window exceeds the budget");
+
+        lv.budget_mb = 8500;
+        lv.eager_mmproj = true;
+        CHECK(moe_plan_memory(lv).cache_slots == plan_lv.cache_slots,
+              "MiniCPM5 vision replan uses the baseline window");
+        lv.eager_mmproj = false;
+        lv.is_minicpm5 = false;
+        CHECK(moe_plan_memory(lv).cache_slots == plan_lv.cache_slots,
+              "The MiniCPM5 window does not apply to other low-VMEM models");
     }
 
     // 7. Calibrated adaptive DSpark n_max_cap across all RAM tiers (16 GB: 7, 12 GB: 4, 8 GB / 5.2 GB: 3):
@@ -1791,6 +1813,69 @@ static void test_qwen3_static_banks() {
           "duplicate family must not publish a partial Qwen3 layout");
 }
 
+static void test_qwen35_v75() {
+    for (const bool q2 : {true, false}) {
+        auto p = make_qwen35(10200, 15, (q2 ? 296 : 512) * kMiB,
+                             q2 ? 1295504224LL : 2554443744LL, false);
+        p.low_vmem = true;
+        p.draft_n_max = 0;
+        p.context_size = 2048;
+        const auto type = q2 ? LLAMA_FTYPE_MOSTLY_Q2_K : LLAMA_FTYPE_MOSTLY_Q4_K_M;
+        nlohmann::json entries = nlohmann::json::array();
+        for (int i = 0; i < (q2 ? 41 : 40); ++i) {
+            for (const auto family : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"}) {
+                const bool down = std::string_view(family) == "ffn_down_exps";
+                entries.push_back({{"layer", i}, {"tensor_family", family},
+                                   {"quant_type", down ? (q2 ? "Q3_K" : "Q5_K") : (q2 ? "Q2_K" : "Q4_K")}});
+            }
+        }
+        auto select = [&](int arch = 75, int sessions = 1, const char * soc = "SM8650") {
+            return mobiinfer::qwen35_v75_cache_slots(p, type, entries, soc, arch, sessions);
+        };
+        auto baseline = [&] {
+            const auto plan = moe_plan_memory(p);
+            return plan.ubatch == 2 && plan.bank == 16 && plan.cache_slots == 8 && plan.prefetch == 0;
+        };
+        CHECK(baseline(), "No v75 profile without a matched GGUF and expert pack");
+        CHECK(!select(73) && !select(79) && !select(75, 2) && !select(75, 1, "SM8635"),
+              "Other HTP versions, session counts and v75 chips retain defaults");
+        CHECK(!mobiinfer::qwen35_v75_cache_slots(p, LLAMA_FTYPE_MOSTLY_Q3_K_M, entries, "SM8650", 75, 1),
+              "Q3_K_M does not use either 35B profile");
+        p.phys_ram_bytes = 12 * kGiB;
+        CHECK(!select(), "12 GB devices retain defaults");
+        p.phys_ram_bytes = 15 * kGiB;
+        p.low_vmem_cache_slots = select();
+        p.qwen35_v75_budget_mb = moe_nonpaged_startup_budget_mb(p.budget_mb, 10500, p.phys_ram_bytes);
+        for (int ctx : {2048, 16384}) {
+            p.context_size = ctx;
+            const auto plan = moe_plan_memory(p);
+            CHECK(plan.bank == 32 && plan.ubatch == 4 && plan.prefill_banks == 1 && plan.prefetch == 0 &&
+                  plan.cache_slots == (q2 ? 24 : 12) && plan.total_slots == plan.cache_slots &&
+                  plan.pool_bytes == (q2 ? 1110 : 960) * kMiB &&
+                  plan.estimated_bytes == plan.fixed_bytes + plan.pool_bytes,
+                  "Qwen3.5 v75 profile and window budget (q2=%d ctx=%d)", q2, ctx);
+        }
+        p.context_size = 32768;
+        CHECK(baseline(), "32K context keeps the smaller HTP window");
+        p.context_size = 2048;
+        p.eager_mmproj = true;
+        CHECK(baseline(), "Vision reload restores the original text bank and window");
+        p.eager_mmproj = false;
+        p.draft_n_max = 1;
+        CHECK(baseline(), "Speculative decoding retains defaults");
+        p.draft_n_max = 0;
+        p.budget_mb = 5200;
+        CHECK(baseline(), "Insufficient slider budget restores the whole baseline");
+        p.budget_mb = 10200;
+        p.qwen35_v75_budget_mb = moe_nonpaged_startup_budget_mb(p.budget_mb, 6500, p.phys_ram_bytes);
+        CHECK(baseline(), "Insufficient available RAM restores the whole baseline");
+        entries[2]["quant_type"] = "Q6_K";
+        CHECK(!select(), "Mismatched down quantization rejects the profile");
+        entries[2] = entries[1];
+        CHECK(!select(), "Duplicate expert entries reject the profile");
+    }
+}
+
 static void test_low_vmem_static_window_estimate() {
     auto probe = make_qwen4_q2k(8400, 16, false);
     probe.low_vmem = true;
@@ -2054,6 +2139,7 @@ static void test_minicpm_o55_prefill_budget() {
 int main() {
     test_minicpm_o55_prefill_budget();
     test_low_vmem_static_window_estimate();
+    test_qwen35_v75();
     test_qwen3_static_banks();
     test_nonpaged_elastic_startup();
     test_ram_tier_boundaries();

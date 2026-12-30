@@ -92,6 +92,8 @@ struct MoeMemoryProbe {
     int n_attention_layers = -1;         // Optional explicit full-attention layer count (-1 = derive from n_active_layers/is_hybrid_gdn)
     int n_expert = 256;                  // Experts per layer (from manifest.json)
     int n_expert_used = 8;               // Top-k experts per token (from manifest.json)
+    int low_vmem_cache_slots = 0;        // Optional decode window for a supported low-VMEM profile
+    int qwen35_v75_budget_mb = 0;        // Non-paged startup budget for the matched SM8650 LES profile
     int64_t total_expert_bytes = 0;      // Sum of active layer_NNN.bin bytes (0 = fallback)
     int64_t layer0_bytes = 0;            // Single expert layer file size (0 = derive/fallback)
     llama_moe::expert_layout layout;     // Optional per-(family, device, quant) physical bank grouping
@@ -120,7 +122,7 @@ struct MoeMemoryProbe {
     bool phase_reuse = true;             // Prefill bank overlaps decode pool when chunk_paging is off
     bool chunk_paging = false;           // Elastic chunk paging (dedicated bank + K-aligned window)
     bool shared_pf_dec_pool = false;     // Design A+: zero-copy shared prefill/decode pool + reclaimable delta chunks
-    bool low_vmem = false;               // Hexagon v73 or older (32-bit HAP_mmap ceiling)
+    bool low_vmem = false;               // Hexagon v73/v75 and older (32-bit HAP_mmap ceiling)
     bool low_ram_slimming = false;       // 100%-lossless low-RAM slimming (u16 elastic compute, compact draft/sched/vocab, 4K paged KV)
     bool ddtree_enabled = false;         // Tree-verify speculative decoding (disables linear deferred-commit GDN)
     int requested_bank = 0;              // Optional explicit prefill bank slot count override (0 = default 256)
@@ -790,7 +792,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     plan.draft_kv_type_k = moe_resolve_kv_type(probe.draft_kv_type_k, probe.draft_kv_q8_0);
     plan.draft_kv_type_v = moe_resolve_kv_type(probe.draft_kv_type_v, probe.draft_kv_q8_0);
 
-    // Low-VMEM (Hexagon v73 and older): 32-bit HAP_mmap ceiling dominates, not host RAM.
+    // Low-VMEM Hexagon (including v73/v75) is constrained by the HAP_mmap ceiling.
     if (probe.low_vmem) {
         const int min_low_slots = std::min(n_expert, std::max(8, n_expert_used));
         plan.bank = std::min(n_expert, std::max(16, n_expert_used));
@@ -811,6 +813,20 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         }
         plan.extra_ctx_bytes = moe_byte_product(extra_tokens, moe_kv_bytes_per_token(kv_probe));
         plan.fixed_bytes = moe_byte_sum(4650000000LL, plan.extra_ctx_bytes);
+        const bool qwen35_v75 = probe.qwen35_v75_budget_mb > 0 && probe.context_size <= 16384;
+        const int budget_mb = qwen35_v75 ? std::min(probe.budget_mb, probe.qwen35_v75_budget_mb) : probe.budget_mb;
+        if ((qwen35_v75 || (probe.is_minicpm5 && probe.context_size <= 4096)) &&
+            !probe.eager_mmproj && probe.draft_n_max == 0 &&
+            probe.low_vmem_cache_slots > min_low_slots &&
+            probe.low_vmem_cache_slots <= n_expert &&
+            moe_byte_sum(plan.fixed_bytes, moe_byte_product(probe.low_vmem_cache_slots, slot_bytes)) <= budget_mb * 1000000LL) {
+            plan.cache_slots = probe.low_vmem_cache_slots;
+            plan.total_slots = probe.low_vmem_cache_slots;
+            if (qwen35_v75) {
+                plan.ubatch = 4;
+                plan.bank = plan.ubatch * n_expert_used;
+            }
+        }
         plan.pool_bytes = moe_byte_product(plan.total_slots, slot_bytes);
         plan.estimated_bytes = moe_byte_sum(plan.fixed_bytes, plan.pool_bytes);
         plan.decode_estimated_bytes = plan.estimated_bytes;

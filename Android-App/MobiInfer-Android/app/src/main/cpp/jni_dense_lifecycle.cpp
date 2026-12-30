@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string_view>
 
 namespace mobiinfer {
 
@@ -383,6 +384,15 @@ llama_context * DenseSession::init_context(llama_model * model, int n_ctx) {
     ctx_params.n_ubatch = (active_backend == RuntimeBackend::NPU_HEXAGON)
         ? batch_size_
         : std::min(batch_size_, 256);
+    char architecture[32]{};
+    if (active_backend == RuntimeBackend::GPU_VULKAN &&
+        llama_model_meta_val_str(model_, "general.architecture", architecture, sizeof(architecture)) > 0 &&
+        std::string_view(architecture) == "minicpm5_moe") {
+        const int tuned_ubatch = minicpm5_vulkan_ubatch(loaded_model_path_);
+        if (tuned_ubatch > 0) {
+            ctx_params.n_ubatch = std::min<int>(ctx_params.n_ubatch, tuned_ubatch);
+        }
+    }
     if (active_backend != RuntimeBackend::NPU_HEXAGON) {
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
