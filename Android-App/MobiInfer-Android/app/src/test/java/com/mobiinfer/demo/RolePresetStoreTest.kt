@@ -531,4 +531,42 @@ class RolePresetStoreTest {
             }
         }
     }
+
+    @Test
+    fun customRoleJsonCacheInvalidatesOnPersistedChangeAndReturnsCopies() {
+        val prefs = FakeSharedPreferences()
+        val first = RolePresetStore.saveCustomRole(
+            prefs,
+            RolePreset(id = "", name = "Cache Alpha", tagline = "tag", systemPrompt = "Prompt A"),
+        )
+        assertTrue(first is RolePresetStore.SaveResult.Success)
+        val loadedFirst = RolePresetStore.loadCustomRoles(prefs)
+        assertEquals(listOf("Cache Alpha"), loadedFirst.map { it.name })
+
+        // Repeated lookup with unchanged JSON hits the cache but returns a fresh list.
+        val again = RolePresetStore.loadCustomRoles(prefs)
+        assertEquals(loadedFirst, again)
+        assertTrue("cached list must not be exposed directly", loadedFirst !== again)
+
+        val second = RolePresetStore.saveCustomRole(
+            prefs,
+            RolePreset(id = "", name = "Cache Beta", tagline = "tag", systemPrompt = "Prompt B"),
+        )
+        assertTrue(second is RolePresetStore.SaveResult.Success)
+        assertEquals(
+            setOf("Cache Alpha", "Cache Beta"),
+            RolePresetStore.loadCustomRoles(prefs).map { it.name }.toSet(),
+        )
+
+        // A direct persisted JSON replacement (e.g. import) must miss the cache.
+        val gamma = RolePreset(id = "custom_gamma", name = "Cache Gamma", tagline = "", systemPrompt = "Prompt C")
+        prefs.edit().putString(
+            RolePresetStore.KEY_CUSTOM_ROLES_JSON,
+            RolePresetStore.serializeCustomRolesJson(listOf(gamma)),
+        ).commit()
+        assertEquals(
+            listOf("Cache Gamma"),
+            RolePresetStore.loadCustomRoles(prefs).map { it.name },
+        )
+    }
 }
