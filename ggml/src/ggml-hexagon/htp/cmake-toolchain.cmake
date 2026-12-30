@@ -99,10 +99,7 @@ endif()
 
 set(ARCH_FLAGS "-mcpu=${V_ARCH} -m${V_ARCH} -mhvx=${V_ARCH} -mhmx")
 
-# Optional HTP LTO / linker threading toggle:
-#   -DHTP_LTO=full (default): Release Full-LTO + -Wl,--no-threads (bit-exact legacy behavior)
-#   -DHTP_LTO=thin          : ThinLTO + multi-threaded eld linking (~4-5x faster link)
-#   -DHTP_LTO=off           : Disable LTO for rapid dev iteration (~0.1s link)
+# HTP skel LTO modes: full (default), thin, and off.
 if (NOT DEFINED HTP_LTO)
     set(HTP_LTO_MODE "full")
 else()
@@ -129,15 +126,24 @@ if (NOT HTP_LINK_THREADS_EFFECTIVE MATCHES "^[1-9][0-9]*$")
     message(FATAL_ERROR "Invalid HTP_LINK_THREADS='${HTP_LINK_THREADS}': expected a positive integer")
 endif()
 
+# Keep ELD's relocation scan serial so it allocates GOT and PLT slots in a
+# stable order. ThinLTO backend jobs can be requested separately where supported.
+set(_HTP_LD_THREAD_FLAGS -Wl,--no-threads)
 if (HTP_LTO_MODE STREQUAL "full")
     set(_HTP_LTO_CFLAG "-flto")
-    set(_HTP_LD_THREAD_FLAGS -Wl,--no-threads)
 elseif (HTP_LTO_MODE STREQUAL "thin")
     set(_HTP_LTO_CFLAG "-flto=thin")
-    set(_HTP_LD_THREAD_FLAGS -Wl,--enable-threads=all -Wl,--thread-count=${HTP_LINK_THREADS_EFFECTIVE})
+    execute_process(
+        COMMAND "${HEXAGON_TOOLCHAIN}/Tools/bin/hexagon-link${HEXAGON_TOOLCHAIN_SUFFIX}" --help-hidden
+        RESULT_VARIABLE _htp_link_help_result
+        OUTPUT_VARIABLE _htp_link_help
+        ERROR_QUIET
+    )
+    if (_htp_link_help_result STREQUAL "0" AND _htp_link_help MATCHES "--thinlto-jobs[= \t]")
+        list(APPEND _HTP_LD_THREAD_FLAGS -Wl,--thinlto-jobs=${HTP_LINK_THREADS_EFFECTIVE})
+    endif()
 elseif (HTP_LTO_MODE STREQUAL "off")
     set(_HTP_LTO_CFLAG "")
-    set(_HTP_LD_THREAD_FLAGS -Wl,--enable-threads=all -Wl,--thread-count=${HTP_LINK_THREADS_EFFECTIVE})
 else()
     message(FATAL_ERROR "Invalid HTP_LTO='${HTP_LTO}': expected one of full, thin, off")
 endif()

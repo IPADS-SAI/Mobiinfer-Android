@@ -1,3 +1,9 @@
+#if defined(__ANDROID__) && defined(__clang__) && __clang_major__ == 18 && defined(_OPENMP)
+#line 3 "./ggml/src/ggml-cpu/ggml-cpu.c"
+#endif
+// Keep the three-line preamble at the start of this file so locations match
+// physical lines. Clang 18 bypasses -ffile-prefix-map for OpenMP locations.
+
 #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 

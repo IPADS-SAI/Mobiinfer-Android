@@ -24,3 +24,5 @@
 108-minimax-h3-htp-vae-runner-reset.patch
 109-minimax-h3-htp-block-memory.patch
 110-minimax-h3-short-dit-cuts.patch
+111-android-imagegen-htp-reproducible-paths.patch
+112-android-openmp-reproducible-paths.patch

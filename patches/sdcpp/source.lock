@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "a33699c4c2f1a4d36052dfeb66c56c4528b30e58",
+  "source_tree": "5088233547fa0013a5e22ef040f60f546e5dc068",
   "series_file": "series",
-  "series_sha256": "84674f982b6fff18c186cfc7f26a41d524c0f89377ccf4b0ffc8f6ef735b04e6",
+  "series_sha256": "9b5d9b4db80221a3f33687566cf05080eeac8913c7701600776e0b6c2cdd53ff",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -112,6 +112,14 @@
     {
       "name": "110-minimax-h3-short-dit-cuts.patch",
       "sha256": "abb870ccf592c9cf33c4afa3426e52699c3be7e638fa80591c3c409dc7be6aee"
+    },
+    {
+      "name": "111-android-imagegen-htp-reproducible-paths.patch",
+      "sha256": "403f68035544c1bda514a120788d3dcd0d2371168ec3f12fec9006c5cde94821"
+    },
+    {
+      "name": "112-android-openmp-reproducible-paths.patch",
+      "sha256": "c8296fee851665f848cdd14478f7868da621c9d445750f006fdb67d8f4114413"
     }
   ],
   "features": {

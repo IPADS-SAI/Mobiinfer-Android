@@ -122,19 +122,28 @@ def native(ndk, scratch, archives, assets, output):
         f'#define VERSION "{PROOT}"\n#define HAVE_PROCESS_VM 1\n#define HAVE_SECCOMP_FILTER 1\n'
     )
     shutil.copyfile(Path(__file__).with_name("replace.h"), scratch / "replace.h")
+    repo_root = Path(__file__).resolve().parents[4]
     common = [
         str(bin_dir / "clang"),
         "--target=aarch64-linux-android26",
         "-O2",
         "-D_GNU_SOURCE",
         "-D_FILE_OFFSET_BITS=64",
+        "-fdebug-compilation-dir=.",
+        f"-ffile-prefix-map={repo_root}=.",
+        f"-ffile-prefix-map={scratch.resolve()}=.",
+        f"-ffile-prefix-map={ndk.resolve()}=.",
         "-I.",
         "-Isrc",
         "-Wl,-z,max-page-size=16384,-z,noexecstack",
     ]
 
-    def compile_elf(name, *args):
-        subprocess.run([*common, *args, "-o", name], cwd=scratch, check=True)
+    def compile_elf(name, *args, build_id="sha1"):
+        subprocess.run(
+            [*common, f"-Wl,--build-id={build_id}", *args, "-o", name],
+            cwd=scratch,
+            check=True,
+        )
         if not 1024 < (scratch / name).stat().st_size < 4 * 1024 * 1024:
             raise ValueError(f"Invalid ELF size for {name}")
 
@@ -155,9 +164,10 @@ def native(ndk, scratch, archives, assets, output):
         "-fno-stack-protector",
         "-nostdlib",
         "-static-pie",
-        "-Wl,--build-id=none,-e,_start",
+        "-Wl,-e,_start",
         "src/loader/loader.c",
         "src/loader/assembly.S",
+        build_id="none",
     )
     lines = subprocess.check_output(
         [str(bin_dir / "llvm-nm"), loader], cwd=scratch, text=True
