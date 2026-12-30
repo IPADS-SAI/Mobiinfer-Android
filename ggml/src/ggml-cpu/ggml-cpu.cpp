@@ -734,7 +734,10 @@ static ggml_backend_buffer_t ggml_backend_cpu_alloc_only_buffer_type_alloc_buffe
 
 static size_t ggml_backend_cpu_alloc_only_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
-    return 4096;
+    // Keep buffer base 4 KiB page-aligned (via alloc_buffer) for O_DIRECT while
+    // using 64 B per-tensor alignment so small synthetic tensors shrink cleanly
+    // and real 4 KiB-stride MoE experts stay naturally page-aligned.
+    return 64;
 }
 
 static bool ggml_backend_cpu_alloc_only_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
