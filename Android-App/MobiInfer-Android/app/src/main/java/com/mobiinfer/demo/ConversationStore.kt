@@ -938,12 +938,15 @@ object ConversationStore {
                     // model still needs a non-empty content string there.
                     // Document turns keep their compact question in `text` and
                     // store the full XML-wrapped payload in `promptText`.
-                    val text = m.promptText ?: m.text.ifBlank { if (m.imageUri != null) "" else "" }
+                    val text = m.promptText ?: m.text
+                    // Video prefill uses live frame embeddings. The persisted URI points to
+                    // the source video for display and cannot be fed back as an image.
+                    if (m.isVideo && text.isBlank()) continue
                     turns.add(
                         ChatHistoryTurn(
                             role = "user",
                             text = text,
-                            imageUris = m.imageUri?.let { listOf(it) } ?: emptyList()
+                            imageUris = m.imageUri?.takeUnless { m.isVideo }?.let(::listOf) ?: emptyList()
                         )
                     )
                     // Text-to-image turns: the picture was not drawn by the

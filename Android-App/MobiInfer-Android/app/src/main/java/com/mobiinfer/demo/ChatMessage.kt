@@ -205,11 +205,10 @@ internal fun MutableList<ChatMessage>.replaceCallTurnTranscript(
     var changed = false
     val userIndex = if (userMessageId != null) {
         indexOfFirst { it is ChatMessage.UserMessage && it.id == userMessageId }
+    } else if (placeholderText.isNotBlank()) {
+        indexOfFirst { it is ChatMessage.UserMessage && it.text == placeholderText }
     } else {
         -1
-    }.let { idx ->
-        if (idx >= 0 || placeholderText.isBlank()) idx
-        else indexOfFirst { it is ChatMessage.UserMessage && it.text == placeholderText }
     }
     if (userIndex >= 0) {
         val existing = this[userIndex] as ChatMessage.UserMessage
