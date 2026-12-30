@@ -56,6 +56,12 @@ internal class OmniVoiceSession {
     class Turn(val reply: Boolean) {
         val held = AtomicBoolean(true)
         val discarded = AtomicBoolean(false)
+
+        /** Called once capture has stopped and the gesture still controls sending or discarding. */
+        suspend fun awaitReleaseAfterCapture(onRecordingLimit: suspend () -> Unit) {
+            if (held.get() && !discarded.get()) onRecordingLimit()
+            while (held.get()) delay(20)
+        }
     }
 
     class DuplexCall(
@@ -319,14 +325,22 @@ internal class OmniVoiceSession {
         onPlaybackError: () -> Unit,
         onResult: (text: String, transcript: String?) -> Unit,
         onMicLevel: ((Float) -> Unit)? = null,
+        onRecordingLimit: (() -> Unit)? = null,
         onNoSpeech: () -> Unit = {
             Toast.makeText(context, R.string.omni_voice_no_speech, Toast.LENGTH_SHORT).show()
         },
     ) = withContext(Dispatchers.IO) {
+        suspend fun awaitRelease(turn: Turn) {
+            turn.awaitReleaseAfterCapture {
+                if (onRecordingLimit != null) withContext(Dispatchers.Main) {
+                    if (turn.held.get() && !turn.discarded.get()) onRecordingLimit()
+                }
+            }
+        }
+
         val heldPcm = heldTurn?.let { turn ->
             val recording = capture(turn, onMicLevel)
-            // At the recording cap, wait for the gesture to decide whether to send or discard.
-            while (turn.held.get()) delay(20)
+            awaitRelease(turn)
             if (turn.discarded.get()) return@withContext
             if (isShortRecording(recording.heldSamples)) {
                 withContext(Dispatchers.Main) { onShort() }
@@ -456,7 +470,7 @@ internal class OmniVoiceSession {
                             playback.discardQueuedAudio()
                             playback.setAudioUsage(AudioAttributes.USAGE_MEDIA)
                             val recording = capture(turn, onMicLevel)
-                            while (turn.held.get()) delay(20)
+                            awaitRelease(turn)
                             if (!turn.discarded.get() && !isShortRecording(recording.heldSamples)) {
                                 withContext(Dispatchers.Main) { onProcessing() }
                                 ensureEngineMode(
@@ -1166,7 +1180,7 @@ internal class OmniVoiceSession {
                     val cameraGeneration = call.camGen.get()
                     if (refreshCamera) {
                         call.forceAdaptiveFrame?.invoke()
-                        val ready = withTimeoutOrNull(150L) {
+                        val ready = withTimeoutOrNull(SPEECH_ONSET_FRAME_WAIT_MS) {
                             // A forced camera tick invalidates its previous slot. Wait for the
                             // next preview frame in the video coroutine while audio keeps flowing.
                             while (call.active.get() && call.cameraEnabled.get() &&
@@ -2522,6 +2536,7 @@ internal class OmniVoiceSession {
     internal companion object {
         const val TAG = "OmniVoiceSession"
         const val MAX_RECORD_SECONDS = 15
+        private const val SPEECH_ONSET_FRAME_WAIT_MS = 300L
         const val SIMPLEX_CTX_TOKENS = 2048
         const val DUPLEX_CTX_TOKENS = 4096
         const val MIN_SAMPLES = OmniEngine.INPUT_SAMPLE_RATE * 300 / 1_000

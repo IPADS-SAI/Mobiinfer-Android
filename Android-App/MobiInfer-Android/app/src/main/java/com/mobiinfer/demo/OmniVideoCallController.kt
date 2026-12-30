@@ -1494,16 +1494,19 @@ internal class OmniVideoCallController(
 
             fun onImageAvailable(source: ImageReader) {
                 if (!isCurrent()) return
+                val now = SystemClock.elapsedRealtime()
+                val request = synchronized(fpsGate) {
+                    frameRequest.takeIf { fpsGate.isSampleDue(now - lastSampleMs, SAMPLE_INTERVAL_MS) }
+                }
                 val image = source.acquireLatestImage() ?: return
                 try {
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastSampleMs < SAMPLE_INTERVAL_MS) return
+                    if (request == null) return
                     val view = frameView ?: return
                     val crop = view.cropImage(image)
                     val yuv = CameraYuvFrame(image)
                     crop.sampleLuma(luma, fpsGate.thumbnailSize, yuv::luma)
                     lastReaderFrameMs = now
-                    sample(view, crop, now, yuv::rgb)
+                    sample(view, crop, now, request, yuv::rgb)
                 } catch (e: RuntimeException) {
                     Log.w(TAG, "Could not sample camera analysis frame", e)
                 } finally {
@@ -1513,7 +1516,7 @@ internal class OmniVideoCallController(
 
             fun requestFallback(surface: Surface, previewSize: Size, sensorSwapsAxes: Boolean) {
                 val now = SystemClock.elapsedRealtime()
-                if (!needsFallback(now) || now - lastFallbackMs < FALLBACK_INTERVAL_MS ||
+                if (!needsFallback(now) || !fpsGate.isSampleDue(now - lastFallbackMs, FALLBACK_INTERVAL_MS) ||
                     !copyPending.compareAndSet(false, true)
                 ) return
                 lastFallbackMs = now
@@ -1530,6 +1533,7 @@ internal class OmniVideoCallController(
                     copyPending.set(false)
                     return
                 }
+                val request = synchronized(fpsGate) { frameRequest }
                 val bitmap = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
                 try {
                     PixelCopy.request(surface, bitmap, { result ->
@@ -1546,7 +1550,7 @@ internal class OmniVideoCallController(
                                     (77 * ((rgb ushr 16) and 0xff) + 150 * ((rgb ushr 8) and 0xff) +
                                         29 * (rgb and 0xff)) ushr 8
                                 }
-                                sample(view, crop, now, ::rgb)
+                                sample(view, crop, now, request, ::rgb)
                             }
                         } finally {
                             bitmap.recycle()
@@ -1560,13 +1564,17 @@ internal class OmniVideoCallController(
                 }
             }
 
-            private fun sample(view: CameraFrameView, crop: CameraFrameCrop, now: Long, rgb: (Int, Int) -> Int) {
-                lastSampleMs = now
-                val request = synchronized(fpsGate) {
-                    if (!isCurrent() || frameView != view ||
-                        !fpsGate.shouldSubmitFrame(luma, now, OmniWarmSessions.thermalLevel)
-                    ) return
-                    frameRequest
+            private fun sample(
+                view: CameraFrameView,
+                crop: CameraFrameCrop,
+                now: Long,
+                request: Long,
+                rgb: (Int, Int) -> Int,
+            ) {
+                synchronized(fpsGate) {
+                    if (!isCurrent() || frameView != view || request != frameRequest) return
+                    lastSampleMs = now
+                    if (!fpsGate.shouldSubmitFrame(luma, now, OmniWarmSessions.thermalLevel)) return
                 }
                 val frame = CapturedRgb(crop.packRgb(rgb), captureGen, now)
                 synchronized(fpsGate) {

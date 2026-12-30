@@ -98,14 +98,18 @@ internal class OmniVoiceSheetController(
         private val binding = SheetOmniVoiceBinding.inflate(activity.layoutInflater)
         private val dialog = BottomSheetDialog(activity)
         private val session = OmniVoiceSession()
-        private val inlineCamera = InlineDuplexCamera(binding.sheetVoiceCameraPreview) { canFlip ->
-            binding.sheetVoiceCameraFlip.isVisible = canFlip && binding.sheetVoiceCameraToggle.isChecked
-        }
-        private val hardware = DuplexHardwareActionController(
+        private val hardware: DuplexHardwareActionController = DuplexHardwareActionController(
             activity,
             isFrontCameraActive = { inlineCamera.isActive && inlineCamera.isFront },
             isRearCameraActive = { inlineCamera.isActive && !inlineCamera.isFront },
-            applyCamera2Torch = inlineCamera::applyTorch,
+            applyCamera2Torch = { inlineCamera.applyTorch(it) },
+        )
+        private val inlineCamera = InlineDuplexCamera(
+            preview = binding.sheetVoiceCameraPreview,
+            onFlipAvailabilityChanged = { canFlip ->
+                binding.sheetVoiceCameraFlip.isVisible = canFlip && binding.sheetVoiceCameraToggle.isChecked
+            },
+            onPreviewClosed = hardware::onCameraPreviewClosed,
         )
         private val toolBridge = OmniDuplexToolBridge(
             appContext = activity.applicationContext,
@@ -500,6 +504,7 @@ internal class OmniVoiceSheetController(
     private inner class InlineDuplexCamera(
         private val preview: TextureView,
         private val onFlipAvailabilityChanged: (Boolean) -> Unit,
+        private val onPreviewClosed: () -> Unit,
     ) : TextureView.SurfaceTextureListener, DisplayManager.DisplayListener {
         private val cameraManager = activity.getSystemService(CameraManager::class.java)
         private val displayManager = activity.getSystemService(DisplayManager::class.java)
@@ -611,6 +616,7 @@ internal class OmniVoiceSheetController(
         private fun closePreview() {
             generation++
             previewReady = false
+            val hadCaptureSession = captureSession != null
             runCatchingNonCancellation { captureSession?.close() }
             captureSession = null
             previewRequest = null
@@ -618,6 +624,7 @@ internal class OmniVoiceSheetController(
             camera = null
             runCatchingNonCancellation { surface?.release() }
             surface = null
+            if (hadCaptureSession) onPreviewClosed()
         }
 
         override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {

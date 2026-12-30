@@ -945,6 +945,7 @@
     <string name="omni_voice_processing">Audio wird verarbeitet…</string>
     <string name="omni_voice_short">Aufnahme zu kurz. Bitte erneut versuchen.</string>
     <string name="omni_voice_hud_send">Loslassen zum Senden · Hochwischen zum Abbrechen</string>
+    <string name="omni_voice_hud_limit">Maximale Dauer erreicht · Loslassen zum Senden</string>
     <string name="omni_voice_hud_cancel">Loslassen zum Abbrechen</string>
     <string name="omni_voice_no_speech">Keine Sprache erkannt. Gehen Sie näher ans Mikrofon und versuchen Sie es erneut.</string>
     <string name="omni_voice_error">Omni-Sprachsitzung fehlgeschlagen. Modelldateien prüfen und eine laufende lokale API beenden.</string>

@@ -1011,6 +1011,7 @@
     <string name="omni_voice_processing">Processing audio…</string>
     <string name="omni_voice_short">Recording too short. Please try again.</string>
     <string name="omni_voice_hud_send">Release to send · Swipe up to cancel</string>
+    <string name="omni_voice_hud_limit">Max length reached · Release to send</string>
     <string name="omni_voice_hud_cancel">Release to cancel sending</string>
     <string name="omni_voice_no_speech">No speech recognized. Move closer to the microphone and try again.</string>
     <string name="omni_voice_error">Omni voice session failed. Check the model files and close any running Local API.</string>

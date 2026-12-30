@@ -1009,6 +1009,7 @@
     <string name="omni_voice_processing">正在處理音訊…</string>
     <string name="omni_voice_short">錄音太短，請重試。</string>
     <string name="omni_voice_hud_send">放開傳送 · 上滑取消</string>
+    <string name="omni_voice_hud_limit">已達時長上限，放開傳送</string>
     <string name="omni_voice_hud_cancel">放開取消傳送</string>
     <string name="omni_voice_no_speech">未辨識到語音內容，請靠近麥克風重試</string>
     <string name="omni_voice_error">Omni 語音工作階段失敗，請檢查模型檔案並停止正在執行的本機 API。</string>

@@ -86,6 +86,7 @@ class MainActivity : AppCompatActivity() {
     private var heldVoiceJob: Job? = null
     private var holdStartY = 0f
     private var cancelHoldOnRelease = false
+    private var recordingCapped = false
     private var omniCallSheet: BottomSheetDialog? = null
     private lateinit var btnDocument: ImageButton
     private lateinit var btnThink: MaterialButton
@@ -631,6 +632,7 @@ class MainActivity : AppCompatActivity() {
             onEnsureLiveEngineInstance = ::ensureLiveEngineInstance,
             onClearAttachedDocument = ::clearAttachedDocument,
             onCollapseAppBar = ::collapseAppBar,
+            onRestoreDraftText = ::restoreComposerDraft,
             onEnableInput = ::enableInput,
             onShowLoading = { show -> showLoading(show) },
             onToolbarModelSelected = {
@@ -1998,6 +2000,17 @@ class MainActivity : AppCompatActivity() {
                         if (heldVoiceTurn === turn) recordingLevel.updateLevel(level)
                     },
                     onReady = {},
+                    onRecordingLimit = {
+                        if (heldVoiceTurn === turn) {
+                            recordingCapped = true
+                            recordingTimer.stop()
+                            recordingTimer.text = android.text.format.DateUtils.formatElapsedTime(
+                                OmniVoiceSession.MAX_RECORD_SECONDS.toLong(),
+                            )
+                            recordingLevel.reset()
+                            updateRecordingHint()
+                        }
+                    },
                     onProcessing = ::refreshSendButtonState,
                     onShort = { Toast.makeText(this@MainActivity, R.string.omni_voice_short, Toast.LENGTH_SHORT).show() },
                     onPlaybackError = {},
@@ -2026,7 +2039,11 @@ class MainActivity : AppCompatActivity() {
         val color = if (cancel) com.google.android.material.R.attr.colorError
             else com.google.android.material.R.attr.colorOnSurface
         recordingHint.setTextColor(MaterialColors.getColor(recordingHint, color))
-        recordingHint.setText(if (cancel) R.string.omni_voice_hud_cancel else R.string.omni_voice_hud_send)
+        recordingHint.setText(when {
+            cancel -> R.string.omni_voice_hud_cancel
+            recordingCapped -> R.string.omni_voice_hud_limit
+            else -> R.string.omni_voice_hud_send
+        })
         recordingLevel.setCanceling(cancel)
     }
 
@@ -2036,6 +2053,7 @@ class MainActivity : AppCompatActivity() {
         turn.held.set(false)
         heldVoiceTurn = null
         cancelHoldOnRelease = false
+        recordingCapped = false
         btnHoldToTalk.parent?.requestDisallowInterceptTouchEvent(false)
         recordingTimer.stop()
         recordingHud.isVisible = false
@@ -2556,10 +2574,17 @@ class MainActivity : AppCompatActivity() {
         etInput.post(deliverVoiceTranscription)
     }
 
+    private fun restoreComposerDraft(text: String) {
+        useVoiceInput = false
+        etInput.setText(text)
+        etInput.setSelection(text.length)
+        refreshSendButtonState()
+    }
+
     private fun deliverPendingVoiceTranscription() {
         if (isDestroyed || isFinishing || !::engine.isInitialized) return
         val selected = LlamaEngine.getSelectedModel(applicationContext)
-        val pending = voiceTranscriptions.take(
+        val delivery = voiceTranscriptions.take(
             resumed = isActivityResumed,
             composerAvailable = etInput.isEnabled && !isBusy() && !isVideoProcessingActive(),
             engineState = engine.state.value,
@@ -2567,15 +2592,27 @@ class MainActivity : AppCompatActivity() {
             matchesModel = { RuntimeModelCompatibility.sameWeights(it, selected) },
         ) ?: return
         val existingDraft = etInput.text?.toString().orEmpty()
+        val transcript = delivery.entry.text
         if (existingDraft.isBlank()) {
-            etInput.setText(pending.text)
-            handleUserInput()
+            if (delivery.matchesOriginalTarget) {
+                etInput.setText(transcript)
+                handleUserInput()
+                if (etInput.text?.toString() == transcript && useVoiceInput) {
+                    // A send rejected before the reload starts can leave the transcript in place.
+                    useVoiceInput = false
+                    refreshSendButtonState()
+                }
+            } else {
+                restoreComposerDraft(transcript)
+            }
         } else {
             val start = etInput.selectionStart.coerceIn(0, existingDraft.length)
-            val end = etInput.selectionEnd.coerceIn(start, existingDraft.length)
+            val end = if (delivery.matchesOriginalTarget) {
+                etInput.selectionEnd.coerceIn(start, existingDraft.length)
+            } else start
             useVoiceInput = false
-            etInput.text?.replace(start, end, pending.text)
-            etInput.setSelection(start + pending.text.length)
+            etInput.text?.replace(start, end, transcript)
+            etInput.setSelection(start + transcript.length)
             refreshSendButtonState()
         }
         scheduleVoiceTranscriptionDelivery()
@@ -3215,6 +3252,8 @@ class MainActivity : AppCompatActivity() {
 /** Holds completed voice input until the current composer can dispatch it. */
 internal class VoiceTranscriptionQueue {
     data class Entry(val text: String, val conversationId: String?, val model: ModelInfo)
+    data class Delivery(val entry: Entry, val matchesOriginalTarget: Boolean)
+
     private val pending = ArrayDeque<Entry>()
     val isEmpty: Boolean get() = pending.isEmpty()
 
@@ -3228,16 +3267,13 @@ internal class VoiceTranscriptionQueue {
         engineState: LlamaState,
         conversationId: String?,
         matchesModel: (ModelInfo) -> Boolean,
-    ): Entry? {
+    ): Delivery? {
         if (!resumed || !composerAvailable) return null
         when (engineState) {
             LlamaState.Initialized, LlamaState.ModelReady, is LlamaState.Error -> Unit
             else -> return null
         }
-        while (pending.isNotEmpty()) {
-            val entry = pending.removeFirst()
-            if (entry.conversationId == conversationId && matchesModel(entry.model)) return entry
-        }
-        return null
+        val entry = pending.removeFirstOrNull() ?: return null
+        return Delivery(entry, entry.conversationId == conversationId && matchesModel(entry.model))
     }
 }

@@ -2,7 +2,10 @@ package com.mobiinfer.demo
 
 import com.sun.management.ThreadMXBean
 import java.lang.management.ManagementFactory
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -220,6 +223,30 @@ class OmniVoiceSessionTest {
         assertFalse(OmniVoiceSession.needsVoiceTts(duplexMode = false, spokenReply = false))
         assertTrue(OmniVoiceSession.needsVoiceTts(duplexMode = false, spokenReply = true))
         assertTrue(OmniVoiceSession.needsVoiceTts(duplexMode = true, spokenReply = false))
+    }
+
+    @Test
+    fun captureLimitNotifiesWhileWaitingForTheReleaseGesture() = runBlocking {
+        val turn = OmniVoiceSession.Turn(reply = false)
+        val notified = CompletableDeferred<Unit>()
+        val waiting = launch {
+            turn.awaitReleaseAfterCapture { check(notified.complete(Unit)) }
+        }
+
+        withTimeout(2_000) { notified.await() }
+        assertTrue(waiting.isActive)
+        assertTrue(turn.held.get())
+
+        turn.discarded.set(true)
+        turn.held.set(false)
+        withTimeout(2_000) { waiting.join() }
+    }
+
+    @Test
+    fun ordinaryReleaseBeforeCaptureEndsDoesNotReportTheLimit() = runBlocking {
+        val turn = OmniVoiceSession.Turn(reply = false)
+        turn.held.set(false)
+        turn.awaitReleaseAfterCapture { error("Capture already released") }
     }
 
     @Test

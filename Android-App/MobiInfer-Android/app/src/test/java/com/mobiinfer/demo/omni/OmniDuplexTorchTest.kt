@@ -92,16 +92,28 @@ class OmniDuplexTorchTest {
     }
 
     @Test
-    fun cameraPreviewLossClearsAnAcceptedTorchRequest() {
+    fun cameraPreviewLossForcesTheNextEnableToReachCameraHardware() {
+        var cameraAvailable = true
+        val requests = mutableListOf<Boolean>()
         val controller = DuplexHardwareActionController(
-            applyCamera2Torch = { enabled -> enabled },
+            applyCamera2Torch = { enabled ->
+                requests.add(enabled)
+                cameraAvailable
+            },
             findStandaloneTorch = { null },
         )
         val changes = mutableListOf<Boolean>()
         controller.onTorchStateChanged = { changes.add(it) }
-        controller.setFlashlight(true)
+        assertEquals(DuplexHardwareActionController.FlashlightResult.OK, controller.setFlashlight(true))
+
+        cameraAvailable = false
         controller.onCameraPreviewClosed()
         assertFalse(controller.isTorchEnabled)
-        assertEquals(listOf(true, false), changes)
+        assertEquals(DuplexHardwareActionController.FlashlightResult.TORCH_REQUEST_FAILED, controller.setFlashlight(true))
+
+        cameraAvailable = true
+        assertEquals(DuplexHardwareActionController.FlashlightResult.OK, controller.setFlashlight(true))
+        assertEquals(listOf(true, true, true), requests)
+        assertEquals(listOf(true, false, true), changes)
     }
 }

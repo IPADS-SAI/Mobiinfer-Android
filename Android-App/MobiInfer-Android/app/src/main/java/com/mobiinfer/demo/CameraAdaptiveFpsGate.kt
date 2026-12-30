@@ -32,6 +32,7 @@ internal class CameraAdaptiveFpsGate(
     private var staticCadence = false
     private var thermalThrottled = false
     private var forcePending = false
+    private var forceSamplePending = false
     private var idleListening = false
     private var lastVisionCostMs = 0L
     private var acceptedFrames = 0L
@@ -44,6 +45,11 @@ internal class CameraAdaptiveFpsGate(
         val acceptedFrames: Long,
         val skippedFrames: Long,
     )
+
+    /** Bypasses the sampler cadence once per force request, even if thermal limits defer submission. */
+    @Synchronized
+    fun isSampleDue(elapsedMs: Long, intervalMs: Long): Boolean =
+        forceSamplePending || elapsedMs >= intervalMs
 
     /**
      * Takes row-major unsigned luma bytes. The caller may reuse its input buffer as soon as
@@ -62,7 +68,7 @@ internal class CameraAdaptiveFpsGate(
         lastSampleMs = capturedAtMs
 
         val wake = forcePending || (!idleListening && staticCadence && moving)
-        forcePending = false
+        forceSamplePending = false
         if (wake || moving) {
             staticStreak = 0
             staticCadence = false
@@ -73,6 +79,7 @@ internal class CameraAdaptiveFpsGate(
         }
 
         if ((wake && !thermalThrottled) || lastAcceptedMs < 0L || capturedAtMs - lastAcceptedMs >= intervalMs()) {
+            forcePending = false
             lastAcceptedMs = capturedAtMs
             acceptedFrames++
             return true
@@ -105,6 +112,7 @@ internal class CameraAdaptiveFpsGate(
         staticStreak = 0
         staticCadence = false
         forcePending = true
+        forceSamplePending = true
     }
 
     @Synchronized
@@ -124,6 +132,7 @@ internal class CameraAdaptiveFpsGate(
         staticStreak = 0
         staticCadence = false
         forcePending = false
+        forceSamplePending = false
         thermalThrottled = false
         lastVisionCostMs = 0L
         acceptedFrames = 0L
