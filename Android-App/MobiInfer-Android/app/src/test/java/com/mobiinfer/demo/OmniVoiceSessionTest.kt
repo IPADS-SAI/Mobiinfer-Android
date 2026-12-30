@@ -714,4 +714,18 @@ class OmniVoiceSessionTest {
         assertEquals(14_400, OmniVoiceSession.computeBargeInFlushTargetSamples(11_200, 9_600, 16_000))
         assertEquals(16_000, OmniVoiceSession.computeBargeInFlushTargetSamples(14_400, 9_600, 16_000))
     }
+
+    @Test
+    fun resolveDuplexMaxSliceNums_keepsNormalCameraSingleSliceAndUpgradesScreenShare() {
+        assertEquals(1, OmniVoiceSession.resolveDuplexMaxSliceNums(forceScreenShareFrames = false))
+        assertEquals(2, OmniVoiceSession.resolveDuplexMaxSliceNums(forceScreenShareFrames = true))
+        assertEquals(
+            2,
+            OmniVoiceSession.resolveDuplexMaxSliceNums(forceScreenShareFrames = false, isQuickVisionPrompt = true),
+        )
+        assertEquals(
+            2,
+            OmniVoiceSession.resolveDuplexMaxSliceNums(forceScreenShareFrames = true, isQuickVisionPrompt = true),
+        )
+    }
 }

@@ -1616,7 +1616,7 @@ internal class OmniVideoCallController(
                 crop: CameraFrameCrop,
                 now: Long,
                 request: Long,
-                rgb: (Int, Int) -> Int,
+                rgb: RgbPixelReader,
             ) {
                 synchronized(fpsGate) {
                     if (!isCurrent() || frameView != view || request != frameRequest) return

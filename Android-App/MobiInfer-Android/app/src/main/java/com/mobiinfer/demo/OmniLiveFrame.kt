@@ -11,6 +11,12 @@ import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
 internal const val OMNI_LIVE_FRAME_MAX_EDGE = 448
+internal const val OMNI_CAMERA_MIN_ASPECT = 3f / 4f
+internal const val OMNI_CAMERA_MAX_ASPECT = 4f / 3f
+
+internal fun interface RgbPixelReader {
+    fun read(x: Int, y: Int): Int
+}
 
 internal sealed interface OmniDuplexImage {
     class Encoded(val bytes: ByteArray) : OmniDuplexImage
@@ -100,8 +106,11 @@ internal class CameraFrameCrop(
     private val swapsAxes = rotation == 90 || rotation == 270
     private val uprightWidth = if (swapsAxes) height else width
     private val uprightHeight = if (swapsAxes) width else height
-    private val cropWidth = (uprightHeight * aspect).roundToInt().coerceIn(1, uprightWidth)
-    private val cropHeight = (uprightWidth / aspect).roundToInt().coerceIn(1, uprightHeight)
+    private val bufferAspect = uprightWidth.toFloat() / uprightHeight.coerceAtLeast(1).toFloat()
+    private val effectiveAspect = (if (aspect.isFinite() && aspect > 0f) aspect else bufferAspect)
+        .coerceIn(minOf(OMNI_CAMERA_MIN_ASPECT, bufferAspect), maxOf(OMNI_CAMERA_MAX_ASPECT, bufferAspect))
+    private val cropWidth = (uprightHeight * effectiveAspect).roundToInt().coerceIn(1, uprightWidth)
+    private val cropHeight = (uprightWidth / effectiveAspect).roundToInt().coerceIn(1, uprightHeight)
     private val cropLeft = (uprightWidth - cropWidth) / 2
     private val cropTop = (uprightHeight - cropHeight) / 2
     val rgbSize = liveCameraSize(cropWidth, cropHeight)
@@ -138,20 +147,54 @@ internal class CameraFrameCrop(
         }
     }
 
-    fun packRgb(read: (Int, Int) -> Int): OmniDuplexImage.RawRgb {
-        val rgb = ByteArray(rgbSize.width * rgbSize.height * 3)
+    fun packRgb(read: RgbPixelReader): OmniDuplexImage.RawRgb {
+        val outW = rgbSize.width
+        val outH = rgbSize.height
+        val rgb = ByteArray(outW * outH * 3)
         var offset = 0
-        for (y in 0 until rgbSize.height) {
-            val uy = uprightY(y, rgbSize.height)
-            for (x in 0 until rgbSize.width) {
-                val ux = uprightX(x, rgbSize.width)
-                val pixel = read(sourceX(ux, uy), sourceY(ux, uy))
-                rgb[offset++] = (pixel ushr 16).toByte()
-                rgb[offset++] = (pixel ushr 8).toByte()
-                rgb[offset++] = pixel.toByte()
+        if (cropWidth == outW && cropHeight == outH) {
+            for (y in 0 until outH) {
+                val uy = cropTop + y
+                for (x in 0 until outW) {
+                    val ux = cropLeft + if (mirror) cropWidth - 1 - x else x
+                    val pixel = read.read(sourceX(ux, uy), sourceY(ux, uy))
+                    rgb[offset++] = (pixel ushr 16).toByte()
+                    rgb[offset++] = (pixel ushr 8).toByte()
+                    rgb[offset++] = pixel.toByte()
+                }
+            }
+            return OmniDuplexImage.RawRgb(rgb, outW, outH)
+        }
+
+        // Fast allocation-free area-box downsampling over the exact upright source span of each
+        // output pixel so every source pixel contributes and 1-2 px text strokes are never skipped.
+        for (y in 0 until outH) {
+            val sy0 = (y * cropHeight / outH).coerceAtMost(cropHeight - 1)
+            val sy1 = ((y + 1) * cropHeight / outH).coerceIn(sy0 + 1, cropHeight)
+            for (x in 0 until outW) {
+                val sx0 = (x * cropWidth / outW).coerceAtMost(cropWidth - 1)
+                val sx1 = ((x + 1) * cropWidth / outW).coerceIn(sx0 + 1, cropWidth)
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                val count = (sy1 - sy0) * (sx1 - sx0)
+                for (sy in sy0 until sy1) {
+                    val uy = cropTop + sy
+                    for (sx in sx0 until sx1) {
+                        val ux = cropLeft + if (mirror) cropWidth - 1 - sx else sx
+                        val pixel = read.read(sourceX(ux, uy), sourceY(ux, uy))
+                        rSum += (pixel ushr 16) and 0xff
+                        gSum += (pixel ushr 8) and 0xff
+                        bSum += pixel and 0xff
+                    }
+                }
+                val half = count ushr 1
+                rgb[offset++] = ((rSum + half) / count).toByte()
+                rgb[offset++] = ((gSum + half) / count).toByte()
+                rgb[offset++] = ((bSum + half) / count).toByte()
             }
         }
-        return OmniDuplexImage.RawRgb(rgb, rgbSize.width, rgbSize.height)
+        return OmniDuplexImage.RawRgb(rgb, outW, outH)
     }
 }
 

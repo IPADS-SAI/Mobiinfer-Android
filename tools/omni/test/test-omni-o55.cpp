@@ -5760,14 +5760,19 @@ static int test_t2w_nt2_cache_selection() {
 
     const auto nt2 = (dir / "prompt_cache-nt2.gguf").string();
     const auto nt3 = (dir / "prompt_cache-nt3.gguf").string();
+    const auto nt4 = (dir / "prompt_cache-nt4.gguf").string();
+    const auto nt6 = (dir / "prompt_cache-nt6.gguf").string();
     const auto legacy = (dir / "prompt_cache.gguf").string();
-    const auto resolve = [&](const char * cache_override, const char * nt) {
-        for (const auto & path : t2w_prompt_cache_candidates(dir.string(), true, cache_override, nt)) {
+    const auto resolve_mode = [&](bool duplex, const char * cache_override, const char * nt) {
+        for (const auto & path : t2w_prompt_cache_candidates(dir.string(), duplex, cache_override, nt)) {
             if (t2w_prompt_cache_is_usable(path)) {
                 return path;
             }
         }
         return std::string{};
+    };
+    const auto resolve = [&](const char * cache_override, const char * nt) {
+        return resolve_mode(true, cache_override, nt);
     };
     const auto write_cache = [&](const std::string & path, int steps) {
         const ggml_context_ptr ctx(ggml_init({8192, nullptr, false}));
@@ -5800,6 +5805,21 @@ static int test_t2w_nt2_cache_selection() {
     CHECK(resolve("", "2") == nt2);
     CHECK(resolve("nt2", "") == nt2);
     CHECK(resolve("nt3", "2") == nt3);
+    // Duplex default order is nt4 -> nt3 -> nt6 -> prompt_cache.gguf; explicit overrides remain honored.
+    CHECK(write_cache(nt4, 4));
+    CHECK(write_cache(nt6, 6));
+    CHECK(resolve("", "") == nt4);
+    CHECK(resolve("", "3") == nt3);
+    CHECK(resolve("", "4") == nt4);
+    CHECK(resolve("", "6") == nt6);
+    CHECK(resolve("nt3", "") == nt3);
+    CHECK(resolve("nt6", "") == nt6);
+    CHECK(resolve("", "2") == nt2);
+    // Non-duplex default order remains nt6 -> nt4 -> nt3.
+    CHECK(resolve_mode(false, "", "") == nt6);
+    CHECK(fs::remove(nt4));
+    CHECK(resolve("", "") == nt3);
+    CHECK(fs::remove(nt6));
     std::ofstream(nt2 + ".part").put('x');
     CHECK(resolve("", "2") == nt3);
     CHECK(fs::remove(nt2 + ".part"));

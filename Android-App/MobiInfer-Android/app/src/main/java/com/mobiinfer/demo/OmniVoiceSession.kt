@@ -1190,6 +1190,7 @@ internal class OmniVoiceSession {
             pushDuplexUnitTracked(
                 audioPcm16k = null,
                 image = frame.image,
+                maxSliceNums = resolveDuplexMaxSliceNums(call.forceScreenShareFrames),
                 userSeq = visionSeqCounter.incrementAndGet(),
                 cameraGeneration = frame.generation,
                 visionCapturedElapsedMs = if (useEnqueueTimestamp) 0L else frame.capturedAtMs,
@@ -1739,6 +1740,7 @@ internal class OmniVoiceSession {
                             pushDuplexUnitTracked(
                                 audioPcm16k = audioPayload,
                                 image = admitted?.image,
+                                maxSliceNums = if (admitted != null) resolveDuplexMaxSliceNums(call.forceScreenShareFrames) else 1,
                                 userSeq = if (admitted != null) visionSeqCounter.incrementAndGet() else 0L,
                                 cameraGeneration = admitted?.generation ?: cameraGeneration,
                                 audioSampleCount = if (audioPayload != null) captured.sampleCount else 0,
@@ -1815,7 +1817,14 @@ internal class OmniVoiceSession {
                                     audioPcm16k = null,
                                     image = admitted?.image,
                                     eventText = prompt.text,
-                                    maxSliceNums = 1,
+                                    maxSliceNums = if (admitted != null) {
+                                        resolveDuplexMaxSliceNums(
+                                            forceScreenShareFrames = call.forceScreenShareFrames,
+                                            isQuickVisionPrompt = prompt.requiresVision,
+                                        )
+                                    } else {
+                                        1
+                                    },
                                     userSeq = if (admitted != null) visionSeqCounter.incrementAndGet() else -2L,
                                     cameraGeneration = cameraGeneration,
                                     visionCapturedElapsedMs = admitted?.capturedAtMs ?: 0L,
@@ -2962,6 +2971,11 @@ internal class OmniVoiceSession {
 
         internal fun forceVideoCapture(explicitRefresh: Boolean, speechOnset: Boolean = false): Boolean =
             explicitRefresh || speechOnset
+
+        internal fun resolveDuplexMaxSliceNums(
+            forceScreenShareFrames: Boolean,
+            isQuickVisionPrompt: Boolean = false,
+        ): Int = if (forceScreenShareFrames || isQuickVisionPrompt) 2 else 1
 
         internal fun completedToolCallsForDispatch(text: String): List<OmniDuplexToolBridge.ParsedCall> {
             if (!text.contains("</tool_call>") && !text.contains("<|tool_call_end|>") && !text.contains("</function>")) {
