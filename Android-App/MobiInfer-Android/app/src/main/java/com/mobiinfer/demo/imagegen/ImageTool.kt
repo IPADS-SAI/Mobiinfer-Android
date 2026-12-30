@@ -25,32 +25,23 @@ object ImageTool {
 
     // A model call alone is not permission to unload chat and start diffusion.
     // Match a request in the current composer text, never history or attachment text.
-    private val textOnly = Regex(
-        """(?:不要|不用|无须|无需|無需|别|別|禁止|停止|不需要).{0,12}(?:[画畫绘繪]|生成|生[图圖])|""" +
-            """怎么|怎麼|如何|为什么|為什麼|教我|解释|解釋|提示[词詞]|代码|程式碼|只用文字|""" +
-            """\b(?:do not|don['’]t|never|how (?:to|do|can)|explain|prompt|code|nicht|kein|wie)\b""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val chineseRequest = Regex(
-        """(?:^|[，。！、,!\n])\s*(?:[请請再]|麻[烦煩]|能不能|能否|可以|[帮幫给給为為]我|""" +
-            """我想[让讓]你|重新|直接|现在|現在|用生[图圖]工具|调用生图工具){0,6}""" +
-            """(?:[画畫]|绘制|繪製|绘画|繪畫|生[图圖]|""" +
-            """(?:生成|创作|創作|制作|製作|设计|設計).{0,60}?""" +
-            """(?:[图圖][片像]|[张張][图圖]|插[画畫]|照片|海[报報]|[头頭]像|壁纸|桌布|一幅[画畫]|logo))""" +
-            """(?!面|质|質|家|风|風|的|[图圖]?(?:功能|工具|接口|失败|失敗|模型|了吗|了嗎))""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val westernRequest = Regex(
-        """^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:draw|paint|sketch|illustrate|""" +
-            """(?:generate|make|create|design|render)\b.{0,60}\b(?:picture|image|photo|poster|logo|illustration|portrait|painting))\b|""" +
-            """^(?:bitte\s+)?(?:zeichne|male|erstelle.{0,40}\b(?:bild|foto|poster|logo))\b""",
-        RegexOption.IGNORE_CASE,
-    )
+    // One alternative per line. Input language is independent of the app locale.
+    private fun loadPattern(name: String): Regex? {
+        val path = "/com/mobiinfer/demo/$name.regex"
+        val stream = ImageTool::class.java.getResourceAsStream(path) ?: return null
+        val pattern = stream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+            lines.filter { it.isNotBlank() }.joinToString("|")
+        }
+        return pattern.takeIf { it.isNotEmpty() }?.toRegex(RegexOption.IGNORE_CASE)
+    }
+
+    private val drawingRequest by lazy { loadPattern("image-request") }
+    private val textOnly by lazy { loadPattern("image-text-only") }
 
     internal fun requestedByUser(userText: String): Boolean {
         val text = userText.trim()
-        return (chineseRequest.containsMatchIn(text) || westernRequest.containsMatchIn(text)) &&
-            !textOnly.containsMatchIn(text)
+        // If either resource is missing, keep the turn in chat.
+        return drawingRequest?.containsMatchIn(text) == true && textOnly?.containsMatchIn(text) == false
     }
 
     /** One parsed call. [prompt] is the user-facing description of the image. */

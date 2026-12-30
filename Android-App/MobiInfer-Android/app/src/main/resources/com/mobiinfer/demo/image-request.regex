@@ -1,0 +1,3 @@
+(?:^|[，。！、,!\n])\s*(?:[请請再]|麻[烦煩]|能不能|能否|可以|[帮幫给給为為]我|我想[让讓]你|重新|直接|现在|現在|用生[图圖]工具|调用生图工具){0,6}(?:[画畫]|绘制|繪製|绘画|繪畫|生[图圖]|(?:生成|创作|創作|制作|製作|设计|設計).{0,60}?(?:[图圖][片像]|[张張][图圖]|插[画畫]|照片|海[报報]|[头頭]像|壁纸|桌布|一幅[画畫]|logo))(?!面|质|質|家|风|風|的|[图圖]?(?:功能|工具|接口|失败|失敗|模型|了吗|了嗎))
+^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:draw|paint|sketch|illustrate|(?:generate|make|create|design|render)\b.{0,60}\b(?:picture|image|photo|poster|logo|illustration|portrait|painting))\b
+^(?:bitte\s+)?(?:zeichne|male|erstelle.{0,40}\b(?:bild|foto|poster|logo))\b
