@@ -11,6 +11,7 @@
 #include "jni_dense_helpers.h"
 #include "jni_device_probe.h"
 #include "jni_moe_plan.h"
+#include "jni_qwen_text.h"
 #include "llama-moe-portable/provider.hpp"
 #include "llama.h"
 #include "moe_config.h"
@@ -163,6 +164,7 @@ private:
     void         reset_long_term_states(bool clear_kv_cache = true);
     void         reset_short_term_states();
     const char * assistant_turn_prefix() const;
+    bool         use_qwen_text_template() const;
     bool         shift_context(int required);
     std::string  chat_add_and_format(
             const std::string & role,
@@ -211,6 +213,7 @@ private:
     std::string                system_prompt_text_;
 
     std::vector<common_chat_msg> chat_msgs_;
+    QwenTextTail              qwen_text_tail_ = QwenTextTail::fresh;
     llama_pos                  system_prompt_position_    = 0;
     llama_pos                  current_position_          = 0;
     llama_pos                  generation_start_position_ = 0;

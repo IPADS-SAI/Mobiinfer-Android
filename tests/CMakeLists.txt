@@ -946,6 +946,12 @@ target_compile_features(test-jni-moe-plan PRIVATE cxx_std_17)
 llama_test(test-jni-moe-plan)
 set_tests_properties(test-jni-moe-plan PROPERTIES TIMEOUT 10)
 
+add_executable(test-jni-qwen-text
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-qwen-text.cpp)
+target_link_libraries(test-jni-qwen-text PRIVATE llama-common)
+target_compile_features(test-jni-qwen-text PRIVATE cxx_std_17)
+llama_test(test-jni-qwen-text WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+
 if (UNIX)
     add_executable(test-android-env-guard test-android-env-guard.cpp)
     target_include_directories(test-android-env-guard PRIVATE
@@ -1428,6 +1434,7 @@ set(MOBI_L0_CTESTS
     test-htp-slab-table
     test-jni-c-abi-guard
     test-jni-moe-plan
+    test-jni-qwen-text
     test-jni-utf8
     test-kv-block-index
     test-kv-cells
