@@ -1,0 +1,88 @@
+#version 450
+// One 64-thread group for each (256 hidden units, expert). Input is
+// [up[n][rows], gate[n][rows]]. Each thread consumes four adjacent elements.
+// rows must be divisible by 256; dispatch(rows / 256, n, 1).
+layout(local_size_x=64) in;
+layout(set=0,binding=2,std430) readonly buffer Projections { vec4 z[]; };
+layout(set=0,binding=1,std430) writeonly buffer Activations { uint x[]; };
+layout(push_constant) uniform Params { uint rows; uint xstride; uint n; } p;
+shared uint scratch[64];
+shared float iscale;
+
+// Match the polynomial used in ggml-cpu/vec.h (ARM ggml_v_expf).
+// The final power of two is split to keep both exponents in normal range.
+vec4 exp_arm(vec4 t) {
+    precise vec4 a=clamp(t,vec4(-104.0),vec4(89.0));
+    precise vec4 k=fma(a,vec4(uintBitsToFloat(0x3fb8aa3bu)),vec4(12582912.0))-vec4(12582912.0);
+    precise vec4 b=fma(-k,vec4(uintBitsToFloat(0x3f317200u)),a);
+    b=fma(-k,vec4(uintBitsToFloat(0x35bfbe8eu)),b);
+    precise vec4 square=b*b;
+    precise vec4 h=fma(vec4(uintBitsToFloat(0x3c072010u)),b,vec4(uintBitsToFloat(0x3d2b9f17u)));
+    precise vec4 l=fma(vec4(uintBitsToFloat(0x3e2aaf33u)),b,vec4(uintBitsToFloat(0x3efffedbu)));
+    precise vec4 approx=fma(fma(h,square,l),square,vec4(uintBitsToFloat(0x3f7ffff6u))*b);
+    ivec4 lo=clamp(ivec4(k),ivec4(-126),ivec4(126));
+    vec4 pow2=uintBitsToFloat(uvec4(lo+127)<<23u);
+    vec4 factor=uintBitsToFloat(uvec4(ivec4(k)-lo+127)<<23u);
+    return fma(pow2,approx,pow2)*factor;
+}
+
+// Use a residual step to limit error where division lowers to a reciprocal.
+// Different devices may still round differently at a quantization threshold.
+float divide_f32(float a,float b) {
+    precise float q=a/b;
+    return q+fma(-q,b,a)/b;
+}
+vec4 swiglu(vec4 up,vec4 gate) {
+    precise vec4 d=vec4(1.0)+exp_arm(-gate);
+    precise vec4 q=gate/d;
+    precise vec4 silu=q+fma(-q,d,gate)/d;
+    return mix(silu,vec4(0.0),isinf(d))*up;
+}
+
+float earlier_peak(float a,float b) {
+    return abs(b)>abs(a)?b:a;
+}
+
+void main() {
+    uint tid=gl_LocalInvocationID.x;
+    uint block=gl_WorkGroupID.y*(p.rows/256u)+gl_WorkGroupID.x;
+    uint i=block*64u+tid;
+    uint base=p.n+block*73u; // leave the n down-projection offsets untouched
+    vec4 v=swiglu(z[i],z[i+p.n*(p.rows/4u)]);
+
+    // Preserve the sign and the first index among equal magnitudes.
+    float peak=earlier_peak(earlier_peak(v.x,v.y),earlier_peak(v.z,v.w));
+    if(any(isnan(v)) || any(isinf(v))) peak=uintBitsToFloat(0x7f800000u);
+    scratch[tid]=floatBitsToUint(peak);
+    barrier();
+    if(tid<8u) {
+        uint first=tid*8u;
+        float groupPeak=uintBitsToFloat(scratch[first]);
+        for(uint j=1u;j<8u;j++)groupPeak=earlier_peak(groupPeak,uintBitsToFloat(scratch[first+j]));
+        scratch[first]=floatBitsToUint(groupPeak);
+    }
+    barrier();
+    if(tid==0u) {
+        float m=uintBitsToFloat(scratch[0]);
+        for(uint j=8u;j<64u;j+=8u)m=earlier_peak(m,uintBitsToFloat(scratch[j]));
+        // ARM quantize_row_q8_K_ref uses -127 divided by the signed maximum.
+        float s=(m==0.0 || isinf(m))?0.0:divide_f32(-127.0,m);
+        bool bad=isinf(m) || isinf(s) || isnan(s);
+        iscale=bad?0.0:s;
+        x[base]=bad?0x7fc00000u:(s==0.0?0u:floatBitsToUint(divide_f32(1.0,s)));
+    }
+    barrier();
+    // One Q8_K block is 1 scale word + 64 packed int8 words + 8 int16 pairs.
+    precise vec4 scaled=v*iscale;
+    ivec4 q=iscale==0.0?ivec4(0):ivec4(clamp(roundEven(scaled),vec4(-127.0),vec4(127.0)));
+    uvec4 u=uvec4(q)&255u;
+    x[base+1u+tid]=u.x|(u.y<<8u)|(u.z<<16u)|(u.w<<24u);
+    scratch[tid]=uint(q.x+q.y+q.z+q.w);
+    barrier();
+    if(tid<8u) {
+        uint j=tid*8u;
+        uint a=scratch[j]+scratch[j+1u]+scratch[j+2u]+scratch[j+3u];
+        uint b=scratch[j+4u]+scratch[j+5u]+scratch[j+6u]+scratch[j+7u];
+        x[base+65u+tid]=(a&65535u)|(b<<16u);
+    }
+}

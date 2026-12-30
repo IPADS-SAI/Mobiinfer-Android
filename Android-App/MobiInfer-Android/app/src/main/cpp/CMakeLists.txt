@@ -95,6 +95,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         jni_dense_chat.cpp
         jni_dense_helpers.cpp
         jni_dense_lifecycle.cpp
+        ${LLAMA_SRC}/src/llama-moe-portable/provider.cpp
         jni_device_probe.cpp
         capability_probe_jni.cpp
         jni_kv_snapshot.cpp
@@ -126,13 +127,15 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         ${LLAMA_SRC}/tools/mtmd
         ${LLAMA_SRC}/tools/omni
         ${LLAMA_SRC}/tools/omni/voxcpm2
+        ${LLAMA_SRC}/src
         ${LLAMA_SRC}/src/moe
         # llama-common/peg-parser pulls in <nlohmann/json_fwd.hpp> via chat.h.
         # The vendored nlohmann headers live under llama.cpp-omni/vendor.
         ${LLAMA_SRC}/vendor)
 
-target_link_libraries(${CMAKE_PROJECT_NAME}
+target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE
         llama
+        ggml-cpu
         moe_server_core
         mobi_moe_runtime
         llama-common
@@ -141,3 +144,8 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
         voxcpm2_runtime
         android
         log)
+
+if (GGML_VULKAN)
+    include(${LLAMA_SRC}/src/llama-moe-portable/vulkan/portable-vulkan.cmake)
+    target_moe_vulkan(${CMAKE_PROJECT_NAME})
+endif()

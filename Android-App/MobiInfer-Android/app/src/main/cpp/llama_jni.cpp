@@ -1027,7 +1027,8 @@ try {
          __func__, (long long) file_size, file_size / (1024.0 * 1024.0 * 1024.0));
 
     mobiinfer::BackendLoadPlan plan{};
-    const int plan_rc = dense.build_backend_load_plan(file_size, g_moe, active_backend, plan);
+    const int plan_rc = dense.build_backend_load_plan(
+        model_path, !g_moe && !dense_server_first, file_size, g_moe, active_backend, plan);
     if (plan_rc != 0) {
         return plan_rc;
     }
