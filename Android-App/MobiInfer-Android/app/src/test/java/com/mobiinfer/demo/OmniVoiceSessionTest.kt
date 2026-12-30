@@ -15,6 +15,21 @@ import org.junit.Test
 
 class OmniVoiceSessionTest {
     @Test
+    fun saturatedSpeechIsDeferredInsteadOfTreatedAsIdleOrAnImmediatePush() {
+        for (camera in listOf(true, false)) for (inFlight in 0..3) {
+            val plan = OmniVoiceSession.planDuplexAudioUnitDispatch(
+                isInitialOpenUnit = false, hasUserSpeech = true, trailingSilenceAfterSpeech = 2,
+                modelSpeakingTurnActive = true, playbackAiSpeaking = true,
+                pendingUnitsInEngine = inFlight, cameraEnabled = camera, visionRefreshRequested = true,
+            )
+            assertEquals(inFlight >= 2, plan.deferSpeech)
+            assertEquals(inFlight < 2, plan.pushAudio)
+            assertEquals(camera && inFlight == 0, plan.attachVision)
+            assertFalse(plan.trailingSilence)
+        }
+    }
+
+    @Test
     fun queuedTrailingSilenceSurvivesBackpressureAndJniRejection() {
         val trailing = OmniVoiceSession.DuplexTrailingSilence()
         trailing.onSpeech()
