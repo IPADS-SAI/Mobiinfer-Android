@@ -1161,14 +1161,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         n_reused++;
     } else {
         int target_idx = 0;
-        const bool can_multi_cache =
-            !graph_reuse_disable &&
-            graph_cache_cap > 1 &&
-            ubatch.n_tokens <= 16;
+        const bool can_multi_cache = llama_context_runtime_config::can_use_multi_graph_cache(
+            graph_reuse_disable, graph_cache_cap, ubatch.n_tokens);
 
         if (can_multi_cache) {
-            // Slots 1..graph_cache_cap-1 are dedicated to small decode/draft graphs (n_tokens <= 16)
-            // so prefill (slot 0) never evicts hot decode graphs and decode slots stay compact.
+            // Slots 1..graph_cache_cap-1 cache decode/draft/duplex graphs (n_tokens <= 128)
+            // so wide prefill (slot 0) never evicts hot small/medium graphs and each slot
+            // only retains bounded scheduler metadata while sharing the single compute buffer.
             int empty_idx = -1;
             int lru_idx   = -1;
             uint64_t lru_tick = UINT64_MAX;
@@ -1253,7 +1252,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 }
             }
 
-            if (moe_slots && moe_slots->prefill_adaptive_io_enabled() && ubatch.n_tokens >= 192) {
+            if (moe_slots && moe_slots->prefill_adaptive_io_enabled() &&
+                (ubatch.n_tokens >= 192 || (ubatch.n_tokens >= 24 && moe_slots->has_prefill_l0_mask()))) {
                 // Overlap Layer 0 delta-chunk allocation + UFS prefetch with sched_alloc_graph
                 // and input upload (safe because model.build_graph already finished).
                 moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
@@ -1316,7 +1316,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // (covers graph-cache hits; cache misses already kicked before sched_alloc_graph when adaptive).
         // At >=192 tokens (192*8 = 1536 activations across 256 experts -> >99% coverage),
         // prefetching Layer 0 immediately overlaps UFS reads with PLE + Layer 0 attention.
-        if (moe_slots && !cache_miss_kicked_l0 && ubatch.n_tokens >= 192) {
+        // At 24..191 tokens (e.g. duplex audio/video prefill), kick only when a prior Layer 0
+        // expert mask is available so we prefetch focused hot experts without loading all 256.
+        if (moe_slots && !cache_miss_kicked_l0 &&
+            (ubatch.n_tokens >= 192 || (ubatch.n_tokens >= 24 && moe_slots->has_prefill_l0_mask()))) {
             moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
         }
         if (moe_slots) {

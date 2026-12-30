@@ -5419,13 +5419,24 @@ static int test_prefill_batch_profile() {
 static int test_progressive_boot_window() {
     CHECK(omni_progressive_boot_window(16, true) == 24);
     CHECK(omni_progressive_boot_window(32, true) == 40);
+    CHECK(omni_progressive_boot_window(40, true) == 40);
+    CHECK(omni_progressive_boot_window(48, true) == 56);
     CHECK(omni_progressive_boot_window(56, false) == 64);
-    CHECK(omni_progressive_boot_window(56, true) == 40);
-    CHECK(omni_progressive_boot_window(80, true) == 40);
+    CHECK(omni_progressive_boot_window(56, true) == 64);
+    CHECK(omni_progressive_boot_window(80, true) == 64);
     CHECK(omni_progressive_boot_window(80, false) == 88);
-    CHECK(omni_progressive_boot_window(120, true) == 40);
-    CHECK(omni_progressive_boot_window(160, true) == 40);
+    CHECK(omni_progressive_boot_window(120, true) == 64);
+    CHECK(omni_progressive_boot_window(160, true) == 64);
     CHECK(omni_progressive_boot_window(160, false) == 88);
+
+    constexpr int64_t k12GiB = 12LL * 1024 * 1024 * 1024;
+    constexpr int64_t k16GiB = 16LL * 1024 * 1024 * 1024;
+    CHECK(omni_duplex_graph_cache_size(true, 8500, k16GiB) == 16);
+    CHECK(omni_duplex_graph_cache_size(true, 7000, k16GiB) == 16);
+    CHECK(omni_duplex_graph_cache_size(true, 6999, k16GiB) == 8);
+    CHECK(omni_duplex_graph_cache_size(true, 8500, k12GiB) == 8);
+    CHECK(omni_duplex_graph_cache_size(false, 8500, k16GiB) == 8);
+    CHECK(omni_duplex_graph_cache_size(true, 7500, 0) == 16);
     return 0;
 }
 

@@ -132,8 +132,22 @@ inline OmniPrefillBatchProfile omni_prefill_batch_profile(
 }
 
 inline int omni_progressive_boot_window(int window, bool is_video) {
-    const int cap = is_video ? 40 : 88;
-    return (window > 16 ? std::min(window, cap - 8) : window) + 8;
+    if (is_video) {
+        if (window >= 48) {
+            return std::min(window, 56) + 8;
+        }
+        return (window > 16 ? std::min(window, 32) : window) + 8;
+    }
+    return (window > 16 ? std::min(window, 80) : window) + 8;
+}
+
+inline int omni_duplex_graph_cache_size(
+        bool is_duplex, int64_t avail_mb, int64_t physical_ram_bytes) {
+    if (is_duplex && avail_mb >= 7000 &&
+        (physical_ram_bytes <= 0 || !omni_requires_low_ram_video_ceiling(physical_ram_bytes))) {
+        return 16;
+    }
+    return 8;
 }
 
 inline bool omni_should_pin_dspark_to_htp1(

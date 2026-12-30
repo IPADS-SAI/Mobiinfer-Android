@@ -33,6 +33,7 @@ public:
     bool prefill_split_overlap_enabled() const;
     bool decode_split_overlap_enabled(int layer, int n_rows, int batch_rows) const;
     bool prefill_cache_warmed() const;
+    bool has_prefill_l0_mask() const;
     void prefetch_first_layer(int n_rows);
     void cancel_first_layer_prefetch();
     void prealloc_pf_delta_pool_async();

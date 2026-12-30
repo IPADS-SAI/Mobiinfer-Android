@@ -94,11 +94,17 @@ void llama_moe_slot_runtime::impl::process_prepare_prefill_pf(int layer, int64_t
     } else if (!prefill_split_mode && !prefill_pf_chained) {
         prefill_pf_drain(false);
     }
-    if (pf_delta_pool_active &&
+    const bool pf_delta_active_now =
+        pf_delta_pool_active &&
+        (pf_delta_in_use.load(std::memory_order_acquire) ||
+         pf_delta_prealloc_active.load(std::memory_order_acquire));
+    if (pf_delta_active_now &&
         llama_moe::should_release_pf_delta_on_layer(
-            layer, first_moe_layer, phase_window,
-            pf_delta_in_use.load(std::memory_order_acquire) ||
-                pf_delta_prealloc_active.load(std::memory_order_acquire))) {
+            layer, first_moe_layer, phase_window, true,
+            env.pf_delta_retain,
+            env.pf_delta_retain ? (int64_t) pressure_read_avail_kb() : 0,
+            env.pf_delta_retain ? llama_moe::pf_delta_prealloc_safety_floor_kb(
+                chunk_paging_grow_floor_kb, effective_pf_delta_shrink_low_kb()) : 0)) {
         release_pf_delta_pool();
     }
 }

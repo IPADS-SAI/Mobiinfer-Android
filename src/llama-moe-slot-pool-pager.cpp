@@ -1239,7 +1239,20 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
     if (!in_shared_tick) {
         lookahead.drain();
         drain_prefill_workers(true);
-        join_pf_delta_prealloc(/*cancel=*/true);
+        bool has_pf_borrowed = false;
+        {
+            std::lock_guard<std::recursive_mutex> plock(chunk_pool_mutex);
+            has_pf_borrowed = !chunk_pool_ledger.pf_borrowed.empty();
+        }
+        if (llama_moe::pf_delta_should_release_for_progressive_boot(
+                in_shared_tick,
+                pf_delta_in_use.load(std::memory_order_acquire),
+                pf_delta_prealloc_active.load(std::memory_order_acquire),
+                has_pf_borrowed)) {
+            release_pf_delta_pool();
+        } else {
+            join_pf_delta_prealloc(/*cancel=*/true);
+        }
     }
     const int32_t limit = max_chunks > 0 ? max_chunks : chunk_paging_boot_step_chunks;
     const int64_t chunk_kb = (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024);

@@ -647,6 +647,12 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 }
             }
 
+            const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
+            if (!has_borrowed &&
+                omni_duplex_graph_cache_size(is_duplex, avail_mb, phys_ram) > 8) {
+                handle->env_guard.set_if_unset("LLAMA_GRAPH_CACHE_SIZE", "16");
+            }
+
             bool standalone_paging = false;
             handle->standalone_htp = !has_borrowed && !experts_dir.empty();
             if (handle->standalone_htp) {
@@ -716,7 +722,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     !set_moe_env("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1") ||
                     !set_moe_env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", "8") ||
                     !set_moe_env("LLAMA_MOE_LOOKAHEAD_HORIZON", "2") ||
-                    !set_moe_env("LLAMA_MOE_PREFETCH_MAX_ROWS", "8") ||
                     !set_moe_env("LLAMA_MOE_PREFETCH_QUEUE", "4") ||
                     !set_moe_env("LLAMA_MOE_EXPERT_READY", "1") ||
                     !set_moe_env("LLAMA_MOE_PREFETCH_REFRESH", "1") ||
@@ -732,6 +737,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 }
                 if (!mobiinfer::android_env_is_set("LLAMA_MOE_PF_PROBATION") &&
                     !set_moe_env("LLAMA_MOE_PF_PROBATION", "1")) {
+                    return 0L;
+                }
+                if (is_duplex && !mobiinfer::android_env_is_set("LLAMA_MOE_PREFILL_WARM_ROWS") &&
+                    !set_moe_env("LLAMA_MOE_PREFILL_WARM_ROWS", "64")) {
                     return 0L;
                 }
 
@@ -763,7 +772,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     !mobiinfer::android_env_is_set("OMNI_DSP_SLOT_MAP_STAGE2") ||
                     mobiinfer::android_env_is_one("OMNI_DSP_SLOT_MAP_STAGE2");
 
-                const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
                 handle->enforce_low_ram_video_ceiling = omni_requires_low_ram_video_ceiling(phys_ram);
                 constexpr int64_t mib = 1024 * 1024;
                 MoeMemoryProbe probe{};
@@ -804,7 +812,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
                     if (!set_moe_env("LLAMA_MOE_CHUNK_PAGING", "0") ||
                         !set_moe_env("LLAMA_MOE_DECODE_WINDOW", std::to_string(profile.window)) ||
-                        !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(draft_max + 1))) {
+                        !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(std::max(1, draft_max + 1))) ||
+                        !set_moe_env("LLAMA_MOE_PREFETCH_MAX_ROWS", std::to_string(std::max(1, draft_max + 1)))) {
                         return 0L;
                     }
                     LOG_I("nativeInit: using fixed-window Hexagon LES (phys_ram_mb=%lld avail_mb=%lld reserve_mib=%lld slot_mib=%lld draft_mib=%lld is_video=%d W=%d DSpark K=%d)",
@@ -842,7 +851,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                          !set_moe_env("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", mobiinfer::kQwen35ChunkEvictWeights)) ||
                         !set_moe_env("LLAMA_MOE_CHUNK_PREALLOC", profile.window > 16 ? "1" : "0") ||
                         !set_moe_env("LLAMA_MOE_DECODE_WINDOW", std::to_string(profile.window)) ||
-                        !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(draft_max + 1)) ||
+                        !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(std::max(1, draft_max + 1))) ||
+                        !set_moe_env("LLAMA_MOE_PREFETCH_MAX_ROWS", std::to_string(std::max(1, draft_max + 1))) ||
                         !set_moe_env("LLAMA_MOE_CHUNK_SLOTS", std::to_string(profile.chunk_slots)) ||
                         !set_moe_env("LLAMA_MOE_K8_BACKINGS", std::to_string(profile.backings)) ||
                         !set_moe_env("LLAMA_MOE_CHUNK_MAX_MAPS", std::to_string(profile.max_maps)) ||
@@ -872,6 +882,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                         (stage2_paged &&
                          (!set_moe_default("LLAMA_MOE_DSP_STAGE2_STREAK", "2") ||
                           !set_moe_default("LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", "0")))) {
+                        return 0L;
+                    }
+                    if (is_duplex && prefill.prefill_banks >= 2 && avail_mb >= 7000 &&
+                        !set_moe_default("LLAMA_MOE_PF_DELTA_RETAIN", "1")) {
                         return 0L;
                     }
                     if (profile.window > 16 &&

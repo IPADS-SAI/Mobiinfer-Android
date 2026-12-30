@@ -1196,7 +1196,7 @@ struct llama_moe_slot_runtime::impl {
     void invalidate_all_dsp_fastpath();
     bool try_activate_dsp_fastpath_locked(layer_state & st, int layer);
     void init_shared_pf_routes();
-    void release_pf_delta_pool();
+    size_t release_pf_delta_pool();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
     std::vector<int32_t> compute_pf_delta_target_chunks(bool base_only = false, int n_banks = 1, int32_t n_rows = 0) const;
@@ -1229,7 +1229,7 @@ struct llama_moe_slot_runtime::impl {
             const std::vector<pending_install> & pending,
             bool window_mode) noexcept;
     void discard_layer_transient_state(int layer) noexcept;
-    void prealloc_pf_delta_pool_async();
+    void prealloc_pf_delta_pool_async(int32_t n_rows = 0);
     void join_pf_delta_prealloc(bool cancel);
     bool resolve_pf_delta_slot_locked(
             const layer_state & st, size_t il, int32_t dgid, int bank_id, int32_t delta_slot,

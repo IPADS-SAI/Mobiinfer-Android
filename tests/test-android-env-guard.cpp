@@ -410,6 +410,8 @@ static void test_moe_full_env_matrix_zero_sticky_residue() {
         "LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS",
         "LLAMA_MOE_PREFILL_DEC_RAM_HIT",
         "LLAMA_MOE_PREFILL_SPLIT",
+        "LLAMA_MOE_PF_DELTA_RETAIN",
+        "LLAMA_GRAPH_CACHE_SIZE",
         "LLAMA_MOE_PREFETCH_MAX_ROWS",
         "LLAMA_MOE_PREFILL_SORT_READS",
         "LLAMA_Q4_HC_FUSED",
