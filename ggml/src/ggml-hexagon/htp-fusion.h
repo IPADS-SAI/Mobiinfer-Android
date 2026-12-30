@@ -46,6 +46,7 @@ enum htp_fusion_flags : uint64_t {
     HTP_FUSE_ROPE_PERMUTE_F16     = (1ULL << 40), // 1099511627776 - fused ROPE + PERMUTE(0,2,1,3) + CPY(F16)
     HTP_FUSE_ROPE_HADAMARD        = (1ULL << 41), // 2199023255552 - fused ROPE[+POST_SCALE]+HADAMARD, HADAMARD+CPY(F16), HADAMARD+GLU_SIGMOID
     HTP_FUSE_FA_QSA_GATHER        = (1ULL << 42), // 4398046511104 - fused GET_ROWS_HEAD_SPLIT_{Q8_0,F16}[+CONCAT](K,V) + HMX FLASH_ATTN_EXT[+QSA_STATS]
+    HTP_FUSE_ADD_ARGMAX           = (1ULL << 43), // ADD + ARGMAX + winning-logit GET_ROWS
 };
 
 static inline bool htp_fusion_enabled(uint64_t flag) {

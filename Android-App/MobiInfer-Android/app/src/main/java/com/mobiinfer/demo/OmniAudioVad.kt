@@ -1,0 +1,172 @@
+package com.mobiinfer.demo
+
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+/** Stateful VAD for mono 16 kHz audio. Keep one instance on the capture thread. */
+internal class OmniAudioVad {
+    var noiseFloorRms = INITIAL_NOISE_RMS
+        private set
+    var frameRms = 0.0
+        private set
+
+    /** One-frame pulse when speech starts under the playback guard. */
+    var bargeIn = false
+        private set
+
+    private var playbackActive = false
+    private var candidateFrames = 0
+    private var hangoverFrames = 0
+
+    fun reset() {
+        noiseFloorRms = INITIAL_NOISE_RMS
+        frameRms = 0.0
+        bargeIn = false
+        playbackActive = false
+        candidateFrames = 0
+        hangoverFrames = 0
+    }
+
+    /** Returns speech activity, including hangover, for one complete PCM16 frame. */
+    fun processFrame(
+        pcm: ShortArray,
+        offset: Int = 0,
+        playing: Boolean = false,
+        playbackLevel: Float = 0f,
+    ): Boolean {
+        require(offset >= 0 && offset <= pcm.size - FRAME_SAMPLES)
+        return analyze(playing, playbackLevel) { pcm[offset + it] / 32768.0 }
+    }
+
+    /** AudioRecord's normalized float path uses the same detector without a conversion buffer. */
+    fun processFrame(
+        pcm: FloatArray,
+        offset: Int = 0,
+        playing: Boolean = false,
+        playbackLevel: Float = 0f,
+    ): Boolean {
+        require(offset >= 0 && offset <= pcm.size - FRAME_SAMPLES)
+        return analyze(playing, playbackLevel) {
+            val sample = pcm[offset + it]
+            if (sample.isFinite()) sample.coerceIn(-1f, 1f).toDouble() else 0.0
+        }
+    }
+
+    // Inline the sample reader so both representations share the DSP with no per-frame allocations.
+    private inline fun analyze(playing: Boolean, playbackLevel: Float, sampleAt: (Int) -> Double): Boolean {
+        bargeIn = false
+        if (playing != playbackActive) {
+            // Idle candidates and hangover cannot satisfy the stricter playback guard, or vice versa.
+            candidateFrames = 0
+            hangoverFrames = 0
+            playbackActive = playing
+        }
+
+        var sum = 0.0
+        for (i in 0 until FRAME_SAMPLES) sum += sampleAt(i)
+        val mean = sum / FRAME_SAMPLES
+        var firstHalfPower = 0.0
+        var secondHalfPower = 0.0
+        var differencePower = 0.0
+        var peak = 0.0
+        var crossings = 0
+        var previous = 0.0
+        var previousSign = 0
+        for (i in 0 until FRAME_SAMPLES) {
+            val sample = sampleAt(i) - mean
+            val power = sample * sample
+            if (i < FRAME_SAMPLES / 2) firstHalfPower += power else secondHalfPower += power
+            peak = maxOf(peak, abs(sample))
+            if (i > 0) {
+                val difference = sample - previous
+                differencePower += difference * difference
+            }
+            previous = sample
+            if (sample != 0.0) {
+                val sign = if (sample > 0.0) 1 else -1
+                if (previousSign != 0 && sign != previousSign) crossings++
+                previousSign = sign
+            }
+        }
+
+        val power = firstHalfPower + secondHalfPower
+        frameRms = sqrt(power / FRAME_SAMPLES)
+        val level = if (playbackLevel.isFinite()) playbackLevel.coerceIn(0f, 1f) else 0f
+        val absoluteFloor = if (playing) PLAYBACK_MIN_RMS + PLAYBACK_LEVEL_GAIN * level else MIN_SPEECH_RMS
+        val snrRatio = if (playing) PLAYBACK_SNR_RATIO else IDLE_SNR_RATIO
+        val zcr = crossings.toDouble() / (FRAME_SAMPLES - 1)
+        val distributedEnergy = peak <= frameRms * MAX_CREST_FACTOR &&
+            minOf(firstHalfPower, secondHalfPower) >= power * MIN_HALF_POWER_SHARE
+        val candidate = distributedEnergy && frameRms >= maxOf(absoluteFloor, noiseFloorRms * snrRatio) &&
+            zcr >= MIN_ZCR && zcr <= MAX_ZCR &&
+            differencePower >= power * MIN_DIFFERENCE_POWER_RATIO &&
+            differencePower <= power * MAX_DIFFERENCE_POWER_RATIO
+
+        val requiredFrames = if (playing) PLAYBACK_ONSET_FRAMES else IDLE_ONSET_FRAMES
+        if (candidate) {
+            if (candidateFrames < requiredFrames) candidateFrames++
+            if (candidateFrames == requiredFrames) {
+                bargeIn = playing && hangoverFrames == 0
+                hangoverFrames = HANGOVER_FRAMES
+                return true
+            }
+        } else {
+            candidateFrames = 0
+        }
+
+        if (hangoverFrames > 0) {
+            hangoverFrames--
+            return true
+        }
+        // An isolated impulse must not raise the gate for the soft syllable after it.
+        if (!candidate && !playing && distributedEnergy) {
+            val target = maxOf(frameRms, MIN_NOISE_RMS)
+            val alpha = if (target > noiseFloorRms) NOISE_RISE_ALPHA else NOISE_FALL_ALPHA
+            noiseFloorRms += alpha * (target - noiseFloorRms)
+        }
+        return false
+    }
+
+    companion object {
+        const val FRAME_SAMPLES = 320 // 20 ms at 16 kHz
+
+        private const val INITIAL_NOISE_RMS = 0.001
+        private const val MIN_NOISE_RMS = 0.0005
+        private const val NOISE_RISE_ALPHA = 0.035
+        private const val NOISE_FALL_ALPHA = 0.015
+        private const val MIN_SPEECH_RMS = 0.0025
+        private const val IDLE_SNR_RATIO = 2.0
+        private const val PLAYBACK_SNR_RATIO = 2.82
+        private const val PLAYBACK_MIN_RMS = 0.012
+        private const val PLAYBACK_LEVEL_GAIN = 0.028
+        private const val MIN_ZCR = 0.009
+        private const val MAX_ZCR = 0.32
+        // Normalized first-difference energy rejects mains hum and high-frequency hiss.
+        private const val MIN_DIFFERENCE_POWER_RATIO = 0.0016
+        private const val MAX_DIFFERENCE_POWER_RATIO = 0.5625
+        private const val MAX_CREST_FACTOR = 9.0
+        private const val MIN_HALF_POWER_SHARE = 0.08
+        private const val IDLE_ONSET_FRAMES = 2
+        private const val PLAYBACK_ONSET_FRAMES = 3
+        private const val HANGOVER_FRAMES = 4
+
+        fun hasAudibleSpeech(pcm: ShortArray): Boolean {
+            val vad = OmniAudioVad()
+            return scan(pcm.size) { vad.processFrame(pcm, offset = it) }
+        }
+
+        fun hasAudibleSpeech(pcm: FloatArray): Boolean {
+            val vad = OmniAudioVad()
+            return scan(pcm.size) { vad.processFrame(pcm, offset = it) }
+        }
+
+        private inline fun scan(sampleCount: Int, process: (Int) -> Boolean): Boolean {
+            var offset = 0
+            while (offset <= sampleCount - FRAME_SAMPLES) {
+                if (process(offset)) return true
+                offset += FRAME_SAMPLES
+            }
+            return false
+        }
+    }
+}

@@ -141,21 +141,25 @@ class ModelDownloadService : Service() {
             val model = ModelInfo.findModelFor(modelId, download.backend)
                 ?: throw IllegalStateException("Model '$modelId' is not supported on backend ${download.backend}")
             require(!model.isLocal)
-            LlamaEngine.getInstanceOrNull()?.releaseModelForDownload(modelId)
-            ModelDownloader.downloadModels(applicationContext, model, beforeInstall = {
-                withContext(Dispatchers.Main.immediate) {
-                    if (download.stopRequested != null) throw CancellationException("Model download stopped")
-                    download.installing = true
-                    markFinalizing(download, getString(R.string.model_download_installing))
-                }
-            }) { progress ->
-                scope.launch {
-                    if (downloads[modelId] !== download || download.stopRequested != null || download.installing) {
-                        return@launch
+            withContext(Dispatchers.IO) {
+                StoragePreflight.reserveModelDownload(applicationContext, model).use { reservation ->
+                    LlamaEngine.getInstanceOrNull()?.releaseModelForDownload(modelId)
+                    ModelDownloader.downloadModels(applicationContext, model, reservation = reservation, beforeInstall = {
+                        withContext(Dispatchers.Main.immediate) {
+                            if (download.stopRequested != null) throw CancellationException("Model download stopped")
+                            download.installing = true
+                            markFinalizing(download, getString(R.string.model_download_installing))
+                        }
+                    }) { progress ->
+                        scope.launch {
+                            if (downloads[modelId] !== download || download.stopRequested != null || download.installing) {
+                                return@launch
+                            }
+                            download.progress = progress
+                            ModelDownloadController.publishProgress(modelId, progress.message, progress.fraction)
+                            postProgress(download)
+                        }
                     }
-                    download.progress = progress
-                    ModelDownloadController.publishProgress(modelId, progress.message, progress.fraction)
-                    postProgress(download)
                 }
             }
             if (download.stopRequested == null) {

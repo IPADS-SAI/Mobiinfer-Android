@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
 import java.io.File
 import java.util.Locale
@@ -73,6 +74,18 @@ object OmniVoicePresetRegistry {
         return discoverPresets(dir).firstOrNull { it.id == selected }?.promptCache?.canonicalPath
     }
 
+    internal fun stagePromptCache(sourceDir: File, stagedDir: File, selectedCache: File): File {
+        val source = sourceDir.canonicalFile
+        val selected = selectedCache.canonicalFile
+        check(selected != source && selected.startsWith(source) && isUsableCache(selected)) {
+            "Selected Omni voice preset is outside the validated Token2Wav directory"
+        }
+        // The private view preserves the layout and may expose verified source files via symlinks.
+        val staged = File(stagedDir, selected.relativeTo(source).path)
+        check(isUsableCache(staged)) { "Selected Omni voice preset is missing from the sidecar view" }
+        return staged
+    }
+
     fun displayName(context: Context, presetId: String): String {
         val id = canonicalId(presetId) ?: DEFAULT_PRESET_ID
         val label = when (id) {
@@ -90,32 +103,78 @@ object OmniVoicePresetRegistry {
         return context.getString(label)
     }
 
+    internal data class PickerOption(val id: String, @field:StringRes val labelRes: Int? = null)
+
+    internal fun discoverInstalledOptions(
+        models: List<ModelInfo>,
+        isInstalled: (ModelInfo) -> Boolean,
+        token2wavDir: (ModelInfo) -> File?,
+        activeModelId: String? = null,
+        nt2Requested: () -> Boolean = { false },
+    ): List<PickerOption> {
+        val directories = models.asSequence()
+            .filter { it.supportsDuplex && isInstalled(it) }
+            .mapNotNull(token2wavDir)
+            .distinct()
+            .toList()
+        if (directories.isEmpty()) return emptyList()
+
+        val namedIds = directories.flatMap(::discoverPresets)
+            .map { it.id }
+            .filter { it != DEFAULT_PRESET_ID }
+            .toSortedSet()
+        val activeDirectory = models.firstOrNull { it.id == activeModelId && it.supportsDuplex && isInstalled(it) }
+            ?.let(token2wavDir)
+        val defaults = activeDirectory?.let(::listOf) ?: directories
+        val defaultLabel = if (defaults.all { usesChineseDefault(it, nt2Requested()) }) {
+            R.string.omni_voice_preset_default_zh
+        } else {
+            R.string.omni_voice_preset_default
+        }
+        return listOf(PickerOption(DEFAULT_PRESET_ID, defaultLabel)) + namedIds.map { PickerOption(it) }
+    }
+
+    private fun usesChineseDefault(directory: File, nt2Requested: Boolean): Boolean {
+        val root = runCatching { directory.canonicalFile }.getOrNull() ?: return false
+        // Match the native Duplex order for the packaged Chinese cache and raw fallback.
+        val candidates = if (nt2Requested) {
+            listOf("prompt_cache-nt2.gguf", "prompt_cache-nt3.gguf", "prompt_cache.gguf") + defaultCacheNames
+        } else {
+            defaultCacheNames
+        }
+        val defaultCache = (candidates + "prompt_bundle_en/prompt_cache.gguf").firstOrNull { path ->
+            val cache = File(root, path)
+            isContained(root, cache) && isUsableCache(cache) &&
+                (path != "prompt_cache-nt2.gguf" || GgufMetadataReader.hasNt2PromptCache(cache))
+        }
+        if (defaultCache != null) return defaultCache == defaultCacheNames.first()
+        return listOf(root, File(root, "prompt_bundle_en"), File(root, "prompt_bundle_zh"))
+            .firstOrNull { (it == root || isContained(root, it)) && ModelStorage.hasRawToken2WavPrompt(it) }
+            ?.name == "prompt_bundle_zh"
+    }
+
     /** Use an Activity context and the same preferences as the session path resolver. */
-    fun showVoicePresetPickerDialog(
+    internal fun showVoicePresetPickerDialog(
         context: Context,
-        token2wavDir: File,
+        options: List<PickerOption>,
         preferences: SharedPreferences,
-        onPresetSelected: (Preset) -> Unit = {},
     ): AlertDialog {
-        val discovered = discoverPresets(token2wavDir)
-        val presets = if (discovered.none { it.id == DEFAULT_PRESET_ID }) {
-            listOf(Preset(DEFAULT_PRESET_ID, token2wavDir)) + discovered
-        } else discovered
         val dialog = AlertDialog.Builder(context)
             .setTitle(R.string.omni_voice_preset_picker_title)
-        if (discovered.isEmpty()) {
+        if (options.isEmpty()) {
             return dialog.setMessage(R.string.omni_voice_preset_unavailable)
                 .setPositiveButton(android.R.string.ok, null)
                 .show()
         }
-        val selected = effectivePreset(presets, getSelectedPresetId(preferences))
-        val labels = presets.map { displayName(context, it.id) }.toTypedArray()
+        val selectedId = getSelectedPresetId(preferences)
+        val selected = options.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
+        val labels = options.map { option ->
+            option.labelRes?.let(context::getString) ?: displayName(context, option.id)
+        }.toTypedArray()
         return dialog.setNegativeButton(android.R.string.cancel, null)
-            .setSingleChoiceItems(labels, presets.indexOf(selected)) { picker, index ->
-                val preset = presets[index]
-                setSelectedPresetId(preferences, preset.id)
+            .setSingleChoiceItems(labels, selected) { picker, index ->
+                setSelectedPresetId(preferences, options[index].id)
                 picker.dismiss()
-                onPresetSelected(preset)
             }
             .show()
     }

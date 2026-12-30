@@ -122,7 +122,7 @@ extern "C" {
 
 JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_TtsEngine_nativeInitOmni(
-    JNIEnv * env, jclass /* cls */,
+    JNIEnv * env, jobject /* thiz */,
     jstring baseLmPath, jstring acousticPath) {
     return jni_guard::jni_catch_all(
         [&]() -> jboolean {
@@ -166,7 +166,7 @@ Java_com_mobiinfer_demo_TtsEngine_nativeInitOmni(
 
 JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_TtsEngine_nativeTtsGenerate(
-    JNIEnv * env, jclass /* cls */,
+    JNIEnv * env, jobject /* thiz */,
     jstring text, jfloat cfgValue, jint timesteps,
     jstring refWavPath, jstring outputPath) {
     return jni_guard::jni_catch_all(
@@ -238,7 +238,7 @@ Java_com_mobiinfer_demo_TtsEngine_nativeTtsGenerate(
 
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_TtsEngine_nativeOmniFree(
-    JNIEnv * /* env */, jclass /* cls */) {
+    JNIEnv * /* env */, jobject /* thiz */) {
     jni_guard::jni_catch_all_void(
         [&]() {
             LOG_I("nativeOmniFree");

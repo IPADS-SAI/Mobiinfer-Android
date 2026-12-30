@@ -43,7 +43,7 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:includeFontPadding="false"
-                android:maxLines="1"
+                android:maxLines="2"
                 android:textColor="@color/on_surface_variant"
                 android:textSize="11sp"
                 android:textStyle="bold" />
@@ -64,11 +64,11 @@
 
     <ImageButton
         android:id="@+id/omni_pill_mute"
-        android:layout_width="36dp"
-        android:layout_height="36dp"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
         android:background="?attr/selectableItemBackgroundBorderless"
         android:contentDescription="@string/omni_pill_mute"
-        android:padding="8dp"
+        android:padding="14dp"
         android:scaleType="fitCenter"
         android:src="@drawable/ic_mic"
         android:tint="@color/on_surface"
@@ -76,22 +76,22 @@
 
     <ImageButton
         android:id="@+id/omni_pill_return"
-        android:layout_width="36dp"
-        android:layout_height="36dp"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
         android:background="?attr/selectableItemBackgroundBorderless"
         android:contentDescription="@string/omni_pill_return_to_call"
-        android:padding="8dp"
+        android:padding="14dp"
         android:scaleType="fitCenter"
         android:src="@drawable/ic_omni_pill_return"
         android:tint="@color/on_surface" />
 
     <ImageButton
         android:id="@+id/omni_pill_end"
-        android:layout_width="36dp"
-        android:layout_height="36dp"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
         android:background="?attr/selectableItemBackgroundBorderless"
         android:contentDescription="@string/omni_pill_hangup"
-        android:padding="8dp"
+        android:padding="14dp"
         android:scaleType="fitCenter"
         android:src="@drawable/ic_call_end"
         android:tint="@color/error" />

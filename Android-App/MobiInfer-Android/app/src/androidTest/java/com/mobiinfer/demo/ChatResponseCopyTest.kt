@@ -9,6 +9,7 @@ import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.noties.markwon.ext.tables.TableRowSpan
+import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -36,7 +37,7 @@ class ChatResponseCopyTest {
             val item = ChatMessage.AiMessage(
                 id = 1L, text = "<think>private</think>\n```kt\n1\n```\n\n```kt\n2\n```", replyComplete = true,
             )
-            val selected = mutableListOf<ChatMessage.AiMessage>()
+            val selected = mutableListOf<Pair<ChatMessage.AiMessage, String>>()
             fun hidden() {
                 assertEquals(View.GONE, files.visibility)
                 assertFalse(files.hasOnClickListeners())
@@ -44,7 +45,7 @@ class ChatResponseCopyTest {
             }
             holder.bind(item)
             hidden()
-            adapter.onReplyFile = { _, reply -> selected.add(reply) }
+            adapter.onReplyFile = { _, reply, markdown -> selected.add(reply to markdown) }
             holder.bind(item)
             val width = (320 * context.resources.displayMetrics.density).toInt()
             row.measure(
@@ -59,7 +60,10 @@ class ChatResponseCopyTest {
             }
             assertTrue(files.contentDescription.isNotBlank())
             assertTrue(files.performClick())
-            assertTrue(selected.single() === item)
+            assertTrue(selected.single().first === item)
+            assertEquals("```kt\n1\n```\n\n```kt\n2\n```", selected.single().second)
+            val minimum = (48 * context.resources.displayMetrics.density).roundToInt()
+            assertTrue(files.width >= minimum && files.height >= minimum)
             holder.showPending(waiting = true)
             hidden()
             holder.bind(item)
@@ -75,7 +79,7 @@ class ChatResponseCopyTest {
             val fresh = item.copy()
             holder.bind(fresh)
             assertTrue(files.performClick())
-            assertTrue(selected.last() === fresh)
+            assertTrue(selected.last().first === fresh)
             holder.onRecycled()
             hidden()
         }
@@ -88,8 +92,13 @@ class ChatResponseCopyTest {
         try {
             val body = "markdown-😀".repeat(70_000)
             val file = ReplyFileExport.stage(dir, body)
-            val uri = androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
-            val intent = ReplyFileCoordinator.shareIntent(uri)
+            val intent = ChatExportCoordinator.replyShareIntent(app, file)
+            val uri = requireNotNull(intent.clipData?.getItemAt(0)?.uri)
+            val displayName = android.provider.OpenableColumns.DISPLAY_NAME
+            app.contentResolver.query(uri, arrayOf(displayName), null, null, null)?.use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("MobiInfer-reply.md", cursor.getString(0))
+            } ?: error("Missing metadata for the Markdown file")
             assertEquals(android.content.Intent.ACTION_SEND, intent.action)
             assertEquals("text/markdown", intent.type)
             assertEquals(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION, intent.flags)

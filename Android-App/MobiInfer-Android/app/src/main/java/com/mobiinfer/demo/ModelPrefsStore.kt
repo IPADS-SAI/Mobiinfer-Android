@@ -184,7 +184,9 @@ object ModelPrefsStore {
     internal fun defaultElasticResizeEnabled(
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
-    ): Boolean = !isXiaomiDevice(manufacturer, brand)
+        socModel: String = currentSocModel(),
+    ): Boolean = !isXiaomiDevice(manufacturer, brand) &&
+        HexagonArch.fromSocModel(socModel) != HexagonArch.V79
 
     enum class LegacySnapdragonChip(val socCode: String) {
         SD_8_GEN_1("SM8450"),
@@ -338,7 +340,7 @@ object ModelPrefsStore {
         ) return
         prefs.edit()
             .putInt(KEY_MEMORY_BUDGET_MB, minOf(11200, computeMaxMemoryBudgetMb(totalBytes)))
-            .putBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
+            .putBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand, soc))
             .apply()
     }
 
@@ -588,9 +590,12 @@ object ModelPrefsStore {
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
         model: ModelInfo? = null,
+        socModel: String = currentSocModel(),
     ): Boolean =
-        model?.hasFixedExpertWindow != true &&
-            preferences.getBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
+        model?.hasFixedExpertWindow != true && preferences.getBoolean(
+            KEY_ELASTIC_RESIZE,
+            defaultElasticResizeEnabled(manufacturer, brand, socModel),
+        )
 
     fun setElasticResizeEnabled(context: Context, enabled: Boolean) =
         setElasticResizeEnabled(prefs(context), enabled)
@@ -600,8 +605,9 @@ object ModelPrefsStore {
         enabled: Boolean,
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
+        socModel: String = currentSocModel(),
     ) {
-        val current = isElasticResizeEnabled(preferences, manufacturer, brand)
+        val current = isElasticResizeEnabled(preferences, manufacturer, brand, socModel = socModel)
         val editor = preferences.edit().putBoolean(KEY_ELASTIC_RESIZE, enabled)
         if (enabled != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
         editor.apply()

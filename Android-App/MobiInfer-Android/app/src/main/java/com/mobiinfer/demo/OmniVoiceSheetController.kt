@@ -3,7 +3,6 @@ package com.mobiinfer.demo
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
@@ -14,6 +13,7 @@ import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.util.TypedValue
@@ -34,7 +34,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -44,6 +43,7 @@ internal class OmniVoiceSheetController(
     private val onSpokenReply: (transcript: String, reply: String) -> Unit,
     private val onToolActivity: (tag: String, summary: String) -> Unit = { _, _ -> },
     private val onSessionStateChanged: () -> Unit,
+    private val onRecap: (String, MeetingMinutesExporter.Session) -> Unit,
 ) {
     private var sheet: VoiceSheet? = null
     private var worker: Job? = null
@@ -67,6 +67,7 @@ internal class OmniVoiceSheetController(
                 current.showError()
             } finally {
                 worker = null
+                current.publishRecap()
                 onSessionStateChanged()
                 current.transcription?.let(onTranscription)
             }
@@ -75,6 +76,18 @@ internal class OmniVoiceSheetController(
 
     fun dismiss() {
         sheet?.close()
+    }
+
+    private class CallRecap(activity: AppCompatActivity, val mode: DuplexCallMode) {
+        val startedAtMs = System.currentTimeMillis()
+        val formatter = localizedDuplexCallRecap(activity)
+        var connectedAtMs: Long? = null
+        var endedAtMs: Long? = null
+        var perfSnapshot: Pair<String, Int>? = null
+
+        fun markEnded() {
+            if (endedAtMs == null) endedAtMs = SystemClock.elapsedRealtime()
+        }
     }
 
     private inner class VoiceSheet(
@@ -98,6 +111,7 @@ internal class OmniVoiceSheetController(
         }
         private var turn: OmniVoiceSession.Turn? = null
         private var duplexCall: OmniVoiceSession.DuplexCall? = null
+        private var callRecap: CallRecap? = null
         private var sessionReady = false
         private var autoDialTriggered = false
         private var cameraPermissionHintShown = false
@@ -246,6 +260,7 @@ internal class OmniVoiceSheetController(
         private fun toggleDuplexCall() {
             val existing = duplexCall
             if (existing != null) {
+                callRecap?.markEnded()
                 existing.active.set(false)
                 session.stopDuplexCall()
                 binding.sheetVoiceRecord.isEnabled = false
@@ -258,12 +273,13 @@ internal class OmniVoiceSheetController(
             if (!useLiveCamera) {
                 binding.sheetVoiceCameraToggle.isEnabled = false
             }
+            val recap = CallRecap(activity, if (useLiveCamera) DuplexCallMode.VIDEO else DuplexCallMode.VOICE)
             val call = OmniVoiceSession.DuplexCall(
                 enableVision = useLiveCamera,
                 toolBridge = toolBridge,
                 frameProvider = {
                     if (binding.sheetVoiceCameraToggle.isChecked && hasCameraPermission()) {
-                        inlineCamera.captureJpeg448()
+                        inlineCamera.captureRgb448()
                     } else {
                         null
                     }
@@ -277,6 +293,7 @@ internal class OmniVoiceSheetController(
                 },
                 onListening = { latencyMs ->
                     if (duplexCall != null) {
+                        if (recap.connectedAtMs == null) recap.connectedAtMs = SystemClock.elapsedRealtime()
                         binding.sheetVoiceStatus.text = if (latencyMs != null && latencyMs > 0) {
                             activity.getString(R.string.omni_voice_duplex_listening_latency, latencyMs)
                         } else {
@@ -284,9 +301,9 @@ internal class OmniVoiceSheetController(
                         }
                     }
                 },
-                onSpeaking = { partialReply, latencyMs ->
+                onSpeaking = { turn, latencyMs ->
                     if (duplexCall != null) {
-                        val previewText = partialReply.ifEmpty { "..." }
+                        val previewText = turn.reply.ifEmpty { "..." }
                         binding.sheetVoiceStatus.text = activity.getString(
                             R.string.omni_voice_duplex_speaking_latency,
                             previewText,
@@ -299,8 +316,13 @@ internal class OmniVoiceSheetController(
                         binding.sheetVoiceStatus.setText(R.string.omni_voice_duplex_interrupted)
                     }
                 },
-                onTurnCommitted = { replyText ->
-                    if (replyText.isNotBlank()) {
+                onPerfStats = { stats, underruns -> recap.perfSnapshot = stats to underruns },
+                onTranscriptTurn = { turn ->
+                    recap.formatter.recordTurn(DuplexRecapTurn(
+                        turn.id.toInt(), turn.explicitUserText, turn.userSpeechDurationMs,
+                        turn.reply, emptyList(), turn.interrupted,
+                    ))
+                    if (turn.reply.isNotBlank()) {
                         val tagRes = if (autoStartVideoCall || useLiveCamera) {
                             R.string.omni_video_call_transcript_tag
                         } else {
@@ -308,7 +330,7 @@ internal class OmniVoiceSheetController(
                         }
                         onSpokenReply(
                             activity.getString(tagRes),
-                            replyText,
+                            turn.reply,
                         )
                     }
                 },
@@ -319,7 +341,13 @@ internal class OmniVoiceSheetController(
                         binding.sheetVoiceToolBanner.isVisible = true
                     }
                 },
-                onToolCompleted = { toolName, displayLabel, chatSummary ->
+                onTranscriptTool = { turnId, outcome ->
+                    val (toolName, displayLabel, chatSummary) = outcome
+                    if (turnId != null && chatSummary.isNotBlank()) {
+                        recap.formatter.recordTurn(DuplexRecapTurn(
+                            turnId.toInt(), null, 0L, "", listOf(chatSummary), false,
+                        ))
+                    }
                     if (duplexCall != null) {
                         binding.sheetVoiceToolBanner.text =
                             activity.getString(R.string.omni_duplex_tool_done, "$toolName · $displayLabel")
@@ -334,6 +362,7 @@ internal class OmniVoiceSheetController(
                 },
             )
             if (session.enqueueDuplex(call)) {
+                callRecap = recap
                 duplexCall = call
                 setModeRadiosEnabled(false)
                 binding.sheetVoiceRecord.setText(R.string.omni_voice_duplex_hangup)
@@ -377,12 +406,22 @@ internal class OmniVoiceSheetController(
             sessionReady = false
             turn?.discarded?.set(true)
             turn?.held?.set(false)
+            callRecap?.markEnded()
             duplexCall?.active?.set(false)
             duplexCall = null
             inlineCamera.release()
             worker?.cancel()
             session.stop()
             onSessionStateChanged()
+        }
+
+        fun publishRecap() {
+            val recap = callRecap ?: return
+            callRecap = null
+            val connected = recap.connectedAtMs ?: return
+            val duration = ((recap.endedAtMs ?: SystemClock.elapsedRealtime()) - connected).coerceAtLeast(0L)
+            val perf = DuplexCallPerfSummary.fromSnapshots(duration, listOfNotNull(recap.perfSnapshot))
+            recap.formatter.publish(recap.mode, duration, recap.startedAtMs, perf, onRecap)
         }
 
         fun showError() {
@@ -401,6 +440,7 @@ internal class OmniVoiceSheetController(
             onReady = {
                 turn = null
                 duplexCall = null
+                publishRecap()
                 sessionReady = true
                 if (binding.sheetVoiceDuplex.isChecked &&
                     readyStatus == R.string.omni_voice_ready
@@ -461,6 +501,7 @@ internal class OmniVoiceSheetController(
         @Volatile private var previewReady = false
         private var started = false
         private var released = false
+        private val frameSampler = OmniCameraFrameSampler()
 
         init {
             preview.surfaceTextureListener = this
@@ -515,40 +556,19 @@ internal class OmniVoiceSheetController(
             released = true
             stop()
             preview.surfaceTextureListener = null
+            frameSampler.release()
             workerThread?.quitSafely()
             workerThread = null
             cameraHandler = null
         }
 
-        suspend fun captureJpeg448(): ByteArray? {
-            if (released || !started || !previewReady) return null
-            val bitmap = withContext(Dispatchers.Main) {
-                if (released || !started || !previewReady || preview.width <= 0 || preview.height <= 0) {
-                    null
-                } else {
-                    val scale = minOf(
-                        1f,
-                        DUPLEX_CAMERA_MAX_EDGE.toFloat() / maxOf(preview.width, preview.height),
-                    )
-                    val w = (preview.width * scale).roundToInt().coerceAtLeast(1)
-                    val h = (preview.height * scale).roundToInt().coerceAtLeast(1)
-                    runCatchingNonCancellation { preview.getBitmap(w, h) }.getOrNull()
+        suspend fun captureRgb448(): OmniDuplexImage.RawRgb? = withContext(Dispatchers.Main.immediate) {
+            val captureGeneration = generation
+            runCatchingNonCancellation {
+                frameSampler.capture(preview, mirror = false) {
+                    !released && started && previewReady && generation == captureGeneration
                 }
-            } ?: return null
-
-            return try {
-                withContext(Dispatchers.IO) {
-                    ByteArrayOutputStream(32 * 1024).use { out ->
-                        if (bitmap.compress(Bitmap.CompressFormat.JPEG, DUPLEX_CAMERA_JPEG_QUALITY, out)) {
-                            out.toByteArray()
-                        } else {
-                            null
-                        }
-                    }
-                }
-            } finally {
-                bitmap.recycle()
-            }
+            }.getOrNull()
         }
 
         private fun closePreview() {
@@ -699,8 +719,6 @@ internal class OmniVoiceSheetController(
 
     private companion object {
         const val TAG = "OmniVoiceSheet"
-        const val DUPLEX_CAMERA_MAX_EDGE = 448
-        const val DUPLEX_CAMERA_JPEG_QUALITY = 80
         const val MAX_PREVIEW_PIXELS = 640L * 480
         const val VIDEO_CALL_PREVIEW_HEIGHT_DP = 340f
     }

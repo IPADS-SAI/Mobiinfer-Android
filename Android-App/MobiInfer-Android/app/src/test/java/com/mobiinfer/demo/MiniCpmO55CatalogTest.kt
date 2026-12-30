@@ -11,6 +11,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.Locale
 
@@ -332,10 +334,15 @@ class MiniCpmO55CatalogTest {
         val siblingVision = writeSidecar(sibling, vision)
         val sharedVision = writeSidecar(shared, vision, verified = false)
         assertEquals(siblingVision.absolutePath, OmniVoiceSession.resolveOmniVisionPath(own, hq4))
+        assertEquals(siblingVision.absolutePath, ModelStorage.resolveOmniVideoPath(own, hq4, "f16"))
+        assertNull(ModelStorage.resolveOmniVideoPath(own, hq4, "q8_0"))
         writeSidecar(shared, vision)
-        assertEquals(sharedVision, ModelStorage.findVerifiedOmniDownloadSidecar(models, hq4, vision, sha))
-        assertNull(ModelStorage.findVerifiedOmniDownloadSidecar(models, hq4, hq4.ggufFileName, sha))
-        assertNull(ModelStorage.findVerifiedOmniDownloadSidecar(models, hq4, vision, "0".repeat(64)))
+        val staged = File(models, "downloads/payload/$vision")
+        assertFalse(ModelStorage.reuseOmniDownloadSidecar(models, hq4, hq4.ggufFileName, sha, staged) {})
+        assertFalse(ModelStorage.reuseOmniDownloadSidecar(models, hq4, vision, "0".repeat(64), staged) {})
+        // A matching cached digest must not allow either fixture through fresh staging verification.
+        assertFalse(ModelStorage.reuseOmniDownloadSidecar(models, hq4, vision, sha, staged) {})
+        assertFalse(staged.exists())
 
         val localVision = writeSidecar(own, vision, verified = false)
         assertEquals(localVision.absolutePath, ModelStorage.resolveEffectiveMmprojPath(own, hq4))
@@ -350,6 +357,62 @@ class MiniCpmO55CatalogTest {
         Files.createSymbolicLink(sharedVision.toPath(), outside.toPath())
         File(siblingVision.path + ".part").createNewFile()
         assertNull(ModelStorage.resolveEffectiveMmprojPath(own, hq4))
+    }
+
+    @Test
+    fun token2wavNt2OnlyDirectoryRequiresAnOptInAndACompleteTwoStepCache() {
+        val directory = tempFolder.newFolder("token2wav")
+        listOf("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf").forEach {
+            File(directory, it).writeText("sidecar")
+        }
+        val nt2 = File(directory, "prompt_cache-nt2.gguf")
+        val nt3 = File(directory, "prompt_cache-nt3.gguf")
+        val legacy = File(directory, "prompt_cache.gguf")
+        fun ready(nt: String? = "2", override: String? = null) =
+            ModelStorage.hasValidToken2WavDir(directory) { OmniEngine.requestsNt2PromptCache(override, nt) }
+
+        assertFalse(ready())
+        nt2.writeText("incomplete")
+        assertFalse(ready())
+        writePromptCache(nt2, 3)
+        assertFalse(ready())
+        writePromptCache(nt2, 2)
+        assertFalse(ready(nt = null))
+        assertFalse(ready(override = "nt3"))
+        assertTrue(ready())
+        assertTrue(ready(nt = null, override = "nt2"))
+        val partial = File(directory, nt2.name + ".part").apply { writeText("in progress") }
+        assertFalse(ready())
+        partial.delete()
+        nt2.writeBytes(nt2.readBytes().dropLast(1).toByteArray())
+        assertFalse(ready())
+        writePromptCache(nt3, 3)
+        assertTrue(ready())
+        nt3.delete()
+        writePromptCache(legacy, 3)
+        assertTrue(ready())
+    }
+
+    private fun writePromptCache(file: File, timesteps: Int) {
+        val tensors = listOf(
+            "prompt_cache.spk_cb",
+            "prompt_cache.conformer_cnn_cache", "prompt_cache.conformer_att_cache",
+            "prompt_cache.estimator_cnn_cache", "prompt_cache.estimator_att_cache",
+        )
+        val buffer = ByteBuffer.allocate(1024).order(ByteOrder.LITTLE_ENDIAN)
+        fun writeString(value: String) {
+            val bytes = value.toByteArray()
+            buffer.putLong(bytes.size.toLong()).put(bytes)
+        }
+        buffer.put("GGUF".toByteArray()).putInt(3).putLong(tensors.size.toLong()).putLong(1)
+        writeString("mtmd.prompt_cache.n_timesteps")
+        buffer.putInt(5).putInt(timesteps)
+        tensors.forEachIndexed { i, name ->
+            writeString(name)
+            buffer.putInt(1).putLong(8).putInt(0).putLong(i * 32L)
+        }
+        val dataStart = (buffer.position() + 31) and -32
+        file.writeBytes(buffer.array().copyOf(dataStart + tensors.size * 32))
     }
 
     @Test
@@ -368,17 +431,65 @@ class MiniCpmO55CatalogTest {
         File(incompleteDraft.path + ".part").createNewFile()
         val t2wFiles = listOf(
             "encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
-            "causal_hift.gguf", "prompt_cache-nt3.gguf",
+            "causal_hift.gguf", "prompt_cache-nt3.gguf", "prompt_bundle_en/prompt_cache.gguf",
         ).map { writeSidecar(sibling, "token2wav-gguf/$it") }
         assertEquals(projector, ModelStorage.resolveOmniProjector(own, hq4))
         assertTrue(ModelStorage.needsIsolatedOmniDraftSearch(own, hq4))
-        val view = requireNotNull(ModelStorage.prepareOmniSidecarView(cache, own, hq4, tts, isolateLlm = true))
         val matches = listOf(tts, projector, draft, File(own, hq4.ggufFileName)) + t2wFiles
+        val digests = (listOf(projector, draft) + t2wFiles).associate {
+            val digest = ModelStorage.computeDigest(it, "SHA-256")
+            // Keep the catalog expectation for discovery of the projector and draft.
+            if (it in t2wFiles) ModelStorage.recordVerifiedSha256Internal(it, digest)
+            it.relativeTo(sibling).path to digest
+        }
+        val view = requireNotNull(
+            ModelStorage.prepareOmniSidecarView(cache, own, hq4, tts, isolateLlm = true, digests = digests),
+        )
         for (source in matches) {
             val root = if (source.toPath().startsWith(own.toPath())) own else sibling
             val alias = File(view, source.relativeTo(root).path)
             assertTrue(Files.isSameFile(source.toPath(), alias.toPath()))
         }
+        val tokenRoot = requireNotNull(ModelStorage.resolveOmniToken2WavDir(view, hq4, digests))
+        assertEquals(
+            File(tokenRoot, "prompt_bundle_en/prompt_cache.gguf").absolutePath,
+            OmniVoicePresetRegistry.resolveSelectedPromptCachePath(tokenRoot, "en"),
+        )
+    }
+
+    @Test
+    fun aliasedAndroidDataRootResolvesSharedToken2WavAndKeepsSelfContainedTierInPlace() {
+        val data = tempFolder.newFolder("data")
+        val user0 = File(tempFolder.root, "user0")
+        Files.createSymbolicLink(user0.toPath(), data.toPath())
+        val models = File(data, "com.mobiinfer.demo/files/models")
+        val aliasedModels = File(user0, "com.mobiinfer.demo/files/models")
+        val cache = tempFolder.newFolder("cache")
+        val model = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        val own = File(models, model.effectiveDirName)
+        val aliasedOwn = File(aliasedModels, model.effectiveDirName)
+        val shared = File(models, "shared/minicpm-o-5_5")
+        val tokenPath = requireNotNull(model.token2wavDir)
+        val tokenFiles = listOf(
+            "encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
+            "causal_hift.gguf", "prompt_cache-nt3.gguf",
+        ).map { "$tokenPath/$it" }
+        populateBaseMoeFiles(own, model)
+        val digests = tokenFiles.associateWith { path ->
+            ModelStorage.computeDigest(writeSidecar(shared, path, verified = false), "SHA-256")
+        }
+        assertEquals(
+            File(shared, tokenPath).canonicalFile,
+            ModelStorage.resolveOmniToken2WavDir(aliasedOwn, model, digests),
+        )
+
+        tokenFiles.forEach { writeSidecar(own, it, verified = false) }
+        writeSidecar(own, requireNotNull(model.draftFileName), verified = false)
+        val tts = writeSidecar(own, requireNotNull(model.ttsFileName), verified = false).canonicalFile
+        val audio = writeSidecar(own, requireNotNull(model.audioFileName), verified = false).canonicalFile
+        val vision = writeSidecar(own, requireNotNull(model.mmprojFileName), verified = false).canonicalFile
+        assertFalse(ModelStorage.needsIsolatedOmniDraftSearch(aliasedOwn, model))
+        assertNull(ModelStorage.prepareOmniSidecarView(cache, aliasedOwn, model, tts, audio = audio, vision = vision))
     }
 
     @Test
@@ -392,6 +503,7 @@ class MiniCpmO55CatalogTest {
         val paths = listOf(
             "encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
             "causal_hift.gguf", "prompt_cache-nt3.gguf", "README.md", "prompt_bundle_zh/prompt_meta.json",
+            "prompt_bundle_en/prompt_cache.gguf",
         )
         paths.forEach { writeSidecar(root, "token2wav-gguf/$it", verified = false) }
         val denyHardLinks: (File, File) -> Boolean = { _, _ -> false }
@@ -408,6 +520,13 @@ class MiniCpmO55CatalogTest {
             assertTrue(Files.isSymbolicLink(alias.toPath()))
             assertEquals(originals.getValue(File(root, path)), alias.readBytes().toList())
         }
+        val sourceToken2Wav = File(root, "token2wav-gguf")
+        val stagedToken2Wav = File(view, "token2wav-gguf")
+        val selected = requireNotNull(OmniVoicePresetRegistry.resolveSelectedPromptCachePath(sourceToken2Wav, "en"))
+        val stagedPreset = OmniVoicePresetRegistry.stagePromptCache(sourceToken2Wav, stagedToken2Wav, File(selected))
+        assertEquals(File(stagedToken2Wav, "prompt_bundle_en/prompt_cache.gguf"), stagedPreset)
+        assertTrue(Files.isSymbolicLink(stagedPreset.toPath()))
+        assertTrue(Files.isSameFile(File(selected).toPath(), stagedPreset.toPath()))
         Files.createSymbolicLink(File(view, "unexpected-dir-link").toPath(), root.toPath())
         assertTrue(ModelStorage.deleteDirectoryTreeSafe(view))
         originals.forEach { (file, expected) -> assertEquals(expected, file.readBytes().toList()) }
@@ -428,12 +547,81 @@ class MiniCpmO55CatalogTest {
     }
 
     @Test
-    fun deletingOneTierPreservesVerifiedAssetsForAnInstalledSibling() = checkDonorDelete(false)
+    fun token2wavScanRecoversDonorRenamesAfterProcessDeath() {
+        checkToken2wavScanRecoversRenames(false)
+    }
 
     @Test
-    fun blockedSiblingTokenPathPreservesTheWholeDirectoryAndReapsLastTier() = checkDonorDelete(true)
+    fun token2wavScanRecoversLegacyUuidStagingAfterProcessDeath() {
+        checkToken2wavScanRecoversRenames(true)
+    }
 
-    private fun checkDonorDelete(blockTokenPath: Boolean) {
+    @Test
+    fun token2wavScanReplacesConflictingLegacyBackupWithVerifiedStage() {
+        val models = tempFolder.newFolder("models")
+        val model = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        val modelDir = File(models, model.effectiveDirName)
+        val tokenDir = requireNotNull(model.token2wavDir)
+        val paths = listOf("encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
+            "causal_hift.gguf", "prompt_cache-nt3.gguf").map { "$tokenDir/$it" }
+        val shared = File(models, "shared/minicpm-o-5_5")
+        val stage = File(shared, ".token2wav-12345678-1234-4321-9876-123456789abc")
+        val backup = File(shared, "${stage.name}.backup")
+        val bundle = File(shared, "token2wav-bundle")
+        paths.forEach { writeSidecar(stage, it, verified = false) }
+        val digests = paths.associateWith { ModelStorage.computeDigest(File(stage, it), "SHA-256") }
+        File(backup, paths.first()).apply {
+            parentFile?.mkdirs()
+            writeText("invalid encoder")
+        }
+        File(backup, "existing").writeText("backup")
+
+        repeat(2) {
+            assertEquals(File(bundle, tokenDir), ModelStorage.resolveOmniToken2WavDir(modelDir, model, digests))
+            for ((path, digest) in digests) {
+                assertEquals(digest, ModelStorage.computeDigest(File(bundle, path), "SHA-256"))
+            }
+            assertEquals("backup", File(bundle, "existing").readText())
+            assertFalse(stage.exists())
+            assertFalse(backup.exists())
+        }
+    }
+
+    private fun checkToken2wavScanRecoversRenames(legacy: Boolean) {
+        val models = tempFolder.newFolder("models")
+        val donorModel = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
+        val siblingModel = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        val donor = File(models, donorModel.effectiveDirName)
+        val sibling = File(models, siblingModel.effectiveDirName)
+        val tokenDir = requireNotNull(donorModel.token2wavDir)
+        val paths = listOf("encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
+            "causal_hift.gguf", "prompt_cache-nt3.gguf").map { "$tokenDir/$it" }
+        paths.forEach { writeSidecar(donor, it, verified = false) }
+        val digests = paths.associateWith { ModelStorage.computeDigest(File(donor, it), "SHA-256") }
+        val shared = File(models, "shared/minicpm-o-5_5")
+        val stageName = if (legacy) ".token2wav-12345678-1234-4321-9876-123456789abc"
+            else ".token2wav-delete-${donor.name}"
+        val staging = File(shared, stageName)
+        val backup = File(shared, "${staging.name}.backup").apply {
+            mkdirs()
+            File(this, "existing").writeText("backup")
+        }
+        val original = File(donor, paths.first())
+        val staged = File(staging, paths.first()).apply { parentFile?.mkdirs() }
+        assertTrue(original.renameTo(staged))
+        assertFalse(original.exists())
+
+        repeat(2) {
+            assertEquals(File(donor, tokenDir), ModelStorage.resolveOmniToken2WavDir(sibling, siblingModel, digests))
+            assertEquals(digests.getValue(paths.first()), ModelStorage.computeDigest(original, "SHA-256"))
+            assertEquals("backup", File(shared, "token2wav-bundle/existing").readText())
+            assertFalse(staging.exists())
+            assertFalse(backup.exists())
+        }
+    }
+
+    @Test
+    fun deletingOneTierMovesVerifiedAssetsAndRollsBackWhenHardLinksAreDenied() {
         val models = tempFolder.newFolder("models")
         val hq3 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
         val hq4 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
@@ -454,19 +642,100 @@ class MiniCpmO55CatalogTest {
         assertTrue(ModelStorage.linkOmniSidecar(File(donor, audio), reused))
         assertTrue(Files.isSameFile(File(donor, audio).toPath(), reused.toPath()))
 
-        if (blockTokenPath) {
-            val part = File(sibling, "token2wav-gguf/encoder-Q8_0.gguf.part")
-            part.parentFile?.mkdirs()
-            part.writeText("unfinished")
+        val blockedPath = "token2wav-gguf/flow_matching-Q8_0.gguf"
+        val partial = File(sibling, "$blockedPath.part").apply {
+            parentFile?.mkdirs()
+            writeText("unfinished")
         }
-        assertTrue(ModelStorage.deleteCatalogDirectory(donor, hq3))
-        assertFalse(donor.exists())
+        val digests = paths.associateWith { path ->
+            ModelStorage.computeDigest(File(donor, path), "SHA-256").also {
+                ModelStorage.recordVerifiedSha256Internal(File(donor, path), it)
+            }
+        }
+        val tokenPath = requireNotNull(hq4.token2wavDir)
         val shared = File(models, "shared/minicpm-o-5_5")
-        val tokenRoot = if (blockTokenPath) shared else sibling
-        assertTrue(paths.all { File(if (it.startsWith("token2wav-gguf/")) tokenRoot else sibling, it).length() > 0L })
-        assertEquals(File(tokenRoot, "token2wav-gguf"), ModelStorage.resolveOmniToken2WavDir(sibling, hq4))
-        assertTrue(ModelStorage.modelsExistInDir(sibling, hq4))
-        assertTrue(ModelStorage.deleteCatalogDirectory(sibling, hq4))
+        val bundle = File(shared, "token2wav-bundle/$tokenPath")
+        val donorFlow = File(donor, blockedPath)
+        val originalFlow = donorFlow.readText()
+        val originalMtime = donorFlow.lastModified()
+        donorFlow.writeText("!".repeat(originalFlow.length))
+        assertTrue(donorFlow.setLastModified(originalMtime))
+        val denyHardLinks: (File, File) -> Boolean = { _, _ -> false }
+        val donorEncoder = File(donor, "$tokenPath/encoder-Q8_0.gguf")
+        val encoderInode = Files.readAttributes(
+            donorEncoder.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java,
+        ).fileKey()
+        assertNotNull(encoderInode)
+        assertFalse(ModelStorage.deleteCatalogDirectory(donor, hq3, digests, denyHardLinks))
+        assertTrue(donorEncoder.isFile)
+        assertTrue(donorFlow.exists())
+        assertFalse(bundle.exists())
+        assertTrue(shared.listFiles().isNullOrEmpty())
+        donorFlow.writeText(originalFlow)
+        assertTrue(donorFlow.setLastModified(originalMtime))
+
+        assertTrue(ModelStorage.deleteCatalogDirectory(donor, hq3, digests, denyHardLinks))
+        assertFalse(donor.exists())
+        assertEquals(
+            encoderInode,
+            Files.readAttributes(
+                File(bundle, donorEncoder.name).toPath(), java.nio.file.attribute.BasicFileAttributes::class.java,
+            ).fileKey(),
+        )
+        assertEquals("unfinished", partial.readText())
+        assertEquals(bundle, ModelStorage.resolveOmniToken2WavDir(sibling, hq4, digests))
+        assertTrue(paths.filter { it.startsWith("$tokenPath/") }.all { File(bundle.parentFile, it).length() > 0L })
+        assertFalse(File(sibling, "$tokenPath/encoder-Q8_0.gguf").exists())
+        assertTrue(File(shared, hq4.draftFileName!!).isFile)
+        assertTrue(ModelStorage.deleteCatalogDirectory(sibling, hq4, digests))
         assertFalse(shared.exists())
     }
+    @Test
+    fun stagedSidecarPinsTheInodeAndRejectsTheReplacementDespiteTheDonorCache() {
+        val root = tempFolder.newFolder("weights")
+        val source = File(root, "source.gguf").apply { writeText("good") }
+        val good = ModelStorage.computeDigest(source, "SHA-256")
+        val staged = File(root, "stage/linked.gguf")
+        val replacement = File(root, "replacement.gguf").apply { writeText("evil") }
+        val originalMtime = source.lastModified()
+        assertTrue(replacement.setLastModified(originalMtime))
+        ModelStorage.recordVerifiedSha256Internal(source, good)
+
+        var swapped = false
+        assertTrue(ModelStorage.linkVerifiedOmniSidecar(source, staged, good) {
+            if (!swapped) {
+                assertTrue(replacement.renameTo(source))
+                swapped = true
+            }
+        })
+        assertEquals("good", staged.readText())
+        assertEquals("evil", source.readText())
+        assertEquals(good, ModelStorage.cachedSha256(source))
+        val rejected = File(root, "stage/rejected.gguf")
+        assertFalse(ModelStorage.linkVerifiedOmniSidecar(source, rejected, good))
+        assertFalse(rejected.exists())
+    }
+
+    @Test
+    fun startupReapsAbandonedOmniViewsOnceWithoutFollowingSymlinks() {
+        val cache = tempFolder.newFolder("cache")
+        val model = tempFolder.newFile("weights.gguf").apply { writeText("weights") }
+        val abandoned = File(cache, "omni-sidecars-abandoned").apply { mkdir() }
+        Files.createLink(File(abandoned, "link.gguf").toPath(), model.toPath())
+        val outside = tempFolder.newFolder("outside")
+        val protected = File(outside, "file").apply { writeText("protected") }
+        Files.createSymbolicLink(File(cache, "omni-sidecars-unsafe").toPath(), outside.toPath())
+        val other = File(cache, "other").apply { mkdir() }
+
+        ModelStorage.reapAbandonedOmniSidecarViews(cache)
+        assertFalse(abandoned.exists())
+        assertFalse(File(cache, "omni-sidecars-unsafe").exists())
+        assertEquals("weights", model.readText())
+        assertEquals("protected", protected.readText())
+        assertTrue(other.exists())
+        val live = File(cache, "omni-sidecars-live").apply { mkdir() }
+        ModelStorage.reapAbandonedOmniSidecarViews(cache)
+        assertTrue(live.exists())
+    }
+
 }

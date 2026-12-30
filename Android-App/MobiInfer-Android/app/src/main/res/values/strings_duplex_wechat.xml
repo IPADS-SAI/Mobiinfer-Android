@@ -12,6 +12,6 @@
     <string name="omni_wechat_voice_subtitle">Live full duplex · Saves battery, with camera available anytime</string>
     <string name="omni_wechat_cancel">Cancel</string>
     <string name="omni_wechat_starting_vision">Starting vision…</string>
-    <string name="omni_wechat_vision_failed">Could not start vision. Returning to voice.</string>
+    <string name="omni_wechat_vision_failed">Could not start vision. Your voice call continues.</string>
     <string name="omni_wechat_accessible_hold">Tap to start or send your recording</string>
 </resources>

@@ -412,8 +412,9 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
             std::ifstream packed_stream(packed_manifest);
             const auto packed = nlohmann::json::parse(packed_stream);
             const auto packed_layout = packed.value("backend_layout", std::string());
+            const auto conversion = packed.find("hexagon_conversion");
             if ((!packed_layout.empty() && packed_layout != "hexagon-tiled-v1") ||
-                    packed.value("hexagon_conversion", nlohmann::json::object()).contains("expert_checksums")) {
+                    (conversion != packed.end() && conversion->contains("expert_checksums"))) {
                 throw std::runtime_error("this Hexagon expert layout requires --moe-experts pointing at its packed manifest");
             }
         }
@@ -428,9 +429,9 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
     }
 
     std::unordered_map<std::string, std::shared_ptr<const llama_moe_packed_shard>> packed_shards;
-    const auto conversion = manifest.value("hexagon_conversion", nlohmann::json::object());
-    if (conversion.contains("expert_checksums")) {
-        const auto & index = conversion.at("expert_checksums");
+    const auto conversion = manifest.find("hexagon_conversion");
+    if (conversion != manifest.end() && conversion->contains("expert_checksums")) {
+        const auto & index = conversion->at("expert_checksums");
         if (backend_layout.empty() || !index.is_object() || index.empty()) {
             throw std::runtime_error("invalid Hexagon expert checksum index");
         }

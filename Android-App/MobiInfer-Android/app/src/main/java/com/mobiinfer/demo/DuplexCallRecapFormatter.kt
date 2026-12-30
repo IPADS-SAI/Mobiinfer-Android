@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import android.content.Context
 import java.util.Locale
 
 data class DuplexRecapTurn(
@@ -146,4 +147,41 @@ class DuplexCallRecapFormatter(
         append("\n\n").append(title)
         for (entry in entries) append("\n- ").append(entry)
     }
+}
+
+internal fun localizedDuplexCallRecap(context: Context): DuplexCallRecapFormatter =
+    DuplexCallRecapFormatter(
+        strings = DuplexRecapStrings(
+            spokenTurn = context.getString(R.string.omni_recap_spoken),
+            videoCall = context.getString(R.string.omni_wechat_video_call),
+            voiceCall = context.getString(R.string.omni_wechat_voice_call),
+            duration = context.getString(R.string.omni_recap_duration),
+            turnCount = context.getString(R.string.omni_recap_turns),
+            interruptedCount = context.getString(R.string.omni_recap_interrupted),
+            notes = context.getString(R.string.omni_recap_notes),
+            tools = context.getString(R.string.omni_recap_tools),
+            screenShare = context.getString(R.string.omni_screen_share_start),
+            perfThroughput = context.getString(R.string.omni_recap_throughput),
+            perfAudio = context.getString(R.string.omni_recap_audio),
+            perfUnderruns = context.getString(R.string.omni_recap_underruns),
+            locale = context.resources.configuration.locales[0],
+        ),
+    )
+
+internal fun DuplexCallRecapFormatter.publish(
+    mode: DuplexCallMode,
+    durationMs: Long,
+    startedAtMs: Long,
+    perf: DuplexCallPerfSummary,
+    onRecap: (String, MeetingMinutesExporter.Session) -> Unit,
+) {
+    val turns = timelineTurns().map {
+        MeetingMinutesExporter.Turn(formatUserText(it).orEmpty(), it.aiText, it.toolSummaries)
+    }
+    onRecap(
+        formatCallSummary(mode, durationMs, perf = perf),
+        MeetingMinutesExporter.Session(
+            MeetingMinutesExporter.CallMode.valueOf(mode.name), durationMs, startedAtMs, turns,
+        ),
+    )
 }

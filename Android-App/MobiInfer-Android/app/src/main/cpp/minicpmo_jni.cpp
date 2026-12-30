@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,9 +25,11 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -41,6 +44,7 @@
 #include "audition.h"
 #include "common.h"
 #include "ggml-backend.h"
+#include "ggml-hexagon/ggml-hexagon-rpcmem-quarantine.h"
 #include "hexagon_arch.h"
 #include "jni_device_probe.h"
 #include "jni_guard.h"
@@ -50,8 +54,12 @@
 #include "moe_pressure_bridge.h"
 #include "moe_probe.h"
 #include "omni.h"
+#define OMNI_LLM_POLICY_ONLY
+#include "omni-impl.h"
+#undef OMNI_LLM_POLICY_ONLY
 #include "ram_tier.h"
 #include "token2wav/token2wav.h"
+#include "vision.h"
 
 #define TAG "minicpmo_jni"
 #define LOG_I(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -98,6 +106,10 @@ private:
     bool     attached_ = false;
 };
 
+constexpr int32_t kVideoBorrowHeadroomMb = 2600;
+constexpr int32_t kDsparkHeadroomMb = 320;
+constexpr int64_t kVideoStandaloneHtpMinMb = 5000;
+
 struct MiniCpmOHandle {
     // Declared first so env_guard outlives ctx/params and restores process env last.
     mobiinfer::ScopedEnvGuard      env_guard;
@@ -105,6 +117,9 @@ struct MiniCpmOHandle {
     std::unique_ptr<common_params> params;
     struct omni_context *          ctx = nullptr;
     bool                           borrowed_from_llama_engine = false;
+    bool                           standalone_htp = false;
+    bool                           enforce_low_ram_video_ceiling = false;
+    bool                           fits_low_ram_video_ceiling = false;
     std::string                    work_dir;
     std::vector<std::string>       temp_files;
 
@@ -113,6 +128,7 @@ struct MiniCpmOHandle {
     // nativeDuplexPollResult, overwrites in-flight media, or bounds-leaks disk files.
     std::mutex                     duplex_stage_mtx;
     uint32_t                       duplex_ring_idx = 0;
+    std::vector<jfloat>            duplex_audio_scratch; // guarded by duplex_stage_mtx
     std::atomic<int32_t>           duplex_in_flight{0};
 
     // Dedicated non-blocking lock protecting live spoken-text peek against teardown
@@ -153,6 +169,14 @@ static std::string parentDirOf(const std::string & path) {
         return {};
     }
     return path.substr(0, pos);
+}
+
+static bool omni_hexagon_reload_blocked() {
+    const auto reg = ggml_backend_reg_by_name("HTP");
+    const void * anchor = reg ? ggml_backend_reg_get_proc_address(reg, "ggml_hexagon_get_dma_pace_mode") : nullptr;
+    const auto snapshot = ggml_hexagon_query_rpcmem_quarantine_dl(
+        anchor ? anchor : static_cast<const void *>(reg), /*settle_quiescent_fatal=*/true);
+    return ggml_hexagon_rpcmem_quarantine_should_block_reload(snapshot);
 }
 
 static int64_t readProcMemAvailableMb() {
@@ -219,9 +243,15 @@ static bool isReadableRegularFile(const std::string & path) {
     return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
 }
 
-static std::string discoverOmniDraftGguf(const std::string & llm_path, const std::string & model_dir) {
+static std::string discoverOmniDraftGguf(
+        const std::string & llm_path, const std::string & model_dir, bool isolate_search) {
     std::vector<std::string> search_dirs;
-    appendResolvedParentDirs(search_dirs, llm_path, /*is_file=*/true);
+    if (isolate_search) {
+        // The cache view can symlink the dense file. Keep draft discovery in the view.
+        appendUniqueDir(search_dirs, parentDirOf(llm_path));
+    } else {
+        appendResolvedParentDirs(search_dirs, llm_path, /*is_file=*/true);
+    }
     if (!model_dir.empty()) {
         appendResolvedParentDirs(search_dirs, model_dir + "/models", /*is_file=*/false);
         appendResolvedParentDirs(search_dirs, model_dir, /*is_file=*/false);
@@ -277,7 +307,8 @@ static bool ensureDirectoryExists(const std::string & path) {
 }
 
 static bool writePcm16kWav(const std::string & path, const float * samples, int32_t count) {
-    if (path.empty() || samples == nullptr || count <= 0) {
+    if (path.empty() || samples == nullptr || count <= 0 ||
+            count > (std::numeric_limits<int32_t>::max() - 36) / 2) {
         return false;
     }
     FILE * f = std::fopen(path.c_str(), "wb");
@@ -311,16 +342,20 @@ static bool writePcm16kWav(const std::string & path, const float * samples, int3
     ok = ok && std::fwrite("data", 1, 4, f) == 4;
     ok = ok && std::fwrite(&data_size, 4, 1, f) == 1;
 
-    if (ok) {
-        std::vector<int16_t> pcm16(static_cast<size_t>(count));
-        for (int32_t i = 0; i < count; ++i) {
-            const float clamped = std::max(-1.0f, std::min(1.0f, samples[i]));
-            pcm16[static_cast<size_t>(i)] = static_cast<int16_t>(clamped * 32767.0f);
+    constexpr int32_t kPcmBlockSamples = 2048;
+    int16_t pcm16[kPcmBlockSamples];
+    for (int32_t offset = 0; ok && offset < count;) {
+        const int32_t block = std::min(kPcmBlockSamples, count - offset);
+        for (int32_t i = 0; i < block; ++i) {
+            const float clamped = std::max(-1.0f, std::min(1.0f, samples[offset + i]));
+            pcm16[i] = static_cast<int16_t>(clamped * 32767.0f);
         }
-        ok = std::fwrite(pcm16.data(), sizeof(int16_t), pcm16.size(), f) == pcm16.size();
+        const size_t written = static_cast<size_t>(block);
+        ok = std::fwrite(pcm16, sizeof(int16_t), written, f) == written;
+        offset += block;
     }
 
-    std::fclose(f);
+    ok = std::fclose(f) == 0 && ok;
     if (!ok) {
         ::unlink(path.c_str());
     }
@@ -411,8 +446,8 @@ static void bindAudioCallback(MiniCpmOHandle * raw_handle) {
     }
     omni_set_audio_output_cb(
         raw_handle->ctx,
-        [raw_handle](const float * samples, int n_samples, int sample_rate, bool is_final) {
-            if (raw_handle == nullptr || samples == nullptr || n_samples <= 0) {
+        [raw_handle](const float * samples, int n_samples, int sample_rate, bool is_final, uint64_t generation) {
+            if (n_samples < 0 || (n_samples == 0 && !is_final) || (n_samples > 0 && samples == nullptr)) {
                 return;
             }
             raw_handle->last_audio_samples.fetch_add(n_samples, std::memory_order_relaxed);
@@ -437,13 +472,16 @@ static void bindAudioCallback(MiniCpmOHandle * raw_handle) {
                 }
                 return;
             }
-            cb_env->SetFloatArrayRegion(jarr, 0, static_cast<jsize>(n_samples), samples);
+            if (n_samples > 0) {
+                cb_env->SetFloatArrayRegion(jarr, 0, static_cast<jsize>(n_samples), samples);
+            }
             cb_env->CallVoidMethod(
                 raw_handle->engine_global_ref,
                 raw_handle->on_audio_chunk_id,
                 jarr,
                 static_cast<jint>(sample_rate),
-                is_final ? JNI_TRUE : JNI_FALSE);
+                is_final ? JNI_TRUE : JNI_FALSE,
+                static_cast<jlong>(generation));
             if (cb_env->ExceptionCheck()) {
                 cb_env->ExceptionClear();
             }
@@ -464,75 +502,13 @@ static void resetSessionForReuse(MiniCpmOHandle * h) {
         std::lock_guard<std::mutex> plock(h->peek_mtx);
         h->peek_ctx = nullptr;
     }
-    if (h->ctx->duplex_session != nullptr) {
-        stop_speek(h->ctx);
-        omni_duplex_session_end(h->ctx);
-    }
     h->duplex_in_flight.store(0, std::memory_order_release);
-    omni_prepare_for_reuse(h->ctx);
+    omni_reset_session_for_reuse(h->ctx);
     h->ctx->duplex_perf.reset();
     bindAudioCallback(h);
 
-    h->ctx->session_stop_event.store(false);
     if (h->stop_requested.load(std::memory_order_acquire)) {
         h->ctx->session_stop_event.store(true);
-    }
-    h->ctx->break_event.store(false);
-    h->ctx->current_turn_ended = false;
-    h->ctx->llm_generation_done = false;
-    h->ctx->set_speech_done(true);
-    h->ctx->simplex_round_idx = 0;
-    h->ctx->wav_turn_base = 0;
-    h->ctx->round_start_positions.clear();
-    h->ctx->force_listen_used = 0;
-
-    if (h->ctx->ctx_llama) {
-        llama_memory_t mem = llama_get_memory(h->ctx->ctx_llama);
-        if (mem) {
-            llama_memory_clear(mem, /*data=*/true);
-        }
-    }
-    if (h->ctx->ctx_tts_llama) {
-        llama_memory_t tmem = llama_get_memory(h->ctx->ctx_tts_llama);
-        if (tmem) {
-            llama_memory_clear(tmem, /*data=*/true);
-        }
-    }
-    if (h->ctx->ctx_audio) {
-        audition_whisper_clear_kv_cache(h->ctx->ctx_audio);
-        audition_reset_streaming_mel_state(h->ctx->ctx_audio);
-    }
-
-    h->ctx->clear_tts_history();
-    h->ctx->tts_token_buffer.clear();
-    h->ctx->tts_n_past_accumulated = 0;
-    h->ctx->tts_condition_saved = false;
-    h->ctx->tts_condition_embeddings.clear();
-    h->ctx->tts_condition_length = 0;
-    h->ctx->tts_condition_n_embd = 0;
-    if (h->ctx->token2wav_initialized && h->ctx->token2wav_session) {
-        h->ctx->token2wav_session->reset();
-        h->ctx->token2wav_buffer = {4218, 4218, 4218};
-        h->ctx->token2wav_wav_idx = 0;
-    }
-
-    h->ctx->n_past = 0;
-    h->ctx->n_keep = 0;
-    h->ctx->canvas_pos = {0, 0};
-    h->ctx->system_state_snapshot.clear();
-    h->ctx->system_snapshot_n_past = 0;
-    h->ctx->system_snapshot_canvas_pos = {0, 0};
-    sliding_window_reset(h->ctx);
-    h->ctx->system_prompt_initialized = false;
-
-    {
-        std::lock_guard<std::mutex> tlock(h->ctx->text_mtx);
-        h->ctx->text_queue.clear();
-        h->ctx->text_done_flag = false;
-        h->ctx->text_streaming = false;
-        h->ctx->live_duplex_spoken_text.clear();
-        h->ctx->live_duplex_is_speaking = false;
-        h->ctx->live_duplex_reset_on_next_speak = false;
     }
 
     h->unit_counter.store(0, std::memory_order_relaxed);
@@ -550,7 +526,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
     JNIEnv * env, jobject thiz,
     jstring modelDir, jstring llmPath, jstring visionPath,
     jstring audioPath, jstring ttsPath, jstring expertsDir,
-    jboolean useTts, jboolean duplexMode, jint nCtx, jint nThreads, jstring cacheDir) {
+    jboolean useTts, jboolean duplexMode, jint nCtx, jint nThreads, jstring cacheDir, jboolean isolateDraftSearch) {
     return jni_guard::jni_catch_all(
         [&]() -> jlong {
             const std::string model_dir   = jni_guard::jstring_to_std_string(env, modelDir);
@@ -583,8 +559,18 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             }
 
             auto handle = std::make_unique<MiniCpmOHandle>();
-            handle->params = std::make_unique<common_params>();
+            mobiinfer::android_apply_prop_override(
+                handle->env_guard, "debug.mobiinfer.omni_dspark_conf_threshold", "OMNI_DSPARK_CONF_THRESHOLD");
+            mobiinfer::android_apply_prop_override(
+                handle->env_guard, "debug.mobiinfer.omni_tts_first_bundle_tokens", "OMNI_TTS_FIRST_BUNDLE_TOKENS");
 
+            // Backend registration caches this setting, including on lazy standalone loads.
+            if (!mobiinfer::android_env_is_set("GGML_HEXAGON_OPPOLL") &&
+                !handle->env_guard.set("GGML_HEXAGON_OPPOLL", "1")) {
+                LOG_E("nativeInit: failed to set GGML_HEXAGON_OPPOLL");
+                return 0L;
+            }
+            handle->params = std::make_unique<common_params>();
             common_init();
 
             common_params & p = *handle->params;
@@ -609,11 +595,9 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             constexpr int32_t kVideoSoftShrinkMb = 1500;
             constexpr int32_t kVideoSoftGrowHighMb = 1850;
             constexpr int32_t kVideoEmergencyFloorMb = 800;
-            constexpr int32_t kVideoBorrowHeadroomMb = 2600;
-            constexpr int32_t kDsparkHeadroomMb = 320;
-            constexpr int32_t kStandaloneVideoDraftMax = 2;
+            int32_t draft_max = 4;
             const bool is_video = !vision_path.empty();
-            const std::string resolved_draft_path = discoverOmniDraftGguf(llm_path, model_dir);
+            const std::string resolved_draft_path = discoverOmniDraftGguf(llm_path, model_dir, isolateDraftSearch == JNI_TRUE);
 
             // Zero-reload fastpath: borrow LlamaEngine's already-resident 35B MoE model + context
             // when loaded on the same GGUF path, skipping all LLAMA_MOE_* env mutations because
@@ -623,7 +607,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             const int32_t headroom_mb = base_headroom_mb +
                 (resolved_draft_path.empty() ? 0 : kDsparkHeadroomMb);
             const int64_t before_borrow_mb = is_video ? readProcMemAvailableMb() : -1;
-            const bool has_borrowed = mobiinfer::try_acquire_shared_llm_for_omni(
+            const bool has_borrowed = isolateDraftSearch != JNI_TRUE && mobiinfer::try_acquire_shared_llm_for_omni(
                 llm_path, borrowed, headroom_mb);
             if (has_borrowed) {
                 handle->borrowed_from_llama_engine = true;
@@ -655,7 +639,18 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                       static_cast<long long>(avail_mb), base_headroom_mb + kDsparkHeadroomMb);
             }
 
-            if (!has_borrowed && !experts_dir.empty()) {
+            uint64_t draft_bytes = 0;
+            if (!has_borrowed && enable_dspark) {
+                std::error_code error;
+                const auto size = std::filesystem::file_size(resolved_draft_path, error);
+                if (!error) {
+                    draft_bytes = size;
+                }
+            }
+
+            bool standalone_paging = false;
+            handle->standalone_htp = !has_borrowed && !experts_dir.empty();
+            if (handle->standalone_htp) {
                 // Export GGML_HEXAGON_OPPOLL before backend registration, which caches it once.
                 if (!mobiinfer::android_env_is_set("GGML_HEXAGON_OPPOLL") &&
                     !handle->env_guard.set("GGML_HEXAGON_OPPOLL", "1")) {
@@ -665,26 +660,21 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 if (ggml_backend_reg_count() == 0) {
                     ggml_backend_load_all();
                 }
-                const int requested_htp = mobiinfer::htp_session_count();
+                if (omni_hexagon_reload_blocked()) {
+                    LOG_E("nativeInit: Hexagon shared-memory quarantine blocks Omni admission");
+                    return 0L;
+                }
                 ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
                 if (htp0 == nullptr) {
                     LOG_E("nativeInit: Hexagon LES experts requested (%s) but HTP0 is unavailable",
                           experts_dir.c_str());
                     return 0L;
                 }
-                ggml_backend_dev_t htp1 =
-                    (requested_htp > 1) ? ggml_backend_dev_by_name("HTP1") : nullptr;
-                const int n_htp = (requested_htp > 1 && htp1 != nullptr) ? requested_htp : 1;
-                // common_model_params_to_llama forwards p.devices.data() as a NULL-terminated list.
-                if (n_htp > 1 && htp1 != nullptr) {
-                    p.devices = {htp0, htp1, nullptr};
-                } else {
-                    p.devices = {htp0, nullptr};
-                }
+                // Paged LES has one mapping owner. Keep the target, experts,
+                // and draft on HTP0 even when the backend exposes HTP1.
+                p.devices           = {htp0, nullptr};
                 p.moe_experts       = experts_dir;
                 p.moe_slot_bank     = 256;
-                p.n_batch           = 512;
-                p.n_ubatch          = 512;
                 p.cache_ram_mib     = 0;
                 p.n_ctx_checkpoints = 0;
 
@@ -707,7 +697,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 constexpr int64_t kKvComparisonElements = 128;
                 const size_t kv_bytes = ggml_row_size(target_kv, kKvComparisonElements);
                 const size_t f16_bytes = ggml_row_size(GGML_TYPE_F16, kKvComparisonElements);
-                LOG_I("nativeInit: standalone Hexagon target KV K=%s V=%s n_ctx=%d (%zu bytes saved per 128 elements vs F16)",
+                LOG_I("nativeInit: standalone Hexagon KV preference K=%s V=%s n_ctx=%d (%zu bytes saved per 128 elements vs F16)",
                       ggml_type_name(p.cache_type_k), ggml_type_name(p.cache_type_v), p.n_ctx,
                       f16_bytes - kv_bytes);
 
@@ -724,7 +714,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     !set_moe_env("LLAMA_MOE_IO_THREADS", "8") ||
                     !set_moe_env("LLAMA_MOE_DYNAMIC_WINDOW", "1") ||
                     !set_moe_env("LLAMA_MOE_OWNERSHIP_GROUP", "1") ||
-                    !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", "8") ||
                     !set_moe_env("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1") ||
                     !set_moe_env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", "8") ||
                     !set_moe_env("LLAMA_MOE_LOOKAHEAD_HORIZON", "2") ||
@@ -732,8 +721,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     !set_moe_env("LLAMA_MOE_PREFETCH_QUEUE", "4") ||
                     !set_moe_env("LLAMA_MOE_EXPERT_READY", "1") ||
                     !set_moe_env("LLAMA_MOE_PREFETCH_REFRESH", "1") ||
-                    !set_moe_env("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "1") ||
-                    !set_moe_env("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "0") ||
+                    (!mobiinfer::android_env_is_set("LLAMA_MOE_DECODE_SPLIT_OVERLAP") &&
+                     !set_moe_env("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "1")) ||
                     !set_moe_env("LLAMA_MOE_IO_SUBEXPERT_SPLIT", "2") ||
                     !set_moe_env("LLAMA_MOE_IO_CHUNK_STEAL", "2") ||
                     !set_moe_env("LLAMA_MOE_PREFILL_SORT_READS", "1") ||
@@ -760,50 +749,76 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                         dlsym(RTLD_DEFAULT, "ggml_backend_hexagon_has_dma64"));
                 }
                 const bool dma64 = (has_dma64 != nullptr) && (reg != nullptr) && has_dma64(reg);
-                const bool can_page = dma64 && n_htp == 1;
                 const auto soc_arch = mobiinfer::hexagon_htp_arch_from_soc(
                     mobiinfer::android_prop_get("ro.soc.model"));
-                if (!can_page && (soc_arch == mobiinfer::HexagonHtpArch::V85 ||
-                                  soc_arch == mobiinfer::HexagonHtpArch::UNKNOWN)) {
-                    LOG_E("nativeInit: Hexagon LES requires DMA64 and one HTP session on v85 or an unknown SoC");
+                if (!dma64 && (soc_arch == mobiinfer::HexagonHtpArch::V85 ||
+                               soc_arch == mobiinfer::HexagonHtpArch::UNKNOWN)) {
+                    LOG_E("nativeInit: Hexagon LES requires DMA64 on v85 or an unknown SoC");
                     return 0L;
                 }
-                constexpr const char * decode_window = "LLAMA_MOE_DECODE_WINDOW";
-                constexpr const char * shared_pool = "LLAMA_MOE_SHARED_PF_DEC_POOL";
-                const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
-                const bool has_14gb_ram = (phys_ram > 0 && static_cast<uint64_t>(phys_ram) >= mobiinfer::kRamTier16GbBytes) ||
-                    (phys_ram <= 0 && soc_arch == mobiinfer::HexagonHtpArch::V85);
-
-                // Reserve for the dense LLM, Omni sidecars, and in-call memory headroom.
-                constexpr int64_t kVideoReserveMb = 5400;
-                constexpr int64_t kVideoWideProfileMb = 2340; // 136 chunks at ~17.2 MiB each
-                const int64_t min_safe_avail_mb = is_video ? 5000 : 3200;
-                if ((is_video || avail_mb >= 0) && avail_mb < min_safe_avail_mb) {
-                    LOG_E("nativeInit: MemAvailable=%lld MiB < %lld MiB minimum required for 35B Omni session; aborting init cleanly to prevent Android LMK SIGKILL",
-                          static_cast<long long>(avail_mb), static_cast<long long>(min_safe_avail_mb));
-                    return 0L;
-                }
-                const int64_t reserve_mb = is_video ? kVideoReserveMb : 4200;
-                const int64_t moe_budget_mb = (avail_mb > 0)
-                    ? (avail_mb - reserve_mb)
-                    : (has_14gb_ram ? 3400 : 2200);
-
-                const bool wide_video_profile = is_video && can_page && moe_budget_mb >= kVideoWideProfileMb;
-                if (is_video && !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS",
-                        std::to_string(wide_video_profile ? kStandaloneVideoDraftMax + 1 : 1))) {
+                // A paged expert miss can invalidate the packed Stage-2 replay batch.
+                const bool single_htp_session = mobiinfer::htp_session_count() == 1 ||
+                    ggml_backend_dev_by_name("HTP1") == nullptr;
+                const bool stage2 = single_htp_session && !dma64 &&
+                    (!mobiinfer::android_env_is_set("OMNI_DSP_SLOT_MAP_STAGE2") ||
+                     mobiinfer::android_env_is_one("OMNI_DSP_SLOT_MAP_STAGE2"));
+                if (!set_moe_env("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "1") ||
+                    !set_moe_env("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", stage2 ? "1" : "0")) {
                     return 0L;
                 }
 
-                const int64_t dspark_budget_mb = is_video ? kVideoWideProfileMb + kDsparkHeadroomMb : 2100;
-                if (enable_dspark && (moe_budget_mb < dspark_budget_mb || (is_video && !can_page))) {
-                    LOG_I("nativeInit: skipping DSpark (MoE budget=%lld MiB, required=%lld MiB, paging=%d)",
-                          static_cast<long long>(moe_budget_mb), static_cast<long long>(dspark_budget_mb), can_page);
-                    enable_dspark = false;
-                }
+                if (!dma64) {
+                    const int64_t minimum_mb = is_video ? kVideoStandaloneHtpMinMb : 3200;
+                    if ((is_video || avail_mb >= 0) && avail_mb < minimum_mb) {
+                        LOG_E("nativeInit: insufficient memory for fixed-window Hexagon LES");
+                        return 0L;
+                    }
+                    const int64_t budget_mb = avail_mb > 0 ? avail_mb - 4200 : 2200;
+                    enable_dspark = enable_dspark && !is_video && budget_mb >= 2100;
+                    draft_max = enable_dspark ? 2 : 0;
+                    handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
+                    if (!set_moe_env("LLAMA_MOE_CHUNK_PAGING", "0") ||
+                        !set_moe_env("LLAMA_MOE_DECODE_WINDOW", is_video ? "16" : "48") ||
+                        !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(draft_max + 1))) {
+                        return 0L;
+                    }
+                    LOG_I("nativeInit: using fixed-window Hexagon LES");
+                } else {
+                    standalone_paging = true;
 
-                if (can_page) {
-                    // Explicit video watermarks also set the pager's startup preallocation
-                    // reserve to shrink_low + 150 MiB (1650 MiB).
+                    const int64_t phys_ram = mobiinfer::read_total_physical_ram_bytes();
+                    handle->enforce_low_ram_video_ceiling = omni_requires_low_ram_video_ceiling(phys_ram);
+                    constexpr int64_t mib = 1024 * 1024;
+                    MoeMemoryProbe probe{};
+                    int quant_group_layers = 0;
+                    nlohmann::json unused_entries;
+                    mobiinfer::probe_experts_bundle(experts_dir, probe, quant_group_layers, unused_entries);
+                    // Include padding and keep the measured MiniCPM-o packed size as
+                    // a floor when bundle metadata cannot describe the allocation.
+                    const int64_t slot_bytes = probe.n_expert > 0
+                        ? probe.total_expert_bytes / probe.n_expert : 0;
+                    const int64_t expert_slot_mib = std::max<int64_t>(44, (slot_bytes + slot_bytes / 10 + mib - 1) / mib);
+                    const int64_t dense_bytes = mobiinfer::probe_gguf_resident_dense_bytes(llm_path, true);
+                    // Leave room for the video sidecars and soft memory headroom.
+                    const int64_t reserve_mib = std::max<int64_t>(
+                        is_video ? 6700 : 4500,
+                        (dense_bytes + mib - 1) / mib + (is_video ? 4300 : 2100))
+                        + std::max<int64_t>(0, p.n_ctx - 8192) / 8;
+                    const int64_t draft_mib = draft_bytes > 0
+                        ? std::max<int64_t>(kDsparkHeadroomMb, draft_bytes / mib + 128) : 0;
+                    const auto profile = omni_paged_moe_profile(
+                        avail_mb, reserve_mib, draft_mib, expert_slot_mib, phys_ram, is_video);
+                    if (profile.window == 0) {
+                        LOG_E("nativeInit: insufficient live memory for paged LES (available=%lld MiB, reserved=%lld MiB, slot=%lld MiB)",
+                              static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
+                              static_cast<long long>(expert_slot_mib));
+                        return 0L;
+                    }
+                    handle->fits_low_ram_video_ceiling = profile.window == 16 && profile.draft_max == 0;
+                    draft_max = profile.draft_max;
+                    enable_dspark = draft_max > 0;
+
+                    constexpr const char * shared_pool = "LLAMA_MOE_SHARED_PF_DEC_POOL";
                     const bool watermarks_ok = is_video
                         ? set_moe_env("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", std::to_string(kVideoSoftShrinkMb)) &&
                           set_moe_env("LLAMA_MOE_CHUNK_GROW_HIGH_MB", std::to_string(kVideoSoftGrowHighMb)) &&
@@ -815,79 +830,63 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     if (!watermarks_ok || !set_moe_env("LLAMA_MOE_CHUNK_PAGING", "1") ||
                         (!mobiinfer::android_env_is_nonempty(shared_pool) && !set_moe_env(shared_pool, "1")) ||
                         (!mobiinfer::android_env_is_nonempty("LLAMA_MOE_CHUNK_EVICT_WEIGHTS") &&
-                         !set_moe_env("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", mobiinfer::kQwen35ChunkEvictWeights))) {
+                         !set_moe_env("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", mobiinfer::kQwen35ChunkEvictWeights)) ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_PREALLOC", profile.window > 16 ? "1" : "0") ||
+                        !set_moe_env("LLAMA_MOE_DECODE_WINDOW", std::to_string(profile.window)) ||
+                        !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(draft_max + 1)) ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_SLOTS", std::to_string(profile.chunk_slots)) ||
+                        !set_moe_env("LLAMA_MOE_K8_BACKINGS", std::to_string(profile.backings)) ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_MAX_MAPS", std::to_string(profile.max_maps)) ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_BUDGET_MB", std::to_string(profile.budget_mib))) {
                         return 0L;
                     }
-                    // Virtual width is W + 8 prefetch slots = K8 * CS.
-                    // Three verify rows plus the prefetch reserve need 3 * 8 + 8 = 32
-                    // slots per layer. After 80 base chunks, 136 leaves room for one
-                    // growth chunk on every layer and a second on 16 layers.
-                    const char * win_str           = "16";
-                    const char * cs_str            = "8";
-                    const char * k8_str            = "3";
-                    const char * maps_str          = "112";
-                    const char * pre_str           = "0";
-                    const char * budget_chunks_str = nullptr;
-                    if (is_video) {
-                        budget_chunks_str = "80";
-                        if (wide_video_profile) {
-                            win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
-                            budget_chunks_str = "136";
-                        }
-                    } else if (moe_budget_mb >= 4600) {
-                        win_str = "80"; cs_str = "22"; k8_str = "4"; maps_str = "192"; pre_str = "1";
-                    } else if (moe_budget_mb >= 3400) {
-                        win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
-                    } else if (moe_budget_mb >= 2550) {
-                        win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
-                        budget_chunks_str = "140";
-                    } else if (moe_budget_mb >= 2100) {
-                        win_str = "56"; cs_str = "16"; k8_str = "4"; maps_str = "160"; pre_str = "1";
-                        budget_chunks_str = "128";
-                    } else if (moe_budget_mb >= 1700) {
-                        win_str = "24"; cs_str = "8";  k8_str = "4"; maps_str = "128"; pre_str = "1";
-                    }
-                    if (!set_moe_env("LLAMA_MOE_CHUNK_PREALLOC", pre_str) ||
-                        !set_moe_env(decode_window, win_str) ||
-                        !set_moe_env("LLAMA_MOE_CHUNK_SLOTS", cs_str) ||
-                        !set_moe_env("LLAMA_MOE_K8_BACKINGS", k8_str) ||
-                        !set_moe_env("LLAMA_MOE_CHUNK_MAX_MAPS", maps_str)) {
-                        return 0L;
-                    }
-                    if (budget_chunks_str != nullptr) {
-                        if (!set_moe_env("LLAMA_MOE_CHUNK_BUDGET_CHUNKS", budget_chunks_str)) {
-                            return 0L;
-                        }
-                    } else {
-                        handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
-                    }
-                    LOG_I("nativeInit: dynamic LES sizing avail_mb=%lld moe_budget_mb=%lld -> W=%s(+8) CS=%s K8=%s budget_chunks=%s prealloc=%s dspark=%d",
-                          static_cast<long long>(avail_mb), static_cast<long long>(moe_budget_mb),
-                          win_str, cs_str, k8_str, budget_chunks_str ? budget_chunks_str : "full(160)",
-                          pre_str, enable_dspark ? 1 : 0);
-                } else {
                     handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
-                    if (!set_moe_env("LLAMA_MOE_CHUNK_PAGING", "0") ||
-                        !set_moe_env(decode_window, is_video ? "16" : "48")) {
+
+                    const auto set_moe_default = [&](const char * name, const auto & value) {
+                        return mobiinfer::android_env_is_set(name) || set_moe_env(name, value);
+                    };
+                    const auto pool_value = mobiinfer::android_env_get_string(shared_pool);
+                    // Match the MoE runtime's case-insensitive false values.
+                    const bool shared_pool_enabled = pool_value != "0" &&
+                        strcasecmp(pool_value.c_str(), "false") != 0 &&
+                        strcasecmp(pool_value.c_str(), "off") != 0 &&
+                        strcasecmp(pool_value.c_str(), "no") != 0;
+                    const auto prefill = omni_prefill_batch_profile(profile, shared_pool_enabled);
+                    p.n_batch = prefill.n_batch;
+                    p.n_ubatch = prefill.n_ubatch;
+                    if (!set_moe_default("LLAMA_MOE_PREFILL_BANKS", std::to_string(prefill.prefill_banks))) {
                         return 0L;
                     }
+                    if (profile.window > 16 &&
+                        (!set_moe_default("LLAMA_MOE_PROGRESSIVE_BOOT", "1") ||
+                         !set_moe_default("LLAMA_MOE_BOOT_WINDOW", std::to_string(omni_progressive_boot_window(profile.window, is_video))) ||
+                         !set_moe_default("LLAMA_MOE_BOOT_STEP_CHUNKS", "8"))) {
+                        return 0L;
+                    }
+                    LOG_I("nativeInit: paged LES available=%lld MiB reserve=%lld MiB W=%d(+8) CS=%d K8=%d budget=%d MiB DSpark K=%d",
+                          static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
+                          profile.window, profile.chunk_slots, profile.backings, profile.budget_mib, draft_max);
+                    LOG_I("nativeInit: paged Hexagon LES configured (slot_bank=%d phys_ram_mb=%lld avail_mb=%lld)",
+                          p.moe_slot_bank,
+                          static_cast<long long>(phys_ram / (1024LL * 1024LL)),
+                          static_cast<long long>(avail_mb));
                 }
-                LOG_I("nativeInit: Hexagon LES configured (n_htp=%d dma64=%d slot_bank=%d phys_ram_mb=%lld avail_mb=%lld)",
-                      n_htp, dma64 ? 1 : 0, p.moe_slot_bank,
-                      static_cast<long long>(phys_ram / (1024LL * 1024LL)),
-                      static_cast<long long>(avail_mb));
             }
 
             if (enable_dspark) {
-                if (!mobiinfer::android_env_is_set("GGML_HEXAGON_OPPOLL") &&
-                    !handle->env_guard.set("GGML_HEXAGON_OPPOLL", "1")) {
-                    LOG_E("nativeInit: failed to set GGML_HEXAGON_OPPOLL for DSpark");
-                    return 0L;
-                }
                 handle->env_guard.set_if_unset("LLAMA_DSPARK_MEDIA_FEATURES", "1");
                 handle->env_guard.set_if_unset("LLAMA_DSPARK_TARGET_POSITIONS", "1");
 
                 std::vector<ggml_backend_dev_t> draft_devices = p.devices;
+                if (!has_borrowed && p.devices.size() >= 2) {
+                    const auto target_htp_count = std::count_if(p.devices.begin(), p.devices.end(), [](ggml_backend_dev_t dev) {
+                        return dev && std::strncmp(ggml_backend_dev_name(dev), "HTP", 3) == 0;
+                    });
+                    ggml_backend_dev_t htp1 = ggml_backend_dev_by_name("HTP1");
+                    if (omni_should_pin_dspark_to_htp1(has_borrowed, target_htp_count, htp1 != nullptr, draft_bytes)) {
+                        draft_devices = {htp1, nullptr};
+                    }
+                }
                 if (draft_devices.empty()) {
                     if (ggml_backend_reg_count() == 0) {
                         ggml_backend_load_all();
@@ -897,7 +896,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     }
                 }
 
-                const int32_t draft_max = !has_borrowed && is_video ? kStandaloneVideoDraftMax : 4;
                 if (p.n_ubatch > 0 && p.n_ubatch < draft_max + 1) {
                     p.n_ubatch = draft_max + 1;
                     p.n_batch  = std::max<int32_t>(p.n_batch, p.n_ubatch);
@@ -950,7 +948,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             // 3-way heterogeneous offload:
             // - 35B LLM + ViT on Hexagon HTP0
             // - APM Whisper + Token2Wav DiT/encoder on Adreno Vulkan0 (auto-falls back to CPU)
-            // - TTS LLM (tts_gpu_layers = 0) + CausalHiFT vocoder on 4 ARM CPU threads
+            // - TTS LLM and CausalHiFT vocoder default to CPU. omni_init applies
+            //   the OMNI_TTS_N_THREADS and OMNI_TTS_N_GPU_LAYERS overrides for the backbone.
             struct omni_context * ctx = omni_init(
                 handle->params.get(),
                 media_type,
@@ -997,6 +996,11 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 }
             } publish_guard{env, handle.get(), ctx, false};
 
+            if (standalone_paging && llama_moe_chunk_paging_mapped_bytes(ctx->ctx_llama) == 0) {
+                LOG_E("nativeInit: Hexagon LES initialized without chunk paging");
+                return 0L;
+            }
+
             if (is_video) {
                 int64_t ready_avail_mb = readProcMemAvailableMb();
                 if (ready_avail_mb >= 0 && ready_avail_mb < kVideoSoftShrinkMb) {
@@ -1014,6 +1018,11 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 }
             }
 
+            if (is_video && !omni_vision_loaded(ctx)) {
+                LOG_E("nativeInit: required vision encoder initialization failed");
+                return 0L;
+            }
+
             if (enable_tts && (!ctx->ctx_tts_llama || !ctx->token2wav_initialized || !ctx->token2wav_session)) {
                 LOG_E("nativeInit: required native TTS or Token2Wav initialization failed");
                 return 0L;
@@ -1027,7 +1036,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
             if (env->GetJavaVM(&handle->jvm) == JNI_OK && thiz != nullptr) {
                 jclass local_cls = env->GetObjectClass(thiz);
                 if (local_cls != nullptr) {
-                    jmethodID mid = env->GetMethodID(local_cls, "onAudioChunkFromNative", "([FIZ)V");
+                    jmethodID mid = env->GetMethodID(local_cls, "onAudioChunkFromNative", "([FIZJ)V");
                     env->DeleteLocalRef(local_cls);
                     if (mid != nullptr) {
                         handle->on_audio_chunk_id = mid;
@@ -1040,7 +1049,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                         }
                     } else if (env->ExceptionCheck()) {
                         env->ExceptionClear();
-                        LOG_W("nativeInit: onAudioChunkFromNative([FIZ)V not found on OmniEngine");
+                        LOG_W("nativeInit: onAudioChunkFromNative([FIZJ)V not found on OmniEngine");
                     }
                 } else if (env->ExceptionCheck()) {
                     env->ExceptionClear();
@@ -1062,6 +1071,36 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
         },
         static_cast<jlong>(0L),
         [](const char * msg) { LOG_E("nativeInit threw: %s", msg); });
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeEnableVision(
+    JNIEnv * env, jobject /* thiz */, jlong handlePtr, jstring visionPath) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (!h) return JNI_FALSE;
+            std::lock_guard<std::mutex> lock(h->mtx);
+            if (h->stop_requested.load(std::memory_order_acquire) || !h->ctx) return JNI_FALSE;
+            if (omni_vision_loaded(h->ctx)) return JNI_TRUE;
+            if (omni_hexagon_reload_blocked()) {
+                LOG_E("nativeEnableVision: Hexagon shared-memory quarantine blocks vision attachment");
+                return JNI_FALSE;
+            }
+            const bool borrowed_low_ram_paging = h->borrowed_from_llama_engine &&
+                llama_moe_chunk_resident_chunks(h->ctx->ctx_llama) >= 0 &&
+                omni_requires_low_ram_video_ceiling(mobiinfer::read_total_physical_ram_bytes());
+            if ((h->enforce_low_ram_video_ceiling && !h->fits_low_ram_video_ceiling) || borrowed_low_ram_paging) {
+                LOG_W("nativeEnableVision: the paged voice session does not guarantee the low-RAM video ceiling (W=16, K=0)");
+                return JNI_FALSE;
+            }
+            // The target and draft are already resident. The native upgrade checks
+            // the selected vision encoder against the live context and budgets its allocation.
+            const std::string path = jni_guard::jstring_to_std_string(env, visionPath);
+            return omni_enable_vision(h->ctx, path, h->enforce_low_ram_video_ceiling) ? JNI_TRUE : JNI_FALSE;
+        },
+        JNI_FALSE,
+        [](const char * msg) { LOG_E("nativeEnableVision threw: %s", msg); });
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1141,6 +1180,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativePrefillUnit(
                 LOG_E("nativePrefillUnit: missing or stopped omni_context");
                 return JNI_FALSE;
             }
+
+            if (imageBytes != nullptr && !omni_vision_loaded(h->ctx)) return JNI_FALSE;
 
             if (!h->ctx->system_prompt_initialized) {
                 if (!stream_prefill(h->ctx, h->ctx->ref_audio_path, "", /*index=*/0)) {
@@ -1320,10 +1361,11 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
                 return JNI_FALSE;
             }
 
+            const auto begin_time = std::chrono::steady_clock::now();
             const std::string sys_prompt = jni_guard::jstring_to_std_string(env, systemPrompt);
             const std::string ref_audio  = jni_guard::jstring_to_std_string(env, refAudioPath);
 
-            if (h->ctx->duplex_session != nullptr || h->ctx->system_prompt_initialized) {
+            if (h->ctx->duplex_session != nullptr || h->ctx->system_prompt_initialized || h->ctx->n_past != 0) {
                 resetSessionForReuse(h);
             }
             if (h->stop_requested.load(std::memory_order_acquire)) {
@@ -1382,6 +1424,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
             h->deliver_audio_cb.store(true, std::memory_order_release);
 
             ensureDirectoryExists(h->work_dir);
+            h->ctx->retain_duplex_prefix = true;
             const bool ok = omni_duplex_session_begin(h->ctx, ref_audio, h->work_dir);
             if (!ok) {
                 h->deliver_audio_cb.store(false, std::memory_order_release);
@@ -1389,22 +1432,23 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
                 std::lock_guard<std::mutex> plock(h->peek_mtx);
                 h->peek_ctx = h->ctx;
             }
-            LOG_I("nativeDuplexBegin: ok=%d n_past=%d n_ctx=%d high_water=%d low_water=%d force_listen=%d ls_thresh=%.2f",
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - begin_time).count();
+            LOG_I("nativeDuplexBegin: ok=%d n_past=%d n_ctx=%d high_water=%d low_water=%d force_listen=%d ls_thresh=%.2f elapsed_ms=%.1f",
                   ok ? 1 : 0, h->ctx->n_past, eff_n_ctx,
                   h->ctx->sliding_window_config.high_water_tokens,
                   h->ctx->sliding_window_config.low_water_tokens,
-                  h->ctx->force_listen_count, h->ctx->ls_speak_threshold);
+                  h->ctx->force_listen_count, h->ctx->ls_speak_threshold, elapsed_ms);
             return ok ? JNI_TRUE : JNI_FALSE;
         },
         JNI_FALSE,
         [](const char * msg) { LOG_E("nativeDuplexBegin threw: %s", msg); });
 }
 
-JNIEXPORT jlong JNICALL
-Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
-    JNIEnv * env, jobject /* thiz */,
-    jlong handlePtr, jfloatArray audioPcm16k, jbyteArray imageBytes,
-    jstring eventText, jint maxSliceNums, jlong userSeq) {
+static jlong duplex_push_unit(
+    JNIEnv * env, jlong handlePtr, jfloatArray audioPcm16k, jint audioSampleCount, jbyteArray imageBytes,
+    jstring eventText, jint maxSliceNums, jlong userSeq,
+    bool raw_rgb, jint width, jint height) {
     return jni_guard::jni_catch_all(
         [&]() -> jlong {
             MiniCpmOHandle * h = fromHandle(handlePtr);
@@ -1413,6 +1457,13 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
             }
             struct omni_context * ctx = h->ctx;
             if (ctx == nullptr || ctx->duplex_session == nullptr) {
+                return 0L;
+            }
+
+            if (imageBytes != nullptr && !omni_vision_loaded(ctx)) return 0L;
+
+            if (audioPcm16k == nullptr ? audioSampleCount != 0 :
+                    audioSampleCount <= 0 || audioSampleCount > env->GetArrayLength(audioPcm16k)) {
                 return 0L;
             }
 
@@ -1440,25 +1491,47 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
             std::string wav_path;
             std::string img_path;
             const bool want_image =
-                (imageBytes != nullptr) && !drop_image_for_backpressure && (ctx->ctx_vision != nullptr);
-            if (audioPcm16k != nullptr || want_image) {
+                imageBytes != nullptr && !drop_image_for_backpressure;
+            std::shared_ptr<vision_image_u8> raw_image;
+            if (want_image && raw_rgb) {
+                const jsize length = env->GetArrayLength(imageBytes);
+                const size_t expected = vision_live_rgb24_size(width, height);
+                if (expected == 0 || static_cast<size_t>(length) != expected) return 0L;
+
+                raw_image = std::make_shared<vision_image_u8>();
+                raw_image->nx = width;
+                raw_image->ny = height;
+                raw_image->buf.resize(expected);
+                env->GetByteArrayRegion(imageBytes, 0, length, reinterpret_cast<jbyte *>(raw_image->buf.data()));
+                if (env->ExceptionCheck()) return 0L;
+            }
+            const bool stage_image = want_image && !raw_rgb;
+            if (audioPcm16k != nullptr || stage_image) {
                 constexpr uint32_t kDuplexStageRingMask = 63u;
                 std::lock_guard<std::mutex> stage_lock(h->duplex_stage_mtx);
                 const uint32_t slot = (h->duplex_ring_idx++) & kDuplexStageRingMask;
                 ensureDirectoryExists(h->work_dir);
 
                 if (audioPcm16k != nullptr) {
-                    jni_guard::ScopedJniFloatArrayElements pcm(env, audioPcm16k);
-                    if (pcm) {
-                        wav_path = h->work_dir + "/duplex_unit_" + std::to_string(slot) + ".wav";
-                        if (!writePcm16kWav(wav_path, pcm.data(), pcm.length())) {
-                            LOG_E("nativeDuplexPushUnit: failed to stage PCM audio");
-                            return 0L;
-                        }
+                    // Copy the valid prefix once into reusable native storage. The JVM array
+                    // stays unpinned while the WAV is converted and written.
+                    auto & pcm = h->duplex_audio_scratch;
+                    const auto count = static_cast<size_t>(audioSampleCount);
+                    if (pcm.size() < count) {
+                        pcm.resize(count);
+                    }
+                    env->GetFloatArrayRegion(audioPcm16k, 0, audioSampleCount, pcm.data());
+                    if (env->ExceptionCheck()) {
+                        return 0L;
+                    }
+                    wav_path = h->work_dir + "/duplex_unit_" + std::to_string(slot) + ".wav";
+                    if (!writePcm16kWav(wav_path, pcm.data(), audioSampleCount)) {
+                        LOG_E("nativeDuplexPushUnit: failed to stage PCM audio");
+                        return 0L;
                     }
                 }
 
-                if (want_image) {
+                if (stage_image) {
                     jni_guard::ScopedJniByteArrayElements img(env, imageBytes);
                     if (img && img.length() > 0) {
                         const std::string base = h->work_dir + "/duplex_unit_" + std::to_string(slot);
@@ -1476,7 +1549,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
 
             const bool is_continuation_tick =
                 (audioPcm16k == nullptr) && (imageBytes == nullptr) && event_text.empty();
-            if (!is_continuation_tick && wav_path.empty() && img_path.empty() && event_text.empty()) {
+            if (!is_continuation_tick && wav_path.empty() && img_path.empty() && !raw_image && event_text.empty()) {
                 return 0L;
             }
 
@@ -1484,6 +1557,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
             frame.aud_fname      = std::move(wav_path);
             frame.img_fname      = std::move(img_path);
             frame.text           = std::move(event_text);
+            frame.raw_rgb        = std::move(raw_image);
             frame.max_slice_nums = (maxSliceNums > 0) ? static_cast<int>(maxSliceNums) : 1;
             frame.user_seq       = static_cast<int64_t>(userSeq);
 
@@ -1503,6 +1577,25 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
         },
         static_cast<jlong>(0L),
         [](const char * msg) { LOG_E("nativeDuplexPushUnit threw: %s", msg); });
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushUnit(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jfloatArray audioPcm16k, jint audioSampleCount, jbyteArray imageBytes,
+    jstring eventText, jint maxSliceNums, jlong userSeq) {
+    return duplex_push_unit(env, handlePtr, audioPcm16k, audioSampleCount, imageBytes,
+                            eventText, maxSliceNums, userSeq, false, 0, 0);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPushRawRgb(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jfloatArray audioPcm16k, jint audioSampleCount, jbyteArray rgb, jint width, jint height,
+    jstring eventText, jint maxSliceNums, jlong userSeq) {
+    if (rgb == nullptr) return 0L;
+    return duplex_push_unit(env, handlePtr, audioPcm16k, audioSampleCount, rgb,
+                            eventText, maxSliceNums, userSeq, true, width, height);
 }
 
 JNIEXPORT jstring JNICALL
@@ -1577,47 +1670,43 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPeekLiveText(
         [](const char * msg) { LOG_E("nativeDuplexPeekLiveText threw: %s", msg); });
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jlong JNICALL
 Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBargeIn(
     JNIEnv * /* env */, jobject /* thiz */, jlong handlePtr) {
-    jni_guard::jni_catch_all_void(
-        [&]() {
+    return jni_guard::jni_catch_all(
+        [&]() -> jlong {
             MiniCpmOHandle * h = fromHandle(handlePtr);
-            if (h == nullptr) {
-                return;
+            if (h == nullptr || h->ctx == nullptr) {
+                return -1;
             }
-            struct omni_context * ctx = h->ctx;
-            if (ctx == nullptr) {
-                return;
-            }
-            stop_speek(ctx);
+            stop_speek(h->ctx);
+            return static_cast<jlong>(h->ctx->audio_generation.load());
         },
+        static_cast<jlong>(-1),
         [](const char * msg) { LOG_E("nativeDuplexBargeIn threw: %s", msg); });
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_OmniEngine_nativeDuplexEnd(
     JNIEnv * /* env */, jobject /* thiz */, jlong handlePtr) {
-    jni_guard::jni_catch_all_void(
-        [&]() {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
             MiniCpmOHandle * h = fromHandle(handlePtr);
-            if (h == nullptr) {
-                return;
+            if (h == nullptr || h->ctx == nullptr) {
+                return JNI_FALSE;
             }
             h->deliver_audio_cb.store(false, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> plock(h->peek_mtx);
                 h->peek_ctx = nullptr;
             }
-            if (h->ctx != nullptr) {
-                omni_request_stop(h->ctx);
-            }
+            omni_request_stop(h->ctx);
             std::lock_guard<std::mutex> lock(h->mtx);
-            if (h->ctx != nullptr && h->ctx->duplex_session != nullptr) {
-                omni_duplex_session_end(h->ctx);
-            }
+            omni_prepare_for_reuse(h->ctx);
             h->duplex_in_flight.store(0, std::memory_order_release);
+            return JNI_TRUE;
         },
+        JNI_FALSE,
         [](const char * msg) { LOG_E("nativeDuplexEnd threw: %s", msg); });
 }
 

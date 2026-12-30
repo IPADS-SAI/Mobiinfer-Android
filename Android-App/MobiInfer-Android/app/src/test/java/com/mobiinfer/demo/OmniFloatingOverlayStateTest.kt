@@ -59,10 +59,15 @@ class OmniFloatingOverlayStateTest {
     }
 
     @Test
-    fun eligibleVoiceAndScreenShareFallBackToNotificationWithoutPermission() {
+    fun eligibleCallsFallBackToNotificationWithoutPermission() {
         assertFalse(shouldShowFloatingOverlay(true, true, false, false))
         val screenShare = voiceCall.copy(mode = OmniFloatingPillMode.SCREEN_SHARE, isScreenSharing = true)
-        for (state in listOf(voiceCall, screenShare)) {
+        val videoCall = voiceCall.copy(mode = OmniFloatingPillMode.VIDEO_CALL)
+        for (state in listOf(voiceCall, videoCall, screenShare)) {
+            assertEquals(
+                OverlayShowResult.SHOWN,
+                floatingOverlayShowDecision(state, true, true, { true }, false),
+            )
             assertEquals(
                 OverlayShowResult.FALLBACK_TO_NOTIFICATION,
                 floatingOverlayShowDecision(state, true, true, { false }, false),
@@ -118,6 +123,7 @@ class OmniFloatingOverlayStateTest {
         assertFalse(OmniFloatingPillMode.HIDDEN.showsMuteButton)
         assertFalse(OmniFloatingPillMode.HIDDEN.showsSessionControls)
         assertTrue(OmniFloatingPillMode.VOICE_CALL.showsMuteButton)
+        assertTrue(OmniFloatingPillMode.VIDEO_CALL.showsMuteButton)
         assertTrue(OmniFloatingPillMode.SCREEN_SHARE.showsMuteButton)
     }
 

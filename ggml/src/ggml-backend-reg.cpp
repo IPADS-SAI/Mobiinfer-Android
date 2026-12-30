@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -334,12 +335,21 @@ static ggml_backend_registry & get_reg() {
     return reg;
 }
 
+// Registry APIs call one another during discovery and enumeration. Protect
+// both vectors, and serialize dynamic backend initialization across callers.
+static std::recursive_mutex & registry_mutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
 // Internal API
 void ggml_backend_register(ggml_backend_reg_t reg) {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     get_reg().register_backend(reg);
 }
 
 void ggml_backend_device_register(ggml_backend_dev_t device) {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     get_reg().register_device(device);
 }
 
@@ -354,15 +364,18 @@ static bool striequals(const char * a, const char * b) {
 }
 
 size_t ggml_backend_reg_count() {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     return get_reg().backends.size();
 }
 
 ggml_backend_reg_t ggml_backend_reg_get(size_t index) {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     GGML_ASSERT(index < ggml_backend_reg_count());
     return get_reg().backends[index].reg;
 }
 
 ggml_backend_reg_t ggml_backend_reg_by_name(const char * name) {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     for (size_t i = 0; i < ggml_backend_reg_count(); i++) {
         ggml_backend_reg_t reg = ggml_backend_reg_get(i);
         if (striequals(ggml_backend_reg_name(reg), name)) {
@@ -374,15 +387,18 @@ ggml_backend_reg_t ggml_backend_reg_by_name(const char * name) {
 
 // Device enumeration
 size_t ggml_backend_dev_count() {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     return get_reg().devices.size();
 }
 
 ggml_backend_dev_t ggml_backend_dev_get(size_t index) {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     GGML_ASSERT(index < ggml_backend_dev_count());
     return get_reg().devices[index];
 }
 
 ggml_backend_dev_t ggml_backend_dev_by_name(const char * name) {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (striequals(ggml_backend_dev_name(dev), name)) {
@@ -393,6 +409,7 @@ ggml_backend_dev_t ggml_backend_dev_by_name(const char * name) {
 }
 
 ggml_backend_dev_t ggml_backend_dev_by_type(enum ggml_backend_dev_type type) {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) == type) {
@@ -431,10 +448,12 @@ ggml_backend_t ggml_backend_init_best(void) {
 
 // Dynamic loading
 ggml_backend_reg_t ggml_backend_load(const char * path) {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     return get_reg().load_backend(path, false);
 }
 
 void ggml_backend_unload(ggml_backend_reg_t reg) {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     get_reg().unload_backend(reg, true);
 }
 
@@ -641,6 +660,7 @@ void ggml_backend_load_all() {
 }
 
 void ggml_backend_load_all_from_path(const char * dir_path) {
+    const std::lock_guard<std::recursive_mutex> lock(registry_mutex());
 #ifdef NDEBUG
     bool silent = true;
 #else

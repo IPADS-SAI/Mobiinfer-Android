@@ -70,6 +70,8 @@ object MeetingMinutesExporter {
 
     private val englishTemplates by lazy { loadTemplates("en") }
     private val chineseTemplates by lazy { loadTemplates("zh") }
+    private val traditionalChineseTemplates by lazy { loadTemplates("zh-Hant") }
+    private val germanTemplates by lazy { loadTemplates("de") }
 
     private fun loadTemplates(language: String): PropertyResourceBundle {
         val path = "/com/mobiinfer/demo/meeting-minutes-$language.properties"
@@ -78,14 +80,18 @@ object MeetingMinutesExporter {
             .use { PropertyResourceBundle(it) }
     }
 
-    private fun templates(chineseLocale: Boolean): PropertyResourceBundle =
-        if (chineseLocale) chineseTemplates else englishTemplates
+    private fun templates(locale: Locale): PropertyResourceBundle = when (locale.language) {
+        "de" -> germanTemplates
+        "zh" -> if (locale.script == "Hant" ||
+            (locale.script.isEmpty() && locale.country in setOf("TW", "HK", "MO"))
+        ) traditionalChineseTemplates else chineseTemplates
+        else -> englishTemplates
+    }
 
     /** Formats the start timestamp in the local time zone and duration as HH:mm:ss. */
-    fun buildMarkdown(session: Session, chineseLocale: Boolean = true): String = buildString {
+    fun buildMarkdown(session: Session, locale: Locale = Locale.SIMPLIFIED_CHINESE): String = buildString {
         val turns = boundedSession(session).turns
-        val labels = templates(chineseLocale)
-        val locale = if (chineseLocale) Locale.SIMPLIFIED_CHINESE else Locale.ENGLISH
+        val labels = templates(locale)
         val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", locale)
             .format(Date(session.timestampMillis))
         val seconds = session.durationMillis.coerceAtLeast(0) / 1000
@@ -133,10 +139,10 @@ object MeetingMinutesExporter {
         }
     }
 
-    fun buildLlmMinutesPrompt(session: Session, chineseLocale: Boolean): String {
-        val instruction = templates(chineseLocale).getString("instruction")
+    fun buildLlmMinutesPrompt(session: Session, locale: Locale): String {
+        val instruction = templates(locale).getString("instruction")
         val limited = boundedSession(session).let { it.copy(turns = it.turns.takeLast(12)) }
-        val record = truncateSurrogateSafe(buildMarkdown(limited, chineseLocale), 24_000).trimEnd()
+        val record = truncateSurrogateSafe(buildMarkdown(limited, locale), 24_000).trimEnd()
         val quotedRecord = record.lineSequence().joinToString("\n") { if (it.isEmpty()) ">" else "> $it" }
         return "$instruction\n\n$quotedRecord"
     }

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
 #include <vector>
@@ -2147,7 +2148,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // at the first position below the confidence threshold (with stricter cumulative
                 // survival gating for adaptive extension positions beyond n_base_pos).
                 const auto & plan = adapt_plan[seq_id];
-                const float eff_p_min     = plan.p_min;
+                static const auto confidence_override = []() -> std::optional<float> {
+                    float value;
+                    if (common_runtime_config::parse_f32_env(
+                            common_runtime_config::raw_env("OMNI_DSPARK_CONF_THRESHOLD"), value)) {
+                        return std::clamp(value, 0.0f, 0.99f);
+                    }
+                    return std::nullopt;
+                }();
+                const float eff_p_min     = confidence_override.value_or(plan.p_min);
                 const float eff_p_min_ext = plan.p_min_ext;
                 const int32_t n_base_pos  = plan.n_base_pos;
                 const float * raw_conf = (eff_p_min > 0.0f || eff_p_min_ext > 0.0f || adapt_len_cfg.enabled)

@@ -265,12 +265,13 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<int32_t> active_step_n_rows{0};
 
     int32_t stage2_effective_max_rows() const {
-        if (window_max_rows <= 0) {
+        const int32_t max_rows = window_max_rows.load(std::memory_order_relaxed);
+        if (max_rows <= 0) {
             return 0;
         }
         return (stage2_auto_max_rows > 0)
-            ? std::min(window_max_rows, stage2_auto_max_rows)
-            : window_max_rows;
+            ? std::min(max_rows, stage2_auto_max_rows)
+            : max_rows;
     }
 
     bool stage2_rows_allowed(int32_t n_rows) const {
@@ -633,6 +634,7 @@ struct llama_moe_slot_runtime::impl {
         std::vector<int32_t> scratch_experts;
         std::vector<int32_t> scratch_slots;
         std::vector<uint8_t> scratch_requested;
+        std::vector<int32_t> scratch_union_ids;
 
         // Stage-1 DSP resident slot-table fast-path (non-null once initialized).
         ggml_tensor * dsp_slot_table = nullptr;
@@ -1607,7 +1609,8 @@ struct llama_moe_slot_runtime::impl {
     // 仍然是「整块 bank + 每层清空」。
     //
     // W = 0 表示关闭（退回原行为：所有层共享全部 slot、每层清空）。
-    int32_t decode_window = 0;
+    // Geometry scalars also serve concurrent I/O telemetry readers.
+    std::atomic<int32_t> decode_window{0};
     /// 窗口适用的最大批宽（行数）。1 = 只服务单 token decode（旧行为）；更大的值让
     /// 投机验证（DSpark，批宽 = n_max+1）这类**小批次**也走窗口，靠跨轮专家复用省读盘。
     ///
@@ -1615,7 +1618,7 @@ struct llama_moe_slot_runtime::impl {
     /// 缓存区容量夹紧 —— 夹紧是必须的：装不下时 process() 是抛异常（运行期崩），
     /// 不是降级。上限另外受「批宽 < 32」约束：再大就走 mul_mat_id 路径，寻址不到
     /// 每层的 `.dec` 视图。
-    int32_t window_max_rows = 1;
+    std::atomic<int32_t> window_max_rows{1};
     /// `LLAMA_MOE_LIVE_UNION` 是否**真的**放宽了批宽（= 静态不变量成立，
     /// 见 resolve_live_union_rows）。false 时运行期复核一律跳过，
     /// 行为与未开该 env 时完全一致（包括没有任何 live-union 日志）。
@@ -1830,7 +1833,7 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<int64_t>  decode_split_io_ns{0};
     std::atomic<int64_t>  decode_split_wait_b_ns{0};
     std::atomic<int64_t>  decode_split_hidden_ns{0};
-    bool decode_split_layer_enabled(int layer, int n_rows) const;
+    bool decode_split_layer_enabled(int layer, int n_rows, int batch_rows) const;
     size_t layer_expert_bytes(const layer_state & st) const;
     void abort_decode_split_layer(int layer);
     void abort_all_decode_split();

@@ -241,8 +241,11 @@ internal class OmniFloatingOverlayController(
         val binding = pill.binding
         val state = pill.state
         val context = binding.root.context
-        val sharing = pill.isSharing
-        val mode = if (sharing) R.string.omni_pill_mode_screen_share else R.string.omni_pill_mode_voice
+        val mode = when {
+            pill.isSharing -> R.string.omni_pill_mode_screen_share
+            state.mode == OmniFloatingPillMode.VIDEO_CALL -> R.string.omni_wechat_video_call
+            else -> R.string.omni_pill_mode_voice
+        }
         val speechState = if (state.isMuted) OmniFloatingSpeechState.MUTED else state.speechState
         val status = when (speechState) {
             OmniFloatingSpeechState.LISTENING -> R.string.omni_pill_listening

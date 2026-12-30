@@ -1,7 +1,9 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
+import android.system.Os
 import android.util.Log
 import androidx.annotation.Keep
 import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
@@ -183,6 +185,32 @@ class LlamaEngine private constructor(
 
         /** True on Hexagon v73/v75 devices constrained by the 32-bit HAP_mmap window. */
         fun isLowVmemDevice(): Boolean = activeLowVmem
+
+        /** True on Xiaomi/HyperOS devices subject to strict per-process DMA-BUF caps. */
+        internal fun isHyperOsDmaBufCapped(): Boolean =
+            runtimeCapabilities?.hyperOsDmaBufCapped ?: ModelPrefsStore.isXiaomiDevice()
+
+        /**
+         * Publishes [VisionResolutionPreset.HYPEROS_DMABUF_CAP_ENV] before native
+         * libraries load so C++ vision runtimes default to CPU encoding and
+         * post-encode `mmproj` unloading without clobbering any explicit override.
+         */
+        internal fun syncHyperOsDmaBufCapEnv(
+            hyperOsDmaBufCapped: Boolean,
+            setEnvIfAbsent: (name: String, value: String) -> Unit = { name, value ->
+                Os.setenv(name, value, /*overwrite=*/ false)
+            },
+        ): Boolean {
+            if (!hyperOsDmaBufCapped) return false
+            return runCatchingNonCancellation {
+                setEnvIfAbsent(VisionResolutionPreset.HYPEROS_DMABUF_CAP_ENV, "1")
+                true
+            }.onFailure { err ->
+                runCatchingNonCancellation {
+                    Log.w(TAG, "Failed to export ${VisionResolutionPreset.HYPEROS_DMABUF_CAP_ENV}", err)
+                }
+            }.getOrDefault(false)
+        }
 
         /** Actual backend executing the currently loaded model (may differ from probed after CPU fallback). */
         fun getLoadedBackend(): RuntimeBackend? = loadedBackend
@@ -470,12 +498,62 @@ class LlamaEngine private constructor(
         )
         fun markModelSwitched(context: Context) = ModelPrefsStore.markModelSwitched(context)
         fun consumeModelSwitched(context: Context): Boolean = ModelPrefsStore.consumeModelSwitched(context)
-        fun getImageMaxSliceNums(context: Context): Int = ModelPrefsStore.getImageMaxSliceNums(context)
+        internal fun getImageMaxSliceNums(
+            preferences: SharedPreferences,
+            hyperOsDmaBufCapped: Boolean,
+        ): Int {
+            val hasStored = preferences.contains(ModelPrefsStore.KEY_IMAGE_MAX_SLICE)
+            val stored = if (hasStored) {
+                try {
+                    preferences.getInt(
+                        ModelPrefsStore.KEY_IMAGE_MAX_SLICE,
+                        ModelPrefsStore.DEFAULT_IMAGE_SLICE,
+                    )
+                } catch (_: ClassCastException) {
+                    null
+                }
+            } else {
+                null
+            }
+            return VisionResolutionPreset.resolveEffectiveImageMaxSliceNums(
+                hasStoredValue = hasStored,
+                storedSliceNums = stored,
+                hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+            )
+        }
+
+        fun getImageMaxSliceNums(context: Context): Int =
+            getImageMaxSliceNums(ModelPrefsStore.prefs(context), isHyperOsDmaBufCapped())
         fun setImageMaxSliceNumsPref(context: Context, n: Int) = ModelPrefsStore.setImageMaxSliceNumsPref(context, n)
         fun getImageScaleFactor(context: Context): Float = ModelPrefsStore.getImageScaleFactor(context, getActiveBackend())
         fun setImageScaleFactorPref(context: Context, factor: Float) = ModelPrefsStore.setImageScaleFactorPref(context, factor)
+
+        internal fun getVisionResolutionPreset(
+            preferences: SharedPreferences,
+            hyperOsDmaBufCapped: Boolean,
+        ): VisionResolutionPreset {
+            val hasStored = preferences.contains(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS)
+            val stored = if (hasStored) {
+                try {
+                    preferences.getInt(
+                        ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS,
+                        ModelPrefsStore.DEFAULT_VISION_RESOLUTION_MAX_TOKENS,
+                    )
+                } catch (_: ClassCastException) {
+                    null
+                }
+            } else {
+                null
+            }
+            return VisionResolutionPreset.resolveEffectivePreset(
+                hasStoredValue = hasStored,
+                storedMaxTokens = stored,
+                hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+            )
+        }
+
         fun getVisionResolutionPreset(context: Context): VisionResolutionPreset =
-            ModelPrefsStore.getVisionResolutionPreset(context)
+            getVisionResolutionPreset(ModelPrefsStore.prefs(context), isHyperOsDmaBufCapped())
 
         /**
          * Persists the user's Vision Resolution preset (`256 / 512 / 1024`) and pushes
@@ -1204,6 +1282,8 @@ class LlamaEngine private constructor(
                 } catch (e: Throwable) {
                     Log.w(TAG, "Capability probe unavailable, continuing with safe backend fallback", e)
                 }
+                val hyperOsDmaBufCapped = ModelPrefsStore.isXiaomiDevice()
+                syncHyperOsDmaBufCapEnv(hyperOsDmaBufCapped)
                 val enabled = DeviceCapabilityProbeNative.restrictBackends(
                     CapabilityProbePolicy.readyMask(capabilityProfile),
                 )
@@ -1273,14 +1353,14 @@ class LlamaEngine private constructor(
                     temporaryFallback = temporaryBackendFallback,
                     retryHtpOnRestart = retryHtpProbeOnRestart,
                     imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
-                    hyperOsDmaBufCapped = ModelPrefsStore.isXiaomiDevice(),
+                    hyperOsDmaBufCapped = hyperOsDmaBufCapped,
                 )
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
-                Log.i(TAG, "Probed runtime backend: $probedBackend ($formattedDesc, low_vmem=$probedLowVmem)")
-                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($formattedDesc, low_vmem=$probedLowVmem)")
-                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$formattedDesc low_vmem=$probedLowVmem")
+                Log.i(TAG, "Probed runtime backend: $probedBackend ($formattedDesc, low_vmem=$probedLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
+                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($formattedDesc, low_vmem=$probedLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
+                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$formattedDesc low_vmem=$probedLowVmem hyperos_dmabuf_cap=$hyperOsDmaBufCapped")
                 synchronized(dmaPaceLock) {
                     nativeLoaded = true
                     setDmaPaceModeNative(pendingDmaPaceMode)

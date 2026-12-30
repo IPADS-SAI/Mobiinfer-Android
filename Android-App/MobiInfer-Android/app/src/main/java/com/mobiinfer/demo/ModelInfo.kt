@@ -123,6 +123,11 @@ data class ModelInfo(
     private val moe = weights as? ExternalMoEPackage
     // Profile matching uses the registered expert quantization. The selected file uses weights.quant.
     val quant = if (isLocal) weights.quant else (variant.byBackend[RuntimeBackend.NPU_HEXAGON] as? ExternalMoEPackage)?.quant.orEmpty()
+    val duplexVisionFiles get() = moe?.duplexVisionFiles
+
+    internal fun isFastDuplexVisionPath(path: String): Boolean =
+        duplexVisionFiles?.fastQ8?.let { File(it).name.equals(File(path).name, ignoreCase = true) } == true
+
     val expertsDirectory = moe?.expertsDir
     val expertsLayerCount get() = moe?.layers ?: 0
     val expertsManifestSha256 get() = moe?.expertsSha256

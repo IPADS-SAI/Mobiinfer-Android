@@ -184,6 +184,15 @@ internal object ChatStreamErrorFormatter {
             Toast.makeText(context, error.message, Toast.LENGTH_LONG).show()
             return
         }
+        HexagonQuarantineGate.resolveBlockedException(error)?.let { blocked ->
+            val detail = context.getString(R.string.toast_model_load_failed, blocked.formatDetail())
+            AlertDialog.Builder(context)
+                .setTitle(R.string.capability_badge_restart_required)
+                .setMessage(detail)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+            return
+        }
         if (error is DualStackBusyException) {
             val msg = if (ImageLocalApiController.isBusy) {
                 context.getString(R.string.image_api_busy_interactive_conflict)

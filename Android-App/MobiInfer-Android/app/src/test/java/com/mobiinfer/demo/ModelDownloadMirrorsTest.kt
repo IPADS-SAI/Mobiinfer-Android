@@ -10,11 +10,32 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.IOException
 
 class ModelDownloadMirrorsTest {
+
+    @Test
+    fun manifestNormalizesDotSlashAndDeduplicatesIdenticalDigests() {
+        val digest = "a".repeat(64)
+        val entries = ModelDownloadMirrors.parseChecksumManifest(sequenceOf(
+            "${digest.uppercase()} *./experts/layer 01.bin",
+            "$digest  experts/layer 01.bin",
+        ))
+        assertEquals(listOf(digest to "experts/layer 01.bin"), entries)
+    }
+
+    @Test
+    fun manifestRejectsInvalidNormalizedPaths() {
+        val digest = "a".repeat(64)
+        for (path in listOf("./", "*", "/shard", "./../shard", "./dir//shard", "./dir\\shard")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                ModelDownloadMirrors.parseChecksumManifest(sequenceOf("$digest  $path"))
+            }
+        }
+    }
 
     @Test
     fun buildsSingleRepoSourcesForMsOnlyAndHfOnlyModels() {

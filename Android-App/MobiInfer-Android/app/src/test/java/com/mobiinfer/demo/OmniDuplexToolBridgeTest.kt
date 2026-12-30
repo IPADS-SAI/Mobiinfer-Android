@@ -339,7 +339,7 @@ class OmniDuplexToolBridgeTest {
         // Default callbacks are safe no-ops.
         videoCall.onConnecting()
         videoCall.onListening(120)
-        videoCall.onSpeaking("你好", 140)
+        videoCall.onSpeaking(OmniVoiceSession.DuplexTranscript().snapshot("你好", interrupted = true), 140)
         videoCall.onBargeIn()
         videoCall.onTurnCommitted("你好")
         videoCall.onToolRunning("get_device_status")
@@ -379,8 +379,6 @@ class OmniDuplexToolBridgeTest {
         assertEquals(0f, OmniVoiceSession.computeNormalizedMicLevel(rms = 0f, muted = false), 1e-6f)
         val speakingLevel = OmniVoiceSession.computeNormalizedMicLevel(rms = 0.06f, previousSmoothed = 0.2f)
         assertTrue(speakingLevel in 0.4f..1.0f)
-        assertEquals(7, OmniVoiceSession.BARGE_IN_CONSECUTIVE_FRAMES)
-        assertEquals(0.042f, OmniVoiceSession.BARGE_IN_RMS_THRESHOLD, 1e-6f)
 
         // Cumulative live text extending committed chunk avoids duplication.
         assertEquals(
@@ -431,7 +429,6 @@ class OmniDuplexToolBridgeTest {
         )
         assertTrue(openPlan.pushAudio)
         assertTrue(openPlan.attachVision)
-        assertEquals(0, openPlan.nextTrailingSilenceUnits)
 
         // 2. Dead room silence when idle pushes nothing (in_flight == 0, 0% NPU/UFS load).
         val idlePlan = OmniVoiceSession.planDuplexAudioUnitDispatch(
@@ -462,7 +459,6 @@ class OmniDuplexToolBridgeTest {
         )
         assertTrue(speechWithVision.pushAudio)
         assertTrue(speechWithVision.attachVision)
-        assertEquals(2, speechWithVision.nextTrailingSilenceUnits)
 
         // 4. Consecutive speech unit within 2.5 s cooldown (or while pendingUnitsInEngine > 0) skips vision.
         val speechCooldown = OmniVoiceSession.planDuplexAudioUnitDispatch(
@@ -478,7 +474,6 @@ class OmniDuplexToolBridgeTest {
         )
         assertTrue(speechCooldown.pushAudio)
         assertFalse(speechCooldown.attachVision)
-        assertEquals(2, speechCooldown.nextTrailingSilenceUnits)
 
         // 5. Post-speech trailing silence drains 2 -> 1 -> 0 without attaching vision, then stops at 0.
         val trail1 = OmniVoiceSession.planDuplexAudioUnitDispatch(
@@ -494,12 +489,12 @@ class OmniDuplexToolBridgeTest {
         )
         assertTrue(trail1.pushAudio)
         assertFalse(trail1.attachVision)
-        assertEquals(1, trail1.nextTrailingSilenceUnits)
+        assertTrue(trail1.trailingSilence)
 
         val trail2 = OmniVoiceSession.planDuplexAudioUnitDispatch(
             isInitialOpenUnit = false,
             hasUserSpeech = false,
-            trailingSilenceAfterSpeech = trail1.nextTrailingSilenceUnits,
+            trailingSilenceAfterSpeech = 1,
             modelSpeakingTurnActive = false,
             playbackAiSpeaking = false,
             pendingUnitsInEngine = 0,
@@ -509,23 +504,23 @@ class OmniDuplexToolBridgeTest {
         )
         assertTrue(trail2.pushAudio)
         assertFalse(trail2.attachVision)
-        assertEquals(0, trail2.nextTrailingSilenceUnits)
+        assertTrue(trail2.trailingSilence)
 
-        // 6. While AI is mid-turn speaking: skip silent ticks when pending >= 1; feed 1 audio-only tick when pending == 0.
-        val aiBusySkip = OmniVoiceSession.planDuplexAudioUnitDispatch(
+        // 6. With a full queue, mark the trailing cue for deferred submission.
+        val blockedTrailing = OmniVoiceSession.planDuplexAudioUnitDispatch(
             isInitialOpenUnit = false,
             hasUserSpeech = false,
             trailingSilenceAfterSpeech = 1,
             modelSpeakingTurnActive = true,
             playbackAiSpeaking = true,
-            pendingUnitsInEngine = 1,
+            pendingUnitsInEngine = 2,
             cameraEnabled = true,
             nowElapsedMs = 9_000L,
             lastVisionPushElapsedMs = 3_800L,
         )
-        assertFalse(aiBusySkip.pushAudio)
-        assertFalse(aiBusySkip.attachVision)
-        assertEquals(0, aiBusySkip.nextTrailingSilenceUnits)
+        assertFalse(blockedTrailing.pushAudio)
+        assertFalse(blockedTrailing.attachVision)
+        assertTrue(blockedTrailing.trailingSilence)
 
         val aiContTick = OmniVoiceSession.planDuplexAudioUnitDispatch(
             isInitialOpenUnit = false,
@@ -543,17 +538,7 @@ class OmniDuplexToolBridgeTest {
     }
 
     @Test
-    fun audioEnergyPreRollAndPerFrameLatency_stripStaleQueueWaitAndPreservePreRoll() {
-        val quiet = FloatArray(16_000) { 0.003f }
-        val quietEnergy = OmniVoiceSession.computeAudioUnitEnergy(quiet)
-        assertFalse(quietEnergy.hasUserSpeech(micMuted = false))
-
-        val burst = FloatArray(16_000) { idx -> if (idx in 0 until 640) 0.030f else 0.001f }
-        val burstEnergy = OmniVoiceSession.computeAudioUnitEnergy(burst)
-        assertTrue(burstEnergy.peak20msRms >= OmniVoiceSession.SPEECH_PEAK_20MS_RMS_THRESHOLD)
-        assertTrue(burstEnergy.hasUserSpeech(micMuted = false))
-        assertFalse(burstEnergy.hasUserSpeech(micMuted = true))
-
+    fun preRollAndPerFrameLatency_stripStaleQueueWaitAndPreservePreRoll() {
         // Verify 3,200-sample (200 ms) circular pre-roll preserves exact chronological order across wrap-around.
         val preRoll = OmniVoiceSession.AudioPreRollRing(capacitySamples = 6)
         preRoll.write(floatArrayOf(1f, 2f, 3f, 4f))
@@ -590,53 +575,42 @@ class OmniDuplexToolBridgeTest {
         assertEquals(40L, OmniVoiceSession.LIVE_SUBTITLE_POLL_MS)
 
         val pcm = FloatArray(16_000) { 0.001f }
+        val silence = FloatArray(pcm.size)
         // Silent mid-turn continuation tick while AI speech/playback is active on Vulkan0
         // omits PCM so DuplexPipeline skips APM on Vulkan0 while Token2Wav is synthesizing.
         assertNull(
             OmniVoiceSession.resolveDuplexUnitAudioPayload(
                 audioUnit = pcm,
+                silence = silence,
                 wasInitialOpenUnit = false,
                 hasUserSpeech = false,
                 hasImageBytes = false,
                 aiSpeechActive = true,
             ),
         )
-        // Post-utterance trailing-silence ticks (when AI is not yet speaking and Token2Wav is idle)
-        // keep audioUnit so MiniCPM-o 5.5 receives the 1s silence cue to flip <|listen|> -> <|speak|>.
-        assertTrue(
-            OmniVoiceSession.resolveDuplexUnitAudioPayload(
+        // Trailing silence, greeting, and vision refresh keep the timing cue as zero PCM.
+        for ((initial, vision, aiSpeaking) in listOf(
+            Triple(false, false, false),
+            Triple(true, false, true),
+            Triple(false, true, true),
+        )) {
+            val payload = OmniVoiceSession.resolveDuplexUnitAudioPayload(
                 audioUnit = pcm,
-                wasInitialOpenUnit = false,
+                silence = silence,
+                wasInitialOpenUnit = initial,
                 hasUserSpeech = false,
-                hasImageBytes = false,
-                aiSpeechActive = false,
-            ) === pcm,
-        )
-        // Initial open unit, active user speech, and vision-bearing refresh units preserve PCM.
+                hasImageBytes = vision,
+                aiSpeechActive = aiSpeaking,
+            )
+            assertTrue(payload === silence)
+        }
         assertTrue(
             OmniVoiceSession.resolveDuplexUnitAudioPayload(
                 audioUnit = pcm,
-                wasInitialOpenUnit = true,
-                hasUserSpeech = false,
-                hasImageBytes = false,
-                aiSpeechActive = true,
-            ) === pcm,
-        )
-        assertTrue(
-            OmniVoiceSession.resolveDuplexUnitAudioPayload(
-                audioUnit = pcm,
+                silence = silence,
                 wasInitialOpenUnit = false,
                 hasUserSpeech = true,
                 hasImageBytes = false,
-                aiSpeechActive = true,
-            ) === pcm,
-        )
-        assertTrue(
-            OmniVoiceSession.resolveDuplexUnitAudioPayload(
-                audioUnit = pcm,
-                wasInitialOpenUnit = false,
-                hasUserSpeech = false,
-                hasImageBytes = true,
                 aiSpeechActive = true,
             ) === pcm,
         )
@@ -668,11 +642,20 @@ class OmniDuplexToolBridgeTest {
 
         val f16Duplex = File(visionDir, "MiniCPM-o-5-vision-F16-pad4320.gguf").apply { writeBytes(payload) }
         assertEquals(f16Duplex.absolutePath, OmniVoiceSession.resolveOmniVisionPath(dir, model))
-        assertFalse(OmniVoiceSession.isFastQ8DuplexVisionPath(f16Duplex.absolutePath))
+        assertFalse(model.isFastDuplexVisionPath(f16Duplex.absolutePath))
 
         val q8Duplex = File(visionDir, "MiniCPM-o-5-vision-Q8_0-pad4320.gguf").apply { writeBytes(payload) }
         assertEquals(q8Duplex.absolutePath, OmniVoiceSession.resolveOmniVisionPath(dir, model))
-        assertTrue(OmniVoiceSession.isFastQ8DuplexVisionPath(q8Duplex.absolutePath))
+        assertTrue(model.isFastDuplexVisionPath(q8Duplex.absolutePath))
+        assertEquals(f16Duplex.absolutePath, ModelStorage.resolveOmniVideoPath(dir, model, "f16"))
+        assertEquals(q8Duplex.absolutePath, ModelStorage.resolveOmniVideoPath(dir, model, "q8_0"))
+
+        val partial = File(q8Duplex.path + ".part").apply { writeBytes(payload) }
+        assertEquals(f16Duplex.absolutePath, ModelStorage.resolveOmniVideoPath(dir, model, null))
+        assertNull(ModelStorage.resolveOmniVideoPath(dir, model, "q8_0"))
+        partial.delete()
+        f16Duplex.delete()
+        assertNull(ModelStorage.resolveOmniVideoPath(dir, model, "f16"))
     }
 
     @Test
@@ -838,11 +821,11 @@ class OmniDuplexToolBridgeTest {
         )
 
         // Camera flip bumps camGen and invalidates in-flight pre-flip frames.
-        val jpeg = byteArrayOf(1, 2, 3)
+        val frame = OmniDuplexImage.RawRgb(byteArrayOf(1, 2, 3), 1, 1)
         val genBeforeFlip = call.camGen.get()
         assertTrue(
             OmniVoiceSession.isCapturedFrameValid(
-                frameBytes = jpeg,
+                frame = frame,
                 cameraEnabledNow = call.cameraEnabled.get(),
                 camGenBeforeCapture = genBeforeFlip,
                 camGenNow = call.camGen.get(),
@@ -851,7 +834,7 @@ class OmniDuplexToolBridgeTest {
         assertEquals(1L, call.bumpCameraGeneration())
         assertFalse(
             OmniVoiceSession.isCapturedFrameValid(
-                frameBytes = jpeg,
+                frame = frame,
                 cameraEnabledNow = call.cameraEnabled.get(),
                 camGenBeforeCapture = genBeforeFlip,
                 camGenNow = call.camGen.get(),
@@ -866,7 +849,7 @@ class OmniDuplexToolBridgeTest {
         assertEquals(2L, call.camGen.get())
         assertFalse(
             OmniVoiceSession.isCapturedFrameValid(
-                frameBytes = jpeg,
+                frame = frame,
                 cameraEnabledNow = call.cameraEnabled.get(),
                 camGenBeforeCapture = genBeforeOff,
                 camGenNow = call.camGen.get(),

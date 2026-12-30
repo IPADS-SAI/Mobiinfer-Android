@@ -76,6 +76,9 @@ internal class ChatModelSessionCoordinator(
         attachedDoc: DocumentTextExtractor.ExtractedDocument?,
         promptOverride: String?,
     ) -> Unit,
+    private val checkHexagonQuarantine: (Boolean) -> Unit = { settle ->
+        HexagonQuarantineGate.requireReloadAllowed(settleQuiescentFatal = settle)
+    },
 ) {
     var pendingPrompt: String? = null
     var pendingDocument: DocumentTextExtractor.ExtractedDocument? = null
@@ -213,9 +216,8 @@ internal class ChatModelSessionCoordinator(
         val template = engine.chatTemplate()
         val templateKnowsTools = SystemPrompts.templateSupportsTools(template)
         recordLoadedModelTemplateSupport(LlamaEngine.loadedModelId, templateKnowsTools)
-        val composedSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
         engine.setToolSchemas(
-            if (templateKnowsTools) composedSchemas else null
+            if (templateKnowsTools) agentToolsCoordinator.composeToolSchemasJson(toolEnabled) else null,
         )
         DebugLogBridge.dump(
             "system-prompt",
@@ -230,18 +232,19 @@ internal class ChatModelSessionCoordinator(
         val ctx = activity.applicationContext
         val language = LocaleManager.currentLanguage(ctx)
         val activeRole = RolePresetStore.getActiveRole(ctx)
+        val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
         val templateKnowsTools = currentLoadedTemplateKnowsTools(LlamaEngine.loadedModelId)
         val base = RolePresetStore.composeBaseSystemPrompt(
             roleSystemPrompt = activeRole?.systemPrompt,
             language = language,
-            imageToolEnabled = LlamaEngine.isImageToolEnabled(ctx),
+            imageToolEnabled = toolEnabled,
             defaultWidth = LlamaEngine.getImageGenWidth(ctx),
             defaultHeight = LlamaEngine.getImageGenHeight(ctx),
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
             defaultCfg = LlamaEngine.getImageGenCfg(ctx),
             templateKnowsTools = templateKnowsTools,
         )
-        return agentToolsCoordinator.composeSystemPrompt(base, language)
+        return agentToolsCoordinator.composeSystemPrompt(base, language, toolEnabled)
     }
 
     fun chatSystemPrompt(): String {
@@ -263,7 +266,6 @@ internal class ChatModelSessionCoordinator(
             "system prompt built: locale=$locale role=$roleTag toolEnabled=$toolEnabled " +
                 "agentTools=${agentToolsCoordinator.isAnyToolEnabled()} " +
                 "hasToolSection=${prompt.contains(ImageTool.NAME)} " +
-                "toolsJson=${agentToolsCoordinator.composeToolSchemasJson(toolEnabled) != null} " +
                 "chars=${prompt.length}"
         )
         return prompt
@@ -454,6 +456,11 @@ internal class ChatModelSessionCoordinator(
             try {
                 contextRefreshJobProvider()?.join()
                 model.requireCurrentSelection(ctx)
+                checkHexagonQuarantine(true)
+                if (engine.state.value is LlamaState.Error) {
+                    runCatchingNonCancellation { engine.unloadModel() }
+                    checkHexagonQuarantine(true)
+                }
                 val mmprojArg = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 applyChatSystemPrompt()
@@ -473,7 +480,7 @@ internal class ChatModelSessionCoordinator(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading model", e)
-                if (e !is ModelActivationException) {
+                if (e !is ModelActivationException && e !is HexagonQuarantineGate.ReloadBlockedException) {
                     runCatchingNonCancellation { engine.unloadModel() }
                     engine.resetToInitialized()
                 }
@@ -660,6 +667,7 @@ internal class ChatModelSessionCoordinator(
                 refresh?.join()
                 coroutineContext.ensureActive()
                 selectedForLoad.requireCurrentSelection(appCtx)
+                checkHexagonQuarantine(true)
 
                 if (isModelReady() ||
                     engine.state.value is LlamaState.ModelReady ||
@@ -667,6 +675,7 @@ internal class ChatModelSessionCoordinator(
                 ) {
                     runCatchingNonCancellation { engine.unloadModel() }
                     setModelReady(false)
+                    checkHexagonQuarantine(true)
                 }
                 val mmprojArg = mmprojFile?.takeIf { it.exists() }?.absolutePath
                 loadWeights(ggufFile.absolutePath, mmprojArg)
@@ -733,7 +742,9 @@ internal class ChatModelSessionCoordinator(
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
                 Log.e(TAG, "Inline model load failed", e)
-                if (e !is ModelActivationException) runCatchingNonCancellation { engine.unloadModel() }
+                if (e !is ModelActivationException && e !is HexagonQuarantineGate.ReloadBlockedException) {
+                    runCatchingNonCancellation { engine.unloadModel() }
+                }
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (!ownsSend()) return@withContext
                     isInlineModelLoad = false
@@ -742,7 +753,7 @@ internal class ChatModelSessionCoordinator(
                     if (placeholderId >= 0) onRemoveMessage(placeholderId)
                     imageMessageId?.let { onRemoveMessage(it) }
                     textMessageId?.let { onRemoveMessage(it) }
-                    if (e !is ModelActivationException) {
+                    if (e !is ModelActivationException && e !is HexagonQuarantineGate.ReloadBlockedException) {
                         runCatchingNonCancellation { engine.resetToInitialized() }
                         setModelReady(false)
                     }

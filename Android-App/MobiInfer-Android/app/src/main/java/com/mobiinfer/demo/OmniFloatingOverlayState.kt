@@ -6,11 +6,12 @@ import java.util.Locale
 internal enum class OmniFloatingPillMode {
     HIDDEN,
     VOICE_CALL,
+    VIDEO_CALL,
     SCREEN_SHARE,
     LOCAL_API_SERVER;
 
     val showsMuteButton: Boolean
-        get() = this == VOICE_CALL || this == SCREEN_SHARE
+        get() = this == VOICE_CALL || this == VIDEO_CALL || this == SCREEN_SHARE
 
     val showsSessionControls: Boolean
         get() = this != HIDDEN
@@ -62,8 +63,7 @@ internal fun resolveFloatingPillMode(
     localApiUserExposed: Boolean = false,
 ): OmniFloatingPillMode {
     val eligible = shouldShowFloatingOverlay(
-        isOmniFullDuplexActive = isOmniFullDuplexActive &&
-            (mode == OmniFloatingPillMode.VOICE_CALL || mode == OmniFloatingPillMode.SCREEN_SHARE),
+        isOmniFullDuplexActive = isOmniFullDuplexActive && mode.showsMuteButton,
         isAppInBackground = isAppInBackground,
         hasOverlayPermission = hasOverlayPermission,
         isSessionEnding = isSessionEnding,

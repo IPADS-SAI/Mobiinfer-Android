@@ -7893,6 +7893,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Multichannel gather with a partial HVX vector and an odd number of output patches.
+    for (ggml_type dst_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_im2col(
+            GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {113, 11, 1, 1}, {3, 11, 1, 1},
+            2, 0, 2, 0, 2, 0, false));
+    }
+
     // im2col 2D
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32));

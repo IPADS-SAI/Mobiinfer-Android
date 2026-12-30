@@ -1,20 +1,56 @@
+#include "ggml-cpu.h"
+#include "audition.h"
+#include "duplex-cpu-budget.h"
+#include "duplex-model-fixture.h"
+#include "ggml-cpu.h"
 #include "omni.h"
+#include "sidecar-paths.h"
+#include "vision.h"
+#include "omni-impl.h"
+#include "common.h"
+#include "omni_speech_pipeline.h"
 #include "tts-condition-graph.h"
-#include "token2wav/token2wav.h"
+#include "token2wav/token2wav-impl.h"
+#include "token2wav/t2w-stream-config.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "../../../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "llama-cpp.h"
 #include "../../../src/llama-ext.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <optional>
 #include <chrono>
 #include <cmath>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
+#include <thread>
+#include <fstream>
+#include <future>
 #include <vector>
+#include <utility>
+
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define OMNI_TEST_ASAN
+#  endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(OMNI_TEST_ASAN)
+#  include <sanitizer/asan_interface.h>
+#  define OMNI_TEST_ASAN_ENABLED
+#endif
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #define CHECK(expr)                                                             \
     do {                                                                        \
@@ -23,6 +59,627 @@
             return 1;                                                           \
         }                                                                       \
     } while (0)
+
+static int test_token2mel_cached_estimator() {
+    using namespace omni::flow_matching;
+    constexpr int hidden = 32;
+    constexpr int channels = 8;
+    constexpr int heads = 2;
+    constexpr int head_dim = hidden / heads;
+    constexpr int depth = 2;
+    constexpr int steps = 2;
+    constexpr int chunks = 8;
+    const char * device = std::getenv("OMNI_T2M_TEST_BACKEND");
+    if (device) {
+        ggml_backend_load_all();
+    }
+    const ggml_backend_ptr backend(device ? ggml_backend_init_by_name(device, nullptr)
+                                          : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    CHECK(backend != nullptr);
+    if (ggml_backend_is_cpu(backend.get())) {
+        ggml_backend_cpu_set_n_threads(backend.get(), 1);
+    }
+
+    const ggml_context_ptr weights(ggml_init({128 * ggml_tensor_overhead(), nullptr, true}));
+    CHECK(weights != nullptr);
+    auto weight = [&](int64_t in, int64_t out) {
+        return ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, in, out);
+    };
+    auto vector = [&](int64_t length) {
+        return ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, length);
+    };
+    auto dit = std::make_shared<fmDiT>(2 * channels, channels, 2.0f, depth, heads, head_dim, hidden);
+    dit->set_parameters(weight(2 * channels, hidden), vector(hidden));
+    dit->timestep_embedder()->set_parameters(weight(256, hidden), vector(hidden),
+                                              weight(hidden, hidden), vector(hidden));
+    for (auto * block : dit->blocks()) {
+        block->set_parameters(vector(hidden), vector(hidden), vector(hidden), vector(hidden),
+                              vector(hidden), vector(hidden), weight(hidden, 9 * hidden), vector(9 * hidden));
+        block->set_attention_parameters(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        vector(head_dim), vector(head_dim), vector(head_dim), vector(head_dim),
+                                        weight(hidden, hidden), vector(hidden),
+                                        weight(hidden, 3 * hidden), vector(3 * hidden));
+        block->set_conv_parameters(ggml_new_tensor_3d(weights.get(), GGML_TYPE_F32, 3, hidden, hidden), vector(hidden),
+                                   ggml_new_tensor_3d(weights.get(), GGML_TYPE_F32, 3, hidden, hidden), vector(hidden),
+                                   vector(hidden), vector(hidden));
+        block->set_mlp_parameters(weight(hidden, 2 * hidden), vector(2 * hidden),
+                                  weight(2 * hidden, hidden), vector(hidden));
+    }
+    dit->final_layer()->set_parameters(weight(hidden, 2 * hidden), vector(2 * hidden), vector(hidden), vector(hidden),
+                                       weight(hidden, channels), vector(channels));
+    const ggml_backend_buffer_ptr weight_buffer(ggml_backend_alloc_ctx_tensors(weights.get(), backend.get()));
+    CHECK(weight_buffer != nullptr);
+    auto upload = [](ggml_tensor * t, int seed) {
+        std::vector<float> values(ggml_nelements(t));
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = 0.07f * std::sin(float((i % 307) * 31 + seed));
+        }
+        ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+    };
+    int seed = 0;
+    for (auto * t = ggml_get_first_tensor(weights.get()); t; t = ggml_get_next_tensor(weights.get(), t)) {
+        upload(t, seed++);
+    }
+
+    fmCausalConditionalCFM cfm(dit);
+    const char * cache_limit = std::getenv("TOKEN2WAV_FM_MAX_T_CACHE");
+    const long configured_cap = cache_limit ? std::strtol(cache_limit, nullptr, 10) : 0;
+    const long cap = configured_cap > 0 ? configured_cap : 600;
+    std::vector<long> cache_sizes{cap};
+    if (cap >= 16) {
+        cache_sizes.insert(cache_sizes.begin(), cap / 2);
+    }
+    for (const long cache_frames : cache_sizes) {
+        // Use a full and a short graph shape in the same arena, alternating
+        // between them while carrying the convolution state forward.
+        const ggml_context_ptr ctx(ggml_init({8 * 1024 * 1024, nullptr, true}));
+        CHECK(ctx != nullptr);
+        auto * allocation_graph = ggml_new_graph_custom(ctx.get(), 8192, false);
+        struct pipeline {
+            fmCFMCache state;
+            ggml_cgraph * graphs[2];
+            ggml_tensor * mel[2];
+            ggml_tensor * mu[2];
+            ggml_tensor * noise[2];
+            ggml_tensor * time[2][steps];
+        };
+        pipeline runs[2]{};
+        for (int mode = 0; mode < 2; ++mode) {
+            auto & run = runs[mode];
+            cfm.reset_stream_state();
+            run.state.cnn_cache = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 2 * hidden, 2, depth * steps, 2);
+            run.state.att_cache = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 2 * head_dim, cache_frames,
+                                                    heads * depth * steps, 2);
+            ggml_set_output(run.state.att_cache);
+            ggml_set_output(run.state.cnn_cache);
+            for (int shape = 0; shape < 2; ++shape) {
+                const int frames = shape == 0 ? 8 : 6;
+                run.mu[shape] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, channels, frames);
+                fmCFMCache next;
+                run.mel[shape] = cfm.build_forward_chunk_graph(ctx.get(), run.mu[shape], nullptr, nullptr,
+                                                              steps, 1.0f, &run.state, &next, mode == 1);
+                CHECK(run.mel[shape] && next.att_cache && next.cnn_cache);
+                CHECK((next.att_cache == run.state.att_cache) == (mode == 1));
+                auto * copy_cnn = ggml_cpy(ctx.get(), next.cnn_cache, run.state.cnn_cache);
+                run.graphs[shape] = ggml_new_graph_custom(ctx.get(), 2048, false);
+                for (auto * graph : {run.graphs[shape], allocation_graph}) {
+                    ggml_build_forward_expand(graph, run.mel[shape]);
+                    ggml_build_forward_expand(graph, copy_cnn);
+                }
+                if (mode == 0) {
+                    auto * att = next.att_cache;
+                    if (att->ne[1] > cache_frames) {
+                        att = ggml_cont(ctx.get(), ggml_view_4d(ctx.get(), att, att->ne[0], cache_frames,
+                                                               att->ne[2], att->ne[3], att->nb[1], att->nb[2],
+                                                               att->nb[3], frames * att->nb[1]));
+                    }
+                    auto * copy_att = ggml_cpy(ctx.get(), att, run.state.att_cache);
+                    ggml_build_forward_expand(run.graphs[shape], copy_att);
+                    ggml_build_forward_expand(allocation_graph, copy_att);
+                }
+                char name[80];
+                std::snprintf(name, sizeof(name), "fm_cfm_noise_chunk%d", shape);
+                // The second pipeline has identical call IDs. Retrieve its inputs
+                // by naming each immediately after building its graph.
+                run.noise[shape] = ggml_get_tensor(ctx.get(), name);
+                CHECK(run.noise[shape]);
+                ggml_set_name(run.noise[shape], "test_noise");
+                for (int step = 0; step < steps; ++step) {
+                    std::snprintf(name, sizeof(name), "fm_cfm_t_in_chunk%d_step%d", shape, step);
+                    auto * t = ggml_get_tensor(ctx.get(), name);
+                    CHECK(t);
+                    ggml_set_name(t, "test_timestep");
+                    if (mode == 1) {
+                        ggml_set_input(t);
+                        ggml_set_output(t);
+                    }
+                    run.time[shape][step] = t;
+                }
+            }
+        }
+        const ggml_gallocr_ptr arena(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())));
+        CHECK(arena && ggml_gallocr_alloc_graph(arena.get(), allocation_graph));
+
+        auto upload_time = [](const pipeline & run, int shape) {
+            for (int step = 0; step < steps; ++step) {
+                const float value = 1.0f - std::cos(float(step) / steps * 0.5f * 3.14159265358979323846f);
+                const float pair[] = {value, value};
+                ggml_backend_tensor_set(run.time[shape][step], pair, 0, sizeof(pair));
+            }
+        };
+        for (int shape = 0; shape < 2; ++shape) {
+            upload_time(runs[1], shape);
+        }
+        double ms[2]{};
+        float max_abs_diff = 0.0f;
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            const int shape = chunk == chunks - 1;
+            std::vector<float> got[2];
+            for (int mode = 0; mode < 2; ++mode) {
+                const auto & run = runs[mode];
+                if (chunk == 0 || chunk == chunks / 2) {
+                    upload(run.state.cnn_cache, 101 + chunk);
+                    upload(run.state.att_cache, 102 + chunk);
+                }
+                upload(run.mu[shape], 103 + chunk);
+                upload(run.noise[shape], 104 + chunk);
+                const auto start = std::chrono::steady_clock::now();
+                if (mode == 0) {
+                    upload_time(run, shape);
+                }
+                CHECK(ggml_backend_graph_compute(backend.get(), run.graphs[shape]) == GGML_STATUS_SUCCESS);
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                if (chunk > 0 && chunk < chunks - 1) {
+                    ms[mode] += std::chrono::duration<double, std::milli>(elapsed).count();
+                }
+
+                for (auto * t : {run.mel[shape], run.state.cnn_cache, run.state.att_cache}) {
+                    const size_t offset = got[mode].size();
+                    got[mode].resize(offset + ggml_nelements(t));
+                    ggml_backend_tensor_get(t, got[mode].data() + offset, 0, ggml_nbytes(t));
+                }
+            }
+            CHECK(got[0].size() == got[1].size());
+            for (size_t i = 0; i < got[0].size(); ++i) {
+                const float diff = std::abs(got[0][i] - got[1][i]);
+                CHECK(std::isfinite(diff) && diff <= 1e-4f);
+                max_abs_diff = std::max(max_abs_diff, diff);
+            }
+        }
+        std::printf("token2mel estimator %s cache_frames=%ld max_abs_diff=%.9g nodes=%d/%d mean_ms=%.3f/%.3f (baseline/reuse)\n",
+                    ggml_backend_name(backend.get()), cache_frames, max_abs_diff,
+                    ggml_graph_n_nodes(runs[0].graphs[0]), ggml_graph_n_nodes(runs[1].graphs[0]),
+                    ms[0] / (chunks - 2), ms[1] / (chunks - 2));
+    }
+    return 0;
+}
+
+static bool check_cpu_budget(const omni::duplex_cpu::budget & budget,
+                             std::vector<int> tts, std::vector<int> vocoder) {
+    if (budget.tts.threads != static_cast<int>(tts.size()) ||
+            budget.vocoder.threads != static_cast<int>(vocoder.size())) {
+        return false;
+    }
+    for (int id = 0; id < GGML_MAX_N_THREADS; ++id) {
+        const bool want_tts = std::find(tts.begin(), tts.end(), id) != tts.end();
+        const bool want_voc = std::find(vocoder.begin(), vocoder.end(), id) != vocoder.end();
+        if ((want_tts && want_voc) || budget.tts.cpumask[id] != want_tts || budget.vocoder.cpumask[id] != want_voc) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int test_duplex_cpu_budget() {
+    using namespace omni::duplex_cpu;
+    const std::vector<core> oryon{
+        {0, 3500000}, {1, 3500000}, {2, 3500000}, {3, 3500000}, {4, 3500000}, {5, 3500000},
+        {6, 4320000}, {7, 4320000},
+    };
+    CHECK(check_cpu_budget(plan(oryon, true), {3, 4, 5}, {0, 1, 2}));
+    CHECK(check_cpu_budget(plan(oryon, false), {}, {}));
+
+    const std::vector<core> one_five_two{{7, 4200}, {6, 3200}, {5, 3200}, {4, 3200},
+                                         {3, 3200}, {2, 3200}, {1, 1800}, {0, 1800}};
+    CHECK(check_cpu_budget(plan(one_five_two, true), {4, 5, 6}, {2, 3}));
+    const std::vector<core> one_three_four{{0, 1700}, {1, 1700}, {2, 1700}, {3, 1700},
+                                           {4, 3000}, {5, 3000}, {6, 3000}, {7, 4000}};
+    CHECK(check_cpu_budget(plan(one_three_four, true), {5, 6}, {4}));
+    const std::vector<core> four_four{{0, 1800}, {1, 1800}, {2, 1800}, {3, 1800},
+                                      {4, 3200}, {5, 3200}, {6, 3200}, {7, 3200}};
+    CHECK(check_cpu_budget(plan(four_four, true), {5, 6}, {4}));
+    const std::vector<core> six{{0, 2000}, {2, 2000}, {4, 2000}, {6, 2000}, {9, 2000}, {15, 3300}};
+    CHECK(check_cpu_budget(plan(six, true), {6, 9}, {2, 4}));
+    const std::vector<core> four{{0, 1800}, {2, 3200}, {5, 3200}, {8, 4000}};
+    CHECK(check_cpu_budget(plan(four, true), {}, {}));
+    CHECK(check_cpu_budget(plan({}, true), {}, {}));
+    CHECK(check_cpu_budget(plan({{0, 1}, {1, 2}, {2, 2}}, true, parse_options("force", nullptr, nullptr)), {}, {}));
+    CHECK(check_cpu_budget(plan(four, false, parse_options("force", nullptr, nullptr)), {5}, {2}));
+    CHECK(check_cpu_budget(plan(oryon, false, parse_options("force", "5", "2")), {2, 3, 4, 5}, {0, 1}));
+
+    for (const char * off : {static_cast<const char *>(nullptr), "", "0", "false", "off", "NO", "auto", "invalid"}) {
+        CHECK(check_cpu_budget(plan(oryon, true, parse_options(off, "4", "4")), {}, {}));
+    }
+    for (const char * on : {"1", "TRUE", "on", "yes"}) {
+        CHECK(check_cpu_budget(plan(oryon, true, parse_options(on, "1", "2")), {5}, {3, 4}));
+        CHECK(check_cpu_budget(plan(oryon, false, parse_options(on, "1", "2")), {}, {}));
+    }
+    CHECK(check_cpu_budget(plan(oryon, true, parse_options("1", "-1", "2extra")), {3, 4, 5}, {0, 1, 2}));
+    CHECK(check_cpu_budget(plan(oryon, true, parse_options("1", "999999999999999", "0")), {3, 4, 5}, {0, 1, 2}));
+
+    const std::vector<core> sparse{{-1, 5000}, {GGML_MAX_N_THREADS, 5000}, {17, 2800}, {9, 2800},
+                                  {GGML_MAX_N_THREADS - 1, 2800}, {34, 1600}, {2, 1000}, {6, 4400},
+                                  {6, 4400}};
+    CHECK(check_cpu_budget(plan(sparse, true), {17, GGML_MAX_N_THREADS - 1}, {9}));
+    auto unknown = oryon;
+    unknown[7].max_khz = 0;
+    CHECK(check_cpu_budget(plan(unknown, true), {}, {}));
+    CHECK(check_cpu_budget(plan(unknown, true, parse_options("force", nullptr, nullptr)), {4, 5, 6}, {1, 2, 3}));
+
+    std::vector<core> large;
+    for (int id = 0; id < GGML_MAX_N_THREADS; ++id) {
+        large.push_back({id, 3000});
+    }
+    const auto max = plan(large, true, parse_options("1", "1", std::to_string(GGML_MAX_N_THREADS).c_str()));
+    CHECK(max.tts.threads == 1 && max.tts.cpumask[GGML_MAX_N_THREADS - 2]);
+    CHECK(max.vocoder.threads == GGML_MAX_N_THREADS - 3);
+    for (int id = 0; id < GGML_MAX_N_THREADS; ++id) {
+        CHECK(max.vocoder.cpumask[id] == (id > 0 && id < GGML_MAX_N_THREADS - 2));
+    }
+    return 0;
+}
+
+#if defined(__linux__)
+static int test_duplex_cpu_pool_affinity() {
+    using namespace omni::duplex_cpu;
+    cpu_set_t original;
+    CHECK(sched_getaffinity(0, sizeof(original), &original) == 0);
+    int ids[2];
+    int count = 0;
+    for (int id = 0; id < std::min<int>(CPU_SETSIZE, GGML_MAX_N_THREADS) && count < 2; ++id) {
+        if (CPU_ISSET(id, &original)) {
+            ids[count++] = id;
+        }
+    }
+
+    for (int threads = 1; threads <= count; ++threads) {
+        stage allocation;
+        allocation.threads = threads;
+        for (int i = 0; i < threads; ++i) {
+            allocation.cpumask[ids[i]] = true;
+        }
+        using pool_ptr = std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)>;
+        const pool_ptr pool(make_pool(allocation), ggml_threadpool_free);
+        CHECK(pool);
+
+        struct observation {
+            const stage & allocation;
+            std::array<int, 2> cpu{{-1, -1}};
+        } observed{allocation};
+        const auto capture = [](ggml_tensor *, const ggml_tensor *, int ith, int, void * data) {
+            auto & observation = *static_cast<struct observation *>(data);
+            cpu_set_t active;
+            if (sched_getaffinity(0, sizeof(active), &active) == 0 && CPU_COUNT(&active) == 1) {
+                for (int id = 0; id < std::min<int>(CPU_SETSIZE, GGML_MAX_N_THREADS); ++id) {
+                    if (observation.allocation.cpumask[id] && CPU_ISSET(id, &active)) {
+                        observation.cpu[ith] = id;
+                        break;
+                    }
+                }
+            }
+        };
+        const ggml_context_ptr ctx(ggml_init({128 * 1024, nullptr, false}));
+        auto * graph = ggml_new_graph(ctx.get());
+        auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 16);
+        ggml_build_forward_expand(graph, ggml_map_custom1(ctx.get(), input, capture, threads, &observed));
+        auto cplan = ggml_graph_plan(graph, threads, pool.get());
+        CHECK(cplan.work_size == 0);
+        for (int pass = 0; pass < 2; ++pass) {
+            CHECK(ggml_graph_compute(graph, &cplan) == GGML_STATUS_SUCCESS);
+            CHECK(observed.cpu[0] >= 0);
+            if (threads == 2) {
+                CHECK(observed.cpu[1] >= 0 && observed.cpu[0] != observed.cpu[1]);
+            }
+            cpu_set_t after;
+            CHECK(sched_getaffinity(0, sizeof(after), &after) == 0);
+            CHECK(CPU_EQUAL(&after, &original));
+            observed.cpu.fill(-1);
+        }
+    }
+    return 0;
+}
+#endif
+
+static int test_sidecar_paths() {
+    namespace fs = std::filesystem;
+    using namespace omni_sidecars;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = fs::temp_directory_path() / ("test-omni-sidecars-" + std::to_string(stamp));
+    CHECK(fs::create_directory(path));
+    struct cleanup_dir {
+        fs::path path;
+        ~cleanup_dir() {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    } cleanup{path};
+    const gguf_context_ptr fixture(gguf_init_empty());
+    const auto write = [&](const char * name) {
+        return gguf_write_to_file(fixture.get(), (path / name).string().c_str(), false);
+    };
+
+    CHECK(parse_precision(nullptr) == precision::automatic);
+    CHECK(parse_precision("q8_0") == precision::q8_0);
+    CHECK(parse_precision("f16") == precision::f16);
+    CHECK(parse_precision("f32") == precision::f32);
+    CHECK(parse_precision("invalid") == precision::automatic);
+    CHECK(!resolve_token2wav(path.string(), precision::automatic));
+
+    for (const char * name : {"encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf",
+                              "encoder-F16.gguf", "flow_matching-F16.gguf", "causal_hift-F16.gguf",
+                              "encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf"}) {
+        CHECK(write(name));
+    }
+    const auto q8 = resolve_token2wav(path.string(), precision::automatic);
+    CHECK(q8);
+    CHECK(fs::path(q8.encoder).filename() == "encoder-Q8_0.gguf");
+    CHECK(fs::path(q8.flow_matching).filename() == "flow_matching-Q8_0.gguf");
+    CHECK(fs::path(q8.flow_extra).filename() == "flow_extra-Q8_0.gguf");
+    CHECK(fs::path(q8.vocoder).filename() == "causal_hift-F16.gguf");
+    CHECK(resolve_token2wav(path.string(), precision::q8_0));
+
+    const auto f16 = resolve_token2wav(path.string(), precision::f16);
+    CHECK(f16);
+    CHECK(fs::path(f16.encoder).filename() == "encoder-F16.gguf");
+    CHECK(fs::path(f16.flow_matching).filename() == "flow_matching-F16.gguf");
+    CHECK(fs::path(f16.flow_extra).filename() == "flow_extra.gguf");
+    CHECK(f16.vocoder == q8.vocoder);
+
+    const auto f32 = resolve_token2wav(path.string(), precision::f32);
+    CHECK(f32);
+    CHECK(fs::path(f32.encoder).filename() == "encoder.gguf");
+    CHECK(fs::path(f32.flow_matching).filename() == "flow_matching.gguf");
+    CHECK(fs::path(f32.flow_extra).filename() == "flow_extra.gguf");
+    CHECK(fs::path(f32.vocoder).filename() == "causal_hift.gguf");
+    CHECK(write("encoder-F32.gguf"));
+    CHECK(fs::path(resolve_token2wav(path.string(), precision::f32).encoder).filename() == "encoder-F32.gguf");
+
+    CHECK(write("flow_matching-Q8_0.gguf.part"));
+    std::ofstream(path / "encoder-Q8_0.gguf", std::ios::trunc) << "GGUF";
+    const auto fallback = resolve_token2wav(path.string(), precision::automatic);
+    CHECK(fallback && fallback.encoder == f32.encoder && fallback.flow_matching == f32.flow_matching);
+    CHECK(!resolve_token2wav(path.string(), precision::q8_0));
+
+    CHECK(fs::create_directory(path / "vision"));
+    CHECK(write("vision/MiniCPM-o-5-vision-4x-Q8_0-pad4320.gguf"));
+    CHECK(write("vision/MiniCPM-o-5-vision-F16-pad4320.gguf"));
+    const auto vision = [&](precision requested) {
+        return fs::path(resolve_duplex_vision({path.string()}, requested)).filename().string();
+    };
+    CHECK(vision(precision::automatic) == "MiniCPM-o-5-vision-F16-pad4320.gguf");
+    CHECK(vision(precision::q8_0).empty());
+    CHECK(write("vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf"));
+    CHECK(vision(precision::automatic) == "MiniCPM-o-5-vision-Q8_0-pad4320.gguf");
+    CHECK(vision(precision::f16) == "MiniCPM-o-5-vision-F16-pad4320.gguf");
+    return 0;
+}
+
+// Optional CPU smoke test against an installed MiniCPM-o 5.5 bundle.
+static int test_installed_sidecars(const std::string & root) {
+    const auto finite = [](const std::vector<float> & data) {
+        return !data.empty() && std::all_of(data.begin(), data.end(), [](float x) { return std::isfinite(x); });
+    };
+
+    for (const int scale : {4, 2}) {
+        const std::string path = root + (scale == 4
+            ? "/vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf"
+            : "/vision/MiniCPM-o-5-vision-4x-Q8_0-pad4320.gguf");
+        vision_context_params params;
+        params.use_gpu = false;
+        std::unique_ptr<vision_ctx, decltype(&vision_free)> ctx(vision_init(path.c_str(), params), vision_free);
+        CHECK(ctx && vision_get_scale_factor(ctx.get()) == scale);
+        vision_set_max_slice_nums(ctx.get(), 1);
+        vision_image_u8 image{448, 448, std::vector<uint8_t>(448 * 448 * 3, 127)};
+        vision_image_f32_batch tiles;
+        CHECK(vision_image_preprocess(ctx.get(), &image, &tiles));
+        CHECK(tiles.entries.size() == 1);
+        const int tokens = vision_n_output_tokens_for_image(ctx.get(), tiles.entries[0].get());
+        CHECK(tokens == (scale == 4 ? 64 : 256));
+        std::vector<float> embedding(size_t(tokens) * vision_n_mmproj_embd(ctx.get()));
+        CHECK(vision_image_encode(ctx.get(), 8, tiles.entries[0].get(), embedding.data()));
+        CHECK(finite(embedding));
+        std::printf("CPU vision: %d tokens, finite embeddings (%s)\n", tokens, path.c_str());
+    }
+
+    {
+        const auto path = root + "/audio/MiniCPM-o-5-audio-Q8_0.gguf";
+        std::unique_ptr<audition_ctx, decltype(&audition_free)> ctx(
+            audition_init(path.c_str(), {false, GGML_LOG_LEVEL_INFO}), audition_free);
+        CHECK(ctx);
+        const std::vector<float> samples(WHISPER_SAMPLE_RATE, 0.01f);
+        std::vector<whisper_preprocessor::whisper_mel> mels;
+        CHECK(whisper_preprocessor::preprocess_audio(samples.data(), samples.size(), audition_get_mel_filters(ctx.get()), mels));
+        CHECK(mels.size() == 1);
+        audition_audio_f32 mel{mels[0].n_len, mels[0].n_mel, std::move(mels[0].data)};
+        const int tokens = audition_n_output_tokens(ctx.get(), &mel);
+        CHECK(tokens > 0);
+        std::vector<float> embedding(size_t(tokens) * audition_n_mmproj_embd(ctx.get()));
+        CHECK(audition_audio_encode(ctx.get(), 8, &mel, embedding.data(), embedding.size()));
+        CHECK(finite(embedding));
+        std::printf("CPU Q8_0 audio: %d tokens, finite embeddings\n", tokens);
+    }
+
+    {
+        const auto path = root + "/tts/MiniCPM-o-5-tts-Q8_0.gguf";
+        auto params = llama_model_default_params();
+        params.n_gpu_layers = 0;
+        params.partial_load = true;
+        const llama_model_ptr model(llama_model_load_from_file(path.c_str(), params));
+        CHECK(model);
+        std::unique_ptr<omni_context, decltype(&omni_free)> ctx(new omni_context, omni_free);
+        ctx->use_tts = true;
+        CHECK(load_tts_weights_from_gguf(ctx.get(), path.c_str()));
+        std::printf("CPU Q8_0 TTS: decoder and auxiliary tensors loaded\n");
+    }
+
+    {
+        const auto dir = root + "/token2wav-gguf";
+        const auto paths = omni_sidecars::resolve_token2wav(dir, omni_sidecars::precision::q8_0);
+        CHECK(paths);
+        omni::flow::Token2WavSession session;
+        CHECK(session.init_from_prompt_cache_gguf(paths.encoder, paths.flow_matching, paths.flow_extra,
+                                                  dir + "/prompt_cache-nt3.gguf", paths.vocoder, "cpu", "cpu", 0));
+        std::vector<float> pcm;
+        CHECK(session.feed_tokens(std::vector<int32_t>(50, 1), true, pcm));
+        CHECK(finite(pcm));
+        std::printf("CPU Q8_0 Token2Wav with F16 vocoder: %zu finite PCM samples\n", pcm.size());
+    }
+    return 0;
+}
+
+static bool write_vision_fixture(const std::string & path, int attention_width = 8, int position_rows = 70 * 70) {
+    const ggml_context_ptr tensors(ggml_init({256 * 1024, nullptr, false}));
+    const gguf_context_ptr gguf(gguf_init_empty());
+    if (!tensors || !gguf) return false;
+
+    gguf_set_val_str(gguf.get(), KEY_PROJ_TYPE, "minicpmo5");
+    gguf_set_val_u32(gguf.get(), "clip.vision.embedding_length", 8);
+    gguf_set_val_u32(gguf.get(), "clip.vision.attention.head_count", 1);
+    gguf_set_val_u32(gguf.get(), "clip.vision.feed_forward_length", 16);
+    gguf_set_val_u32(gguf.get(), "clip.vision.block_count", 1);
+    gguf_set_val_u32(gguf.get(), "clip.vision.projection_dim", 32);
+    gguf_set_val_f32(gguf.get(), "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    gguf_set_val_u32(gguf.get(), KEY_IMAGE_SIZE, 4);
+    gguf_set_val_u32(gguf.get(), KEY_PATCH_SIZE, 2);
+    gguf_set_val_u32(gguf.get(), KEY_PROJ_SCALE_FACTOR, 2);
+    const float mean[] = {0.5f, 0.5f, 0.5f};
+    gguf_set_arr_data(gguf.get(), KEY_IMAGE_MEAN, GGUF_TYPE_FLOAT32, mean, 3);
+    gguf_set_arr_data(gguf.get(), KEY_IMAGE_STD, GGUF_TYPE_FLOAT32, mean, 3);
+
+    auto add = [&](const char * name, int width, int rows, int channels = 1, int filters = 1) {
+        auto * tensor = ggml_new_tensor_4d(tensors.get(), GGML_TYPE_F32, width, rows, channels, filters);
+        ggml_set_name(tensor, name);
+        std::memset(tensor->data, 0, ggml_nbytes(tensor));
+        gguf_add_tensor(gguf.get(), tensor);
+    };
+    add(TN_PATCH_EMBD, 2, 2, 3, 8);
+    add("v.position_embd.weight", 8, position_rows);
+    add("v.blk.0.attn_k.weight", 8, 8);
+    add("v.blk.0.attn_q.weight", 8, attention_width);
+    add("v.blk.0.attn_v.weight", 8, 8);
+    add("v.blk.0.attn_out.weight", 8, 8);
+    add("v.blk.0.ffn_up.weight", 8, 16);
+    add("v.blk.0.ffn_down.weight", 16, 8);
+    add(TN_MM_INP_NORM, 32, 1);
+    add("mm.up.weight", 32, 16);
+    add("mm.down.weight", 16, 32);
+    return gguf_write_to_file(gguf.get(), path.c_str(), false);
+}
+
+static int test_voice_vision_upgrade() {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto directory = fs::temp_directory_path() / ("test-omni-vision-" + std::to_string(stamp));
+    CHECK(fs::create_directory(directory));
+    struct cleanup_directory {
+        fs::path path;
+        ~cleanup_directory() {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    } cleanup{directory};
+    const std::string path = (directory / "vision.gguf").string();
+    CHECK(write_vision_fixture(path));
+
+    using context_ptr = std::unique_ptr<omni_context, decltype(&omni_free)>;
+    common_params params;
+    auto voice_context = [&]() {
+        context_ptr ctx(new omni_context, omni_free);
+        ctx->params = &params;
+        ctx->media_type = 1;
+        ctx->llm_n_embd = 32;
+        ctx->n_past = 42;
+        return ctx;
+    };
+
+    const auto enough = []() -> uint64_t { return 4ULL * 1024 * 1024 * 1024; };
+    const auto low = []() -> uint64_t { return 0; };
+    {
+        auto voice = voice_context();
+        CHECK(!omni_vision_loaded(voice.get()));
+        CHECK(!stream_prefill(voice.get(), "", "frame.jpg", 0));
+        CHECK(!stream_prefill(voice.get(), "voice.wav", "frame.jpg", 1));
+        CHECK(!omni_enable_vision(voice.get(), path + ".missing"));
+        CHECK(!omni_enable_vision_with_memory_probe(voice.get(), path, low));
+
+        const std::string invalid = (directory / "invalid.gguf").string();
+        std::ofstream(invalid) << "invalid GGUF";
+        CHECK(!omni_enable_vision_with_memory_probe(voice.get(), invalid, enough));
+        const std::string wrong_shape = (directory / "wrong-shape.gguf").string();
+        CHECK(write_vision_fixture(wrong_shape, 4));
+        CHECK(!omni_enable_vision_with_memory_probe(voice.get(), wrong_shape, enough));
+
+        const std::string short_positions = (directory / "short-positions.gguf").string();
+        CHECK(write_vision_fixture(short_positions, 8, 4));
+        CHECK(!omni_enable_vision_with_memory_probe(voice.get(), short_positions, enough));
+
+        voice->llm_n_embd = 64;
+        CHECK(!omni_enable_vision_with_memory_probe(voice.get(), path, enough));
+        CHECK(!omni_vision_loaded(voice.get()));
+        CHECK(voice->n_past == 42);
+    }
+
+    constexpr uint64_t mib = 1024 * 1024;
+    const auto minimum_available = 800 * mib + fs::file_size(path);
+    {
+        auto resident = voice_context();
+        unsigned reads = 0;
+        CHECK(!omni_enable_vision_with_memory_probe(resident.get(), path, [&] {
+            ++reads;
+            return minimum_available - 1;
+        }));
+        CHECK(reads == 1 && !omni_vision_loaded(resident.get()));
+
+        reads = 0;
+        CHECK(omni_enable_vision_with_memory_probe(resident.get(), path, [&] {
+            return ++reads == 1 ? 1491 * mib : 600 * mib;
+        }));
+        CHECK(reads == 2 && omni_vision_loaded(resident.get()) && resident->n_past == 42);
+    }
+
+    auto voice = voice_context();
+    unsigned probes = 0;
+    const auto drops_after_staging = [&]() -> uint64_t {
+        return ++probes == 1 ? minimum_available : 600 * mib - 1;
+    };
+    CHECK(!omni_enable_vision_with_memory_probe(voice.get(), path, drops_after_staging));
+    CHECK(probes == 2);
+    CHECK(!omni_vision_loaded(voice.get()));
+
+    std::unique_lock<std::mutex> busy(voice->llama_mtx);
+    std::promise<void> staged;
+    auto at_boundary = staged.get_future();
+    auto upgrade = std::async(std::launch::async, [&] {
+        unsigned calls = 0;
+        return omni_enable_vision_with_memory_probe(voice.get(), path, [&] {
+            if (++calls == 2) staged.set_value();
+            return enough();
+        });
+    });
+    const bool staged_successfully = at_boundary.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    const bool remained_private = !omni_vision_loaded(voice.get());
+    busy.unlock();
+    CHECK(upgrade.get());
+    CHECK(staged_successfully && remained_private);
+    CHECK(omni_vision_loaded(voice.get()));
+    auto * published = voice->ctx_vision.load();
+    CHECK(omni_enable_vision_with_memory_probe(voice.get(), path, low));
+    CHECK(voice->ctx_vision.load() == published);
+    CHECK(voice->n_past == 42 && voice->media_type == 1);
+    omni_request_stop(voice.get());
+    CHECK(!omni_enable_vision_with_memory_probe(voice.get(), path, enough));
+    return 0;
+}
 
 static int test_audition_pool2d_parity() {
     constexpr int channels = 7;
@@ -67,6 +724,270 @@ static int test_audition_pool2d_parity() {
             }
         }
     }
+    return 0;
+}
+
+static bool write_audition_fixture(const char * path, int conv2_kernel = 3) {
+    constexpr int state = 64;
+    constexpr int mel_bins = 16;
+    constexpr int positions = 153;
+    constexpr int layers = 2;
+    const gguf_context_ptr gguf(gguf_init_empty());
+    const ggml_context_ptr data(ggml_init({2 * 1024 * 1024, nullptr, false}));
+    if (!gguf || !data) {
+        return false;
+    }
+    gguf_set_val_u32(gguf.get(), "d_model", state);
+    gguf_set_val_u32(gguf.get(), "encoder_attention_heads", 2);
+    gguf_set_val_u32(gguf.get(), "encoder_layers", layers);
+    gguf_set_val_u32(gguf.get(), "n_mel", mel_bins);
+    gguf_set_val_u32(gguf.get(), "max_source_positions", positions);
+    const std::vector<float> filters(mel_bins * 400, 1.0f);
+    gguf_set_arr_data(gguf.get(), "filters", GGUF_TYPE_FLOAT32, filters.data(), filters.size());
+
+    uint32_t rng = 1;
+    auto tensor = [&](const std::string & name, std::initializer_list<int64_t> dims, float base = 0.0f) {
+        const bool conv_kernel = dims.size() == 3;
+        auto * t = ggml_new_tensor(data.get(), conv_kernel ? GGML_TYPE_F16 : GGML_TYPE_F32, dims.size(), dims.begin());
+        ggml_set_name(t, name.c_str());
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+            rng = 1664525u * rng + 1013904223u;
+            const float value = base + (int(rng >> 24) - 128) / 4096.0f;
+            if (conv_kernel) {
+                static_cast<ggml_fp16_t *>(t->data)[i] = ggml_fp32_to_fp16(value);
+            } else {
+                static_cast<float *>(t->data)[i] = value;
+            }
+        }
+        gguf_add_tensor(gguf.get(), t);
+    };
+    tensor("encoder.positional_embedding", {state, positions});
+    tensor("encoder.conv1.weight", {3, mel_bins, state});
+    tensor("encoder.conv1.bias", {1, state});
+    tensor("encoder.conv2.weight", {conv2_kernel, state, state});
+    tensor("encoder.conv2.bias", {1, state});
+    tensor("encoder.ln_post.weight", {state}, 1.0f);
+    tensor("encoder.ln_post.bias", {state});
+    for (int i = 0; i < layers; ++i) {
+        const std::string prefix = "encoder.blocks." + std::to_string(i) + ".";
+        for (const char * ln : {"attn_ln", "mlp_ln"}) {
+            tensor(prefix + ln + ".weight", {state}, 1.0f);
+            tensor(prefix + ln + ".bias", {state});
+        }
+        for (const char * projection : {"query", "key", "value", "out"}) {
+            const std::string name = prefix + "attn." + projection;
+            tensor(name + ".weight", {state, state});
+            if (std::strcmp(projection, "key") != 0) {
+                tensor(name + ".bias", {state});
+            }
+        }
+        tensor(prefix + "mlp.0.weight", {state, 4 * state});
+        tensor(prefix + "mlp.0.bias", {4 * state});
+        tensor(prefix + "mlp.2.weight", {4 * state, state});
+        tensor(prefix + "mlp.2.bias", {state});
+    }
+    tensor("audio_projector.linear1.weight", {state, state});
+    tensor("audio_projector.linear1.bias", {state});
+    tensor("audio_projector.linear2.weight", {state, 32});
+    tensor("audio_projector.linear2.bias", {32});
+    return gguf_write_to_file(gguf.get(), path, false);
+}
+
+// Inject a transfer failure after graph computation using a CPU-backed device.
+struct CheckedCpuTransfer {
+    ggml_backend_reg reg;
+    ggml_backend_device device;
+    bool fail_readback = false;
+    bool transfer_failed = false;
+
+    CheckedCpuTransfer() : reg(*ggml_backend_cpu_reg()),
+        device(*ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        device.reg = &reg;
+        reg.context = this;
+        device.iface.init_backend = [](ggml_backend_dev_t dev, const char *) {
+            auto * backend = ggml_backend_cpu_init();
+            backend->device = dev;
+            backend->iface.get_tensor_async = [](ggml_backend_t b, const ggml_tensor * t, void * dst,
+                                                  size_t offset, size_t size) {
+                auto & self = *static_cast<CheckedCpuTransfer *>(b->device->reg->context);
+                if (self.fail_readback) {
+                    self.transfer_failed = true;
+                    self.fail_readback = false;
+                } else {
+                    ggml_backend_tensor_get(t, dst, offset, size);
+                }
+            };
+            return backend;
+        };
+        reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+            if (std::strcmp(name, "ggml_backend_synchronize_checked") == 0) {
+                const ggml_backend_synchronize_checked_t checked = [](ggml_backend_t b) {
+                    auto & self = *static_cast<CheckedCpuTransfer *>(b->device->reg->context);
+                    return !std::exchange(self.transfer_failed, false);
+                };
+                return reinterpret_cast<void *>(checked);
+            }
+            return ggml_backend_reg_get_proc_address(ggml_backend_cpu_reg(), name);
+        };
+    }
+};
+
+static int test_audition_output_capacity_and_readback() {
+    const auto path = std::filesystem::temp_directory_path() /
+        ("test-omni-apm-capacity-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".gguf");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup{path};
+    CHECK(write_audition_fixture(path.string().c_str(), 4));
+    CheckedCpuTransfer fault;
+    audition_context_params params{false, GGML_LOG_LEVEL_ERROR};
+    params.init_device = &fault.device;
+    std::unique_ptr<audition_ctx, decltype(&audition_free)> ctx(
+        audition_init(path.string().c_str(), params), audition_free);
+    CHECK(ctx);
+    audition_audio_f32 mel{8, 16, std::vector<float>(8 * 16, 0.25f)};
+    CHECK(audition_n_output_tokens(ctx.get(), &mel) == 1);
+    const size_t width = audition_n_mmproj_embd(ctx.get());
+    std::vector<float> short_output(width - 1, -9.f);
+    CHECK(!audition_audio_encode(ctx.get(), 1, &mel, short_output.data(), short_output.size()));
+    CHECK(std::all_of(short_output.begin(), short_output.end(), [](float x) { return x == -9.f; }));
+
+    std::vector<float> output(width, -9.f);
+    fault.fail_readback = true;
+    CHECK(!audition_audio_encode(ctx.get(), 1, &mel, output.data(), output.size()));
+    CHECK(!fault.fail_readback);
+    audition_prefix_state state;
+    CHECK(audition_capture_prefix_state(ctx.get(), state, 1 << 20));
+    CHECK(state.n_used == 0 && state.iter == 0);
+    CHECK(audition_audio_encode(ctx.get(), 1, &mel, output.data(), output.size()));
+    CHECK(audition_capture_prefix_state(ctx.get(), state, 1 << 20));
+    CHECK(state.n_used == 5 && state.iter == 1);
+    return 0;
+}
+
+static int test_token2mel_host_cache_upload_retry() {
+    CheckedCpuTransfer fault;
+    ggml_backend_ptr backend(ggml_backend_dev_init(&fault.device, nullptr));
+    ggml_context_ptr ctx(ggml_init({4 * ggml_tensor_overhead(), nullptr, true}));
+    std::array<ggml_tensor *, 4> caches;
+    for (auto & cache : caches) {
+        cache = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, 4);
+    }
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    CHECK(buf);
+
+    omni::flow::flowStreamCacheHost host;
+    host.conformer_cnn_cache = {1, 2, 3, 4};
+    host.conformer_att_cache = {5, 6, 7, 8};
+    host.estimator_cnn_cache = {9, 10, 11, 12};
+    host.estimator_att_cache = {13, 14, 15, 16};
+    const auto upload = [&] { return host.upload(backend.get(), caches[0], caches[1], caches[2], caches[3]); };
+    fault.transfer_failed = true;
+    CHECK(!upload());
+    ggml_backend_buffer_clear(buf.get(), 0);
+    CHECK(upload());
+    for (size_t i = 0; i < caches.size(); ++i) {
+        std::array<uint8_t, 4> restored;
+        ggml_backend_tensor_get(caches[i], restored.data(), 0, restored.size());
+        for (size_t j = 0; j < restored.size(); ++j) {
+            CHECK(restored[j] == 1 + i * restored.size() + j);
+        }
+    }
+    return 0;
+}
+
+static int test_audition_streaming(ggml_backend_dev_t device, const char * dump_path = nullptr) {
+    using clock = std::chrono::steady_clock;
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() / ("test-omni-audition-" +
+        std::to_string(clock::now().time_since_epoch().count()) + ".gguf");
+    struct cleanup_file {
+        fs::path path;
+        ~cleanup_file() {
+            std::error_code error;
+            fs::remove(path, error);
+        }
+    } cleanup{path};
+    CHECK(write_audition_fixture(path.string().c_str()));
+    audition_context_params params{false, GGML_LOG_LEVEL_ERROR};
+    params.init_device = device;
+    std::unique_ptr<audition_ctx, decltype(&audition_free)> ctx(audition_init(path.string().c_str(), params), audition_free);
+    CHECK(ctx != nullptr);
+
+    std::array<audition_audio_f32, 4> inputs;
+    std::array<std::vector<float>, 4> reference;
+    std::vector<float> output;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        auto & mel = inputs[i];
+        mel = {i == 3 ? 77 : 100, 16, {}};
+        mel.buf.resize(mel.nx * mel.ny);
+        for (size_t j = 0; j < mel.buf.size(); ++j) {
+            mel.buf[j] = (int((j * 37 + i * (13 + j)) % 127) - 63) / 32.0f;
+        }
+        reference[i].resize(size_t(audition_n_output_tokens(ctx.get(), &mel)) * audition_n_mmproj_embd(ctx.get()));
+    }
+    CHECK(reference[0].size() == 320 && reference[3].size() == 224);
+    output.resize(reference[0].size());
+    std::ofstream dump;
+    if (dump_path) {
+        dump.open(dump_path, std::ios::binary);
+        CHECK(dump.good());
+    }
+    auto encode = [&](size_t i, double & time_ms) {
+        const auto start = clock::now();
+        const bool ok = audition_audio_encode(ctx.get(), 1, &inputs[i], output.data(), output.size());
+        time_ms += std::chrono::duration<double, std::milli>(clock::now() - start).count();
+        if (dump.is_open()) {
+            dump.write(reinterpret_cast<const char *>(output.data()), reference[i].size() * sizeof(float));
+        }
+        return ok && std::all_of(output.begin(), output.begin() + reference[i].size(),
+                                  [](float x) { return std::isfinite(x); });
+    };
+    auto equals = [&](size_t i) {
+        return std::memcmp(output.data(), reference[i].data(), reference[i].size() * sizeof(float)) == 0;
+    };
+
+    double setup_ms = 0.0;
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(encode(i, setup_ms));
+        std::copy_n(output.begin(), reference[i].size(), reference[i].begin());
+    }
+
+    double steady_ms = 0.0;
+    const int cycles = dump_path ? 30 : 2;
+    for (int cycle = 0; cycle < cycles; ++cycle) {
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(encode(i, steady_ms)); // 150 live tokens fit; the next chunk rolls over.
+            CHECK(equals(i));
+        }
+    }
+
+    audition_whisper_clear_kv_cache(ctx.get());
+    CHECK(encode(3, setup_ms)); // Partial chunk ends at an unaligned offset.
+    std::copy_n(output.begin(), reference[3].size(), reference[3].begin());
+    CHECK(encode(0, setup_ms));
+    const auto unaligned = output;
+    CHECK(std::memcmp(unaligned.data(), reference[0].data(), output.size() * sizeof(float)) != 0);
+    CHECK(encode(1, setup_ms));
+    CHECK(encode(0, setup_ms)); // 39 + 50 + 50 + 50 exceeds capacity.
+    CHECK(equals(0));
+    audition_whisper_clear_kv_cache(ctx.get());
+    CHECK(encode(3, setup_ms));
+    CHECK(equals(3));
+    CHECK(encode(0, setup_ms));
+    CHECK(std::memcmp(output.data(), unaligned.data(), output.size() * sizeof(float)) == 0);
+
+    audition_whisper_free_kv_cache(ctx.get());
+    audition_whisper_init_kv_cache(ctx.get(), 64, 2, 153);
+    CHECK(encode(0, setup_ms));
+    CHECK(equals(0));
+    if (dump_path) {
+        dump.close();
+        CHECK(dump.good());
+    }
+    std::printf("APM %s: bit-exact rollover/reset, %.4f ms/chunk (%d steady chunks)\n",
+                device ? ggml_backend_dev_name(device) : "CPU", steady_ms / (3 * cycles), 3 * cycles);
     return 0;
 }
 
@@ -765,27 +1686,299 @@ static int test_speech_cancellation_is_session_local() {
     return 0;
 }
 
-static llama_model_ptr make_kv_test_model(float weight) {
+static int test_speech_stage_cancellation() {
+    using namespace std::chrono_literals;
+    using clock = std::chrono::steady_clock;
+
+    omni_context ctx;
+    TTSThreadInfo tts(1);
+    T2WThreadInfo t2w(25);
+    ctx.tts_thread_info = &tts;
+    ctx.t2w_thread_info = &t2w;
+    ctx.duplex_mode = true;
+    ctx.tts_thread_running = true;
+    ctx.t2w_thread_running = true;
+    tts.stage = std::make_shared<OmniStageQueue<LLMOut>>(2);
+    t2w.stage = std::make_unique<OmniStageQueue<T2WOut>>(2);
+
+    int under_one_ms = 0;
+    constexpr uint64_t turns = 64;
+    for (uint64_t gen = 0; gen < turns; ++gen) {
+        ctx.break_event = false;
+        CHECK(tts.stage->try_push({gen, false, std::make_unique<LLMOut>()}));
+        CHECK(t2w.stage->try_push({gen, false, std::make_unique<T2WOut>()}));
+        CHECK(t2w.stage->try_push({gen, false, std::make_unique<T2WOut>()}));
+        auto marker = std::async(std::launch::async, [&] {
+            return omni_wait_for_speech_marker(&ctx, gen % 2 == 0, 2000);
+        });
+        auto push = std::async(std::launch::async, [&] {
+            return t2w.stage->push({gen, true, std::make_unique<T2WOut>()}, clock::now() + 2s);
+        });
+        const auto deadline = clock::now() + 1s;
+        while (tts.stage->telemetry().depth != 2 || t2w.stage->telemetry().waiting_pushers != 1) {
+            CHECK(clock::now() < deadline);
+            std::this_thread::yield();
+        }
+        const auto start = clock::now();
+        CHECK(stop_speek(&ctx));
+        under_one_ms += clock::now() - start < 1ms;
+        CHECK(marker.wait_for(500ms) == std::future_status::ready && !marker.get());
+        CHECK(push.wait_for(500ms) == std::future_status::ready && !push.get());
+        CHECK(omni_tts_queues_empty(&ctx));
+        CHECK(ctx.audio_generation == gen + 1);
+        CHECK(tts.stage->generation() == gen + 1 && t2w.stage->generation() == gen + 1);
+        CHECK(!tts.stage->try_push({gen, true, std::make_unique<LLMOut>()}));
+        CHECK(!t2w.stage->try_push({gen, true, std::make_unique<T2WOut>()}));
+    }
+    std::printf("Speech barge-in under 1 ms: %d/%llu\n", under_one_ms, (unsigned long long) turns);
+    CHECK(under_one_ms >= 60); // Allow occasional host scheduling pauses.
+
+    ctx.break_event = false;
+    auto marker = std::async(std::launch::async, [&] {
+        return omni_wait_for_speech_marker(&ctx, false, 2000);
+    });
+    const auto deadline = clock::now() + 1s;
+    while (tts.stage->telemetry().depth != 1) {
+        CHECK(clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    omni_stop_threads(&ctx);
+    CHECK(marker.wait_for(500ms) == std::future_status::ready && !marker.get());
+    CHECK(!tts.stage->push({turns, true, std::make_unique<LLMOut>()}));
+    CHECK(!t2w.stage->push({turns, true, std::make_unique<T2WOut>()}));
+    return 0;
+}
+
+static int test_speech_workers_reuse_and_ordered_markers() {
+    using clock = std::chrono::steady_clock;
+    struct Fixture {
+        TTSThreadInfo tts{1};
+        T2WThreadInfo t2w{25};
+        omni_context ctx;
+        std::filesystem::path output = std::filesystem::temp_directory_path() /
+            ("test-omni-speech-" + std::to_string(clock::now().time_since_epoch().count()));
+
+        Fixture() {
+            ctx.tts_thread_info = &tts;
+            ctx.t2w_thread_info = &t2w;
+            ctx.duplex_mode = true;
+            ctx.base_output_dir = output.string();
+        }
+        ~Fixture() {
+            omni_prepare_for_reuse(&ctx);
+            std::error_code ec;
+            std::filesystem::remove_all(output, ec);
+        }
+    } f;
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        f.ctx.tts_n_past_accumulated = 7;
+        omni_start_speech_workers(&f.ctx);
+        CHECK(f.tts.stage && f.t2w.stage);
+        const auto gen = f.ctx.audio_generation.load();
+        CHECK(f.tts.stage->generation() == gen && f.t2w.stage->generation() == gen);
+        const auto queue_tail = [&] {
+            auto tail = std::make_unique<T2WOut>();
+            tail->audio_generation = gen;
+            tail->audio_tokens = {42};
+            return f.t2w.stage->push({gen, false, std::move(tail)});
+        };
+
+        CHECK(!omni_wait_for_speech_marker(&f.ctx, true, 0));
+        CHECK(omni_wait_for_speech_marker(&f.ctx, false, 1000));
+        CHECK(f.ctx.tts_n_past_accumulated == 7);
+        CHECK(omni_wait_for_speech_marker(&f.ctx, true, 1000));
+        CHECK(f.ctx.tts_n_past_accumulated == 0);
+        CHECK(queue_tail());
+        // Both EOF and rollover must try to flush the pending tail.
+        CHECK(!omni_wait_for_speech_marker(&f.ctx, false, 1000));
+        CHECK(!omni_wait_for_speech_marker(&f.ctx, true, 1000));
+        CHECK(stop_speek(&f.ctx));
+        f.ctx.break_event = false;
+        CHECK(omni_wait_for_speech_marker(&f.ctx, false, 1000));
+        CHECK(omni_tts_queues_empty(&f.ctx));
+        CHECK(f.ctx.audio_generation == gen + 1);
+
+        omni_prepare_for_reuse(&f.ctx);
+        CHECK(!f.ctx.tts_thread.joinable() && !f.ctx.t2w_thread.joinable());
+        CHECK(!f.tts.stage && !f.t2w.stage);
+        CHECK(!f.ctx.session_stop_event && !f.ctx.break_event);
+    }
+    return 0;
+}
+
+static int test_rollover_flush_and_expired_marker(bool stall_after_claim) {
+    using namespace std::chrono_literals;
+    std::promise<void> claimed;
+    std::promise<void> release;
+    auto released = release.get_future();
+    int finals = 0;
+    bool final_before_reset = false;
+    struct Fixture {
+        TTSThreadInfo tts{1};
+        T2WThreadInfo t2w{25};
+        omni_context ctx;
+        std::unique_ptr<FILE, decltype(&std::fclose)> commands{std::tmpfile(), std::fclose};
+        std::unique_ptr<FILE, decltype(&std::fclose)> replies{std::tmpfile(), std::fclose};
+        std::filesystem::path output = std::filesystem::temp_directory_path() /
+            ("test-omni-rollover-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+
+        Fixture() {
+            ctx.tts_thread_info = &tts;
+            ctx.t2w_thread_info = &t2w;
+            ctx.duplex_mode = true;
+            ctx.use_python_token2wav = true;
+            ctx.base_output_dir = output.string();
+        }
+        ~Fixture() {
+            omni_prepare_for_reuse(&ctx);
+            std::error_code ec;
+            std::filesystem::remove_all(output, ec);
+        }
+    } f;
+    CHECK(f.commands && f.replies);
+    f.ctx.python_t2w_stdin = f.commands.get();
+    f.ctx.python_t2w_stdout = f.replies.get();
+    f.ctx.python_t2w_initialized = true;
+    std::fputs("{\"status\":\"ok\",\"audio_duration\":0}\n{\"status\":\"ok\"}\n", f.replies.get());
+    std::rewind(f.replies.get());
+
+    const auto generation = f.ctx.audio_generation.load();
+    omni_set_audio_output_cb(&f.ctx, [&, generation](const float *, int count, int, bool final, uint64_t gen) {
+        if (final && count == 0 && gen == generation) {
+            if (stall_after_claim) {
+                claimed.set_value();
+                released.wait();
+            }
+            ++finals;
+            // The service has read the process reply. The reset reply is unread.
+            final_before_reset = std::ftell(f.replies.get()) ==
+                long(std::strlen("{\"status\":\"ok\",\"audio_duration\":0}\n"));
+        }
+    });
+    omni_start_speech_workers(&f.ctx);
+    {
+        std::lock_guard<std::mutex> lock(f.t2w.mtx);
+        auto tail = std::make_unique<T2WOut>();
+        tail->audio_generation = generation;
+        tail->audio_tokens = {42};
+        f.t2w.queue.push(tail.release());
+        f.t2w.cv.notify_one();
+        // The rollover cannot be claimed while the destination queue is locked.
+        CHECK(!omni_wait_for_speech_marker(&f.ctx, true, 10));
+    }
+    if (stall_after_claim) {
+        auto result = std::async(std::launch::async, [&] {
+            return omni_wait_for_speech_marker(&f.ctx, true, 500);
+        });
+        const bool reached_claim = claimed.get_future().wait_for(2s) == std::future_status::ready;
+        const bool bounded = result.wait_for(1s) == std::future_status::ready;
+        release.set_value();
+        CHECK(reached_claim && bounded && !result.get());
+        return 0;
+    }
+    CHECK(omni_wait_for_speech_marker(&f.ctx, true, 1000));
+    CHECK(finals == 1 && final_before_reset);
+    std::rewind(f.commands.get());
+    char command[8192];
+    CHECK(std::fgets(command, sizeof(command), f.commands.get()));
+    CHECK(std::strstr(command, "\"cmd\":\"process\"") && std::strstr(command, "\"last_chunk\":true"));
+    CHECK(std::fgets(command, sizeof(command), f.commands.get()));
+    CHECK(std::strstr(command, "\"cmd\":\"reset\""));
+    CHECK(!std::fgets(command, sizeof(command), f.commands.get()));
+    return 0;
+}
+
+static int test_rollover_acknowledged_before_deadline() {
+    using namespace std::chrono_literals;
+    TTSThreadInfo tts{1};
+    omni_context ctx;
+    ctx.tts_thread_info = &tts;
+    ctx.tts_thread_running = true;
+    auto result = std::async(std::launch::async, [&] {
+        return omni_wait_for_speech_marker(&ctx, true, 1500);
+    });
+    std::unique_ptr<LLMOut> marker;
+    {
+        std::unique_lock<std::mutex> lock(tts.mtx);
+        CHECK(tts.cv.wait_for(lock, 1s, [&] { return !tts.queue.empty(); }));
+        marker.reset(tts.queue.front());
+        tts.queue.pop();
+    }
+    {
+        // Publish both acknowledgements on time. Keep the waiter from
+        // reacquiring its mutex until after wait_until's deadline.
+        std::lock_guard<std::mutex> lock(ctx.speek_mtx);
+        auto & ack = *marker->speech_ack;
+        CHECK(std::chrono::steady_clock::now() < ack.deadline);
+        ack.claim = OmniSpeechAck::Claim::claimed;
+        ack.result = true;
+        ack.tts_reset_done = true;
+        ctx.speek_cv.notify_all();
+        std::this_thread::sleep_until(ack.deadline + 10ms);
+    }
+    CHECK(result.get());
+    return 0;
+}
+
+static int test_duplex_frame_admission() {
+    using namespace std::chrono_literals;
+    DuplexSession session;
+    session.running = true;
+    omni_context ctx;
+    ctx.duplex_session = &session;
+
+    for (size_t i = 0; i < DuplexSession::PENDING_MAX; ++i) {
+        CHECK(omni_duplex_push_frame(&ctx, {}) == int64_t(i + 1));
+    }
+    auto blocked = std::async(std::launch::async, [&] { return omni_duplex_push_frame(&ctx, {}); });
+    const bool waited = blocked.wait_for(30ms) == std::future_status::timeout;
+    stop_speek(&ctx);
+    const bool woke_on_interrupt = blocked.wait_for(250ms) == std::future_status::ready;
+    // Release a slot even if the cancellation fails to wake the waiter.
+    {
+        std::lock_guard<std::mutex> lock(session.pending_mtx);
+        session.pending_frames.pop();
+    }
+    session.pending_cv.notify_all();
+    CHECK(blocked.get() == -1);
+    CHECK(waited && woke_on_interrupt);
+    CHECK(omni_duplex_push_frame(&ctx, {}) == int64_t(DuplexSession::PENDING_MAX + 1));
+    CHECK(session.pending_frames.back().generation == ctx.audio_generation.load());
+    return 0;
+}
+
+static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int width = 32,
+                                         int layers = 1, int heads = 1, int ffn_width = 0) {
     gguf_context_ptr gguf(gguf_init_empty());
     if (!gguf) {
         return nullptr;
     }
     gguf_set_val_str(gguf.get(), "general.architecture", "llama");
-    gguf_set_val_u32(gguf.get(), "llama.vocab_size", 6);
+    gguf_set_val_u32(gguf.get(), "llama.vocab_size", vocab_size);
     gguf_set_val_u32(gguf.get(), "llama.context_length", 256);
-    gguf_set_val_u32(gguf.get(), "llama.embedding_length", 32);
-    gguf_set_val_u32(gguf.get(), "llama.block_count", 1);
-    gguf_set_val_u32(gguf.get(), "llama.feed_forward_length", 64);
-    gguf_set_val_u32(gguf.get(), "llama.attention.head_count", 1);
-    gguf_set_val_u32(gguf.get(), "llama.attention.head_count_kv", 1);
+    gguf_set_val_u32(gguf.get(), "llama.embedding_length", width);
+    gguf_set_val_u32(gguf.get(), "llama.block_count", layers);
+    gguf_set_val_u32(gguf.get(), "llama.feed_forward_length", ffn_width > 0 ? ffn_width : 2 * width);
+    gguf_set_val_u32(gguf.get(), "llama.attention.head_count", heads);
+    gguf_set_val_u32(gguf.get(), "llama.attention.head_count_kv", heads);
     gguf_set_val_f32(gguf.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
     gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "llama");
-    const char * tokens[] = {"<unk>", "<s>", "</s>", "a", "b", "c"};
-    const float scores[] = {0, 0, 0, 0, 0, 0};
-    const int32_t types[] = {2, 3, 3, 1, 1, 1};
-    gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tokens, 6);
-    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores, 6);
-    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types, 6);
+    std::vector<std::string> token_storage = {"<unk>", "<s>", "</s>", "a", "b", "c"};
+    for (int i = 6; i < vocab_size; ++i) {
+        token_storage.push_back("token_" + std::to_string(i));
+    }
+    std::vector<const char *> tokens;
+    for (const auto & token : token_storage) {
+        tokens.push_back(token.c_str());
+    }
+    const std::vector<float> scores(vocab_size, 0.0f);
+    std::vector<int32_t> types(vocab_size, 1);
+    types[0] = 2;
+    types[1] = types[2] = 3;
+    gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
     gguf_set_val_u32(gguf.get(), "tokenizer.ggml.bos_token_id", 1);
     gguf_set_val_u32(gguf.get(), "tokenizer.ggml.eos_token_id", 2);
     gguf_set_val_u32(gguf.get(), "tokenizer.ggml.unknown_token_id", 0);
@@ -799,6 +1992,723 @@ static llama_model_ptr make_kv_test_model(float weight) {
             std::vector<float> weights(ggml_nelements(tensor), *static_cast<float *>(data));
             ggml_backend_tensor_set(tensor, weights.data(), 0, ggml_nbytes(tensor));
         }, &weight, params));
+}
+
+static int test_duplex_htp_kv_config() {
+    common_params android_params;
+    android_params.n_ctx = 4096;
+    android_params.cache_type_k = android_params.cache_type_v = GGML_TYPE_Q8_0;
+    const auto base = common_context_params_to_llama(android_params);
+    CHECK(!base.kv_paged && !base.kv_paged_explicit);
+
+    for (const char * value : {static_cast<const char *>(nullptr), "", "q8_0", "Q8_0", "f16 ", "tq4_0"}) {
+        const auto resolved = omni_duplex_htp_context_params(base, value);
+        CHECK(resolved.type_k == GGML_TYPE_Q8_0 && resolved.type_v == GGML_TYPE_Q8_0);
+        CHECK(!resolved.kv_paged && resolved.kv_paged_explicit);
+        CHECK(resolved.n_ctx == 4096 && resolved.offload_kqv && !resolved.swa_full);
+        CHECK(resolved.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO);
+    }
+
+    const auto f16 = omni_duplex_htp_context_params(base, "f16");
+    CHECK(f16.type_k == GGML_TYPE_F16 && f16.type_v == GGML_TYPE_F16);
+    CHECK(!f16.kv_paged_explicit);
+    const auto q8 = omni_duplex_htp_context_params(f16, "q8_0");
+    CHECK(q8.type_k == GGML_TYPE_Q8_0 && q8.type_v == GGML_TYPE_Q8_0);
+    CHECK(!q8.kv_paged && q8.kv_paged_explicit);
+
+    auto preference = base;
+    preference.type_k = preference.type_v = GGML_TYPE_TQ4_0;
+    const auto invalid = omni_duplex_htp_context_params(preference, "unsupported");
+    CHECK(invalid.type_k == GGML_TYPE_TQ4_0 && invalid.type_v == GGML_TYPE_TQ4_0);
+    CHECK(!invalid.kv_paged_explicit);
+
+    auto long_context = base;
+    long_context.n_ctx = 8192;
+    CHECK(!omni_duplex_htp_context_params(long_context, nullptr).kv_paged_explicit);
+
+    CHECK(!omni_duplex_htp_context_params(base, nullptr, true).kv_paged_explicit);
+
+    auto explicit_paging = base;
+    explicit_paging.kv_paged = explicit_paging.kv_paged_explicit = true;
+    explicit_paging.kv_page_size = 512;
+    const auto paged = omni_duplex_htp_context_params(explicit_paging, nullptr);
+    CHECK(paged.kv_paged && paged.kv_paged_explicit && paged.kv_page_size == 512);
+
+    const auto tts = omni_tts_context_params(base);
+    CHECK(tts.type_k == GGML_TYPE_F16 && tts.type_v == GGML_TYPE_F16 && !tts.kv_paged_explicit);
+    return 0;
+}
+
+static bool write_duplex_audio_fixture(const std::string & path) {
+    const ggml_context_ptr tensors(ggml_init({256 * 1024, nullptr, false}));
+    const gguf_context_ptr gguf(gguf_init_empty());
+    if (!tensors || !gguf) {
+        return false;
+    }
+    gguf_set_val_u32(gguf.get(), "d_model", 8);
+    gguf_set_val_u32(gguf.get(), "encoder_attention_heads", 1);
+    gguf_set_val_u32(gguf.get(), "encoder_layers", 1);
+    gguf_set_val_u32(gguf.get(), "max_source_positions", 64);
+    gguf_set_val_u32(gguf.get(), "n_fft", 201);
+    const std::vector<float> filters(80 * 201, 0.01f);
+    gguf_set_arr_data(gguf.get(), "filters", GGUF_TYPE_FLOAT32, filters.data(), filters.size());
+    const auto add = [&](const std::string & name, int width, int rows = 1, int channels = 1) {
+        // The CPU convolution expects the exported FP16 kernels.
+        const auto type = channels > 1 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        auto * tensor = ggml_new_tensor_3d(tensors.get(), type, width, rows, channels);
+        ggml_set_name(tensor, name.c_str());
+        for (int i = 0; i < ggml_nelements(tensor); ++i) {
+            const float value = (i % 19 - 9) * 0.01f;
+            if (type == GGML_TYPE_F16) {
+                static_cast<ggml_fp16_t *>(tensor->data)[i] = ggml_fp32_to_fp16(value);
+            } else {
+                static_cast<float *>(tensor->data)[i] = value;
+            }
+        }
+        gguf_add_tensor(gguf.get(), tensor);
+    };
+    add("encoder.positional_embedding", 8, 64);
+    add("encoder.conv1.weight", 3, 80, 8);
+    add("encoder.conv1.bias", 1, 8);
+    add("encoder.conv2.weight", 3, 8, 8);
+    add("encoder.conv2.bias", 1, 8);
+    add("encoder.ln_post.weight", 8);
+    add("encoder.ln_post.bias", 8);
+    const std::string layer = "encoder.blocks.0.";
+    for (const char * name : {"attn.query", "attn.key", "attn.value", "attn.out"}) {
+        add(layer + name + ".weight", 8, 8);
+    }
+    for (const char * name : {"attn_ln.weight", "attn_ln.bias", "mlp_ln.weight", "mlp_ln.bias",
+                             "attn.query.bias", "attn.value.bias", "attn.out.bias", "mlp.2.bias"}) {
+        add(layer + name, 8);
+    }
+    add(layer + "mlp.0.weight", 8, 32);
+    add(layer + "mlp.0.bias", 32);
+    add(layer + "mlp.2.weight", 32, 8);
+    add("audio_projector.linear1.weight", 8, 16);
+    add("audio_projector.linear1.bias", 16);
+    add("audio_projector.linear2.weight", 16, 32);
+    add("audio_projector.linear2.bias", 32);
+    return gguf_write_to_file(gguf.get(), path.c_str(), false);
+}
+
+static bool write_duplex_voice_reference(const std::string & path, int period) {
+    constexpr int samples = 1600;
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    const auto le = [&](uint32_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) {
+            file.put(static_cast<char>((value >> (8 * i)) & 0xff));
+        }
+    };
+    file.write("RIFF", 4);
+    le(36 + 2 * samples, 4);
+    file.write("WAVEfmt ", 8);
+    le(16, 4);
+    le(1, 2); // PCM
+    le(1, 2); // mono
+    le(16000, 4);
+    le(32000, 4);
+    le(2, 2);
+    le(16, 2);
+    file.write("data", 4);
+    le(2 * samples, 4);
+    for (int i = 0; i < samples; ++i) {
+        le((i % period) * 64, 2);
+    }
+    return file.good();
+}
+
+static int test_duplex_warm_prefix() {
+    namespace fs = std::filesystem;
+    auto model = make_duplex_hybrid_model();
+    auto tts_model = make_kv_test_model(0.03f);
+    CHECK(model && llama_model_is_hybrid(model.get()) && tts_model);
+    auto params = llama_context_default_params();
+    params.n_ctx = 4096;
+    params.n_batch = params.n_ubatch = 32;
+    params.n_threads = params.n_threads_batch = 1;
+    params.no_perf = false;
+    llama_context_ptr llm(llama_init_from_model(model.get(), params));
+    params.n_ctx = 256;
+    llama_context_ptr tts(llama_init_from_model(tts_model.get(), omni_tts_context_params(params)));
+    CHECK(llm && tts);
+    common_params config;
+    config.n_ctx = 4096;
+    config.n_batch = 32;
+    config.cpuparams.n_threads = 1;
+    auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+    ctx->owns_model = false;
+    ctx->params = &config;
+    ctx->ctx_llama = llm.get();
+    ctx->model = model.get();
+    ctx->ctx_tts_llama = tts.get();
+    ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->async = true;
+    ctx->retain_duplex_prefix = true;
+    ctx->media_type = 1;
+    ctx->audio_voice_clone_prompt = "<|im_start|>abc abc abc";
+    ctx->audio_assistant_prompt = "<|im_end|>cab cab";
+
+    const auto prefill_count = [&] {
+        llama_synchronize(llm.get());
+        const auto perf = llama_perf_context(llm.get());
+        return perf.n_p_eval + perf.n_eval;
+    };
+    const auto state = [&] {
+        std::vector<uint8_t> bytes(llama_state_seq_get_size(llm.get(), 0));
+        if (llama_state_seq_get_data(llm.get(), bytes.data(), bytes.size(), 0) != bytes.size()) {
+            bytes.clear();
+        }
+        return bytes;
+    };
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto continue_turn = [&](llama_token input, std::vector<float> & logits,
+                                   std::vector<llama_token> & tokens) {
+        llama_sampler_ptr greedy(llama_sampler_init_greedy());
+        for (int i = 0; i < 4; ++i) {
+            auto batch = llama_batch_get_one(&input, 1);
+            const auto pos = ctx->canvas_pos.pos + i;
+            const auto text_pos = ctx->canvas_pos.text_pos + i;
+            llama_pos positions[] = {pos, pos, pos, text_pos};
+            batch.pos = positions;
+            CHECK(llama_decode(llm.get(), batch) == 0);
+            const float * row = llama_get_logits_ith(llm.get(), -1);
+            CHECK(row && std::all_of(row, row + n_vocab, [](float x) { return std::isfinite(x); }));
+            logits.insert(logits.end(), row, row + n_vocab);
+            input = llama_sampler_sample(greedy.get(), llm.get(), -1);
+            tokens.push_back(input);
+        }
+        return 0;
+    };
+
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(ctx->duplex_prefix_key && ctx->n_past > 0);
+    const auto prefix = ctx->system_state_snapshot;
+    const int n_past = ctx->n_past;
+    const auto canvas = ctx->canvas_pos;
+    CHECK(!prefix.empty() && prefix == state() && prefill_count() > 0);
+    std::printf("duplex hybrid fixture snapshot: %zu bytes, %d tokens\n", prefix.size(), n_past);
+    std::vector<float> cold_logits;
+    std::vector<llama_token> cold_tokens;
+    CHECK(continue_turn(4, cold_logits, cold_tokens) == 0);
+    const auto cold_turn = state();
+    CHECK(cold_turn != prefix);
+    llama_token tts_token = 3;
+    CHECK(llama_decode(tts.get(), llama_batch_get_one(&tts_token, 1)) == 0);
+    llama_synchronize(tts.get());
+    ctx->tts_n_past_accumulated = 1;
+    ctx->tts_condition_saved = true;
+    ctx->tts_condition_embeddings = {1.0f};
+    ctx->tts_barge_reset = true;
+    ctx->t2w_barge_reset = true;
+    ctx->force_listen_used = 3;
+    ctx->slide_last_was_listen = false;
+    ctx->text_queue.push_back("old call");
+    ctx->live_duplex_spoken_text = "old speech";
+
+    omni_reset_session_for_reuse(ctx.get());
+    CHECK(!ctx->duplex_session && !ctx->system_prompt_initialized && ctx->duplex_prefix_key);
+    CHECK(ctx->n_past == 0 && ctx->n_keep == 0 && ctx->force_listen_used == 0);
+    CHECK(ctx->slide_last_was_listen && !ctx->tts_barge_reset && !ctx->t2w_barge_reset);
+    CHECK(ctx->text_queue.empty() && ctx->live_duplex_spoken_text.empty());
+    CHECK(ctx->tts_n_past_accumulated == 0 && !ctx->tts_condition_saved && ctx->tts_condition_embeddings.empty());
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(tts.get()), 0) == -1);
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(llm.get()), 0) == -1);
+
+    const int before_warm = prefill_count();
+    const auto * snapshot_storage = ctx->system_state_snapshot.data();
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(prefill_count() == before_warm && ctx->system_state_snapshot.data() == snapshot_storage);
+    CHECK(ctx->n_past == n_past && ctx->n_keep == n_past && ctx->system_preserve_length == n_past);
+    CHECK(ctx->canvas_pos.pos == canvas.pos && ctx->canvas_pos.text_pos == canvas.text_pos);
+    CHECK(prefix == state());
+    CHECK(!omni_duplex_session_begin(ctx.get(), "", ""));
+    std::vector<float> warm_logits;
+    std::vector<llama_token> warm_tokens;
+    CHECK(continue_turn(4, warm_logits, warm_tokens) == 0);
+    CHECK(warm_logits.size() == cold_logits.size());
+    CHECK(std::memcmp(warm_logits.data(), cold_logits.data(), warm_logits.size() * sizeof(float)) == 0);
+    CHECK(warm_tokens == cold_tokens && state() == cold_turn);
+
+    // A failed duplex prefill can leave an applied hybrid memory batch
+    // behind. The next media unit must start from the restored prefix.
+    omni_reset_session_for_reuse(ctx.get());
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(stream_prefill(ctx.get(), "", "", 1, 1, "abc"));
+    bool aborted = false;
+    llama_set_abort_callback(llm.get(), [](void * data) {
+        *static_cast<bool *>(data) = true;
+        return true;
+    }, &aborted);
+    CHECK(!stream_decode(ctx.get(), "", -1));
+    llama_set_abort_callback(llm.get(), nullptr, nullptr);
+    CHECK(aborted && !ctx->system_snapshot_restore_failed && state() == prefix);
+    CHECK(ctx->n_past == n_past && ctx->canvas_pos.pos == canvas.pos &&
+          ctx->canvas_pos.text_pos == canvas.text_pos);
+    std::vector<float> recovered_logits;
+    std::vector<llama_token> recovered_tokens;
+    CHECK(continue_turn(4, recovered_logits, recovered_tokens) == 0);
+    CHECK(recovered_logits == cold_logits && recovered_tokens == cold_tokens);
+
+    // A failed read must discard the partial restore and run a clean cold prefill.
+    omni_reset_session_for_reuse(ctx.get());
+    ctx->system_state_snapshot.pop_back();
+    const int before_failed_restore = prefill_count();
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(prefill_count() > before_failed_restore && state() == prefix);
+
+    omni_reset_session_for_reuse(ctx.get());
+    ctx->audio_voice_clone_prompt += " ac";
+    const int before_text_change = prefill_count();
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(prefill_count() > before_text_change && ctx->duplex_prefix_key);
+    CHECK(ctx->duplex_prefix_key->prefix == ctx->audio_voice_clone_prompt && state() != prefix);
+
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = fs::temp_directory_path() / ("test-warm-prefix-" + std::to_string(stamp));
+    CHECK(fs::create_directory(dir));
+    struct cleanup_directory {
+        fs::path path;
+        ~cleanup_directory() {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    } cleanup{dir};
+    const auto vision_path = (dir / "vision.gguf").string();
+    CHECK(write_vision_fixture(vision_path));
+    omni_reset_session_for_reuse(ctx.get());
+    ctx->ctx_vision = vision_init(vision_path.c_str(), {false, GGML_LOG_LEVEL_INFO});
+    CHECK(ctx->ctx_vision.load());
+    const int before_vision_change = prefill_count();
+    CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+    CHECK(prefill_count() > before_vision_change && ctx->duplex_prefix_key && ctx->duplex_prefix_key->vision_loaded);
+
+    // Both frame entry points must validate live RGB before an encoder sees it.
+    for (auto rgb : {vision_image_u8{2, 2, std::vector<uint8_t>(11)},
+                     vision_image_u8{INT_MAX, INT_MAX, {1}},
+                     vision_image_u8{0, 2, {}}}) {
+        OmniDuplexFrame frame;
+        frame.raw_rgb = std::make_shared<vision_image_u8>(std::move(rgb));
+        CHECK(omni_duplex_push_frame(ctx.get(), frame) == -1);
+        CHECK(!stream_prefill(ctx.get(), "", "", 1, 1, "", nullptr, frame.raw_rgb));
+    }
+
+    omni_reset_session_for_reuse(ctx.get());
+    const auto audio_path = (dir / "audio.gguf").string();
+    CHECK(write_duplex_audio_fixture(audio_path));
+    ctx->ctx_audio = audition_init(audio_path.c_str(), {false, GGML_LOG_LEVEL_ERROR});
+    CHECK(ctx->ctx_audio);
+    audition_set_streaming_mel_floor(ctx->ctx_audio, true);
+
+    // An unavailable voice reference must miss and must be retried on the next call.
+    const auto ref_path = (dir / "voice.wav").string();
+    for (int i = 0; i < 2; ++i) {
+        const int before_voice_change = prefill_count();
+        CHECK(omni_duplex_session_begin(ctx.get(), ref_path, ""));
+        CHECK(prefill_count() > before_voice_change && !ctx->duplex_prefix_key);
+        omni_reset_session_for_reuse(ctx.get());
+    }
+    CHECK(write_duplex_voice_reference(ref_path, 11));
+    CHECK(omni_duplex_session_begin(ctx.get(), ref_path, ""));
+    CHECK(ctx->duplex_prefix_key && ctx->duplex_audio_prefix);
+    const auto voice_llm = state();
+    const auto voice_audio = *ctx->duplex_audio_prefix;
+    const auto ref_bytes = ctx->duplex_prefix_key->ref_audio_bytes;
+    CHECK(!voice_audio.kv.empty() && voice_audio.n_used > 0 && voice_audio.mel_samples == 1600);
+    std::printf("duplex voice fixture snapshot: llm=%zu apm=%zu ref=%zu bytes\n",
+                voice_llm.size(), voice_audio.kv.size(), ref_bytes.size());
+
+    // Advance the APM with user audio, then compare the cold and restored
+    // reference baselines and the next frame's actual embeddings.
+    const auto encode_voice = [&] {
+        return std::unique_ptr<omni_embed, decltype(&omni_embed_free)>(
+            omni_audio_embed_make_with_filename(ctx->ctx_audio, 1, ref_path), omni_embed_free);
+    };
+    const auto cold_audio = encode_voice();
+    CHECK(cold_audio && cold_audio->n_pos > 0);
+    omni_reset_session_for_reuse(ctx.get());
+    const int before_voice_restore = prefill_count();
+    CHECK(omni_duplex_session_begin(ctx.get(), ref_path, ""));
+    CHECK(prefill_count() == before_voice_restore && state() == voice_llm);
+    audition_prefix_state live_audio;
+    CHECK(audition_capture_prefix_state(ctx->ctx_audio, live_audio, voice_audio.kv.size()));
+    CHECK(live_audio.kv == voice_audio.kv && live_audio.n_used == voice_audio.n_used &&
+          live_audio.iter == voice_audio.iter && live_audio.mel_samples == voice_audio.mel_samples &&
+          live_audio.mel_max == voice_audio.mel_max);
+    const auto warm_audio = encode_voice();
+    CHECK(warm_audio && warm_audio->n_pos == cold_audio->n_pos);
+    CHECK(std::memcmp(warm_audio->embed, cold_audio->embed, warm_audio->n_pos * 32 * sizeof(float)) == 0);
+
+    omni_reset_session_for_reuse(ctx.get());
+    CHECK(write_duplex_voice_reference(ref_path, 17));
+    const int before_ref_replacement = prefill_count();
+    CHECK(omni_duplex_session_begin(ctx.get(), ref_path, ""));
+    CHECK(prefill_count() > before_ref_replacement && ctx->duplex_prefix_key);
+    CHECK(ctx->duplex_prefix_key->ref_audio_bytes.size() == ref_bytes.size());
+    CHECK(ctx->duplex_prefix_key->ref_audio_bytes != ref_bytes);
+    CHECK(ctx->duplex_audio_prefix && !ctx->duplex_audio_prefix->kv.empty());
+#ifdef OMNI_TEST_ASAN_ENABLED
+    const auto llm_storage = reinterpret_cast<uintptr_t>(ctx->system_state_snapshot.data());
+    const auto apm_storage = reinterpret_cast<uintptr_t>(ctx->duplex_audio_prefix->kv.data());
+    const auto ref_storage = reinterpret_cast<uintptr_t>(ctx->duplex_prefix_key->ref_audio_bytes.data());
+#endif
+    ctx.reset();
+#ifdef OMNI_TEST_ASAN_ENABLED
+    CHECK(__asan_address_is_poisoned(reinterpret_cast<const void *>(llm_storage)));
+    CHECK(__asan_address_is_poisoned(reinterpret_cast<const void *>(apm_storage)));
+    CHECK(__asan_address_is_poisoned(reinterpret_cast<const void *>(ref_storage)));
+    std::printf("duplex fixture snapshot storage freed (ASan)\n");
+#endif
+    return 0;
+}
+
+static void set_test_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static int test_tts_context_settings() {
+    auto target = llama_context_default_params();
+    target.n_ctx = 8192;
+    target.n_batch = 2048;
+    target.n_ubatch = 1024;
+    target.n_threads = 8;
+    target.n_threads_batch = 12;
+    target.type_k = target.type_v = GGML_TYPE_Q8_0;
+
+    set_test_env("OMNI_TTS_N_THREADS", nullptr);
+    set_test_env("OMNI_TTS_N_GPU_LAYERS", nullptr);
+    const auto defaults = omni_tts_context_params(target);
+    CHECK(defaults.n_threads == 4 && defaults.n_threads_batch == 4);
+    CHECK(defaults.n_ctx == 8192 && defaults.n_batch == 512 && defaults.n_ubatch == 512);
+    CHECK(defaults.type_k == GGML_TYPE_F16 && defaults.type_v == GGML_TYPE_F16);
+    CHECK(defaults.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO);
+    CHECK(defaults.embeddings && defaults.embeddings_only && defaults.pooling_type == LLAMA_POOLING_TYPE_NONE);
+    CHECK(!target.embeddings_only && target.type_k == GGML_TYPE_Q8_0);
+    CHECK(omni_tts_vulkan_layers() == -1);
+
+    target.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    target.n_batch = 128;
+    target.n_ubatch = 64;
+    set_test_env("OMNI_TTS_N_THREADS", "2");
+    set_test_env("OMNI_TTS_N_GPU_LAYERS", "99");
+    const auto overridden = omni_tts_context_params(target);
+    CHECK(overridden.n_threads == 2 && overridden.n_threads_batch == 2);
+    CHECK(overridden.n_batch == 128 && overridden.n_ubatch == 64);
+    CHECK(overridden.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED);
+    CHECK(omni_tts_vulkan_layers() == 99);
+    set_test_env("OMNI_TTS_N_GPU_LAYERS", "0");
+    CHECK(omni_tts_vulkan_layers() == 0);
+
+    for (const char * invalid : {"-1", "2x", "999999999999999999999999999"}) {
+        set_test_env("OMNI_TTS_N_THREADS", invalid);
+        set_test_env("OMNI_TTS_N_GPU_LAYERS", invalid);
+        CHECK(omni_tts_context_params(target).n_threads == 4);
+        CHECK(omni_tts_vulkan_layers() == -1);
+    }
+    set_test_env("OMNI_TTS_N_THREADS", "0");
+    CHECK(omni_tts_context_params(target).n_threads == 4);
+    set_test_env("OMNI_TTS_N_THREADS", nullptr);
+    set_test_env("OMNI_TTS_N_GPU_LAYERS", nullptr);
+    return 0;
+}
+
+// The former duplex nucleus sampler, including its probability and tie ordering.
+static int reference_tts_nucleus(const std::vector<float> & logits, std::mt19937 & rng) {
+    const float max_logit = *std::max_element(logits.begin(), logits.end());
+    std::vector<float> probs(logits.size());
+    float sum = 0.0f;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        probs[i] = expf(logits[i] - max_logit);
+        sum += probs[i];
+    }
+    std::vector<std::pair<float, int>> sorted;
+    sorted.reserve(logits.size());
+    for (size_t i = 0; i < probs.size(); ++i) {
+        probs[i] /= sum;
+        sorted.emplace_back(probs[i], (int) i);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+
+    std::vector<float> filtered;
+    std::vector<int> indices;
+    float cumulative = 0.0f;
+    for (const auto & entry : sorted) {
+        if (filtered.size() >= 3 && (filtered.size() >= 25 || cumulative >= 0.85f)) {
+            break;
+        }
+        cumulative += entry.first;
+        filtered.push_back(entry.first);
+        indices.push_back(entry.second);
+    }
+    float filtered_sum = 0.0f;
+    for (float p : filtered) {
+        filtered_sum += p;
+    }
+    for (float & p : filtered) {
+        p /= filtered_sum;
+    }
+    const float r = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+    cumulative = 0.0f;
+    for (size_t i = 0; i < filtered.size(); ++i) {
+        cumulative += filtered[i];
+        if (r <= cumulative) {
+            return indices[i];
+        }
+    }
+    return indices.back();
+}
+
+static int test_tts_sampling_equivalence() {
+    std::vector<std::pair<float, int>> scratch;
+    std::mt19937 baseline_rng(13), turbo_rng(13);
+    for (int count : {1, 2, 30, 6562}) {
+        std::vector<float> logits(count);
+        for (int scenario = 0; scenario < 4; ++scenario) {
+            for (int i = 0; i < count; ++i) {
+                // Near-uniform, ties, a peaked distribution, and masked EOS.
+                logits[i] = scenario == 1 ? 0.0f : 0.0001f * i;
+            }
+            if (scenario == 2) {
+                logits[0] = 20.0f;
+            }
+            if (scenario == 3 && count > 1) {
+                logits.back() = -INFINITY;
+            }
+            for (int draw = 0; draw < 32; ++draw) {
+                const int expect = reference_tts_nucleus(logits, baseline_rng);
+                const int actual = omni_tts_sample_nucleus(logits.data(), count, turbo_rng, scratch);
+                CHECK(actual == expect && (scenario != 3 || count == 1 || actual != count - 1));
+            }
+        }
+    }
+    CHECK(baseline_rng == turbo_rng);
+
+    constexpr llama_token bos = 1000;
+    const std::vector<llama_token> history = {
+        bos + 2, bos + 2, bos + 4, bos + 4, bos + 4, bos + 4, bos + 4, bos + 4, bos + 4, bos + 4,
+        bos + 3, bos + 3, bos + 1, bos - 1, bos, bos + 1, bos + 5, bos + 7, bos + 1, bos + 1,
+    };
+    for (bool simplex : {false, true}) {
+        const std::array<float, 5> raw = {1.5f, -2.0f, 2.0f, -4.0f, 1.0f};
+        auto expected = raw;
+        auto actual = raw;
+        std::vector<int> valid;
+        for (auto token : history) {
+            if (token >= bos && token < bos + (int) raw.size()) {
+                valid.push_back(token - bos);
+            }
+        }
+        const auto start = valid.end() - std::min<size_t>(valid.size(), simplex ? 8 : 16);
+        for (int i = 0; i < (int) raw.size(); ++i) {
+            const int count = std::count(start, valid.end(), i);
+            if (count > 0) {
+                const float alpha = simplex ? 1.05f : powf(1.05f, (float) count);
+                expected[i] = raw[i] < 0.0f ? raw[i] * alpha : raw[i] / alpha;
+            }
+        }
+        omni_tts_apply_repetition_penalty(actual.data(), actual.size(), bos, &history, simplex);
+        CHECK(actual == expected);
+    }
+    return 0;
+}
+
+static int test_tts_embeddings_only() {
+    llama_backend_init();
+    auto model = make_kv_test_model(0.03f, 64);
+    CHECK(model);
+    auto params = llama_context_default_params();
+    params.n_ctx = 256;
+    params.n_batch = 8;
+    params.n_ubatch = 4;
+    params.n_threads = params.n_threads_batch = 1;
+    auto turbo_params = omni_tts_context_params(params);
+    params.embeddings = true;
+    params.pooling_type = LLAMA_POOLING_TYPE_NONE;
+    llama_context_ptr baseline(llama_init_from_model(model.get(), params));
+    llama_context_ptr turbo(llama_init_from_model(model.get(), turbo_params));
+    CHECK(baseline && turbo);
+    CHECK(llama_n_threads(turbo.get()) == 1 && llama_n_threads_batch(turbo.get()) == 1);
+    CHECK(llama_n_batch(turbo.get()) == 8 && llama_n_ubatch(turbo.get()) == 4);
+
+    omni_context original, optimized;
+    original.model_tts = optimized.model_tts = model.get();
+    original.ctx_tts_llama = baseline.get();
+    optimized.ctx_tts_llama = turbo.get();
+    int original_pos = 0, optimized_pos = 0;
+    const int width = llama_model_n_embd(model.get());
+    for (int n : {11, 1, 1, 1}) {
+        std::vector<float> embeddings(n * width);
+        for (size_t i = 0; i < embeddings.size(); ++i) {
+            embeddings[i] = (int((i + original_pos) % 19) - 9) / 8.0f;
+        }
+        CHECK(prefill_with_emb_tts(&original, nullptr, embeddings.data(), n, 8, &original_pos));
+        CHECK(prefill_with_emb_tts(&optimized, nullptr, embeddings.data(), n, 8, &optimized_pos));
+        CHECK(original_pos == optimized_pos);
+        CHECK(llama_get_logits(baseline.get()) && !llama_get_logits(turbo.get()));
+        const float * reference = llama_get_embeddings_ith(baseline.get(), -1);
+        const float * actual = llama_get_embeddings_ith(turbo.get(), -1);
+        CHECK(reference && actual && std::memcmp(reference, actual, width * sizeof(float)) == 0);
+    }
+    const size_t size = llama_state_seq_get_size(baseline.get(), 0);
+    CHECK(size > 0 && size == llama_state_seq_get_size(turbo.get(), 0));
+    std::vector<uint8_t> a_state(size), b_state(size);
+    CHECK(llama_state_seq_get_data(baseline.get(), a_state.data(), size, 0) == size);
+    CHECK(llama_state_seq_get_data(turbo.get(), b_state.data(), size, 0) == size);
+    CHECK(a_state == b_state);
+    return 0;
+}
+
+static int bench_tts_ar() {
+    llama_backend_init();
+    constexpr int width = 768;
+    constexpr int layers = 20;
+    constexpr int vocab = 32000;
+    constexpr int condition_tokens = 32;
+    constexpr int audio_tokens = 128;
+    auto model = make_kv_test_model(0.0003f, vocab, width, layers, 12, 3072);
+    CHECK(model);
+
+    auto params = llama_context_default_params();
+    params.n_ctx = 8192;
+    params.n_threads = params.n_threads_batch = 4;
+    params = omni_tts_context_params(params);
+    llama_context_ptr turbo(llama_init_from_model(model.get(), params));
+    params.embeddings_only = false;
+    llama_context_ptr baseline(llama_init_from_model(model.get(), params));
+    CHECK(turbo && baseline);
+
+    const auto time_backbone = [&](llama_context * context, double & ms) -> int {
+        omni_context omni;
+        omni.duplex_mode = true;
+        omni.model_tts = model.get();
+        omni.ctx_tts_llama = context;
+        std::vector<float> embeddings(condition_tokens * width);
+        for (size_t i = 0; i < embeddings.size(); ++i) {
+            embeddings[i] = (int(i % 29) - 14) / 16.0f;
+        }
+        llama_memory_clear(llama_get_memory(context), false);
+        int position = 0;
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(prefill_with_emb_tts(&omni, nullptr, embeddings.data(), condition_tokens, params.n_batch, &position));
+        CHECK(llama_get_embeddings_ith(context, -1));
+        for (int i = 0; i < audio_tokens; ++i) {
+            float * embedding = embeddings.data() + (i % condition_tokens) * width;
+            CHECK(prefill_with_emb_tts(&omni, nullptr, embedding, 1, 1, &position));
+            CHECK(llama_get_embeddings_ith(context, -1));
+        }
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        return 0;
+    };
+
+    std::vector<float> logits(6562);
+    std::mt19937 generator(177);
+    std::uniform_real_distribution<float> distribution(-8.0f, 8.0f);
+    for (float & value : logits) {
+        value = distribution(generator);
+    }
+    const auto time_nucleus = [&](bool optimized, double & ms, int64_t & checksum) {
+        std::vector<std::pair<float, int>> scratch;
+        std::mt19937 rng(42);
+        checksum = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 1024; ++i) {
+            checksum += optimized ? omni_tts_sample_nucleus(logits.data(), logits.size(), rng, scratch)
+                                  : reference_tts_nucleus(logits, rng);
+        }
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    };
+
+    double warmup;
+    CHECK(time_backbone(baseline.get(), warmup) == 0);
+    CHECK(time_backbone(turbo.get(), warmup) == 0);
+    std::array<double, 5> backbone_baseline, backbone_turbo, nucleus_baseline, nucleus_turbo;
+    for (size_t i = 0; i < backbone_baseline.size(); ++i) {
+        if (i % 2 == 0) {
+            CHECK(time_backbone(baseline.get(), backbone_baseline[i]) == 0);
+            CHECK(time_backbone(turbo.get(), backbone_turbo[i]) == 0);
+        } else {
+            CHECK(time_backbone(turbo.get(), backbone_turbo[i]) == 0);
+            CHECK(time_backbone(baseline.get(), backbone_baseline[i]) == 0);
+        }
+        int64_t baseline_checksum, turbo_checksum;
+        time_nucleus(false, nucleus_baseline[i], baseline_checksum);
+        time_nucleus(true, nucleus_turbo[i], turbo_checksum);
+        CHECK(baseline_checksum == turbo_checksum);
+    }
+    const auto report = [](const char * name, auto before, auto after) {
+        std::sort(before.begin(), before.end());
+        std::sort(after.begin(), after.end());
+        const auto mid = before.size() / 2;
+        std::printf("%s median of %zu: baseline=%.3f ms turbo=%.3f ms delta=%+.3f ms (%.2f%%)\n",
+                    name, before.size(), before[mid], after[mid], after[mid] - before[mid],
+                    100.0 * (after[mid] / before[mid] - 1.0));
+    };
+    std::printf("Synthetic CPU TTS: F32 model, F16 KV, %d layers, %d hidden, %d vocab, %d threads, %d condition + %d audio rows\n",
+                layers, width, vocab, params.n_threads, condition_tokens, audio_tokens);
+    report("Backbone", backbone_baseline, backbone_turbo);
+    report("Nucleus (1024 draws)", nucleus_baseline, nucleus_turbo);
+    return 0;
+}
+
+static int test_first_tts_conditioning_kv_parity() {
+    llama_backend_init();
+    auto model = make_kv_test_model(0.03f);
+    CHECK(model);
+    auto params = llama_context_default_params();
+    params.n_ctx = 256;
+    params.n_batch = params.n_ubatch = 16;
+    params.n_threads = params.n_threads_batch = 1;
+    params = omni_tts_context_params(params);
+    llama_context_ptr tts(llama_init_from_model(model.get(), params));
+    CHECK(tts);
+
+    omni_context ctx;
+    ctx.model_tts = model.get();
+    ctx.ctx_tts_llama = tts.get();
+    auto * mem = llama_get_memory(tts.get());
+    CHECK(mem);
+
+    const int n_embd = llama_model_n_embd(model.get());
+    constexpr int condition_tokens = 5;
+    constexpr int batch_size = 4;
+    std::vector<float> condition(condition_tokens * n_embd);
+    for (size_t i = 0; i < condition.size(); ++i) {
+        condition[i] = (int(i % 17) - 8) / 8.0f;
+    }
+
+    // Seed stale KV before the first pass to exercise the new-turn reset.
+    llama_token stale[] = {1, 3, 4};
+    CHECK(llama_decode(tts.get(), llama_batch_get_one(stale, 3)) == 0);
+    CHECK(llama_memory_seq_rm(mem, 0, 0, -1));
+    int n_past = 0;
+    CHECK(prefill_with_emb_tts(&ctx, nullptr, condition.data(), condition_tokens, batch_size, &n_past));
+    CHECK(n_past == condition_tokens);
+    const float * last_row = llama_get_embeddings_ith(tts.get(), -1);
+    CHECK(last_row);
+    std::vector<float> hidden(last_row, last_row + n_embd);
+    std::vector<uint8_t> kv(llama_state_seq_get_size(tts.get(), 0));
+    CHECK(!kv.empty());
+    CHECK(llama_state_seq_get_data(tts.get(), kv.data(), kv.size(), 0) == kv.size());
+
+    // The former first-token path cleared and ran the same prefill again.
+    CHECK(llama_memory_seq_rm(mem, 0, 0, -1));
+    n_past = 0;
+    CHECK(prefill_with_emb_tts(&ctx, nullptr, condition.data(), condition_tokens, batch_size, &n_past));
+    CHECK(n_past == condition_tokens);
+    CHECK(llama_memory_seq_pos_max(mem, 0) == n_past - 1);
+    last_row = llama_get_embeddings_ith(tts.get(), -1);
+    CHECK(last_row && std::memcmp(last_row, hidden.data(), hidden.size() * sizeof(float)) == 0);
+    std::vector<uint8_t> replayed_kv(llama_state_seq_get_size(tts.get(), 0));
+    CHECK(llama_state_seq_get_data(tts.get(), replayed_kv.data(), replayed_kv.size(), 0) == replayed_kv.size());
+    CHECK(replayed_kv == kv);
+    return 0;
 }
 
 static int test_verified_prefix_and_tts_kv_isolation() {
@@ -872,10 +2782,557 @@ static int test_verified_prefix_and_tts_kv_isolation() {
     return 0;
 }
 
-int main() {
+static int test_parallel_init_coordinator() {
+    // Each run owns three partial resources. Their owners outlive the coordinator,
+    // just like the unpublished session in omni_init.
+    for (const int failed_lane : {-1, -1, 0, -1, 1, -1, 2, -1}) {
+        const auto caller = std::this_thread::get_id();
+        std::mutex mutex;
+        std::condition_variable ready;
+        int arrived = 0;
+        std::array<std::thread::id, 3> ids;
+        std::array<bool, 3> finished{};
+        std::array<std::unique_ptr<int>, 3> resources;
+        std::array<omni_init_lane, 3> lanes;
+        for (size_t lane = 0; lane < lanes.size(); ++lane) {
+            lanes[lane] = [&, lane] {
+                resources[lane] = std::make_unique<int>(static_cast<int>(lane));
+                ids[lane] = std::this_thread::get_id();
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    ++arrived;
+                    ready.notify_all();
+                    // A serial implementation cannot cross this barrier.
+                    if (!ready.wait_for(lock, std::chrono::seconds(5), [&] { return arrived == 3; })) {
+                        return false;
+                    }
+                }
+                finished[lane] = true;
+                if (static_cast<int>(lane) == failed_lane) {
+                    if (lane == 1) {
+                        throw std::runtime_error("injected Vulkan lane failure");
+                    }
+                    return false;
+                }
+                return true;
+            };
+        }
+        CHECK(omni_run_parallel_init(lanes) == (failed_lane < 0));
+        CHECK(ids[0] == caller && ids[1] != caller && ids[2] != caller && ids[1] != ids[2]);
+        for (size_t lane = 0; lane < lanes.size(); ++lane) {
+            CHECK(finished[lane] && resources[lane] && *resources[lane] == static_cast<int>(lane));
+        }
+    }
+    return 0;
+}
+
+static int test_parallel_init_env_and_serial_rollback() {
+    struct scoped_parallel_env {
+        const char * key = "OMNI_PARALLEL_INIT";
+        std::optional<std::string> old;
+
+        scoped_parallel_env() {
+            if (const char * value = std::getenv(key)) {
+                old = value;
+            }
+        }
+
+        int set(const char * value) const {
+#ifdef _WIN32
+            return _putenv_s(key, value ? value : "");
+#else
+            return value ? setenv(key, value, 1) : unsetenv(key);
+#endif
+        }
+
+        ~scoped_parallel_env() {
+            set(old ? old->c_str() : nullptr);
+        }
+    } env;
+
+    for (const char * value : {static_cast<const char *>(nullptr), "0", "1", "true", ""}) {
+        CHECK(env.set(value) == 0);
+        CHECK(omni_parallel_init_enabled() == (value == nullptr || std::strcmp(value, "1") == 0));
+    }
+
+    auto model = make_kv_test_model(0.01f);
+    CHECK(model);
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx = 256;
+    cparams.n_batch = cparams.n_ubatch = 16;
+    llama_context_ptr borrowed(llama_init_from_model(model.get(), cparams));
+    CHECK(borrowed);
+    for (const char * value : {"0", "1"}) {
+        CHECK(env.set(value) == 0);
+        common_params params;
+        // A borrowed CPU target uses serial init even when parallel is requested.
+        // Failure after sampler creation must leave the borrowed objects usable.
+        params.apm_model = "test-omni-nonexistent-audio.gguf";
+        CHECK(!omni_init(&params, 1, false, "", 0, "cpu", false, model.get(), borrowed.get(), "", false));
+        llama_token token = 3;
+        CHECK(llama_decode(borrowed.get(), llama_batch_get_one(&token, 1)) == 0);
+    }
+    return 0;
+}
+
+static int test_split_token2wav_failure_cleanup() {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = fs::temp_directory_path() / ("test-omni-incomplete-t2w-" + std::to_string(stamp) + ".gguf");
+    struct temporary_file {
+        fs::path path;
+        ~temporary_file() {
+            std::error_code error;
+            fs::remove(path, error);
+        }
+    } cleanup{path};
+    const auto filename = path.string();
+
+    // A valid GGUF with incomplete weights exercises rollback after tensor
+    // allocation in both loaders. ASan checks destruction after the join.
+    const ggml_context_ptr tensors(ggml_init({4096, nullptr, false}));
+    const gguf_context_ptr gguf(gguf_init_empty());
+    CHECK(tensors && gguf);
+    auto * tensor = ggml_new_tensor_1d(tensors.get(), GGML_TYPE_F32, 1);
+    ggml_set_name(tensor, "incomplete.weight");
+    std::memset(tensor->data, 0, ggml_nbytes(tensor));
+    gguf_add_tensor(gguf.get(), tensor);
+    CHECK(gguf_write_to_file(gguf.get(), filename.c_str(), false));
+
+    omni::flow::token2wav_load_backends();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        omni::flow::Token2WavSession session;
+        CHECK(!session.t2w.finish_prepared_stream());
+        bool mel_ready = true;
+        bool voc_ready = true;
+        CHECK(omni_run_parallel_init({
+            [] { return true; },
+            [&] {
+                mel_ready = session.t2w.prepare_token2mel_from_cache(filename, filename, filename, filename, "cpu");
+                return true;
+            },
+            [&] {
+                voc_ready = session.t2w.prepare_vocoder(filename, "cpu");
+                return true;
+            },
+        }));
+        CHECK(!mel_ready && !voc_ready);
+        CHECK(!session.t2w.finish_prepared_stream());
+        std::vector<float> wav;
+        const int32_t token = 4218;
+        CHECK(!session.feed_window(&token, 1, false, wav));
+        CHECK(wav.empty());
+    }
+    return 0;
+}
+
+static int test_concurrent_backend_registration() {
+    struct TestBackend {
+        ggml_backend_reg reg = {};
+        ggml_backend_device device = {};
+
+        TestBackend() {
+            reg.api_version = GGML_BACKEND_API_VERSION;
+            reg.iface.get_name = [](ggml_backend_reg_t) { return "omni-test-reg"; };
+            reg.iface.get_device_count = [](ggml_backend_reg_t) -> size_t { return 1; };
+            reg.iface.get_device = [](ggml_backend_reg_t backend, size_t) {
+                return static_cast<ggml_backend_dev_t>(backend->context);
+            };
+            reg.context = &device;
+            device.reg = &reg;
+            device.iface.get_name = [](ggml_backend_dev_t) { return "omni-test-dev"; };
+            device.iface.get_description = device.iface.get_name;
+            device.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_ACCEL; };
+        }
+    };
+    std::array<TestBackend, 128> backends;
+    std::atomic<bool> start{false};
+    std::atomic<bool> valid{true};
+    std::vector<std::thread> threads;
+    for (size_t worker = 0; worker < 4; ++worker) {
+        threads.emplace_back([&, worker] {
+            while (!start.load()) {
+                std::this_thread::yield();
+            }
+            for (size_t i = worker; i < backends.size(); i += 4) {
+                ggml_backend_register(&backends[i].reg);
+                ggml_backend_device_register(&backends[i].device);
+                ggml_backend_register(&backends[i].reg);
+            }
+        });
+    }
+    threads.emplace_back([&] {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        ggml_backend_load_all();
+    });
+    threads.emplace_back([&] {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (size_t pass = 0; pass < 128; ++pass) {
+            for (size_t n = ggml_backend_reg_count(); n > 0; --n) {
+                if (!ggml_backend_reg_get(n - 1)) {
+                    valid = false;
+                }
+            }
+            for (size_t n = ggml_backend_dev_count(); n > 0; --n) {
+                if (!ggml_backend_dev_get(n - 1)) {
+                    valid = false;
+                }
+            }
+            ggml_backend_reg_by_name("omni-test-reg");
+            ggml_backend_dev_by_name("omni-test-dev");
+            ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_ACCEL);
+        }
+    });
+    start = true;
+    for (auto & thread : threads) {
+        thread.join();
+    }
+
+    size_t registered = 0;
+    size_t devices = 0;
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        registered += std::strcmp(ggml_backend_reg_name(ggml_backend_reg_get(i)), "omni-test-reg") == 0;
+    }
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        devices += std::strcmp(ggml_backend_dev_name(ggml_backend_dev_get(i)), "omni-test-dev") == 0;
+    }
+    for (auto & backend : backends) {
+        ggml_backend_unload(&backend.reg);
+    }
+    CHECK(valid.load());
+    CHECK(registered == backends.size());
+    CHECK(devices == backends.size());
+    return 0;
+}
+
+static int test_audio_final_marker_retains_originating_generation() {
+    omni_context ctx;
+    int callbacks = 0;
+    bool final_marker = false;
+    uint64_t received_generation = 0;
+    omni_set_audio_output_cb(&ctx, [&](const float * pcm, int count, int rate, bool final, uint64_t generation) {
+        ++callbacks;
+        final_marker = pcm == nullptr && count == 0 && rate == 24000 && final;
+        received_generation = generation;
+    });
+
+    const auto old_generation = ctx.audio_generation.load();
+    CHECK(stop_speek(&ctx));
+    const auto new_generation = ctx.audio_generation.load();
+    omni_invoke_audio_output_cb(&ctx, nullptr, 0, 24000, true, old_generation);
+    CHECK(callbacks == 0);
+    omni_invoke_audio_output_cb(&ctx, nullptr, 0, 24000, true, new_generation);
+    CHECK(callbacks == 1);
+    CHECK(final_marker && received_generation == new_generation);
+    return 0;
+}
+
+int test_omni_o55_vpm();
+
+static int test_paged_moe() {
+    constexpr int reserve_mib = 5400;
+    constexpr int draft_mib = 320;
+    constexpr int expert_slot_mib = 44;
+    const auto profile_at = [](int available_mib) {
+        return omni_paged_moe_profile(available_mib, reserve_mib, draft_mib, expert_slot_mib);
+    };
+    CHECK(profile_at(-1).window == 0);
+    CHECK(profile_at(reserve_mib + 24 * expert_slot_mib - 1).window == 0);
+    const auto low = profile_at(reserve_mib + 24 * expert_slot_mib);
+    CHECK(low.window == 16 && low.draft_max == 0);
+    CHECK(profile_at(reserve_mib + draft_mib + 40 * expert_slot_mib - 1).draft_max == 0);
+    const auto medium = profile_at(reserve_mib + draft_mib + 40 * expert_slot_mib);
+    CHECK(medium.window == 32 && medium.draft_max == 2);
+    CHECK(profile_at(reserve_mib + draft_mib + 64 * expert_slot_mib - 1).window == 32);
+    const auto large = profile_at(reserve_mib + draft_mib + 64 * expert_slot_mib);
+    CHECK(large.window == 56 && large.draft_max == 4);
+    const auto ample = profile_at(reserve_mib + draft_mib + 88 * expert_slot_mib);
+    CHECK(ample.window == 80 && ample.draft_max == 4);
+    CHECK(profile_at(reserve_mib + draft_mib + 128 * expert_slot_mib).window == 120);
+    CHECK(profile_at(reserve_mib + draft_mib + 168 * expert_slot_mib).window == 160);
+
+    for (int available_mib = 6400; available_mib <= 18432; ++available_mib) {
+        const auto p = profile_at(available_mib);
+        if (p.window == 0) {
+            continue;
+        }
+        CHECK(p.window + 8 == p.chunk_slots * p.backings && p.backings <= 8);
+        CHECK(p.chunk_slots * p.backings * expert_slot_mib <= p.budget_mib);
+        const int required_slots = 8 * (p.draft_max + 1) + 8;
+        const int base_chunks = (required_slots + p.chunk_slots - 1) / p.chunk_slots;
+        CHECK(base_chunks < p.backings);
+        CHECK(base_chunks * p.chunk_slots * expert_slot_mib <= p.budget_mib);
+        CHECK(p.budget_mib + (p.draft_max > 0 ? draft_mib : 0) + reserve_mib <= available_mib);
+    }
+    CHECK(omni_paged_moe_profile(10000, reserve_mib, draft_mib, 88).window < ample.window);
+
+    constexpr int64_t mib = 1024LL * 1024;
+    constexpr int64_t phone_16gb = 15088 * mib;
+    constexpr int64_t phone_12gb = 12 * 1024 * mib;
+    const auto low_ram_video = omni_paged_moe_profile(10226, 6700, 347, 74, phone_12gb, true);
+    CHECK(low_ram_video.window == 16 && low_ram_video.draft_max == 0 && low_ram_video.backings == 3);
+    CHECK(omni_paged_moe_profile(6700 + 24 * 74 - 1, 6700, 347, 74, phone_12gb, true).window == 0);
+    for (const int64_t unknown_ram : {0, -1}) {
+        const auto video = omni_paged_moe_profile(10226, 6700, 347, 74, unknown_ram, true);
+        CHECK(video.window == 16 && video.draft_max == 0);
+    }
+    const auto hq4_cold_video = omni_paged_moe_profile(10226, 6700, 347, 74, phone_16gb, true);
+    CHECK(hq4_cold_video.window == 32 && hq4_cold_video.chunk_slots == 8 &&
+          hq4_cold_video.backings == 5 && hq4_cold_video.draft_max == 2);
+    CHECK(hq4_cold_video.chunk_slots * hq4_cold_video.backings * 74 < hq4_cold_video.budget_mib);
+    const auto hq4_voice = omni_paged_moe_profile(10226, 4500, 347, 74, phone_16gb, false);
+    CHECK(hq4_voice.window == 56 && hq4_voice.draft_max == 4);
+    const auto hq4_24gb_video = omni_paged_moe_profile(17000, 6700, 347, 74);
+    CHECK(hq4_24gb_video.window == 120 && hq4_24gb_video.draft_max == 4);
+    return 0;
+}
+
+static int test_hot_vision_htp_admission() {
+    CHECK(!omni_can_share_vision_htp(true, false, 16));
+    CHECK(!omni_can_share_vision_htp(true, true, 0));
+    CHECK(!omni_can_share_vision_htp(true, true, 56));
+    CHECK(!omni_can_share_vision_htp(false, true, 16));
+    CHECK(omni_can_share_vision_htp(true, true, 55));
+    return 0;
+}
+
+static int test_prefill_batch_profile() {
+    OmniPagedMoeProfile profile{};
+    profile.window = 79;
+    const auto smaller_window = omni_prefill_batch_profile(profile, true);
+    CHECK(smaller_window.n_batch == 512 && smaller_window.n_ubatch == 512 && smaller_window.prefill_banks == 1);
+
+    profile.window = 80;
+    const auto shared = omni_prefill_batch_profile(profile, true);
+    CHECK(shared.n_batch == 1024 && shared.n_ubatch == 512 && shared.prefill_banks == 2);
+
+    profile.window = 160;
+    const auto unshared = omni_prefill_batch_profile(profile, false);
+    CHECK(unshared.n_batch == 512 && unshared.n_ubatch == 512 && unshared.prefill_banks == 1);
+    return 0;
+}
+
+static int test_progressive_boot_window() {
+    CHECK(omni_progressive_boot_window(16, true) == 24);
+    CHECK(omni_progressive_boot_window(32, true) == 40);
+    CHECK(omni_progressive_boot_window(56, false) == 64);
+    CHECK(omni_progressive_boot_window(56, true) == 40);
+    CHECK(omni_progressive_boot_window(80, true) == 40);
+    CHECK(omni_progressive_boot_window(80, false) == 88);
+    CHECK(omni_progressive_boot_window(120, true) == 40);
+    CHECK(omni_progressive_boot_window(160, true) == 40);
+    CHECK(omni_progressive_boot_window(160, false) == 88);
+    return 0;
+}
+
+static int test_dspark_htp_pinning() {
+    constexpr uint64_t limit = 768ULL * 1024 * 1024;
+    CHECK(omni_should_pin_dspark_to_htp1(false, 2, true, 1));
+    CHECK(omni_should_pin_dspark_to_htp1(false, 2, true, limit));
+    CHECK(!omni_should_pin_dspark_to_htp1(false, 2, true, limit + 1));
+    CHECK(!omni_should_pin_dspark_to_htp1(false, 2, true, 0));
+    CHECK(!omni_should_pin_dspark_to_htp1(false, 2, false, limit));
+    CHECK(!omni_should_pin_dspark_to_htp1(false, 1, true, limit));
+    CHECK(!omni_should_pin_dspark_to_htp1(true, 2, true, limit));
+    return 0;
+}
+
+static int test_prefill_and_verify_limits() {
+    CHECK(omni_prefill_batch_rows(512, 512) >= 32);
+    CHECK(omni_prefill_batch_rows(512, 512) >= 64);
+    CHECK(omni_prefill_batch_rows(512, 48) == 48);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 512, 4, 5, 512) == 4);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 512, 4, 3, 512) == 2);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 512, 2, 5, 512) == 2);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 4, 4, 5, 512) == 3);
+    CHECK(omni_duplex_draft_count(4, 7, 2, 4, 4, 5, 512) == 1);
+    CHECK(omni_duplex_draft_count(4, 2, 512, 512, 4, 5, 512) == 1);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 512, 4, 5, 2) == 1);
+    CHECK(omni_duplex_draft_count(4, 7, 512, 512, 4, 5, 1) == 0);
+    return 0;
+}
+
+static int test_duplex_t2w_first_window() {
+    using namespace omni::flow;
+    constexpr size_t full = Token2Mel::kDt;
+    constexpr size_t overlap = Token2Mel::kPreLookahead;
+    CHECK(first_chunk_tokens(nullptr) == 16);
+    for (const char * bad : {"", "15", "29", "-16", "16x", " 16", "99999999999999999999"}) {
+        CHECK(first_chunk_tokens(bad) == 16);
+    }
+    for (int window = 16; window <= 28; ++window) {
+        CHECK(first_chunk_tokens(std::to_string(window).c_str()) == window);
+        CHECK(!duplex_t2w_ready_to_enqueue(window - overlap - 1, window));
+        CHECK(duplex_t2w_ready_to_enqueue(window - overlap, window));
+        CHECK(duplex_t2w_ready_to_enqueue(window - overlap + Token2Mel::kChunkMain, window));
+    }
+    CHECK(duplex_t2w_window(15, 16, false).tokens == 0);
+    CHECK(duplex_t2w_window(27, full, false).tokens == 0);
+    CHECK(Token2Mel::valid_mel_frames(16, 16, false) == 26);
+    CHECK(Token2Mel::valid_mel_frames(full, full, false) == 50);
+
+    for (size_t speech = 1; speech < 100; ++speech) {
+        for (const size_t first : {size_t{16}, full}) {
+            // Exercise every EOF position, including the carried lookahead alone.
+            size_t buffered = overlap;
+            size_t window = first;
+            size_t emitted_pcm = 0;
+            size_t cached_mel = 0;
+            for (size_t generated = 0; generated <= speech; ++generated) {
+                if (generated > 0) {
+                    ++buffered;
+                }
+                const auto frame = duplex_t2w_window(buffered, window, generated == speech);
+                if (frame.tokens == 0) {
+                    continue;
+                }
+                CHECK(frame.final == (generated == speech));
+                CHECK(frame.tokens - frame.advance == (frame.final ? 0 : overlap));
+                const size_t mel = Token2Mel::valid_mel_frames(frame.final ? full : window, frame.tokens, frame.final);
+                CHECK(mel == frame.advance * Token2Mel::kMelFramesPerToken);
+                emitted_pcm += Token2Wav::emitted_samples(
+                    (cached_mel + mel) * Token2Wav::kSamplesPerMel, frame.final);
+                cached_mel = Token2Wav::kMelCacheLen;
+                buffered -= frame.advance;
+                window = full;
+            }
+            CHECK(buffered == 0);
+            CHECK(emitted_pcm == (speech + overlap) * Token2Mel::kMelFramesPerToken * Token2Wav::kSamplesPerMel);
+        }
+    }
+    return 0;
+}
+
+static int test_t2w_nt2_cache_selection() {
+    using namespace omni::flow;
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = fs::temp_directory_path() / ("test-omni-nt2-" + std::to_string(stamp));
+    CHECK(fs::create_directory(dir));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code error;
+            fs::remove_all(dir, error);
+        }
+    } cleanup{dir};
+
+    const auto nt2 = (dir / "prompt_cache-nt2.gguf").string();
+    const auto nt3 = (dir / "prompt_cache-nt3.gguf").string();
+    const auto legacy = (dir / "prompt_cache.gguf").string();
+    const auto resolve = [&](const char * cache_override, const char * nt) {
+        for (const auto & path : t2w_prompt_cache_candidates(dir.string(), true, cache_override, nt)) {
+            if (t2w_prompt_cache_is_usable(path)) {
+                return path;
+            }
+        }
+        return std::string{};
+    };
+    const auto write_cache = [&](const std::string & path, int steps) {
+        const ggml_context_ptr ctx(ggml_init({8192, nullptr, false}));
+        const gguf_context_ptr gguf(gguf_init_empty());
+        if (!ctx || !gguf) {
+            return false;
+        }
+        gguf_set_val_i32(gguf.get(), "mtmd.prompt_cache.n_timesteps", steps);
+        for (const char * name : {
+                 "prompt_cache.spk_cb",
+                 "prompt_cache.conformer_cnn_cache", "prompt_cache.conformer_att_cache",
+                 "prompt_cache.estimator_cnn_cache", "prompt_cache.estimator_att_cache",
+             }) {
+            auto * tensor = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 192);
+            ggml_set_name(tensor, name);
+            std::memset(tensor->data, 0, ggml_nbytes(tensor));
+            gguf_add_tensor(gguf.get(), tensor);
+        }
+        return gguf_write_to_file(gguf.get(), path.c_str(), false);
+    };
+
+    CHECK(resolve("", "2").empty());
+    CHECK(write_cache(nt3, 3));
+    CHECK(write_cache(legacy, 3));
+    CHECK(resolve("", "2") == nt3);
+    CHECK(write_cache(nt2, 3));
+    CHECK(resolve("", "2") == nt3);
+    CHECK(write_cache(nt2, 2));
+    CHECK(resolve("", "") == nt3);
+    CHECK(resolve("", "2") == nt2);
+    CHECK(resolve("nt2", "") == nt2);
+    CHECK(resolve("nt3", "2") == nt3);
+    std::ofstream(nt2 + ".part").put('x');
+    CHECK(resolve("", "2") == nt3);
+    CHECK(fs::remove(nt2 + ".part"));
+    fs::resize_file(nt2, fs::file_size(nt2) - 32);
+    CHECK(resolve("", "2") == nt3);
+    CHECK(fs::remove(nt3));
+    CHECK(resolve("", "2") == legacy);
+    CHECK(fs::remove(legacy));
+    CHECK(resolve("", "2").empty());
+    return 0;
+}
+
+int main(int argc, char ** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--audition-stream") == 0) {
+        ggml_backend_load_all();
+        const bool cpu = std::strcmp(argv[2], "CPU") == 0;
+        auto * device = cpu ? nullptr : ggml_backend_dev_by_name(argv[2]);
+        CHECK(cpu || device != nullptr);
+        return test_audition_streaming(device, argv[3]);
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--bench-tts-ar") == 0) {
+        const int result = bench_tts_ar();
+        llama_backend_free();
+        return result;
+    }
+    if (argc == 3 && std::strcmp(argv[1], "--sidecars") == 0) {
+        llama_backend_init();
+        const int result = test_installed_sidecars(argv[2]);
+        llama_backend_free();
+        return result;
+    }
+    if (test_paged_moe() != 0) return 1;
+    if (test_prefill_batch_profile() != 0) return 1;
+    if (test_progressive_boot_window() != 0) return 1;
+    if (test_dspark_htp_pinning() != 0) return 1;
+    if (test_prefill_and_verify_limits() != 0) return 1;
+    if (test_duplex_t2w_first_window() != 0) return 1;
+    if (test_t2w_nt2_cache_selection() != 0) return 1;
+    if (test_duplex_htp_kv_config() != 0) return 1;
+    if (test_tts_context_settings() != 0) return 1;
+    if (test_tts_sampling_equivalence() != 0) return 1;
+    if (test_tts_embeddings_only() != 0) return 1;
+    if (test_duplex_cpu_budget() != 0) return 1;
+#if defined(__linux__)
+    if (test_duplex_cpu_pool_affinity() != 0) return 1;
+#endif
+    if (test_first_tts_conditioning_kv_parity() != 0) return 1;
+    if (test_duplex_warm_prefix() != 0) return 1;
+    if (test_sidecar_paths() != 0) return 1;
+    if (test_omni_o55_vpm() != 0) return 1;
+    if (test_concurrent_backend_registration() != 0) return 1;
+    if (test_audio_final_marker_retains_originating_generation() != 0) return 1;
+    if (test_token2mel_cached_estimator() != 0) return 1;
+    if (test_token2mel_host_cache_upload_retry() != 0) return 1;
+    if (test_parallel_init_coordinator() != 0) return 1;
+    if (test_parallel_init_env_and_serial_rollback() != 0) return 1;
+    if (test_split_token2wav_failure_cleanup() != 0) return 1;
     if (test_verified_prefix_and_tts_kv_isolation() != 0) return 1;
+    if (test_hot_vision_htp_admission() != 0) return 1;
+    if (test_voice_vision_upgrade() != 0) return 1;
     if (test_audition_pool2d_parity() != 0) return 1;
+    if (test_audition_streaming(nullptr) != 0) return 1;
+    if (test_audition_output_capacity_and_readback() != 0) return 1;
     if (test_speech_cancellation_is_session_local() != 0) return 1;
+    if (test_speech_stage_cancellation() != 0) return 1;
+    if (test_speech_workers_reuse_and_ordered_markers() != 0) return 1;
+    if (test_rollover_flush_and_expired_marker(false) != 0) return 1;
+    if (test_rollover_flush_and_expired_marker(true) != 0) return 1;
+    if (test_rollover_acknowledged_before_deadline() != 0) return 1;
+    if (test_duplex_frame_admission() != 0) return 1;
     if (test_tool_call_speech_across_ticks() != 0) return 1;
     if (test_tool_call_speech_quoted_close() != 0) return 1;
     if (test_canvas_mrope_1d() != 0) return 1;

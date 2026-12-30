@@ -17,6 +17,7 @@ import org.json.JSONObject
  *   `manifest.json`) are grouped into a single bundle [ModelInfo] rooted at
  *   the bundle directory so expert shards, draft GGUF, and mmproj resolve
  *   together; their member GGUFs are not listed as standalone models.
+ * - Same-directory VoxCPM2 BaseLM and acoustic GGUFs form one TTS entry.
  * - mmproj / projector files, DSpark/DFlash draft GGUFs, hidden directories,
  *   and reserved app folders (`shared`, `tmp`, `cache`) are ignored as
  *   standalone models.
@@ -33,6 +34,9 @@ object ScannedModelRegistry {
     internal val RESERVED_DIR_NAMES = setOf("shared", "tmp", "cache", "downloads", "previous", "payload")
     private val DRAFT_ARCHITECTURES = setOf("dspark", "dflash")
     private val LAYER_BIN_REGEX = Regex("(?i)layer_\\d+\\.bin")
+    private const val VOXCPM_ACOUSTIC_ARCHITECTURE = "voxcpm-acoustic"
+    private val voxCpm2BaseName = Regex("VoxCPM2-BaseLM-[A-Z0-9_-]+[.]gguf", RegexOption.IGNORE_CASE)
+    private val voxCpm2AcousticName = Regex("VoxCPM2-Acoustic-[A-Z0-9_-]+[.]gguf", RegexOption.IGNORE_CASE)
     private const val METADATA_CACHE_LIMIT = 512
 
     private val quantRegex = Regex(
@@ -153,6 +157,7 @@ object ScannedModelRegistry {
             if (it.endsWith(File.separator)) it else it + File.separator
         }
         val candidates = ArrayList<Pair<File, String>>()
+        val ttsModels = ArrayList<ModelInfo>()
         val visitedDirs = ArrayList<Pair<File, String>>()
         val parts = mutableMapOf<File, List<File>>()
 
@@ -182,6 +187,8 @@ object ScannedModelRegistry {
                 dirCanonical.absolutePath.removePrefix(rootPrefix).replace(File.separatorChar, '/')
             }
             visitedDirs.add(dirCanonical to dirRelative)
+            val baseCandidates = ArrayList<Pair<File, String>>()
+            val acousticCandidates = ArrayList<File>()
             for (child in children.sortedBy { it.name }) {
                 val name = child.name
                 if (name.isBlank() || name.startsWith(".")) continue
@@ -196,7 +203,6 @@ object ScannedModelRegistry {
                 if (name.lowercase(Locale.US).startsWith("mmproj")) continue
                 if (isDraftFileName(name)) continue
                 if (name.endsWith(".part", ignoreCase = true) || name.endsWith(".tmp", ignoreCase = true)) continue
-                if (child.length() <= 0L) continue
                 val canonical = try {
                     child.canonicalFile
                 } catch (_: java.io.IOException) {
@@ -206,12 +212,33 @@ object ScannedModelRegistry {
                 if (canonicalPath != rootCanonical.absolutePath && !canonicalPath.startsWith(rootPrefix)) continue
                 val relative = canonicalPath.removePrefix(rootPrefix).replace(File.separatorChar, '/')
                 if (canonical != child.absoluteFile || relative in reservedRelativePaths) continue
+                // Count named components before validating metadata so a broken duplicate is ambiguous too.
+                when {
+                    voxCpm2BaseName.matches(name) -> {
+                        baseCandidates.add(canonical to relative)
+                        continue
+                    }
+                    voxCpm2AcousticName.matches(name) -> {
+                        acousticCandidates.add(canonical)
+                        continue
+                    }
+                }
+                if (canonical.length() <= 0L) continue
                 val metadata = readMetadataCached(canonical) ?: continue
                 if (!isMainModel(canonical, metadata)) continue
                 val files = LocalGgufParts.files(canonical, metadata, ::readMetadataCached) ?: continue
                 parts[canonical] = files
                 candidates.add(canonical to relative)
             }
+            val (base, relative) = baseCandidates.singleOrNull() ?: continue
+            val acoustic = acousticCandidates.singleOrNull() ?: continue
+            if (!isStandaloneCompanion(base, "minicpm4") || !GgufMetadataReader.hasTensorData(base) ||
+                !isStandaloneCompanion(acoustic, VOXCPM_ACOUSTIC_ARCHITECTURE) ||
+                readMetadataCached(acoustic)?.voxCpmModelVersion != 2f ||
+                !GgufMetadataReader.hasTensorData(acoustic)
+            ) continue
+            buildScannedModel(base, relative, rootCanonical, listOf(base, acoustic), acoustic = acoustic)
+                ?.let(ttsModels::add)
         }
 
         val (bundles, consumedRelPaths) = detectLocalBundles(
@@ -229,12 +256,14 @@ object ScannedModelRegistry {
                 val files = parts.getValue(file) + listOfNotNull(projector)
                 buildScannedModel(file, relative, rootCanonical, files, projector)
             }
-        return (bundles + standalone).sortedBy { it.localRelativePath }
+        return (bundles + standalone + ttsModels).sortedBy { it.localRelativePath }
     }
 
     private fun isMainModel(file: File, metadata: GgufMetadataReader.Metadata): Boolean {
         val architecture = metadata.architecture?.lowercase(Locale.ROOT) ?: return false
-        return architecture != "clip" && architecture !in DRAFT_ARCHITECTURES &&
+        return architecture != "clip" && architecture != VOXCPM_ACOUSTIC_ARCHITECTURE &&
+            architecture !in DRAFT_ARCHITECTURES &&
+            !voxCpm2BaseName.matches(file.name) && !voxCpm2AcousticName.matches(file.name) &&
             (metadata.type == null || metadata.type == "model") &&
             !file.name.contains("mmproj", true) && !isDraftFileName(file.name)
     }
@@ -253,8 +282,7 @@ object ScannedModelRegistry {
         return "dspark" in lower || "dflash" in lower
     }
 
-    // The vision projector and the native DFlash draft loader each
-    // accept one file. A name alone does not prove its role or completeness.
+    // These loaders require a single GGUF with the expected architecture.
     private fun isStandaloneCompanion(file: File, architecture: String): Boolean {
         val meta = readMetadataCached(file) ?: return false
         return meta.architecture == architecture && (meta.splitCount ?: 1) == 1 &&
@@ -421,6 +449,7 @@ object ScannedModelRegistry {
         files: List<File>,
         projector: File? = null,
         sourcePath: String? = null,
+        acoustic: File? = null,
     ): ModelInfo? {
         val size = file.length()
         val meta = readMetadataCached(file) ?: return null
@@ -443,6 +472,7 @@ object ScannedModelRegistry {
             ggufFileName = file.name,
             ggufBytes = size,
             totalBytes = files.sumOf(File::length),
+            acousticFileName = acoustic?.name,
             mmprojFileName = projector?.name,
             mmprojOptionalForInference = projector != null,
             localFiles = files.map { LocalModelFile.capture(root, it) },
@@ -536,6 +566,7 @@ object ScannedModelRegistry {
                 put("quant", model.quant)
                 put("architecture", model.architecture ?: "")
                 put("supportsThinking", model.supportsThinkingFromMetadata)
+                put("acousticFileName", model.acousticFileName ?: "")
                 put("mmprojFileName", model.mmprojFileName ?: "")
                 put("mmprojOptionalForInference", model.mmprojOptionalForInference)
                 put("draftFileName", model.draftFileName ?: "")
@@ -564,12 +595,25 @@ object ScannedModelRegistry {
                 LocalModelFile(file.getString(0), file.getLong(1), file.getLong(2), file.getLong(3))
             }
             if (components.firstOrNull()?.path != relativePath) continue
+            val architecture = obj.optString("architecture").takeIf { it.isNotBlank() }
+            val acoustic = obj.optString("acousticFileName").takeIf { it.isNotBlank() }
+            val mainName = File(fileName).name
+            // Older snapshots may contain VoxCPM2 components as standalone models.
+            if (architecture.equals(VOXCPM_ACOUSTIC_ARCHITECTURE, ignoreCase = true) ||
+                voxCpm2AcousticName.matches(mainName)
+            ) continue
+            if (voxCpm2BaseName.matches(mainName)) {
+                if (acoustic == null || !voxCpm2AcousticName.matches(acoustic) ||
+                    components.getOrNull(1)?.path != File(relativePath).resolveSibling(acoustic).invariantSeparatorsPath
+                ) continue
+            }
             result += localModelInfo(
                 id = id,
                 displayName = displayName,
                 // For bundles ggufFileName is relative to the bundle root (e.g. models/x.gguf),
                 // so only strip directories for standalone entries.
                 ggufFileName = if (bundleDir != null) fileName.replace('\\', '/') else File(fileName).name,
+                acousticFileName = acoustic,
                 mmprojFileName = obj.optString("mmprojFileName").takeIf { it.isNotBlank() },
                 mmprojOptionalForInference = obj.optBoolean("mmprojOptionalForInference", false),
                 draftFileName = obj.optString("draftFileName").takeIf { it.isNotBlank() },
@@ -579,7 +623,7 @@ object ScannedModelRegistry {
                 expertsDirectory = obj.optString("expertsDirectory").takeIf { it.isNotBlank() },
                 expertsLayerCount = obj.optInt("expertsLayerCount", 40),
                 quant = obj.optString("quant"),
-                architecture = obj.optString("architecture").takeIf { it.isNotBlank() },
+                architecture = architecture,
                 supportsThinkingFromMetadata = obj.optBoolean("supportsThinking", false),
                 localRelativePath = relativePath,
                 localBundleDir = bundleDir,

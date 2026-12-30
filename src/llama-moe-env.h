@@ -119,6 +119,7 @@ struct llama_moe_env_config {
     std::string evict_layers_raw;                 // LLAMA_MOE_EVICT_LAYERS
     std::string pf_probation_raw;                 // LLAMA_MOE_PF_PROBATION
     bool        live_union               = true;  // LLAMA_MOE_LIVE_UNION
+    bool        live_union_indexed       = true;  // LLAMA_MOE_LIVE_UNION_INDEXED
     std::string prefetch_h1_front_raw;            // LLAMA_MOE_PREFETCH_H1_FRONT
     std::string prefetch_refresh_raw;             // LLAMA_MOE_PREFETCH_REFRESH
     std::string expert_io_budget_raw;             // LLAMA_MOE_EXPERT_IO_BUDGET
@@ -153,6 +154,7 @@ struct llama_moe_env_config {
     bool        drop_cached_expert_pages = false; // LLAMA_MOE_DROP_CACHED_EXPERT_PAGES
     bool        dsp_slot_fastpath        = true;  // LLAMA_MOE_DSP_SLOT_FASTPATH (all-resident DSP table lookup)
     bool        dsp_slot_map_stage2      = false; // LLAMA_MOE_DSP_SLOT_MAP_STAGE2 (HTP_OP_MOE_MAP_SLOTS + miss resume)
+    bool        dsp_stage2_fixed_window = false; // LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW
     bool        dsp_slot_map_stage2_explicit = false; // true when LLAMA_MOE_DSP_SLOT_MAP_STAGE2 / prop explicitly set
     int32_t     dsp_slot_map_stage2_streak = 6;   // LLAMA_MOE_DSP_STAGE2_STREAK (0=immediate, 1..32=0-miss streak to graduate)
     bool        dsp_slot_map_stage2_streak_explicit = false;

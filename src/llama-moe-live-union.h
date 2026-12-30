@@ -63,6 +63,27 @@ inline admission_decision decide_admission(int32_t union_size, int32_t avail, in
     return {admission_decision::verdict::bank, 0};
 }
 
+// Iterate only backed slots in a paged window. The allocation range can end
+// partway through a chunk (for example when staging slots are reserved).
+template <typename Visit>
+void visit_backed_window_slots(int32_t lo, int32_t hi, int32_t chunk_width,
+                               int32_t chunks, uint8_t missing, Visit visit) {
+    for (int32_t slot = lo; slot < hi;) {
+        const int32_t chunk = slot / chunk_width;
+        if (chunk >= chunks) {
+            break;
+        }
+        const int32_t end = (int32_t) std::min<int64_t>(hi, (int64_t) (chunk + 1) * chunk_width);
+        if (missing & (1u << chunk)) {
+            slot = end;
+            continue;
+        }
+        for (; slot < end; ++slot) {
+            visit(slot);
+        }
+    }
+}
+
 // init 段的那一半：把窗口批宽夹到「**最坏**并集仍装得进 cap_min」的最大行数。
 //
 // `cap_min` = min over enabled layers of (demand_capacity(il) - pins(il))；

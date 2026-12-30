@@ -421,7 +421,112 @@ static void run_sum_rows_case(uint32_t nrows, bool do_clamp, float cmin, float c
     free(ref);
 }
 
+// Compare production ARGMAX and the exact ADD primitive used by the HTP
+// binary kernel, followed by a bitwise gather of its output.
+static void test_dspark_winner(void) {
+    enum { WIDTH = 1056, STRIDE = WIDTH * 3, MAX_ROWS = 3, CASES = 9 };
+    static float base[MAX_ROWS][STRIDE] __attribute__((aligned(128)));
+    static float bias[MAX_ROWS][WIDTH] __attribute__((aligned(128)));
+    static float sum[MAX_ROWS][WIDTH] __attribute__((aligned(128)));
+    int32_t reference[MAX_ROWS], winner[MAX_ROWS];
+    float logit[MAX_ROWS];
+
+    for (uint32_t nrows = 1; nrows <= MAX_ROWS; nrows += 2) {
+        struct htp_context ctx;
+        struct htp_ops_context octx;
+        init_ctx(&ctx, &octx, HTP_MAX_NHVX, 0, 1);
+        struct htp_sum_rows_kernel_params kp = {
+            .n_hvx = nrows == 1 ? HTP_MAX_NHVX : nrows,
+            .elems_per_hvx = nrows == 1 ? hex_round_up((WIDTH + HTP_MAX_NHVX - 1) / HTP_MAX_NHVX, 32) : 0,
+        };
+        struct htp_tensor t_base = {
+            .data = (dma_addr_t) (uintptr_t) base, .type = HTP_TYPE_F32,
+            .ne = { WIDTH, nrows, 1, 1 },
+            .nb = { 4, STRIDE * 4, nrows * STRIDE * 4, nrows * STRIDE * 4 },
+        };
+        struct htp_tensor t_bias = t_base;
+        t_bias.data = (dma_addr_t) (uintptr_t) bias;
+        t_bias.nb[1] = WIDTH * 4;
+        t_bias.nb[2] = t_bias.nb[3] = nrows * WIDTH * 4;
+        struct htp_tensor t_sum = t_bias;
+        t_sum.data = (dma_addr_t) (uintptr_t) sum;
+        struct htp_tensor t_index = {
+            .data = (dma_addr_t) (uintptr_t) reference, .type = HTP_TYPE_I32,
+            .ne = { nrows, 1, 1, 1 }, .nb = { 4, nrows * 4, nrows * 4, nrows * 4 },
+        };
+        struct htp_tensor t_logit = {
+            .data = (dma_addr_t) (uintptr_t) logit, .type = HTP_TYPE_F32,
+            .ne = { 1, 1, nrows, 1 }, .nb = { 4, 4, 4, nrows * 4 },
+        };
+        octx.op = HTP_OP_ARGMAX;
+        memcpy(octx.kernel_params, &kp, sizeof(kp));
+
+        for (int c = 0; c < CASES; ++c) {
+            for (uint32_t r = 0; r < nrows; ++r) {
+                for (int i = 0; i < WIDTH; ++i) {
+                    base[r][i] = -30.0f;
+                    bias[r][i] = -1.0f;
+                }
+                const int first = 31 + 32 * r; // Wins ties against a lower-numbered HVX lane.
+                switch (c) {
+                    case 0: base[r][first] = -2.0f; bias[r][WIDTH - 1] = 27.0f; break;
+                    case 1: base[r][first] = base[r][first + 1] = base[r][WIDTH - 1] = -2.0f; break;
+                    case 2:
+                        base[r][first] = bias[r][first] = -0.0f;
+                        base[r][first + 1] = bias[r][first + 1] = 0.0f;
+                        break;
+                    case 3: base[r][0] = NAN; base[r][first] = -2.0f; break;
+                    case 4: base[r][first] = base[r][WIDTH - 1] = INFINITY; break;
+                    case 5:
+                        for (int i = 0; i < WIDTH; ++i) base[r][i] = -INFINITY;
+                        break;
+                    case 6:
+                        for (int i = 0; i < WIDTH; ++i) base[r][i] = nanf("0x123");
+                        break;
+                    case 7: base[r][0] = INFINITY; bias[r][0] = -INFINITY; break;
+                    case 8:
+                        for (int i = 0; i < WIDTH; ++i) base[r][i] = -INFINITY;
+                        base[r][0] = nanf("0x321");
+                        break;
+                }
+                hvx_add_f32_aaa((uint8_t *) sum[r], (const uint8_t *) base[r], (const uint8_t *) bias[r], WIDTH);
+            }
+            octx.src[0] = &t_sum;
+            octx.src[1] = NULL;
+            octx.dst = &t_index;
+            octx.dsts[1] = NULL;
+            octx.op_params[15] = 0;
+            t_index.data = (dma_addr_t) (uintptr_t) reference;
+            int rc = op_argmax(&octx);
+            CHECK(rc == HTP_STATUS_OK, "unfused ARGMAX rows=%u case=%d rc=%d", (unsigned) nrows, c, rc);
+            if (rc != HTP_STATUS_OK) continue;
+
+            octx.src[0] = &t_base;
+            octx.src[1] = &t_bias;
+            octx.dsts[1] = &t_logit;
+            octx.op_params[15] = HTP_ARGMAX_FLAG_ADD_LOGIT;
+            t_index.data = (dma_addr_t) (uintptr_t) winner;
+            rc = op_argmax(&octx);
+            CHECK(rc == HTP_STATUS_OK, "fused ARGMAX rows=%u case=%d rc=%d", (unsigned) nrows, c, rc);
+            if (rc != HTP_STATUS_OK) continue;
+
+            for (uint32_t r = 0; r < nrows; ++r) {
+                CHECK(winner[r] == reference[r] &&
+                      memcmp(&logit[r], &sum[r][reference[r]], sizeof(float)) == 0,
+                      "winner parity rows=%u row=%u case=%d idx=%d expected=%d",
+                      (unsigned) nrows, (unsigned) r, c, (int) winner[r], (int) reference[r]);
+                if (c == 1) {
+                    CHECK(winner[r] == (int32_t) (31 + r * 32), "tie must select earliest index");
+                }
+            }
+        }
+    }
+    printf("DSpark winner parity: %d comparisons\n", CASES * (1 + MAX_ROWS));
+}
+
 int main(void) {
+    test_dspark_winner();
+#ifndef DSPARK_WINNER_ONLY
     test_repeat_scalar();
     test_repeat_dim1_row();
     run_sum_rows_case(64,    false, 0.0f,  0.0f, false);
@@ -429,6 +534,7 @@ int main(void) {
     run_sum_rows_case(1027,  true, -10.0f, 10.0f, false);
     run_sum_rows_case(2048,  false, 0.0f,  0.0f, true);
     run_sum_rows_case(2048,  true,  -5.0f, 5.0f, true);
+#endif
 
     if (g_failures > 0) {
         printf("FAILED (%d checks)\n", g_failures);

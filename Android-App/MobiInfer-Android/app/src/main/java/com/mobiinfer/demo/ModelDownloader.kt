@@ -7,28 +7,22 @@ import android.system.OsConstants
 import android.util.Log
 import com.mobiinfer.demo.model.PackageFile
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.channels.FileLock
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
+import com.mobiinfer.demo.ModelDownloadHttp.Source as FileSource
 
 /**
  * Multi-source model & bundle downloader extracted from [LlamaEngine.Companion].
@@ -40,8 +34,7 @@ import kotlin.coroutines.coroutineContext
 object ModelDownloader {
     private const val TAG = "LlamaEngine"
 
-    // Per-file source descriptor used by [downloadFileMultiSource] / racing.
-    private data class FileSource(val label: String, val url: URL)
+    private val http = ModelDownloadHttp()
 
     /**
      * Accumulates byte counts across the files of one download so each
@@ -53,9 +46,13 @@ object ModelDownloader {
         private val context: Context,
         private var grandTotal: Long,
         private val job: Job?,
+        private val modelId: String,
+        val httpSession: ModelDownloadHttp.Session,
+        val onDiskDelta: (Long) -> Unit,
         private val emit: (LlamaEngine.Companion.DownloadProgress) -> Unit,
     ) {
         fun checkCancelled() {
+            if (stopRequested(modelId)) throw DownloadStoppedException(modelId)
             if (job?.isActive == false) throw CancellationException("Download cancelled")
         }
 
@@ -150,18 +147,6 @@ object ModelDownloader {
         }
     }
 
-    // Racing winner state passed from header-probe goroutines to the
-    // body-streaming logic. [conn] is the still-open HttpURLConnection
-    // whose response headers we accepted; the loser connections are
-    // disconnected before [body] is reached.
-    private data class RaceWinner(
-        val index: Int,
-        val source: String,
-        val conn: HttpURLConnection,
-        val responseCode: Int,
-        val contentLength: Long,
-    )
-
     // Models the user paused/cancelled. A background download loop that
     // outlived its service (see flagDownloadStop) must never restart by
     // itself; only an explicit user "resume/start" of *that* model clears
@@ -191,42 +176,36 @@ object ModelDownloader {
     private class DownloadStoppedException(val modelId: String) :
         CancellationException("Download of $modelId stopped by the user")
 
-    private class DownloadInterruptedException(val fileName: String) :
-        java.io.InterruptedIOException("Download of $fileName interrupted by the user")
-
-    suspend fun downloadModels(
+    internal suspend fun downloadModels(
         context: Context,
         model: ModelInfo,
         beforeInstall: suspend () -> Unit = {},
+        reservation: StoragePreflight.Reservation? = null,
         onProgress: (LlamaEngine.Companion.DownloadProgress) -> Unit,
-    ) = withContext(Dispatchers.IO) {
+    ) = http.withSession { session ->
         require(!model.isLocal) { "Local models have no download source" }
-        if (model.retired) {
-            throw IllegalStateException("Retired model '${model.id}' cannot be downloaded")
-        }
+        check(!model.retired) { "Retired model '${model.id}' cannot be downloaded" }
+        val space = reservation ?: StoragePreflight.reserveModelDownload(context, model)
         try {
-            downloadModelsInner(context, model, beforeInstall, onProgress)
-        } catch (e: DownloadInterruptedException) {
-            // The session was cancelled (paused / model deleted). Swallow
-            // it so the loop unwinds as a plain "paused" instead of an
-            // error; the `.tmp` files are kept so a resume continues from
-            // where it stopped.
-            Log.i(TAG, "Download intercepted ${e.message}; leaving .tmp for resume")
-            throw CancellationException("Download of ${e.fileName} interrupted")
+            downloadModelsInner(context, model, session, beforeInstall, space, onProgress)
+        } finally {
+            if (reservation == null) space.close()
         }
     }
 
     private suspend fun downloadModelsInner(
         context: Context,
         model: ModelInfo,
+        session: ModelDownloadHttp.Session,
         beforeInstall: suspend () -> Unit,
+        reservation: StoragePreflight.Reservation,
         onProgress: (LlamaEngine.Companion.DownloadProgress) -> Unit,
-    ) = withModelLock(context, model) { transaction ->
+    ) = withModelLock(context, model, reservation) { transaction ->
         ModelStorage.ensureDigestCacheLoaded(context)
         recoverSharedPublication(context, model, transaction)
         val sink = ProgressSink(
             context, model.downloadBytes(0L),
-            coroutineContext[Job], onProgress,
+            coroutineContext[Job], model.id, session, reservation::onDiskDelta, onProgress,
         )
         transaction.prepare(sink::checkCancelled)
         val dir = transaction.payload
@@ -245,7 +224,7 @@ object ModelDownloader {
             val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
             downloadBundle(
                 context, dir, model, bundleManifest, preferGlobalMirrors, sink,
-                deferManifestPath = manifestRelativePath,
+                reservation = reservation, deferManifestPath = manifestRelativePath,
             )
             commitDownload(context, model, transaction, sink, beforeInstall)
             return@withModelLock
@@ -330,7 +309,6 @@ object ModelDownloader {
             // Between files is the cheapest place to honour a pause: the
             // current file is finished, the rest is left untouched.
             sink.checkCancelled()
-            if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
             if (!file.shared) {
                 downloadFileMultiSource(
                     context, dir, file.name, file.sources, file.md5, sink, expectedBytes = file.bytes,
@@ -372,11 +350,12 @@ object ModelDownloader {
                 stage.length()
             } else {
                 val temp = File(transaction.shared, "$name.tmp")
-                val oldTemp = File(installed.path + ".tmp")
-                if (!temp.exists() && oldTemp.exists() &&
-                    ModelPrefsStore.getSharedExtraTmpOwner(context, name) == model.id
-                ) {
-                    moveFile(oldTemp, temp)
+                if (ModelPrefsStore.getSharedExtraTmpOwner(context, name) == model.id) {
+                    val oldTemps = listOf(File(installed.path + ".tmp"), File(installed.path + ".part"))
+                        .filter(File::isFile)
+                    val oldTemp = oldTemps.firstOrNull()
+                    if (!temp.exists() && oldTemp != null) moveFile(oldTemp, temp)
+                    oldTemps.filter(File::exists).forEach { removeDownloadPrefix(it, sink) }
                     ModelPrefsStore.clearSharedExtraTmpOwner(context, name, expectedModelId = model.id)
                 }
                 null
@@ -391,7 +370,11 @@ object ModelDownloader {
         }
     }
 
-    private fun transaction(context: Context, model: ModelInfo): ModelDownloadTransaction {
+    private fun transaction(
+        context: Context,
+        model: ModelInfo,
+        reservation: StoragePreflight.Reservation? = null,
+    ): ModelDownloadTransaction {
         require(!model.isLocal) { "Local models have no download transaction" }
         val modelRoot = File(ModelStorage.modelDir(context))
         val installed = File(modelRoot, model.effectiveDirName)
@@ -405,14 +388,13 @@ object ModelDownloader {
                     // The filesystem may reject links for an individual file even if the
                     // preflight probe worked. Recheck under the lock before writing data.
                     val needed = remainingCopyBudget ?: StoragePreflight.checkModelDownloadSpace(
-                        context, model, assumeCopy = true,
+                        context, model, assumeCopy = true, checkCancelled = checkCancelled,
                     ).remainingDownloadBytes
                     val required = maxOf(needed, from.length())
-                    val available = StoragePreflight.readAvailableBytes(modelRoot)
-                    if (!StoragePreflight.decideDownloadSpace(required, available).hasEnoughSpace) {
-                        throw IOException("Not enough space for package update")
-                    }
+                    val space = requireNotNull(reservation)
+                    StoragePreflight.ensureModelCopySpace(modelRoot, space, required)
                     ModelDownloadTransaction.copyForDownload(from, to, ::moveFile, checkCancelled)
+                    space.onDiskDelta(from.length())
                     remainingCopyBudget = required - from.length()
                 }
             },
@@ -449,13 +431,15 @@ object ModelDownloader {
         return if (supportsHardLinks(File(ModelStorage.modelDir(context)))) 0L else bytes
     }
 
-    internal fun reusableOmniDownloadBytes(context: Context, model: ModelInfo): Long {
+    internal fun reusableOmniDownloadBytes(
+        context: Context, model: ModelInfo, checkCancelled: () -> Unit,
+    ): Long {
         if (!ModelStorage.supportsSharedOmniSidecars(model)) return 0L
         val root = File(ModelStorage.modelDir(context))
         if (!supportsHardLinks(root)) return 0L
         val transaction = transaction(context, model)
         ModelStorage.ensureDigestCacheLoaded(context)
-        return ModelStorage.reusableOmniDownloadBytes(root, model, transaction.visibleInstall, transaction.payload)
+        return ModelStorage.reusableOmniDownloadBytes(root, model, transaction.visibleInstall, transaction.payload, checkCancelled)
     }
 
     private fun supportsHardLinks(dir: File): Boolean = try {
@@ -527,6 +511,7 @@ object ModelDownloader {
     private suspend fun <T> withModelLock(
         context: Context,
         model: ModelInfo,
+        reservation: StoragePreflight.Reservation? = null,
         block: suspend (ModelDownloadTransaction) -> T,
     ): T = withContext(Dispatchers.IO) {
         val lockFile = modelLockFile(context, model)
@@ -534,7 +519,7 @@ object ModelDownloader {
         sessionLock(lockFile).withLock {
             val lock = acquireDownloadLock(lockFile)
                 ?: throw AppErrorException(AppError.DownloadLockedByOtherProcess)
-            lock.use { block(transaction(context, model)) }
+            lock.use { block(transaction(context, model, reservation)) }
         }
     }
 
@@ -582,16 +567,20 @@ object ModelDownloader {
         beforeInstall: suspend () -> Unit,
     ) {
         sink.checkCancelled()
-        if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
-        if (!ModelStorage.modelsExistInDir(transaction.payload, model)) {
+        if (!ModelStorage.modelsExistInDir(transaction.payload, model, sink::checkCancelled)) {
             throw IOException("Downloaded package is missing required files: ${model.id}")
         }
         beforeInstall()
+        if (model.isOmni) OmniWarmSessions.evictAndAwait()
         withContext(NonCancellable) {
             withSharedFilesLocked(context, model) {
                 try {
                     publishSharedFiles(context, model, transaction)
-                    transaction.install()
+                    if (ModelStorage.supportsSharedOmniSidecars(model)) {
+                        synchronized(ModelStorage.omniStorageLock) { transaction.install() }
+                    } else {
+                        transaction.install()
+                    }
                 } catch (failure: IOException) {
                     try {
                         rollbackSharedPublication(context, model, transaction)
@@ -674,6 +663,8 @@ object ModelDownloader {
                 OsConstants.EOPNOTSUPP, OsConstants.ENOSYS, OsConstants.EMLINK -> return false
                 else -> throw IOException("Could not retain $from for download", error)
             }
+        } catch (_: SecurityException) {
+            return false
         }
     }
 
@@ -734,28 +725,6 @@ object ModelDownloader {
         }
     }
 
-    /**
-     * Multi-source racing download.
-     *
-     * Launches one HttpURLConnection GET per [sources] entry in parallel.
-     * The first connection whose response headers indicate success
-     * (HTTP 200/206 with positive Content-Length, or 416 with a valid
-     * Content-Range matching the local `.tmp`) wins; the others are
-     * disconnected immediately. The winner's body is streamed to disk
-     * exactly the same way [downloadFile] does it for the single-source
-     * path, including resume semantics, MD5 verification, and progress
-     * reporting tagged with the winning source label.
-     *
-     * If every source fails before any of them produces headers, the
-     * race surfaces a single combined RuntimeException to the caller.
-     *
-     * Mirrors iOS opt-r1's MBModelDownloadHelperV2.downloadV2 (race the
-     * URLSessionDownloadTask `didReceiveResponse` callbacks). Implementing
-     * this on Android uses `HttpURLConnection.responseCode` as the
-     * synchronous header gate — it blocks the worker dispatcher thread
-     * until the server sends the first byte of the status line, which is
-     * the exact moment we want to compare for a winner.
-     */
     private suspend fun downloadFileMultiSource(
         context: Context,
         dir: File,
@@ -765,426 +734,68 @@ object ModelDownloader {
         sink: ProgressSink,
         expectedSha256: String? = null,
         expectedBytes: Long? = null,
+        beforeWrite: (Long) -> Unit = {},
     ) {
-        require(sources.isNotEmpty()) { "downloadFileMultiSource: empty sources" }
-
-        // Single source -> bypass race plumbing entirely.
-        if (sources.size == 1) {
-            val (label, url) = sources.first()
-            downloadFile(context, dir, fileName, url, label, expectedMd5, sink, expectedSha256, expectedBytes)
-            return
-        }
-
+        sink.checkCancelled()
         val targetFile = File(dir, fileName)
         val tmpFile = File(dir, "$fileName.tmp")
-
-        // Fast path: same as downloadFile - if target already exists and
-        // matches its expectation, treat as done.
-        if (targetFile.exists() &&
-            (expectedMd5 != null || expectedSha256 != null || expectedBytes != null)
-        ) {
+        val legacyPart = File(dir, "$fileName.part")
+        if (targetFile.exists() && (expectedMd5 != null || expectedSha256 != null || expectedBytes != null)) {
             sink.message(context.getString(R.string.download_verifying_existing, fileName))
-            if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes)) {
+            if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes, sink::checkCancelled)) {
                 sink.fileSkipped(targetFile.length())
                 sink.message(context.getString(R.string.download_file_ready, fileName))
-                Log.i(TAG, "$fileName already present and matches expectation, skipping download")
-                if (tmpFile.exists()) tmpFile.delete()
+                removeDownloadPrefix(tmpFile, sink)
+                removeDownloadPrefix(legacyPart, sink)
                 return
             }
-            Log.w(TAG, "$fileName already present but does not match expectation; re-downloading")
         }
 
-        if (tmpFile.exists() &&
-            DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(tmpFile.length(), expectedBytes)
-        ) {
-            Log.w(TAG, "$fileName: stale .tmp (${tmpFile.length()} > expected $expectedBytes); resetting before resume")
-            tmpFile.delete()
+        if (legacyPart.isFile) {
+            if (tmpFile.exists()) removeDownloadPrefix(legacyPart, sink)
+            else moveFile(legacyPart, tmpFile)
         }
-        val resumeFrom = if (tmpFile.exists()) tmpFile.length() else 0L
-        if (resumeFrom > 0) {
+        val resumeFrom = tmpFile.length()
+        if (resumeFrom > 0L) {
             sink.message(context.getString(R.string.download_resuming, fileName, (resumeFrom / (1024 * 1024)).toInt()))
-            Log.i(TAG, "Resuming $fileName from $resumeFrom bytes via ${sources.size}-way race")
         } else {
             sink.message(context.getString(R.string.download_race_fetching, sources.joinToString("+") { it.label }, fileName))
-            Log.i(TAG, "Race-downloading $fileName from ${sources.size} sources")
         }
 
-        coroutineScope {
-            val winnerSlot = CompletableDeferred<RaceWinner>()
-            val failedCount = AtomicInteger(0)
-            val saw416Reset = AtomicBoolean(false)
-            val totalSources = sources.size
-            val openConns = ConcurrentHashMap<Int, HttpURLConnection>()
-
-            val jobs = sources.mapIndexed { idx, src ->
-                launch(Dispatchers.IO) {
-                    var conn: HttpURLConnection? = null
-                    try {
-                        conn = (src.url.openConnection() as HttpURLConnection).apply {
-                            connectTimeout = 10_000
-                            readTimeout = 120_000
-                            requestMethod = "GET"
-                            instanceFollowRedirects = true
-                            setRequestProperty("User-Agent", "MiniCPMV-demo/1.0")
-                            if (resumeFrom > 0) {
-                                setRequestProperty("Range", "bytes=$resumeFrom-")
-                            }
-                        }
-                        openConns[idx] = conn
-                        Log.i(TAG, "race[$idx] ${src.label} -> ${src.url} start")
-
-                        val code = conn.responseCode
-
-                        // 416 == server thinks we already have everything.
-                        // Treat as a valid winner with len=-1 so the body
-                        // loop short-circuits and just finalises .tmp; otherwise
-                        // delete stale/oversized .tmp so retries recover cleanly.
-                        if (code == 416) {
-                            val totalLen = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
-                            when (DownloadCleanupHelper.decideHttp416Action(tmpFile.length(), totalLen, expectedBytes)) {
-                                DownloadCleanupHelper.Range416Action.COMPLETE_AS_IS -> {
-                                    if (winnerSlot.complete(RaceWinner(idx, src.label, conn!!, 416, -1L))) return@launch
-                                    conn.disconnect()
-                                    return@launch
-                                }
-                                DownloadCleanupHelper.Range416Action.RESET_AND_RETRY -> {
-                                    val localLen = tmpFile.length()
-                                    Log.w(TAG, "race[$idx] ${src.label}: HTTP 416 mismatch (local=$localLen server=$totalLen)")
-                                    saw416Reset.set(true)
-                                    throw RuntimeException("${src.label}: HTTP 416 mismatch (local=$localLen != server=$totalLen)")
-                                }
-                            }
-                        }
-
-                        if (code !in 200..206) {
-                            throw RuntimeException("${src.label}: HTTP $code")
-                        }
-                        val contentLen = conn.contentLengthLong
-                        if (contentLen <= 0L) {
-                            // Some mirrors return chunked-encoded responses
-                            // without Content-Length. Still acceptable, the
-                            // streaming loop just won't show a percentage.
-                            Log.w(TAG, "race[$idx] ${src.label}: headers OK but no Content-Length")
-                        }
-                        Log.i(TAG, "race[$idx] ${src.label} headers OK: code=$code len=$contentLen")
-
-                        if (!winnerSlot.complete(RaceWinner(idx, src.label, conn!!, code, contentLen))) {
-                            // Lost the race - drop the connection so the
-                            // server-side socket is closed promptly.
-                            conn.disconnect()
-                        }
-                    } catch (e: CancellationException) {
-                        conn?.disconnect()
-                        throw e
-                    } catch (e: Throwable) {
-                        try { conn?.disconnect() } catch (_: Throwable) {}
-                        val fc = failedCount.incrementAndGet()
-                        Log.w(TAG, "race[$idx] ${src.label} failed (${fc}/${totalSources}): ${e.message}")
-                        if (fc >= totalSources && !winnerSlot.isCompleted) {
-                            winnerSlot.completeExceptionally(
-                                RuntimeException("$fileName: all $totalSources sources failed")
-                            )
-                        }
-                    }
+        var source = sources.first().label
+        var lastProgressTime = 0L
+        http.transfer(
+            sink.httpSession, sources, tmpFile, expectedBytes,
+            onSource = { label ->
+                source = label
+                if (sources.size > 1) sink.message(context.getString(R.string.download_race_winner, label, fileName))
+                lastProgressTime = 0L
+            },
+            onProgress = { bytes ->
+                sink.checkCancelled()
+                val now = System.currentTimeMillis()
+                if (lastProgressTime == 0L) {
+                    lastProgressTime = now
+                    sink.resuming(bytes)
+                } else if (now - lastProgressTime >= 500L) {
+                    lastProgressTime = now
+                    sink.overall(bytes)
                 }
-            }
-
-            val winner = try {
-                winnerSlot.await()
-            } catch (e: Throwable) {
-                jobs.forEach { it.cancel() }
-                openConns.values.forEach { runCatchingNonCancellation { it.disconnect() } }
-                if (e !is CancellationException && saw416Reset.get()) {
-                    withContext(NonCancellable) {
-                        jobs.forEach { it.join() }
-                    }
-                    Log.w(TAG, "$fileName: all sources failed with HTTP 416 mismatch; resetting stale .tmp")
-                    tmpFile.delete()
-                }
-                throw e
-            }
-            sink.message(context.getString(R.string.download_race_winner, winner.source, fileName))
-            Log.i(TAG, "race winner for $fileName: idx=${winner.index} source=${winner.source} code=${winner.responseCode}")
-
-            // Cancel everyone else first so their sockets stop pulling
-            // bytes before we start streaming the winner.
-            jobs.forEachIndexed { idx, job ->
-                if (idx != winner.index) {
-                    openConns[idx]?.disconnect()
-                    job.cancel()
-                }
-            }
-
-            streamWinnerToDisk(
-                context, winner, tmpFile, targetFile, fileName, expectedMd5, resumeFrom, sink,
-                expectedSha256, expectedBytes,
-            )
-        }
+            },
+            onDiskDelta = sink.onDiskDelta,
+            beforeWrite = beforeWrite,
+        )
+        promoteVerifiedDownload(
+            context, tmpFile, targetFile, source, expectedMd5, expectedSha256, expectedBytes, sink,
+        )
+        sink.fileFinished(targetFile.length())
+        sink.message(context.getString(R.string.download_file_complete, fileName, (targetFile.length() / (1024 * 1024)).toInt()))
     }
 
-    /**
-     * Streams a successful [winner] connection body into [tmpFile], then
-     * verifies it and promotes it to [targetFile]. Carries the resume
-     * semantics from [downloadFile] (206 -> append, 200 -> truncate, 416
-     * -> finalise as-is) so race winners are observationally equivalent
-     * to single-source downloads.
-     */
-    private fun streamWinnerToDisk(
-        context: Context,
-        winner: RaceWinner,
-        tmpFile: File,
-        targetFile: File,
-        fileName: String,
-        expectedMd5: String?,
-        resumeFrom: Long,
-        sink: ProgressSink,
-        expectedSha256: String?,
-        expectedBytes: Long?,
-    ) {
-        val source = winner.source
-        val conn = winner.conn
-        try {
-            if (winner.responseCode == 416) {
-                Log.i(TAG, "$fileName: server reports complete (HTTP 416 via race)")
-            } else {
-                val acceptedResume = winner.responseCode == HttpURLConnection.HTTP_PARTIAL // 206
-                val effectiveStart = if (acceptedResume) resumeFrom else 0L
-                val totalSize = if (winner.contentLength > 0) winner.contentLength + effectiveStart else -1L
-
-                if (winner.responseCode == HttpURLConnection.HTTP_OK && resumeFrom > 0) {
-                    Log.w(TAG, "$fileName: server returned 200 instead of 206; restarting from 0")
-                    if (tmpFile.exists()) tmpFile.delete()
-                }
-                sink.resuming(effectiveStart)
-
-                conn.inputStream.use { input ->
-                    FileOutputStream(tmpFile, acceptedResume && resumeFrom > 0).use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var totalRead = effectiveStart
-                        var lastProgressTime = 0L
-                        while (true) {
-                            sink.checkCancelled()
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            sink.checkCancelled()
-                            output.write(buffer, 0, read)
-                            totalRead += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastProgressTime > 500) {
-                                lastProgressTime = now
-                                if (totalSize > 0) {
-                                    Log.i(TAG, "$fileName: ${totalRead * 100 / totalSize}% ($source)")
-                                }
-                                sink.overall(totalRead)
-                            }
-                        }
-                        output.flush()
-                        try {
-                            output.fd.sync()
-                        } catch (e: Throwable) {
-                            Log.w(TAG, "fsync failed for $fileName (continuing): ${e.message}")
-                        }
-                    }
-                }
-            }
-
-            promoteVerifiedDownload(
-                context, tmpFile, targetFile, source, expectedMd5, expectedSha256, expectedBytes, sink,
-            )
-
-            sink.fileFinished(targetFile.length())
-            sink.message(context.getString(R.string.download_file_complete, fileName, (targetFile.length() / (1024 * 1024)).toInt()))
-            Log.i(TAG, "$fileName saved to ${targetFile.absolutePath} (winner=$source)")
-        } catch (e: CancellationException) {
-            // Paused while copying: .tmp keeps the bytes, but the session is
-            // over - surface an interrupt so the loop stops instead of
-            // claiming the file is complete.
-            throw DownloadInterruptedException(fileName)
-        } finally {
-            try { conn.disconnect() } catch (_: Throwable) {}
-        }
-    }
-
-    // Downloads a single file with HTTP Range-based resume. The on-disk
-    // staging file is `<fileName>.tmp`; if it already exists from a prior
-    // (interrupted) attempt we re-issue the request with `Range: bytes=N-`
-    // so the server only sends the missing tail. The .tmp file is
-    // deliberately preserved across cancellations / process death so the
-    // user can resume seamlessly the next time `downloadModels` runs.
-    //
-    // Server response handling:
-    //   - 200 OK  : server ignored Range (or .tmp was empty) -> overwrite from 0
-    //   - 206 Partial Content : append missing tail to existing .tmp
-    //   - 416 Range Not Satisfiable : .tmp is already the full file -> finalize
-    private fun downloadFile(
-        context: Context,
-        dir: File,
-        fileName: String,
-        url: URL,
-        source: String,
-        expectedMd5: String?,
-        sink: ProgressSink,
-        expectedSha256: String?,
-        expectedBytes: Long?,
-    ) {
-        val targetFile = File(dir, fileName)
-        val tmpFile = File(dir, "$fileName.tmp")
-
-        // Fast path: if the file is already on disk and matches its
-        // expectation (hash preferred, size otherwise), skip re-downloading.
-        // Saves 500MB-1GB on app reinstall / dev iteration, and prevents a
-        // partial re-download from re-fetching files that are already
-        // complete (e.g. Qwen3-VL has no pinned hash, only a size).
-        if (targetFile.exists() &&
-            (expectedMd5 != null || expectedSha256 != null || expectedBytes != null)
-        ) {
-            sink.message(context.getString(R.string.download_verifying_existing_src, source, fileName))
-            if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes)) {
-                sink.fileSkipped(targetFile.length())
-                sink.message(context.getString(R.string.download_file_ready, fileName))
-                Log.i(TAG, "$fileName already present and matches expectation, skipping download")
-                // Stale .tmp from an even older interrupted attempt - drop it.
-                if (tmpFile.exists()) tmpFile.delete()
-                return
-            }
-            Log.w(TAG, "$fileName already present but does not match expectation; re-downloading")
-        }
-
-        if (tmpFile.exists() &&
-            DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(tmpFile.length(), expectedBytes)
-        ) {
-            Log.w(TAG, "$fileName: stale .tmp (${tmpFile.length()} > expected $expectedBytes); resetting before resume")
-            tmpFile.delete()
-        }
-        val resumeFrom = if (tmpFile.exists()) tmpFile.length() else 0L
-        Log.i(TAG, "$fileName: start, tmpExists=${tmpFile.exists()} resumeFrom=$resumeFrom targetExists=${targetFile.exists()}")
-        if (resumeFrom > 0) {
-            val mb = resumeFrom / (1024 * 1024)
-            sink.message(context.getString(R.string.download_resuming_src, source, fileName, mb.toInt()))
-            Log.i(TAG, "Resuming $fileName from $resumeFrom bytes ($source: $url)")
-        } else {
-            sink.message(context.getString(R.string.download_fetching_file, source, fileName))
-            Log.i(TAG, "Downloading $fileName from $source: $url")
-        }
-
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10000
-            readTimeout = 120000
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "MiniCPMV-demo/1.0")
-            if (resumeFrom > 0) {
-                setRequestProperty("Range", "bytes=$resumeFrom-")
-            }
-        }
-
-        try {
-            val responseCode = conn.responseCode
-
-            // 416: server thinks we already have everything. Verify size
-            // matches Content-Range total before treating .tmp as complete.
-            if (responseCode == 416 /* RANGE_NOT_SATISFIABLE */) {
-                val totalLen = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
-                if (DownloadCleanupHelper.decideHttp416Action(tmpFile.length(), totalLen, expectedBytes) ==
-                    DownloadCleanupHelper.Range416Action.COMPLETE_AS_IS
-                ) {
-                    Log.i(TAG, "$fileName: server reports complete (HTTP 416, size=$totalLen)")
-                } else {
-                    // .tmp is somehow larger than server's file (different
-                    // mirror? truncated download earlier?). Reset.
-                    Log.w(TAG, "$fileName: HTTP 416 but local size ${tmpFile.length()} != server $totalLen; restarting")
-                    tmpFile.delete()
-                    throw RuntimeException(context.getString(R.string.download_416_mismatch, source))
-                }
-            } else {
-                val acceptedResume = responseCode == HttpURLConnection.HTTP_PARTIAL // 206
-                val isOk = responseCode == HttpURLConnection.HTTP_OK // 200
-                if (!acceptedResume && !isOk) {
-                    throw RuntimeException("$source returned $responseCode for $fileName")
-                }
-
-                // 200 means the server didn't honor Range - either we asked
-                // for bytes=0- (then 200/206 are equivalent), or the server
-                // doesn't support ranges. Either way, restart from 0.
-                if (isOk && resumeFrom > 0) {
-                    Log.w(TAG, "$fileName: server returned 200 instead of 206; restarting from 0")
-                    if (tmpFile.exists()) tmpFile.delete()
-                }
-
-                val effectiveStart = if (acceptedResume) resumeFrom else 0L
-                sink.resuming(effectiveStart)
-                val remaining = conn.contentLengthLong // -1 if unknown
-                val totalSize = if (remaining > 0) remaining + effectiveStart else -1L
-
-                conn.inputStream.use { input ->
-                    // append=true only when we actually got 206 and are
-                    // continuing the existing .tmp; otherwise truncate.
-                    FileOutputStream(tmpFile, acceptedResume && resumeFrom > 0).use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var totalRead = effectiveStart
-                        var lastProgressTime = 0L
-
-                        while (true) {
-                            sink.checkCancelled()
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            sink.checkCancelled()
-                            output.write(buffer, 0, read)
-                            totalRead += read
-
-                            val now = System.currentTimeMillis()
-                            if (now - lastProgressTime > 500) {
-                                lastProgressTime = now
-                                if (totalSize > 0) {
-                                    Log.i(TAG, "$fileName: ${totalRead * 100 / totalSize}%")
-                                }
-                                sink.overall(totalRead)
-                            }
-                        }
-                        output.flush()
-                        // fd.sync() ensures bytes hit the storage device
-                        // before we trust the .tmp size for the next
-                        // resume attempt. It's cheap relative to a 1GB
-                        // download but, on some Android devices/FS
-                        // combinations, can throw SyncFailedException -
-                        // wrap it so a fsync hiccup doesn't fail an
-                        // otherwise-fine download.
-                        try {
-                            output.fd.sync()
-                        } catch (e: Throwable) {
-                            Log.w(TAG, "fsync failed for $fileName (continuing): ${e.message}")
-                        }
-                    }
-                }
-            }
-
-            promoteVerifiedDownload(
-                context, tmpFile, targetFile, source, expectedMd5, expectedSha256, expectedBytes, sink,
-            )
-
-            sink.fileFinished(targetFile.length())
-            sink.message(context.getString(R.string.download_file_complete, fileName, (targetFile.length() / (1024 * 1024)).toInt()))
-            Log.i(TAG, "$fileName saved to ${targetFile.absolutePath}")
-        } catch (e: CancellationException) {
-            // Paused mid-file: keep the `.tmp` for a Range resume, but end
-            // this session so the loop cannot promote a truncated file or
-            // move on to the next one.
-            throw DownloadInterruptedException(fileName)
-        } finally {
-            conn.disconnect()
-            // Note: we deliberately do NOT delete tmpFile in catch-all -
-            // a transient network error / process kill should leave the
-            // partial bytes on disk so the next call can resume.
-        }
-    }
-
-    // Parse the "*/<total>" suffix out of a Content-Range header.
-    // Returns null if header is missing or malformed.
-    private fun parseContentRangeTotal(header: String?): Long? {
-        if (header.isNullOrEmpty()) return null
-        val slash = header.lastIndexOf('/')
-        if (slash < 0 || slash == header.length - 1) return null
-        return header.substring(slash + 1).trim().toLongOrNull()
+    private fun removeDownloadPrefix(file: File, sink: ProgressSink) {
+        val size = file.length()
+        sink.onDiskDelta(-size)
+        removeFile(file)
     }
 
     // Whether [file] matches the first non-null expectation. Callers only
@@ -1195,9 +806,11 @@ object ModelDownloader {
         expectedMd5: String?,
         expectedSha256: String?,
         expectedBytes: Long?,
+        checkCancelled: () -> Unit,
     ): Boolean = when {
-        expectedSha256 != null -> ModelStorage.cachedSha256(file)?.equals(expectedSha256, ignoreCase = true) == true
-        expectedMd5 != null -> ModelStorage.computeMd5(file).equals(expectedMd5, ignoreCase = true)
+        expectedSha256 != null -> ModelStorage.cachedSha256(file) { checkCancelled() }
+            ?.equals(expectedSha256, ignoreCase = true) == true
+        expectedMd5 != null -> ModelStorage.computeMd5(file, checkCancelled).equals(expectedMd5, ignoreCase = true)
         expectedBytes != null -> file.length() == expectedBytes
         else -> true
     }
@@ -1220,10 +833,10 @@ object ModelDownloader {
         when {
             expectedSha256 != null -> {
                 sink.message(context.getString(R.string.download_verifying_sha256, source, name))
-                val actual = ModelStorage.computeDigest(tmpFile, "SHA-256")
+                val actual = ModelStorage.computeDigest(tmpFile, "SHA-256") { sink.checkCancelled() }
                 if (!actual.equals(expectedSha256, ignoreCase = true)) {
                     Log.e(TAG, "$name SHA-256 mismatch: expected $expectedSha256, got $actual")
-                    tmpFile.delete()
+                    removeDownloadPrefix(tmpFile, sink)
                     throw RuntimeException(
                         context.getString(R.string.download_sha256_failed, name, expectedSha256, actual)
                     )
@@ -1231,10 +844,10 @@ object ModelDownloader {
             }
             expectedMd5 != null -> {
                 sink.message(context.getString(R.string.download_verifying_md5, source, name))
-                val actual = ModelStorage.computeMd5(tmpFile)
+                val actual = ModelStorage.computeMd5(tmpFile, sink::checkCancelled)
                 if (!actual.equals(expectedMd5, ignoreCase = true)) {
                     Log.e(TAG, "$name MD5 mismatch: expected $expectedMd5, got $actual")
-                    tmpFile.delete()
+                    removeDownloadPrefix(tmpFile, sink)
                     throw RuntimeException(
                         context.getString(R.string.download_md5_failed, name, expectedMd5, actual)
                     )
@@ -1243,7 +856,7 @@ object ModelDownloader {
             expectedBytes != null && expectedBytes > 0 && tmpFile.length() != expectedBytes -> {
                 val actual = tmpFile.length()
                 // Keep a shorter partial response eligible for Range resume.
-                if (actual > expectedBytes) tmpFile.delete()
+                if (actual > expectedBytes) removeDownloadPrefix(tmpFile, sink)
                 throw IOException("$name: downloaded $actual bytes, expected $expectedBytes")
             }
         }
@@ -1272,6 +885,7 @@ object ModelDownloader {
         manifestName: String,
         preferGlobalMirrors: Boolean,
         sink: ProgressSink,
+        reservation: StoragePreflight.Reservation,
         deferManifestPath: String? = null,
     ) {
         val manifestSources = ModelDownloadMirrors.buildModelFileSources(
@@ -1286,9 +900,8 @@ object ModelDownloader {
             sources = manifestSources,
             fetcher = { source ->
                 sink.checkCancelled()
-                if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
                 Log.i(TAG, "Fetching bundle manifest [${source.label}]: ${source.url}")
-                fetchChecksumManifest(URL(source.url))
+                http.fetchManifest(sink.httpSession, URL(source.url))
             },
             onMirrorFailure = { source, err ->
                 Log.w(TAG, "Bundle manifest mirror ${source.label} failed (${err.javaClass.simpleName}): ${err.message}")
@@ -1299,49 +912,37 @@ object ModelDownloader {
         val supplementalDraft = model.supplementalDraftSha256?.let {
             it to requireNotNull(model.draftFileName)
         }
-        val orderedEntries = rawEntries.filterNot { it.second == deferManifestPath } +
-            rawEntries.filter { it.second == deferManifestPath } + listOfNotNull(supplementalDraft)
-        val canonicalRoot = dir.canonicalPath + File.separator
-        // Match the final checksum of the sequential download when a
-        // manifest repeats a path or the catalog pins a supplemental draft.
-        val entries = orderedEntries.asReversed()
-            .map { (sha256, relativePath) ->
-                val target = File(dir, relativePath).canonicalFile
-                require(target.path.startsWith(canonicalRoot)) {
-                    "Invalid bundle path: $relativePath"
-                }
-                Triple(sha256, relativePath, target)
-            }
-            .distinctBy { it.third }
-            .asReversed()
-        sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
-
-        fun checkCancelled() {
-            sink.checkCancelled()
-            if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
+        val hostedEntries = rawEntries.filterNot { it.second == supplementalDraft?.second }
+        val orderedEntries = hostedEntries.filterNot { it.second == deferManifestPath } +
+            hostedEntries.filter { it.second == deferManifestPath } + listOfNotNull(supplementalDraft)
+        val root = dir.canonicalFile
+        val entries = orderedEntries.map { (sha256, relativePath) ->
+            val target = MoePackageVerify.resolveContainedChild(root, relativePath)
+            require(target != null && target == File(root, relativePath)) { "Invalid bundle path: $relativePath" }
+            Triple(sha256, relativePath, target)
         }
+        require(entries.map { it.third }.toSet().size == entries.size) { "Duplicate bundle paths" }
+        sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
 
         val localBytes = entries.sumOf { (_, _, target) -> if (target.isFile) target.length() else 0L }
         var checkedBytes = 0L
         var reusedBytes = 0L
         val remaining = entries.filterNot { (sha256, path, target) ->
-            checkCancelled()
-            if (!ModelStorage.entryExists(target)) {
-                val reusable = ModelStorage.findVerifiedOmniDownloadSidecar(
-                    File(ModelStorage.modelDir(context)), model, path, sha256, ::checkCancelled,
+            sink.checkCancelled()
+            if (!ModelStorage.entryExists(target) && ModelStorage.reuseOmniDownloadSidecar(
+                    File(ModelStorage.modelDir(context)), model, path, sha256, target, sink::checkCancelled,
                 )
-                if (reusable != null && ModelStorage.linkVerifiedOmniSidecar(reusable, target, sha256, ::checkCancelled)) {
-                    reusedBytes += target.length()
-                    File(target.path + ".tmp").delete()
-                    return@filterNot true
-                }
+            ) {
+                reusedBytes += target.length()
+                removeDownloadPrefixes(target, sink)
+                return@filterNot true
             }
             if (!target.isFile) return@filterNot false
             val fileBytes = target.length()
             val message = context.getString(R.string.download_verifying_existing, target.name)
             var lastReported = 0L
             val digest = ModelStorage.cachedSha256(target) { bytes ->
-                checkCancelled()
+                sink.checkCancelled()
                 if (bytes == 0L || bytes == fileBytes || bytes - lastReported >= 16L * 1024 * 1024) {
                     sink.verifying(message, checkedBytes + bytes, localBytes)
                     lastReported = bytes
@@ -1351,26 +952,28 @@ object ModelDownloader {
             val matches = digest.equals(sha256, ignoreCase = true)
             if (matches) {
                 reusedBytes += fileBytes
-                File(target.path + ".tmp").delete()
+                removeDownloadPrefixes(target, sink)
             }
             matches
         }
         val onlyRemainingPath = remaining.singleOrNull()?.second
-        sink.startRemainingDownload(
-            remainingBundleDownloadBytes(
-                totalBytes = model.downloadBytes(0L),
-                reusedBytes = reusedBytes,
-                remainingFiles = remaining.size,
-                knownRemainingBytes = when (onlyRemainingPath) {
-                    null -> null
-                    model.draftFileName -> model.draftBytes
-                    model.mmprojFileName -> model.mmprojBytes
-                    else -> null
-                },
-            )
+        val bytesToFetch = remainingBundleDownloadBytes(
+            totalBytes = model.downloadBytes(0L),
+            reusedBytes = reusedBytes,
+            remainingFiles = remaining.size,
+            knownRemainingBytes = when (onlyRemainingPath) {
+                null -> null
+                model.draftFileName -> model.draftBytes
+                model.mmprojFileName -> model.mmprojBytes
+                else -> null
+            },
         )
+        val prefixBytes = remaining.sumOf { (_, _, target) -> bundlePrefixBytes(target) }
+        sink.checkCancelled()
+        StoragePreflight.reconcileBundleSpace(dir, reservation, (bytesToFetch - prefixBytes).coerceAtLeast(0L))
+        sink.startRemainingDownload(bytesToFetch)
         remaining.forEachIndexed { index, (sha256, relativePath, target) ->
-            checkCancelled()
+            sink.checkCancelled()
             target.parentFile?.let { if (!it.exists()) it.mkdirs() }
             val entrySources = ModelDownloadMirrors.buildModelFileSources(
                 model = model,
@@ -1389,8 +992,20 @@ object ModelDownloader {
                 null,
                 sink,
                 sha256,
+                beforeWrite = { bytes -> StoragePreflight.coverBundleWrite(dir, reservation, bytes) },
             )
         }
+    }
+
+    private fun removeDownloadPrefixes(target: File, sink: ProgressSink) {
+        removeDownloadPrefix(File(target.path + ".tmp"), sink)
+        removeDownloadPrefix(File(target.path + ".part"), sink)
+    }
+
+    internal fun bundlePrefixBytes(target: File): Long {
+        val tmp = File(target.path + ".tmp")
+        val prefix = if (tmp.exists()) tmp else File(target.path + ".part")
+        return if (prefix.isFile) prefix.length() else 0L
     }
 
     internal fun remainingBundleDownloadBytes(
@@ -1404,41 +1019,4 @@ object ModelDownloader {
         else -> (totalBytes - reusedBytes).coerceAtLeast(1L)
     }
 
-    // Fetches and parses a `sha256  <path>` checksum manifest. Blank lines
-    // are skipped; the hash field must be 64 hex chars so a path containing
-    // spaces is preserved. Returns (lowercased-hash, path) pairs.
-    private fun fetchChecksumManifest(url: URL): List<Pair<String, String>> {
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 30_000
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "MiniCPMV-demo/1.0")
-        }
-        try {
-            val code = conn.responseCode
-            if (code != HttpURLConnection.HTTP_OK) {
-                throw RuntimeException("Checksum manifest HTTP $code: $url")
-            }
-            val entries = mutableListOf<Pair<String, String>>()
-            conn.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach { raw ->
-                    val line = raw.trim()
-                    if (line.isEmpty()) return@forEach
-                    val parts = line.split(Regex("""\s+"""), limit = 2)
-                    require(parts.size == 2 && parts[0].matches(Regex("[0-9a-fA-F]{64}"))) {
-                        "Invalid checksum manifest entry"
-                    }
-                    val relativePath = parts[1].removePrefix("*")
-                    require(relativePath.isNotBlank() && !File(relativePath).isAbsolute) {
-                        "Invalid bundle path: $relativePath"
-                    }
-                    entries.add(parts[0].lowercase() to relativePath)
-                }
-            }
-            return entries
-        } finally {
-            conn.disconnect()
-        }
-    }
 }

@@ -1,6 +1,8 @@
 // Hexagon opbatch wire packing/fusion driver, graph compute, repack, and memory-range optimizer.
 
 #include "ggml-hexagon-internal.h"
+#include "htp-fusion-dspark.h"
+#include "htp/sum-rows-ops.h"
 
 #include <inttypes.h>
 
@@ -8,6 +10,60 @@
 #include <cstring>
 #include <thread>
 #include <vector>
+
+static bool try_fuse_dspark_winner(
+        ggml_hexagon_session * sess, const ggml_cgraph * graph, int i, htp_opnode & fused) {
+    if (!htp_fusion_enabled(HTP_FUSE_ADD_ARGMAX) || htp_session_mdev_count(sess) > 1 ||
+        !htp_match_dspark_winner(graph, i) ||
+        !htp_session_has_capability(sess, HTP_CAP_DSPARK_ADD_ARGMAX)) {
+        return false;
+    }
+
+    const auto * sum   = graph->nodes[i];
+    const auto * base  = sum->src[0];
+    const auto * bias  = sum->src[1];
+    const auto * index = graph->nodes[i + 2];
+    const auto * logit = graph->nodes[i + 4];
+
+    for (const auto * t : { base, bias, sum, index, logit }) {
+        if (!t->data || !ggml_backend_buffer_is_hexagon(t->buffer) ||
+            !t->buffer->context || strstr(t->name, "/q4_nf") != nullptr ||
+            (ggml_hexagon_tensor_get_flags(t) & (HTP_TENSOR_TILED | HTP_TENSOR_FENCE))) {
+            return false;
+        }
+        const auto * buffer = static_cast<const ggml_hexagon_shared_buffer *>(t->buffer->context);
+        if (buffer->sess != sess || htp_session_tensor_is_extended(sess, t)) {
+            return false;
+        }
+    }
+    // The sum's alignment selects the original ARGMAX path. Require aligned
+    // inputs too, so the fused load never accesses bytes outside a row.
+    if (((uintptr_t) base->data | (uintptr_t) bias->data | (uintptr_t) sum->data) % 128 != 0 ||
+        htp_tensors_overlap(index, logit)) {
+        return false;
+    }
+    // For a single row the outputs are written after all input slices finish.
+    if (sum->ne[1] > 1 &&
+        (htp_tensors_overlap(index, base) || htp_tensors_overlap(index, bias) ||
+         htp_tensors_overlap(logit, base) || htp_tensors_overlap(logit, bias))) {
+        return false;
+    }
+
+    htp_opnode node(HTP_OP_ARGMAX, index);
+    // Solve the unfused ARGMAX to retain its slice boundaries and worker count.
+    if (!htp_kparams_solve(sess, node)) {
+        return false;
+    }
+    node.params[15] = HTP_ARGMAX_FLAG_ADD_LOGIT;
+    node.inputs = { base, bias };
+    node.outputs = { index, logit };
+    node.fused = { sum, logit };
+    if (!sess->op_batch->fit_tensors_empty(node)) {
+        return false;
+    }
+    fused = std::move(node);
+    return true;
+}
 
 ggml_hexagon_opbatch::ggml_hexagon_opbatch(ggml_hexagon_session *sess, size_t batch_size, size_t max_vmem) {
     this->sess = sess;
@@ -1114,6 +1170,17 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
             ggml_tensor * n = graph->nodes[i];
             if (!ggml_hexagon_op_is_compute(n)) {
                 continue;
+            }
+
+            if (n->op == GGML_OP_ADD) {
+                htp_opnode winner;
+                if (try_fuse_dspark_winner(sess, graph, i, winner)) {
+                    ggml_hexagon_oppoll_add_htp_node(local_entry.oppoll_hint, winner);
+                    ggml_hexagon_bw_decode_add_htp_node(local_entry.bw_hint, winner);
+                    local_entry.nodes.push_back(std::move(winner));
+                    i += HTP_DSPARK_WINNER_NODES - 1;
+                    continue;
+                }
             }
 
             const htp_op_code opcode = htp_op_remap(n);

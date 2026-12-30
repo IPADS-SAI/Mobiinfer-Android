@@ -450,7 +450,8 @@ class ImageIdleReleaseControllerTest {
 
         // Cold start of MainActivity.
         tracker.onActivityStarted()
-        assertTrue(events.isEmpty())
+        assertEquals(listOf("fg"), events)
+        events.clear()
 
         // Opening ImageViewerActivity / ModelManagerActivity (1 -> 2 -> 1) stays in foreground.
         tracker.onActivityStarted()

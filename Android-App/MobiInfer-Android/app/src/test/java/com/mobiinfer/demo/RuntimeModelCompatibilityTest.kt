@@ -43,18 +43,64 @@ class RuntimeModelCompatibilityTest {
     private fun verdict(model: ModelInfo, runtime: RuntimeCapabilities?, probed: Boolean = true) =
         RuntimeModelCompatibility.evaluate(model, runtime, probed, 35, "arm64-v8a", quarantine)
 
-    @Test fun crownDownloadsAllowSixteenGbAndWarnOnLowRam() {
-        for (id in listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-iq4-nl")) {
-            val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
-            val supported = verdict(model, runtime(gb = 16))
-            assertFalse(supported.hardBlocked)
-            assertFalse(CompatibilityReasonCode.RAM_TIER_BELOW_RECOMMENDED in supported.reasonCodes)
-            val lowRam = verdict(model, runtime(gb = 8))
-            assertFalse(lowRam.hardBlocked)
-            assertTrue(lowRam.overrideAllowed)
-            assertTrue(CompatibilityReasonCode.RAM_TIER_BELOW_RECOMMENDED in lowRam.reasonCodes)
+    @Test fun crownDownloadsWarnOnOlderHtpAndInsufficientRam() {
+        val devices = listOf(
+            runtime(hex = htp.copy(rawArch = 73, selectedSkel = 73), gb = 16, socModel = "SM8550"),
+            runtime(hex = htp.copy(rawArch = 75, selectedSkel = 75), gb = 16, socModel = "SM8650"),
+            runtime(gb = 8, socModel = "SM8750"),
+            runtime(gb = 10, socModel = "SM8750"),
+            runtime(gb = 0, socModel = "SM8750"),
+        )
+        for (model in crownModels()) {
+            for (device in devices) {
+                assertEquals(DuplexCapability.CROWN_WARNING, DuplexCapability.resolve(true, device))
+                val warning = verdict(model, device)
+                assertEquals(CompatibilityStatus.NOT_RECOMMENDED, warning.status)
+                assertFalse(warning.hardBlocked)
+                assertTrue(warning.overrideAllowed)
+                val gate = CapabilityCardBinder.evaluateActionGate(warning)
+                    as CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm
+                assertEquals(R.string.config_duplex_crown_warning, gate.reasonResIds.first())
+            }
         }
     }
+
+    @Test fun crownAcceptsTwelveAndSixteenGbOnV79AndNewer() {
+        val generations = mapOf("SM8750" to 79, "SM8850" to 81, "SM8975" to 85)
+        for (model in crownModels()) {
+            for ((soc, arch) in generations) {
+                for (gb in listOf(12L, 16L)) {
+                    val device = runtime(hex = htp.copy(rawArch = arch), gb = gb, socModel = soc)
+                    assertEquals(DuplexCapability.ELIGIBLE, DuplexCapability.resolve(true, device))
+                    assertEquals(CompatibilityStatus.RECOMMENDED, verdict(model, device).status)
+                }
+            }
+        }
+        // The advertised 12 GB tier includes devices reporting less usable RAM.
+        assertEquals(DuplexCapability.ELIGIBLE, DuplexCapability.resolve(true, runtime(gb = 11)))
+    }
+
+    @Test fun duplexTabDistinguishesProbingFromUnsupportedDevices() {
+        assertEquals(DuplexCapability.CHECKING, DuplexCapability.resolve(false, null))
+        val devices = listOf(
+            runtime(RuntimeBackend.CPU, BackendCapability(
+                status = CapabilityStatus.NOT_PRESENT, reasonCode = "fastrpc_library_missing",
+            ), socModel = "MT6993"),
+            runtime(RuntimeBackend.CPU, BackendCapability(
+                status = CapabilityStatus.UNSUPPORTED, rawArch = 69, reasonCode = "raw_arch_below_supported_floor",
+            ), socModel = "SM8450"),
+        )
+        for (device in devices) {
+            assertEquals(DuplexCapability.UNSUPPORTED, DuplexCapability.resolve(true, device))
+            val blocked = verdict(crownModels().first(), device)
+            assertTrue(blocked.hardBlocked)
+            assertEquals(R.string.config_duplex_requires_npu,
+                CapabilityCardBinder.reasonStringRes(blocked.reasonCodes.single()))
+        }
+    }
+
+    private fun crownModels() = listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-iq4-nl")
+        .map { requireNotNull(ModelInfo.findModelFor(it, RuntimeBackend.NPU_HEXAGON)) }
 
     @Test fun standardWeightsRemainUsableWithPendingAndFailedHtp() {
         val standard = bundled.resolvedForBackend(RuntimeBackend.GPU_VULKAN)

@@ -119,6 +119,100 @@ class ScannedModelRegistryTest {
     }
 
     @Test
+    fun scanRootRegistersVoxCpm2PairAndRestoresTtsSelection() {
+        val root = Files.createTempDirectory("local-voxcpm2").toFile()
+        try {
+            val base = writeVoxCpmGguf(root, "speech/VoxCPM2-BaseLM-Q8_0.gguf", "minicpm4")
+            val acoustic = writeVoxCpmGguf(root, "speech/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 2f)
+
+            val model = ScannedModelRegistry.scanRoot(root).single()
+            assertEquals("speech/${base.name}", model.localRelativePath)
+            assertEquals(acoustic.name, model.acousticFileName)
+            assertEquals(listOf("speech/${base.name}", "speech/${acoustic.name}"), model.localFiles.map { it.path })
+            assertEquals(base.length() + acoustic.length(), model.totalBytes)
+            assertTrue(model.isTts)
+            assertNull(model.mmprojFileName)
+            assertNull(ScannedModelRegistry.directModel(base))
+            assertNull(ScannedModelRegistry.directModel(acoustic))
+
+            val restored = ScannedModelRegistry.parseSnapshot(ScannedModelRegistry.serializeSnapshot(listOf(model))).single()
+            assertEquals(model, restored)
+            ScannedModelRegistry.replaceModelsForTesting(listOf(restored))
+            val selected = requireNotNull(ModelInfo.findModelFor(model.id, RuntimeBackend.CPU))
+            assertTrue(selected.isTts)
+            assertEquals(acoustic.name, selected.acousticFileName)
+            assertTrue(ModelStorage.localModelsExistInRoot(root, selected))
+            assertTrue(acoustic.delete())
+            assertFalse(ModelStorage.localModelsExistInRoot(root, selected))
+            assertTrue(ScannedModelRegistry.scanRoot(root).isEmpty())
+        } finally {
+            ScannedModelRegistry.replaceModelsForTesting(emptyList())
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scanRootRejectsIncompleteOrAmbiguousVoxCpm2Pairs() {
+        val root = Files.createTempDirectory("local-voxcpm2-ambiguous").toFile()
+        try {
+            for (dir in listOf("base-only", "two-bases", "two-acoustics")) {
+                writeVoxCpmGguf(root, "$dir/VoxCPM2-BaseLM-F16.gguf", "minicpm4")
+            }
+            for (dir in listOf("acoustic-only", "two-bases", "two-acoustics")) {
+                writeVoxCpmGguf(root, "$dir/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 2f)
+            }
+            writeVoxCpmGguf(root, "two-bases/VoxCPM2-BaseLM-Q8_0.gguf", "minicpm4")
+            File(root, "two-acoustics/VoxCPM2-Acoustic-F32.gguf").createNewFile()
+
+            assertTrue(ScannedModelRegistry.scanRoot(root).isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scanRootRejectsInvalidVoxCpm2Headers() {
+        val root = Files.createTempDirectory("local-voxcpm2-invalid").toFile()
+        try {
+            for (dir in listOf("wrong-arch", "wrong-version", "missing-version", "truncated", "wrong-base")) {
+                val arch = if (dir == "wrong-base") "llama" else "minicpm4"
+                writeVoxCpmGguf(root, "$dir/VoxCPM2-BaseLM-F16.gguf", arch)
+            }
+            writeVoxCpmGguf(root, "wrong-arch/VoxCPM2-Acoustic-F16.gguf", "minicpm4", 2f)
+            writeVoxCpmGguf(root, "wrong-version/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 1.5f)
+            writeVoxCpmGguf(root, "missing-version/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic")
+            writeVoxCpmGguf(root, "wrong-base/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 2f)
+            val truncated = writeVoxCpmGguf(root, "truncated/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 2f)
+            truncated.writeBytes(truncated.readBytes().dropLast(1).toByteArray())
+            writeVoxCpmGguf(root, "renamed-companion.gguf", "voxcpm-acoustic", 2f)
+
+            assertTrue(ScannedModelRegistry.scanRoot(root).isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ordinaryMiniCpmAndVisionProjectorRemainSelectableBesideIncompleteVoxCpm2() {
+        val root = Files.createTempDirectory("local-minicpm-vision").toFile()
+        try {
+            writeTestGguf(root, "text/MiniCPM-F16.gguf", "minicpm4", "MiniCPM")
+            writeTestGguf(root, "vision/MiniCPM-V-F16.gguf", "minicpmv", "MiniCPM-V")
+            writeTestGguf(root, "vision/mmproj-F16.gguf", "clip", "Projector")
+            writeVoxCpmGguf(root, "vision/VoxCPM2-BaseLM-F16.gguf", "minicpm4")
+            writeVoxCpmGguf(root, "vision/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 1.5f)
+
+            val models = ScannedModelRegistry.scanRoot(root).associateBy { it.ggufFileName }
+            assertEquals(setOf("MiniCPM-F16.gguf", "MiniCPM-V-F16.gguf"), models.keys)
+            assertTrue(models.getValue("MiniCPM-F16.gguf").isTextOnly)
+            assertEquals("mmproj-F16.gguf", models.getValue("MiniCPM-V-F16.gguf").mmprojFileName)
+            assertTrue(models.values.none { it.isTts })
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun builtinReservedPathsCoverCatalogPayloadsButNotLocalGgufModels() {
         val reserved = ScannedModelRegistry.builtinManagedRelativePaths()
         assertTrue("qwen4-35b-a3b-q2k/models/qwen4-les-hexagon.gguf" in reserved)
@@ -517,6 +611,22 @@ class ScannedModelRegistryTest {
             assertNull(ScannedModelRegistry.scanRoot(root).single { it.expertsDirectory != null }.draftFileName)
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    private fun writeVoxCpmGguf(root: File, path: String, arch: String, version: Float? = null): File {
+        val builder = GgufBuilder()
+        val key = "voxcpm.model_version"
+        if (version != null) builder.addUint32(key, version.toRawBits().toUInt())
+        val bytes = builder.addString("general.architecture", arch).build("weight")
+        if (version != null) {
+            // The first KV follows the 24-byte GGUF header and starts with an 8-byte key length.
+            // Mark the 32-bit value as GGUF FLOAT32 (6), as written by the converter.
+            bytes[24 + 8 + key.length] = 6
+        }
+        return File(root, path).apply {
+            parentFile?.mkdirs()
+            writeBytes(bytes)
         }
     }
 

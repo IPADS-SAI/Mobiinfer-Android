@@ -34,6 +34,9 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <signal.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #if defined(__gnu_linux__)
 #include <syscall.h>
 #endif
@@ -543,6 +546,7 @@ struct ggml_threadpool {
     int          n_threads;   // Number of threads in the pool
     int32_t      prio;        // Scheduling priority
     uint32_t     poll;        // Polling level (0 - no polling)
+    bool         scoped_affinity; // Restore affinity on caller and shared OpenMP workers
 
     enum ggml_status ec;
 };
@@ -2721,7 +2725,7 @@ static bool ggml_thread_apply_affinity(const bool * mask) {
 
     CPU_ZERO(&cpuset);
 
-    for (uint32_t i = 0; i < GGML_MAX_N_THREADS; i++) {
+    for (uint32_t i = 0; i < GGML_MAX_N_THREADS && i < CPU_SETSIZE; i++) {
         if (mask[i]) {
             GGML_PRINT_DEBUG("Thread %lx: adding %d to cpuset\n", pthread_self(), i);
             CPU_SET(i, &cpuset);
@@ -2789,6 +2793,19 @@ static bool ggml_thread_cpumask_is_valid(const bool * mask) {
     }
     return false;
 }
+
+#if defined(__linux__)
+static bool ggml_thread_apply_scoped_affinity(const bool * mask) {
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    for (int i = 0; i < GGML_MAX_N_THREADS && i < CPU_SETSIZE; ++i) {
+        if (mask[i]) {
+            CPU_SET(i, &cpuset);
+        }
+    }
+    return sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0;
+}
+#endif
 
 static void ggml_thread_cpumask_next(const bool * global_mask, bool * local_mask, bool strict, int32_t* iter) {
     if (!strict) {
@@ -3330,7 +3347,14 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
 
     ggml_thread_apply_priority(threadpool->prio);
     if (ggml_thread_cpumask_is_valid(state->cpumask)) {
-        ggml_thread_apply_affinity(state->cpumask);
+#if defined(__linux__)
+        if (threadpool->scoped_affinity) {
+            ggml_thread_apply_scoped_affinity(state->cpumask);
+        } else
+#endif
+        {
+            ggml_thread_apply_affinity(state->cpumask);
+        }
     }
 
     while (true) {
@@ -3381,7 +3405,7 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
     if (threadpool->pause) {
        // Update main thread prio and affinity to match the threadpool settings
        ggml_thread_apply_priority(threadpool->prio);
-       if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+       if (!threadpool->scoped_affinity && ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
            ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
        }
 
@@ -3399,7 +3423,8 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
 static struct ggml_threadpool * ggml_threadpool_new_impl(
     struct ggml_threadpool_params * tpp,
                struct ggml_cgraph * cgraph,
-                struct ggml_cplan * cplan) {
+                struct ggml_cplan * cplan,
+                bool scoped_affinity) {
 
     struct ggml_threadpool * threadpool =
         ggml_aligned_malloc(sizeof(struct ggml_threadpool));
@@ -3416,6 +3441,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->workers          = NULL;
         threadpool->n_threads        = tpp->n_threads;
         threadpool->poll             = tpp->poll;
+        threadpool->scoped_affinity  = scoped_affinity;
         threadpool->prio             = tpp->prio;
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
@@ -3460,7 +3486,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     if (!threadpool->pause) {
         // Update main thread prio and affinity at the start, otherwise we'll do it in resume
         ggml_thread_apply_priority(threadpool->prio);
-        if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+        if (!threadpool->scoped_affinity && ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
             ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
         }
     }
@@ -3470,7 +3496,33 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 }
 
 struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp) {
-    return ggml_threadpool_new_impl(tpp, NULL, NULL);
+    return ggml_threadpool_new_impl(tpp, NULL, NULL, false);
+}
+
+struct ggml_threadpool * ggml_threadpool_new_scoped(struct ggml_threadpool_params * tpp) {
+#if defined(__linux__)
+    return ggml_threadpool_new_impl(tpp, NULL, NULL, true);
+#else
+    return ggml_threadpool_new(tpp);
+#endif
+}
+
+// OpenMP workers can execute subsequent graphs from unrelated backends.
+static void ggml_graph_compute_scoped(struct ggml_compute_state * state) {
+#if defined(__linux__)
+    cpu_set_t saved;
+    const bool restore = ggml_thread_cpumask_is_valid(state->cpumask) &&
+                         sched_getaffinity(0, sizeof(saved), &saved) == 0 &&
+                         ggml_thread_apply_scoped_affinity(state->cpumask);
+#endif
+
+    ggml_graph_compute_thread(state);
+
+#if defined(__linux__)
+    if (restore) {
+        sched_setaffinity(0, sizeof(saved), &saved);
+    }
+#endif
 }
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
@@ -3514,7 +3566,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         disposable_threadpool = true;
 
         struct ggml_threadpool_params ttp = ggml_threadpool_params_default(n_threads);
-        threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan);
+        threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan, false);
     } else {
         // Reset some of the parameters that need resetting
         // No worker threads should be accessing the parameters below at this stage
@@ -3545,10 +3597,15 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             int ith = omp_get_thread_num();
 
             ggml_thread_apply_priority(threadpool->prio);
-            if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
-                ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
+            struct ggml_compute_state * state = &threadpool->workers[ith];
+            if (threadpool->scoped_affinity) {
+                ggml_graph_compute_scoped(state);
+            } else {
+                if (ggml_thread_cpumask_is_valid(state->cpumask)) {
+                    ggml_thread_apply_affinity(state->cpumask);
+                }
+                ggml_graph_compute_thread(state);
             }
-            ggml_graph_compute_thread(&threadpool->workers[ith]);
         }
 #if defined(__ANDROID__)
         if (saved_blocktime >= 0) {
@@ -3557,7 +3614,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #endif
     } else {
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
-        ggml_graph_compute_thread(&threadpool->workers[0]);
+        struct ggml_compute_state * state = &threadpool->workers[0];
+        if (threadpool->scoped_affinity) {
+            ggml_graph_compute_scoped(state);
+        } else {
+            ggml_graph_compute_thread(state);
+        }
     }
 #else
     if (n_threads > threadpool->n_threads) {
@@ -3569,7 +3631,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_graph_compute_kickoff(threadpool, n_threads);
 
     // This is a work thread too
-    ggml_graph_compute_thread(&threadpool->workers[0]);
+    struct ggml_compute_state * state = &threadpool->workers[0];
+    if (threadpool->scoped_affinity) {
+        ggml_graph_compute_scoped(state);
+    } else {
+        ggml_graph_compute_thread(state);
+    }
 #endif
 
     // don't leave affinity set on the main thread

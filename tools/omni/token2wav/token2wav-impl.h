@@ -2,6 +2,7 @@
 
 
 #include <cstdint>
+#include "../duplex-cpu-budget.h"
 #include "ggml.h"
 #include <functional>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <new>
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
+#include "ggml-cpu.h"
 
 namespace omni {
 namespace flow_matching {
@@ -25,6 +27,10 @@ class ueUpsampleConformerEncoderV2;
 class ueUpsampleEncoderModelLoaderGGUF;
 }  // namespace upsample_encoder_v2
 namespace flow {
+
+// Complete backend registration before starting Omni init workers.
+void token2wav_load_backends();
+
 class flowCausalMaskedDiffWithXvec;
 class flowExtraModelLoaderGGUF;
 bool bind_flow_extra_weights(const flowExtraModelLoaderGGUF & loader, flowCausalMaskedDiffWithXvec & flow);
@@ -102,7 +108,8 @@ class flowCausalMaskedDiffWithXvec {
                                                       const flow_matching::fmCFMCache * estimator_cache_in,
                                                       int                               n_timesteps,
                                                       float                             temperature,
-                                                      flow_matching::fmCFMCache *       estimator_cache_out) const;
+                                                      flow_matching::fmCFMCache *       estimator_cache_out,
+                                                      bool                              reuse_trimmed_att_cache = false) const;
     // ANE 路径用：只 build encoder + projector + spk affine，输出 mu / spk_proj / 新 conformer cache。
     // 与 build_inference_chunk_graph 前半段语义完全一致，仅去掉 decoder/CFG/ODE 部分。
     flowEncoderOnlyOut build_inference_chunk_encoder_only_graph(
@@ -263,7 +270,8 @@ class fmCausalConditionalCFM {
                                             int                n_timesteps,
                                             float              temperature,
                                             const fmCFMCache * cache_in,
-                                            fmCFMCache *       cache_out) const;
+                                            fmCFMCache *       cache_out,
+                                            bool               reuse_trimmed_att_cache = false) const;
   private:
     std::shared_ptr<fmDiT> estimator_;
     float                  inference_cfg_rate_ = 0.7f;
@@ -390,7 +398,8 @@ class fmDiT {
                                                 const std::vector<ggml_tensor *> & prev_cnn_cache,
                                                 const std::vector<ggml_tensor *> & prev_att_cache,
                                                 std::vector<ggml_tensor *> &       new_cnn_cache,
-                                                std::vector<ggml_tensor *> &       new_att_cache) const;
+                                                std::vector<ggml_tensor *> &       new_att_cache,
+                                                bool                               build_att_cache = true) const;
     ggml_tensor * build_blocks_forward_chunk_graph(ggml_context *                     ctx,
                                                    ggml_tensor *                      x,
                                                    ggml_tensor *                      t_embed,
@@ -398,7 +407,8 @@ class fmDiT {
                                                    const std::vector<ggml_tensor *> & prev_cnn_cache,
                                                    const std::vector<ggml_tensor *> & prev_att_cache,
                                                    std::vector<ggml_tensor *> &       new_cnn_cache,
-                                                   std::vector<ggml_tensor *> &       new_att_cache) const;
+                                                   std::vector<ggml_tensor *> &       new_att_cache,
+                                                   bool                               build_att_cache = true) const;
   private:
     int   in_channels_;
     int   out_channels_;
@@ -1632,6 +1642,10 @@ struct flowStreamCacheHost {
     std::vector<uint8_t> estimator_att_cache;
     std::vector<int64_t> estimator_att_ne;
     int n_timesteps = 0;
+    // Upload the baseline to tensors whose shapes match the host cache.
+    bool upload(ggml_backend_t backend, ggml_tensor * conf_cnn, ggml_tensor * conf_att,
+                ggml_tensor * est_cnn, ggml_tensor * est_att) const;
+
     void clear() {
         conformer_cnn_cache.clear();
         conformer_cnn_ne.clear();
@@ -1689,12 +1703,14 @@ class flowGGUFModelRunner {
                                const float *               spk_bc,
                                int64_t                     B,
                                int                         n_timesteps,
-                               float                       temperature);
+                               float                       temperature,
+                               int64_t                     first_chunk_tokens = 28);
     bool restore_host_caches(const flowStreamCacheHost & cache_host,
                              const float *               spk_bc,
                              int64_t                     B,
                              int                         n_timesteps,
-                             float                       temperature);
+                             float                       temperature,
+                             int64_t                     first_chunk_tokens);
 
     // ============== ANE 路径专用：encoder-only inference ==============
     // 与 inference_chunk 共享 conformer cache（cache_in/out 中只用 conformer 部分），
@@ -1846,7 +1862,8 @@ struct hg2_snake {
     static ggml_tensor * hg_snake_build_graph(ggml_context * ctx,
                                               ggml_tensor *  x_tcb,
                                               ggml_tensor *  alpha_c,
-                                              bool           use_cpu_custom_ops = false);
+                                              bool           use_cpu_custom_ops = false,
+                                              bool           fuse_f16_cast = false);
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -1934,11 +1951,14 @@ namespace omni {
 namespace vocoder {
 namespace hifigan2 {
 struct hg2_stft16 {
+    static ggml_tensor * build_windowed_frames(ggml_context * ctx, ggml_tensor * x_tb,
+                                               ggml_tensor * window, bool use_cpu_custom_ops);
     static bool hg_stft16_build_graph(ggml_context *            ctx,
                                        const hg2_stft16_params & params,
                                        ggml_tensor *             x_tb,
                                        ggml_tensor **            out_real_ftb,
-                                       ggml_tensor **            out_imag_ftb);
+                                       ggml_tensor **            out_imag_ftb,
+                                       bool                      use_cpu_custom_ops = false);
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -2012,23 +2032,68 @@ namespace vocoder {
 namespace hifigan2 {
 struct hg2_model;
 }
-struct voc_hg2_model;
+struct voc_hg2_exec_cache;
+
+// Graph slots share one arena and execute serially.
+class voc_hg2_cache_keys {
+public:
+    static constexpr int kFirstChunkSlot = 0;
+    static constexpr int kSteadySlot = 1;
+    static constexpr int kDynamicSlot = 2;
+    static constexpr int kNumSlots = 4;
+
+    int find(int64_t T_mel, int64_t Tc);
+    int replacement(int64_t T_mel, int64_t Tc) const;
+    void set(int slot, int64_t T_mel, int64_t Tc);
+    void clear(int slot);
+
+    static constexpr int64_t kFirstTmel = 50;
+    static constexpr int64_t kSteadyTmel = 58;
+    static constexpr int64_t kSteadyTc = 8 * hifigan2::hg2_hift_generator::HG2_SAMPLES_PER_MEL;
+
+private:
+    struct shape {
+        int64_t T_mel = -1;
+        int64_t Tc = -1;
+    };
+    shape slots_[kNumSlots];
+    int next_dynamic_ = kDynamicSlot;
+};
+
+class voc_hg2_graph_binding {
+public:
+    bool bind(ggml_gallocr_t arena, ggml_context * ctx, ggml_cgraph * graph);
+
+private:
+    uint64_t generation_ = 0;
+};
+
 struct voc_hg2_runner;
 struct voc_hg2_model {
     std::string gguf_path;
     ggml_backend_t backend = nullptr;
     ggml_gallocr_t galloc  = nullptr;
     std::shared_ptr<void> weights_owner;
-    std::shared_ptr<void> exec_cache;
+    std::shared_ptr<voc_hg2_exec_cache> exec_cache;
     std::shared_ptr<hifigan2::hg2_model> hg2;
     int32_t num_threads = 1;
     ~voc_hg2_model() { voc_hg2_model_free(); }
     bool voc_hg2_model_init_from_gguf(const std::string & gguf_path_in,
                                       const std::string & device,
-                                      int32_t             num_threads_in);
+                                      int32_t             num_threads_in,
+                                      int64_t             first_mel_frames = 50,
+                                      const duplex_cpu::stage & cpu_budget = {});
     void voc_hg2_model_set_num_threads(int32_t n_threads);
-    void voc_hg2_model_reset_stream();
     void voc_hg2_model_free();
+
+    ggml_threadpool_t cpu_threadpool() const { return cpu_pool_.get(); }
+
+private:
+    friend struct voc_hg2_runner;
+    // The backend borrows this pool. Model setup/teardown require exclusive ownership.
+    std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> cpu_pool_{nullptr, ggml_threadpool_free};
+    bool cpu_pool_pinned_ = false;
+    std::mutex exec_mutex_;
 };
 struct voc_hg2_runner {
     voc_hg2_model * model = nullptr;
@@ -2042,6 +2107,7 @@ struct voc_hg2_runner {
                              int64_t                    T_mel,
                              std::vector<float> &       out_wave_bt,
                              int64_t &                  out_T_audio) const;
+    // Read at most max_source_samples from the end of the source tensor.
     bool voc_hg2_runner_eval_stream(const std::vector<float> & speech_feat_bct,
                                     int64_t                    T_mel,
                                     const std::vector<float> & cache_source_bt1,
@@ -2049,7 +2115,8 @@ struct voc_hg2_runner {
                                     std::vector<float> &       out_wave_bt,
                                     int64_t &                  out_T_audio,
                                     std::vector<float> &       out_source_bt1,
-                                    int64_t &                  out_T_source) const;
+                                    int64_t &                  out_T_source,
+                                    int64_t                    max_source_samples = INT64_MAX) const;
 };
 }  // namespace vocoder
 }  // namespace omni
@@ -2098,7 +2165,7 @@ class Token2Mel {
         return push_tokens(tokens.data(), (int64_t) tokens.size(), is_final, mel_bct_out);
     }
 
-    void reset_stream();
+    bool reset_stream();
     void set_num_threads(int n_threads) { runner_.set_num_threads(n_threads); }
 
     bool is_ane_mode() const { return backend_kind_ == Backend::ANE; }
@@ -2109,6 +2176,18 @@ class Token2Mel {
     static constexpr int32_t kPreLookahead = 3;
     static constexpr int32_t kChunkMain    = 25;
     static constexpr int32_t kDt           = kChunkMain + kPreLookahead;
+    static constexpr int32_t kMelFramesPerToken = 2;
+
+    static constexpr int kMinFirstChunkTokens = 13 + kPreLookahead;
+    void set_first_chunk_tokens(int tokens) {
+        first_chunk_tokens_ = tokens >= kMinFirstChunkTokens && tokens <= kDt ? tokens : kDt;
+    }
+    static constexpr int64_t valid_mel_frames(int64_t graph_tokens, int64_t input_tokens, bool final) {
+        const int64_t rendered = graph_tokens - (final ? 0 : kPreLookahead);
+        return (input_tokens < rendered ? input_tokens : rendered) * kMelFramesPerToken;
+    }
+    int first_chunk_tokens() const { return is_ane_mode() ? kDt : first_chunk_tokens_; }
+
     // ANE 后端专用常量（与 ane_export_dit.py 写死的 mlpackage 形状一致）
     static constexpr int32_t kAneChunkSize    = 56;   // mel frames per call (kDt × 2)
     static constexpr int32_t kAneMaxCacheLen  = 600;
@@ -2136,6 +2215,7 @@ class Token2Mel {
     bool infer_one_chunk_ane_(const std::vector<int32_t> & chunk_bt, bool last_chunk,
                               std::vector<float> & mel_bct);
 
+    int                  first_chunk_tokens_ = kDt;
     Backend             backend_kind_   = Backend::GGUF;
     flowGGUFModelRunner runner_;
     bool                model_loaded_   = false;
@@ -2245,7 +2325,20 @@ class Token2Wav {
                      const std::string & vocoder_gguf,
                      const std::string & device_token2mel    = "gpu",
                      const std::string & device_vocoder      = "gpu",
-                     const std::string & coreml_model_path  = "");
+                     const std::string & coreml_model_path  = "",
+                     const duplex_cpu::stage & vocoder_budget = {});
+
+    // Use on a fresh instance. Each preparation method owns a separate
+    // component and can run on its own lane. Join both before finishing or
+    // destroying the instance.
+    bool prepare_token2mel_from_cache(const std::string & encoder_gguf,
+                                      const std::string & flow_matching_gguf,
+                                      const std::string & flow_extra_gguf,
+                                      const std::string & prompt_cache_gguf,
+                                      const std::string & device);
+    bool prepare_vocoder(const std::string & vocoder_gguf, const std::string & device,
+                         int first_window = Token2Mel::kDt, const duplex_cpu::stage & vocoder_budget = {});
+    bool finish_prepared_stream();
 
     bool start_stream_with_prompt_cache_gguf(const std::string & prompt_cache_gguf_path,
                                              int                 n_timesteps = -1,
@@ -2269,20 +2362,26 @@ class Token2Wav {
         return push_tokens_window(tokens.data(), (int64_t) tokens.size(), is_final, wave_bt_out, out_T_audio);
     }
 
-    void reset_stream();
+    bool reset_stream();
     void set_num_threads(int n_threads);
 
+    void set_first_chunk_tokens(int tokens) { t2m_.set_first_chunk_tokens(tokens); }
+    int first_chunk_tokens() const { return t2m_.first_chunk_tokens(); }
+
     static constexpr int32_t kSampleRate = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLING_RATE;
+    static constexpr int32_t kMelCacheLen    = 8;
+    static constexpr int32_t kSamplesPerMel  = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLES_PER_MEL;
+    static constexpr int32_t kSourceCacheLen = kMelCacheLen * kSamplesPerMel;
+
+    static constexpr int64_t emitted_samples(int64_t vocoder_samples, bool final) {
+        return !final && vocoder_samples > kSourceCacheLen ? vocoder_samples - kSourceCacheLen : vocoder_samples;
+    }
 
   private:
     Token2Mel t2m_;
 
     omni::vocoder::voc_hg2_model  voc_model_{};
     omni::vocoder::voc_hg2_runner voc_runner_{};
-
-    static constexpr int32_t kMelCacheLen    = 8;
-    static constexpr int32_t kSamplesPerMel  = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLES_PER_MEL;
-    static constexpr int32_t kSourceCacheLen = kMelCacheLen * kSamplesPerMel;
 
     std::vector<float> voc_mel_cache_bct_;
 
@@ -2295,13 +2394,14 @@ class Token2Wav {
     // Persistent scratch buffers reused across push_tokens_window chunks (zero steady-state mallocs).
     std::vector<float> mel_bct_buf_;
     std::vector<float> mel_in_bct_buf_;
-    std::vector<float> voc_out_source_buf_;
     std::vector<float> voc_next_mel_cache_buf_;
     std::vector<float> voc_next_source_cache_buf_;
     std::vector<float> voc_next_speech_cache_buf_;
 
     int64_t stream_call_id_ = 0;
     bool    models_loaded_  = false;
+    bool    token2mel_prepared_ = false;
+    bool    vocoder_prepared_   = false;
 };
 
 struct Token2WavSession {
@@ -2314,7 +2414,20 @@ struct Token2WavSession {
                                      const std::string & device_vocoder      = "gpu",
                                      int                 n_timesteps         = 10,
                                      float               temperature         = 1.0f,
-                                     const std::string & coreml_model_path  = "");
+                                     const std::string & coreml_model_path  = "",
+                                     const duplex_cpu::stage & vocoder_budget = {});
+
+    bool init_from_prompt_cache_candidates(const std::string & encoder_gguf,
+                                           const std::string & flow_matching_gguf,
+                                           const std::string & flow_extra_gguf,
+                                           const std::vector<std::string> & candidates,
+                                           const std::string & vocoder_gguf,
+                                           const std::string & device_token2mel,
+                                           const std::string & device_vocoder,
+                                           int n_timesteps, float temperature,
+                                           const std::string & coreml_model_path,
+                                           std::string & selected,
+                                           const duplex_cpu::stage & vocoder_budget = {});
 
     bool init_from_prompt_bundle(const std::string & encoder_gguf,
                                  const std::string & flow_matching_gguf,
@@ -2325,7 +2438,8 @@ struct Token2WavSession {
                                  const std::string & device_vocoder      = "gpu",
                                  int                 n_timesteps         = 10,
                                  float               temperature         = 1.0f,
-                                 const std::string & coreml_model_path  = "");
+                                 const std::string & coreml_model_path  = "",
+                                 const duplex_cpu::stage & vocoder_budget = {});
 
     bool feed_tokens(const int32_t * tokens, int64_t n_tokens, bool is_final, std::vector<float> & wave_bt_out);
 
@@ -2360,7 +2474,7 @@ struct Token2WavSession {
         return feed_tokens(tokens.data(), (int64_t) tokens.size(), is_final, on_audio_chunk);
     }
 
-    void reset();
+    bool reset();
 
     Token2Wav t2w;
 

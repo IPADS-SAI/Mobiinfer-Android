@@ -209,7 +209,7 @@ class ChatAdapter(
     private var onImageClick: ((String) -> Unit)? = null
     private var onImageLongClick: ((String) -> Unit)? = null
     private var onCopyResponse: ((String) -> Unit)? = null
-    internal var onReplyFile: ((View, ChatMessage.AiMessage) -> Unit)? = null
+    internal var onReplyFile: ((View, ChatMessage.AiMessage, String) -> Unit)? = null
     private var onImageErrorClick: ((String) -> Unit)? = null
     internal var imageReseedAction: ((ChatMessage.ImageResult) -> (() -> Unit)?)? = null
 
@@ -1381,11 +1381,16 @@ class ChatAdapter(
                 tvText.visibility = View.GONE
             }
             updateCopyActions(answer, isGenerating)
-            if (row != null && answer != null && onReplyFile != null && ReplyMarkdown.safeToExport(row, answer)) {
+            val exportMarkdown = if (row != null && answer != null && onReplyFile != null) {
+                ReplyMarkdown.extract(row, answer)
+            } else {
+                null
+            }
+            if (row != null && exportMarkdown != null) {
                 btnReplyFile.tag = row
                 btnReplyFile.visibility = View.VISIBLE
                 btnReplyFile.setOnClickListener { anchor ->
-                    if (anchor.tag === row) onReplyFile?.invoke(anchor, row)
+                    if (anchor.tag === row) onReplyFile?.invoke(anchor, row, exportMarkdown)
                 }
             } else {
                 clearReplyFileAction()

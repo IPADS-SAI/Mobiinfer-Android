@@ -494,12 +494,25 @@ if (TARGET gguf-model-data)
     target_compile_definitions(export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
 
-# Dense request/slot lifecycle; no model or backend is required.
 find_package(Threads REQUIRED)
+
+add_executable(test-omni-async-pipeline test-omni-async-pipeline.cpp)
+target_compile_features(test-omni-async-pipeline PRIVATE cxx_std_17)
+target_link_libraries(test-omni-async-pipeline PRIVATE Threads::Threads)
+llama_test(test-omni-async-pipeline)
+set_tests_properties(test-omni-async-pipeline PROPERTIES TIMEOUT 30)
+
+# Dense request/slot lifecycle and, when linked on Linux, Vulkan disk cache integration.
 add_executable(test-vulkan-pipeline test-vulkan-pipeline.cpp)
 target_link_libraries(test-vulkan-pipeline PRIVATE Threads::Threads)
 llama_test(test-vulkan-pipeline)
 set_tests_properties(test-vulkan-pipeline PROPERTIES TIMEOUT 30)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET ggml-vulkan AND NOT GGML_BACKEND_DL)
+    target_compile_features(test-vulkan-pipeline PRIVATE cxx_std_17)
+    target_compile_definitions(test-vulkan-pipeline PRIVATE TEST_VULKAN_PIPELINE_CACHE)
+    target_link_libraries(test-vulkan-pipeline PRIVATE ggml-vulkan ggml-base)
+    set_tests_properties(test-vulkan-pipeline PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK vulkan)
+endif()
 
 add_executable(test-vulkan-uma test-vulkan-uma.cpp)
 target_compile_features(test-vulkan-uma PRIVATE cxx_std_17)
@@ -1026,6 +1039,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-perf-timer-mid-decode-sync PROPERTIES TIMEOUT 30)
 endif()
 
+if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+    add_executable(test-omni-tts-cond-cache test-omni-tts-cond-cache.cpp)
+    target_link_libraries(test-omni-tts-cond-cache PRIVATE omni)
+    target_compile_features(test-omni-tts-cond-cache PRIVATE cxx_std_17)
+    llama_test(test-omni-tts-cond-cache)
+    set_tests_properties(test-omni-tts-cond-cache PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
+endif()
+
 if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     add_executable(test-server-e2e-smoke
         test-server-e2e-smoke.cpp
@@ -1191,6 +1212,45 @@ target_include_directories(test-hexagon-mm-dispatch PRIVATE
 llama_test(test-hexagon-mm-dispatch)
 set_tests_properties(test-hexagon-mm-dispatch PROPERTIES TIMEOUT 30)
 
+# Pure-host Hexagon permanent rpcmem quarantine ledger, teardown dedup, policy,
+# and RTLD_LOCAL dynamic-symbol resolution tests.
+add_executable(test-hexagon-rpcmem-quarantine test-hexagon-rpcmem-quarantine.cpp)
+target_compile_features(test-hexagon-rpcmem-quarantine PRIVATE cxx_std_17)
+target_include_directories(test-hexagon-rpcmem-quarantine PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+target_link_libraries(test-hexagon-rpcmem-quarantine PRIVATE Threads::Threads)
+if (UNIX)
+    add_library(test-hexagon-quarantine-modern-plugin SHARED
+        test-hexagon-rpcmem-quarantine-plugin.cpp)
+    target_compile_features(test-hexagon-quarantine-modern-plugin PRIVATE cxx_std_17)
+    target_compile_definitions(test-hexagon-quarantine-modern-plugin PRIVATE
+        TEST_QUARANTINE_PLUGIN_MODERN_ABI=1)
+    target_include_directories(test-hexagon-quarantine-modern-plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+    set_target_properties(test-hexagon-quarantine-modern-plugin PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture")
+
+    add_library(test-hexagon-quarantine-legacy-plugin SHARED
+        test-hexagon-rpcmem-quarantine-plugin.cpp)
+    target_compile_features(test-hexagon-quarantine-legacy-plugin PRIVATE cxx_std_17)
+    target_include_directories(test-hexagon-quarantine-legacy-plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+    set_target_properties(test-hexagon-quarantine-legacy-plugin PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture")
+
+    add_dependencies(test-hexagon-rpcmem-quarantine
+        test-hexagon-quarantine-modern-plugin
+        test-hexagon-quarantine-legacy-plugin)
+    target_compile_definitions(test-hexagon-rpcmem-quarantine PRIVATE
+        TEST_QUARANTINE_MODERN_PLUGIN_PATH="$<TARGET_FILE:test-hexagon-quarantine-modern-plugin>"
+        TEST_QUARANTINE_LEGACY_PLUGIN_PATH="$<TARGET_FILE:test-hexagon-quarantine-legacy-plugin>")
+    target_link_libraries(test-hexagon-rpcmem-quarantine PRIVATE ${CMAKE_DL_LIBS})
+endif()
+llama_test(test-hexagon-rpcmem-quarantine)
+set_tests_properties(test-hexagon-rpcmem-quarantine PROPERTIES TIMEOUT 30)
+
 # Pure-host Qwen4 PLE hoist split reduction & async madvise pool tests.
 if (UNIX)
     add_executable(test-qwen4-ple-hoist-sync test-qwen4-ple-hoist-sync.cpp)
@@ -1231,6 +1291,14 @@ if (UNIX AND NOT APPLE)
 endif()
 llama_test(test-gdn-ring-fp16snap)
 set_tests_properties(test-gdn-ring-fp16snap PROPERTIES TIMEOUT 60)
+
+add_executable(test-dspark-shortlist-winner test-dspark-shortlist-winner.cpp)
+target_include_directories(test-dspark-shortlist-winner PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+target_link_libraries(test-dspark-shortlist-winner PRIVATE ggml)
+llama_test(test-dspark-shortlist-winner)
+set_tests_properties(test-dspark-shortlist-winner PROPERTIES TIMEOUT 30)
 
 # Pure-host Hexagon contiguous Q8_0 copy solver & safe enqueue_cpy contract tests.
 add_executable(test-hexagon-cpy-q8
@@ -1299,6 +1367,7 @@ set(MOBI_L0_CTESTS
     test-dflash-fused-inject-denoise
     test-dflash-swa-sink
     test-dspark-shortlist
+    test-dspark-shortlist-winner
     test-dspine-attn-rot
     test-dspine-bm-sparse
     test-dspine-clsm-dflash
@@ -1312,6 +1381,7 @@ set(MOBI_L0_CTESTS
     test-hexagon-cpy-q8
     test-hexagon-mm-dispatch
     test-hexagon-peer-dep
+    test-hexagon-rpcmem-quarantine
     test-hexagon-rtt
     test-hexagon-wait
     test-htp-dcache
@@ -1386,6 +1456,8 @@ set(MOBI_L0_CTESTS
     test-mtmd-image-preproc
     test-mtmd-bounds
     test-clip-graph-cache
+    test-omni-async-pipeline
+    test-omni-tts-cond-cache
     test-opbuf-mask
     test-paged-kv-cache
     test-perf-timer-mid-decode-sync

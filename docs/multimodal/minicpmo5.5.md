@@ -92,6 +92,38 @@ T2W_EXPORT_CACHE_DIR=./MiniCPM-o-5_5-gguf/token2wav-gguf \
     ./build/bin/llama-omni-cli -m ./MiniCPM-o-5_5-gguf/model.gguf --test tools/omni/assets/default_ref_audio/default_ref_audio 0
 ```
 
+### Sidecar selection and precision comparisons
+
+The C++ Omni runtime automatically prefers the available `encoder-Q8_0.gguf`,
+`flow_matching-Q8_0.gguf`, and `flow_extra-Q8_0.gguf` in the bundle's
+`token2wav-gguf/` directory, paired with `causal_hift-F16.gguf` when available.
+It can also load older bundles with unsuffixed files. Set `OMNI_T2W_PRECISION`
+in the runtime process to compare weight sets:
+
+| Value | Encoder and flow matching | Flow extra | Vocoder |
+|---|---|---|---|
+| `q8_0` | Q8_0 | Q8_0 | F16 CausalHiFT |
+| `f16` | F16 | F16 if available, otherwise F32 | F16 CausalHiFT |
+| `f32` | F32 (including the original unsuffixed files) | F32 | F32 CausalHiFT |
+
+A forced set must be present for C++ Token2Wav to initialize. Backend fallback
+to CPU reuses the selected files. Startup logs show the paths used.
+
+Android video calls and native duplex auto-discovery prefer the compact
+`MiniCPM-o-5-vision-Q8_0-pad4320.gguf` and fall back to
+`MiniCPM-o-5-vision-F16-pad4320.gguf` when Q8_0 is absent. Set
+`OMNI_VISION_PRECISION=q8_0` or `OMNI_VISION_PRECISION=f16` in the runtime
+process to select that compact file explicitly. A native caller that passes an
+explicit vision path controls its own selection.
+
+The `vision-4x` weights are intended for simplex OCR and VQA. Both projector
+variants use `clip.projector_type=minicpmv4_7` and 14-pixel patches. For a 448-pixel
+square tile, the compact scale-factor-4 projector uses the intermediate
+ViT merger and produces 64 tokens. The scale-factor-2 projector omits that
+merger and produces 256 tokens. The GGUF controls the scale. The C++ prefill
+path reads the resulting grid and token count from the vision encoder.
+For live video, `max_slice_nums=1` limits the frame to the overview tile.
+
 ### 2.3 One-Command Full Bundle Conversion (`convert_o55.sh`)
 
 `tools/omni/convert/convert_o55.sh` converts all sub-modules (LLM, Vision `mmproj`, Whisper APM, 20L Llama TTS + Semantic Projector) and stages `token2wav-gguf/` in one command:
@@ -237,31 +269,32 @@ MiniCPM-o-5_5-gguf/
     └── prompt_cache.gguf                       # Pre-baked reference voice cache (version 2)
 ```
 
-### 3.2 Android / Hexagon HTP LES Bundle (`minicpm-o-5_5-q3k/` or `minicpm-o-5_5-q40/`)
+### 3.2 Android / Hexagon HTP LES Bundle (Crown HQ3 / HQ4)
 
-Note that `convert_gguf_hexagon.py` writes `experts-htp-compact/` (when `--compact-q3k` is set) or `experts-htp-tiled/` (for `Q4_0` / `Q2_K`); rename or stage that directory as `experts/` alongside the multimodal folders to match the `ModelInfo` Android bundle layout:
+The Crown catalog bundles use the same layout under their respective model directories. This example shows HQ3.
 
 ```text
-minicpm-o-5_5-q3k/
+minicpm-o-5_5-iq3-nl-g16/
 ├── models/
+│   ├── dspark-MiniCPM-o-5_5-IQ4_NL.gguf    # Optional draft
 │   └── minicpm-o55-les-hexagon.gguf            # Stripped dense base GGUF (resident on HTP0)
 ├── experts/
 │   ├── layer_000.bin ... layer_039.bin         # 40 Hexagon-packed expert shards (O_DIRECT aligned)
 │   └── manifest.json                           # Layout metadata, SHA-256 & per-expert IEEE CRC32
 ├── vision/
-│   └── MiniCPM-o-5-vision-F16.gguf
+│   └── MiniCPM-o-5-vision-F16-pad4320.gguf
 ├── audio/
-│   └── MiniCPM-o-5-audio-F16.gguf
+│   └── MiniCPM-o-5-audio-Q8_0.gguf
 ├── tts/
-│   ├── MiniCPM-o-5-tts-F16.gguf
+│   ├── MiniCPM-o-5-tts-Q8_0.gguf
 │   └── projector.gguf
 ├── token2wav-gguf/
-│   ├── encoder.gguf
-│   ├── flow_matching.gguf
-│   ├── flow_extra.gguf
+│   ├── encoder-Q8_0.gguf
+│   ├── flow_matching-Q8_0.gguf
+│   ├── flow_extra-Q8_0.gguf
 │   ├── causal_hift.gguf
-│   └── prompt_cache.gguf
-└── SHA256SUMS                                  # Optional bundle integrity manifest
+│   └── prompt_cache-nt3.gguf
+└── SHA256SUMS                                  # Download integrity manifest
 ```
 
 ---
@@ -400,9 +433,21 @@ For HTTP-only orchestration, use the default voice reference. To provide custom 
 
 Android uses `com.mobiinfer.demo.OmniEngine`, backed by `app/src/main/cpp/minicpmo_jni.cpp`.
 
-In **Model Manager**, select an installed MiniCPM-o 5.5 bundle to open the voice screen. Allow microphone access, choose **Transcribe** or **Voice reply**, then hold the record button while speaking and release it to submit. Transcribe displays the text in the spoken language. Voice reply displays the answer and plays synthesized speech. Each recording starts a new turn in a turn-based voice session. Stop any exposed Local API session before opening the voice screen.
+On a fresh v0.5.16 install, open **Model Management → Duplex**, select **Crown HQ3** or **Crown HQ4**, and tap **Download**. Tap **Call** for live duplex audio and video or **Hold-to-talk** to open the turn-based voice screen. The Android build uses AGP 9.1.1 and the Gradle 9.3.1 wrapper. Allow microphone access, choose **Transcribe** or **Voice reply**, then hold the record button while speaking and release it to submit. Transcribe displays the text in the spoken language. Voice reply displays the answer and plays synthesized speech. Each recording starts a new turn in a turn-based voice session. Stop any exposed Local API session before opening the voice screen.
 
 The voice screen opens in Transcribe mode and loads the audio encoder and language model. When you submit a recording in Voice reply mode, the app first releases the transcription engine, then starts the reply engine with the bundle's TTS components and Token2Wav prompt cache. Repeated turns in the same mode reuse the engine. Audio processing stays on the phone. Temporary recordings and generated WAV files are removed when the voice session closes.
+
+Omni starts the reply engine on three parallel lanes by default when the
+target and draft use HTP0, the audio encoder and Token2Mel use Vulkan, and
+TTS and HiFT use the CPU. With a compatible prompt cache, the CPU lane
+loads HiFT while the Vulkan lane prepares Token2Mel. Omni retries through
+the standard Token2Wav loader if split loading fails. Set
+`OMNI_PARALLEL_INIT=0` to select serial startup.
+
+For C++ GGUF duplex speech, `OMNI_T2W_FIRST_CHUNK_TOKENS` sets the first window of each speaking turn, including its three lookahead tokens. The default is 16 (13 + 3). Use a value from 16 to 28, where 28 selects the standard 25 + 3 window from the start. Invalid values use 16. Later streaming windows use 25 + 3.
+
+Set `OMNI_T2W_NT=2` to opt into the two-step ODE profile with a matching `token2wav-gguf/prompt_cache-nt2.gguf`. If the two-step cache is unavailable or fails validation, the engine tries `prompt_cache-nt3.gguf` and then `prompt_cache.gguf` before the other installed defaults. `OMNI_T2W_PROMPT_CACHE` takes precedence for explicit profile and voice selections.
+
 
 ### 5.1 Architecture & Hardware Isolation on Snapdragon
 
@@ -410,12 +455,34 @@ The voice screen opens in Transcribe mode and loads the audio encoder and langua
 - **Accelerator Partitioning**:
   - **Qwen3.5-MoE 35B-A3B (`models/minicpm-o55-les-hexagon.gguf` + `experts/`)** runs on the **Qualcomm Hexagon NPU (`HTP0`)** with elastic `O_DIRECT` LES expert streaming and per-expert CRC32 verification.
   - **SigLIP VPM and Whisper APM** automatically skip `HTP*` devices and execute on mobile Vulkan GPU / ARM CPU.
-  - **20L Llama TTS and CausalHiFT Token2Wav** are pinned to **ARM CPU** (`tts_gpu_layers = 0`, `token2wav_device = "cpu"`) inside `minicpmo_jni.cpp`, preventing DSP context/HVX contention while streaming 24 kHz audio concurrently with LLM unit decoding.
+  - **20L Llama TTS and the CausalHiFT vocoder** normally run on ARM CPU. JNI requests Vulkan for Token2Mel, which can fall back to CPU.
 - **Catalog Entries (`ModelInfo.kt`)**:
+  - `minicpm-o-5_5-iq3-nl-g16` — *Crown HQ3 (IQ3_NL_G16, NPU)* (~26.8 GB)
+  - `minicpm-o-5_5-iq4-nl` — *Crown HQ4 (IQ4_NL, NPU)* (~30.8 GB)
   - `minicpm-o-5_5-q3k` — *MiniCPM-o 5.5 35B-A3B (Q3_K Compact, NPU)* (`~21.5 GB`)
   - `minicpm-o-5_5-q40` — *MiniCPM-o 5.5 35B-A3B (Q4_0, NPU)* (`~26.5 GB`)
 
-Place the Hexagon LES bundle directory (Section 3.2) under the app's model storage root (`<app_files_dir>/models/minicpm-o-5_5-q3k/`).
+Place Crown HQ3 in `<app_files_dir>/models/minicpm-o-5_5-iq3-nl-g16/` or Crown HQ4 in `<app_files_dir>/models/minicpm-o-5_5-iq4-nl/` (Section 3.2).
+
+#### Full-duplex runtime settings
+
+- `OMNI_KV_TYPE=f16` or `q8_0` overrides the standalone Hexagon duplex target’s KV precision. Short Q8_0 contexts reserve resident KV by default. An explicit paging configuration takes precedence.
+- `LLAMA_MOE_LIVE_UNION_INDEXED=1` enables indexed live-union MoE admission by default. Set it to `0` to use the scanning path.
+- `GGML_VK_PIPELINE_CACHE_DIR` sets the Vulkan pipeline cache directory. `GGML_VK_PIPELINE_CACHE_BUILD` adds a build identifier to its key. Android supplies both at startup.
+
+##### CPU budgets
+
+By default, Android schedules full-duplex TTS and CausalHiFT threads across the allowed CPUs. With `OMNI_DUPLEX_CPU_AFFINITY=1`, Omni reads the calling thread's allowed CPU mask and each allowed CPU's `cpufreq/cpuinfo_max_freq` from sysfs. With at least six usable CPUs and complete frequency data, it gives CPU TTS decode and batch work and the CPU CausalHiFT vocoder separate ggml pools. Each pool assigns one thread per selected CPU, including the graph caller. It leaves both fastest cores free when they form a two-core prime tier. Otherwise, it leaves one core at each end of the frequency ranking free. Both pools stay on the fastest remaining tier when it can supply at least one core per stage. FastRPC and Android audio, UI, and camera threads remain under their existing scheduling policies.
+
+On a 2+6 Oryon topology, each pool gets three performance cores and both prime cores stay available. A 1+5+2 topology gives TTS three and the vocoder two performance cores. With only three performance cores available, TTS gets two and the vocoder one. Equal-frequency CPUs are ordered by descending CPU ID. Set the following environment variables before creating the Omni context.
+
+| Variable | Values and effect |
+| --- | --- |
+| `OMNI_DUPLEX_CPU_AFFINITY` | Disabled by default. Set `1`, `true`, `on`, or `yes` to opt in on Android. `force` also enables it on Linux hosts, lowers the minimum to four usable CPUs, and treats unavailable frequency data as a uniform topology. Values are case-insensitive. |
+| `OMNI_DUPLEX_TTS_THREADS` | Maximum threads for the TTS pool. Accepts a decimal integer from 1 to 512, with a default of 3. |
+| `OMNI_DUPLEX_VOCODER_THREADS` | Maximum threads for the CPU vocoder pool. Accepts a decimal integer from 1 to 512, with a default of 3. |
+
+Thread limits are capped by the available cores after reserving headroom and keeping at least one core per stage. Invalid limits use the defaults. CPU Token2Mel and an uncoordinated vocoder still use `TOKEN2WAV_THREADS`. Simplex sessions and sessions with an explicit NUMA strategy use the existing settings. The standard opt-in requires Android and at least six usable CPUs.
 
 ### 5.2 Kotlin Simplex & Full-Duplex Usage Example
 
@@ -429,13 +496,13 @@ import com.mobiinfer.demo.RuntimeBackend
 import java.io.File
 
 fun runOmniDuplexSession(modelsRoot: File, micChunks16k: Sequence<Pair<FloatArray, ByteArray?>>) {
-    val modelInfo = ModelInfo.findModelFor("minicpm-o-5_5-q3k", RuntimeBackend.NPU_HEXAGON)
+    val modelInfo = ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON)
         ?: error("MiniCPM-o 5.5 model catalog entry not available on this backend")
-    val modelDir = File(modelsRoot, modelInfo.id)
+    val modelDir = File(modelsRoot, modelInfo.effectiveDirName)
 
     OmniEngine().use { engine ->
         // 1. Register streaming 24 kHz PCM listener (invoked from native Token2Wav thread)
-        engine.setAudioChunkListener(AudioChunkListener { samples, sampleRate, isFinal ->
+        engine.setAudioChunkListener(AudioChunkListener { samples, sampleRate, isFinal, _ ->
             // Write float32 PCM [-1.0f, 1.0f] at 24000 Hz to AudioTrack (ENCODING_PCM_FLOAT)
             playPcmFloat24k(samples, sampleRate, isFinal)
         })

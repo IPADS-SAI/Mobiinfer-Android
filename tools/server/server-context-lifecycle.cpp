@@ -150,6 +150,7 @@ void server_context_impl::destroy() {
     ctx_tgt = nullptr;
     model_tgt = nullptr;
     kv_trim_pending = false;
+    mmproj_unload_pending = false;
 
     publish_mctx(nullptr);
     mtmd_ready.store(false, std::memory_order_release);
@@ -162,6 +163,7 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
     bool is_resume = sleeping;
     mmproj_load_failed = false;
     kv_trim_pending = false;
+    mmproj_unload_pending = false;
 
     SRV_INF("loading model '%s'\n", params.model.path.c_str());
 
@@ -800,6 +802,9 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
 
         slot.callback_on_release = [this](int id_slot) {
             kv_trim_pending = true;
+            if (should_unload_mmproj_after_encode() && mtmd_ready.load(std::memory_order_acquire)) {
+                mmproj_unload_pending = true;
+            }
             queue_tasks.pop_deferred_task(id_slot);
         };
 
@@ -1009,6 +1014,10 @@ bool server_context::is_mmproj_loaded() const {
     return impl->is_mtmd_ready();
 }
 
+bool server_context::has_mmproj_context() const {
+    return impl->get_mctx() != nullptr;
+}
+
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
@@ -1032,6 +1041,7 @@ void server_context::restart_after_park() {
     impl->next_draft_slot     = 0;
     impl->n_empty_consecutive = 0;
     impl->kv_trim_pending     = false;
+    impl->mmproj_unload_pending = false;
     impl->thermal_guard.reset_streak();
     for (auto & slot : impl->slots) {
         slot.state = SLOT_STATE_IDLE;
@@ -1096,9 +1106,10 @@ server_reset_conversation_result server_context::reset_conversation(
         int32_t                       reclaim_moe_low_mb,
         int32_t                       unload_mmproj_low_mb,
         bool                          wait_if_busy,
-        const std::function<bool()> & should_stop) {
+        const std::function<bool()> & should_stop,
+        std::chrono::steady_clock::time_point deadline) {
     server_reset_conversation_result out{};
-    if (!impl || impl->queue_tasks.is_terminated()) {
+    if (!impl || impl->queue_tasks.is_terminated() || std::chrono::steady_clock::now() >= deadline) {
         return out;
     }
     auto abandoned = std::make_shared<std::atomic<bool>>(false);
@@ -1112,7 +1123,7 @@ server_reset_conversation_result server_context::reset_conversation(
     rd.post_task(std::move(task));
     auto res = rd.next([this, &should_stop]() {
         return impl->queue_tasks.is_terminated() || (should_stop && should_stop());
-    });
+    }, deadline);
     if (!res) {
         abandoned->store(true, std::memory_order_release);
         return out;
@@ -1147,7 +1158,7 @@ server_context_meta server_context::get_meta() const {
     auto bos_token_str = bos_id != LLAMA_TOKEN_NULL ? common_token_to_piece(impl->ctx_tgt, bos_id, true) : "";
     auto eos_token_str = eos_id != LLAMA_TOKEN_NULL ? common_token_to_piece(impl->ctx_tgt, eos_id, true) : "";
 
-    const bool has_mtmd = impl->is_mtmd_ready() || impl->has_deferred_mmproj();
+    const bool has_mtmd = impl->is_mtmd_ready() || impl->can_load_or_reload_mmproj();
     return server_context_meta {
         /* build_info             */ std::string(llama_build_info()),
         /* model_name             */ impl->model_name,

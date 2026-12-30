@@ -93,7 +93,8 @@ object ImageIdleReleaseController {
         private val lock = Any()
         private var startedCount = 0
         private var changingConfigurations = false
-        private var inBackground = false
+        // Publish the foreground transition on the first Activity start as well as on return.
+        private var inBackground = true
 
         fun onActivityStarted() {
             val enteredForeground = synchronized(lock) {
@@ -124,7 +125,7 @@ object ImageIdleReleaseController {
                         changingConfigurations = true
                     }
                     false
-                } else if (startedCount == 0) {
+                } else if (startedCount == 0 && !inBackground) {
                     changingConfigurations = false
                     inBackground = true
                     true

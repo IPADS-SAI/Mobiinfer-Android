@@ -110,6 +110,21 @@ public:
         return !queue_tasks.empty() || !queue_tasks_deferred.empty();
     }
 
+    // Returns true if any non-internal task is queued or deferred (ignoring
+    // internal SERVER_TASK_TYPE_NEXT_RESPONSE wakeups posted by update_slots()).
+    bool has_pending_work_tasks() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (!queue_tasks_deferred.empty()) {
+            return true;
+        }
+        for (const auto & task : queue_tasks) {
+            if (task.type != SERVER_TASK_TYPE_NEXT_RESPONSE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called
     //
@@ -242,6 +257,7 @@ struct server_response_reader {
     // Return nullptr if should_stop() is true or a positive wait limit expires.
     // note: if one error is received, it will stop further processing and return error result
     server_task_result_ptr next(const std::function<bool()> & should_stop, int max_wait_seconds = 0);
+    server_task_result_ptr next(const std::function<bool()> & should_stop, std::chrono::steady_clock::time_point deadline);
 
     struct batch_response {
         bool is_terminated = false; // if true, indicates that processing was stopped before all results were received

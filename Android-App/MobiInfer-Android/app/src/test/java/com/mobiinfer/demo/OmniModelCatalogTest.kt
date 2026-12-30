@@ -308,6 +308,7 @@ class OmniModelCatalogTest {
             Int::class.javaPrimitiveType,
             Int::class.javaPrimitiveType,
             String::class.java,
+            Boolean::class.javaPrimitiveType,
         )
         assertTrue("nativeInit must be native", Modifier.isNative(nativeInit.modifiers))
         assertEquals(Long::class.javaPrimitiveType, nativeInit.returnType)
@@ -361,12 +362,17 @@ class OmniModelCatalogTest {
         assertTrue(Modifier.isNative(nativeFree.modifiers))
         assertEquals(Void.TYPE, nativeFree.returnType)
 
+        val bargeIn = cls.getDeclaredMethod("nativeDuplexBargeIn", Long::class.javaPrimitiveType)
+        assertTrue(Modifier.isNative(bargeIn.modifiers))
+        assertEquals(Long::class.javaPrimitiveType, bargeIn.returnType)
+
         // Verify unmangled JNI callback name (never `internal`, which would mangle to `$app_debug`).
         val audioCb = cls.getDeclaredMethod(
             "onAudioChunkFromNative",
             FloatArray::class.java,
             Int::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType,
         )
         assertEquals("onAudioChunkFromNative", audioCb.name)
         assertEquals(Void.TYPE, audioCb.returnType)

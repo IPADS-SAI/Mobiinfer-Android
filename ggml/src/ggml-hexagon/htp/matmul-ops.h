@@ -41,6 +41,35 @@ extern "C" {
 // ≈9.4 MiB > 8 MB），由 solver 判 UNSUPPORTED 后回退 HMX。因此 6+ HVX context 的
 // 会话把窗口放宽到 32；12 只保留给 context 更少的会话。
 #define HTP_MM_MOE_HMX_MIN_NROWS 12
+#define HTP_MM_MOE_OCCUPANCY_MAX_TOKENS 160
+
+// Minimum average live rows per HMX M tile to keep the HMX plan.
+// IQ3_NL unpacks split 2+1 bit indices and expands each 32x64 block to two FP16
+// tiles. IQ4_NL uses a single nibble LUT and expands each 32x32 block to one.
+// Give IQ3_NL one more row to amortize that setup. These are conservative
+// dispatch cutoffs for sparse batches, separate from the token-count policy.
+static inline uint32_t htp_mm_moe_hmx_min_live_rows(int weight_type) {
+    switch (weight_type) {
+        case HTP_TYPE_IQ3_NL: return 8;
+        case HTP_TYPE_IQ4_NL: return 7;
+        default:             return 0;
+    }
+}
+
+static inline bool htp_mm_moe_prefer_hvx(
+        const uint32_t * counts, uint32_t n_experts, uint32_t min_live_rows) {
+    uint64_t live_rows = 0;
+    uint64_t m_tiles = 0;
+    for (uint32_t i = 0; i < n_experts; ++i) {
+        const uint32_t rows = counts[i];
+        live_rows += rows;
+        m_tiles += rows / HTP_MM_HMX_TILE_N_ROWS + (rows % HTP_MM_HMX_TILE_N_ROWS != 0);
+    }
+    // K and N tile counts are identical for every expert of this weight.
+    // Utilization is sum(rows) / (32 * sum(ceil(rows / 32))). Empty experts
+    // and skipped route IDs consume no tiles. Compare without division.
+    return live_rows < m_tiles * min_live_rows;
+}
 
 #define HTP_MM_WEIGHT_TILE_K_Q2_0             64
 #define HTP_MM_WEIGHT_TILE_SIZE_Q2_0          HTP_TENSOR_TILE_SIZE_Q2_0
@@ -184,7 +213,7 @@ struct htp_mm_kernel_params {
 
     uint8_t  n_hvx;              // Number of threads to spawn
     uint8_t  n_act_hvx;          // Number of threads for activation preparation
-    uint8_t  n_prefetch;         // Prefetch lookahead buffers/rows in VTCM
+    uint8_t  n_prefetch;         // HVX lookahead buffers/rows (also the optional HVX plan on routed HMX)
     uint8_t  n_weights;          // Number of weights for fused NX
 
     int32_t  m_chunk;            // Row chunk size (M chunk)

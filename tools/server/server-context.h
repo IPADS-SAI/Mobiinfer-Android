@@ -81,14 +81,15 @@ struct server_context_meta {
 
 struct server_deferred_mmproj_config {
     std::string path;
-    bool        use_gpu          = true;
-    bool        warmup           = true;
-    bool        allow_image      = true;
-    bool        allow_audio      = false;
-    int         image_min_tokens = -1;
-    int         image_max_tokens = -1;
+    bool        use_gpu              = true;
+    bool        warmup               = true;
+    bool        allow_image          = true;
+    bool        allow_audio          = false;
+    int         image_min_tokens     = -1;
+    int         image_max_tokens     = -1;
     int         image_max_slice_nums = -1;
-    int64_t     retry_timeout_ms = 60000;
+    bool        unload_after_encode  = false;
+    int64_t     retry_timeout_ms     = 60000;
 
     // Optional hook for on-demand media requests on the idle worker, right
     // before mtmd_init_from_file(), e.g. to free elastic MoE headroom.
@@ -140,6 +141,7 @@ struct server_context {
     void set_deferred_mmproj(server_deferred_mmproj_config config);
     bool has_deferred_mmproj() const;
     bool is_mmproj_loaded() const;
+    bool has_mmproj_context() const;
 
     // this function will block main thread until termination
     void start_loop();
@@ -183,11 +185,13 @@ struct server_context {
     // unload_mmproj_low_mb > 0, deferred mmproj is configured, no HTTP thread
     // or queued task holds the projector, and live MemAvailable is below that
     // watermark, unloads the lazy mmproj back to deferred mode for on-demand reload.
+    // With a finite deadline, only acknowledge results received before it.
     server_reset_conversation_result reset_conversation(
             int32_t                       reclaim_moe_low_mb   = 0,
             int32_t                       unload_mmproj_low_mb = 0,
             bool                          wait_if_busy         = true,
-            const std::function<bool()> & should_stop          = {});
+            const std::function<bool()> & should_stop          = {},
+            std::chrono::steady_clock::time_point deadline    = std::chrono::steady_clock::time_point::max());
 
     // get the underlying draft llama_context (if speculative draft is attached), or nullptr
     // not thread-safe, should only be used from the main thread

@@ -48,7 +48,7 @@ import org.junit.runner.RunWith
  *    24 kHz synthesized speech, 120 ms live token-streaming subtitles via `duplexPeekLiveText()`,
  *    and accurate whiteboard OCR recognition.
  *  - Phase 2: True mid-sentence barge-in (`duplexBargeIn()` while `isSpeak == true`, zero session
- *    restart) + spoken interruption (`RMS > 0.08`, `< 140 ms` 7-frame detector proof) -> cuts off
+ *    restart) + spoken interruption (`RMS > 0.08`, VAD barge-in within 600 ms) -> cuts off
  *    prior speech, processes the new instruction in the same duplex session, and executes
  *    asynchronous background tool calls via [OmniDuplexToolBridge] ("speak while working").
  */
@@ -121,13 +121,13 @@ class OmniVideoCallDuplexTest {
         assertTrue("Turn 2 audio must be 1.5–8.0s @ 16kHz", turn2Pcm.size in 24_000..128_000)
         assertTrue("Turn 2 barge-in audio RMS ($turn2Rms) must exceed 0.08", turn2Rms > 0.08f)
 
-        // Verify client-side <140ms (7 x 20ms frames > BARGE_IN_RMS_THRESHOLD) detector triggers on turn2Pcm.
+        // Verify the client-side VAD triggers on turn2Pcm during playback.
         val triggerMs = measureBargeInDetectorTriggerMs(turn2Pcm)
         assertTrue(
-            "Turn 2 speech failed to trigger 7-frame (140ms) barge-in threshold (triggerMs=$triggerMs)",
+            "Turn 2 speech failed to trigger VAD barge-in within 600 ms (triggerMs=$triggerMs)",
             triggerMs in 1..600,
         )
-        Log.i(TAG, "Verified client-side 7-frame (140ms) barge-in trigger window at ${triggerMs}ms into turn2 speech")
+        Log.i(TAG, "Verified client-side VAD barge-in at ${triggerMs}ms into turn2 speech")
 
         // Reset clipboard before call so Phase 2 proves live background clipboard write.
         runBlocking(Dispatchers.Main) {
@@ -159,7 +159,7 @@ class OmniVideoCallDuplexTest {
         val invalidAudioChunk = AtomicReference<String?>(null)
         val phase1AudioReadyLatch = CountDownLatch(1)
 
-        val audioListener = AudioChunkListener { samples, rate, _ ->
+        val audioListener = AudioChunkListener { samples, rate, _, _ ->
             if (rate != OmniEngine.OUTPUT_SAMPLE_RATE || samples.any { !it.isFinite() }) {
                 invalidAudioChunk.compareAndSet(null, "Invalid PCM chunk rate=$rate size=${samples.size}")
             }
@@ -583,29 +583,18 @@ class OmniVideoCallDuplexTest {
     }
 
     private fun measureBargeInDetectorTriggerMs(pcm16k: FloatArray): Int {
-        val frameSamples = OmniEngine.INPUT_SAMPLE_RATE / 50 // 320 samples = 20 ms
-        var consecutive = 0
-        var frameIdx = 0
-        while ((frameIdx + 1) * frameSamples <= pcm16k.size) {
-            var sumSq = 0.0
-            val base = frameIdx * frameSamples
-            for (i in 0 until frameSamples) {
-                val s = pcm16k[base + i].toDouble()
-                sumSq += s * s
+        val vad = OmniAudioVad()
+        val frameSamples = OmniAudioVad.FRAME_SAMPLES // 320 samples = 20 ms
+        var level = 0f
+        for (frameIndex in 0 until pcm16k.size / frameSamples) {
+            val offset = frameIndex * frameSamples
+            vad.processFrame(pcm16k, offset = offset, playing = true, playbackLevel = 1f)
+            level = OmniVoiceSession.computeNormalizedMicLevel(vad.frameRms.toFloat(), previousSmoothed = level)
+            if (vad.bargeIn) {
+                // Confirm normalized mic level reaches full duplex speech scale too.
+                assertTrue("Normalized mic level ($level) too low at barge-in", level > 0.35f)
+                return (offset + frameSamples) * 1000 / OmniEngine.INPUT_SAMPLE_RATE
             }
-            val rms = sqrt(sumSq / frameSamples.toDouble()).toFloat()
-            if (rms > OmniVoiceSession.BARGE_IN_RMS_THRESHOLD) {
-                consecutive++
-                if (consecutive >= OmniVoiceSession.BARGE_IN_CONSECUTIVE_FRAMES) {
-                    // Confirm normalized mic level reaches full duplex speech scale too.
-                    val level = OmniVoiceSession.computeNormalizedMicLevel(rms)
-                    assertTrue("Normalized mic level ($level) too low at barge-in", level > 0.35f)
-                    return (frameIdx + 1) * 20
-                }
-            } else {
-                consecutive = 0
-            }
-            frameIdx++
         }
         return -1
     }

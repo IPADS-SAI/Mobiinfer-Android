@@ -27,10 +27,11 @@ internal class ReplyFileTarget(
     val row: ChatMessage.AiMessage,
     private val conversation: String?,
     private val loadToken: Long,
+    private val markdown: String,
 ) {
     fun snapshot(current: String?, token: Long, messages: List<ChatMessage>): String? {
         if (token != loadToken || current != conversation || messages.none { it === row }) return null
-        return ReplyMarkdown.extract(row)
+        return markdown
     }
 }
 
@@ -40,17 +41,15 @@ internal object ReplyMarkdown {
         """(?i)</?(?:think|tool_(?:call|response|result)|function|param|untrusted_data)(?=[\s/>]|$)|<\|tool_call_|"tool_calls"\s*:""",
     )
 
-    fun extract(row: ChatMessage.AiMessage): String? {
+    fun extract(row: ChatMessage.AiMessage, normalizedAnswer: String? = null): String? {
         if (!row.hasCompletedReply()) return null
-        val answer = MarkdownEscape.normalizeResponseText(AssistantReply.parse(row.text).answer)
-        return answer.takeIf { safeToExport(row, it) }
+        val answer = normalizedAnswer ?: MarkdownEscape.normalizeResponseText(AssistantReply.parse(row.text).answer)
+        return answer.takeIf { it.isNotBlank() && safeToExport(row.text, it) }
     }
 
-    fun safeToExport(row: ChatMessage.AiMessage, answer: String): Boolean {
-        if (!row.hasCompletedReply() || answer.isBlank()) return false
+    private fun safeToExport(raw: String, answer: String): Boolean {
         // The display parser can fall back to a prefix for an unfinished thought,
         // or for a template-supplied opener followed only by a closing tag.
-        val raw = row.text
         if (raw != answer) {
             val open = raw.indexOf("<think>")
             val close = raw.indexOf("</think>")

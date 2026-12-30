@@ -624,6 +624,7 @@
     <string name="image_param_seed_random_action">New seed</string>
     <string name="image_param_width">Width (px)</string>
     <string name="image_param_height">Height (px)</string>
+    <string name="mcp_schema_budget_notice">MCP tools hidden to save chat context: %1$d</string>
     <string name="tool_restoring_context">Restoring the conversation…</string>
     <string name="image_param_seed_box">0–4294967295, leave empty for a new seed each time</string>
     <string name="tool_generating_image_short">Generating the image…</string>
@@ -1003,6 +1004,9 @@
     <string name="omni_voice_loading">Loading Omni model…</string>
     <string name="omni_voice_ready">Hold the button and speak, then release.</string>
     <string name="omni_voice_permission">Microphone permission is required to record.</string>
+    <string name="omni_hold_record_again">Hold again to record</string>
+    <string name="omni_hold_mic_settings_message">Allow microphone access in App Settings to record voice messages.</string>
+    <string name="omni_hold_mic_settings_action">App Settings</string>
     <string name="omni_voice_recording">Recording…</string>
     <string name="omni_voice_processing">Processing audio…</string>
     <string name="omni_voice_short">Recording too short. Please try again.</string>
@@ -1160,7 +1164,6 @@
     <string name="error_inference_missing_file">Required model files are missing. Check the model in Model Manager.</string>
     <string name="error_inference_htp">The Hexagon NPU could not initialize. Check device compatibility.</string>
     <string name="omni_vc_hint_connecting">Connecting…</string>
-    <string name="omni_vc_hint_listening">Both channels live · Film, chat, and assign tasks anytime</string>
     <string name="omni_vc_hint_ai_speaking">AI is speaking · Your mic stays live — speak anytime to interrupt</string>
     <string name="omni_vc_hint_barge_in">Interrupted AI live · Listening to you…</string>
     <string name="omni_vc_hint_mic_muted">Microphone muted · Tap Mute below to resume barge-in</string>
@@ -1172,7 +1175,6 @@
     <string name="omni_vc_subtitle_listening_voice">Speak anytime…</string>
     <string name="omni_vc_subtitle_speaking">%1$s</string>
     <string name="omni_vc_latency_ms">%1$d ms</string>
-    <string name="omni_vc_chip_note">Note from scene</string>
     <string name="omni_vc_chip_ocr">Copy scene text</string>
     <string name="omni_vc_chip_status">Time &amp; battery</string>
     <string name="omni_vc_prompt_note">Please observe the current camera view along with our recent conversation, organize a concise note using save_chat_note, and tell me aloud.</string>
@@ -1197,4 +1199,8 @@
     <string name="sheet_close">Close</string>
     <string name="model_desc_minicpm_o55_hq3">Crown HQ3 full-duplex voice and video with IQ3_NL_G16 on the NPU.</string>
     <string name="model_desc_minicpm_o55_hq4">Crown HQ4 full-duplex voice and video with higher-precision IQ4_NL on the NPU.</string>
+    <string name="config_duplex_requires_npu">Duplex calls require a Snapdragon Hexagon NPU.</string>
+    <string name="config_duplex_crown_warning">Crown recommends Hexagon v79 or newer and at least 12 GB of total RAM. This model may run slowly or fail to start on this device after a 25–29 GB download.</string>
+    <string name="config_duplex_chat_settings_hint">Context size and temperature apply to text chat. Live Duplex calls use a fixed 4K-token context window.</string>
+    <string name="omni_voice_preset_default_zh">Chinese (Default)</string>
 </resources>

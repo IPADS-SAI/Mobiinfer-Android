@@ -32,6 +32,7 @@ inline constexpr const char * kHtpProfile           = "debug.mobiinfer.htp_profi
 inline constexpr const char * kHtpSessions          = "debug.mobiinfer.htp_sessions";
 inline constexpr const char * kHexagonMbuf          = "debug.mobiinfer.hexagon_mbuf";
 inline constexpr const char * kDmaPaceMode          = "debug.mobiinfer.dma_pace_mode";
+inline constexpr const char * kHyperOsDmaBufCap     = "debug.mobiinfer.hyperos_dmabuf_cap";
 
 // Process-init Qwen4 diagnostics & probes
 inline constexpr const char * kQwen4Rs              = "debug.mobiinfer.qwen4_rs";
@@ -503,6 +504,66 @@ inline std::string read_android_hexagon_mbuf_prop() {
 
 inline std::string read_android_kv_type_prop() {
     return android_prop_get(prop_keys::kKvType);
+}
+
+inline constexpr const char * kHyperOsDmaBufCapEnv = "MOBI_HYPEROS_DMABUF_CAP";
+inline constexpr int          kHyperOsDefaultImageMaxSliceNums = 2;
+
+// Resolves whether the HyperOS DMA-BUF cap policy is active.
+// Precedence: explicit `debug.mobiinfer.hyperos_dmabuf_cap` system property
+// ("0"/"false"/"off"/"unset" -> false, "1"/"true"/"on" -> true; malformed
+// values fall through) > `MOBI_HYPEROS_DMABUF_CAP` env tribool (1 -> true).
+inline bool resolve_hyperos_dmabuf_cap(const std::string & prop_raw, int env_tribool) {
+    size_t b = 0;
+    size_t e = prop_raw.size();
+    while (b < e && (prop_raw[b] == ' ' || prop_raw[b] == '\t' || prop_raw[b] == '\r' || prop_raw[b] == '\n')) {
+        ++b;
+    }
+    while (e > b && (prop_raw[e - 1] == ' ' || prop_raw[e - 1] == '\t' || prop_raw[e - 1] == '\r' || prop_raw[e - 1] == '\n')) {
+        --e;
+    }
+    if (b < e) {
+        std::string norm = prop_raw.substr(b, e - b);
+        for (char & c : norm) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        if (norm == "0" || norm == "false" || norm == "off" || norm == "unset") {
+            return false;
+        }
+        if (norm == "1" || norm == "true" || norm == "on") {
+            return true;
+        }
+    }
+    return env_tribool == 1;
+}
+
+template <typename PropReader>
+inline bool is_hyperos_dmabuf_capped(PropReader && reader) {
+    return resolve_hyperos_dmabuf_cap(
+        reader(prop_keys::kHyperOsDmaBufCap),
+        android_env_tribool(kHyperOsDmaBufCapEnv));
+}
+
+inline bool is_hyperos_dmabuf_capped() {
+    return is_hyperos_dmabuf_capped(android_prop_get);
+}
+
+// Default Hexagon HTP vision offload policy: disable HTP0 on low-VMEM (v73/v75)
+// and HyperOS DMA-BUF-capped devices unless explicitly overridden.
+inline bool resolve_default_vision_htp(bool low_vmem, bool hyperos_dmabuf_cap) {
+    return !low_vmem && !hyperos_dmabuf_cap;
+}
+
+// Resolve effective image_max_slice_nums when no explicit positive override is
+// supplied: tighten to 2 slices on HyperOS DMA-BUF-capped devices, else keep -1
+// (model default). Positive values are clamped to [1, 9].
+inline int resolve_hyperos_image_max_slice_nums(int requested_slices, bool hyperos_dmabuf_cap) {
+    if (requested_slices > 0) {
+        return std::clamp(requested_slices, 1, 9);
+    }
+    return hyperos_dmabuf_cap ? kHyperOsDefaultImageMaxSliceNums : -1;
 }
 
 } // namespace mobiinfer
