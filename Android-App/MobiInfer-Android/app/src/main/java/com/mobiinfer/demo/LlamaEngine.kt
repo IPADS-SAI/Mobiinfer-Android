@@ -74,6 +74,13 @@ class LlamaEngine private constructor(
         val loadedModelId: String? get() = loadedBinding.model?.id
         internal val loadedModelInfo: ModelInfo? get() = loadedBinding.model
 
+        /** A reply must describe the resident weights, even after a per-load fallback. */
+        internal fun loadedModelForDisplay(): ModelInfo? {
+            val model = loadedModelInfo ?: return null
+            val actual = getLoadedBackend() ?: return null
+            return model.forLoadedBackendDisplay(actual)
+        }
+
         internal fun hasLoadedWeights(model: ModelInfo): Boolean = loadedBinding.matching(model) != null
 
         internal fun visionPrewarmTarget(context: Context): ModelInfo? =

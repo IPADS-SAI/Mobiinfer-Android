@@ -2263,7 +2263,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncSelectedModelUi() {
-        val model = LlamaEngine.getSelectedModel(applicationContext)
+        val selected = LlamaEngine.getSelectedModel(applicationContext)
+        val model = LlamaEngine.loadedModelForDisplay()
+            ?.takeIf { RuntimeModelCompatibility.sameWeights(it, selected) } ?: selected
         val modelName = if (model.isLocal) ModelFamilyGroup.localizedDisplayName(this, model) else model.displayName
         val switchHint = getString(R.string.select_model_named, modelName)
         tvTitleModel.text = getString(R.string.model_label, modelName)

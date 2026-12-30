@@ -66,5 +66,9 @@ internal fun CompatibilityVerdict.requireActivation(context: Context): RuntimeBa
 internal fun ModelInfo.forBackendDisplay(verdict: CompatibilityVerdict, loadedBackend: RuntimeBackend?): ModelInfo {
     if (isLocal || isTts || weights !is StandardGgufPackage) return this
     val displayBackend = loadedBackend ?: verdict.runtimeBackend ?: return this
-    return if (variant.byBackend[displayBackend] === weights) resolvedForBackend(displayBackend) else this
+    return forLoadedBackendDisplay(displayBackend) ?: this
 }
+
+/** Keep the loaded quantization and never substitute another package for its badge. */
+internal fun ModelInfo.forLoadedBackendDisplay(actual: RuntimeBackend): ModelInfo? =
+    if (variant.byBackend[actual] === weights) resolvedForBackend(actual) else null

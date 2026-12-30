@@ -658,6 +658,7 @@ internal class ChatModelSessionCoordinator(
                             text = "",
                             isGenerating = true,
                             isLoadingPlaceholder = true,
+                            modelName = selectedForLoad.family.title,
                         )
                     )
                     chatAdapter.setActiveAiMessage(placeholderId)
