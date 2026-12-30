@@ -78,9 +78,9 @@ class OmniDuplexPlaybackTranscriptTest {
         assertFalse(queue.hasFinal(gen))
 
         // Turn 2 on the SAME Generation (normal drained turn without discard()):
-        // must still enforce 480 ms prefill and 720 ms post-pause rebuffer hysteresis!
+        // must still enforce 1,050 ms prefill and 1,200 ms post-pause rebuffer hysteresis!
         val buffer = PlaybackBuffer()
-        assertTrue(queue.offer(gen, FloatArray(9_360), 24_000, isFinal = false))
+        assertTrue(queue.offer(gen, FloatArray(20_160), 24_000, isFinal = false))
         val turn2Chunk1 = checkNotNull(queue.poll(gen))
         assertFalse(turn2Chunk1.isFinal)
         assertFalse(queue.hasFinal(gen))
@@ -92,7 +92,7 @@ class OmniDuplexPlaybackTranscriptTest {
                 packetWritten = false,
             ),
         )
-        assertTrue(queue.offer(gen, FloatArray(12_480), 24_000, isFinal = false))
+        assertTrue(queue.offer(gen, FloatArray(24_000), 24_000, isFinal = false))
         assertEquals(
             Action.PLAY,
             buffer.onPacket(
@@ -199,12 +199,12 @@ class OmniDuplexPlaybackTranscriptTest {
         val prefill = OmniVoiceSession.PLAYBACK_PREFILL_FRAMES
         val rebuffer = OmniVoiceSession.PLAYBACK_REBUFFER_FRAMES
         val cushion = OmniVoiceSession.PLAYBACK_PAUSE_CUSHION_FRAMES.toLong()
-        assertTrue(prefill == 11_520L)
-        assertTrue(rebuffer == 17_280L)
+        assertTrue(prefill == 25_200L)
+        assertTrue(rebuffer == 28_800L)
         assertTrue(rebuffer > prefill)
 
-        // Initial start requires 480 ms prefill so a single 390 ms fast-start chunk waits for Chunk 2.
-        assertEquals(Action.WAIT, buffer.onPacket(9_360L, isFinal = false, packetWritten = false))
+        // Initial start requires 1,050 ms prefill so a single 840 ms Chunk 1 waits for Chunk 2.
+        assertEquals(Action.WAIT, buffer.onPacket(20_160L, isFinal = false, packetWritten = false))
         assertEquals(Action.WAIT, buffer.onPacket(prefill - 1L, isFinal = false, packetWritten = true))
         assertEquals(Action.PLAY, buffer.onPacket(prefill, isFinal = false, packetWritten = true))
         assertFalse(buffer.rebuffering)
@@ -214,7 +214,7 @@ class OmniDuplexPlaybackTranscriptTest {
         assertTrue(buffer.rebuffering)
         assertEquals(Action.WAIT, buffer.onIdle(cushion))
 
-        // After a starvation pause, hysteresis raises the restart threshold to 720 ms
+        // After a starvation pause, hysteresis raises the restart threshold to 1,200 ms
         // (surviving cushion frames still count toward the restart threshold).
         assertEquals(Action.WAIT, buffer.onPacket(prefill, isFinal = false, packetWritten = true))
         assertEquals(Action.WAIT, buffer.onPacket(rebuffer - 1L, isFinal = false, packetWritten = true))
@@ -229,7 +229,7 @@ class OmniDuplexPlaybackTranscriptTest {
         assertEquals(Action.WAIT, buffer.onIdle(cushion))
         assertEquals(Action.FINISH, buffer.onIdle(0))
 
-        // Next turn resets back to the initial 480 ms prefill threshold.
+        // Next turn resets back to the initial 1,050 ms prefill threshold.
         assertEquals(prefill, buffer.startThresholdFrames)
         assertEquals(Action.PLAY, buffer.onPacket(prefill, isFinal = false, packetWritten = true))
     }

@@ -2932,8 +2932,8 @@ internal class OmniVoiceSession {
         const val FAST_Q8_VISION_COST_1HZ_CEILING_MS = 550
         const val SPEECH_PREROLL_SAMPLES = 3_200 // 200 ms @ 16 kHz
         const val PLAYBACK_TRACK_MIN_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 240 / 1000
-        const val PLAYBACK_PREFILL_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 480L / 1000L
-        const val PLAYBACK_REBUFFER_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 720L / 1000L
+        const val PLAYBACK_PREFILL_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 1_050L / 1_000L
+        const val PLAYBACK_REBUFFER_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 1_200L / 1_000L
         const val PLAYBACK_PAUSE_CUSHION_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 50 / 1000
         const val PLAYBACK_LEVEL_CHUNK_FRAMES = 960 // 40 ms @ 24 kHz
         const val PLAYBACK_LEVEL_RING_SIZE = 512 // 512 * 40 ms = 20.48 s power-of-2 ring
