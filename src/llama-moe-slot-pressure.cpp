@@ -241,16 +241,19 @@ int64_t execute_paging_release(Impl & self,
                                llama_moe::pressure_gate_state & gate_state) {
     self.pressure_high_since_us = 0;
     size_t freed = 0;
+    size_t delta_freed = 0;
+    bool avail_refreshed = false;
     if (self.pf_delta_in_use.load(std::memory_order_acquire) ||
         self.pf_delta_prealloc_active.load(std::memory_order_acquire)) {
         self.lookahead.drain();
         self.drain_prefill_workers(true);
-        const size_t delta_freed = self.release_pf_delta_pool();
+        delta_freed = self.release_pf_delta_pool();
         if (delta_freed > 0) {
             freed += delta_freed;
             const long refreshed_kb = pressure_read_avail_kb();
             if (refreshed_kb >= 0) {
                 avail_kb = refreshed_kb;
+                avail_refreshed = true;
             }
             if (llama_moe::pf_delta_pressure_resolved_after_release(
                     delta_freed, avail_kb, plan.low_eff_kb)) {
@@ -271,21 +274,16 @@ int64_t execute_paging_release(Impl & self,
         }
     } else {
         const int64_t t_rel = now_ns();
-        const size_t deficit_bytes = plan.low_eff_kb > avail_kb
-                ? (size_t) (plan.low_eff_kb - avail_kb) * 1024 : 0;
-        int32_t n_freed = 0;
-        for (;;) {
-            const size_t one = self.chunk_paging_free_next();
-            if (one == 0) break;
-            freed += one;
-            ++n_freed;
-            if (deficit_bytes == 0 || freed >= deficit_bytes) break;
-        }
-        if (n_freed > 0) {
+        const size_t deficit_bytes = llama_moe::paging_release_chunk_deficit_bytes(
+                plan.low_eff_kb, avail_kb, delta_freed, avail_refreshed);
+        const auto reclaimed = llama_moe::reclaim_paging_chunks_to_deficit(
+                deficit_bytes, delta_freed, [&]() { return self.chunk_paging_free_next(); });
+        freed += reclaimed.chunk_freed;
+        if (reclaimed.n_freed > 0) {
             hold_paging_shrink(self);
             const double rel_ms = (now_ns() - t_rel) / 1e6;
             moe_log("chunk-paging: pressure-shrink %d chunk(s), %.2f MiB freed in %.1f ms (%.2f ms/chunk), resident=%d/%d",
-                    (int) n_freed, freed / 1024.0 / 1024.0, rel_ms, rel_ms / n_freed,
+                    (int) reclaimed.n_freed, reclaimed.chunk_freed / 1024.0 / 1024.0, rel_ms, rel_ms / reclaimed.n_freed,
                     (int) self.pager->resident_chunks(), (int) plan.full_budget);
         }
     }

@@ -2903,6 +2903,96 @@ int main() {
             CHECK(pf_delta_pressure_resolved_after_release(delta_freed, in.avail_kb, plan_after.low_eff_kb));
         }
 
+        // 7b) Partial pf_delta_pool release in execute_paging_release():
+        //     Releasing 64 MiB delta leaves 40 MiB deficit below low_eff_kb after
+        //     MemAvailable refresh. Chunk reclamation MUST compare chunk_freed (not
+        //     delta_freed + chunk_freed) against the post-delta 40 MiB deficit,
+        //     freeing 5 x 8 MiB chunks instead of stopping prematurely after 1 chunk.
+        {
+            constexpr size_t kMiB = 1024ULL * 1024ULL;
+            const int64_t low_eff_kb = 1500LL * 1024;
+            const size_t delta_freed = 64ULL * kMiB;
+            const size_t chunk_bytes = 8ULL * kMiB;
+
+            // (a) Refreshed avail_kb = 1460 MiB (remaining deficit = 40 MiB):
+            //     must reclaim 5 chunks (40 MiB), total freed = 104 MiB.
+            {
+                const int64_t refreshed_avail_kb = 1460LL * 1024;
+                CHECK(!pf_delta_pressure_resolved_after_release(delta_freed, refreshed_avail_kb, low_eff_kb));
+                const size_t deficit = paging_release_chunk_deficit_bytes(
+                        low_eff_kb, refreshed_avail_kb, delta_freed, /*avail_refreshed=*/true);
+                CHECK(deficit == 40ULL * kMiB);
+                int32_t remaining_chunks = 8;
+                const auto res = reclaim_paging_chunks_to_deficit(deficit, delta_freed, [&]() -> size_t {
+                    if (remaining_chunks <= 0) return 0;
+                    --remaining_chunks;
+                    return chunk_bytes;
+                });
+                CHECK(res.n_freed == 5);
+                CHECK(res.chunk_freed == 40ULL * kMiB);
+                CHECK(delta_freed + res.chunk_freed == 104ULL * kMiB);
+                CHECK(remaining_chunks == 3);
+            }
+
+            // (b) MemAvailable refresh failed (avail_kb still pre-delta = 1396 MiB,
+            //     raw deficit = 104 MiB): deduct delta_freed once -> 40 MiB remaining (5 chunks).
+            {
+                const int64_t stale_avail_kb = 1396LL * 1024;
+                const size_t deficit = paging_release_chunk_deficit_bytes(
+                        low_eff_kb, stale_avail_kb, delta_freed, /*avail_refreshed=*/false);
+                CHECK(deficit == 40ULL * kMiB);
+                int32_t remaining_chunks = 8;
+                const auto res = reclaim_paging_chunks_to_deficit(deficit, delta_freed, [&]() -> size_t {
+                    if (remaining_chunks <= 0) return 0;
+                    --remaining_chunks;
+                    return chunk_bytes;
+                });
+                CHECK(res.n_freed == 5);
+                CHECK(res.chunk_freed == 40ULL * kMiB);
+            }
+
+            // (c) MemAvailable refresh failed, but delta_freed (64 MiB) >= pre-delta deficit (40 MiB):
+            //     remaining chunk deficit is 0 -> evict 0 Decode chunks.
+            {
+                const int64_t stale_avail_kb = 1460LL * 1024;
+                const size_t deficit = paging_release_chunk_deficit_bytes(
+                        low_eff_kb, stale_avail_kb, delta_freed, /*avail_refreshed=*/false);
+                CHECK(deficit == 0);
+                int32_t calls = 0;
+                const auto res = reclaim_paging_chunks_to_deficit(deficit, delta_freed, [&]() -> size_t {
+                    ++calls;
+                    return chunk_bytes;
+                });
+                CHECK(calls == 0);
+                CHECK(res.n_freed == 0);
+                CHECK(res.chunk_freed == 0);
+            }
+
+            // (d) No delta release (delta_freed == 0) with zero deficit: preserves
+            //     legacy single-chunk release behavior.
+            {
+                const size_t deficit = paging_release_chunk_deficit_bytes(
+                        low_eff_kb, low_eff_kb, /*delta_freed=*/0, /*avail_refreshed=*/false);
+                CHECK(deficit == 0);
+                int32_t remaining_chunks = 4;
+                const auto res = reclaim_paging_chunks_to_deficit(deficit, /*delta_freed=*/0, [&]() -> size_t {
+                    if (remaining_chunks <= 0) return 0;
+                    --remaining_chunks;
+                    return chunk_bytes;
+                });
+                CHECK(res.n_freed == 1);
+                CHECK(res.chunk_freed == chunk_bytes);
+            }
+
+            // (e) Huge KiB gap clamps cleanly to SIZE_MAX instead of wrapping on multiply.
+            {
+                const int64_t huge_low_kb = INT64_MAX;
+                const size_t deficit = paging_release_chunk_deficit_bytes(
+                        huge_low_kb, /*avail_kb=*/0, /*delta_freed=*/0, /*avail_refreshed=*/true);
+                CHECK(deficit == std::numeric_limits<size_t>::max());
+            }
+        }
+
         // 8) P1-3: progressive_boot_step() releasing retained delta chunks prevents premature
         //    ram_stopped permanent budget clamp when delta ION occupied headroom above boot_reserve_kb.
         {
