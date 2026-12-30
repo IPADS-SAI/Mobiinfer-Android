@@ -5232,8 +5232,7 @@ bool omni_enable_vision_with_memory_probe(omni_context * ctx, const std::string 
         constexpr uint64_t shared_htp_headroom = 2 * 1024ULL * 1024 * 1024;
         const bool has_htp_headroom = available - model_size >= shared_htp_headroom;
         llama_moe_io_telemetry moe{};
-        if (ctx->ctx_llama && has_htp_headroom) {
-            std::lock_guard<std::mutex> lock(ctx->llama_mtx);
+        if (has_htp_headroom) {
             llama_moe_get_io_telemetry(ctx->ctx_llama, &moe);
         }
         // The live voice window can grow before the first frame arrives. Keep

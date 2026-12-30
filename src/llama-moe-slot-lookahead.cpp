@@ -382,7 +382,7 @@ bool llama_moe_slot_runtime::arm_l0_lut(
     }
     // Keep L0 LUT prefetch OFF at high decode windows (W >= 192 or L0 residency >= 85%)
     // for zero regression on warm/high-residency regimes.
-    const int32_t eff_w = st.window_width > 0 ? st.window_width : pimpl->decode_window;
+    const int32_t eff_w = st.window_width > 0 ? st.window_width : pimpl->decode_window.load(std::memory_order_relaxed);
     if (pimpl->decode_window >= 192 || eff_w >= 192 ||
         (pimpl->n_expert > 0 && (double) eff_w * 100.0 / (double) pimpl->n_expert >= 85.0)) {
         return false;

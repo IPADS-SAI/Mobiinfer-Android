@@ -112,7 +112,7 @@ int llama_moe_slot_runtime::impl::prefill_prefetch_all_rows_effective() const {
         return llama_moe::config::default_prefill_prefetch_all_rows;
     }
     const auto & st = layers[(size_t) first_moe_layer];
-    int32_t eff_w = st.window_width > 0 ? st.window_width : decode_window;
+    int32_t eff_w = st.window_width > 0 ? st.window_width : decode_window.load(std::memory_order_relaxed);
     if (chunk_paging && st.manager) {
         const int32_t backed = st.manager->backed_slots();
         if (backed > 0 && backed < eff_w) {
@@ -159,7 +159,7 @@ int llama_moe_slot_runtime::impl::prefill_prefetch_topk_effective(int32_t n_rows
         ref = &layers[(size_t) first_moe_layer];
     }
     const auto & st = *ref;
-    int32_t eff_w = st.window_width > 0 ? st.window_width : decode_window;
+    int32_t eff_w = st.window_width > 0 ? st.window_width : decode_window.load(std::memory_order_relaxed);
     if (chunk_paging && st.manager) {
         const int32_t backed = st.manager->backed_slots();
         if (backed > 0 && backed < eff_w) {

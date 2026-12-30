@@ -606,7 +606,7 @@ void llama_moe_slot_runtime::impl::resolve_decode_window() {
                 layer_width[il] = 0;
                 continue;
             }
-            const int32_t c_il = moe_idx < per_layer_c.size() ? per_layer_c[moe_idx] : decode_window;
+            const int32_t c_il = moe_idx < per_layer_c.size() ? per_layer_c[moe_idx] : decode_window.load(std::memory_order_relaxed);
             ++moe_idx;
             max_c = std::max(max_c, c_il);
             const int32_t w = c_il + prefetch_slots;
@@ -1702,11 +1702,11 @@ int llama_moe_slot_runtime::lookahead_prefetch_max_rows() const {
 }
 
 int llama_moe_slot_runtime::decode_window() const {
-    return (int) pimpl->decode_window;
+    return pimpl->decode_window.load(std::memory_order_relaxed);
 }
 
 int llama_moe_slot_runtime::window_max_rows() const {
-    return (int) pimpl->window_max_rows;
+    return pimpl->window_max_rows.load(std::memory_order_relaxed);
 }
 
 uint64_t llama_moe_slot_runtime::window_generation() const {

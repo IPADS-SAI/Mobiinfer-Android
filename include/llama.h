@@ -1193,6 +1193,8 @@ extern "C" {
         int32_t window_width;
         int32_t window_max_rows;
     };
+    // Advisory sample of independent counters and geometry. May be read during
+    // decode or window resize while the context remains alive.
     LLAMA_API bool llama_moe_get_io_telemetry(
             const struct llama_context * ctx,
             struct llama_moe_io_telemetry * out);

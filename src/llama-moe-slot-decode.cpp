@@ -55,7 +55,7 @@ bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_r
         return false;
     }
     const bool includes_pf = (st.window_width > 0);
-    int32_t eff_w = includes_pf ? st.window_width : decode_window;
+    int32_t eff_w = includes_pf ? st.window_width : decode_window.load(std::memory_order_relaxed);
     if (chunk_paging) {
         int32_t backed = 0;
         if (st.manager) {

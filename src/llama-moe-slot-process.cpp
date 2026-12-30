@@ -928,7 +928,7 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(
         // 下次再需要就得重读。理想情况应该把它升格到缓存区。
         if (window_mode && prefetch_slots > 0 &&
             slots[i] >= state.window_start + (state.window_width > 0
-                        ? state.window_width - prefetch_slots : decode_window)) {
+                        ? state.window_width - prefetch_slots : decode_window.load(std::memory_order_relaxed))) {
             lookahead.n_used_from_pf.fetch_add(1, std::memory_order_relaxed);
         }
     }
