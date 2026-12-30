@@ -840,14 +840,54 @@ object ConversationStore {
         saveIndex(context, index)
     }
 
+    internal fun formatAutoTitle(raw: String): String {
+        val clean = raw.replace('\n', ' ').trim()
+        return if (clean.length <= TITLE_MAX) clean else truncateSurrogateSafe(clean, TITLE_MAX) + "…"
+    }
+
+    internal fun resolveRefreshedAutoTitle(
+        existing: ConversationMeta,
+        messages: List<ChatMessage>,
+        previousPlaceholderText: String,
+    ): String? {
+        if (existing.titleSource != ConversationTitleSource.AUTO) return null
+        val trimmedPlaceholder = previousPlaceholderText.trim()
+        if (trimmedPlaceholder.isEmpty()) return null
+        val expectedOld = formatAutoTitle(trimmedPlaceholder)
+        if (existing.title != expectedOld && existing.title != trimmedPlaceholder) return null
+        val nextTitle = autoTitle(messages) ?: return null
+        return nextTitle.takeIf { it != existing.title }
+    }
+
+    /**
+     * Updates an auto-derived conversation title after a generic call turn placeholder
+     * is replaced in-place by transcribed speech. Never modifies a user-renamed title.
+     */
+    @Synchronized
+    fun refreshAutoTitleIfPlaceholder(
+        context: Context,
+        id: String,
+        messages: List<ChatMessage>,
+        previousPlaceholderText: String,
+    ): Boolean {
+        if (!isValidConversationId(id)) return false
+        val index = editableIndex(context)
+        val i = index.conversations.indexOfFirst { it.id == id }
+        if (i < 0) return false
+        val existing = index.conversations[i]
+        val nextTitle = resolveRefreshedAutoTitle(existing, messages, previousPlaceholderText) ?: return false
+        index.conversations[i] = existing.copy(title = nextTitle)
+        saveIndex(context, index)
+        return true
+    }
+
     /** First user line, trimmed - used as the drawer label. Null if none yet. */
     fun autoTitle(messages: List<ChatMessage>): String? {
         val first = messages.firstOrNull {
             it is ChatMessage.UserMessage && (it.text.isNotBlank() || !it.documentName.isNullOrBlank())
         } as? ChatMessage.UserMessage ?: return null
         val raw = first.text.ifBlank { first.documentName.orEmpty() }
-        val clean = raw.replace('\n', ' ').trim()
-        return if (clean.length <= TITLE_MAX) clean else truncateSurrogateSafe(clean, TITLE_MAX) + "…"
+        return formatAutoTitle(raw)
     }
 
     /** Every generated PNG referenced by any saved conversation. */

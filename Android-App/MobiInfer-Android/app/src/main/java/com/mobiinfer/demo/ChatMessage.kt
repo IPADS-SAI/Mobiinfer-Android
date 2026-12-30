@@ -142,16 +142,73 @@ data class InferenceMetrics(
     val contextFoldSavedTokens: Int? = null,
 )
 
+internal data class CallTurnMessageIds(
+    val userMessageId: Long?,
+    val aiMessageId: Long?,
+)
+
 internal fun MutableList<ChatMessage>.appendCallTurnMessages(
     transcript: String,
     reply: String,
     callRecap: MeetingMinutesExporter.Session?,
     nextId: () -> Long,
-) {
-    if (transcript.isBlank() && reply.isBlank()) return
+): CallTurnMessageIds {
+    if (transcript.isBlank() && reply.isBlank()) return CallTurnMessageIds(null, null)
     removeAll { it is ChatMessage.WelcomeCard }
-    if (transcript.isNotBlank()) add(ChatMessage.UserMessage(id = nextId(), text = transcript))
-    if (reply.isNotBlank()) {
-        add(ChatMessage.AiMessage(id = nextId(), text = reply, replyComplete = true, callRecap = callRecap))
+    val userId = if (transcript.isNotBlank()) {
+        nextId().also { add(ChatMessage.UserMessage(id = it, text = transcript)) }
+    } else null
+    val aiId = if (reply.isNotBlank()) {
+        nextId().also {
+            add(ChatMessage.AiMessage(id = it, text = reply, replyComplete = true, callRecap = callRecap))
+        }
+    } else null
+    return CallTurnMessageIds(userId, aiId)
+}
+
+/**
+ * Replaces a call turn's placeholder user bubble text in-place with an offline ASR transcript,
+ * and optionally updates the associated call recap card's structured turns.
+ */
+internal fun MutableList<ChatMessage>.replaceCallTurnTranscript(
+    userMessageId: Long?,
+    placeholderText: String,
+    transcript: String,
+    recapMessageId: Long? = null,
+    updatedRecap: MeetingMinutesExporter.Session? = null,
+): Boolean {
+    val clean = transcript.trim()
+    if (clean.isEmpty()) return false
+    var changed = false
+    val userIndex = if (userMessageId != null) {
+        indexOfFirst { it is ChatMessage.UserMessage && it.id == userMessageId }
+    } else {
+        -1
+    }.let { idx ->
+        if (idx >= 0 || placeholderText.isBlank()) idx
+        else indexOfFirst { it is ChatMessage.UserMessage && it.text == placeholderText }
     }
+    if (userIndex >= 0) {
+        val existing = this[userIndex] as ChatMessage.UserMessage
+        if (existing.text != clean) {
+            this[userIndex] = existing.copy(text = clean)
+            changed = true
+        }
+    }
+    if (updatedRecap != null) {
+        val bounded = MeetingMinutesExporter.boundedSession(updatedRecap)
+        val recapIndex = if (recapMessageId != null) {
+            indexOfFirst { it is ChatMessage.AiMessage && it.id == recapMessageId && it.callRecap != null }
+        } else {
+            indexOfLast { it is ChatMessage.AiMessage && it.callRecap != null }
+        }
+        if (recapIndex >= 0) {
+            val existing = this[recapIndex] as ChatMessage.AiMessage
+            if (existing.callRecap != bounded) {
+                this[recapIndex] = existing.copy(callRecap = bounded)
+                changed = true
+            }
+        }
+    }
+    return changed
 }

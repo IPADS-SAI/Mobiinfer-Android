@@ -1793,6 +1793,146 @@ Java_com_mobiinfer_demo_OmniEngine_nativeReset(
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeTranscribeWav(
+    JNIEnv * env, jobject /* thiz */,
+    jlong handlePtr, jstring wavPath, jstring systemPrompt, jint maxTokens) {
+    return jni_guard::jni_catch_all_with_fallback(
+        [&]() -> jstring {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                LOG_E("nativeTranscribeWav: null handle");
+                return jni_utf8::new_jstring(env, "");
+            }
+            std::lock_guard<std::mutex> lock(h->mtx);
+            if (h->stop_requested.load(std::memory_order_acquire) || h->ctx == nullptr || h->params == nullptr) {
+                LOG_W("nativeTranscribeWav: missing or stopped omni_context");
+                return jni_utf8::new_jstring(env, "");
+            }
+
+            const std::string wav_str = jni_guard::jstring_to_std_string(env, wavPath);
+            const std::string prompt_str = jni_guard::jstring_to_std_string(env, systemPrompt);
+            if (!isReadableRegularFile(wav_str)) {
+                LOG_W("nativeTranscribeWav: unreadable wav=%s", wav_str.c_str());
+                return jni_utf8::new_jstring(env, "");
+            }
+
+            struct TranscribeGuard {
+                MiniCpmOHandle * h;
+                bool             prev_duplex;
+                bool             prev_async;
+                int              prev_use_tts;
+                bool             prev_retain_prefix;
+                int32_t          prev_n_predict;
+                bool             prev_deliver;
+                std::string      prev_ref_audio;
+                std::string      prev_audio_vc;
+                std::string      prev_audio_as;
+                std::string      prev_omni_vc;
+                std::string      prev_omni_as;
+
+                ~TranscribeGuard() {
+                    if (h == nullptr || h->ctx == nullptr || h->params == nullptr) {
+                        return;
+                    }
+                    h->ctx->duplex_mode              = prev_duplex;
+                    h->ctx->async                    = prev_async;
+                    h->ctx->use_tts                  = prev_use_tts;
+                    h->ctx->retain_duplex_prefix     = prev_retain_prefix;
+                    h->params->n_predict             = prev_n_predict;
+                    h->ctx->ref_audio_path           = prev_ref_audio;
+                    h->ctx->audio_voice_clone_prompt = prev_audio_vc;
+                    h->ctx->audio_assistant_prompt   = prev_audio_as;
+                    h->ctx->omni_voice_clone_prompt  = prev_omni_vc;
+                    h->ctx->omni_assistant_prompt    = prev_omni_as;
+                    if (h->ctx->ctx_audio != nullptr) {
+                        audition_set_streaming_mel_floor(
+                            h->ctx->ctx_audio, prev_duplex && h->ctx->duplex_slot_protocol);
+                    }
+                    resetSessionForReuse(h);
+                    h->deliver_audio_cb.store(prev_deliver, std::memory_order_release);
+                }
+            } guard{
+                h,
+                h->ctx->duplex_mode,
+                h->ctx->async,
+                h->ctx->use_tts,
+                h->ctx->retain_duplex_prefix,
+                h->params->n_predict,
+                h->deliver_audio_cb.load(std::memory_order_acquire),
+                h->ctx->ref_audio_path,
+                h->ctx->audio_voice_clone_prompt,
+                h->ctx->audio_assistant_prompt,
+                h->ctx->omni_voice_clone_prompt,
+                h->ctx->omni_assistant_prompt,
+            };
+
+            resetSessionForReuse(h);
+            if (h->stop_requested.load(std::memory_order_acquire)) {
+                return jni_utf8::new_jstring(env, "");
+            }
+
+            h->ctx->duplex_mode          = false;
+            h->ctx->async                = false;
+            h->ctx->use_tts              = false;
+            h->ctx->retain_duplex_prefix = false;
+            h->ctx->spec_suspended       = true;
+            h->params->n_predict         = std::max<int32_t>(16, std::min<int32_t>(static_cast<int32_t>(maxTokens), 160));
+            h->deliver_audio_cb.store(false, std::memory_order_release);
+            if (h->ctx->ctx_audio != nullptr) {
+                audition_set_streaming_mel_floor(h->ctx->ctx_audio, false);
+            }
+
+            const std::string effective_prompt = prompt_str.empty()
+                ? "Transcribe the audio verbatim in its original language. Output only the transcript."
+                : prompt_str;
+            const std::string prefix = "<|im_start|>system\n" + effective_prompt;
+            const std::string suffix = "<|im_end|>\n<|im_start|>user\n";
+            h->ctx->ref_audio_path.clear();
+            h->ctx->audio_voice_clone_prompt = prefix;
+            h->ctx->audio_assistant_prompt   = suffix;
+            h->ctx->omni_voice_clone_prompt  = prefix;
+            h->ctx->omni_assistant_prompt    = suffix;
+            h->ctx->system_prompt_initialized = false;
+
+            if (!stream_prefill(h->ctx, "", "", /*index=*/0)) {
+                LOG_W("nativeTranscribeWav: system prompt prefill failed");
+                return jni_utf8::new_jstring(env, "");
+            }
+            const int n_past_after_sys = h->ctx->n_past;
+            if (!stream_prefill(h->ctx, wav_str, "", /*index=*/1, /*max_slice_nums=*/-1, "")) {
+                LOG_W("nativeTranscribeWav: audio prefill failed for %s", wav_str.c_str());
+                return jni_utf8::new_jstring(env, "");
+            }
+            if (h->ctx->n_past <= n_past_after_sys) {
+                LOG_W("nativeTranscribeWav: audio encoding yielded no tokens for %s", wav_str.c_str());
+                return jni_utf8::new_jstring(env, "");
+            }
+
+            const int round_idx = h->round_counter++;
+            if (!stream_decode(h->ctx, h->work_dir, round_idx, /*generate_audio=*/false)) {
+                LOG_W("nativeTranscribeWav: decode failed for %s", wav_str.c_str());
+                return jni_utf8::new_jstring(env, "");
+            }
+
+            std::string text;
+            {
+                std::lock_guard<std::mutex> tlock(h->ctx->text_mtx);
+                while (!h->ctx->text_queue.empty()) {
+                    std::string piece = std::move(h->ctx->text_queue.front());
+                    h->ctx->text_queue.pop_front();
+                    if (piece != "__END_OF_TURN__" && piece != "__IS_LISTEN__") {
+                        text += piece;
+                    }
+                }
+            }
+            LOG_I("nativeTranscribeWav: wav=%s chars=%zu", wav_str.c_str(), text.size());
+            return jni_utf8::new_jstring(env, text);
+        },
+        [&]() -> jstring { return jni_utf8::new_jstring(env, ""); },
+        [](const char * msg) { LOG_E("nativeTranscribeWav threw: %s", msg); });
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_OmniEngine_nativeGetSessionPerfStats(
     JNIEnv * env, jobject /* thiz */, jlong handlePtr) {
     return jni_guard::jni_catch_all_with_fallback(

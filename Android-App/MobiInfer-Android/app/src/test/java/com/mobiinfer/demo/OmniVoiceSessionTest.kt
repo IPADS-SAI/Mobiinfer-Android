@@ -450,4 +450,51 @@ class OmniVoiceSessionTest {
         assertTrue(followUpPlan.pushAudio)
         assertFalse(followUpPlan.attachVision)
     }
+
+    @Test
+    fun defaultDuplexPrompt_enforcesBilingualLanguageMirroring() {
+        val prompt = OmniVoiceSession.DEFAULT_DUPLEX_SYSTEM_PROMPT
+        assertTrue(prompt.contains("语言规则（最高优先级）"))
+        assertTrue(prompt.contains("Language rule (highest priority)"))
+        assertTrue(prompt.contains("再次提醒：用户说中文时务必全程用中文回复"))
+    }
+
+    @Test
+    fun spokenHardwareFallbackForDispatch_waitsForClauseWhileStreamingAndRespectsUnclosedTags() {
+        // Streaming partial clause without boundary punctuation waits until clause completes or turn commits.
+        assertEquals(
+            null,
+            OmniVoiceSession.spokenHardwareFallbackForDispatch(
+                rawText = "好的这就帮你打开手电筒",
+                spokenText = "好的这就帮你打开手电筒",
+                allowIncomplete = false,
+            ),
+        )
+        // Once a clause boundary arrives, streaming fallback fires immediately.
+        val streaming = OmniVoiceSession.spokenHardwareFallbackForDispatch(
+            rawText = "Sure, I'm turning on the flashlight for you now.",
+            spokenText = "Sure, I'm turning on the flashlight for you now.",
+            allowIncomplete = false,
+        )
+        assertEquals(DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT, streaming?.name)
+        assertEquals("""{"enabled":true}""", streaming?.argumentsJson)
+
+        // On turn commit (allowIncomplete = true), even punctuation-free confirmations fire.
+        val onCommit = OmniVoiceSession.spokenHardwareFallbackForDispatch(
+            rawText = "手电筒已关闭",
+            spokenText = "手电筒已关闭",
+            allowIncomplete = true,
+        )
+        assertEquals("""{"enabled":false}""", onCommit?.argumentsJson)
+
+        // Unclosed <tool_call> suppresses spoken fallback so the native tool call wins.
+        assertEquals(
+            null,
+            OmniVoiceSession.spokenHardwareFallbackForDispatch(
+                rawText = """好的，帮你打开手电筒。<tool_call>{"name":"toggle_flashlight","arg""",
+                spokenText = "好的，帮你打开手电筒。",
+                allowIncomplete = false,
+            ),
+        )
+    }
 }

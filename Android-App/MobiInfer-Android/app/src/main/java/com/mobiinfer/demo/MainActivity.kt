@@ -505,7 +505,8 @@ class MainActivity : AppCompatActivity() {
             activity = this,
             onTranscription = { text, model -> sendVoiceTranscription(text, omniConversationId, model) },
             onSpokenReply = ::appendCallTurn,
-            onToolActivity = ::appendCallTurn,
+            onUserTurnTranscribed = ::onCallUserTurnTranscribed,
+            onToolActivity = { tag, summary -> appendCallTurn(tag, summary) },
             onSessionStateChanged = ::refreshSendButtonState,
             onRecap = ::appendCallRecap,
         )
@@ -515,7 +516,8 @@ class MainActivity : AppCompatActivity() {
         OmniVideoCallController(
             activity = this,
             onSpokenReply = ::appendCallTurn,
-            onToolActivity = ::appendCallTurn,
+            onUserTurnTranscribed = ::onCallUserTurnTranscribed,
+            onToolActivity = { tag, summary -> appendCallTurn(tag, summary) },
             onRecap = ::appendCallRecap,
             onSessionStateChanged = ::refreshSendButtonState,
             onTranscriptFinished = ::scrollToBottom,
@@ -2534,8 +2536,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private data class TrackedCallTurn(
+        val conversationId: String,
+        val userMessageId: Long?,
+        val placeholderText: String,
+    )
+
+    private data class TrackedCallRecap(
+        val conversationId: String,
+        val recapMessageId: Long?,
+    )
+
+    private val trackedCallTurns = LinkedHashMap<String, TrackedCallTurn>()
+    private val trackedCallRecaps = LinkedHashMap<Long, TrackedCallRecap>()
+
     private fun showOmniVideoCall(request: OmniCallRequest, screenConsent: Intent? = null) {
-        if (isFinishing || isDestroyed || isBusy() || isVideoProcessingActive()) return
+        if (isFinishing || isDestroyed || isVideoProcessingActive()) return
+        if (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isBackfillingOnly) {
+            omniVideoCallController.cancelBackfill()
+            omniVideoCallController.onReleased {
+                if (!isFinishing && !isDestroyed) showOmniVideoCall(request, screenConsent)
+            }
+            return
+        }
+        if (isBusy()) return
         val model = LlamaEngine.getSelectedModel(applicationContext)
         if (!RuntimeModelCompatibility.sameWeights(request.model, model) || !model.checkActivation(this)) return
         if (request.shareScreen && screenConsent == null) {
@@ -2552,7 +2576,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showOmniVoice(autoStartVideoCall: Boolean = false) {
-        if (isFinishing || isDestroyed || isBusy() || isVideoProcessingActive()) return
+        if (isFinishing || isDestroyed || isVideoProcessingActive()) return
+        if (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isBackfillingOnly) {
+            omniVideoCallController.cancelBackfill()
+            omniVideoCallController.onReleased {
+                if (!isFinishing && !isDestroyed) showOmniVoice(autoStartVideoCall)
+            }
+            return
+        }
+        if (isBusy()) return
         val model = LlamaEngine.getSelectedModel(applicationContext)
         if (!model.isOmni || !model.checkActivation(this)) return
         etInput.clearFocus()
@@ -2622,22 +2654,99 @@ class MainActivity : AppCompatActivity() {
         transcript: String,
         reply: String,
         callRecap: MeetingMinutesExporter.Session? = null,
-    ) {
-        if (transcript.isBlank() && reply.isBlank()) return
+    ): CallTurnMessageIds {
+        if (transcript.isBlank() && reply.isBlank()) return CallTurnMessageIds(null, null)
         scrollAnchorController.resetForNewOutgoingTurn()
-        messages.appendCallTurnMessages(transcript, reply, callRecap) { messageIdCounter++ }
+        val ids = messages.appendCallTurnMessages(transcript, reply, callRecap) { messageIdCounter++ }
         // Next text turn replays the saved timeline, including the exchanges handled by Omni.
         pendingRestore = true
         chatAdapter.submitList(messages.toList()) { scrollToBottom() }
         persistCurrentConversation()
+        return ids
     }
 
-    private fun appendCallTurn(transcript: String, reply: String) {
+    private fun appendCallTurn(transcript: String, reply: String, turnKey: String? = null) {
         val id = omniConversationId ?: return
         if (currentConversationId == id && !isDestroyed) {
-            appendCallMessages(transcript, reply)
+            val ids = appendCallMessages(transcript, reply)
+            if (turnKey != null && transcript.isNotBlank()) {
+                if (trackedCallTurns.size >= 64) trackedCallTurns.remove(trackedCallTurns.keys.first())
+                trackedCallTurns[turnKey] = TrackedCallTurn(id, ids.userMessageId, transcript)
+            }
         } else {
+            if (turnKey != null && transcript.isNotBlank()) {
+                if (trackedCallTurns.size >= 64) trackedCallTurns.remove(trackedCallTurns.keys.first())
+                trackedCallTurns[turnKey] = TrackedCallTurn(id, null, transcript)
+            }
             appendToCallConversation(id, transcript, reply)
+        }
+    }
+
+    private fun onCallUserTurnTranscribed(
+        turnKey: String,
+        transcript: String,
+        callSessionId: Long,
+        updatedRecap: MeetingMinutesExporter.Session?,
+    ) {
+        val clean = transcript.trim()
+        if (clean.isEmpty()) return
+        val tracked = trackedCallTurns[turnKey] ?: return
+        val trackedRecap = trackedCallRecaps[callSessionId]?.takeIf { it.conversationId == tracked.conversationId }
+        val appCtx = applicationContext
+        if (currentConversationId == tracked.conversationId && !isDestroyed) {
+            val changed = messages.replaceCallTurnTranscript(
+                userMessageId = tracked.userMessageId,
+                placeholderText = tracked.placeholderText,
+                transcript = clean,
+                recapMessageId = trackedRecap?.recapMessageId,
+                updatedRecap = updatedRecap,
+            )
+            if (!changed) return
+            pendingRestore = true
+            chatAdapter.submitList(messages.toList())
+            val convId = tracked.conversationId
+            val oldPlaceholder = tracked.placeholderText
+            val snapshot = conversationDrawerController.currentConversationMessages()
+            ConversationStore.writeScope.launch {
+                try {
+                    ConversationStore.save(appCtx, convId, snapshot)
+                    if (ConversationStore.refreshAutoTitleIfPlaceholder(appCtx, convId, snapshot, oldPlaceholder)) {
+                        runOnUiThread {
+                            if (!isDestroyed && !isFinishing) refreshConversationList()
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not persist backfilled call transcript", e)
+                }
+            }
+        } else {
+            val convId = tracked.conversationId
+            val oldPlaceholder = tracked.placeholderText
+            ConversationStore.writeScope.launch {
+                try {
+                    val saved = ConversationStore.loadOrNull(appCtx, convId) ?: return@launch
+                    val changed = saved.replaceCallTurnTranscript(
+                        userMessageId = tracked.userMessageId,
+                        placeholderText = oldPlaceholder,
+                        transcript = clean,
+                        recapMessageId = trackedRecap?.recapMessageId,
+                        updatedRecap = updatedRecap,
+                    )
+                    if (!changed) return@launch
+                    ConversationStore.save(appCtx, convId, saved)
+                    if (ConversationStore.refreshAutoTitleIfPlaceholder(appCtx, convId, saved, oldPlaceholder)) {
+                        runOnUiThread {
+                            if (!isDestroyed && !isFinishing) refreshConversationList()
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not persist backfilled call transcript for background conversation", e)
+                }
+            }
         }
     }
 
@@ -2665,11 +2774,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun appendCallRecap(summary: String, session: MeetingMinutesExporter.Session) {
+    private fun appendCallRecap(
+        summary: String,
+        session: MeetingMinutesExporter.Session,
+        callSessionId: Long,
+    ) {
         val id = omniConversationId ?: return
         val recap = MeetingMinutesExporter.boundedSession(session)
-        if (currentConversationId == id && !isDestroyed) appendCallMessages("", summary, recap)
-        else appendToCallConversation(id, "", summary, recap)
+        if (currentConversationId == id && !isDestroyed) {
+            val ids = appendCallMessages("", summary, recap)
+            if (trackedCallRecaps.size >= 16) trackedCallRecaps.remove(trackedCallRecaps.keys.first())
+            trackedCallRecaps[callSessionId] = TrackedCallRecap(id, ids.aiMessageId)
+        } else {
+            if (trackedCallRecaps.size >= 16) trackedCallRecaps.remove(trackedCallRecaps.keys.first())
+            trackedCallRecaps[callSessionId] = TrackedCallRecap(id, null)
+            appendToCallConversation(id, "", summary, recap)
+        }
     }
 
     private fun runRecapAction(session: MeetingMinutesExporter.Session, organize: Boolean) {
@@ -2718,6 +2838,13 @@ class MainActivity : AppCompatActivity() {
     private fun handleUserInput() {
         if (isVideoProcessingActive()) {
             Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isBackfillingOnly) {
+            omniVideoCallController.cancelBackfill()
+            omniVideoCallController.onReleased {
+                if (!isFinishing && !isDestroyed) handleUserInput()
+            }
             return
         }
         val selected = LlamaEngine.getSelectedModel(applicationContext)

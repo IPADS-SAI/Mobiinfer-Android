@@ -112,23 +112,26 @@ class DuplexCallRecapFormatter(
         keyNotes: List<String> = emptyList(),
         perf: DuplexCallPerfSummary? = null,
     ): String = buildString {
-        appendLine(when (mode) {
+        append(when (mode) {
             DuplexCallMode.VIDEO -> strings.videoCall
             DuplexCallMode.VOICE -> strings.voiceCall
             DuplexCallMode.SCREEN_SHARE -> strings.screenShare
         })
-        appendLine(String.format(strings.locale, strings.duration, (perf?.durationMs ?: durationMs).coerceAtLeast(0L) / 1_000.0))
+        append(" · ")
+        append(String.format(strings.locale, strings.duration, (perf?.durationMs ?: durationMs).coerceAtLeast(0L) / 1_000.0))
+        append(" · ")
         append(String.format(strings.locale, strings.turnCount, timeline.size))
         val interrupted = timeline.values.count { it.interrupted }
         if (interrupted > 0) {
-            append('\n').append(String.format(strings.locale, strings.interruptedCount, interrupted))
+            append(" · ").append(String.format(strings.locale, strings.interruptedCount, interrupted))
         }
         if (perf != null) {
             fun metric(value: Double?, format: String) =
                 value?.let { String.format(strings.locale, format, it) } ?: "—"
-            append(" · ")
-            appendLine(String.format(strings.locale, strings.perfThroughput,
+            append('\n')
+            append(String.format(strings.locale, strings.perfThroughput,
                 metric(perf.prefillTps, "%.1f"), metric(perf.decodeTps, "%.1f")))
+            append('\n')
             append(String.format(strings.locale, strings.perfAudio,
                 metric(perf.dsparkAcceptRate?.times(100), "%.1f%%"),
                 metric(perf.ttsRtf, "%.2f"), metric(perf.t2wRtf, "%.2f")))
@@ -144,8 +147,7 @@ class DuplexCallRecapFormatter(
 
     private fun StringBuilder.appendSection(title: String, entries: List<String>) {
         if (entries.isEmpty()) return
-        append("\n\n").append(title)
-        for (entry in entries) append("\n- ").append(entry)
+        append('\n').append(title).append(": ").append(entries.joinToString(" · "))
     }
 }
 
@@ -168,6 +170,22 @@ internal fun localizedDuplexCallRecap(context: Context): DuplexCallRecapFormatte
         ),
     )
 
+internal fun DuplexCallRecapFormatter.buildSession(
+    mode: DuplexCallMode,
+    durationMs: Long,
+    startedAtMs: Long,
+): MeetingMinutesExporter.Session {
+    val turns = timelineTurns().map {
+        MeetingMinutesExporter.Turn(formatUserText(it).orEmpty(), it.aiText, it.toolSummaries)
+    }
+    return MeetingMinutesExporter.Session(
+        MeetingMinutesExporter.CallMode.valueOf(mode.name),
+        durationMs,
+        startedAtMs,
+        turns,
+    )
+}
+
 internal fun DuplexCallRecapFormatter.publish(
     mode: DuplexCallMode,
     durationMs: Long,
@@ -175,13 +193,8 @@ internal fun DuplexCallRecapFormatter.publish(
     perf: DuplexCallPerfSummary,
     onRecap: (String, MeetingMinutesExporter.Session) -> Unit,
 ) {
-    val turns = timelineTurns().map {
-        MeetingMinutesExporter.Turn(formatUserText(it).orEmpty(), it.aiText, it.toolSummaries)
-    }
     onRecap(
         formatCallSummary(mode, durationMs, perf = perf),
-        MeetingMinutesExporter.Session(
-            MeetingMinutesExporter.CallMode.valueOf(mode.name), durationMs, startedAtMs, turns,
-        ),
+        buildSession(mode, durationMs, startedAtMs),
     )
 }

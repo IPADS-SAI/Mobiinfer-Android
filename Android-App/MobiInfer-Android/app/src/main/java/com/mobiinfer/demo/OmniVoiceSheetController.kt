@@ -41,10 +41,16 @@ import kotlin.math.roundToInt
 internal class OmniVoiceSheetController(
     private val activity: AppCompatActivity,
     private val onTranscription: (String, ModelInfo) -> Unit,
-    private val onSpokenReply: (transcript: String, reply: String) -> Unit,
+    private val onSpokenReply: (transcript: String, reply: String, turnKey: String?) -> Unit,
+    private val onUserTurnTranscribed: (
+        turnKey: String,
+        transcript: String,
+        callSessionId: Long,
+        updatedRecap: MeetingMinutesExporter.Session?,
+    ) -> Unit = { _, _, _, _ -> },
     private val onToolActivity: (tag: String, summary: String) -> Unit = { _, _ -> },
     private val onSessionStateChanged: () -> Unit,
-    private val onRecap: (String, MeetingMinutesExporter.Session) -> Unit,
+    private val onRecap: (String, MeetingMinutesExporter.Session, Long) -> Unit,
 ) {
     private var sheet: VoiceSheet? = null
     private var worker: Job? = null
@@ -80,11 +86,14 @@ internal class OmniVoiceSheetController(
     }
 
     private class CallRecap(activity: AppCompatActivity, val mode: DuplexCallMode) {
+        val callSessionId: Long = nextCallSessionId.incrementAndGet()
         val startedAtMs = System.currentTimeMillis()
         val formatter = localizedDuplexCallRecap(activity)
         var connectedAtMs: Long? = null
         var endedAtMs: Long? = null
         var perfSnapshot: Pair<String, Int>? = null
+        var published = false
+        var publishedDurationMs = 0L
 
         fun markEnded() {
             if (endedAtMs == null) endedAtMs = SystemClock.elapsedRealtime()
@@ -334,6 +343,19 @@ internal class OmniVoiceSheetController(
                     }
                 },
                 onPerfStats = { stats, underruns -> recap.perfSnapshot = stats to underruns },
+                onCallEnded = { publishRecap(recap) },
+                onUserTurnTranscribed = { turnId, transcript ->
+                    recap.formatter.patchTurnUserText(turnId.toInt(), transcript)
+                    val updatedSession = if (recap.published) {
+                        recap.formatter.buildSession(recap.mode, recap.publishedDurationMs, recap.startedAtMs)
+                    } else null
+                    onUserTurnTranscribed(
+                        "${recap.callSessionId}:$turnId",
+                        transcript,
+                        recap.callSessionId,
+                        updatedSession,
+                    )
+                },
                 onTranscriptTurn = { turn ->
                     recap.formatter.recordTurn(DuplexRecapTurn(
                         turn.id.toInt(), turn.explicitUserText, turn.userSpeechDurationMs,
@@ -348,6 +370,7 @@ internal class OmniVoiceSheetController(
                         onSpokenReply(
                             activity.getString(tagRes),
                             turn.reply,
+                            "${recap.callSessionId}:${turn.id}",
                         )
                     }
                 },
@@ -434,13 +457,18 @@ internal class OmniVoiceSheetController(
             onSessionStateChanged()
         }
 
-        fun publishRecap() {
-            val recap = callRecap ?: return
-            callRecap = null
+        fun publishRecap(target: CallRecap? = callRecap) {
+            val recap = target ?: return
+            if (recap.published) return
             val connected = recap.connectedAtMs ?: return
+            recap.published = true
+            if (callRecap === recap) callRecap = null
             val duration = ((recap.endedAtMs ?: SystemClock.elapsedRealtime()) - connected).coerceAtLeast(0L)
+            recap.publishedDurationMs = duration
             val perf = DuplexCallPerfSummary.fromSnapshots(duration, listOfNotNull(recap.perfSnapshot))
-            recap.formatter.publish(recap.mode, duration, recap.startedAtMs, perf, onRecap)
+            recap.formatter.publish(recap.mode, duration, recap.startedAtMs, perf) { summary, session ->
+                onRecap(summary, session, recap.callSessionId)
+            }
         }
 
         fun showError() {
@@ -491,7 +519,7 @@ internal class OmniVoiceSheetController(
             },
             onResult = { text, transcript ->
                 if (turn?.reply == true) {
-                    onSpokenReply(checkNotNull(transcript), text)
+                    onSpokenReply(checkNotNull(transcript), text, null)
                 } else {
                     transcription = text
                     close()
@@ -765,5 +793,6 @@ internal class OmniVoiceSheetController(
         const val TAG = "OmniVoiceSheet"
         const val MAX_PREVIEW_PIXELS = 640L * 480
         const val VIDEO_CALL_PREVIEW_HEIGHT_DP = 340f
+        val nextCallSessionId = java.util.concurrent.atomic.AtomicLong(1_000_000L)
     }
 }

@@ -71,15 +71,22 @@ import kotlin.math.roundToInt
  */
 internal class OmniVideoCallController(
     private val activity: AppCompatActivity,
-    private val onSpokenReply: (transcript: String, reply: String) -> Unit,
+    private val onSpokenReply: (transcript: String, reply: String, turnKey: String?) -> Unit,
+    private val onUserTurnTranscribed: (
+        turnKey: String,
+        transcript: String,
+        callSessionId: Long,
+        updatedRecap: MeetingMinutesExporter.Session?,
+    ) -> Unit = { _, _, _, _ -> },
     private val onToolActivity: (tag: String, summary: String) -> Unit = { _, _ -> },
     private val onSessionStateChanged: () -> Unit,
     private val onTranscriptFinished: () -> Unit,
-    private val onRecap: (String, MeetingMinutesExporter.Session) -> Unit = { _, _ -> },
+    private val onRecap: (String, MeetingMinutesExporter.Session, Long) -> Unit = { _, _, _ -> },
     private val requestCameraPermission: ((Boolean) -> Unit) -> Unit,
     private val onRetryScreenShare: () -> Unit,
 ) {
     private var activeCallUi: VideoPhoneOverlay? = null
+    private var runningOverlay: VideoPhoneOverlay? = null
     private var worker: Job? = null
 
     val keepsRunningInBackground: Boolean get() = activeCallUi?.canUseBackgroundAudio == true
@@ -91,6 +98,13 @@ internal class OmniVideoCallController(
     val isActive: Boolean
         get() = activeCallUi != null || worker?.isCompleted == false
 
+    val isBackfillingOnly: Boolean
+        get() = activeCallUi == null && worker?.isCompleted == false && runningOverlay?.isBackfillingOnly == true
+
+    fun cancelBackfill() {
+        runningOverlay?.cancelBackfill()
+    }
+
     fun show(
         model: ModelInfo,
         preferFrontCamera: Boolean = false,
@@ -100,6 +114,7 @@ internal class OmniVideoCallController(
         if (isActive || activity.isFinishing || activity.isDestroyed) return
         val overlay = VideoPhoneOverlay(model, preferFrontCamera, startWithCameraOn, screenShareConsent)
         activeCallUi = overlay
+        runningOverlay = overlay
         overlay.show()
         onSessionStateChanged()
         worker = activity.lifecycleScope.launch {
@@ -115,6 +130,7 @@ internal class OmniVideoCallController(
                 overlay.showFatalError(e)
             } finally {
                 worker = null
+                if (runningOverlay === overlay) runningOverlay = null
                 overlay.publishRecap()
                 onSessionStateChanged()
                 if (activeCallUi !== overlay) onTranscriptFinished()
@@ -129,6 +145,7 @@ internal class OmniVideoCallController(
     }
 
     fun dismiss() {
+        runningOverlay?.cancelBackfill()
         activeCallUi?.close()
     }
 
@@ -160,12 +177,17 @@ internal class OmniVideoCallController(
         }
 
         private val toolBridge = OmniDuplexToolBridge(appContext = activity.applicationContext, hardware = hardware)
+        private val callSessionId = nextCallSessionId.incrementAndGet()
         private val startedAt = System.currentTimeMillis()
         private var endedElapsed = 0L
         private var recapPublished = false
+        private var publishedRecapMode: DuplexCallMode? = null
+        private var publishedRecapDurationMs = 0L
         private val perfSnapshots = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, Int>>()
         private val recap = localizedDuplexCallRecap(activity)
         private var everVideo = false
+        val isBackfillingOnly: Boolean get() = session.isBackfillingOnly
+        fun cancelBackfill() = session.cancelBackfill()
         val isSharing: Boolean get() = screenShareConsent != null && !closed
         private val screenShare = screenShareConsent?.let {
             OmniScreenShareEngine(activity.applicationContext, onProjectionStopped = { close() })
@@ -246,8 +268,12 @@ internal class OmniVideoCallController(
                 everVideo -> DuplexCallMode.VIDEO
                 else -> DuplexCallMode.VOICE
             }
+            publishedRecapMode = mode
+            publishedRecapDurationMs = duration
             val perf = DuplexCallPerfSummary.fromSnapshots(duration, perfSnapshots.toList())
-            recap.publish(mode, duration, startedAt, perf, onRecap)
+            recap.publish(mode, duration, startedAt, perf) { summary, session ->
+                onRecap(summary, session, callSessionId)
+            }
         }
         private val transcriptHistory = DuplexTranscriptHistory()
         private var nextTurnId = 1L
@@ -1125,6 +1151,18 @@ internal class OmniVideoCallController(
                         pulseVisionBadge()
                     }
                 },
+                onCallEnded = {
+                    publishRecap()
+                    if (activeCallUi !== this) onTranscriptFinished()
+                },
+                onBackfillStateChanged = { onSessionStateChanged() },
+                onUserTurnTranscribed = { turnId, transcript ->
+                    recap.patchTurnUserText(turnId.toInt(), transcript)
+                    val updatedSession = publishedRecapMode?.let { mode ->
+                        recap.buildSession(mode, publishedRecapDurationMs, startedAt)
+                    }
+                    onUserTurnTranscribed("$callSessionId:$turnId", transcript, callSessionId, updatedSession)
+                },
             )
             session.runDuplexCall(
                 context = activity.applicationContext,
@@ -1158,7 +1196,10 @@ internal class OmniVideoCallController(
             val tag = activity.getString(R.string.omni_vc_turn_tag, activity.getString(tagRes), turn.id)
             val label = turn.promptLabel.takeIf(String::isNotBlank)?.let { "$tag $it" } ?: tag
             if (turn.reply.isNotBlank() || turn.promptLabel.isNotBlank()) {
-                onSpokenReply(label, turn.reply)
+                val turnKey = if (turn.promptLabel.isBlank() && turn.explicitUserText.isBlank()) {
+                    "$callSessionId:${turn.id}"
+                } else null
+                onSpokenReply(label, turn.reply, turnKey)
             }
             if (!closed) completePendingQuickToolIfNeeded(turn)
         }
@@ -1804,6 +1845,8 @@ internal class OmniVideoCallController(
         const val COLOR_CHIP_ICON = 0xFFF1F5F9.toInt()
         const val COLOR_TOOL_RUNNING_TEXT = 0xFFFDE68A.toInt()
         const val COLOR_TOOL_DONE_TEXT = 0xFF6EE7B7.toInt()
+
+        val nextCallSessionId = AtomicLong(0L)
     }
 }
 

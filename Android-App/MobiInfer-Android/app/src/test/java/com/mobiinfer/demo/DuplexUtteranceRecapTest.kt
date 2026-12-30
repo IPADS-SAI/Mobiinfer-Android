@@ -27,9 +27,14 @@ class DuplexUtteranceRecapTest {
         )
         val summary = DuplexCallPerfSummary.fromSnapshots(12_500, snapshots)
         val card = DuplexCallRecapFormatter().formatCallSummary(DuplexCallMode.VOICE, 0, perf = summary)
-        assertTrue(card.contains("Duration: 12.5s"))
-        assertTrue(card.contains("Turns: 0 · Prefill 200.0 · Decode 20.0 tok/s"))
-        assertTrue(card.contains("DSpark 50.0% · TTS RTF 0.20 · T2W RTF 0.30 · Audio underruns: 3"))
+        assertEquals(
+            """
+            Voice call · Duration: 12.5s · Turns: 0
+            Prefill 200.0 · Decode 20.0 tok/s
+            DSpark 50.0% · TTS RTF 0.20 · T2W RTF 0.30 · Audio underruns: 3
+            """.trimIndent(),
+            card,
+        )
     }
 
     @Test
@@ -185,22 +190,14 @@ class DuplexUtteranceRecapTest {
 
         assertEquals(
             """
-            Video call
-            Duration: 42.6s
-            Turns: 2
-            Interrupted turns: 1
-
-            Notes
-            - Discussed the route
-
-            Tools
-            - Search
-            - Camera
+            Video call · Duration: 42.6s · Turns: 2 · Interrupted turns: 1
+            Notes: Discussed the route
+            Tools: Search · Camera
             """.trimIndent(),
             formatter.formatCallSummary(DuplexCallMode.VIDEO, 42_600, listOf("Discussed the route", "", " Discussed the route ")),
         )
         assertEquals(
-            "Voice call\nDuration: 0.0s\nTurns: 0",
+            "Voice call · Duration: 0.0s · Turns: 0",
             DuplexCallRecapFormatter().formatCallSummary(DuplexCallMode.VOICE, 0),
         )
     }

@@ -411,6 +411,85 @@ class OmniDuplexToolBridgeTest {
         val publicPeek = cls.getDeclaredMethod("duplexPeekLiveText")
         assertTrue(Modifier.isPublic(publicPeek.modifiers))
         assertEquals(String::class.java, publicPeek.returnType)
+
+        val nativeTranscribe = cls.getDeclaredMethod(
+            "nativeTranscribeWav",
+            Long::class.javaPrimitiveType,
+            String::class.java,
+            String::class.java,
+            Int::class.javaPrimitiveType,
+        )
+        assertTrue(Modifier.isNative(nativeTranscribe.modifiers))
+        assertTrue(Modifier.isPrivate(nativeTranscribe.modifiers))
+        assertEquals(String::class.java, nativeTranscribe.returnType)
+
+        val publicTranscribe = cls.getDeclaredMethod(
+            "transcribeWav",
+            File::class.java,
+            String::class.java,
+            Int::class.javaPrimitiveType,
+        )
+        assertTrue(Modifier.isPublic(publicTranscribe.modifiers))
+        assertEquals(String::class.java, publicTranscribe.returnType)
+    }
+
+    @Test
+    fun duplexSystemPrompt_enforcesBilingualLanguageMirroringAndToolCallFirst() {
+        val prompt = OmniDuplexToolBridge.formatDuplexSystemPrompt()
+        assertTrue(prompt.startsWith("语言规则（最高优先级）"))
+        assertTrue(prompt.contains("Language rule (highest priority): ALWAYS match the user's spoken language."))
+        assertTrue(prompt.endsWith("再次提醒：用户说中文时务必全程用中文回复，绝不切换成英文。"))
+        val callIdx = prompt.indexOf("<tool_call>{\"name\":\"toggle_flashlight\",\"arguments\":{\"enabled\":true}}</tool_call>")
+        val ackIdx = prompt.indexOf("好的，这就帮你打开手电筒。")
+        assertTrue("Expected <tool_call> before spoken acknowledgement", callIdx in 0 until ackIdx)
+        assertTrue("Compact bilingual prompt should stay well below the old 577-token English prompt", prompt.length < 1_300)
+    }
+
+    @Test
+    fun spokenHardwareFallback_matchesTorchConfirmationsAndRejectsNegationsOrAmbiguity() {
+        val onExamples = listOf(
+            "好的，这就帮你打开手电筒。",
+            "手电筒已经打开了。",
+            "Sure, I'm turning on the flashlight for you now.",
+            "The flashlight is now on.",
+            "Switching on the flashlight right away!",
+        )
+        for (text in onExamples) {
+            val parsed = OmniDuplexToolBridge.inferSpokenHardwareFallback(text)
+            assertEquals(text, DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT, parsed?.name)
+            assertEquals(text, """{"enabled":true}""", parsed?.argumentsJson)
+            assertEquals(text, "spoken_fallback:toggle_flashlight:true", parsed?.signature)
+        }
+
+        val offExamples = listOf(
+            "好的，已帮你关掉手电筒。",
+            "手电筒已关闭。",
+            "I've turned off the flashlight for you.",
+            "The flashlight is now off.",
+            "Switching off the flashlight.",
+        )
+        for (text in offExamples) {
+            val parsed = OmniDuplexToolBridge.inferSpokenHardwareFallback(text)
+            assertEquals(text, DuplexHardwareActionController.TOOL_TOGGLE_FLASHLIGHT, parsed?.name)
+            assertEquals(text, """{"enabled":false}""", parsed?.argumentsJson)
+            assertEquals(text, "spoken_fallback:toggle_flashlight:false", parsed?.signature)
+        }
+
+        val rejectedExamples = listOf(
+            "",
+            "今天天气真不错。",
+            "抱歉，无法打开手电筒。",
+            "我没有打开手电筒。",
+            "手电筒开启失败，不能打开手电筒。",
+            "Sorry, I couldn't turn on the flashlight.",
+            "I'm unable to turn off the flashlight right now.",
+            "I did not turn on the flashlight.",
+            "I can help with turning on the flashlight or turning off the flashlight.",
+            "我可以打开手电筒，也可以关闭手电筒。",
+        )
+        for (text in rejectedExamples) {
+            assertNull("Expected null for: $text", OmniDuplexToolBridge.inferSpokenHardwareFallback(text))
+        }
     }
 
     @Test
