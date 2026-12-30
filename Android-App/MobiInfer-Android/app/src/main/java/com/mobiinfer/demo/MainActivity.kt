@@ -1751,8 +1751,14 @@ class MainActivity : AppCompatActivity() {
     private fun openDrawer() {
         refreshConversationList()
         rolePresetSheetController.refreshDrawerBadge()
-        homeUi.drawerCompactContext =
-            HomeDrawerCompactContextState(contextCompactionCoordinator.canCompactNow())
+        // The exact eligibility plan needs a full deterministic fold; run it
+        // off the main thread so opening the drawer never blocks on long history.
+        homeUi.drawerCompactContext = HomeDrawerCompactContextState(false)
+        contextCompactionCoordinator.requestCanCompactNow { canCompact ->
+            if (!isDestroyed && !isFinishing && ::homeUi.isInitialized) {
+                homeUi.drawerCompactContext = HomeDrawerCompactContextState(canCompact)
+            }
+        }
         homeUi.drawerVisible = true
         drawerBackCallback.isEnabled = homeUi.drawerVisible
     }
