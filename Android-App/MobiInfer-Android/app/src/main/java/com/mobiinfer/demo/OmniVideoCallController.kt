@@ -1000,6 +1000,7 @@ internal class OmniVideoCallController(
                 toolBridge = toolBridge,
                 forceScreenShareFrames = screenShare != null,
                 initialUseMediaAudio = ModelPrefsStore.getDuplexMediaAudioEnabled(activity.applicationContext),
+                bargeInSensitivity = ModelPrefsStore.getDuplexBargeInSensitivity(activity.applicationContext),
                 frameProvider = {
                     if (!closed && screenShare != null) {
                         screenShare.captureLatestRgb()

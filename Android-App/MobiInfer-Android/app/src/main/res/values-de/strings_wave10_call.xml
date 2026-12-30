@@ -21,4 +21,9 @@
     <string name="omni_vc_fetch_link">Link abrufen</string>
     <string name="omni_duplex_media_audio_title">Medien-Audio (Bildschirmaufnahme erlauben)</string>
     <string name="omni_duplex_media_audio_subtitle">Standardmäßig aus (Anruf-Audio mit Hardware-Echounterdrückung). Ein für Medien-Audio bei Bildschirmaufnahmen.</string>
+    <string name="omni_duplex_barge_in_sensitivity_title">Unterbrechungs-Empfindlichkeit</string>
+    <string name="omni_duplex_barge_in_sensitivity_subtitle">Steuert, wie leicht Ihre Stimme die KI-Wiedergabe unterbricht.</string>
+    <string name="omni_duplex_barge_in_sensitivity_high">Hoch</string>
+    <string name="omni_duplex_barge_in_sensitivity_balanced">Standard</string>
+    <string name="omni_duplex_barge_in_sensitivity_low">Niedrig</string>
 </resources>

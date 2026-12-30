@@ -21,4 +21,9 @@
     <string name="omni_vc_fetch_link">Fetch a link</string>
     <string name="omni_duplex_media_audio_title">Media audio (allow screen recording)</string>
     <string name="omni_duplex_media_audio_subtitle">Off by default (call audio with hardware echo cancellation). Turn on to use media audio so screen recorders can capture AI voice.</string>
+    <string name="omni_duplex_barge_in_sensitivity_title">Interrupt sensitivity</string>
+    <string name="omni_duplex_barge_in_sensitivity_subtitle">Controls how easily your voice interrupts AI playback.</string>
+    <string name="omni_duplex_barge_in_sensitivity_high">High</string>
+    <string name="omni_duplex_barge_in_sensitivity_balanced">Balanced</string>
+    <string name="omni_duplex_barge_in_sensitivity_low">Low</string>
 </resources>

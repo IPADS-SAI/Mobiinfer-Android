@@ -95,6 +95,7 @@ internal class OmniVoiceSession {
         val onUserTurnBackfillFallback: (turnId: Long, durationMs: Long) -> Unit = { _, _ -> },
         val onBackfillStateChanged: (Boolean) -> Unit = {},
         val initialUseMediaAudio: Boolean = false,
+        val bargeInSensitivity: DuplexBargeInSensitivity = DuplexBargeInSensitivity.BALANCED,
     ) {
         val active = AtomicBoolean(true)
         private val toolTurns = LinkedHashMap<Long, OmniDuplexToolBridge.Turn>()
@@ -1465,6 +1466,7 @@ internal class OmniVoiceSession {
                                 playing = playing,
                                 playbackLevel = if (playing) playback.currentAiLevel(nowElapsed) else 0f,
                                 aecEnabled = resolveDuplexVadAecEnabled(call.useMediaAudio.get(), aecAttached),
+                                sensitivity = call.bargeInSensitivity,
                             )
                             micPeak.offer(computeNormalizedMicLevel(vad.frameRms.toFloat()))
                             speechDecision = evaluateCaptureSpeechFrame(

@@ -21,4 +21,9 @@
     <string name="omni_vc_fetch_link">读取链接</string>
     <string name="omni_duplex_media_audio_title">通话媒体通道（允许录屏内录）</string>
     <string name="omni_duplex_media_audio_subtitle">默认关闭（通话通道，支持硬件消回声与灵敏打断）；开启后切到媒体通道，允许系统录屏内录 AI 声音。</string>
+    <string name="omni_duplex_barge_in_sensitivity_title">实时打断灵敏度</string>
+    <string name="omni_duplex_barge_in_sensitivity_subtitle">调节 AI 播音时开口打断的触发门槛：环境嘈杂或外放易误触时选「防误触」。</string>
+    <string name="omni_duplex_barge_in_sensitivity_high">高灵敏</string>
+    <string name="omni_duplex_barge_in_sensitivity_balanced">标准</string>
+    <string name="omni_duplex_barge_in_sensitivity_low">防误触</string>
 </resources>

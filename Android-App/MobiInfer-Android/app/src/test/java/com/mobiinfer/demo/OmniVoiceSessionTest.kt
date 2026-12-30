@@ -783,5 +783,12 @@ class OmniVoiceSessionTest {
             appliedUsages,
         )
         assertTrue(OmniVoiceSession.resolveDuplexVadAecEnabled(defaultCall.useMediaAudio.get(), aecAttached = true))
+        assertEquals(DuplexBargeInSensitivity.BALANCED, defaultCall.bargeInSensitivity)
+
+        val highCall = OmniVoiceSession.DuplexCall(
+            enableVision = false,
+            bargeInSensitivity = DuplexBargeInSensitivity.HIGH,
+        )
+        assertEquals(DuplexBargeInSensitivity.HIGH, highCall.bargeInSensitivity)
     }
 }
