@@ -1508,9 +1508,13 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
                     sess->op_batch->try_fuse_qsa_lightning_indexer();
                 } else if (opt_opfusion && node.opcode == HTP_OP_DIV) {
                     sess->op_batch->try_fuse_moe_router();
+                } else if (opt_opfusion && node.opcode == HTP_OP_FLASH_ATTN_EXT) {
+                    sess->op_batch->try_fuse_fa_qsa_gather(/*after_qsa_stats=*/false);
                 } else if (opt_opfusion && node.opcode == HTP_OP_CONCAT) {
                     if (!sess->op_batch->try_fuse_topk_concat()) {
-                        sess->op_batch->try_fuse_fa_qsa_stats();
+                        if (sess->op_batch->try_fuse_fa_qsa_stats()) {
+                            sess->op_batch->try_fuse_fa_qsa_gather(/*after_qsa_stats=*/true);
+                        }
                     }
                 } else if (opt_opfusion && node.opcode == HTP_OP_GLU_SIGMOID) {
                     sess->op_batch->try_fuse_cont_glu_sigmoid();
@@ -1867,7 +1871,6 @@ static std::vector<int> ggml_hexagon_graph_optimize_reorder(const std::vector<no
 }
 
 void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgraph * gf, ggml_backend_graph_optimize_params * params) {
-    GGML_UNUSED(params);
     if (!backend || !backend->context || !gf) {
         return;
     }
@@ -1912,6 +1915,10 @@ void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgraph * g
                     gf->nodes[j++] = fused;
                 }
             }
+        }
+
+        if (params && params->add_alloc_dep && opt_opfusion && htp_session_mdev_count(sess) <= 1) {
+            htp_fusion_collect_fa_qsa_gather_alloc_deps(gf, params->add_alloc_dep, params->user_data);
         }
     } catch (const std::exception & exc) {
         GGML_LOG_ERROR("ggml-hex: %s graph-optimize exception: %s\n", sess->c_name(), exc.what());
