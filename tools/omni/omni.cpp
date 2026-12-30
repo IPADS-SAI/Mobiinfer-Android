@@ -4876,23 +4876,47 @@ struct DuplexPrefillPacket {
 #endif
 };
 
-struct DuplexEncodeFrame {
+struct DuplexAudioTask {
     using clock = std::chrono::steady_clock;
 
     DuplexEncodeReq request;
     std::unique_ptr<DuplexPrefillPacket> packet = std::make_unique<DuplexPrefillPacket>();
     uint64_t generation = 0;
     clock::time_point submitted = clock::now();
-    clock::time_point vision_ready;
-    clock::time_point audio_ready;
-    double vision_ms = 0;
-    double audio_ms = 0;
-    // Each modality writes its own result. The last worker publishes the pair
-    // under llm_mtx, so both writes are visible to the LLM worker.
-    int remaining = 2;
+    uint64_t vision_seq = 0;
+    bool vision_requested = false;
+    bool vision_required_for_event = false;
+    bool has_audio_or_text = false;
 };
 
-using DuplexEncoderQueue = OmniStageQueue<std::shared_ptr<DuplexEncodeFrame>>;
+struct DuplexVisionJob {
+    using clock = std::chrono::steady_clock;
+
+    std::string img_fname;
+    std::shared_ptr<const vision_image_u8> raw_rgb;
+    int         index = 0;
+    int         max_slice_nums = -1;
+    uint64_t    generation = 0;
+    uint64_t    seq = 0;
+    clock::time_point submitted_at = clock::now();
+    bool        required_for_event = false;
+};
+
+struct DuplexReadyVision {
+    using clock = std::chrono::steady_clock;
+
+    std::vector<std::vector<float>> vision_embed;
+    OmniVisionGridInfo              vision_grid;
+    int         index = 0;
+    uint64_t    generation = 0;
+    uint64_t    seq = 0;
+    clock::time_point submitted_at = clock::now();
+    clock::time_point ready_at = clock::now();
+    double      encode_ms = 0.0;
+    bool        required_for_event = false;
+};
+
+using DuplexAudioQueue = OmniStageQueue<DuplexAudioTask>;
 
 struct DuplexDecodeReq {
     bool               generate_audio = true;
@@ -4928,11 +4952,37 @@ struct DuplexPipeline {
     std::atomic<bool> running{false};
     std::atomic<bool> llm_exited{false};
 
-    // One owner per encoder context. Serialize paired submissions so both
-    // bounded FIFOs see frames in the same order.
+    // Audio-first encoder lanes:
+    // - audio_queue is strict FIFO (single-owner DuplexAudioTask) so audio units never block on VPM.
+    // - vision_mtx is a strict leaf lock protecting the bounded 1-slot latest-frame-wins
+    //   pending/ready vision slots and drop-stale telemetry (never nested with llm_mtx/llama_mtx/speek_mtx).
     std::mutex encoder_submit_mtx;
-    DuplexEncoderQueue vision_queue{2};
-    DuplexEncoderQueue audio_queue{2};
+    DuplexAudioQueue audio_queue{4};
+    std::atomic<int> pending_audio_count{0};
+
+    std::mutex vision_mtx;
+    std::condition_variable vision_cv;
+    bool vision_stopped = false;
+    int  vision_budget_ms = 400;
+    uint64_t next_vision_seq = 0;
+    // Vision sequence retirement state (all guarded by vision_mtx):
+    // - in_flight_vision_seq: seq currently executing on vision_thread (0 if idle).
+    // - vision_retired_watermark: contiguous prefix [1..watermark] where every seq has
+    //   finished (encoded, dropped, cancelled, or errored). Never advances past in_flight_vision_seq.
+    // - vision_out_of_order_finished: finished seqs above vision_retired_watermark.
+    uint64_t in_flight_vision_seq = 0;
+    uint64_t vision_retired_watermark = 0;
+    std::set<uint64_t> vision_out_of_order_finished;
+    DuplexVisionJob::clock::time_point last_vision_submitted_at{};
+    // Mandatory explicit image+text events: strict FIFO queue + per-seq ready map so
+    // back-to-back events never overwrite each other and camera traffic never displaces them.
+    std::deque<DuplexVisionJob> event_vision_queue;
+    std::unordered_map<uint64_t, DuplexReadyVision> ready_event_visions;
+    // Best-effort 1-slot latest-frame-wins camera lane.
+    std::optional<DuplexVisionJob>   vision_pending;
+    std::optional<DuplexReadyVision> ready_vision;
+    OmniDuplexVisionStats            vision_stats;
+
     std::thread vision_thread;
     std::thread audio_thread;
 
@@ -4949,11 +4999,13 @@ struct DuplexPipeline {
     // Stage 3: special-token embedding 查表（懒加载）
     DuplexTokenEmbCache emb_cache;
 
-    // Frames admitted to the encoder lanes, including completed packets
+    // Frames admitted to the audio lane, including completed packets
     // awaiting LLM prefill. Retire each frame after prefill or cancellation.
     std::atomic<int> in_flight_prefill{0};
     std::condition_variable in_flight_cv;
 };
+
+static void duplex_discard_stale_vision(omni_context * ctx, DuplexPipeline & dup, bool stop_lane = false);
 
 static void duplex_start_threads(omni_context * ctx_omni, common_params * params);
 static void duplex_stop_threads(omni_context * ctx_omni);
@@ -5437,7 +5489,48 @@ static vision_handle omni_load_vision(omni_context * ctx_omni, const std::string
 }
 
 bool omni_vision_loaded(const omni_context * ctx) {
-    return ctx && ctx->ctx_vision.load(std::memory_order_acquire) != nullptr;
+    return ctx &&
+           (ctx->ctx_vision.load(std::memory_order_acquire) != nullptr ||
+            ctx->duplex_vision_hook_active.load(std::memory_order_acquire));
+}
+
+int omni_resolve_duplex_vision_budget_ms(int configured_budget_ms, const char * env_override) {
+    int32_t parsed = configured_budget_ms;
+    if (env_override != nullptr && *env_override != '\0') {
+        int32_t env_val = 0;
+        if (common_runtime_config::parse_i32_env(env_override, env_val)) {
+            parsed = env_val;
+        }
+    }
+    if (parsed < 0) {
+        return -1;
+    }
+    return std::min(parsed, 60000);
+}
+
+bool omni_duplex_get_vision_stats(const omni_context * ctx, OmniDuplexVisionStats * out) {
+    if (!ctx || !out) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lifecycle_lock(const_cast<omni_context *>(ctx)->duplex_lifecycle_mtx);
+    if (!ctx->duplex) {
+        return false;
+    }
+    std::lock_guard<std::mutex> vlock(ctx->duplex->vision_mtx);
+    *out = ctx->duplex->vision_stats;
+    return true;
+}
+
+void omni_duplex_set_encoder_hooks(omni_context * ctx,
+                                   omni_duplex_vision_encode_hook_t vision_hook,
+                                   omni_duplex_audio_encode_hook_t audio_hook) {
+    if (!ctx) {
+        return;
+    }
+    ctx->duplex_vision_encode_hook = std::move(vision_hook);
+    ctx->duplex_audio_encode_hook = std::move(audio_hook);
+    ctx->duplex_vision_hook_active.store(
+        static_cast<bool>(ctx->duplex_vision_encode_hook), std::memory_order_release);
 }
 
 static uint64_t omni_vision_available_bytes() {
@@ -6916,12 +7009,93 @@ bool omni_tts_queues_empty(struct omni_context * ctx_omni) {
     return tts_empty && t2w_empty;
 }
 
+static void duplex_mark_vision_seq_finished(DuplexPipeline & dup, uint64_t seq) {
+    if (seq == 0 || seq <= dup.vision_retired_watermark) {
+        return;
+    }
+    dup.vision_out_of_order_finished.insert(seq);
+    while (!dup.vision_out_of_order_finished.empty()) {
+        const uint64_t next = *dup.vision_out_of_order_finished.begin();
+        if (next != dup.vision_retired_watermark + 1) {
+            break;
+        }
+        if (dup.in_flight_vision_seq != 0 && next >= dup.in_flight_vision_seq) {
+            break;
+        }
+        dup.vision_retired_watermark = next;
+        dup.vision_out_of_order_finished.erase(dup.vision_out_of_order_finished.begin());
+    }
+}
+
+static bool duplex_is_vision_seq_finished(const DuplexPipeline & dup, uint64_t seq) {
+    if (seq == 0) {
+        return true;
+    }
+    if (dup.in_flight_vision_seq == seq) {
+        return false;
+    }
+    return seq <= dup.vision_retired_watermark ||
+           dup.vision_out_of_order_finished.find(seq) != dup.vision_out_of_order_finished.end();
+}
+
+static void duplex_discard_stale_vision(omni_context * ctx, DuplexPipeline & dup, bool stop_lane) {
+    std::optional<DuplexVisionJob>   dropped_pending;
+    std::optional<DuplexReadyVision> dropped_ready;
+    std::deque<DuplexVisionJob>      dropped_event_jobs;
+    std::vector<DuplexReadyVision>   dropped_event_ready;
+    {
+        std::lock_guard<std::mutex> lock(dup.vision_mtx);
+        if (stop_lane) {
+            dup.vision_stopped = true;
+        }
+        if (!dup.event_vision_queue.empty()) {
+            std::deque<DuplexVisionJob> kept_events;
+            while (!dup.event_vision_queue.empty()) {
+                DuplexVisionJob job = std::move(dup.event_vision_queue.front());
+                dup.event_vision_queue.pop_front();
+                if (stop_lane || !ctx || !omni_audio_current(ctx, job.generation)) {
+                    duplex_mark_vision_seq_finished(dup, job.seq);
+                    dropped_event_jobs.push_back(std::move(job));
+                    ++dup.vision_stats.cancelled_generation;
+                } else {
+                    kept_events.push_back(std::move(job));
+                }
+            }
+            dup.event_vision_queue = std::move(kept_events);
+        }
+        if (dup.vision_pending.has_value() &&
+            (stop_lane || !ctx || !omni_audio_current(ctx, dup.vision_pending->generation))) {
+            duplex_mark_vision_seq_finished(dup, dup.vision_pending->seq);
+            dropped_pending = std::move(dup.vision_pending);
+            dup.vision_pending.reset();
+            ++dup.vision_stats.cancelled_generation;
+        }
+        if (dup.ready_vision.has_value() &&
+            (stop_lane || !ctx || !omni_audio_current(ctx, dup.ready_vision->generation))) {
+            dropped_ready = std::move(dup.ready_vision);
+            dup.ready_vision.reset();
+            ++dup.vision_stats.cancelled_generation;
+        }
+        for (auto it = dup.ready_event_visions.begin(); it != dup.ready_event_visions.end(); ) {
+            if (stop_lane || !ctx || !omni_audio_current(ctx, it->second.generation)) {
+                dropped_event_ready.push_back(std::move(it->second));
+                it = dup.ready_event_visions.erase(it);
+                ++dup.vision_stats.cancelled_generation;
+            } else {
+                ++it;
+            }
+        }
+    }
+    dup.vision_cv.notify_all();
+    // Destroy dropped_pending / dropped_ready / dropped_event_jobs / dropped_event_ready outside vision_mtx.
+}
+
 static void duplex_signal_stop(DuplexPipeline & dup) {
     {
         std::lock_guard<std::mutex> lock(dup.llm_mtx);
         dup.running = false;
     }
-    dup.vision_queue.close();
+    duplex_discard_stale_vision(nullptr, dup, /*stop_lane=*/ true);
     dup.audio_queue.close();
     dup.llm_cv.notify_all();
     dup.decode_done_cv.notify_all();
@@ -8553,6 +8727,38 @@ static bool generate_audio_tokens_local(
                 merged_embeddings.size(), n_tokens, tts_n_embd);
         return false;
     }
+
+    if (!ctx_omni->tts_thread_running || !omni_audio_current(ctx_omni, audio_generation)) {
+        return false;
+    }
+
+    struct TtsAbortState {
+        omni_context * ctx = nullptr;
+        uint64_t generation = 0;
+    };
+    struct TtsAbortGuard {
+        llama_context * lctx = nullptr;
+        TtsAbortState state;
+        TtsAbortGuard(omni_context * ctx, uint64_t gen)
+            : lctx(ctx ? ctx->ctx_tts_llama : nullptr), state{ctx, gen} {
+            if (lctx) {
+                llama_set_abort_callback(lctx, [](void * data) -> bool {
+                    const auto * s = static_cast<const TtsAbortState *>(data);
+                    return !s || !s->ctx ||
+                           !s->ctx->tts_thread_running.load(std::memory_order_relaxed) ||
+                           s->ctx->session_stop_event.load(std::memory_order_relaxed) ||
+                           s->ctx->audio_generation.load(std::memory_order_relaxed) != s->generation;
+                }, &state);
+            }
+        }
+        ~TtsAbortGuard() {
+            if (lctx) {
+                llama_set_abort_callback(lctx, nullptr, nullptr);
+            }
+        }
+        TtsAbortGuard(const TtsAbortGuard &) = delete;
+        TtsAbortGuard & operator=(const TtsAbortGuard &) = delete;
+    } tts_abort_guard(ctx_omni, audio_generation);
     
     // 🔧 [修复] 在 prefill 之前动态添加 text_eos_embed（如果是轮次结束）和 audio_bos embedding
     // Python TTSStreamingGenerator.generate_with_buffer 逻辑：
@@ -8619,10 +8825,15 @@ static bool generate_audio_tokens_local(
         n_past_tts = 0;
     }
     // 使用包含 audio_bos 的 condition 进行 prefill
+    if (!ctx_omni->tts_thread_running || !omni_audio_current(ctx_omni, audio_generation)) {
+        return false;
+    }
     if (!prefill_with_emb_tts(ctx_omni, params, 
                               condition_with_bos.data(),
                               n_tokens_with_bos, params->n_batch, &n_past_tts)) {
-        LOG_ERR("TTS Local: prefill_with_emb_tts failed\n");
+        if (omni_audio_current(ctx_omni, audio_generation) && ctx_omni->tts_thread_running) {
+            LOG_ERR("TTS Local: prefill_with_emb_tts failed\n");
+        }
         return false;
     }
     print_with_timestamp("TTS Local: prefill completed, n_past_tts=%d\n", n_past_tts);
@@ -8703,6 +8914,10 @@ static bool generate_audio_tokens_local(
             is_end_of_turn                         // 🔧 [与 Python 对齐] EOS 是否加入 KV cache
         );
         
+        if (!ctx_omni->tts_thread_running || !omni_audio_current(ctx_omni, audio_generation)) {
+            generation_ok = false;
+            break;
+        }
         if (sampled_token_abs == 0) {
             LOG_ERR("TTS Local: sample_tts_token failed at step %d\n", t);
             generation_ok = false;
@@ -8788,6 +9003,11 @@ static bool generate_audio_tokens_local(
     // Cleanup sampler
     common_sampler_free(tts_sampler);
     
+    const bool still_current = omni_audio_current(ctx_omni, audio_generation);
+    if (!still_current) {
+        return false;
+    }
+
     // 🔧 更新累计 n_past，用于下一个 chunk 的 KV cache 位置
     // Python: self.text_start_pos += condition_length + len(chunk_generated_tokens)
     ctx_omni->tts_n_past_accumulated = n_past_tts;
@@ -8802,8 +9022,7 @@ static bool generate_audio_tokens_local(
         }
     }
     
-    return omni_audio_current(ctx_omni, audio_generation) &&
-           (generation_ok || (!audio_queue && !output_audio_tokens.empty()));
+    return generation_ok || (!audio_queue && !output_audio_tokens.empty());
 }
 
 // Helper function to play WAV file (not available on iOS/Android)
@@ -9091,10 +9310,22 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             if (stage) {
                 auto item = stage->pop();
                 if (!item || !ctx_omni->tts_thread_running || ctx_omni->session_stop_event.load()) {
+                    if (item && item->payload && item->payload->speech_ack) {
+                        omni_complete_speech_marker(ctx_omni, item->payload->speech_ack, item->generation, false);
+                    }
                     break;
                 }
                 audio_generation = item->generation;
                 if (!omni_audio_current(ctx_omni, audio_generation)) {
+                    if (item->payload && item->payload->speech_ack) {
+                        omni_complete_speech_marker(ctx_omni, item->payload->speech_ack, audio_generation, false);
+                    }
+                    const uint64_t live_gen = ctx_omni->audio_generation.load(std::memory_order_acquire);
+                    if (!ctx_omni->session_stop_event.load(std::memory_order_acquire) &&
+                        buffered_generation != live_gen) {
+                        reset_speech();
+                        buffered_generation = live_gen;
+                    }
                     continue;
                 }
                 native = std::move(item->payload);
@@ -9362,6 +9593,17 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                 continue;
             }
             
+            if (!omni_audio_current(ctx_omni, audio_generation) || !ctx_omni->tts_thread_running) {
+                if (!ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
+                    const uint64_t live_gen = ctx_omni->audio_generation.load(std::memory_order_acquire);
+                    if (buffered_generation != live_gen) {
+                        reset_speech();
+                        buffered_generation = live_gen;
+                    }
+                }
+                continue;
+            }
+
             // Compute merged embeddings
             const int tts_n_embd = llama_n_embd(llama_get_model(ctx_omni->ctx_tts_llama));
             std::vector<float> merged_embeddings;
@@ -9504,6 +9746,13 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                                                 audio_tokens_out, is_end_of_turn, token_dump_dir, perf_turn_id, audio_generation, timing);
                 
                 if (!omni_audio_current(ctx_omni, audio_generation) || !ctx_omni->tts_thread_running) {
+                    if (!ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
+                        const uint64_t live_gen = ctx_omni->audio_generation.load(std::memory_order_acquire);
+                        if (buffered_generation != live_gen) {
+                            reset_speech();
+                            buffered_generation = live_gen;
+                        }
+                    }
                     continue;
                 }
                 if (tts_gen_success) {
@@ -9587,6 +9836,13 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                                                 audio_tokens_out, true, token_dump_dir, perf_turn_id, audio_generation, timing);
                 
                 if (!omni_audio_current(ctx_omni, audio_generation) || !ctx_omni->tts_thread_running) {
+                    if (!ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
+                        const uint64_t live_gen = ctx_omni->audio_generation.load(std::memory_order_acquire);
+                        if (buffered_generation != live_gen) {
+                            reset_speech();
+                            buffered_generation = live_gen;
+                        }
+                    }
                     continue;
                 }
                 if (tts_gen_success) {
@@ -11650,6 +11906,10 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
         
         // Process windows using sliding window
         while (token_buffer.size() >= min_process_threshold || (need_flush && !token_buffer.empty())) {
+            if (!omni_audio_current(ctx_omni, audio_generation) || !ctx_omni->t2w_thread_running) {
+                output_ok = false;
+                break;
+            }
             size_t process_size = std::min(token_buffer.size(), (size_t)WINDOW_SIZE);
             bool is_last_window = need_flush && (token_buffer.size() <= WINDOW_SIZE);
             
@@ -11944,10 +12204,23 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         if (stage) {
             item = stage->pop();
             if (!item || !ctx_omni->t2w_thread_running || ctx_omni->session_stop_event.load()) {
+                if (item && item->payload && item->payload->speech_ack) {
+                    omni_complete_speech_marker(ctx_omni, item->payload->speech_ack, item->generation, false);
+                }
                 break;
             }
             audio_generation = item->generation;
             if (!omni_audio_current(ctx_omni, audio_generation)) {
+                if (item->payload && item->payload->speech_ack) {
+                    omni_complete_speech_marker(ctx_omni, item->payload->speech_ack, audio_generation, false);
+                }
+                const uint64_t live_gen = ctx_omni->audio_generation.load(std::memory_order_acquire);
+                if (!ctx_omni->session_stop_event.load(std::memory_order_acquire) &&
+                    buffered_generation != live_gen) {
+                    buffered_generation = live_gen;
+                    wav_idx = 0;
+                    reset_buffer();
+                }
                 continue;
             }
         } else {
@@ -12151,6 +12424,19 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             const size_t process_size = frame.tokens;
             const bool is_last_window = frame.final;
 
+            if (!omni_audio_current(ctx_omni, audio_generation) || !ctx_omni->t2w_thread_running) {
+                output_ok = false;
+                if (!ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
+                    const uint64_t live_gen = ctx_omni->audio_generation.load(std::memory_order_acquire);
+                    if (buffered_generation != live_gen) {
+                        buffered_generation = live_gen;
+                        wav_idx = 0;
+                        reset_buffer();
+                    }
+                }
+                break;
+            }
+
             std::vector<int32_t> window(token_buffer.begin(), token_buffer.begin() + process_size);
             
             std::unique_lock<std::mutex> vk_lk(ctx_omni->vulkan_mtx, std::defer_lock);
@@ -12158,7 +12444,18 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                 vk_lk.lock();
             }
             if (!omni_audio_current(ctx_omni, audio_generation)) {
+                if (vk_lk.owns_lock()) {
+                    vk_lk.unlock();
+                }
                 output_ok = false;
+                if (!ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
+                    const uint64_t live_gen = ctx_omni->audio_generation.load(std::memory_order_acquire);
+                    if (buffered_generation != live_gen) {
+                        buffered_generation = live_gen;
+                        wav_idx = 0;
+                        reset_buffer();
+                    }
+                }
                 break;
             }
             const auto t2w_start = std::chrono::steady_clock::now();
@@ -12183,6 +12480,14 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
 #endif
             if (!omni_audio_current(ctx_omni, audio_generation)) {
                 output_ok = false;
+                if (!ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
+                    const uint64_t live_gen = ctx_omni->audio_generation.load(std::memory_order_acquire);
+                    if (buffered_generation != live_gen) {
+                        buffered_generation = live_gen;
+                        wav_idx = 0;
+                        reset_buffer();
+                    }
+                }
                 break;
             }
             if (feed_ok) {
@@ -12333,14 +12638,43 @@ void t2w_thread_func(struct omni_context * ctx_omni, common_params *params) {
 }
 
 // ============================================================================
-// Native duplex encodes audio and vision on persistent workers, joins the
-// matching frame, then prefills and decodes on the LLM worker.
+// Native duplex decouples audio (strict FIFO, audio-first) and vision (bounded
+// 1-slot latest-frame-wins with drop-stale budget) on persistent workers, then
+// prefills and decodes on the LLM worker.
 
-static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * params, bool vision);
+static void duplex_vision_thread_func(omni_context * ctx_omni, common_params * params);
+static void duplex_audio_encoder_thread_func(omni_context * ctx_omni, common_params * params);
 static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * params);
 static bool duplex_init_emb_cache(omni_context * ctx_omni, common_params * params);
 
-// 启动 duplex 双线程；幂等。
+static bool omni_embeddings_finite(const float * data, size_t n) {
+    if (n > 0 && data == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(data[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool omni_vision_chunks_valid(const std::vector<std::vector<float>> & chunks, int hidden_size) {
+    if (chunks.empty() || hidden_size <= 0) {
+        return false;
+    }
+    for (const auto & chunk : chunks) {
+        if (chunk.empty() || (chunk.size() % static_cast<size_t>(hidden_size)) != 0) {
+            return false;
+        }
+        if (!omni_embeddings_finite(chunk.data(), chunk.size())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 启动 duplex 线程；幂等。
 static void duplex_start_threads(omni_context * ctx_omni, common_params * params) {
     if (!ctx_omni || !ctx_omni->duplex_mode) return;
 
@@ -12353,6 +12687,10 @@ static void duplex_start_threads(omni_context * ctx_omni, common_params * params
         }
         dup = ctx_omni->duplex;
         if (dup->running.load()) return;
+        dup->vision_budget_ms = omni_resolve_duplex_vision_budget_ms(
+            ctx_omni->duplex_vision_budget_ms,
+            common_runtime_config::raw_env("OMNI_DUPLEX_VISION_BUDGET_MS"));
+        dup->vision_stopped = false;
         dup->running = true;
         dup->llm_exited = false;
     }
@@ -12363,12 +12701,12 @@ static void duplex_start_threads(omni_context * ctx_omni, common_params * params
     }
 
     if (!dup->vision_thread.joinable()) {
-        dup->vision_thread = std::thread(duplex_encoder_thread_func, ctx_omni, params, true);
-        dup->audio_thread = std::thread(duplex_encoder_thread_func, ctx_omni, params, false);
+        dup->vision_thread = std::thread(duplex_vision_thread_func, ctx_omni, params);
+        dup->audio_thread = std::thread(duplex_audio_encoder_thread_func, ctx_omni, params);
     }
     if (!dup->llm_thread.joinable()) {
         dup->llm_thread = std::thread(duplex_llm_thread_func, ctx_omni, params);
-        print_with_timestamp("Duplex: llm_thread created\n");
+        print_with_timestamp("Duplex: llm_thread created (vision_budget_ms=%d)\n", dup->vision_budget_ms);
     }
 }
 
@@ -12394,87 +12732,401 @@ static void duplex_stop_threads(omni_context * ctx_omni) {
     }
 }
 
-static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * params, bool vision) {
-    llama_set_current_thread_name(vision ? "omni-vpm" : "omni-apm");
+static void duplex_vision_thread_func(omni_context * ctx_omni, common_params * params) {
+    llama_set_current_thread_name("omni-vpm");
     omni_apply_ctx_cpu_affinity(ctx_omni);
-    using clock = DuplexEncodeFrame::clock;
+    using clock = DuplexVisionJob::clock;
     using ms = std::chrono::duration<double, std::milli>;
     DuplexPipeline * dup = ctx_omni->duplex;
-    auto & queue = vision ? dup->vision_queue : dup->audio_queue;
     const int hidden_size = llama_model_n_embd(llama_get_model(ctx_omni->ctx_llama));
+    const int budget_ms = dup->vision_budget_ms;
 
-    while (auto item = queue.pop()) {
-        auto & frame = **item->payload;
-        const auto & req = frame.request;
-        auto & packet = *frame.packet;
-        auto * vision_ctx = ctx_omni->ctx_vision.load(std::memory_order_acquire);
-        const bool image_requested = req.raw_rgb || !req.img_fname.empty();
-        const bool has_img = image_requested && vision_ctx != nullptr;
-        const bool has_aud = !req.aud_fname.empty();
-        const auto start = clock::now();
-        if (dup->running.load() && omni_audio_current(ctx_omni, frame.generation)) {
-            if (vision && has_img) {
-                if (req.max_slice_nums >= 1) {
-                    vision_set_max_slice_nums(vision_ctx, req.max_slice_nums);
-                }
-#ifdef __ANDROID__
-                double * vpm_encode_ms = &packet.vpm_ms;
-#else
-                double * vpm_encode_ms = nullptr;
-#endif
-                const int n_threads = params->cpuparams.n_threads;
-                const bool ok = req.raw_rgb
-                    ? encode_image_with_vision_chunks(vision_ctx, n_threads, req.raw_rgb.get(),
-                        packet.vision_embed, &packet.vision_grid, vpm_encode_ms)
-                    : omni_image_embed_make_chunks_with_filename(vision_ctx, n_threads, req.img_fname,
-                        packet.vision_embed, &packet.vision_grid, vpm_encode_ms);
-                if (!ok) {
-                    LOG_ERR("Duplex encoder: vision encode failed for %s\n",
-                            req.raw_rgb ? "live RGB frame" : req.img_fname.c_str());
-                    packet.vision_embed.clear();
-                }
-            } else if (!vision && has_aud) {
-                auto * embeds = omni_encode_audio_file_locked(ctx_omni, params->cpuparams.n_threads, req.aud_fname);
-                if (embeds && embeds->n_pos > 0) {
-                    packet.audio_embed.assign(embeds->embed, embeds->embed + (size_t) embeds->n_pos * hidden_size);
-                } else {
-                    LOG_WRN("Duplex encoder: audio encode returned empty for %s\n", req.aud_fname.c_str());
-                }
-                if (embeds) {
-                    omni_embed_free(embeds);
-                }
-            }
-        }
-        const auto ready = clock::now();
-        if (vision) {
-            frame.vision_ready = ready;
-            frame.vision_ms = has_img ? ms(ready - start).count() : 0.0;
-        } else {
-            frame.audio_ready = ready;
-            frame.audio_ms = has_aud ? ms(ready - start).count() : 0.0;
-        }
-
-        double wall_ms;
-        double vision_wait_ms;
+    while (true) {
+        std::optional<DuplexVisionJob> job_opt;
+        std::optional<DuplexVisionJob> retired_pending;
         {
-            std::lock_guard<std::mutex> lock(dup->llm_mtx);
-            if (--frame.remaining != 0) {
+            std::unique_lock<std::mutex> lock(dup->vision_mtx);
+            auto can_pop_camera = [&]() -> bool {
+                if (!dup->vision_pending.has_value()) {
+                    return false;
+                }
+                if (budget_ms < 0 && dup->ready_vision.has_value() &&
+                    omni_audio_current(ctx_omni, dup->ready_vision->generation)) {
+                    return false;
+                }
+                return true;
+            };
+            auto can_pop_event = [&]() -> bool {
+                return !dup->event_vision_queue.empty();
+            };
+            dup->vision_cv.wait(lock, [&] {
+                if (dup->vision_stopped || !dup->running.load()) {
+                    return true;
+                }
+                return can_pop_event() || can_pop_camera();
+            });
+            if (dup->vision_stopped || !dup->running.load()) {
+                break;
+            }
+            const bool have_event = can_pop_event();
+            const bool have_cam = can_pop_camera();
+            if (!have_event && !have_cam) {
                 continue;
             }
-            if (!dup->running.load() || !omni_audio_current(ctx_omni, frame.generation)) {
+            const bool take_event =
+                have_event &&
+                (!have_cam || budget_ms >= 0 ||
+                 dup->event_vision_queue.front().seq < dup->vision_pending->seq);
+            if (take_event) {
+                job_opt = std::move(dup->event_vision_queue.front());
+                dup->event_vision_queue.pop_front();
+                if (dup->vision_pending.has_value()) {
+                    const auto now_check = clock::now();
+                    const bool cam_stale_gen = !omni_audio_current(ctx_omni, dup->vision_pending->generation);
+                    const bool cam_expired =
+                        budget_ms > 0 &&
+                        ms(now_check - dup->vision_pending->submitted_at).count() > static_cast<double>(budget_ms);
+                    if (cam_stale_gen || cam_expired) {
+                        duplex_mark_vision_seq_finished(*dup, dup->vision_pending->seq);
+                        retired_pending = std::move(dup->vision_pending);
+                        dup->vision_pending.reset();
+                        if (cam_stale_gen) {
+                            ++dup->vision_stats.cancelled_generation;
+                        } else {
+                            ++dup->vision_stats.expired_before_encode;
+                        }
+                    }
+                }
+            } else {
+                job_opt = std::move(dup->vision_pending);
+                dup->vision_pending.reset();
+            }
+            dup->in_flight_vision_seq = job_opt->seq;
+        }
+        retired_pending.reset();
+        dup->vision_cv.notify_all();
+
+        auto & job = *job_opt;
+        const auto start = clock::now();
+        if (!dup->running.load() || !omni_audio_current(ctx_omni, job.generation)) {
+            {
+                std::lock_guard<std::mutex> lock(dup->vision_mtx);
+                if (dup->in_flight_vision_seq == job.seq) {
+                    dup->in_flight_vision_seq = 0;
+                }
+                duplex_mark_vision_seq_finished(*dup, job.seq);
+                ++dup->vision_stats.cancelled_generation;
+            }
+            dup->vision_cv.notify_all();
+            continue;
+        }
+
+        // Pre-encode drop-stale guard: if this pending frame already waited beyond
+        // vision_budget_ms before VPM could even begin, drop it before spending NPU/GPU compute.
+        if (budget_ms > 0 && !job.required_for_event) {
+            const double wait_ms = ms(start - job.submitted_at).count();
+            if (wait_ms > static_cast<double>(budget_ms)) {
+                {
+                    std::lock_guard<std::mutex> lock(dup->vision_mtx);
+                    if (dup->in_flight_vision_seq == job.seq) {
+                        dup->in_flight_vision_seq = 0;
+                    }
+                    duplex_mark_vision_seq_finished(*dup, job.seq);
+                    ++dup->vision_stats.expired_before_encode;
+                }
+                dup->vision_cv.notify_all();
+                continue;
+            }
+        }
+
+        std::vector<std::vector<float>> vision_embed;
+        OmniVisionGridInfo vision_grid{};
+        double vpm_ms_measured = 0.0;
+        bool ok = false;
+        try {
+            if (ctx_omni->duplex_vision_hook_active.load(std::memory_order_acquire) &&
+                ctx_omni->duplex_vision_encode_hook) {
+                ok = ctx_omni->duplex_vision_encode_hook(
+                    job.img_fname, job.raw_rgb.get(), job.max_slice_nums,
+                    vision_embed, &vision_grid, &vpm_ms_measured);
+            } else {
+                auto * vision_ctx = ctx_omni->ctx_vision.load(std::memory_order_acquire);
+                if (vision_ctx != nullptr) {
+                    if (job.max_slice_nums >= 1) {
+                        vision_set_max_slice_nums(vision_ctx, job.max_slice_nums);
+                    }
+                    const int n_threads = params ? params->cpuparams.n_threads : 1;
+                    ok = job.raw_rgb
+                        ? encode_image_with_vision_chunks(vision_ctx, n_threads, job.raw_rgb.get(),
+                            vision_embed, &vision_grid, &vpm_ms_measured)
+                        : omni_image_embed_make_chunks_with_filename(vision_ctx, n_threads, job.img_fname,
+                            vision_embed, &vision_grid, &vpm_ms_measured);
+                }
+            }
+        } catch (const std::exception & e) {
+            LOG_ERR("Duplex vision encoder threw: %s\n", e.what());
+            ok = false;
+        } catch (...) {
+            LOG_ERR("Duplex vision encoder threw unknown exception\n");
+            ok = false;
+        }
+
+        const auto ready = clock::now();
+        const double wall_encode_ms = ms(ready - start).count();
+        const double effective_vpm_ms = vpm_ms_measured > 0.0 ? vpm_ms_measured : wall_encode_ms;
+
+        // Pre-publication validation: reject empty, misaligned, or non-finite vision outputs.
+        if (!ok || !omni_vision_chunks_valid(vision_embed, hidden_size)) {
+            if (omni_audio_current(ctx_omni, job.generation) && dup->running.load()) {
+                LOG_ERR("Duplex encoder: vision encode failed or non-finite for %s\n",
+                        job.raw_rgb ? "live RGB frame" : job.img_fname.c_str());
+            }
+            {
+                std::lock_guard<std::mutex> lock(dup->vision_mtx);
+                if (dup->in_flight_vision_seq == job.seq) {
+                    dup->in_flight_vision_seq = 0;
+                }
+                duplex_mark_vision_seq_finished(*dup, job.seq);
+                ++dup->vision_stats.encode_errors;
+            }
+            dup->vision_cv.notify_all();
+            continue;
+        }
+
+        std::optional<DuplexReadyVision> retired_ready;
+        {
+            std::lock_guard<std::mutex> lock(dup->vision_mtx);
+            if (dup->in_flight_vision_seq == job.seq) {
+                dup->in_flight_vision_seq = 0;
+            }
+            if (dup->vision_stopped || !dup->running.load() || !omni_audio_current(ctx_omni, job.generation)) {
+                ++dup->vision_stats.cancelled_generation;
+            } else {
+                const bool superseded_by_fresh_pending =
+                    budget_ms > 0 && !job.required_for_event &&
+                    dup->vision_pending.has_value() &&
+                    dup->vision_pending->seq > job.seq &&
+                    omni_audio_current(ctx_omni, dup->vision_pending->generation) &&
+                    ms(ready - job.submitted_at).count() > static_cast<double>(budget_ms) &&
+                    ms(ready - dup->vision_pending->submitted_at).count() <= static_cast<double>(budget_ms);
+
+                if (job.required_for_event) {
+                    DuplexReadyVision ready_item;
+                    ready_item.vision_embed = std::move(vision_embed);
+                    ready_item.vision_grid = vision_grid;
+                    ready_item.index = job.index;
+                    ready_item.generation = job.generation;
+                    ready_item.seq = job.seq;
+                    ready_item.submitted_at = job.submitted_at;
+                    ready_item.ready_at = ready;
+                    ready_item.encode_ms = effective_vpm_ms;
+                    ready_item.required_for_event = true;
+                    auto it = dup->ready_event_visions.find(job.seq);
+                    if (it != dup->ready_event_visions.end()) {
+                        retired_ready = std::move(it->second);
+                        it->second = std::move(ready_item);
+                        ++dup->vision_stats.expired_ready;
+                    } else {
+                        dup->ready_event_visions.emplace(job.seq, std::move(ready_item));
+                    }
+                    ++dup->vision_stats.encoded;
+                } else if (superseded_by_fresh_pending) {
+                    ++dup->vision_stats.superseded_after_encode;
+                } else if (!dup->ready_vision.has_value() || job.seq >= dup->ready_vision->seq) {
+                    if (dup->ready_vision.has_value()) {
+                        retired_ready = std::move(dup->ready_vision);
+                        ++dup->vision_stats.expired_ready;
+                    }
+                    DuplexReadyVision ready_item;
+                    ready_item.vision_embed = std::move(vision_embed);
+                    ready_item.vision_grid = vision_grid;
+                    ready_item.index = job.index;
+                    ready_item.generation = job.generation;
+                    ready_item.seq = job.seq;
+                    ready_item.submitted_at = job.submitted_at;
+                    ready_item.ready_at = ready;
+                    ready_item.encode_ms = effective_vpm_ms;
+                    ready_item.required_for_event = false;
+                    dup->ready_vision = std::move(ready_item);
+                    ++dup->vision_stats.encoded;
+                }
+            }
+            duplex_mark_vision_seq_finished(*dup, job.seq);
+        }
+        dup->vision_cv.notify_all();
+        // Destroy retired_ready and job_opt outside vision_mtx.
+    }
+}
+
+static void duplex_audio_encoder_thread_func(omni_context * ctx_omni, common_params * params) {
+    llama_set_current_thread_name("omni-apm");
+    omni_apply_ctx_cpu_affinity(ctx_omni);
+    using clock = DuplexAudioTask::clock;
+    using ms = std::chrono::duration<double, std::milli>;
+    DuplexPipeline * dup = ctx_omni->duplex;
+    const int hidden_size = llama_model_n_embd(llama_get_model(ctx_omni->ctx_llama));
+    const int budget_ms = dup->vision_budget_ms;
+    const double ready_ttl_ms = budget_ms > 0
+        ? std::max<double>(2500.0, 5.0 * static_cast<double>(budget_ms))
+        : (budget_ms == 0 ? 2500.0 : 0.0);
+
+    while (auto item = dup->audio_queue.pop()) {
+        auto & task = *item->payload;
+        if (task.has_audio_or_text) {
+            dup->pending_audio_count.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        const auto & req = task.request;
+        auto & packet = *task.packet;
+        const bool image_requested = task.vision_requested;
+        const bool has_aud = !req.aud_fname.empty();
+        const bool has_text = !req.user_text.empty();
+        const bool silent_elided = !has_aud && !image_requested && !has_text;
+
+        const auto audio_start = clock::now();
+        double audio_ms = 0.0;
+        if (dup->running.load() && omni_audio_current(ctx_omni, task.generation) && has_aud) {
+            bool audio_ok = false;
+            try {
+                if (ctx_omni->duplex_audio_encode_hook) {
+                    audio_ok = ctx_omni->duplex_audio_encode_hook(req.aud_fname, hidden_size, packet.audio_embed);
+                } else {
+                    auto * embeds = omni_encode_audio_file_locked(
+                        ctx_omni, params ? params->cpuparams.n_threads : 1, req.aud_fname);
+                    if (embeds && embeds->n_pos > 0 && embeds->embed != nullptr) {
+                        packet.audio_embed.assign(
+                            embeds->embed, embeds->embed + static_cast<size_t>(embeds->n_pos) * hidden_size);
+                        audio_ok = true;
+                    }
+                    if (embeds) {
+                        omni_embed_free(embeds);
+                    }
+                }
+            } catch (const std::exception & e) {
+                LOG_ERR("Duplex audio encoder threw: %s\n", e.what());
+                audio_ok = false;
+            } catch (...) {
+                LOG_ERR("Duplex audio encoder threw unknown exception\n");
+                audio_ok = false;
+            }
+            if (!audio_ok || packet.audio_embed.empty() ||
+                (packet.audio_embed.size() % static_cast<size_t>(hidden_size)) != 0 ||
+                !omni_embeddings_finite(packet.audio_embed.data(), packet.audio_embed.size())) {
+                if (omni_audio_current(ctx_omni, task.generation) && dup->running.load()) {
+                    LOG_WRN("Duplex encoder: audio encode returned empty or non-finite for %s\n",
+                            req.aud_fname.c_str());
+                }
+                packet.audio_embed.clear();
+            }
+            audio_ms = ms(clock::now() - audio_start).count();
+        }
+        const auto audio_ready = clock::now();
+
+        double vision_ms = 0.0;
+        double vision_wait_ms = 0.0;
+        uint64_t vision_dropped_stale = 0;
+
+        // Audio-first vision attachment:
+        // - Audio/event frames NEVER block on slow VPM (unless legacy budget_ms < 0).
+        // - Explicit vision-only events (!has_aud && has_img && has_text) wait for their exact image.
+        // - Pure vision-only frames (!has_aud && has_img && !has_text) wait up to budget_ms ONLY while
+        //   no audio/text frame is queued behind them, waking immediately if audio arrives or barge-in fires.
+        // - Silent AI-speech continuation ticks skip ready_vision so they stay 2-token fast ticks.
+        if (dup->running.load() && omni_audio_current(ctx_omni, task.generation) && !silent_elided) {
+            std::optional<DuplexReadyVision> attached_vision;
+            std::optional<DuplexReadyVision> expired_vision;
+            const auto vwait_start = clock::now();
+            {
+                std::unique_lock<std::mutex> vlock(dup->vision_mtx);
+                const bool need_exact_sync =
+                    (budget_ms < 0 && task.vision_seq > 0) ||
+                    (task.vision_required_for_event && task.vision_seq > 0);
+                const bool bounded_vision_only_wait =
+                    !need_exact_sync && !has_aud && !has_text && task.vision_seq > 0 && budget_ms > 0;
+
+                if (need_exact_sync) {
+                    dup->vision_cv.wait(vlock, [&] {
+                        return duplex_is_vision_seq_finished(*dup, task.vision_seq) ||
+                               dup->vision_stopped || !dup->running.load() ||
+                               !omni_audio_current(ctx_omni, task.generation);
+                    });
+                } else if (bounded_vision_only_wait) {
+                    const auto deadline = task.submitted + std::chrono::milliseconds(budget_ms);
+                    dup->vision_cv.wait_until(vlock, deadline, [&] {
+                        return duplex_is_vision_seq_finished(*dup, task.vision_seq) ||
+                               dup->pending_audio_count.load(std::memory_order_acquire) > 0 ||
+                               dup->vision_stopped || !dup->running.load() ||
+                               !omni_audio_current(ctx_omni, task.generation);
+                    });
+                }
+
+                const auto now = clock::now();
+                if (task.vision_required_for_event) {
+                    auto it = dup->ready_event_visions.find(task.vision_seq);
+                    if (it != dup->ready_event_visions.end()) {
+                        const auto & rv = it->second;
+                        if (rv.generation != task.generation || !omni_audio_current(ctx_omni, rv.generation)) {
+                            expired_vision = std::move(it->second);
+                            dup->ready_event_visions.erase(it);
+                            ++dup->vision_stats.cancelled_generation;
+                        } else {
+                            attached_vision = std::move(it->second);
+                            dup->ready_event_visions.erase(it);
+                            ++dup->vision_stats.attached;
+                        }
+                    }
+                } else if (dup->ready_vision.has_value()) {
+                    const auto & rv = *dup->ready_vision;
+                    if (rv.generation != task.generation || !omni_audio_current(ctx_omni, rv.generation)) {
+                        expired_vision = std::move(dup->ready_vision);
+                        dup->ready_vision.reset();
+                        ++dup->vision_stats.cancelled_generation;
+                    } else if (ready_ttl_ms > 0.0 && !rv.required_for_event &&
+                               ms(now - rv.ready_at).count() > ready_ttl_ms) {
+                        expired_vision = std::move(dup->ready_vision);
+                        dup->ready_vision.reset();
+                        ++dup->vision_stats.expired_ready;
+                    } else if (budget_ms >= 0 || rv.seq == task.vision_seq) {
+                        attached_vision = std::move(dup->ready_vision);
+                        dup->ready_vision.reset();
+                        ++dup->vision_stats.attached;
+                    }
+                }
+                vision_dropped_stale =
+                    dup->vision_stats.overwritten_stale +
+                    dup->vision_stats.expired_before_encode +
+                    dup->vision_stats.superseded_after_encode;
+            }
+            if (attached_vision.has_value() || expired_vision.has_value()) {
+                dup->vision_cv.notify_all();
+            }
+            const auto vwait_end = clock::now();
+            vision_wait_ms = ms(vwait_end - vwait_start).count();
+            if (attached_vision.has_value()) {
+                packet.vision_embed = std::move(attached_vision->vision_embed);
+                packet.vision_grid = attached_vision->vision_grid;
+                vision_ms = attached_vision->encode_ms;
+#ifdef __ANDROID__
+                packet.vpm_ms = vision_ms;
+#endif
+            }
+            // Destroy expired_vision outside vision_mtx.
+        }
+
+        const auto ready = clock::now();
+        const double wall_ms = ms(ready - task.submitted).count();
+        (void) audio_ready;
+        {
+            std::lock_guard<std::mutex> lock(dup->llm_mtx);
+            if (!dup->running.load() || !omni_audio_current(ctx_omni, task.generation)) {
                 --dup->in_flight_prefill;
                 dup->llm_cv.notify_all();
                 dup->in_flight_cv.notify_all();
                 continue;
             }
-            // Both workers consume every frame in FIFO order, including
-            // frames missing a modality. A pair can only complete in order.
-            wall_ms = ms(std::max(frame.vision_ready, frame.audio_ready) - frame.submitted).count();
-            vision_wait_ms = has_img && has_aud ? std::max(0.0, ms(frame.vision_ready - frame.audio_ready).count()) : 0.0;
 #ifdef __ANDROID__
-            packet.apm_ms = frame.audio_ms;
-            packet.silent_elided = !has_aud && !image_requested && req.user_text.empty();
-            packet.encode_error = (has_img && packet.vision_embed.empty()) ||
+            packet.apm_ms = audio_ms;
+            packet.silent_elided = silent_elided;
+            packet.encode_error = (task.vision_required_for_event && packet.vision_embed.empty()) ||
                                   (has_aud && packet.audio_embed.empty());
             ctx_omni->duplex_perf.record(0, [&](OmniDuplexPerf::Turn & total) {
                 total.vpm_frames += !packet.vision_embed.empty();
@@ -12488,15 +13140,17 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
                     ctx_omni->frame_timing.erase(ctx_omni->frame_timing.begin());
                 }
                 auto & timing = ctx_omni->frame_timing[req.index];
-                timing.ms_encode_vpm = frame.vision_ms;
-                timing.ms_encode_apm = frame.audio_ms;
+                timing.ms_encode_vpm = vision_ms;
+                timing.ms_encode_apm = audio_ms;
                 timing.ms_encode_wall = wall_ms;
             }
-            dup->prefill_queue.push(std::move(frame.packet));
+            dup->prefill_queue.push(std::move(task.packet));
         }
         dup->llm_cv.notify_all();
-        print_with_timestamp("[prof] encoder index=%d VPM=%.1fms APM=%.1fms wall=%.1fms vision_wait_ms=%.3f\n",
-                             req.index, frame.vision_ms, frame.audio_ms, wall_ms, vision_wait_ms);
+        print_with_timestamp(
+            "[prof] encoder index=%d VPM=%.1fms APM=%.1fms wall=%.1fms vision_wait_ms=%.3f vision_dropped_stale=%llu\n",
+            req.index, vision_ms, audio_ms, wall_ms, vision_wait_ms,
+            static_cast<unsigned long long>(vision_dropped_stale));
     }
 }
 
@@ -14065,8 +14719,9 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                 break;
             }
 
-            // break_event：丢弃当前在途 prefill 和 decode 请求，并在非退出态下立即复位 break_event
-            if (ctx_omni->break_event.load()) {
+            // break_event：丢弃当前在途 prefill 和 decode 请求，并在非退出态下按 generation 线性化复位 break_event
+            if (ctx_omni->break_event.load(std::memory_order_acquire)) {
+                const uint64_t handled_gen = ctx_omni->audio_generation.load(std::memory_order_acquire);
 #ifdef __ANDROID__
                 ctx_omni->duplex_perf.interrupt();
 #endif
@@ -14084,10 +14739,15 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                 ctx_omni->current_turn_ended = true;
                 ctx_omni->ended_with_listen = true;
                 ctx_omni->slide_last_was_listen = true;
-                if (!ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
-                    ctx_omni->break_event.store(false, std::memory_order_release);
-                }
                 lk.unlock();
+                duplex_discard_stale_vision(ctx_omni, *dup);
+                {
+                    std::lock_guard<std::mutex> sl(ctx_omni->speek_mtx);
+                    if (!ctx_omni->session_stop_event.load(std::memory_order_acquire) &&
+                        ctx_omni->audio_generation.load(std::memory_order_acquire) == handled_gen) {
+                        ctx_omni->break_event.store(false, std::memory_order_release);
+                    }
+                }
                 dup->llm_cv.notify_all();
                 if (ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
                     break;
@@ -14267,43 +14927,152 @@ static bool duplex_prefill(omni_context * ctx_omni,
     }
     DuplexPipeline * dup = ctx_omni->duplex;
 
-    auto frame = std::make_shared<DuplexEncodeFrame>();
-    frame->request = {aud_fname, img_fname, std::move(raw_rgb), user_text, index, max_slice_nums};
-    frame->packet->index = index;
-    frame->packet->user_text = user_text;
-    auto vision = std::make_unique<std::shared_ptr<DuplexEncodeFrame>>(frame);
-    auto audio = std::make_unique<std::shared_ptr<DuplexEncodeFrame>>(frame);
+    const bool image_requested = raw_rgb || !img_fname.empty();
+    const bool has_img = image_requested && omni_vision_loaded(ctx_omni);
+    const bool has_aud = !aud_fname.empty();
+    const bool has_text = !user_text.empty();
+    const bool vision_required_for_event = !has_aud && has_img && has_text;
+    const bool has_audio_or_text = has_aud || has_text;
+
+    auto task = std::make_unique<DuplexAudioTask>();
+    task->request = {aud_fname, img_fname, raw_rgb, user_text, index, max_slice_nums};
+    task->packet->index = index;
+    task->packet->user_text = user_text;
+    task->vision_requested = image_requested;
+    task->vision_required_for_event = vision_required_for_event;
+    task->has_audio_or_text = has_audio_or_text;
+
     std::lock_guard<std::mutex> submit(dup->encoder_submit_mtx);
+    uint64_t frame_gen = 0;
+    bool pushed_legacy = false;
     {
         std::unique_lock<std::mutex> lock(dup->llm_mtx);
-        frame->generation = tag ? tag->generation : ctx_omni->audio_generation.load();
-        frame->packet->generation = frame->generation;
+        frame_gen = tag ? tag->generation : ctx_omni->audio_generation.load(std::memory_order_acquire);
+        task->generation = frame_gen;
+        task->packet->generation = frame_gen;
         dup->in_flight_cv.wait(lock, [&] {
             return dup->in_flight_prefill < DuplexPipeline::PREFILL_CAP ||
-                   !dup->running.load() || !omni_audio_current(ctx_omni, frame->generation);
+                   !dup->running.load() || !omni_audio_current(ctx_omni, frame_gen);
         });
-        if (!dup->running.load() || !omni_audio_current(ctx_omni, frame->generation)) {
+        if (!dup->running.load() || !omni_audio_current(ctx_omni, frame_gen)) {
             return false;
         }
         if (!tag) {
-            dup->legacy_frames.push_back({index, frame->generation});
+            dup->legacy_frames.push_back({index, frame_gen});
+            pushed_legacy = true;
         }
         ++dup->in_flight_prefill;
     }
 
-    // Keep the encoder lanes open across barge-in. A cancelled frame is
-    // retired when its halves reach the workers, preserving in-flight balance.
-    if (!dup->vision_queue.push({0, false, std::move(vision)}) ||
-        !dup->audio_queue.push({0, false, std::move(audio)})) {
+    // Submit vision to decoupled lanes without blocking audio:
+    // - Explicit image+text events go into strict-FIFO event_vision_queue (never overwritten).
+    // - Regular camera frames go into the 1-slot latest-frame-wins vision_pending slot.
+    uint64_t submitted_vision_seq = 0;
+    if (has_img) {
+        std::optional<DuplexVisionJob> displaced_job;
+        {
+            std::unique_lock<std::mutex> vlock(dup->vision_mtx);
+            if (dup->vision_budget_ms < 0) {
+                dup->vision_cv.wait(vlock, [&] {
+                    return (!dup->vision_pending.has_value() && dup->event_vision_queue.empty()) ||
+                           dup->vision_stopped || !dup->running.load() ||
+                           !omni_audio_current(ctx_omni, frame_gen);
+                });
+            }
+            if (!dup->vision_stopped && dup->running.load() && omni_audio_current(ctx_omni, frame_gen)) {
+                auto submit_ts = DuplexVisionJob::clock::now();
+                if (dup->last_vision_submitted_at != DuplexVisionJob::clock::time_point{} &&
+                    submit_ts < dup->last_vision_submitted_at) {
+                    submit_ts = dup->last_vision_submitted_at;
+                    ++dup->vision_stats.monotonic_clamps;
+                } else {
+                    dup->last_vision_submitted_at = submit_ts;
+                }
+                DuplexVisionJob vjob;
+                vjob.img_fname = img_fname;
+                vjob.raw_rgb = std::move(raw_rgb);
+                vjob.index = index;
+                vjob.max_slice_nums = max_slice_nums;
+                vjob.generation = frame_gen;
+                vjob.seq = ++dup->next_vision_seq;
+                vjob.submitted_at = submit_ts;
+                vjob.required_for_event = vision_required_for_event;
+                submitted_vision_seq = vjob.seq;
+                if (vision_required_for_event) {
+                    dup->event_vision_queue.push_back(std::move(vjob));
+                } else {
+                    if (dup->vision_pending.has_value()) {
+                        duplex_mark_vision_seq_finished(*dup, dup->vision_pending->seq);
+                        displaced_job = std::move(dup->vision_pending);
+                        ++dup->vision_stats.overwritten_stale;
+                    }
+                    dup->vision_pending = std::move(vjob);
+                }
+                ++dup->vision_stats.submitted;
+            }
+        }
+        dup->vision_cv.notify_all();
+        // Destroy displaced_job outside vision_mtx.
+    }
+    task->vision_seq = submitted_vision_seq;
+
+    if (has_audio_or_text) {
+        dup->pending_audio_count.fetch_add(1, std::memory_order_acq_rel);
+        // Pair notification with vision_mtx so a vision-only wait never misses an arriving audio frame.
+        {
+            std::lock_guard<std::mutex> vlock(dup->vision_mtx);
+        }
+        dup->vision_cv.notify_all();
+    }
+
+    // Keep the audio lane open across barge-in. A cancelled frame is retired when
+    // reached by the audio worker, preserving in-flight balance.
+    if (!dup->audio_queue.push({0, false, std::move(task)})) {
+        if (has_audio_or_text) {
+            dup->pending_audio_count.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        if (submitted_vision_seq > 0) {
+            std::optional<DuplexVisionJob> cancelled_job;
+            std::optional<DuplexReadyVision> cancelled_ready;
+            {
+                std::lock_guard<std::mutex> vlock(dup->vision_mtx);
+                if (vision_required_for_event) {
+                    for (auto it = dup->event_vision_queue.begin(); it != dup->event_vision_queue.end(); ++it) {
+                        if (it->seq == submitted_vision_seq) {
+                            cancelled_job = std::move(*it);
+                            dup->event_vision_queue.erase(it);
+                            duplex_mark_vision_seq_finished(*dup, submitted_vision_seq);
+                            break;
+                        }
+                    }
+                    auto rit = dup->ready_event_visions.find(submitted_vision_seq);
+                    if (rit != dup->ready_event_visions.end()) {
+                        cancelled_ready = std::move(rit->second);
+                        dup->ready_event_visions.erase(rit);
+                    }
+                } else if (dup->vision_pending.has_value() && dup->vision_pending->seq == submitted_vision_seq) {
+                    duplex_mark_vision_seq_finished(*dup, submitted_vision_seq);
+                    cancelled_job = std::move(dup->vision_pending);
+                    dup->vision_pending.reset();
+                }
+            }
+            dup->vision_cv.notify_all();
+            // Destroy cancelled_job / cancelled_ready outside vision_mtx.
+        }
         {
             std::lock_guard<std::mutex> lock(dup->llm_mtx);
+            if (pushed_legacy && !dup->legacy_frames.empty() &&
+                dup->legacy_frames.back().frame_id == index &&
+                dup->legacy_frames.back().generation == frame_gen) {
+                dup->legacy_frames.pop_back();
+            }
             --dup->in_flight_prefill;
         }
         dup->llm_cv.notify_all();
         dup->in_flight_cv.notify_all();
         return false;
     }
-    return omni_audio_current(ctx_omni, frame->generation);
+    return omni_audio_current(ctx_omni, frame_gen);
 }
 
 static bool duplex_decode(omni_context * ctx_omni,
@@ -14468,7 +15237,8 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
         return false;
     }
     auto * vision = ctx_omni->ctx_vision.load(std::memory_order_acquire);
-    if (!valid_live_rgb(raw_rgb.get(), img_fname) || ((raw_rgb || !img_fname.empty()) && !vision)) {
+    const bool has_duplex_vision = omni_vision_loaded(ctx_omni);
+    if (!valid_live_rgb(raw_rgb.get(), img_fname) || ((raw_rgb || !img_fname.empty()) && !has_duplex_vision)) {
         return false;
     }
     if (index != 0 && ctx_omni->system_snapshot_restore_failed) {
@@ -14484,7 +15254,7 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
         && ctx_omni->system_prompt_initialized && ctx_omni->duplex != nullptr) {
         return duplex_prefill(ctx_omni, aud_fname, img_fname, index, max_slice_nums, text, frame, std::move(raw_rgb));
     }
-    if (raw_rgb) return false;
+    if (raw_rgb || (!img_fname.empty() && !vision)) return false;
 
     if (index == 0) {
         ctx_omni->system_snapshot_restore_failed = false;
@@ -15666,7 +16436,9 @@ static void duplex_session_decode_worker_func(omni_context * ctx_omni) {
         r.user_seq = inf.user_seq;
         r.frame_id = inf.frame_id;
 
-        if (inf.prefill_failed || ctx_omni->session_stop_event.load(std::memory_order_acquire)) {
+        if (inf.prefill_failed ||
+            ctx_omni->session_stop_event.load(std::memory_order_acquire) ||
+            !omni_audio_current(ctx_omni, inf.generation)) {
             r.ok = false;
         } else {
             // 等本帧 LLM 完成
@@ -15915,6 +16687,7 @@ uint64_t omni_advance_audio_generation(omni_context * ctx) {
     ctx->speek_cv.notify_all();
     std::lock_guard<std::mutex> lifecycle_lock(ctx->duplex_lifecycle_mtx);
     if (auto * dup = ctx->duplex) {
+        duplex_discard_stale_vision(ctx, *dup);
         std::lock_guard<std::mutex> lock(dup->llm_mtx);
         duplex_discard_stale_prefill(ctx, *dup);
         dup->llm_cv.notify_all();
@@ -15975,12 +16748,20 @@ bool stop_speek(struct omni_context * ctx_omni){
     }
     std::lock_guard<std::mutex> lock(ctx_omni->duplex_lifecycle_mtx);
     if (auto * sess = ctx_omni->duplex_session) {
-        std::lock_guard<std::mutex> wait_lock(sess->pending_mtx);
-        sess->pending_cv.notify_all();
+        {
+            std::lock_guard<std::mutex> wait_lock(sess->pending_mtx);
+            sess->pending_cv.notify_all();
+        }
+        {
+            std::lock_guard<std::mutex> decode_lock(sess->decode_mtx);
+            sess->decode_cv.notify_all();
+        }
     }
     if (auto * dup = ctx_omni->duplex) {
+        duplex_discard_stale_vision(ctx_omni, *dup);
         // Pair publication with the wait mutex even when the queue was empty.
         std::lock_guard<std::mutex> wait_lock(dup->llm_mtx);
+        duplex_discard_stale_prefill(ctx_omni, *dup);
         dup->llm_cv.notify_all();
         dup->decode_done_cv.notify_all();
         dup->in_flight_cv.notify_all();

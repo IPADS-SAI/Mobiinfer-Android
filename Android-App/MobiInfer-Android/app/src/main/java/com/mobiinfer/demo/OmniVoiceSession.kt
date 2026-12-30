@@ -871,7 +871,6 @@ internal class OmniVoiceSession {
         val queueCapacity = 4
         val unitPool = CaptureUnitPool(queueCapacity, rate)
         val unitChannel = Channel<CapturedAudioUnit>(queueCapacity, onUndeliveredElement = unitPool::recycle)
-        val bargeInPendingCommit = AtomicBoolean(false)
         val modelSpeakingTurnActive = AtomicBoolean(false)
         val nativeFailed = AtomicBoolean(false)
         val pendingUnitsInEngine = AtomicInteger(0)
@@ -962,9 +961,7 @@ internal class OmniVoiceSession {
 
         // Called under replyLock, both from the mic producer and after native completion.
         fun submitPendingSpeech() {
-            if (!pendingSpeech.pending || !call.active.get() || prioritizingQuickPrompt.get() ||
-                bargeInPendingCommit.get()
-            ) return
+            if (!pendingSpeech.pending || !call.active.get() || prioritizingQuickPrompt.get()) return
             val accepted = pendingSpeech.trySubmit(
                 SystemClock.elapsedRealtime(), call.micGen.get(), call.isMicSuppressed(), pendingUnitsInEngine.get(),
             ) { pcm, count ->
@@ -977,7 +974,7 @@ internal class OmniVoiceSession {
 
         fun submitTrailingSilence() {
             if (pendingSpeech.pending) return
-            if (!call.active.get() || prioritizingQuickPrompt.get() || bargeInPendingCommit.get()) return
+            if (!call.active.get() || prioritizingQuickPrompt.get()) return
             if (trailingMicGeneration != call.micGen.get() || call.isMicSuppressed()) {
                 trailingSilence.clear()
                 return
@@ -1001,7 +998,7 @@ internal class OmniVoiceSession {
             forEvent: Boolean = false,
         ): OmniVideoFrameCoalescer.Frame? {
             if (frame == null || !call.cameraEnabled.get()) return null
-            val busy = isSpeakingOrDecoding(now) || bargeInPendingCommit.get()
+            val busy = isSpeakingOrDecoding(now)
             val hasCapacity = forEvent || (!pendingSpeech.pending && pendingUnitsInEngine.get() < 2)
             return call.videoFrames.offer(frame, now, busy, forced, hasCapacity)
                 ?.takeIf { it.generation == call.camGen.get() && call.cameraEnabled.get() }
@@ -1022,7 +1019,7 @@ internal class OmniVoiceSession {
             submitPendingSpeech()
             if (pendingSpeech.pending) return@synchronized
             if (!call.active.get() || !call.cameraEnabled.get() ||
-                prioritizingQuickPrompt.get() || bargeInPendingCommit.get()
+                prioritizingQuickPrompt.get()
             ) return@synchronized
             val now = SystemClock.elapsedRealtime()
             val frame = call.videoFrames.drain(now, isSpeakingOrDecoding(now)) ?: return@synchronized
@@ -1085,7 +1082,7 @@ internal class OmniVoiceSession {
                     if (!candidateText.contains("</tool_call>")) return
                     val newToolCalls = ArrayList<OmniDuplexToolBridge.ParsedCall>(1)
                     val claims = synchronized(replyLock) {
-                        if (transcript.turnId != turnId || bargeInPendingCommit.get()) return
+                        if (transcript.turnId != turnId) return
                         for (parsed in OmniDuplexToolBridge.extractCompleteCalls(candidateText)) {
                             if (dispatchedTools.add(parsed.signature)) {
                                 toolNames.add(parsed.name)
@@ -1191,18 +1188,21 @@ internal class OmniVoiceSession {
                             )
                             latestMicLevelBits.set(smoothedMic.toRawBits())
                             if (vad.bargeIn) {
-                                synchronized(replyLock) {
+                                val interruptedTurn = synchronized(replyLock) {
                                     modelSpeakingTurnActive.set(false)
                                     speechEpoch.incrementAndGet()
                                     pendingSpeech.clear()
                                     trailingSilence.clear()
                                     lastLatencyMs.set(0)
                                     firstTranscriptFrame.updateAndGet { maxOf(it, latestSubmittedFrame.get() + 1) }
-                                    bargeInPendingCommit.set(true)
                                     playback.interruptTurn(engine::duplexBargeIn)
+                                    finishTurn(transcript.turnId, interrupted = true)
                                 }
                                 launch(Dispatchers.Main) {
                                     if (call.active.get()) call.onBargeIn()
+                                }
+                                if (interruptedTurn != null) {
+                                    launch { publishTurn(interruptedTurn) }
                                 }
                             }
                             speech
@@ -1568,14 +1568,14 @@ internal class OmniVoiceSession {
                 val liveTextJob = launch(Dispatchers.IO) {
                     while (isActive && call.active.get()) {
                         delay(LIVE_SUBTITLE_POLL_MS)
-                        if (!call.active.get() || bargeInPendingCommit.get()) continue
+                        if (!call.active.get()) continue
                         val turnId = synchronized(replyLock) { transcript.turnId }
                         val liveText = runCatchingNonCancellation {
                             engine.duplexPeekLiveText()
                         }.getOrDefault("")
                         if (liveText.isBlank()) continue
                         val cleanLive = synchronized(replyLock) {
-                            if (transcript.turnId != turnId || bargeInPendingCommit.get()) return@synchronized ""
+                            if (transcript.turnId != turnId) return@synchronized ""
                             modelSpeakingTurnActive.set(true)
                             if (replyBuilder.isEmpty() && lastEmittedSubtitle.get().isEmpty() && transcript.promptLabel.isEmpty()) {
                                 transcript.video = call.cameraEnabled.get()
@@ -1589,7 +1589,7 @@ internal class OmniVoiceSession {
                         if (cleanLive.isNotEmpty()) {
                             val latency = lastLatencyMs.get()
                             withContext(Dispatchers.Main) {
-                                if (call.active.get() && !bargeInPendingCommit.get()) {
+                                if (call.active.get()) {
                                     showPartialReply(cleanLive, latency, turnId)
                                 }
                             }
@@ -1600,10 +1600,6 @@ internal class OmniVoiceSession {
                 val consumerJob = launch(Dispatchers.IO) {
                     var lastResultFrame = 0L
                     while (isActive && call.active.get()) {
-                        if (bargeInPendingCommit.getAndSet(false)) {
-                            modelSpeakingTurnActive.set(false)
-                            commitPendingReplyIfAny(interrupted = true)
-                        }
                         drainPendingInput()
                         val res = engine.duplexPollResult(timeoutMs = 500)
                         if (!call.active.get()) break
@@ -1615,7 +1611,7 @@ internal class OmniVoiceSession {
                             lastKnownInFlight.set(res.inFlight.coerceAtLeast(0))
                             submitPendingSpeech()
                             if (res.ok) submitTrailingSilence()
-                            if (res.frameId < firstTranscriptFrame.get() || bargeInPendingCommit.get()) {
+                            if (res.frameId < firstTranscriptFrame.get()) {
                                 return@synchronized null
                             }
                             if (!res.ok) {
@@ -1815,6 +1811,17 @@ internal class OmniVoiceSession {
         fun current(): Generation = playbackGen.get()
         fun discard(firstNativeGeneration: Long = -1L) {
             playbackGen.updateAndGet { Generation(it.id + 1, maxOf(it.firstNativeGeneration, firstNativeGeneration)) }
+        }
+
+        fun interrupt(bargeIn: () -> Long): Generation {
+            val previous = current()
+            var nextNativeGen = -1L
+            try {
+                nextNativeGen = runCatchingNonCancellation { bargeIn() }.getOrDefault(-1L)
+            } finally {
+                discard(nextNativeGen)
+            }
+            return previous
         }
 
         fun offer(
@@ -2020,7 +2027,13 @@ internal class OmniVoiceSession {
 
         fun interruptTurn(bargeIn: () -> Long) {
             synchronized(writerLock) {
-                queue.discard(bargeIn())
+                val previous = queue.current()
+                try {
+                    queue.interrupt(bargeIn)
+                } finally {
+                    // Silence the active AudioTrack synchronously even if bargeIn is cancelled.
+                    finishTurn("barge_in", previous.dropped.get(), discard = true)
+                }
             }
             LockSupport.unpark(writer)
         }

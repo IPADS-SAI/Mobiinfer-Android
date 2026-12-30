@@ -449,11 +449,13 @@ static void bindAudioCallback(MiniCpmOHandle * raw_handle) {
             if (n_samples < 0 || (n_samples == 0 && !is_final) || (n_samples > 0 && samples == nullptr)) {
                 return;
             }
-            raw_handle->last_audio_samples.fetch_add(n_samples, std::memory_order_relaxed);
             if (raw_handle->stop_requested.load(std::memory_order_acquire) ||
-                !raw_handle->deliver_audio_cb.load(std::memory_order_acquire)) {
+                !raw_handle->deliver_audio_cb.load(std::memory_order_acquire) ||
+                raw_handle->ctx == nullptr ||
+                generation != raw_handle->ctx->audio_generation.load(std::memory_order_acquire)) {
                 return;
             }
+            raw_handle->last_audio_samples.fetch_add(n_samples, std::memory_order_relaxed);
             if (raw_handle->jvm == nullptr ||
                 raw_handle->engine_global_ref == nullptr ||
                 raw_handle->on_audio_chunk_id == nullptr) {
@@ -1684,11 +1686,11 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBargeIn(
     return jni_guard::jni_catch_all(
         [&]() -> jlong {
             MiniCpmOHandle * h = fromHandle(handlePtr);
-            if (h == nullptr || h->ctx == nullptr) {
+            if (h == nullptr || h->ctx == nullptr || h->stop_requested.load(std::memory_order_acquire)) {
                 return -1;
             }
             stop_speek(h->ctx);
-            return static_cast<jlong>(h->ctx->audio_generation.load());
+            return static_cast<jlong>(h->ctx->audio_generation.load(std::memory_order_acquire));
         },
         static_cast<jlong>(-1),
         [](const char * msg) { LOG_E("nativeDuplexBargeIn threw: %s", msg); });

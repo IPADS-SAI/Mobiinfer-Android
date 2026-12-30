@@ -375,4 +375,48 @@ class OmniVoiceSessionTest {
         assertTrue(followUpPlan.pushAudio)
         assertFalse(followUpPlan.attachVision)
     }
+
+    @Test
+    fun playbackQueueInterruptRejectsStaleGenerationsAndSurvivesNativeFailure() {
+        val queue = OmniVoiceSession.PlaybackQueue(capacity = 4)
+        val gen0 = queue.current()
+        assertTrue(queue.offer(gen0, floatArrayOf(0.25f, -0.25f), 24_000, isFinal = false, nativeGeneration = 3L))
+        assertTrue(queue.offer(gen0, floatArrayOf(0.5f), 24_000, isFinal = true, nativeGeneration = 3L))
+
+        // Normal barge-in advances native generation to 4 and discards queued gen0 chunks.
+        val prev = queue.interrupt { 4L }
+        assertEquals(gen0.id, prev.id)
+        val gen1 = queue.current()
+        assertEquals(gen0.id + 1L, gen1.id)
+        assertEquals(4L, gen1.firstNativeGeneration)
+        assertNull(queue.poll(gen0))
+        assertNull(queue.poll(gen1))
+
+        // Stale native generation callbacks (<= 3) are dropped; gen 4 is admitted cleanly.
+        assertFalse(queue.offer(gen1, floatArrayOf(0.1f), 24_000, isFinal = false, nativeGeneration = 3L))
+        assertFalse(queue.offer(gen0, floatArrayOf(0.1f), 24_000, isFinal = false, nativeGeneration = 4L))
+        assertTrue(queue.offer(gen1, floatArrayOf(0.75f), 24_000, isFinal = false, nativeGeneration = 4L))
+        val accepted = queue.poll(gen1)
+        assertEquals(0.75f, accepted?.samples?.firstOrNull())
+
+        // Native failure (-1L) or thrown RuntimeException still discards queued packets and never regresses native floor.
+        assertTrue(queue.offer(gen1, floatArrayOf(0.2f), 24_000, isFinal = false, nativeGeneration = 4L))
+        queue.interrupt { -1L }
+        val gen2 = queue.current()
+        assertEquals(gen1.id + 1L, gen2.id)
+        assertEquals(4L, gen2.firstNativeGeneration)
+        assertNull(queue.poll(gen2))
+        assertFalse(queue.offer(gen2, floatArrayOf(0.2f), 24_000, isFinal = false, nativeGeneration = 3L))
+
+        assertTrue(queue.offer(gen2, floatArrayOf(0.3f), 24_000, isFinal = false, nativeGeneration = 4L))
+        queue.interrupt { throw IllegalStateException("simulated JNI failure") }
+        val gen3 = queue.current()
+        assertEquals(gen2.id + 1L, gen3.id)
+        assertEquals(4L, gen3.firstNativeGeneration)
+        assertNull(queue.poll(gen3))
+        assertTrue(queue.offer(gen3, floatArrayOf(0.9f), 24_000, isFinal = true, nativeGeneration = 5L))
+        val recovered = queue.poll(gen3)
+        assertEquals(0.9f, recovered?.samples?.firstOrNull())
+        assertTrue(recovered?.isFinal == true)
+    }
 }
