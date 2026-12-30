@@ -2691,6 +2691,29 @@ static void test_pf_delta_retain_audit_fixes() {
           "!in_shared_tick with no active/borrowed delta is a no-op");
     CHECK(!llama_moe::pf_delta_should_release_for_progressive_boot(true, true, true, true),
           "in_shared_tick skips redundant release (chunk_paging_tick already released)");
+
+    // P0: chunk_paging_tick / k8_release_chunk / chunk_paging_alloc_next retain owned pf_delta
+    // across Decode online rebalancing ticks when pf_delta_retain=1, no borrowed chunks, and
+    // MemAvailable >= soft_floor_kb, while still releasing when disabled, borrowed, or low RAM.
+    constexpr int64_t kSoftKb = 1500LL * 1024;
+    CHECK(llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/false, /*has_pf_borrowed=*/false, /*avail_kb=*/4000LL * 1024, kSoftKb),
+          "non-retain mode releases pf_delta on chunk_paging ops (legacy behavior)");
+    CHECK(llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/true, /*has_pf_borrowed=*/true, /*avail_kb=*/4000LL * 1024, kSoftKb),
+          "borrowed pool chunks must always be returned before chunk_paging ops");
+    CHECK(llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/true, /*has_pf_borrowed=*/false, /*avail_kb=*/1499LL * 1024, kSoftKb),
+          "avail_kb below soft_floor_kb releases retained pf_delta on chunk_paging ops");
+    CHECK(!llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/true, /*has_pf_borrowed=*/false, /*avail_kb=*/1500LL * 1024, kSoftKb),
+          "avail_kb == soft_floor_kb retains owned pf_delta across chunk_paging ops");
+    CHECK(!llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/true, /*has_pf_borrowed=*/false, /*avail_kb=*/3500LL * 1024, kSoftKb),
+          "healthy avail_kb retains owned pf_delta across chunk_paging ops / online rebalance");
+    CHECK(!llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/true, /*has_pf_borrowed=*/false, /*avail_kb=*/0, kSoftKb),
+          "unavailable MemAvailable probe (<=0) retains owned pf_delta when pf_delta_retain=1");
 }
 
 int main() {

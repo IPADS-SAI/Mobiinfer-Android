@@ -621,13 +621,35 @@ inline int32_t pf_delta_resolve_target_rows(
 // Whether `progressive_boot_step()` should release retained/in-use prefill delta
 // chunks (and return any `chunk_pool_ledger.pf_borrowed` chunks) before checking
 // MemAvailable against `boot_reserve_kb`. When `in_shared_tick` is true, the
-// caller (`chunk_paging_tick`) has already released `pf_delta_pool`.
+// caller (`chunk_paging_tick`) releases `pf_delta_pool` right before calling
+// `progressive_boot_step()`.
 inline bool pf_delta_should_release_for_progressive_boot(
         bool in_shared_tick,
         bool pf_delta_in_use,
         bool pf_delta_prealloc_active,
         bool has_pf_borrowed) {
     return !in_shared_tick && (pf_delta_in_use || pf_delta_prealloc_active || has_pf_borrowed);
+}
+
+// Whether chunk-paging maintenance (`chunk_paging_tick`, `k8_release_chunk`,
+// `chunk_paging_alloc_next`) must release `pf_delta_pool` or may keep already-
+// mapped owned delta chunks (canceling/joining async prealloc only):
+//   - Always release when `pf_delta_retain` is disabled (legacy non-duplex path).
+//   - Always release when any chunks are borrowed from `chunk_pool_ledger.free`
+//     so pool alloc/free can reclaim them.
+//   - Always release when live MemAvailable is known and below `soft_floor_kb`.
+//   - Otherwise (`pf_delta_retain=1`, no borrowed pool chunks, healthy RAM),
+//     retain owned delta chunks across Decode online rebalancing / paging ticks
+//     so Turn 2+ duplex prefills avoid repeated ION alloc + FastRPC mmap churn.
+inline bool pf_delta_should_release_for_chunk_paging_op(
+        bool pf_delta_retain,
+        bool has_pf_borrowed,
+        int64_t avail_kb,
+        int64_t soft_floor_kb) {
+    if (!pf_delta_retain || has_pf_borrowed) {
+        return true;
+    }
+    return avail_kb > 0 && avail_kb < std::max<int64_t>(0, soft_floor_kb);
 }
 
 // After `pressure_step()` / `execute_paging_release()` frees retained delta ION

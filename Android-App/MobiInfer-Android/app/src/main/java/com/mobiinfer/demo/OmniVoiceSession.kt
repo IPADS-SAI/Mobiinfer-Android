@@ -2190,6 +2190,8 @@ internal class OmniVoiceSession {
             internal val packets = ConcurrentLinkedQueue<Packet>()
             internal val size = AtomicInteger()
             internal val dropped = AtomicInteger()
+            internal val queuedFrames = AtomicLong(0L)
+            internal val finalQueued = AtomicBoolean(false)
         }
 
         private val playbackGen = AtomicReference(Generation(0))
@@ -2213,6 +2215,12 @@ internal class OmniVoiceSession {
                 }
             }
             val pcm = if (index < capacity) samples.copyOf() else FloatArray(0)
+            if (pcm.isNotEmpty()) {
+                generation.queuedFrames.addAndGet(pcm.size.toLong())
+            }
+            if (isFinal) {
+                generation.finalQueued.set(true)
+            }
             generation.packets.add(Packet(pcm, sampleRate, isFinal))
             return true
         }
@@ -2221,8 +2229,17 @@ internal class OmniVoiceSession {
             if (current() !== generation) return null
             val packet = generation.packets.poll() ?: return null
             generation.size.decrementAndGet()
+            if (packet.samples.isNotEmpty()) {
+                generation.queuedFrames.addAndGet(-packet.samples.size.toLong())
+            }
             return packet.takeIf { current() === generation }
         }
+
+        fun queuedFrames(generation: Generation): Long =
+            if (current() === generation) generation.queuedFrames.get().coerceAtLeast(0L) else 0L
+
+        fun hasFinal(generation: Generation): Boolean =
+            current() === generation && generation.finalQueued.get()
     }
 
     internal class PlaybackBuffer {
@@ -2232,21 +2249,28 @@ internal class OmniVoiceSession {
             private set
         var draining = false
             private set
+        var rebuffering = false
+            private set
+
+        val startThresholdFrames: Long
+            get() = if (rebuffering) PLAYBACK_REBUFFER_FRAMES else PLAYBACK_PREFILL_FRAMES
 
         fun reset() {
             playing = false
             draining = false
+            rebuffering = false
         }
 
         fun finalPaddingFrames(unplayedFrames: Long, startThreshold: Int): Int =
             if (unplayedFrames in 1L until startThreshold.toLong()) startThreshold - unplayedFrames.toInt() else 0
 
-        fun onPacket(unplayedFrames: Long, isFinal: Boolean, packetWritten: Boolean): Action {
+        fun onPacket(bufferedFrames: Long, isFinal: Boolean, packetWritten: Boolean): Action {
             draining = isFinal && packetWritten
-            if (draining && unplayedFrames == 0L) return finish()
+            if (draining && bufferedFrames == 0L) return finish()
 
-            if (!playing && (unplayedFrames >= PLAYBACK_PREFILL_FRAMES || (draining && unplayedFrames > 0))) {
+            if (!playing && (bufferedFrames >= startThresholdFrames || (isFinal && bufferedFrames > 0))) {
                 playing = true
+                rebuffering = false
                 return Action.PLAY
             }
             return Action.WAIT
@@ -2256,6 +2280,7 @@ internal class OmniVoiceSession {
             if (draining && unplayedFrames == 0L) return finish()
             if (!draining && playing && unplayedFrames <= PLAYBACK_PAUSE_CUSHION_FRAMES) {
                 playing = false
+                rebuffering = true
                 return Action.PAUSE
             }
             return Action.WAIT
@@ -2494,14 +2519,22 @@ internal class OmniVoiceSession {
                             return count
                         }
 
+                        var trackPrefillCap = 0L
                         if (offset < current.samples.size) {
                             checkNotNull(player)
                             val remaining = current.samples.size - offset
-                            val prefill = if (buffer.playing) 0L else PLAYBACK_PREFILL_FRAMES - unplayedFrames(player)
-                            val size = if (prefill > 0) minOf(remaining, prefill.toInt()) else remaining
-                            val count = write(current.samples, offset, size)
-                            if (count == 0) return@synchronized 2_000_000L
-                            offset += count
+                            trackPrefillCap = minOf(PLAYBACK_TRACK_MIN_FRAMES, player.bufferSizeInFrames).toLong()
+                            val prefillRoom = if (buffer.playing) {
+                                remaining.toLong()
+                            } else {
+                                (trackPrefillCap - unplayedFrames(player)).coerceAtLeast(0L)
+                            }
+                            val size = minOf(remaining.toLong(), prefillRoom).toInt()
+                            if (size > 0) {
+                                val count = write(current.samples, offset, size)
+                                if (count == 0) return@synchronized 2_000_000L
+                                offset += count
+                            }
                         }
 
                         val pcmWritten = offset == current.samples.size
@@ -2519,9 +2552,13 @@ internal class OmniVoiceSession {
                                 if (paddingRemaining != 0) return@synchronized if (count == 0) 2_000_000L else 0L
                             }
                         }
-                        val unplayed = player?.let(::unplayedFrames) ?: 0L
-                        if (buffer.onPacket(unplayed, current.isFinal, pcmWritten) == PlaybackBuffer.Action.PLAY) {
+                        val trackUnplayed = player?.let(::unplayedFrames) ?: 0L
+                        val currentRemaining = (current.samples.size - offset).toLong()
+                        val totalBuffered = trackUnplayed + currentRemaining + queue.queuedFrames(generation)
+                        val finalPending = current.isFinal || queue.hasFinal(generation)
+                        if (buffer.onPacket(totalBuffered, finalPending, pcmWritten && current.isFinal) == PlaybackBuffer.Action.PLAY) {
                             checkNotNull(player).play()
+                            lastProgressMs = SystemClock.elapsedRealtime()
                             audibleGeneration.set(generation.id)
                         }
                         if (pcmWritten) {
@@ -2541,6 +2578,10 @@ internal class OmniVoiceSession {
                                     finishTurn("drained", generation.dropped.getAndSet(0), discard = false)
                                 }
                             }
+                        } else if (!buffer.playing && trackUnplayed >= trackPrefillCap) {
+                            // AudioTrack is pre-filled and paused while waiting for the jitter cushion
+                            // or final marker; park until offer() unparks us instead of busy-writing.
+                            return@synchronized 50_000_000L
                         }
                         0L
                     }
@@ -2629,12 +2670,12 @@ internal class OmniVoiceSession {
                     attributes.setFlags(AudioAttributes.FLAG_LOW_LATENCY)
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 }
-                val bufferBytes = if (lowLatency) maxOf(buffer, PLAYBACK_PREFILL_FRAMES * Float.SIZE_BYTES)
+                val bufferBytes = if (lowLatency) maxOf(buffer, PLAYBACK_TRACK_MIN_FRAMES * Float.SIZE_BYTES)
                     else maxOf(buffer * 2, rate / 2 * Float.SIZE_BYTES)
                 val track = builder.setAudioAttributes(attributes.build()).setBufferSizeInBytes(bufferBytes).build()
                 try {
                     check(track.state == AudioTrack.STATE_INITIALIZED)
-                    if (lowLatency) check(track.bufferSizeInFrames >= PLAYBACK_PREFILL_FRAMES)
+                    if (lowLatency) check(track.bufferSizeInFrames >= PLAYBACK_TRACK_MIN_FRAMES)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         track.setStartThresholdInFrames(1)
                     }
@@ -2830,7 +2871,9 @@ internal class OmniVoiceSession {
         const val FAST_Q8_IDLE_VISION_DEFAULT_INTERVAL_MS = 1_300L
         const val FAST_Q8_VISION_COST_1HZ_CEILING_MS = 550
         const val SPEECH_PREROLL_SAMPLES = 3_200 // 200 ms @ 16 kHz
-        const val PLAYBACK_PREFILL_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 240 / 1000
+        const val PLAYBACK_TRACK_MIN_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 240 / 1000
+        const val PLAYBACK_PREFILL_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 480L / 1000L
+        const val PLAYBACK_REBUFFER_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 720L / 1000L
         const val PLAYBACK_PAUSE_CUSHION_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 50 / 1000
         const val PLAYBACK_LEVEL_CHUNK_FRAMES = 960 // 40 ms @ 24 kHz
         const val PLAYBACK_LEVEL_RING_SIZE = 512 // 512 * 40 ms = 20.48 s power-of-2 ring

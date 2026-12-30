@@ -684,6 +684,27 @@ size_t llama_moe_slot_runtime::impl::k8_alloc_chunk_impl(size_t il, int32_t chun
 
 
 
+void llama_moe_slot_runtime::impl::release_or_quiesce_pf_delta_for_paging_op() {
+    bool has_pf_borrowed = false;
+    if (!chunk_pool.empty()) {
+        std::lock_guard<std::recursive_mutex> plock(chunk_pool_mutex);
+        has_pf_borrowed = !chunk_pool_ledger.pf_borrowed.empty();
+    }
+    const int64_t avail_kb = env.pf_delta_retain ? (int64_t) pressure_read_avail_kb() : 0;
+    const int64_t soft_floor_kb = env.pf_delta_retain
+        ? llama_moe::pf_delta_prealloc_safety_floor_kb(
+              chunk_paging_grow_floor_kb, effective_pf_delta_shrink_low_kb())
+        : 0;
+    if (llama_moe::pf_delta_should_release_for_chunk_paging_op(
+            env.pf_delta_retain, has_pf_borrowed, avail_kb, soft_floor_kb)) {
+        release_pf_delta_pool();
+    } else {
+        join_pf_delta_prealloc(/*cancel=*/true);
+    }
+}
+
+
+
 /// 回收一个 chunk（**一个操作只处理一个 chunk**）：
 /// sparse bind 置 nullptr → ext_unmap → buffer free → 发布。
 /// 失败按现有 fail-stop 语义回滚（重新 bind 回旧 peer，不 free），不 apply。
@@ -702,7 +723,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
     }
     lookahead.drain();
     drain_prefill_workers(true);
-    release_pf_delta_pool();
+    release_or_quiesce_pf_delta_for_paging_op();
     std::lock_guard<std::mutex> lock(st.mutex);
     // floor/protected/hot 检查都在 pager；这里再做一次防御，避免页表与账本漂移。
     if (!pager->can_free(pl, chunk, chunk_paging_age)) {
@@ -838,7 +859,7 @@ size_t llama_moe_slot_runtime::impl::chunk_paging_alloc_next() {
     // 队列静默时调用，这里只是不再依赖调用方）。
     lookahead.drain();
     drain_prefill_workers(true);
-    release_pf_delta_pool();
+    release_or_quiesce_pf_delta_for_paging_op();
     const int32_t n = pager->n_layers();
     const int32_t chunks = pager->chunks_per_layer();
     if (n <= 0) {
@@ -923,7 +944,7 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
     }
     lookahead.drain();
     drain_prefill_workers(true);
-    release_pf_delta_pool();
+    release_or_quiesce_pf_delta_for_paging_op();
     struct tick_scope {
         bool & active;
         ~tick_scope() { active = false; }
@@ -1130,6 +1151,10 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
     }
     if (progressive_boot.pending() && !chunk_paging_alloc_blocked && !chunk_paging_test_no_tick_grow &&
         ops < chunk_paging_ops_max && (!deadline || now_ns() < deadline)) {
+        if (pf_delta_in_use.load(std::memory_order_acquire) ||
+            pf_delta_prealloc_active.load(std::memory_order_acquire)) {
+            release_pf_delta_pool();
+        }
         const int32_t tick_boot_cap = std::min<int32_t>(2, std::max<int32_t>(1, chunk_paging_ops_max - ops));
         const int32_t rem_ms = deadline > 0
                 ? (int32_t) std::max<int64_t>(1, (deadline - now_ns()) / 1000000LL)

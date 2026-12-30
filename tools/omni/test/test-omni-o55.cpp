@@ -5805,18 +5805,22 @@ static int test_t2w_nt2_cache_selection() {
     CHECK(resolve("", "2") == nt2);
     CHECK(resolve("nt2", "") == nt2);
     CHECK(resolve("nt3", "2") == nt3);
-    // Duplex default order is nt4 -> nt3 -> nt6 -> prompt_cache.gguf; explicit overrides remain honored.
+    // Duplex default order is nt3 -> nt4 -> nt6 -> prompt_cache.gguf; explicit nt4/nt6/nt2 overrides remain honored.
     CHECK(write_cache(nt4, 4));
     CHECK(write_cache(nt6, 6));
-    CHECK(resolve("", "") == nt4);
+    CHECK(resolve("", "") == nt3);
     CHECK(resolve("", "3") == nt3);
     CHECK(resolve("", "4") == nt4);
     CHECK(resolve("", "6") == nt6);
+    CHECK(resolve("nt4", "") == nt4);
     CHECK(resolve("nt3", "") == nt3);
     CHECK(resolve("nt6", "") == nt6);
     CHECK(resolve("", "2") == nt2);
     // Non-duplex default order remains nt6 -> nt4 -> nt3.
     CHECK(resolve_mode(false, "", "") == nt6);
+    CHECK(fs::remove(nt3));
+    CHECK(resolve("", "") == nt4);
+    CHECK(write_cache(nt3, 3));
     CHECK(fs::remove(nt4));
     CHECK(resolve("", "") == nt3);
     CHECK(fs::remove(nt6));

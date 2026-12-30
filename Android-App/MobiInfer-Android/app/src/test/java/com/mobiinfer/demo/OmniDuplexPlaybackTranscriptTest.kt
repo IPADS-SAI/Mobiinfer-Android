@@ -50,22 +50,71 @@ class OmniDuplexPlaybackTranscriptTest {
     }
 
     @Test
-    fun starvationPausesWithFramesRemainingAndResumesAfterRefill() {
-        val buffer = PlaybackBuffer()
-        assertEquals(Action.WAIT, buffer.onPacket(5_759, isFinal = false, packetWritten = true))
-        assertEquals(Action.PLAY, buffer.onPacket(5_760, isFinal = false, packetWritten = true))
-        assertEquals(Action.WAIT, buffer.onIdle(1_201))
-        assertEquals(Action.PAUSE, buffer.onIdle(1_200))
-        assertFalse(buffer.playing)
-        assertEquals(Action.WAIT, buffer.onIdle(1_200))
+    fun playbackQueueTracksQueuedFramesAndFinalMarker() {
+        val queue = OmniVoiceSession.PlaybackQueue(capacity = 4)
+        val gen = queue.current()
+        assertEquals(0L, queue.queuedFrames(gen))
+        assertFalse(queue.hasFinal(gen))
 
-        // The 1,200 queued frames survive the pause and count toward the restart threshold.
-        assertEquals(Action.WAIT, buffer.onPacket(1_200 + 4_559, isFinal = false, packetWritten = true))
-        assertEquals(Action.PLAY, buffer.onPacket(1_200 + 4_560, isFinal = false, packetWritten = true))
-        assertEquals(Action.PAUSE, buffer.onIdle(1_200))
-        assertEquals(Action.PLAY, buffer.onPacket(1_200, isFinal = true, packetWritten = true))
-        assertEquals(Action.WAIT, buffer.onIdle(1_200))
+        assertTrue(queue.offer(gen, FloatArray(9_360), 24_000, isFinal = false))
+        assertEquals(9_360L, queue.queuedFrames(gen))
+        assertFalse(queue.hasFinal(gen))
+
+        assertTrue(queue.offer(gen, FloatArray(12_480), 24_000, isFinal = false))
+        assertEquals(21_840L, queue.queuedFrames(gen))
+        assertTrue(queue.offer(gen, FloatArray(0), 24_000, isFinal = true))
+        assertTrue(queue.hasFinal(gen))
+
+        checkNotNull(queue.poll(gen))
+        assertEquals(12_480L, queue.queuedFrames(gen))
+        assertTrue(queue.hasFinal(gen))
+
+        queue.discard()
+        assertEquals(0L, queue.queuedFrames(gen))
+        assertFalse(queue.hasFinal(gen))
+        assertEquals(0L, queue.queuedFrames(queue.current()))
+        assertFalse(queue.hasFinal(queue.current()))
+    }
+
+    @Test
+    fun starvationPausesWithFramesRemainingAndResumesAfterRebufferHysteresis() {
+        val buffer = PlaybackBuffer()
+        val prefill = OmniVoiceSession.PLAYBACK_PREFILL_FRAMES
+        val rebuffer = OmniVoiceSession.PLAYBACK_REBUFFER_FRAMES
+        val cushion = OmniVoiceSession.PLAYBACK_PAUSE_CUSHION_FRAMES.toLong()
+        assertTrue(prefill == 11_520L)
+        assertTrue(rebuffer == 17_280L)
+        assertTrue(rebuffer > prefill)
+
+        // Initial start requires 480 ms prefill so a single 390 ms fast-start chunk waits for Chunk 2.
+        assertEquals(Action.WAIT, buffer.onPacket(9_360L, isFinal = false, packetWritten = false))
+        assertEquals(Action.WAIT, buffer.onPacket(prefill - 1L, isFinal = false, packetWritten = true))
+        assertEquals(Action.PLAY, buffer.onPacket(prefill, isFinal = false, packetWritten = true))
+        assertFalse(buffer.rebuffering)
+        assertEquals(Action.WAIT, buffer.onIdle(cushion + 1L))
+        assertEquals(Action.PAUSE, buffer.onIdle(cushion))
+        assertFalse(buffer.playing)
+        assertTrue(buffer.rebuffering)
+        assertEquals(Action.WAIT, buffer.onIdle(cushion))
+
+        // After a starvation pause, hysteresis raises the restart threshold to 720 ms
+        // (surviving cushion frames still count toward the restart threshold).
+        assertEquals(Action.WAIT, buffer.onPacket(prefill, isFinal = false, packetWritten = true))
+        assertEquals(Action.WAIT, buffer.onPacket(rebuffer - 1L, isFinal = false, packetWritten = true))
+        assertEquals(Action.PLAY, buffer.onPacket(rebuffer, isFinal = false, packetWritten = true))
+        assertFalse(buffer.rebuffering)
+        assertEquals(Action.PAUSE, buffer.onIdle(cushion))
+        assertTrue(buffer.rebuffering)
+
+        // Final marker starts playback immediately even below the rebuffer threshold.
+        assertEquals(Action.PLAY, buffer.onPacket(cushion, isFinal = true, packetWritten = true))
+        assertFalse(buffer.rebuffering)
+        assertEquals(Action.WAIT, buffer.onIdle(cushion))
         assertEquals(Action.FINISH, buffer.onIdle(0))
+
+        // Next turn resets back to the initial 480 ms prefill threshold.
+        assertEquals(prefill, buffer.startThresholdFrames)
+        assertEquals(Action.PLAY, buffer.onPacket(prefill, isFinal = false, packetWritten = true))
     }
 
     @Test
@@ -75,7 +124,7 @@ class OmniDuplexPlaybackTranscriptTest {
         val old = queue.current()
         assertTrue(queue.offer(old, floatArrayOf(1f), 24_000, isFinal = false))
         assertTrue(queue.offer(old, floatArrayOf(), 24_000, isFinal = true))
-        assertEquals(Action.PLAY, buffer.onPacket(5_760, isFinal = false, packetWritten = true))
+        assertEquals(Action.PLAY, buffer.onPacket(OmniVoiceSession.PLAYBACK_PREFILL_FRAMES, isFinal = false, packetWritten = true))
         queue.discard(firstNativeGeneration = 8)
         buffer.reset()
 

@@ -73,7 +73,7 @@ class OmniVoicePresetAndMinutesTest {
     @Test
     fun fallsBackToDefaultInPriorityOrderWhenSelectionIsDeleted() {
         val dir = temporaryFolder.newFolder("token2wav-gguf")
-        val defaults = listOf("prompt_cache-nt4.gguf", "prompt_cache-nt3.gguf", "prompt_cache-nt6.gguf", "prompt_cache.gguf")
+        val defaults = listOf("prompt_cache-nt3.gguf", "prompt_cache-nt4.gguf", "prompt_cache-nt6.gguf", "prompt_cache.gguf")
             .map { dir.writeCache(it) }
         val choice = dir.writeCache("prompt_cache-nt3-female.gguf")
         val registry = OmniVoicePresetRegistry
