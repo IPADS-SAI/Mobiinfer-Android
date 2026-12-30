@@ -241,16 +241,33 @@ int64_t execute_paging_release(Impl & self,
                                llama_moe::pressure_gate_state & gate_state) {
     self.pressure_high_since_us = 0;
     size_t freed = 0;
+    if (self.pf_delta_in_use.load(std::memory_order_acquire) ||
+        self.pf_delta_prealloc_active.load(std::memory_order_acquire)) {
+        self.lookahead.drain();
+        self.drain_prefill_workers(true);
+        const size_t delta_freed = self.release_pf_delta_pool();
+        if (delta_freed > 0) {
+            freed += delta_freed;
+            const long refreshed_kb = pressure_read_avail_kb();
+            if (refreshed_kb >= 0) {
+                avail_kb = refreshed_kb;
+            }
+            if (llama_moe::pf_delta_pressure_resolved_after_release(
+                    delta_freed, avail_kb, plan.low_eff_kb)) {
+                return (int64_t) freed;
+            }
+        }
+    }
     if (plan.pool_mode) {
         if (motion == llama_moe::paging_motion::release_pool_trim) {
             // target 保持不变：压力回落后 restore 分支要把这些 backing
             // 重新映射回来。trim_chunk_pool_one 自己会 sync 逻辑预算。
-            freed = self.trim_chunk_pool_one();
+            freed += self.trim_chunk_pool_one();
         } else {
             if (!self.chunk_paging_pool_dormant) {
                 (void) self.chunk_paging_free_next();
             }
-            freed = self.trim_chunk_pool_one();
+            freed += self.trim_chunk_pool_one();
         }
     } else {
         const int64_t t_rel = now_ns();
@@ -523,6 +540,12 @@ size_t llama_moe_slot_runtime::reclaim_growth_for_reset(int32_t low_mb) {
     auto & rt = *pimpl;
     if (low_mb <= 0 || decode_in_flight()) {
         return 0;
+    }
+    if (rt.pf_delta_in_use.load(std::memory_order_acquire) ||
+        rt.pf_delta_prealloc_active.load(std::memory_order_acquire)) {
+        rt.lookahead.drain();
+        rt.drain_prefill_workers(true);
+        rt.release_pf_delta_pool();
     }
     const long avail_kb = pressure_read_avail_kb();
     const int64_t caller_low_kb = (int64_t) low_mb * 1024;
@@ -1685,7 +1708,7 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
     if (low_mb <= 0 || high_mb <= low_mb) {
         return 0;
     }
-    const long avail_kb = pressure_read_avail_kb();
+    long avail_kb = pressure_read_avail_kb();
     if (avail_kb < 0) {
         return 0;
     }
@@ -1698,17 +1721,32 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
     }
     if (chunk_pool_share_slots && !was_window) return 0;
     if (pressure_full_bytes == 0) pressure_full_bytes = current_pressure_target();
-    const long avail_mb = avail_kb / 1024;
+    long avail_mb = avail_kb / 1024;
     const int64_t cooldown_us = (int64_t) std::max(0, cooldown_ms) * 1000;
     const bool bypass_release_cooldown =
             llama_moe::pressure_should_bypass_release_cooldown(cooldown_ms, need_mb);
     // Quiesce in-flight lookahead, prefill workers, and async delta prealloc
-    // before pressure/restore inspects chunk_pool_ledger; under low memory,
-    // also reclaim any preallocated delta ION chunks immediately.
-    if (avail_mb < low_mb) {
+    // before pressure/restore inspects chunk_pool_ledger; under low memory
+    // (or below soft_floor_kb when pf_delta_retain kept delta chunks across decode),
+    // reclaim any preallocated/retained delta ION chunks immediately and refresh
+    // live MemAvailable before deciding whether resident Decode chunks must be evicted.
+    const bool retain_pressure =
+        env.pf_delta_retain &&
+        pf_delta_in_use.load(std::memory_order_acquire) &&
+        avail_kb < llama_moe::pf_delta_prealloc_safety_floor_kb(
+            chunk_paging_grow_floor_kb, effective_pf_delta_shrink_low_kb());
+    size_t pf_delta_freed = 0;
+    if (avail_mb < low_mb || retain_pressure) {
         lookahead.drain();
         drain_prefill_workers(true);
-        release_pf_delta_pool();
+        pf_delta_freed = release_pf_delta_pool();
+        if (pf_delta_freed > 0) {
+            const long refreshed_kb = pressure_read_avail_kb();
+            if (refreshed_kb >= 0) {
+                avail_kb = refreshed_kb;
+                avail_mb = avail_kb / 1024;
+            }
+        }
     } else if (pf_delta_prealloc_active.load(std::memory_order_acquire)) {
         join_pf_delta_prealloc(/*cancel=*/true);
     }
@@ -1716,10 +1754,15 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
         // A quarantined backing remains mapped. Do not discard further
         // residents in this context after the backend has refused an unmap.
         if (!was_window || !chunk_pool_ledger.quarantined.empty() ||
-                decode_active.load(std::memory_order_relaxed)) return 0;
+                decode_active.load(std::memory_order_relaxed)) {
+            return (int64_t) pf_delta_freed;
+        }
         if (avail_mb < low_mb) {
-            return execute_global_pressure_low(*this, avail_kb, low_mb, now, cooldown_us,
+            return (int64_t) pf_delta_freed + execute_global_pressure_low(*this, avail_kb, low_mb, now, cooldown_us,
                     bypass_release_cooldown);
+        }
+        if (pf_delta_freed > 0) {
+            return (int64_t) pf_delta_freed;
         }
         return execute_global_pressure_high(*this, avail_kb, high_mb, need_mb, now, cooldown_us);
     }
@@ -1728,7 +1771,7 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
     const size_t current_bytes = chunk_paging ? chunk_paging_mapped_bytes : window_bytes;
     // 压力接近但还没到 low：若池深度不足，先在余量还在时预扩，保证真正
     // release 时零新分配（否则第一次会退化成分配 small window）。
-    if (try_pregrow_fallback_pool(*this, avail_mb, low_mb, now, cooldown_us)) return 0;
+    if (pf_delta_freed == 0 && try_pregrow_fallback_pool(*this, avail_mb, low_mb, now, cooldown_us)) return 0;
     if (chunk_paging && pager) {
         llama_moe::paging_pressure_input in;
         in.avail_kb = avail_kb;
@@ -1767,6 +1810,10 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
         in.pool_state.alloc_blocked = chunk_paging_alloc_blocked;
         const llama_moe::paging_pressure_plan plan = llama_moe::decide_paging_pressure(in);
         record_paging_pressure_plan(*this, plan, avail_kb, low_mb);
+        if (llama_moe::pf_delta_pressure_resolved_after_release(
+                pf_delta_freed, avail_kb, plan.low_eff_kb)) {
+            return (int64_t) pf_delta_freed;
+        }
         llama_moe::pressure_gate_state gate_state;
         gate_state.next_release_us = pressure_next_release_us;
         gate_state.next_restore_us = pressure_next_restore_us;
@@ -1775,7 +1822,8 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
                 llama_moe::paging_motion_restores(plan.motion),
                 bypass_release_cooldown);
         if (gate == llama_moe::pressure_gate::release) {
-            return execute_paging_release(*this, plan, plan.motion, now, cooldown_us, avail_kb, gate_state);
+            return (int64_t) pf_delta_freed +
+                execute_paging_release(*this, plan, plan.motion, now, cooldown_us, avail_kb, gate_state);
         }
         if (gate == llama_moe::pressure_gate::hold) {
             // 判据要求变更但仍在冷却：本轮**不做任何映射变更**（既不释放也不
@@ -1783,25 +1831,32 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
             pressure_high_since_us = 0;
         }
         if (gate == llama_moe::pressure_gate::restore) {
+            if (pf_delta_freed > 0) {
+                return (int64_t) pf_delta_freed;
+            }
             return execute_paging_restore(*this, plan, restore_gid, high_mb, need_mb, avail_kb, now,
                     cooldown_ms, gate_state);
         }
         // d.v == hold：不改变 chunk 常驻数，继续走到池预扩/trim（只动空闲池）。
         if (current_bytes >= pressure_full_bytes) {
-            return 0;
+            return (int64_t) pf_delta_freed;
         }
     } else {
+        if (pf_delta_freed > 0 && avail_mb >= low_mb) {
+            return (int64_t) pf_delta_freed;
+        }
         // 非 paging 路径：统一走 llama_moe::decide_non_paging_pressure +
         // note_non_paging_{release,restore}_result，保持与 paging 同源的双向冷却语义。
         const int64_t rc = execute_non_paging_pressure(*this, avail_mb, low_mb, high_mb,
                 need_mb, cooldown_ms, current_bytes, now, cooldown_us);
-        if (rc != 0) return rc;
+        if (rc > 0) return (int64_t) pf_delta_freed + rc;
+        if (rc < 0) return pf_delta_freed > 0 ? (int64_t) pf_delta_freed : rc;
     }
     // 压力回落且无 active fallback：把预扩出来的多余池缓存缩回基线深度，
     // 降低下次无压时的常驻内存；下次接近压力仍可再 pre-grow。
     // 池缓存是未被任何层引用的空闲窗口，压力回落后即使窗口还没全部恢复也可以 trim。
     trim_idle_fallback_pool(*this, avail_mb, low_mb, now, cooldown_us);
-    return 0;
+    return (int64_t) pf_delta_freed;
 }
 
 

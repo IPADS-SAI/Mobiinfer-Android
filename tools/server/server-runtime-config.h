@@ -53,8 +53,9 @@ struct server_runtime_config {
     bool     q4_rs_replacement_step = false; // LLAMA_Q4_RS_REPLACEMENT_STEP
 
     // ── server-context.cpp: speculative / prefill / multimodal controls ──────
-    uint32_t draft_max_ctx          = k_default_draft_max_ctx; // LLAMA_DRAFT_MAX_CTX
-    bool     media_embd_batch       = false; // MB_MEDIA_EMBD_BATCH
+    uint32_t draft_max_ctx              = k_default_draft_max_ctx; // LLAMA_DRAFT_MAX_CTX
+    bool     media_embd_batch           = false; // MB_MEDIA_EMBD_BATCH
+    bool     mmproj_unload_after_encode = false; // MOBI_MMPROJ_UNLOAD_AFTER_ENCODE
     int32_t  moe_prefill_warm_rows  = 0;     // LLAMA_MOE_PREFILL_WARM_ROWS ([0, 1024])
     int32_t  decode_checkpoint_step = 0;     // LLAMA_SERVER_DECODE_CHECKPOINT_STEP (0 or [8, 256])
     float    moe_shrunk_draft_pmin  = 0.0f;  // LLAMA_MOE_SHRUNK_DRAFT_PMIN (0=unset, else (0, 1])
@@ -118,6 +119,7 @@ struct server_runtime_config {
                 std::min<int64_t>(v, std::numeric_limits<int32_t>::max()));
         }
         cfg.media_embd_batch = parse_nonzero_flag(get("MB_MEDIA_EMBD_BATCH"), false);
+        cfg.mmproj_unload_after_encode = parse_nonzero_flag(get("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE"), false);
         {
             const int32_t warm = parse_int32_exact(get("LLAMA_MOE_PREFILL_WARM_ROWS"), 0);
             cfg.moe_prefill_warm_rows = std::clamp<int32_t>(warm, 0, 1024);
@@ -225,6 +227,9 @@ struct server_runtime_config {
         }
         if (media_embd_batch) {
             append("media_embd_batch=1");
+        }
+        if (mmproj_unload_after_encode) {
+            append("mmproj_unload_after_encode=1");
         }
         if (moe_prefill_warm_rows != 0) {
             append("moe_prefill_warm_rows=" + std::to_string(moe_prefill_warm_rows));

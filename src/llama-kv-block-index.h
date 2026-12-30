@@ -31,7 +31,42 @@
 #include <utility>
 #include <vector>
 
+struct ggml_tensor;
 class llama_kv_cache;
+
+// Shared bounded, gap-coalescing KV row span fetcher for llama_kv_block_index and dspine-bm-sparse.
+struct llama_kv_cell_span {
+    int32_t             i0        = 0;
+    int32_t             lo        = 0;
+    bool                packed    = false;
+    size_t              dma_calls = 0;
+    size_t              dma_bytes = 0;
+    std::vector<size_t> row_idx;
+
+    const uint8_t * row_ptr(
+            const std::vector<uint8_t> & raw_buf,
+            const std::vector<int32_t> & cells_in,
+            int32_t                      i,
+            size_t                       row_nb) const {
+        const size_t row_off = packed ? row_idx[(size_t) (i - i0)] : (size_t) (cells_in[(size_t) i] - lo);
+        return raw_buf.data() + row_off * row_nb;
+    }
+};
+
+// Cost-based gap coalescing threshold (128 KiB) and scratch buffer cap (512 KiB total =
+// 384 KiB payload chunk + up to 128 KiB coalesced dead gaps) shared across KV block syncers.
+static constexpr size_t LLAMA_KV_SPAN_SPLIT_GAP_BYTES = 128u * 1024u;
+static constexpr size_t LLAMA_KV_SPAN_MAX_BUF_BYTES   = 512u * 1024u;
+static constexpr size_t LLAMA_KV_SPAN_CHUNK_BYTES     = LLAMA_KV_SPAN_MAX_BUF_BYTES - LLAMA_KV_SPAN_SPLIT_GAP_BYTES;
+
+llama_kv_cell_span llama_kv_fetch_cell_span(
+        const ggml_tensor          * k_raw,
+        int32_t                      kv_stream_off,
+        const std::vector<int32_t> & cells_in,
+        int32_t                      i0,
+        int32_t                      i1,
+        size_t                       row_nb,
+        std::vector<uint8_t>       & raw_buf);
 
 enum llama_kv_block_score_mode {
     LLAMA_KV_BLOCK_SCORE_MEAN   = 0, // Pure Block-Mean dot product: sum_i q_i * K_mean_i
@@ -167,6 +202,8 @@ public:
     // Diagnostics for KV-synced mode (useful for telemetry & unit tests).
     bool      last_sync_was_warm_hit()     const { return last_warm_hit_; }
     int32_t   last_sync_rebuilt_blocks()   const { return last_rebuilt_blks_; }
+    size_t    last_sync_dma_calls()        const { return last_dma_calls_; }
+    size_t    last_sync_dma_bytes()        const { return last_dma_bytes_; }
     uint64_t  cached_edit_gen()            const { return edit_gen_; }
     llama_pos cached_mid_hi_pos()          const { return cached_mid_hi_pos_; }
     const std::vector<float> & sink_min()  const { return sink_min_; }
@@ -207,6 +244,14 @@ public:
     // Selects: first `k_sink` tokens + top middle blocks (filling up to `k_mid` tokens)
     //        + last `k_local` tokens, emitting physical KV cell slots in strictly
     //        ascending sequence order into `out_slots`.
+    //
+    // In KV-synced mode, middle blocks partition [cached_n_sink_, N - cached_w_loc_),
+    // the cached sink envelope covers [0, cached_n_sink_), and the cached local envelope
+    // covers [max(0, N - block_size), N). Narrowing `k_sink < cached_n_sink_` is always
+    // supported via the cached sink envelope; narrowing `k_local < cached_w_loc_` is
+    // supported when all uncovered local tokens lie within [N - block_size, N) (e.g.,
+    // cached_w_loc_ <= block_size), and returns false if an unindexed gap
+    // [N - cached_w_loc_, N - block_size) would be exposed (re-sync with w_loc <= k_local).
     //
     // Parameters:
     //   q                  : query tensor [n_q_heads * n_hd] (in F32)
@@ -252,6 +297,20 @@ public:
             std::vector<float> & out_mean) const;
 
 private:
+    bool score_blocks_impl(
+            const float             * q,
+            int32_t                   n_q_heads,
+            std::vector<float>      & out_scores,
+            bool                      q_already_rotated,
+            int32_t                   n_blocks_limit,
+            const float             * sink_min_opt,
+            const float             * sink_max_opt,
+            const float             * sink_mean_opt,
+            const float             * loc_min_opt,
+            const float             * loc_max_opt,
+            const float             * loc_mean_opt,
+            float                   * out_sink_score,
+            float                   * out_loc_score) const;
     void commit_open_block(int32_t first_cell, llama_pos max_pos);
     void shrink_full_blocks(int32_t new_n_full);
     void recompute_open_envelope_from_buffer();
@@ -318,4 +377,6 @@ private:
 
     bool                     last_warm_hit_     = false;
     int32_t                  last_rebuilt_blks_ = 0;
+    size_t                   last_dma_calls_    = 0;
+    size_t                   last_dma_bytes_    = 0;
 };

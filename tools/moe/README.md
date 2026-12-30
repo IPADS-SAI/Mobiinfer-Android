@@ -462,3 +462,16 @@ python3 tools/moe/analyze_rtt.py trace-v2.jsonl --out-json rtt.json --out-tsv rt
 python3 -m unittest -v tools.moe.test_analyze_rtt
 python3 -m py_compile tools/moe/analyze_rtt.py
 ```
+
+## `rounding_audit.py` — 路由器 top-k 舍入证书
+
+给定一份 JSON 快照（观测 logits `g`，共享舍入生成矩阵 `A`，可选逐 logit 残差
+`r`），`rounding_audit.py` 用精确有理数判定观测 top-k 集合是否在所有可容许舍入
+误差下保持不变，并给出临界专家对与可选的对抗符号顶点。纯 Python stdlib，
+不访问设备；输入格式与 `A`/`r` 的写调度来源见
+[ROUNDING_AUDIT.md](ROUNDING_AUDIT.md)。
+
+```sh
+python3 tools/moe/rounding_audit.py case.json --k 8 --witness --require-certified
+python3 -B -m unittest -v tools/moe/test_rounding_audit.py
+```

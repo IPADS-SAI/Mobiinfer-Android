@@ -395,6 +395,51 @@ static void test_slot_init_up_batched_hvx_prefetch() {
     opt_arch = 85;
 }
 
+static void test_routed_occupancy_plans() {
+    auto solve = [](ggml_type type, int k, int slots, int tokens, int mdev_count = 1) {
+        ggml_hexagon_session sess;
+        sess.vtcm_size = 8u * 1024u * 1024u;
+        sess.n_hvx = 6;
+        sess.mdev_count = mdev_count;
+        std::vector<uint8_t> mem(2u * 1024u * 1024u);
+        ggml_context * ctx = ggml_init({ mem.size(), mem.data(), true });
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, type, k, 512, 256);
+        ggml_tensor * act = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, slots, tokens);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, tokens);
+        ggml_hexagon_tensor_set_flags(w, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
+        ggml_tensor * out = ggml_mul_mat_id(ctx, w, act, ids);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        assign_mock_addrs(gf);
+        htp_opnode node(HTP_OP_MUL_MAT_ID, out);
+        htp_mm_kernel_params kp {};
+        const bool ok = htp_kparams_solve(&sess, node);
+        if (ok) kp = *node.kparams<htp_mm_kernel_params>();
+        ggml_free(ctx);
+        return kp;
+    };
+
+    auto kp = solve(GGML_TYPE_IQ3_NL, 2048, 1, 32);
+    check(kp.kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW && kp.n_prefetch >= 2, "token window still selects HVX");
+    kp = solve(GGML_TYPE_IQ3_NL, 2048, 1, 160);
+    check(kp.n_hmx && kp.n_prefetch >= 2, "IQ3_NL gate/up carries HMX and HVX plans");
+    kp = solve(GGML_TYPE_IQ4_NL, 512, 8, 160);
+    check(kp.n_hmx && kp.n_prefetch >= 2, "IQ4_NL down carries HMX and HVX plans");
+    kp = solve(GGML_TYPE_IQ4_NL, 2048, 8, 160);
+    check(kp.n_hmx && kp.n_prefetch == 0, "HVX plan omitted when activations exceed VTCM");
+    kp = solve(GGML_TYPE_IQ3_NL, 2048, 1, 161);
+    check(kp.n_hmx && kp.n_prefetch == 0, "wide prefill keeps HMX plan");
+    kp = solve(GGML_TYPE_Q4_0, 2048, 1, 160);
+    check(kp.n_hmx && kp.n_prefetch == 0, "other quants keep HMX plan");
+    kp = solve(GGML_TYPE_IQ3_NL, 2048, 1, 160, 2);
+    check(kp.n_hmx && kp.n_prefetch == 0, "multi-device routed kernels keep HMX plan");
+    const int old_window = opt_mm_moe_hvx_first_max_nrows;
+    opt_mm_moe_hvx_first_max_nrows = 4;
+    kp = solve(GGML_TYPE_IQ3_NL, 2048, 1, 160);
+    opt_mm_moe_hvx_first_max_nrows = old_window;
+    check(kp.n_hmx && kp.n_prefetch == 0, "explicit HVX-first window disables the occupancy selector");
+}
+
 int main() {
     std::printf("=== Decode MUL_MAT host kparams & fusion contract tests ===\n");
     test_cut_b_shexp_end_to_end(6, true, false, 12);
@@ -406,6 +451,7 @@ int main() {
     test_narrow_n_large_k_chunk64();
     test_v85_smallm_hmx_budget_cap();
     test_slot_init_up_batched_hvx_prefetch();
+    test_routed_occupancy_plans();
 
     if (g_failures != 0) {
         std::printf("FAIL: test-decode-mulmat-opt (%d failures)\n", g_failures);

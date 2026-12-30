@@ -135,8 +135,8 @@ android {
         // to the WebP icons in mipmap-{m,h,xh,xxh,xxxh}dpi/.
         minSdk = 24
         targetSdk = 36
-        versionCode = 35
-        versionName = "0.5.15"
+        versionCode = 36
+        versionName = "0.5.16"
 
         // Where UpdateChecker looks for the update manifest. Kept out of the
         // Kotlin source so the endpoint can move without editing code:
@@ -400,6 +400,8 @@ dependencies {
         exclude(group = "org.jetbrains", module = "annotations-java5")
     }
     annotationProcessor("io.noties:prism4j-bundler:2.0.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     testImplementation(libs.junit)
     testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)

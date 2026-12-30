@@ -88,6 +88,10 @@ sealed interface ModelPackage {
     val totalBytes: Long
 }
 
+data class DuplexVisionFiles(val fastQ8: String, val paddedF16: String, val legacyF16: String) {
+    val preferred = listOf(fastQ8, paddedF16, legacyF16)
+}
+
 /** External experts are Hexagon-tiled. Their GGUF alone is not a portable model. */
 data class ExternalMoEPackage(
     override val quant: String,
@@ -108,6 +112,7 @@ data class ExternalMoEPackage(
     override val ttsFileName: String? = null,
     override val projectorFileName: String? = null,
     override val token2wavDir: String? = null,
+    val duplexVisionFiles: DuplexVisionFiles? = null,
 ) : ModelPackage {
     override val backends = setOf(RuntimeBackend.NPU_HEXAGON)
 }

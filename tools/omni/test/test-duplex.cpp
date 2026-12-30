@@ -12,6 +12,7 @@
 
 #include "omni-impl.h"
 #include "omni.h"
+#include "sidecar-paths.h"
 
 #include "arg.h"
 #include "llama.h"
@@ -126,7 +127,7 @@ static std::string first_existing_in_dirs(
     for (const auto & base : base_dirs) {
         for (const auto & rel : rel_candidates) {
             std::string full = base + rel;
-            if (file_exists(full)) {
+            if (omni_sidecars::available(full)) {
                 if (matched_base_dir && matched_base_dir->empty()) {
                     *matched_base_dir = base;
                 }
@@ -147,17 +148,14 @@ static TestModelPaths resolve_model_paths(const std::string & llm_path) {
     std::string matched_base;
 
     // Auto-discover MiniCPM-o 5.5 first, falling back to generic and MiniCPM-o 4.5 filenames
-    paths.vision = first_existing_in_dirs(base_dirs, {
-        "/vision/MiniCPM-o-5-vision-F16.gguf",
-        "/vision/mmproj-model-f16.gguf",
-        "/vision/MiniCPM-o-4_5-vision-F16.gguf",
-    }, &matched_base);
     paths.audio = first_existing_in_dirs(base_dirs, {
+        "/audio/MiniCPM-o-5-audio-Q8_0.gguf",
         "/audio/MiniCPM-o-5-audio-F16.gguf",
         "/audio/minicpmo-apm.gguf",
         "/audio/MiniCPM-o-4_5-audio-F16.gguf",
     }, &matched_base);
     paths.tts = first_existing_in_dirs(base_dirs, {
+        "/tts/MiniCPM-o-5-tts-Q8_0.gguf",
         "/tts/MiniCPM-o-5-tts-F16.gguf",
         "/tts/MiniCPM-o-4_5-tts-F16.gguf",
     }, &matched_base);
@@ -477,7 +475,7 @@ int main(int argc, char ** argv) {
 
     printf("=== Duplex Test ===\n");
     printf("  LLM:    %s\n", paths.llm.c_str());
-    printf("  Vision: %s (backend=%s)\n", paths.vision.c_str(), vision_backend.c_str());
+    printf("  Vision: %s (backend=%s)\n", paths.vision.empty() ? "auto" : paths.vision.c_str(), vision_backend.c_str());
     printf("  Audio:  %s\n", paths.audio.c_str());
     printf("  TTS:    %s (use_tts=%d)\n", paths.tts.c_str(), use_tts ? 1 : 0);
     if (vision_backend == "coreml") {

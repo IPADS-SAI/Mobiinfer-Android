@@ -22,7 +22,7 @@ void llama_moe_slot_runtime::impl::safe_slot_ids_guard::commit(const std::vector
 
 void llama_moe_slot_runtime::impl::process_begin_round() {
     abort_all_decode_split();
-    if (!stage2_step_active) {
+    if (!stage2_step_active.load(std::memory_order_acquire)) {
         reset_step_telemetry(/*keep_cleared=*/true);
         ++graph_epoch;
         if (global_slots) sample_packed_pressure();
@@ -94,11 +94,17 @@ void llama_moe_slot_runtime::impl::process_prepare_prefill_pf(int layer, int64_t
     } else if (!prefill_split_mode && !prefill_pf_chained) {
         prefill_pf_drain(false);
     }
-    if (pf_delta_pool_active &&
+    const bool pf_delta_active_now =
+        pf_delta_pool_active &&
+        (pf_delta_in_use.load(std::memory_order_acquire) ||
+         pf_delta_prealloc_active.load(std::memory_order_acquire));
+    if (pf_delta_active_now &&
         llama_moe::should_release_pf_delta_on_layer(
-            layer, first_moe_layer, phase_window,
-            pf_delta_in_use.load(std::memory_order_acquire) ||
-                pf_delta_prealloc_active.load(std::memory_order_acquire))) {
+            layer, first_moe_layer, phase_window, true,
+            env.pf_delta_retain,
+            env.pf_delta_retain ? (int64_t) pressure_read_avail_kb() : 0,
+            env.pf_delta_retain ? llama_moe::pf_delta_prealloc_safety_floor_kb(
+                chunk_paging_grow_floor_kb, effective_pf_delta_shrink_low_kb()) : 0)) {
         release_pf_delta_pool();
     }
 }
@@ -257,6 +263,15 @@ int llama_moe_slot_runtime::impl::process_build_demand_request(
         const moe_handoff_context & trace_context) {
     const auto & experts = state.scratch_experts;
     auto & requested = state.scratch_requested;
+    const bool indexed_union = managed && live_union_active && env.live_union_indexed;
+    auto & union_ids = state.scratch_union_ids;
+    if (indexed_union) {
+        union_ids.clear();
+        const size_t max_unique = std::min(experts.size(), (size_t) n_expert);
+        if (union_ids.capacity() < max_unique) {
+            union_ids.reserve(max_unique);
+        }
+    }
     int n_unique = 0;
     for (size_t i = 0; i < experts.size(); ++i) {
         if (experts[i] < 0 || experts[i] >= n_expert) {
@@ -269,6 +284,9 @@ int llama_moe_slot_runtime::impl::process_build_demand_request(
         if (handoff_trace.enabled()) handoff_trace.emit("DEMAND_ROUTE", trace_context, experts[i], -1, (int32_t) i);
         if (!requested[(size_t) experts[i]]) {
             ++n_unique;
+            if (indexed_union) {
+                union_ids.push_back(experts[i]);
+            }
             if (managed) {
                 state.requests[(size_t) experts[i]] = {};
                 resident_at_lookup += state.manager->resident_slot(experts[i]) >= 0 ? 1 : 0;
@@ -916,7 +934,7 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(
         // 下次再需要就得重读。理想情况应该把它升格到缓存区。
         if (window_mode && prefetch_slots > 0 &&
             slots[i] >= state.window_start + (state.window_width > 0
-                        ? state.window_width - prefetch_slots : decode_window)) {
+                        ? state.window_width - prefetch_slots : decode_window.load(std::memory_order_relaxed))) {
             lookahead.n_used_from_pf.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -951,6 +969,7 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(
             if (env.dsp_slot_map_stage2_streak > 0 &&
                 !state.stage2_hot.load(std::memory_order_relaxed) &&
                 !state.stage2_want_hot.load(std::memory_order_relaxed) &&
+                layer_stage2_window_meets_floor(state, /*check_backed=*/true) &&
                 state.stage2_hit_streak >= env.dsp_slot_map_stage2_streak) {
                 state.stage2_want_hot.store(true, std::memory_order_release);
                 stage2_flip_pending.store(true, std::memory_order_release);
@@ -961,7 +980,7 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(
                 state.stage2_want_hot.load(std::memory_order_relaxed)) {
                 state.stage2_want_hot.store(false, std::memory_order_release);
             }
-            if (!pending.empty() && stage2_step_active &&
+            if (!pending.empty() && stage2_step_active.load(std::memory_order_acquire) &&
                 (state.stage2_hot.load(std::memory_order_relaxed) || env.dsp_slot_map_stage2_streak == 0)) {
                 stage2_dsp_misses.fetch_add(1, std::memory_order_relaxed);
                 const bool hold_warm_stage2 =
@@ -978,7 +997,7 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(
                 }
             }
         }
-        if (stage2_step_active && state.stage2_hit_log) {
+        if (stage2_step_active.load(std::memory_order_acquire) && state.stage2_hit_log) {
             const int32_t sentinel = -1;
             if (uint8_t * hptr = host_data(state.stage2_hit_log)) {
                 std::memcpy(hptr, &sentinel, sizeof(sentinel));

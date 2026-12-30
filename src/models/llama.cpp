@@ -236,11 +236,11 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     res->t_embd = cur;
 
     if constexpr (!embed) {
-        // lm_head
-        cur = build_lora_mm(model.output, cur, model.output_s);
-
-        cb(cur, "result_output", -1);
-        res->t_logits = cur;
+        if (!cparams.embeddings_only) {
+            cur = build_lora_mm(model.output, cur, model.output_s);
+            cb(cur, "result_output", -1);
+            res->t_logits = cur;
+        }
     }
 
     ggml_build_forward_expand(gf, cur);

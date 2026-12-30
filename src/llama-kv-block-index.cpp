@@ -128,9 +128,14 @@ void llama_kv_block_index::reset() {
     loc_min_.clear();
     loc_max_.clear();
     loc_mean_.clear();
+    std::vector<uint8_t>().swap(raw_k_buf_);
+    std::vector<float>().swap(deq_k_buf_);
+    std::vector<int32_t>().swap(synced_cells_);
 
     last_warm_hit_     = false;
     last_rebuilt_blks_ = 0;
+    last_dma_calls_    = 0;
+    last_dma_bytes_    = 0;
 }
 
 size_t llama_kv_block_index::memory_bytes() const {
@@ -150,7 +155,126 @@ size_t llama_kv_block_index::memory_bytes() const {
     bytes += token_pos_.size()    * sizeof(llama_pos);
     bytes += (sink_min_.size() + sink_max_.size() + sink_mean_.size()) * sizeof(float);
     bytes += (loc_min_.size()  + loc_max_.size()  + loc_mean_.size())  * sizeof(float);
+    bytes += raw_k_buf_.capacity();
+    bytes += deq_k_buf_.capacity()    * sizeof(float);
+    bytes += synced_cells_.capacity() * sizeof(int32_t);
     return bytes;
+}
+
+llama_kv_cell_span llama_kv_fetch_cell_span(
+        const ggml_tensor          * k_raw,
+        int32_t                      kv_stream_off,
+        const std::vector<int32_t> & cells_in,
+        int32_t                      i0,
+        int32_t                      i1,
+        size_t                       row_nb,
+        std::vector<uint8_t>       & raw_buf) {
+    llama_kv_cell_span sp;
+    sp.i0 = i0;
+    if (k_raw == nullptr || row_nb == 0 || i1 <= i0) {
+        return sp;
+    }
+
+    auto resize_raw_bounded = [&](size_t need_bytes) {
+        if (need_bytes > raw_buf.capacity()) {
+            const size_t cap_limit = std::max<size_t>(need_bytes, LLAMA_KV_SPAN_MAX_BUF_BYTES);
+            const size_t grown     = (raw_buf.capacity() <= cap_limit / 2u)
+                    ? std::max<size_t>(need_bytes, raw_buf.capacity() * 2u)
+                    : cap_limit;
+            raw_buf.reserve(std::min<size_t>(grown, cap_limit));
+        }
+        raw_buf.resize(need_bytes);
+    };
+
+    int32_t lo = INT32_MAX;
+    int32_t hi = -1;
+    for (int32_t i = i0; i < i1; ++i) {
+        const int32_t c = cells_in[(size_t) i];
+        if (c < lo) lo = c;
+        if (c > hi) hi = c;
+    }
+    const size_t cnt  = (size_t) (i1 - i0);
+    const size_t rows = (hi >= lo) ? ((size_t) (hi - lo) + 1u) : 0u;
+
+    const size_t split_gap_rows      = LLAMA_KV_SPAN_SPLIT_GAP_BYTES / row_nb;
+    const size_t max_buf_rows        = std::max<size_t>(cnt, LLAMA_KV_SPAN_MAX_BUF_BYTES / row_nb);
+    const size_t max_dead_rows       = (max_buf_rows > cnt) ? (max_buf_rows - cnt) : 0u;
+    const size_t max_contiguous_rows = std::max<size_t>(cnt * 2u, 64u);
+
+    if ((rows <= max_contiguous_rows || rows <= cnt + split_gap_rows) && rows <= max_buf_rows) {
+        sp.lo     = lo;
+        sp.packed = false;
+        const size_t nbytes = rows * row_nb;
+        resize_raw_bounded(nbytes);
+        if (rows > 0) {
+            ggml_backend_tensor_get(
+                    k_raw,
+                    raw_buf.data(),
+                    ((size_t) kv_stream_off + (size_t) lo) * row_nb,
+                    nbytes);
+            sp.dma_calls = 1u;
+            sp.dma_bytes = nbytes;
+        }
+        return sp;
+    }
+
+    // Fragmented physical cells: sort, deduplicate repeated IDs, and coalesce gaps <= 128 KiB
+    // while strictly bounding dead-gap rows so raw_buf stays <= max(cnt*row_nb, 512 KiB).
+    std::vector<std::pair<int32_t, size_t>> order;
+    order.reserve(cnt);
+    for (int32_t i = i0; i < i1; ++i) {
+        order.emplace_back(cells_in[(size_t) i], (size_t) (i - i0));
+    }
+    std::sort(order.begin(), order.end());
+
+    struct cell_run {
+        int32_t start;
+        size_t  len;
+        size_t  dst_row;
+    };
+    std::vector<cell_run> runs;
+    runs.reserve(cnt);
+    sp.row_idx.resize(cnt);
+    sp.packed = true;
+
+    size_t packed_rows    = 0;
+    size_t dead_rows_used = 0;
+    for (size_t k = 0; k < order.size(); ++k) {
+        const int32_t c = order[k].first;
+        if (k == 0) {
+            runs.push_back({ c, 1u, packed_rows });
+            sp.row_idx[order[k].second] = packed_rows++;
+            continue;
+        }
+        const int32_t prev_c = order[k - 1].first;
+        if (c == prev_c) {
+            sp.row_idx[order[k].second] = packed_rows - 1u;
+            continue;
+        }
+        const size_t gap_rows = (size_t) (c - prev_c - 1);
+        if (gap_rows <= split_gap_rows && dead_rows_used + gap_rows <= max_dead_rows) {
+            dead_rows_used  += gap_rows;
+            packed_rows     += gap_rows;
+            runs.back().len += gap_rows + 1u;
+            sp.row_idx[order[k].second] = packed_rows++;
+        } else {
+            runs.push_back({ c, 1u, packed_rows });
+            sp.row_idx[order[k].second] = packed_rows++;
+        }
+    }
+
+    resize_raw_bounded(packed_rows * row_nb);
+    for (const auto & run : runs) {
+        const size_t nbytes = run.len * row_nb;
+        ggml_backend_tensor_get(
+                k_raw,
+                raw_buf.data() + run.dst_row * row_nb,
+                ((size_t) kv_stream_off + (size_t) run.start) * row_nb,
+                nbytes);
+        sp.dma_calls += 1u;
+        sp.dma_bytes += nbytes;
+    }
+    return sp;
 }
 
 // ── Static Math & Rotated-Domain Helpers ─────────────────────────────────────
@@ -680,6 +804,8 @@ bool llama_kv_block_index::sync_from_kv_cache(
         int32_t                      anc_pos) {
     last_warm_hit_     = false;
     last_rebuilt_blks_ = 0;
+    last_dma_calls_    = 0;
+    last_dma_bytes_    = 0;
 
     const int32_t N = (int32_t) cells_in.size();
     if (tgt_kv == nullptr || seq_id < 0 || n_k_dim_ <= 0 || cfg_.block_size <= 0 ||
@@ -796,30 +922,49 @@ bool llama_kv_block_index::sync_from_kv_cache(
     loc_max_.resize((size_t) n_k_dim_);
     loc_mean_.resize((size_t) n_k_dim_);
 
-    auto dma_span = [&](int32_t i0, int32_t i1) -> int32_t {
-        if (i1 <= i0) {
-            return 0;
-        }
-        int32_t lo = INT32_MAX;
-        int32_t hi = -1;
-        for (int32_t i = i0; i < i1; ++i) {
-            const int32_t c = cells_in[(size_t) i];
-            if (c < lo) lo = c;
-            if (c > hi) hi = c;
-        }
-        const size_t rows = (hi >= lo) ? (size_t) (hi - lo + 1) : 0u;
-        raw_k_buf_.resize(rows * row_nb);
-        if (rows > 0) {
-            ggml_backend_tensor_get(
-                    k_raw,
-                    raw_k_buf_.data(),
-                    (size_t) (kv_stream_off + lo) * row_nb,
-                    rows * row_nb);
-        }
-        return lo;
+    const size_t chunk_rows = std::max<size_t>(1u, LLAMA_KV_SPAN_CHUNK_BYTES / row_nb);
+
+    auto fetch_span = [&](int32_t i0, int32_t i1) -> llama_kv_cell_span {
+        llama_kv_cell_span sp = llama_kv_fetch_cell_span(
+                k_raw, kv_stream_off, cells_in, i0, i1, row_nb, raw_k_buf_);
+        last_dma_calls_ += sp.dma_calls;
+        last_dma_bytes_ += sp.dma_bytes;
+        return sp;
     };
 
-    auto accum_envelope_from_buf = [&](int32_t i0, int32_t i1, int32_t buf_min_c,
+    auto accum_envelope_step = [&](int32_t i0, int32_t i1, const llama_kv_cell_span & sp,
+                                   float * dst_min, float * dst_max, float * dst_sum) {
+        for (int32_t i = i0; i < i1; ++i) {
+            const uint8_t * row_p = sp.row_ptr(raw_k_buf_, cells_in, i, row_nb);
+            if (k_raw->type == GGML_TYPE_F16) {
+                const ggml_fp16_t * hp = reinterpret_cast<const ggml_fp16_t *>(row_p);
+                for (int32_t d = 0; d < n_k_dim_; ++d) {
+                    const float v = sanitize_k_val(ggml_fp16_to_fp32(hp[d]));
+                    if (v < dst_min[d]) dst_min[d] = v;
+                    if (v > dst_max[d]) dst_max[d] = v;
+                    dst_sum[d] += v;
+                }
+            } else if (k_raw->type == GGML_TYPE_F32) {
+                const float * fp = reinterpret_cast<const float *>(row_p);
+                for (int32_t d = 0; d < n_k_dim_; ++d) {
+                    const float v = sanitize_k_val(fp[d]);
+                    if (v < dst_min[d]) dst_min[d] = v;
+                    if (v > dst_max[d]) dst_max[d] = v;
+                    dst_sum[d] += v;
+                }
+            } else {
+                k_traits->to_float(row_p, deq_k_buf_.data(), n_k_dim_);
+                for (int32_t d = 0; d < n_k_dim_; ++d) {
+                    const float v = sanitize_k_val(deq_k_buf_[(size_t) d]);
+                    if (v < dst_min[d]) dst_min[d] = v;
+                    if (v > dst_max[d]) dst_max[d] = v;
+                    dst_sum[d] += v;
+                }
+            }
+        }
+    };
+
+    auto accum_envelope_from_buf = [&](int32_t i0, int32_t i1, const llama_kv_cell_span & sp,
                                        float * dst_min, float * dst_max, float * dst_mean) {
         const int32_t cnt = i1 - i0;
         if (cnt <= 0) {
@@ -831,35 +976,30 @@ bool llama_kv_block_index::sync_from_kv_cache(
         std::fill(dst_min,  dst_min  + n_k_dim_,  std::numeric_limits<float>::max());
         std::fill(dst_max,  dst_max  + n_k_dim_, -std::numeric_limits<float>::max());
         std::fill(dst_mean, dst_mean + n_k_dim_,  0.0f);
+        accum_envelope_step(i0, i1, sp, dst_min, dst_max, dst_mean);
+        const float inv = 1.0f / (float) cnt;
+        for (int32_t d = 0; d < n_k_dim_; ++d) {
+            dst_mean[d] *= inv;
+        }
+    };
 
-        for (int32_t i = i0; i < i1; ++i) {
-            const int32_t   c     = cells_in[(size_t) i];
-            const uint8_t * row_p = raw_k_buf_.data() + (size_t) (c - buf_min_c) * row_nb;
-            if (k_raw->type == GGML_TYPE_F16) {
-                const ggml_fp16_t * hp = reinterpret_cast<const ggml_fp16_t *>(row_p);
-                for (int32_t d = 0; d < n_k_dim_; ++d) {
-                    const float v = sanitize_k_val(ggml_fp16_to_fp32(hp[d]));
-                    if (v < dst_min[d]) dst_min[d] = v;
-                    if (v > dst_max[d]) dst_max[d] = v;
-                    dst_mean[d] += v;
-                }
-            } else if (k_raw->type == GGML_TYPE_F32) {
-                const float * fp = reinterpret_cast<const float *>(row_p);
-                for (int32_t d = 0; d < n_k_dim_; ++d) {
-                    const float v = sanitize_k_val(fp[d]);
-                    if (v < dst_min[d]) dst_min[d] = v;
-                    if (v > dst_max[d]) dst_max[d] = v;
-                    dst_mean[d] += v;
-                }
-            } else {
-                k_traits->to_float(row_p, deq_k_buf_.data(), n_k_dim_);
-                for (int32_t d = 0; d < n_k_dim_; ++d) {
-                    const float v = sanitize_k_val(deq_k_buf_[(size_t) d]);
-                    if (v < dst_min[d]) dst_min[d] = v;
-                    if (v > dst_max[d]) dst_max[d] = v;
-                    dst_mean[d] += v;
-                }
-            }
+    auto accum_envelope_chunked = [&](int32_t i0, int32_t i1,
+                                      float * dst_min, float * dst_max, float * dst_mean) {
+        const int32_t cnt = i1 - i0;
+        if (cnt <= 0) {
+            std::fill(dst_min,  dst_min  + n_k_dim_, 0.0f);
+            std::fill(dst_max,  dst_max  + n_k_dim_, 0.0f);
+            std::fill(dst_mean, dst_mean + n_k_dim_, 0.0f);
+            return;
+        }
+        std::fill(dst_min,  dst_min  + n_k_dim_,  std::numeric_limits<float>::max());
+        std::fill(dst_max,  dst_max  + n_k_dim_, -std::numeric_limits<float>::max());
+        std::fill(dst_mean, dst_mean + n_k_dim_,  0.0f);
+        for (int32_t s0 = i0; s0 < i1; ) {
+            const int32_t s1 = std::min<int32_t>(i1, s0 + (int32_t) std::min<size_t>(chunk_rows, (size_t) (i1 - s0)));
+            const auto sp = fetch_span(s0, s1);
+            accum_envelope_step(s0, s1, sp, dst_min, dst_max, dst_mean);
+            s0 = s1;
         }
         const float inv = 1.0f / (float) cnt;
         for (int32_t d = 0; d < n_k_dim_; ++d) {
@@ -883,10 +1023,7 @@ bool llama_kv_block_index::sync_from_kv_cache(
         return hi;
     };
 
-    auto build_closed_blocks = [&](int32_t b_start, int32_t min_c) {
-        if (b_start >= n_full) {
-            return;
-        }
+    auto prepare_closed_block_storage = [&]() {
         const size_t new_sz = (size_t) n_full * (size_t) n_k_dim_;
         if (cfg_.dtype == LLAMA_KV_BLOCK_DTYPE_F16) {
             blk_min_f16_.resize(new_sz);
@@ -900,66 +1037,62 @@ bool llama_kv_block_index::sync_from_kv_cache(
         blk_cell0_.resize((size_t) n_full);
         blk_cells_hash_.resize((size_t) n_full);
         blk_max_pos_.resize((size_t) n_full);
+    };
 
-        for (int32_t b = b_start; b < n_full; ++b) {
+    auto store_closed_block_meta = [&](int32_t b, int32_t p0) {
+        blk_cell0_[(size_t) b]      = cells_in[(size_t) p0];
+        blk_cells_hash_[(size_t) b] = hash_cell_span(cells_in, p0, p0 + k_blk);
+        blk_max_pos_[(size_t) b]    = range_max_pos(p0, p0 + k_blk);
+        last_rebuilt_blks_ += 1;
+    };
+
+    auto pack_closed_block_f16 = [&](int32_t b) {
+        const size_t base = (size_t) b * (size_t) n_k_dim_;
+        for (int32_t d = 0; d < n_k_dim_; ++d) {
+            blk_min_f16_[base + (size_t) d]  = fp32_to_fp16_floor(open_min_[(size_t) d]);
+            blk_max_f16_[base + (size_t) d]  = fp32_to_fp16_ceil(open_max_[(size_t) d]);
+            blk_mean_f16_[base + (size_t) d] = ggml_fp32_to_fp16(clamp_fp16_range(open_mean_[(size_t) d]));
+        }
+    };
+
+    auto build_closed_blocks_range = [&](int32_t b0, int32_t b1, const llama_kv_cell_span & sp) {
+        for (int32_t b = b0; b < b1; ++b) {
             const int32_t p0   = mid_lo + b * k_blk;
             const size_t  base = (size_t) b * (size_t) n_k_dim_;
             if (cfg_.dtype == LLAMA_KV_BLOCK_DTYPE_F16) {
-                accum_envelope_from_buf(p0, p0 + k_blk, min_c,
+                accum_envelope_from_buf(p0, p0 + k_blk, sp,
                                         open_min_.data(), open_max_.data(), open_mean_.data());
-                for (int32_t d = 0; d < n_k_dim_; ++d) {
-                    blk_min_f16_[base + (size_t) d]  = fp32_to_fp16_floor(open_min_[(size_t) d]);
-                    blk_max_f16_[base + (size_t) d]  = fp32_to_fp16_ceil(open_max_[(size_t) d]);
-                    blk_mean_f16_[base + (size_t) d] = ggml_fp32_to_fp16(clamp_fp16_range(open_mean_[(size_t) d]));
-                }
+                pack_closed_block_f16(b);
             } else {
-                accum_envelope_from_buf(p0, p0 + k_blk, min_c,
+                accum_envelope_from_buf(p0, p0 + k_blk, sp,
                                         blk_min_f32_.data()  + base,
                                         blk_max_f32_.data()  + base,
                                         blk_mean_f32_.data() + base);
             }
-            blk_cell0_[(size_t) b]      = cells_in[(size_t) p0];
-            blk_cells_hash_[(size_t) b] = hash_cell_span(cells_in, p0, p0 + k_blk);
-            blk_max_pos_[(size_t) b]    = range_max_pos(p0, p0 + k_blk);
-            last_rebuilt_blks_ += 1;
+            store_closed_block_meta(b, p0);
         }
-        n_full_blocks_ = n_full;
     };
 
-    if (!warm_hit) {
-        // Cold start: single bulk DMA covering [0 .. N).
-        const int32_t min_c = dma_span(0, N);
-        if (k_sink > 0) {
-            accum_envelope_from_buf(0, k_sink, min_c, sink_min_.data(), sink_max_.data(), sink_mean_.data());
-            cached_sink_hi_pos_ = range_max_pos(0, k_sink);
-        } else {
-            std::fill(sink_min_.begin(),  sink_min_.end(),  0.0f);
-            std::fill(sink_max_.begin(),  sink_max_.end(),  0.0f);
-            std::fill(sink_mean_.begin(), sink_mean_.end(), 0.0f);
-            cached_sink_hi_pos_ = -1;
-        }
-        build_closed_blocks(0, min_c);
-        if (tail_len > 0) {
-            const int32_t tp0 = mid_lo + n_full * k_blk;
-            accum_envelope_from_buf(tp0, mid_hi, min_c, open_min_.data(), open_max_.data(), open_mean_.data());
-            open_count_   = tail_len;
-            open_cell0_   = cells_in[(size_t) tp0];
-            open_max_pos_ = range_max_pos(tp0, mid_hi);
-        } else {
+    auto build_mid_range = [&](int32_t b_start) {
+        const int32_t mid_fetch_lo = mid_lo + b_start * k_blk;
+        const int32_t mid_need     = mid_hi - mid_fetch_lo;
+        if (mid_need <= 0) {
             open_count_   = 0;
             open_cell0_   = -1;
             open_max_pos_ = -1;
+            return;
         }
-        accum_envelope_from_buf(loc_lo, N, min_c, loc_min_.data(), loc_max_.data(), loc_mean_.data());
-    } else {
-        // Warm steady-state (or partial-prefix rollback): two tiny DMAs (new mid/tail + local-64).
-        const int32_t mid_fetch_lo = mid_lo + keep_full * k_blk;
-        if (mid_fetch_lo < mid_hi) {
-            const int32_t min_mid = dma_span(mid_fetch_lo, mid_hi);
-            build_closed_blocks(keep_full, min_mid);
+        if ((size_t) mid_need <= chunk_rows) {
+            // Warm steady-state or small rebuild (<= 384 KiB): single fetch for closed block(s) + open tail.
+            const auto mid_sp = fetch_span(mid_fetch_lo, mid_hi);
+            if (b_start < n_full) {
+                prepare_closed_block_storage();
+                build_closed_blocks_range(b_start, n_full, mid_sp);
+                n_full_blocks_ = n_full;
+            }
             if (tail_len > 0) {
                 const int32_t tp0 = mid_lo + n_full * k_blk;
-                accum_envelope_from_buf(tp0, mid_hi, min_mid, open_min_.data(), open_max_.data(), open_mean_.data());
+                accum_envelope_from_buf(tp0, mid_hi, mid_sp, open_min_.data(), open_max_.data(), open_mean_.data());
                 open_count_   = tail_len;
                 open_cell0_   = cells_in[(size_t) tp0];
                 open_max_pos_ = range_max_pos(tp0, mid_hi);
@@ -968,13 +1101,99 @@ bool llama_kv_block_index::sync_from_kv_cache(
                 open_cell0_   = -1;
                 open_max_pos_ = -1;
             }
+            return;
+        }
+
+        // Large cold-start or rollback rebuild: stream in <= 384 KiB block-aligned chunks so
+        // raw_k_buf_ stays bounded (<= 512 KiB) instead of pinning N * row_nb permanently.
+        if (b_start < n_full) {
+            prepare_closed_block_storage();
+            if ((size_t) k_blk <= chunk_rows) {
+                const int32_t blk_chunk = std::max<int32_t>(1, (int32_t) (chunk_rows / (size_t) k_blk));
+                for (int32_t b0 = b_start; b0 < n_full; b0 += blk_chunk) {
+                    const int32_t b1 = std::min<int32_t>(n_full, b0 + blk_chunk);
+                    const auto blk_sp = fetch_span(mid_lo + b0 * k_blk, mid_lo + b1 * k_blk);
+                    build_closed_blocks_range(b0, b1, blk_sp);
+                }
+            } else {
+                for (int32_t b = b_start; b < n_full; ++b) {
+                    const int32_t p0   = mid_lo + b * k_blk;
+                    const size_t  base = (size_t) b * (size_t) n_k_dim_;
+                    if (cfg_.dtype == LLAMA_KV_BLOCK_DTYPE_F16) {
+                        accum_envelope_chunked(p0, p0 + k_blk, open_min_.data(), open_max_.data(), open_mean_.data());
+                        pack_closed_block_f16(b);
+                    } else {
+                        accum_envelope_chunked(p0, p0 + k_blk,
+                                               blk_min_f32_.data()  + base,
+                                               blk_max_f32_.data()  + base,
+                                               blk_mean_f32_.data() + base);
+                    }
+                    store_closed_block_meta(b, p0);
+                }
+            }
+            n_full_blocks_ = n_full;
+        }
+        if (tail_len > 0) {
+            const int32_t tp0 = mid_lo + n_full * k_blk;
+            accum_envelope_chunked(tp0, mid_hi, open_min_.data(), open_max_.data(), open_mean_.data());
+            open_count_   = tail_len;
+            open_cell0_   = cells_in[(size_t) tp0];
+            open_max_pos_ = range_max_pos(tp0, mid_hi);
         } else {
             open_count_   = 0;
             open_cell0_   = -1;
             open_max_pos_ = -1;
         }
-        const int32_t min_loc = dma_span(loc_lo, N);
-        accum_envelope_from_buf(loc_lo, N, min_loc, loc_min_.data(), loc_max_.data(), loc_mean_.data());
+    };
+
+    if (!warm_hit) {
+        if ((size_t) N <= chunk_rows) {
+            // Small cold start (<= 384 KiB): keep a single bulk fetch covering [0 .. N).
+            const auto all_sp = fetch_span(0, N);
+            if (k_sink > 0) {
+                accum_envelope_from_buf(0, k_sink, all_sp, sink_min_.data(), sink_max_.data(), sink_mean_.data());
+                cached_sink_hi_pos_ = range_max_pos(0, k_sink);
+            } else {
+                std::fill(sink_min_.begin(),  sink_min_.end(),  0.0f);
+                std::fill(sink_max_.begin(),  sink_max_.end(),  0.0f);
+                std::fill(sink_mean_.begin(), sink_mean_.end(), 0.0f);
+                cached_sink_hi_pos_ = -1;
+            }
+            if (n_full > 0) {
+                prepare_closed_block_storage();
+                build_closed_blocks_range(0, n_full, all_sp);
+                n_full_blocks_ = n_full;
+            }
+            if (tail_len > 0) {
+                const int32_t tp0 = mid_lo + n_full * k_blk;
+                accum_envelope_from_buf(tp0, mid_hi, all_sp, open_min_.data(), open_max_.data(), open_mean_.data());
+                open_count_   = tail_len;
+                open_cell0_   = cells_in[(size_t) tp0];
+                open_max_pos_ = range_max_pos(tp0, mid_hi);
+            } else {
+                open_count_   = 0;
+                open_cell0_   = -1;
+                open_max_pos_ = -1;
+            }
+            accum_envelope_from_buf(loc_lo, N, all_sp, loc_min_.data(), loc_max_.data(), loc_mean_.data());
+        } else {
+            // Long-context cold start: stream sink, middle blocks, tail, and local-64 with <= 512 KiB scratch.
+            if (k_sink > 0) {
+                accum_envelope_chunked(0, k_sink, sink_min_.data(), sink_max_.data(), sink_mean_.data());
+                cached_sink_hi_pos_ = range_max_pos(0, k_sink);
+            } else {
+                std::fill(sink_min_.begin(),  sink_min_.end(),  0.0f);
+                std::fill(sink_max_.begin(),  sink_max_.end(),  0.0f);
+                std::fill(sink_mean_.begin(), sink_mean_.end(), 0.0f);
+                cached_sink_hi_pos_ = -1;
+            }
+            build_mid_range(0);
+            accum_envelope_chunked(loc_lo, N, loc_min_.data(), loc_max_.data(), loc_mean_.data());
+        }
+    } else {
+        // Warm steady-state (or partial-prefix rollback): bounded DMAs for new mid/tail and local-64.
+        build_mid_range(keep_full);
+        accum_envelope_chunked(loc_lo, N, loc_min_.data(), loc_max_.data(), loc_mean_.data());
     }
 
     cached_mid_hi_pos_ = (n_full_blocks_ > 0) ? blk_max_pos_.back() : cached_sink_hi_pos_;
@@ -1054,9 +1273,32 @@ bool llama_kv_block_index::score_blocks(
         const float        * loc_min_opt,
         const float        * loc_max_opt,
         const float        * loc_mean_opt) const {
+    return score_blocks_impl(
+            q, n_q_heads, out_scores, q_already_rotated, n_blocks_limit,
+            sink_min_opt, sink_max_opt, sink_mean_opt,
+            loc_min_opt, loc_max_opt, loc_mean_opt,
+            nullptr, nullptr);
+}
+
+bool llama_kv_block_index::score_blocks_impl(
+        const float        * q,
+        int32_t              n_q_heads,
+        std::vector<float> & out_scores,
+        bool                 q_already_rotated,
+        int32_t              n_blocks_limit,
+        const float        * sink_min_opt,
+        const float        * sink_max_opt,
+        const float        * sink_mean_opt,
+        const float        * loc_min_opt,
+        const float        * loc_max_opt,
+        const float        * loc_mean_opt,
+        float              * out_sink_score,
+        float              * out_loc_score) const {
     const int32_t total_blks = n_blocks();
     const int32_t n_eval     = (n_blocks_limit > 0) ? std::min(total_blks, n_blocks_limit) : total_blks;
-    if (q == nullptr || n_q_heads <= 0 || cfg_.n_head_kv <= 0 || cfg_.n_hd <= 0 || n_eval <= 0) {
+    const bool    want_edge  = (out_sink_score != nullptr || out_loc_score != nullptr);
+    if (q == nullptr || n_q_heads <= 0 || cfg_.n_head_kv <= 0 || cfg_.n_hd <= 0 ||
+        (n_eval <= 0 && !want_edge)) {
         out_scores.clear();
         return false;
     }
@@ -1076,11 +1318,12 @@ bool llama_kv_block_index::score_blocks(
     const bool has_sink_anchor = (sink_min_opt != nullptr && sink_max_opt != nullptr && sink_mean_opt != nullptr);
     const bool has_loc_anchor  = (loc_min_opt  != nullptr && loc_max_opt  != nullptr && loc_mean_opt  != nullptr);
 
-    if (cfg_.agg_mode == LLAMA_KV_BLOCK_AGG_MAX) {
-        out_scores.assign((size_t) n_eval, -std::numeric_limits<float>::max());
-    } else {
-        out_scores.assign((size_t) n_eval, 0.0f);
-    }
+    const float init_score = (cfg_.agg_mode == LLAMA_KV_BLOCK_AGG_MAX)
+            ? -std::numeric_limits<float>::max()
+            : 0.0f;
+    out_scores.assign((size_t) std::max<int32_t>(0, n_eval), init_score);
+    if (out_sink_score != nullptr) *out_sink_score = init_score;
+    if (out_loc_score  != nullptr) *out_loc_score  = init_score;
 
     // GQA-grouped scoring: iterate outer over KV head `kh` and block `b` so each block's
     // FP16 envelope is loaded and converted to F32 ONCE for all `gqa_grp` query heads sharing `kh`!
@@ -1099,7 +1342,7 @@ bool llama_kv_block_index::score_blocks(
         if (n_gh <= 0) {
             continue;
         }
-        grp_logits.resize((size_t) n_gh * (size_t) n_eval);
+        grp_logits.resize((size_t) n_gh * (size_t) std::max<int32_t>(0, n_eval));
         const size_t k_off = (size_t) kh * (size_t) cfg_.n_hd;
 
         for (int32_t b = 0; b < n_eval; ++b) {
@@ -1142,30 +1385,33 @@ bool llama_kv_block_index::score_blocks(
 
         for (int32_t gh = 0; gh < n_gh; ++gh) {
             const float * qh = q_ptr + (size_t) (h_lo + gh) * (size_t) cfg_.n_hd;
-            float * hl = grp_logits.data() + (size_t) gh * (size_t) n_eval;
+            float * hl = (n_eval > 0) ? (grp_logits.data() + (size_t) gh * (size_t) n_eval) : nullptr;
+
+            const bool need_sink_s = has_sink_anchor && (cfg_.agg_mode == LLAMA_KV_BLOCK_AGG_SOFTMAX || out_sink_score != nullptr);
+            const bool need_loc_s  = has_loc_anchor  && (cfg_.agg_mode == LLAMA_KV_BLOCK_AGG_SOFTMAX || out_loc_score  != nullptr);
+            float s_sink = -1.0e30f;
+            float s_loc  = -1.0e30f;
+            if (need_sink_s) {
+                s_sink = score_envelope_f32(qh, sink_min_opt + k_off, sink_max_opt + k_off,
+                                            sink_mean_opt + k_off, cfg_.n_hd, cfg_.score_mode, cfg_.hybrid_alpha) * kq_scale;
+                if (!std::isfinite(s_sink)) s_sink = -1.0e30f;
+            }
+            if (need_loc_s) {
+                s_loc = score_envelope_f32(qh, loc_min_opt + k_off, loc_max_opt + k_off,
+                                           loc_mean_opt + k_off, cfg_.n_hd, cfg_.score_mode, cfg_.hybrid_alpha) * kq_scale;
+                if (!std::isfinite(s_loc)) s_loc = -1.0e30f;
+            }
 
             if (cfg_.agg_mode == LLAMA_KV_BLOCK_AGG_SOFTMAX) {
                 float max_l = -std::numeric_limits<float>::max();
                 for (int32_t b = 0; b < n_eval; ++b) {
                     if (hl[b] > max_l) max_l = hl[b];
                 }
-                float s_sink = -1.0e30f;
-                float s_loc  = -1.0e30f;
-                if (has_sink_anchor) {
-                    s_sink = score_envelope_f32(qh, sink_min_opt + k_off, sink_max_opt + k_off,
-                                                sink_mean_opt + k_off, cfg_.n_hd, cfg_.score_mode, cfg_.hybrid_alpha) * kq_scale;
-                    if (!std::isfinite(s_sink)) s_sink = -1.0e30f;
-                    if (s_sink > max_l) max_l = s_sink;
-                }
-                if (has_loc_anchor) {
-                    s_loc = score_envelope_f32(qh, loc_min_opt + k_off, loc_max_opt + k_off,
-                                               loc_mean_opt + k_off, cfg_.n_hd, cfg_.score_mode, cfg_.hybrid_alpha) * kq_scale;
-                    if (!std::isfinite(s_loc)) s_loc = -1.0e30f;
-                    if (s_loc > max_l) max_l = s_loc;
-                }
-                float denom = 0.0f;
-                if (has_sink_anchor) denom += std::exp(s_sink - max_l);
-                if (has_loc_anchor)  denom += std::exp(s_loc  - max_l);
+                if (has_sink_anchor && s_sink > max_l) max_l = s_sink;
+                if (has_loc_anchor  && s_loc  > max_l) max_l = s_loc;
+                const float ws = has_sink_anchor ? std::exp(s_sink - max_l) : 0.0f;
+                const float wl = has_loc_anchor  ? std::exp(s_loc  - max_l) : 0.0f;
+                float denom = ws + wl;
                 for (int32_t b = 0; b < n_eval; ++b) {
                     const float w = std::exp(hl[b] - max_l);
                     hl[b] = w;
@@ -1175,16 +1421,22 @@ bool llama_kv_block_index::score_blocks(
                 for (int32_t b = 0; b < n_eval; ++b) {
                     out_scores[(size_t) b] += hl[b] * inv_z;
                 }
+                if (out_sink_score != nullptr && has_sink_anchor) *out_sink_score += ws * inv_z;
+                if (out_loc_score  != nullptr && has_loc_anchor)  *out_loc_score  += wl * inv_z;
             } else if (cfg_.agg_mode == LLAMA_KV_BLOCK_AGG_MAX) {
                 for (int32_t b = 0; b < n_eval; ++b) {
                     if (hl[b] > out_scores[(size_t) b]) {
                         out_scores[(size_t) b] = hl[b];
                     }
                 }
+                if (out_sink_score != nullptr && has_sink_anchor && s_sink > *out_sink_score) *out_sink_score = s_sink;
+                if (out_loc_score  != nullptr && has_loc_anchor  && s_loc  > *out_loc_score)  *out_loc_score  = s_loc;
             } else {
                 for (int32_t b = 0; b < n_eval; ++b) {
                     out_scores[(size_t) b] += hl[b];
                 }
+                if (out_sink_score != nullptr && has_sink_anchor) *out_sink_score += s_sink;
+                if (out_loc_score  != nullptr && has_loc_anchor)  *out_loc_score  += s_loc;
             }
         }
     }
@@ -1193,6 +1445,12 @@ bool llama_kv_block_index::score_blocks(
         if (!std::isfinite(out_scores[(size_t) b])) {
             out_scores[(size_t) b] = -std::numeric_limits<float>::max();
         }
+    }
+    if (out_sink_score != nullptr && !std::isfinite(*out_sink_score)) {
+        *out_sink_score = -std::numeric_limits<float>::max();
+    }
+    if (out_loc_score != nullptr && !std::isfinite(*out_loc_score)) {
+        *out_loc_score = -std::numeric_limits<float>::max();
     }
     return true;
 }
@@ -1246,91 +1504,124 @@ bool llama_kv_block_index::select_top_blocks(
     }
 
     if (synced_mode_) {
-        // Middle blocks [0 .. n_blocks()) already partition [cached_n_sink_ .. N - cached_w_loc_).
-        const int32_t total_blks = n_blocks();
-        const int32_t n_eval     = (n_blocks_arg > 0) ? std::min(total_blks, n_blocks_arg) : total_blks;
-        if (n_eval <= 0) {
+        // Middle blocks [0 .. n_blocks()) partition [cached_n_sink_ .. N - cached_w_loc_).
+        // sink_{min,max,mean}_ covers [0 .. cached_n_sink_) completely, while loc_{min,max,mean}_
+        // only covers the trailing block [max(0, N - k_blk) .. N).
+        // Reject narrowing k_local < cached_w_loc_ when it would expose unindexed tokens in
+        // [N - cached_w_loc_ .. N - k_blk) rather than silently dropping them or scoring them
+        // with an unrelated envelope.
+        const int32_t loc_env_lo   = std::max<int32_t>(0, N - k_blk);
+        const int32_t unidx_loc_lo = std::max<int32_t>(mid_lo, N - cached_w_loc_);
+        const int32_t unidx_loc_hi = std::min<int32_t>(mid_hi, loc_env_lo);
+        if (cached_w_loc_ > 0 && unidx_loc_hi > unidx_loc_lo) {
             return false;
         }
+
+        const int32_t total_blks = n_blocks();
+        const int32_t n_eval     = (n_blocks_arg > 0) ? std::min(total_blks, n_blocks_arg) : total_blks;
+        const int32_t unc_sink_lo = mid_lo;
+        const int32_t unc_sink_hi = std::min<int32_t>(mid_hi, cached_n_sink_);
+        const int32_t unc_loc_lo  = std::max<int32_t>(mid_lo, N - cached_w_loc_);
+        const int32_t unc_loc_hi  = mid_hi;
+        const bool    have_unc_sink = (unc_sink_hi > unc_sink_lo) && !sink_min_.empty() && cached_n_sink_ > 0;
+        const bool    have_unc_loc  = (unc_loc_hi  > unc_loc_lo)  && !loc_min_.empty()  && cached_w_loc_  > 0;
+        if (n_eval <= 0 && !have_unc_sink && !have_unc_loc) {
+            return false;
+        }
+
         std::vector<float> scores;
         const bool have_sink = !sink_min_.empty() && cached_n_sink_ > 0;
         const bool have_loc  = !loc_min_.empty();
-        if (!score_blocks(
+        float edge_sink_score = 0.0f;
+        float edge_loc_score  = 0.0f;
+        if (!score_blocks_impl(
                 q, n_q_heads, scores, q_already_rotated, n_eval,
                 have_sink ? sink_min_.data()  : nullptr,
                 have_sink ? sink_max_.data()  : nullptr,
                 have_sink ? sink_mean_.data() : nullptr,
                 have_loc  ? loc_min_.data()   : nullptr,
                 have_loc  ? loc_max_.data()   : nullptr,
-                have_loc  ? loc_mean_.data()  : nullptr)) {
+                have_loc  ? loc_mean_.data()  : nullptr,
+                have_unc_sink ? &edge_sink_score : nullptr,
+                have_unc_loc  ? &edge_loc_score  : nullptr)) {
             return false;
         }
+
+        struct synced_cand {
+            int32_t sort_key; // -1 = uncovered sink, [0..n_eval) = middle block, n_eval = uncovered local
+            int32_t s0;
+            int32_t s1;
+            float   score;
+        };
+        std::vector<synced_cand> cands;
+        cands.reserve((size_t) std::max<int32_t>(0, n_eval) + (have_unc_sink ? 1u : 0u) + (have_unc_loc ? 1u : 0u));
 
         // Filter candidate blocks to those with non-empty overlap with [mid_lo, mid_hi)
         // BEFORE partial_sort so callers requesting k_sink > cached_n_sink_ or
         // k_local > cached_w_loc_ never waste top-K slots on clipped-out blocks.
-        std::vector<int32_t> order;
-        order.reserve((size_t) n_eval);
         for (int32_t b = 0; b < n_eval; ++b) {
             const int32_t p0 = cached_n_sink_ + b * k_blk;
             const int32_t p1 = std::min<int32_t>(N - cached_w_loc_, p0 + k_blk);
             const int32_t s0 = std::max<int32_t>(p0, mid_lo);
             const int32_t s1 = std::min<int32_t>(p1, mid_hi);
             if (s1 > s0) {
-                order.push_back(b);
+                cands.push_back({ b, s0, s1, scores[(size_t) b] });
             }
         }
-        if (order.empty()) {
+        if (have_unc_sink) {
+            cands.push_back({ -1, unc_sink_lo, unc_sink_hi, edge_sink_score });
+        }
+        if (have_unc_loc) {
+            cands.push_back({ n_eval, unc_loc_lo, unc_loc_hi, edge_loc_score });
+        }
+
+        if (cands.empty()) {
             out_slots.reserve((size_t) (eff_sink + eff_local));
             out_slots.insert(out_slots.end(), cells.begin(), cells.begin() + eff_sink);
             out_slots.insert(out_slots.end(), cells.end() - eff_local, cells.end());
             return true;
         }
 
-        // +2 accounts for partial boundary clipping at both mid_lo and mid_hi.
-        const int32_t n_need_sort = std::min<int32_t>(
-                (int32_t) order.size(),
-                (k_mid + k_blk - 1) / k_blk + 2);
+        // +4 accounts for partial boundary clipping at mid_lo/mid_hi plus up to 2 narrowed edge slices.
+        const size_t n_need_sort = std::min<size_t>(
+                cands.size(),
+                (size_t) (((int64_t) k_mid + (int64_t) k_blk - 1) / (int64_t) k_blk) + 4u);
         std::partial_sort(
-                order.begin(), order.begin() + n_need_sort, order.end(),
-                [&](int32_t a, int32_t b) {
-                    if (scores[(size_t) a] != scores[(size_t) b]) {
-                        return scores[(size_t) a] > scores[(size_t) b];
+                cands.begin(), cands.begin() + (ptrdiff_t) n_need_sort, cands.end(),
+                [](const synced_cand & a, const synced_cand & b) {
+                    if (a.score != b.score) {
+                        return a.score > b.score;
                     }
-                    return a > b; // deterministic recency tie-break
+                    return a.sort_key > b.sort_key; // deterministic recency tie-break
                 });
 
         struct picked_synced_span {
-            int32_t blk;
+            int32_t sort_key;
             int32_t s0;
             int32_t len;
         };
         std::vector<picked_synced_span> chosen;
-        chosen.reserve((size_t) n_need_sort);
+        chosen.reserve(n_need_sort);
         int32_t mid_taken = 0;
-        for (int32_t i = 0; i < n_need_sort && mid_taken < k_mid; ++i) {
-            const int32_t b  = order[(size_t) i];
-            const int32_t p0 = cached_n_sink_ + b * k_blk;
-            const int32_t p1 = std::min<int32_t>(N - cached_w_loc_, p0 + k_blk);
-            const int32_t s0 = std::max<int32_t>(p0, mid_lo);
-            const int32_t s1 = std::min<int32_t>(p1, mid_hi);
-            const int32_t avail = std::min<int32_t>(std::max<int32_t>(0, s1 - s0), k_mid - mid_taken);
+        for (size_t i = 0; i < n_need_sort && mid_taken < k_mid; ++i) {
+            const auto & cand  = cands[i];
+            const int32_t avail = std::min<int32_t>(std::max<int32_t>(0, cand.s1 - cand.s0), k_mid - mid_taken);
             if (avail > 0) {
-                chosen.push_back({ b, s0, avail });
+                chosen.push_back({ cand.sort_key, cand.s0, avail });
                 mid_taken += avail;
             }
         }
         std::sort(chosen.begin(), chosen.end(),
                   [](const picked_synced_span & a, const picked_synced_span & b) {
-                      return a.blk < b.blk;
+                      return a.sort_key < b.sort_key;
                   });
 
         out_slots.reserve((size_t) (eff_sink + mid_taken + eff_local));
         out_slots.insert(out_slots.end(), cells.begin(), cells.begin() + eff_sink);
         for (const auto & item : chosen) {
             out_slots.insert(out_slots.end(), cells.begin() + item.s0, cells.begin() + item.s0 + item.len);
-            if (out_selected_blocks != nullptr) {
-                out_selected_blocks->push_back(item.blk);
+            if (out_selected_blocks != nullptr && item.sort_key >= 0 && item.sort_key < n_eval) {
+                out_selected_blocks->push_back(item.sort_key);
             }
         }
         out_slots.insert(out_slots.end(), cells.end() - eff_local, cells.end());

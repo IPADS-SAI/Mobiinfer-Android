@@ -425,6 +425,7 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.evict_layers_raw      = get_str("LLAMA_MOE_EVICT_LAYERS");
     cfg.pf_probation_raw      = get_str("LLAMA_MOE_PF_PROBATION");
     cfg.live_union            = get_flag("LLAMA_MOE_LIVE_UNION", true);
+    cfg.live_union_indexed    = get_flag("LLAMA_MOE_LIVE_UNION_INDEXED", true);
     cfg.prefetch_h1_front_raw = get_str("LLAMA_MOE_PREFETCH_H1_FRONT");
     cfg.prefetch_refresh_raw  = get_str("LLAMA_MOE_PREFETCH_REFRESH");
     cfg.expert_io_budget_raw  = get_str("LLAMA_MOE_EXPERT_IO_BUDGET");
@@ -502,6 +503,21 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
             "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE");
     cfg.dsp_slot_map_stage2_warm_promote = get_bool_prop_or_env(
             "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", false);
+    cfg.dsp_stage2_fixed_window = get_flag("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", false);
+    if (cfg.dsp_stage2_fixed_window) {
+        // The caller owns this policy, including its kill switch. Require a
+        // hit streak even when the diagnostic property requests immediate use.
+        cfg.dsp_slot_map_stage2 = get_flag("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", false);
+        cfg.dsp_slot_map_stage2_streak = std::max(1, cfg.dsp_slot_map_stage2_streak);
+        cfg.dsp_slot_map_stage2_warm_promote = false;
+    }
+    if (const char * omni_s2 = get_raw("OMNI_DSP_SLOT_MAP_STAGE2");
+        omni_s2 && *omni_s2 && is_false_token(omni_s2)) {
+        // Explicit Omni kill switch always wins over debug.mobiinfer.moe_dsp_slot_map_stage2,
+        // including in adaptive paged mode (LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW=0).
+        cfg.dsp_slot_map_stage2_explicit = true;
+        cfg.dsp_slot_map_stage2          = false;
+    }
     {
         const std::string p = get_prop("debug.mobiinfer.moe_decode_split_overlap");
         const char * raw_split = !p.empty() ? p.c_str() : get_raw("LLAMA_MOE_DECODE_SPLIT_OVERLAP");
@@ -537,6 +553,7 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.prefill_adaptive_io = get_flag("LLAMA_MOE_PREFILL_ADAPTIVE_IO", true);
     cfg.prefill_delta_prealloc    = get_flag("LLAMA_MOE_PREFILL_DELTA_PREALLOC", true);
     cfg.prefill_delta_interleaved = get_flag("LLAMA_MOE_PREFILL_DELTA_INTERLEAVED", false);
+    cfg.pf_delta_retain           = get_flag("LLAMA_MOE_PF_DELTA_RETAIN", false);
     if (const char * ar = get_raw("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS"); ar && *ar) {
         char * end = nullptr;
         const long parsed = std::strtol(ar, &end, 10);
@@ -829,6 +846,9 @@ std::string llama_moe_env_config::format_summary() const {
     }
     if (!prefill_adaptive_io) {
         append("prefill_adaptive_io=0");
+    }
+    if (pf_delta_retain) {
+        append("pf_delta_retain=1");
     }
     if (prefill_all_rows_present) {
         append("prefill_all_rows=" + std::to_string(prefill_all_rows_val));

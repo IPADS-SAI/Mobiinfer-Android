@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_vc_hint_listening">Beide Kanäle aktiv · Filmen, sprechen &amp; Aufgaben starten</string>
+    <string name="omni_vc_chip_note">Szenen-Notiz</string>
+    <string name="omni_vc_hint_listening_voice">Vollduplex-Sprache aktiv · Jederzeit sprechen</string>
+    <string name="omni_vc_chip_note_voice">Notiz machen</string>
+    <string name="omni_vc_label_torch">Licht</string>
+</resources>

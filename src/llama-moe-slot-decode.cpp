@@ -37,7 +37,7 @@ size_t llama_moe_slot_runtime::impl::layer_expert_bytes(const layer_state & st) 
     return total;
 }
 
-bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_rows) const {
+bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_rows, int batch_rows) const {
     if (layer < 0 || layer >= (int) layers.size()) {
         return false;
     }
@@ -45,12 +45,18 @@ bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_r
     if (!st.enabled) {
         return false;
     }
+    if (batch_rows == 1 && n_rows == 1 && env.dsp_slot_map_stage2 && st.stage2_slot_table &&
+        layer_stage2_window_meets_floor(st, /*check_backed=*/true)) {
+        // The regular host map measures consecutive unassisted hits while
+        // the layer warms. Verify batches retain split I/O overlap.
+        return false;
+    }
     const bool phase_window = decode_window > 0 && n_rows > 0 && n_rows <= window_max_rows;
     if (!phase_window) {
         return false;
     }
     const bool includes_pf = (st.window_width > 0);
-    int32_t eff_w = includes_pf ? st.window_width : decode_window;
+    int32_t eff_w = includes_pf ? st.window_width : decode_window.load(std::memory_order_relaxed);
     if (chunk_paging) {
         int32_t backed = 0;
         if (st.manager) {
@@ -79,8 +85,8 @@ bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_r
     return llama_moe::decode_split::should_enable(in);
 }
 
-bool llama_moe_slot_runtime::decode_split_overlap_enabled(int layer, int n_rows) const {
-    return pimpl->decode_split_layer_enabled(layer, n_rows);
+bool llama_moe_slot_runtime::decode_split_overlap_enabled(int layer, int n_rows, int batch_rows) const {
+    return pimpl->decode_split_layer_enabled(layer, n_rows, batch_rows);
 }
 
 ggml_tensor * llama_moe_slot_runtime::build_decode_phase_a(

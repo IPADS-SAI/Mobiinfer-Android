@@ -502,8 +502,9 @@ int main(int argc, char ** argv) {
     // [低侵入核心] 注册已存在的 audio_output_cb 钩子采集 wav chunk 时间线。
     //    T2W 线程每写完一个 wav chunk 就会调用它（cpp / python 两条 T2W 路径都会调）。
     //    与 SPEAK 轮次的对齐在 analyze_perf.py 里按时间戳做，不依赖数组下标。
-    ctx_omni->audio_output_cb =
-        [](const float * /*samples*/, int n_samples, int sample_rate, bool is_final) {
+    omni_set_audio_output_cb(
+        ctx_omni,
+        [](const float * /*samples*/, int n_samples, int sample_rate, bool is_final, uint64_t /*generation*/) {
             AudioChunkRecord rec;
             rec.t_complete_ms = now_ms();
             rec.n_samples     = n_samples;
@@ -516,7 +517,7 @@ int main(int argc, char ** argv) {
             if (is_final) {
                 g_perf.cur_audio_turn_id++;
             }
-        };
+        });
 
     // 硬编码默认样本：duplex omni 测试集（audio + image，共 36 帧 0000~0035）
     const std::string default_prefix =

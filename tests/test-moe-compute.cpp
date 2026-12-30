@@ -6,7 +6,10 @@
 #include "../src/llama-moe-compute.h"
 #include "../src/llama-moe-experts.h"
 #include "../src/llama-moe-model-spec.h"
+#include "../src/llama-moe-live-union.h"
+#include "../src/llama-moe-slot-manager.h"
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -420,6 +423,188 @@ void test_manifest_compile_and_order() {
     }
 }
 
+void check_same_occupancy(const slot_manager & cache, const std::vector<int32_t> & ids) {
+    std::array<uint8_t, 256> mask{};
+    for (int32_t id : ids) {
+        mask[id] = 1;
+    }
+    const auto scan = cache.occupancy_of(mask.data());
+    const auto indexed = cache.occupancy_of(ids.data(), ids.size());
+    CHECK(scan.resident == indexed.resident);
+    CHECK(scan.loading == indexed.loading);
+    CHECK(scan.pinned == indexed.pinned);
+    CHECK(scan.evictable == indexed.evictable);
+}
+
+void test_indexed_occupancy_lifecycle() {
+    std::mutex mutex;
+    slot_manager cache(mutex, 256, 80, 72, true, 8, true);
+    const std::lock_guard<std::mutex> lock(mutex);
+    cache.set_slot_backed_range(64, 72, false);
+    cache.set_persistent(4, true);
+    const auto queued = cache.enqueue(2, {}).request;
+    const auto prefetch = cache.start_queued(queued).request;
+    const auto demand = cache.acquire(4, {}).request;
+    CHECK(cache.complete(demand));
+    check_same_occupancy(cache, {2});
+    check_same_occupancy(cache, {2, 4, 99});
+
+    CHECK(cache.complete(prefetch));
+    cache.set_hints({4, 2});
+    cache.pin(2);
+    check_same_occupancy(cache, {});
+    check_same_occupancy(cache, {4});
+    check_same_occupancy(cache, {2, 4});
+    cache.unpin(2);
+    check_same_occupancy(cache, {4});
+    cache.touch(2);
+    const auto failed = cache.acquire(8, {}).request;
+    CHECK(cache.fail(failed, {}));
+    check_same_occupancy(cache, {2, 4, 8});
+    cache.reset_binding();
+    check_same_occupancy(cache, {2, 4, 8});
+}
+
+void test_backed_window_admission_scan() {
+    constexpr int chunks = 8;
+    for (int width : {80, 96, 112, 128, 160}) {
+        const int chunk_width = width / chunks;
+        for (int mask = 0; mask < (1 << chunks); ++mask) {
+            for (int end : {width - chunk_width - 3, width, width + 1}) {
+                std::vector<int32_t> baseline;
+                std::vector<int32_t> indexed;
+                for (int slot = 3; slot < end; ++slot) {
+                    const int chunk = slot / chunk_width;
+                    if (chunk < chunks && !(mask & (1 << chunk))) {
+                        baseline.push_back(slot);
+                    }
+                }
+                visit_backed_window_slots(3, end, chunk_width, chunks, (uint8_t) mask,
+                    [&](int32_t slot) { indexed.push_back(slot); });
+                CHECK(baseline == indexed);
+            }
+        }
+        int visited = 0;
+        visit_backed_window_slots(0, width, chunk_width, chunks, 0b11111100,
+            [&](int32_t) { ++visited; });
+        CHECK(visited == 2 * chunk_width);
+        std::printf("paged admission W=%d backed_slots=%d chunk_probes=%d (was %d slot backing probes)\n",
+                    width, visited, chunks, width);
+    }
+}
+
+struct duplex_trace_result {
+    int decode_hits = 0;
+    int decode_routes = 0;
+    int prefill_reads = 0;
+    int slot_evictions = 0;
+    int occupancy_probes = 0;
+};
+
+duplex_trace_result run_duplex_trace(int width, int max_rows, bool indexed) {
+    constexpr int32_t expert_count = 256;
+    constexpr int32_t top_k = 8;
+    constexpr int32_t layers = 40;
+    constexpr int32_t prefill_rows[] = {64, 14, 96, 160};
+    constexpr int32_t decode_rows[] = {20, 30, 40, 50};
+    duplex_trace_result result;
+
+    for (int32_t layer = 0; layer < layers; ++layer) {
+        std::mutex mutex;
+        const auto policy = width <= 128 ? slot_manager::evict_policy::lrfu : slot_manager::evict_policy::lru;
+        slot_manager cache(mutex, expert_count, width, width, true, 0, false, policy);
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto logical_id = [layer](int32_t id) { return (id + 11 * layer) % expert_count; };
+        auto demand = [&](const std::vector<int32_t> & committed_routes, int32_t rows, bool decode) {
+            std::array<uint8_t, expert_count> mask{};
+            std::vector<int32_t> ids;
+            for (int32_t expert : committed_routes) {
+                if (!mask[expert]) {
+                    ids.push_back(expert);
+                    mask[expert] = 1;
+                }
+            }
+
+            check_same_occupancy(cache, ids);
+            const auto occupancy = indexed
+                ? cache.occupancy_of(ids.data(), ids.size())
+                : cache.occupancy_of(mask.data());
+            result.occupancy_probes += indexed ? (int) ids.size() : width;
+            const auto decision = decide_admission((int32_t) ids.size(),
+                width - occupancy.loading - occupancy.pinned - occupancy.evictable, occupancy.evictable);
+            CHECK(decision.v != admission_decision::verdict::bank);
+            cache.pin_selected(committed_routes.data(), committed_routes.size());
+            for (int32_t expert : ids) {
+                const auto claim = cache.acquire(expert, {});
+                if (decode) {
+                    ++result.decode_routes;
+                    result.decode_hits += claim.action == slot_manager::outcome::reused;
+                } else {
+                    result.prefill_reads += claim.owner;
+                }
+                result.slot_evictions += (bool) claim.victim;
+                if (claim.owner) {
+                    CHECK(cache.complete(claim.request));
+                }
+                CHECK(cache.resident_slot(expert) == claim.request.slot);
+            }
+            cache.begin_step(rows);
+            for (size_t i = 0; i < committed_routes.size(); ++i) {
+                cache.touch(committed_routes[i], nullptr, (int32_t) (i % top_k));
+            }
+            cache.release_selected();
+        };
+
+        // Text/vision routes use up to 120 transient experts. Decode cycles
+        // through a disjoint 32-expert hot set. Bank prefill has disjoint storage
+        // and zero-evict decode residency. The listen pause has no routing.
+        for (size_t turn = 0; turn < std::size(prefill_rows); ++turn) {
+            const int32_t rows = prefill_rows[turn];
+            if (rows <= max_rows) {
+                std::vector<int32_t> routes;
+                for (int32_t i = 0; i < rows * top_k; ++i) {
+                    routes.push_back(logical_id(32 + i % 120));
+                }
+                demand(routes, rows, false);
+            } else {
+                result.prefill_reads += std::min(rows * top_k, 120);
+            }
+            for (int32_t row = 0; row < decode_rows[turn]; ++row) {
+                std::vector<int32_t> routes;
+                for (int32_t rank = 0; rank < top_k; ++rank) {
+                    routes.push_back(logical_id((row % 4) * top_k + rank));
+                }
+                demand(routes, 1, true);
+            }
+        }
+    }
+    return result;
+}
+
+void test_duplex_live_union_admission() {
+    for (int width : {80, 96, 112, 128, 160}) {
+        for (int max_rows : {1, live_union_max_rows(160, 8, 256, width)}) {
+            const auto scan = run_duplex_trace(width, max_rows, false);
+            const auto indexed = run_duplex_trace(width, max_rows, true);
+            const bool short_prefill_in_window = max_rows >= 14;
+            const int displaced = short_prefill_in_window ? std::max(0, 144 - width) : 0;
+            CHECK(scan.decode_routes == 44800);
+            CHECK(scan.decode_hits == (1088 - displaced) * 40);
+            CHECK(scan.prefill_reads == 472 * 40);
+            CHECK(scan.decode_hits == indexed.decode_hits);
+            CHECK(scan.decode_routes == indexed.decode_routes);
+            CHECK(scan.prefill_reads == indexed.prefill_reads);
+            CHECK(scan.slot_evictions == indexed.slot_evictions);
+            CHECK(scan.slot_evictions == 2 * displaced * 40);
+            CHECK(scan.occupancy_probes == (140 + short_prefill_in_window) * width * 40);
+            CHECK(indexed.occupancy_probes == (1120 + (short_prefill_in_window ? 112 : 0)) * 40);
+            std::printf("duplex W=%d max_rows=%d decode_hits=%d/%d prefill_reads=%d evictions=%d occupancy_probes=%d->%d\n",
+                        width, max_rows, scan.decode_hits, scan.decode_routes, scan.prefill_reads,
+                        scan.slot_evictions, scan.occupancy_probes, indexed.occupancy_probes);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -427,6 +612,9 @@ int main() {
     test_role_index_domains_and_split_ranges();
     test_family_publication_and_dynamic_bindings();
     test_manifest_compile_and_order();
+    test_indexed_occupancy_lifecycle();
+    test_backed_window_admission_scan();
+    test_duplex_live_union_admission();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

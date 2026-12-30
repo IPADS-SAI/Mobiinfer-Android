@@ -43,7 +43,7 @@ private const val H3_ADAPTER = "pi_h3_1_5_2step_adapter.safetensors"
 private val h3 = ImagePackage(
     description = Description.MINIMAX_H3_PI15_Q4,
     gguf = PackageFile("minimax_h3_fl2va_pruned-Q4_K_M.gguf", bytes = 11_420_663_904L),
-    source = ModelSource(hfRepo = "leejet/MiniMax-H3-GGUF"),
+    source = ModelSource(hfRepo = "leejet/MiniMax-H3-GGUF", msRepo = "fengerhu1/MiniMax-H3-GGUF"),
     steps = 2, cfg = 1f,
     // The video runtime also uses the map's insertion order for the encoder and video VAE.
     extraBytes = mapOf(
@@ -55,13 +55,13 @@ private val h3 = ImagePackage(
         H3_ADAPTER to 503_383_808L,
     ),
     extraSources = mapOf(
-        ENCODER to ExtraFileSource(hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF", remotePath = ENCODER),
-        H3_VIDEO_VAE to ExtraFileSource(hfRepo = "Comfy-Org/MiniMax-H3", remotePath = "vae/$H3_VIDEO_VAE"),
-        H3_AUDIO_VAE to ExtraFileSource(hfRepo = "Comfy-Org/MiniMax-H3", remotePath = "vae/$H3_AUDIO_VAE"),
-        H3_CLIP to ExtraFileSource(hfRepo = "NicoLab28/ClipProj-MiniMax-H3", remotePath = H3_CLIP),
-        H3_VISION to ExtraFileSource(hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF", remotePath = H3_VISION),
+        ENCODER to ExtraFileSource(hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF", msRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF", remotePath = ENCODER),
+        H3_VIDEO_VAE to ExtraFileSource(hfRepo = "Comfy-Org/MiniMax-H3", msRepo = "fengerhu1/MiniMax-H3-GGUF", remotePath = "vae/$H3_VIDEO_VAE"),
+        H3_AUDIO_VAE to ExtraFileSource(hfRepo = "Comfy-Org/MiniMax-H3", msRepo = "fengerhu1/MiniMax-H3-GGUF", remotePath = "vae/$H3_AUDIO_VAE"),
+        H3_CLIP to ExtraFileSource(hfRepo = "NicoLab28/ClipProj-MiniMax-H3", msRepo = "fengerhu1/MiniMax-H3-GGUF", remotePath = H3_CLIP),
+        H3_VISION to ExtraFileSource(hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF", msRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF", remotePath = H3_VISION),
         H3_ADAPTER to ExtraFileSource(
-            hfRepo = "Lakonik/pi-H3", remotePath = "pi_h3_1_5_2step_adapter/diffusion_pytorch_model.safetensors",
+            hfRepo = "Lakonik/pi-H3", msRepo = "fengerhu1/MiniMax-H3-GGUF", remotePath = "pi_h3_1_5_2step_adapter/diffusion_pytorch_model.safetensors",
         ),
     ),
     audioVaeFileName = H3_AUDIO_VAE,

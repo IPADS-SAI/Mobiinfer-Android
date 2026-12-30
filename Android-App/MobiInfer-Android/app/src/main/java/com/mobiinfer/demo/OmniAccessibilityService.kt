@@ -253,6 +253,13 @@ internal fun readScreenWithConsent(
     return accessBlock()?.let { ScreenReadResult.Unavailable(it) } ?: result
 }
 
+private val sensitiveFieldTokens = listOf(
+    "otp", "onetimecode", "creditcard", "cvv", "cvc", "passcode", "password",
+    "cardnumber", "smscode", "secret", "token", "authcode",
+)
+private val pinFieldToken = Regex("""(?i)(?:^|[^a-z0-9])pin(?:[0-9]+)?(?:$|[^a-z0-9])""")
+private val camelCaseBoundary = Regex("""(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])""")
+
 internal fun isSensitiveAccessibilityInput(inputType: Int, autofillHints: List<String>): Boolean {
     val variation = inputType and InputType.TYPE_MASK_VARIATION
     val password = when (inputType and InputType.TYPE_MASK_CLASS) {
@@ -264,8 +271,8 @@ internal fun isSensitiveAccessibilityInput(inputType: Int, autofillHints: List<S
     }
     return password || autofillHints.any {
         val hint = it.lowercase(java.util.Locale.ROOT).filter(Char::isLetterOrDigit)
-        hint == "otp" || hint.endsWith("otp") || hint.startsWith("otp") || hint.contains("otpcode") ||
-            hint.contains("onetimecode") || hint.contains("creditcard") || hint.contains("cvv") || hint.contains("cvc")
+        sensitiveFieldTokens.any(hint::contains) ||
+            pinFieldToken.containsMatchIn(camelCaseBoundary.replace(it, " "))
     }
 }
 

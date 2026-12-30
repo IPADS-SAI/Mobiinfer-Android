@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "gguf.h"
 
 #include <stddef.h>
@@ -14,6 +15,7 @@
 #include <sstream>
 #include <vector>
 #include <memory>
+#include <mutex>
 
 //
 // tensor name constants
@@ -151,6 +153,7 @@ struct audition_audio_f32_batch {
 struct audition_context_params {
     bool use_gpu;
     enum ggml_log_level verbosity;
+    ggml_backend_dev_t init_device = nullptr; // pinned accelerator for parallel Omni init
 };
 
 struct audition_ctx * audition_init(const char * fname, struct audition_context_params ctx_params);
@@ -170,8 +173,10 @@ struct audition_audio_f32   * audition_audio_f32_init(void);
 struct audition_audio_f32_batch * audition_audio_f32_batch_init(void);
 
 bool audition_audio_preprocess  (struct audition_ctx * ctx, struct audition_audio_u8 * audio, struct audition_audio_f32 ** out_mel);
-bool audition_audio_encode      (struct audition_ctx * ctx, int n_threads, struct audition_audio_f32 * audio, float * vec);
-bool audition_audio_batch_encode(struct audition_ctx * ctx, int n_threads, const struct audition_audio_f32_batch * audios, float * vec);
+// Destination capacity is measured in floats.
+bool audition_audio_encode      (struct audition_ctx * ctx, int n_threads, struct audition_audio_f32 * audio, float * vec, size_t capacity,
+                                 std::mutex * vulkan_mtx = nullptr);
+bool audition_audio_batch_encode(struct audition_ctx * ctx, int n_threads, const struct audition_audio_f32_batch * audios, float * vec, size_t capacity);
 
 void audition_whisper_init_kv_cache(struct audition_ctx * ctx, int n_state, int n_layer, int n_audio_ctx);
 
@@ -187,3 +192,17 @@ void audition_whisper_clear_kv_cache(struct audition_ctx * ctx);
 // dynamic (running_max - 8.0) once >= 5s has accumulated. Defaults to false.
 void audition_set_streaming_mel_floor(struct audition_ctx * ctx, bool enable_fixed_floor_under_5s);
 void audition_reset_streaming_mel_state(struct audition_ctx * ctx);
+
+// Live Whisper rows and mel normalization history immediately after a voice
+// reference. Snapshots belong to the encoder that created them.
+struct audition_prefix_state {
+    std::vector<uint8_t> kv;
+    int n_used = 0;
+    int iter = 0;
+    size_t mel_samples = 0;
+    double mel_max = 0;
+    bool fixed_mel_floor = false;
+};
+
+bool audition_capture_prefix_state(const audition_ctx * ctx, audition_prefix_state & state, size_t max_bytes);
+bool audition_restore_prefix_state(audition_ctx * ctx, const audition_prefix_state & state);

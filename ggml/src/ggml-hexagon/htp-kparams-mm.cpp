@@ -508,6 +508,20 @@ bool htp_kparams_solve_matmul_impl(
             }
         }
         if (htp_kparams_solve_hmx_mm(sess, src0, src1, dst, wtype, ne00_padded, ne01_tiled, hmx_ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, src2_size, vtcm_budget, kparams)) {
+            // IDs are produced on the DSP. Offer its occupancy selector an HVX
+            // plan only when the existing routed HVX solver can stage the input.
+            // Keep the explicit window override suitable for HMX/HVX A/B runs.
+            if (is_matmul_id && !moe_hvx_first && ne12 <= HTP_MM_MOE_OCCUPANCY_MAX_TOKENS &&
+                    opt_mm_moe_hvx_first_max_nrows <= 0 && htp_session_mdev_count(sess) <= 1 &&
+                    kparams->n_hvx >= HTP_MOE_HVX_WINDOW_NHVX_PLATEAU &&
+                    htp_mm_moe_hmx_min_live_rows(wtype) != 0) {
+                htp_mm_kernel_params hvx = {};
+                htp_kparams_solve_hvx_mm(sess, src0, src1, dst, wtype, is_tiled, ne02, ne03, ne10, ne11, ne12, ne13,
+                                         is_matmul_id, src2_row_size, vtcm_budget, &hvx);
+                if (hvx.kernel_type != HTP_MM_KERNEL_UNSUPPORTED) {
+                    kparams->n_prefetch = hvx.n_prefetch;
+                }
+            }
             goto finalize;
         }
     }

@@ -13,6 +13,33 @@ class CatalogCompatibilityTest {
     private fun npu(id: String) = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
 
     @Test
+    fun miniMaxH3ResolvesAllSevenDomesticDownloadUrls() {
+        val model = npu("sd-minimax-h3-pi15-q4")
+        val h3 = "fengerhu1/MiniMax-H3-GGUF"
+        val qwen = "Qwen/Qwen3-VL-4B-Instruct-GGUF"
+        val expected = mapOf(
+            "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to "$qwen/resolve/master/Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+            "minimax_h3_video_vae_fp16.safetensors" to "$h3/resolve/master/vae/minimax_h3_video_vae_fp16.safetensors",
+            "minimax_h3_audio_vae_fp32.safetensors" to "$h3/resolve/master/vae/minimax_h3_audio_vae_fp32.safetensors",
+            "mmh3-4b-ClipProj-v3.1.safetensors" to "$h3/resolve/master/mmh3-4b-ClipProj-v3.1.safetensors",
+            "mmproj-Qwen3VL-4B-Instruct-F16.gguf" to "$qwen/resolve/master/mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+            "pi_h3_1_5_2step_adapter.safetensors" to
+                "$h3/resolve/master/pi_h3_1_5_2step_adapter/diffusion_pytorch_model.safetensors",
+        )
+        val base = "https://www.modelscope.cn/models/"
+        assertEquals("${base}$h3/resolve/master/minimax_h3_fl2va_pruned-Q4_K_M.gguf",
+            ModelDownloadMirrors.buildModelFileSources(model, model.ggufFileName, false).first().url)
+        assertEquals(expected.keys, model.extraFileSources.keys)
+        for ((name, path) in expected) {
+            val source = model.extraFileSources.getValue(name)
+            assertEquals(base + path, ModelDownloadMirrors.buildFileSources(
+                source.msRepo, source.msBranch, source.hfRepo, source.hfBranch, source.remotePath, false,
+            ).first().url)
+        }
+    }
+
+
+    @Test
     fun everyDeclaredPackageResolvesOnlyOnItsOwnBackends() {
         for (entry in ModelInfo.ALL_KNOWN_MODELS) {
             for (backend in RuntimeBackend.entries) {

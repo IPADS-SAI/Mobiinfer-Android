@@ -364,16 +364,22 @@ bool dspine_select_block_mean_kv_cells(
     const int32_t b_start = kc.n_full_blocks;
 
     bm.deq_k_buf.resize((size_t) n_k_dim);
+    bm.last_dma_calls = 0;
+    bm.last_dma_bytes = 0;
 
-    auto accum_mean_from_buf = [&](int32_t i0, int32_t i1, int32_t buf_min_c, float * dst) {
-        std::fill(dst, dst + n_k_dim, 0.0f);
-        const int32_t cnt = i1 - i0;
-        if (cnt <= 0) {
-            return;
-        }
+    const size_t chunk_rows = std::max<size_t>(1u, LLAMA_KV_SPAN_CHUNK_BYTES / row_nb);
+
+    auto fetch_span = [&](int32_t i0, int32_t i1) -> llama_kv_cell_span {
+        llama_kv_cell_span sp = llama_kv_fetch_cell_span(
+                k_raw, kv_stream_off, cells_in, i0, i1, row_nb, bm.raw_k_buf);
+        bm.last_dma_calls += sp.dma_calls;
+        bm.last_dma_bytes += sp.dma_bytes;
+        return sp;
+    };
+
+    auto accum_mean_step = [&](int32_t i0, int32_t i1, const llama_kv_cell_span & sp, float * dst) {
         for (int32_t i = i0; i < i1; ++i) {
-            const int32_t c = cells_in[(size_t) i];
-            const uint8_t * row_p = bm.raw_k_buf.data() + (size_t) (c - buf_min_c) * row_nb;
+            const uint8_t * row_p = sp.row_ptr(bm.raw_k_buf, cells_in, i, row_nb);
             if (k_raw->type == GGML_TYPE_F16) {
                 const ggml_fp16_t * hp = reinterpret_cast<const ggml_fp16_t *>(row_p);
                 for (int32_t d = 0; d < n_k_dim; ++d) {
@@ -391,77 +397,124 @@ bool dspine_select_block_mean_kv_cells(
                 }
             }
         }
+    };
+
+    auto accum_mean_from_buf = [&](int32_t i0, int32_t i1, const llama_kv_cell_span & sp, float * dst) {
+        std::fill(dst, dst + n_k_dim, 0.0f);
+        const int32_t cnt = i1 - i0;
+        if (cnt <= 0) {
+            return;
+        }
+        accum_mean_step(i0, i1, sp, dst);
         const float inv = 1.0f / (float) cnt;
         for (int32_t d = 0; d < n_k_dim; ++d) {
             dst[d] *= inv;
         }
     };
 
-    auto dma_span = [&](int32_t i0, int32_t i1) -> int32_t {
-        if (i1 <= i0) {
-            return 0;
+    auto accum_mean_chunked = [&](int32_t i0, int32_t i1, float * dst) {
+        std::fill(dst, dst + n_k_dim, 0.0f);
+        const int32_t cnt = i1 - i0;
+        if (cnt <= 0) {
+            return;
         }
-        int32_t lo = INT32_MAX;
-        int32_t hi = -1;
-        for (int32_t i = i0; i < i1; ++i) {
-            const int32_t c = cells_in[(size_t) i];
-            if (c < lo) lo = c;
-            if (c > hi) hi = c;
+        for (int32_t s0 = i0; s0 < i1; ) {
+            const int32_t s1 = std::min<int32_t>(i1, s0 + (int32_t) std::min<size_t>(chunk_rows, (size_t) (i1 - s0)));
+            const auto sp = fetch_span(s0, s1);
+            accum_mean_step(s0, s1, sp, dst);
+            s0 = s1;
         }
-        const size_t rows = (hi >= lo) ? (size_t) (hi - lo + 1) : 0u;
-        bm.raw_k_buf.resize(rows * row_nb);
-        if (rows > 0) {
-            ggml_backend_tensor_get(
-                    k_raw,
-                    bm.raw_k_buf.data(),
-                    (size_t) (kv_stream_off + lo) * row_nb,
-                    rows * row_nb);
+        const float inv = 1.0f / (float) cnt;
+        for (int32_t d = 0; d < n_k_dim; ++d) {
+            dst[d] *= inv;
         }
-        return lo;
+    };
+
+    auto build_mid_range = [&](int32_t b_from) {
+        const int32_t mid_fetch_lo = mid_lo + b_from * k_blk;
+        const int32_t mid_need     = mid_hi - mid_fetch_lo;
+        if (mid_need <= 0) {
+            return;
+        }
+        if ((size_t) mid_need <= chunk_rows) {
+            const auto mid_sp = fetch_span(mid_fetch_lo, mid_hi);
+            if (b_from < n_full) {
+                kc.blk_means.resize((size_t) n_full * (size_t) n_k_dim);
+                kc.blk_cell0.resize((size_t) n_full);
+                for (int32_t b = b_from; b < n_full; ++b) {
+                    const int32_t p0 = mid_lo + b * k_blk;
+                    accum_mean_from_buf(p0, p0 + k_blk, mid_sp, kc.blk_means.data() + (size_t) b * (size_t) n_k_dim);
+                    kc.blk_cell0[(size_t) b] = cells_in[(size_t) p0];
+                }
+                kc.n_full_blocks = n_full;
+            }
+            if (tail_len > 0) {
+                accum_mean_from_buf(mid_lo + n_full * k_blk, mid_hi, mid_sp, bm.tail_mean_buf.data());
+            }
+            return;
+        }
+
+        // Large cold-start or rebuild: stream in <= 384 KiB block-aligned chunks so bm.raw_k_buf stays <= 512 KiB.
+        if (b_from < n_full) {
+            kc.blk_means.resize((size_t) n_full * (size_t) n_k_dim);
+            kc.blk_cell0.resize((size_t) n_full);
+            if ((size_t) k_blk <= chunk_rows) {
+                const int32_t blk_chunk = std::max<int32_t>(1, (int32_t) (chunk_rows / (size_t) k_blk));
+                for (int32_t b0 = b_from; b0 < n_full; b0 += blk_chunk) {
+                    const int32_t b1 = std::min<int32_t>(n_full, b0 + blk_chunk);
+                    const auto blk_sp = fetch_span(mid_lo + b0 * k_blk, mid_lo + b1 * k_blk);
+                    for (int32_t b = b0; b < b1; ++b) {
+                        const int32_t p0 = mid_lo + b * k_blk;
+                        accum_mean_from_buf(p0, p0 + k_blk, blk_sp, kc.blk_means.data() + (size_t) b * (size_t) n_k_dim);
+                        kc.blk_cell0[(size_t) b] = cells_in[(size_t) p0];
+                    }
+                }
+            } else {
+                for (int32_t b = b_from; b < n_full; ++b) {
+                    const int32_t p0 = mid_lo + b * k_blk;
+                    accum_mean_chunked(p0, p0 + k_blk, kc.blk_means.data() + (size_t) b * (size_t) n_k_dim);
+                    kc.blk_cell0[(size_t) b] = cells_in[(size_t) p0];
+                }
+            }
+            kc.n_full_blocks = n_full;
+        }
+        if (tail_len > 0) {
+            accum_mean_chunked(mid_lo + n_full * k_blk, mid_hi, bm.tail_mean_buf.data());
+        }
     };
 
     bm.tail_mean_buf.resize((size_t) n_k_dim);
     bm.loc_mean_buf.resize((size_t) n_k_dim);
 
     if (!cache_ok) {
-        // Cold start: single bulk DMA covering [0 .. N)
-        const int32_t min_c = dma_span(0, N);
-        accum_mean_from_buf(0, k_sink, min_c, kc.sink_mean.data());
-        if (n_full > 0) {
-            kc.blk_means.resize((size_t) n_full * (size_t) n_k_dim);
-            kc.blk_cell0.resize((size_t) n_full);
-            for (int32_t b = 0; b < n_full; ++b) {
-                const int32_t p0 = mid_lo + b * k_blk;
-                accum_mean_from_buf(p0, p0 + k_blk, min_c, kc.blk_means.data() + (size_t) b * (size_t) n_k_dim);
-                kc.blk_cell0[(size_t) b] = cells_in[(size_t) p0];
-            }
-            kc.n_full_blocks = n_full;
-        }
-        if (tail_len > 0) {
-            accum_mean_from_buf(mid_lo + n_full * k_blk, mid_hi, min_c, bm.tail_mean_buf.data());
-        }
-        accum_mean_from_buf(loc_lo, N, min_c, bm.loc_mean_buf.data());
-    } else {
-        // Warm steady-state: two tiny <=32KB DMAs (mid-new/tail and local-64) instead of spanning w_loc=512
-        const int32_t mid_fetch_lo = mid_lo + b_start * k_blk;
-        if (mid_fetch_lo < mid_hi) {
-            const int32_t min_mid = dma_span(mid_fetch_lo, mid_hi);
-            if (b_start < n_full) {
+        if ((size_t) N <= chunk_rows) {
+            // Small cold start (<= 384 KiB): single bulk fetch covering [0 .. N).
+            const auto all_sp = fetch_span(0, N);
+            accum_mean_from_buf(0, k_sink, all_sp, kc.sink_mean.data());
+            if (n_full > 0) {
                 kc.blk_means.resize((size_t) n_full * (size_t) n_k_dim);
                 kc.blk_cell0.resize((size_t) n_full);
-                for (int32_t b = b_start; b < n_full; ++b) {
+                for (int32_t b = 0; b < n_full; ++b) {
                     const int32_t p0 = mid_lo + b * k_blk;
-                    accum_mean_from_buf(p0, p0 + k_blk, min_mid, kc.blk_means.data() + (size_t) b * (size_t) n_k_dim);
+                    accum_mean_from_buf(p0, p0 + k_blk, all_sp, kc.blk_means.data() + (size_t) b * (size_t) n_k_dim);
                     kc.blk_cell0[(size_t) b] = cells_in[(size_t) p0];
                 }
                 kc.n_full_blocks = n_full;
             }
             if (tail_len > 0) {
-                accum_mean_from_buf(mid_lo + n_full * k_blk, mid_hi, min_mid, bm.tail_mean_buf.data());
+                accum_mean_from_buf(mid_lo + n_full * k_blk, mid_hi, all_sp, bm.tail_mean_buf.data());
             }
+            accum_mean_from_buf(loc_lo, N, all_sp, bm.loc_mean_buf.data());
+        } else {
+            // Long-context cold start: bounded chunked fetches so bm.raw_k_buf stays <= 512 KiB.
+            accum_mean_chunked(0, k_sink, kc.sink_mean.data());
+            build_mid_range(0);
+            accum_mean_chunked(loc_lo, N, bm.loc_mean_buf.data());
         }
-        const int32_t min_loc = dma_span(loc_lo, N);
-        accum_mean_from_buf(loc_lo, N, min_loc, bm.loc_mean_buf.data());
+    } else {
+        // Warm steady-state: bounded fetches for new mid/tail and local-64.
+        build_mid_range(b_start);
+        accum_mean_chunked(loc_lo, N, bm.loc_mean_buf.data());
     }
 
     const int32_t last_cached_idx  = (kc.n_full_blocks > 0) ? (mid_lo + kc.n_full_blocks * k_blk - 1) : (k_sink - 1);

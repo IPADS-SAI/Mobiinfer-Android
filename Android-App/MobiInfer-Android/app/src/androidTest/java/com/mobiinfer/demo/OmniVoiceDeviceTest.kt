@@ -79,7 +79,7 @@ class OmniVoiceDeviceTest {
             val sampleCount = AtomicInteger()
             val audibleSamples = AtomicInteger()
             val invalidChunk = AtomicReference<String>()
-            val audio = AudioChunkListener { samples, rate, isFinal ->
+            val audio = AudioChunkListener { samples, rate, isFinal, _ ->
                 if (rate != OmniEngine.OUTPUT_SAMPLE_RATE || samples.any { !it.isFinite() }) {
                     invalidChunk.compareAndSet(null, "Invalid PCM chunk at ${rate} Hz")
                 }

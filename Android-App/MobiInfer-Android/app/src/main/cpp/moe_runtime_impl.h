@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -96,6 +97,7 @@ struct MoeRuntime::Impl {
     std::vector<common_chat_msg> messages;
     std::vector<raw_buffer> files;
     std::string pending_media;
+    std::optional<common_chat_msg> pending_user_turn;
     std::string response;
     std::string reasoning;
     bool reasoning_started = false;
@@ -167,6 +169,7 @@ struct MoeRuntime::Impl {
     bool is_moe = true;
     std::string backend_code = "hexagon";
     std::atomic<bool> vision_htp{true};
+    bool unload_mmproj_after_encode = false;
     bool dspark = true;
     // Filled once after all load retries and before starting the server worker.
     std::string active_draft_family;
@@ -596,6 +599,7 @@ struct MoeRuntime::Impl {
 
     void finish() {
         request_active.store(false, std::memory_order_release);
+        pending_user_turn.reset();
         if (!response.empty() || !reasoning.empty()) {
             common_chat_msg msg;
             msg.role = "assistant";

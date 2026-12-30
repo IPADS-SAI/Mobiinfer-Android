@@ -112,7 +112,7 @@ int llama_moe_slot_runtime::impl::prefill_prefetch_all_rows_effective() const {
         return llama_moe::config::default_prefill_prefetch_all_rows;
     }
     const auto & st = layers[(size_t) first_moe_layer];
-    int32_t eff_w = st.window_width > 0 ? st.window_width : decode_window;
+    int32_t eff_w = st.window_width > 0 ? st.window_width : decode_window.load(std::memory_order_relaxed);
     if (chunk_paging && st.manager) {
         const int32_t backed = st.manager->backed_slots();
         if (backed > 0 && backed < eff_w) {
@@ -159,7 +159,7 @@ int llama_moe_slot_runtime::impl::prefill_prefetch_topk_effective(int32_t n_rows
         ref = &layers[(size_t) first_moe_layer];
     }
     const auto & st = *ref;
-    int32_t eff_w = st.window_width > 0 ? st.window_width : decode_window;
+    int32_t eff_w = st.window_width > 0 ? st.window_width : decode_window.load(std::memory_order_relaxed);
     if (chunk_paging && st.manager) {
         const int32_t backed = st.manager->backed_slots();
         if (backed > 0 && backed < eff_w) {
@@ -271,6 +271,7 @@ std::vector<int32_t> build_tail_prefill_pf_request(
 
     llama_moe::prefill_io::tail_pf_budget_params params;
     params.n_rows         = n_rows;
+    params.n_used_row     = n_used_row;
     params.budget_mult    = self.env.prefill_pf_budget_mult;
     const bool tgt_rec    = target >= 0 && (uint32_t) target < self.model.hparams.n_layer &&
                             self.model.hparams.is_recurrent((uint32_t) target);
@@ -584,7 +585,7 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
     pbs.experts    = std::move(experts);
     pbs.full_slots = std::move(slots);
 
-    if (layer == first_moe_layer && n_rows >= 192) {
+    if (layer == first_moe_layer && n_rows >= 24) {
         pf_l0_last_mask = requested;
     }
     if (n_rows >= 256 && n_expert > 0) {
@@ -865,7 +866,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
     demand_miss_sum.fetch_add((uint64_t) n_miss, std::memory_order_relaxed);
     install_ns.fetch_add(wait_ns, std::memory_order_relaxed);
 
-    if (layer == first_moe_layer && n_rows >= 192) {
+    if (layer == first_moe_layer && n_rows >= 24) {
         pf_l0_last_mask = requested;
     }
     if (n_rows >= 256 && n_expert > 0) {

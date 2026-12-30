@@ -25,6 +25,15 @@ class ReplyFileExportTest {
         }
     }
 
+    @Test fun replyTextCannotInfluenceTheExportPathOrFilename() {
+        val markdown = "# ../../outside.md\n\n# \\another:filename?.html"
+        val staged = ReplyFileExport.stage(temp.root, markdown)
+        assertEquals(File(temp.root, "chat_exports").canonicalFile, staged.canonicalFile.parentFile)
+        assertTrue(staged.name.matches(Regex("mobiinfer-reply-[0-9]+[.]md")))
+        assertEquals("MobiInfer-reply.md", ReplyFileExport.FILE_NAME)
+        assertEquals(markdown, staged.readText())
+    }
+
     @Test fun eachTransferOwnsOnlyItsOwnFileAndAgedReplyFilesArePruned() {
         val first = ReplyFileExport.stage(temp.root, "first")
         val older = File(first.parentFile, "mobiinfer-chat-date.md").apply { writeText("conversation") }

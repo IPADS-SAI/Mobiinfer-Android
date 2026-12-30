@@ -3,6 +3,7 @@ package com.mobiinfer.demo.model.definitions
 import com.mobiinfer.demo.LlamaEngine
 import com.mobiinfer.demo.ModelDescriptionKey as Description
 import com.mobiinfer.demo.ModelTierLabelKey as Tier
+import com.mobiinfer.demo.model.DuplexVisionFiles
 import com.mobiinfer.demo.model.ExternalMoEPackage
 import com.mobiinfer.demo.model.ModelCapabilities
 import com.mobiinfer.demo.model.ModelFamily
@@ -128,6 +129,12 @@ internal val miniCpmO55SharedSidecarSha256 = mapOf(
     "vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf" to "28689a7736562b1936bf0056432f89f1bb66a469aaac78a5a4361ca3a904e0e2",
 )
 
+private val miniCpmO55DuplexVision = DuplexVisionFiles(
+    fastQ8 = "vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf",
+    paddedF16 = "vision/MiniCPM-o-5-vision-F16-pad4320.gguf",
+    legacyF16 = "vision/MiniCPM-o-5-vision-F16.gguf",
+)
+
 private fun miniCpmO55Bundle(
     quant: String,
     label: String,
@@ -169,6 +176,7 @@ private fun miniCpmO55Bundle(
     ttsFileName = ttsFile,
     projectorFileName = "tts/projector.gguf",
     token2wavDir = "token2wav-gguf",
+    duplexVisionFiles = miniCpmO55DuplexVision,
 )
 
 internal val miniCpmO55 = listOf(

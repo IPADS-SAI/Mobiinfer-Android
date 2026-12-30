@@ -9,7 +9,7 @@
 
 **在手机上本地运行 35B 级 MoE 大模型**
 
-[![Release](https://img.shields.io/badge/release-v0.5.13-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.16-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -23,6 +23,8 @@
 ---
 
 ## 最新动态
+
+- **v0.5.16**：首次安装后，在 **模型管理（Model Management）→ 双工（Duplex）** 下载 **Crown HQ3** 或 **Crown HQ4**，再选择 **通话（Call）** 或 **按住说话（Hold-to-talk）**。源码构建使用 AGP 9.1.1 和 Gradle 9.3.1。双工环境变量见 [MiniCPM-o 5.5 开发指南](docs/multimodal/minicpmo5.5.md#full-duplex-runtime-settings)。
 
 - [2026.12.30] 🔥 发布 **MobiInfer-Android v0.5.15**：**Day-0 适配 MiniCPM-o 5.5 端侧全双工音视频通话与共享屏幕对话**。
 - [2026.12.27] 🚀 发布 **MobiInfer-Android v0.5.13**：上线 Qwen4 自研 **H-Quant 五档精度**与 **DFlashSpine** 投机解码，全面优化内存回收与稳定性。

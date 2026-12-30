@@ -36,6 +36,29 @@ class ModelStorageTest {
     }
 
     @Test
+    fun checksumVerificationCanBeCancelledAfterReadingStarts() {
+        val payload = tempFolder.newFile().apply { writeBytes(ByteArray(5 * 1024 * 1024)) }
+        val stopped = kotlinx.coroutines.CancellationException("paused")
+        var shaReads = 0
+        val shaError = org.junit.Assert.assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            ModelStorage.cachedSha256(payload) { bytes ->
+                shaReads++
+                if (bytes > 0L) throw stopped
+            }
+        }
+        assertTrue(shaError === stopped)
+        assertEquals(2, shaReads)
+
+        var md5Reads = 0
+        val md5Error = org.junit.Assert.assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            ModelStorage.computeMd5(payload) {
+                if (++md5Reads == 2) throw stopped
+            }
+        }
+        assertTrue(md5Error === stopped)
+    }
+
+    @Test
     fun deletingInstalledModelUnlinksExternalSymlinksWithoutDeletingTargets() {
         val installed = tempFolder.newFolder("installed")
         val external = tempFolder.newFolder("external")

@@ -52,8 +52,9 @@ class DuplexUtteranceRecorder(
 
     /** Turn IDs increase within a call. Frames that arrive after finalization are ignored. */
     @Synchronized
-    fun appendPcm(turnId: Int, pcm16k: FloatArray, durationMs: Long) {
-        if (pcm16k.isEmpty() || durationMs <= 0L) return
+    fun appendPcm(turnId: Int, pcm16k: FloatArray, durationMs: Long, sampleCount: Int = pcm16k.size) {
+        require(sampleCount in 0..pcm16k.size)
+        if (sampleCount == 0 || durationMs <= 0L) return
 
         val previous = active
         val turn = if (previous?.id == turnId) {
@@ -66,12 +67,23 @@ class DuplexUtteranceRecorder(
             }
         }
 
-        val accepted = minOf(pcm16k.size, MAX_SAMPLES - turn.size)
+        val accepted = minOf(sampleCount, MAX_SAMPLES - turn.size)
         if (accepted == 0) return
         pcm16k.copyInto(turn.samples, destinationOffset = turn.size, endIndex = accepted)
         turn.size += accepted
         val reportedVoicedSamples = durationMs.coerceAtMost(MAX_DURATION_MS.toLong()) * SAMPLES_PER_MS
         turn.voicedSamples += minOf(accepted.toLong(), reportedVoicedSamples).toInt()
+    }
+
+    @Synchronized
+    fun currentDurationMs(turnId: Int): Long {
+        retained[turnId]?.let { return it.durationMs }
+        val turn = active?.takeIf { it.id == turnId } ?: return 0L
+        return if (turn.voicedSamples >= MIN_VOICED_MS * SAMPLES_PER_MS) {
+            turn.size.toLong() / SAMPLES_PER_MS
+        } else {
+            0L
+        }
     }
 
     /** Serializes the current turn and returns its handle, or null on short capture or I/O failure. */

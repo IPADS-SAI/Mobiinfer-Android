@@ -500,10 +500,101 @@ static void test_mm_nx_2d_tiled(void) {
     }
 }
 
+static void test_routed_occupancy(void) {
+    enum { K = 64, N = 64, EXPERTS = 256, TOP = 8, TOKENS = 160 };
+    static dma_queue main_dma;
+    static struct htp_context ctx;
+    static float act[TOKENS][K] __attribute__((aligned(128)));
+    static int32_t ids[TOKENS][TOP] __attribute__((aligned(128)));
+    static float ref[2][TOKENS][TOP][N] __attribute__((aligned(128)));
+    static float out[2][TOKENS][TOP][N] __attribute__((aligned(128)));
+
+    const uint32_t boundary[] = { 0, 6, 8 }; // 14 rows / 2 tiles
+    const uint32_t padded[] = { 33, 1, 1, 1 }; // 36 rows / 5 tiles
+    for (uint32_t t = 0; t < TOKENS; ++t) {
+        for (uint32_t k = 0; k < K; ++k) {
+            act[t][k] = ((int32_t) ((t * 11 + k * 17) % 41) - 20) * 0.03125f;
+        }
+        for (uint32_t j = 0; j < TOP; ++j) {
+            ids[t][j] = (t * TOP + j) % EXPERTS;
+        }
+    }
+    ids[1][2] = -1;
+
+    const enum htp_data_type types[] = { HTP_TYPE_IQ3_NL, HTP_TYPE_IQ4_NL };
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+        const enum htp_data_type type = types[i];
+        const uint32_t min_rows = htp_mm_moe_hmx_min_live_rows(type);
+        CHECK(htp_mm_moe_prefer_hvx(boundary, 3, min_rows) == (type == HTP_TYPE_IQ3_NL), "quant crossover");
+        CHECK(htp_mm_moe_prefer_hvx(padded, 4, min_rows) == (type == HTP_TYPE_IQ3_NL), "multi-tile rounding");
+
+        const uint32_t tile_size = htp_tensor_get_tile_size(type);
+        const uint32_t exp_tiles = N / 32 * (K / htp_tensor_get_tile_k(type));
+        const uint32_t exp_size = exp_tiles * tile_size;
+        uint8_t * weights = aligned_alloc(128, 2 * EXPERTS * exp_size);
+        CHECK(weights != NULL, "occupancy test weight allocation");
+        if (!weights) return;
+        fill_tiled_weights(weights, type, 2 * EXPERTS * exp_tiles, 0x42);
+
+        struct htp_tensor w = { .data = (uintptr_t) weights, .type = type, .flags = HTP_TENSOR_TILED,
+                                .ne = { K, N, EXPERTS, 1 }, .nb = { 1, exp_size / N, exp_size, EXPERTS * exp_size } };
+        struct htp_tensor w1 = w;
+        w1.data += EXPERTS * exp_size;
+        struct htp_tensor a = { .data = (uintptr_t) act, .type = HTP_TYPE_F32,
+                                .ne = { K, 1, TOKENS, 1 }, .nb = { 4, sizeof(act[0]), sizeof(act[0]), sizeof(act) } };
+        struct htp_tensor routes = { .data = (uintptr_t) ids, .type = HTP_TYPE_I32,
+                                     .ne = { TOP, TOKENS, 1, 1 }, .nb = { 4, sizeof(ids[0]), sizeof(ids), sizeof(ids) } };
+        struct htp_tensor dst[2];
+        dst[0] = (struct htp_tensor) { .type = HTP_TYPE_F32, .ne = { N, TOP, TOKENS, 1 },
+                                      .nb = { 4, sizeof(out[0][0][0]), sizeof(out[0][0]), sizeof(out[0]) } };
+        dst[1] = dst[0];
+        struct htp_ops_context octx = { .ctx = &ctx, .n_hvx = 6, .dsts = { &dst[0], &dst[1] } };
+        for (uint32_t nx = 0; nx <= 1; ++nx) {
+            struct htp_mm_kernel_params kp = {
+                .kernel_type = HTP_MM_KERNEL_HVX_QUANT_ROW, .n_hvx = 6, .n_act_hvx = 6,
+                .n_prefetch = 8, .n_weights = nx + 1, .tile_size = tile_size,
+                .aligned_tile_size = htp_tensor_get_tile_padded_size(type),
+                .div_ne1 = init_fastdiv_values(1),
+            };
+            octx.op = nx ? HTP_OP_MUL_MAT_ID_NX : HTP_OP_MUL_MAT_ID;
+            octx.src[0] = &w;
+            octx.src[1] = nx ? &w1 : &a;
+            octx.src[2] = nx ? &a : &routes;
+            octx.src[3] = nx ? &routes : NULL;
+            init_sim_ctx(&ctx, &main_dma, kp.n_hvx);
+            dst[0].data = (uintptr_t) ref[0];
+            dst[1].data = (uintptr_t) ref[1];
+            memcpy(octx.kernel_params, &kp, sizeof(kp));
+            int rc_ref = nx ? op_matmul_id_nx(&octx) : op_matmul_id(&octx);
+
+            kp.kernel_type = HTP_MM_KERNEL_HMX_2D;
+            kp.n_hmx = 1;
+            dst[0].data = (uintptr_t) out[0];
+            dst[1].data = (uintptr_t) out[1];
+            memset(out, 0xA5, sizeof(out));
+            memcpy(octx.kernel_params, &kp, sizeof(kp));
+            int rc = nx ? op_matmul_id_nx(&octx) : op_matmul_id(&octx);
+            size_t bytes = (nx + 1) * sizeof(out[0]);
+            const bool matches = memcmp(ref, out, bytes) == 0;
+            CHECK(rc_ref == HTP_STATUS_OK && rc == HTP_STATUS_OK && matches &&
+                  count_bad_f32(&out[0][0][0][0], bytes / sizeof(float)) == 0 && out[0][1][2][0] == 0.0f,
+                  "occupancy dispatch differs from forced HVX (type=%d nx=%u rc=%d/%d match=%d)",
+                  type, (unsigned) nx, rc_ref, rc, matches);
+        }
+        struct htp_mm_context mmctx = { .act = &a, .n_as = 3 };
+        const uint32_t sparse[] = { 2, 0, 3 };
+        ctx.vtcm_size = 128;
+        CHECK(htp_mmid_use_hmx(&octx, &mmctx, sparse, TOKENS), "HVX must fit the runtime VTCM budget");
+        free(weights);
+    }
+    printf("  [4] IQ3_NL/IQ4_NL routed occupancy, VTCM guard and MUL_MAT_ID(_NX) HVX parity checked\n");
+}
+
 int main(void) {
     test_mv_id_nx_tiled();
     test_mv_id_tiled();
     test_mm_nx_2d_tiled();
+    test_routed_occupancy();
     if (g_failures != 0) {
         printf("\nFAIL: test-decode-mmid-nx-sim (%d failures)\n", g_failures);
         return 1;

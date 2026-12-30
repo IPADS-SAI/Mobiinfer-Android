@@ -28,13 +28,24 @@ class ReplyMarkdownTest {
             answer,
             ChatMessage.UserMessage(8, "PRIVATE-NEXT"),
         )
-        val markdown = requireNotNull(ReplyFileTarget(answer, "chat", 9).snapshot("chat", 9, rows))
+        val normalized = MarkdownEscape.normalizeResponseText(AssistantReply.parse(answer.text).answer)
+        val export = requireNotNull(ReplyMarkdown.extract(answer, normalized))
+        val markdown = ReplyFileTarget(answer, "chat", 9, export).snapshot("chat", 9, rows)
         assertEquals("# Hello\n\n**final**", markdown)
-        assertEquals(MarkdownEscape.normalizeResponseText(AssistantReply.parse(answer.text).answer), markdown)
-        assertFalse(markdown.contains("PRIVATE"))
-        val staged = ReplyFileExport.stage(temp.root, markdown)
+        assertEquals(normalized, markdown)
+        assertFalse(export.contains("PRIVATE"))
+        val staged = ReplyFileExport.stage(temp.root, export)
         assertFalse(staged.name.contains("PRIVATE"))
-        assertArrayEquals(markdown.toByteArray(), staged.readBytes())
+        assertArrayEquals(export.toByteArray(), staged.readBytes())
+    }
+
+    @Test fun boundMarkdownRequiresACompletedNonemptyAnswer() {
+        val markdown = "# Ready\n\n- first"
+        val row = answer.copy(text = "<think>private</think>\n# Ready\n\n- first")
+        assertEquals(markdown, ReplyMarkdown.extract(row, markdown))
+        assertNull(ReplyMarkdown.extract(row.copy(isGenerating = true), markdown))
+        assertNull(ReplyMarkdown.extract(row.copy(text = "<think>private</think>"), ""))
+        assertNull(ReplyMarkdown.extract(row, " \n"))
     }
 
     @Test fun aCompletionSignalSurvivesDiskButInterruptionAndLegacyRowsStayIneligible() {
@@ -69,7 +80,7 @@ class ReplyMarkdownTest {
     }
 
     @Test fun identicalIdsAndTextDoNotAuthorizeAnOldMenuInAnotherConversation() {
-        val old = ReplyFileTarget(answer, "A", 1)
+        val old = ReplyFileTarget(answer, "A", 1, requireNotNull(ReplyMarkdown.extract(answer)))
         val rebound = answer.copy()
         assertNull(old.snapshot("B", 1, listOf(answer)))
         assertNull(old.snapshot("A", 3, listOf(answer)))
@@ -77,7 +88,7 @@ class ReplyMarkdownTest {
         assertNull(old.snapshot("A", 1, emptyList()))
         assertFalse(ChatAdapter.DiffCallback().areContentsTheSame(answer, rebound))
         assertFalse(ChatAdapter.DiffCallback().areContentsTheSame(answer.copy(replyComplete = false), answer))
-        assertNotNull(ReplyFileTarget(rebound, "B", 2).snapshot("B", 2, listOf(rebound)))
+        assertNotNull(ReplyFileTarget(rebound, "B", 2, requireNotNull(ReplyMarkdown.extract(rebound))).snapshot("B", 2, listOf(rebound)))
     }
 
     @Test fun normalizedMarkdownPreservesLiteralCodeTagsTablesUnicodeAndDuplicateAnswers() {

@@ -145,23 +145,105 @@ static int run(ggml_backend_t backend, size_t n, int repeats, bool pinned) {
     return errors ? 1 : 0;
 }
 
+static bool test_copy_types(ggml_backend_t backend) {
+    constexpr size_t nodes = 32;
+    ggml_context_ptr ctx(ggml_init({nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(nodes, false),
+                                    nullptr, true}));
+    if (!ctx) return false;
+    auto * graph = ggml_new_graph_custom(ctx.get(), nodes, false);
+
+    auto * i64 = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 32);
+    auto * i64_dst = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 32);
+    auto * f64 = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F64, 32);
+    auto * i8 = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, 32);
+    auto * f16 = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, 32);
+    auto * bf16 = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_BF16, 32);
+    auto * mxfp4 = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_MXFP4, 32);
+    auto * q4 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, 32, 4);
+    auto * q4_strided = ggml_view_2d(ctx.get(), q4, 32, 2, 2 * q4->nb[1], 0);
+    ggml_tensor * rejected[] = {
+        ggml_cpy(ctx.get(), i64, i64_dst),
+        ggml_cont(ctx.get(), i64),
+        ggml_dup(ctx.get(), i64),
+        ggml_dup(ctx.get(), f64),
+        ggml_dup(ctx.get(), i8),
+        ggml_cpy(ctx.get(), f16, bf16),
+        ggml_dup(ctx.get(), mxfp4),
+        ggml_cont(ctx.get(), q4_strided),
+    };
+    auto * f32 = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32);
+    auto * f32_copy = ggml_dup(ctx.get(), f32);
+    auto * f16_copy = ggml_cpy(ctx.get(), f32, f16);
+    auto * q4_copy = ggml_dup(ctx.get(), q4);
+
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buffer) return false;
+
+    for (auto * op : rejected) {
+        if (ggml_backend_supports_op(backend, op)) {
+            std::fprintf(stderr, "Vulkan unexpectedly admitted %s %s -> %s\n", ggml_op_name(op->op),
+                         ggml_type_name(op->src[0]->type), ggml_type_name(op->type));
+            return false;
+        }
+        ggml_graph_clear(graph);
+        ggml_build_forward_expand(graph, op);
+        if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_FAILED) {
+            std::fprintf(stderr, "Vulkan direct %s %s -> %s did not return GGML_STATUS_FAILED\n",
+                         ggml_op_name(op->op), ggml_type_name(op->src[0]->type), ggml_type_name(op->type));
+            return false;
+        }
+    }
+
+    for (auto * op : {f32_copy, f16_copy, q4_copy}) {
+        if (!ggml_backend_supports_op(backend, op)) {
+            std::fprintf(stderr, "Vulkan rejected supported %s %s -> %s\n", ggml_op_name(op->op),
+                         ggml_type_name(op->src[0]->type), ggml_type_name(op->type));
+            return false;
+        }
+    }
+
+    float input[32], output[32];
+    for (size_t i = 0; i < 32; ++i) {
+        input[i] = float(i) - 16.0f;
+    }
+    ggml_backend_tensor_set(f32, input, 0, sizeof(input));
+    ggml_graph_clear(graph);
+    ggml_build_forward_expand(graph, f32_copy);
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        std::fprintf(stderr, "Vulkan F32 copy failed after a rejected graph\n");
+        return false;
+    }
+    ggml_backend_tensor_get(f32_copy, output, 0, sizeof(output));
+    if (!std::equal(input, input + 32, output)) {
+        std::fprintf(stderr, "Vulkan F32 copy produced incorrect data\n");
+        return false;
+    }
+
+    std::printf("PASS Vulkan copy types: 8 rejected by admission and direct compute, "
+                "3 supported, F32 copy verified after failure\n");
+    return true;
+}
+
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const int repeats = argc == 2 ? std::atoi(argv[1]) : 8;
     if (argc > 2 || repeats < 1 || repeats > 1000) return 2;
-    if (std::getenv("GGML_VK_DISABLE_ASYNC") || ggml_backend_vk_get_device_count() < 1) {
-        std::fprintf(stderr, "SKIP Vulkan unavailable or async disabled\n");
+    if (ggml_backend_vk_get_device_count() < 1) {
+        std::fprintf(stderr, "SKIP Vulkan unavailable\n");
         return 77;
     }
     ggml_backend_ptr backend(ggml_backend_vk_init(0));
-    if (!backend) return 2;
+    if (!backend || !test_copy_types(backend.get())) return 2;
     ggml_backend_dev_props props{};
     ggml_backend_dev_get_props(ggml_backend_get_device(backend.get()), &props);
     std::printf("backend=%s device=%s integrated=%d async=%d transfer_queue_requested=%d disable_host_visible=%d\n",
                 ggml_backend_name(backend.get()), props.description, props.type == GGML_BACKEND_DEVICE_TYPE_IGPU,
                 props.caps.async, std::getenv("GGML_VK_ASYNC_USE_TRANSFER_QUEUE") != nullptr,
                 std::getenv("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM") != nullptr);
-    if (!props.caps.async || props.type != GGML_BACKEND_DEVICE_TYPE_IGPU) return 77;
+    if (std::getenv("GGML_VK_DISABLE_ASYNC") || !props.caps.async || props.type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        std::fprintf(stderr, "SKIP Vulkan UMA transfers: async integrated GPU required\n");
+        return 0;
+    }
     int result = 0;
     for (size_t n : {1024u, 262144u}) {
         for (bool pinned : {false, true}) {

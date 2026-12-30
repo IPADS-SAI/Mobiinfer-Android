@@ -29,6 +29,106 @@ enum class ggml_vk_matmul_tile {
     large,
 };
 
+// Pad N up to a multiple of 8 for the Adreno 4x8 register-tiled GEMM B_T buffer.
+static constexpr uint32_t ggml_vk_adreno_fast_mm_pad_n(uint32_t n) {
+    return (n + 7u) & ~7u;
+}
+
+// Select the Adreno 4x8 GEMM workgroup tier (local_x x local_y):
+//   tier 0 (N <= 32):  4 x 16 = 64 threads  -> 32 cols x 64 rows
+//   tier 1 (N <= 64):  8 x  8 = 64 threads  -> 64 cols x 32 rows
+//   tier 2 (N >  64): 16 x  8 = 128 threads -> 128 cols x 32 rows
+static constexpr uint32_t ggml_vk_adreno_fast_mm_tier(uint32_t n) {
+    return n <= 32u ? 0u : (n <= 64u ? 1u : 2u);
+}
+
+// Eligibility gate for the zero-shared-memory Adreno register-tiled GEMM path.
+// Kept pure so every boundary and overflow invariant is host unit-testable.
+static constexpr bool ggml_vk_adreno_fast_mm_eligible(
+        bool enabled,
+        bool fp16,
+        bool is_default_prec,
+        bool src0_supported_type,
+        bool src1_is_f32_or_f16,
+        bool src0_contiguous,
+        bool src1_dim01_contiguous,
+        uint32_t m,
+        uint32_t n,
+        uint32_t k,
+        uint32_t k_align,
+        uint32_t ne02,
+        uint32_t ne03,
+        uint32_t ne12,
+        uint32_t ne13,
+        uint64_t stride_d,
+        uint64_t src0_nbytes,
+        uint64_t src1_span_bytes,
+        uint64_t max_storage_buffer_range,
+        uint32_t max_wg_x,
+        uint32_t max_wg_y) {
+    if (!enabled || !fp16 || !is_default_prec || !src0_supported_type || !src1_is_f32_or_f16 ||
+        !src0_contiguous || !src1_dim01_contiguous) {
+        return false;
+    }
+    if (m == 0u || n < 8u || k == 0u || k_align == 0u || (k % k_align) != 0u || (k % 4u) != 0u) {
+        return false;
+    }
+    if (ne02 == 0u || ne03 == 0u || ne12 == 0u || ne13 == 0u || (ne12 % ne02) != 0u || (ne13 % ne03) != 0u) {
+        return false;
+    }
+    if (n > UINT32_MAX - 7u) {
+        return false;
+    }
+    const uint64_t n_pad = ggml_vk_adreno_fast_mm_pad_n(n);
+    const uint64_t batch_b = uint64_t(ne12) * uint64_t(ne13);
+    const uint64_t batch_a = uint64_t(ne02) * uint64_t(ne03);
+    const uint64_t num_blocks_row = uint64_t(k) / uint64_t(k_align);
+    // 32-bit shader indexing bounds for A blocks, B_T f16vec4 elements, and D floats (including stride_d padding).
+    if (batch_a > UINT32_MAX || batch_b > UINT32_MAX) {
+        return false;
+    }
+    if (num_blocks_row > UINT32_MAX / uint64_t(m)) {
+        return false;
+    }
+    const uint64_t a_blocks_per_batch = num_blocks_row * uint64_t(m);
+    if (batch_a > UINT32_MAX / a_blocks_per_batch) {
+        return false;
+    }
+    const uint64_t n_pad4 = n_pad >> 2u;
+    if (uint64_t(k) > UINT32_MAX / n_pad4) {
+        return false;
+    }
+    const uint64_t b_vec4_per_batch = uint64_t(k) * n_pad4;
+    if (batch_b > UINT32_MAX / b_vec4_per_batch) {
+        return false;
+    }
+    const uint64_t b_t_bytes = b_vec4_per_batch * batch_b * 8u;
+    if (stride_d < uint64_t(m) || stride_d > UINT32_MAX || stride_d > UINT32_MAX / uint64_t(n)) {
+        return false;
+    }
+    const uint64_t d_elems_per_batch = stride_d * uint64_t(n);
+    if (batch_b > UINT32_MAX / d_elems_per_batch) {
+        return false;
+    }
+    const uint64_t d_bytes = d_elems_per_batch * batch_b * 4u;
+    if (src0_nbytes == 0u || src1_span_bytes == 0u ||
+        src0_nbytes > max_storage_buffer_range ||
+        src1_span_bytes > max_storage_buffer_range ||
+        b_t_bytes > max_storage_buffer_range ||
+        d_bytes > max_storage_buffer_range) {
+        return false;
+    }
+    const uint32_t tier = ggml_vk_adreno_fast_mm_tier(n);
+    const uint32_t mm_denom_x = tier == 0u ? 32u : (tier == 1u ? 64u : 128u);
+    const uint32_t mm_denom_y = tier == 0u ? 64u : 32u;
+    const uint64_t mm_wg_x = (n_pad + mm_denom_x - 1u) / mm_denom_x;
+    const uint64_t mm_wg_y = (uint64_t(m) + mm_denom_y - 1u) / mm_denom_y;
+    const uint64_t tr_wg_x = (uint64_t(k) + 63u) / 64u;
+    const uint64_t tr_wg_y = (n_pad + 31u) / 32u;
+    return mm_wg_x <= max_wg_x && mm_wg_y <= max_wg_y &&
+           tr_wg_x <= max_wg_x && tr_wg_y <= max_wg_y;
+}
+
 // Select the non-coopmat tile while preserving the existing availability
 // fallbacks. The coopmat2 selector has additional occupancy inputs and stays
 // in the Vulkan backend beside its existing logic.

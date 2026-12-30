@@ -40,7 +40,7 @@
                     android:layout_height="136dp"
                     android:layout_gravity="center"
                     android:alpha="0.32"
-                    android:background="@drawable/bg_video_call_ctrl_btn" />
+                    android:background="@drawable/bg_video_call_voice_ring" />
 
                 <View
                     android:id="@+id/video_call_voice_inner_ring"
@@ -48,15 +48,16 @@
                     android:layout_height="96dp"
                     android:layout_gravity="center"
                     android:alpha="0.65"
-                    android:background="@drawable/bg_video_call_ctrl_btn" />
+                    android:background="@drawable/bg_video_call_voice_ring" />
 
                 <ImageView
                     android:layout_width="44dp"
                     android:layout_height="44dp"
                     android:layout_gravity="center"
                     android:importantForAccessibility="no"
-                    android:scaleType="centerInside"
-                    android:src="@mipmap/ic_launcher" />
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_vc_duplex_arrows"
+                    android:tint="#FF6EE7B7" />
             </FrameLayout>
 
             <TextView
@@ -125,7 +126,7 @@
                 android:background="@drawable/bg_video_call_hud_pill"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingHorizontal="10dp">
+                android:paddingHorizontal="8dp">
 
                 <View
                     android:id="@+id/video_call_live_dot"
@@ -142,7 +143,7 @@
                     android:ellipsize="end"
                     android:fontFamily="sans-serif-medium"
                     android:maxLines="1"
-                    android:maxWidth="132dp"
+                    android:maxWidth="108dp"
                     android:singleLine="true"
                     android:text="@string/omni_vc_title_video"
                     android:textColor="#FFF8FAFC"
@@ -178,13 +179,13 @@
                     android:layout_height="34dp"
                     android:layout_gravity="end|center_vertical"
                     android:background="@drawable/bg_video_call_hud_pill"
-                    android:drawablePadding="5dp"
+                    android:drawablePadding="4dp"
                     android:ellipsize="end"
                     android:fontFamily="sans-serif-medium"
                     android:fontFeatureSettings="tnum"
                     android:gravity="center_vertical"
                     android:maxLines="1"
-                    android:paddingHorizontal="10dp"
+                    android:paddingHorizontal="8dp"
                     android:singleLine="true"
                     android:text="@string/omni_vc_vision_ready"
                     android:textColor="#FFE2E8F0"
@@ -198,8 +199,8 @@
         <com.mobiinfer.demo.DuplexWaveformView
             android:id="@+id/video_call_duplex_waveform"
             android:layout_width="match_parent"
-            android:layout_height="82dp"
-            android:layout_marginTop="10dp"
+            android:layout_height="68dp"
+            android:layout_marginTop="8dp"
             android:contentDescription="@string/omni_vc_waveform_cd" />
 
         <!-- Live Full-Duplex Micro-State Hint -->
@@ -208,14 +209,13 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="center_horizontal"
-            android:layout_marginTop="7dp"
+            android:layout_marginTop="5dp"
             android:accessibilityLiveRegion="polite"
-            android:background="@drawable/bg_video_call_hud_pill"
             android:ellipsize="end"
             android:fontFamily="sans-serif-medium"
             android:gravity="center"
-            android:paddingHorizontal="13dp"
-            android:paddingVertical="5dp"
+            android:paddingHorizontal="4dp"
+            android:paddingVertical="2dp"
             android:singleLine="true"
             android:text="@string/omni_vc_hint_connecting"
             android:textColor="#FFE2E8F0"
@@ -256,8 +256,8 @@
             android:id="@+id/video_call_subtitle_card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="10dp"
-            android:background="@drawable/bg_video_call_hud_pill"
+            android:layout_marginBottom="4dp"
+            android:background="@drawable/bg_video_call_subtitle"
             android:orientation="vertical"
             android:paddingHorizontal="16dp"
             android:paddingVertical="12dp">
@@ -282,7 +282,7 @@
             android:id="@+id/video_call_quick_actions"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp"
+            android:layout_marginBottom="6dp"
             android:clipToPadding="false"
             android:overScrollMode="never"
             android:scrollbars="none">
@@ -291,14 +291,17 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:orientation="horizontal"
+                android:paddingEnd="16dp">
 
                 <TextView
                     android:id="@+id/chip_vc_note"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:minWidth="48dp"
                     android:layout_marginEnd="8dp"
-                    android:background="@drawable/bg_video_call_hud_pill"
+                    android:background="@drawable/bg_video_call_action_chip"
                     android:clickable="true"
                     android:drawablePadding="5dp"
                     android:focusable="true"
@@ -315,9 +318,11 @@
                 <TextView
                     android:id="@+id/chip_vc_ocr"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:minWidth="48dp"
                     android:layout_marginEnd="8dp"
-                    android:background="@drawable/bg_video_call_hud_pill"
+                    android:background="@drawable/bg_video_call_action_chip"
                     android:clickable="true"
                     android:drawablePadding="5dp"
                     android:focusable="true"
@@ -334,8 +339,10 @@
                 <TextView
                     android:id="@+id/chip_vc_status"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
-                    android:background="@drawable/bg_video_call_hud_pill"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:minWidth="48dp"
+                    android:background="@drawable/bg_video_call_action_chip"
                     android:clickable="true"
                     android:drawablePadding="5dp"
                     android:focusable="true"
@@ -352,9 +359,11 @@
                 <TextView
                     android:id="@+id/chip_vc_link"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:minWidth="48dp"
                     android:layout_marginStart="8dp"
-                    android:background="@drawable/bg_video_call_hud_pill"
+                    android:background="@drawable/bg_video_call_action_chip"
                     android:clickable="true"
                     android:drawablePadding="5dp"
                     android:focusable="true"
@@ -365,6 +374,7 @@
                     android:text="@string/omni_vc_fetch_link"
                     android:textColor="#FFF1F5F9"
                     android:textSize="12sp"
+                    app:drawableStartCompat="@drawable/ic_vc_link"
                     app:drawableTint="#F1F5F9" />
             </LinearLayout>
         </HorizontalScrollView>
@@ -376,9 +386,9 @@
             android:layout_height="wrap_content"
             android:background="@drawable/bg_video_call_dock"
             android:baselineAligned="false"
-            android:gravity="center_vertical"
+            android:gravity="top"
             android:orientation="horizontal"
-            android:paddingHorizontal="12dp"
+            android:paddingHorizontal="4dp"
             android:paddingVertical="10dp">
 
             <!-- 1. Mute / Unmute Mic -->
@@ -386,7 +396,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="center_horizontal"
                 android:orientation="vertical">
 
                 <ImageButton
@@ -405,6 +415,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:ellipsize="end"
+                    android:gravity="center"
                     android:singleLine="true"
                     android:text="@string/omni_vc_label_mic_on"
                     android:textColor="#FFCBD5E1"
@@ -413,10 +424,11 @@
 
             <!-- 2. Toggle Camera Live ON / OFF -->
             <LinearLayout
+                android:id="@+id/vc_camera_col"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="center_horizontal"
                 android:orientation="vertical">
 
                 <ImageButton
@@ -435,6 +447,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:ellipsize="end"
+                    android:gravity="center"
                     android:singleLine="true"
                     android:text="@string/omni_vc_label_cam_on"
                     android:textColor="#FFCBD5E1"
@@ -446,7 +459,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="center_horizontal"
                 android:orientation="vertical">
 
                 <ImageButton
@@ -465,37 +478,60 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:ellipsize="end"
+                    android:gravity="center"
                     android:singleLine="true"
                     android:text="@string/omni_vc_label_flip"
                     android:textColor="#FFCBD5E1"
                     android:textSize="11sp" />
             </LinearLayout>
 
-            <ImageButton
-                android:id="@+id/btn_vc_torch"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:background="@drawable/bg_video_call_ctrl_btn"
-                android:contentDescription="@string/duplex_hardware_turn_flashlight_on"
-                android:padding="13dp"
-                android:src="@drawable/ic_flashlight_on"
-                android:visibility="gone" />
+            <LinearLayout
+                android:id="@+id/vc_torch_col"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:gravity="center_horizontal"
+                android:orientation="vertical"
+                android:visibility="gone">
 
-            <!-- 4. Hang Up (64dp Red Circle) -->
+                <ImageButton
+                    android:id="@+id/btn_vc_torch"
+                    android:layout_width="56dp"
+                    android:layout_height="56dp"
+                    android:background="@drawable/bg_video_call_ctrl_btn"
+                    android:contentDescription="@string/duplex_hardware_turn_flashlight_on"
+                    android:padding="15dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_flashlight_on" />
+
+                <TextView
+                    android:id="@+id/tv_vc_torch_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:ellipsize="end"
+                    android:gravity="center"
+                    android:singleLine="true"
+                    android:text="@string/omni_vc_label_torch"
+                    android:textColor="#FFCBD5E1"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- Hang up -->
             <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="center_horizontal"
                 android:orientation="vertical">
 
                 <ImageButton
                     android:id="@+id/btn_vc_hangup"
-                    android:layout_width="64dp"
-                    android:layout_height="64dp"
+                    android:layout_width="56dp"
+                    android:layout_height="56dp"
                     android:background="@drawable/bg_video_call_end_btn"
                     android:contentDescription="@string/omni_vc_btn_hangup"
-                    android:padding="18dp"
+                    android:padding="15dp"
                     android:scaleType="fitCenter"
                     android:src="@drawable/ic_call_end" />
 
@@ -505,6 +541,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:ellipsize="end"
+                    android:gravity="center"
                     android:singleLine="true"
                     android:text="@string/omni_vc_label_hangup"
                     android:textColor="#FFFCA5A5"

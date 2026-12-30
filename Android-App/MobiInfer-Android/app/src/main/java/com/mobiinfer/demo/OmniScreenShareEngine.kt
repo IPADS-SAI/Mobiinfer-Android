@@ -26,7 +26,7 @@ import java.nio.ByteBuffer
 import kotlin.math.abs
 
 /**
- * Supplies screen JPEGs to an Omni duplex frame provider. Use a fresh consent result from
+ * Supplies captured screen frames to an Omni duplex frame provider. Use a fresh consent result from
  * [MediaProjectionManager.createScreenCaptureIntent] for each call to [start].
  */
 class OmniScreenShareEngine(
@@ -199,6 +199,20 @@ class OmniScreenShareEngine(
         }
     }
 
+    /** Returns an owned snapshot from the bounded capture surface. Call from a worker thread. */
+    @WorkerThread
+    internal fun captureLatestRgb(forceFresh: Boolean = false): OmniDuplexImage.RawRgb? =
+        synchronized(captureLock) {
+            synchronized(frameLock) {
+                val latest = frames ?: return null
+                val now = SystemClock.elapsedRealtime()
+                if (!latest.hasFrame || !latest.gate.shouldEmit(latest.thumbnail, now, forceFresh)) return null
+                val snapshot = packScreenRgb(latest.rgba, latest.size)
+                latest.gate.markEmitted(latest.thumbnail, now)
+                snapshot
+            }
+        }
+
     /**
      * Reads the newest available image. Returns null before the first image, after capture stops,
      * or while an unchanged screen is within the heartbeat interval. Call from a worker thread.
@@ -289,13 +303,19 @@ class OmniScreenShareEngine(
 
 internal data class ScreenCaptureSize(val width: Int, val height: Int)
 
+internal const val OMNI_SCREEN_SHARE_MAX_EDGE = 896
+
 private const val CAPTURE_ALIGNMENT = 8
 private const val RGBA_BYTES_PER_PIXEL = 4
 private const val SCREEN_THUMBNAIL_EDGE = 16
 internal const val SCREEN_THUMBNAIL_BYTES = SCREEN_THUMBNAIL_EDGE * SCREEN_THUMBNAIL_EDGE
 
 /** Scales down without upscaling, except for the minimum aligned size of eight pixels per side. */
-internal fun computeCaptureSize(displayWidth: Int, displayHeight: Int, maxLongEdge: Int = 720): ScreenCaptureSize {
+internal fun computeCaptureSize(
+    displayWidth: Int,
+    displayHeight: Int,
+    maxLongEdge: Int = OMNI_SCREEN_SHARE_MAX_EDGE,
+): ScreenCaptureSize {
     require(displayWidth > 0 && displayHeight > 0)
     require(maxLongEdge >= CAPTURE_ALIGNMENT)
     val longEdge = maxOf(displayWidth, displayHeight)
@@ -334,6 +354,19 @@ internal fun extractRowStrideSafeRgba(
     return destination
 }
 
+internal fun packScreenRgb(rgba: ByteArray, size: ScreenCaptureSize): OmniDuplexImage.RawRgb {
+    val rgb = ByteArray(size.width * size.height * 3)
+    var input = 0
+    var output = 0
+    while (output < rgb.size) {
+        rgb[output++] = rgba[input]
+        rgb[output++] = rgba[input + 1]
+        rgb[output++] = rgba[input + 2]
+        input += RGBA_BYTES_PER_PIXEL
+    }
+    return OmniDuplexImage.RawRgb(rgb, size.width, size.height)
+}
+
 internal fun writeScreenThumbnail(rgba: ByteArray, size: ScreenCaptureSize, destination: ByteArray) {
     // Sample each cell center. Fixed-point luma weights sum to 256.
     var index = 0
@@ -350,7 +383,7 @@ internal fun writeScreenThumbnail(rgba: ByteArray, size: ScreenCaptureSize, dest
     }
 }
 
-/** Diff decisions are compared to the last successfully emitted JPEG. Times must be monotonic. */
+/** Diff decisions are compared to the last successfully emitted frame. Times must be monotonic. */
 internal class ScreenFrameDiffGate(
     private val threshold: Float = 4.0f / 255f,
     private val maxSkipIntervalMs: Long = 8_000,

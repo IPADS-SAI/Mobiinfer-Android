@@ -37,11 +37,11 @@ static inline void htp_im2col_vtcm_layout_build(
     L->total_bytes = off;
 }
 
-// per-hvx scratch: the KH == 1 blocked path keeps its offset table and one gathered row there,
+// per-hvx scratch: the KH == 1 blocked path keeps its offset table and two gathered rows there,
 // both padded to whole vectors
 static inline uint32_t htp_im2col_scratch_bytes(uint32_t kernel_type, uint32_t KH, uint32_t patch_stride) {
     if (kernel_type == HTP_IM2COL_KERNEL_BLOCKED_DMA && KH == 1) {
-        return 2 * hex_round_up(patch_stride, 32) * (uint32_t) sizeof(float);
+        return (hex_round_up(patch_stride, 32) + 2 * hex_round_up(patch_stride, 64)) * (uint32_t) sizeof(float);
     }
     return 256;
 }

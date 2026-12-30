@@ -293,7 +293,9 @@ llama_moe_slot_runtime::impl::admission_view llama_moe_slot_runtime::impl::live_
     admission_view v;
     v.capacity = demand_capacity(st);
     if (st.manager) {
-        const auto o = st.manager->occupancy_of(requested.data());
+        const auto o = env.live_union_indexed
+            ? st.manager->occupancy_of(st.scratch_union_ids.data(), st.scratch_union_ids.size())
+            : st.manager->occupancy_of(requested.data());
         if (chunk_paging) {
             if (prefetch_unified) {
                 v.capacity = st.manager->backed_slots();
@@ -318,16 +320,25 @@ llama_moe_slot_runtime::impl::admission_view llama_moe_slot_runtime::impl::live_
     const int32_t full_cap = prefetch_unified ? w : std::max<int32_t>(0, w - prefetch_slots);
     const int32_t hi = std::min<int32_t>(st.window_start + full_cap, (int32_t) st.slot_to_expert.size());
     v.capacity = 0;
-    for (int32_t k = st.window_start; k < hi; ++k) {
-        if (!st.window_slot_backed(k)) { continue; }
+    const auto count_slot = [&](int32_t k) {
         ++v.capacity;
         const int32_t e = st.slot_to_expert[(size_t) k];
-        if (e == kSlotPending) { ++v.inflight; continue; }   // 预读 worker 已认领、内容未写完
-        if (e == kSlotFree)   { continue; }
-        if (e < 0 || e >= n_expert) { continue; }
-        if (requested[(size_t) e]) { continue; }             // 本批要用：计入 avail
-        if (st.pinned_experts[(size_t) e] || st.protected_experts[(size_t) e]) ++v.hold;
-        else ++v.evictable;
+        if (e == kSlotPending) {
+            ++v.inflight;
+        } else if (e >= 0 && e < n_expert && !requested[(size_t) e]) {
+            if (st.pinned_experts[(size_t) e] || st.protected_experts[(size_t) e]) ++v.hold;
+            else ++v.evictable;
+        }
+    };
+    if (env.live_union_indexed && st.k8_missing) {
+        llama_moe::visit_backed_window_slots(st.window_start, hi, st.k8_group_width,
+                                            st.k8_backings, st.k8_missing, count_slot);
+    } else {
+        for (int32_t k = st.window_start; k < hi; ++k) {
+            if (st.window_slot_backed(k)) {
+                count_slot(k);
+            }
+        }
     }
     return v;
 }

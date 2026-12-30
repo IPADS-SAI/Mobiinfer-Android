@@ -623,6 +623,7 @@
     <string name="image_param_seed_random_action">换个种子</string>
     <string name="image_param_width">宽（像素）</string>
     <string name="image_param_height">高（像素）</string>
+    <string name="mcp_schema_budget_notice">为节省聊天上下文空间，已隐藏 %1$d 个 MCP 工具</string>
     <string name="tool_restoring_context">正在恢复对话上下文…</string>
     <string name="image_param_seed_box">0–4294967295，留空则每张随机</string>
     <string name="tool_generating_image_short">正在生成图片…</string>
@@ -1001,9 +1002,16 @@
     <string name="omni_voice_loading">正在加载 Omni 模型…</string>
     <string name="omni_voice_ready">按住按钮说话，说完松开。</string>
     <string name="omni_voice_permission">录音需要麦克风权限。</string>
+    <string name="omni_hold_record_again">再次按住即可录音</string>
+    <string name="omni_hold_mic_settings_message">请在应用设置中允许访问麦克风，以便录制语音消息。</string>
+    <string name="omni_hold_mic_settings_action">应用设置</string>
     <string name="omni_voice_recording">正在录音…</string>
     <string name="omni_voice_processing">正在处理音频…</string>
     <string name="omni_voice_short">录音太短，请重试。</string>
+    <string name="omni_voice_hud_send">松开发送 · 上滑取消</string>
+    <string name="omni_voice_hud_limit">已达时长上限，松开发送</string>
+    <string name="omni_voice_hud_cancel">松开取消发送</string>
+    <string name="omni_voice_no_speech">未识别到语音内容，请靠近麦克风重试</string>
     <string name="omni_voice_error">Omni 语音会话失败，请检查模型文件并停止正在运行的本地 API。</string>
     <string name="omni_voice_playback_error">无法播放语音回复。</string>
     <string name="omni_chat_unavailable">此 Omni 模型需要专用的对话模式。</string>
@@ -1127,6 +1135,9 @@
     <string name="omni_voice_video_call_title">实时视频通话（全双工边看边聊）</string>
     <string name="live_camera_video_call">实时视频通话（边看边聊 / 随时打断）</string>
     <string name="omni_video_call_transcript_tag">[实时视频通话]</string>
+    <string name="omni_call_turn_transcribing">语音转写中…</string>
+    <string name="omni_call_turn_voice_message">语音消息 (%1$.1f s)</string>
+    <string name="omni_call_backfill_finishing">正在收尾通话转写…</string>
     <string name="omni_duplex_tool_running">后台执行中：%1$s…</string>
     <string name="omni_duplex_tool_done">后台已完成：%1$s</string>
     <string name="omni_duplex_tool_chat_tag">[通话后台任务 · %1$s]</string>
@@ -1158,7 +1169,6 @@
     <string name="error_inference_missing_file">缺少必要的模型文件。请在模型管理中检查。</string>
     <string name="error_inference_htp">Hexagon NPU 初始化失败。请检查设备兼容性。</string>
     <string name="omni_vc_hint_connecting">正在接通…</string>
-    <string name="omni_vc_hint_listening">双向通道已开启 · 边拍边聊，随时吩咐干活</string>
     <string name="omni_vc_hint_ai_speaking">AI 正在播报 · 你的麦克风保持收音，随时开口打断</string>
     <string name="omni_vc_hint_barge_in">已实时打断 AI · 正在听你说…</string>
     <string name="omni_vc_hint_mic_muted">麦克风已静音 · 点击下方静音键恢复随时打断</string>
@@ -1170,7 +1180,6 @@
     <string name="omni_vc_subtitle_listening_voice">直接开口说话…</string>
     <string name="omni_vc_subtitle_speaking">%1$s</string>
     <string name="omni_vc_latency_ms">%1$d ms</string>
-    <string name="omni_vc_chip_note">边看边记笔记</string>
     <string name="omni_vc_chip_ocr">提取画面文字到剪贴板</string>
     <string name="omni_vc_chip_status">播报时间与电量</string>
     <string name="omni_vc_prompt_note">请观察当前画面并结合刚才对话，用 save_chat_note 帮我整理一条简洁笔记，同时口头告诉我。</string>
@@ -1195,4 +1204,8 @@
     <string name="sheet_close">关闭</string>
     <string name="model_desc_minicpm_o55_hq3">Crown HQ3 采用 NPU IQ3_NL_G16 量化，支持全双工语音和视频。</string>
     <string name="model_desc_minicpm_o55_hq4">Crown HQ4 采用更高精度的 NPU IQ4_NL 量化，支持全双工语音和视频。</string>
+    <string name="config_duplex_requires_npu">实时双工通话需要骁龙 Hexagon NPU。</string>
+    <string name="config_duplex_crown_warning">Crown 推荐使用 Hexagon v79 或更新版本，并配备至少 12 GB 总内存。下载 25–29 GB 的模型后，可能在此设备上运行缓慢或无法启动。</string>
+    <string name="config_duplex_chat_settings_hint">上下文大小和温度仅用于文本聊天。实时双工通话使用固定的 4K token 上下文窗口。</string>
+    <string name="omni_voice_preset_default_zh">中文（默认）</string>
 </resources>

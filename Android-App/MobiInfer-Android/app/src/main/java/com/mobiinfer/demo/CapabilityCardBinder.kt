@@ -450,6 +450,8 @@ internal object CapabilityCardBinder {
     @StringRes
     fun reasonStringRes(code: CompatibilityReasonCode): Int = when (code) {
         CompatibilityReasonCode.BACKEND_DISABLED -> R.string.model_activation_disabled
+        CompatibilityReasonCode.DUPLEX_REQUIRES_HEXAGON -> R.string.config_duplex_requires_npu
+        CompatibilityReasonCode.DUPLEX_CROWN_REQUIREMENTS -> R.string.config_duplex_crown_warning
         CompatibilityReasonCode.IMAGE_SKEL_MISSING -> R.string.model_activation_image_library
         CompatibilityReasonCode.HEXAGON_VMEM_BELOW_MIN -> R.string.model_activation_memory
         CompatibilityReasonCode.WEIGHT_VARIANT_MISMATCH -> R.string.model_activation_variant

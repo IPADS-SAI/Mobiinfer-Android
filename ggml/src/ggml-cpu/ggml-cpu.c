@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
+#include "moe-provider.h"
 #include "ggml-impl.h"
 #include "quants.h"
 #include "ggml-threading.h"
@@ -34,6 +35,9 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <signal.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #if defined(__gnu_linux__)
 #include <syscall.h>
 #endif
@@ -543,8 +547,10 @@ struct ggml_threadpool {
     int          n_threads;   // Number of threads in the pool
     int32_t      prio;        // Scheduling priority
     uint32_t     poll;        // Polling level (0 - no polling)
+    bool         scoped_affinity; // Restore affinity on caller and shared OpenMP workers
 
     enum ggml_status ec;
+    struct ggml_cpu_moe_lease * moe_lease; // worker zero publishes at the MUL_MAT_ID barrier
 };
 
 // Per-thread state
@@ -1682,12 +1688,13 @@ static void ggml_compute_forward_mul_mat_id(
                     }
                     continue;
                 }
-                assert(i02 < n_as);
+                GGML_ASSERT(i02 < n_as);
 
                 MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
                 matrix_row_counts[i02] += 1;
             }
         }
+        params->threadpool->moe_lease = ggml_cpu_moe_begin(src0, src1, ids, matrix_row_counts, nth);
     }
 
     // reset current_chunk
@@ -1698,6 +1705,7 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
+    struct ggml_cpu_moe_lease * lease = params->threadpool->moe_lease;
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
 
@@ -1706,6 +1714,12 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+        if (lease) {
+            const void * cached = ggml_cpu_moe_read(lease, src0, cur_a);
+            if (cached) {
+                src0_cur = (const char *) cached;
+            }
+        }
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -1757,6 +1771,9 @@ static void ggml_compute_forward_mul_mat_id(
 
             current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
         }
+    }
+    if (lease) {
+        ggml_cpu_moe_end(lease);
     }
 }
 
@@ -2721,7 +2738,7 @@ static bool ggml_thread_apply_affinity(const bool * mask) {
 
     CPU_ZERO(&cpuset);
 
-    for (uint32_t i = 0; i < GGML_MAX_N_THREADS; i++) {
+    for (uint32_t i = 0; i < GGML_MAX_N_THREADS && i < CPU_SETSIZE; i++) {
         if (mask[i]) {
             GGML_PRINT_DEBUG("Thread %lx: adding %d to cpuset\n", pthread_self(), i);
             CPU_SET(i, &cpuset);
@@ -2789,6 +2806,19 @@ static bool ggml_thread_cpumask_is_valid(const bool * mask) {
     }
     return false;
 }
+
+#if defined(__linux__)
+static bool ggml_thread_apply_scoped_affinity(const bool * mask) {
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    for (int i = 0; i < GGML_MAX_N_THREADS && i < CPU_SETSIZE; ++i) {
+        if (mask[i]) {
+            CPU_SET(i, &cpuset);
+        }
+    }
+    return sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0;
+}
+#endif
 
 static void ggml_thread_cpumask_next(const bool * global_mask, bool * local_mask, bool strict, int32_t* iter) {
     if (!strict) {
@@ -3330,7 +3360,14 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
 
     ggml_thread_apply_priority(threadpool->prio);
     if (ggml_thread_cpumask_is_valid(state->cpumask)) {
-        ggml_thread_apply_affinity(state->cpumask);
+#if defined(__linux__)
+        if (threadpool->scoped_affinity) {
+            ggml_thread_apply_scoped_affinity(state->cpumask);
+        } else
+#endif
+        {
+            ggml_thread_apply_affinity(state->cpumask);
+        }
     }
 
     while (true) {
@@ -3381,7 +3418,7 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
     if (threadpool->pause) {
        // Update main thread prio and affinity to match the threadpool settings
        ggml_thread_apply_priority(threadpool->prio);
-       if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+       if (!threadpool->scoped_affinity && ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
            ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
        }
 
@@ -3399,7 +3436,8 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
 static struct ggml_threadpool * ggml_threadpool_new_impl(
     struct ggml_threadpool_params * tpp,
                struct ggml_cgraph * cgraph,
-                struct ggml_cplan * cplan) {
+                struct ggml_cplan * cplan,
+                bool scoped_affinity) {
 
     struct ggml_threadpool * threadpool =
         ggml_aligned_malloc(sizeof(struct ggml_threadpool));
@@ -3416,6 +3454,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->workers          = NULL;
         threadpool->n_threads        = tpp->n_threads;
         threadpool->poll             = tpp->poll;
+        threadpool->scoped_affinity  = scoped_affinity;
         threadpool->prio             = tpp->prio;
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
@@ -3460,7 +3499,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     if (!threadpool->pause) {
         // Update main thread prio and affinity at the start, otherwise we'll do it in resume
         ggml_thread_apply_priority(threadpool->prio);
-        if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+        if (!threadpool->scoped_affinity && ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
             ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
         }
     }
@@ -3470,7 +3509,84 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 }
 
 struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp) {
-    return ggml_threadpool_new_impl(tpp, NULL, NULL);
+    return ggml_threadpool_new_impl(tpp, NULL, NULL, false);
+}
+
+struct ggml_threadpool * ggml_threadpool_new_scoped(struct ggml_threadpool_params * tpp) {
+#if defined(__linux__)
+    return ggml_threadpool_new_impl(tpp, NULL, NULL, true);
+#else
+    return ggml_threadpool_new(tpp);
+#endif
+}
+
+// OpenMP workers can execute subsequent graphs from unrelated backends.
+static void ggml_graph_compute_scoped(struct ggml_compute_state * state) {
+#if defined(__linux__)
+    cpu_set_t saved;
+    const bool restore = ggml_thread_cpumask_is_valid(state->cpumask) &&
+                         sched_getaffinity(0, sizeof(saved), &saved) == 0 &&
+                         ggml_thread_apply_scoped_affinity(state->cpumask);
+#endif
+
+    ggml_graph_compute_thread(state);
+
+#if defined(__linux__)
+    if (restore) {
+        sched_setaffinity(0, sizeof(saved), &saved);
+    }
+#endif
+}
+
+// An isolated [gate, up, SwiGLU, down] split has no remaining CPU work
+// when the expert provider accepts it. Resolve the two branches by their
+// edges, independent of DFS order. A graph view retains the full use counts.
+static bool ggml_cpu_try_moe_split(const struct ggml_cgraph * graph) {
+    struct ggml_tensor * const * n = graph->nodes;
+    const struct ggml_tensor * act = n[2];
+    struct ggml_tensor * down = n[3];
+    if (n[0]->op != GGML_OP_MUL_MAT_ID || n[1]->op != GGML_OP_MUL_MAT_ID ||
+        act->op != GGML_OP_GLU || ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU ||
+        act->op_params[1] || down->op != GGML_OP_MUL_MAT_ID || down->src[1] != act ||
+        !((act->src[0] == n[0] && act->src[1] == n[1]) ||
+          (act->src[0] == n[1] && act->src[1] == n[0]))) {
+        return false;
+    }
+    const struct ggml_tensor * x = n[0]->src[1];
+    const struct ggml_tensor * ids = n[0]->src[2];
+    if (!x || !ids || !x->data || !ids->data || !down->data || x != n[1]->src[1] ||
+        x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        !ggml_is_vector(x) || !ggml_is_vector(ids) || x->ne[0] < 1 || ids->ne[0] < 1 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(ids) || !ggml_is_contiguous(down) ||
+        !ggml_are_same_shape(n[0], n[1]) || !ggml_are_same_shape(n[0], act) ||
+        down->ne[0] != x->ne[0] || !graph->use_counts || !graph->visited_hash_set.size) {
+        return false;
+    }
+    for (int j = 0; j < 4; ++j) {
+        const struct ggml_tensor * t = n[j];
+        if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || t->type != GGML_TYPE_F32 ||
+            t->view_src || (j < 3 && !ggml_node_has_n_uses(graph, j, 1))) {
+            return false;
+        }
+        if (t == act) {
+            continue;
+        }
+        const struct ggml_tensor * w = t->src[0];
+        if (!w || !w->data || !ggml_is_contiguous(w) || t->op_params[0] || t->src[2] != ids ||
+            (j < 2 && w->type != n[0]->src[0]->type) || w->ne[2] != n[0]->src[0]->ne[2] || w->ne[3] != 1 ||
+            w->ne[0] != t->src[1]->ne[0] || w->ne[1] != t->ne[0] ||
+            t->ne[1] != ids->ne[0] || t->ne[2] != 1 || t->ne[3] != 1) {
+            return false;
+        }
+    }
+    for (int64_t i = 0; i < ids->ne[0]; ++i) {
+        int32_t id;
+        memcpy(&id, (const char *) ids->data + i*ids->nb[0], sizeof(id));
+        if (id < 0 || id >= n[0]->src[0]->ne[2]) {
+            return false; // masked rows need the CPU scatter semantics
+        }
+    }
+    return ggml_cpu_moe_fuse(act->src[1], act->src[0], down);
 }
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
@@ -3479,6 +3595,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     GGML_ASSERT(cplan);
     GGML_ASSERT(cplan->n_threads > 0);
     GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
+
+    if (cgraph->n_nodes == 4 && !ggml_cpu_disable_fusion && !cplan->use_ref && ggml_cpu_try_moe_split(cgraph)) {
+        return cplan->abort_callback && cplan->abort_callback(cplan->abort_callback_data)
+            ? GGML_STATUS_ABORTED : GGML_STATUS_SUCCESS;
+    }
 
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
@@ -3514,7 +3635,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         disposable_threadpool = true;
 
         struct ggml_threadpool_params ttp = ggml_threadpool_params_default(n_threads);
-        threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan);
+        threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan, false);
     } else {
         // Reset some of the parameters that need resetting
         // No worker threads should be accessing the parameters below at this stage
@@ -3545,10 +3666,15 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             int ith = omp_get_thread_num();
 
             ggml_thread_apply_priority(threadpool->prio);
-            if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
-                ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
+            struct ggml_compute_state * state = &threadpool->workers[ith];
+            if (threadpool->scoped_affinity) {
+                ggml_graph_compute_scoped(state);
+            } else {
+                if (ggml_thread_cpumask_is_valid(state->cpumask)) {
+                    ggml_thread_apply_affinity(state->cpumask);
+                }
+                ggml_graph_compute_thread(state);
             }
-            ggml_graph_compute_thread(&threadpool->workers[ith]);
         }
 #if defined(__ANDROID__)
         if (saved_blocktime >= 0) {
@@ -3557,7 +3683,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #endif
     } else {
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
-        ggml_graph_compute_thread(&threadpool->workers[0]);
+        struct ggml_compute_state * state = &threadpool->workers[0];
+        if (threadpool->scoped_affinity) {
+            ggml_graph_compute_scoped(state);
+        } else {
+            ggml_graph_compute_thread(state);
+        }
     }
 #else
     if (n_threads > threadpool->n_threads) {
@@ -3569,7 +3700,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_graph_compute_kickoff(threadpool, n_threads);
 
     // This is a work thread too
-    ggml_graph_compute_thread(&threadpool->workers[0]);
+    struct ggml_compute_state * state = &threadpool->workers[0];
+    if (threadpool->scoped_affinity) {
+        ggml_graph_compute_scoped(state);
+    } else {
+        ggml_graph_compute_thread(state);
+    }
 #endif
 
     // don't leave affinity set on the main thread

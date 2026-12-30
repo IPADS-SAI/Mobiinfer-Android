@@ -227,6 +227,78 @@ object MainActivityLifecycleGuard {
         return ScannedModelRegistry.directModel(file)
     }
 
+    enum class BusyReason {
+        NONE,
+        IMAGE_API_CONFLICT,
+        IMAGE_STACK,
+        CONTEXT_COMPACTING,
+        INLINE_MODEL_LOAD,
+        IMAGE_PREFILLING,
+        VIDEO_PROCESSING,
+        OMNI_BACKFILL_FINISHING,
+        THINKING,
+    }
+
+    enum class BackfillYieldDecision {
+        /** Truly busy (active call, generation, image stack, model load, etc.) -> explainBusy(). */
+        BLOCK_BUSY,
+        /** Only post-call Omni backfill/teardown is running -> cancelBackfill() and chain via onReleased {}. */
+        CANCEL_BACKFILL_AND_WAIT,
+        /** Ready to execute immediately without waiting. */
+        PROCEED_NOW,
+    }
+
+    /**
+     * Returns `true` when interactive composer and call controls should appear
+     * busy/dimmed. Post-call Omni ASR backfill is intentionally excluded so
+     * users can immediately send messages or start new calls after hangup.
+     */
+    fun isComposerBusy(
+        coreBusy: Boolean,
+        isVideoProcessing: Boolean,
+        inputEnabled: Boolean,
+    ): Boolean = coreBusy || isVideoProcessing || !inputEnabled
+
+    /**
+     * Maps current busy flags to a user-facing reason without ever misreporting
+     * post-call Omni ASR backfill/teardown as [BusyReason.THINKING].
+     */
+    fun resolveBusyReason(
+        imageApiBusy: Boolean,
+        imageStackBusy: Boolean,
+        contextCompacting: Boolean,
+        inlineModelLoading: Boolean,
+        imagePrefilling: Boolean,
+        videoProcessing: Boolean,
+        coreBusy: Boolean,
+        omniPostCallFinishing: Boolean,
+    ): BusyReason = when {
+        imageApiBusy -> BusyReason.IMAGE_API_CONFLICT
+        imageStackBusy -> BusyReason.IMAGE_STACK
+        contextCompacting -> BusyReason.CONTEXT_COMPACTING
+        inlineModelLoading -> BusyReason.INLINE_MODEL_LOAD
+        imagePrefilling -> BusyReason.IMAGE_PREFILLING
+        videoProcessing -> BusyReason.VIDEO_PROCESSING
+        !coreBusy && omniPostCallFinishing -> BusyReason.OMNI_BACKFILL_FINISHING
+        coreBusy -> BusyReason.THINKING
+        else -> BusyReason.NONE
+    }
+
+    /**
+     * Determines whether an interactive user action should block as busy,
+     * cancel background post-call ASR backfill and chain on NPU release, or
+     * proceed immediately.
+     */
+    fun resolveBackfillYieldAction(
+        coreBusy: Boolean,
+        omniPostCallFinishing: Boolean,
+        needsNpuRelease: Boolean = true,
+    ): BackfillYieldDecision = when {
+        coreBusy -> BackfillYieldDecision.BLOCK_BUSY
+        omniPostCallFinishing && needsNpuRelease -> BackfillYieldDecision.CANCEL_BACKFILL_AND_WAIT
+        else -> BackfillYieldDecision.PROCEED_NOW
+    }
+
     private fun normalizePath(path: String): String? = try {
         path.takeIf { it.isNotBlank() }?.let { java.io.File(it).canonicalPath }
     } catch (_: java.io.IOException) {

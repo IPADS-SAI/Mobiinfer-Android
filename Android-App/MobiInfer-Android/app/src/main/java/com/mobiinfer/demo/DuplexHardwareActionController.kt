@@ -43,6 +43,7 @@ internal class DuplexHardwareActionController(
     ) {
         val manager = context.getSystemService(CameraManager::class.java)
         val cameraId = runCatching { manager?.let(::rearFlashId) }.getOrNull()
+        rearFlashAvailable = cameraId != null
         if (manager != null && cameraId != null) {
             val callback = object : CameraManager.TorchCallback() {
                 override fun onTorchModeChanged(id: String, enabled: Boolean) {
@@ -88,32 +89,49 @@ internal class DuplexHardwareActionController(
     data class VibrationArguments(val pattern: VibrationPattern, val reason: String)
 
     private var disableTorch: (() -> Boolean)? = null
+    private var rearFlashAvailable: Boolean? = null
     private var released = false
     private var unregisterTorchCallback: (() -> Unit)? = null
     private var standaloneRequested = false
     private var standaloneConfirmed = false
 
+    @Volatile var onTorchStateChanged: ((Boolean) -> Unit)? = null
+
     @Synchronized
-    private fun updateStandaloneTorch(enabled: Boolean, unavailable: Boolean) {
-        if (!standaloneRequested) return
-        if (unavailable || (!enabled && standaloneConfirmed)) {
-            disableTorch = null
+    fun hasRearFlash(): Boolean =
+        rearFlashAvailable ?: (runCatching { findStandaloneTorch() }.getOrNull() != null)
+
+    @Synchronized
+    internal fun updateStandaloneTorch(enabled: Boolean, unavailable: Boolean) {
+        if (released) return
+        val wasEnabled = isTorchEnabled
+        if (standaloneRequested && (unavailable || (!enabled && standaloneConfirmed))) {
             standaloneRequested = false
+            disableTorch = null
         }
-        standaloneConfirmed = enabled
+        standaloneConfirmed = enabled && !unavailable
+        notifyTorchChange(wasEnabled)
     }
 
-    /** Whether this controller has an accepted on request with a pending off request. */
+    /** The preview may close before its repeating request accepts FLASH_MODE_OFF. */
+    @Synchronized
+    fun onCameraPreviewClosed() {
+        if (standaloneRequested || disableTorch == null) return
+        val wasEnabled = isTorchEnabled
+        disableTorch = null
+        notifyTorchChange(wasEnabled)
+    }
+
     @get:Synchronized
-    val isTorchEnabled: Boolean get() = disableTorch != null
+    val isTorchEnabled: Boolean get() = disableTorch != null || standaloneConfirmed
 
     @Synchronized
     fun setFlashlight(enabled: Boolean): FlashlightResult = flashlightRequest {
         when {
-            !enabled -> turnOffTorch()
+            !enabled -> turnOffTorch(includeExternal = true)
             released -> FlashlightResult.RELEASED
             isFrontCameraActive() -> FlashlightResult.FRONT_CAMERA_NO_FLASH
-            disableTorch != null -> FlashlightResult.OK
+            isTorchEnabled -> FlashlightResult.OK
             else -> turnOnTorch()
         }
     }
@@ -138,6 +156,7 @@ internal class DuplexHardwareActionController(
         !released && runCatching { dispatchVibration(pattern, reason) }.getOrDefault(false)
 
     private fun turnOnTorch(): FlashlightResult {
+        val wasEnabled = isTorchEnabled
         if (isRearCameraActive()) {
             val apply = applyCamera2Torch ?: return FlashlightResult.CAMERA_UNAVAILABLE
             if (!apply(true)) return FlashlightResult.TORCH_REQUEST_FAILED
@@ -152,16 +171,31 @@ internal class DuplexHardwareActionController(
                 true
             }
         }
+        notifyTorchChange(wasEnabled)
         return FlashlightResult.OK
     }
 
-    private fun turnOffTorch(): FlashlightResult {
-        val disable = disableTorch ?: return FlashlightResult.OK
-        if (!disable()) return FlashlightResult.TORCH_REQUEST_FAILED
+    private fun turnOffTorch(includeExternal: Boolean = false): FlashlightResult {
+        val wasEnabled = isTorchEnabled
+        val disable = disableTorch
+        if (disable != null) {
+            if (!disable()) return FlashlightResult.TORCH_REQUEST_FAILED
+        } else if (includeExternal && standaloneConfirmed) {
+            val apply = findStandaloneTorch() ?: return FlashlightResult.NO_FLASH_UNIT
+            apply(false)
+        } else {
+            return FlashlightResult.OK
+        }
         disableTorch = null
         standaloneRequested = false
         standaloneConfirmed = false
+        notifyTorchChange(wasEnabled)
         return FlashlightResult.OK
+    }
+
+    private fun notifyTorchChange(wasEnabled: Boolean) {
+        val enabled = isTorchEnabled
+        if (enabled != wasEnabled) onTorchStateChanged?.invoke(enabled)
     }
 
     private inline fun flashlightRequest(request: () -> FlashlightResult): FlashlightResult = try {

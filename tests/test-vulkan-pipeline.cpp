@@ -7,6 +7,25 @@
 #include <thread>
 #include <vector>
 
+#ifdef TEST_VULKAN_PIPELINE_CACHE
+#include "ggml-cpp.h"
+#include "ggml-vulkan.h"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 static_assert(!ggml_vk_adreno_coopmat_fits(64, 64, 16, 64), "Adreno 850 first FP16 shape");
 static_assert(!ggml_vk_adreno_coopmat_fits(64, 32, 16, 64), "64 rows exceed the small tile");
 static_assert(!ggml_vk_adreno_coopmat_fits(64, 16, 16, 64), "narrower N still has 64 rows");
@@ -44,6 +63,59 @@ static_assert(!ggml_vk_use_medium_for_arm_mali_narrow_long_prefill(true, true, 1
 static_assert(ggml_vk_select_noncoopmat_matmul_tile(false, 16, 150, true, true, true) ==
                   ggml_vk_matmul_tile::small,
               "non-ARM keeps the existing selection");
+
+static_assert(ggml_vk_adreno_fast_mm_pad_n(8) == 8, "exact multiple of 8");
+static_assert(ggml_vk_adreno_fast_mm_pad_n(9) == 16, "odd N pads up to 16");
+static_assert(ggml_vk_adreno_fast_mm_pad_n(512) == 512, "prefill 512");
+static_assert(ggml_vk_adreno_fast_mm_tier(16) == 0, "small N uses 4x16 tier");
+static_assert(ggml_vk_adreno_fast_mm_tier(32) == 0, "N=32 stays in 4x16 tier");
+static_assert(ggml_vk_adreno_fast_mm_tier(64) == 1, "N=64 uses 8x8 tier");
+static_assert(ggml_vk_adreno_fast_mm_tier(512) == 2, "N=512 uses 16x8 tier");
+static_assert(ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  4096, 512, 14336, 256, 1, 1, 1, 1, 4096,
+                  33030144ULL, 29360128ULL, 1ULL << 30, 65535, 65535),
+              "standard Q4_K prefill is eligible");
+static_assert(ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  13, 17, 256, 256, 1, 1, 4, 2, 16,
+                  1872ULL, 139264ULL, 1ULL << 30, 65535, 65535),
+              "odd M/N with padded stride_d and batched broadcast is eligible");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  4096, 7, 14336, 256, 1, 1, 1, 1, 4096,
+                  33030144ULL, 401408ULL, 1ULL << 30, 65535, 65535),
+              "N < 8 falls back to standard path");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, false, true, true, true, true,
+                  4096, 512, 14336, 256, 1, 1, 1, 1, 4096,
+                  33030144ULL, 29360128ULL, 1ULL << 30, 65535, 65535),
+              "GGML_PREC_F32 falls back to fp32acc");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  4096, 512, 130, 4, 1, 1, 1, 1, 4096,
+                  1064960ULL, 266240ULL, 1ULL << 30, 65535, 65535),
+              "unaligned K for F16 falls back");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  4096, 512, 14336, 256, 1, 1, 1, 1, 4096,
+                  33030144ULL, 29360128ULL, 1024ULL, 65535, 65535),
+              "exceeding maxStorageBufferRange falls back cleanly");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, false, true,
+                  4096, 512, 14336, 256, 1, 1, 1, 1, 4096,
+                  33030144ULL, 29360128ULL, 1ULL << 30, 65535, 65535),
+              "non-contiguous src0 falls back cleanly");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  64, 16, 256, 256, 1, 1, 1, 1, 32,
+                  9216ULL, 16384ULL, 1ULL << 30, 65535, 65535),
+              "stride_d smaller than M is rejected");
+static_assert(!ggml_vk_adreno_fast_mm_eligible(
+                  true, true, true, true, true, true, true,
+                  64, 16, 256, 256, 1, 1, 1, 1, (1ULL << 29),
+                  9216ULL, 16384ULL, UINT64_MAX, 65535, 65535),
+              "padded stride_d * N overflowing uint32_t is rejected");
 
 struct mock_pipeline {
     std::string name = "test";
@@ -743,7 +815,334 @@ static int test_device_error_propagation() {
     return 0;
 }
 
-int main() {
+static int test_adreno_fast_mm_eligibility() {
+    const uint64_t gib = 1ULL << 30;
+    // Narrow M <= 32, long N > 32 (regression guard for narrow long-prefill shapes)
+    if (!ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            16, 150, 256, 256, 1, 1, 1, 1, 16,
+            2304ULL, 153600ULL, gib, 65535, 65535)) {
+        return 70;
+    }
+    // Single-row M = 1, odd N = 9
+    if (!ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            1, 9, 32, 32, 1, 1, 1, 1, 1,
+            18ULL, 1152ULL, gib, 65535, 65535)) {
+        return 71;
+    }
+    // Tier boundary checks
+    if (ggml_vk_adreno_fast_mm_tier(8) != 0 ||
+        ggml_vk_adreno_fast_mm_tier(32) != 0 ||
+        ggml_vk_adreno_fast_mm_tier(33) != 1 ||
+        ggml_vk_adreno_fast_mm_tier(64) != 1 ||
+        ggml_vk_adreno_fast_mm_tier(65) != 2 ||
+        ggml_vk_adreno_fast_mm_tier(2048) != 2) {
+        return 72;
+    }
+    // N_pad alignment checks across odd/even values
+    for (uint32_t n = 1; n <= 72; ++n) {
+        const uint32_t padded = ggml_vk_adreno_fast_mm_pad_n(n);
+        if (padded < n || (padded % 8u) != 0u || padded - n >= 8u) {
+            return 73;
+        }
+    }
+    // Reject disabled / no-fp16 / unsupported type / unsupported src1 / non-contiguous src1
+    if (ggml_vk_adreno_fast_mm_eligible(false, true, true, true, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 64, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, false, true, true, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 64, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, true, true, false, true, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 64, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, true, true, true, false, true, true, 64, 64, 256, 256, 1, 1, 1, 1, 64, 9216, 65536, gib, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(true, true, true, true, true, true, false, 64, 64, 256, 256, 1, 1, 1, 1, 64, 9216, 65536, gib, 65535, 65535)) {
+        return 74;
+    }
+    // Reject invalid batch broadcast divisibility
+    if (ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 64, 256, 256, 3, 1, 4, 1, 64,
+            27648, 262144, gib, 65535, 65535)) {
+        return 75;
+    }
+    // Reject 32-bit B_T index overflow and workgroup count overflow
+    if (ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 65536, 262144, 256, 1, 1, 2, 1, 64,
+            9216, 65536, UINT64_MAX, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            4096, 512, 14336, 256, 1, 1, 1, 1, 4096,
+            33030144, 29360128, gib, 2, 65535)) {
+        return 76;
+    }
+    // Reject padded stride_d 32-bit overflow (stride_d > UINT32_MAX, stride_d*N, stride_batch_d*batch, or D > max_range)
+    if (ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 16, 256, 256, 1, 1, 1, 1, (uint64_t)UINT32_MAX + 1ULL,
+            9216, 16384, UINT64_MAX, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 16, 256, 256, 1, 1, 2, 1, (1ULL << 28),
+            9216, 32768, UINT64_MAX, 65535, 65535) ||
+        ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 16, 256, 256, 1, 1, 1, 1, 1024,
+            9216, 16384, 32768ULL, 65535, 65535)) {
+        return 78;
+    }
+    return 0;
+}
+
+#ifdef TEST_VULKAN_PIPELINE_CACHE
+namespace fs = std::filesystem;
+
+static std::atomic<bool> cache_loaded{false};
+
+static void record_cache_load(ggml_log_level level, const char * text, void *) {
+    if (std::strstr(text, "loaded persistent pipeline cache")) {
+        cache_loaded = true;
+    }
+    if (level >= GGML_LOG_LEVEL_WARN) {
+        std::fputs(text, stderr);
+    }
+}
+
+static fs::path find_cache_file(const fs::path & directory) {
+    fs::path file;
+    for (const auto & entry : fs::directory_iterator(directory)) {
+        const auto name = entry.path().filename().string();
+        if (name.find(".tmp.") != std::string::npos) {
+            return {};
+        }
+        if (name.compare(0, 8, "vkpc-v1-") == 0 && entry.path().extension() == ".bin") {
+            if (!file.empty()) {
+                return {};
+            }
+            file = entry.path();
+        }
+    }
+    return file;
+}
+
+static int pipeline_cache_child(const char * directory, const char * mode, bool warm) {
+    if (setenv("GGML_VK_PIPELINE_CACHE_DIR", directory, 1) ||
+            setenv("GGML_VK_PIPELINE_CACHE_BUILD", "test-build-1", 1)) {
+        return 1;
+    }
+    // Device-type auto-selection deliberately skips software-only Vulkan ICDs.
+    if (!getenv("GGML_VK_VISIBLE_DEVICES") && setenv("GGML_VK_VISIBLE_DEVICES", "0", 1)) {
+        return 1;
+    }
+    ggml_log_set(record_cache_load, nullptr);
+    if (std::strcmp(mode, "retry") == 0) {
+        const std::string visible = getenv("GGML_VK_VISIBLE_DEVICES");
+        if (setenv("GGML_VK_VISIBLE_DEVICES", "0,2147483647", 1) || ggml_backend_vk_reg() ||
+                setenv("GGML_VK_VISIBLE_DEVICES", visible.c_str(), 1)) {
+            return 1;
+        }
+    }
+
+    // Each lane enters the production instance and logical-device init paths.
+    std::array<ggml_backend_buffer_type_t, 4> types{};
+    std::array<std::thread, types.size()> lanes;
+    std::atomic<bool> start{false};
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        lanes[i] = std::thread([&, i] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            types[i] = ggml_backend_vk_buffer_type(0);
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto & lane : lanes) {
+        lane.join();
+    }
+    if (!types.front()) {
+        const auto reg = ggml_backend_vk_reg();
+        if (!reg || ggml_backend_reg_dev_count(reg) == 0) {
+            return getenv("GGML_VK_TEST_REQUIRE_DEVICE") ? 1 : 77;
+        }
+    }
+    for (auto type : types) {
+        if (!type || type != types.front()) {
+            std::fputs("Concurrent Vulkan initialization did not publish one device\n", stderr);
+            return 1;
+        }
+    }
+    if (cache_loaded != warm) {
+        std::fprintf(stderr, "Unexpected cache load for %s (expected warm=%d)\n", mode, warm);
+        return 1;
+    }
+    if (std::strcmp(mode, "load") == 0 || std::strcmp(mode, "retry") == 0) {
+        return 0;
+    }
+
+    // Force lazy compute pipeline creation through a real Vulkan dispatch.
+    ggml_backend_ptr backend(ggml_backend_vk_init(0));
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 2 + ggml_graph_overhead(), nullptr, true}));
+    if (!backend || !ctx) {
+        return 1;
+    }
+    auto * x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32);
+    auto * y = ggml_add(ctx.get(), x, x);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, y);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buffer) {
+        return 1;
+    }
+    std::array<float, 32> values;
+    values.fill(3.0f);
+    ggml_backend_tensor_set(x, values.data(), 0, sizeof(values));
+    if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+        return 1;
+    }
+    ggml_backend_tensor_get(y, values.data(), 0, sizeof(values));
+    if (std::any_of(values.begin(), values.end(), [](float v) { return v != 6.0f; })) {
+        return 1;
+    }
+
+    if (std::strcmp(mode, "shutdown") == 0) {
+        return 0;
+    }
+    if (std::strcmp(mode, "request") == 0) {
+        auto flush = reinterpret_cast<void (*)()>(
+            ggml_backend_reg_get_proc_address(ggml_backend_vk_reg(), "ggml_vk_pipeline_cache_request_flush"));
+        if (!flush) {
+            return 1;
+        }
+        flush();
+    }
+    for (int i = 0; i < 200; ++i) {
+        if (!find_cache_file(directory).empty()) {
+            return 0;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    std::fputs("Pipeline cache was not published while the device was live\n", stderr);
+    return 1;
+}
+
+static int run_cache_child(const fs::path & directory, const char * mode, bool warm) {
+    const char * args[] = {"test-vulkan-pipeline", "--cache-child", directory.c_str(), mode, warm ? "1" : "0", nullptr};
+    std::array<char *, 6> argv{};
+    std::transform(std::begin(args), std::end(args), argv.begin(), [](const char * arg) {
+        return const_cast<char *>(arg);
+    });
+    pid_t pid;
+    if (posix_spawn(&pid, "/proc/self/exe", nullptr, nullptr, argv.data(), environ) != 0) {
+        return 1;
+    }
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+static std::vector<char> read_cache_file(const fs::path & file) {
+    std::ifstream input(file, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+static void write_cache_file(const fs::path & file, const std::vector<char> & bytes) {
+    std::ofstream output;
+    output.exceptions(std::ios::badbit | std::ios::failbit);
+    output.open(file, std::ios::binary);
+    output.write(bytes.data(), bytes.size());
+    output.close();
+}
+
+static int test_persistent_pipeline_cache() {
+    auto pattern = (fs::temp_directory_path() / "ggml-vk-cache-XXXXXX").string();
+    const char * temp = mkdtemp(pattern.data());
+    if (!temp) {
+        return 1;
+    }
+    struct temp_directory {
+        fs::path path;
+        ~temp_directory() { std::error_code ec; fs::remove_all(path, ec); }
+    } directory{temp};
+
+    const int cold = run_cache_child(directory.path, "request", false);
+    if (cold != 0) {
+        return cold;
+    }
+    const auto file = find_cache_file(directory.path);
+    const auto original = read_cache_file(file);
+    if (original.size() < 88 || std::string(original.data(), 8) != "GGVKPC01" ||
+            run_cache_child(directory.path, "retry", true) != 0) {
+        return 1;
+    }
+
+    // The fallback must let actual pipeline creation proceed and replace the bad
+    // file at shutdown. A subsequent fresh process verifies the replacement.
+    const auto recovered = [&] {
+        return run_cache_child(directory.path, "shutdown", false) == 0 &&
+               run_cache_child(directory.path, "load", true) == 0;
+    };
+    auto corrupted = original;
+    corrupted[16] ^= 1;  // CRC32 only, leaving the Vulkan blob intact.
+    write_cache_file(file, corrupted);
+    if (!recovered()) {
+        std::fputs("Corrupted cache did not recover\n", stderr);
+        return 1;
+    }
+    // A correct CRC alone does not make a Vulkan header compatible.
+    corrupted = original;
+    corrupted[56] ^= 1;  // Vulkan header size
+    uint32_t crc = 0xffffffffU;
+    for (size_t i = 56; i < corrupted.size(); ++i) {
+        crc ^= static_cast<uint8_t>(corrupted[i]);
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320U : 0);
+        }
+    }
+    crc ^= 0xffffffffU;
+    for (int byte = 0; byte < 4; ++byte) {
+        corrupted[16 + byte] = static_cast<char>(crc >> (8 * byte));
+    }
+    write_cache_file(file, corrupted);
+    if (!recovered()) {
+        std::fputs("Incompatible Vulkan cache header did not recover\n", stderr);
+        return 1;
+    }
+    fs::resize_file(file, original.size() - 1);
+    if (!recovered()) {
+        std::fputs("Truncated cache did not recover\n", stderr);
+        return 1;
+    }
+    fs::resize_file(file, 64ull * 1024 * 1024 + 1);
+    if (!recovered()) {
+        std::fputs("Oversized cache did not recover\n", stderr);
+        return 1;
+    }
+    const auto target = directory.path / "symlink-target";
+    fs::rename(file, target);
+    fs::create_symlink(target.filename(), file);
+    const auto target_contents = read_cache_file(target);
+    if (!recovered() || fs::is_symlink(file) || read_cache_file(target) != target_contents) {
+        std::fputs("Symlink cache did not recover safely\n", stderr);
+        return 1;
+    }
+    fs::remove(file);
+    if (run_cache_child(directory.path, "debounce", false) != 0) {
+        return 1;
+    }
+    std::puts("Vulkan cache passed cold, warm, corruption, truncation, size cap, symlink and concurrent init checks");
+    return 0;
+}
+#endif
+
+int main(int argc, char ** argv) {
+#ifdef TEST_VULKAN_PIPELINE_CACHE
+    if (argc == 5 && std::strcmp(argv[1], "--cache-child") == 0) {
+        return pipeline_cache_child(argv[2], argv[3], argv[4][0] == '1');
+    }
+#else
+    (void) argc;
+    (void) argv;
+#endif
     struct mock_device { bool async_use_transfer_queue = true; } device;
     struct mock_context {
         std::shared_ptr<int> compute_ctx = std::make_shared<int>(0);
@@ -838,5 +1237,16 @@ int main() {
     if (rc != 0) {
         return rc;
     }
-    return test_complete_pending_submit();
+    rc = test_adreno_fast_mm_eligibility();
+    if (rc != 0) {
+        std::fprintf(stderr, "Adreno matrix multiply eligibility check failed (%d)\n", rc);
+        return rc;
+    }
+    rc = test_complete_pending_submit();
+#ifdef TEST_VULKAN_PIPELINE_CACHE
+    if (rc == 0) {
+        return test_persistent_pipeline_cache();
+    }
+#endif
+    return rc;
 }

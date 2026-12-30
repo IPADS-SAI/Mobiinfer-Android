@@ -139,4 +139,7 @@
     <color name="model_card_primary_button_text">#FFFFFFFF</color>
     <color name="model_card_action_ripple_primary">#33FFFFFF</color>
     <color name="model_card_shadow">#17000000</color>
+    <color name="video_call_icon_on_dark">#FFFFFFFF</color>
+    <color name="video_call_voice_ring_fill">#26FFFFFF</color>
+    <color name="video_call_voice_ring_stroke">#38FFFFFF</color>
 </resources>
