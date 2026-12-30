@@ -82,6 +82,8 @@ internal class LlamaGenerationCoordinator(
 
     companion object {
         private const val TAG = "LlamaEngine"
+        private const val PROMPT_CONTEXT_OVERFLOW = 3
+        private const val PROMPT_CONTEXT_OVERFLOW_RELOAD_REQUIRED = 4
 
         internal fun resolveExecutionPath(
             useServerFirst: Boolean,
@@ -1013,8 +1015,16 @@ internal class LlamaGenerationCoordinator(
             }
             pendingNativeImages.clear()
             enteredNativePrompt = true
-            processUserPromptNative(message, effectivePredictLength).let { result ->
-                if (result != 0) {
+            when (val result = processUserPromptNative(message, effectivePredictLength)) {
+                0 -> Unit
+                PROMPT_CONTEXT_OVERFLOW, PROMPT_CONTEXT_OVERFLOW_RELOAD_REQUIRED -> {
+                    setPendingNativeVideoPrefill(false)
+                    throw NativeContextOverflowException(
+                        contextLimit = activeContextSize,
+                        requiresReload = result == PROMPT_CONTEXT_OVERFLOW_RELOAD_REQUIRED,
+                    )
+                }
+                else -> {
                     val detail = nativeErrorSuffix()
                     Log.e(TAG, "Failed to process user prompt: $result$detail")
                     throw IllegalStateException("Failed to process user prompt (code: $result)$detail")
@@ -1107,9 +1117,13 @@ internal class LlamaGenerationCoordinator(
             }
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Error during generation!", e)
-            CriticalLog.log("llama", "generation failed (model=$diagModelId): ${e.message}")
             val isOverflow = ServerFirstChatBridge.isContextOverflowError(e)
+            if (e is NativeContextOverflowException) {
+                Log.w(TAG, "User prompt exceeds the active context window (${e.contextLimit} tokens)")
+            } else {
+                Log.e(TAG, "Error during generation!", e)
+                CriticalLog.log("llama", "generation failed (model=$diagModelId): ${e.message}")
+            }
             requestDiagnosticsStore.recordTurn(
                 requestSeq = reqSeq,
                 path = jniExecPath,
@@ -1123,13 +1137,17 @@ internal class LlamaGenerationCoordinator(
                 lifecycle = lifecycleDelta,
                 serverDiag = if (enteredNativePrompt) readNativeDiagnosticsSafe() else null,
             )
-            try {
-                cancelGenerationNative()
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
+            if (e is NativeContextOverflowException && ServerFirstChatBridge.isRecoverableClientError(e)) {
+                setState(LlamaState.ModelReady)
+            } else {
+                try {
+                    cancelGenerationNative()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                }
+                setState(LlamaState.Error(e))
             }
-            setState(LlamaState.Error(e))
             throw e
         } finally {
             consumeDeferredVideoSliceRestore()

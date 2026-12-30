@@ -977,7 +977,8 @@ try {
     int requested_ctx = context_size > 0
         ? static_cast<int>(context_size)
         : (g_moe ? kDefaultContextSize : DenseSession::kDefaultContextSize);
-    if (!g_moe && tight_vmem && requested_ctx > DenseSession::kTightVmemContextSize) {
+    // Direct dense loads enforce their limit after checking the loaded GGUF in init_context.
+    if (dense_server_first && tight_vmem && requested_ctx > DenseSession::kTightVmemContextSize) {
         LOGw("%s: clamping dense n_ctx=%d -> %d on tight-VMEM Hexagon device",
              __func__, requested_ctx, DenseSession::kTightVmemContextSize);
         requested_ctx = DenseSession::kTightVmemContextSize;

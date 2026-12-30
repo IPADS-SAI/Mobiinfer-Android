@@ -33,6 +33,10 @@ object ModelPrefsStore {
     const val KEY_MEMORY_BUDGET_V2_MB = "minicpm47_memory_budget_v2_mb"
     const val KEY_RUNTIME_RELOAD = "minicpm47_memory_budget_reload_pending"
     const val KEY_CONTEXT_SIZE = "context_size_tokens"
+    private const val KEY_QWEN3_VL_V75_CONTEXT = "qwen3_vl_4b_v75_context_tokens"
+    const val QWEN3_VL_V75_DEFAULT = 4096
+    const val QWEN3_VL_V75_EXPERIMENTAL = 8192
+    val qwen3VlV75Presets = listOf(1024, 2048, QWEN3_VL_V75_DEFAULT, QWEN3_VL_V75_EXPERIMENTAL)
     const val KEY_ELASTIC_RESIZE = "moe_elastic_resize_enabled"
     // One-time migration flag so Xiaomi/Redmi/POCO/BlackShark users upgrading from
     // releases where elastic resize defaulted to true are switched off once without
@@ -495,15 +499,36 @@ object ModelPrefsStore {
     fun modelMaxContextSize(model: ModelInfo): Int =
         if (supportsStreamingMillionContext(model)) MAX_STREAMING_CONTEXT_SIZE else model.maxContextSize
 
+    internal fun usesQwen3VlV75Context(
+        model: ModelInfo,
+        lowVmem: Boolean,
+        soc: String = currentSocModel(),
+        backendDescription: String = LlamaEngine.getActiveBackendDescription(),
+    ): Boolean = lowVmem && model.backend.isHexagonNpu && !model.isLocal &&
+        model.id == "qwen3-vl-4b-instruct" && model.ggufFileName == "Qwen3VL-4B-Instruct-Q4_K_M.gguf" &&
+        soc == "SM8650" && HexagonArch.fromBackendDescription(backendDescription) == HexagonArch.V75
+
+    // Keep experimental 8K opt-in even if a different model saved a large global window.
+    internal fun qwen3VlV75Context(preferences: SharedPreferences): Int =
+        preferences.getInt(KEY_QWEN3_VL_V75_CONTEXT, QWEN3_VL_V75_DEFAULT)
+            .takeIf { it in qwen3VlV75Presets } ?: QWEN3_VL_V75_DEFAULT
+
+    internal fun setQwen3VlV75Context(preferences: SharedPreferences, value: Int) {
+        require(value in qwen3VlV75Presets)
+        val editor = preferences.edit().putInt(KEY_QWEN3_VL_V75_CONTEXT, value)
+        if (value != qwen3VlV75Context(preferences)) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
+        editor.apply()
+    }
+
     /**
      * Effective maximum context size for [model] on a device with [totalRamMb] decimal MB RAM.
      *
      * When [lowVmem] is true (Hexagon v73/v75 32-bit HAP_mmap window, where KV cache is
-     * contiguous F16 without paging or Q8_0 quantization), clamps to the same safe ceilings
+     * contiguous), clamps to the same safe ceilings
      * enforced natively in `moe_clamp_context_size()` and `init_context()`:
      * - Hybrid GDN MoE (Qwen4 / Qwen3.5): 32K
      * - All-attention / other MoE (e.g. MiniCPM5, Qwen3-30B): 16K (>= 12 GB) / 8K (< 12 GB)
-     * - Dense models on Hexagon NPU: 2K (`TIGHT_VMEM_CONTEXT_SIZE`)
+     * - Dense models: 2K (the SM8650 Qwen3-VL override is handled in getMaxContextSize)
      */
     @JvmOverloads
     fun effectiveMaxContextSizeFor(
@@ -535,6 +560,11 @@ object ModelPrefsStore {
         lowVmem: Boolean = false,
     ): Int {
         val model = getSelectedModel(context, activeBackend)
+        if (usesQwen3VlV75Context(model, lowVmem)) return QWEN3_VL_V75_EXPERIMENTAL
+        return maxContextSize(context, model, lowVmem)
+    }
+
+    private fun maxContextSize(context: Context, model: ModelInfo, lowVmem: Boolean): Int {
         val modelMax = modelMaxContextSize(model)
         if (!lowVmem && modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -550,7 +580,13 @@ object ModelPrefsStore {
         activeBackend: RuntimeBackend,
         lowVmem: Boolean = false,
     ): Int =
-        getContextSize(prefs(context), getMaxContextSize(context, activeBackend, lowVmem))
+        getContextSize(context, getSelectedModel(context, activeBackend), lowVmem)
+
+    internal fun getContextSize(context: Context, model: ModelInfo, lowVmem: Boolean): Int {
+        val preferences = prefs(context)
+        if (usesQwen3VlV75Context(model, lowVmem)) return qwen3VlV75Context(preferences)
+        return getContextSize(preferences, maxContextSize(context, model, lowVmem))
+    }
 
     internal fun getContextSize(preferences: SharedPreferences, maxContextSize: Int): Int {
         val stored = preferences.getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE)
@@ -569,8 +605,14 @@ object ModelPrefsStore {
         activeBackend: RuntimeBackend,
         value: Int,
         lowVmem: Boolean = false,
-    ) =
-        setContextSize(prefs(context), getMaxContextSize(context, activeBackend, lowVmem), value)
+    ) {
+        val model = getSelectedModel(context, activeBackend)
+        if (usesQwen3VlV75Context(model, lowVmem)) {
+            setQwen3VlV75Context(prefs(context), value)
+        } else {
+            setContextSize(prefs(context), maxContextSize(context, model, lowVmem), value)
+        }
+    }
 
     internal fun setContextSize(preferences: SharedPreferences, maxContextSize: Int, value: Int) {
         require(value in MIN_CONTEXT_SIZE..maxContextSize && value % CONTEXT_SIZE_STEP == 0)

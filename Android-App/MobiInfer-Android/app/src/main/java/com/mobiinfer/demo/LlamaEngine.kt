@@ -387,6 +387,8 @@ class LlamaEngine private constructor(
             ModelPrefsStore.getEffectiveMemoryBudgetMb(context, getSelectedModel(context))
         fun setMemoryBudgetMb(context: Context, value: Int) = ModelPrefsStore.setMemoryBudgetMb(context, value)
 
+        fun usesQwen3VlV75Context(context: Context): Boolean =
+            ModelPrefsStore.usesQwen3VlV75Context(getSelectedModel(context), isLowVmemDevice())
         fun getMaxContextSize(context: Context): Int =
             ModelPrefsStore.getMaxContextSize(context, getActiveBackend(), isLowVmemDevice())
         fun getContextSize(context: Context): Int =
@@ -741,6 +743,7 @@ class LlamaEngine private constructor(
             minicpmvVersion = ::getMinicpmvVersionNative,
             currentState = { _state.value },
             setState = { _state.value = it },
+            activeContextSize = { loadedContextSize.takeIf { it > 0 } ?: getContextSize(context) },
             isLoadedModelMoe = { loadedModelIsMoe },
             isLoadedDenseUsingEmbeddedServer = { loadedDenseUsingEmbeddedServer },
             isLoadedHexagonNpu = { getLoadedBackend()?.isHexagonNpu == true },
@@ -1494,7 +1497,7 @@ class LlamaEngine private constructor(
                 // Size the actual bundle resolved from pathToModel.
                 val elasticEnabled = ModelPrefsStore.isElasticResizeEnabled(context, modelInfo)
                 val effectiveBudgetMb = ModelPrefsStore.getEffectiveMemoryBudgetMb(context, modelInfo)
-                val requestedContextSize = getContextSize(context)
+                val requestedContextSize = ModelPrefsStore.getContextSize(context, modelInfo, isLowVmemDevice())
                 RuntimeLogBuffer.log(
                     "model",
                     "Loading ${modelInfo.id} (ctx=$requestedContextSize, budget=${effectiveBudgetMb}MB, elastic=$elasticEnabled)"

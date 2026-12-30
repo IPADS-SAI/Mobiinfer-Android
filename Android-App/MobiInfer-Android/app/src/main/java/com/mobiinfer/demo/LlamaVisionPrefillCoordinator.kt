@@ -24,6 +24,7 @@ internal class LlamaVisionPrefillCoordinator(
     private val minicpmvVersion: () -> Int,
     private val currentState: () -> LlamaState,
     private val setState: (LlamaState) -> Unit,
+    private val activeContextSize: () -> Int,
     private val isLoadedModelMoe: () -> Boolean,
     private val isLoadedDenseUsingEmbeddedServer: () -> Boolean,
     private val isLoadedHexagonNpu: () -> Boolean,
@@ -54,6 +55,7 @@ internal class LlamaVisionPrefillCoordinator(
 
     companion object {
         private const val TAG = "LlamaEngine"
+        private const val IMAGE_PREFILL_CONTEXT_OVERFLOW = 6
 
         internal fun canUseDirectRgbPrefill(
             skipNativePrefill: Boolean,
@@ -160,28 +162,30 @@ internal class LlamaVisionPrefillCoordinator(
         Log.i(TAG, "Prefilling image...")
         setState(LlamaState.PrefillingImage)
 
-        if (useDirectRgb) {
-            val result = prefillImageRgbNative(rawRgbBytes!!, rawRgbWidth, rawRgbHeight)
-            if (result != 0) {
-                serverFirstBridge.clearPendingImages()
-                pendingNativeImages.clear()
-                setState(LlamaState.ModelReady)
-                throw RuntimeException("Failed to prefill RGB image (code: $result)${nativeErrorSuffix()}")
-            }
+        val result = if (useDirectRgb) {
+            prefillImageRgbNative(rawRgbBytes!!, rawRgbWidth, rawRgbHeight)
         } else {
             serverFirstBridge.addPendingImage(imageData)
-            if (!skipNativePrefill) {
+            if (skipNativePrefill) {
+                0
+            } else {
                 if (loadedMoe || denseEmbedded) {
                     pendingNativeImages.add(imageData)
                 }
-                val result = prefillImageNative(imageData, imageData.size)
-                if (result != 0) {
-                    serverFirstBridge.clearPendingImages()
-                    pendingNativeImages.clear()
-                    setState(LlamaState.ModelReady)
-                    throw RuntimeException("Failed to prefill image (code: $result)${nativeErrorSuffix()}")
-                }
+                prefillImageNative(imageData, imageData.size)
             }
+        }
+        if (result != 0) {
+            serverFirstBridge.clearPendingImages()
+            pendingNativeImages.clear()
+            if (result == IMAGE_PREFILL_CONTEXT_OVERFLOW) {
+                val error = NativeContextOverflowException(activeContextSize(), requiresReload = true)
+                setState(LlamaState.Error(error))
+                throw error
+            }
+            setState(LlamaState.ModelReady)
+            val imageKind = if (useDirectRgb) "RGB image" else "image"
+            throw RuntimeException("Failed to prefill $imageKind (code: $result)${nativeErrorSuffix()}")
         }
         Log.i(TAG, "Image prefilled!")
         setState(LlamaState.ModelReady)
@@ -233,6 +237,11 @@ internal class LlamaVisionPrefillCoordinator(
                 } else {
                     prefillImageNative(frame, frame.size)
                 }
+                if (rc == IMAGE_PREFILL_CONTEXT_OVERFLOW) {
+                    val error = NativeContextOverflowException(activeContextSize(), requiresReload = true)
+                    setState(LlamaState.Error(error))
+                    throw error
+                }
                 if (rc != 0) {
                     throw RuntimeException(
                         "Failed to prefill video frame ${idx + 1}/${frames.size} (code: $rc)"
@@ -251,7 +260,9 @@ internal class LlamaVisionPrefillCoordinator(
                 Log.i(TAG, "Restoring image_max_slice_nums=$savedSliceCap after video")
                 setImageMaxSliceNumsNative(savedSliceCap)
             }
-            setState(LlamaState.ModelReady)
+            if (currentState() is LlamaState.PrefillingImage) {
+                setState(LlamaState.ModelReady)
+            }
             runCatchingNonCancellation { consumePendingPressure() }
             try {
                 localApiCoordinator.consumePendingSilentLoopbackDowngradeLocked()

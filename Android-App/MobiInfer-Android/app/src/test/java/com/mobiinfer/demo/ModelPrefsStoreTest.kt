@@ -557,6 +557,38 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun qwen3VlExtendedContextRequiresTheTestedNpuBundle() {
+        val model = requireNotNull(ModelInfo.findModelFor("qwen3-vl-4b-instruct", RuntimeBackend.NPU_HEXAGON))
+        fun supported(candidate: ModelInfo = model, lowVmem: Boolean = true,
+                      soc: String = "SM8650", backend: String = "Hexagon NPU (v75)") =
+            ModelPrefsStore.usesQwen3VlV75Context(candidate, lowVmem, soc, backend)
+
+        assertTrue(supported())
+        assertFalse(supported(soc = "SM8635"))
+        assertFalse(supported(backend = "Hexagon NPU (v73)"))
+        assertFalse(supported(lowVmem = false))
+        assertFalse(supported(model.resolvedForBackend(RuntimeBackend.CPU)))
+        assertFalse(supported(model.copy(localRelativePath = model.ggufFileName)))
+        assertFalse(supported(ModelInfo.defaultModelFor(RuntimeBackend.NPU_HEXAGON)))
+    }
+
+    @Test
+    fun qwen3VlWindowIsIndependentAndRequiresExplicitExperimentalSelection() {
+        val prefs = FakeSharedPreferences()
+        prefs.data[ModelPrefsStore.KEY_CONTEXT_SIZE] = 16384
+        assertEquals(4096, ModelPrefsStore.qwen3VlV75Context(prefs))
+        for (size in listOf(8192, 2048, 1024, 4096)) {
+            ModelPrefsStore.setQwen3VlV75Context(prefs, size)
+            assertEquals(size, ModelPrefsStore.qwen3VlV75Context(prefs))
+            assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+            ModelPrefsStore.setQwen3VlV75Context(prefs, size)
+            assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        }
+        assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
+        assertTrue(runCatching { ModelPrefsStore.setQwen3VlV75Context(prefs, 6144) }.isFailure)
+    }
+
+    @Test
     fun contextSizeElasticResizeAndDmaPacingRoundTrip() {
         val prefs = FakeSharedPreferences()
         assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))

@@ -356,6 +356,21 @@ int DenseSession::load_mmproj(const std::string & mmproj_path, int image_max_sli
     return 0;
 }
 
+// Only the tested dense layout fits these contiguous KV profiles in the v75 mapping window.
+static bool supports_qwen3vl_v75_context(llama_model * model, const std::string & path, int n_ctx) {
+    if ((n_ctx != 4096 && n_ctx != 8192) || query_hexagon_arch() != 75 ||
+        android_prop_get("ro.soc.model") != "SM8650") {
+        return false;
+    }
+    const std::string_view filename = std::string_view(path).substr(path.find_last_of('/') + 1);
+    char arch[32]{};
+    return filename == "Qwen3VL-4B-Instruct-Q4_K_M.gguf" &&
+           llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 &&
+           std::string_view(arch) == "qwen3vl" && llama_model_n_layer(model) == 36 &&
+           llama_model_n_head_kv(model) == 8 && llama_model_n_ctx_train(model) >= n_ctx &&
+           probe_gguf_supports_tq4_kv(path);
+}
+
 llama_context * DenseSession::init_context(llama_model * model, int n_ctx) {
     if (!model) {
         LOGe("%s: model cannot be null", __func__);
@@ -374,7 +389,9 @@ llama_context * DenseSession::init_context(llama_model * model, int n_ctx) {
              __func__, effective_n_ctx, trained_context_size, trained_context_size);
         effective_n_ctx = trained_context_size;
     }
-    if (low_vmem && effective_n_ctx > kTightVmemContextSize) {
+    const bool qwen3vl_v75 = low_vmem && !is_moe_ &&
+        supports_qwen3vl_v75_context(model, loaded_model_path_, n_ctx);
+    if (low_vmem && !qwen3vl_v75 && effective_n_ctx > kTightVmemContextSize) {
         LOGw("%s: clamping dense n_ctx=%d -> %d on low-VMEM Hexagon device",
              __func__, effective_n_ctx, kTightVmemContextSize);
         effective_n_ctx = kTightVmemContextSize;
@@ -417,6 +434,11 @@ llama_context * DenseSession::init_context(llama_model * model, int n_ctx) {
     if (effective_n_ctx > 32768 && !low_vmem && resolved_kv == GGML_TYPE_F16) {
         LOGw("%s: upgrading F16 KV cache to Q8_0 for ultra-long context (%d)", __func__, effective_n_ctx);
         resolved_kv = GGML_TYPE_Q8_0;
+    }
+    if (qwen3vl_v75) {
+        resolved_kv = effective_n_ctx == 4096 ? GGML_TYPE_Q8_0 : GGML_TYPE_TQ4_0;
+        LOGi("%s: Qwen3-VL v75 context profile: n_ctx=%d, kv=%s",
+             __func__, effective_n_ctx, ggml_type_name(resolved_kv));
     }
     if (resolved_kv != GGML_TYPE_F16) {
         ctx_params.type_k = resolved_kv;
@@ -782,7 +804,12 @@ void DenseSession::record_image_tool_turn(const std::string & prompt, const std:
 }
 
 void DenseSession::begin_tool_history(const std::vector<RestoreTurn> & turns) {
-    build_tool_history_from_restore_turns(turns, tool_history_);
+    if (ctx_vision_) {
+        // Vision replays messages and image embeddings in order into KV.
+        tool_history_.clear();
+    } else {
+        build_tool_history_from_restore_turns(turns, tool_history_);
+    }
 }
 
 } // namespace mobiinfer

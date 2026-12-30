@@ -794,6 +794,8 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun contextPresetButtons(): List<Pair<Int, MaterialButton>> = listOf(
+        1024 to findViewById(R.id.btn_ctx_1k),
+        2048 to findViewById(R.id.btn_ctx_2k),
         4096 to findViewById(R.id.btn_ctx_4k),
         8192 to findViewById(R.id.btn_ctx_8k),
         16384 to findViewById(R.id.btn_ctx_16k),
@@ -806,6 +808,18 @@ class ModelManagerActivity : AppCompatActivity() {
     )
 
     private fun updateContextHintView(kvHintView: TextView, tokens: Int) {
+        val scoped = LlamaEngine.usesQwen3VlV75Context(this)
+        val fixedPrecision = scoped && tokens >= ModelPrefsStore.QWEN3_VL_V75_DEFAULT
+        val precisionVisibility = if (fixedPrecision) View.GONE else View.VISIBLE
+        findViewById<View>(R.id.card_kv_cache_precision).visibility = precisionVisibility
+        findViewById<View>(R.id.div_kv_cache_precision).visibility = precisionVisibility
+        if (scoped) {
+            val experimental = tokens == ModelPrefsStore.QWEN3_VL_V75_EXPERIMENTAL
+            kvHintView.setText(if (experimental) R.string.context_qwen3_vl_experimental_hint else R.string.context_qwen3_vl_hint)
+            kvHintView.setTextColor(getColor(if (experimental) R.color.welcome_chipset_standard else R.color.primary))
+            kvHintView.visibility = View.VISIBLE
+            return
+        }
         if (LlamaEngine.isLowVmemDevice()) {
             val maxSize = LlamaEngine.getMaxContextSize(this)
             val maxLabel = if (maxSize >= 1024 && maxSize % 1024 == 0) "${maxSize / 1024}K" else "$maxSize"
@@ -910,11 +924,21 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun refreshContextPresets() {
         val maxSize = LlamaEngine.getMaxContextSize(this)
         val currentSize = LlamaEngine.getContextSize(this)
-        syncContextSlider(findViewById(R.id.slider_context_size), maxSize, currentSize)
+        val scoped = LlamaEngine.usesQwen3VlV75Context(this)
+        val slider = findViewById<Slider>(R.id.slider_context_size)
+        slider.visibility = if (scoped) View.GONE else View.VISIBLE
+        syncContextSlider(slider, maxSize, currentSize)
+        findViewById<MaterialButton>(R.id.btn_ctx_8k).setText(
+            if (scoped) R.string.context_size_preset_8k_experimental else R.string.context_size_preset_8k
+        )
         val presetButtons = contextPresetButtons()
         var hasStreamingPreset = false
         for ((preset, button) in presetButtons) {
-            val supported = preset <= maxSize
+            val supported = if (scoped) {
+                preset in ModelPrefsStore.qwen3VlV75Presets
+            } else {
+                preset in PrefillProgress.CONTEXT_PRESETS && preset <= maxSize
+            }
             if (supported && PrefillProgress.usesStreamingKvOffload(preset)) {
                 hasStreamingPreset = true
             }

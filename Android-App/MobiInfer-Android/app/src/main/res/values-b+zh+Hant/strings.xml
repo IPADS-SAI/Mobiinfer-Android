@@ -391,6 +391,11 @@
     <string name="model_uncensored_enabled_toast">無限制模式已開啟，下一輪回覆立即生效</string>
     <string name="model_uncensored_disabled_toast">無限制模式已關閉，已恢復原版</string>
     <string name="model_uncensored_failed_toast">無限制適配下載或驗證失敗，請檢查網路後重試</string>
+    <string name="context_size_preset_1k">1K</string>
+    <string name="context_size_preset_2k">2K</string>
+    <string name="context_size_preset_8k_experimental">8K（實驗）</string>
+    <string name="context_qwen3_vl_hint">建議選用 4K，自動使用 Q8_0 快取。8K 為實驗選項，使用 TQ4_0 快取。</string>
+    <string name="context_qwen3_vl_experimental_hint">8K 使用實驗性 TQ4_0 快取。輸入較長時回應較慢，可能遺漏細節。日常建議選用 4K。</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
     <string name="context_size_preset_16k">16K</string>
@@ -412,6 +417,7 @@
     <string name="context_overflow_prompt">目前對話與輸入已超出上下文上限，無法繼續處理。請開啟新對話，或在「模型管理」中調大上下文長度。</string>
     <string name="context_overflow_prompt_with_limit">目前對話與輸入已超出上下文上限（%1$d tokens）。請開啟新對話，或在「模型管理」中調大上下文長度。</string>
     <string name="context_overflow_prompt_with_usage">目前對話與輸入已超出上下文上限（%1$d / %2$d tokens）。請開啟新對話，或在「模型管理」中調大上下文長度。</string>
+    <string name="context_overflow_prompt_at_limit">目前對話與輸入已超出上下文上限（%1$d tokens）。請開啟新對話，或縮短本次輸入。</string>
     <string name="output_limit_reached">已達到單次回覆長度上限，可傳送「繼續」接著生成。</string>
     <string name="model_pause">暫停</string>
     <string name="model_resume">繼續</string>

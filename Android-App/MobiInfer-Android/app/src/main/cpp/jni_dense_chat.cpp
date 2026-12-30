@@ -15,6 +15,12 @@ namespace {
 constexpr const char * kRoleSystem    = "system";
 constexpr const char * kRoleUser      = "user";
 constexpr const char * kRoleAssistant = "assistant";
+constexpr const char * kVisionUserHeader = "<|im_start|>user\n";
+constexpr const char * kVisionTurnEnd = "<|im_end|>\n";
+// JNI status codes consumed by the Android prompt and media coordinators.
+constexpr int kPromptContextFull = 3;
+constexpr int kPromptContextFullReload = 4;
+constexpr int kImageContextFull = 6;
 
 llama_tokens qwen_start_tokens(llama_context * ctx, const std::string & prompt, llama_pos & system) {
     return tokenize_qwen_start(prompt, system, [ctx](const std::string & text, bool first) {
@@ -32,6 +38,9 @@ void DenseSession::reset_long_term_states(bool clear_kv_cache) {
     context_truncated_ = false;
     image_prefilled_ = false;
     vision_mode_ = false;
+    vision_extra_kv_cells_ = 0;
+    vision_assistant_end_ = "";
+    vision_restore_overflow_ = false;
 
     if (clear_kv_cache && context_) {
         llama_memory_clear(llama_get_memory(context_), false);
@@ -113,7 +122,9 @@ std::string DenseSession::chat_add_and_format(
         if (!inputs.tools.empty()) {
             std::vector<common_chat_msg> messages;
             messages.push_back(new_msg);
-            messages.insert(messages.end(), tool_history_.begin(), tool_history_.end());
+            if (!ctx_vision_) {
+                messages.insert(messages.end(), tool_history_.begin(), tool_history_.end());
+            }
             inputs.messages = std::move(messages);
             inputs.add_generation_prompt = false;
         }
@@ -163,6 +174,62 @@ std::string DenseSession::chat_add_and_format(
     chat_msgs_.push_back(new_msg);
     LOGi("%s: Formatted and added %s message: \n%s\n", __func__, role.c_str(), formatted.c_str());
     return formatted;
+}
+
+std::string DenseSession::format_vision_tool_messages(
+        const std::vector<common_chat_msg> & messages, bool include_assistant) const {
+    common_chat_templates_inputs inputs;
+    inputs.add_generation_prompt = false;
+    inputs.use_jinja = true;
+    inputs.enable_thinking = enable_thinking_;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    inputs.tools = common_chat_tools_parse_oaicompat(nlohmann::ordered_json::parse(tool_schemas_json_));
+    common_chat_msg system;
+    system.role = kRoleSystem;
+    system.content = system_prompt_text_;
+    inputs.messages.push_back(std::move(system));
+    common_chat_msg user;
+    user.role = kRoleUser;
+    user.content = " ";
+    inputs.messages.push_back(std::move(user));
+    // A live tool call already has its assistant output in KV. On replay,
+    // both the call and its result have to be encoded.
+    auto first = messages.begin();
+    if (!include_assistant) {
+        inputs.messages.push_back(*first++);
+    }
+    const auto prefix = safe_chat_templates_apply(chat_templates_.get(), inputs).prompt;
+    inputs.messages.insert(inputs.messages.end(), first, messages.end());
+    const auto prompt = safe_chat_templates_apply(chat_templates_.get(), inputs).prompt;
+    if (prompt.compare(0, prefix.size(), prefix) != 0) {
+        LOGw("%s: could not append the image tool result with this template", __func__);
+        return {};
+    }
+    return prompt.substr(prefix.size());
+}
+
+std::string DenseSession::vision_turn_boundary() const {
+    std::string boundary = vision_assistant_end_;
+    if (!tool_history_.empty()) {
+        boundary += format_vision_tool_messages(tool_history_, boundary.empty());
+    }
+    return boundary;
+}
+
+bool DenseSession::vision_prompt_fits(
+        const mtmd_input_chunks * chunks, int reply_reserve, bool system_prefix_only) const {
+    const auto positions = mtmd_helper_get_n_pos(chunks);
+    const auto cells = static_cast<int64_t>(mtmd_helper_get_n_tokens(chunks));
+    const auto position = system_prefix_only ? system_prompt_position_ : current_position_;
+    const auto extra_cells = system_prefix_only ? 0 : vision_extra_kv_cells_;
+    const auto remaining = static_cast<int64_t>(n_ctx_) - kOverflowHeadroom - position - reply_reserve;
+    if (positions > remaining || extra_cells + cells > remaining) {
+        LOGw("%s: context full (position=%d, extra_cells=%lld, incoming_cells=%lld, context=%d)",
+             __func__, position, static_cast<long long>(extra_cells),
+             static_cast<long long>(cells), n_ctx_);
+        return false;
+    }
+    return true;
 }
 
 int DenseSession::decode_tokens_in_batches(
@@ -243,9 +310,9 @@ int DenseSession::apply_system_prompt(const std::string & prompt, bool keep_stat
         chat_msgs_.clear();
         const std::string text = formatted_system_prompt;
         system_prompt_text_ = text;
-        // Render FIRST, swap after so chat_add_and_format() sees pending tool schemas.
+        // Consume the pending schemas after chat_add_and_format() sees them.
         formatted_system_prompt = chat_add_and_format(kRoleSystem, text);
-        tool_schemas_json_.swap(tool_schemas_pending_json_);
+        tool_schemas_json_ = std::exchange(tool_schemas_pending_json_, {});
     }
 
     if (ctx_vision_) {
@@ -298,7 +365,8 @@ int DenseSession::apply_system_prompt(const std::string & prompt, bool keep_stat
 
     system_prompt_position_ = current_position_;
 
-    if (!tool_schemas_json_.empty()) {
+    // MTMD opens the assistant turn when the first user prompt arrives.
+    if (!ctx_vision_ && !tool_schemas_json_.empty()) {
         common_chat_templates_inputs inputs;
         inputs.use_jinja = true;
         inputs.enable_thinking = enable_thinking_;
@@ -319,35 +387,12 @@ int DenseSession::apply_system_prompt(const std::string & prompt, bool keep_stat
             if (applied.prompt.find(formatted_system_prompt) == 0) {
                 const std::string tail = applied.prompt.substr(formatted_system_prompt.size());
                 if (!tail.empty()) {
-                    if (ctx_vision_) {
-                        mtmd_input_text gen_text;
-                        gen_text.text          = tail.c_str();
-                        gen_text.add_special   = false;
-                        gen_text.parse_special = true;
-                        mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-                        if (mtmd_tokenize(ctx_vision_, chunks, &gen_text, nullptr, 0) != 0) {
-                            mtmd_input_chunks_free(chunks);
-                            LOGe("%s: mtmd_tokenize failed for the generation prompt", __func__);
-                            return 2;
-                        }
-                        llama_pos new_n_past;
-                        if (mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
-                                                    current_position_, 0, batch_size_,
-                                                    false, &new_n_past)) {
-                            mtmd_input_chunks_free(chunks);
-                            LOGe("%s: failed to decode the generation prompt", __func__);
-                            return 2;
-                        }
-                        current_position_ = new_n_past;
-                        mtmd_input_chunks_free(chunks);
-                    } else {
-                        const auto tokens = common_tokenize(context_, tail, false, true);
-                        if (decode_tokens_in_batches(tokens, current_position_, false)) {
-                            LOGe("%s: failed to decode the generation prompt", __func__);
-                            return 2;
-                        }
-                        current_position_ += static_cast<int>(tokens.size());
+                    const auto tokens = common_tokenize(context_, tail, false, true);
+                    if (decode_tokens_in_batches(tokens, current_position_, false)) {
+                        LOGe("%s: failed to decode the generation prompt", __func__);
+                        return 2;
                     }
+                    current_position_ += static_cast<int>(tokens.size());
                     LOGi("%s: generation prompt decoded at position %d: %.80s",
                          __func__, current_position_, tail.c_str());
                 }
@@ -365,10 +410,30 @@ int DenseSession::prefill_image_bitmap(mtmd_bitmap * bitmap, const char * caller
         LOGe("%s: null bitmap", caller);
         return 3;
     }
+    if (vision_restore_overflow_) {
+        mtmd_bitmap_free(bitmap);
+        return kImageContextFull;
+    }
 
     mtmd_input_text text;
-    const std::string image_prompt =
-        std::string(is_moe_ && !image_prefilled_ ? "<|im_start|>user\n" : "") + mtmd_default_marker();
+    const bool tools = !tool_schemas_json_.empty();
+    const bool tight_vmem = callbacks_.tight_htp_vmem();
+    const bool reclaim_history = tight_vmem && (!image_prefilled_ || !tools) &&
+        current_position_ > system_prompt_position_ + 1;
+    std::string image_prompt;
+    if (!image_prefilled_) {
+        if (tools) {
+            if (!reclaim_history) {
+                image_prompt = vision_turn_boundary();
+            } else if (!tool_history_.empty()) {
+                image_prompt = format_vision_tool_messages(tool_history_, /*include_assistant=*/true);
+            }
+        }
+        if (tools || is_moe_) {
+            image_prompt += kVisionUserHeader;
+        }
+    }
+    image_prompt += mtmd_default_marker();
     text.text = image_prompt.c_str();
     text.add_special = current_position_ == 0;
     text.parse_special = true;
@@ -385,36 +450,47 @@ int DenseSession::prefill_image_bitmap(mtmd_bitmap * bitmap, const char * caller
         return 4;
     }
 
-    const bool tight_vmem = callbacks_.tight_htp_vmem();
-    auto reclaim_vision_context = [&]() {
+    if (!vision_prompt_fits(chunks, 1, reclaim_history)) {
+        mtmd_input_chunks_free(chunks);
+        return kImageContextFull;
+    }
+    if (reclaim_history) {
         LOGi("%s: reclaiming vision KV: position %d -> %d (n_ctx=%d)",
              caller, static_cast<int>(current_position_), static_cast<int>(system_prompt_position_), n_ctx_);
-        llama_memory_seq_rm(llama_get_memory(context_), 0, system_prompt_position_, -1);
+        if (!llama_memory_seq_rm(llama_get_memory(context_), 0, system_prompt_position_, -1)) {
+            mtmd_input_chunks_free(chunks);
+            return 5;
+        }
         current_position_ = system_prompt_position_;
-    };
-    if (tight_vmem && current_position_ > system_prompt_position_ + 1) {
-        reclaim_vision_context();
+        vision_extra_kv_cells_ = 0;
+        vision_assistant_end_ = "";
     }
 
     llama_pos new_n_past;
-    bool eval_failed = mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
-                                               current_position_, 0, batch_size_,
-                                               false, &new_n_past);
-    if (eval_failed && tight_vmem) {
-        LOGw("%s: image eval failed; retrying once after a full KV reclaim", caller);
-        reclaim_vision_context();
-        eval_failed = mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
+    int eval_result = mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
+                                             current_position_, 0, batch_size_,
+                                             false, &new_n_past);
+    if (eval_result != 0 && tight_vmem && !image_prefilled_ &&
+        llama_memory_seq_rm(llama_get_memory(context_), 0, current_position_, -1)) {
+        LOGw("%s: retrying image eval after rolling back partial KV", caller);
+        eval_result = mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
                                               current_position_, 0, batch_size_,
                                               false, &new_n_past);
     }
-    if (eval_failed) {
+    if (eval_result != 0) {
         LOGe("%s: mtmd_helper_eval_chunks failed!", caller);
         mtmd_input_chunks_free(chunks);
         return 5;
     }
 
+    vision_extra_kv_cells_ += static_cast<int64_t>(mtmd_helper_get_n_tokens(chunks)) -
+        mtmd_helper_get_n_pos(chunks);
     current_position_ = new_n_past;
     mtmd_input_chunks_free(chunks);
+    if (tools) {
+        tool_history_.clear();
+        vision_assistant_end_ = "";
+    }
     image_prefilled_ = true;
     vision_mode_ = true;
 
@@ -494,7 +570,7 @@ int DenseSession::process_user_prompt(
     std::string content_for_format = prompt.empty() ? std::string(" ") : prompt;
 
     std::string formatted_user_prompt;
-    const bool tool_turn = !tool_schemas_json_.empty() || !tool_schemas_pending_json_.empty();
+    const bool vision_tools = ctx_vision_ && !tool_schemas_json_.empty();
     const bool qwen_text = use_qwen_text_template();
     const bool qwen_start = qwen_text && current_position_ == 0;
     llama_pos qwen_system = 0;
@@ -521,28 +597,21 @@ int DenseSession::process_user_prompt(
             out_illegal_state_err = "Qwen prompt exceeds the available context. Shorten the message or system prompt.";
             return 1;
         }
-    } else if (ctx_vision_ && tool_turn) {
-        formatted_user_prompt = chat_add_and_format(kRoleUser, content_for_format);
-        LOGi("%s: vision user turn rendered through the tool template (%zu chars)",
-             __func__, formatted_user_prompt.size());
-        image_prefilled_ = false;
     } else if (ctx_vision_) {
-        if (!(is_moe_ && image_prefilled_)) formatted_user_prompt += "<|im_start|>user\n";
-        formatted_user_prompt += content_for_format + "<|im_end|>\n";
+        if (vision_restore_overflow_) {
+            return image_prefilled_ ? kPromptContextFullReload : kPromptContextFull;
+        }
+        // The system turn already contains the tool definitions. Append only
+        // the current ChatML turn to the resident multimodal KV cache.
+        if (vision_tools && !image_prefilled_) {
+            formatted_user_prompt = vision_turn_boundary();
+        }
+        if (!(image_prefilled_ && (vision_tools || is_moe_))) {
+            formatted_user_prompt += kVisionUserHeader;
+        }
+        formatted_user_prompt += content_for_format;
+        formatted_user_prompt += kVisionTurnEnd;
         formatted_user_prompt += assistant_turn_prefix();
-
-        common_chat_msg new_msg;
-        new_msg.role = kRoleUser;
-        new_msg.content = content_for_format;
-        chat_msgs_.push_back(new_msg);
-
-        LOGi("%s: Formatted user prompt (mtmd, image=%s, minicpmv=%d): \n%s\n",
-             __func__,
-             image_prefilled_ ? "yes" : "no",
-             minicpmv_version_,
-             formatted_user_prompt.c_str());
-
-        image_prefilled_ = false;
     } else {
         const bool has_chat_template = common_chat_templates_was_explicit(chat_templates_.get());
         if (has_chat_template) {
@@ -581,19 +650,38 @@ int DenseSession::process_user_prompt(
             mtmd_input_chunks_free(chunks);
             return 2;
         }
+        if (!vision_prompt_fits(chunks, 1)) {
+            mtmd_input_chunks_free(chunks);
+            return image_prefilled_ ? kPromptContextFullReload : kPromptContextFull;
+        }
 
         llama_pos new_n_past;
-        if (mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
-                                    current_position_, 0, batch_size_,
-                                    true, &new_n_past)) {
+        const int eval_result = mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
+                                                      current_position_, 0, batch_size_,
+                                                      true, &new_n_past);
+        mtmd_input_chunks_free(chunks);
+        if (eval_result == 1) {
+            // The helper may already have decoded earlier batches.
+            const bool rolled_back = llama_memory_seq_rm(
+                llama_get_memory(context_), 0, current_position_, -1);
+            return rolled_back && !image_prefilled_ ? kPromptContextFull : kPromptContextFullReload;
+        }
+        if (eval_result != 0) {
             LOGe("%s: mtmd_helper_eval_chunks failed!", __func__);
-            mtmd_input_chunks_free(chunks);
             return 2;
         }
 
         current_position_ = new_n_past;
         generation_start_position_ = current_position_;
-        mtmd_input_chunks_free(chunks);
+        common_chat_msg new_msg;
+        new_msg.role = kRoleUser;
+        new_msg.content = std::move(content_for_format);
+        chat_msgs_.push_back(std::move(new_msg));
+        image_prefilled_ = false;
+        if (vision_tools) {
+            tool_history_.clear();
+            vision_assistant_end_ = kVisionTurnEnd;
+        }
     } else {
         auto user_tokens = qwen_text ? std::move(qwen_tokens)
                                      : common_tokenize(context_, formatted_user_prompt, current_position_ == 0, true);
@@ -651,10 +739,11 @@ DenseTokenStep DenseSession::generate_next_token() {
     if (current_position_ >= stop_generation_position_) {
         return { true, {} };
     }
-    const int required = current_position_ + 1 - (n_ctx_ - kOverflowHeadroom);
+    const auto required = current_position_ + std::max<int64_t>(0, vision_extra_kv_cells_) +
+        1 - (n_ctx_ - kOverflowHeadroom);
     if (required > 0) {
         const llama_pos before = current_position_;
-        if (!shift_context(required)) {
+        if (!shift_context(static_cast<int>(required))) {
             context_truncated_ = true;
             return { true, {} };
         }
@@ -673,8 +762,10 @@ DenseTokenStep DenseSession::generate_next_token() {
 
     common_batch_clear(batch_);
     common_batch_add(batch_, new_token_id, current_position_, {0}, true);
-    if (llama_decode(context_, batch_) != 0) {
+    const int decode_result = llama_decode(context_, batch_);
+    if (decode_result != 0) {
         LOGe("generateNextToken: llama_decode() failed for generated token");
+        context_truncated_ = decode_result == 1;
         return { true, {} };
     }
 
@@ -688,6 +779,10 @@ DenseTokenStep DenseSession::generate_next_token() {
         if (qwen_text_tail_ == QwenTextTail::open) {
             qwen_text_tail_ = QwenTextTail::eog;
             return { true, {} };
+        }
+        if (ctx_vision_ && !tool_schemas_json_.empty() &&
+            common_token_to_piece(context_, new_token_id, true) == "<|im_end|>") {
+            vision_assistant_end_ = "\n";
         }
         std::string assistant_content = assistant_ss_.str();
         const auto think_end = assistant_content.find("</think>");
@@ -744,13 +839,20 @@ int DenseSession::generic_restore_prefill_image(const std::vector<uint8_t> & ima
         mtmd_input_chunks_free(chunks);
         return 4;
     }
+    if (!vision_prompt_fits(chunks)) {
+        mtmd_input_chunks_free(chunks);
+        return kImageContextFull;
+    }
 
     llama_pos new_n_past;
-    if (mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
-                                current_position_, 0, batch_size_, false, &new_n_past)) {
+    const int eval_result = mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
+                                                   current_position_, 0, batch_size_, false, &new_n_past);
+    if (eval_result != 0) {
         mtmd_input_chunks_free(chunks);
         return 5;
     }
+    vision_extra_kv_cells_ += static_cast<int64_t>(mtmd_helper_get_n_tokens(chunks)) -
+        mtmd_helper_get_n_pos(chunks);
     current_position_ = new_n_past;
     mtmd_input_chunks_free(chunks);
     image_prefilled_ = true;
@@ -775,14 +877,18 @@ int DenseSession::generic_restore_eval_text(const std::string & formatted) {
             mtmd_input_chunks_free(chunks);
             return 2;
         }
-        llama_pos new_n_past;
-        if (mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
-                                    current_position_, 0, batch_size_, false, &new_n_past)) {
+        if (!vision_prompt_fits(chunks)) {
             mtmd_input_chunks_free(chunks);
-            return 2;
+            return kPromptContextFull;
+        }
+        llama_pos new_n_past;
+        const int eval_result = mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
+                                                       current_position_, 0, batch_size_, false, &new_n_past);
+        mtmd_input_chunks_free(chunks);
+        if (eval_result != 0) {
+            return eval_result == 1 ? kPromptContextFull : 2;
         }
         current_position_ = new_n_past;
-        mtmd_input_chunks_free(chunks);
     } else {
         auto tokens = common_tokenize(context_, formatted, current_position_ == 0, true);
         const int max_batch_size = n_ctx_ - kOverflowHeadroom;
@@ -859,12 +965,43 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
         return 0;
     }
 
-    reset_long_term_states();
+    const bool vision_tools = ctx_vision_ && !tool_schemas_json_.empty();
+    const bool has_saved_system = std::any_of(turns.begin(), turns.end(), [](const RestoreTurn & turn) {
+        return turn.role == kRoleSystem;
+    });
+    // The caller applies the current system prompt before replaying a saved
+    // conversation. Keep that prefix while rebuilding the message KV.
+    const bool preserve_system = ctx_vision_ && system_prompt_position_ > 0 && !has_saved_system;
+    if (preserve_system &&
+        llama_memory_seq_rm(llama_get_memory(context_), 0, system_prompt_position_, -1)) {
+        const auto system_position = system_prompt_position_;
+        reset_long_term_states(/*clear_kv_cache=*/false);
+        system_prompt_position_ = system_position;
+        current_position_ = system_position;
+    } else {
+        reset_long_term_states();
+        if (preserve_system && vision_tools) {
+            tool_schemas_pending_json_ = tool_schemas_json_;
+            if (apply_system_prompt(system_prompt_text_, /*keep_state=*/false) != 0) {
+                return 2;
+            }
+        }
+    }
+
+    auto replay_text = [&](const std::string & formatted) {
+        const int result = generic_restore_eval_text(formatted);
+        if (result == kPromptContextFull) {
+            vision_restore_overflow_ = true;
+        }
+        return result;
+    };
+
     for (const auto & turn : turns) {
         if (turn.role == kRoleUser) {
             for (const auto & image : turn.images) {
                 const int ir = generic_restore_prefill_image(image);
                 if (ir != 0) {
+                    vision_restore_overflow_ = ir == kImageContextFull;
                     LOGe("%s: image prefill failed (%d)", __func__, ir);
                     return ir;
                 }
@@ -874,10 +1011,13 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
             std::string formatted;
             if (ctx_vision_) {
                 if (!image_prefilled_) {
-                    formatted += "<|im_start|>user\n";
+                    formatted += kVisionUserHeader;
                 }
-                formatted += content + "<|im_end|>\n";
-                formatted += assistant_turn_prefix();
+                formatted += content;
+                formatted += kVisionTurnEnd;
+                if (!vision_tools) {
+                    formatted += assistant_turn_prefix();
+                }
 
                 common_chat_msg msg;
                 msg.role = kRoleUser;
@@ -889,7 +1029,7 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
                 formatted = has_tmpl ? chat_add_and_format(kRoleUser, content, true) : content;
                 apply_minicpm5_thinking_suffix(formatted, enable_thinking_);
             }
-            if (generic_restore_eval_text(formatted) != 0) {
+            if (replay_text(formatted) != 0) {
                 return 2;
             }
         } else if (turn.role == kRoleAssistant) {
@@ -897,8 +1037,24 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
                 continue;
             }
             std::string formatted;
-            if (ctx_vision_) {
-                formatted = turn.text + "<|im_end|>\n";
+            const auto image_ack = vision_tools ? parse_image_acknowledgement(turn.text) : std::nullopt;
+            if (image_ack) {
+                std::vector<common_chat_msg> image_turn;
+                build_tool_history_from_restore_turns({ turn }, image_turn);
+                formatted = format_vision_tool_messages(image_turn, /*include_assistant=*/true);
+                if (formatted.empty()) {
+                    formatted = std::string(assistant_turn_prefix()) + turn.text + kVisionTurnEnd;
+                } else if (!image_ack->continuation.empty()) {
+                    formatted += assistant_turn_prefix();
+                    formatted += image_ack->continuation;
+                    formatted += kVisionTurnEnd;
+                }
+            } else if (ctx_vision_) {
+                if (vision_tools) {
+                    formatted = assistant_turn_prefix();
+                }
+                formatted += turn.text;
+                formatted += kVisionTurnEnd;
                 common_chat_msg msg;
                 msg.role = kRoleAssistant;
                 msg.content = turn.text;
@@ -907,15 +1063,22 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
                 const bool has_tmpl = common_chat_templates_was_explicit(chat_templates_.get());
                 formatted = has_tmpl ? chat_add_and_format(kRoleAssistant, turn.text, true) : turn.text;
             }
-            if (generic_restore_eval_text(formatted) != 0) {
+            if (replay_text(formatted) != 0) {
                 return 2;
             }
         } else if (turn.role == kRoleSystem) {
+            if (vision_tools) {
+                tool_schemas_pending_json_ = tool_schemas_json_;
+                if (apply_system_prompt(turn.text, /*keep_state=*/true) != 0) {
+                    return 2;
+                }
+                continue;
+            }
             std::string formatted = turn.text;
             if (common_chat_templates_was_explicit(chat_templates_.get())) {
                 formatted = chat_add_and_format(kRoleSystem, turn.text);
             }
-            if (generic_restore_eval_text(formatted) != 0) {
+            if (replay_text(formatted) != 0) {
                 return 2;
             }
             system_prompt_position_ = current_position_;

@@ -365,6 +365,11 @@
 <string name="model_uncensored_enabled_toast">Zensurfreier Modus aktiviert; wirkt ab der nächsten Antwort</string>
 <string name="model_uncensored_disabled_toast">Zensurfreier Modus deaktiviert; Originalmodell wiederhergestellt</string>
 <string name="model_uncensored_failed_toast">Adapter-Download oder Überprüfung fehlgeschlagen; bitte Netzwerk prüfen und erneut versuchen</string>
+<string name="context_size_preset_1k">1K</string>
+<string name="context_size_preset_2k">2K</string>
+<string name="context_size_preset_8k_experimental">8K (Test)</string>
+<string name="context_qwen3_vl_hint">Empfohlen sind 4K mit Q8_0. Die experimentelle 8K-Option nutzt TQ4_0.</string>
+<string name="context_qwen3_vl_experimental_hint">8K nutzt experimentelles TQ4_0. Bei langen Eingaben kann die Antwort später beginnen und Details auslassen. Empfohlen sind 4K.</string>
 <string name="context_size_preset_4k">4K</string>
 <string name="context_size_preset_8k">8K</string>
 <string name="context_size_preset_16k">16K</string>
@@ -386,6 +391,7 @@
 <string name="context_overflow_prompt">Diese Nachricht und der Gesprächsverlauf überschreiten das Kontextlimit. Starte einen neuen Chat oder erhöhe die Kontextlänge im Modell-Manager.</string>
 <string name="context_overflow_prompt_with_limit">Diese Nachricht und der Gesprächsverlauf überschreiten das Kontextlimit (%1$d Token). Starte einen neuen Chat oder erhöhe die Kontextlänge im Modell-Manager.</string>
 <string name="context_overflow_prompt_with_usage">Diese Nachricht und der Gesprächsverlauf überschreiten das Kontextlimit (%1$d / %2$d Token). Starte einen neuen Chat oder erhöhe die Kontextlänge im Modell-Manager.</string>
+<string name="context_overflow_prompt_at_limit">Diese Nachricht und der Gesprächsverlauf überschreiten das Kontextlimit (%1$d Token). Starte einen neuen Chat oder kürze deine Eingabe.</string>
 <string name="output_limit_reached">Limit für die Antwortlänge pro Runde erreicht. Sende "continue", um weiter zu generieren.</string>
 <string name="model_pause">Pausieren</string>
 <string name="model_resume">Fortsetzen</string>
