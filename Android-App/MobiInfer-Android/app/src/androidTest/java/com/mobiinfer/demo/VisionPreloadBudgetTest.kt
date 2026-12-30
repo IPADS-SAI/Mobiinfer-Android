@@ -372,6 +372,7 @@ class VisionPreloadBudgetTest {
             staged.expertsDir.absolutePath,
             budgetMb,
             contextSize,
+            RuntimeBackend.NPU_HEXAGON.nativeLoadCode,
         )
 
     private fun nativeLoadMmproj(path: String): Int = invokeNativeInt("loadMmproj", path, 9)

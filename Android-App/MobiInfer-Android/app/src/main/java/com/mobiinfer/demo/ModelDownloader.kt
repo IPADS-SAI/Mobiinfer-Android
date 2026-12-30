@@ -593,6 +593,7 @@ object ModelDownloader {
                 ModelStorage.publishStagedSha256(transaction.payload, transaction.installed)
                 transaction.finish()
             }
+            if (model.standardVariant != null) LlamaEngine.refreshInstalledWeights(context)
             sink.message(context.getString(R.string.download_all_complete))
         }
     }

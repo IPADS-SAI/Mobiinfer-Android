@@ -123,7 +123,7 @@ internal class InlineDownloadCoordinator(
                 if (inlineDownload === card && card.loadToken == currentConversationToken() &&
                     selectedModelId() == modelId &&
                     (!isDownloading || canStopRunningDownload(modelId)) &&
-                    ModelDownloadService.discard(activity, modelId) && !isDownloading
+                    ModelDownloadService.discard(activity, card.model) && !isDownloading
                 ) {
                     cancelDownloadPrompt()
                 }
@@ -154,9 +154,9 @@ internal class InlineDownloadCoordinator(
             try {
                 LlamaEngine.awaitBackendProbed()
                 if (!ownsCard()) return@launch
-                val backend = LlamaEngine.getActiveBackend()
-                val resolved = ModelInfo.findModelFor(modelId, backend)
-                if (resolved == null || !RuntimeModelCompatibility.sameWeights(card.model, resolved)) {
+                val backend = LlamaEngine.backendFor(modelId)
+                val resolved = RuntimeModelCompatibility.transferTarget(card.model, backend)
+                if (resolved == null) {
                     val reason = if (card.model.retired) R.string.model_retired_download_disabled
                         else card.model.currentCompatibility().notice() ?: R.string.model_activation_variant
                     Toast.makeText(activity, reason, Toast.LENGTH_LONG).show()

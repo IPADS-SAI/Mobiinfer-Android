@@ -110,6 +110,25 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun installedWeightsRespectExistingSelectionWithoutPersistingABackendOrChangingDefaults() {
+        val prefs = FakeSharedPreferences()
+        val npu = RuntimeBackend.NPU_HEXAGON
+        val runtime = RuntimeCapabilities(null, 0, npu, false, false, emptySet(), false)
+        val standard = runtime.withInstalledWeights { it.expertsDirectory == null }
+        val primary = ModelInfo.defaultModelFor(npu)
+        assertEquals(primary.resolvedForBackend(RuntimeBackend.CPU),
+            ModelPrefsStore.getSelectedModel(prefs, npu, standard))
+        assertTrue(prefs.all.isEmpty())
+        val other = ModelInfo.AVAILABLE_MODELS.first { it.standardVariant != null && it.id != primary.id }
+        ModelPrefsStore.setSelectedModel(prefs, other.id)
+        val saved = prefs.all.toMap()
+        assertEquals(other.resolvedForBackend(RuntimeBackend.CPU),
+            ModelPrefsStore.getSelectedModel(prefs, npu, standard))
+        assertEquals(other, ModelPrefsStore.getSelectedModel(prefs, npu, runtime))
+        assertEquals(saved, prefs.all)
+    }
+
+    @Test
     fun legacySharedPreferenceKeyNamesRemainUnchanged() {
         assertEquals("model_prefs", ModelPrefsStore.PREFS_NAME)
         assertEquals("minicpm47_memory_budget_v3_mb", ModelPrefsStore.KEY_MEMORY_BUDGET_MB)
@@ -795,7 +814,10 @@ class ModelPrefsStoreTest {
             "nativeIsLowVmem" to emptyList(),
             "setDmaPaceModeNative" to listOf(Int::class.javaPrimitiveType),
             "getDmaPaceModeNative" to emptyList(),
-            "load" to listOf(String::class.java, String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType),
+            "load" to listOf(
+                String::class.java, String::class.java, Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            ),
             "setImageTokenLimitsNative" to listOf(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType),
             "setElasticResizeEnabledNative" to listOf(Boolean::class.javaPrimitiveType),
             "loadMmproj" to listOf(String::class.java, Int::class.javaPrimitiveType),

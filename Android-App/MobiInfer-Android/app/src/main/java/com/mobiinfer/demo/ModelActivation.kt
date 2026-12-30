@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.widget.Toast
 import androidx.annotation.StringRes
+import com.mobiinfer.demo.capability.CapabilityBackend
 import com.mobiinfer.demo.capability.CompatibilityReasonCode
 import com.mobiinfer.demo.capability.CompatibilityStatus
 import com.mobiinfer.demo.capability.CompatibilityVerdict
@@ -11,7 +12,7 @@ import com.mobiinfer.demo.capability.CompatibilityVerdict
 internal fun ModelInfo.currentCompatibility(): CompatibilityVerdict {
     val probed = LlamaEngine.isBackendProbed()
     return RuntimeModelCompatibility.evaluate(
-        this, LlamaEngine.runtimeCapabilities, probed,
+        this, LlamaEngine.routingCapabilities(), probed,
         Build.VERSION.SDK_INT, Build.SUPPORTED_ABIS.firstOrNull().orEmpty(),
     )
 }
@@ -47,9 +48,12 @@ internal fun ModelInfo.requireCurrentSelection(context: Context) {
     requireActivation(context)
 }
 
-internal fun ModelInfo.requireActivation(context: Context) {
+internal fun ModelInfo.requireActivation(context: Context): RuntimeBackend {
     val verdict = currentCompatibility()
-    if (verdict.selectedBackend == null) {
-        throw ModelActivationException(context.getString(verdict.notice() ?: R.string.model_activation_unsupported))
+    return when (verdict.selectedBackend) {
+        CapabilityBackend.HEXAGON -> RuntimeBackend.NPU_HEXAGON
+        CapabilityBackend.VULKAN -> RuntimeBackend.GPU_VULKAN
+        CapabilityBackend.CPU -> RuntimeBackend.CPU
+        else -> throw ModelActivationException(context.getString(verdict.notice() ?: R.string.model_activation_unsupported))
     }
 }

@@ -292,7 +292,7 @@ bool is_shared_llm_borrowed_by_omni() {
 } // namespace mobiinfer
 
 static std::mutex       g_backend_mu;
-static bool             g_allow_htp = true;
+static int              g_registered_backends = 0;
 static RuntimeBackend   g_active_backend = RuntimeBackend::CPU;
 static std::string      g_backend_description = "CPU";
 
@@ -314,10 +314,10 @@ static void set_active_backend(RuntimeBackend backend, const std::string & desc)
     g_backend_description = desc;
 }
 
-static RuntimeBackend refresh_runtime_backend() {
+static RuntimeBackend refresh_runtime_backend(int allowed = g_registered_backends) {
     std::lock_guard<std::mutex> lk(g_backend_mu);
     std::string desc;
-    g_active_backend = mobiinfer::resolve_runtime_backend(g_allow_htp, desc);
+    g_active_backend = mobiinfer::resolve_runtime_backend(allowed, desc);
     g_backend_description = desc;
     return g_active_backend;
 }
@@ -569,16 +569,17 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const int allowed = mobiinfer::android_restrict_backends(
                 mobiinfer::kProbeVulkan | (allowHtp == JNI_TRUE ? mobiinfer::kProbeHtp : 0));
         if (allowed < 0) throw std::runtime_error("Could not restrict backend registration");
-        g_allow_htp = (allowed & mobiinfer::kProbeHtp) != 0;
+        g_registered_backends = allowed;
+        const bool allow_htp = (allowed & mobiinfer::kProbeHtp) != 0;
         const char * probe_path = probe_path_str.empty() ? nullptr : probe_path_str.c_str();
         const auto * path_to_backend = backend_path.c_str();
         LOGi("Loading backends from %s", path_to_backend);
         const std::string merged_adsp = mobiinfer::android_ensure_adsp_library_path(path_to_backend);
         LOGi("ADSP_LIBRARY_PATH=%s", merged_adsp.c_str());
-        mobiinfer::ScopedHtpProbeFile htp_probe_guard(g_allow_htp ? probe_path : nullptr);
+        mobiinfer::ScopedHtpProbeFile htp_probe_guard(allow_htp ? probe_path : nullptr);
 
         std::string soc_model;
-        if (g_allow_htp) {
+        if (allow_htp) {
             mobiinfer::htp_probe_log_detect_sessions_begin();
             g_htp_sessions = detect_htp_sessions(soc_model);
             mobiinfer::htp_probe_log_detect_sessions_done(g_htp_sessions);
@@ -920,7 +921,8 @@ static std::string format_hexagon_quarantine_reload_error(
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_path,
-                                         jstring jexperts_path, jint memory_budget_mb, jint context_size) {
+                                         jstring jexperts_path, jint memory_budget_mb, jint context_size,
+                                         jint requested_backend) {
 try {
     g_htp_load_rejected.store(false);
     clear_last_error();
@@ -930,6 +932,11 @@ try {
         LOGe("%s: %s", __func__, msg.c_str());
         set_last_error(msg);
         return 5;
+    }
+    const int candidates = mobiinfer::android_model_backends(g_registered_backends, requested_backend);
+    if (candidates < 0) {
+        set_last_error("Invalid model backend");
+        return 3;
     }
     auto & dense = dense_session();
     if (g_moe_runtime || dense.has_loaded_state()) {
@@ -947,7 +954,7 @@ try {
             return 5;
         }
     }
-    RuntimeBackend active_backend = refresh_runtime_backend();
+    RuntimeBackend active_backend = refresh_runtime_backend(candidates);
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
     g_experts_path.clear();
     bool kotlin_dense_sf_opt_in = false;

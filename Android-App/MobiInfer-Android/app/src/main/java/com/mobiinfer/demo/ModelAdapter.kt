@@ -178,10 +178,10 @@ class ModelAdapter(
         holder.boundModelId = activeTier.id
         holder.tvName.text = if (activeTier.isLocal) ModelFamilyGroup.localizedDisplayName(ctx, activeTier) else group.title
         holder.tvName.isSelected = true
-        val badge = group.backendBadge ?: if (activeTier.isImage && activeBackend?.isHexagonNpu == true) {
-            "NPU"
-        } else {
-            null
+        val badge = when {
+            activeTier.isImage && activeBackend?.isHexagonNpu == true -> "NPU"
+            group.isMultiTier -> activeTier.backendBadge
+            else -> null
         }
         if (badge != null) {
             holder.tvBackendBadge.text = badge
@@ -204,7 +204,7 @@ class ModelAdapter(
 
         val pillState = ModelCardUncensoredState.resolveVisualState(
             model = activeTier,
-            backend = activeBackend,
+            backend = activeBackend?.let { activeTier.backend },
             rowState = ui.state,
             familyStates = residualAdapterStates,
         )

@@ -46,6 +46,10 @@ internal object RuntimeModelCompatibility {
             first.localRelativePath == second.localRelativePath && first.localSourcePath == second.localSourcePath &&
             first.localBundleDir == second.localBundleDir && first.localFiles == second.localFiles
 
+    /** A stale card or dialog must not operate on a sibling package with the same catalog id. */
+    fun transferTarget(model: ModelInfo, backend: RuntimeBackend, includeRetired: Boolean = false): ModelInfo? =
+        ModelInfo.findModelFor(model.id, backend, includeRetired)?.takeIf { sameWeights(it, model) }
+
     /** A completed transfer belongs to one physical variant. Never switch to the default model here. */
     fun resumeModel(
         selected: ModelInfo,
@@ -55,8 +59,8 @@ internal object RuntimeModelCompatibility {
     ): ModelInfo? {
         if (modelId == null) return selected.takeIf { downloaded == null }
         if (selected.id != modelId) return null
-        val resolved = ModelInfo.findModelFor(modelId, backend) ?: return null
-        if (!sameWeights(selected, resolved) || downloaded != null && !sameWeights(downloaded, resolved)) return null
+        val resolved = transferTarget(selected, backend) ?: return null
+        if (downloaded != null && !sameWeights(downloaded, resolved)) return null
         return resolved
     }
 
@@ -70,7 +74,11 @@ internal object RuntimeModelCompatibility {
     ): CompatibilityVerdict {
         if (!model.isTts && !probed) return pending(CompatibilityReasonCode.BACKEND_PROBE_PENDING)
         if (!model.isTts && runtime == null) return pending(CompatibilityReasonCode.BACKEND_TEMPORARILY_UNAVAILABLE)
-        val backend = if (model.isTts) RuntimeBackend.CPU else checkNotNull(runtime).activeBackend
+        val backend = when {
+            model.isTts -> RuntimeBackend.CPU
+            model.isLocal -> checkNotNull(runtime).activeBackend
+            else -> checkNotNull(runtime).backendFor(model.id, quarantine)
+        }
         val device = runtime?.profile
         val duplexWithoutHexagon = model.supportsDuplex && !backend.isHexagonNpu
         if (duplexWithoutHexagon || !model.isSupportedOn(backend)) {
@@ -98,7 +106,10 @@ internal object RuntimeModelCompatibility {
             RuntimeBackend.CPU -> null
         }
         val admitted = if (probe != null) {
-            if (runtime == null || !runtime.admitted(probe)) {
+            // Apply the existing admission checks to this load only. Other consumers
+            // (in particular ImageGen) keep the process's probed primary backend.
+            val targetRuntime = if (runtime?.activeBackend == backend) runtime else runtime?.copy(activeBackend = backend)
+            if (targetRuntime == null || !targetRuntime.admitted(probe)) {
                 return pending(CompatibilityReasonCode.BACKEND_TEMPORARILY_UNAVAILABLE)
             }
             val isolated = when (probe) {

@@ -536,12 +536,13 @@ object ModelPrefsStore {
     ): Int {
         val model = getSelectedModel(context, activeBackend)
         val modelMax = modelMaxContextSize(model)
-        if (!lowVmem && modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
+        val lowVmemForModel = lowVmem && model.backend.isHexagonNpu
+        if (!lowVmemForModel && modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
         val totalRamMb = info.totalMem / 1_000_000L
-        return effectiveMaxContextSizeFor(model, totalRamMb, lowVmem)
+        return effectiveMaxContextSizeFor(model, totalRamMb, lowVmemForModel)
     }
 
     @JvmOverloads
@@ -735,7 +736,7 @@ object ModelPrefsStore {
     }
 
     fun getSelectedModel(context: Context, activeBackend: RuntimeBackend): ModelInfo =
-        getSelectedModel(prefs(context), activeBackend) { retiredModel ->
+        getSelectedModel(prefs(context), activeBackend, LlamaEngine.routingCapabilities()) { retiredModel ->
             val onMainThread = try {
                 Looper.getMainLooper()?.thread == Thread.currentThread()
             } catch (_: Throwable) {
@@ -754,11 +755,15 @@ object ModelPrefsStore {
     internal fun getSelectedModel(
         preferences: SharedPreferences,
         activeBackend: RuntimeBackend,
+        runtime: RuntimeCapabilities? = null,
         hasLocalFilesCheck: (ModelInfo) -> Boolean = { false }
     ): ModelInfo {
-        val defaultModel = ModelInfo.defaultModelFor(activeBackend)
+        val routes = runtime?.takeIf { it.activeBackend == activeBackend }
+        val primary = ModelInfo.defaultModelFor(activeBackend)
+        val defaultModel = routes?.installedVariant(primary) ?: primary
         val modelId = preferences.getString(KEY_SELECTED_MODEL, defaultModel.id) ?: defaultModel.id
-        val resolved = ModelInfo.findModelFor(modelId, activeBackend, includeRetired = true)
+        val backend = routes?.backendFor(modelId) ?: activeBackend
+        val resolved = ModelInfo.findModelFor(modelId, backend, includeRetired = true)
             ?: return defaultModel
         if (resolved.retired && !hasLocalFilesCheck(resolved)) {
             return defaultModel
