@@ -848,7 +848,7 @@ class ModelPrefsStoreTest {
             "wasContextTruncatedNative" to emptyList(),
             "fullReset" to emptyList(),
             "nativeCancelGeneration" to emptyList(),
-            "unload" to emptyList(),
+            "unload" to listOf(Boolean::class.javaPrimitiveType),
             "shutdown" to emptyList(),
             "nativePressureStep" to listOf(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Long::class.javaPrimitiveType),
             "nativePressureNotify" to listOf(Long::class.javaPrimitiveType),
