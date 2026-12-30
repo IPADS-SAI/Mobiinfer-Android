@@ -47,7 +47,6 @@ static std::atomic<int64_t> last_moe_release_ms{0};
 
 using mobiinfer::DraftGgufMeta;
 using mobiinfer::env_flag_enabled;
-using mobiinfer::parse_htp_kv_cache_type;
 using mobiinfer::probe_experts_bundle;
 using mobiinfer::probe_gguf_draft_meta;
 using mobiinfer::probe_gguf_resident_dense_bytes;
@@ -61,9 +60,36 @@ static MoeKvType to_moe_kv_type(ggml_type type) {
     switch (type) {
         case GGML_TYPE_TQ3_0: return MoeKvType::TQ3_0;
         case GGML_TYPE_TQ4_0: return MoeKvType::TQ4_0;
+        case GGML_TYPE_Q4_0:  return MoeKvType::Q4_0;
         case GGML_TYPE_Q8_0:  return MoeKvType::Q8_0;
         default:              return MoeKvType::F16;
     }
+}
+
+static ggml_type from_moe_kv_type(MoeKvType type) {
+    switch (type) {
+        case MoeKvType::TQ3_0: return GGML_TYPE_TQ3_0;
+        case MoeKvType::TQ4_0: return GGML_TYPE_TQ4_0;
+        case MoeKvType::Q4_0:  return GGML_TYPE_Q4_0;
+        case MoeKvType::Q8_0:  return GGML_TYPE_Q8_0;
+        case MoeKvType::F16:
+        case MoeKvType::DEFAULT:
+        default:               return GGML_TYPE_F16;
+    }
+}
+
+static bool apply_kv_type_pair_override(const std::string & raw,
+                                        std::string &       cfg_k,
+                                        std::string &       cfg_v,
+                                        bool                only_if_empty = false) {
+    MoeKvType pk = MoeKvType::DEFAULT;
+    MoeKvType pv = MoeKvType::DEFAULT;
+    if (!moe_parse_kv_type_pair(raw, pk, pv)) {
+        return false;
+    }
+    if (!only_if_empty || cfg_k.empty()) cfg_k = moe_kv_type_canonical_name(pk);
+    if (!only_if_empty || cfg_v.empty()) cfg_v = moe_kv_type_canonical_name(pv);
+    return true;
 }
 
 static void log_debug_env_override(const char * prop,
@@ -283,15 +309,19 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             cfg_ubatch = common_props.ubatch;
         }
         if (!common_props.kv_type.empty()) {
-            cfg_cache_type_k = common_props.kv_type;
-            cfg_cache_type_v = common_props.kv_type;
+            if (!apply_kv_type_pair_override(common_props.kv_type, cfg_cache_type_k, cfg_cache_type_v)) {
+                LOGw("Dense server runtime: ignoring unsupported kv_type override='%s'",
+                     common_props.kv_type.c_str());
+            }
         }
         if (cfg_cache_type_k.empty() || cfg_cache_type_v.empty()) {
             const std::string app_kv = mobiinfer::read_app_kv_cache_pref(
                 mobiinfer::pressure_controller().get_cache_dir());
             if (!app_kv.empty()) {
-                if (cfg_cache_type_k.empty()) cfg_cache_type_k = app_kv;
-                if (cfg_cache_type_v.empty()) cfg_cache_type_v = app_kv;
+                if (!apply_kv_type_pair_override(app_kv, cfg_cache_type_k, cfg_cache_type_v, /*only_if_empty=*/true)) {
+                    LOGw("Dense server runtime: ignoring unsupported app kv_cache_type pref='%s'",
+                         app_kv.c_str());
+                }
             }
         }
         if (common_props.has_kvsnap) {
@@ -306,28 +336,38 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 static_cast<int64_t>(st.st_mtim.tv_nsec);
         }
 
-        ggml_type resolved_kv_k = GGML_TYPE_F16;
-        ggml_type resolved_kv_v = GGML_TYPE_F16;
-        if (!cfg_cache_type_k.empty()) {
-            (void) parse_htp_kv_cache_type(cfg_cache_type_k, resolved_kv_k);
-        }
-        if (!cfg_cache_type_v.empty()) {
-            (void) parse_htp_kv_cache_type(cfg_cache_type_v, resolved_kv_v);
-        }
-        if (resolved_kv_k == GGML_TYPE_TQ4_0 || resolved_kv_v == GGML_TYPE_TQ4_0) {
-            const bool is_vulkan = (mobiinfer::normalize_dense_backend_code(impl->backend_code) == "vulkan");
-            const bool tq4_ok = !is_vulkan && mobiinfer::probe_gguf_supports_tq4_kv(model);
-            if (!tq4_ok) {
-                LOGw("Dense server runtime: TQ4_0 KV cache unsupported (%s); falling back to Q8_0",
-                     is_vulkan ? "Vulkan backend" : "model head_dim not multiple of 128");
-                if (resolved_kv_k == GGML_TYPE_TQ4_0) resolved_kv_k = GGML_TYPE_Q8_0;
-                if (resolved_kv_v == GGML_TYPE_TQ4_0) resolved_kv_v = GGML_TYPE_Q8_0;
-            }
-        }
-
         const int resolved_ctx = cfg_ctx_size > 0
             ? cfg_ctx_size
             : (context_size > 0 ? context_size : kDefaultContextSize);
+        const bool is_vulkan = (mobiinfer::normalize_dense_backend_code(impl->backend_code) == "vulkan");
+        const MoeKvType dense_default_kv = (resolved_ctx > 32768 && !dense_opts.tight_vmem)
+            ? MoeKvType::Q8_0
+            : MoeKvType::F16;
+        const MoeKvTypeResolution dense_kv = moe_resolve_kv_types(
+            cfg_cache_type_k, cfg_cache_type_v, dense_default_kv,
+            resolved_ctx, dense_opts.tight_vmem, is_vulkan,
+            /*allow_ultralong_f16_upgrade=*/true,
+            [&]() { return mobiinfer::probe_gguf_supports_tq4_kv(model); });
+        if (dense_kv.invalid_k) {
+            LOGw("Dense server runtime: unsupported cache_type_k='%s'; using %s",
+                 cfg_cache_type_k.c_str(), moe_kv_type_canonical_name(dense_kv.type_k));
+        }
+        if (dense_kv.invalid_v) {
+            LOGw("Dense server runtime: unsupported cache_type_v='%s'; using %s",
+                 cfg_cache_type_v.c_str(), moe_kv_type_canonical_name(dense_kv.type_v));
+        }
+        if (dense_kv.tq_fallback) {
+            LOGw("Dense server runtime: TurboQuant KV cache unsupported (%s); falling back to %s/%s",
+                 is_vulkan ? "Vulkan backend" : "unaligned or unavailable GGUF attention/indexer dimensions",
+                 moe_kv_type_canonical_name(dense_kv.type_k),
+                 moe_kv_type_canonical_name(dense_kv.type_v));
+        }
+        if (dense_kv.ultralong_upgraded_f16) {
+            LOGw("Dense server runtime: upgrading F16 KV cache to Q8_0 for ultra-long context (%d)",
+                 resolved_ctx);
+        }
+        const ggml_type resolved_kv_k = from_moe_kv_type(dense_kv.type_k);
+        const ggml_type resolved_kv_v = from_moe_kv_type(dense_kv.type_v);
         const int default_batch = dense_opts.tight_vmem ? 256 : 2048;
         const int resolved_batch = cfg_batch > 0 ? cfg_batch : default_batch;
         const int resolved_ubatch = cfg_ubatch > 0
@@ -774,14 +814,20 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             LOGi("debug override: ubatch=%d", cfg_ubatch);
         }
         if (!moe_props.common.kv_type.empty()) {
-            cfg_cache_type_k = moe_props.common.kv_type;
-            cfg_cache_type_v = moe_props.common.kv_type;
-            LOGi("debug override: kv_type=%s", moe_props.common.kv_type.c_str());
+            if (apply_kv_type_pair_override(moe_props.common.kv_type, cfg_cache_type_k, cfg_cache_type_v)) {
+                LOGi("debug override: kv_type=%s (%s/%s)",
+                     moe_props.common.kv_type.c_str(), cfg_cache_type_k.c_str(), cfg_cache_type_v.c_str());
+            } else {
+                LOGw("debug override: ignoring unsupported kv_type='%s'", moe_props.common.kv_type.c_str());
+            }
         }
         if (!moe_props.draft_kv_type.empty()) {
-            cfg_draft_cache_type_k = moe_props.draft_kv_type;
-            cfg_draft_cache_type_v = moe_props.draft_kv_type;
-            LOGi("debug override: draft_kv_type=%s", moe_props.draft_kv_type.c_str());
+            if (apply_kv_type_pair_override(moe_props.draft_kv_type, cfg_draft_cache_type_k, cfg_draft_cache_type_v)) {
+                LOGi("debug override: draft_kv_type=%s (%s/%s)",
+                     moe_props.draft_kv_type.c_str(), cfg_draft_cache_type_k.c_str(), cfg_draft_cache_type_v.c_str());
+            } else {
+                LOGw("debug override: ignoring unsupported draft_kv_type='%s'", moe_props.draft_kv_type.c_str());
+            }
         }
         if (moe_props.common.has_kvsnap) {
             impl->kvsnap_enabled = moe_props.common.kvsnap;
@@ -1117,42 +1163,41 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         const std::string app_kv = mobiinfer::read_app_kv_cache_pref(
             mobiinfer::pressure_controller().get_cache_dir());
         if (!app_kv.empty()) {
-            if (cfg_cache_type_k.empty()) cfg_cache_type_k = app_kv;
-            if (cfg_cache_type_v.empty()) cfg_cache_type_v = app_kv;
+            if (!apply_kv_type_pair_override(app_kv, cfg_cache_type_k, cfg_cache_type_v, /*only_if_empty=*/true)) {
+                LOGw("MoE runtime: ignoring unsupported app kv_cache_type pref='%s'", app_kv.c_str());
+            }
         }
     }
-    const ggml_type default_kv_type = moe_should_use_q8_kv(probe.context_size, low_vmem, is_minicpm5)
-        ? GGML_TYPE_Q8_0
-        : GGML_TYPE_F16;
-    ggml_type resolved_kv_k = default_kv_type;
-    ggml_type resolved_kv_v = default_kv_type;
-    if (!cfg_cache_type_k.empty() && !parse_htp_kv_cache_type(cfg_cache_type_k, resolved_kv_k)) {
+    const MoeKvType default_kv_type = moe_should_use_q8_kv(probe.context_size, low_vmem, is_minicpm5)
+        ? MoeKvType::Q8_0
+        : MoeKvType::F16;
+    const MoeKvTypeResolution tgt_kv = moe_resolve_kv_types(
+        cfg_cache_type_k, cfg_cache_type_v, default_kv_type,
+        probe.context_size, low_vmem, /*is_vulkan=*/false,
+        /*allow_ultralong_f16_upgrade=*/true,
+        [&]() { return mobiinfer::probe_gguf_supports_tq4_kv(model); });
+    if (tgt_kv.invalid_k) {
         LOGw("MoE runtime: unsupported Hexagon cache_type_k='%s'; using %s",
-             cfg_cache_type_k.c_str(), ggml_type_name(resolved_kv_k));
+             cfg_cache_type_k.c_str(), moe_kv_type_canonical_name(tgt_kv.type_k));
     }
-    if (!cfg_cache_type_v.empty() && !parse_htp_kv_cache_type(cfg_cache_type_v, resolved_kv_v)) {
+    if (tgt_kv.invalid_v) {
         LOGw("MoE runtime: unsupported Hexagon cache_type_v='%s'; using %s",
-             cfg_cache_type_v.c_str(), ggml_type_name(resolved_kv_v));
+             cfg_cache_type_v.c_str(), moe_kv_type_canonical_name(tgt_kv.type_v));
     }
-    if ((resolved_kv_k == GGML_TYPE_TQ4_0 || resolved_kv_v == GGML_TYPE_TQ4_0) &&
-        !mobiinfer::probe_gguf_supports_tq4_kv(model)) {
-        LOGw("MoE runtime: TQ4_0 KV cache requires head_dim %% 128 == 0; falling back to %s",
-             ggml_type_name(GGML_TYPE_Q8_0));
-        if (resolved_kv_k == GGML_TYPE_TQ4_0) resolved_kv_k = GGML_TYPE_Q8_0;
-        if (resolved_kv_v == GGML_TYPE_TQ4_0) resolved_kv_v = GGML_TYPE_Q8_0;
+    if (tgt_kv.tq_fallback) {
+        LOGw("MoE runtime: TurboQuant KV cache requires 128-aligned GGUF attention/indexer dimensions; falling back to %s/%s",
+             moe_kv_type_canonical_name(tgt_kv.type_k),
+             moe_kv_type_canonical_name(tgt_kv.type_v));
     }
-    probe.kv_q8_0 = (resolved_kv_k != GGML_TYPE_F16 && resolved_kv_v != GGML_TYPE_F16);
+    if (tgt_kv.ultralong_upgraded_f16) {
+        LOGw("MoE runtime: upgrading F16 KV cache to Q8_0 for ultra-long context (%d)", probe.context_size);
+    }
+    const ggml_type resolved_kv_k = from_moe_kv_type(tgt_kv.type_k);
+    const ggml_type resolved_kv_v = from_moe_kv_type(tgt_kv.type_v);
+    probe.kv_q8_0 = moe_kv_type_is_quantized(tgt_kv.type_k) && moe_kv_type_is_quantized(tgt_kv.type_v);
     // Unified paged KV policy (respects runtime.json, env, low_vmem, and >32K safety gate).
     const KvPagedPolicy kv_paged_policy = mobiinfer::resolve_runtime_kv_paged_policy(
             probe.context_size, cfg_kv_paged_opt, low_vmem, memory_budget_mb);
-    if (probe.context_size > 32768 && !low_vmem) {
-        if (resolved_kv_k == GGML_TYPE_F16 || resolved_kv_v == GGML_TYPE_F16) {
-            LOGw("MoE runtime: upgrading F16 KV cache to Q8_0 for ultra-long context (%d)", probe.context_size);
-            if (resolved_kv_k == GGML_TYPE_F16) resolved_kv_k = GGML_TYPE_Q8_0;
-            if (resolved_kv_v == GGML_TYPE_F16) resolved_kv_v = GGML_TYPE_Q8_0;
-            probe.kv_q8_0 = true;
-        }
-    }
     probe.kv_type_k = to_moe_kv_type(resolved_kv_k);
     probe.kv_type_v = to_moe_kv_type(resolved_kv_v);
     probe.kv_paged = kv_paged_policy.enabled;
@@ -1257,21 +1302,31 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.draft_n_swa = draft_is_dspark_or_dflash ? draft_meta.n_swa : 0;
     probe.draft_swa = (probe.draft_n_swa > 0) ||
         (qwen4 && impl->dspark && spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
-    const ggml_type default_draft_kv_type =
+    const MoeKvType default_draft_kv_type =
         (draft_is_dspark_or_dflash &&
          moe_should_use_q8_draft_kv(probe.context_size, probe.draft_swa, low_vmem, probe.kv_q8_0, probe.draft_n_swa))
-        ? GGML_TYPE_Q8_0
-        : GGML_TYPE_F16;
-    ggml_type resolved_draft_kv_k = default_draft_kv_type;
-    ggml_type resolved_draft_kv_v = default_draft_kv_type;
-    if (!cfg_draft_cache_type_k.empty() && !parse_htp_kv_cache_type(cfg_draft_cache_type_k, resolved_draft_kv_k)) {
+        ? MoeKvType::Q8_0
+        : MoeKvType::F16;
+    const MoeKvTypeResolution dft_kv = moe_resolve_kv_types(
+        cfg_draft_cache_type_k, cfg_draft_cache_type_v, default_draft_kv_type,
+        probe.context_size, low_vmem, /*is_vulkan=*/false,
+        /*allow_ultralong_f16_upgrade=*/false,
+        [&]() { return !resolved_draft_path.empty() && mobiinfer::probe_gguf_supports_tq4_kv(resolved_draft_path); });
+    if (dft_kv.invalid_k) {
         LOGw("MoE runtime: unsupported Hexagon draft_cache_type_k='%s'; using %s",
-             cfg_draft_cache_type_k.c_str(), ggml_type_name(resolved_draft_kv_k));
+             cfg_draft_cache_type_k.c_str(), moe_kv_type_canonical_name(dft_kv.type_k));
     }
-    if (!cfg_draft_cache_type_v.empty() && !parse_htp_kv_cache_type(cfg_draft_cache_type_v, resolved_draft_kv_v)) {
+    if (dft_kv.invalid_v) {
         LOGw("MoE runtime: unsupported Hexagon draft_cache_type_v='%s'; using %s",
-             cfg_draft_cache_type_v.c_str(), ggml_type_name(resolved_draft_kv_v));
+             cfg_draft_cache_type_v.c_str(), moe_kv_type_canonical_name(dft_kv.type_v));
     }
+    if (dft_kv.tq_fallback) {
+        LOGw("MoE runtime: draft TurboQuant KV cache requires 128-aligned GGUF attention/indexer dimensions; falling back to %s/%s",
+             moe_kv_type_canonical_name(dft_kv.type_k),
+             moe_kv_type_canonical_name(dft_kv.type_v));
+    }
+    const ggml_type resolved_draft_kv_k = from_moe_kv_type(dft_kv.type_k);
+    const ggml_type resolved_draft_kv_v = from_moe_kv_type(dft_kv.type_v);
     probe.draft_kv_q8_0 = !probe.draft_zero_kv &&
         (resolved_draft_kv_k == GGML_TYPE_Q8_0 && resolved_draft_kv_v == GGML_TYPE_Q8_0);
     if (!probe.draft_zero_kv) {
