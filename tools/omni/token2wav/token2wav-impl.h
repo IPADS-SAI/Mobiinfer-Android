@@ -2434,10 +2434,28 @@ void crop_t_tail_b1(const std::vector<float> & in_bt, int64_t keep_T, std::vecto
 
 void ensure_hamming_window_2n(int64_t n, std::vector<float> & window_out);
 
+void ensure_hann_crossfade_window(int64_t fade_len, std::vector<float> & window_out);
+
 void fade_in_out_b1(std::vector<float> &       wave_inout,
                     const std::vector<float> & prev_tail,
                     const std::vector<float> & window_2n,
                     int64_t                    n);
+
+int64_t wsola_fade_in_out_b1(std::vector<float> &       wave_inout,
+                             const std::vector<float> & prev_tail,
+                             const std::vector<float> & fade_window,
+                             std::vector<float> &       scratch_buf,
+                             int64_t                    overlap_n,
+                             int64_t                    max_lag = 144);
+
+void apply_dc_blocker_and_soft_clip_b1(std::vector<float> & wave_inout,
+                                       float &              dc_x_prev,
+                                       float &              dc_y_prev);
+
+void apply_edge_fade_b1(std::vector<float> & wave_inout,
+                        bool                 fade_in,
+                        bool                 fade_out,
+                        int64_t              fade_samples = 144);
 
 }  // namespace token2wav_utils
 
@@ -2507,10 +2525,13 @@ class Token2Wav {
                                            bool                           had_vulkan_lock,
                                            bool                           stage_uses_vulkan);
 
-    static constexpr int32_t kSampleRate = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLING_RATE;
+    static constexpr int32_t kSampleRate     = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLING_RATE;
     static constexpr int32_t kMelCacheLen    = 8;
     static constexpr int32_t kSamplesPerMel  = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLES_PER_MEL;
     static constexpr int32_t kSourceCacheLen = kMelCacheLen * kSamplesPerMel;
+    static constexpr int32_t kCrossfadeLen   = kSamplesPerMel;  // 20 ms @ 24 kHz
+    static constexpr int32_t kWsolaMaxLag    = 144;             // +-6 ms @ 24 kHz
+    static constexpr int32_t kEdgeFadeLen    = 144;             // 6 ms @ 24 kHz
 
     static constexpr int64_t emitted_samples(int64_t vocoder_samples, bool final) {
         return !final && vocoder_samples > kSourceCacheLen ? vocoder_samples - kSourceCacheLen : vocoder_samples;
@@ -2549,6 +2570,10 @@ class Token2Wav {
 
     std::vector<float> voc_speech_cache_bt_;
     std::vector<float> voc_speech_window_;
+    std::vector<float> voc_fade_window_;
+    std::vector<float> voc_splice_buf_;
+    float              dc_x_prev_ = 0.0f;
+    float              dc_y_prev_ = 0.0f;
 
     // Persistent scratch buffers reused across push_tokens_window chunks (zero steady-state mallocs).
     std::vector<float> mel_bct_buf_;

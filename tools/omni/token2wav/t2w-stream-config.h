@@ -10,6 +10,7 @@
 namespace omni::flow {
 
 constexpr int kFastStartWindow = Token2Mel::kMinFirstChunkTokens;
+constexpr int kDefaultFirstWindow = Token2Mel::kDt;
 constexpr int kFastStartWindows = 2;
 
 constexpr int duplex_t2w_fast_start_windows(int first_window) {
@@ -17,21 +18,24 @@ constexpr int duplex_t2w_fast_start_windows(int first_window) {
 }
 
 // The setting counts the complete window, including the three lookahead tokens.
+// Default to the full steady 28-token (25 main + 3 lookahead) window so Chunk 1
+// emits ~840 ms PCM (>= 480 ms prefill) without an early 13+13 crossfade seam.
+// Explicit OMNI_T2W_FIRST_CHUNK_TOKENS overrides in [16, 28] remain supported.
 inline int first_chunk_tokens(const char * value) {
     if (!value || !*value) {
-        return kFastStartWindow;
+        return kDefaultFirstWindow;
     }
     int tokens = 0;
     for (const char * digit = value; *digit; ++digit) {
         if (*digit < '0' || *digit > '9') {
-            return kFastStartWindow;
+            return kDefaultFirstWindow;
         }
         tokens = tokens * 10 + (*digit - '0');
         if (tokens > Token2Mel::kDt) {
-            return kFastStartWindow;
+            return kDefaultFirstWindow;
         }
     }
-    return tokens >= kFastStartWindow ? tokens : kFastStartWindow;
+    return tokens >= kFastStartWindow ? tokens : kDefaultFirstWindow;
 }
 
 struct DuplexT2WWindow {

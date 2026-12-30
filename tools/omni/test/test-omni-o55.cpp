@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <fstream>
@@ -3714,6 +3715,13 @@ static int test_duplex_verify_and_unit_close() {
             const auto item = tts.stage->pop();
             CHECK(item && item->payload->token_ids.empty());
             CHECK(item->payload->llm_finish && item->payload->is_end_of_turn);
+            CHECK(ctx.current_turn_ended && !ctx.slide_last_was_listen);
+
+            // Live turn_id=5->6 regression: a LISTEN tick immediately following TURN_EOS
+            // must NOT enqueue a second empty is_end_of_turn flush to TTS.
+            CHECK(duplex_do_decode(&ctx, &params, "", -1, true, 0, 0));
+            CHECK(ctx.ended_with_listen && ctx.slide_last_was_listen);
+            CHECK(tts.stage->telemetry().depth == 0);
         } else {
             CHECK(llama_perf_context(target.get()).n_p_eval >= 8);
             CHECK(tts.stage->telemetry().depth == 4);
@@ -5686,9 +5694,10 @@ static int test_duplex_t2w_first_window() {
     using namespace omni::flow;
     constexpr size_t full = Token2Mel::kDt;
     constexpr size_t overlap = Token2Mel::kPreLookahead;
-    CHECK(first_chunk_tokens(nullptr) == 16);
+    // Steady 28-token (25 main + 3 lookahead) window is the default; explicit overrides in [16, 28] remain honored.
+    CHECK(first_chunk_tokens(nullptr) == (int) full);
     for (const char * bad : {"", "15", "29", "-16", "16x", " 16", "99999999999999999999"}) {
-        CHECK(first_chunk_tokens(bad) == 16);
+        CHECK(first_chunk_tokens(bad) == (int) full);
     }
     for (int window = 16; window <= 28; ++window) {
         CHECK(first_chunk_tokens(std::to_string(window).c_str()) == window);
@@ -5697,6 +5706,13 @@ static int test_duplex_t2w_first_window() {
         const auto ramp = duplex_t2w_fast_start_windows(window) * (window - overlap);
         CHECK(duplex_t2w_ready_to_enqueue(ramp + Token2Mel::kChunkMain, window));
     }
+    std::vector<size_t> enqueues_steady;
+    for (size_t generated = 0; generated <= 100; ++generated) {
+        if (duplex_t2w_ready_to_enqueue(generated, (int) full)) {
+            enqueues_steady.push_back(generated);
+        }
+    }
+    CHECK((enqueues_steady == std::vector<size_t>{25, 50, 75, 100}));
     std::vector<size_t> enqueues;
     for (size_t generated = 0; generated <= 100; ++generated) {
         if (duplex_t2w_ready_to_enqueue(generated, 16)) {
@@ -5805,10 +5821,10 @@ static int test_t2w_nt2_cache_selection() {
     CHECK(resolve("", "2") == nt2);
     CHECK(resolve("nt2", "") == nt2);
     CHECK(resolve("nt3", "2") == nt3);
-    // Duplex default order is nt3 -> nt4 -> nt6 -> prompt_cache.gguf; explicit nt4/nt6/nt2 overrides remain honored.
+    // Duplex default order is nt4 -> nt3 -> nt6 -> prompt_cache.gguf; explicit overrides remain honored.
     CHECK(write_cache(nt4, 4));
     CHECK(write_cache(nt6, 6));
-    CHECK(resolve("", "") == nt3);
+    CHECK(resolve("", "") == nt4);
     CHECK(resolve("", "3") == nt3);
     CHECK(resolve("", "4") == nt4);
     CHECK(resolve("", "6") == nt6);
@@ -5818,11 +5834,11 @@ static int test_t2w_nt2_cache_selection() {
     CHECK(resolve("", "2") == nt2);
     // Non-duplex default order remains nt6 -> nt4 -> nt3.
     CHECK(resolve_mode(false, "", "") == nt6);
-    CHECK(fs::remove(nt3));
-    CHECK(resolve("", "") == nt4);
-    CHECK(write_cache(nt3, 3));
     CHECK(fs::remove(nt4));
     CHECK(resolve("", "") == nt3);
+    CHECK(fs::remove(nt3));
+    CHECK(resolve("", "") == nt6);
+    CHECK(write_cache(nt3, 3));
     CHECK(fs::remove(nt6));
     std::ofstream(nt2 + ".part").put('x');
     CHECK(resolve("", "2") == nt3);
@@ -5833,6 +5849,125 @@ static int test_t2w_nt2_cache_selection() {
     CHECK(resolve("", "2") == legacy);
     CHECK(fs::remove(legacy));
     CHECK(resolve("", "2").empty());
+    return 0;
+}
+
+static int test_t2w_dsp_smoothness() {
+    using namespace omni::flow;
+    using namespace omni::flow::token2wav_utils;
+    constexpr int64_t overlap = Token2Wav::kSourceCacheLen;  // 3840 (160 ms)
+    constexpr int64_t fade_len = Token2Wav::kCrossfadeLen;   // 480 (20 ms)
+    constexpr int64_t max_lag = Token2Wav::kWsolaMaxLag;     // 144 (+-6 ms)
+
+    // 1. Exact-zero-edge Hann crossfade window & unity sum.
+    std::vector<float> hann;
+    ensure_hann_crossfade_window(fade_len, hann);
+    CHECK((int64_t) hann.size() == fade_len);
+    CHECK(hann.front() == 0.0f && hann.back() == 1.0f);
+    for (int64_t i = 0; i < fade_len; ++i) {
+        CHECK(std::isfinite(hann[(size_t) i]));
+        CHECK(hann[(size_t) i] >= 0.0f && hann[(size_t) i] <= 1.0f);
+        if (i > 0) {
+            CHECK(hann[(size_t) i] >= hann[(size_t) (i - 1)] - 1e-6f);
+        }
+    }
+    std::vector<float> win2n;
+    ensure_hamming_window_2n(overlap, win2n);
+    CHECK((int64_t) win2n.size() == 2 * overlap);
+    CHECK(win2n[0] == 0.0f && win2n[(size_t) overlap] == 1.0f);
+    CHECK(win2n[(size_t) (overlap - 1)] == 1.0f && win2n[(size_t) (2 * overlap - 1)] == 0.0f);
+    for (int64_t i = 0; i < overlap; ++i) {
+        CHECK(std::fabs((win2n[(size_t) i] + win2n[(size_t) (i + overlap)]) - 1.0f) < 1e-6f);
+    }
+
+    // 2. WSOLA phase micro-alignment on synthetic shifted sine waves (+37 and -41 samples).
+    constexpr double pi = 3.14159265358979323846;
+    const double omega = 2.0 * pi * 220.0 / (double) Token2Wav::kSampleRate;  // 220 Hz voiced pitch (~109-sample period)
+    for (const int64_t shift : {int64_t{0}, int64_t{37}, int64_t{-41}}) {
+        std::vector<float> prev_tail((size_t) overlap);
+        for (int64_t i = 0; i < overlap; ++i) {
+            prev_tail[(size_t) i] = (float) (0.5 * std::sin(omega * (double) i));
+        }
+        const int64_t wave_len = overlap + 24000;
+        std::vector<float> wave((size_t) wave_len);
+        for (int64_t i = 0; i < wave_len; ++i) {
+            // Delayed by `shift` samples => wave[i + shift] == sin(omega * i).
+            wave[(size_t) i] = (float) (0.5 * std::sin(omega * (double) (i - shift)));
+        }
+        std::vector<float> tail_before(wave.end() - overlap, wave.end());
+        std::vector<float> scratch;
+        const int64_t lag = wsola_fade_in_out_b1(wave, prev_tail, hann, scratch, overlap, max_lag);
+        CHECK(lag == shift);
+        CHECK((int64_t) wave.size() == wave_len - shift);
+        // Entire spliced region must match the continuous ideal sine wave (zero phase cancellation / buzz).
+        for (int64_t i = 0; i < (int64_t) wave.size(); ++i) {
+            const float expected = (float) (0.5 * std::sin(omega * (double) i));
+            CHECK(std::isfinite(wave[(size_t) i]));
+            CHECK(std::fabs(wave[(size_t) i] - expected) < 1e-4f);
+        }
+        // Tail preserved bit-for-bit so next chunk's voc_speech_cache_bt_ stays aligned with mel cache.
+        for (int64_t i = 0; i < overlap; ++i) {
+            CHECK(wave[wave.size() - (size_t) overlap + (size_t) i] == tail_before[(size_t) i]);
+        }
+    }
+
+    // 3. Silence stays at lag=0 (never randomly shifts) and short edge lengths never OOB.
+    {
+        std::vector<float> zeros_tail((size_t) overlap, 0.0f);
+        std::vector<float> zeros_wave((size_t) (overlap + 480), 0.0f);
+        std::vector<float> scratch;
+        CHECK(wsola_fade_in_out_b1(zeros_wave, zeros_tail, hann, scratch, overlap, max_lag) == 0);
+        CHECK((int64_t) zeros_wave.size() == overlap + 480);
+
+        std::vector<float> short_wave((size_t) (overlap - 10), 0.1f);
+        CHECK(wsola_fade_in_out_b1(short_wave, zeros_tail, hann, scratch, overlap, max_lag) == 0);
+        CHECK((int64_t) short_wave.size() == overlap - 10);
+    }
+
+    // 4. Soft-clip limiter (identity <= 0.92, strictly |y| < 1.0 above, NaN/Inf sanitized) + DC blocker convergence.
+    {
+        float xp = 0.0f;
+        float yp = 0.0f;
+        std::vector<float> dc_signal(2400, 0.25f);
+        apply_dc_blocker_and_soft_clip_b1(dc_signal, xp, yp);
+        CHECK(std::fabs(dc_signal.back()) < 0.002f);
+
+        // Continuity across chunks (carrying xp/yp) and peak limiting.
+        xp = 0.0f;
+        yp = 0.0f;
+        std::vector<float> peaks = {0.0f, 0.5f, -0.92f, 0.92f, 1.5f, -2.5f, 100.0f, -1e6f,
+                                    std::numeric_limits<float>::quiet_NaN(),
+                                    std::numeric_limits<float>::infinity()};
+        apply_dc_blocker_and_soft_clip_b1(peaks, xp, yp);
+        for (float v : peaks) {
+            CHECK(std::isfinite(v));
+            CHECK(std::fabs(v) < 1.0f);
+        }
+
+        // Verify identity inside [-0.92, +0.92] when DC state is at zero.
+        xp = 0.0f;
+        yp = 0.0f;
+        std::vector<float> mid = {0.42f};
+        apply_dc_blocker_and_soft_clip_b1(mid, xp, yp);
+        CHECK(std::fabs(mid[0] - 0.42f) < 1e-6f);
+    }
+
+    // 5. 6 ms (144-sample) edge fade-in & fade-out de-click ramp.
+    {
+        std::vector<float> buf(600, 0.8f);
+        apply_edge_fade_b1(buf, true, true, Token2Wav::kEdgeFadeLen);
+        CHECK(buf.front() == 0.0f);
+        CHECK(buf.back() == 0.0f);
+        CHECK(std::fabs(buf[300] - 0.8f) < 1e-6f);
+        for (int64_t i = 1; i < Token2Wav::kEdgeFadeLen; ++i) {
+            CHECK(buf[(size_t) i] >= buf[(size_t) (i - 1)] - 1e-6f);
+        }
+        // Short buffer (< fade_samples) handled safely with zero NaN/OOB.
+        std::vector<float> tiny(32, 0.5f);
+        apply_edge_fade_b1(tiny, true, true, Token2Wav::kEdgeFadeLen);
+        CHECK(tiny.front() == 0.0f && tiny.back() == 0.0f);
+        CHECK(tiny[16] > 0.0f && std::isfinite(tiny[16]));
+    }
     return 0;
 }
 
@@ -5862,6 +5997,7 @@ int main(int argc, char ** argv) {
     if (test_dspark_htp_pinning() != 0) return 1;
     if (test_prefill_and_verify_limits() != 0) return 1;
     if (test_duplex_t2w_first_window() != 0) return 1;
+    if (test_t2w_dsp_smoothness() != 0) return 1;
     if (test_simplex_eog() != 0) return 1;
     if (test_duplex_verify_and_unit_close() != 0) return 1;
     if (test_t2w_nt2_cache_selection() != 0) return 1;

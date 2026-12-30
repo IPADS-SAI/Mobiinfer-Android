@@ -14,8 +14,8 @@ object OmniVoicePresetRegistry {
     data class Preset(val id: String, val promptCache: File)
 
     private val defaultCacheNames = listOf(
-        "prompt_cache-nt3.gguf",
         "prompt_cache-nt4.gguf",
+        "prompt_cache-nt3.gguf",
         "prompt_cache-nt6.gguf",
         "prompt_cache.gguf",
     )

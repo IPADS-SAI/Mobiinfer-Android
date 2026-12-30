@@ -2587,7 +2587,9 @@ internal class OmniVoiceSession {
                         }
 
                         val pcmWritten = offset == current.samples.size
-                        if (pcmWritten && current.isFinal && player != null && Build.VERSION.SDK_INT < 31) {
+                        val queuedFollowUpFrames = queue.queuedFrames(generation)
+                        val endOfAudioStream = shouldStopTrackOnFinalPacket(current.isFinal, queuedFollowUpFrames)
+                        if (pcmWritten && endOfAudioStream && player != null && Build.VERSION.SDK_INT < 31) {
                             // Legacy streaming tracks may wait for a full buffer after play().
                             val padding = paddingRemaining ?: if (!buffer.playing || playbackHead(player) == 0L) {
                                 buffer.finalPaddingFrames(unplayedFrames(player), player.bufferSizeInFrames)
@@ -2603,9 +2605,9 @@ internal class OmniVoiceSession {
                         }
                         val trackUnplayed = player?.let(::unplayedFrames) ?: 0L
                         val currentRemaining = (current.samples.size - offset).toLong()
-                        val totalBuffered = trackUnplayed + currentRemaining + queue.queuedFrames(generation)
+                        val totalBuffered = trackUnplayed + currentRemaining + queuedFollowUpFrames
                         val finalPending = current.isFinal || queue.hasFinal(generation)
-                        if (buffer.onPacket(totalBuffered, finalPending, pcmWritten && current.isFinal) == PlaybackBuffer.Action.PLAY) {
+                        if (buffer.onPacket(totalBuffered, finalPending, pcmWritten && endOfAudioStream) == PlaybackBuffer.Action.PLAY) {
                             checkNotNull(player).play()
                             val nowMs = SystemClock.elapsedRealtime()
                             continuity.onPlay(nowMs)
@@ -2614,7 +2616,7 @@ internal class OmniVoiceSession {
                         }
                         if (pcmWritten) {
                             packet = null
-                            if (current.isFinal) {
+                            if (endOfAudioStream) {
                                 // MODE_STREAM stop drains submitted frames on the audio server.
                                 // Allow that playback to finish before writing the next turn.
                                 if (player != null && underrunsAtStart != null) {
@@ -2938,6 +2940,9 @@ internal class OmniVoiceSession {
         const val PLAYBACK_LEVEL_RING_MASK = PLAYBACK_LEVEL_RING_SIZE - 1
         const val PLAYBACK_ACTIVE_MIN_FRAMES = 480L // 20 ms @ 24 kHz
         const val MAX_PLAUSIBLE_PENDING_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 12L
+
+        internal fun shouldStopTrackOnFinalPacket(packetIsFinal: Boolean, queuedFollowUpFrames: Long): Boolean =
+            packetIsFinal && queuedFollowUpFrames <= 0L
 
         internal fun sanitizeHeldTranscript(transcript: String): String =
             transcript.replace(HELD_TRANSCRIPT_CONTROL_TAGS, "").trim()

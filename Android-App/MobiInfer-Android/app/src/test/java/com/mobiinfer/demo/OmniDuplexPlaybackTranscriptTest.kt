@@ -128,6 +128,48 @@ class OmniDuplexPlaybackTranscriptTest {
     }
 
     @Test
+    fun finalPacketSkipsAudioTrackStopWhenFollowUpAudioIsAlreadyQueued() {
+        val queue = OmniVoiceSession.PlaybackQueue(capacity = 4)
+        val gen = queue.current()
+        val buffer = PlaybackBuffer()
+
+        // Turn A final chunk + Turn B follow-up chunk already queued on the same generation.
+        assertTrue(queue.offer(gen, FloatArray(12_000), 24_000, isFinal = true))
+        assertTrue(queue.offer(gen, FloatArray(12_000), 24_000, isFinal = true))
+
+        val first = checkNotNull(queue.poll(gen))
+        assertTrue(first.isFinal)
+        val followUpFrames = queue.queuedFrames(gen)
+        assertEquals(12_000L, followUpFrames)
+        assertFalse(OmniVoiceSession.shouldStopTrackOnFinalPacket(first.isFinal, followUpFrames))
+        assertEquals(
+            Action.PLAY,
+            buffer.onPacket(
+                bufferedFrames = followUpFrames,
+                isFinal = first.isFinal || queue.hasFinal(gen),
+                packetWritten = OmniVoiceSession.shouldStopTrackOnFinalPacket(first.isFinal, followUpFrames),
+            ),
+        )
+        assertTrue(buffer.playing)
+        assertFalse(buffer.draining)
+
+        // Once the follow-up final packet is polled and queue is empty, AudioTrack stops and drains cleanly.
+        val second = checkNotNull(queue.poll(gen))
+        assertTrue(second.isFinal)
+        assertEquals(0L, queue.queuedFrames(gen))
+        assertTrue(OmniVoiceSession.shouldStopTrackOnFinalPacket(second.isFinal, queue.queuedFrames(gen)))
+        assertEquals(
+            Action.WAIT,
+            buffer.onPacket(
+                bufferedFrames = 4_800L,
+                isFinal = second.isFinal,
+                packetWritten = true,
+            ),
+        )
+        assertTrue(buffer.draining)
+    }
+
+    @Test
     fun playbackContinuityStatsTracksPausesAndResetsCleanly() {
         val stats = OmniVoiceSession.PlaybackContinuityStats()
         stats.onPlay(1_000L)

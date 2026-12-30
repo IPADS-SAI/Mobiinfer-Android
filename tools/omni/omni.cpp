@@ -9047,7 +9047,6 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
     
     // 🔧 [修复重复生成问题] 标志位：当前 turn 是否已经执行过 turn_eos flush
     bool turn_eos_flushed = false;
-    uint64_t last_perf_turn_id = 0;
 
     auto & tts = *ctx_omni->tts_thread_info;
     auto * stage = tts.stage.get();
@@ -9057,7 +9056,6 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
     }
     const auto reset_speech = [&] {
         omni_reset_tts_state(ctx_omni);
-        last_perf_turn_id = 0;
         turn_eos_flushed = false;
         llm_finish = false;
         tts_finish = false;
@@ -9185,10 +9183,9 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             if (!omni_audio_current(ctx_omni, audio_generation)) {
                 continue;
             }
-            if (perf_turn_id != last_perf_turn_id) {
-                turn_eos_flushed = false;
-                last_perf_turn_id = perf_turn_id;
-            }
+            // Only reset turn_eos_flushed when real speech tokens arrive (in the has_llm_data
+            // branch below); resetting on perf_turn_id alone allows a trailing empty LISTEN tick
+            // after TURN_EOS to re-enter the empty flush path on a cleared TTS KV cache.
 
             // 双工模式：如果有新数据，继续处理
             // 🔧 [关键诊断] 每次取出 LLMOut 后都打印状态
@@ -9574,9 +9571,24 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             }
             continue;
         } else if (ctx_omni->duplex_mode && accumulated_is_end_of_turn) {
-            // turn 结束但没有新数据，调用 TTS flush buffer
-            if (turn_eos_flushed) {
-                print_with_timestamp("TTS Duplex: turn_eos already flushed, skipping TTS generation\n");
+            // turn 结束但没有新数据：仅在 TTS 仍有未 flush 的上下文时生成收尾 audio token；
+            // 若已 flush 或 TTS KV 为空（例如 TURN_EOS 后的 LISTEN 或无正文空轮次），
+            // 禁止在空 KV 上调用 generate_audio_tokens_local，避免幻觉出 26-token (1.16s) 尾音。
+            if (turn_eos_flushed || ctx_omni->tts_n_past_accumulated == 0) {
+                print_with_timestamp("TTS Duplex: skipping empty end-of-turn flush (turn_eos_flushed=%d, tts_n_past=%d)\n",
+                                     turn_eos_flushed ? 1 : 0, ctx_omni->tts_n_past_accumulated);
+                if (ctx_omni->t2w_thread_info) {
+                    auto t2w_out = std::make_unique<T2WOut>();
+                    t2w_out->perf_turn_id = perf_turn_id;
+                    t2w_out->audio_generation = audio_generation;
+                    t2w_out->timing = timing;
+                    t2w_out->audio_tokens.clear();
+                    t2w_out->is_final = true;
+                    t2w_out->is_chunk_end = false;
+                    t2w_out->round_idx = -1;
+                    omni_enqueue_duplex_audio(ctx_omni, std::move(t2w_out));
+                }
+                turn_eos_flushed = true;
             } else {
                 print_with_timestamp("TTS Duplex: no LLM data but is_end_of_turn=true, calling TTS to flush buffer\n");
                 
@@ -13654,7 +13666,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     ctx_omni->live_duplex_reset_on_next_speak = true;
                 }
             } else if (token_type == OmniTokenType::LISTEN) {
-                if (!ctx_omni->slide_last_was_listen.load()) {
+                if (!ctx_omni->slide_last_was_listen.load() && !ctx_omni->current_turn_ended.load()) {
                     local_is_end_of_turn = true;
                     print_with_timestamp("Duplex decode: LISTEN after SPEAK, flush TTS\n");
                 }
@@ -15301,11 +15313,11 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
                         //   不应触发 is_end_of_turn（否则 TTS 会错误地添加 text_eos_embed 并生成杂音）。
                         // 注意：slide_last_was_listen 由 LISTEN 分支末尾更新（见下方 9386 行附近），
                         // 此处读到的是"上一个 chunk 结束时的状态"，正好用于判断。
-                        if (!ctx_omni->slide_last_was_listen.load()) {
+                        if (!ctx_omni->slide_last_was_listen.load() && !ctx_omni->current_turn_ended.load()) {
                             local_is_end_of_turn = true;
                             print_with_timestamp("LLM Duplex: LISTEN detected after SPEAK, set is_end_of_turn=true to flush TTS buffer\n");
                         } else {
-                            print_with_timestamp("LLM Duplex: LISTEN during listen state, skip flush\n");
+                            print_with_timestamp("LLM Duplex: LISTEN during listen/ended state, skip flush\n");
                         }
                     }
                 }
