@@ -589,7 +589,7 @@ class OmniVideoCallDuplexTest {
         for (frameIndex in 0 until pcm16k.size / frameSamples) {
             val offset = frameIndex * frameSamples
             vad.processFrame(pcm16k, offset = offset, playing = true, playbackLevel = 1f)
-            level = OmniVoiceSession.computeNormalizedMicLevel(vad.frameRms.toFloat(), previousSmoothed = level)
+            level = OmniVoiceSession.computeNormalizedMicLevel(vad.frameRms.toFloat())
             if (vad.bargeIn) {
                 // Confirm normalized mic level reaches full duplex speech scale too.
                 assertTrue("Normalized mic level ($level) too low at barge-in", level > 0.35f)
