@@ -11,15 +11,18 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
+import android.widget.Chronometer
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -72,6 +75,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnHoldToTalk: TextView
     private var duplexComposerModelId: String? = null
     private var useVoiceInput = false
+    private val voiceTranscriptions = VoiceTranscriptionQueue()
+    private val deliverVoiceTranscription = Runnable { deliverPendingVoiceTranscription() }
+    private val recordingHud by lazy { findViewById<View>(R.id.hold_to_talk_hud) }
+    private val recordingLevel by lazy { findViewById<HoldToTalkLevelView>(R.id.hold_to_talk_level) }
+    private val recordingTimer by lazy { findViewById<Chronometer>(R.id.hold_to_talk_timer) }
+    private val recordingHint by lazy { findViewById<TextView>(R.id.hold_to_talk_hint) }
     private var heldVoiceTurn: OmniVoiceSession.Turn? = null
     private var heldVoiceSession: OmniVoiceSession? = null
     private var heldVoiceJob: Job? = null
@@ -493,7 +502,7 @@ class MainActivity : AppCompatActivity() {
     private val omniVoiceSheetDelegate = lazy {
         OmniVoiceSheetController(
             activity = this,
-            onTranscription = ::sendVoiceTranscription,
+            onTranscription = { text, model -> sendVoiceTranscription(text, omniConversationId, model) },
             onSpokenReply = ::appendCallTurn,
             onToolActivity = ::appendCallTurn,
             onSessionStateChanged = ::refreshSendButtonState,
@@ -1843,6 +1852,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshSendButtonState() {
         if (!::btnSend.isInitialized || !::etInput.isInitialized) return
+        scheduleVoiceTranscriptionDelivery()
         val busy = isBusy() || isVideoProcessingActive() || !etInput.isEnabled
         refreshDuplexComposer(busy)
         val canSend = ImageAttachmentComposerState.canSend(
@@ -1895,8 +1905,7 @@ class MainActivity : AppCompatActivity() {
         btnVoiceModeToggle.contentDescription = getString(toggleLabel)
         btnVoiceModeToggle.setImageResource(if (useVoiceInput) R.drawable.ic_keyboard else R.drawable.ic_mic)
         val holdLabel = when {
-            heldVoiceTurn != null && cancelHoldOnRelease -> R.string.omni_wechat_release_cancel
-            heldVoiceTurn != null -> R.string.omni_wechat_release_send
+            heldVoiceTurn != null -> R.string.omni_voice_recording
             heldVoiceJob?.isCompleted == false -> R.string.omni_voice_processing
             else -> R.string.omni_wechat_hold
         }
@@ -1944,6 +1953,8 @@ class MainActivity : AppCompatActivity() {
                     val cancel = holdStartY - event.rawY >= dp(80)
                     if (heldVoiceTurn == null || cancel == cancelHoldOnRelease) return@setOnTouchListener true
                     cancelHoldOnRelease = cancel
+                    updateRecordingHint()
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
                 MotionEvent.ACTION_UP -> releaseHeldVoiceTurn(discard = holdStartY - event.rawY >= dp(80))
                 MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> releaseHeldVoiceTurn(discard = true)
@@ -1966,28 +1977,31 @@ class MainActivity : AppCompatActivity() {
         }
 
         val conversationId = currentConversationId
-        val turn = OmniVoiceSession.Turn(reply = true)
+        val turn = OmniVoiceSession.Turn(reply = false)
         val session = OmniVoiceSession()
         heldVoiceTurn = turn
         heldVoiceSession = session
+        recordingLevel.reset()
+        updateRecordingHint()
+        recordingTimer.base = SystemClock.elapsedRealtime()
+        recordingHud.isVisible = true
+        recordingTimer.start()
+        btnHoldToTalk.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         heldVoiceJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
                 session.run(
                     context = applicationContext,
                     model = model,
-                    transcribeReplies = true,
+                    transcribeReplies = false,
                     heldTurn = turn,
+                    onMicLevel = { level ->
+                        if (heldVoiceTurn === turn) recordingLevel.updateLevel(level)
+                    },
                     onReady = {},
                     onProcessing = ::refreshSendButtonState,
                     onShort = { Toast.makeText(this@MainActivity, R.string.omni_voice_short, Toast.LENGTH_SHORT).show() },
                     onPlaybackError = {},
-                    onResult = { reply, transcript ->
-                        if (currentConversationId == conversationId && !isFinishing && !isDestroyed &&
-                            RuntimeModelCompatibility.sameWeights(model, LlamaEngine.getSelectedModel(applicationContext))
-                        ) {
-                            appendSpokenReply(transcript.orEmpty(), reply)
-                        }
-                    },
+                    onResult = { transcript, _ -> sendVoiceTranscription(transcript, conversationId, model) },
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -2007,13 +2021,24 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
+    private fun updateRecordingHint() {
+        val cancel = cancelHoldOnRelease
+        val color = if (cancel) com.google.android.material.R.attr.colorError
+            else com.google.android.material.R.attr.colorOnSurface
+        recordingHint.setTextColor(MaterialColors.getColor(recordingHint, color))
+        recordingHint.setText(if (cancel) R.string.omni_voice_hud_cancel else R.string.omni_voice_hud_send)
+        recordingLevel.setCanceling(cancel)
+    }
+
     private fun releaseHeldVoiceTurn(discard: Boolean) {
-        heldVoiceTurn?.let { turn ->
-            if (discard) turn.discarded.set(true)
-            turn.held.set(false)
-        }
+        val turn = heldVoiceTurn ?: return
+        if (discard) turn.discarded.set(true)
+        turn.held.set(false)
         heldVoiceTurn = null
         cancelHoldOnRelease = false
+        btnHoldToTalk.parent?.requestDisallowInterceptTouchEvent(false)
+        recordingTimer.stop()
+        recordingHud.isVisible = false
     }
 
     private fun cancelHeldVoiceSession() {
@@ -2519,22 +2544,42 @@ class MainActivity : AppCompatActivity() {
         omniVoiceSheetController.show(model, autoStartVideoCall = autoStartVideoCall)
     }
 
-    private fun sendVoiceTranscription(transcript: String) {
-        if (isFinishing || isDestroyed || !isActivityResumed) return
+    private fun sendVoiceTranscription(transcript: String, conversationId: String?, model: ModelInfo) {
+        if (isDestroyed || isFinishing || transcript.isBlank()) return
+        voiceTranscriptions.add(VoiceTranscriptionQueue.Entry(transcript, conversationId, model))
+        scheduleVoiceTranscriptionDelivery()
+    }
+
+    private fun scheduleVoiceTranscriptionDelivery() {
+        if (!::etInput.isInitialized || voiceTranscriptions.isEmpty || !isActivityResumed) return
+        etInput.removeCallbacks(deliverVoiceTranscription)
+        etInput.post(deliverVoiceTranscription)
+    }
+
+    private fun deliverPendingVoiceTranscription() {
+        if (isDestroyed || isFinishing || !::engine.isInitialized) return
+        val selected = LlamaEngine.getSelectedModel(applicationContext)
+        val pending = voiceTranscriptions.take(
+            resumed = isActivityResumed,
+            composerAvailable = etInput.isEnabled && !isBusy() && !isVideoProcessingActive(),
+            engineState = engine.state.value,
+            conversationId = currentConversationId,
+            matchesModel = { RuntimeModelCompatibility.sameWeights(it, selected) },
+        ) ?: return
         val existingDraft = etInput.text?.toString().orEmpty()
         if (existingDraft.isBlank()) {
-            etInput.setText(transcript)
+            etInput.setText(pending.text)
             handleUserInput()
         } else {
             val start = etInput.selectionStart.coerceIn(0, existingDraft.length)
             val end = etInput.selectionEnd.coerceIn(start, existingDraft.length)
-            etInput.text?.replace(start, end, transcript)
-            etInput.setSelection(start + transcript.length)
+            useVoiceInput = false
+            etInput.text?.replace(start, end, pending.text)
+            etInput.setSelection(start + pending.text.length)
+            refreshSendButtonState()
         }
+        scheduleVoiceTranscriptionDelivery()
     }
-
-    private fun appendSpokenReply(transcript: String, reply: String) =
-        appendCallMessages(transcript, reply)
 
     private fun appendCallMessages(
         transcript: String,
@@ -2553,7 +2598,7 @@ class MainActivity : AppCompatActivity() {
     private fun appendCallTurn(transcript: String, reply: String) {
         val id = omniConversationId ?: return
         if (currentConversationId == id && !isDestroyed) {
-            appendSpokenReply(transcript, reply)
+            appendCallMessages(transcript, reply)
         } else {
             appendToCallConversation(id, transcript, reply)
         }
@@ -2971,6 +3016,7 @@ class MainActivity : AppCompatActivity() {
         if (!defensiveUnloadInProgress && !prepareChatAfterSettingsLoad()) {
             restorePendingConversationIfReady()
         }
+        scheduleVoiceTranscriptionDelivery()
     }
 
     private fun handleForegroundThermalUnload() {
@@ -3071,7 +3117,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         omniCallSheet?.dismiss()
-        cancelHeldVoiceSession()
+        releaseHeldVoiceTurn(discard = true)
         if (liveCameraSheetDelegate.isInitialized()) liveCameraSheetController.dismiss()
         if (omniVoiceSheetDelegate.isInitialized()) omniVoiceSheetController.dismiss()
         if (omniVideoCallDelegate.isInitialized() && !omniVideoCallController.keepsRunningInBackground) {
@@ -3163,5 +3209,35 @@ class MainActivity : AppCompatActivity() {
         // Process-local handoff for trusted locale restarts (never read from external Intents).
         private val pendingLocaleRestoreConversationId =
             java.util.concurrent.atomic.AtomicReference<String?>(null)
+    }
+}
+
+/** Holds completed voice input until the current composer can dispatch it. */
+internal class VoiceTranscriptionQueue {
+    data class Entry(val text: String, val conversationId: String?, val model: ModelInfo)
+    private val pending = ArrayDeque<Entry>()
+    val isEmpty: Boolean get() = pending.isEmpty()
+
+    fun add(entry: Entry) {
+        pending.addLast(entry)
+    }
+
+    fun take(
+        resumed: Boolean,
+        composerAvailable: Boolean,
+        engineState: LlamaState,
+        conversationId: String?,
+        matchesModel: (ModelInfo) -> Boolean,
+    ): Entry? {
+        if (!resumed || !composerAvailable) return null
+        when (engineState) {
+            LlamaState.Initialized, LlamaState.ModelReady, is LlamaState.Error -> Unit
+            else -> return null
+        }
+        while (pending.isNotEmpty()) {
+            val entry = pending.removeFirst()
+            if (entry.conversationId == conversationId && matchesModel(entry.model)) return entry
+        }
+        return null
     }
 }

@@ -15,6 +15,7 @@ import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.View
 import androidx.core.content.ContextCompat
+import com.google.android.material.color.MaterialColors
 import androidx.core.graphics.drawable.DrawableCompat
 import kotlin.math.abs
 import kotlin.math.max
@@ -184,6 +185,8 @@ class DuplexWaveformView @JvmOverloads constructor(
         this.micMuted = micMuted
 
         pushSample(micHistory, clampedMic)
+        // Move the rendered envelope with its sample instead of smoothing a different sample into each bar.
+        System.arraycopy(micDisplay, 1, micDisplay, 0, BAR_COUNT - 1)
         pushSample(aiHistory, clampedAi)
         postInvalidateOnAnimation()
     }
@@ -464,13 +467,11 @@ class DuplexWaveformView @JvmOverloads constructor(
                     MUTED_FLOOR
                 } else {
                     val wave = if (animationsEnabled) {
-                        0.035f * (0.5f + 0.5f * sin(phaseRad + i * 0.55f))
+                        0.015f * (0.5f + 0.5f * sin(phaseRad + i * 0.55f))
                     } else {
-                        0.018f
+                        0.008f
                     }
-                    // Center-arch envelope gives natural acoustic presence on speech peaks
-                    val envelope = 0.72f + 0.28f * sin((i + 1).toFloat() / (BAR_COUNT + 1).toFloat() * PI_F)
-                    max(AMBIENT_FLOOR + wave, (raw * envelope).coerceIn(0f, 1f))
+                    max(AMBIENT_FLOOR + wave, raw)
                 }
             } else {
                 val envelope = 0.72f + 0.28f * sin((i + 1).toFloat() / (BAR_COUNT + 1).toFloat() * PI_F)
@@ -483,7 +484,13 @@ class DuplexWaveformView @JvmOverloads constructor(
             }
 
             val current = display[i]
-            val speed = if (target > current) minOf(1f, dtFactor * 0.62f) else minOf(1f, dtFactor * 0.32f)
+            val speed = if (isLeftUserTrack) {
+                if (target >= current || micMuted) 1f else minOf(1f, dtFactor * 0.55f)
+            } else if (target > current) {
+                minOf(1f, dtFactor * 0.62f)
+            } else {
+                minOf(1f, dtFactor * 0.32f)
+            }
             val next = if (!animationsEnabled) target else current + (target - current) * speed
             display[i] = next
             if (abs(target - next) > 0.008f) {
@@ -504,7 +511,7 @@ class DuplexWaveformView @JvmOverloads constructor(
                     micMuted -> COLOR_MIC_MUTED
                     flashFraction > 0.25f && (userSpeaking || next > 0.22f) ->
                         blendRgb(COLOR_USER_ACTIVE, COLOR_BARGE_IN_AMBER, flashFraction * 0.55f)
-                    userSpeaking || next > 0.24f -> COLOR_USER_ACTIVE
+                    userSpeaking || next > 0.18f -> COLOR_USER_ACTIVE
                     else -> COLOR_USER_AMBIENT
                 }
             } else {
@@ -527,12 +534,12 @@ class DuplexWaveformView @JvmOverloads constructor(
 
         const val MUTED_FLOOR = 0.08f
         const val SILENT_FLOOR = 0.09f
-        const val AMBIENT_FLOOR = 0.135f
+        const val AMBIENT_FLOOR = 0.06f
 
         const val COLOR_CARD_BG = 0xCC0B0F17.toInt()
         const val COLOR_CARD_BORDER = 0x2EFFFFFF
         const val COLOR_USER_ACTIVE = 0xFF34D399.toInt()
-        const val COLOR_USER_AMBIENT = 0xCC6EE7B7.toInt()
+        const val COLOR_USER_AMBIENT = 0x736EE7B7.toInt()
         const val COLOR_MIC_MUTED = 0xFF6B7280.toInt()
         const val COLOR_AI_SKY = 0xFF60A5FA.toInt()
         const val COLOR_AI_INDIGO = 0xFF818CF8.toInt()
@@ -557,6 +564,50 @@ class DuplexWaveformView @JvmOverloads constructor(
             val g = (Color.green(c1) * inv + Color.green(c2) * t).toInt()
             val b = (Color.blue(c1) * inv + Color.blue(c2) * t).toInt()
             return Color.argb(a, r, g, b)
+        }
+    }
+}
+
+/** Seven live level bars for the composer recording HUD. */
+internal class HoldToTalkLevelView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+) : View(context, attrs) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val activeColor = MaterialColors.getColor(this, com.google.android.material.R.attr.colorPrimary)
+    private val cancelColor = MaterialColors.getColor(this, com.google.android.material.R.attr.colorError)
+    private var level = 0f
+    private var canceling = false
+
+    fun updateLevel(value: Float) {
+        level = maxOf(value, level * 0.72f)
+        invalidate()
+    }
+
+    fun setCanceling(value: Boolean) {
+        canceling = value
+        invalidate()
+    }
+
+    fun reset() {
+        level = 0f
+        canceling = false
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        paint.color = if (canceling) cancelColor else activeColor
+        val step = width / 7f
+        val radius = step / 4f
+        val centerY = height / 2f
+        for (i in 0..6) {
+            val weight = 1f - abs(3 - i) * 0.17f
+            val halfHeight = maxOf(radius, centerY * level * weight)
+            val centerX = step * (i + 0.5f)
+            canvas.drawRoundRect(
+                centerX - radius, centerY - halfHeight, centerX + radius, centerY + halfHeight,
+                radius, radius, paint,
+            )
         }
     }
 }

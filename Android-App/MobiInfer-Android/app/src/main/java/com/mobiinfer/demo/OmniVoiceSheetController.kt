@@ -9,6 +9,7 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.HandlerThread
@@ -39,7 +40,7 @@ import kotlin.math.roundToInt
 
 internal class OmniVoiceSheetController(
     private val activity: AppCompatActivity,
-    private val onTranscription: (String) -> Unit,
+    private val onTranscription: (String, ModelInfo) -> Unit,
     private val onSpokenReply: (transcript: String, reply: String) -> Unit,
     private val onToolActivity: (tag: String, summary: String) -> Unit = { _, _ -> },
     private val onSessionStateChanged: () -> Unit,
@@ -69,7 +70,7 @@ internal class OmniVoiceSheetController(
                 worker = null
                 current.publishRecap()
                 onSessionStateChanged()
-                current.transcription?.let(onTranscription)
+                current.transcription?.let { onTranscription(it, model) }
             }
         }
     }
@@ -97,8 +98,18 @@ internal class OmniVoiceSheetController(
         private val binding = SheetOmniVoiceBinding.inflate(activity.layoutInflater)
         private val dialog = BottomSheetDialog(activity)
         private val session = OmniVoiceSession()
+        private val inlineCamera = InlineDuplexCamera(binding.sheetVoiceCameraPreview) { canFlip ->
+            binding.sheetVoiceCameraFlip.isVisible = canFlip && binding.sheetVoiceCameraToggle.isChecked
+        }
+        private val hardware = DuplexHardwareActionController(
+            activity,
+            isFrontCameraActive = { inlineCamera.isActive && inlineCamera.isFront },
+            isRearCameraActive = { inlineCamera.isActive && !inlineCamera.isFront },
+            applyCamera2Torch = inlineCamera::applyTorch,
+        )
         private val toolBridge = OmniDuplexToolBridge(
             appContext = activity.applicationContext,
+            hardware = hardware,
             onCommitNoteToChat = { title, body ->
                 onToolActivity(
                     activity.getString(R.string.omni_duplex_tool_chat_tag, title),
@@ -106,9 +117,6 @@ internal class OmniVoiceSheetController(
                 )
             },
         )
-        private val inlineCamera = InlineDuplexCamera(binding.sheetVoiceCameraPreview) { canFlip ->
-            binding.sheetVoiceCameraFlip.isVisible = canFlip && binding.sheetVoiceCameraToggle.isChecked
-        }
         private var turn: OmniVoiceSession.Turn? = null
         private var duplexCall: OmniVoiceSession.DuplexCall? = null
         private var callRecap: CallRecap? = null
@@ -182,6 +190,7 @@ internal class OmniVoiceSheetController(
             binding.sheetVoiceCameraToggle.setOnCheckedChangeListener { _, isChecked ->
                 if (isChecked && hasCameraPermission() && binding.sheetVoiceDuplex.isChecked) {
                     binding.sheetVoiceCameraPreviewContainer.isVisible = true
+                    hardware.turnOffFlashlightSafely()
                     inlineCamera.start()
                     dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
                 } else {
@@ -193,6 +202,7 @@ internal class OmniVoiceSheetController(
             }
 
             binding.sheetVoiceCameraFlip.setOnClickListener {
+                hardware.turnOffFlashlightSafely()
                 inlineCamera.flip()
             }
 
@@ -223,10 +233,12 @@ internal class OmniVoiceSheetController(
                 }
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        view.parent?.requestDisallowInterceptTouchEvent(true)
                         view.isPressed = true
                         view.performClick()
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        view.parent?.requestDisallowInterceptTouchEvent(false)
                         view.isPressed = false
                         turn?.let {
                             if (event.actionMasked == MotionEvent.ACTION_CANCEL) it.discarded.set(true)
@@ -262,6 +274,7 @@ internal class OmniVoiceSheetController(
             if (existing != null) {
                 callRecap?.markEnded()
                 existing.active.set(false)
+                hardware.turnOffFlashlightSafely()
                 session.stopDuplexCall()
                 binding.sheetVoiceRecord.isEnabled = false
                 return
@@ -390,6 +403,7 @@ internal class OmniVoiceSheetController(
         }
 
         private fun stopCameraPreview() {
+            hardware.turnOffFlashlightSafely()
             inlineCamera.stop()
             binding.sheetVoiceCameraPreviewContainer.isVisible = false
             binding.sheetVoiceCameraFlip.isVisible = false
@@ -409,6 +423,7 @@ internal class OmniVoiceSheetController(
             callRecap?.markEnded()
             duplexCall?.active?.set(false)
             duplexCall = null
+            hardware.release()
             inlineCamera.release()
             worker?.cancel()
             session.stop()
@@ -425,6 +440,7 @@ internal class OmniVoiceSheetController(
         }
 
         fun showError() {
+            hardware.turnOffFlashlightSafely()
             sessionReady = false
             duplexCall = null
             turn = null
@@ -438,6 +454,7 @@ internal class OmniVoiceSheetController(
             transcribeReplies = true,
             startInDuplexWithVision = autoStartVideoCall && model.supportsDuplex,
             onReady = {
+                if (duplexCall != null) hardware.turnOffFlashlightSafely()
                 turn = null
                 duplexCall = null
                 publishRecap()
@@ -463,6 +480,7 @@ internal class OmniVoiceSheetController(
                 binding.sheetVoiceStatus.setText(R.string.omni_voice_processing)
             },
             onShort = { readyStatus = R.string.omni_voice_short },
+            onNoSpeech = { readyStatus = R.string.omni_voice_no_speech },
             onPlaybackError = {
                 readyStatus = R.string.omni_voice_playback_error
                 binding.sheetVoiceStatus.setText(R.string.omni_voice_playback_error)
@@ -490,6 +508,25 @@ internal class OmniVoiceSheetController(
         private var cameraHandler: Handler? = null
         private var camera: CameraDevice? = null
         private var captureSession: CameraCaptureSession? = null
+        private var previewRequest: CaptureRequest.Builder? = null
+        val isActive: Boolean get() = started && !released
+        val isFront: Boolean get() = cameraId != null && cameraId == frontId
+
+        fun applyTorch(enabled: Boolean): Boolean {
+            val configured = captureSession ?: return false
+            val request = previewRequest ?: return false
+            val id = cameraId ?: return false
+            if (isFront || cameraManager?.getCameraCharacteristics(id)
+                    ?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) != true
+            ) return false
+            request.set(
+                CaptureRequest.FLASH_MODE,
+                if (enabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF,
+            )
+            configured.setRepeatingRequest(request.build(), null, cameraHandler)
+            return true
+        }
+
         private var surface: Surface? = null
         private var previewSize: Size? = null
         private var sensorOrientation = 0
@@ -576,6 +613,7 @@ internal class OmniVoiceSheetController(
             previewReady = false
             runCatchingNonCancellation { captureSession?.close() }
             captureSession = null
+            previewRequest = null
             runCatchingNonCancellation { camera?.close() }
             camera = null
             runCatchingNonCancellation { surface?.release() }
@@ -671,15 +709,14 @@ internal class OmniVoiceSheetController(
                             return
                         }
                         captureSession = configured
-                        handler.post {
-                            try {
-                                val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                                    .apply { addTarget(target) }
-                                    .build()
-                                configured.setRepeatingRequest(request, null, handler)
-                            } catch (e: Exception) {
-                                mainHandler.post { if (opening == generation) closePreview() }
-                            }
+                        try {
+                            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                                .apply { addTarget(target) }
+                            configured.setRepeatingRequest(request.build(), null, handler)
+                            previewRequest = request
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to start duplex inline camera preview", e)
+                            closePreview()
                         }
                     }
 

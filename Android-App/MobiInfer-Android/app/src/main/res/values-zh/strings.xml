@@ -1008,6 +1008,9 @@
     <string name="omni_voice_recording">正在录音…</string>
     <string name="omni_voice_processing">正在处理音频…</string>
     <string name="omni_voice_short">录音太短，请重试。</string>
+    <string name="omni_voice_hud_send">松开发送 · 上滑取消</string>
+    <string name="omni_voice_hud_cancel">松开取消发送</string>
+    <string name="omni_voice_no_speech">未识别到语音内容，请靠近麦克风重试</string>
     <string name="omni_voice_error">Omni 语音会话失败，请检查模型文件并停止正在运行的本地 API。</string>
     <string name="omni_voice_playback_error">无法播放语音回复。</string>
     <string name="omni_chat_unavailable">此 Omni 模型需要专用的对话模式。</string>

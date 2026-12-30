@@ -2,7 +2,6 @@ package com.mobiinfer.demo
 
 import com.sun.management.ThreadMXBean
 import java.lang.management.ManagementFactory
-import kotlin.math.sin
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -198,20 +197,45 @@ class OmniVoiceSessionTest {
     }
 
     @Test
-    fun heldAudioRejectsSilenceAndQuietRoomNoise() {
-        assertFalse(OmniVoiceSession.hasAudibleSpeech(FloatArray(28_800)))
-        val quietRoom = FloatArray(28_800) { if (it % 2 == 0) 0.002f else -0.002f }
-        assertFalse(OmniVoiceSession.hasAudibleSpeech(quietRoom))
+    fun micMeterMapsQuietSpeechAndKeepsBothFramesUntilTheUiPoll() {
+        assertEquals(0f, OmniVoiceSession.computeNormalizedMicLevel(0.0018f), 0.0001f)
+        assertEquals(0f, OmniVoiceSession.computeNormalizedMicLevel(0.0025118864f), 0.0001f)
+        assertEquals(1f, OmniVoiceSession.computeNormalizedMicLevel(0.15848932f), 0.0001f)
+        val soft = OmniVoiceSession.computeNormalizedMicLevel(0.004f)
+        val normal = OmniVoiceSession.computeNormalizedMicLevel(0.020f)
+        assertTrue(soft in 0.24f..0.28f)
+        assertTrue(normal in 0.62f..0.75f)
+        val peak = OmniVoiceSession.MicLevelPeak()
+        peak.offer(normal)
+        peak.offer(soft)
+        assertEquals(normal, peak.consume(), 0f)
+        assertEquals(0f, peak.consume(), 0f)
+        peak.offer(soft)
+        peak.offer(normal)
+        assertEquals(normal, peak.consume(), 0f)
     }
 
     @Test
-    fun heldAudioAcceptsSustainedSpeechAndBriefSpeechPeaks() {
-        val sustainedSpeech = FloatArray(4_000) { (0.005 * sin(it * Math.PI / 40)).toFloat() }
-        assertTrue(OmniVoiceSession.hasAudibleSpeech(sustainedSpeech))
+    fun simplexTranscriptionUsesNoTtsButSpokenRepliesAndDuplexDo() {
+        assertFalse(OmniVoiceSession.needsVoiceTts(duplexMode = false, spokenReply = false))
+        assertTrue(OmniVoiceSession.needsVoiceTts(duplexMode = false, spokenReply = true))
+        assertTrue(OmniVoiceSession.needsVoiceTts(duplexMode = true, spokenReply = false))
+    }
 
-        val briefSpeech = FloatArray(28_800)
-        for (i in 3_200 until 3_840) briefSpeech[i] = (0.010 * sin(i * Math.PI / 40)).toFloat()
-        assertTrue(OmniVoiceSession.hasAudibleSpeech(briefSpeech))
+    @Test
+    fun durationCheckIsIndependentOfEmptyAsrAndUsesOnlyHeldSamples() {
+        assertTrue(OmniVoiceSession.isShortRecording(4_799))
+        assertFalse(OmniVoiceSession.isShortRecording(4_800))
+        assertEquals("", OmniVoiceSession.sanitizeHeldTranscript("<|listen|>"))
+        assertEquals("你好", OmniVoiceSession.sanitizeHeldTranscript("你好<|im_end|>"))
+    }
+
+    @Test
+    fun toolPrefilterLetsSupportedStartsReachTheParser() {
+        assertTrue(OmniVoiceSession.hasToolCallStart("<tool_call>{"))
+        assertTrue(OmniVoiceSession.hasToolCallStart("<|tool_call_start|>["))
+        assertTrue(OmniVoiceSession.hasToolCallStart("<function name="))
+        assertFalse(OmniVoiceSession.hasToolCallStart("I turned on the flashlight."))
     }
 
     @Test
@@ -260,7 +284,6 @@ class OmniVoiceSessionTest {
                 nowElapsedMs = captureMs,
                 lastVisionPushElapsedMs = lastCaptureStamped,
                 fastDuplexVision1Hz = true,
-                lastVisionCostMs = 450,
             )
             if (planCapture.attachVision) {
                 admittedCapture++
@@ -281,7 +304,6 @@ class OmniVoiceSessionTest {
                 nowElapsedMs = captureMs,
                 lastVisionPushElapsedMs = lastCompletionStamped,
                 fastDuplexVision1Hz = true,
-                lastVisionCostMs = 450,
             )
             if (planCompletion.attachVision) {
                 admittedCompletion++
@@ -296,20 +318,12 @@ class OmniVoiceSessionTest {
         var idleAdmitted = 0
         for (tick in 2..6) {
             val nowMs = tick * 1_000L
-            val plan = OmniVoiceSession.planDuplexAudioUnitDispatch(
-                isInitialOpenUnit = false,
-                hasUserSpeech = false,
-                trailingSilenceAfterSpeech = 0,
-                modelSpeakingTurnActive = false,
-                playbackAiSpeaking = false,
-                pendingUnitsInEngine = 0,
-                cameraEnabled = true,
-                nowElapsedMs = nowMs,
-                lastVisionPushElapsedMs = idleStamped,
-                fastDuplexVision1Hz = true,
-                lastVisionCostMs = 450,
-            )
-            if (plan.attachVision) {
+            if (OmniVoiceSession.idleVisionCooldownElapsed(
+                    nowMs = nowMs,
+                    lastAcceptedMs = idleStamped,
+                    costMs = 450,
+                )
+            ) {
                 idleAdmitted++
                 idleStamped = OmniVoiceSession.resolveVisionPushTimestampMs(nowMs, nowMs + 20L)
             }
@@ -328,7 +342,6 @@ class OmniVoiceSessionTest {
             nowElapsedMs = 3_000L,
             lastVisionPushElapsedMs = 1_000L,
             fastDuplexVision1Hz = true,
-            lastVisionCostMs = 450,
         )
         assertTrue(inFlightPlan.pushAudio)
         assertFalse(inFlightPlan.attachVision)
@@ -370,7 +383,6 @@ class OmniVoiceSessionTest {
             nowElapsedMs = 3_200L,
             lastVisionPushElapsedMs = drainedStamp,
             fastDuplexVision1Hz = true,
-            lastVisionCostMs = 450,
         )
         assertTrue(followUpPlan.pushAudio)
         assertFalse(followUpPlan.attachVision)

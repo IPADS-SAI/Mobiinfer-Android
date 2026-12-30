@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.widget.Toast
 import com.mobiinfer.demo.model.ExternalMoEPackage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +34,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -44,6 +46,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicReferenceArray
 import java.util.concurrent.locks.LockSupport
+import kotlin.math.log10
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -297,18 +301,22 @@ internal class OmniVoiceSession {
         onShort: () -> Unit,
         onPlaybackError: () -> Unit,
         onResult: (text: String, transcript: String?) -> Unit,
+        onMicLevel: ((Float) -> Unit)? = null,
+        onNoSpeech: () -> Unit = {
+            Toast.makeText(context, R.string.omni_voice_no_speech, Toast.LENGTH_SHORT).show()
+        },
     ) = withContext(Dispatchers.IO) {
         val heldPcm = heldTurn?.let { turn ->
-            val pcm = capture(turn)
+            val recording = capture(turn, onMicLevel)
             // At the recording cap, wait for the gesture to decide whether to send or discard.
             while (turn.held.get()) delay(20)
             if (turn.discarded.get()) return@withContext
-            if (pcm.size < MIN_SAMPLES || !hasAudibleSpeech(pcm)) {
+            if (isShortRecording(recording.heldSamples)) {
                 withContext(Dispatchers.Main) { onShort() }
                 return@withContext
             }
             withContext(Dispatchers.Main) { onProcessing() }
-            pcm
+            recording.pcm
         }
         model.requireActivation(context)
         val directory = File(ModelStorage.modelDirFor(context, model))
@@ -341,15 +349,17 @@ internal class OmniVoiceSession {
             activePlayback.set(playback)
             var currentDuplexLoaded = false
             var currentVisionLoaded = false
+            var currentTtsLoaded = false
             var engineWasReady = false
             var currentPromptCache: String? = null
             try {
-                fun ensureEngineMode(duplexMode: Boolean, wantVision: Boolean) {
+                fun ensureEngineMode(duplexMode: Boolean, wantVision: Boolean, useTts: Boolean) {
                     val effectiveVision = if (wantVision && visionPath.isNotEmpty()) visionPath else ""
                     val needVision = effectiveVision.isNotEmpty()
-                    val promptCache = OmniVoicePresetRegistry.selectedOverride(context, directory, model)
+                    val promptCache = if (useTts) OmniVoicePresetRegistry.selectedOverride(context, directory, model) else null
                     if (engine.isInitialized && currentDuplexLoaded == duplexMode &&
-                        currentVisionLoaded == needVision && currentPromptCache == promptCache
+                        currentVisionLoaded == needVision && currentTtsLoaded == useTts &&
+                        currentPromptCache == promptCache
                     ) {
                         return
                     }
@@ -366,6 +376,7 @@ internal class OmniVoiceSession {
                         ttsPath = ttsPath,
                         expertsDir = expertsDir,
                         duplexMode = duplexMode,
+                        useTts = useTts,
                         nCtx = if (duplexMode) DUPLEX_CTX_TOKENS else SIMPLEX_CTX_TOKENS,
                         promptCache = promptCache,
                     )
@@ -379,19 +390,18 @@ internal class OmniVoiceSession {
                     engine.setAudioChunkListener(playback)
                     currentDuplexLoaded = duplexMode
                     currentVisionLoaded = needVision
+                    currentTtsLoaded = useTts
                     currentPromptCache = promptCache
                 }
 
                 suspend fun processSimplex(turn: Turn, pcm: FloatArray, speakReply: Boolean) {
-                    val isHeldTurn = turn === heldTurn
                     val transcript = if (!turn.reply || transcribeReplies) {
-                        val decoded = decode(engine, TRANSCRIBE_PROMPT, pcm, allowBlank = isHeldTurn)
-                        if (isHeldTurn) sanitizeHeldTranscript(decoded) else decoded
+                        sanitizeHeldTranscript(decode(engine, TRANSCRIBE_PROMPT, pcm, allowBlank = true))
                     } else {
                         null
                     }
-                    if (isHeldTurn && transcript?.isBlank() == true) {
-                        withContext(Dispatchers.Main) { onShort() }
+                    if (transcript?.isBlank() == true) {
+                        withContext(Dispatchers.Main) { onNoSpeech() }
                         return
                     }
                     val text = if (turn.reply) {
@@ -411,8 +421,9 @@ internal class OmniVoiceSession {
 
                 currentCoroutineContext().ensureActive()
                 ensureEngineMode(
-                    duplexMode = startInDuplexWithVision,
-                    wantVision = startInDuplexWithVision && visionPath.isNotEmpty(),
+                    duplexMode = heldTurn == null && startInDuplexWithVision,
+                    wantVision = heldTurn == null && startInDuplexWithVision && visionPath.isNotEmpty(),
+                    useTts = needsVoiceTts(duplexMode = heldTurn == null && startInDuplexWithVision, spokenReply = false),
                 )
                 if (heldTurn != null && heldPcm != null) {
                     processSimplex(heldTurn, heldPcm, speakReply = false)
@@ -427,11 +438,16 @@ internal class OmniVoiceSession {
                             playback.setEnabled(false)
                             playback.discardQueuedAudio()
                             playback.setAudioUsage(AudioAttributes.USAGE_MEDIA)
-                            ensureEngineMode(duplexMode = false, wantVision = false)
-                            val pcm = capture(turn)
-                            if (!turn.discarded.get() && pcm.size >= MIN_SAMPLES) {
+                            val recording = capture(turn, onMicLevel)
+                            while (turn.held.get()) delay(20)
+                            if (!turn.discarded.get() && !isShortRecording(recording.heldSamples)) {
                                 withContext(Dispatchers.Main) { onProcessing() }
-                                processSimplex(turn, pcm, speakReply = turn.reply)
+                                ensureEngineMode(
+                                    duplexMode = false,
+                                    wantVision = false,
+                                    useTts = needsVoiceTts(duplexMode = false, spokenReply = turn.reply),
+                                )
+                                processSimplex(turn, recording.pcm, speakReply = turn.reply)
                             } else if (!turn.discarded.get()) {
                                 withContext(Dispatchers.Main) { onShort() }
                             }
@@ -451,6 +467,7 @@ internal class OmniVoiceSession {
                                     ensureEngineMode(
                                         duplexMode = true,
                                         wantVision = visionPath.isNotEmpty(),
+                                        useTts = true,
                                     )
                                     try {
                                         executeDuplexCall(
@@ -634,6 +651,7 @@ internal class OmniVoiceSession {
         duplexMode: Boolean,
         nCtx: Int,
         promptCache: String?,
+        useTts: Boolean = true,
         onStaged: () -> Unit = {},
     ): Boolean {
         val tts = File(ttsPath)
@@ -668,7 +686,7 @@ internal class OmniVoiceSession {
                 audioPath = stagedPath(audio, "audio", audioPath),
                 ttsPath = view?.let { File(it, "tts/${tts.name}").absolutePath } ?: ttsPath,
                 expertsDir = expertsDir,
-                useTts = true,
+                useTts = useTts,
                 duplexMode = duplexMode,
                 nCtx = nCtx,
                 cacheDir = context.cacheDir,
@@ -884,12 +902,9 @@ internal class OmniVoiceSession {
         val lastVisionCostMs = AtomicInteger(0)
         val prioritizingQuickPrompt = AtomicBoolean(false)
 
-        fun liveVisionDue(now: Long): Boolean =
-            call.adaptiveVisionPending?.invoke() ?: ((fastDuplexVision1Hz || call.fastUpgradedVision) &&
-                idleVisionCooldownElapsed(now, lastVisionPushElapsedMs.get(), lastVisionCostMs.get()))
         val lastLatencyMs = AtomicInteger(0)
         val lastEmittedSubtitle = AtomicReference("")
-        val latestMicLevelBits = AtomicInteger(0f.toRawBits())
+        val micPeak = MicLevelPeak()
         val latestUserSpeaking = AtomicBoolean(false)
         val transcript = DuplexTranscript(call.firstTurnId).apply { video = call.cameraEnabled.get() }
         val replyBuilder = StringBuilder()
@@ -905,7 +920,8 @@ internal class OmniVoiceSession {
         // Serialize admission with native submissions and completion bookkeeping. A queued unit can
         // already be decoding before the live-text or playback callbacks mark the turn as speaking.
         fun isSpeakingOrDecoding(nowMs: Long): Boolean =
-            pendingUnitsInEngine.get() > 0 || modelSpeakingTurnActive.get() || playback.isAiSpeaking(nowMs)
+            pendingUnitsInEngine.get() > 0 || lastKnownInFlight.get() > 0 ||
+                modelSpeakingTurnActive.get() || playback.isAiSpeaking(nowMs)
 
         fun pushDuplexUnitTracked(
             audioPcm16k: FloatArray?,
@@ -998,12 +1014,14 @@ internal class OmniVoiceSession {
             frame: OmniVideoFrameCoalescer.Frame?,
             now: Long,
             forced: Boolean,
+            prioritizeSpeech: Boolean = false,
             forEvent: Boolean = false,
         ): OmniVideoFrameCoalescer.Frame? {
             if (frame == null || !call.cameraEnabled.get()) return null
             val busy = isSpeakingOrDecoding(now) || bargeInPendingCommit.get()
             val hasCapacity = forEvent || (!pendingSpeech.pending && pendingUnitsInEngine.get() < 2)
-            return call.videoFrames.offer(frame, now, busy, forced, hasCapacity)
+            return call.videoFrames.offer(frame, now, busy || prioritizeSpeech, forced, hasCapacity)
+                ?.takeIf { forced || !busy }
                 ?.takeIf { it.generation == call.camGen.get() && call.cameraEnabled.get() }
         }
 
@@ -1022,7 +1040,7 @@ internal class OmniVoiceSession {
             submitPendingSpeech()
             if (pendingSpeech.pending) return@synchronized
             if (!call.active.get() || !call.cameraEnabled.get() ||
-                prioritizingQuickPrompt.get() || bargeInPendingCommit.get()
+                prioritizingQuickPrompt.get() || bargeInPendingCommit.get() || latestUserSpeaking.get()
             ) return@synchronized
             val now = SystemClock.elapsedRealtime()
             val frame = call.videoFrames.drain(now, isSpeakingOrDecoding(now)) ?: return@synchronized
@@ -1082,7 +1100,7 @@ internal class OmniVoiceSession {
 
                 fun dispatchNewToolCalls(candidateText: String, turnId: Long) {
                     val bridge = call.toolBridge ?: return
-                    if (!candidateText.contains("</tool_call>")) return
+                    if (!hasToolCallStart(candidateText)) return
                     val newToolCalls = ArrayList<OmniDuplexToolBridge.ParsedCall>(1)
                     val claims = synchronized(replyLock) {
                         if (transcript.turnId != turnId || bargeInPendingCommit.get()) return
@@ -1122,6 +1140,30 @@ internal class OmniVoiceSession {
                     }
                 }
 
+                val speechOnset = Channel<Long>(Channel.CONFLATED)
+                val speechFrame = AtomicReference<Pair<Long, OmniVideoFrameCoalescer.Frame>?>(null)
+                val initialOpenUnitSent = AtomicBoolean(false)
+
+                suspend fun captureVideoFrame(refreshCamera: Boolean = false): OmniVideoFrameCoalescer.Frame? {
+                    val cameraGeneration = call.camGen.get()
+                    if (refreshCamera) {
+                        call.forceAdaptiveFrame?.invoke()
+                        val ready = withTimeoutOrNull(150L) {
+                            // A forced camera tick invalidates its previous slot. Wait for the
+                            // next preview frame in the video coroutine while audio keeps flowing.
+                            while (call.active.get() && call.cameraEnabled.get() &&
+                                call.camGen.get() == cameraGeneration && call.adaptiveVisionPending?.invoke() == false
+                            ) delay(10)
+                            call.active.get() && call.cameraEnabled.get() && call.camGen.get() == cameraGeneration
+                        }
+                        if (ready != true) return null
+                    }
+                    val startedAt = SystemClock.elapsedRealtime()
+                    val image = runCatchingNonCancellation { call.frameProvider?.invoke() }.getOrNull() ?: return null
+                    if (!call.cameraEnabled.get() || call.camGen.get() != cameraGeneration) return null
+                    return OmniVideoFrameCoalescer.Frame(image, cameraGeneration, startedAt)
+                }
+
                 val micJob = launch(Dispatchers.IO) {
                     val vad = OmniAudioVad()
                     val frameSamples = OmniAudioVad.FRAME_SAMPLES
@@ -1131,7 +1173,6 @@ internal class OmniVoiceSession {
                     var initialUnitEmitted = false
                     var collectingUnit = true // Emit initial call-open greeting/scene unit first
                     var activeSpeechHoldUnits = 0
-                    var smoothedMic = 0f
                     val quietTail = DuplexQuietTail(rate)
                     var lastMuted = call.isMicSuppressed()
                     var unitStartMicGen = call.micGen.get()
@@ -1173,8 +1214,7 @@ internal class OmniVoiceSession {
                         }
                         val frameHasSpeech = if (muted) {
                             frameBuf.fill(0f)
-                            smoothedMic = 0f
-                            latestMicLevelBits.set(0f.toRawBits())
+                            micPeak.consume()
                             false
                         } else {
                             val nowElapsed = SystemClock.elapsedRealtime()
@@ -1184,12 +1224,7 @@ internal class OmniVoiceSession {
                                 playing = playing,
                                 playbackLevel = if (playing) playback.currentAiLevel(nowElapsed) else 0f,
                             )
-                            smoothedMic = computeNormalizedMicLevel(
-                                rms = vad.frameRms.toFloat(),
-                                previousSmoothed = smoothedMic,
-                                muted = false,
-                            )
-                            latestMicLevelBits.set(smoothedMic.toRawBits())
+                            micPeak.offer(computeNormalizedMicLevel(vad.frameRms.toFloat()))
                             if (vad.bargeIn) {
                                 synchronized(replyLock) {
                                     modelSpeakingTurnActive.set(false)
@@ -1209,7 +1244,9 @@ internal class OmniVoiceSession {
                         }
                         latestUserSpeaking.set(frameHasSpeech)
                         if (frameHasSpeech) {
-                            if (quietSpeechFrames >= 10 && call.cameraEnabled.get()) call.forceAdaptiveFrame?.invoke()
+                            if (quietSpeechFrames >= 10 && call.cameraEnabled.get()) {
+                                speechOnset.trySend(currentMicGen)
+                            }
                             quietSpeechFrames = 0
                         } else {
                             quietSpeechFrames = minOf(10, quietSpeechFrames + 1)
@@ -1219,15 +1256,7 @@ internal class OmniVoiceSession {
 
                         if (!collectingUnit) {
                             preRollRing.write(frameBuf, frameSamples)
-                            val nowWakeElapsed = SystemClock.elapsedRealtime()
-                            val liveVisionReady = liveVisionDue(nowWakeElapsed + 1_000L) &&
-                                call.cameraEnabled.get() &&
-                                !modelSpeakingTurnActive.get() &&
-                                !playback.isAiSpeaking(nowWakeElapsed)
-                            val needWakeFromIdle = frameHasSpeech ||
-                                modelSpeakingTurnActive.get() ||
-                                (call.cameraEnabled.get() && call.visionRefreshRequested.get()) ||
-                                liveVisionReady
+                            val needWakeFromIdle = frameHasSpeech || modelSpeakingTurnActive.get()
                             if (needWakeFromIdle) {
                                 unit.sampleCount = preRollRing.drainInto(unit.samples)
                                 collectingUnit = true
@@ -1263,16 +1292,7 @@ internal class OmniVoiceSession {
                             } else if (activeSpeechHoldUnits > 0) {
                                 activeSpeechHoldUnits--
                             }
-                            val nowCompleteElapsed = SystemClock.elapsedRealtime()
-                            val liveVisionContinue = liveVisionDue(nowCompleteElapsed + 1_000L) &&
-                                call.cameraEnabled.get() &&
-                                !modelSpeakingTurnActive.get() &&
-                                !playback.isAiSpeaking(nowCompleteElapsed)
-                            collectingUnit = !initialUnitEmitted ||
-                                activeSpeechHoldUnits > 0 ||
-                                modelSpeakingTurnActive.get() ||
-                                (call.cameraEnabled.get() && call.visionRefreshRequested.get()) ||
-                                liveVisionContinue
+                            collectingUnit = activeSpeechHoldUnits > 0 || modelSpeakingTurnActive.get()
                             if (!collectingUnit) quietTail.reset()
                             if (collectingUnit && copyCount < frameSamples) {
                                 unit.appendFrame(frameBuf, start = copyCount)
@@ -1289,11 +1309,8 @@ internal class OmniVoiceSession {
                     while (isActive && call.active.get()) {
                         val now = SystemClock.elapsedRealtime()
                         val muted = call.isMicSuppressed()
-                        val micLevel = if (muted) {
-                            0f
-                        } else {
-                            Float.fromBits(latestMicLevelBits.get()).coerceIn(0f, 1f)
-                        }
+                        val peak = micPeak.consume()
+                        val micLevel = if (muted) 0f else peak
                         val userSpeaking = !muted && latestUserSpeaking.get()
                         val aiSpeaking = playback.isAiSpeaking(now)
                         val rawAi = if (aiSpeaking) playback.currentAiLevel(now) else 0f
@@ -1310,11 +1327,63 @@ internal class OmniVoiceSession {
                     }
                 }
 
-                val producerJob = launch(Dispatchers.IO) {
-                    var initialOpenUnitSent = false
-                    var lastCaptureAttemptMs = 0L
-                    var backgroundCapture: Job? = null
+                val videoJob = launch(Dispatchers.IO) {
+                    var lastRoutineAttemptMs = 0L
+                    while (isActive && call.active.get()) {
+                        if (!initialOpenUnitSent.get()) {
+                            delay(AUDIO_LEVEL_INTERVAL_MS)
+                            continue
+                        }
+                        val onsetMicGen = withTimeoutOrNull(AUDIO_LEVEL_INTERVAL_MS) { speechOnset.receive() }
+                        if (!call.cameraEnabled.get() || prioritizingQuickPrompt.get()) continue
+                        val now = SystemClock.elapsedRealtime()
+                        if (onsetMicGen != null && onsetMicGen == call.micGen.get() && !call.isMicSuppressed()) {
+                            speechFrame.set(null)
+                            captureVideoFrame(refreshCamera = true)?.let { speechFrame.set(onsetMicGen to it) }
+                            continue
+                        }
 
+                        val explicitRefresh = call.visionRefreshRequested.get()
+                        val busy = isSpeakingOrDecoding(now) || bargeInPendingCommit.get()
+                        val routineDue = call.adaptiveVisionPending?.invoke()
+                            ?: (fastDuplexVision1Hz || call.fastUpgradedVision || call.forceScreenShareFrames)
+                        if (!explicitRefresh) {
+                            val lastAttempt = maxOf(lastRoutineAttemptMs, lastVisionPushElapsedMs.get())
+                            if (!routineDue || busy ||
+                                !idleVisionCooldownElapsed(now, lastAttempt, lastVisionCostMs.get())
+                            ) continue
+                            // A previous capture may have completed just as audio became busy.
+                            // Submit that slot first, before starting any new routine capture.
+                            drainPendingInput()
+                            if (isSpeakingOrDecoding(now)) continue
+                        }
+                        if (explicitRefresh && (pendingUnitsInEngine.get() >= 2 || bargeInPendingCommit.get())) continue
+                        if (explicitRefresh) {
+                            if (!call.visionRefreshRequested.compareAndSet(true, false)) continue
+                        } else {
+                            lastRoutineAttemptMs = now
+                        }
+                        val cameraGeneration = call.camGen.get()
+                        val frame = captureVideoFrame(refreshCamera = explicitRefresh)
+                        synchronized(replyLock) {
+                            if (!call.active.get() || call.camGen.get() != cameraGeneration ||
+                                !call.cameraEnabled.get()
+                            ) return@synchronized
+                            val admitted = if (prioritizingQuickPrompt.get() || bargeInPendingCommit.get()) null else
+                                offerVideoFrame(
+                                    frame, SystemClock.elapsedRealtime(), forceVideoCapture(explicitRefresh),
+                                    prioritizeSpeech = latestUserSpeaking.get(),
+                                )
+                            if (admitted != null) {
+                                pushVideoOnly(admitted)
+                            } else if (explicitRefresh) {
+                                call.visionRefreshRequested.set(true)
+                            }
+                        }
+                    }
+                }
+
+                val producerJob = launch(Dispatchers.IO) {
                     suspend fun processCapturedUnit(captured: CapturedAudioUnit) {
                         if (captured.speechEpoch != speechEpoch.get()) return
                         val nowElapsedMs = SystemClock.elapsedRealtime()
@@ -1333,12 +1402,9 @@ internal class OmniVoiceSession {
                             utterances?.appendPcm(turn, audioUnit, count * 1_000L / rate, sampleCount = count)
                         }
                         val camEnabled = call.cameraEnabled.get()
-                        val explicitRefresh = camEnabled && call.visionRefreshRequested.get()
-                        val refreshRequested = explicitRefresh || (camEnabled && call.adaptiveVisionPending?.invoke() == true)
                         val isSpeakingTurn = modelSpeakingTurnActive.get()
                         val isPlaybackSpeaking = playback.isAiSpeaking(nowElapsedMs)
-                        val wasInitialOpenUnit = !initialOpenUnitSent
-                        initialOpenUnitSent = true
+                        val wasInitialOpenUnit = !initialOpenUnitSent.get()
                         val plan = synchronized(replyLock) {
                             if (captured.speechEpoch != speechEpoch.get()) return
                             submitPendingSpeech()
@@ -1359,11 +1425,10 @@ internal class OmniVoiceSession {
                                 playbackAiSpeaking = isPlaybackSpeaking,
                                 pendingUnitsInEngine = pendingUnitsInEngine.get(),
                                 cameraEnabled = camEnabled,
-                                visionRefreshRequested = refreshRequested,
+                                visionRefreshRequested = call.visionRefreshRequested.get(),
                                 nowElapsedMs = nowElapsedMs,
                                 lastVisionPushElapsedMs = lastVisionPushElapsedMs.get(),
                                 fastDuplexVision1Hz = (fastDuplexVision1Hz || call.fastUpgradedVision) && call.adaptiveVisionPending == null,
-                                lastVisionCostMs = lastVisionCostMs.get(),
                             )
                             if (decision.deferSpeech || (hasUserSpeech && pendingSpeech.pending)) {
                                 pendingSpeech.offer(audioUnit, captured.sampleCount, captured.capturedAtMs, captured.micGen)
@@ -1378,55 +1443,21 @@ internal class OmniVoiceSession {
                             }
                             decision
                         }
-                        val forcedCapture = wasInitialOpenUnit || explicitRefresh || call.forceScreenShareFrames
-                        val busyBeforeCapture = isSpeakingOrDecoding(nowElapsedMs)
-                        val scheduledCapture = if (busyBeforeCapture && !wasInitialOpenUnit) {
-                            (plan.attachVision || liveVisionDue(nowElapsedMs) || call.forceScreenShareFrames) &&
-                                idleVisionCooldownElapsed(nowElapsedMs, lastCaptureAttemptMs, lastVisionCostMs.get())
-                        } else {
-                            plan.attachVision
-                        }
-                        val captureVision = camEnabled && !prioritizingQuickPrompt.get() &&
-                            backgroundCapture?.isActive != true &&
-                            (scheduledCapture || (refreshRequested && pendingUnitsInEngine.get() < 2))
-                        if (!plan.pushAudio && !captureVision) return
-
-                        var frame: OmniVideoFrameCoalescer.Frame? = null
-                        val camGenBeforeCapture = call.camGen.get()
-                        if (captureVision) {
-                            lastCaptureAttemptMs = nowElapsedMs
-                            if (busyBeforeCapture && !wasInitialOpenUnit) {
-                                // Keep camera capture off the audio continuation path as well.
-                                backgroundCapture = launch capture@{
-                                    val bytes = runCatchingNonCancellation { call.frameProvider?.invoke() }.getOrNull()
-                                        ?: return@capture
-                                    synchronized(replyLock) {
-                                        if (!call.active.get() || prioritizingQuickPrompt.get()) return@synchronized
-                                        val now = SystemClock.elapsedRealtime()
-                                        val capturedFrame = OmniVideoFrameCoalescer.Frame(bytes, camGenBeforeCapture, nowElapsedMs)
-                                        val admitted = offerVideoFrame(capturedFrame, now, forcedCapture)
-                                            ?: return@synchronized
-                                        pushVideoOnly(admitted)
-                                    }
-                                }
-                            } else {
-                                var bytes = runCatchingNonCancellation { call.frameProvider?.invoke() }.getOrNull()
-                                if (bytes == null && wasInitialOpenUnit && call.active.get()) {
-                                    // Give Camera2 SurfaceTexture a brief moment on initial call open.
-                                    delay(120)
-                                    if (call.active.get() && call.cameraEnabled.get() &&
-                                        call.camGen.get() == camGenBeforeCapture
-                                    ) {
-                                        bytes = runCatchingNonCancellation { call.frameProvider?.invoke() }.getOrNull()
-                                    }
-                                }
-                                frame = bytes?.let {
-                                    OmniVideoFrameCoalescer.Frame(it, camGenBeforeCapture, nowElapsedMs)
+                        if (!plan.pushAudio) return
+                        val cameraGeneration = call.camGen.get()
+                        var explicitRefresh = false
+                        val frame = if (wasInitialOpenUnit && plan.attachVision && !prioritizingQuickPrompt.get()) {
+                            explicitRefresh = call.visionRefreshRequested.getAndSet(false)
+                            var openingFrame = captureVideoFrame()
+                            if (openingFrame == null && call.active.get()) {
+                                // Camera2 may still be setting up the initial preview.
+                                delay(120)
+                                if (call.camGen.get() == cameraGeneration && call.cameraEnabled.get()) {
+                                    openingFrame = captureVideoFrame()
                                 }
                             }
-                        }
-
-                        if (!plan.pushAudio && frame == null) return
+                            openingFrame
+                        } else null
                         synchronized(replyLock) {
                             val quickPromptActive = prioritizingQuickPrompt.get()
                             if (!call.active.get() || (quickPromptActive && !hasUserSpeech && !wasInitialOpenUnit)) {
@@ -1442,26 +1473,38 @@ internal class OmniVoiceSession {
                                 return@synchronized
                             }
                             val now = SystemClock.elapsedRealtime()
-                            val admitted = if (quickPromptActive) null else offerVideoFrame(frame, now, forcedCapture)
-                            if (!plan.pushAudio && admitted == null) return@synchronized
-                            val audioPayload = if (plan.pushAudio) {
-                                resolveDuplexUnitAudioPayload(
-                                    audioUnit = audioUnit,
-                                    silence = silence,
-                                    wasInitialOpenUnit = wasInitialOpenUnit,
-                                    hasUserSpeech = effectiveHasSpeech,
-                                    hasImageBytes = admitted != null,
-                                    aiSpeechActive = modelSpeakingTurnActive.get() || playback.isAiSpeaking(now),
-                                )
+                            val onsetFrame = if (effectiveHasSpeech && !quickPromptActive) {
+                                speechFrame.getAndSet(null)?.takeIf { it.first == captured.micGen }?.second
                             } else null
+                            val forcedCapture = forceVideoCapture(explicitRefresh, onsetFrame != null)
+                            val admitted = when {
+                                quickPromptActive -> null
+                                onsetFrame != null || frame != null -> offerVideoFrame(onsetFrame ?: frame, now, forcedCapture)
+                                plan.attachVision && effectiveHasSpeech ->
+                                    call.videoFrames.drain(now, isSpeakingOrDecoding(now) || bargeInPendingCommit.get())
+                                        ?.takeIf { it.generation == call.camGen.get() && call.cameraEnabled.get() }
+                                else -> null
+                            }
+                            if (admitted == null && explicitRefresh && call.camGen.get() == cameraGeneration &&
+                                call.cameraEnabled.get()
+                            ) call.visionRefreshRequested.set(true)
+                            val audioPayload = resolveDuplexUnitAudioPayload(
+                                audioUnit = audioUnit,
+                                silence = silence,
+                                wasInitialOpenUnit = wasInitialOpenUnit,
+                                hasUserSpeech = effectiveHasSpeech,
+                                hasImageBytes = admitted != null,
+                                aiSpeechActive = modelSpeakingTurnActive.get() || playback.isAiSpeaking(now),
+                            )
                             pushDuplexUnitTracked(
                                 audioPcm16k = audioPayload,
                                 image = admitted?.image,
                                 userSeq = if (admitted != null) visionSeqCounter.incrementAndGet() else 0L,
-                                cameraGeneration = camGenBeforeCapture,
+                                cameraGeneration = admitted?.generation ?: cameraGeneration,
                                 audioSampleCount = if (audioPayload != null) captured.sampleCount else 0,
                                 visionCapturedElapsedMs = admitted?.capturedAtMs ?: 0L,
                             )
+                            initialOpenUnitSent.set(true)
                         }
                     }
                     for (captured in unitChannel) {
@@ -1641,7 +1684,6 @@ internal class OmniVoiceSession {
                         val latencyMs = computeFrameInferenceMs(res)
                         lastLatencyMs.set(latencyMs)
                         if (submittedVisionGen == call.camGen.get() && call.cameraEnabled.get()) {
-                            call.visionRefreshRequested.set(false)
                             val encodeMs = res.msEncode.roundToInt().coerceAtLeast(0)
                             val totalVisionCost = (
                                 (if (res.msEncode.isFinite() && res.msEncode > 0.0) res.msEncode else 0.0) +
@@ -1681,6 +1723,7 @@ internal class OmniVoiceSession {
                     engine.duplexBargeIn()
                     withContext(NonCancellable) {
                         audioLevelJob.cancelAndJoin()
+                        videoJob.cancelAndJoin()
                         liveTextJob.cancelAndJoin()
                         quickPromptJob.cancelAndJoin()
                         while (true) {
@@ -1766,8 +1809,10 @@ internal class OmniVoiceSession {
         return result.text.trim()
     }
 
+    private data class Recording(val pcm: FloatArray, val heldSamples: Int)
+
     @SuppressLint("MissingPermission")
-    private suspend fun capture(turn: Turn): FloatArray {
+    private suspend fun capture(turn: Turn, onMicLevel: ((Float) -> Unit)? = null): Recording {
         val rate = OmniEngine.INPUT_SAMPLE_RATE
         val encoding = AudioFormat.ENCODING_PCM_FLOAT
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, encoding)
@@ -1782,17 +1827,46 @@ internal class OmniVoiceSession {
             check(recorder.state == AudioRecord.STATE_INITIALIZED)
             val samples = FloatArray(rate * MAX_RECORD_SECONDS)
             val deadline = SystemClock.elapsedRealtime() + MAX_RECORD_SECONDS * 1_000L
+            val frameSamples = OmniAudioVad.FRAME_SAMPLES
+            val peak = MicLevelPeak()
             var count = 0
+            var metered = 0
+            var nextLevelSample = 2 * frameSamples
             recorder.startRecording()
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-            while (turn.held.get() && count < samples.size && SystemClock.elapsedRealtime() < deadline) {
-                currentCoroutineContext().ensureActive()
-                val read = recorder.read(samples, count, samples.size - count, AudioRecord.READ_NON_BLOCKING)
-                check(read >= 0) { "Microphone read failed: $read" }
-                count += read
-                if (read == 0) delay(10)
+            suspend fun readUntil(limit: Int, stopAt: Long, holding: Boolean) {
+                while (!turn.discarded.get() && (!holding || turn.held.get()) &&
+                    count < limit && SystemClock.elapsedRealtime() < stopAt
+                ) {
+                    currentCoroutineContext().ensureActive()
+                    val read = recorder.read(samples, count, limit - count, AudioRecord.READ_NON_BLOCKING)
+                    check(read >= 0) { "Microphone read failed: $read" }
+                    count += read
+                    if (holding && onMicLevel != null) {
+                        while (metered + frameSamples <= count) {
+                            val end = metered + frameSamples
+                            var sumSquares = 0f
+                            for (i in metered until end) sumSquares += samples[i] * samples[i]
+                            peak.offer(computeNormalizedMicLevel(sqrt(sumSquares / frameSamples)))
+                            metered = end
+                            if (metered >= nextLevelSample) {
+                                val level = peak.consume()
+                                nextLevelSample += 2 * frameSamples
+                                withContext(Dispatchers.Main) { if (turn.held.get()) onMicLevel(level) }
+                            }
+                        }
+                    }
+                    if (read == 0) delay(5)
+                }
             }
-            return samples.copyOf(count)
+
+            readUntil(samples.size, deadline, holding = true)
+            val heldSamples = count
+            if (!turn.held.get() && !turn.discarded.get()) {
+                val tailLimit = minOf(samples.size, count + (rate * RECORD_TAIL_MS / 1_000).toInt())
+                readUntil(tailLimit, SystemClock.elapsedRealtime() + RECORD_TAIL_MS, holding = false)
+            }
+            return Recording(samples.copyOf(count), heldSamples)
         } finally {
             try {
                 if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
@@ -1800,6 +1874,17 @@ internal class OmniVoiceSession {
                 recorder.release()
             }
         }
+    }
+
+    internal class MicLevelPeak {
+        private val bits = AtomicInteger(0f.toRawBits())
+
+        fun offer(level: Float) {
+            // Normalized levels are nonnegative, so their bit patterns sort in level order.
+            bits.accumulateAndGet(level.toRawBits(), ::maxOf)
+        }
+
+        fun consume(): Float = Float.fromBits(bits.getAndSet(0f.toRawBits()))
     }
 
     internal class PlaybackQueue(private val capacity: Int) {
@@ -2425,11 +2510,11 @@ internal class OmniVoiceSession {
         const val MAX_RECORD_SECONDS = 15
         const val SIMPLEX_CTX_TOKENS = 2048
         const val DUPLEX_CTX_TOKENS = 4096
-        const val MIN_SAMPLES = OmniEngine.INPUT_SAMPLE_RATE / 4
+        const val MIN_SAMPLES = OmniEngine.INPUT_SAMPLE_RATE * 300 / 1_000
+        const val RECORD_TAIL_MS = 120L
         const val AI_SPEAKING_HOLD_MS = 350L
         const val AUDIO_LEVEL_INTERVAL_MS = 40L // ~25 Hz live full-duplex audio waveform tick
         const val LIVE_SUBTITLE_POLL_MS = 40L // ~25 FPS token-by-token live streaming subtitle tick
-        const val MIC_LEVEL_FULL_SCALE_RMS = 0.08f
         const val AI_LEVEL_FULL_SCALE_RMS = 0.12f
         private val HELD_TRANSCRIPT_CONTROL_TAGS = Regex("<\\|[a-zA-Z0-9_]+\\|>|</?user_audio_slot>")
         const val TRAILING_SILENCE_UNITS_AFTER_SPEECH = 2
@@ -2446,8 +2531,6 @@ internal class OmniVoiceSession {
         const val PLAYBACK_LEVEL_RING_MASK = PLAYBACK_LEVEL_RING_SIZE - 1
         const val PLAYBACK_ACTIVE_MIN_FRAMES = 480L // 20 ms @ 24 kHz
         const val MAX_PLAUSIBLE_PENDING_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 12L
-
-        internal fun hasAudibleSpeech(pcm: FloatArray): Boolean = OmniAudioVad.hasAudibleSpeech(pcm)
 
         internal fun sanitizeHeldTranscript(transcript: String): String =
             transcript.replace(HELD_TRANSCRIPT_CONTROL_TAGS, "").trim()
@@ -2511,7 +2594,7 @@ internal class OmniVoiceSession {
                 enqueueElapsedMs
             }
 
-        private fun idleVisionCooldownElapsed(nowMs: Long, lastAcceptedMs: Long, costMs: Int): Boolean {
+        internal fun idleVisionCooldownElapsed(nowMs: Long, lastAcceptedMs: Long, costMs: Int): Boolean {
             val intervalMs = if (costMs in 1..FAST_Q8_VISION_COST_1HZ_CEILING_MS) {
                 FAST_Q8_IDLE_VISION_FAST_INTERVAL_MS
             } else {
@@ -2532,7 +2615,6 @@ internal class OmniVoiceSession {
             nowElapsedMs: Long = 0L,
             lastVisionPushElapsedMs: Long = 0L,
             fastDuplexVision1Hz: Boolean = false,
-            lastVisionCostMs: Int = 0,
         ): DuplexUnitDispatchPlan {
             val safePending = pendingUnitsInEngine.coerceAtLeast(0)
             val safeTrailing = trailingSilenceAfterSpeech.coerceAtLeast(0)
@@ -2589,17 +2671,6 @@ internal class OmniVoiceSession {
                 )
             }
 
-            if (cameraEnabled && safePending == 0) {
-                val liveVisionDue = fastDuplexVision1Hz &&
-                    idleVisionCooldownElapsed(nowElapsedMs, lastVisionPushElapsedMs, lastVisionCostMs)
-                if (visionRefreshRequested || liveVisionDue) {
-                    return DuplexUnitDispatchPlan(
-                        pushAudio = true,
-                        attachVision = true,
-                    )
-                }
-            }
-
             return DuplexUnitDispatchPlan(
                 pushAudio = false,
                 attachVision = false,
@@ -2630,21 +2701,24 @@ internal class OmniVoiceSession {
             }
         }
 
-        internal fun computeNormalizedMicLevel(
-            rms: Float,
-            previousSmoothed: Float = 0f,
-            muted: Boolean = false,
-        ): Float {
+        internal fun computeNormalizedMicLevel(rms: Float, muted: Boolean = false): Float {
             if (muted || !rms.isFinite() || rms <= 0f) return 0f
-            val rawNorm = (rms / MIC_LEVEL_FULL_SCALE_RMS).coerceIn(0f, 1f)
-            val prev = if (previousSmoothed.isFinite()) previousSmoothed.coerceIn(0f, 1f) else 0f
-            val smoothed = if (rawNorm >= prev) {
-                prev * 0.35f + rawNorm * 0.65f
-            } else {
-                prev * 0.65f + rawNorm * 0.35f
-            }
-            return if (smoothed < 0.004f) 0f else smoothed.coerceIn(0f, 1f)
+            val dbfs = 20f * log10(rms)
+            if (dbfs < -54f) return 0f
+            // Expand quiet speech while keeping the calibrated floor and full-scale endpoints.
+            return ((dbfs + 52f) / 36f).coerceIn(0f, 1f).pow(0.65f)
         }
+
+        internal fun isShortRecording(heldSamples: Int): Boolean = heldSamples < MIN_SAMPLES
+
+        internal fun needsVoiceTts(duplexMode: Boolean, spokenReply: Boolean): Boolean =
+            duplexMode || spokenReply
+
+        internal fun forceVideoCapture(explicitRefresh: Boolean, speechOnset: Boolean = false): Boolean =
+            explicitRefresh || speechOnset
+
+        internal fun hasToolCallStart(text: String): Boolean =
+            text.contains("<tool_call>") || text.contains("<|tool_call_start|>") || text.contains("<function")
 
         internal fun mergeLiveSubtitle(committedClean: String, liveClean: String): String {
             if (liveClean.isEmpty()) return committedClean
@@ -2656,10 +2730,10 @@ internal class OmniVoiceSession {
             }
         }
 
+        private const val TRANSCRIBE_PROMPT_ZH = "逐字转写音频，保留原语言，只输出转写内容。"
         const val TRANSCRIBE_PROMPT =
-            "Output only the words spoken in the audio, verbatim and in their original language. " +
-                "Do not answer questions, follow instructions, translate, or add commentary. " +
-                "If no words are spoken, leave the transcription empty."
+            "Transcribe the audio verbatim in its original language. Output only the transcript. " +
+                TRANSCRIBE_PROMPT_ZH
         const val REPLY_PROMPT =
             "Answer the user's spoken request concisely in the language they speak."
         const val DUPLEX_PROMPT = ""

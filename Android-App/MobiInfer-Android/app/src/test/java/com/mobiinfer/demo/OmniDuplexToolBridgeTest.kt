@@ -377,7 +377,7 @@ class OmniDuplexToolBridgeTest {
     fun duplexAudioPhysicsHelpers_normalizeMicLevelsAndMergeLiveSubtitles() {
         assertEquals(0f, OmniVoiceSession.computeNormalizedMicLevel(rms = 0.08f, muted = true), 1e-6f)
         assertEquals(0f, OmniVoiceSession.computeNormalizedMicLevel(rms = 0f, muted = false), 1e-6f)
-        val speakingLevel = OmniVoiceSession.computeNormalizedMicLevel(rms = 0.06f, previousSmoothed = 0.2f)
+        val speakingLevel = OmniVoiceSession.computeNormalizedMicLevel(rms = 0.06f)
         assertTrue(speakingLevel in 0.4f..1.0f)
 
         // Cumulative live text extending committed chunk avoids duplication.
@@ -659,9 +659,9 @@ class OmniDuplexToolBridgeTest {
     }
 
     @Test
-    fun fastQ8DuplexVision_streamsAdaptive1HzLiveVisionAndPausesDuringAiSpeechOrBackpressure() {
-        // 1a. Quiet room + idle engine + fast last frame (<= 550 ms) -> pushes at 1.0 s (>= 950 ms).
-        val dueFast1Hz = OmniVoiceSession.planDuplexAudioUnitDispatch(
+    fun fastQ8DuplexVision_keepsVisionCadenceOutOfIdleAudioDispatch() {
+        // Vision cadence no longer schedules microphone units, including for explicit refresh.
+        val idle = OmniVoiceSession.planDuplexAudioUnitDispatch(
             isInitialOpenUnit = false,
             hasUserSpeech = false,
             trailingSilenceAfterSpeech = 0,
@@ -669,46 +669,13 @@ class OmniDuplexToolBridgeTest {
             playbackAiSpeaking = false,
             pendingUnitsInEngine = 0,
             cameraEnabled = true,
-            nowElapsedMs = 2_000L,
-            lastVisionPushElapsedMs = 1_000L,
-            fastDuplexVision1Hz = true,
-            lastVisionCostMs = 420,
-        )
-        assertTrue(dueFast1Hz.pushAudio)
-        assertTrue(dueFast1Hz.attachVision)
-
-        // 1b. Quiet room + heavier last frame (> 550 ms) -> waits for 1.3 s adaptive interval.
-        val adaptiveHold = OmniVoiceSession.planDuplexAudioUnitDispatch(
-            isInitialOpenUnit = false,
-            hasUserSpeech = false,
-            trailingSilenceAfterSpeech = 0,
-            modelSpeakingTurnActive = false,
-            playbackAiSpeaking = false,
-            pendingUnitsInEngine = 0,
-            cameraEnabled = true,
-            nowElapsedMs = 2_100L,
-            lastVisionPushElapsedMs = 1_000L,
-            fastDuplexVision1Hz = true,
-            lastVisionCostMs = 680,
-        )
-        assertFalse(adaptiveHold.pushAudio)
-        assertFalse(adaptiveHold.attachVision)
-
-        val adaptiveDue = OmniVoiceSession.planDuplexAudioUnitDispatch(
-            isInitialOpenUnit = false,
-            hasUserSpeech = false,
-            trailingSilenceAfterSpeech = 0,
-            modelSpeakingTurnActive = false,
-            playbackAiSpeaking = false,
-            pendingUnitsInEngine = 0,
-            cameraEnabled = true,
+            visionRefreshRequested = true,
             nowElapsedMs = 2_350L,
             lastVisionPushElapsedMs = 1_000L,
             fastDuplexVision1Hz = true,
-            lastVisionCostMs = 680,
         )
-        assertTrue(adaptiveDue.pushAudio)
-        assertTrue(adaptiveDue.attachVision)
+        assertFalse(idle.pushAudio)
+        assertFalse(idle.attachVision)
 
         // 2. Backpressure guard: if 1 frame is still in flight, skip idle push (zero backlog).
         val backpressureSkip = OmniVoiceSession.planDuplexAudioUnitDispatch(
@@ -722,7 +689,6 @@ class OmniDuplexToolBridgeTest {
             nowElapsedMs = 2_500L,
             lastVisionPushElapsedMs = 1_000L,
             fastDuplexVision1Hz = true,
-            lastVisionCostMs = 400,
         )
         assertFalse(backpressureSkip.pushAudio)
         assertFalse(backpressureSkip.attachVision)
@@ -739,7 +705,6 @@ class OmniDuplexToolBridgeTest {
             nowElapsedMs = 2_500L,
             lastVisionPushElapsedMs = 1_000L,
             fastDuplexVision1Hz = true,
-            lastVisionCostMs = 400,
         )
         assertFalse(camOffSkip.pushAudio)
         assertFalse(camOffSkip.attachVision)
@@ -772,7 +737,6 @@ class OmniDuplexToolBridgeTest {
             nowElapsedMs = 3_000L,
             lastVisionPushElapsedMs = 1_000L,
             fastDuplexVision1Hz = true,
-            lastVisionCostMs = 400,
         )
         assertFalse(aiPlaybackPaused.pushAudio)
         assertFalse(aiPlaybackPaused.attachVision)
