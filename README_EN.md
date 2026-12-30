@@ -72,6 +72,9 @@ The repository provides both the [Android APK](https://github.com/IPADS-SAI/Mobi
     <td align="center" valign="top">
       <video src="https://github.com/user-attachments/assets/03cb02a2-f94d-418e-ae91-20e0b6da3f31" width="180" controls muted loop playsinline></video>
     </td>
+  <td align="center" valign="top">
+      <video src="https://github.com/user-attachments/assets/da4f4f45-72dd-4cc4-a52f-5d443cd8384f" width="180" controls muted loop playsinline></video>
+    </td>
   </tr>
 </table>
 
