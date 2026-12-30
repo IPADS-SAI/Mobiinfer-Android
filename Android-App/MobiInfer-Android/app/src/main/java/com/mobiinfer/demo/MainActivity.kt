@@ -1652,8 +1652,15 @@ class MainActivity : AppCompatActivity() {
         findViewById<ImageButton>(R.id.btn_menu).setOnClickListener {
             refreshConversationList()
             rolePresetSheetController.refreshDrawerBadge()
-            findViewById<View>(R.id.btn_compact_context).alpha =
-                if (contextCompactionCoordinator.canCompactNow()) 1.0f else 0.5f
+            val compactContextButton = findViewById<View>(R.id.btn_compact_context)
+            // The exact eligibility plan needs a full deterministic fold; run it
+            // off the main thread so opening the drawer never blocks on long history.
+            compactContextButton.alpha = 0.5f
+            contextCompactionCoordinator.requestCanCompactNow { canCompact ->
+                if (!isDestroyed && !isFinishing) {
+                    compactContextButton.alpha = if (canCompact) 1.0f else 0.5f
+                }
+            }
             drawerLayout.openDrawer(androidx.core.view.GravityCompat.START)
         }
         findViewById<com.google.android.material.button.MaterialButton>(R.id.btn_new_conversation)
