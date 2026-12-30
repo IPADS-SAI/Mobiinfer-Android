@@ -1019,12 +1019,14 @@ int main(int argc, char ** argv) {
     const uint64_t vtcm_pa = ((uint64_t) __rdcfg(__vtcm_base)) << 16;
     const uint32_t vtcm_va = (uint32_t) vtcm_pa;
     add_translation_extended(1, (void *) (uintptr_t) vtcm_va, vtcm_pa, PAGE_4M, 7, 6, 0, 0, 3);
-#if __HVX_ARCH__ >= 81
+#if __HVX_ARCH__ >= 79
     add_translation_extended(2, (void *) (uintptr_t) (vtcm_va + (4u << 20)), vtcm_pa + (4u << 20), PAGE_4M, 7, 6, 0, 0, 3);
     const size_t   vtcm_budget = (7u << 20) + (512u << 10); // 7.5 MiB strict budget
+    const size_t   wp_vtcm_cap = 8278528u;                // real SM8750/SM8850 8 MiB VTCM budget
     const uint32_t n_hvx       = (__HVX_ARCH__ >= 85) ? 8u : 6u;
 #else
     const size_t   vtcm_budget = 4u << 20;
+    const size_t   wp_vtcm_cap = 4u << 20;
     const uint32_t n_hvx       = 4u;
 #endif
     uint8_t * const vtcm_base = (uint8_t *) (uintptr_t) vtcm_va;
@@ -1327,6 +1329,208 @@ int main(int argc, char ** argv) {
     }
 
     multistripe_mask_retention(vtcm_base, vtcm_budget, n_hvx);
+
+    // [5] Wide-prefill sub-block (M=16, Qwen4 Br=48, Bc=960, G=8, D=256) Group B/C VTCM
+    //     scratch reuse: prove old k_tile_bytes*2 (983 KiB) disables retain_full_mask past
+    //     30,720 cols while L.off_k_fp16[0] - L.off_k_tiles[0] (~4.71 MiB) keeps single-pass
+    //     DMA + batched HVX vgather active through 128K (131,072 cols) with 0 mismatches.
+    {
+        const uint32_t wp_m = 16u;
+        const uint32_t wp_d = 256u;
+        const uint32_t wp_g = 8u;
+        const uint32_t wp_nhvx = n_hvx;
+        size_t wp_br_s = 0u, wp_bc_s = 0u;
+        const int wp_rc = hmx_fa_find_chunk_size(&wp_br_s, &wp_bc_s, wp_g, wp_d, wp_d, 512u,
+                                                 65536u, wp_vtcm_cap, wp_nhvx,
+                                                 true, true, false, 16u, 1u);
+        CHECK(wp_rc == 0, "wide-prefill find_chunk_size failed (%d)", wp_rc);
+        const uint32_t wp_br = (uint32_t) wp_br_s;
+        const uint32_t wp_bc = (uint32_t) wp_bc_s;
+        struct hmx_fa_vtcm_layout wp_L;
+        hmx_fa_vtcm_layout_build(&wp_L, wp_g, wp_d, wp_d, wp_br, wp_bc, wp_nhvx,
+                                 true, true, true, false, 16u);
+        CHECK(wp_L.total_bytes <= wp_vtcm_cap, "wp_L total %zu > cap %zu", wp_L.total_bytes, wp_vtcm_cap);
+        if (wp_rc == 0 && wp_L.total_bytes <= wp_vtcm_cap) {
+            const size_t old_scratch = wp_L.k_tile_bytes * 2u;
+            const size_t new_scratch = wp_L.off_k_fp16[0] - wp_L.off_k_tiles[0];
+            const size_t dst_cap     = wp_L.m_buf_slot_bytes * HMX_FA_DMA_CACHE_SIZE;
+            __fp16 * const wp_dst    = (__fp16 *) (vtcm_base + wp_L.off_mask_buf);
+            __fp16 * const wp_ddr    = (__fp16 *) g_ddr_spad;
+            const size_t   wp_ddr_sz = HTP_DDR_SPAD_SIZE;
+            uint8_t * const wp_scr   = vtcm_base + wp_L.off_k_tiles[0];
+            const uint32_t wp_max_nek1 = 131072u;
+            const size_t wp_mbytes_max = hex_round_up((size_t) wp_m * wp_max_nek1 * sizeof(__fp16), 128u);
+            __fp16 * const wp_mask   = (__fp16 *) memalign(128u, wp_mbytes_max);
+            CHECK(wp_mask != NULL, "wide-prefill mask alloc failed");
+            if (wp_mask != NULL) {
+                printf("\n--- [5] Wide-Prefill Group B/C Scan Scratch Reuse (M=%u, Br=%u, Bc=%u, D=%u, vtcm=%zu KiB, old=%zu KiB, new=%zu KiB) ---\n",
+                       (unsigned) wp_m, (unsigned) wp_br, (unsigned) wp_bc, (unsigned) wp_d,
+                       wp_L.total_bytes >> 10, old_scratch >> 10, new_scratch >> 10);
+                const struct { const char * name; uint32_t nek1; bool dense; } wp_cases[] = {
+                    { "wp-33K-M16",  33792u,  false },
+                    { "wp-64K-M16",  65536u,  false },
+                    { "wp-64K-odd",  65537u,  false },
+                    { "wp-96K-M16",  98304u,  false },
+                    { "wp-128K-M16", 131072u, false },
+                    { "wp-64K-dense", 65536u, true  },
+                };
+                for (size_t i = 0; i < sizeof(wp_cases) / sizeof(wp_cases[0]); ++i) {
+                    const uint32_t nek1 = wp_cases[i].nek1;
+                    // On 4 MiB VTCM (e.g. v75), new_scratch (~2.3 MiB) retains through 64K (2 MiB), not 96K/128K.
+                    const size_t padded_row = hex_round_up((size_t) nek1 * sizeof(__fp16), 128u);
+                    if (padded_row > new_scratch / wp_m) {
+                        continue;
+                    }
+                    // Default hexagon-sim -mv81 (v81dgb_1) exposes only 2 MiB of VMEM to HVX vgather
+                    // (vtcm_va == 0xd8400000); skip cases whose retained buffer exceeds that ISS limit
+                    // (all 33K..128K cases are exercised on v79, v81na_3, and v85 with 8 MiB VTCM).
+                    if (!wp_cases[i].dense && ((uint32_t) (uintptr_t) vtcm_base) == 0xd8400000u &&
+                        wp_L.off_k_tiles[0] + padded_row * wp_m + (size_t) wp_nhvx * wp_m * 128u > (2u << 20)) {
+                        printf("  %-12s | skipped (exceeds 2 MiB v81dgb_1 ISS vgather window; run -mv81na_3 for 8 MiB)\n",
+                               wp_cases[i].name);
+                        continue;
+                    }
+                    if (wp_cases[i].dense) {
+                        fill_multistripe_dense_mask(wp_mask, wp_m, nek1);
+                    } else {
+                        // Sparse QSA mask (< 28% active budget across 16 rows) matching Qwen4 wide prefill.
+                        const uint32_t n_blk4 = (nek1 + 3u) >> 2;
+                        const uint32_t total_b4 = (uint32_t) ((uint64_t) n_blk4 * 8u / 100u);
+                        uint32_t rng = 0x7a3b5c1du ^ (nek1 * 31u);
+                        const uint16_t ninf_u = 0xfc00u;
+                        for (size_t idx = 0; idx < (size_t) wp_m * nek1; ++idx) {
+                            ((uint16_t *) wp_mask)[idx] = ninf_u;
+                        }
+                        for (uint32_t k = 0; k < total_b4; ++k) {
+                            rng = rng * 1664525u + 1013904223u;
+                            const uint32_t b = rng % n_blk4;
+                            const uint32_t c0 = b << 2;
+                            const uint32_t c1 = MIN(c0 + 4u, nek1);
+                            const uint32_t r  = k % wp_m;
+                            for (uint32_t c = c0; c < c1; ++c) {
+                                const union { __fp16 h; uint16_t u; } ab = { .h = (__fp16) ((c & 7u) ? 0.0f : -0.25f) };
+                                wp_mask[(size_t) r * nek1 + c] = ab.h;
+                            }
+                        }
+                    }
+                    const uint32_t budget = (uint32_t) (((uint64_t) nek1 * 28u) / 100u);
+                    const uint32_t gap    = FA_SPARSE_GAP_BRIDGE_BLK4;
+                    const uint64_t one_pass_b = (uint64_t) wp_m * (uint64_t) nek1 * sizeof(__fp16);
+                    ms_scan_result_t r_old, r_new;
+                    memset(&r_old, 0, sizeof(r_old));
+                    memset(&r_new, 0, sizeof(r_new));
+                    // Old path (k_tile_bytes*2)
+                    {
+                        struct htp_tensor tm;
+                        memset(&tm, 0, sizeof(tm));
+                        tm.type = HTP_TYPE_F16; tm.ne[0] = nek1; tm.ne[1] = wp_m; tm.ne[2] = 1; tm.ne[3] = 1;
+                        tm.nb[0] = sizeof(__fp16); tm.nb[1] = (size_t) nek1 * sizeof(__fp16);
+                        tm.nb[2] = (size_t) wp_m * tm.nb[1]; tm.nb[3] = tm.nb[2];
+                        tm.data = (dma_addr_t) (uintptr_t) wp_mask;
+                        g_sim_mask_lo = tm.data; g_sim_mask_hi = tm.data + tm.nb[2];
+                        static dma_queue dq;
+                        struct hmx_fa_ddr_spad * ddr = (struct hmx_fa_ddr_spad *) wp_ddr;
+                        size_t ce = 0; __fp16 * mb = NULL; uint32_t n_act = 0; bool dsc = false;
+                        const size_t ddr_used = hex_round_up(
+                            sizeof(struct hmx_fa_ddr_spad) + (size_t) wp_L.mask_buf_row_stride * sizeof(__fp16), 128u);
+                        __fp16 * const wp_ddr_mask = (__fp16 *) (wp_ddr + ddr_used);
+                        const size_t   wp_ddr_mask_sz = (wp_ddr_sz > ddr_used) ? ((wp_ddr_sz - ddr_used) & ~(size_t) 127u) : 0u;
+                        const uint32_t n_blks = (nek1 + wp_bc - 1u) / wp_bc;
+
+                        // Old
+                        memset(&dq, 0, sizeof(dq));
+                        const uint64_t t0 = hexagon_sim_read_pcycles();
+                        r_old.n_chunks = fa_scan_compact_sparse_runs(
+                            (work_queue_t) (uintptr_t) 1, wp_nhvx, &dq, &tm, 0u, wp_m, 0u, nek1, wp_bc,
+                            512u, budget, gap, wp_scr, old_scratch,
+                            wp_dst, dst_cap, wp_ddr_mask, wp_ddr_mask_sz, wp_L.mask_buf_row_stride,
+                            ddr->sparse_runs, ddr->sparse_chunk_run_begin, ddr->sparse_chunk_kv_rows,
+                            &ce, &mb,
+                            wp_cases[i].dense ? n_blks : 0u,
+                            wp_cases[i].dense ? ddr->active_blocks : NULL,
+                            wp_cases[i].dense ? ddr->block_all_zero : NULL,
+                            wp_cases[i].dense ? &n_act : NULL,
+                            wp_cases[i].dense ? &dsc : NULL);
+                        r_old.pcycles = hexagon_sim_read_pcycles() - t0;
+                        r_old.mask_dma_bytes = dq.total_bytes;
+                        r_old.mask_dma_descs = dq.total_descs;
+
+                        // New
+                        memset(&dq, 0, sizeof(dq));
+                        const uint64_t t1 = hexagon_sim_read_pcycles();
+                        r_new.n_chunks = fa_scan_compact_sparse_runs(
+                            (work_queue_t) (uintptr_t) 1, wp_nhvx, &dq, &tm, 0u, wp_m, 0u, nek1, wp_bc,
+                            512u, budget, gap, wp_scr, new_scratch,
+                            wp_dst, dst_cap, wp_ddr_mask, wp_ddr_mask_sz, wp_L.mask_buf_row_stride,
+                            ddr->sparse_runs, ddr->sparse_chunk_run_begin, ddr->sparse_chunk_kv_rows,
+                            &ce, &mb,
+                            wp_cases[i].dense ? n_blks : 0u,
+                            wp_cases[i].dense ? ddr->active_blocks : NULL,
+                            wp_cases[i].dense ? ddr->block_all_zero : NULL,
+                            wp_cases[i].dense ? &n_act : NULL,
+                            wp_cases[i].dense ? &dsc : NULL);
+                        r_new.pcycles = hexagon_sim_read_pcycles() - t1;
+                        r_new.mask_dma_bytes = dq.total_bytes;
+                        r_new.mask_dma_descs = dq.total_descs;
+                        r_new.n_active_blocks = n_act;
+                        r_new.dense_scanned   = dsc;
+
+                        // Verify compacted mask exactness on non-dense cases
+                        uint32_t mism = 0u;
+                        if (!wp_cases[i].dense && r_new.n_chunks > 0u) {
+                            for (uint32_t ch = 0; ch < r_new.n_chunks; ++ch) {
+                                const uint32_t rb = ddr->sparse_chunk_run_begin[ch];
+                                const uint32_t re = ddr->sparse_chunk_run_begin[ch + 1u];
+                                uint32_t dc = 0u;
+                                for (uint32_t ri = rb; ri < re; ++ri) {
+                                    for (uint32_t k = 0; k < ddr->sparse_runs[ri].len; ++k) {
+                                        const uint32_t sc = ddr->sparse_runs[ri].start + k;
+                                        for (uint32_t r = 0; r < wp_m; ++r) {
+                                            const uint16_t got = ((const uint16_t *) mb)[(size_t) ch * ce + (size_t) r * wp_L.mask_buf_row_stride + dc];
+                                            const uint16_t exp = ((const uint16_t *) wp_mask)[(size_t) r * nek1 + sc];
+                                            if (got != exp) mism++;
+                                        }
+                                        dc++;
+                                    }
+                                }
+                                if (dc != ddr->sparse_chunk_kv_rows[ch]) mism++;
+                            }
+                        }
+                        r_new.ref_mismatches = mism;
+                        if (wp_cases[i].dense) {
+                            CHECK(r_new.n_chunks == 0u && r_new.dense_scanned && r_new.n_active_blocks == n_blks,
+                                  "%s dense bailout failed (ch=%u dsc=%d n_act=%u/%u)",
+                                  wp_cases[i].name, (unsigned) r_new.n_chunks, (int) r_new.dense_scanned,
+                                  (unsigned) r_new.n_active_blocks, (unsigned) n_blks);
+                            CHECK(r_old.mask_dma_descs > 1u,
+                                  "%s expected old scratch to use multiple stripes (descs=%u)",
+                                  wp_cases[i].name, (unsigned) r_old.mask_dma_descs);
+                        } else {
+                            CHECK(r_new.n_chunks > 0u && r_new.n_chunks == r_old.n_chunks && mism == 0u,
+                                  "%s parity failed (old_ch=%u new_ch=%u mism=%u)",
+                                  wp_cases[i].name, (unsigned) r_old.n_chunks, (unsigned) r_new.n_chunks, (unsigned) mism);
+                            CHECK(r_old.mask_dma_descs > 1u && r_old.mask_dma_bytes > one_pass_b,
+                                  "%s expected old scratch to spill multi-stripe (descs=%u bytes=%llu)",
+                                  wp_cases[i].name, (unsigned) r_old.mask_dma_descs,
+                                  (unsigned long long) r_old.mask_dma_bytes);
+                        }
+                        CHECK(r_new.mask_dma_descs == 1u && r_new.mask_dma_bytes == one_pass_b,
+                              "%s expected 1-pass DMA (descs=%u bytes=%llu exp=%llu)",
+                              wp_cases[i].name, (unsigned) r_new.mask_dma_descs,
+                              (unsigned long long) r_new.mask_dma_bytes, (unsigned long long) one_pass_b);
+                        printf("  %-12s | ch=%2u | old: %2u descs %5llu KiB %9llu cyc | new: %u desc %5llu KiB %9llu cyc (%.2fx, -%.0f%% DMA) | mism=%u\n",
+                               wp_cases[i].name, (unsigned) r_new.n_chunks,
+                               (unsigned) r_old.mask_dma_descs, (unsigned long long) (r_old.mask_dma_bytes >> 10), (unsigned long long) r_old.pcycles,
+                               (unsigned) r_new.mask_dma_descs, (unsigned long long) (r_new.mask_dma_bytes >> 10), (unsigned long long) r_new.pcycles,
+                               (double) r_old.pcycles / (double) (r_new.pcycles ? r_new.pcycles : 1u),
+                               100.0 * (1.0 - (double) r_new.mask_dma_bytes / (double) r_old.mask_dma_bytes),
+                               (unsigned) mism);
+                    }
+                }
+                free(wp_mask);
+            }
+        }
+    }
 
     if (g_failures == 0) {
         printf("\ntest-fa-sparse-dma-sim (arch=v%d, %s): PASS\n",
