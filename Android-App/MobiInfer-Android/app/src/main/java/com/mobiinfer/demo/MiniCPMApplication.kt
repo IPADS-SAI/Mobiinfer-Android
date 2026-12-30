@@ -82,10 +82,7 @@ class MiniCPMApplication : Application() {
         runCatching {
             val directory = File(cacheDir, "vk-pipeline-cache")
             if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) return
-            directory.listFiles { file -> file.isFile && file.name.startsWith("vkpc-v1-") }
-                ?.sortedWith(compareByDescending<File> { it.lastModified() }.thenBy { it.name })
-                ?.drop(2)
-                ?.forEach { it.delete() }
+            pruneVulkanPipelineCaches(directory)
             val info = packageManager.getPackageInfo(packageName, 0)
             val version = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 info.longVersionCode
@@ -151,6 +148,15 @@ class MiniCPMApplication : Application() {
     }
 
     companion object {
+        internal fun pruneVulkanPipelineCaches(directory: File) {
+            directory.listFiles { file ->
+                file.isFile && file.name.startsWith("vkpc-v1-") && file.name.endsWith(".bin")
+            }
+                ?.sortedWith(compareByDescending<File> { it.lastModified() }.thenBy { it.name })
+                ?.drop(2)
+                ?.forEach { it.delete() }
+        }
+
         private val TAG = MiniCPMApplication::class.java.simpleName
 
         internal fun isProbeProcessName(processName: String?): Boolean {

@@ -22,6 +22,23 @@ class StoragePreflightTest {
     private val gib = 1024L * 1024L * 1024L
 
     @Test
+    fun bundleReconciliationChargesFailedReuseAndReleasesVerifiedReuse() {
+        val reservations = StoragePreflight.Reservations()
+        val free = 50L * gib
+        val bundle = requireNotNull(reservations.reserve("volume", 20L * gib) { free })
+        val other = requireNotNull(reservations.reserve("volume", 25L * gib) { free })
+
+        assertFalse(reservations.reconcile(bundle, 26L * gib) { free })
+        assertEquals(20L * gib, bundle.remaining)
+        other.close()
+        assertTrue(reservations.reconcile(bundle, 26L * gib) { free })
+        assertFalse(reservations.coverWrite(bundle, 50L * gib) { free })
+        assertTrue(reservations.reconcile(bundle, 8L * gib) { free })
+        assertEquals(42L * gib, reservations.availableFor("volume", { free }))
+        bundle.close()
+    }
+
+    @Test
     fun simultaneousHqDownloadsCannotBothReserveTheSameFreeBytes() {
         val reservations = StoragePreflight.Reservations()
         val start = CyclicBarrier(2)

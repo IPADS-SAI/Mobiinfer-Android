@@ -269,31 +269,32 @@ MiniCPM-o-5_5-gguf/
     └── prompt_cache.gguf                       # Pre-baked reference voice cache (version 2)
 ```
 
-### 3.2 Android / Hexagon HTP LES Bundle (`minicpm-o-5_5-q3k/` or `minicpm-o-5_5-q40/`)
+### 3.2 Android / Hexagon HTP LES Bundle (Crown HQ3 / HQ4)
 
-Note that `convert_gguf_hexagon.py` writes `experts-htp-compact/` (when `--compact-q3k` is set) or `experts-htp-tiled/` (for `Q4_0` / `Q2_K`); rename or stage that directory as `experts/` alongside the multimodal folders to match the `ModelInfo` Android bundle layout:
+The Crown catalog bundles use the same layout under their respective model directories. This example shows HQ3.
 
 ```text
-minicpm-o-5_5-q3k/
+minicpm-o-5_5-iq3-nl-g16/
 ├── models/
+│   ├── dspark-MiniCPM-o-5_5-IQ4_NL.gguf    # Optional draft
 │   └── minicpm-o55-les-hexagon.gguf            # Stripped dense base GGUF (resident on HTP0)
 ├── experts/
 │   ├── layer_000.bin ... layer_039.bin         # 40 Hexagon-packed expert shards (O_DIRECT aligned)
 │   └── manifest.json                           # Layout metadata, SHA-256 & per-expert IEEE CRC32
 ├── vision/
-│   └── MiniCPM-o-5-vision-F16.gguf
+│   └── MiniCPM-o-5-vision-F16-pad4320.gguf
 ├── audio/
-│   └── MiniCPM-o-5-audio-F16.gguf
+│   └── MiniCPM-o-5-audio-Q8_0.gguf
 ├── tts/
-│   ├── MiniCPM-o-5-tts-F16.gguf
+│   ├── MiniCPM-o-5-tts-Q8_0.gguf
 │   └── projector.gguf
 ├── token2wav-gguf/
-│   ├── encoder.gguf
-│   ├── flow_matching.gguf
-│   ├── flow_extra.gguf
+│   ├── encoder-Q8_0.gguf
+│   ├── flow_matching-Q8_0.gguf
+│   ├── flow_extra-Q8_0.gguf
 │   ├── causal_hift.gguf
-│   └── prompt_cache.gguf
-└── SHA256SUMS                                  # Optional bundle integrity manifest
+│   └── prompt_cache-nt3.gguf
+└── SHA256SUMS                                  # Download integrity manifest
 ```
 
 ---
@@ -461,7 +462,7 @@ Set `OMNI_T2W_NT=2` to opt into the two-step ODE profile with a matching `token2
   - `minicpm-o-5_5-q3k` — *MiniCPM-o 5.5 35B-A3B (Q3_K Compact, NPU)* (`~21.5 GB`)
   - `minicpm-o-5_5-q40` — *MiniCPM-o 5.5 35B-A3B (Q4_0, NPU)* (`~26.5 GB`)
 
-Place the Hexagon LES bundle directory (Section 3.2) under the app's model storage root (`<app_files_dir>/models/minicpm-o-5_5-q3k/`).
+Place Crown HQ3 in `<app_files_dir>/models/minicpm-o-5_5-iq3-nl-g16/` or Crown HQ4 in `<app_files_dir>/models/minicpm-o-5_5-iq4-nl/` (Section 3.2).
 
 #### Full-duplex runtime settings
 
@@ -495,13 +496,13 @@ import com.mobiinfer.demo.RuntimeBackend
 import java.io.File
 
 fun runOmniDuplexSession(modelsRoot: File, micChunks16k: Sequence<Pair<FloatArray, ByteArray?>>) {
-    val modelInfo = ModelInfo.findModelFor("minicpm-o-5_5-q3k", RuntimeBackend.NPU_HEXAGON)
+    val modelInfo = ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON)
         ?: error("MiniCPM-o 5.5 model catalog entry not available on this backend")
-    val modelDir = File(modelsRoot, modelInfo.id)
+    val modelDir = File(modelsRoot, modelInfo.effectiveDirName)
 
     OmniEngine().use { engine ->
         // 1. Register streaming 24 kHz PCM listener (invoked from native Token2Wav thread)
-        engine.setAudioChunkListener(AudioChunkListener { samples, sampleRate, isFinal ->
+        engine.setAudioChunkListener(AudioChunkListener { samples, sampleRate, isFinal, _ ->
             // Write float32 PCM [-1.0f, 1.0f] at 24000 Hz to AudioTrack (ENCODING_PCM_FLOAT)
             playPcmFloat24k(samples, sampleRate, isFinal)
         })

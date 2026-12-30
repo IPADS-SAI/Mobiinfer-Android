@@ -82,16 +82,17 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
         onSource: (String) -> Unit = {},
         onProgress: (Long) -> Unit = {},
         onDiskDelta: (Long) -> Unit = {},
+        beforeWrite: (Long) -> Unit = {},
     ) {
         val expected = expectedBytes?.takeIf { it > 0 }
         val offset = temp.length()
         try {
             val start = if (DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(offset, expected)) 0L else offset
-            transferFrom(session, sources, temp, start, expected, onSource, onProgress, onDiskDelta)
+            transferFrom(session, sources, temp, start, expected, onSource, onProgress, onDiskDelta, beforeWrite)
         } catch (error: RetryFromZero) {
             // Leave the previous prefix intact until a full response passes validation.
             if (offset == 0L) throw error
-            transferFrom(session, sources, temp, 0L, expected, onSource, onProgress, onDiskDelta)
+            transferFrom(session, sources, temp, 0L, expected, onSource, onProgress, onDiskDelta, beforeWrite)
         }
     }
 
@@ -104,6 +105,7 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
         onSource: (String) -> Unit,
         onProgress: (Long) -> Unit,
         onDiskDelta: (Long) -> Unit,
+        beforeWrite: (Long) -> Unit,
     ) = coroutineScope {
         require(sources.isNotEmpty())
         val calls = sources.map { client.newCall(request(it.url, offset)) }
@@ -150,7 +152,7 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
             calls.forEachIndexed { index, call -> if (index != accepted.index) call.cancel() }
             onSource(sources[accepted.index].label)
             accepted.plan?.let { plan ->
-                copyBody(accepted.response, temp, plan, transferContext::ensureActive, onProgress, onDiskDelta)
+                copyBody(accepted.response, temp, plan, transferContext::ensureActive, onProgress, onDiskDelta, beforeWrite)
             }
         } finally {
             calls.forEach(Call::cancel)
@@ -212,8 +214,11 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
         checkCancelled: () -> Unit,
         onProgress: (Long) -> Unit,
         onDiskDelta: (Long) -> Unit,
+        beforeWrite: (Long) -> Unit,
     ) {
         checkCancelled()
+        // A full response can reuse the blocks occupied by the old partial file.
+        plan.total?.let { beforeWrite((it - temp.length()).coerceAtLeast(0L)) }
         val input = requireNotNull(response.body).byteStream()
         onProgress(plan.start)
         RandomAccessFile(temp, "rw").use { output ->
@@ -233,6 +238,7 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
                         truncate(output, plan.start, onDiskDelta)
                         throw IOException("Download exceeded its declared response length")
                     }
+                    if (plan.total == null) beforeWrite(count.toLong())
                     output.write(buffer, 0, count)
                     written += count
                     onDiskDelta(count.toLong())

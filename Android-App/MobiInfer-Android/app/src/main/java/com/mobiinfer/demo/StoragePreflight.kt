@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.StatFs
 import android.system.ErrnoException
 import android.system.Os
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 import java.io.Closeable
 import java.io.IOException
 import java.io.File
@@ -77,6 +79,18 @@ object StoragePreflight {
         }
 
         @Synchronized
+        fun reconcile(entry: Reservation, required: Long, available: () -> Long): Boolean {
+            check(entry in active)
+            if (!decideDownloadSpace(required, availableFor(entry.volume, available, entry)).hasEnoughSpace) return false
+            entry.remaining = required
+            return true
+        }
+
+        @Synchronized
+        fun coverWrite(entry: Reservation, required: Long, available: () -> Long): Boolean =
+            entry.remaining >= required || reconcile(entry, required, available)
+
+        @Synchronized
         fun onDiskDelta(entry: Reservation, bytes: Long) {
             if (entry in active) entry.remaining -= bytes
         }
@@ -101,15 +115,28 @@ object StoragePreflight {
         }
     }
 
-    internal fun reserveModelDownload(context: Context, model: ModelInfo): Reservation {
+    internal suspend fun reserveModelDownload(context: Context, model: ModelInfo): Reservation {
+        val jobContext = coroutineContext
         val root = File(ModelStorage.modelDir(context))
-        val required = remainingForModel(context, model, assumeCopy = false)
+        val required = remainingForModel(context, model, assumeCopy = false, checkCancelled = jobContext::ensureActive)
         return modelReservations.reserve(volumeKey(root), required) { readAvailableBytes(root) }
             ?: throw AppErrorException(AppError.DownloadOutOfSpace)
     }
 
     internal fun ensureModelCopySpace(dir: File, reservation: Reservation, required: Long) {
         if (!modelReservations.ensureRemaining(reservation, required) { readAvailableBytes(dir) }) {
+            throw AppErrorException(AppError.DownloadOutOfSpace)
+        }
+    }
+
+    internal fun reconcileBundleSpace(dir: File, reservation: Reservation, required: Long) {
+        if (!modelReservations.reconcile(reservation, required) { readAvailableBytes(dir) }) {
+            throw AppErrorException(AppError.DownloadOutOfSpace)
+        }
+    }
+
+    internal fun coverBundleWrite(dir: File, reservation: Reservation, required: Long) {
+        if (!modelReservations.coverWrite(reservation, required) { readAvailableBytes(dir) }) {
             throw AppErrorException(AppError.DownloadOutOfSpace)
         }
     }
@@ -217,13 +244,18 @@ object StoragePreflight {
         )
     }
 
-    private fun remainingForModel(context: Context, model: ModelInfo, assumeCopy: Boolean): Long {
-        val installed = ModelStorage.modelsExist(context, model)
+    private fun remainingForModel(
+        context: Context, model: ModelInfo, assumeCopy: Boolean, checkCancelled: () -> Unit = {},
+    ): Long {
+        checkCancelled()
+        val installed = ModelStorage.modelsExist(context, model, checkCancelled)
         val fullDownload = ModelStorage.downloadBytes(context, model)
         val update = if (installed && model.bundleManifestFile != null) {
-            ModelStorage.inspectBundleUpdate(context, model)
+            ModelStorage.inspectBundleUpdate(context, model, checkCancelled)
         } else null
-        val reusable = if (!installed && !assumeCopy) ModelDownloader.reusableOmniDownloadBytes(context, model) else 0L
+        val reusable = if (!installed && !assumeCopy) {
+            ModelDownloader.reusableOmniDownloadBytes(context, model, checkCancelled)
+        } else 0L
         val totalToFetch = update?.estimatedDownloadBytes ?: (fullDownload - reusable).coerceAtLeast(0L)
         val legacyPartial = if (installed) 0L else ModelStorage.ownDownloadedBytes(context, model) +
             partialUninstalledExtraBytes(context, model)

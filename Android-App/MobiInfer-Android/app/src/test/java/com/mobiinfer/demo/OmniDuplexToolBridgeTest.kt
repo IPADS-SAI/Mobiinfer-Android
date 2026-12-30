@@ -429,7 +429,6 @@ class OmniDuplexToolBridgeTest {
         )
         assertTrue(openPlan.pushAudio)
         assertTrue(openPlan.attachVision)
-        assertEquals(0, openPlan.nextTrailingSilenceUnits)
 
         // 2. Dead room silence when idle pushes nothing (in_flight == 0, 0% NPU/UFS load).
         val idlePlan = OmniVoiceSession.planDuplexAudioUnitDispatch(
@@ -460,7 +459,6 @@ class OmniDuplexToolBridgeTest {
         )
         assertTrue(speechWithVision.pushAudio)
         assertTrue(speechWithVision.attachVision)
-        assertEquals(2, speechWithVision.nextTrailingSilenceUnits)
 
         // 4. Consecutive speech unit within 2.5 s cooldown (or while pendingUnitsInEngine > 0) skips vision.
         val speechCooldown = OmniVoiceSession.planDuplexAudioUnitDispatch(
@@ -476,7 +474,6 @@ class OmniDuplexToolBridgeTest {
         )
         assertTrue(speechCooldown.pushAudio)
         assertFalse(speechCooldown.attachVision)
-        assertEquals(2, speechCooldown.nextTrailingSilenceUnits)
 
         // 5. Post-speech trailing silence drains 2 -> 1 -> 0 without attaching vision, then stops at 0.
         val trail1 = OmniVoiceSession.planDuplexAudioUnitDispatch(
@@ -492,12 +489,12 @@ class OmniDuplexToolBridgeTest {
         )
         assertTrue(trail1.pushAudio)
         assertFalse(trail1.attachVision)
-        assertEquals(1, trail1.nextTrailingSilenceUnits)
+        assertTrue(trail1.trailingSilence)
 
         val trail2 = OmniVoiceSession.planDuplexAudioUnitDispatch(
             isInitialOpenUnit = false,
             hasUserSpeech = false,
-            trailingSilenceAfterSpeech = trail1.nextTrailingSilenceUnits,
+            trailingSilenceAfterSpeech = 1,
             modelSpeakingTurnActive = false,
             playbackAiSpeaking = false,
             pendingUnitsInEngine = 0,
@@ -507,23 +504,23 @@ class OmniDuplexToolBridgeTest {
         )
         assertTrue(trail2.pushAudio)
         assertFalse(trail2.attachVision)
-        assertEquals(0, trail2.nextTrailingSilenceUnits)
+        assertTrue(trail2.trailingSilence)
 
-        // 6. While AI is mid-turn speaking: skip silent ticks when pending >= 1; feed 1 audio-only tick when pending == 0.
-        val aiBusySkip = OmniVoiceSession.planDuplexAudioUnitDispatch(
+        // 6. With a full queue, mark the trailing cue for deferred submission.
+        val blockedTrailing = OmniVoiceSession.planDuplexAudioUnitDispatch(
             isInitialOpenUnit = false,
             hasUserSpeech = false,
             trailingSilenceAfterSpeech = 1,
             modelSpeakingTurnActive = true,
             playbackAiSpeaking = true,
-            pendingUnitsInEngine = 1,
+            pendingUnitsInEngine = 2,
             cameraEnabled = true,
             nowElapsedMs = 9_000L,
             lastVisionPushElapsedMs = 3_800L,
         )
-        assertFalse(aiBusySkip.pushAudio)
-        assertFalse(aiBusySkip.attachVision)
-        assertEquals(0, aiBusySkip.nextTrailingSilenceUnits)
+        assertFalse(blockedTrailing.pushAudio)
+        assertFalse(blockedTrailing.attachVision)
+        assertTrue(blockedTrailing.trailingSilence)
 
         val aiContTick = OmniVoiceSession.planDuplexAudioUnitDispatch(
             isInitialOpenUnit = false,

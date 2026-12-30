@@ -74,6 +74,18 @@ object OmniVoicePresetRegistry {
         return discoverPresets(dir).firstOrNull { it.id == selected }?.promptCache?.canonicalPath
     }
 
+    internal fun stagePromptCache(sourceDir: File, stagedDir: File, selectedCache: File): File {
+        val source = sourceDir.canonicalFile
+        val selected = selectedCache.canonicalFile
+        check(selected != source && selected.startsWith(source) && isUsableCache(selected)) {
+            "Selected Omni voice preset is outside the validated Token2Wav directory"
+        }
+        // The private view preserves the layout and may expose verified source files via symlinks.
+        val staged = File(stagedDir, selected.relativeTo(source).path)
+        check(isUsableCache(staged)) { "Selected Omni voice preset is missing from the sidecar view" }
+        return staged
+    }
+
     fun displayName(context: Context, presetId: String): String {
         val id = canonicalId(presetId) ?: DEFAULT_PRESET_ID
         val label = when (id) {

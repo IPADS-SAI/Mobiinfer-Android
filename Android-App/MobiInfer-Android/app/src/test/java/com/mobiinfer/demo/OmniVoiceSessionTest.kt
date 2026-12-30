@@ -14,6 +14,35 @@ import org.junit.Test
 
 class OmniVoiceSessionTest {
     @Test
+    fun queuedTrailingSilenceSurvivesBackpressureAndJniRejection() {
+        val trailing = OmniVoiceSession.DuplexTrailingSilence()
+        trailing.onSpeech()
+        trailing.onQuiet(5_760)
+        trailing.trySubmit(2) { error("Native queue is full") }
+        trailing.trySubmit(1) { false }
+        assertEquals(2, trailing.remaining)
+        trailing.onQuiet(16_000)
+        val accepted = mutableListOf<Int>()
+        trailing.trySubmit(1, accepted::add)
+        assertEquals(1, trailing.remaining)
+        trailing.trySubmit(1, accepted::add)
+        trailing.trySubmit(0) { error("All trailing cues were accepted") }
+        assertEquals(listOf(5_760, 16_000), accepted)
+        assertEquals(0, trailing.remaining)
+    }
+
+    @Test
+    fun hardwareDrainAdvancesFromPreStopHeadThroughFinalSamples() {
+        val start = 1_000_000_000L
+        val drain = OmniVoiceSession.PlaybackDrain(4_800L, 7_200L, start, 24_000)
+        assertEquals(4_800L, drain.head(start))
+        assertEquals(6_000L, drain.head(start + 50_000_000L))
+        assertEquals(7_199L, drain.head(drain.endNs - 1L))
+        assertEquals(7_200L, drain.head(drain.endNs))
+        assertEquals(7_200L, drain.head(drain.endNs + 500_000_000L))
+    }
+
+    @Test
     fun captureChunksKeepPrerollAndSplitFramesExactlyAcrossReusedSlots() {
         val pool = OmniVoiceSession.CaptureUnitPool(queueCapacity = 1, unitSamples = 8)
         val ring = OmniVoiceSession.AudioPreRollRing(capacitySamples = 3)

@@ -31,6 +31,24 @@ class ModelDownloadHttpTest {
     )
 
     @Test
+    fun responseLengthIsCheckedAgainstReservationBeforeReplacingPrefix() {
+        val part = partial("abc")
+        Server({ it.respond(200, "abcdef") }).use { server ->
+            assertThrows(IOException::class.java) {
+                runBlocking {
+                    http.withSession { session ->
+                        http.transfer(session, listOf(server.source()), part, null, beforeWrite = { extra ->
+                            assertEquals(3L, extra)
+                            throw IOException("Reservation is full")
+                        })
+                    }
+                }
+            }
+        }
+        assertEquals("abc", part.readText())
+    }
+
+    @Test
     fun matchingRangeAppendsOnlyTheTail() {
         val part = partial("abc")
         Server({ it.respond(206, "def", "Content-Range: bytes 3-5/6") }).use { server ->

@@ -503,6 +503,7 @@ class MiniCpmO55CatalogTest {
         val paths = listOf(
             "encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
             "causal_hift.gguf", "prompt_cache-nt3.gguf", "README.md", "prompt_bundle_zh/prompt_meta.json",
+            "prompt_bundle_en/prompt_cache.gguf",
         )
         paths.forEach { writeSidecar(root, "token2wav-gguf/$it", verified = false) }
         val denyHardLinks: (File, File) -> Boolean = { _, _ -> false }
@@ -519,6 +520,13 @@ class MiniCpmO55CatalogTest {
             assertTrue(Files.isSymbolicLink(alias.toPath()))
             assertEquals(originals.getValue(File(root, path)), alias.readBytes().toList())
         }
+        val sourceToken2Wav = File(root, "token2wav-gguf")
+        val stagedToken2Wav = File(view, "token2wav-gguf")
+        val selected = requireNotNull(OmniVoicePresetRegistry.resolveSelectedPromptCachePath(sourceToken2Wav, "en"))
+        val stagedPreset = OmniVoicePresetRegistry.stagePromptCache(sourceToken2Wav, stagedToken2Wav, File(selected))
+        assertEquals(File(stagedToken2Wav, "prompt_bundle_en/prompt_cache.gguf"), stagedPreset)
+        assertTrue(Files.isSymbolicLink(stagedPreset.toPath()))
+        assertTrue(Files.isSameFile(File(selected).toPath(), stagedPreset.toPath()))
         Files.createSymbolicLink(File(view, "unexpected-dir-link").toPath(), root.toPath())
         assertTrue(ModelStorage.deleteDirectoryTreeSafe(view))
         originals.forEach { (file, expected) -> assertEquals(expected, file.readBytes().toList()) }
@@ -539,7 +547,7 @@ class MiniCpmO55CatalogTest {
     }
 
     @Test
-    fun deletingOneTierPreservesVerifiedAssetsForAnInstalledSibling() {
+    fun deletingOneTierMovesVerifiedAssetsAndRollsBackWhenHardLinksAreDenied() {
         val models = tempFolder.newFolder("models")
         val hq3 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
         val hq4 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
@@ -578,15 +586,28 @@ class MiniCpmO55CatalogTest {
         val originalMtime = donorFlow.lastModified()
         donorFlow.writeText("!".repeat(originalFlow.length))
         assertTrue(donorFlow.setLastModified(originalMtime))
-        assertFalse(ModelStorage.deleteCatalogDirectory(donor, hq3, digests))
+        val denyHardLinks: (File, File) -> Boolean = { _, _ -> false }
+        val donorEncoder = File(donor, "$tokenPath/encoder-Q8_0.gguf")
+        val encoderInode = Files.readAttributes(
+            donorEncoder.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java,
+        ).fileKey()
+        assertNotNull(encoderInode)
+        assertFalse(ModelStorage.deleteCatalogDirectory(donor, hq3, digests, denyHardLinks))
+        assertTrue(donorEncoder.isFile)
         assertTrue(donorFlow.exists())
         assertFalse(bundle.exists())
         assertTrue(shared.listFiles().isNullOrEmpty())
         donorFlow.writeText(originalFlow)
         assertTrue(donorFlow.setLastModified(originalMtime))
 
-        assertTrue(ModelStorage.deleteCatalogDirectory(donor, hq3, digests))
+        assertTrue(ModelStorage.deleteCatalogDirectory(donor, hq3, digests, denyHardLinks))
         assertFalse(donor.exists())
+        assertEquals(
+            encoderInode,
+            Files.readAttributes(
+                File(bundle, donorEncoder.name).toPath(), java.nio.file.attribute.BasicFileAttributes::class.java,
+            ).fileKey(),
+        )
         assertEquals("unfinished", partial.readText())
         assertEquals(bundle, ModelStorage.resolveOmniToken2WavDir(sibling, hq4, digests))
         assertTrue(paths.filter { it.startsWith("$tokenPath/") }.all { File(bundle.parentFile, it).length() > 0L })

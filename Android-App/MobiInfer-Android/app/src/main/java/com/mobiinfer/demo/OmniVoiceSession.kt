@@ -617,8 +617,12 @@ internal class OmniVoiceSession {
         val tts = File(ttsPath)
         val audio = audioPath.takeIf(String::isNotEmpty)?.let(::File)
         val vision = visionPath.takeIf(String::isNotEmpty)?.let(::File)
+        val token2wavSource = if (ModelStorage.supportsSharedOmniSidecars(model)) {
+            checkNotNull(ModelStorage.resolveOmniToken2WavDir(directory, model))
+        } else null
         val view = ModelStorage.prepareOmniSidecarView(
             context.cacheDir, directory, model, tts, isolateLlm, audio, vision,
+            token2wavSource = token2wavSource,
         )
         fun stagedPath(source: File?, componentDir: String, originalPath: String): String =
             if (view != null && source != null && !source.startsWith(directory)) {
@@ -640,9 +644,11 @@ internal class OmniVoiceSession {
                 duplexMode = duplexMode,
                 nCtx = nCtx,
                 cacheDir = context.cacheDir,
-                promptCache = if (view == null) promptCache else {
-                    OmniVoicePresetRegistry.selectedOverride(context, view, model)
-                },
+                promptCache = if (view != null && promptCache != null) {
+                    val source = checkNotNull(token2wavSource)
+                    val staged = File(view, checkNotNull(model.token2wavDir))
+                    OmniVoicePresetRegistry.stagePromptCache(source, staged, File(promptCache)).absolutePath
+                } else promptCache,
                 sidecarView = view,
             )
             return initialized
@@ -861,6 +867,9 @@ internal class OmniVoiceSession {
         val toolNames = HashSet<String>()
         val dispatchedTools = HashSet<String>()
         val replyLock = Any()
+        val trailingSilence = DuplexTrailingSilence()
+        var trailingMicGeneration = -1L
+        val silence = FloatArray(rate)
 
         // Serialize admission with native submissions and completion bookkeeping. A queued unit can
         // already be decoding before the live-text or playback callbacks mark the turn as speaking.
@@ -875,6 +884,7 @@ internal class OmniVoiceSession {
             userSeq: Long = 0L,
             cameraGeneration: Long = call.camGen.get(),
             audioSampleCount: Int = audioPcm16k?.size ?: 0,
+            retryOnBackpressure: Boolean = false,
         ): Long = synchronized(replyLock) {
             if (!call.active.get()) return@synchronized 0L
             val hasVision = image != null && userSeq > 0L
@@ -899,7 +909,9 @@ internal class OmniVoiceSession {
                 throw t
             }
             if (frameId <= 0L) {
-                if (call.active.get()) nativeFailed.set(true)
+                if (call.active.get() && (!retryOnBackpressure || pendingUnitsInEngine.get() == 1)) {
+                    nativeFailed.set(true)
+                }
                 if (hasVision) submittedVisionGenerations.remove(userSeq)
                 decrementFloorZero(pendingUnitsInEngine)
             } else {
@@ -907,6 +919,23 @@ internal class OmniVoiceSession {
                 lastKnownInFlight.incrementAndGet()
             }
             frameId
+        }
+
+        // Called under replyLock, both from the mic producer and after native completion.
+        fun submitTrailingSilence() {
+            if (!call.active.get() || prioritizingQuickPrompt.get() || bargeInPendingCommit.get()) return
+            if (trailingMicGeneration != call.micGen.get() || call.isMicSuppressed()) {
+                trailingSilence.clear()
+                return
+            }
+            trailingSilence.trySubmit(pendingUnitsInEngine.get()) { samples ->
+                pushDuplexUnitTracked(
+                    audioPcm16k = silence,
+                    image = null,
+                    audioSampleCount = samples,
+                    retryOnBackpressure = true,
+                ) > 0L
+            }
         }
 
         // Call under replyLock immediately before submitting. Camera changes invalidate the slot
@@ -1095,6 +1124,7 @@ internal class OmniVoiceSession {
                             if (vad.bargeIn) {
                                 synchronized(replyLock) {
                                     modelSpeakingTurnActive.set(false)
+                                    trailingSilence.clear()
                                     lastLatencyMs.set(0)
                                     firstTranscriptFrame.updateAndGet { maxOf(it, latestSubmittedFrame.get() + 1) }
                                     bargeInPendingCommit.set(true)
@@ -1147,7 +1177,7 @@ internal class OmniVoiceSession {
                             // Keep the trailing pre-roll before transferring ownership to the reader.
                             preRollRing.clear()
                             preRollRing.write(unit.samples, unit.sampleCount)
-                            if (unitHasSpeech || quietTailReady || !initialUnitEmitted) {
+                            if (unitHasSpeech || quietTailReady || activeSpeechHoldUnits > 0 || !initialUnitEmitted) {
                                 unitChannel.send(unit)
                             } else if (unitChannel.trySend(unit).isFailure) {
                                 unitPool.recycle(unit)
@@ -1209,11 +1239,8 @@ internal class OmniVoiceSession {
 
                 val producerJob = launch(Dispatchers.IO) {
                     var initialOpenUnitSent = false
-                    var trailingSilenceAfterSpeech = 0
                     var lastCaptureAttemptMs = 0L
                     var backgroundCapture: Job? = null
-
-                    val silence = FloatArray(rate)
 
                     suspend fun processCapturedUnit(captured: CapturedAudioUnit) {
                         val nowElapsedMs = SystemClock.elapsedRealtime()
@@ -1236,23 +1263,36 @@ internal class OmniVoiceSession {
                             call.adaptiveVisionPending?.invoke() == true)
                         val isSpeakingTurn = modelSpeakingTurnActive.get()
                         val isPlaybackSpeaking = playback.isAiSpeaking(nowElapsedMs)
-                        val plan = planDuplexAudioUnitDispatch(
-                            isInitialOpenUnit = !initialOpenUnitSent,
-                            hasUserSpeech = hasUserSpeech,
-                            trailingSilenceAfterSpeech = trailingSilenceAfterSpeech,
-                            modelSpeakingTurnActive = isSpeakingTurn,
-                            playbackAiSpeaking = isPlaybackSpeaking,
-                            pendingUnitsInEngine = pendingUnitsInEngine.get(),
-                            cameraEnabled = camEnabled,
-                            visionRefreshRequested = refreshRequested,
-                            nowElapsedMs = nowElapsedMs,
-                            lastVisionPushElapsedMs = lastVisionPushElapsedMs.get(),
-                            fastDuplexVision1Hz = (fastDuplexVision1Hz || call.fastUpgradedVision) && call.adaptiveVisionPending == null,
-                            lastVisionCostMs = lastVisionCostMs.get(),
-                        )
                         val wasInitialOpenUnit = !initialOpenUnitSent
                         initialOpenUnitSent = true
-                        trailingSilenceAfterSpeech = plan.nextTrailingSilenceUnits
+                        val plan = synchronized(replyLock) {
+                            if (hasUserSpeech) {
+                                trailingMicGeneration = captured.micGen
+                                trailingSilence.onSpeech()
+                            }
+                            val decision = planDuplexAudioUnitDispatch(
+                                isInitialOpenUnit = wasInitialOpenUnit,
+                                hasUserSpeech = hasUserSpeech,
+                                trailingSilenceAfterSpeech = trailingSilence.remaining,
+                                modelSpeakingTurnActive = isSpeakingTurn,
+                                playbackAiSpeaking = isPlaybackSpeaking,
+                                pendingUnitsInEngine = pendingUnitsInEngine.get(),
+                                cameraEnabled = camEnabled,
+                                visionRefreshRequested = refreshRequested,
+                                nowElapsedMs = nowElapsedMs,
+                                lastVisionPushElapsedMs = lastVisionPushElapsedMs.get(),
+                                fastDuplexVision1Hz = (fastDuplexVision1Hz || call.fastUpgradedVision) && call.adaptiveVisionPending == null,
+                                lastVisionCostMs = lastVisionCostMs.get(),
+                            )
+                            if (decision.trailingSilence) {
+                                if (!staleAudio && captured.micGen == trailingMicGeneration) {
+                                    trailingSilence.onQuiet(captured.sampleCount)
+                                    if (decision.pushAudio) submitTrailingSilence()
+                                }
+                                return
+                            }
+                            decision
+                        }
                         val forcedCapture = wasInitialOpenUnit || refreshRequested || call.forceScreenShareFrames
                         val busyBeforeCapture = isSpeakingOrDecoding(nowElapsedMs)
                         val scheduledCapture = if (busyBeforeCapture && !wasInitialOpenUnit) {
@@ -1408,6 +1448,7 @@ internal class OmniVoiceSession {
                                     cameraGeneration = cameraGeneration,
                                 )
                                 if (id > 0L) {
+                                    trailingSilence.clear()
                                     firstTranscriptFrame.updateAndGet { maxOf(it, id) }
                                     transcript.promptLabel = prompt.label
                                     transcript.requestId = prompt.requestId
@@ -1483,6 +1524,8 @@ internal class OmniVoiceSession {
 
                         val turnState = synchronized(replyLock) {
                             val remainingLocal = decrementFloorZero(pendingUnitsInEngine)
+                            lastKnownInFlight.set(res.inFlight.coerceAtLeast(0))
+                            if (res.ok) submitTrailingSilence()
                             if (res.frameId < firstTranscriptFrame.get() || bargeInPendingCommit.get()) {
                                 return@synchronized null
                             }
@@ -1503,7 +1546,6 @@ internal class OmniVoiceSession {
                             transcript.turnId to replyBuilder.toString()
                         }
                         val inFlight = res.inFlight.coerceAtLeast(0)
-                        lastKnownInFlight.set(inFlight)
                         val submittedVisionGen = submittedVisionGenerations.remove(res.userSeq)
                         if (!res.ok) continue
 
@@ -1756,6 +1798,19 @@ internal class OmniVoiceSession {
         }
     }
 
+    internal data class PlaybackDrain(
+        val startFrame: Long,
+        val endFrame: Long,
+        val startedNs: Long,
+        val sampleRate: Int,
+    ) {
+        val endNs: Long = startedNs + ((endFrame - startFrame) * 1_000_000_000L + sampleRate - 1) / sampleRate
+
+        fun head(nowNs: Long): Long =
+            if (nowNs >= endNs) endFrame
+            else startFrame + (nowNs - startedNs).coerceAtLeast(0L) * sampleRate / 1_000_000_000L
+    }
+
     private class VoicePlayback(
         private val appContext: Context,
         private val sessionActive: () -> Boolean,
@@ -1773,6 +1828,7 @@ internal class OmniVoiceSession {
         private val releasedUnderruns = AtomicInteger(0)
         val audioUnderruns: Int get() = releasedUnderruns.get() + (trackRef.get()?.underrunCount ?: 0)
         private val writtenFrames = AtomicLong(0L)
+        private val hardwareDrain = AtomicReference<PlaybackDrain?>(null)
         // Lock-free 512-slot ring buffer of 40 ms (960 frames @ 24 kHz) normalized RMS levels
         // indexed by `(frameIndex / 960) & 511` so UI reads the exact syllable playing out now.
         private val levelRingBits = AtomicIntegerArray(PLAYBACK_LEVEL_RING_SIZE)
@@ -1837,6 +1893,7 @@ internal class OmniVoiceSession {
 
         fun isAiSpeaking(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Boolean {
             if (!enabled || audibleGeneration.get() != queue.current().id) return false
+            hardwareDrain.get()?.let { return SystemClock.elapsedRealtimeNanos() < it.endNs }
             val written = writtenFrames.get()
             val player = trackRef.get()
             if (player != null && written > 0L) {
@@ -1854,10 +1911,11 @@ internal class OmniVoiceSession {
 
         fun currentAiLevel(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Float {
             if (!isAiSpeaking(nowElapsedMs)) return 0f
-            val written = writtenFrames.get()
+            val drain = hardwareDrain.get()
+            val written = drain?.endFrame ?: writtenFrames.get()
             val player = trackRef.get() ?: return 0f
-            val head = runCatchingNonCancellation {
-                player.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+            val head = drain?.head(SystemClock.elapsedRealtimeNanos()) ?: runCatchingNonCancellation {
+                playbackHead(player)
             }.getOrDefault(written)
             val pending = written - head
             if (pending <= 0L || pending > MAX_PLAUSIBLE_PENDING_FRAMES) return 0f
@@ -1888,7 +1946,6 @@ internal class OmniVoiceSession {
             val buffer = PlaybackBuffer()
             var lastProgressMs = 0L
             var attemptedIdleTrack = false
-            var drainUntilNs = 0L
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
                 while (!closed.get() && sessionActive()) {
@@ -1902,15 +1959,13 @@ internal class OmniVoiceSession {
                             }
                             generation = latest
                             packet = null
-                            drainUntilNs = 0L
                             buffer.reset()
                         }
                         if (closed.get() || !enabled) return@synchronized 50_000_000L
 
-                        if (drainUntilNs != 0L) {
-                            val remainingNs = drainUntilNs - SystemClock.elapsedRealtimeNanos()
+                        hardwareDrain.get()?.let { drain ->
+                            val remainingNs = drain.endNs - SystemClock.elapsedRealtimeNanos()
                             if (remainingNs > 0) return@synchronized remainingNs
-                            drainUntilNs = 0L
                             buffer.reset()
                             finishTurn("drained", generation.dropped.getAndSet(0), discard = false)
                         }
@@ -2002,12 +2057,14 @@ internal class OmniVoiceSession {
                             if (current.isFinal) {
                                 // MODE_STREAM stop drains submitted frames on the audio server.
                                 // Allow that playback to finish before writing the next turn.
-                                val remaining = player?.let(::unplayedFrames) ?: 0L
-                                if (player != null && underrunsAtStart != null) player.stop()
-                                if (remaining > 0L) {
-                                    drainUntilNs = SystemClock.elapsedRealtimeNanos() +
-                                        (remaining * 1_000_000_000L + current.sampleRate - 1) / current.sampleRate
-                                } else {
+                                if (player != null && underrunsAtStart != null) {
+                                    val written = writtenFrames.get()
+                                    val head = playbackHead(player).coerceAtMost(written)
+                                    val drain = PlaybackDrain(head, written, SystemClock.elapsedRealtimeNanos(), current.sampleRate)
+                                    hardwareDrain.set(drain)
+                                    player.stop()
+                                }
+                                if (hardwareDrain.get()?.let { it.endFrame > it.startFrame } != true) {
                                     buffer.reset()
                                     finishTurn("drained", generation.dropped.getAndSet(0), discard = false)
                                 }
@@ -2039,6 +2096,7 @@ internal class OmniVoiceSession {
         private fun finishTurn(reason: String, dropped: Int, discard: Boolean = true) {
             val player = track ?: return
             audibleGeneration.set(-1L)
+            hardwareDrain.set(null)
             lastAudioWriteElapsedMs.set(0L)
             val baseline = underrunsAtStart
             if (baseline != null) {
@@ -2157,8 +2215,36 @@ internal class OmniVoiceSession {
     internal data class DuplexUnitDispatchPlan(
         val pushAudio: Boolean,
         val attachVision: Boolean,
-        val nextTrailingSilenceUnits: Int,
+        val trailingSilence: Boolean = false,
     )
+
+    internal class DuplexTrailingSilence {
+        private val capturedSamples = ArrayDeque<Int>(TRAILING_SILENCE_UNITS_AFTER_SPEECH)
+        var remaining = 0
+            private set
+
+        fun clear() {
+            remaining = 0
+            capturedSamples.clear()
+        }
+
+        fun onSpeech() {
+            clear()
+            remaining = TRAILING_SILENCE_UNITS_AFTER_SPEECH
+        }
+
+        fun onQuiet(samples: Int) {
+            if (samples > 0 && capturedSamples.size < remaining) capturedSamples.addLast(samples)
+        }
+
+        fun trySubmit(inFlight: Int, submit: (Int) -> Boolean) {
+            val samples = capturedSamples.firstOrNull() ?: return
+            if (inFlight < 2 && submit(samples)) {
+                capturedSamples.removeFirst()
+                remaining--
+            }
+        }
+    }
 
     internal class DuplexQuietTail(sampleRate: Int) {
         private val requiredQuietSamples = sampleRate * 360 / 1_000
@@ -2358,15 +2444,9 @@ internal class OmniVoiceSession {
 
             // 1. Initial call-open unit (seq == 1): always push greeting/context unit + initial scene frame.
             if (isInitialOpenUnit) {
-                val nextTrailing = if (hasUserSpeech) {
-                    TRAILING_SILENCE_UNITS_AFTER_SPEECH
-                } else {
-                    safeTrailing
-                }
                 return DuplexUnitDispatchPlan(
                     pushAudio = true,
                     attachVision = cameraEnabled,
-                    nextTrailingSilenceUnits = nextTrailing,
                 )
             }
 
@@ -2377,7 +2457,6 @@ internal class OmniVoiceSession {
                     return DuplexUnitDispatchPlan(
                         pushAudio = false,
                         attachVision = false,
-                        nextTrailingSilenceUnits = TRAILING_SILENCE_UNITS_AFTER_SPEECH,
                     )
                 }
                 val visionCooldownReady = visionRefreshRequested ||
@@ -2387,60 +2466,25 @@ internal class OmniVoiceSession {
                 return DuplexUnitDispatchPlan(
                     pushAudio = true,
                     attachVision = shouldAttachVision,
-                    nextTrailingSilenceUnits = TRAILING_SILENCE_UNITS_AFTER_SPEECH,
                 )
             }
 
-            // 3. AI is speaking (LLM mid-turn or AudioTrack playing out): NEVER attach vision on silent ticks,
-            //    and never queue another continuation tick while pendingUnitsInEngine >= 1.
-            if (modelSpeakingTurnActive || playbackAiSpeaking) {
-                val remainingTrailing = if (modelSpeakingTurnActive) 0 else safeTrailing
-                if (safePending >= 1) {
-                    return DuplexUnitDispatchPlan(
-                        pushAudio = false,
-                        attachVision = false,
-                        nextTrailingSilenceUnits = remainingTrailing,
-                    )
-                }
-                if (modelSpeakingTurnActive) {
-                    return DuplexUnitDispatchPlan(
-                        pushAudio = true,
-                        attachVision = false,
-                        nextTrailingSilenceUnits = 0,
-                    )
-                }
-                return if (remainingTrailing > 0) {
-                    DuplexUnitDispatchPlan(
-                        pushAudio = true,
-                        attachVision = false,
-                        nextTrailingSilenceUnits = remainingTrailing - 1,
-                    )
-                } else {
-                    DuplexUnitDispatchPlan(
-                        pushAudio = false,
-                        attachVision = false,
-                        nextTrailingSilenceUnits = 0,
-                    )
-                }
+            // Forward captured trailing quiet before idle vision or AI continuation ticks.
+            // The producer keeps the cue queued until JNI returns a frame ID.
+            if (safeTrailing > 0) {
+                val canSubmit = safePending < 2
+                return DuplexUnitDispatchPlan(
+                    pushAudio = canSubmit,
+                    attachVision = false,
+                    trailingSilence = true,
+                )
             }
 
-            // 4. Quiet room & AI idle: drain post-speech trailing pause units first so turn-taking
-            //    flips <|listen|> -> <|speak|> immediately without extra vision latency; once idle,
-            //    stream adaptive continuous live vision (1.0 s when msEncode + msPrefill <= 550 ms,
-            //    else 1.3 s, strictly safePending == 0 backpressure-gated) when fast Q8_0 16x duplex
-            //    vision is active (or on explicit refresh).
-            if (safeTrailing > 0) {
-                if (safePending >= 2) {
-                    return DuplexUnitDispatchPlan(
-                        pushAudio = false,
-                        attachVision = false,
-                        nextTrailingSilenceUnits = safeTrailing,
-                    )
-                }
+            // Give the active reply one continuation at a time and keep vision off during playback.
+            if (modelSpeakingTurnActive || playbackAiSpeaking) {
                 return DuplexUnitDispatchPlan(
-                    pushAudio = true,
+                    pushAudio = modelSpeakingTurnActive && safePending == 0,
                     attachVision = false,
-                    nextTrailingSilenceUnits = safeTrailing - 1,
                 )
             }
 
@@ -2451,7 +2495,6 @@ internal class OmniVoiceSession {
                     return DuplexUnitDispatchPlan(
                         pushAudio = true,
                         attachVision = true,
-                        nextTrailingSilenceUnits = 0,
                     )
                 }
             }
@@ -2459,7 +2502,6 @@ internal class OmniVoiceSession {
             return DuplexUnitDispatchPlan(
                 pushAudio = false,
                 attachVision = false,
-                nextTrailingSilenceUnits = 0,
             )
         }
 

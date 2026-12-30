@@ -224,7 +224,7 @@ object ModelDownloader {
             val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
             downloadBundle(
                 context, dir, model, bundleManifest, preferGlobalMirrors, sink,
-                deferManifestPath = manifestRelativePath,
+                reservation = reservation, deferManifestPath = manifestRelativePath,
             )
             commitDownload(context, model, transaction, sink, beforeInstall)
             return@withModelLock
@@ -431,13 +431,15 @@ object ModelDownloader {
         return if (supportsHardLinks(File(ModelStorage.modelDir(context)))) 0L else bytes
     }
 
-    internal fun reusableOmniDownloadBytes(context: Context, model: ModelInfo): Long {
+    internal fun reusableOmniDownloadBytes(
+        context: Context, model: ModelInfo, checkCancelled: () -> Unit,
+    ): Long {
         if (!ModelStorage.supportsSharedOmniSidecars(model)) return 0L
         val root = File(ModelStorage.modelDir(context))
         if (!supportsHardLinks(root)) return 0L
         val transaction = transaction(context, model)
         ModelStorage.ensureDigestCacheLoaded(context)
-        return ModelStorage.reusableOmniDownloadBytes(root, model, transaction.visibleInstall, transaction.payload)
+        return ModelStorage.reusableOmniDownloadBytes(root, model, transaction.visibleInstall, transaction.payload, checkCancelled)
     }
 
     private fun supportsHardLinks(dir: File): Boolean = try {
@@ -565,7 +567,7 @@ object ModelDownloader {
         beforeInstall: suspend () -> Unit,
     ) {
         sink.checkCancelled()
-        if (!ModelStorage.modelsExistInDir(transaction.payload, model)) {
+        if (!ModelStorage.modelsExistInDir(transaction.payload, model, sink::checkCancelled)) {
             throw IOException("Downloaded package is missing required files: ${model.id}")
         }
         beforeInstall()
@@ -732,13 +734,14 @@ object ModelDownloader {
         sink: ProgressSink,
         expectedSha256: String? = null,
         expectedBytes: Long? = null,
+        beforeWrite: (Long) -> Unit = {},
     ) {
         val targetFile = File(dir, fileName)
         val tmpFile = File(dir, "$fileName.tmp")
         val legacyPart = File(dir, "$fileName.part")
         if (targetFile.exists() && (expectedMd5 != null || expectedSha256 != null || expectedBytes != null)) {
             sink.message(context.getString(R.string.download_verifying_existing, fileName))
-            if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes)) {
+            if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes, sink::checkCancelled)) {
                 sink.fileSkipped(targetFile.length())
                 sink.message(context.getString(R.string.download_file_ready, fileName))
                 removeDownloadPrefix(tmpFile, sink)
@@ -779,6 +782,7 @@ object ModelDownloader {
                 }
             },
             onDiskDelta = sink.onDiskDelta,
+            beforeWrite = beforeWrite,
         )
         promoteVerifiedDownload(
             context, tmpFile, targetFile, source, expectedMd5, expectedSha256, expectedBytes, sink,
@@ -801,9 +805,11 @@ object ModelDownloader {
         expectedMd5: String?,
         expectedSha256: String?,
         expectedBytes: Long?,
+        checkCancelled: () -> Unit,
     ): Boolean = when {
-        expectedSha256 != null -> ModelStorage.cachedSha256(file)?.equals(expectedSha256, ignoreCase = true) == true
-        expectedMd5 != null -> ModelStorage.computeMd5(file).equals(expectedMd5, ignoreCase = true)
+        expectedSha256 != null -> ModelStorage.cachedSha256(file) { checkCancelled() }
+            ?.equals(expectedSha256, ignoreCase = true) == true
+        expectedMd5 != null -> ModelStorage.computeMd5(file, checkCancelled).equals(expectedMd5, ignoreCase = true)
         expectedBytes != null -> file.length() == expectedBytes
         else -> true
     }
@@ -826,7 +832,7 @@ object ModelDownloader {
         when {
             expectedSha256 != null -> {
                 sink.message(context.getString(R.string.download_verifying_sha256, source, name))
-                val actual = ModelStorage.computeDigest(tmpFile, "SHA-256")
+                val actual = ModelStorage.computeDigest(tmpFile, "SHA-256") { sink.checkCancelled() }
                 if (!actual.equals(expectedSha256, ignoreCase = true)) {
                     Log.e(TAG, "$name SHA-256 mismatch: expected $expectedSha256, got $actual")
                     removeDownloadPrefix(tmpFile, sink)
@@ -837,7 +843,7 @@ object ModelDownloader {
             }
             expectedMd5 != null -> {
                 sink.message(context.getString(R.string.download_verifying_md5, source, name))
-                val actual = ModelStorage.computeMd5(tmpFile)
+                val actual = ModelStorage.computeMd5(tmpFile, sink::checkCancelled)
                 if (!actual.equals(expectedMd5, ignoreCase = true)) {
                     Log.e(TAG, "$name MD5 mismatch: expected $expectedMd5, got $actual")
                     removeDownloadPrefix(tmpFile, sink)
@@ -878,6 +884,7 @@ object ModelDownloader {
         manifestName: String,
         preferGlobalMirrors: Boolean,
         sink: ProgressSink,
+        reservation: StoragePreflight.Reservation,
         deferManifestPath: String? = null,
     ) {
         val manifestSources = ModelDownloadMirrors.buildModelFileSources(
@@ -913,6 +920,7 @@ object ModelDownloader {
             require(target != null && target == File(root, relativePath)) { "Invalid bundle path: $relativePath" }
             Triple(sha256, relativePath, target)
         }
+        require(entries.map { it.third }.toSet().size == entries.size) { "Duplicate bundle paths" }
         sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
 
         val localBytes = entries.sumOf { (_, _, target) -> if (target.isFile) target.length() else 0L }
@@ -925,7 +933,7 @@ object ModelDownloader {
                 )
             ) {
                 reusedBytes += target.length()
-                removeDownloadPrefix(File(target.path + ".tmp"), sink)
+                removeDownloadPrefixes(target, sink)
                 return@filterNot true
             }
             if (!target.isFile) return@filterNot false
@@ -943,24 +951,26 @@ object ModelDownloader {
             val matches = digest.equals(sha256, ignoreCase = true)
             if (matches) {
                 reusedBytes += fileBytes
-                removeDownloadPrefix(File(target.path + ".tmp"), sink)
+                removeDownloadPrefixes(target, sink)
             }
             matches
         }
         val onlyRemainingPath = remaining.singleOrNull()?.second
-        sink.startRemainingDownload(
-            remainingBundleDownloadBytes(
-                totalBytes = model.downloadBytes(0L),
-                reusedBytes = reusedBytes,
-                remainingFiles = remaining.size,
-                knownRemainingBytes = when (onlyRemainingPath) {
-                    null -> null
-                    model.draftFileName -> model.draftBytes
-                    model.mmprojFileName -> model.mmprojBytes
-                    else -> null
-                },
-            )
+        val bytesToFetch = remainingBundleDownloadBytes(
+            totalBytes = model.downloadBytes(0L),
+            reusedBytes = reusedBytes,
+            remainingFiles = remaining.size,
+            knownRemainingBytes = when (onlyRemainingPath) {
+                null -> null
+                model.draftFileName -> model.draftBytes
+                model.mmprojFileName -> model.mmprojBytes
+                else -> null
+            },
         )
+        val prefixBytes = remaining.sumOf { (_, _, target) -> bundlePrefixBytes(target) }
+        sink.checkCancelled()
+        StoragePreflight.reconcileBundleSpace(dir, reservation, (bytesToFetch - prefixBytes).coerceAtLeast(0L))
+        sink.startRemainingDownload(bytesToFetch)
         remaining.forEachIndexed { index, (sha256, relativePath, target) ->
             sink.checkCancelled()
             target.parentFile?.let { if (!it.exists()) it.mkdirs() }
@@ -981,8 +991,20 @@ object ModelDownloader {
                 null,
                 sink,
                 sha256,
+                beforeWrite = { bytes -> StoragePreflight.coverBundleWrite(dir, reservation, bytes) },
             )
         }
+    }
+
+    private fun removeDownloadPrefixes(target: File, sink: ProgressSink) {
+        removeDownloadPrefix(File(target.path + ".tmp"), sink)
+        removeDownloadPrefix(File(target.path + ".part"), sink)
+    }
+
+    internal fun bundlePrefixBytes(target: File): Long {
+        val tmp = File(target.path + ".tmp")
+        val prefix = if (tmp.exists()) tmp else File(target.path + ".part")
+        return if (prefix.isFile) prefix.length() else 0L
     }
 
     internal fun remainingBundleDownloadBytes(
