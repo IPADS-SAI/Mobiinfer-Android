@@ -44,6 +44,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import subprocess
 import sys
@@ -775,6 +776,11 @@ def run_self_test() -> int:
         assert np.array_equal(w1_out[:src_vocab], w1_expected)
         assert np.all(w1_out[src_vocab:] == 0.0)
         assert len(summary["extended_tensors"]) == 4
+        # GGUFReader keeps a numpy memmap of the output file alive through .data
+        # and its tensor views. Release it explicitly so TemporaryDirectory can
+        # remove the file on Windows (where open mapped files cannot be deleted).
+        del tmap, ro
+        gc.collect()
 
     print("Self-test PASSED (BF16 markov_w1/w2 + F16 token_embd/output + tokenizer sync).")
     return 0
