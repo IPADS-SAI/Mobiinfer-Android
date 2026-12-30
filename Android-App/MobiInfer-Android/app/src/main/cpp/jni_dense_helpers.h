@@ -43,6 +43,7 @@ std::string safe_chat_format_single(
 struct ImageAck {
     std::string prompt;
     std::string result;
+    std::string continuation;
 };
 
 std::optional<ImageAck> parse_image_acknowledgement(const std::string & text);

@@ -425,7 +425,14 @@ internal class ChatMediaCoordinator(
                     if (imagePrefillJob !== selfJob) return@withContext
                     finishActiveImagePrefill(accepted = false)
                     onEnableInput(true)
-                    Toast.makeText(activity, activity.getString(R.string.toast_image_failed, e.message), Toast.LENGTH_SHORT).show()
+                    val contextOverflow = e is NativeContextOverflowException
+                    val notice = if (contextOverflow) {
+                        ChatStreamErrorFormatter.formatStreamErrorMessage(activity, e, e.contextLimit)
+                    } else {
+                        activity.getString(R.string.toast_image_failed, e.message)
+                    }
+                    val duration = if (contextOverflow) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                    Toast.makeText(activity, notice, duration).show()
                 }
             }
         }
@@ -499,7 +506,12 @@ internal class ChatMediaCoordinator(
             } catch (e: Exception) {
                 Log.e(TAG, "Error processing video", e)
                 if (messages.removeAll { it.id == msgId }) chatAdapter.submitList(messages.toList())
-                Toast.makeText(activity, activity.getString(R.string.toast_video_failed, e.message), Toast.LENGTH_LONG).show()
+                val notice = if (e is NativeContextOverflowException) {
+                    ChatStreamErrorFormatter.formatStreamErrorMessage(activity, e, e.contextLimit)
+                } else {
+                    activity.getString(R.string.toast_video_failed, e.message)
+                }
+                Toast.makeText(activity, notice, Toast.LENGTH_LONG).show()
             } finally {
                 videoPrefillJob = null
                 isProcessingVideo = false

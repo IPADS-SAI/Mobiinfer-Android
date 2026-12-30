@@ -122,6 +122,9 @@ std::optional<ImageAck> parse_image_acknowledgement(const std::string & text) {
             ImageAck ack;
             ack.prompt = obj.value("prompt", std::string{});
             ack.result = obj.value("result", std::string{"The image was generated and shown to the user."});
+            if (end != std::string::npos) {
+                ack.continuation = text.substr(end + 1);
+            }
             if (!ack.prompt.empty()) {
                 return ack;
             }

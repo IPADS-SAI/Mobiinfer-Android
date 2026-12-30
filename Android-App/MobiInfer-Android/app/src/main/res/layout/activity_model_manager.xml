@@ -409,6 +409,44 @@
                                 android:orientation="horizontal">
 
                                 <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_ctx_1k"
+                                    style="@style/Widget.Material3.Button.UnelevatedButton"
+                                    android:layout_width="0dp"
+                                    android:layout_height="30dp"
+                                    android:layout_marginEnd="4dp"
+                                    android:layout_weight="1"
+                                    android:visibility="gone"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:fontFeatureSettings="tnum"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:letterSpacing="0"
+                                    android:minWidth="0dp"
+                                    android:paddingHorizontal="2dp"
+                                    android:text="@string/context_size_preset_1k"
+                                    android:textSize="11.5sp"
+                                    app:cornerRadius="8dp" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_ctx_2k"
+                                    style="@style/Widget.Material3.Button.UnelevatedButton"
+                                    android:layout_width="0dp"
+                                    android:layout_height="30dp"
+                                    android:layout_marginEnd="4dp"
+                                    android:layout_weight="1"
+                                    android:visibility="gone"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:fontFeatureSettings="tnum"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:letterSpacing="0"
+                                    android:minWidth="0dp"
+                                    android:paddingHorizontal="2dp"
+                                    android:text="@string/context_size_preset_2k"
+                                    android:textSize="11.5sp"
+                                    app:cornerRadius="8dp" />
+
+                                <com.google.android.material.button.MaterialButton
                                     android:id="@+id/btn_ctx_4k"
                                     style="@style/Widget.Material3.Button.UnelevatedButton"
                                     android:layout_width="0dp"
@@ -802,6 +840,7 @@
                         </LinearLayout>
 
                         <View
+                            android:id="@+id/div_kv_cache_precision"
                             android:layout_width="match_parent"
                             android:layout_height="1dp"
                             android:layout_marginHorizontal="16dp"

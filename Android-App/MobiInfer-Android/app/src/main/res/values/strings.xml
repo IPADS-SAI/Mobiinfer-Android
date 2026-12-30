@@ -392,6 +392,11 @@
     <string name="model_uncensored_enabled_toast">Uncensored mode enabled; takes effect on the next reply</string>
     <string name="model_uncensored_disabled_toast">Uncensored mode disabled; stock model restored</string>
     <string name="model_uncensored_failed_toast">Adapter download or verification failed; check network and retry</string>
+    <string name="context_size_preset_1k">1K</string>
+    <string name="context_size_preset_2k">2K</string>
+    <string name="context_size_preset_8k_experimental">8K (test)</string>
+    <string name="context_qwen3_vl_hint">4K uses Q8_0 and is recommended. Experimental 8K uses TQ4_0.</string>
+    <string name="context_qwen3_vl_experimental_hint">8K uses experimental TQ4_0. Long prompts can delay the first token and reduce recall. 4K is recommended.</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
     <string name="context_size_preset_16k">16K</string>
@@ -413,6 +418,7 @@
     <string name="context_overflow_prompt">This message and chat history exceed the context window. Start a new chat or increase the context length in Model Manager.</string>
     <string name="context_overflow_prompt_with_limit">This message and chat history exceed the context window (%1$d tokens). Start a new chat or increase the context length in Model Manager.</string>
     <string name="context_overflow_prompt_with_usage">This message and chat history exceed the context window (%1$d / %2$d tokens). Start a new chat or increase the context length in Model Manager.</string>
+    <string name="context_overflow_prompt_at_limit">This message and chat history exceed the context window (%1$d tokens). Start a new chat or reduce your input.</string>
     <string name="output_limit_reached">Single-turn reply length limit reached. Send "continue" to keep generating.</string>
     <string name="model_pause">Pause</string>
     <string name="model_resume">Resume</string>
@@ -513,6 +519,7 @@
     <!-- Text-to-image (stable-diffusion.cpp) -->
     <string name="image_result_desc">Generated result</string>
     <string name="image_generating">Generating image…</string>
+    <string name="image_tool_declined">Skipped an unrequested image. Please retry your question.</string>
     <string name="image_generate_failed">Image generation failed</string>
     <string name="image_error">Error: %1$s</string>
     <string name="model_desc_moss_fp16">MOSS-Image text-to-image, FP16 4-step distill (best quality, ~16GB)</string>

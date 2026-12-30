@@ -170,6 +170,11 @@ private:
             const std::string & role,
             const std::string & content,
             bool exclude_from_template = false);
+    std::string  format_vision_tool_messages(
+            const std::vector<common_chat_msg> & messages, bool include_assistant) const;
+    std::string  vision_turn_boundary() const;
+    bool         vision_prompt_fits(
+            const mtmd_input_chunks * chunks, int reply_reserve = 0, bool system_prefix_only = false) const;
     int          decode_tokens_in_batches(
             const llama_tokens & tokens,
             llama_pos start_pos,
@@ -221,6 +226,10 @@ private:
     bool                       context_truncated_         = false;
     bool                       image_prefilled_           = false;
     bool                       vision_mode_               = false;
+    // M-RoPE media can occupy more KV cells than the position range it advances.
+    int64_t                    vision_extra_kv_cells_     = 0;
+    const char *               vision_assistant_end_      = "";
+    bool                       vision_restore_overflow_   = false;
     std::string                cached_token_chars_;
     std::ostringstream         assistant_ss_;
 

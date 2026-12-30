@@ -216,7 +216,12 @@ internal class DocumentAttachmentCoordinator(
         val appCtx = activity.applicationContext
         val currentCtx = LlamaEngine.getContextSize(appCtx)
         val maxCtx = LlamaEngine.getMaxContextSize(appCtx)
-        val suggestion = DocumentContextFit.suggestContextFit(doc, currentCtx, maxCtx)
+        val autoFitLimit = if (LlamaEngine.usesQwen3VlV75Context(appCtx)) {
+            ModelPrefsStore.QWEN3_VL_V75_DEFAULT
+        } else {
+            DocumentContextFit.MAX_AUTO_FIT_CONTEXT_TOKENS
+        }
+        val suggestion = DocumentContextFit.suggestContextFit(doc, currentCtx, maxCtx, autoFitLimit)
         if (suggestion != null) {
             btnExpandDocumentContext.text = activity.getString(
                 R.string.doc_expand_context_action,

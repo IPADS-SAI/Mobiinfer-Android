@@ -37,6 +37,29 @@ inline bool within_mbuf_cap(const std::string & spec, const std::string & cap) {
     return true;
 }
 
+// The first MOSS Q4 encoder segment (~608 MiB) plus the HyperOS safety
+// margin (768 MiB) exceeds the v75 mapping cap (1280 MiB). Keep the encoder
+// on the CPU and stream one DiT segment at a time without relaxing that cap.
+inline void apply_moss_placement(const imagegen_capability_config_v1 & input, imagegen_params & params,
+                                 imagegen_runtime_config_v1 & runtime) {
+    if (input.hexagon_arch != 75 || !(input.flags & IMAGEGEN_CAP_FLAG_HYPEROS_DMABUF_CAP) ||
+        !params.diffusion_model_path || !params.backend || params.params_backend ||
+        std::string_view(params.backend) != "diffusion=HTP0,te=HTP0,vae=HTP0") return;
+    const std::string_view path(params.diffusion_model_path);
+    if (path.substr(path.find_last_of('/') + 1) != "moss-turbo8-q4km-f16t.gguf") return;
+    params.backend = "diffusion=HTP0,te=cpu,vae=HTP0";
+    params.params_backend = "diffusion=disk,te=cpu,vae=HTP0";
+    params.disable_prefetch = true;
+    // At 768px the DiT needs ~448 MiB of runtime buffers plus a ~325 MiB
+    // segment. Without a prefetched segment, reserve 384 MiB within the
+    // existing 1280 MiB cap. Keep low-memory and custom limits unchanged.
+    if (!(input.flags & IMAGEGEN_CAP_FLAG_LOW_MEMORY_PRESSURE) &&
+        runtime.hexagon_mbuf && std::string_view(runtime.hexagon_mbuf) == "256M,512M,1280M" &&
+        runtime.capacity_margin_mb == imagegen_policy::kHyperOsCapacityMarginMb) {
+        runtime.capacity_margin_mb = 384;
+    }
+}
+
 // Both Android JNI entry points pass this exact config into imagegen_init_v2.
 // An accepted caller override remains borrowed until init returns.
 inline bool configure(

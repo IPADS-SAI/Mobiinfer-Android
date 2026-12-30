@@ -2,6 +2,7 @@
 
 #include "android_env_guard.h"
 #include "gguf.h"
+#include "jni_device_probe.h"
 #include "logging.h"
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <string_view>
 #include <tuple>
 #include <unistd.h>
 
@@ -25,7 +27,41 @@
 
 namespace mobiinfer {
 
-int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, bool has_external_experts) {
+int minicpm5_vulkan_ubatch(const std::string & model_path) {
+    auto * device = find_vulkan_gpu_device();
+    const char * description = device ? ggml_backend_dev_description(device) : nullptr;
+    if (!description || std::string_view(description) != "Adreno (TM) 750") {
+        return 0;
+    }
+
+    const gguf_init_params params{true, nullptr};
+    const std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(
+        gguf_init_from_file(model_path.c_str(), params), &gguf_free);
+    if (!gguf) {
+        return 0;
+    }
+    const int64_t arch_key = gguf_find_key(gguf.get(), "general.architecture");
+    if (arch_key < 0 || gguf_get_kv_type(gguf.get(), arch_key) != GGUF_TYPE_STRING ||
+        std::string_view(gguf_get_val_str(gguf.get(), arch_key)) != "minicpm5_moe") {
+        return 0;
+    }
+    int expert_tensors = 0;
+    for (int64_t i = 0; i < gguf_get_n_tensors(gguf.get()); ++i) {
+        const std::string_view name = gguf_get_tensor_name(gguf.get(), i);
+        if (name.find("_exps.weight") != std::string_view::npos) {
+            if (gguf_get_tensor_type(gguf.get(), i) != GGML_TYPE_Q3_K) {
+                return 0;
+            }
+            ++expert_tensors;
+        }
+    }
+    // Eight token rows stay on the indexed matvec path for these Q3_K experts.
+    return expert_tensors == 27 * 3 ? 8 : 0;
+}
+
+int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, bool has_external_experts,
+                                        uint32_t & qwen35_35b_file_type) {
+    qwen35_35b_file_type = 0;
     if (model_path.empty()) {
         return 0;
     }
@@ -47,6 +83,15 @@ int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, bool has
             const std::string nextn_key_name = std::string(arch) + ".nextn_predict_layers";
             const int64_t blk_key = gguf_find_key(gctx.get(), blk_key_name.c_str());
             const int64_t nextn_key = gguf_find_key(gctx.get(), nextn_key_name.c_str());
+            if (has_external_experts && std::string_view(arch) == "qwen35moe") {
+                const auto size = gguf_find_key(gctx.get(), "general.size_label");
+                const auto type = gguf_find_key(gctx.get(), "general.file_type");
+                if (size >= 0 && gguf_get_kv_type(gctx.get(), size) == GGUF_TYPE_STRING &&
+                    std::string_view(gguf_get_val_str(gctx.get(), size)) == "35B-A3B" &&
+                    type >= 0 && gguf_get_kv_type(gctx.get(), type) == GGUF_TYPE_UINT32) {
+                    qwen35_35b_file_type = gguf_get_val_u32(gctx.get(), type);
+                }
+            }
             if (blk_key >= 0 && gguf_get_kv_type(gctx.get(), blk_key) == GGUF_TYPE_UINT32 &&
                 nextn_key >= 0 && gguf_get_kv_type(gctx.get(), nextn_key) == GGUF_TYPE_UINT32) {
                 const uint32_t blk_cnt = gguf_get_val_u32(gctx.get(), blk_key);
@@ -155,7 +200,8 @@ DraftGgufMeta probe_gguf_draft_meta(const std::string & draft_path) {
 std::string probe_experts_bundle(const std::string & experts_dir,
                                  MoeMemoryProbe & probe,
                                  int & min_quant_group_layers,
-                                 nlohmann::json & qwen3_entries) {
+                                 nlohmann::json & qwen_entries,
+                                 bool & compact_q3k) {
     std::string arch;
     min_quant_group_layers = 0;
     std::error_code ec;
@@ -169,6 +215,8 @@ std::string probe_experts_bundle(const std::string & experts_dir,
         if (mf) {
             try {
                 auto j = nlohmann::json::parse(mf);
+                const auto layout = j.find("backend_layout");
+                compact_q3k = layout != j.end() && *layout == "hexagon-tiled-q3k-compact-v1";
                 if (j.contains("model") && j["model"].is_object()) {
                     const auto & m = j["model"];
                     if (m.contains("arch") && m["arch"].is_string()) {
@@ -198,8 +246,9 @@ std::string probe_experts_bundle(const std::string & experts_dir,
                         if (layer < 0 || bpe <= 0 || qtype.empty()) continue;
                         group_layers[{fam, bpe, qtype}].insert(layer);
                     }
-                    if (arch == "qwen3moe" && j.value("backend_layout", "") == "hexagon-tiled-v1") {
-                        qwen3_entries = std::move(j["entries"]);
+                    if ((arch == "qwen3moe" || arch == "qwen35moe") &&
+                        j.value("backend_layout", "") == "hexagon-tiled-v1") {
+                        qwen_entries = std::move(j["entries"]);
                     }
                     if (!group_layers.empty()) {
                         int min_cnt = INT32_MAX;

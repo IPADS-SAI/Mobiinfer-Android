@@ -131,6 +131,11 @@ internal object ChatStreamErrorFormatter {
             kind.requiredSlots,
         )
         is StreamErrorKind.ContextOverflow -> when {
+            error is NativeContextOverflowException && kind.effectiveLimit > 0 &&
+                kind.effectiveLimit >= LlamaEngine.getMaxContextSize(context) -> context.getString(
+                R.string.context_overflow_prompt_at_limit,
+                kind.effectiveLimit,
+            )
             kind.promptTokens > 0 && kind.effectiveLimit > 0 -> context.getString(
                 R.string.context_overflow_prompt_with_usage,
                 kind.promptTokens,

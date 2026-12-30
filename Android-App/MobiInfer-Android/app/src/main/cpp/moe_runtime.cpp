@@ -12,6 +12,7 @@
 #include "src/llama-thread-affinity.h"
 #include "moe_memory.h"
 #include "moe_qwen3_static.h"
+#include "moe_qwen35_v75.h"
 #include "moe_config.h"
 #include "logging.h"
 #include "server-common.h"
@@ -330,9 +331,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             : (context_size > 0 ? context_size : kDefaultContextSize);
         const int default_batch = dense_opts.tight_vmem ? 256 : 2048;
         const int resolved_batch = cfg_batch > 0 ? cfg_batch : default_batch;
+        const int tuned_ubatch = cfg_ubatch <= 0 && impl->backend_code == "vulkan"
+            ? mobiinfer::minicpm5_vulkan_ubatch(model) : 0;
         const int resolved_ubatch = cfg_ubatch > 0
             ? std::min(cfg_ubatch, resolved_batch)
-            : std::min(resolved_batch, 512);
+            : std::min(resolved_batch, tuned_ubatch > 0 ? tuned_ubatch : 512);
 
         p.model.path = model;
         p.moe_experts.clear();
@@ -441,9 +444,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         return;
     }
 
-    // Hexagon v73 and older (8 Gen 2 / 8 Gen 1) map the DSP session through a
-    // 32-bit window; the normal layout does not fit. Pick the low-VMEM and
-    // HyperOS DMA-BUF-cap defaults first, then let runtime.json override them.
+    // Hexagon v75 and older map the DSP session through a 32-bit window.
+    // Apply low-VMEM and HyperOS DMA-BUF-cap defaults before runtime.json overrides.
     const bool low_vmem = mobiinfer::low_vmem_required();
     impl->vision_htp.store(
         mobiinfer::resolve_default_vision_htp(low_vmem, hyperos_cap),
@@ -909,6 +911,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
     // Build physical memory probe from actual on-disk bundle files.
     MoeMemoryProbe probe{};
+    uint32_t qwen35_35b_file_type = 0;
     probe.phys_ram_bytes = phys_bytes;
     probe.is_qwen4 = qwen4;
     probe.eager_mmproj = impl->benchmark_eager_mmproj;
@@ -930,7 +933,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 impl->model_file_size = static_cast<uint64_t>(m_sz);
             }
         }
-        const int64_t probed_dense = probe_gguf_resident_dense_bytes(model, !experts.empty());
+        const int64_t probed_dense = probe_gguf_resident_dense_bytes(model, !experts.empty(), qwen35_35b_file_type);
         if (probed_dense > 0) {
             probe.resident_dense_bytes = probed_dense;
         }
@@ -962,8 +965,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
     }
     int min_quant_group_layers = 0;
-    nlohmann::json qwen3_entries;
-    const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers, qwen3_entries);
+    nlohmann::json qwen_entries;
+    bool compact_q3k = false;
+    const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers,
+                                                        qwen_entries, compact_q3k);
     const bool is_minicpm5 = (model_filename == "minicpm5-les-hexagon.gguf") ||
                              (expert_arch == "minicpm5_moe");
     const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : kDefaultContextSize);
@@ -1053,7 +1058,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (static_qwen3) {
         const auto pack = reg ? reinterpret_cast<mobiinfer::pack_expert_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert")) : nullptr;
-        probe.layout = mobiinfer::qwen3_static_layout(probe, qwen3_entries, htp0, htp1, pack);
+        probe.layout = mobiinfer::qwen3_static_layout(probe, qwen_entries, htp0, htp1, pack);
         const int64_t released_ms = last_moe_release_ms.load(std::memory_order_relaxed);
         int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
         int startup_mb = mobiinfer::qwen3_static_budget_mb(memory_budget_mb, available_mib, phys_bytes);
@@ -1298,6 +1303,25 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
 
     // Unified physical memory derivation across all models, quants, and RAM tiers.
+    if (low_vmem && htp_arch == 75 && n_htp == 1 && is_16g_device && expert_arch == "minicpm5_moe" &&
+        compact_q3k && probe.n_expert == 160 && probe.n_expert_used == 16 &&
+        probe.n_active_layers == 27 && benchmark_cache_slots < 0 && !config_had_prefetch) {
+        // Increase only the decode window. The low-VMEM prefill bank still fits one token's experts.
+        probe.low_vmem_cache_slots = 32;
+    }
+    // Treat the bank, microbatch and window as one profile. Never change the
+    // geometry of a manual benchmark or combine it with a custom prefetch pool.
+    if (low_vmem && qwen35 && expert_arch == "qwen35moe" && probe.phase_reuse &&
+        !impl->dspark && !baseless_pool_on && !layer_windows.custom() &&
+        cfg_bank == -1 && cfg_ubatch == -1 && benchmark_cache_slots == -1 &&
+        !config_had_prefetch && !config_had_prefill_banks && !cfg_prefill_prefetch) {
+        probe.low_vmem_cache_slots = mobiinfer::qwen35_v75_cache_slots(
+            probe, qwen35_35b_file_type, qwen_entries, mobiinfer::android_prop_get("ro.soc.model"), htp_arch, n_htp);
+        if (probe.low_vmem_cache_slots > 0) {
+            probe.qwen35_v75_budget_mb = moe_nonpaged_startup_budget_mb(
+                memory_budget_mb, mobiinfer::read_proc_mem_available_mb(), phys_bytes);
+        }
+    }
     MoeMemoryPlan plan = moe_plan_memory(probe);
     // For top-16 MiniCPM5 under elastic chunk paging, keep adaptive n_max_cap=7 (8-row FRID
     // verify on full-resident K=4x40, base=3) gated on a full-resident K<=4 window and step
@@ -2070,6 +2094,12 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
     }
     cache_slots = vcache;
     prefetch = vpref;
+    if (memory_probe.qwen35_v75_budget_mb > 0) {
+        // The text-only profile never has explicit bank/ubatch overrides.
+        // Restore both together before rebuilding the context with mmproj.
+        params.moe_slot_bank = out_plan.bank;
+        params.n_ubatch = std::min(params.n_ubatch, out_plan.ubatch);
+    }
     if (!custom_ubatch_override && out_plan.ubatch > 0 && out_plan.ubatch != params.n_ubatch) {
         const int min_ubatch = std::max(1, params.speculative.draft.n_max + 1);
         const int max_ubatch = std::max(min_ubatch, std::max(params.n_batch, out_plan.batch));

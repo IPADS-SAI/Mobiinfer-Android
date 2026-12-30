@@ -919,6 +919,27 @@ class ServerFirstChatBridgeTest {
     }
 
     @Test
+    fun nativeContextOverflowReportsTheEffectiveLimit() {
+        val overflow = NativeContextOverflowException(2_048, requiresReload = false)
+        assertTrue(ServerFirstChatBridge.isContextOverflowError(overflow))
+        assertTrue(ServerFirstChatBridge.isRecoverableClientError(overflow))
+        assertEquals(2_048, ServerFirstChatBridge.parseContextOverflowDetails(overflow)?.contextLimit)
+        assertEquals(
+            ChatStreamErrorFormatter.StreamErrorKind.ContextOverflow(promptTokens = 0, effectiveLimit = 2_048),
+            ChatStreamErrorFormatter.classifyStreamError(overflow, imageApiBusy = false, loadedContextSize = 4_096),
+        )
+
+        val mediaOverflow = NativeContextOverflowException(2_048, requiresReload = true)
+        assertTrue(ServerFirstChatBridge.isContextOverflowError(mediaOverflow))
+        assertFalse(ServerFirstChatBridge.isRecoverableClientError(mediaOverflow))
+        assertEquals(2_048, ServerFirstChatBridge.parseContextOverflowDetails(mediaOverflow)?.contextLimit)
+
+        val otherFailure = IllegalStateException("Failed to process user prompt (code: 2)")
+        assertFalse(ServerFirstChatBridge.isContextOverflowError(otherFailure))
+        assertNull(ServerFirstChatBridge.parseContextOverflowDetails(otherFailure))
+    }
+
+    @Test
     fun contextOverflowErrorClassificationAndDetailExtraction() {
         // 1. Pre-prefill HTTP 400 exceed_context_size_error with structured n_prompt_tokens / n_ctx.
         val body400 = """{"error":{"code":400,"message":"request (22410 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":22410,"n_ctx":16384}}"""

@@ -133,6 +133,33 @@ class RuntimeCapabilitiesTest {
     }
 
     @Test
+    fun toolFailureFinishesBlankReplyAndPreservesTheNativeImageError() {
+        val failedImage = ChatMessage.ImageResult(
+            id = 1, prompt = "a whale", pngPath = null, paramsText = null,
+            isGenerating = false, error = "native failure",
+        )
+        val pending = ChatMessage.AiMessage(2, "", isGenerating = true, waitingForImage = true)
+        val messages = mutableListOf<ChatMessage>(failedImage, pending)
+        val reply = closePendingImageReply(messages, 2, "draw failed", 1)
+        assertEquals(ChatMessage.AiMessage(2, "", status = "draw failed"), reply)
+        assertEquals(listOf(failedImage, reply), messages)
+    }
+
+    @Test
+    fun cancelledToolClosesThePendingImageAndAssistantTogether() {
+        val pendingImage = ChatMessage.ImageResult(
+            id = 1, prompt = "a whale", pngPath = null, paramsText = null, isGenerating = true,
+        )
+        val pending = ChatMessage.AiMessage(2, "", isGenerating = true, waitingForImage = true)
+        val messages = mutableListOf<ChatMessage>(pendingImage, pending)
+        assertNull(closePendingImageReply(messages, 3, "cancelled", 1))
+        assertEquals(pendingImage, messages[0])
+        closePendingImageReply(messages, 2, "cancelled", 1)
+        assertEquals(pendingImage.copy(isGenerating = false, error = "cancelled"), messages[0])
+        assertEquals(ChatMessage.AiMessage(2, "", status = "cancelled"), messages[1])
+    }
+
+    @Test
     fun imagePressureAndOemCapsApplyOnlyToImageMemory() {
         val runtime = readyRuntime()
         val reduced = requireNotNull(runtime.imagePolicy(true))

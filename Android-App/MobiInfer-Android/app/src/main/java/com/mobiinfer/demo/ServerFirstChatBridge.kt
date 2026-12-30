@@ -24,6 +24,11 @@ data class ContextTruncationInfo(
     val contextLimit: Int = 0,
 )
 
+internal class NativeContextOverflowException(
+    val contextLimit: Int,
+    val requiresReload: Boolean,
+) : IllegalStateException("Input exceeds the active context window")
+
 /**
  * Pure, JVM-testable bridge that maps MobiInfer-Android's in-app chat lifecycle
  * onto [LocalServerChatClient] (Issue #292 Phase 1b).
@@ -901,9 +906,10 @@ internal class ServerFirstChatBridge {
         /**
          * Returns `true` when [error] represents a context-window overflow from the
          * embedded server (pre-prefill `400 exceed_context_size_error` or mid-stream
-         * KV exhaustion `"Context size has been exceeded."`).
+         * KV exhaustion `"Context size has been exceeded."`) or JNI prompt prefill.
          */
         fun isContextOverflowError(error: Throwable): Boolean {
+            if (error is NativeContextOverflowException) return true
             val body = (error as? LocalServerChatClient.LocalServerHttpException)?.errorBody.orEmpty()
             val msg = error.message.orEmpty()
             val combined = if (body.isNotEmpty() && !msg.contains(body)) "$msg $body" else msg
@@ -921,10 +927,12 @@ internal class ServerFirstChatBridge {
         }
 
         /**
-         * Extracts `n_prompt_tokens` and `n_ctx` from a server context-overflow error
-         * payload when present, or `null` if [error] is not a context-overflow error.
+         * Extracts context-window details from JNI or a server error when present.
          */
         fun parseContextOverflowDetails(error: Throwable): ContextOverflowDetails? {
+            if (error is NativeContextOverflowException) {
+                return ContextOverflowDetails(contextLimit = error.contextLimit)
+            }
             if (!isContextOverflowError(error)) return null
             val body = (error as? LocalServerChatClient.LocalServerHttpException)?.errorBody.orEmpty()
             if (body.isNotBlank()) {
@@ -962,6 +970,7 @@ internal class ServerFirstChatBridge {
          * guard's memory details before keeping the loaded model available.
          */
         fun isRecoverableClientError(error: Throwable): Boolean {
+            if (error is NativeContextOverflowException) return !error.requiresReload
             if (error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499) return true
             val failure = parsePrefillAllocationError(error)
             if (failure != null && failure.availableMiB != null && failure.reserveMiB != null && failure.chunkMiB != null) {

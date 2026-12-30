@@ -12,6 +12,26 @@ class ImageToolTest {
         """${ImageTool.OPEN}{"name":"generate_image","arguments":{"prompt":"$prompt"}}${ImageTool.CLOSE}"""
 
     @Test
+    fun ordinaryQuestionsDoNotAuthorizeImageGeneration() {
+        listOf(
+            "这些模型都有什么特点", "计算这段话有几个 token，再统计出现最多的汉字。",
+            "这张图里有什么？", "画面里是什么？", "刚才为什么触发生图接口？",
+            "请不要画图，只用文字回答", "帮我写一段生成图片的提示词", "如何画一只猫？",
+            "解释这句话，画一只猫", "画图功能怎么关？", "画图接口卡住了", "生成图片的模型有哪些？", "生图失败了还能继续吗？",
+            "How do I draw a cat?", "Do not generate an image", "Explain this picture", "",
+        ).forEach { assertFalse(it, ImageTool.requestedByUser(it)) }
+    }
+
+    @Test
+    fun explicitDrawingRequestsAuthorizeTheModelCall() {
+        listOf(
+            "请帮我画一只蓝色的小鲸鱼", "请用生图工具画一只猫", "生成一张蓝色小鲸鱼的图片", "画一张图",
+            "请绘制一幅日落插画", "再画一张", "請幫我畫一隻貓",
+            "Draw a red kite", "Please generate an image of a whale", "Zeichne einen Hund",
+        ).forEach { assertTrue(it, ImageTool.requestedByUser(it)) }
+    }
+
+    @Test
     fun parsesTaggedCall() {
         val text = "Sure! ${call("a cat on the moon")}"
         val parsed = ImageTool.parse(text)

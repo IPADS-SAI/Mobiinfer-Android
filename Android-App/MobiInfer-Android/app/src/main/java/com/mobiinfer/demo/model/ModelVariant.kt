@@ -15,6 +15,8 @@ data class ModelCapabilities(
     val supportsDuplex: Boolean = false,
     val contextLimit: Int? = null,
     val minicpmvVersion: Int = 0,
+    // Only opt in a catalog variant with native 4K/8K KV profile support.
+    val v75ExtendedContext: Boolean = false,
 )
 
 data class ModelFamily(

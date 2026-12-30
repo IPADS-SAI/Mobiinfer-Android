@@ -23,6 +23,27 @@ object ImageTool {
     const val OPEN = "<tool_call>"
     const val CLOSE = "</tool_call>"
 
+    // A model call alone is not permission to unload chat and start diffusion.
+    // Match a request in the current composer text, never history or attachment text.
+    // One alternative per line. Input language is independent of the app locale.
+    private fun loadPattern(name: String): Regex? {
+        val path = "/com/mobiinfer/demo/$name.regex"
+        val stream = ImageTool::class.java.getResourceAsStream(path) ?: return null
+        val pattern = stream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+            lines.filter { it.isNotBlank() }.joinToString("|")
+        }
+        return pattern.takeIf { it.isNotEmpty() }?.toRegex(RegexOption.IGNORE_CASE)
+    }
+
+    private val drawingRequest by lazy { loadPattern("image-request") }
+    private val textOnly by lazy { loadPattern("image-text-only") }
+
+    internal fun requestedByUser(userText: String): Boolean {
+        val text = userText.trim()
+        // If either resource is missing, keep the turn in chat.
+        return drawingRequest?.containsMatchIn(text) == true && textOnly?.containsMatchIn(text) == false
+    }
+
     /** One parsed call. [prompt] is the user-facing description of the image. */
     data class Call(val prompt: String)
 

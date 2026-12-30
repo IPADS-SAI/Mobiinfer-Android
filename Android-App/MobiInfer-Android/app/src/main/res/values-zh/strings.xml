@@ -391,6 +391,11 @@
     <string name="model_uncensored_enabled_toast">无限制模式已开启，下一轮回复立即生效</string>
     <string name="model_uncensored_disabled_toast">无限制模式已关闭，已恢复原版</string>
     <string name="model_uncensored_failed_toast">无限制适配下载或校验失败，请检查网络后重试</string>
+    <string name="context_size_preset_1k">1K</string>
+    <string name="context_size_preset_2k">2K</string>
+    <string name="context_size_preset_8k_experimental">8K（实验）</string>
+    <string name="context_qwen3_vl_hint">推荐 4K，自动使用 Q8_0 缓存。8K 为实验档，使用 TQ4_0 缓存。</string>
+    <string name="context_qwen3_vl_experimental_hint">8K 使用实验性 TQ4_0 缓存。长输入首字较慢，可能遗漏细节。日常推荐 4K。</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
     <string name="context_size_preset_16k">16K</string>
@@ -412,6 +417,7 @@
     <string name="context_overflow_prompt">当前对话与输入已超出上下文上限，无法继续处理。请开启新对话，或在“模型管理”中调大上下文长度。</string>
     <string name="context_overflow_prompt_with_limit">当前对话与输入已超出上下文上限（%1$d tokens）。请开启新对话，或在“模型管理”中调大上下文长度。</string>
     <string name="context_overflow_prompt_with_usage">当前对话与输入已超出上下文上限（%1$d / %2$d tokens）。请开启新对话，或在“模型管理”中调大上下文长度。</string>
+    <string name="context_overflow_prompt_at_limit">当前对话与输入已超出上下文上限（%1$d tokens）。请开启新对话，或减少本次输入内容。</string>
     <string name="output_limit_reached">已达到单次回复长度上限，可发送“继续”接着生成。</string>
     <string name="model_pause">暂停</string>
     <string name="model_resume">继续</string>
@@ -512,6 +518,7 @@
     <!-- Text-to-image (stable-diffusion.cpp) -->
     <string name="image_result_desc">生成结果</string>
     <string name="image_generating">正在生成图片…</string>
+    <string name="image_tool_declined">已拦截非预期的生图请求，请重试提问。</string>
     <string name="image_generate_failed">图片生成失败</string>
     <string name="image_error">错误: %1$s</string>
     <string name="model_desc_moss_fp16">MOSS-Image 文生图，FP16 4 步蒸馏（画质最佳，约 16GB）</string>
