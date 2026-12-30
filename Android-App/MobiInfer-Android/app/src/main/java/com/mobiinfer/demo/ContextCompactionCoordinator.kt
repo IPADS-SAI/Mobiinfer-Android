@@ -146,6 +146,15 @@ internal class ContextCompactionCoordinator(
         val conversationId = currentConversationId()
         val loadToken = currentConversationLoadToken()
         val capture = captureCurrentPlan(conversationId, loadToken)
+        // These captured fields make planManualCompaction return Blocked
+        // immediately (BUSY / NO_MODEL_LOADED / TOO_SHORT). Report the exact
+        // negative synchronously so busy/short chats settle without a pending
+        // interval instead of waiting for a worker round-trip.
+        if (capture.isBusy || !capture.isChatModelReady || capture.rawMessages.isEmpty()) {
+            compactPreview.cancel()
+            onResult(false)
+            return
+        }
         compactPreview.request(
             compute = { capture.toPlan() is ManualCompactPlan.Ready },
             onResult = { ready ->

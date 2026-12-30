@@ -1655,7 +1655,10 @@ class MainActivity : AppCompatActivity() {
             val compactContextButton = findViewById<View>(R.id.btn_compact_context)
             // The exact eligibility plan needs a full deterministic fold; run it
             // off the main thread so opening the drawer never blocks on long history.
-            compactContextButton.alpha = 0.5f
+            // Keep the previous alpha while pending: resetting to 0.5 here made a
+            // ready conversation blink 1.0 -> 0.5 -> 1.0. Obvious negatives are
+            // reported synchronously by requestCanCompactNow; only its callback
+            // writes the alpha for the deferred path.
             contextCompactionCoordinator.requestCanCompactNow { canCompact ->
                 if (!isDestroyed && !isFinishing) {
                     compactContextButton.alpha = if (canCompact) 1.0f else 0.5f
