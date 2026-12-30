@@ -1447,8 +1447,8 @@ class LlamaEngine private constructor(
                 activeBackend = getActiveBackend(),
             )
         } ?: throw ModelActivationException(context.getString(R.string.model_activation_variant))
-        targetModelInfo.requireActivation(context)
-        val isTargetMoe = targetModelInfo.expertsDirectory != null && getActiveBackend().isHexagonNpu
+        val targetBackend = targetModelInfo.requireActivation(context)
+        val isTargetMoe = targetModelInfo.expertsDirectory != null && targetBackend.isHexagonNpu
         withDualStackLlmLease(
             isTargetMoe = isTargetMoe,
             exposingExternalApi = fromApiSettings,
@@ -1470,7 +1470,9 @@ class LlamaEngine private constructor(
             check(!_nativeCallTimedOut) {
                 "A previous native call timed out. Restart the app before loading a model."
             }
-            val plannedBackend = modelInfo.requireActivation(context)
+            val executionPlan = modelInfo.currentExecutionPlan()
+            val plannedBackend = executionPlan.verdict.requireActivation(context)
+            val requestedBackend = executionPlan.nativeLoadCode(plannedBackend)
             val lowVmem = plannedBackend.isHexagonNpu && isLowVmemDevice()
             if (_state.value is LlamaState.Error && nativeLoaded) {
                 // Recover from a previous load or generation failure by tearing down
@@ -1545,12 +1547,12 @@ class LlamaEngine private constructor(
                 setElasticResizeEnabledNative(elasticEnabled)
                 setEnableThinkingNative(getEnableThinking(context))
                 setSamplingTemperatureNative(getSamplingTemperature(context))
-                syncResidualProjectionForModelLocked(modelInfo)
+                syncResidualProjectionForModelLocked(modelInfo, plannedBackend)
                 ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
                 lastPressureTier = 0
                 preLoadMemAvailableMb = MessageDiagnosticsSnapshot.readProcMemAvailableMb()
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
-                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize, plannedBackend.nativeLoadCode)
+                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize, requestedBackend)
                 }.let {
                     if (it != 0) throw modelLoadFailure(AppError.LoadStage.MODEL, it, "Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }
@@ -1947,11 +1949,11 @@ class LlamaEngine private constructor(
             true
         }
 
-    private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo) {
+    private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo, plannedBackend: RuntimeBackend) {
         if (!nativeLoaded || _nativeCallTimedOut) return
         val spec = ResidualAdapterManager.adapterForModelId(modelInfo.id)
         val applicable = spec != null &&
-            ResidualAdapterManager.isApplicableModel(modelInfo, backendFor(modelInfo.id))
+            ResidualAdapterManager.isApplicableModel(modelInfo, plannedBackend)
         if (!applicable || !isResidualAdapterEnabled(context, modelInfo.id)) {
             setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
             return

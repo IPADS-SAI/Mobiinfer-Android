@@ -8,14 +8,14 @@ import com.mobiinfer.demo.capability.CapabilityBackend
 import com.mobiinfer.demo.capability.CompatibilityReasonCode
 import com.mobiinfer.demo.capability.CompatibilityStatus
 import com.mobiinfer.demo.capability.CompatibilityVerdict
+import com.mobiinfer.demo.model.StandardGgufPackage
 
-internal fun ModelInfo.currentCompatibility(): CompatibilityVerdict {
-    val probed = LlamaEngine.isBackendProbed()
-    return RuntimeModelCompatibility.evaluate(
-        this, LlamaEngine.routingCapabilities(), probed,
-        Build.VERSION.SDK_INT, Build.SUPPORTED_ABIS.firstOrNull().orEmpty(),
-    )
-}
+internal fun ModelInfo.currentExecutionPlan() = ModelExecutionCandidates.plan(
+    this, LlamaEngine.routingCapabilities(), LlamaEngine.isBackendProbed(),
+    Build.VERSION.SDK_INT, Build.SUPPORTED_ABIS.firstOrNull().orEmpty(),
+)
+
+internal fun ModelInfo.currentCompatibility(): CompatibilityVerdict = currentExecutionPlan().verdict
 
 @StringRes
 internal fun CompatibilityVerdict.notice(): Int? = when {
@@ -48,12 +48,23 @@ internal fun ModelInfo.requireCurrentSelection(context: Context) {
     requireActivation(context)
 }
 
-internal fun ModelInfo.requireActivation(context: Context): RuntimeBackend {
-    val verdict = currentCompatibility()
-    return when (verdict.selectedBackend) {
+internal fun ModelInfo.requireActivation(context: Context): RuntimeBackend =
+    currentCompatibility().requireActivation(context)
+
+private val CompatibilityVerdict.runtimeBackend: RuntimeBackend?
+    get() = when (selectedBackend) {
         CapabilityBackend.HEXAGON -> RuntimeBackend.NPU_HEXAGON
         CapabilityBackend.VULKAN -> RuntimeBackend.GPU_VULKAN
         CapabilityBackend.CPU -> RuntimeBackend.CPU
-        else -> throw ModelActivationException(context.getString(verdict.notice() ?: R.string.model_activation_unsupported))
+        else -> null
     }
+
+internal fun CompatibilityVerdict.requireActivation(context: Context): RuntimeBackend =
+    runtimeBackend ?: throw ModelActivationException(context.getString(notice() ?: R.string.model_activation_unsupported))
+
+/** Display only. A fallback must never change which files the card manages. */
+internal fun ModelInfo.forBackendDisplay(verdict: CompatibilityVerdict, loadedBackend: RuntimeBackend?): ModelInfo {
+    if (isLocal || isTts || weights !is StandardGgufPackage) return this
+    val displayBackend = loadedBackend ?: verdict.runtimeBackend ?: return this
+    return if (variant.byBackend[displayBackend] === weights) resolvedForBackend(displayBackend) else this
 }

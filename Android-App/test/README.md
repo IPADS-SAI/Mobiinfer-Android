@@ -16,6 +16,8 @@ adb shell am instrument -w -r \
 
 两套权重都完整时，三个后端参数均应为 `NPU_HEXAGON`。可用 `prompt`、`tokens` 和 `minDecode` 指定提示词、生成上限和最低解码数量。使用隔离安装包时，按实际测试包名替换最后一行。
 
+同一份 Qwen3-VL-4B 标准 GGUF 可有多个执行候选。以 Vulkan 为首选时，Vulkan 被禁用或隔离后，预期计划后端为 CPU。以 Hexagon 为首选时，如果 Vulkan 未通过准入，单次加载会排除 Vulkan，且后续模型仍按各自的候选独立选择。外置专家分片始终要求实际命中 Hexagon。
+
 要在 Hexagon 手机上单独验证“仅有标准包”的路由，可运行以下测试。它复用手机的实际探测结果，在内存中模拟安装状态，并额外检查禁用或隔离 Vulkan 后是否回到 CPU。它不会移动权重、修改已保存的选择或加载模型。若设备启动时未启用 Vulkan 或未通过检测，把预期值改为 `CPU`。
 
 ```bash

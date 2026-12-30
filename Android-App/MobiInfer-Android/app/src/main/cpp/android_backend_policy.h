@@ -38,6 +38,7 @@ inline constexpr int android_model_backends(int enabled, int requested_backend) 
         case 0: return 0;                        // CPU only
         case 1: return enabled & kProbeVulkan;   // Standard weights, CPU fallback
         case 2: return enabled;                  // Default order, tiled weights require HTP at load
+        case 3: return enabled & kProbeHtp;      // HTP without an unapproved Vulkan fallback
         default: return -1;
     }
 }

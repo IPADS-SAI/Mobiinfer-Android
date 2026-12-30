@@ -173,14 +173,21 @@ class ModelAdapter(
         val ui = states[activeTier.id] ?: ModelRowUi()
         val ctx = holder.itemView.context
         val density = ctx.resources.displayMetrics.density
+        val verdict = compatibilityProvider(activeTier)
+        val loadedBackend = if (ui.running && LlamaEngine.hasLoadedWeights(activeTier)) LlamaEngine.getLoadedBackend() else null
+        val displayTier = activeTier.forBackendDisplay(verdict, loadedBackend)
 
         holder.boundModelId?.let { boundHolders.remove(it, holder) }
         holder.boundModelId = activeTier.id
-        holder.tvName.text = if (activeTier.isLocal) ModelFamilyGroup.localizedDisplayName(ctx, activeTier) else group.title
+        holder.tvName.text = when {
+            activeTier.isLocal -> ModelFamilyGroup.localizedDisplayName(ctx, activeTier)
+            group.isMultiTier -> group.title
+            else -> displayTier.displayName
+        }
         holder.tvName.isSelected = true
         val badge = when {
             activeTier.isImage && activeBackend?.isHexagonNpu == true -> "NPU"
-            group.isMultiTier -> activeTier.backendBadge
+            group.isMultiTier -> displayTier.backendBadge
             else -> null
         }
         if (badge != null) {
@@ -190,7 +197,6 @@ class ModelAdapter(
             holder.tvBackendBadge.visibility = View.GONE
         }
         val description = activeTier.getDescription(ctx)
-        val verdict = compatibilityProvider(activeTier)
         val compatUi = CapabilityCardBinder.buildRowCompatibility(verdict)
         val compatLine = compatUi?.let { uiModel ->
             ctx.getString(

@@ -43,6 +43,23 @@ class RuntimeModelCompatibilityTest {
     private fun verdict(model: ModelInfo, runtime: RuntimeCapabilities?, probed: Boolean = true) =
         RuntimeModelCompatibility.evaluate(model, runtime, probed, 35, "arm64-v8a", quarantine)
 
+    @Test fun cardShowsPlannedOrLoadedBackendWithoutSwitchingPackages() {
+        val gpu = RuntimeBackend.GPU_VULKAN
+        val cpu = RuntimeBackend.CPU
+        val standard = bundled.resolvedForBackend(gpu)
+        val planned = verdict(standard, runtime(gpu))
+        assertEquals("GPU", standard.forBackendDisplay(planned, null).backendBadge)
+        val loaded = standard.forBackendDisplay(planned, cpu)
+        assertEquals("CPU", loaded.backendBadge)
+        assertSame(standard.weights, loaded.weights)
+        quarantine.quarantine(RuntimeBackendQuarantine.Backend.VULKAN, "test")
+        val fallback = ModelExecutionCandidates.choose(standard, runtime(gpu), true, 35, "arm64-v8a", quarantine)
+        assertEquals("CPU", standard.forBackendDisplay(fallback, null).backendBadge)
+        assertSame(standard, standard.forBackendDisplay(planned, RuntimeBackend.NPU_HEXAGON))
+        assertSame(bundled, bundled.forBackendDisplay(fallback, cpu))
+        assertSame(image, image.forBackendDisplay(planned, cpu))
+    }
+
     @Test fun crownDownloadsWarnOnOlderHtpAndInsufficientRam() {
         val devices = listOf(
             runtime(hex = htp.copy(rawArch = 73, selectedSkel = 73), gb = 16, socModel = "SM8550"),

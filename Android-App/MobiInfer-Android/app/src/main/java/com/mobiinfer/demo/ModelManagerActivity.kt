@@ -308,7 +308,7 @@ class ModelManagerActivity : AppCompatActivity() {
         )
 
     private fun evaluateModelCompatibility(model: ModelInfo): CompatibilityVerdict =
-        RuntimeModelCompatibility.evaluate(
+        ModelExecutionCandidates.choose(
             model = model,
             runtime = effectiveRuntimeCapabilities(),
             probed = LlamaEngine.isBackendProbed(),
