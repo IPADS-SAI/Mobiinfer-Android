@@ -141,3 +141,17 @@ data class InferenceMetrics(
     val contextLimitTokens: Int? = null,
     val contextFoldSavedTokens: Int? = null,
 )
+
+internal fun MutableList<ChatMessage>.appendCallTurnMessages(
+    transcript: String,
+    reply: String,
+    callRecap: MeetingMinutesExporter.Session?,
+    nextId: () -> Long,
+) {
+    if (transcript.isBlank() && reply.isBlank()) return
+    removeAll { it is ChatMessage.WelcomeCard }
+    if (transcript.isNotBlank()) add(ChatMessage.UserMessage(id = nextId(), text = transcript))
+    if (reply.isNotBlank()) {
+        add(ChatMessage.AiMessage(id = nextId(), text = reply, replyComplete = true, callRecap = callRecap))
+    }
+}

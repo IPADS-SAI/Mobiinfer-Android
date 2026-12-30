@@ -301,9 +301,9 @@ internal class OmniVoiceSheetController(
                         }
                     }
                 },
-                onSpeaking = { partialReply, latencyMs ->
+                onSpeaking = { turn, latencyMs ->
                     if (duplexCall != null) {
-                        val previewText = partialReply.ifEmpty { "..." }
+                        val previewText = turn.reply.ifEmpty { "..." }
                         binding.sheetVoiceStatus.text = activity.getString(
                             R.string.omni_voice_duplex_speaking_latency,
                             previewText,

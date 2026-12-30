@@ -237,7 +237,7 @@ internal class OmniVideoCallController(
             val perf = DuplexCallPerfSummary.fromSnapshots(duration, perfSnapshots.toList())
             recap.publish(mode, duration, startedAt, perf, onRecap)
         }
-        private val committedTurnIds = HashSet<Long>()
+        private val transcriptHistory = DuplexTranscriptHistory()
         private var nextTurnId = 1L
         private var visionLoaded = false
         private var visionUpgradeJob: Job? = null
@@ -1015,13 +1015,14 @@ internal class OmniVideoCallController(
                         }
                     }
                 },
-                onSpeaking = { partialReply, _ ->
+                onSpeaking = { turn, _ ->
                     if (!closed) {
+                        transcriptHistory.updatePartial(turn)
                         ensureCallTimerStarted()
                         subtitleResetJob?.cancel()
                         aiCurrentlySpeaking = true
                         refreshDuplexHint()
-                        val trimmed = partialReply.trim()
+                        val trimmed = turn.reply.trim()
                         val visibleWindow = if (trimmed.length > MAX_SUBTITLE_CHARS) {
                             "…" + trimmed.takeLast(MAX_SUBTITLE_CHARS - 1)
                         } else {
@@ -1051,24 +1052,7 @@ internal class OmniVideoCallController(
                         showListeningSubtitle()
                     }
                 },
-                onTranscriptTurn = commitTurn@{ turn ->
-                    if (!committedTurnIds.add(turn.id)) return@commitTurn
-                    nextTurnId = maxOf(nextTurnId, turn.id + 1)
-                    recap.recordTurn(DuplexRecapTurn(turn.id.toInt(), turn.explicitUserText.takeIf(String::isNotBlank),
-                        turn.userSpeechDurationMs,
-                        turn.reply, emptyList(), turn.interrupted))
-                    val tagRes = if (turn.video) {
-                        R.string.omni_video_call_transcript_tag
-                    } else {
-                        R.string.omni_voice_duplex_transcript_tag
-                    }
-                    val tag = activity.getString(R.string.omni_vc_turn_tag, activity.getString(tagRes), turn.id)
-                    val label = turn.promptLabel.takeIf(String::isNotBlank)?.let { "$tag $it" } ?: tag
-                    if (turn.reply.isNotBlank() || turn.promptLabel.isNotBlank()) {
-                        onSpokenReply(label, turn.reply)
-                    }
-                    if (!closed) completePendingQuickToolIfNeeded(turn)
-                },
+                onTranscriptTurn = ::commitTurn,
                 onToolRunning = { toolName ->
                     if (!closed) {
                         showToolCard(
@@ -1131,6 +1115,25 @@ internal class OmniVideoCallController(
                     }
                 },
             )
+        }
+
+        private fun commitTurn(turn: OmniVoiceSession.DuplexTranscriptTurn) {
+            if (!transcriptHistory.markCommitted(turn.id)) return
+            nextTurnId = maxOf(nextTurnId, turn.id + 1)
+            recap.recordTurn(DuplexRecapTurn(turn.id.toInt(), turn.explicitUserText.takeIf(String::isNotBlank),
+                turn.userSpeechDurationMs,
+                turn.reply, emptyList(), turn.interrupted))
+            val tagRes = if (turn.video) {
+                R.string.omni_video_call_transcript_tag
+            } else {
+                R.string.omni_voice_duplex_transcript_tag
+            }
+            val tag = activity.getString(R.string.omni_vc_turn_tag, activity.getString(tagRes), turn.id)
+            val label = turn.promptLabel.takeIf(String::isNotBlank)?.let { "$tag $it" } ?: tag
+            if (turn.reply.isNotBlank() || turn.promptLabel.isNotBlank()) {
+                onSpokenReply(label, turn.reply)
+            }
+            if (!closed) completePendingQuickToolIfNeeded(turn)
         }
 
         fun showFatalError(error: Throwable) {
@@ -1197,6 +1200,7 @@ internal class OmniVideoCallController(
             subtitleResetJob?.cancel()
             subtitleResetJob = null
             duplexCall?.active?.set(false)
+            transcriptHistory.pendingReply?.let(::commitTurn)
             duplexCall = null
             visionUpgradeJob?.cancel()
             cameraEngine.release()
@@ -1687,5 +1691,24 @@ internal class BargeInHint(
         expiration?.let(cancel)
         expiration = null
         deadline = 0L
+    }
+}
+
+/** Main-thread transcript state shared by hangup and asynchronous turn completion. */
+internal class DuplexTranscriptHistory {
+    private val committedTurnIds = HashSet<Long>()
+    var pendingReply: OmniVoiceSession.DuplexTranscriptTurn? = null
+        private set
+
+    fun updatePartial(turn: OmniVoiceSession.DuplexTranscriptTurn) {
+        if (turn.reply.isNotBlank() && turn.id !in committedTurnIds) {
+            pendingReply = turn.copy(reply = turn.reply.trim())
+        }
+    }
+
+    fun markCommitted(turnId: Long): Boolean {
+        if (!committedTurnIds.add(turnId)) return false
+        if (pendingReply?.id == turnId) pendingReply = null
+        return true
     }
 }

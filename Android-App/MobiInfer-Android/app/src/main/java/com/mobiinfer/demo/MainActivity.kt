@@ -2543,12 +2543,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         if (transcript.isBlank() && reply.isBlank()) return
         scrollAnchorController.resetForNewOutgoingTurn()
-        if (transcript.isNotBlank()) {
-            messages.add(ChatMessage.UserMessage(id = messageIdCounter++, text = transcript))
-        }
-        if (reply.isNotBlank()) {
-            messages.add(ChatMessage.AiMessage(id = messageIdCounter++, text = reply, replyComplete = true, callRecap = callRecap))
-        }
+        messages.appendCallTurnMessages(transcript, reply, callRecap) { messageIdCounter++ }
         // Next text turn replays the saved timeline, including the exchanges handled by Omni.
         pendingRestore = true
         chatAdapter.submitList(messages.toList()) { scrollToBottom() }

@@ -339,7 +339,7 @@ class OmniDuplexToolBridgeTest {
         // Default callbacks are safe no-ops.
         videoCall.onConnecting()
         videoCall.onListening(120)
-        videoCall.onSpeaking("你好", 140)
+        videoCall.onSpeaking(OmniVoiceSession.DuplexTranscript().snapshot("你好", interrupted = true), 140)
         videoCall.onBargeIn()
         videoCall.onTurnCommitted("你好")
         videoCall.onToolRunning("get_device_status")

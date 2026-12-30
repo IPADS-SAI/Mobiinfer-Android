@@ -62,7 +62,7 @@ internal class OmniVoiceSession {
         val onConnecting: () -> Unit = {},
         val onInitStage: (Int) -> Unit = {},
         val onListening: (latencyMs: Int?) -> Unit = {},
-        val onSpeaking: (partialReply: String, latencyMs: Int) -> Unit = { _, _ -> },
+        val onSpeaking: (partialTurn: DuplexTranscriptTurn, latencyMs: Int) -> Unit = { _, _ -> },
         val onBargeIn: () -> Unit = {},
         val onTurnCommitted: (replyText: String) -> Unit = {},
         val onToolRunning: (toolName: String) -> Unit = {},
@@ -185,6 +185,14 @@ internal class OmniVoiceSession {
         var requestId = 0L
         var explicitUserText = ""
 
+        fun snapshot(
+            reply: String,
+            interrupted: Boolean,
+            dispatchedTools: Set<String> = emptySet(),
+        ): DuplexTranscriptTurn =
+            DuplexTranscriptTurn(turnId, reply, promptLabel, video, interrupted, dispatchedTools, requestId,
+                explicitUserText = explicitUserText)
+
         fun finish(
             expectedId: Long,
             reply: String,
@@ -194,12 +202,12 @@ internal class OmniVoiceSession {
             if (expectedId != turnId || (reply.isBlank() && promptLabel.isBlank() && dispatchedTools.isEmpty())) {
                 return null
             }
-            return DuplexTranscriptTurn(turnId++, reply.trim(), promptLabel, video, interrupted, dispatchedTools, requestId,
-                explicitUserText = explicitUserText).also {
-                    promptLabel = ""
-                    explicitUserText = ""
-                    requestId = 0
-                }
+            return snapshot(reply.trim(), interrupted, dispatchedTools).also {
+                turnId++
+                promptLabel = ""
+                explicitUserText = ""
+                requestId = 0
+            }
         }
     }
 
@@ -1015,6 +1023,14 @@ internal class OmniVoiceSession {
             }
         }
 
+        fun showPartialReply(reply: String, latencyMs: Int, turnId: Long) {
+            val partialTurn = synchronized(replyLock) {
+                if (transcript.turnId != turnId) return
+                transcript.snapshot(reply, interrupted = true)
+            }
+            call.onSpeaking(partialTurn, latencyMs)
+        }
+
         suspend fun commitPendingReplyIfAny(interrupted: Boolean) {
             val id = synchronized(replyLock) { transcript.turnId }
             publishTurn(finishTurn(id, interrupted))
@@ -1522,10 +1538,8 @@ internal class OmniVoiceSession {
                         if (cleanLive.isNotEmpty()) {
                             val latency = lastLatencyMs.get()
                             withContext(Dispatchers.Main) {
-                                if (call.active.get() && !bargeInPendingCommit.get() &&
-                                    synchronized(replyLock) { transcript.turnId == turnId }
-                                ) {
-                                    call.onSpeaking(cleanLive, latency)
+                                if (call.active.get() && !bargeInPendingCommit.get()) {
+                                    showPartialReply(cleanLive, latency, turnId)
                                 }
                             }
                         }
@@ -1595,9 +1609,7 @@ internal class OmniVoiceSession {
                         if (res.isSpeak) {
                             val partial = OmniDuplexToolBridge.stripToolCallsForDisplay(rawSoFar)
                             withContext(Dispatchers.Main) {
-                                if (call.active.get() && synchronized(replyLock) { transcript.turnId == turnId }) {
-                                    call.onSpeaking(partial, latencyMs)
-                                }
+                                if (call.active.get()) showPartialReply(partial, latencyMs, turnId)
                             }
                         } else {
                             publishTurn(finishTurn(turnId, interrupted = false))
