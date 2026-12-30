@@ -186,8 +186,33 @@ void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime
     const int effective_nice = demand_prio ? 0 : io_nice;
     (void) llama_configure_worker_thread_explicit(thread_name, pin_non_prime, effective_nice);
 #if defined(__linux__)
-    if (demand_prio && pin_non_prime) {
+    const bool explicit_io_mask = llama_affinity_getenv("LLAMA_MOE_IO_CPUMASK") != nullptr &&
+                                  !llama_io_cpumask_is_legacy();
+#if !defined(GGML_USE_HEXAGON)
+    // On CPU-compute heterogeneous SoCs (e.g. Dimensity 8400), keep demand I/O on the
+    // dedicated low-tier cluster (cpu0..3) so it never preempts the 4 fast compute cores
+    // (cpu4..7). Fall back to non-prime perf pinning only when explicitly requested
+    // (LLAMA_MOE_IO_CPUMASK=legacy) or on SoCs without a 4+4 low-tier cluster.
+    const bool keep_low_tier = !llama_io_cpumask_is_legacy() &&
+                               llama_get_low_tier_io_topology().low_tier_count >= 4;
+#else
+    const bool keep_low_tier = false;
+#endif
+    if (demand_prio && pin_non_prime && !explicit_io_mask && !keep_low_tier) {
         pin_demand_to_non_prime_perf_if_heterogeneous();
+    }
+    static std::atomic<bool> logged_demand{false};
+    if (is_demand && !logged_demand.exchange(true, std::memory_order_relaxed)) {
+        cpu_set_t cur;
+        CPU_ZERO(&cur);
+        if (sched_getaffinity(0, sizeof(cur), &cur) == 0) {
+            unsigned long long bits = 0;
+            for (int c = 0; c < 64 && c < (int) CPU_SETSIZE; ++c) {
+                if (CPU_ISSET(c, &cur)) bits |= (1ULL << c);
+            }
+            moe_log("io-affinity: %s pinned mask=0x%llx (%d CPUs, low_tier=%d)",
+                    thread_name, bits, CPU_COUNT(&cur), (int) keep_low_tier);
+        }
     }
 #endif
 }

@@ -1497,6 +1497,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (cpu_dev == nullptr) {
         throw std::runtime_error(format("%s: no CPU backend found", __func__));
     }
+    if (ggml_backend_buffer_type_t buft = make_alloc_only_buft(cpu_dev)) {
+        pimpl->alloc_only_buft.emplace(cpu_dev, buft);
+        pimpl->alloc_only_buft_lists.emplace(cpu_dev, buft_list_t{{cpu_dev, buft}});
+    }
 
     // calculate the split points
     bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
@@ -2047,14 +2051,25 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
     //
     // 未开 mmap 时行为与原来一致（那个 buft 的 alloc_buffer 就是普通的 shared 分配），
     // 所以这个改动对现有路径是透明的。
-    ggml_backend_dev_t dev = tn.bid == -1
-        ? nullptr
-        : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
+    ggml_backend_dev_t dev = nullptr;
+    auto it = pimpl->alloc_only_buft_lists.end();
+    if (tn.bid != -1) {
+        const auto & ld = pimpl->dev_layer.at(tn.bid);
+        const auto & first_entry = ld.buft_list->front();
+        dev = ggml_backend_buft_get_device(first_entry.second);
+        if (!dev) {
+            dev = first_entry.first;
+        }
+        it = dev ? pimpl->alloc_only_buft_lists.find(dev) : pimpl->alloc_only_buft_lists.end();
+        if (it == pimpl->alloc_only_buft_lists.end() && ld.dev && ld.dev != dev) {
+            dev = ld.dev;
+            it = pimpl->alloc_only_buft_lists.find(dev);
+        }
+    }
 
     // 诊断开关：退回「和非专家权重共用一个 buffer」的旧行为，用于 A/B。
     const bool disabled = llama_moe::env::flag("LLAMA_MOE_NO_OWN_ALLOC", false);
 
-    const auto it = dev ? pimpl->alloc_only_buft_lists.find(dev) : pimpl->alloc_only_buft_lists.end();
     if (it == pimpl->alloc_only_buft_lists.end() || disabled) {
         return create_tensor(ml, tn, ne, flags);
     }
@@ -2068,11 +2083,22 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
     // gguf 里没有这个专家张量（已剥离），只能用 experts manifest 的形状/类型合成。
     // 必须放在 alloc_only_buft 上：专家内容是 preadv 运行时写入的，不能被 mmap
     // 的文件映射包住（见 create_tensor_own_alloc 的说明）。
-    ggml_backend_dev_t dev = tn.bid == -1
-        ? nullptr
-        : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
+    ggml_backend_dev_t dev = nullptr;
+    auto it = pimpl->alloc_only_buft.end();
+    if (tn.bid != -1) {
+        const auto & ld = pimpl->dev_layer.at(tn.bid);
+        const auto & first_entry = ld.buft_list->front();
+        dev = ggml_backend_buft_get_device(first_entry.second);
+        if (!dev) {
+            dev = first_entry.first;
+        }
+        it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
+        if (it == pimpl->alloc_only_buft.end() && ld.dev && ld.dev != dev) {
+            dev = ld.dev;
+            it = pimpl->alloc_only_buft.find(dev);
+        }
+    }
 
-    const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
     if (it == pimpl->alloc_only_buft.end()) {
         throw std::runtime_error(format(
             "%s: backend has no alloc-only buft, cannot synthesize stripped expert tensor '%s'",

@@ -18981,6 +18981,14 @@ static bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDevicePrope
             return arch == vk_device_architecture::AMD_RDNA3;
         }
         return true;
+    case VK_VENDOR_ID_ARM:
+        if (driver_props.driverID == vk::DriverId::eArmProprietary) {
+            // Mali proprietary Vulkan drivers (e.g. Mali-G720 r49p1) hit severe
+            // slow paths and descriptor-set assertion failures with KHR_coopmat;
+            // keep integer_dot_product enabled and disable coopmat by default.
+            return false;
+        }
+        return true;
     default:
         return true;
     }
