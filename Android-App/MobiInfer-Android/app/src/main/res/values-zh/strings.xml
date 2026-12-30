@@ -949,10 +949,9 @@
     <string name="h3_video_prompt_hint">提示词</string>
     <string name="h3_video_prompt_default">A red sports car drifts around a smoking corner at night, headlights sweeping across wet asphalt, cinematic lighting, motion blur</string>
     <string name="h3_video_generate">生成视频</string>
-    <string name="h3_video_generating">正在 Hexagon HTP 上生成视频 + 音频，请保持亮屏...</string>
+    <string name="h3_video_regenerate">重新生成</string>
     <string name="h3_video_generating_for">正在 Hexagon HTP 上生成 %1$.1f 秒视频 + 音频（约 %2$d 分钟），请保持亮屏...</string>
     <string name="h3_video_generating_short">生成中...</string>
-    <string name="h3_video_loading_prepare">可以开始生成。加载约 21GB 的 H3 模型前会自动卸载对话模型和已加载的图像模型以释放内存。</string>
     <string name="h3_video_ready">%1$s 已就绪：%2$dx%3$d，%4$.1f 秒，2 步视频 + 立体声音频。</string>
     <string name="h3_video_length_label">视频时长</string>
     <string name="h3_video_length_45s">4.5 秒</string>
@@ -970,6 +969,13 @@
     <string name="h3_video_still_generating">仍在生成中，请保持亮屏并等待完成。</string>
     <string name="h3_video_prompt_empty">请先输入提示词。</string>
     <string name="h3_video_save">保存到相册</string>
+    <string name="h3_video_preview">视频预览</string>
+    <string name="h3_video_play">播放</string>
+    <string name="h3_video_pause">暂停</string>
+    <string name="h3_video_seek">视频进度</string>
+    <string name="h3_video_mute">静音</string>
+    <string name="h3_video_unmute">取消静音</string>
+    <string name="h3_video_toggle_controls">显示或隐藏播放控制</string>
     <string name="h3_video_saved">视频已保存到 Movies/MobiInfer</string>
     <string name="h3_video_save_failed">保存视频失败</string>
     <string name="h3_video_license_note">安装包不包含模型权重。MiniMax-H3 按 MiniMax H3 社区许可仅用于个人非商业测试；下载前请阅读并接受许可条款。</string>
