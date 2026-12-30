@@ -1137,6 +1137,7 @@
     <string name="omni_video_call_transcript_tag">[即時視訊通話]</string>
     <string name="omni_call_turn_transcribing">語音轉寫中…</string>
     <string name="omni_call_turn_voice_message">語音訊息 (%1$.1f s)</string>
+    <string name="omni_call_backfill_finishing">正在收尾通話轉寫…</string>
     <string name="omni_duplex_tool_running">背景執行中：%1$s…</string>
     <string name="omni_duplex_tool_done">背景已完成：%1$s</string>
     <string name="omni_duplex_tool_chat_tag">[通話背景任務 · %1$s]</string>

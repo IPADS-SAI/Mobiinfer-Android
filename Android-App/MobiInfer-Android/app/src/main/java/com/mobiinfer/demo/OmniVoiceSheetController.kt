@@ -57,15 +57,33 @@ internal class OmniVoiceSheetController(
     private val onRecap: (String, MeetingMinutesExporter.Session, Long) -> Unit,
 ) {
     private var sheet: VoiceSheet? = null
+    private var runningSheet: VoiceSheet? = null
     private var worker: Job? = null
 
+    /** True while the voice sheet UI or native worker still holds the Omni runtime (including post-call backfill). */
     val isActive: Boolean
         get() = sheet != null || worker?.isCompleted == false
+
+    /** True only while the interactive voice sheet UI is open (excludes post-call ASR backfill / teardown). */
+    val isCallActive: Boolean
+        get() = sheet != null
+
+    val isBackfillingOnly: Boolean
+        get() = sheet == null && worker?.isCompleted == false && runningSheet?.isBackfillingOnly == true
+
+    /** True after the sheet UI has closed while post-call teardown or ASR backfill is releasing the runtime. */
+    val isPostCallFinishing: Boolean
+        get() = sheet == null && worker?.isCompleted == false
+
+    fun cancelBackfill() {
+        runningSheet?.cancelBackfill()
+    }
 
     fun show(model: ModelInfo, autoStartVideoCall: Boolean = false) {
         if (isActive) return
         val current = VoiceSheet(model, autoStartVideoCall = autoStartVideoCall)
         sheet = current
+        runningSheet = current
         current.show()
         onSessionStateChanged()
         worker = activity.lifecycleScope.launch {
@@ -78,6 +96,7 @@ internal class OmniVoiceSheetController(
                 current.showError()
             } finally {
                 worker = null
+                if (runningSheet === current) runningSheet = null
                 current.publishRecap()
                 onSessionStateChanged()
                 current.transcription?.let { onTranscription(it, model) }
@@ -85,7 +104,14 @@ internal class OmniVoiceSheetController(
         }
     }
 
+    fun onReleased(action: () -> Unit) {
+        val current = worker
+        if (current == null || current.isCompleted) action()
+        else current.invokeOnCompletion { Handler(Looper.getMainLooper()).post { action() } }
+    }
+
     fun dismiss() {
+        runningSheet?.cancelBackfill()
         sheet?.close()
     }
 
@@ -143,6 +169,8 @@ internal class OmniVoiceSheetController(
         private var readyStatus = R.string.omni_voice_ready
         var transcription: String? = null
             private set
+        val isBackfillingOnly: Boolean get() = session.isBackfillingOnly
+        fun cancelBackfill() = session.cancelBackfill()
 
         private val hasVisionCapability: Boolean by lazy {
             if (model.mmprojFileName != null) {
@@ -348,6 +376,7 @@ internal class OmniVoiceSheetController(
                 },
                 onPerfStats = { stats, underruns -> recap.perfSnapshot = stats to underruns },
                 onCallEnded = { publishRecap(recap) },
+                onBackfillStateChanged = { onSessionStateChanged() },
                 onUserTurnTranscribed = { turnId, transcript ->
                     recap.formatter.patchTurnUserText(turnId.toInt(), transcript)
                     val updatedSession = if (recap.published) {

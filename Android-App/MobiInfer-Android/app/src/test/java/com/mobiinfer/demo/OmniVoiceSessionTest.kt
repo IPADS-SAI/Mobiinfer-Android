@@ -308,6 +308,19 @@ class OmniVoiceSessionTest {
         assertEquals("Could you help me?", OmniVoiceSession.sanitizeHeldTranscript(
             "<|speak|>Could you help me?<|im_end|>",
         ))
+        assertEquals(
+            "More, I'll give you four hundred dollars.",
+            OmniVoiceSession.sanitizeHeldTranscript("<ref>More, I'll give you four hundred dollars."),
+        )
+        assertEquals(
+            "Is it?",
+            OmniVoiceSession.sanitizeHeldTranscript("<ref>Is it?"),
+        )
+        assertEquals(
+            "Hello world",
+            OmniVoiceSession.sanitizeHeldTranscript("<REF>Hello</ref> world"),
+        )
+        assertEquals("", OmniVoiceSession.sanitizeHeldTranscript("<ref></ref>"))
     }
 
     @Test
@@ -557,6 +570,85 @@ class OmniVoiceSessionTest {
             )
             assertEquals(listOf(4L to "turn-4"), cancelledTranscribed)
             assertEquals(listOf(1L to 1_500L), cancelledFallbacks)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun runUtteranceBackfill_enforcesMaxTurnsAndWallClockBudgetWithGracefulFallback() = runBlocking {
+        val tempDir = java.nio.file.Files.createTempDirectory("omni-backfill-cap-test").toFile()
+        try {
+            fun wav(name: String) = java.io.File(tempDir, name).apply { writeText("RIFF") }
+            val captures = (1..12).map { idx ->
+                idx.toLong() to CapturedUtterance(idx, wav("t$idx.wav"), idx * 500L, idx * 100L)
+            }
+
+            // Case 1: Turn cap (default MAX_BACKFILL_TURNS = 8) transcribes newest 8 turns,
+            // and falls back gracefully on the 4 oldest turns.
+            val transcribedByCap = mutableListOf<Pair<Long, String>>()
+            val fallbacksByCap = mutableListOf<Pair<Long, Long>>()
+            var fakeNowMs = 1_000L
+            OmniVoiceSession.runUtteranceBackfill(
+                pendingBackfill = captures,
+                isCancelled = { false },
+                canTranscribe = { true },
+                transcribe = { capture ->
+                    fakeNowMs += 500L
+                    "<ref>turn-${capture.turnId}</ref>"
+                },
+                discard = {},
+                onTranscribed = { turnId, text -> transcribedByCap.add(turnId to text) },
+                onFallback = { turnId, dur -> fallbacksByCap.add(turnId to dur) },
+                maxTurns = OmniVoiceSession.MAX_BACKFILL_TURNS,
+                maxWallMs = OmniVoiceSession.MAX_BACKFILL_WALL_MS,
+                elapsedMs = { fakeNowMs },
+            )
+            assertEquals(8, transcribedByCap.size)
+            assertEquals((12L downTo 5L).map { it to "turn-$it" }, transcribedByCap)
+            assertEquals((4L downTo 1L).map { it to it * 500L }, fallbacksByCap)
+
+            // Case 2: Wall-clock budget stops after exceeding MAX_BACKFILL_WALL_MS and falls back on remaining turns.
+            val transcribedByWall = mutableListOf<Long>()
+            val fallbacksByWall = mutableListOf<Long>()
+            var wallClockMs = 0L
+            OmniVoiceSession.runUtteranceBackfill(
+                pendingBackfill = captures.take(5),
+                isCancelled = { false },
+                canTranscribe = { true },
+                transcribe = { capture ->
+                    wallClockMs += 5_000L
+                    "ok-${capture.turnId}"
+                },
+                discard = {},
+                onTranscribed = { turnId, _ -> transcribedByWall.add(turnId) },
+                onFallback = { turnId, _ -> fallbacksByWall.add(turnId) },
+                maxTurns = 8,
+                maxWallMs = 10_000L,
+                elapsedMs = { wallClockMs },
+            )
+            assertEquals(listOf(5L, 4L), transcribedByWall)
+            assertEquals(listOf(3L, 2L, 1L), fallbacksByWall)
+
+            // Case 3: In-flight native interrupt returns empty string and sets cancelled -> emits fallback for all turns.
+            val inFlightTranscribed = mutableListOf<Long>()
+            val inFlightFallbacks = mutableListOf<Long>()
+            var inFlightCancelled = false
+            OmniVoiceSession.runUtteranceBackfill(
+                pendingBackfill = captures.take(3),
+                isCancelled = { inFlightCancelled },
+                canTranscribe = { true },
+                transcribe = {
+                    inFlightCancelled = true
+                    ""
+                },
+                discard = {},
+                onTranscribed = { turnId, _ -> inFlightTranscribed.add(turnId) },
+                onFallback = { turnId, _ -> inFlightFallbacks.add(turnId) },
+                elapsedMs = { 0L },
+            )
+            assertTrue(inFlightTranscribed.isEmpty())
+            assertEquals(listOf(3L, 2L, 1L), inFlightFallbacks)
         } finally {
             tempDir.deleteRecursively()
         }

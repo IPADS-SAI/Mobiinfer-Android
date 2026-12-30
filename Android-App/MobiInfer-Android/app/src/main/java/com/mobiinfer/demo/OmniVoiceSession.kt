@@ -303,6 +303,7 @@ internal class OmniVoiceSession {
     fun cancelBackfill() {
         backfillCancelled.set(true)
         activeBackfillJob.get()?.cancel()
+        activeEngine.get()?.cancelTranscribe()
     }
 
     fun enqueue(turn: Turn): Boolean = commands.trySend(Command.Simplex(turn)).isSuccess
@@ -343,6 +344,7 @@ internal class OmniVoiceSession {
         onResult: (text: String, transcript: String?) -> Unit,
         onMicLevel: ((Float) -> Unit)? = null,
         onRecordingLimit: (() -> Unit)? = null,
+        beforeAcquireEngine: (suspend () -> Unit)? = null,
         onNoSpeech: () -> Unit = {
             Toast.makeText(context, R.string.omni_voice_no_speech, Toast.LENGTH_SHORT).show()
         },
@@ -381,6 +383,7 @@ internal class OmniVoiceSession {
         val expertsDir = model.expertsDirectory?.let { File(directory, it).absolutePath }.orEmpty()
 
         val isolateLlm = ModelStorage.needsIsolatedOmniDraftSearch(directory, model)
+        beforeAcquireEngine?.invoke()
         withBorrowedOrExclusiveLlm(model, allowBorrow = !isolateLlm) {
             currentCoroutineContext().ensureActive()
             val sessionContext = currentCoroutineContext()
@@ -985,7 +988,7 @@ internal class OmniVoiceSession {
                         },
                         discard = { utterances?.discardTurn(it) },
                         onTranscribed = { turnId, clean ->
-                            withContext(Dispatchers.Main) {
+                            withContext(NonCancellable + Dispatchers.Main) {
                                 call.onUserTurnTranscribed(turnId, clean)
                             }
                         },
@@ -2756,7 +2759,10 @@ internal class OmniVoiceSession {
         const val AUDIO_LEVEL_INTERVAL_MS = 40L // ~25 Hz live full-duplex audio waveform tick
         const val LIVE_SUBTITLE_POLL_MS = 40L // ~25 FPS token-by-token live streaming subtitle tick
         const val AI_LEVEL_FULL_SCALE_RMS = 0.12f
-        private val HELD_TRANSCRIPT_CONTROL_TAGS = Regex("<\\|[a-zA-Z0-9_]+\\|>|</?user_audio_slot>")
+        private val HELD_TRANSCRIPT_CONTROL_TAGS =
+            Regex("<\\|[a-zA-Z0-9_]+\\|>|</?user_audio_slot>|</?ref>", RegexOption.IGNORE_CASE)
+        internal const val MAX_BACKFILL_TURNS = 8
+        internal const val MAX_BACKFILL_WALL_MS = 12_000L
         const val TRAILING_SILENCE_UNITS_AFTER_SPEECH = 2
         const val VISION_SPEECH_MIN_INTERVAL_MS = 2_500L
         const val FAST_Q8_SPEECH_VISION_MIN_INTERVAL_MS = 950L
@@ -3041,18 +3047,26 @@ internal class OmniVoiceSession {
             discard: (Int) -> Unit,
             onTranscribed: suspend (turnId: Long, transcript: String) -> Unit,
             onFallback: suspend (turnId: Long, durationMs: Long) -> Unit,
+            maxTurns: Int = MAX_BACKFILL_TURNS,
+            maxWallMs: Long = MAX_BACKFILL_WALL_MS,
+            elapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
         ) {
             val reversed = pendingBackfill.asReversed()
             val resolved = HashSet<Long>(reversed.size)
+            val startedAtMs = elapsedMs()
+            var attempted = 0
             try {
                 for ((turnId, capture) in reversed) {
                     if (isCancelled() || !canTranscribe()) break
+                    if (attempted >= maxTurns) break
+                    if (attempted > 0 && elapsedMs() - startedAtMs >= maxWallMs) break
                     if (!capture.wavFile.isFile) {
                         discard(capture.turnId)
                         resolved.add(turnId)
                         onFallback(turnId, capture.durationMs)
                         continue
                     }
+                    attempted++
                     val raw = try {
                         transcribe(capture)
                     } catch (e: CancellationException) {

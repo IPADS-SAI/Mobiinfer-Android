@@ -1073,6 +1073,7 @@
     <string name="omni_video_call_transcript_tag">[Live-Videoanruf]</string>
     <string name="omni_call_turn_transcribing">Sprache wird transkribiert…</string>
     <string name="omni_call_turn_voice_message">Sprachnachricht (%1$.1f s)</string>
+    <string name="omni_call_backfill_finishing">Anruftranskript wird abgeschlossen…</string>
     <string name="omni_duplex_tool_running">Hintergrundaufgabe läuft: %1$s…</string>
     <string name="omni_duplex_tool_done">Abgeschlossen: %1$s</string>
     <string name="omni_duplex_tool_chat_tag">[Hintergrundaufgabe · %1$s]</string>

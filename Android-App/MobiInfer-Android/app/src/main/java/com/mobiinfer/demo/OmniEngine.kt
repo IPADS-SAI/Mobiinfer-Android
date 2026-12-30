@@ -456,6 +456,16 @@ class OmniEngine : AutoCloseable {
         }
     }
 
+    /** Interrupts an in-flight [transcribeWav] without poisoning the engine for warm reuse. */
+    fun cancelTranscribe() {
+        synchronized(handleLock) {
+            val handle = nativeHandle
+            if (handle != 0L) {
+                nativeCancelTranscribe(handle)
+            }
+        }
+    }
+
     /** Stops the current session at the next native interruption point. Call [close] to release it. */
     fun requestStop() {
         synchronized(handleLock) {
@@ -593,6 +603,8 @@ class OmniEngine : AutoCloseable {
     private external fun nativeRequestStop(handle: Long)
 
     private external fun nativeReset(handle: Long): Boolean
+
+    private external fun nativeCancelTranscribe(handle: Long)
 
     private external fun nativeTranscribeWav(
         handle: Long,

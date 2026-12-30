@@ -14869,6 +14869,10 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
                 print_with_timestamp("stream_prefill(index=%d): processing user audio: %s\n", index, aud_fname.c_str());
                 auto * embeds = omni_encode_audio_file_locked(ctx_omni, ctx_omni->params->cpuparams.n_threads, aud_fname);
                 if (embeds != nullptr && embeds->n_pos > 0) {
+                    if (ctx_omni->generation_interrupted()) {
+                        omni_embed_free(embeds);
+                        return false;
+                    }
                     print_with_timestamp("stream_prefill(index=%d): user audio embedding: n_pos=%d\n", index, embeds->n_pos);
                     const bool use_slot_proto = ctx_omni->duplex_mode && ctx_omni->duplex_slot_protocol;
                     if (use_slot_proto) {

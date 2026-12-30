@@ -143,6 +143,7 @@ struct MiniCpmOHandle {
     jmethodID             on_audio_chunk_id = nullptr;
     std::atomic<bool>     deliver_audio_cb{false};
     std::atomic<bool>     stop_requested{false};
+    std::atomic<bool>     transcribe_cancelled{false};
     std::atomic<int64_t>  last_audio_samples{0};
 
     std::atomic<int>      unit_counter{0};
@@ -1474,6 +1475,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
             }
             h->duplex_in_flight.store(0, std::memory_order_release);
             h->last_audio_samples.store(0, std::memory_order_relaxed);
+            h->transcribe_cancelled.store(false, std::memory_order_release);
             h->ctx->break_event.store(false);
             h->ctx->system_prompt_initialized = false;
             h->deliver_audio_cb.store(true, std::memory_order_release);
@@ -1780,6 +1782,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeReset(
             }
 
             const bool was_initialized = h->ctx->system_prompt_initialized;
+            h->transcribe_cancelled.store(false, std::memory_order_release);
             resetSessionForReuse(h);
             const bool ok = was_initialized
                 ? stream_prefill(h->ctx, h->ctx->ref_audio_path, "", /*index=*/0)
@@ -1790,6 +1793,30 @@ Java_com_mobiinfer_demo_OmniEngine_nativeReset(
         },
         JNI_FALSE,
         [](const char * msg) { LOG_E("nativeReset threw: %s", msg); });
+}
+
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_OmniEngine_nativeCancelTranscribe(
+    JNIEnv * /* env */, jobject /* thiz */, jlong handlePtr) {
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            MiniCpmOHandle * h = fromHandle(handlePtr);
+            if (h == nullptr) {
+                return;
+            }
+            // Interrupt an in-flight nativeTranscribeWav decode/prefill on the next
+            // token boundary without setting stop_requested or session_stop_event,
+            // so TranscribeGuard can reset the context cleanly for warm reuse.
+            std::lock_guard<std::mutex> lifetime_lock(live_handles_mtx);
+            if (!live_handles.count(handlePtr)) {
+                return;
+            }
+            h->transcribe_cancelled.store(true, std::memory_order_release);
+            if (h->ctx != nullptr) {
+                h->ctx->break_event.store(true, std::memory_order_release);
+            }
+        },
+        [](const char * msg) { LOG_E("nativeCancelTranscribe threw: %s", msg); });
 }
 
 JNIEXPORT jstring JNICALL
@@ -1804,8 +1831,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeTranscribeWav(
                 return jni_utf8::new_jstring(env, "");
             }
             std::lock_guard<std::mutex> lock(h->mtx);
-            if (h->stop_requested.load(std::memory_order_acquire) || h->ctx == nullptr || h->params == nullptr) {
-                LOG_W("nativeTranscribeWav: missing or stopped omni_context");
+            if (h->stop_requested.load(std::memory_order_acquire) ||
+                h->transcribe_cancelled.load(std::memory_order_acquire) ||
+                h->ctx == nullptr || h->params == nullptr) {
+                LOG_W("nativeTranscribeWav: missing, stopped, or cancelled omni_context");
                 return jni_utf8::new_jstring(env, "");
             }
 
@@ -1867,7 +1896,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeTranscribeWav(
             };
 
             resetSessionForReuse(h);
-            if (h->stop_requested.load(std::memory_order_acquire)) {
+            if (h->stop_requested.load(std::memory_order_acquire) ||
+                h->transcribe_cancelled.load(std::memory_order_acquire)) {
                 return jni_utf8::new_jstring(env, "");
             }
 
@@ -1898,9 +1928,19 @@ Java_com_mobiinfer_demo_OmniEngine_nativeTranscribeWav(
                 LOG_W("nativeTranscribeWav: system prompt prefill failed");
                 return jni_utf8::new_jstring(env, "");
             }
+            if (h->stop_requested.load(std::memory_order_acquire) ||
+                h->transcribe_cancelled.load(std::memory_order_acquire) ||
+                h->ctx->break_event.load()) {
+                return jni_utf8::new_jstring(env, "");
+            }
             const int n_past_after_sys = h->ctx->n_past;
             if (!stream_prefill(h->ctx, wav_str, "", /*index=*/1, /*max_slice_nums=*/-1, "")) {
                 LOG_W("nativeTranscribeWav: audio prefill failed for %s", wav_str.c_str());
+                return jni_utf8::new_jstring(env, "");
+            }
+            if (h->stop_requested.load(std::memory_order_acquire) ||
+                h->transcribe_cancelled.load(std::memory_order_acquire) ||
+                h->ctx->break_event.load()) {
                 return jni_utf8::new_jstring(env, "");
             }
             if (h->ctx->n_past <= n_past_after_sys) {
@@ -1911,6 +1951,12 @@ Java_com_mobiinfer_demo_OmniEngine_nativeTranscribeWav(
             const int round_idx = h->round_counter++;
             if (!stream_decode(h->ctx, h->work_dir, round_idx, /*generate_audio=*/false)) {
                 LOG_W("nativeTranscribeWav: decode failed for %s", wav_str.c_str());
+                return jni_utf8::new_jstring(env, "");
+            }
+            if (h->stop_requested.load(std::memory_order_acquire) ||
+                h->transcribe_cancelled.load(std::memory_order_acquire) ||
+                h->ctx->break_event.load()) {
+                LOG_I("nativeTranscribeWav: interrupted wav=%s", wav_str.c_str());
                 return jni_utf8::new_jstring(env, "");
             }
 

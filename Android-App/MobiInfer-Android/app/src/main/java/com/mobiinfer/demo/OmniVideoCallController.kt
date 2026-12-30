@@ -99,11 +99,20 @@ internal class OmniVideoCallController(
         activeCallUi?.setBackground(background)
     }
 
+    /** True while the call UI or native worker still holds the Omni runtime (including post-call backfill). */
     val isActive: Boolean
         get() = activeCallUi != null || worker?.isCompleted == false
 
+    /** True only while an interactive call UI is open (excludes post-call ASR backfill / teardown). */
+    val isCallActive: Boolean
+        get() = activeCallUi != null
+
     val isBackfillingOnly: Boolean
         get() = activeCallUi == null && worker?.isCompleted == false && runningOverlay?.isBackfillingOnly == true
+
+    /** True after the call UI has closed while post-call teardown or ASR backfill is releasing the runtime. */
+    val isPostCallFinishing: Boolean
+        get() = activeCallUi == null && worker?.isCompleted == false
 
     fun cancelBackfill() {
         runningOverlay?.cancelBackfill()
@@ -144,7 +153,7 @@ internal class OmniVideoCallController(
 
     fun onReleased(action: () -> Unit) {
         val current = worker
-        if (current == null) action()
+        if (current == null || current.isCompleted) action()
         else current.invokeOnCompletion { Handler(Looper.getMainLooper()).post { action() } }
     }
 
