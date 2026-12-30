@@ -785,11 +785,14 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 const int64_t expert_slot_mib = std::max<int64_t>(44, (slot_bytes + slot_bytes / 10 + mib - 1) / mib);
                 const int64_t dense_bytes = mobiinfer::probe_gguf_resident_dense_bytes(llm_path, true);
                 int64_t vision_bytes = 0;
-                if (is_video && !vision_path.empty()) {
+                if (is_video) {
                     std::error_code error;
                     const auto size = std::filesystem::file_size(vision_path, error);
-                    if (!error && size <= static_cast<uintmax_t>(INT64_MAX)) {
+                    if (!error && size > 0 && size <= static_cast<uintmax_t>(INT64_MAX) &&
+                        std::ifstream(vision_path, std::ios::binary)) {
                         vision_bytes = static_cast<int64_t>(size);
+                    } else {
+                        LOG_W("nativeInit: vision projector size unavailable or unreadable; using conservative video reserve");
                     }
                 }
                 const int64_t reserve_mib = omni_paged_moe_reserve_mib(dense_bytes, vision_bytes, p.n_ctx, is_video);
@@ -829,7 +832,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     standalone_paging = true;
 
                     const auto profile = omni_paged_moe_profile(
-                        avail_mb, reserve_mib, draft_mib, expert_slot_mib, phys_ram, is_video);
+                        avail_mb, reserve_mib, draft_mib, expert_slot_mib, phys_ram, is_video, dense_bytes);
                     if (profile.window == 0) {
                         LOG_E("nativeInit: insufficient live memory for paged LES (available=%lld MiB, reserved=%lld MiB, slot=%lld MiB)",
                               static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
@@ -859,7 +862,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                         !set_moe_env("LLAMA_MOE_PREFETCH_MAX_ROWS", std::to_string(std::max(1, draft_max + 1))) ||
                         !set_moe_env("LLAMA_MOE_CHUNK_SLOTS", std::to_string(profile.chunk_slots)) ||
                         !set_moe_env("LLAMA_MOE_K8_BACKINGS", std::to_string(profile.backings)) ||
-                        !set_moe_env("LLAMA_MOE_CHUNK_MAX_MAPS", std::to_string(profile.max_maps)) ||
                         !set_moe_env("LLAMA_MOE_CHUNK_BUDGET_MB", std::to_string(profile.budget_mib))) {
                         return 0L;
                     }
@@ -878,14 +880,23 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     p.n_batch = prefill.n_batch;
                     p.n_ubatch = prefill.n_ubatch;
                     constexpr const char * prefill_banks = "LLAMA_MOE_PREFILL_BANKS";
-                    if (!set_moe_default(prefill_banks, std::to_string(prefill.prefill_banks))) {
-                        return 0L;
-                    }
                     const auto banks = mobiinfer::android_env_get_string(prefill_banks);
-                    int32_t configured_banks = shared_pool_enabled ? 2 : 1;
+                    int32_t configured_banks = prefill.prefill_banks;
                     common_runtime_config::parse_i32_env(banks.c_str(), configured_banks);
-                    if (shared_pool_enabled && configured_banks >= 2 &&
-                        !set_moe_env("LLAMA_MOE_PREFILL_DELTA_INTERLEAVED", "1")) {
+                    const int active_banks = std::clamp<int>(configured_banks, 1, prefill.prefill_banks);
+                    const int delta_maps = shared_pool_enabled
+                        ? omni_prefill_delta_maps(profile, p.moe_slot_bank, active_banks) : 0;
+                    constexpr const char * map_reserve = "LLAMA_MOE_CHUNK_MAP_RESERVE";
+                    int32_t configured_reserve = 8; // MoE pager default
+                    const auto reserve_value = mobiinfer::android_env_get_string(map_reserve);
+                    common_runtime_config::parse_i32_env(reserve_value.c_str(), configured_reserve);
+                    // Raise MAX_MAPS and its reserve together so Decode cannot
+                    // consume the entries set aside for temporary prefill chunks.
+                    if (!set_moe_env(prefill_banks, std::to_string(active_banks)) ||
+                        !set_moe_env("LLAMA_MOE_PREFILL_DELTA_INTERLEAVED", active_banks == 2 ? "1" : "0") ||
+                        !set_moe_env("LLAMA_MOE_CHUNK_MAX_MAPS", std::to_string(profile.max_maps + delta_maps)) ||
+                        (delta_maps > 0 && !set_moe_env(map_reserve,
+                            std::to_string(std::clamp<int>(configured_reserve, 0, 128 - delta_maps) + delta_maps)))) {
                         return 0L;
                     }
                     const bool stage2_paged = omni_stage2_allowed && profile.window >= 32;
@@ -906,10 +917,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                          !set_moe_default("LLAMA_MOE_BOOT_STEP_CHUNKS", "8"))) {
                         return 0L;
                     }
-                    LOG_I("nativeInit: paged LES available=%lld MiB reserve=%lld MiB W=%d(+8) CS=%d K8=%d budget=%d MiB DSpark K=%d stage2=%d",
+                    LOG_I("nativeInit: paged LES available=%lld MiB reserve=%lld MiB W=%d(+8) CS=%d K8=%d budget=%d MiB DSpark K=%d prefill_banks=%d delta_maps=%d stage2=%d",
                           static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
                           profile.window, profile.chunk_slots, profile.backings, profile.budget_mib, draft_max,
-                          stage2_paged ? 1 : 0);
+                          active_banks, delta_maps, stage2_paged ? 1 : 0);
                     LOG_I("nativeInit: paged Hexagon LES configured (slot_bank=%d phys_ram_mb=%lld avail_mb=%lld)",
                           p.moe_slot_bank,
                           static_cast<long long>(phys_ram / (1024LL * 1024LL)),

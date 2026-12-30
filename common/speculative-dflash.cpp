@@ -2148,9 +2148,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // at the first position below the confidence threshold (with stricter cumulative
                 // survival gating for adaptive extension positions beyond n_base_pos).
                 const auto & plan = adapt_plan[seq_id];
-                static const auto confidence_override = []() -> std::optional<float> {
+                const auto confidence_override = [&dp]() -> std::optional<float> {
                     float value;
-                    if (common_runtime_config::parse_f32_env(
+                    if (dp.duplex_first_row_p_min_cal && common_runtime_config::parse_f32_env(
                             common_runtime_config::raw_env("OMNI_DSPARK_CONF_THRESHOLD"), value)) {
                         return std::clamp(value, 0.0f, 0.99f);
                     }
@@ -2159,7 +2159,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float eff_p_min     = confidence_override.value_or(plan.p_min);
                 const float eff_p_min_ext = plan.p_min_ext;
                 float first_p_min = eff_p_min;
-                if (!confidence_override && rt_cfg.dspark_media_features && plan.p_min == 0.50f) {
+                if (!confidence_override && dp.duplex_first_row_p_min_cal &&
+                    rt_cfg.dspark_media_features && plan.p_min == 0.50f) {
                     // A single proposal pays for B=2 once its acceptance clears
                     // the verify/B=1 cost ratio. Keep extension rows conservative.
                     const int window = dp.eff_window_slots;

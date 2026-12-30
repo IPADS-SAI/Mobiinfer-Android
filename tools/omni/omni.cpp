@@ -13334,7 +13334,9 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         if (!omni_restore_system_state_snapshot(ctx_omni, /*reset_tts_and_t2w=*/ false)) {
             ctx_omni->system_snapshot_restore_failed = true;
         }
-        omni_suspend_draft(ctx_omni);
+        if (ctx_omni->ctx_spec) {
+            omni_suspend_draft(ctx_omni);
+        }
     };
 
     const auto eval_unit_close = [&](llama_token prefix) {
@@ -13353,11 +13355,18 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         }
         const int batch_rows = omni_prefill_batch_rows(target_batch,
             moe_rows > 0 ? std::min(target_ubatch, moe_rows) : target_ubatch);
-        return eval_tokens(ctx_omni, params, std::move(tokens), batch_rows, &ctx_omni->n_past);
+        if (!eval_tokens(ctx_omni, params, std::move(tokens), batch_rows, &ctx_omni->n_past)) {
+            // The caller holds llama_mtx. Earlier close slices may already
+            // have advanced KV, Canvas positions and speculative history.
+            recover_verify_failure();
+            return false;
+        }
+        return true;
     };
 
+    const int max_tgt_len = params->n_predict < 0 ? params->n_ctx : params->n_predict;
     // ---- force_listen：会话开局强制 LISTEN N 次 ----
-    if (ctx_omni->force_listen_used < ctx_omni->force_listen_count) {
+    if (max_tgt_len > 0 && ctx_omni->force_listen_used < ctx_omni->force_listen_count) {
         ctx_omni->force_listen_used++;
         {
             std::lock_guard<std::mutex> llama_lock(ctx_omni->llama_mtx);
@@ -13399,7 +13408,6 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     }
 
     // ---- 采样主循环（搬自老 stream_decode duplex 分支） ----
-    const int max_tgt_len = params->n_predict < 0 ? params->n_ctx : params->n_predict;
     bool llm_finish                  = false;
     bool decode_ok                   = true;
     bool local_is_end_of_turn        = false;
@@ -13536,7 +13544,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         return true;
     };
 
-    for (int il = 0; il < max_tgt_len; ) {
+    for (int il = 0; ; ) {
         if (interrupted()) {
             {
                 std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
@@ -13553,6 +13561,9 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         std::vector<Bundle> pending_bundles;
         std::vector<size_t> piece_lengths;
         int total_tokens_generated = 0;
+        const auto remaining_tokens = [&] {
+            return max_tgt_len - il - total_tokens_generated;
+        };
         local_is_end_of_turn = false;
         int cur_step_size = il == 0 ? first_bundle_tokens : 7;
         bool unit_closed = false;
@@ -13572,7 +13583,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             // Split the token IDs, hidden rows and text at the same boundary.
             while (bundle.ids.size() >= (size_t) cur_step_size) {
                 if (bundle.ids.size() == (size_t) cur_step_size &&
-                    (chunk_limit_reached || il + total_tokens_generated >= max_tgt_len)) {
+                    (chunk_limit_reached || remaining_tokens() <= 0)) {
                     break;
                 }
                 if (bundle.ids.size() == (size_t) cur_step_size) {
@@ -13681,7 +13692,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         };
 
         while (bundle.ids.size() < (size_t) cur_step_size && total_tokens_generated < 96 && !llm_finish
-               && il < max_tgt_len && !interrupted() && !chunk_limit_reached)
+               && remaining_tokens() > 0 && !interrupted() && !chunk_limit_reached)
         {
             if (!publish_pending()) {
                 decode_ok = false;
@@ -13706,7 +13717,10 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 float * hidden_states = nullptr;
                 bool eval_ok;
                 if (omni_is_end_token(ctx_omni, sampled_token)) {
-                    eval_ok = unit_closed = eval_unit_close(sampled_token);
+                    if (!eval_unit_close(sampled_token)) {
+                        return fail_decode();
+                    }
+                    eval_ok = unit_closed = true;
                 } else {
 #ifdef __ANDROID__
                     const auto b1_start = std::chrono::steady_clock::now();
@@ -13736,7 +13750,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 std::unique_lock<std::mutex> llama_lock(ctx_omni->llama_mtx);
 
                 const int remaining_chunk = max_chunk_tokens > 0 ? max_chunk_tokens - current_chunk_tokens : 96;
-                const int reply_rows = std::min(remaining_chunk, 96 - total_tokens_generated);
+                const int reply_rows = std::min({remaining_chunk, 96 - total_tokens_generated, remaining_tokens()});
                 // Shorten verification at the live unit boundary. Start KV
                 // rollover only on the next unit when snapshot protection is on.
                 const int kv_rows = snapshot_rollover
@@ -13752,9 +13766,12 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 const llama_token anchor_tok = sample_anchor();
                 if (omni_is_end_token(ctx_omni, anchor_tok)) {
                     const std::string piece = token_to_piece_str(anchor_tok);
-                    unit_closed = eval_unit_close(anchor_tok);
+                    if (!eval_unit_close(anchor_tok)) {
+                        return fail_decode();
+                    }
+                    unit_closed = true;
                     llama_lock.unlock();
-                    commit_decoded_token(anchor_tok, unit_closed ? piece.c_str() : nullptr, nullptr, ctx_omni->n_past);
+                    commit_decoded_token(anchor_tok, piece.c_str(), nullptr, ctx_omni->n_past);
                     break;
                 }
 
@@ -13782,6 +13799,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     dp.result        = &draft_tokens;
                     dp.p_min         = params->speculative.draft.p_min;
                     if (use_dspark) {
+                        dp.duplex_first_row_p_min_cal = true;
                         dp.eff_window_slots = llama_context_get_pressure_stats(ctx_omni->ctx_llama).moe_window_slots_cur;
                     }
                     dp.deterministic = spec_deterministic;
@@ -13932,7 +13950,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                         last_valid_logit_row = i;
                         break;
                     }
-                    if (bundle.ids.size() >= (size_t) cur_step_size || il >= max_tgt_len ||
+                    if (bundle.ids.size() >= (size_t) cur_step_size || remaining_tokens() <= 0 ||
                         total_tokens_generated >= 96 || chunk_limit_reached || interrupted()) {
                         has_pending_tok      = false;
                         last_valid_logit_row = i;
@@ -13976,7 +13994,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             }
         }
 
-        if (!decode_ok || interrupted() || !publish_pending()) {
+        if (!decode_ok || interrupted()) {
             decode_ok = false;
             break;
         }
@@ -13986,6 +14004,13 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             llm_finish = true;
             current_chunk_tokens = 0;
         }
+        if (remaining_tokens() <= 0 && !ctx_omni->ended_with_listen) {
+            llm_finish = true;
+            local_is_end_of_turn = true;
+            ctx_omni->current_turn_ended = true;
+            std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
+            ctx_omni->live_duplex_reset_on_next_speak = true;
+        }
         if (llm_finish && !unit_closed) {
             std::lock_guard<std::mutex> llama_lock(ctx_omni->llama_mtx);
             if (!eval_unit_close(force_chunk_end ? ctx_omni->special_token_chunk_eos : -1)) {
@@ -13993,6 +14018,10 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             }
         }
 
+        if (!publish_pending()) {
+            decode_ok = false;
+            break;
+        }
         il += total_tokens_generated;
 
         if (ctx_omni->ended_with_listen) {

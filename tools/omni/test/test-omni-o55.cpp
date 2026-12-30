@@ -3598,8 +3598,15 @@ static int test_duplex_verify_and_unit_close() {
     constexpr llama_token listen_token = 4;
     constexpr llama_token chunk_eos = 8;
     constexpr llama_token turn_eos = 9;
-    for (const auto end_token : {listen_token, turn_eos, chunk_eos}) {
+    constexpr llama_token forced_listen_failure = -2;
+    constexpr llama_token forced_listen_no_snapshot = -3;
+    for (const auto end_token :
+         {listen_token, turn_eos, chunk_eos, LLAMA_TOKEN_NULL, forced_listen_failure, forced_listen_no_snapshot}) {
         const bool listen = end_token == listen_token;
+        const bool token_cap = end_token == LLAMA_TOKEN_NULL;
+        const bool no_snapshot = end_token == forced_listen_no_snapshot;
+        const bool fail_close = end_token == forced_listen_failure || no_snapshot;
+        cparams.n_ubatch = fail_close ? 1 : 32;
         llama_context_ptr target(llama_init_from_model(model.get(), cparams));
         CHECK(target);
         CHECK(llama_decode(target.get(), llama_batch_get_one(prompt.data(), prompt.size())) == 0);
@@ -3608,7 +3615,7 @@ static int test_duplex_verify_and_unit_close() {
 
         common_params params;
         params.n_ctx = 4096;
-        params.n_predict = 64;
+        params.n_predict = token_cap ? 5 : 64;
         params.sampling.temp = 0;
         params.sampling.logit_bias = {{end_token == turn_eos ? turn_eos : 3, 100.0f}};
         params.speculative.types = {COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE};
@@ -3643,17 +3650,62 @@ static int test_duplex_verify_and_unit_close() {
         ctx.use_tts = !listen;
         ctx.tts_thread_info = &tts;
 
+        if (fail_close) {
+            ctx.force_listen_count = 1;
+            ctx.tts_thread_info = nullptr;
+            if (no_snapshot) {
+                ctx.ctx_spec = nullptr;
+            } else {
+                ctx.system_snapshot_n_past = ctx.n_past;
+                ctx.system_snapshot_canvas_pos = {ctx.n_past, ctx.n_past};
+                ctx.system_snapshot_spec_tokens = prompt;
+                auto & snapshot = ctx.system_state_snapshot;
+                snapshot.resize(llama_state_seq_get_size(target.get(), 0));
+                CHECK(!snapshot.empty());
+                CHECK(llama_state_seq_get_data(target.get(), snapshot.data(), snapshot.size(), 0) == snapshot.size());
+            }
+
+            struct {
+                const int & n_past;
+                int fail_at;
+                bool aborted = false;
+            } fault{ctx.n_past, ctx.n_past + 2};
+            llama_set_abort_callback(target.get(), [](void * data) {
+                auto & state = *static_cast<decltype(fault) *>(data);
+                state.aborted = state.n_past >= state.fail_at;
+                return state.aborted;
+            }, &fault);
+            CHECK(!duplex_do_decode(&ctx, &params, "", -1, false, 0, 0));
+            llama_set_abort_callback(target.get(), nullptr, nullptr);
+            CHECK(fault.aborted && ctx.audio_generation == 1);
+            CHECK(ctx.text_queue.empty() && ctx.text_done_flag);
+            CHECK(ctx.system_snapshot_restore_failed == no_snapshot);
+            if (!no_snapshot) {
+                CHECK(ctx.n_past == (int) prompt.size());
+                CHECK(ctx.canvas_pos.pos == ctx.n_past && ctx.canvas_pos.text_pos == ctx.n_past);
+                CHECK(llama_memory_seq_pos_max(llama_get_memory(target.get()), 0) == ctx.n_past - 1);
+                CHECK(ctx.spec_suspended && ctx.spec_prompt_tokens.empty());
+            }
+            continue;
+        }
+
         CHECK(duplex_do_decode(&ctx, &params, "", -1, !listen, 0, 0));
         llama_synchronize(target.get());
         CHECK(ctx.ended_with_listen == listen);
-        const int added = listen ? 3 : end_token == turn_eos ? 4 : 29;
+        const int added = token_cap ? params.n_predict + 2 : listen ? 3 : end_token == turn_eos ? 4 : 29;
         CHECK(ctx.n_past == (int) prompt.size() + added);
         CHECK(ctx.canvas_pos.pos == ctx.n_past && ctx.canvas_pos.text_pos == ctx.n_past);
         CHECK(llama_memory_seq_pos_max(llama_get_memory(target.get()), 0) == ctx.n_past - 1);
         CHECK(ctx.spec_prompt_tokens.size() == (size_t) ctx.n_past);
-        CHECK(ctx.spec_prompt_tokens[ctx.n_past - 3] == end_token);
+        CHECK(ctx.spec_prompt_tokens[ctx.n_past - 3] == (token_cap ? 3 : end_token));
         CHECK(ctx.spec_prompt_tokens[ctx.n_past - 2] == 6 && ctx.spec_prompt_tokens.back() == 7);
-        if (listen) {
+        if (token_cap) {
+            CHECK(ctx.current_turn_ended && !ctx.text_queue.empty() && ctx.text_queue.back() == "__END_OF_TURN__");
+            CHECK(tts.stage->telemetry().depth == 1);
+            const auto item = tts.stage->pop();
+            CHECK(item && item->payload->token_ids == std::vector<llama_token>(4, 3));
+            CHECK(item->payload->llm_finish && item->payload->is_end_of_turn);
+        } else if (listen) {
             CHECK(llama_perf_context(target.get()).n_p_eval == 3);
             CHECK(tts.stage->telemetry().depth == 0);
         } else if (end_token == turn_eos) {
@@ -5512,24 +5564,36 @@ static int test_paged_moe() {
     }
     CHECK(omni_paged_moe_reserve_mib(0, 0, 8192, true) == 6700);
     CHECK(omni_paged_moe_reserve_mib(0, 0, 8192, false) == 4500);
-    const auto hq4_reserve = omni_paged_moe_reserve_mib(2400 * mib, 900 * mib, 8192, true);
-    const auto hq4_cold_video = omni_paged_moe_profile(10226, hq4_reserve, 347, 74, phone_16gb, true);
+    CHECK(omni_paged_moe_reserve_mib(1600 * mib, 0, 8192, false) == 4500);
+    CHECK(omni_paged_moe_reserve_mib(2500 * mib, 0, 8192, false) == 4600);
+    CHECK(omni_paged_moe_reserve_mib(1850 * mib, 0, 8192, true) == 6700);
+    CHECK(omni_paged_moe_reserve_mib(1850 * mib, -1, 8192, true) == 6700);
+    constexpr int64_t hq4_dense = 2400 * mib;
+    const auto hq4_reserve = omni_paged_moe_reserve_mib(hq4_dense, 900 * mib, 8192, true);
+    const auto hq4_cold_video = omni_paged_moe_profile(10226, hq4_reserve, 347, 74, phone_16gb, true, hq4_dense);
     CHECK(hq4_cold_video.window == 32 && hq4_cold_video.chunk_slots == 8 &&
           hq4_cold_video.backings == 5 && hq4_cold_video.draft_max == 2);
     CHECK(hq4_cold_video.chunk_slots * hq4_cold_video.backings * 74 < hq4_cold_video.budget_mib);
     CHECK(omni_prefill_batch_profile(hq4_cold_video, true).prefill_banks == 2);
+    // Widening would otherwise be possible with this cold-start memory reading.
+    CHECK(omni_paged_moe_profile(13000, hq4_reserve, 347, 74, phone_16gb, true, hq4_dense).window == 32);
+    CHECK(omni_paged_moe_profile(13000, 6700, 347, 74, phone_16gb, true).window == 32);
+    constexpr int64_t hq3_dense = 1850 * mib - 1;
     constexpr int64_t hq3_vision = 550 * mib - 1;
-    const auto hq3_reserve = omni_paged_moe_reserve_mib(1850 * mib - 1, hq3_vision, 8192, true);
+    const auto hq3_reserve = omni_paged_moe_reserve_mib(hq3_dense, hq3_vision, 8192, true);
     CHECK(hq3_reserve == 5800);
     CHECK(omni_paged_moe_reserve_mib(1850 * mib, hq3_vision, 9216, true) == 5928);
-    const auto hq3_cold_video = omni_paged_moe_profile(9469, hq3_reserve, 347, 59, phone_16gb, true);
+    const auto hq3_cold_video = omni_paged_moe_profile(9469, hq3_reserve, 347, 59, phone_16gb, true, hq3_dense);
     CHECK(hq3_cold_video.window == 48 && hq3_cold_video.draft_max == 4);
     CHECK((hq3_cold_video.window + 8) * 59 <= hq3_cold_video.budget_mib);
     CHECK(omni_prefill_batch_profile(hq3_cold_video, true).prefill_banks == 2);
     const auto hq3_lighter = omni_paged_moe_reserve_mib(1600 * mib, hq3_vision, 8192, true);
     CHECK(hq3_lighter == 5550);
-    const auto hq3_larger_window = omni_paged_moe_profile(9469, hq3_lighter, 347, 55, phone_16gb, true);
+    const auto hq3_larger_window = omni_paged_moe_profile(9469, hq3_lighter, 347, 55, phone_16gb, true, 1600 * mib);
     CHECK(hq3_larger_window.window == 56 && hq3_larger_window.draft_max == 4);
+    CHECK(omni_prefill_batch_profile(hq3_larger_window, true).prefill_banks == 2);
+    CHECK(omni_prefill_delta_maps(hq3_cold_video, 256, 2) == 64);
+    CHECK(omni_prefill_delta_maps(hq3_larger_window, 256, 2) == 32);
     const auto hq4_voice = omni_paged_moe_profile(10226, 4500, 347, 74, phone_16gb, false);
     CHECK(hq4_voice.window == 56 && hq4_voice.draft_max == 4);
     const auto hq4_24gb_video = omni_paged_moe_profile(17000, 6700, 347, 74);
