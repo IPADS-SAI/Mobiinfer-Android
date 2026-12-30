@@ -2,6 +2,7 @@
 
 #include "android_env_guard.h"
 #include "android_prop_bridge.h"
+#include "llama-moe-portable/placement.hpp"
 #include "logging.h"
 #include "local_api_telemetry.h"
 #include "moe_memory.h"
@@ -162,9 +163,8 @@ int DenseSession::build_backend_load_plan(
             // Keep expert matrices and large token-indexed tables file-backed.
             // The ordinary graph still owns routing, activation and reduction.
             configure_cpu_params(plan.model_params, true);
-            plan.host_weights[0] = {R"(^blk\.[0-9]+\.ffn_(gate_up|gate|up|down)_exps\.weight$)",
-                                    ggml_backend_cpu_buffer_type()};
-            plan.host_weights[1] = {R"(^per_layer_token_embd\.weight$)", ggml_backend_cpu_buffer_type()};
+            plan.host_weights[0] = {portable_moe::expert_pattern, ggml_backend_cpu_buffer_type()};
+            plan.host_weights[1] = {portable_moe::ple_pattern, ggml_backend_cpu_buffer_type()};
             plan.devices[0] = vk0;
             plan.model_params.devices = plan.devices;
             plan.model_params.n_gpu_layers = 999;

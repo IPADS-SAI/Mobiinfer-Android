@@ -15,6 +15,9 @@
 #include "llama-moe-bindings.h"
 #include "llama-moe-env.h"
 #include "llama-moe-experts.h"
+#if defined(__ANDROID__)
+#include "llama-moe-portable/placement.hpp"
+#endif
 #include "llama-moe-slot.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
@@ -1741,7 +1744,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // On early return these locks must be released before the loader drops its mappings.
     llama_mlocks mlock_mmaps;
-    ml.init_mappings(!demand_page_ple, use_mlock ? &mlock_mmaps : nullptr);
+    bool prefetch = !demand_page_ple;
+#if defined(__ANDROID__)
+    // The portable cache reads routed experts directly. Populating the entire
+    // mapping first would read even the experts never selected by this chat.
+    if (ml.use_mmap && hparams.n_expert && !moe_slot_bank_enabled() &&
+        params.devices && params.devices[0] && portable_moe::demand_page_hybrid(
+            params, ggml_backend_cpu_buffer_type(), ggml_backend_dev_name(params.devices[0]))) {
+        prefetch = false;
+        LLAMA_LOG_INFO("%s: demand paging Vulkan MoE host weights\n", __func__);
+    }
+#endif
+    ml.init_mappings(prefetch, use_mlock ? &mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers

@@ -1,5 +1,6 @@
 // Host-only fixtures. LLAMA_TEST_MOE_VULKAN also exercises the actual shaders.
 #include "llama-moe-portable/cache.hpp"
+#include "llama-moe-portable/placement.hpp"
 #include "llama-moe-portable/vulkan/overlap.hpp"
 #ifdef LLAMA_MOE_PORTABLE_VULKAN
 #include "llama-moe-portable/vulkan_experts.hpp"
@@ -22,6 +23,34 @@ using portable_moe::ExpertIndex;
 
 void require(bool condition, const char * message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+void test_hybrid_mmap() {
+    using portable_moe::demand_page_hybrid;
+    // Only buffer type identity is needed, independent of any installed device.
+    llama_model_params p{};
+    auto cpu = reinterpret_cast<ggml_backend_buffer_type_t>(&p);
+    llama_model_tensor_buft_override rules[] = {
+        {portable_moe::expert_pattern, cpu}, {portable_moe::ple_pattern, cpu}, {}
+    };
+    p.load_mode = LLAMA_LOAD_MODE_MMAP;
+    p.no_host = true;
+    p.n_gpu_layers = 999;
+    require(!demand_page_hybrid(p, cpu, "Vulkan0"), "ordinary Vulkan mmap");
+    p.tensor_buft_overrides = rules;
+    require(demand_page_hybrid(p, cpu, "Vulkan0"), "hybrid Vulkan mmap");
+    require(!demand_page_hybrid(p, cpu, "HTP0"), "HTP mmap");
+    p.n_gpu_layers = 0;
+    require(!demand_page_hybrid(p, cpu, "Vulkan0"), "CPU fallback");
+    p.n_gpu_layers = 999;
+    p.use_extra_bufts = true;
+    require(!demand_page_hybrid(p, cpu, "Vulkan0"), "repacked weights");
+    p.use_extra_bufts = false;
+    p.load_mode = LLAMA_LOAD_MODE_AUTO;
+    require(!demand_page_hybrid(p, cpu, "Vulkan0"), "automatic mmap");
+    p.load_mode = LLAMA_LOAD_MODE_MMAP;
+    rules[1] = {};
+    require(!demand_page_hybrid(p, cpu, "Vulkan0"), "unrelated overrides");
 }
 
 // Use the GGUF writer for framing, but compute expected block sizes and fill
@@ -365,6 +394,7 @@ struct Fixture {
 
 int main() {
     try {
+        test_hybrid_mmap();
         test_overlap();
         Fixture f;
         const auto path = (f.dir / "sample.gguf").u8string();

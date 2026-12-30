@@ -550,7 +550,7 @@ llama_test(test-moe-prefetch-runtime)
 set_tests_properties(test-moe-prefetch-runtime PROPERTIES TIMEOUT 30)
 
 add_executable(test-moe-portable test-moe-portable.cpp)
-target_include_directories(test-moe-portable PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(test-moe-portable PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test-moe-portable PRIVATE ggml-base Threads::Threads)
 target_compile_features(test-moe-portable PRIVATE cxx_std_17)
 option(LLAMA_TEST_MOE_VULKAN "Compare portable MoE kernels with CPU on a local Vulkan GPU" OFF)
