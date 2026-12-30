@@ -27,6 +27,21 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
+ * Optional binary delta patch entry inside `update.json` (both release and
+ * debug channels). Clients matching [fromVersionCode] and [fromSha256] on
+ * their installed `base.apk` can download the small patch and reconstruct
+ * the full signed APK locally, falling back to full [UpdateInfo.apkUrls] on
+ * any mismatch or error.
+ */
+data class UpdatePatchInfo(
+    val fromVersionCode: Long,
+    val fromSha256: String,
+    val patchSha256: String,
+    val patchSizeBytes: Long,
+    val patchUrls: List<String>,
+)
+
+/**
  * An update offered by the OTA manifest.
  *
  * [apkUrls] is ordered: the first reachable mirror whose bytes match [sha256]
@@ -40,6 +55,7 @@ data class UpdateInfo(
     val apkUrls: List<String>,
     val notes: String,
     val minSupportedVersionCode: Long,
+    val patches: List<UpdatePatchInfo> = emptyList(),
 )
 
 /** Outcome of one manifest check, so callers can tell "no update" from "offline". */
@@ -452,8 +468,41 @@ object UpdateChecker {
             apkUrls = urls,
             notes = pickNotes(context, o),
             minSupportedVersionCode = o.optLong("minSupportedVersionCode", 0L),
+            patches = parsePatches(o),
         )
     }.getOrNull()
+
+    internal fun parsePatches(o: JSONObject): List<UpdatePatchInfo> {
+        val arr = o.optJSONArray("patches") ?: return emptyList()
+        val list = ArrayList<UpdatePatchInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val fromCode = item.optLong("fromVersionCode", item.optLong("from_version_code", 0L))
+            val fromSha = item.optString("fromSha256").ifBlank { item.optString("from_sha256") }
+                .trim().lowercase(Locale.ROOT)
+            val patchSha = item.optString("patchSha256").ifBlank { item.optString("patch_sha256") }
+                .trim().lowercase(Locale.ROOT)
+            val patchSize = item.optLong("patchSizeBytes", item.optLong("patch_size_bytes", 0L))
+            val rawPatchUrlArray = item.optJSONArray("patchUrls") ?: item.optJSONArray("patch_urls")
+            val rawPatchUrls = rawPatchUrlArray
+                ?.let { a -> List(a.length()) { a.optString(it) } }
+                .orEmpty()
+            val singlePatchUrl = item.optString("patchUrl").ifBlank { item.optString("patch_url") }
+            val patchUrls = ApkMirrorSelector.normalizeMirrorUrls(rawPatchUrls, singlePatchUrl)
+            if (fromCode <= 0L || patchSize <= 0L || patchUrls.isEmpty()) continue
+            if (!ApkMirrorSelector.isValidSha256Hex(fromSha) || !ApkMirrorSelector.isValidSha256Hex(patchSha)) continue
+            list.add(
+                UpdatePatchInfo(
+                    fromVersionCode = fromCode,
+                    fromSha256 = fromSha,
+                    patchSha256 = patchSha,
+                    patchSizeBytes = patchSize,
+                    patchUrls = patchUrls,
+                ),
+            )
+        }
+        return list
+    }
 
     private fun pickNotes(context: Context, o: JSONObject): String {
         val notes = o.optJSONObject("notes") ?: return ""

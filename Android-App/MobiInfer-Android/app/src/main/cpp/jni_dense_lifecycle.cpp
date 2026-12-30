@@ -214,7 +214,40 @@ int DenseSession::build_backend_load_plan(
 
 int DenseSession::load_direct_model(const std::string & model_path, BackendLoadPlan & plan) {
     auto * model = llama_model_load_from_file(model_path.c_str(), plan.model_params);
-    if (!model && plan.active_backend == RuntimeBackend::GPU_VULKAN) {
+    if (!model && plan.active_backend == RuntimeBackend::NPU_HEXAGON && !is_moe_) {
+        // Externally imported GGUFs may use quantization types (e.g. Q5_K/Q6_K/IQ4_XS)
+        // or ops unsupported by Hexagon HTP. Fall back to Vulkan GPU then CPU instead
+        // of failing with error code 2.
+        ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
+        if (vk0 && !plan.large_file_mmap) {
+            LOGw("Hexagon NPU direct model load failed; retrying on Vulkan GPU fallback");
+            llama_model_params vk_params = llama_model_default_params();
+            ggml_backend_dev_t vk_devs[2] = { vk0, nullptr };
+            vk_params.devices = vk_devs;
+            vk_params.n_gpu_layers = 99;
+            vk_params.use_mmap = true;
+            model = llama_model_load_from_file(model_path.c_str(), vk_params);
+            if (model) {
+                plan.active_backend = RuntimeBackend::GPU_VULKAN;
+                callbacks_.set_active_backend(
+                    RuntimeBackend::GPU_VULKAN,
+                    std::string("Vulkan GPU (") + ggml_backend_dev_name(vk0) + ")");
+            }
+        }
+        if (!model) {
+            LOGw("Hexagon NPU direct model load failed; retrying on CPU fallback");
+            llama_model_params cpu_params = llama_model_default_params();
+            configure_cpu_params(cpu_params, plan.large_file_mmap);
+            model = llama_model_load_from_file(model_path.c_str(), cpu_params);
+            if (model) {
+                plan.active_backend = RuntimeBackend::CPU;
+                plan.standard_moe.vulkan = false;
+                callbacks_.set_active_backend(
+                    RuntimeBackend::CPU,
+                    plan.large_file_mmap ? "CPU (ARM KleidiAI, mmap)" : "CPU (ARM KleidiAI)");
+            }
+        }
+    } else if (!model && plan.active_backend == RuntimeBackend::GPU_VULKAN) {
         LOGw("Vulkan GPU model load failed; retrying on CPU fallback");
         llama_model_params cpu_params = llama_model_default_params();
         configure_cpu_params(cpu_params, plan.large_file_mmap);
@@ -517,8 +550,12 @@ int DenseSession::prepare() {
     LOGi("%s: minicpmv_version=%d -> n_ctx=%d", __func__, minicpmv_version_, n_ctx);
 
     auto * context = init_context(model_, n_ctx);
-    if (!context && callbacks_.get_active_backend() == RuntimeBackend::GPU_VULKAN && !loaded_model_path_.empty()) {
-        LOGw("%s: Vulkan context prepare failed (n_ctx=%d); reloading model on CPU fallback", __func__, n_ctx);
+    const auto cur_backend = callbacks_.get_active_backend();
+    if (!context && !is_moe_ &&
+        (cur_backend == RuntimeBackend::GPU_VULKAN || cur_backend == RuntimeBackend::NPU_HEXAGON) &&
+        !loaded_model_path_.empty()) {
+        LOGw("%s: %s context prepare failed (n_ctx=%d); reloading model on CPU fallback",
+             __func__, runtime_backend_code(cur_backend), n_ctx);
         if (ctx_vision_) {
             mtmd_free(ctx_vision_);
             ctx_vision_ = nullptr;

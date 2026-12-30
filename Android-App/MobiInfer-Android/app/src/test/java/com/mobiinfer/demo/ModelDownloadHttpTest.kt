@@ -241,6 +241,71 @@ class ModelDownloadHttpTest {
     }
 
     @Test
+    fun preferredMirrorWinsWithinHeadStartWithoutCallingSecondary() {
+        val part = partial("")
+        val gatedHttp = ModelDownloadHttp(
+            OkHttpClient.Builder().readTimeout(5, TimeUnit.SECONDS).build(),
+            secondaryMirrorDelayMs = 600L,
+        )
+        Server({
+            Thread.sleep(80L)
+            it.respond(200, "abcdef")
+        }).use { primary ->
+            Server({
+                it.respond(200, "WRONG!")
+            }).use { secondary ->
+                val labels = mutableListOf<String>()
+                runBlocking {
+                    gatedHttp.withSession {
+                        gatedHttp.transfer(
+                            it,
+                            listOf(primary.source("ModelScope"), secondary.source("HuggingFace")),
+                            part,
+                            6L,
+                            labels::add,
+                        )
+                    }
+                }
+                assertEquals(listOf("ModelScope"), labels)
+                assertEquals("abcdef", part.readText())
+                assertTrue(secondary.paths.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun secondaryMirrorTakesOverWhenPrimaryStallsPastHeadStart() {
+        val part = partial("")
+        val gatedHttp = ModelDownloadHttp(
+            OkHttpClient.Builder().readTimeout(5, TimeUnit.SECONDS).build(),
+            secondaryMirrorDelayMs = 150L,
+        )
+        Server({
+            // Stall until client cancels after secondary wins.
+            it.getInputStream().read()
+        }).use { stalledPrimary ->
+            Server({
+                it.respond(200, "abcdef")
+            }).use { secondary ->
+                val labels = mutableListOf<String>()
+                runBlocking {
+                    gatedHttp.withSession {
+                        gatedHttp.transfer(
+                            it,
+                            listOf(stalledPrimary.source("ModelScope"), secondary.source("HuggingFace")),
+                            part,
+                            6L,
+                            labels::add,
+                        )
+                    }
+                }
+                assertEquals(listOf("HuggingFace"), labels)
+                assertEquals("abcdef", part.readText())
+            }
+        }
+    }
+
+    @Test
     fun manifestConflictFailsBeforeAnyPayloadGet() {
         val first = "a".repeat(64)
         val second = "b".repeat(64)

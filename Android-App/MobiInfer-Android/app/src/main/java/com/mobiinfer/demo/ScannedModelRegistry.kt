@@ -480,6 +480,7 @@ object ScannedModelRegistry {
             quant = quant,
             architecture = architecture,
             supportsThinkingFromMetadata = meta.supportsThinking,
+            contextLengthFromMetadata = meta.contextLength,
             localRelativePath = relativePath,
         )
     }
@@ -566,6 +567,7 @@ object ScannedModelRegistry {
                 put("quant", model.quant)
                 put("architecture", model.architecture ?: "")
                 put("supportsThinking", model.supportsThinkingFromMetadata)
+                model.contextLengthFromMetadata?.let { put("contextLength", it) }
                 put("acousticFileName", model.acousticFileName ?: "")
                 put("mmprojFileName", model.mmprojFileName ?: "")
                 put("mmprojOptionalForInference", model.mmprojOptionalForInference)
@@ -625,6 +627,7 @@ object ScannedModelRegistry {
                 quant = obj.optString("quant"),
                 architecture = architecture,
                 supportsThinkingFromMetadata = obj.optBoolean("supportsThinking", false),
+                contextLengthFromMetadata = obj.optInt("contextLength", 0).takeIf { it > 0 },
                 localRelativePath = relativePath,
                 localBundleDir = bundleDir,
                 localFiles = components,

@@ -186,9 +186,14 @@ class LlamaEngine private constructor(
         /** True on Hexagon v73/v75 devices constrained by the 32-bit HAP_mmap window. */
         fun isLowVmemDevice(): Boolean = activeLowVmem
 
-        /** True on Xiaomi/HyperOS devices subject to strict per-process DMA-BUF caps. */
+        /**
+         * True only when an explicit runtime capability profile opted into the
+         * HyperOS DMA-BUF cap. Xiaomi/HyperOS devices are no longer hard-capped
+         * automatically by brand (keeping only the first-launch notice and
+         * default-off elastic resize).
+         */
         internal fun isHyperOsDmaBufCapped(): Boolean =
-            runtimeCapabilities?.hyperOsDmaBufCapped ?: ModelPrefsStore.isXiaomiDevice()
+            runtimeCapabilities?.hyperOsDmaBufCapped == true
 
         /**
          * Publishes [VisionResolutionPreset.HYPEROS_DMABUF_CAP_ENV] before native
@@ -1282,11 +1287,28 @@ class LlamaEngine private constructor(
                 } catch (e: Throwable) {
                     Log.w(TAG, "Capability probe unavailable, continuing with safe backend fallback", e)
                 }
-                val hyperOsDmaBufCapped = ModelPrefsStore.isXiaomiDevice()
-                syncHyperOsDmaBufCapEnv(hyperOsDmaBufCapped)
-                val enabled = DeviceCapabilityProbeNative.restrictBackends(
-                    CapabilityProbePolicy.readyMask(capabilityProfile),
+                // Do not hard-cap Xiaomi/HyperOS devices by brand (keep only the
+                // first-launch NPU mmap notice and default-off elastic resize).
+                val hyperOsDmaBufCapped = false
+                val attemptInProcessHtpFallback = CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
+                    profile = capabilityProfile,
+                    initAllowHtp = initDecision.allowHtp,
+                    mediaTek = mediaTek,
                 )
+                val requestedMask = CapabilityProbePolicy.readyMask(capabilityProfile) or
+                    if (attemptInProcessHtpFallback) CapabilityProbePolicy.HTP else 0
+                if (attemptInProcessHtpFallback) {
+                    val reason = capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode ?: "probe_unavailable"
+                    Log.w(
+                        TAG,
+                        "Isolated HTP probe did not reach READY ($reason); falling back to crash-guarded in-process HTP init",
+                    )
+                    RuntimeLogBuffer.log(
+                        "backend",
+                        "Isolated HTP probe transient failure ($reason); retrying HTP in-process with crash guard",
+                    )
+                }
+                val enabled = DeviceCapabilityProbeNative.restrictBackends(requestedMask)
                 System.loadLibrary("mobiinfer")
                 runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
@@ -1324,6 +1346,24 @@ class LlamaEngine private constructor(
                 val probedBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
                 val probedDesc = runCatchingNonCancellation { nativeGetBackendDescription() }.getOrDefault("")
+                if (probedBackend.isHexagonNpu && !CapabilityProbePolicy.ready(capabilityProfile, ProbeBackend.HEXAGON)) {
+                    val reconciled = CapabilityProbePolicy.reconcileInProcessHtpProfile(
+                        profile = capabilityProfile,
+                        probedBackend = probedBackend,
+                        probedDesc = probedDesc,
+                        fallbackTier0 = { DeviceCapabilityProfile.staticFor(context) },
+                    )
+                    if (reconciled != null) {
+                        capabilityProfile = reconciled
+                        Log.i(TAG, "Reconciled in-process Hexagon NPU capability after isolated probe fallback ($probedDesc)")
+                        RuntimeLogBuffer.log("backend", "Reconciled in-process Hexagon NPU after isolated probe fallback ($probedDesc)")
+                    }
+                }
+                val effectiveEnabledMask = if (probedBackend.isHexagonNpu) {
+                    enabled or CapabilityProbePolicy.HTP
+                } else {
+                    enabled and CapabilityProbePolicy.HTP.inv()
+                }
                 val probedLowVmem = if (probedBackend.isHexagonNpu) {
                     try {
                         nativeIsLowVmem()
@@ -1348,7 +1388,7 @@ class LlamaEngine private constructor(
                     capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode != "hexagon_policy_disabled"
                 runtimeCapabilities = RuntimeCapabilities(
                     profile = capabilityProfile,
-                    enabledMask = enabled,
+                    enabledMask = effectiveEnabledMask,
                     activeBackend = probedBackend,
                     temporaryFallback = temporaryBackendFallback,
                     retryHtpOnRestart = retryHtpProbeOnRestart,

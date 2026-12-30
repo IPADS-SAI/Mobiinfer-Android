@@ -9,6 +9,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,7 +23,10 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
-internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClient) {
+internal class ModelDownloadHttp(
+    private val client: OkHttpClient = defaultClient,
+    private val secondaryMirrorDelayMs: Long = DEFAULT_SECONDARY_MIRROR_DELAY_MS,
+) {
     data class Source(val label: String, val url: URL)
 
     private data class BodyPlan(val start: Long, val length: Long?, val total: Long?)
@@ -111,17 +115,28 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
         val calls = sources.map { client.newCall(request(it.url, offset)) }
         val winner = CompletableDeferred<Candidate>()
         val consumed = CompletableDeferred<Unit>()
+        val primaryFallbackReady = CompletableDeferred<Unit>()
         val nonPreferred = AtomicInteger()
         val fullResponse = AtomicReference<Candidate>()
         val retry = AtomicReference<RetryFromZero>()
         val transferContext = coroutineContext
         calls.forEachIndexed { index, call ->
             launch(Dispatchers.IO) {
+                if (index > 0 && secondaryMirrorDelayMs > 0L) {
+                    // Happy Eyeballs head-start: give the region-preferred primary
+                    // mirror (e.g. ModelScope in China) a brief window to connect
+                    // before starting secondary mirrors so a fast-TTFB/slow-throughput
+                    // proxy to HuggingFace cannot cancel a high-speed domestic CDN.
+                    // Wakes immediately if the primary fails or declines resume.
+                    withTimeoutOrNull(secondaryMirrorDelayMs) { primaryFallbackReady.await() }
+                    if (winner.isCompleted) return@launch
+                }
                 try {
                     session.execute(call) { response ->
                         val plan = validateResponse(response, offset, expected)
                         val candidate = Candidate(index, response, plan)
                         if (offset > 0 && response.code == 200) {
+                            if (index == 0) primaryFallbackReady.complete(Unit)
                             // Keep one full response open until every mirror has declined resume.
                             val retained = fullResponse.compareAndSet(null, candidate)
                             if (nonPreferred.incrementAndGet() == calls.size) {
@@ -130,6 +145,8 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
                             if (!retained) return@execute
                         } else if (!winner.complete(candidate)) {
                             return@execute
+                        } else {
+                            if (index == 0) primaryFallbackReady.complete(Unit)
                         }
                         // The transfer owns the body until its read has unwound.
                         // Session cancellation closes the socket to unblock that read.
@@ -137,6 +154,7 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
                     }
                 } catch (error: IOException) {
                     coroutineContext.ensureActive()
+                    if (index == 0) primaryFallbackReady.complete(Unit)
                     if (error is RetryFromZero) retry.compareAndSet(null, error)
                     if (nonPreferred.incrementAndGet() == calls.size) {
                         val fallback = fullResponse.get()
@@ -270,7 +288,8 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
 
     private val manifestClient = client.newBuilder().readTimeout(30, TimeUnit.SECONDS).build()
 
-    private companion object {
+    internal companion object {
+        internal const val DEFAULT_SECONDARY_MIRROR_DELAY_MS = 1_200L
         val defaultClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)

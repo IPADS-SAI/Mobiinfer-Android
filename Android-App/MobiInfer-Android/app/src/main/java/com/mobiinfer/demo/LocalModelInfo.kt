@@ -18,6 +18,7 @@ internal fun localModelInfo(
     quant: String,
     architecture: String? = null,
     supportsThinkingFromMetadata: Boolean = false,
+    contextLengthFromMetadata: Int? = null,
     acousticFileName: String? = null,
     mmprojFileName: String? = null,
     mmprojOptionalForInference: Boolean = false,
@@ -54,12 +55,25 @@ internal fun localModelInfo(
             draft = draftFileName?.let { PackageFile(it, optional = draftOptionalForInference) },
         )
     }
+    val alignedTrainedCtx = contextLengthFromMetadata?.let { raw ->
+        val clamped = raw.coerceIn(
+            ModelPrefsStore.MIN_CONTEXT_SIZE,
+            ModelPrefsStore.MAX_ULTRA_LONG_CONTEXT_SIZE,
+        )
+        ((clamped / ModelPrefsStore.CONTEXT_SIZE_STEP) * ModelPrefsStore.CONTEXT_SIZE_STEP)
+            .coerceAtLeast(ModelPrefsStore.MIN_CONTEXT_SIZE)
+    }
+    // Do not artificially cap external imported GGUFs at 16K: follow GGUF
+    // trained context_length up to 128K (native init_context clamps to
+    // llama_model_n_ctx_train, and low-VMEM v73/v75 keeps its hardware cap).
+    val contextLimit = alignedTrainedCtx ?: ModelPrefsStore.MAX_ULTRA_LONG_CONTEXT_SIZE
     val capabilities = ModelCapabilities(
         hybridGdn = architecture?.lowercase()?.let { arch ->
             arch.startsWith("qwen35") || arch.startsWith("qwen3.5") ||
                 arch.startsWith("qwen3_5") || arch.startsWith("qwen4")
         } == true,
         thinking = supportsThinkingFromMetadata,
+        contextLimit = contextLimit,
     )
     return ModelInfo(
         variant = singleModel(id, displayName, weights, capabilities),
@@ -70,6 +84,7 @@ internal fun localModelInfo(
         localSourcePath = localSourcePath,
         architecture = architecture,
         supportsThinkingFromMetadata = supportsThinkingFromMetadata,
+        contextLengthFromMetadata = contextLengthFromMetadata,
         localTotalBytes = totalBytes,
     )
 }

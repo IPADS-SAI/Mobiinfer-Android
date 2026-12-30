@@ -128,14 +128,16 @@ std::string DenseSession::chat_add_and_format(
         }
     } else if (role == kRoleUser) {
         if (tool_schemas_json_.empty()) {
-            formatted = ctx_vision_
-                ? std::string("<|im_start|>user\n") + content + "<|im_end|>\n" + assistant_turn_prefix()
-                : content;
-            common_chat_msg user_msg;
-            user_msg.role = kRoleUser;
-            user_msg.content = content;
-            chat_msgs_.push_back(user_msg);
-            LOGi("%s: user turn formatted WITHOUT tools (schema empty)", __func__);
+            if (ctx_vision_) {
+                formatted = std::string("<|im_start|>user\n") + content + "<|im_end|>\n" + assistant_turn_prefix();
+            } else if (chat_templates_ && common_chat_templates_was_explicit(chat_templates_.get())) {
+                formatted = safe_chat_format_single(
+                    chat_templates_.get(), chat_msgs_, new_msg, /*add_ass=*/true, /*use_jinja=*/true);
+            } else {
+                formatted = content;
+            }
+            chat_msgs_.push_back(new_msg);
+            LOGi("%s: user turn formatted WITHOUT tools (schema empty, len=%zu)", __func__, formatted.size());
             return formatted;
         }
         std::vector<common_chat_msg> messages;

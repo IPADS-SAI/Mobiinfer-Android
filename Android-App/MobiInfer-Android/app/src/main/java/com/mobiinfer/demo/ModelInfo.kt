@@ -49,6 +49,7 @@ data class ModelInfo(
     val localBundleDir: String? = null,
     val architecture: String? = null,
     val supportsThinkingFromMetadata: Boolean = false,
+    val contextLengthFromMetadata: Int? = null,
     val localTotalBytes: Long? = null,
 ) {
     val isLocal get() = localRelativePath != null

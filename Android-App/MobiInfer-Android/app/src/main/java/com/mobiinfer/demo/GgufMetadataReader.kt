@@ -61,6 +61,7 @@ object GgufMetadataReader {
         val alignment: Long = 32L,
         val voxCpmModelVersion: Float? = null,
         val promptCacheTimesteps: Long? = null,
+        val contextLength: Int? = null,
     )
 
     fun read(file: File): Metadata? {
@@ -100,6 +101,7 @@ object GgufMetadataReader {
         var alignment = 32L
         var voxCpmModelVersion: Float? = null
         var promptCacheTimesteps: Long? = null
+        var contextLength: Int? = null
 
         for (i in 0 until kvCount) {
             checkCancelled()
@@ -150,7 +152,16 @@ object GgufMetadataReader {
                     val value = readWantedString(input, valueType, 1024L * 1024)
                     supportsThinking = value?.contains("enable_thinking", ignoreCase = true) == true
                 }
-                else -> skipValue(input, valueType, checkCancelled)
+                else -> {
+                    if (key.endsWith(".context_length")) {
+                        val value = readWantedUint32(input, valueType)
+                        if (value != null && value in 1L..Int.MAX_VALUE.toLong()) {
+                            contextLength = value.toInt()
+                        }
+                    } else {
+                        skipValue(input, valueType, checkCancelled)
+                    }
+                }
             }
         }
         return Metadata(
@@ -167,6 +178,7 @@ object GgufMetadataReader {
             alignment = alignment,
             voxCpmModelVersion = voxCpmModelVersion,
             promptCacheTimesteps = promptCacheTimesteps,
+            contextLength = contextLength,
         )
     }
 

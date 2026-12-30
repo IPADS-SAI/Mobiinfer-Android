@@ -176,29 +176,50 @@ json probe_hexagon(const json & tier0) {
         result["reason_code"] = "fastrpc_library_missing";
         return result;
     }
-    if (raw_arch < 73) {
-        result["status"] = raw_arch > 0 ? "UNSUPPORTED" : "FAILED";
-        result["reason_code"] = raw_arch > 0 ? "raw_arch_below_supported_floor" : "arch_probe_failed";
+    if (raw_arch > 0 && raw_arch < 73) {
+        result["status"] = "UNSUPPORTED";
+        result["reason_code"] = "raw_arch_below_supported_floor";
         return result;
     }
     const auto shipped = tier0.value("shipped_skels", std::vector<int>{});
-    const auto compatible = [raw_arch](int arch) {
-        return arch <= raw_arch && mobiinfer::hexagon_htp_arch_from_version(arch) != mobiinfer::HexagonHtpArch::UNKNOWN;
+    auto compatible = [](int arch, int cap_raw_arch) {
+        return arch >= 73 && (cap_raw_arch <= 0 || arch <= cap_raw_arch) &&
+               mobiinfer::hexagon_htp_arch_from_version(arch) != mobiinfer::HexagonHtpArch::UNKNOWN;
     };
-    if (std::none_of(shipped.begin(), shipped.end(), compatible)) {
+    if (raw_arch > 0 &&
+        std::none_of(shipped.begin(), shipped.end(), [&](int arch) { return compatible(arch, raw_arch); })) {
         result["status"] = "UNSUPPORTED";
         result["reason_code"] = "no_compatible_skel";
         return result;
     }
+    // Keep the isolated probe handshake minimal (single HTP0, small MBUF) so
+    // OEM DMA-BUF caps never fail a lightweight 64x64 ADD capability smoke.
+    if (!mobiinfer::android_env_is_nonempty("GGML_HEXAGON_DEVICES")) {
+        mobiinfer::android_set_or_unset_env("GGML_HEXAGON_DEVICES", true, "1");
+    }
+    if (!mobiinfer::android_env_is_nonempty("GGML_HEXAGON_MBUF")) {
+        mobiinfer::android_set_or_unset_env("GGML_HEXAGON_MBUF", true, "64M,128M,256M");
+    }
     ggml_backend_dev_t device = ggml_backend_dev_by_name("HTP0");
     if (!device) {
-        result["status"] = "NOT_PRESENT";
-        result["reason_code"] = "htp_device_missing";
+        result["status"] = raw_arch == 0 ? "FAILED" : "NOT_PRESENT";
+        result["reason_code"] = raw_arch == 0 ? "arch_probe_failed" : "htp_device_missing";
         return result;
     }
     // Report the actual loaded ISA, including an explicit older supported ISA.
+    // If FastRPC DSPRPC_GET_DSP_INFO returned 0 on a vendor ROM but HTP0 loaded
+    // a valid shipped skel (>= v73), adopt that verified arch for raw_arch.
     const int selected = mobiinfer::query_hexagon_arch();
-    if (!compatible(selected) || std::find(shipped.begin(), shipped.end(), selected) == shipped.end()) {
+    if (raw_arch == 0 && selected >= 73) {
+        raw_arch = selected;
+        result["raw_arch"] = raw_arch;
+    }
+    if (raw_arch < 73) {
+        result["status"] = "FAILED";
+        result["reason_code"] = "arch_probe_failed";
+        return result;
+    }
+    if (!compatible(selected, raw_arch) || std::find(shipped.begin(), shipped.end(), selected) == shipped.end()) {
         result["status"] = "FAILED";
         result["reason_code"] = "skel_mismatch";
         return result;
