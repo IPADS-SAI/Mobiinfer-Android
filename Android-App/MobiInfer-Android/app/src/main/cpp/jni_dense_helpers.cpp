@@ -253,6 +253,7 @@ std::string format_dense_diagnostics_json(
         {"cached_tokens",          cached_tok},
         {"eval_tokens",            eval_tok},
         {"predicted_tokens",       std::max<int32_t>(0, perf.n_eval)},
+        {"dense_eog",              diag.dense_eog},
         {"prefill_ms",             prefill_ms},
         {"prompt_eval_ms",         prefill_ms},
         {"snapshot_restore_ms",    0.0},

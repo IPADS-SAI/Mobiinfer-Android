@@ -615,6 +615,9 @@ DenseTokenStep DenseSession::generate_next_token() {
     current_position_++;
 
     if (is_eog) {
+        // Set only after the EOG token decoded successfully. Other done
+        // paths (limit, cancellation or failure) must not confirm a reply.
+        dense_diag_.dense_eog = true;
         LOGd("id: %d,\tIS EOG!\nSTOP.", new_token_id);
         std::string assistant_content = assistant_ss_.str();
         const auto think_end = assistant_content.find("</think>");

@@ -110,6 +110,7 @@ object RequestDiagnosticsFormatter {
             kvTypeK = root["kv_type_k"].asOptionalEnumOrNull(),
             kvTypeV = root["kv_type_v"].asOptionalEnumOrNull(),
             pressureTier = root["pressure_tier"].asIntOrDefault(0).coerceAtLeast(0),
+            denseEog = root["dense_eog"] == true,
         )
     }
 
