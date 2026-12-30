@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 inline bool omni_requires_low_ram_video_ceiling(int64_t physical_ram_bytes) {
     // ci-allow-ram-threshold: DMA64 video admission uses a measured 14 GiB safety cutoff, independent of decimal RAM tiers.
@@ -193,6 +194,46 @@ inline bool omni_should_pin_dspark_to_htp1(
         bool is_borrowed, std::size_t target_htp_count, bool has_htp1, uint64_t draft_bytes) {
     return !is_borrowed && target_htp_count >= 2 && has_htp1 &&
         draft_bytes > 0 && draft_bytes <= 768ULL * 1024 * 1024;
+}
+
+template <typename DeviceHandle, typename IsHtpFn>
+inline std::vector<DeviceHandle> omni_resolve_dspark_draft_devices(
+        bool is_borrowed,
+        const std::vector<DeviceHandle> & target_devices,
+        DeviceHandle htp0,
+        DeviceHandle htp1,
+        uint64_t draft_bytes,
+        IsHtpFn is_htp) {
+    std::vector<DeviceHandle> active;
+    active.reserve(target_devices.size());
+    for (DeviceHandle dev : target_devices) {
+        if (dev == nullptr) {
+            break;
+        }
+        active.push_back(dev);
+    }
+    if (!active.empty()) {
+        if (!is_borrowed && active.size() >= 2) {
+            std::size_t target_htp_count = 0;
+            for (DeviceHandle dev : active) {
+                if (is_htp(dev)) {
+                    ++target_htp_count;
+                }
+            }
+            if (omni_should_pin_dspark_to_htp1(is_borrowed, target_htp_count, htp1 != nullptr, draft_bytes)) {
+                return {htp1, nullptr};
+            }
+        }
+        active.push_back(nullptr);
+        return active;
+    }
+    if (!target_devices.empty()) {
+        return {nullptr};
+    }
+    if (htp0 != nullptr) {
+        return {htp0, nullptr};
+    }
+    return {};
 }
 
 inline int omni_prefill_batch_rows(int configured, int context_rows) {

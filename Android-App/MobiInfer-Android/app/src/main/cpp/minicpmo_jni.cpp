@@ -55,6 +55,7 @@
 #include "moe_pressure_bridge.h"
 #include "moe_probe.h"
 #include "omni.h"
+#include "src/llama-ext.h"
 #define OMNI_LLM_POLICY_ONLY
 #include "omni-impl.h"
 #undef OMNI_LLM_POLICY_ONLY
@@ -615,8 +616,20 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 p.n_ctx    = borrowed.n_ctx;
                 p.n_batch  = borrowed.n_batch;
                 p.n_ubatch = borrowed.n_ubatch;
-                LOG_I("nativeInit: borrowed resident LLM from LlamaEngine (n_ctx=%d n_batch=%d n_ubatch=%d headroom_mb=%d)",
-                      p.n_ctx, p.n_batch, p.n_ubatch, headroom_mb);
+                if (borrowed.model != nullptr) {
+                    const int32_t n_dev = llama_model_n_devices(borrowed.model);
+                    p.devices.clear();
+                    p.devices.reserve(static_cast<size_t>(std::max<int32_t>(0, n_dev)) + 1u);
+                    for (int32_t i = 0; i < n_dev; ++i) {
+                        if (ggml_backend_dev_t dev = llama_model_get_device(borrowed.model, i)) {
+                            p.devices.push_back(dev);
+                        }
+                    }
+                    p.devices.push_back(nullptr);
+                }
+                LOG_I("nativeInit: borrowed resident LLM from LlamaEngine (n_ctx=%d n_batch=%d n_ubatch=%d devices=%zu headroom_mb=%d)",
+                      p.n_ctx, p.n_batch, p.n_ubatch,
+                      p.devices.empty() ? 0u : p.devices.size() - 1u, headroom_mb);
             }
 
             // Read live /proc/meminfo MemAvailable after pre-borrow reclamation so both standalone
@@ -933,24 +946,20 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 handle->env_guard.set_if_unset("LLAMA_DSPARK_MEDIA_FEATURES", "1");
                 handle->env_guard.set_if_unset("LLAMA_DSPARK_TARGET_POSITIONS", "1");
 
-                std::vector<ggml_backend_dev_t> draft_devices = p.devices;
-                if (!has_borrowed && p.devices.size() >= 2) {
-                    const auto target_htp_count = std::count_if(p.devices.begin(), p.devices.end(), [](ggml_backend_dev_t dev) {
+                if (p.devices.empty() && ggml_backend_reg_count() == 0) {
+                    ggml_backend_load_all();
+                }
+                ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
+                ggml_backend_dev_t htp1 = ggml_backend_dev_by_name("HTP1");
+                std::vector<ggml_backend_dev_t> draft_devices = omni_resolve_dspark_draft_devices(
+                    has_borrowed,
+                    p.devices,
+                    htp0,
+                    htp1,
+                    draft_bytes,
+                    [](ggml_backend_dev_t dev) {
                         return dev && std::strncmp(ggml_backend_dev_name(dev), "HTP", 3) == 0;
                     });
-                    ggml_backend_dev_t htp1 = ggml_backend_dev_by_name("HTP1");
-                    if (omni_should_pin_dspark_to_htp1(has_borrowed, target_htp_count, htp1 != nullptr, draft_bytes)) {
-                        draft_devices = {htp1, nullptr};
-                    }
-                }
-                if (draft_devices.empty()) {
-                    if (ggml_backend_reg_count() == 0) {
-                        ggml_backend_load_all();
-                    }
-                    if (ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0")) {
-                        draft_devices = {htp0, nullptr};
-                    }
-                }
 
                 if (p.n_ubatch > 0 && p.n_ubatch < draft_max + 1) {
                     p.n_ubatch = draft_max + 1;

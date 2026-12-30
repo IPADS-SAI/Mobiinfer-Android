@@ -5672,6 +5672,56 @@ static int test_dspark_htp_pinning() {
     CHECK(!omni_should_pin_dspark_to_htp1(false, 2, false, limit));
     CHECK(!omni_should_pin_dspark_to_htp1(false, 1, true, limit));
     CHECK(!omni_should_pin_dspark_to_htp1(true, 2, true, limit));
+
+    int htp0_tag = 0;
+    int htp1_tag = 1;
+    int vk0_tag = 2;
+    void * htp0 = &htp0_tag;
+    void * htp1 = &htp1_tag;
+    void * vk0 = &vk0_tag;
+    const auto is_htp = [&](void * dev) { return dev == htp0 || dev == htp1; };
+
+    // Borrowed dual-HTP target must keep both HTP0 and HTP1 so shared output.weight on HTP1 stays valid.
+    {
+        const auto res = omni_resolve_dspark_draft_devices<void *>(
+            true, {htp0, htp1, nullptr}, htp0, htp1, 230ULL * 1024 * 1024, is_htp);
+        CHECK((res == std::vector<void *>{htp0, htp1, nullptr}));
+    }
+    // Borrowed single-HTP and Vulkan targets inherit their exact accelerator device.
+    {
+        const auto res = omni_resolve_dspark_draft_devices<void *>(
+            true, {htp0, nullptr}, htp0, htp1, 0, is_htp);
+        CHECK((res == std::vector<void *>{htp0, nullptr}));
+    }
+    {
+        const auto res = omni_resolve_dspark_draft_devices<void *>(
+            true, {vk0, nullptr}, htp0, htp1, 0, is_htp);
+        CHECK((res == std::vector<void *>{vk0, nullptr}));
+    }
+    // Borrowed CPU-only target ({nullptr}) stays CPU-only rather than falling back to HTP0.
+    {
+        const auto res = omni_resolve_dspark_draft_devices<void *>(
+            true, {nullptr}, htp0, htp1, 0, is_htp);
+        CHECK((res == std::vector<void *>{nullptr}));
+    }
+    // Standalone dual-HTP pins compact drafts to HTP1, and keeps both devices for oversized drafts.
+    {
+        const auto compact = omni_resolve_dspark_draft_devices<void *>(
+            false, {htp0, htp1, nullptr}, htp0, htp1, limit, is_htp);
+        CHECK((compact == std::vector<void *>{htp1, nullptr}));
+        const auto oversized = omni_resolve_dspark_draft_devices<void *>(
+            false, {htp0, htp1, nullptr}, htp0, htp1, limit + 1, is_htp);
+        CHECK((oversized == std::vector<void *>{htp0, htp1, nullptr}));
+    }
+    // Empty target device list falls back to HTP0 when available.
+    {
+        const auto fallback = omni_resolve_dspark_draft_devices<void *>(
+            false, {}, htp0, htp1, 0, is_htp);
+        CHECK((fallback == std::vector<void *>{htp0, nullptr}));
+        const auto none = omni_resolve_dspark_draft_devices<void *>(
+            false, {}, nullptr, nullptr, 0, is_htp);
+        CHECK(none.empty());
+    }
     return 0;
 }
 
