@@ -19,4 +19,6 @@
     <string name="advanced_inference_expanded">Ausgeklappt</string>
     <string name="advanced_inference_collapsed">Eingeklappt</string>
     <string name="omni_vc_fetch_link">Link abrufen</string>
+    <string name="omni_duplex_media_audio_title">Medien-Audio (Bildschirmaufnahme erlauben)</string>
+    <string name="omni_duplex_media_audio_subtitle">Standardmäßig aus (Anruf-Audio mit Hardware-Echounterdrückung). Ein für Medien-Audio bei Bildschirmaufnahmen.</string>
 </resources>

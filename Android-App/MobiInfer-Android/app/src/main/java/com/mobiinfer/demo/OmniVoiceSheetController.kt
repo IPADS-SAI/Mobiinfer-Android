@@ -335,6 +335,7 @@ internal class OmniVoiceSheetController(
             val call = OmniVoiceSession.DuplexCall(
                 enableVision = useLiveCamera,
                 toolBridge = toolBridge,
+                initialUseMediaAudio = ModelPrefsStore.getDuplexMediaAudioEnabled(activity.applicationContext),
                 frameProvider = {
                     if (binding.sheetVoiceCameraToggle.isChecked && hasCameraPermission()) {
                         inlineCamera.captureRgb448()

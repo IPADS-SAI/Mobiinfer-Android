@@ -1061,4 +1061,19 @@ class ModelPrefsStoreTest {
         assertTrue(ModelPrefsStore.imageToolRequested(prefs))
         assertTrue(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.NPU_HEXAGON))
     }
+
+    @Test
+    fun duplexMediaAudioDefaultsOffAndPersistsWithoutTriggeringReload() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("omni_duplex_media_audio", ModelPrefsStore.KEY_OMNI_DUPLEX_MEDIA_AUDIO)
+        assertFalse(ModelPrefsStore.getDuplexMediaAudioEnabled(prefs))
+
+        ModelPrefsStore.setDuplexMediaAudioEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.getDuplexMediaAudioEnabled(prefs))
+        assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+
+        ModelPrefsStore.setDuplexMediaAudioEnabled(prefs, false)
+        assertFalse(ModelPrefsStore.getDuplexMediaAudioEnabled(prefs))
+        assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+    }
 }

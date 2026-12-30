@@ -1051,6 +1051,11 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<View>(R.id.btn_omni_overlay_permission).setOnClickListener {
             startActivity(OmniFloatingOverlayController.buildOverlayPermissionIntent(this))
         }
+        val mediaAudioSwitch = findViewById<MaterialSwitch>(R.id.switch_omni_duplex_media_audio)
+        mediaAudioSwitch.isChecked = ModelPrefsStore.getDuplexMediaAudioEnabled(this)
+        mediaAudioSwitch.setOnCheckedChangeListener { _, enabled ->
+            ModelPrefsStore.setDuplexMediaAudioEnabled(this, enabled)
+        }
     }
 
     private fun setupAdvancedAccordion() {

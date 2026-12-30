@@ -20,6 +20,7 @@ class DuplexAudioFocusGuard(
     onTransientPause: () -> Unit,
     onDuck: (ducked: Boolean) -> Unit,
     onFocusRegained: () -> Unit,
+    private val audioUsage: Int = AudioAttributes.USAGE_VOICE_COMMUNICATION,
 ) {
     private val state = DuplexAudioFocusState(
         onPermanentLoss, onTransientPause, onDuck, onFocusRegained,
@@ -34,7 +35,7 @@ class DuplexAudioFocusGuard(
         }
     }
     private val modernFocus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        audioManager?.let { runCatching { Api26Focus(it, listener) }.getOrNull() }
+        audioManager?.let { runCatching { Api26Focus(it, listener, audioUsage) }.getOrNull() }
     } else {
         null
     }
@@ -44,7 +45,9 @@ class DuplexAudioFocusGuard(
     fun request(): Boolean = state.request {
         runCatching {
             val result = modernFocus?.request() ?: audioManager?.requestAudioFocus(
-                listener, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE,
+                listener,
+                legacyStreamTypeForUsage(audioUsage),
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE,
             )
             result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         }.getOrDefault(false)
@@ -67,11 +70,12 @@ class DuplexAudioFocusGuard(
     private class Api26Focus(
         private val audioManager: AudioManager,
         listener: AudioManager.OnAudioFocusChangeListener,
+        audioUsage: Int,
     ) {
         private val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setUsage(audioUsage)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build(),
             )
@@ -82,6 +86,15 @@ class DuplexAudioFocusGuard(
         fun request(): Int = audioManager.requestAudioFocus(request)
 
         fun abandon() = audioManager.abandonAudioFocusRequest(request)
+    }
+
+    internal companion object {
+        fun legacyStreamTypeForUsage(audioUsage: Int): Int =
+            if (audioUsage == AudioAttributes.USAGE_MEDIA) {
+                AudioManager.STREAM_MUSIC
+            } else {
+                AudioManager.STREAM_VOICE_CALL
+            }
     }
 }
 

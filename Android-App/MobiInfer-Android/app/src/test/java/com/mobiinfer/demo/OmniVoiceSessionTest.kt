@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import android.media.AudioAttributes
+import android.os.Build
 import com.sun.management.ThreadMXBean
 import java.lang.management.ManagementFactory
 import kotlinx.coroutines.CompletableDeferred
@@ -727,5 +729,59 @@ class OmniVoiceSessionTest {
             2,
             OmniVoiceSession.resolveDuplexMaxSliceNums(forceScreenShareFrames = true, isQuickVisionPrompt = true),
         )
+    }
+
+    @Test
+    fun duplexMediaAudio_defaultsToCallAudioWithAecAndSwitchesToMediaAudioWithEchoGuard() {
+        val defaultCall = OmniVoiceSession.DuplexCall(enableVision = false)
+        assertFalse(defaultCall.useMediaAudio.get())
+        assertEquals(
+            AudioAttributes.USAGE_VOICE_COMMUNICATION,
+            OmniVoiceSession.resolveDuplexAudioUsage(defaultCall.useMediaAudio.get()),
+        )
+        assertTrue(OmniVoiceSession.resolveDuplexVadAecEnabled(defaultCall.useMediaAudio.get(), aecAttached = true))
+        assertFalse(OmniVoiceSession.resolveDuplexVadAecEnabled(defaultCall.useMediaAudio.get(), aecAttached = false))
+        assertFalse(
+            OmniVoiceSession.shouldAllowPlaybackCapture(
+                sdkInt = Build.VERSION_CODES.Q,
+                usage = AudioAttributes.USAGE_VOICE_COMMUNICATION,
+            ),
+        )
+
+        val appliedUsages = mutableListOf<Int>()
+        defaultCall.audioUsageApplier = { appliedUsages.add(it) }
+
+        // Toggling to true switches playback usage to USAGE_MEDIA and disables hardware-AEC VAD assumption.
+        defaultCall.setUseMediaAudio(true)
+        defaultCall.setUseMediaAudio(true) // idempotent no-op
+        assertTrue(defaultCall.useMediaAudio.get())
+        assertEquals(listOf(AudioAttributes.USAGE_MEDIA), appliedUsages)
+        assertEquals(
+            AudioAttributes.USAGE_MEDIA,
+            OmniVoiceSession.resolveDuplexAudioUsage(defaultCall.useMediaAudio.get()),
+        )
+        assertFalse(OmniVoiceSession.resolveDuplexVadAecEnabled(defaultCall.useMediaAudio.get(), aecAttached = true))
+        assertFalse(OmniVoiceSession.resolveDuplexVadAecEnabled(defaultCall.useMediaAudio.get(), aecAttached = false))
+        assertTrue(
+            OmniVoiceSession.shouldAllowPlaybackCapture(
+                sdkInt = Build.VERSION_CODES.Q,
+                usage = AudioAttributes.USAGE_MEDIA,
+            ),
+        )
+        assertFalse(
+            OmniVoiceSession.shouldAllowPlaybackCapture(
+                sdkInt = Build.VERSION_CODES.P,
+                usage = AudioAttributes.USAGE_MEDIA,
+            ),
+        )
+
+        // Toggling back to false restores USAGE_VOICE_COMMUNICATION and re-enables AEC-aware VAD.
+        defaultCall.setUseMediaAudio(false)
+        assertFalse(defaultCall.useMediaAudio.get())
+        assertEquals(
+            listOf(AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_VOICE_COMMUNICATION),
+            appliedUsages,
+        )
+        assertTrue(OmniVoiceSession.resolveDuplexVadAecEnabled(defaultCall.useMediaAudio.get(), aecAttached = true))
     }
 }

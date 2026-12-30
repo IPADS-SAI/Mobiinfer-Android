@@ -19,4 +19,6 @@
     <string name="advanced_inference_expanded">已展開</string>
     <string name="advanced_inference_collapsed">已收合</string>
     <string name="omni_vc_fetch_link">讀取連結</string>
+    <string name="omni_duplex_media_audio_title">通話媒體通道（允許錄屏內錄）</string>
+    <string name="omni_duplex_media_audio_subtitle">預設關閉（通話通道，支援硬體消回聲與靈敏打斷）；開啟後切到媒體通道，允許系統錄屏內錄 AI 聲音。</string>
 </resources>

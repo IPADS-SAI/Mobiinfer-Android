@@ -94,11 +94,22 @@ internal class OmniVoiceSession {
         val onUserTurnTranscribed: (turnId: Long, transcript: String) -> Unit = { _, _ -> },
         val onUserTurnBackfillFallback: (turnId: Long, durationMs: Long) -> Unit = { _, _ -> },
         val onBackfillStateChanged: (Boolean) -> Unit = {},
+        val initialUseMediaAudio: Boolean = false,
     ) {
         val active = AtomicBoolean(true)
         private val toolTurns = LinkedHashMap<Long, OmniDuplexToolBridge.Turn>()
         val focusPaused = AtomicBoolean(false)
         val micMuted = AtomicBoolean(false)
+        val useMediaAudio = AtomicBoolean(initialUseMediaAudio)
+
+        @Volatile
+        internal var audioUsageApplier: ((Int) -> Unit)? = null
+
+        fun setUseMediaAudio(enabled: Boolean) {
+            if (useMediaAudio.getAndSet(enabled) != enabled) {
+                audioUsageApplier?.invoke(resolveDuplexAudioUsage(enabled))
+            }
+        }
 
         @Synchronized
         fun toolTurn(id: Long, explicitUserText: String = ""): OmniDuplexToolBridge.Turn =
@@ -513,7 +524,7 @@ internal class OmniVoiceSession {
                                     withContext(Dispatchers.Main) { call.onConnecting() }
                                     playback.setEnabled(false)
                                     playback.discardQueuedAudio()
-                                    playback.setAudioUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                    playback.setAudioUsage(resolveDuplexAudioUsage(call.useMediaAudio.get()))
                                     val initialUnderruns = playback.audioUnderruns
                                     val perfStatsEmitted = AtomicBoolean(false)
                                     val emitPerfStatsOnce = {
@@ -624,7 +635,7 @@ internal class OmniVoiceSession {
                 val playback = VoicePlayback(
                     appContext = context.applicationContext,
                     sessionActive = { sessionContext.isActive },
-                    initialUsage = AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                    initialUsage = resolveDuplexAudioUsage(call.useMediaAudio.get()),
                 ) { error ->
                     playbackFailed.set(true)
                     Log.e(TAG, "Omni duplex audio playback failed", error)
@@ -877,6 +888,9 @@ internal class OmniVoiceSession {
 
         val audioManager = context.getSystemService(AudioManager::class.java)
         val focusLost = AtomicBoolean(false)
+        val initialUseMediaAudio = call.useMediaAudio.get()
+        val initialAudioUsage = resolveDuplexAudioUsage(initialUseMediaAudio)
+        playback.setAudioUsage(initialAudioUsage)
         val focus = DuplexAudioFocusGuard(
             context,
             onPermanentLoss = {
@@ -900,6 +914,7 @@ internal class OmniVoiceSession {
                 call.micGen.incrementAndGet()
                 if (call.active.get()) playback.setEnabled(true)
             },
+            audioUsage = initialAudioUsage,
         )
         val utterances = runCatchingNonCancellation { DuplexUtteranceRecorder(context.cacheDir) }.getOrNull()
         val retainedUtterances = LinkedHashMap<Long, CapturedUtterance>()
@@ -907,16 +922,24 @@ internal class OmniVoiceSession {
         val teardownOk: Boolean
         var backfillHandled = false
         try {
+            var enteredCommunicationMode = false
             try {
                 check(focus.request()) { "Could not acquire call audio focus" }
-                runCatchingNonCancellation { audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION }
-                    .onFailure { Log.w(TAG, "Could not enter communication audio mode", it) }
+                if (!initialUseMediaAudio) {
+                    enteredCommunicationMode = runCatchingNonCancellation {
+                        audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+                        true
+                    }.onFailure { Log.w(TAG, "Could not enter communication audio mode", it) }.getOrDefault(false)
+                }
                 try {
                     call.visionEnabler = engine::enableVision
+                    call.audioUsageApplier = playback::setAudioUsage
+                    playback.setAudioUsage(resolveDuplexAudioUsage(call.useMediaAudio.get()))
                     callOk = executeDuplexAudio(
                         engine, playback, call, fastDuplexVision1Hz, utterances, retainedUtterances,
                     )
                 } finally {
+                    call.audioUsageApplier = null
                     call.visionEnabler = null
                 }
             } finally {
@@ -924,8 +947,10 @@ internal class OmniVoiceSession {
                     teardownOk = engine.duplexEnd()
                 } finally {
                     focus.release()
-                    runCatchingNonCancellation { audioManager?.mode = AudioManager.MODE_NORMAL }
-                        .onFailure { Log.w(TAG, "Could not restore audio mode", it) }
+                    if (enteredCommunicationMode) {
+                        runCatchingNonCancellation { audioManager?.mode = AudioManager.MODE_NORMAL }
+                            .onFailure { Log.w(TAG, "Could not restore audio mode", it) }
+                    }
                 }
             }
             // Capture duplex perf counters BEFORE offline post-call WAV transcription resets session state.
@@ -1028,14 +1053,24 @@ internal class OmniVoiceSession {
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, encoding)
         check(minBuffer > 0) { "Could not allocate a microphone recording buffer" }
         val bufferBytes = maxOf(minBuffer, rate * Float.SIZE_BYTES)
-        val recorder = buildDuplexRecorder(rate, encoding, bufferBytes)
-        val aec = runCatchingNonCancellation {
-            if (AcousticEchoCanceler.isAvailable()) {
-                AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
-            } else {
-                null
-            }
-        }.onFailure { Log.w(TAG, "AcousticEchoCanceler unavailable", it) }.getOrNull()
+        val useMediaAudioAtStart = call.useMediaAudio.get()
+        val recorder = buildDuplexRecorder(
+            rate = rate,
+            encoding = encoding,
+            bufferBytes = bufferBytes,
+            preferVoiceCommunication = !useMediaAudioAtStart,
+        )
+        val aec = if (!useMediaAudioAtStart) {
+            runCatchingNonCancellation {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+                } else {
+                    null
+                }
+            }.onFailure { Log.w(TAG, "AcousticEchoCanceler unavailable", it) }.getOrNull()
+        } else {
+            null
+        }
         val ns = runCatchingNonCancellation {
             if (NoiseSuppressor.isAvailable()) {
                 NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
@@ -1043,7 +1078,7 @@ internal class OmniVoiceSession {
                 null
             }
         }.onFailure { Log.w(TAG, "NoiseSuppressor unavailable", it) }.getOrNull()
-        val aecActive = runCatchingNonCancellation { aec?.enabled == true }.getOrDefault(false) ||
+        val aecAttached = runCatchingNonCancellation { aec?.enabled == true }.getOrDefault(false) ||
             recorder.audioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION
 
         val queueCapacity = 4
@@ -1429,7 +1464,7 @@ internal class OmniVoiceSession {
                                 frameBuf,
                                 playing = playing,
                                 playbackLevel = if (playing) playback.currentAiLevel(nowElapsed) else 0f,
-                                aecEnabled = aecActive,
+                                aecEnabled = resolveDuplexVadAecEnabled(call.useMediaAudio.get(), aecAttached),
                             )
                             micPeak.offer(computeNormalizedMicLevel(vad.frameRms.toFloat()))
                             speechDecision = evaluateCaptureSpeechFrame(
@@ -2012,23 +2047,30 @@ internal class OmniVoiceSession {
     }
 
     @SuppressLint("MissingPermission")
-    private fun buildDuplexRecorder(rate: Int, encoding: Int, bufferBytes: Int): AudioRecord {
+    private fun buildDuplexRecorder(
+        rate: Int,
+        encoding: Int,
+        bufferBytes: Int,
+        preferVoiceCommunication: Boolean = true,
+    ): AudioRecord {
         val format = AudioFormat.Builder()
             .setSampleRate(rate)
             .setEncoding(encoding)
             .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
             .build()
-        val comm = runCatchingNonCancellation {
-            AudioRecord.Builder()
-                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(bufferBytes)
-                .build()
-        }.getOrNull()
-        if (comm != null && comm.state == AudioRecord.STATE_INITIALIZED) {
-            return comm
+        if (preferVoiceCommunication) {
+            val comm = runCatchingNonCancellation {
+                AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .build()
+            }.getOrNull()
+            if (comm != null && comm.state == AudioRecord.STATE_INITIALIZED) {
+                return comm
+            }
+            runCatchingNonCancellation { comm?.release() }
         }
-        runCatchingNonCancellation { comm?.release() }
         val fallback = AudioRecord.Builder()
             .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
             .setAudioFormat(format)
@@ -2309,10 +2351,13 @@ internal class OmniVoiceSession {
         }
 
         fun setAudioUsage(usage: Int) {
-            if (audioUsage != usage) {
+            val changed = synchronized(writerLock) {
+                if (audioUsage == usage) return@synchronized false
                 audioUsage = usage
-                discardQueuedAudio()
+                queue.discard()
+                true
             }
+            if (changed) LockSupport.unpark(writer)
         }
 
         fun isAiSpeaking(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Boolean {
@@ -2573,6 +2618,9 @@ internal class OmniVoiceSession {
                 val attributes = AudioAttributes.Builder()
                     .setUsage(usage)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && usage == AudioAttributes.USAGE_MEDIA) {
+                    attributes.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_ALL)
+                }
                 val builder = AudioTrack.Builder().setAudioFormat(format).setTransferMode(AudioTrack.MODE_STREAM)
                 if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     attributes.setFlags(AudioAttributes.FLAG_LOW_LATENCY)
@@ -2976,6 +3024,15 @@ internal class OmniVoiceSession {
             forceScreenShareFrames: Boolean,
             isQuickVisionPrompt: Boolean = false,
         ): Int = if (forceScreenShareFrames || isQuickVisionPrompt) 2 else 1
+
+        internal fun resolveDuplexAudioUsage(useMediaAudio: Boolean): Int =
+            if (useMediaAudio) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_VOICE_COMMUNICATION
+
+        internal fun resolveDuplexVadAecEnabled(useMediaAudio: Boolean, aecAttached: Boolean): Boolean =
+            !useMediaAudio && aecAttached
+
+        internal fun shouldAllowPlaybackCapture(sdkInt: Int, usage: Int): Boolean =
+            sdkInt >= Build.VERSION_CODES.Q && usage == AudioAttributes.USAGE_MEDIA
 
         internal fun completedToolCallsForDispatch(text: String): List<OmniDuplexToolBridge.ParsedCall> {
             if (!text.contains("</tool_call>") && !text.contains("<|tool_call_end|>") && !text.contains("</function>")) {

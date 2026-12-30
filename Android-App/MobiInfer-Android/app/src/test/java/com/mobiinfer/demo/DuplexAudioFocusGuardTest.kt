@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import android.media.AudioAttributes
+import android.media.AudioManager
 import com.mobiinfer.demo.DuplexAudioFocusState.Change
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -62,5 +64,17 @@ class DuplexAudioFocusGuardTest {
         assertFalse(state.request { error("Call already released") })
 
         assertEquals(listOf("abandon"), events)
+    }
+
+    @Test
+    fun legacyStreamTypeMatchesAudioUsage() {
+        assertEquals(
+            AudioManager.STREAM_VOICE_CALL,
+            DuplexAudioFocusGuard.legacyStreamTypeForUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION),
+        )
+        assertEquals(
+            AudioManager.STREAM_MUSIC,
+            DuplexAudioFocusGuard.legacyStreamTypeForUsage(AudioAttributes.USAGE_MEDIA),
+        )
     }
 }

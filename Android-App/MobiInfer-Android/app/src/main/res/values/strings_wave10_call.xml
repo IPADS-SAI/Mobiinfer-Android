@@ -19,4 +19,6 @@
     <string name="advanced_inference_expanded">Expanded</string>
     <string name="advanced_inference_collapsed">Collapsed</string>
     <string name="omni_vc_fetch_link">Fetch a link</string>
+    <string name="omni_duplex_media_audio_title">Media audio (allow screen recording)</string>
+    <string name="omni_duplex_media_audio_subtitle">Off by default (call audio with hardware echo cancellation). Turn on to use media audio so screen recorders can capture AI voice.</string>
 </resources>
