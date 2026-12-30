@@ -773,8 +773,7 @@ struct omni_context {
     // C++ Token2Wav session for audio synthesis
     std::unique_ptr<omni::flow::Token2WavSession> token2wav_session;
     bool token2wav_initialized = false;
-    int t2w_first_window = 28; // Effective C++ Token2Wav windows including lookahead.
-    int t2w_second_window = 28;
+    int t2w_first_window = 28; // Effective C++ Token2Wav window including lookahead.
     std::string token2wav_model_dir;  // Directory containing token2wav GGUF models
     
     // 🔧 [Python Token2Wav] 使用 Python stepaudio2 库实现的 Token2Wav

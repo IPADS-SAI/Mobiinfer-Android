@@ -39,8 +39,8 @@ std::vector<std::string> t2w_prompt_cache_candidates(
         add(dir + "/prompt_cache.gguf");
     }
     if (duplex) {
-        add_profile('3');
         add_profile('4');
+        add_profile('3');
         add_profile('6');
     } else {
         add_profile('6');

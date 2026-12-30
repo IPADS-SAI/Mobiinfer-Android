@@ -8,6 +8,8 @@
 #include "vision.h"
 #include "omni-impl.h"
 #include "common.h"
+#include "sampling.h"
+#include "speculative.h"
 #include "omni_speech_pipeline.h"
 #include "tts-condition-graph.h"
 #include "token2wav/token2wav-impl.h"
@@ -31,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <fstream>
@@ -1977,6 +1980,480 @@ static int test_token2mel_transfer_faults_and_lock_contracts() {
     return 0;
 }
 
+static int test_vocoder_reflect_pad_and_cumsum_parity() {
+    using namespace omni::vocoder::hifigan2;
+    omni::flow::token2wav_load_backends();
+
+    std::vector<ggml_backend_ptr> backends;
+    backends.emplace_back(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    CHECK(backends.back() != nullptr);
+    ggml_backend_cpu_set_n_threads(backends.back().get(), 2);
+    if (const char * want = std::getenv("OMNI_T2M_TEST_BACKEND"); want && want[0] != '\0') {
+        if (ggml_backend_dev_t dev = ggml_backend_dev_by_name(want)) {
+            ggml_backend_ptr vk(ggml_backend_dev_init(dev, nullptr));
+            if (vk) {
+                backends.push_back(std::move(vk));
+            }
+        }
+    }
+
+    // 1. hg2_stft16::build_windowed_frames: contract rejection + bit-exact parity across B={1,2}, T={9,17,65}.
+    {
+        const ggml_context_ptr ctx(ggml_init({1024 * 1024, nullptr, true}));
+        hg2_stft16_params dsp;
+        CHECK(dsp.hg_stft16_params_init(ctx.get()));
+        auto * too_short = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hg2_stft16_params::HG2_PAD, 1);
+        auto * bad_type  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 16, 1);
+        auto * non_cont  = ggml_transpose(ctx.get(), ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2, 16));
+        CHECK(hg2_stft16::build_windowed_frames(ctx.get(), too_short, dsp.window, false, dsp.reflect_rev_idx) == nullptr);
+        CHECK(hg2_stft16::build_windowed_frames(ctx.get(), bad_type, dsp.window, false, dsp.reflect_rev_idx) == nullptr);
+        CHECK(hg2_stft16::build_windowed_frames(ctx.get(), non_cont, dsp.window, false, dsp.reflect_rev_idx) == nullptr);
+
+        auto * short_1 = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 1, 3, 1);
+        CHECK(hg2_ops::hg_ops_reflect_pad_left_1(ctx.get(), short_1) == nullptr);
+    }
+
+    for (const auto & bptr : backends) {
+        ggml_backend_t backend = bptr.get();
+        const bool is_cpu      = ggml_backend_is_cpu(backend);
+        CHECK(omni::vocoder::voc_hg2_backend_supports_graph_ops(backend));
+
+        for (int64_t B : {int64_t(1), int64_t(2)}) {
+            for (int64_t T : {int64_t(9), int64_t(17), int64_t(65)}) {
+                const ggml_context_ptr ctx(ggml_init({4 * 1024 * 1024, nullptr, true}));
+                hg2_stft16_params dsp;
+                CHECK(dsp.hg_stft16_params_init(ctx.get()));
+                ggml_set_input(dsp.window);
+                ggml_set_input(dsp.reflect_rev_idx);
+
+                auto * x_tb = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, T, B);
+                ggml_set_input(x_tb);
+                auto * f_idx = hg2_stft16::build_windowed_frames(ctx.get(), x_tb, dsp.window, false, dsp.reflect_rev_idx);
+                auto * f_fb  = hg2_stft16::build_windowed_frames(ctx.get(), x_tb, dsp.window, false, nullptr);
+                auto * f_cpu = is_cpu ? hg2_stft16::build_windowed_frames(ctx.get(), x_tb, dsp.window, true, nullptr) : nullptr;
+                CHECK(f_idx && f_fb && (!is_cpu || f_cpu));
+                ggml_set_output(f_idx);
+                ggml_set_output(f_fb);
+                if (f_cpu) {
+                    ggml_set_output(f_cpu);
+                }
+
+                ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 512, false);
+                ggml_build_forward_expand(gf, f_idx);
+                ggml_build_forward_expand(gf, f_fb);
+                if (f_cpu) {
+                    ggml_build_forward_expand(gf, f_cpu);
+                }
+                const ggml_gallocr_ptr ga(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
+                CHECK(ga && ggml_gallocr_alloc_graph(ga.get(), gf));
+
+                std::vector<float> xv(static_cast<size_t>(T * B));
+                for (size_t i = 0; i < xv.size(); ++i) {
+                    xv[i] = std::sin(float(i * 11 + 3) * 0.17f) * 0.9f;
+                }
+                ggml_backend_tensor_set(x_tb, xv.data(), 0, xv.size() * sizeof(float));
+                ggml_backend_tensor_set(dsp.window, dsp.host_window.data(), 0, dsp.host_window.size() * sizeof(float));
+                ggml_backend_tensor_set(dsp.reflect_rev_idx, dsp.host_reflect_rev_idx.data(), 0,
+                                        dsp.host_reflect_rev_idx.size() * sizeof(int32_t));
+                CHECK(ggml_backend_synchronize_status(backend));
+                CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+
+                const size_t n_out = static_cast<size_t>(ggml_nelements(f_idx));
+                std::vector<float> out_idx(n_out), out_fb(n_out);
+                ggml_backend_tensor_get(f_idx, out_idx.data(), 0, n_out * sizeof(float));
+                ggml_backend_tensor_get(f_fb, out_fb.data(), 0, n_out * sizeof(float));
+                CHECK(ggml_backend_synchronize_status(backend));
+                CHECK(out_idx == out_fb);
+
+                constexpr int64_t N   = hg2_stft16_params::HG2_N_FFT;
+                constexpr int64_t hop = hg2_stft16_params::HG2_HOP;
+                constexpr int64_t pad = hg2_stft16_params::HG2_PAD;
+                const int64_t n_frames = (T + 2 * pad - N) / hop + 1;
+                CHECK(f_idx->ne[0] == N && f_idx->ne[1] == n_frames && f_idx->ne[2] == B);
+                for (int64_t b = 0; b < B; ++b) {
+                    for (int64_t fr = 0; fr < n_frames; ++fr) {
+                        const int64_t start = fr * hop - pad;
+                        for (int64_t k = 0; k < N; ++k) {
+                            int64_t s = start + k;
+                            if (s < 0) s = -s;
+                            else if (s >= T) s = 2 * (T - 1) - s;
+                            const float expected = xv[static_cast<size_t>(b * T + s)] * dsp.host_window[static_cast<size_t>(k)];
+                            const float got      = out_idx[static_cast<size_t>(((b * n_frames + fr) * N) + k)];
+                            CHECK(std::abs(got - expected) <= 1e-6f);
+                        }
+                    }
+                }
+                if (f_cpu) {
+                    std::vector<float> out_cpu(n_out);
+                    ggml_backend_tensor_get(f_cpu, out_cpu.data(), 0, n_out * sizeof(float));
+                    CHECK(out_idx == out_cpu);
+                }
+            }
+        }
+
+        // 2. hg2_ops::hg_ops_reflect_pad_left_1 parity (B=2, C=3, T=7, non-contiguous view input).
+        {
+            const ggml_context_ptr ctx(ggml_init({1024 * 1024, nullptr, true}));
+            constexpr int64_t T = 7, C = 3, B = 2;
+            auto * x_ctb = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, C, T, B);
+            ggml_set_input(x_ctb);
+            auto * x_tcb = ggml_permute(ctx.get(), x_ctb, 1, 0, 2, 3);
+            auto * y     = hg2_ops::hg_ops_reflect_pad_left_1(ctx.get(), x_tcb);
+            CHECK(y && y->ne[0] == T + 1 && y->ne[1] == C && y->ne[2] == B);
+
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 128, false);
+            ggml_build_forward_expand(gf, y);
+            const ggml_gallocr_ptr ga(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
+            CHECK(ga && ggml_gallocr_alloc_graph(ga.get(), gf));
+            std::vector<float> xv(static_cast<size_t>(C * T * B));
+            for (size_t i = 0; i < xv.size(); ++i) {
+                xv[i] = float(i) * 0.25f - 3.0f;
+            }
+            ggml_backend_tensor_set(x_ctb, xv.data(), 0, xv.size() * sizeof(float));
+            CHECK(ggml_backend_synchronize_status(backend));
+            CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> yv(static_cast<size_t>((T + 1) * C * B));
+            ggml_backend_tensor_get(y, yv.data(), 0, yv.size() * sizeof(float));
+            CHECK(ggml_backend_synchronize_status(backend));
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t c = 0; c < C; ++c) {
+                    auto at_x = [&](int64_t t) { return xv[static_cast<size_t>((b * T + t) * C + c)]; };
+                    auto at_y = [&](int64_t t) { return yv[static_cast<size_t>((b * C + c) * (T + 1) + t)]; };
+                    CHECK(at_y(0) == at_x(1));
+                    for (int64_t t = 0; t < T; ++t) {
+                        CHECK(at_y(t + 1) == at_x(t));
+                    }
+                }
+            }
+        }
+
+        // 3. hg2_sine_gen2 exact FP32 cumsum_mat parity vs scalar reference for Tm={1, 7, 58}, causal={true, false}.
+        for (int64_t Tm : {int64_t(1), int64_t(7), int64_t(58)}) {
+            for (bool causal : {true, false}) {
+                const int64_t T = Tm * hg2_sine_gen2::HG2_UPSAMPLE_SCALE;
+                const ggml_context_ptr ctx(ggml_init({8 * 1024 * 1024, nullptr, true}));
+                hg2_sine_gen2 sg;
+                sg.is_causal = causal;
+                CHECK(sg.hg_sine_gen2_init(ctx.get(), 8));
+                auto * f0 = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, T, 1, 1);
+                ggml_set_input(f0);
+                ggml_tensor * sine_tdb  = nullptr;
+                ggml_tensor * uv_t1_b   = nullptr;
+                ggml_tensor * noise_tdb = nullptr;
+                CHECK(sg.hg_sine_gen2_build_graph(ctx.get(), f0, &sine_tdb, &uv_t1_b, &noise_tdb));
+                ggml_set_input(sg.harmonic_mul);
+                ggml_set_output(sine_tdb);
+                ggml_set_output(uv_t1_b);
+                if (sg.dbg_phase_up_tdb) {
+                    ggml_set_output(sg.dbg_phase_up_tdb);
+                }
+
+                ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 512, false);
+                ggml_build_forward_expand(gf, sine_tdb);
+                ggml_build_forward_expand(gf, uv_t1_b);
+                if (sg.dbg_phase_up_tdb) {
+                    ggml_build_forward_expand(gf, sg.dbg_phase_up_tdb);
+                }
+                const ggml_gallocr_ptr ga(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
+                CHECK(ga && ggml_gallocr_alloc_graph(ga.get(), gf));
+                CHECK(sg.hg_sine_gen2_upload_consts(backend));
+
+                std::vector<float> f0_host(static_cast<size_t>(T));
+                for (int64_t m = 0; m < Tm; ++m) {
+                    const float val = (m % 3 == 0) ? 0.0f : (140.0f + 12.5f * float(m % 9));
+                    for (int64_t s = 0; s < hg2_sine_gen2::HG2_UPSAMPLE_SCALE; ++s) {
+                        f0_host[static_cast<size_t>(m * hg2_sine_gen2::HG2_UPSAMPLE_SCALE + s)] = val;
+                    }
+                }
+                ggml_backend_tensor_set(f0, f0_host.data(), 0, f0_host.size() * sizeof(float));
+                CHECK(ggml_backend_synchronize_status(backend));
+                CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+
+                std::vector<float> got_sine(static_cast<size_t>(T * sg.dim));
+                std::vector<float> got_uv(static_cast<size_t>(T));
+                std::vector<float> got_phase(static_cast<size_t>(T * sg.dim));
+                ggml_backend_tensor_get(sine_tdb, got_sine.data(), 0, got_sine.size() * sizeof(float));
+                ggml_backend_tensor_get(uv_t1_b, got_uv.data(), 0, got_uv.size() * sizeof(float));
+                if (sg.dbg_phase_up_tdb) {
+                    ggml_backend_tensor_get(sg.dbg_phase_up_tdb, got_phase.data(), 0, got_phase.size() * sizeof(float));
+                }
+                CHECK(ggml_backend_synchronize_status(backend));
+
+                // Reference causal phase & sine check (and finite/range check for non-causal interpolation).
+                for (int64_t d = 0; d < sg.dim; ++d) {
+                    double acc = 0.0;
+                    for (int64_t m = 0; m < Tm; ++m) {
+                        const double f0_m = static_cast<double>(f0_host[static_cast<size_t>(m * hg2_sine_gen2::HG2_UPSAMPLE_SCALE)]);
+                        acc += f0_m * double(d + 1) / double(hg2_sine_gen2::HG2_SAMPLING_RATE);
+                        const double phase = acc * 2.0 * M_PI * double(hg2_sine_gen2::HG2_UPSAMPLE_SCALE);
+                        const float  uv_m  = f0_m > sg.voiced_threshold ? 1.0f : 0.0f;
+                        const size_t idx0  = static_cast<size_t>(d * T + m * hg2_sine_gen2::HG2_UPSAMPLE_SCALE);
+                        CHECK(std::isfinite(got_sine[idx0]));
+                        CHECK(std::abs(got_uv[static_cast<size_t>(m * hg2_sine_gen2::HG2_UPSAMPLE_SCALE)] - uv_m) <= 1e-6f);
+                        if (causal || Tm < 2) {
+                            const float ref_s = static_cast<float>(std::sin(phase) * double(sg.sine_amp)) * uv_m;
+                            CHECK(std::abs(got_phase[idx0] - static_cast<float>(phase)) <= 1e-3f * (1.0f + std::abs(static_cast<float>(phase))));
+                            CHECK(std::abs(got_sine[idx0] - ref_s) <= 2e-3f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int test_vocoder_fused_snake_and_precision_probe() {
+    using namespace omni::vocoder::hifigan2;
+    omni::flow::token2wav_load_backends();
+
+    std::vector<ggml_backend_ptr> backends;
+    backends.emplace_back(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    CHECK(backends.back() != nullptr);
+    if (const char * want = std::getenv("OMNI_T2M_TEST_BACKEND"); want && want[0] != '\0') {
+        if (ggml_backend_dev_t dev = ggml_backend_dev_by_name(want)) {
+            ggml_backend_ptr vk(ggml_backend_dev_init(dev, nullptr));
+            if (vk) {
+                backends.push_back(std::move(vk));
+            }
+        }
+    }
+
+    CHECK(omni::vocoder::voc_hg2_backend_supports_graph_ops(nullptr));
+    CHECK(omni::vocoder::voc_hg2_backend_f16_mulmat_accumulates_f32(nullptr));
+
+    for (const auto & bptr : backends) {
+        ggml_backend_t backend = bptr.get();
+        const bool f32_acc = omni::vocoder::voc_hg2_backend_f16_mulmat_accumulates_f32(backend);
+        if (ggml_backend_is_cpu(backend)) {
+            CHECK(f32_acc);
+        }
+        std::printf("vocoder precision probe: backend=%s f16_mulmat_accumulates_f32=%d\n",
+                    ggml_backend_name(backend), (int) f32_acc);
+
+        // B=1 exercises ggml-vulkan's 5-op fused snake.comp; B=2 exercises unfused broadcast fallback.
+        for (int64_t B : {int64_t(1), int64_t(2)}) {
+            constexpr int64_t T = 13;
+            constexpr int64_t C = 7;
+            const ggml_context_ptr ctx(ggml_init({2 * 1024 * 1024, nullptr, true}));
+            auto * x     = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, T, C, B);
+            auto * alpha = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, C);
+            auto * inv_a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, C);
+            ggml_set_input(x);
+            ggml_set_input(alpha);
+            ggml_set_input(inv_a);
+
+            auto * y_fused = hg2_snake::hg_snake_build_graph(ctx.get(), x, alpha, false, false, inv_a);
+            auto * y_ref   = hg2_snake::hg_snake_build_graph(ctx.get(), x, alpha, false, false, nullptr);
+            CHECK(y_fused && y_ref);
+            ggml_set_output(y_fused);
+            ggml_set_output(y_ref);
+
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 256, false);
+            ggml_build_forward_expand(gf, y_fused);
+            ggml_build_forward_expand(gf, y_ref);
+            const ggml_gallocr_ptr ga(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
+            CHECK(ga && ggml_gallocr_alloc_graph(ga.get(), gf));
+
+            std::vector<float> xv(static_cast<size_t>(T * C * B));
+            for (size_t i = 0; i < xv.size(); ++i) {
+                xv[i] = (i % 11 == 0) ? -35.0f : (2.75f * std::cos(float(i * 5 + 1)));
+            }
+            std::vector<float> av = {0.0f, 0.25f, -0.5f, 1.0f, 3.7f, 12.5f, -8.25f};
+            std::vector<float> iv(av.size());
+            for (size_t i = 0; i < av.size(); ++i) {
+                iv[i] = 1.0f / (av[i] + 1e-9f);
+            }
+            ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+            ggml_backend_tensor_set(alpha, av.data(), 0, av.size() * sizeof(float));
+            ggml_backend_tensor_set(inv_a, iv.data(), 0, iv.size() * sizeof(float));
+            CHECK(ggml_backend_synchronize_status(backend));
+            CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> got(xv.size()), ref(xv.size());
+            ggml_backend_tensor_get(y_fused, got.data(), 0, got.size() * sizeof(float));
+            ggml_backend_tensor_get(y_ref, ref.data(), 0, ref.size() * sizeof(float));
+            CHECK(ggml_backend_synchronize_status(backend));
+            for (size_t i = 0; i < got.size(); ++i) {
+                CHECK(std::isfinite(got[i]));
+                CHECK(std::abs(got[i] - ref[i]) <= 2e-5f * (1.0f + std::abs(ref[i])));
+            }
+        }
+    }
+    return 0;
+}
+
+static int test_vocoder_env_device_policy_and_fault_rollback() {
+    using namespace omni::vocoder;
+    using namespace omni::vocoder::hifigan2;
+    using omni::flow::Token2Wav;
+    namespace fs = std::filesystem;
+
+    // 1. Slow-GPU threshold parser & weight-precision dynamic scaling.
+    CHECK(std::abs(voc_hg2_resolve_slow_gpu_fallback_ms(nullptr, 1000.0, true) - 280.0) < 1e-6);
+    CHECK(std::abs(voc_hg2_resolve_slow_gpu_fallback_ms(nullptr, 1000.0, false) - 550.0) < 1e-6);
+    CHECK(std::abs(voc_hg2_resolve_slow_gpu_fallback_ms("", 500.0, true) - 140.0) < 1e-6);
+    CHECK(voc_hg2_resolve_slow_gpu_fallback_ms("0", 1000.0, true) == 0.0);
+    CHECK(voc_hg2_resolve_slow_gpu_fallback_ms("off", 1000.0, true) == 0.0);
+    CHECK(voc_hg2_resolve_slow_gpu_fallback_ms("FALSE", 1000.0, true) == 0.0);
+    CHECK(voc_hg2_resolve_slow_gpu_fallback_ms("-10", 1000.0, true) == 0.0);
+    CHECK(std::abs(voc_hg2_resolve_slow_gpu_fallback_ms("125.5 ", 1000.0, true) - 125.5) < 1e-6);
+    CHECK(std::abs(voc_hg2_resolve_slow_gpu_fallback_ms("125ms", 1000.0, true) - 280.0) < 1e-6);
+    CHECK(std::abs(voc_hg2_resolve_slow_gpu_fallback_ms("9999999", 1000.0, true) - 600000.0) < 1e-6);
+    CHECK(voc_hg2_resolve_slow_gpu_fallback_ms(nullptr, 0.0, true) == 0.0);
+    CHECK(voc_hg2_resolve_slow_gpu_fallback_ms(nullptr, std::numeric_limits<double>::quiet_NaN(), true) == 0.0);
+
+    // 2. Vocoder device resolution matrix (env override, requested device, auto-Vulkan policy).
+    CHECK(Token2Wav::resolve_vocoder_device("cpu", true, "cpu", true) == "cpu");
+    CHECK(Token2Wav::resolve_vocoder_device("vulkan0", true, "cpu", true) == "cpu");
+    CHECK(Token2Wav::resolve_vocoder_device("cpu", false, "vulkan0", false) == "vulkan0");
+    CHECK(Token2Wav::resolve_vocoder_device("vulkan0", true, nullptr, false) == "vulkan0");
+    CHECK(Token2Wav::resolve_vocoder_device("cpu", true, nullptr, true) == "Vulkan0");
+    CHECK(Token2Wav::resolve_vocoder_device("cpu", false, nullptr, true) == "cpu");
+    CHECK(Token2Wav::resolve_vocoder_device("cpu", true, nullptr, false) == "cpu");
+    CHECK(Token2Wav::resolve_vocoder_device("", true, nullptr, true) == "Vulkan0");
+    CHECK(Token2Wav::resolve_vocoder_device("", false, nullptr, true) == "cpu");
+
+    // 3. hg2_gguf_model_loader & constant-upload fault injection + transactional rollback.
+    {
+        const fs::path path = fs::temp_directory_path() /
+            ("test-voc-loader-fault-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".gguf");
+        struct Cleanup {
+            fs::path p;
+            ~Cleanup() { std::error_code ec; fs::remove(p, ec); }
+        } cleanup{path};
+
+        {
+            const ggml_context_ptr ctx(ggml_init({1024 * 1024, nullptr, false}));
+            const gguf_context_ptr gguf(gguf_init_empty());
+            CHECK(ctx && gguf);
+            auto * alpha = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+            ggml_set_name(alpha, "resblocks.0.activations1.0.alpha");
+            float * ap = static_cast<float *>(alpha->data);
+            ap[0] = 0.0f; ap[1] = 0.5f; ap[2] = 2.0f; ap[3] = -1.5f;
+            gguf_add_tensor(gguf.get(), alpha);
+            auto * w = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, 4);
+            ggml_set_name(w, "conv_pre.weight");
+            std::memset(w->data, 0, ggml_nbytes(w));
+            gguf_add_tensor(gguf.get(), w);
+            CHECK(gguf_write_to_file(gguf.get(), path.c_str(), false));
+        }
+
+        CheckedCpuTransfer fault;
+        ggml_backend_ptr backend(ggml_backend_dev_init(&fault.device, nullptr));
+        CHECK(backend != nullptr);
+
+        hg2_gguf_model_loader loader;
+        fault.transfer_failed = true;
+        CHECK(!loader.hg_gguf_model_loader_load_from_file(path.string(), backend.get()));
+        CHECK(loader.tensors.empty() && loader.inv_alpha_tensors.empty());
+        CHECK(loader.buf_weights == nullptr && loader.buf_inv_alpha == nullptr);
+        CHECK(!fault.transfer_failed);
+
+        // Retry succeeds cleanly and precomputes inv_alpha = 1 / (alpha + 1e-9).
+        CHECK(loader.hg_gguf_model_loader_load_from_file(path.string(), backend.get()));
+        ggml_tensor * inv_t = loader.hg_gguf_model_loader_get_inv_alpha("resblocks.0.activations1.0.alpha");
+        CHECK(inv_t != nullptr && ggml_nelements(inv_t) == 4);
+        std::array<float, 4> inv_vals{};
+        ggml_backend_tensor_get(inv_t, inv_vals.data(), 0, inv_vals.size() * sizeof(float));
+        const std::array<float, 4> expected_a = {0.0f, 0.5f, 2.0f, -1.5f};
+        for (size_t i = 0; i < 4; ++i) {
+            const float exp_inv = 1.0f / (expected_a[i] + 1e-9f);
+            CHECK(std::abs(inv_vals[i] - exp_inv) <= 1e-5f * (1.0f + std::abs(exp_inv)));
+        }
+
+        // Constant uploads (stft16_params + sine_gen2) propagate sync failures cleanly.
+        const ggml_context_ptr cctx(ggml_init({2 * 1024 * 1024, nullptr, true}));
+        hg2_stft16_params dsp;
+        hg2_sine_gen2     sg;
+        CHECK(dsp.hg_stft16_params_init(cctx.get()));
+        CHECK(sg.hg_sine_gen2_init(cctx.get(), 8));
+        auto * f0 = ggml_new_tensor_3d(cctx.get(), GGML_TYPE_F32, 2 * hg2_sine_gen2::HG2_UPSAMPLE_SCALE, 1, 1);
+        ggml_tensor * s_out = nullptr, * u_out = nullptr, * n_out = nullptr;
+        CHECK(sg.hg_sine_gen2_build_graph(cctx.get(), f0, &s_out, &u_out, &n_out));
+        const ggml_backend_buffer_ptr cbuf(ggml_backend_alloc_ctx_tensors(cctx.get(), backend.get()));
+        CHECK(cbuf != nullptr);
+
+        fault.transfer_failed = true;
+        CHECK(!dsp.hg_stft16_params_upload_consts(backend.get()));
+        CHECK(dsp.hg_stft16_params_upload_consts(backend.get()));
+
+        fault.transfer_failed = true;
+        CHECK(!sg.hg_sine_gen2_upload_consts(backend.get()));
+        CHECK(sg.hg_sine_gen2_upload_consts(backend.get()));
+
+        // Deferred Vulkan split-init path still fails fast on incomplete vocoder GGUF.
+        const char * prev_env = std::getenv("OMNI_VOC_DEVICE");
+        const std::string saved_env = prev_env ? prev_env : "";
+        const bool had_env = prev_env != nullptr;
+#ifdef _WIN32
+        _putenv_s("OMNI_VOC_DEVICE", "vulkan0");
+#else
+        setenv("OMNI_VOC_DEVICE", "vulkan0", 1);
+#endif
+        {
+            Token2Wav t2w;
+            CHECK(!t2w.prepare_vocoder(path.string(), "cpu"));
+            CHECK(!t2w.finish_prepared_stream());
+        }
+#ifdef _WIN32
+        _putenv_s("OMNI_VOC_DEVICE", had_env ? saved_env.c_str() : "");
+#else
+        if (had_env) setenv("OMNI_VOC_DEVICE", saved_env.c_str(), 1);
+        else unsetenv("OMNI_VOC_DEVICE");
+#endif
+    }
+
+    // 4. Optional Vulkan backend fault injection (when GGML_VULKAN_ENABLE_TEST_PROCS=1 & Vulkan0 available).
+    if (const char * want = std::getenv("OMNI_T2M_TEST_BACKEND"); want && want[0] != '\0') {
+        if (ggml_backend_dev_t dev = ggml_backend_dev_by_name(want)) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            using set_fault_fn = void (*)(ggml_backend_t, int);
+            auto set_fault = reinterpret_cast<set_fault_fn>(
+                reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_set_test_fault_mode") : nullptr);
+            if (set_fault) {
+                ggml_backend_ptr vk(ggml_backend_dev_init(dev, nullptr));
+                CHECK(vk != nullptr);
+                const bool baseline_f32_acc = voc_hg2_backend_f16_mulmat_accumulates_f32(vk.get());
+                set_fault(vk.get(), 1);
+                CHECK(!voc_hg2_backend_f16_mulmat_accumulates_f32(vk.get()));
+                set_fault(vk.get(), 0);
+                CHECK(voc_hg2_backend_f16_mulmat_accumulates_f32(vk.get()) == baseline_f32_acc);
+
+                const fs::path vk_path = fs::temp_directory_path() /
+                    ("test-voc-vk-fault-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".gguf");
+                struct VkCleanup {
+                    fs::path p;
+                    ~VkCleanup() { std::error_code ec; fs::remove(p, ec); }
+                } vk_cleanup{vk_path};
+                {
+                    const ggml_context_ptr ctx(ggml_init({1024 * 1024, nullptr, false}));
+                    const gguf_context_ptr gguf(gguf_init_empty());
+                    CHECK(ctx && gguf);
+                    auto * alpha = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+                    ggml_set_name(alpha, "resblocks.0.activations1.0.alpha");
+                    float * ap = static_cast<float *>(alpha->data);
+                    ap[0] = 0.25f; ap[1] = 0.5f; ap[2] = 1.0f; ap[3] = 2.0f;
+                    gguf_add_tensor(gguf.get(), alpha);
+                    CHECK(gguf_write_to_file(gguf.get(), vk_path.c_str(), false));
+                }
+                hg2_gguf_model_loader vk_loader;
+                for (int mode : {1, 2}) {
+                    set_fault(vk.get(), mode);
+                    CHECK(!vk_loader.hg_gguf_model_loader_load_from_file(vk_path.string(), vk.get()));
+                    CHECK(vk_loader.tensors.empty() && vk_loader.inv_alpha_tensors.empty());
+                    CHECK(vk_loader.buf_weights == nullptr && vk_loader.buf_inv_alpha == nullptr);
+                }
+                set_fault(vk.get(), 0);
+                CHECK(vk_loader.hg_gguf_model_loader_load_from_file(vk_path.string(), vk.get()));
+                CHECK(vk_loader.hg_gguf_model_loader_get_inv_alpha("resblocks.0.activations1.0.alpha") != nullptr);
+            }
+        }
+    }
+    return 0;
+}
+
 static int test_audition_streaming(ggml_backend_dev_t device, const char * dump_path = nullptr) {
     using clock = std::chrono::steady_clock;
     namespace fs = std::filesystem;
@@ -3029,7 +3506,8 @@ static int test_duplex_frame_admission() {
 }
 
 static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int width = 32,
-                                         int layers = 1, int heads = 1, int ffn_width = 0) {
+                                         int layers = 1, int heads = 1, int ffn_width = 0,
+                                         bool extra_eog = false) {
     gguf_context_ptr gguf(gguf_init_empty());
     if (!gguf) {
         return nullptr;
@@ -3048,6 +3526,10 @@ static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int 
     for (int i = 6; i < vocab_size; ++i) {
         token_storage.push_back("token_" + std::to_string(i));
     }
+    if (extra_eog) {
+        token_storage.at(4) = "<|im_end|>";
+        token_storage.at(5) = "<|endoftext|>";
+    }
     std::vector<const char *> tokens;
     for (const auto & token : token_storage) {
         tokens.push_back(token.c_str());
@@ -3056,6 +3538,9 @@ static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int 
     std::vector<int32_t> types(vocab_size, 1);
     types[0] = 2;
     types[1] = types[2] = 3;
+    if (extra_eog) {
+        types[4] = types[5] = 3;
+    }
     gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
     gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
     gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
@@ -3072,6 +3557,182 @@ static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int 
             std::vector<float> weights(ggml_nelements(tensor), *static_cast<float *>(data));
             ggml_backend_tensor_set(tensor, weights.data(), 0, ggml_nbytes(tensor));
         }, &weight, params));
+}
+
+static int test_simplex_eog() {
+    llama_backend_init();
+    auto model = make_kv_test_model(0.03f, 6, 32, 1, 1, 0, true);
+    CHECK(model);
+    const auto * vocab = llama_model_get_vocab(model.get());
+    omni_context ctx;
+    ctx.model = model.get();
+    ctx.special_token_eos = llama_vocab_eos(vocab);
+    ctx.special_token_tts_eos = 1;
+    ctx.duplex_mode = false;
+    CHECK(ctx.special_token_eos == 2);
+    CHECK(omni_is_end_token(&ctx, 1));
+    CHECK(omni_is_end_token(&ctx, 2));
+    CHECK(!omni_is_end_token(&ctx, 3));
+    for (const llama_token eog : {4, 5}) {
+        CHECK(llama_vocab_is_eog(vocab, eog));
+        CHECK(omni_is_end_token(&ctx, eog));
+    }
+    ctx.duplex_mode = true;
+    CHECK(!omni_is_end_token(&ctx, 4));
+    CHECK(!omni_is_end_token(&ctx, 5));
+    return 0;
+}
+
+static int test_duplex_verify_and_unit_close() {
+    llama_backend_init();
+    auto model = make_kv_test_model(0.03f, 12);
+    CHECK(model);
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx = 256;
+    cparams.n_batch = cparams.n_ubatch = 32;
+    cparams.n_threads = cparams.n_threads_batch = 1;
+    cparams.no_perf = false;
+
+    // Token 5 is SPEAK. This earlier occurrence gives the n-gram draft
+    // four tokens beyond the first spoken anchor in the next reply.
+    llama_tokens prompt{1, 3, 5, 3, 3, 3, 3, 3, 3, 3};
+    constexpr llama_token listen_token = 4;
+    constexpr llama_token chunk_eos = 8;
+    constexpr llama_token turn_eos = 9;
+    constexpr llama_token forced_listen_failure = -2;
+    constexpr llama_token forced_listen_no_snapshot = -3;
+    for (const auto end_token :
+         {listen_token, turn_eos, chunk_eos, LLAMA_TOKEN_NULL, forced_listen_failure, forced_listen_no_snapshot}) {
+        const bool listen = end_token == listen_token;
+        const bool token_cap = end_token == LLAMA_TOKEN_NULL;
+        const bool no_snapshot = end_token == forced_listen_no_snapshot;
+        const bool fail_close = end_token == forced_listen_failure || no_snapshot;
+        cparams.n_ubatch = fail_close ? 1 : 32;
+        llama_context_ptr target(llama_init_from_model(model.get(), cparams));
+        CHECK(target);
+        CHECK(llama_decode(target.get(), llama_batch_get_one(prompt.data(), prompt.size())) == 0);
+        llama_synchronize(target.get());
+        llama_perf_context_reset(target.get());
+
+        common_params params;
+        params.n_ctx = 4096;
+        params.n_predict = token_cap ? 5 : 64;
+        params.sampling.temp = 0;
+        params.sampling.logit_bias = {{end_token == turn_eos ? turn_eos : 3, 100.0f}};
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE};
+        params.speculative.ngram_simple.size_n = 2;
+        params.speculative.ngram_simple.size_m = 4;
+        params.speculative.draft.n_max = 4;
+        common_sampler_ptr sampler(common_sampler_init(model.get(), params.sampling));
+        common_speculative_ptr spec(common_speculative_init(params.speculative, 1));
+        CHECK(sampler && spec);
+
+        TTSThreadInfo tts(8);
+        tts.stage = std::make_unique<OmniStageQueue<LLMOut>>(8);
+        omni_context ctx;
+        ctx.model = model.get();
+        ctx.ctx_llama = target.get();
+        ctx.ctx_sampler = sampler.get();
+        ctx.ctx_spec = spec.get();
+        ctx.duplex_mode = ctx.duplex_slot_protocol = ctx.ls_binary_mode = true;
+        ctx.special_token_listen = listen_token;
+        ctx.special_token_speak = 5;
+        ctx.slot_token_ai_spoken_end = 6;
+        ctx.special_token_unit_end = 7;
+        ctx.special_token_chunk_eos = chunk_eos;
+        ctx.special_token_turn_eos = turn_eos;
+        ctx.special_token_eos = 2;
+        ctx.force_listen_count = 0;
+        ctx.ls_speak_threshold = 1.0f;
+        ctx.current_turn_ended = listen;
+        ctx.n_past = prompt.size();
+        ctx.spec_prompt_tokens = prompt;
+        ctx.max_new_speak_tokens_per_chunk = 25;
+        ctx.use_tts = !listen;
+        ctx.tts_thread_info = &tts;
+
+        if (fail_close) {
+            ctx.force_listen_count = 1;
+            ctx.tts_thread_info = nullptr;
+            if (no_snapshot) {
+                ctx.ctx_spec = nullptr;
+            } else {
+                ctx.system_snapshot_n_past = ctx.n_past;
+                ctx.system_snapshot_canvas_pos = {ctx.n_past, ctx.n_past};
+                ctx.system_snapshot_spec_tokens = prompt;
+                auto & snapshot = ctx.system_state_snapshot;
+                snapshot.resize(llama_state_seq_get_size(target.get(), 0));
+                CHECK(!snapshot.empty());
+                CHECK(llama_state_seq_get_data(target.get(), snapshot.data(), snapshot.size(), 0) == snapshot.size());
+            }
+
+            struct {
+                const int & n_past;
+                int fail_at;
+                bool aborted = false;
+            } fault{ctx.n_past, ctx.n_past + 2};
+            llama_set_abort_callback(target.get(), [](void * data) {
+                auto & state = *static_cast<decltype(fault) *>(data);
+                state.aborted = state.n_past >= state.fail_at;
+                return state.aborted;
+            }, &fault);
+            CHECK(!duplex_do_decode(&ctx, &params, "", -1, false, 0, 0));
+            llama_set_abort_callback(target.get(), nullptr, nullptr);
+            CHECK(fault.aborted && ctx.audio_generation == 1);
+            CHECK(ctx.text_queue.empty() && ctx.text_done_flag);
+            CHECK(ctx.system_snapshot_restore_failed == no_snapshot);
+            if (!no_snapshot) {
+                CHECK(ctx.n_past == (int) prompt.size());
+                CHECK(ctx.canvas_pos.pos == ctx.n_past && ctx.canvas_pos.text_pos == ctx.n_past);
+                CHECK(llama_memory_seq_pos_max(llama_get_memory(target.get()), 0) == ctx.n_past - 1);
+                CHECK(ctx.spec_suspended && ctx.spec_prompt_tokens.empty());
+            }
+            continue;
+        }
+
+        CHECK(duplex_do_decode(&ctx, &params, "", -1, !listen, 0, 0));
+        llama_synchronize(target.get());
+        CHECK(ctx.ended_with_listen == listen);
+        const int added = token_cap ? params.n_predict + 2 : listen ? 3 : end_token == turn_eos ? 4 : 29;
+        CHECK(ctx.n_past == (int) prompt.size() + added);
+        CHECK(ctx.canvas_pos.pos == ctx.n_past && ctx.canvas_pos.text_pos == ctx.n_past);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(target.get()), 0) == ctx.n_past - 1);
+        CHECK(ctx.spec_prompt_tokens.size() == (size_t) ctx.n_past);
+        CHECK(ctx.spec_prompt_tokens[ctx.n_past - 3] == (token_cap ? 3 : end_token));
+        CHECK(ctx.spec_prompt_tokens[ctx.n_past - 2] == 6 && ctx.spec_prompt_tokens.back() == 7);
+        if (token_cap) {
+            CHECK(ctx.current_turn_ended && !ctx.text_queue.empty() && ctx.text_queue.back() == "__END_OF_TURN__");
+            CHECK(tts.stage->telemetry().depth == 1);
+            const auto item = tts.stage->pop();
+            CHECK(item && item->payload->token_ids == std::vector<llama_token>(4, 3));
+            CHECK(item->payload->llm_finish && item->payload->is_end_of_turn);
+        } else if (listen) {
+            CHECK(llama_perf_context(target.get()).n_p_eval == 3);
+            CHECK(tts.stage->telemetry().depth == 0);
+        } else if (end_token == turn_eos) {
+            CHECK(llama_perf_context(target.get()).n_p_eval == 3);
+            CHECK(tts.stage->telemetry().depth == 1);
+            const auto item = tts.stage->pop();
+            CHECK(item && item->payload->token_ids.empty());
+            CHECK(item->payload->llm_finish && item->payload->is_end_of_turn);
+            CHECK(ctx.current_turn_ended && !ctx.slide_last_was_listen);
+
+            // Live turn_id=5->6 regression: a LISTEN tick immediately following TURN_EOS
+            // must NOT enqueue a second empty is_end_of_turn flush to TTS.
+            CHECK(duplex_do_decode(&ctx, &params, "", -1, true, 0, 0));
+            CHECK(ctx.ended_with_listen && ctx.slide_last_was_listen);
+            CHECK(tts.stage->telemetry().depth == 0);
+        } else {
+            CHECK(llama_perf_context(target.get()).n_p_eval >= 8);
+            CHECK(tts.stage->telemetry().depth == 4);
+            for (const size_t size : {7, 7, 7, 4}) {
+                const auto item = tts.stage->pop();
+                CHECK(item && item->payload->token_ids == std::vector<llama_token>(size, 3));
+                CHECK(item->payload->hidden_states.size() == size * 32);
+            }
+        }
+    }
+    return 0;
 }
 
 static int test_duplex_htp_kv_config() {
@@ -4873,7 +5534,10 @@ static int test_paged_moe() {
     CHECK(profile_at(reserve_mib + draft_mib + 40 * expert_slot_mib - 1).draft_max == 0);
     const auto medium = profile_at(reserve_mib + draft_mib + 40 * expert_slot_mib);
     CHECK(medium.window == 32 && medium.draft_max == 2);
-    CHECK(profile_at(reserve_mib + draft_mib + 64 * expert_slot_mib - 1).window == 32);
+    CHECK(profile_at(reserve_mib + draft_mib + 56 * expert_slot_mib - 1).window == 32);
+    const auto intermediate = profile_at(reserve_mib + draft_mib + 56 * expert_slot_mib);
+    CHECK(intermediate.window == 48 && intermediate.draft_max == 4);
+    CHECK(profile_at(reserve_mib + draft_mib + 64 * expert_slot_mib - 1).window == 48);
     const auto large = profile_at(reserve_mib + draft_mib + 64 * expert_slot_mib);
     CHECK(large.window == 56 && large.draft_max == 4);
     const auto ample = profile_at(reserve_mib + draft_mib + 88 * expert_slot_mib);
@@ -4906,10 +5570,38 @@ static int test_paged_moe() {
         const auto video = omni_paged_moe_profile(10226, 6700, 347, 74, unknown_ram, true);
         CHECK(video.window == 16 && video.draft_max == 0);
     }
-    const auto hq4_cold_video = omni_paged_moe_profile(10226, 6700, 347, 74, phone_16gb, true);
+    CHECK(omni_paged_moe_reserve_mib(0, 0, 8192, true) == 6700);
+    CHECK(omni_paged_moe_reserve_mib(0, 0, 8192, false) == 4500);
+    CHECK(omni_paged_moe_reserve_mib(1600 * mib, 0, 8192, false) == 4500);
+    CHECK(omni_paged_moe_reserve_mib(2500 * mib, 0, 8192, false) == 4600);
+    CHECK(omni_paged_moe_reserve_mib(1850 * mib, 0, 8192, true) == 6700);
+    CHECK(omni_paged_moe_reserve_mib(1850 * mib, -1, 8192, true) == 6700);
+    constexpr int64_t hq4_dense = 2400 * mib;
+    const auto hq4_reserve = omni_paged_moe_reserve_mib(hq4_dense, 900 * mib, 8192, true);
+    const auto hq4_cold_video = omni_paged_moe_profile(10226, hq4_reserve, 347, 74, phone_16gb, true, hq4_dense);
     CHECK(hq4_cold_video.window == 32 && hq4_cold_video.chunk_slots == 8 &&
           hq4_cold_video.backings == 5 && hq4_cold_video.draft_max == 2);
     CHECK(hq4_cold_video.chunk_slots * hq4_cold_video.backings * 74 < hq4_cold_video.budget_mib);
+    CHECK(omni_prefill_batch_profile(hq4_cold_video, true).prefill_banks == 2);
+    // Widening would otherwise be possible with this cold-start memory reading.
+    CHECK(omni_paged_moe_profile(13000, hq4_reserve, 347, 74, phone_16gb, true, hq4_dense).window == 32);
+    CHECK(omni_paged_moe_profile(13000, 6700, 347, 74, phone_16gb, true).window == 32);
+    constexpr int64_t hq3_dense = 1850 * mib - 1;
+    constexpr int64_t hq3_vision = 550 * mib - 1;
+    const auto hq3_reserve = omni_paged_moe_reserve_mib(hq3_dense, hq3_vision, 8192, true);
+    CHECK(hq3_reserve == 5800);
+    CHECK(omni_paged_moe_reserve_mib(1850 * mib, hq3_vision, 9216, true) == 5928);
+    const auto hq3_cold_video = omni_paged_moe_profile(9469, hq3_reserve, 347, 59, phone_16gb, true, hq3_dense);
+    CHECK(hq3_cold_video.window == 48 && hq3_cold_video.draft_max == 4);
+    CHECK((hq3_cold_video.window + 8) * 59 <= hq3_cold_video.budget_mib);
+    CHECK(omni_prefill_batch_profile(hq3_cold_video, true).prefill_banks == 2);
+    const auto hq3_lighter = omni_paged_moe_reserve_mib(1600 * mib, hq3_vision, 8192, true);
+    CHECK(hq3_lighter == 5550);
+    const auto hq3_larger_window = omni_paged_moe_profile(9469, hq3_lighter, 347, 55, phone_16gb, true, 1600 * mib);
+    CHECK(hq3_larger_window.window == 56 && hq3_larger_window.draft_max == 4);
+    CHECK(omni_prefill_batch_profile(hq3_larger_window, true).prefill_banks == 2);
+    CHECK(omni_prefill_delta_maps(hq3_cold_video, 256, 2) == 64);
+    CHECK(omni_prefill_delta_maps(hq3_larger_window, 256, 2) == 32);
     const auto hq4_voice = omni_paged_moe_profile(10226, 4500, 347, 74, phone_16gb, false);
     CHECK(hq4_voice.window == 56 && hq4_voice.draft_max == 4);
     const auto hq4_24gb_video = omni_paged_moe_profile(17000, 6700, 347, 74);
@@ -4928,10 +5620,15 @@ static int test_hot_vision_htp_admission() {
 
 static int test_prefill_batch_profile() {
     OmniPagedMoeProfile profile{};
-    profile.window = 79;
+    profile.window = 31;
     const auto smaller_window = omni_prefill_batch_profile(profile, true);
     CHECK(smaller_window.n_batch == 512 && smaller_window.n_ubatch == 512 && smaller_window.prefill_banks == 1);
 
+    for (const int window : {32, 48, 56, 79}) {
+        profile.window = window;
+        const auto shared = omni_prefill_batch_profile(profile, true);
+        CHECK(shared.n_batch == 512 && shared.n_ubatch == 512 && shared.prefill_banks == 2);
+    }
     profile.window = 80;
     const auto shared = omni_prefill_batch_profile(profile, true);
     CHECK(shared.n_batch == 1024 && shared.n_ubatch == 512 && shared.prefill_banks == 2);
@@ -4945,13 +5642,24 @@ static int test_prefill_batch_profile() {
 static int test_progressive_boot_window() {
     CHECK(omni_progressive_boot_window(16, true) == 24);
     CHECK(omni_progressive_boot_window(32, true) == 40);
+    CHECK(omni_progressive_boot_window(40, true) == 40);
+    CHECK(omni_progressive_boot_window(48, true) == 56);
     CHECK(omni_progressive_boot_window(56, false) == 64);
-    CHECK(omni_progressive_boot_window(56, true) == 40);
-    CHECK(omni_progressive_boot_window(80, true) == 40);
+    CHECK(omni_progressive_boot_window(56, true) == 64);
+    CHECK(omni_progressive_boot_window(80, true) == 64);
     CHECK(omni_progressive_boot_window(80, false) == 88);
-    CHECK(omni_progressive_boot_window(120, true) == 40);
-    CHECK(omni_progressive_boot_window(160, true) == 40);
+    CHECK(omni_progressive_boot_window(120, true) == 64);
+    CHECK(omni_progressive_boot_window(160, true) == 64);
     CHECK(omni_progressive_boot_window(160, false) == 88);
+
+    constexpr int64_t k12GiB = 12LL * 1024 * 1024 * 1024;
+    constexpr int64_t k16GiB = 16LL * 1024 * 1024 * 1024;
+    CHECK(omni_duplex_graph_cache_size(true, 8500, k16GiB) == 16);
+    CHECK(omni_duplex_graph_cache_size(true, 7000, k16GiB) == 16);
+    CHECK(omni_duplex_graph_cache_size(true, 6999, k16GiB) == 8);
+    CHECK(omni_duplex_graph_cache_size(true, 8500, k12GiB) == 8);
+    CHECK(omni_duplex_graph_cache_size(false, 8500, k16GiB) == 8);
+    CHECK(omni_duplex_graph_cache_size(true, 7500, 0) == 16);
     return 0;
 }
 
@@ -4986,18 +5694,32 @@ static int test_duplex_t2w_first_window() {
     using namespace omni::flow;
     constexpr size_t full = Token2Mel::kDt;
     constexpr size_t overlap = Token2Mel::kPreLookahead;
-    CHECK(first_chunk_tokens(nullptr) == 16);
+    // Steady 28-token (25 main + 3 lookahead) window is the default; explicit overrides in [16, 28] remain honored.
+    CHECK(first_chunk_tokens(nullptr) == (int) full);
     for (const char * bad : {"", "15", "29", "-16", "16x", " 16", "99999999999999999999"}) {
-        CHECK(first_chunk_tokens(bad) == 16);
+        CHECK(first_chunk_tokens(bad) == (int) full);
     }
     for (int window = 16; window <= 28; ++window) {
         CHECK(first_chunk_tokens(std::to_string(window).c_str()) == window);
-        const DuplexT2WSchedule schedule{window, second_chunk_tokens(nullptr, window)};
-        CHECK(schedule.second == full);
-        CHECK(!schedule.ready_to_enqueue(window - overlap - 1));
-        CHECK(schedule.ready_to_enqueue(window - overlap));
-        CHECK(schedule.ready_to_enqueue(window - overlap + Token2Mel::kChunkMain));
+        CHECK(!duplex_t2w_ready_to_enqueue(window - overlap - 1, window));
+        CHECK(duplex_t2w_ready_to_enqueue(window - overlap, window));
+        const auto ramp = duplex_t2w_fast_start_windows(window) * (window - overlap);
+        CHECK(duplex_t2w_ready_to_enqueue(ramp + Token2Mel::kChunkMain, window));
     }
+    std::vector<size_t> enqueues_steady;
+    for (size_t generated = 0; generated <= 100; ++generated) {
+        if (duplex_t2w_ready_to_enqueue(generated, (int) full)) {
+            enqueues_steady.push_back(generated);
+        }
+    }
+    CHECK((enqueues_steady == std::vector<size_t>{25, 50, 75, 100}));
+    std::vector<size_t> enqueues;
+    for (size_t generated = 0; generated <= 100; ++generated) {
+        if (duplex_t2w_ready_to_enqueue(generated, 16)) {
+            enqueues.push_back(generated);
+        }
+    }
+    CHECK((enqueues == std::vector<size_t>{13, 26, 51, 76}));
     CHECK(duplex_t2w_window(15, 16, false).tokens == 0);
     CHECK(duplex_t2w_window(27, full, false).tokens == 0);
     CHECK(Token2Mel::valid_mel_frames(16, 16, false) == 26);
@@ -5007,13 +5729,14 @@ static int test_duplex_t2w_first_window() {
         for (const size_t first : {size_t{16}, full}) {
             // Exercise every EOF position, including the carried lookahead alone.
             size_t buffered = overlap;
-            size_t window = first;
+            int fast_start_remaining = duplex_t2w_fast_start_windows(first);
             size_t emitted_pcm = 0;
             size_t cached_mel = 0;
             for (size_t generated = 0; generated <= speech; ++generated) {
                 if (generated > 0) {
                     ++buffered;
                 }
+                const size_t window = fast_start_remaining > 0 ? first : full;
                 const auto frame = duplex_t2w_window(buffered, window, generated == speech);
                 if (frame.tokens == 0) {
                     continue;
@@ -5026,7 +5749,9 @@ static int test_duplex_t2w_first_window() {
                     (cached_mel + mel) * Token2Wav::kSamplesPerMel, frame.final);
                 cached_mel = Token2Wav::kMelCacheLen;
                 buffered -= frame.advance;
-                window = full;
+                if (!frame.final && fast_start_remaining > 0) {
+                    --fast_start_remaining;
+                }
             }
             CHECK(buffered == 0);
             CHECK(emitted_pcm == (speech + overlap) * Token2Mel::kMelFramesPerToken * Token2Wav::kSamplesPerMel);
@@ -5035,74 +5760,56 @@ static int test_duplex_t2w_first_window() {
     return 0;
 }
 
-static int test_duplex_t2w_second_window() {
+// The producer sends the tail as one packet. It can cross a short window
+// boundary before the full graph consumes the remainder.
+static int test_duplex_t2w_packets() {
     using namespace omni::flow;
     constexpr size_t overlap = Token2Mel::kPreLookahead;
-    constexpr int full = Token2Mel::kDt;
-    for (const char * bad : {"", "15", "17", "19", "25", "28", " 16", "16x", "-19", "016"}) {
-        CHECK(second_chunk_tokens(bad, 16) == full);
-    }
-    for (int first = 17; first <= full; ++first) {
-        CHECK(second_chunk_tokens("16", first) == full);
-    }
-    for (int second : {16, full}) {
-        const DuplexT2WSchedule schedule{16, second_chunk_tokens(std::to_string(second).c_str(), 16)};
-        CHECK(schedule.window(0) == 16);
-        CHECK(schedule.window(1) == static_cast<size_t>(second));
-        CHECK(schedule.window(2) == full);
-        const size_t second_end = second == 16 ? 26 : 38;
-        for (size_t total = 0; total <= second_end + 25; ++total) {
-            CHECK(schedule.ready_to_enqueue(total) ==
-                  (total == 13 || total == second_end || total == second_end + 25));
-        }
+    constexpr size_t packet = Token2Mel::kChunkMain;
+    CHECK(!duplex_t2w_enqueue_mid_chunk(25, 28, true));
+    CHECK(!duplex_t2w_enqueue_mid_chunk(25, 28, false)); // earlier packet may have ended early
+    CHECK(duplex_t2w_enqueue_mid_chunk(13, 16, false));
+    CHECK(!duplex_t2w_enqueue_mid_chunk(13, 16, true));
+    CHECK(duplex_t2w_enqueue_mid_chunk(26, 16, false));
+    CHECK(duplex_t2w_enqueue_mid_chunk(51, 16, false));
 
-        // A full 26-token packet can itself carry EOS. With the three
-        // prefix tokens it drains as a short hop and a 16-token *final*
-        // window. The latter must render its lookahead, not retain it.
-        const auto first = duplex_t2w_window(26 + overlap, schedule.window(0), true);
-        CHECK(!first.final && first.advance == 13);
-        const auto tail = duplex_t2w_window(26 + overlap - first.advance, schedule.window(1), true);
-        CHECK(tail.final && tail.tokens == 16 && tail.advance == 16);
-        CHECK(Token2Mel::valid_mel_frames(full, tail.tokens, true) == 32);
-
-        // Normal packets can stream before their 26th token. An entire
-        // final packet arrives in one push and can drain several windows.
-        for (size_t speech = 1; speech <= 156; ++speech) {
-            const size_t streaming = speech / 26 * 26;
-            size_t buffered = overlap;
-            size_t windows = 0;
-            size_t samples = 0;
-            size_t final_count = 0;
-            for (size_t total = 1; total <= streaming + 1; ++total) {
-                const bool flush = total > streaming;
-                buffered += flush ? speech - streaming : 1;
-                if (!flush) {
-                    const bool ready = schedule.ready_to_enqueue(total);
-                    CHECK(ready == (buffered == schedule.window(windows)));
-                    if (!ready && total % 26 != 0) {
-                        continue;
+    for (int first = 16; first <= 28; ++first) {
+        for (size_t chunks = 0; chunks <= 6; ++chunks) {
+            for (size_t tail = chunks ? 0 : 1; tail <= 26; ++tail) {
+                size_t buffered = overlap, sent = 0, pcm = 0, cache = 0;
+                int remaining = duplex_t2w_fast_start_windows(first);
+                int finals = 0;
+                const size_t nonfinal = chunks * packet;
+                const size_t total = nonfinal + tail;
+                for (size_t i = 1; i <= nonfinal + 1; ++i) {
+                    const bool end = i > nonfinal;
+                    if (!end) {
+                        const bool boundary = i % packet == 0;
+                        const bool early = duplex_t2w_enqueue_mid_chunk(i, first, boundary);
+                        CHECK(!boundary || !early);
+                        if (!boundary && !early) continue;
+                    }
+                    const size_t next = end ? total : i;
+                    buffered += next - sent;
+                    sent = next;
+                    while (buffered) {
+                        const size_t width = remaining ? first : Token2Mel::kDt;
+                        const auto frame = duplex_t2w_window(buffered, width, end);
+                        if (!frame.tokens) break;
+                        CHECK(frame.advance > 0 && frame.advance <= buffered);
+                        CHECK(!frame.final || end);
+                        const size_t mel = Token2Mel::valid_mel_frames(
+                            frame.final ? Token2Mel::kDt : width, frame.tokens, frame.final);
+                        pcm += Token2Wav::emitted_samples((cache + mel) * Token2Wav::kSamplesPerMel, frame.final);
+                        cache = Token2Wav::kMelCacheLen;
+                        buffered -= frame.advance;
+                        if (!frame.final && remaining) --remaining;
+                        finals += frame.final;
                     }
                 }
-                while (buffered) {
-                    const auto frame = duplex_t2w_window(buffered, schedule.window(windows), flush);
-                    if (!frame.tokens) {
-                        CHECK(!flush);
-                        break;
-                    }
-                    CHECK(frame.final == (flush && buffered <= full));
-                    CHECK(frame.advance + (frame.final ? 0 : overlap) == frame.tokens);
-                    const size_t mel = Token2Mel::valid_mel_frames(
-                        frame.final ? full : schedule.window(windows), frame.tokens, frame.final);
-                    CHECK(mel == frame.advance * Token2Mel::kMelFramesPerToken);
-                    const size_t cache = windows ? Token2Wav::kMelCacheLen : 0;
-                    samples += Token2Wav::emitted_samples((cache + mel) * Token2Wav::kSamplesPerMel, frame.final);
-                    buffered -= frame.advance;
-                    final_count += frame.final;
-                    ++windows;
-                }
+                CHECK(buffered == 0 && finals == 1);
+                CHECK(pcm == (total + overlap) * Token2Mel::kMelFramesPerToken * Token2Wav::kSamplesPerMel);
             }
-            CHECK(final_count == 1 && buffered == 0);
-            CHECK(samples == (speech + overlap) * Token2Mel::kMelFramesPerToken * Token2Wav::kSamplesPerMel);
         }
     }
     return 0;
@@ -5124,14 +5831,19 @@ static int test_t2w_nt2_cache_selection() {
 
     const auto nt2 = (dir / "prompt_cache-nt2.gguf").string();
     const auto nt3 = (dir / "prompt_cache-nt3.gguf").string();
+    const auto nt4 = (dir / "prompt_cache-nt4.gguf").string();
+    const auto nt6 = (dir / "prompt_cache-nt6.gguf").string();
     const auto legacy = (dir / "prompt_cache.gguf").string();
-    const auto resolve = [&](const char * cache_override, const char * nt) {
-        for (const auto & path : t2w_prompt_cache_candidates(dir.string(), true, cache_override, nt)) {
+    const auto resolve_mode = [&](bool duplex, const char * cache_override, const char * nt) {
+        for (const auto & path : t2w_prompt_cache_candidates(dir.string(), duplex, cache_override, nt)) {
             if (t2w_prompt_cache_is_usable(path)) {
                 return path;
             }
         }
         return std::string{};
+    };
+    const auto resolve = [&](const char * cache_override, const char * nt) {
+        return resolve_mode(true, cache_override, nt);
     };
     const auto write_cache = [&](const std::string & path, int steps) {
         const ggml_context_ptr ctx(ggml_init({8192, nullptr, false}));
@@ -5164,6 +5876,25 @@ static int test_t2w_nt2_cache_selection() {
     CHECK(resolve("", "2") == nt2);
     CHECK(resolve("nt2", "") == nt2);
     CHECK(resolve("nt3", "2") == nt3);
+    // Duplex default order is nt4 -> nt3 -> nt6 -> prompt_cache.gguf; explicit overrides remain honored.
+    CHECK(write_cache(nt4, 4));
+    CHECK(write_cache(nt6, 6));
+    CHECK(resolve("", "") == nt4);
+    CHECK(resolve("", "3") == nt3);
+    CHECK(resolve("", "4") == nt4);
+    CHECK(resolve("", "6") == nt6);
+    CHECK(resolve("nt4", "") == nt4);
+    CHECK(resolve("nt3", "") == nt3);
+    CHECK(resolve("nt6", "") == nt6);
+    CHECK(resolve("", "2") == nt2);
+    // Non-duplex default order remains nt6 -> nt4 -> nt3.
+    CHECK(resolve_mode(false, "", "") == nt6);
+    CHECK(fs::remove(nt4));
+    CHECK(resolve("", "") == nt3);
+    CHECK(fs::remove(nt3));
+    CHECK(resolve("", "") == nt6);
+    CHECK(write_cache(nt3, 3));
+    CHECK(fs::remove(nt6));
     std::ofstream(nt2 + ".part").put('x');
     CHECK(resolve("", "2") == nt3);
     CHECK(fs::remove(nt2 + ".part"));
@@ -5173,6 +5904,125 @@ static int test_t2w_nt2_cache_selection() {
     CHECK(resolve("", "2") == legacy);
     CHECK(fs::remove(legacy));
     CHECK(resolve("", "2").empty());
+    return 0;
+}
+
+static int test_t2w_dsp_smoothness() {
+    using namespace omni::flow;
+    using namespace omni::flow::token2wav_utils;
+    constexpr int64_t overlap = Token2Wav::kSourceCacheLen;  // 3840 (160 ms)
+    constexpr int64_t fade_len = Token2Wav::kCrossfadeLen;   // 480 (20 ms)
+    constexpr int64_t max_lag = Token2Wav::kWsolaMaxLag;     // 144 (+-6 ms)
+
+    // 1. Exact-zero-edge Hann crossfade window & unity sum.
+    std::vector<float> hann;
+    ensure_hann_crossfade_window(fade_len, hann);
+    CHECK((int64_t) hann.size() == fade_len);
+    CHECK(hann.front() == 0.0f && hann.back() == 1.0f);
+    for (int64_t i = 0; i < fade_len; ++i) {
+        CHECK(std::isfinite(hann[(size_t) i]));
+        CHECK(hann[(size_t) i] >= 0.0f && hann[(size_t) i] <= 1.0f);
+        if (i > 0) {
+            CHECK(hann[(size_t) i] >= hann[(size_t) (i - 1)] - 1e-6f);
+        }
+    }
+    std::vector<float> win2n;
+    ensure_hamming_window_2n(overlap, win2n);
+    CHECK((int64_t) win2n.size() == 2 * overlap);
+    CHECK(win2n[0] == 0.0f && win2n[(size_t) overlap] == 1.0f);
+    CHECK(win2n[(size_t) (overlap - 1)] == 1.0f && win2n[(size_t) (2 * overlap - 1)] == 0.0f);
+    for (int64_t i = 0; i < overlap; ++i) {
+        CHECK(std::fabs((win2n[(size_t) i] + win2n[(size_t) (i + overlap)]) - 1.0f) < 1e-6f);
+    }
+
+    // 2. WSOLA phase micro-alignment on synthetic shifted sine waves (+37 and -41 samples).
+    constexpr double pi = 3.14159265358979323846;
+    const double omega = 2.0 * pi * 220.0 / (double) Token2Wav::kSampleRate;  // 220 Hz voiced pitch (~109-sample period)
+    for (const int64_t shift : {int64_t{0}, int64_t{37}, int64_t{-41}}) {
+        std::vector<float> prev_tail((size_t) overlap);
+        for (int64_t i = 0; i < overlap; ++i) {
+            prev_tail[(size_t) i] = (float) (0.5 * std::sin(omega * (double) i));
+        }
+        const int64_t wave_len = overlap + 24000;
+        std::vector<float> wave((size_t) wave_len);
+        for (int64_t i = 0; i < wave_len; ++i) {
+            // Delayed by `shift` samples => wave[i + shift] == sin(omega * i).
+            wave[(size_t) i] = (float) (0.5 * std::sin(omega * (double) (i - shift)));
+        }
+        std::vector<float> tail_before(wave.end() - overlap, wave.end());
+        std::vector<float> scratch;
+        const int64_t lag = wsola_fade_in_out_b1(wave, prev_tail, hann, scratch, overlap, max_lag);
+        CHECK(lag == shift);
+        CHECK((int64_t) wave.size() == wave_len - shift);
+        // Entire spliced region must match the continuous ideal sine wave (zero phase cancellation / buzz).
+        for (int64_t i = 0; i < (int64_t) wave.size(); ++i) {
+            const float expected = (float) (0.5 * std::sin(omega * (double) i));
+            CHECK(std::isfinite(wave[(size_t) i]));
+            CHECK(std::fabs(wave[(size_t) i] - expected) < 1e-4f);
+        }
+        // Tail preserved bit-for-bit so next chunk's voc_speech_cache_bt_ stays aligned with mel cache.
+        for (int64_t i = 0; i < overlap; ++i) {
+            CHECK(wave[wave.size() - (size_t) overlap + (size_t) i] == tail_before[(size_t) i]);
+        }
+    }
+
+    // 3. Silence stays at lag=0 (never randomly shifts) and short edge lengths never OOB.
+    {
+        std::vector<float> zeros_tail((size_t) overlap, 0.0f);
+        std::vector<float> zeros_wave((size_t) (overlap + 480), 0.0f);
+        std::vector<float> scratch;
+        CHECK(wsola_fade_in_out_b1(zeros_wave, zeros_tail, hann, scratch, overlap, max_lag) == 0);
+        CHECK((int64_t) zeros_wave.size() == overlap + 480);
+
+        std::vector<float> short_wave((size_t) (overlap - 10), 0.1f);
+        CHECK(wsola_fade_in_out_b1(short_wave, zeros_tail, hann, scratch, overlap, max_lag) == 0);
+        CHECK((int64_t) short_wave.size() == overlap - 10);
+    }
+
+    // 4. Soft-clip limiter (identity <= 0.92, strictly |y| < 1.0 above, NaN/Inf sanitized) + DC blocker convergence.
+    {
+        float xp = 0.0f;
+        float yp = 0.0f;
+        std::vector<float> dc_signal(2400, 0.25f);
+        apply_dc_blocker_and_soft_clip_b1(dc_signal, xp, yp);
+        CHECK(std::fabs(dc_signal.back()) < 0.002f);
+
+        // Continuity across chunks (carrying xp/yp) and peak limiting.
+        xp = 0.0f;
+        yp = 0.0f;
+        std::vector<float> peaks = {0.0f, 0.5f, -0.92f, 0.92f, 1.5f, -2.5f, 100.0f, -1e6f,
+                                    std::numeric_limits<float>::quiet_NaN(),
+                                    std::numeric_limits<float>::infinity()};
+        apply_dc_blocker_and_soft_clip_b1(peaks, xp, yp);
+        for (float v : peaks) {
+            CHECK(std::isfinite(v));
+            CHECK(std::fabs(v) < 1.0f);
+        }
+
+        // Verify identity inside [-0.92, +0.92] when DC state is at zero.
+        xp = 0.0f;
+        yp = 0.0f;
+        std::vector<float> mid = {0.42f};
+        apply_dc_blocker_and_soft_clip_b1(mid, xp, yp);
+        CHECK(std::fabs(mid[0] - 0.42f) < 1e-6f);
+    }
+
+    // 5. 6 ms (144-sample) edge fade-in & fade-out de-click ramp.
+    {
+        std::vector<float> buf(600, 0.8f);
+        apply_edge_fade_b1(buf, true, true, Token2Wav::kEdgeFadeLen);
+        CHECK(buf.front() == 0.0f);
+        CHECK(buf.back() == 0.0f);
+        CHECK(std::fabs(buf[300] - 0.8f) < 1e-6f);
+        for (int64_t i = 1; i < Token2Wav::kEdgeFadeLen; ++i) {
+            CHECK(buf[(size_t) i] >= buf[(size_t) (i - 1)] - 1e-6f);
+        }
+        // Short buffer (< fade_samples) handled safely with zero NaN/OOB.
+        std::vector<float> tiny(32, 0.5f);
+        apply_edge_fade_b1(tiny, true, true, Token2Wav::kEdgeFadeLen);
+        CHECK(tiny.front() == 0.0f && tiny.back() == 0.0f);
+        CHECK(tiny[16] > 0.0f && std::isfinite(tiny[16]));
+    }
     return 0;
 }
 
@@ -5202,7 +6052,10 @@ int main(int argc, char ** argv) {
     if (test_dspark_htp_pinning() != 0) return 1;
     if (test_prefill_and_verify_limits() != 0) return 1;
     if (test_duplex_t2w_first_window() != 0) return 1;
-    if (test_duplex_t2w_second_window() != 0) return 1;
+    if (test_duplex_t2w_packets() != 0) return 1;
+    if (test_t2w_dsp_smoothness() != 0) return 1;
+    if (test_simplex_eog() != 0) return 1;
+    if (test_duplex_verify_and_unit_close() != 0) return 1;
     if (test_t2w_nt2_cache_selection() != 0) return 1;
     if (test_duplex_htp_kv_config() != 0) return 1;
     if (test_tts_context_settings() != 0) return 1;
@@ -5225,6 +6078,9 @@ int main(int argc, char ** argv) {
     if (test_token2mel_env_parsers_l2_norm_and_fa_align() != 0) return 1;
     if (test_token2mel_host_cache_upload_retry() != 0) return 1;
     if (test_token2mel_transfer_faults_and_lock_contracts() != 0) return 1;
+    if (test_vocoder_reflect_pad_and_cumsum_parity() != 0) return 1;
+    if (test_vocoder_fused_snake_and_precision_probe() != 0) return 1;
+    if (test_vocoder_env_device_policy_and_fault_rollback() != 0) return 1;
     if (test_parallel_init_coordinator() != 0) return 1;
     if (test_parallel_init_env_and_serial_rollback() != 0) return 1;
     if (test_split_token2wav_failure_cleanup() != 0) return 1;

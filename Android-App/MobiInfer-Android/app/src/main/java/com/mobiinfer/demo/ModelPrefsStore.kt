@@ -44,6 +44,8 @@ object ModelPrefsStore {
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_CONTEXT_FOLDING_ENABLED = "context_folding_enabled"
+    const val KEY_OMNI_DUPLEX_MEDIA_AUDIO = "omni_duplex_media_audio"
+    const val KEY_OMNI_DUPLEX_BARGE_IN_SENSITIVITY = "omni_duplex_barge_in_sensitivity"
     const val KEY_KV_CACHE_PRECISION = "kv_cache_precision"
     const val KV_PRECISION_AUTO = "auto"
     const val KV_PRECISION_F16 = "f16"
@@ -654,6 +656,50 @@ object ModelPrefsStore {
 
     internal fun setContextFoldingEnabled(preferences: SharedPreferences, enabled: Boolean) {
         preferences.edit().putBoolean(KEY_CONTEXT_FOLDING_ENABLED, enabled).apply()
+    }
+
+    /**
+     * Opt-in full-duplex media audio routing (default OFF).
+     * When OFF, duplex calls use voice communication routing with hardware AEC.
+     * When ON, duplex calls use USAGE_MEDIA + ALLOW_CAPTURE_BY_ALL so system
+     * screen recorders can capture AI voice alongside stricter VAD echo guard.
+     */
+    fun getDuplexMediaAudioEnabled(context: Context): Boolean =
+        getDuplexMediaAudioEnabled(prefs(context))
+
+    internal fun getDuplexMediaAudioEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_OMNI_DUPLEX_MEDIA_AUDIO, false)
+
+    fun setDuplexMediaAudioEnabled(context: Context, enabled: Boolean) =
+        setDuplexMediaAudioEnabled(prefs(context), enabled)
+
+    internal fun setDuplexMediaAudioEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_OMNI_DUPLEX_MEDIA_AUDIO, enabled).apply()
+    }
+
+    /**
+     * Full-duplex barge-in VAD sensitivity during AI playback (default [DuplexBargeInSensitivity.BALANCED]).
+     * Applies on the next call without triggering a model reload.
+     */
+    fun getDuplexBargeInSensitivity(context: Context): DuplexBargeInSensitivity =
+        getDuplexBargeInSensitivity(prefs(context))
+
+    internal fun getDuplexBargeInSensitivity(preferences: SharedPreferences): DuplexBargeInSensitivity =
+        DuplexBargeInSensitivity.fromPrefValue(
+            preferences.getString(
+                KEY_OMNI_DUPLEX_BARGE_IN_SENSITIVITY,
+                DuplexBargeInSensitivity.BALANCED.prefValue,
+            )
+        )
+
+    fun setDuplexBargeInSensitivity(context: Context, value: DuplexBargeInSensitivity) =
+        setDuplexBargeInSensitivity(prefs(context), value)
+
+    internal fun setDuplexBargeInSensitivity(
+        preferences: SharedPreferences,
+        value: DuplexBargeInSensitivity,
+    ) {
+        preferences.edit().putString(KEY_OMNI_DUPLEX_BARGE_IN_SENSITIVITY, value.prefValue).apply()
     }
 
     /**

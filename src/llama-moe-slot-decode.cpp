@@ -45,7 +45,8 @@ bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_r
     if (!st.enabled) {
         return false;
     }
-    if (batch_rows == 1 && n_rows == 1 && env.dsp_stage2_fixed_window && st.stage2_slot_table) {
+    if (batch_rows == 1 && n_rows == 1 && env.dsp_slot_map_stage2 && st.stage2_slot_table &&
+        layer_stage2_window_meets_floor(st, /*check_backed=*/true)) {
         // The regular host map measures consecutive unassisted hits while
         // the layer warms. Verify batches retain split I/O overlap.
         return false;

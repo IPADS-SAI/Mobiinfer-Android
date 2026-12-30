@@ -318,6 +318,21 @@ void test_live_pressure_test_hooks() {
           "overflow LLAMA_MOE_TEST_MEMAVAIL_KB rejected");
 }
 
+void test_multi_graph_cache_threshold() {
+    CHECK(llama_context_runtime_config::k_graph_cache_multi_max_tokens == 128u,
+          "multi-slot graph cache threshold is 128 tokens");
+    for (uint32_t tok : { 1u, 2u, 5u, 16u, 27u, 66u, 78u, 128u }) {
+        CHECK(llama_context_runtime_config::can_use_multi_graph_cache(false, 16, tok),
+              "duplex/decode graph n_tokens <= 128 uses multi-slot cache");
+    }
+    CHECK(!llama_context_runtime_config::can_use_multi_graph_cache(false, 16, 129u),
+          "wide prefill n_tokens > 128 stays on slot 0");
+    CHECK(!llama_context_runtime_config::can_use_multi_graph_cache(false, 1, 66u),
+          "cache_cap == 1 disables multi-slot cache");
+    CHECK(!llama_context_runtime_config::can_use_multi_graph_cache(true, 16, 66u),
+          "graph_reuse_disable disables multi-slot cache");
+}
+
 } // namespace
 
 int main() {
@@ -326,6 +341,7 @@ int main() {
     test_runtime_config_overrides_and_clamping();
     test_layout_epoch_transitions();
     test_live_pressure_test_hooks();
+    test_multi_graph_cache_threshold();
 
     std::printf("test-context-runtime-config: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

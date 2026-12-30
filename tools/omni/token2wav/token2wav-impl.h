@@ -1845,7 +1845,8 @@ struct hg2_f0_predictor {
     bool          is_causal     = false;
     ggml_tensor * hg_f0_predictor_build_graph(ggml_context * ctx,
                                               ggml_tensor *  x_c80_t_b,
-                                              bool           use_cpu_custom_ops = false) const;
+                                              bool           use_cpu_custom_ops = false,
+                                              bool           promote_f32        = false) const;
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -1855,12 +1856,15 @@ namespace omni {
 namespace vocoder {
 namespace hifigan2 {
 struct hg2_gguf_model_loader {
-    gguf_context *        ctx_gguf    = nullptr;
-    ggml_context *        ctx_meta    = nullptr;
-    ggml_context *        ctx_data    = nullptr;
-    ggml_backend_t        backend     = nullptr;
-    ggml_backend_buffer_t buf_weights = nullptr;
+    gguf_context *        ctx_gguf       = nullptr;
+    ggml_context *        ctx_meta       = nullptr;
+    ggml_context *        ctx_data       = nullptr;
+    ggml_context *        ctx_inv_alpha  = nullptr;
+    ggml_backend_t        backend        = nullptr;
+    ggml_backend_buffer_t buf_weights    = nullptr;
+    ggml_backend_buffer_t buf_inv_alpha  = nullptr;
     std::unordered_map<std::string, ggml_tensor *> tensors;
+    std::unordered_map<std::string, ggml_tensor *> inv_alpha_tensors;
     std::string                                    path;
     bool                                           is_causal           = false;
     bool                                           has_causal_kv       = false;
@@ -1870,6 +1874,7 @@ struct hg2_gguf_model_loader {
     void          hg_gguf_model_loader_reset();
     bool          hg_gguf_model_loader_load_from_file(const std::string & gguf_path, ggml_backend_t backend_in);
     ggml_tensor * hg_gguf_model_loader_get_tensor(const std::string & name) const;
+    ggml_tensor * hg_gguf_model_loader_get_inv_alpha(const std::string & name) const;
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -1934,7 +1939,8 @@ struct hg2_snake {
                                               ggml_tensor *  x_tcb,
                                               ggml_tensor *  alpha_c,
                                               bool           use_cpu_custom_ops = false,
-                                              bool           fuse_f16_cast = false);
+                                              bool           fuse_f16_cast = false,
+                                              ggml_tensor *  inv_alpha_c = nullptr);
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -1953,11 +1959,14 @@ struct hg2_resblock {
     };
     std::vector<ggml_tensor *> activations1_alpha;
     std::vector<ggml_tensor *> activations2_alpha;
+    std::vector<ggml_tensor *> activations1_inv_alpha;
+    std::vector<ggml_tensor *> activations2_inv_alpha;
     std::vector<hg2_resblock_conv> convs1;
     std::vector<hg2_resblock_conv> convs2;
     ggml_tensor * hg_resblock_build_graph(ggml_context * ctx,
                                           ggml_tensor *  x_tcb,
-                                          bool           use_cpu_custom_ops = false) const;
+                                          bool           use_cpu_custom_ops = false,
+                                          bool           promote_f32        = false) const;
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -1992,12 +2001,14 @@ struct hg2_stft16_params {
     ggml_tensor * dft_sin_t = nullptr;
     ggml_tensor * nyq_sign  = nullptr;
     ggml_tensor * istft_ola_kernel = nullptr;
+    ggml_tensor * reflect_rev_idx  = nullptr;
     std::vector<float> host_window;
     std::vector<float> host_window_sq;
     std::vector<float> host_dft_cos_t;
     std::vector<float> host_dft_sin_t;
     std::vector<float> host_nyq_sign;
     std::vector<float> host_istft_ola_kernel;
+    std::vector<int32_t> host_reflect_rev_idx;
     bool hg_stft16_params_init(ggml_context * ctx);
     bool hg_stft16_params_build_consts(ggml_context * ctx);
     bool hg_stft16_params_upload_consts(ggml_backend_t backend);
@@ -2023,7 +2034,8 @@ namespace vocoder {
 namespace hifigan2 {
 struct hg2_stft16 {
     static ggml_tensor * build_windowed_frames(ggml_context * ctx, ggml_tensor * x_tb,
-                                               ggml_tensor * window, bool use_cpu_custom_ops);
+                                               ggml_tensor * window, bool use_cpu_custom_ops,
+                                               ggml_tensor * reflect_rev_idx = nullptr);
     static bool hg_stft16_build_graph(ggml_context *            ctx,
                                        const hg2_stft16_params & params,
                                        ggml_tensor *             x_tb,
@@ -2047,11 +2059,13 @@ struct hg2_hift_generator {
     static constexpr int32_t HG2_UPSAMPLE_0 = 8;
     static constexpr int32_t HG2_UPSAMPLE_1 = 5;
     static constexpr int32_t HG2_UPSAMPLE_2 = 3;
-    float   lrelu_slope         = 0.1f;
-    float   audio_limit         = 0.99f;
-    bool    is_causal           = false;
-    bool    use_cpu_custom_ops  = false;
-    int32_t conv_pre_look_right = 4;
+    float   lrelu_slope               = 0.1f;
+    float   audio_limit               = 0.99f;
+    bool    is_causal                 = false;
+    bool    use_cpu_custom_ops        = false;
+    bool    f16_acc_promote_sensitive = false;
+    bool    force_f32_mulmat_prec     = false;
+    int32_t conv_pre_look_right       = 4;
     hg2_stft16_params dsp;
     hg2_f0_predictor  f0_pred;
     hg2_source_nsf2   source_nsf;
@@ -2139,6 +2153,10 @@ private:
     uint64_t generation_ = 0;
 };
 
+bool   voc_hg2_backend_supports_graph_ops(ggml_backend_t backend);
+bool   voc_hg2_backend_f16_mulmat_accumulates_f32(ggml_backend_t backend);
+double voc_hg2_resolve_slow_gpu_fallback_ms(const char * env_val, double chunk_audio_ms, bool weights_are_f16);
+
 struct voc_hg2_runner;
 struct voc_hg2_model {
     std::string gguf_path;
@@ -2153,18 +2171,24 @@ struct voc_hg2_model {
                                       const std::string & device,
                                       int32_t             num_threads_in,
                                       int64_t             first_mel_frames = 50,
-                                      const duplex_cpu::stage & cpu_budget = {},
-                                      bool repeat_first_window = false);
+                                      const duplex_cpu::stage & cpu_budget = {});
     void voc_hg2_model_set_num_threads(int32_t n_threads);
     void voc_hg2_model_free();
 
+    bool   uses_vulkan() const;
+    bool   weights_are_f16() const { return weights_f16_; }
+    bool   did_warmup_slow_gpu_fallback() const { return warmup_slow_gpu_fallback_done_; }
+    double last_compute_ms() const { return last_compute_ms_; }
     ggml_threadpool_t cpu_threadpool() const { return cpu_pool_.get(); }
 
 private:
     friend struct voc_hg2_runner;
     // The backend borrows this pool. Model setup/teardown require exclusive ownership.
     std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> cpu_pool_{nullptr, ggml_threadpool_free};
-    bool cpu_pool_pinned_ = false;
+    bool   cpu_pool_pinned_               = false;
+    bool   weights_f16_                   = false;
+    bool   warmup_slow_gpu_fallback_done_ = false;
+    double last_compute_ms_               = 0.0;
     std::mutex exec_mutex_;
 };
 struct voc_hg2_runner {
@@ -2410,16 +2434,34 @@ void crop_t_tail_b1(const std::vector<float> & in_bt, int64_t keep_T, std::vecto
 
 void ensure_hamming_window_2n(int64_t n, std::vector<float> & window_out);
 
+void ensure_hann_crossfade_window(int64_t fade_len, std::vector<float> & window_out);
+
 void fade_in_out_b1(std::vector<float> &       wave_inout,
                     const std::vector<float> & prev_tail,
                     const std::vector<float> & window_2n,
                     int64_t                    n);
 
+int64_t wsola_fade_in_out_b1(std::vector<float> &       wave_inout,
+                             const std::vector<float> & prev_tail,
+                             const std::vector<float> & fade_window,
+                             std::vector<float> &       scratch_buf,
+                             int64_t                    overlap_n,
+                             int64_t                    max_lag = 144);
+
+void apply_dc_blocker_and_soft_clip_b1(std::vector<float> & wave_inout,
+                                       float &              dc_x_prev,
+                                       float &              dc_y_prev);
+
+void apply_edge_fade_b1(std::vector<float> & wave_inout,
+                        bool                 fade_in,
+                        bool                 fade_out,
+                        int64_t              fade_samples = 144);
+
 }  // namespace token2wav_utils
 
 class Token2Wav {
   public:
-    Token2Wav()  = default;
+    Token2Wav();
     ~Token2Wav() = default;
 
     Token2Wav(const Token2Wav &)             = delete;
@@ -2471,28 +2513,55 @@ class Token2Wav {
     bool reset_stream();
     void set_num_threads(int n_threads);
 
-    void set_first_chunk_tokens(int tokens);
-    int second_chunk_tokens() const { return t2m_.is_ane_mode() ? Token2Mel::kDt : second_chunk_tokens_; }
+    void set_first_chunk_tokens(int tokens) { t2m_.set_first_chunk_tokens(tokens); }
     int first_chunk_tokens() const { return t2m_.first_chunk_tokens(); }
+    bool vocoder_uses_vulkan() const;
+    bool did_vocoder_slow_gpu_fallback() const;
+    static std::string resolve_vocoder_device(const std::string & requested_device,
+                                              bool                t2m_uses_vulkan,
+                                              const char *        env_override,
+                                              bool                default_auto_vulkan);
     static void sync_vulkan_lock_for_stage(std::unique_lock<std::mutex> * vulkan_lock,
                                            bool                           had_vulkan_lock,
                                            bool                           stage_uses_vulkan);
 
-    static constexpr int32_t kSampleRate = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLING_RATE;
+    static constexpr int32_t kSampleRate     = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLING_RATE;
     static constexpr int32_t kMelCacheLen    = 8;
     static constexpr int32_t kSamplesPerMel  = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLES_PER_MEL;
     static constexpr int32_t kSourceCacheLen = kMelCacheLen * kSamplesPerMel;
+    static constexpr int32_t kCrossfadeLen   = kSamplesPerMel;  // 20 ms @ 24 kHz
+    static constexpr int32_t kWsolaMaxLag    = 144;             // +-6 ms @ 24 kHz
+    static constexpr int32_t kEdgeFadeLen    = 144;             // 6 ms @ 24 kHz
 
     static constexpr int64_t emitted_samples(int64_t vocoder_samples, bool final) {
         return !final && vocoder_samples > kSourceCacheLen ? vocoder_samples - kSourceCacheLen : vocoder_samples;
     }
 
   private:
-    Token2Mel t2m_;
-    int second_chunk_tokens_ = Token2Mel::kDt;
+    bool try_fallback_slow_gpu_vocoder_to_cpu_(std::unique_lock<std::mutex> * vulkan_lock);
 
-    omni::vocoder::voc_hg2_model  voc_model_{};
-    omni::vocoder::voc_hg2_runner voc_runner_{};
+    struct PendingVocoderInit {
+        bool              deferred         = false;
+        std::string       gguf_path;
+        std::string       requested_device;
+        int               first_mel_frames = 50;
+        duplex_cpu::stage cpu_budget{};
+    };
+
+    Token2Mel t2m_;
+
+    std::unique_ptr<omni::vocoder::voc_hg2_model> voc_model_;
+    omni::vocoder::voc_hg2_runner                 voc_runner_{};
+
+    std::string       vocoder_gguf_path_;
+    int               vocoder_first_mel_frames_       = 50;
+    duplex_cpu::stage vocoder_cpu_budget_{};
+    int               voc_loaded_threads_             = 4;
+    int64_t           voc_steady_chunk_count_         = 0;
+    int               voc_slow_gpu_streak_            = 0;
+    bool              voc_slow_gpu_fallback_attempted_ = false;
+    bool              voc_slow_gpu_fallback_done_     = false;
+    PendingVocoderInit pending_vocoder_{};
 
     std::vector<float> voc_mel_cache_bct_;
 
@@ -2501,6 +2570,10 @@ class Token2Wav {
 
     std::vector<float> voc_speech_cache_bt_;
     std::vector<float> voc_speech_window_;
+    std::vector<float> voc_fade_window_;
+    std::vector<float> voc_splice_buf_;
+    float              dc_x_prev_ = 0.0f;
+    float              dc_y_prev_ = 0.0f;
 
     // Persistent scratch buffers reused across push_tokens_window chunks (zero steady-state mallocs).
     std::vector<float> mel_bct_buf_;

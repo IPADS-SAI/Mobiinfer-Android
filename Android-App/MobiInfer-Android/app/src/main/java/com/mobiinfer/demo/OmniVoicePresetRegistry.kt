@@ -14,8 +14,8 @@ object OmniVoicePresetRegistry {
     data class Preset(val id: String, val promptCache: File)
 
     private val defaultCacheNames = listOf(
-        "prompt_cache-nt3.gguf",
         "prompt_cache-nt4.gguf",
+        "prompt_cache-nt3.gguf",
         "prompt_cache-nt6.gguf",
         "prompt_cache.gguf",
     )
@@ -147,7 +147,9 @@ object OmniVoicePresetRegistry {
             isContained(root, cache) && isUsableCache(cache) &&
                 (path != "prompt_cache-nt2.gguf" || GgufMetadataReader.hasNt2PromptCache(cache))
         }
-        if (defaultCache != null) return defaultCache == defaultCacheNames.first()
+        if (defaultCache != null) {
+            return defaultCache == "prompt_cache-nt4.gguf" || defaultCache == "prompt_cache-nt3.gguf"
+        }
         return listOf(root, File(root, "prompt_bundle_en"), File(root, "prompt_bundle_zh"))
             .firstOrNull { (it == root || isContained(root, it)) && ModelStorage.hasRawToken2WavPrompt(it) }
             ?.name == "prompt_bundle_zh"

@@ -19,6 +19,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -227,9 +228,25 @@ inline void reset_pf_route_pairs(int32_t * pairs, size_t n_slots, bool stub_mode
 // are active, preventing Qwen4's last-layer inp_out_ids slice (Layer 39, n_rows==1)
 // from thrashing delta allocation/unmap on every prefill chunk while still
 // guaranteeing release at Decode Step 1 Layer 0 even if Layer 39 flipped was_window.
+// When `pf_delta_retain` is enabled (e.g. full-duplex sessions with frequent
+// prefill<->decode turns) and live MemAvailable is comfortably above `soft_floor_kb`
+// (or probe unavailable on non-Linux hosts), skip Decode Step 1 release while still
+// releasing immediately on memory pressure, park, reset, or teardown.
 inline bool should_release_pf_delta_on_layer(
-        int32_t layer, int32_t first_moe_layer, bool phase_window, bool pf_delta_in_use) {
-    return pf_delta_in_use && phase_window && first_moe_layer >= 0 && layer == first_moe_layer;
+        int32_t layer,
+        int32_t first_moe_layer,
+        bool phase_window,
+        bool pf_delta_in_use,
+        bool pf_delta_retain = false,
+        int64_t avail_kb = 0,
+        int64_t soft_floor_kb = 0) {
+    if (!(pf_delta_in_use && phase_window && first_moe_layer >= 0 && layer == first_moe_layer)) {
+        return false;
+    }
+    if (pf_delta_retain && (avail_kb <= 0 || avail_kb >= std::max<int64_t>(0, soft_floor_kb))) {
+        return false;
+    }
+    return true;
 }
 
 // Reclaimable delta-chunk pool ledger (backend-agnostic state machine).
@@ -531,14 +548,18 @@ inline int64_t pf_delta_effective_shrink_low_kb(
 //     (e.g. Q4_0 cs=23 40L@8 -> 8/bank instead of starving at 2/bank; Q2_K
 //     cs=60 38L@2 + 2L@4 -> 2/bank instead of bloating to 4/bank).
 //   - When `n_rows > 0`, `top_k > 0`, and `chunk_slots > 0` are known at graph
-//     entry, clamp by `ceil(n_rows * top_k / chunk_slots)` since a small batch
-//     can route at most `n_rows * top_k` distinct experts per layer.
+//     entry, clamp by expected uncached unique experts (or `n_rows * top_k` when
+//     `n_expert == 0`) so small batches (e.g. duplex 27-tok audio / 66-tok video)
+//     do not over-allocate full 256-expert delta banks, while keeping 10% safety
+//     headroom and safe dynamic expansion for rare outlier layers.
 inline int32_t pf_delta_prealloc_bank_target(
         const std::vector<int32_t> & layer_targets,
         int n_banks,
         int32_t chunk_slots = 0,
         int32_t n_rows = 0,
-        int32_t top_k = 0) {
+        int32_t top_k = 0,
+        int32_t n_expert = 0,
+        int32_t resident_dec_slots = 0) {
     int32_t target = 0;
     if (n_banks <= 1) {
         for (int32_t t : layer_targets) {
@@ -563,11 +584,83 @@ inline int32_t pf_delta_prealloc_bank_target(
     }
     if (target > 0 && chunk_slots > 0 && n_rows > 0 && top_k > 0) {
         const int64_t max_selected = int64_t(n_rows) * top_k;
+        int64_t est_misses = max_selected;
+        if (n_expert > 0) {
+            const int32_t res = std::max<int32_t>(0, std::min<int32_t>(resident_dec_slots, n_expert));
+            const int32_t uncached = n_expert - res;
+            if (uncached <= 0) {
+                est_misses = 0;
+            } else if (top_k >= n_expert) {
+                est_misses = uncached;
+            } else {
+                const double p_miss_1tok = 1.0 - (double) top_k / (double) n_expert;
+                const double p_hit_batch = 1.0 - std::pow(p_miss_1tok, (double) n_rows);
+                const double exp_unique  = (double) n_expert * p_hit_batch;
+                const double exp_misses  = std::max(0.0, exp_unique * (1.0 - (double) res / (double) n_expert));
+                const int64_t padded     = (int64_t) std::ceil(exp_misses * 1.10);
+                est_misses = std::min<int64_t>({ max_selected, (int64_t) uncached, std::max<int64_t>(1, padded) });
+            }
+        }
         const int32_t batch_cap = (int32_t) std::min<int64_t>(
-            target, (max_selected + chunk_slots - 1) / chunk_slots);
+            target, (est_misses + chunk_slots - 1) / chunk_slots);
         target = std::max<int32_t>(0, batch_cap);
     }
     return target;
+}
+
+// Resolve the effective `n_rows` hint passed to `compute_pf_delta_target_chunks()`:
+// when interleaved dual-bank prealloc or `pf_delta_retain` (duplex) is active,
+// propagate positive `n_rows` so Turn 2+ pre-mapping & async prealloc stay
+// tightened to actual batch demand instead of allocating full 256-expert banks;
+// otherwise return 0 to preserve legacy non-duplex sizing unchanged.
+inline int32_t pf_delta_resolve_target_rows(
+        bool interleaved, bool pf_delta_retain, int32_t n_rows) {
+    return (interleaved || pf_delta_retain) && n_rows > 0 ? n_rows : 0;
+}
+
+// Whether `progressive_boot_step()` should release retained/in-use prefill delta
+// chunks (and return any `chunk_pool_ledger.pf_borrowed` chunks) before checking
+// MemAvailable against `boot_reserve_kb`. When `in_shared_tick` is true, the
+// caller (`chunk_paging_tick`) releases `pf_delta_pool` right before calling
+// `progressive_boot_step()`.
+inline bool pf_delta_should_release_for_progressive_boot(
+        bool in_shared_tick,
+        bool pf_delta_in_use,
+        bool pf_delta_prealloc_active,
+        bool has_pf_borrowed) {
+    return !in_shared_tick && (pf_delta_in_use || pf_delta_prealloc_active || has_pf_borrowed);
+}
+
+// Whether chunk-paging maintenance (`chunk_paging_tick`, `k8_release_chunk`,
+// `chunk_paging_alloc_next`) must release `pf_delta_pool` or may keep already-
+// mapped owned delta chunks (canceling/joining async prealloc only):
+//   - Always release when `pf_delta_retain` is disabled (legacy non-duplex path).
+//   - Always release when any chunks are borrowed from `chunk_pool_ledger.free`
+//     so pool alloc/free can reclaim them.
+//   - Always release when live MemAvailable is known and below `soft_floor_kb`.
+//   - Otherwise (`pf_delta_retain=1`, no borrowed pool chunks, healthy RAM),
+//     retain owned delta chunks across Decode online rebalancing / paging ticks
+//     so Turn 2+ duplex prefills avoid repeated ION alloc + FastRPC mmap churn.
+inline bool pf_delta_should_release_for_chunk_paging_op(
+        bool pf_delta_retain,
+        bool has_pf_borrowed,
+        int64_t avail_kb,
+        int64_t soft_floor_kb) {
+    if (!pf_delta_retain || has_pf_borrowed) {
+        return true;
+    }
+    return avail_kb > 0 && avail_kb < std::max<int64_t>(0, soft_floor_kb);
+}
+
+// After `pressure_step()` / `execute_paging_release()` frees retained delta ION
+// chunks (`pf_delta_freed > 0`) and refreshes `MemAvailable`, return true when
+// pressure is already resolved (`refreshed_avail_kb >= low_eff_kb`) so resident
+// Decode MoE chunks are not evicted unnecessarily.
+inline bool pf_delta_pressure_resolved_after_release(
+        size_t pf_delta_freed,
+        int64_t refreshed_avail_kb,
+        int64_t low_eff_kb) {
+    return pf_delta_freed > 0 && refreshed_avail_kb >= low_eff_kb;
 }
 
 // Minimum per-bank chunk floor required to sustain dual-bank ping-pong overlap

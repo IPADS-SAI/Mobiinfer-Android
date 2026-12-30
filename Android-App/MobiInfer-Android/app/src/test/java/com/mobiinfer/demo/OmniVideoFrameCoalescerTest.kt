@@ -42,6 +42,18 @@ class OmniVideoFrameCoalescerTest {
     }
 
     @Test
+    fun capacityLimitDefersEvenForcedOrOverdueFramesUntilLatestCanDrain() {
+        val policy = OmniVideoFrameCoalescer(maxDeferralMs = 100)
+        val latest = frame(300)
+        assertNull(policy.offer(frame(0), 0, true, forced = true, hasCapacity = false))
+        assertNull(policy.offer(frame(150), 150, true, hasCapacity = false))
+        assertNull(policy.offer(latest, 300, false, hasCapacity = false))
+        assertSame(latest, policy.drain(301, false))
+        assertNull(policy.drain(302, false))
+        assertEquals(OmniVideoFrameCoalescer.Snapshot(1, 2, 3, 0, 0), policy.snapshot())
+    }
+
+    @Test
     fun forcedCaptureBypassesBusyAndSupersedesOlderBackgroundFrame() {
         val policy = OmniVideoFrameCoalescer()
         val explicit = frame(20)
@@ -50,6 +62,20 @@ class OmniVideoFrameCoalescerTest {
         assertSame(explicit, policy.offer(explicit, 20, isSpeakingOrDecoding = true, forced = true))
         assertNull(policy.drain(21, isSpeakingOrDecoding = false))
         assertEquals(OmniVideoFrameCoalescer.Snapshot(1, 1, 1, 0, 1), policy.snapshot())
+    }
+
+    @Test
+    fun routineTicksDeferWhileRefreshAndSpeechOnsetCanBypassBusy() {
+        val policy = OmniVideoFrameCoalescer()
+        val routine = frame(10)
+        val onset = frame(20)
+        val refresh = frame(30)
+
+        assertNull(policy.offer(routine, 10, true, OmniVoiceSession.forceVideoCapture(explicitRefresh = false)))
+        assertSame(onset, policy.offer(onset, 20, true, OmniVoiceSession.forceVideoCapture(false, speechOnset = true)))
+        assertSame(refresh, policy.offer(refresh, 30, true, OmniVoiceSession.forceVideoCapture(explicitRefresh = true)))
+        assertNull(policy.drain(31, false))
+        assertEquals(2L, policy.snapshot().forcedImmediate)
     }
 
     @Test

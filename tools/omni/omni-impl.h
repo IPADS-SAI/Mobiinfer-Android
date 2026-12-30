@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ram_tier.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +13,31 @@ inline bool omni_requires_low_ram_video_ceiling(int64_t physical_ram_bytes) {
 
 inline bool omni_can_share_vision_htp(bool has_headroom, bool has_moe_telemetry, int window) {
     return has_headroom && has_moe_telemetry && window > 0 && window < 56;
+}
+
+inline bool omni_hq4_class_dense(int64_t dense_bytes) {
+    // The HQ3 resident payload is below 2 GiB. Treat an unknown size conservatively.
+    return dense_bytes <= 0 || dense_bytes >= 2048LL * 1024 * 1024;
+}
+
+inline int64_t omni_paged_moe_reserve_mib(
+        int64_t dense_bytes, int64_t vision_bytes, int n_ctx, bool is_video) {
+    constexpr int64_t mib = 1024 * 1024;
+    const auto round_up_mib = [](int64_t bytes) {
+        return bytes / mib + (bytes % mib != 0);
+    };
+    const int64_t dense_mib = dense_bytes > 0 ? round_up_mib(dense_bytes) : 2400;
+    int64_t reserve_mib = std::max<int64_t>(4500, dense_mib + 2100);
+    if (is_video) {
+        if (vision_bytes <= 0) {
+            reserve_mib = std::max<int64_t>(6700, dense_mib + 4300);
+        } else {
+            const int64_t measured_video = dense_mib + 3400 + round_up_mib(vision_bytes);
+            reserve_mib = omni_hq4_class_dense(dense_bytes)
+                ? std::max<int64_t>(6700, measured_video) : measured_video;
+        }
+    }
+    return reserve_mib + std::max<int64_t>(0, n_ctx - 8192LL) / 8;
 }
 
 struct OmniPagedMoeProfile {
@@ -26,7 +53,7 @@ struct OmniPagedMoeProfile {
 // slots. The pager enforces this budget with the allocated chunk sizes.
 inline OmniPagedMoeProfile omni_paged_moe_profile(
         int64_t available_mib, int64_t reserve_mib, int64_t draft_mib, int64_t expert_slot_mib,
-        int64_t physical_ram_bytes = 0, bool is_video = false) {
+        int64_t physical_ram_bytes = 0, bool is_video = false, int64_t dense_bytes = 0) {
     if (available_mib <= reserve_mib) {
         return {};
     }
@@ -41,7 +68,10 @@ inline OmniPagedMoeProfile omni_paged_moe_profile(
 
     const bool allow_draft = draft_mib > 0 && budget - draft_mib >= 40 * expert_slot_mib;
     const int64_t expert_budget = budget - (allow_draft ? draft_mib : 0);
-    const int64_t slots = expert_budget / expert_slot_mib;
+    const bool cap_hq4_video = is_video && omni_hq4_class_dense(dense_bytes) &&
+        mobiinfer::ram_tier_from_bytes(static_cast<uint64_t>(physical_ram_bytes)) == mobiinfer::RamTier::RAM_16G;
+    const int64_t slots = std::min(expert_budget / expert_slot_mib,
+                                  cap_hq4_video ? int64_t{40} : INT64_MAX);
     const int mib = static_cast<int>(std::min<int64_t>(expert_budget, INT32_MAX));
     if (slots >= 168) {
         return {160, 24, 7, 192, allow_draft ? 4 : 0, mib};
@@ -54,6 +84,9 @@ inline OmniPagedMoeProfile omni_paged_moe_profile(
     }
     if (slots >= 64) {
         return {56, 16, 4, 160, allow_draft ? 4 : 0, mib};
+    }
+    if (slots >= 56) {
+        return {48, 8, 7, 160, allow_draft ? 4 : 0, mib};
     }
     if (slots >= 40) {
         return {32, 8, 5, 144, allow_draft ? 2 : 0, mib};
@@ -125,15 +158,35 @@ struct OmniPrefillBatchProfile {
 
 inline OmniPrefillBatchProfile omni_prefill_batch_profile(
         const OmniPagedMoeProfile & profile, bool shared_pf_dec_pool) {
-    if (profile.window >= 80 && shared_pf_dec_pool) {
-        return {1024, 512, 2};
+    if (profile.window >= 32 && shared_pf_dec_pool) {
+        return {profile.window >= 80 ? 1024 : 512, 512, 2};
     }
     return {512, 512, 1};
 }
 
+inline int omni_prefill_delta_maps(const OmniPagedMoeProfile & profile, int expert_slots, int banks) {
+    // One shared delta pool on HTP0, with up to one chunk mapping per group
+    // of expert slots in each bank. Budget for zero decode-cache reuse.
+    return banks * ((expert_slots + profile.chunk_slots - 1) / profile.chunk_slots);
+}
+
 inline int omni_progressive_boot_window(int window, bool is_video) {
-    const int cap = is_video ? 40 : 88;
-    return (window > 16 ? std::min(window, cap - 8) : window) + 8;
+    if (is_video) {
+        if (window >= 48) {
+            return std::min(window, 56) + 8;
+        }
+        return (window > 16 ? std::min(window, 32) : window) + 8;
+    }
+    return (window > 16 ? std::min(window, 80) : window) + 8;
+}
+
+inline int omni_duplex_graph_cache_size(
+        bool is_duplex, int64_t avail_mb, int64_t physical_ram_bytes) {
+    if (is_duplex && avail_mb >= 7000 &&
+        (physical_ram_bytes <= 0 || !omni_requires_low_ram_video_ceiling(physical_ram_bytes))) {
+        return 16;
+    }
+    return 8;
 }
 
 inline bool omni_should_pin_dspark_to_htp1(
@@ -180,6 +233,10 @@ inline int omni_duplex_draft_count(int configured, int reply_rows, int batch_row
 #include <sstream>
 #include <vector>
 #include <set>
+
+bool omni_is_end_token(omni_context * ctx, llama_token token);
+bool duplex_do_decode(omni_context * ctx, common_params * params, const std::string & debug_dir,
+                      int round_idx, bool generate_audio, uint64_t perf_turn_id, uint64_t audio_generation);
 
 struct OmniSpeechAck {
     enum class Claim { pending, claimed, cancelled };

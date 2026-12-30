@@ -978,7 +978,23 @@ static void test_pf_delta_partial_cancel_and_incremental_topup() {
 
     // 3. Decode Step 1 releases all owned chunks -> steady-state decode RAM = 0, Turn 2 re-arms cleanly.
     CHECK(llama_moe::should_release_pf_delta_on_layer(0, 0, /*phase_window=*/true, delta_in_use),
-          "Decode Step 1 triggers release_pf_delta_pool");
+          "Decode Step 1 triggers release_pf_delta_pool when pf_delta_retain=false");
+    // 3b. When pf_delta_retain=true (duplex mode):
+    //     - MemAvailable >= soft_floor_kb -> retain delta pool across Decode Step 1
+    //     - MemAvailable <= 0 (probe unavailable) -> retain
+    //     - MemAvailable < soft_floor_kb -> release immediately under pressure
+    CHECK(!llama_moe::should_release_pf_delta_on_layer(
+              0, 0, /*phase_window=*/true, delta_in_use, /*pf_delta_retain=*/true,
+              /*avail_kb=*/2500 * 1024, /*soft_floor_kb=*/1500 * 1024),
+          "pf_delta_retain=true skips Decode Step 1 release when MemAvailable >= soft_floor_kb");
+    CHECK(!llama_moe::should_release_pf_delta_on_layer(
+              0, 0, /*phase_window=*/true, delta_in_use, /*pf_delta_retain=*/true,
+              /*avail_kb=*/0, /*soft_floor_kb=*/1500 * 1024),
+          "pf_delta_retain=true retains when MemAvailable probe unavailable");
+    CHECK(llama_moe::should_release_pf_delta_on_layer(
+              0, 0, /*phase_window=*/true, delta_in_use, /*pf_delta_retain=*/true,
+              /*avail_kb=*/1200 * 1024, /*soft_floor_kb=*/1500 * 1024),
+          "pf_delta_retain=true still releases immediately when MemAvailable < soft_floor_kb");
     ledgers[0].reset_all();
     ledgers[1].reset_all();
     owned_chunks = 0;
@@ -1003,61 +1019,68 @@ static void test_tail_prefill_ufs_cap() {
               "empty tail candidates return 0");
     }
 
-    // 2. Tail chunk tok=34 with 110 tight top-8 UFS candidates (cold/unwarmed ema_htp_ns=0):
-    //    must NOT be truncated at the legacy 32-expert ceiling!
+    // 2. Tail chunk tok=34 with 110 UFS candidates: 90 high-confidence (score>=8)
+    //    and 20 low-confidence single-token rank-5..7 predictions (score=1..3).
+    //    High-confidence candidates (score >= n_used_row=8) overflow raw_cap cleanly,
+    //    while low-confidence singletons do NOT overflow past raw_cap.
     {
         std::vector<int32_t> cands;
         std::vector<uint32_t> scores(256, 0);
         for (int32_t e = 0; e < 110; ++e) {
             cands.push_back(e);
-            scores[(size_t) e] = (e < 90) ? 4u : 1u;
+            scores[(size_t) e] = (e < 90) ? 8u : 2u;
         }
         tail_pf_budget_params p;
         p.n_rows         = 34;
+        p.n_used_row     = 8;
         p.budget_mult    = 1.15;
         p.ema_htp_ns     = 0.0;
-        p.ema_ns_per_exp = 320000; // 0.32 ms/expert
+        p.ema_ns_per_exp = 320000; // 0.32 ms/expert -> raw_cap ~ 21
         p.pack_bytes     = 1032192u;
         const int cap = compute_tail_prefill_ufs_cap(cands, scores, p);
-        CHECK(cap == 110, "tok=34 keeps all 110 tight top-8 candidates instead of truncating at 32 (got %d)", cap);
+        CHECK(cap == 90, "tok=34 keeps 90 score>=8 candidates and blocks 20 rank-5..7 singletons from overflowing raw_cap (got %d)", cap);
     }
 
     // 3. Tail chunk tok=10 with 55 UFS candidates and warmed 5ms HTP EMA:
-    //    keeps all 55 score>=1 candidates (zero Wave-2 barrier truncation).
+    //    raw_cap = ceil((5e6 / 350000) * 1.15) = 17.
+    //    Low-score candidates (score=1..4 < 8) fill up to raw_cap=17 without overflowing;
+    //    high-confidence candidates (score>=8) overflow cleanly up to high_conf.
     {
         std::vector<int32_t> cands;
         std::vector<uint32_t> scores(256, 0);
         for (int32_t e = 0; e < 55; ++e) {
             cands.push_back(e);
-            scores[(size_t) e] = (e < 45) ? 3u : 1u;
+            scores[(size_t) e] = (e < 10) ? 8u : 3u;
         }
         tail_pf_budget_params p;
         p.n_rows         = 10;
+        p.n_used_row     = 8;
         p.budget_mult    = 1.15;
         p.ema_htp_ns     = 5.0e6;
         p.ema_ns_per_exp = 350000;
         p.pack_bytes     = 1032192u;
         const int cap = compute_tail_prefill_ufs_cap(cands, scores, p);
-        CHECK(cap == 55, "tok=10 keeps all 55 tight top-8 candidates (got %d)", cap);
+        CHECK(cap == 17, "tok=10 fills free HTP-shadow raw_cap=17 and blocks low-score overflow (got %d)", cap);
     }
 
-    // 4. Medium-small chunk tok=96 (65..127 regime): score>=2 high-confidence floor
-    //    retains all 80 high-confidence experts while filtering rank-7 singletons above shadow budget.
+    // 4. Medium-small chunk tok=96 (65..127 regime): score>=n_used_row (8) overflow floor
+    //    retains all 60 high-confidence experts while filtering rank-5..7 singletons above shadow budget.
     {
         std::vector<int32_t> cands;
         std::vector<uint32_t> scores(256, 0);
         for (int32_t e = 0; e < 120; ++e) {
             cands.push_back(e);
-            scores[(size_t) e] = (e < 80) ? 2u : 1u;
+            scores[(size_t) e] = (e < 60) ? 8u : 3u;
         }
         tail_pf_budget_params p;
         p.n_rows         = 96;
+        p.n_used_row     = 8;
         p.budget_mult    = 1.15;
-        p.ema_htp_ns     = 10.0e6; // shadow budget = ceil(10/0.35 * 1.15) = 33 < 80 high_conf
+        p.ema_htp_ns     = 10.0e6; // shadow budget = ceil(10/0.35 * 1.15) = 33 < 60 high_conf
         p.ema_ns_per_exp = 350000;
         p.pack_bytes     = 1032192u;
         const int cap = compute_tail_prefill_ufs_cap(cands, scores, p);
-        CHECK(cap == 80, "tok=96 keeps 80 score>=2 experts without 32 cap and filters rank-7 singletons (got %d)", cap);
+        CHECK(cap == 60, "tok=96 keeps 60 score>=8 experts and filters rank-5..7 singletons (got %d)", cap);
     }
 
     // 5. Small candidate counts (1 <= n_cands < 16): must stay precondition-free
@@ -1108,8 +1131,8 @@ static void test_tail_prefill_ufs_cap() {
           "medium chunk n_rows=128 requires multi-token consensus score>=16");
     CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/256, /*pf_k=*/4, /*n_used=*/4) == 8u,
           "scales cleanly with n_used_row=4 -> score>=8");
-    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/64, /*pf_k=*/8, /*n_used=*/8) == 2u,
-          "sub-128 fallback keeps score>=2");
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/64, /*pf_k=*/8, /*n_used=*/8) == 8u,
+          "sub-128 fallback uses n_used_row=8");
 }
 
 static void test_htp_shadow_ema_and_prev_chunk_merge() {
@@ -1167,15 +1190,32 @@ static void test_htp_shadow_ema_and_prev_chunk_merge() {
         ema.rescale_for_rows(256, 1024);
         CHECK(std::abs(ema.query(7, 0, false, 10.0e6) - fa_at_256 * 2.0) < 1.0,
               "rescale_for_rows(256->1024) clamps scale at 2.0x");
-        // Small-chunk transitions (<128 rows in either direction) still perform a full reset.
-        ema.rescale_for_rows(1024, 32);
+        // Duplex 16..127 transitions (e.g. 66 video <-> 27 audio) preserve rescaled EMA
+        // instead of wiping calibration to 0.0 on every turn.
+        {
+            htp_shadow_ema dup;
+            dup.observe(2, 0, /*is_recurrent=*/true, 8.0e6);
+            dup.observe(3, 0, /*is_recurrent=*/false, 16.0e6);
+            dup.rescale_for_rows(66, 27);
+            const double s_v2a = 0.25 + 0.75 * (27.0 / 66.0);
+            CHECK(std::abs(dup.query(4, 0, true, 1.0) - 8.0e6 * s_v2a) < 1.0,
+                  "duplex 66->27 preserves rescaled GDN EMA");
+            CHECK(std::abs(dup.query(7, 0, false, 1.0) - 16.0e6 * s_v2a) < 1.0,
+                  "duplex 66->27 preserves rescaled FA EMA");
+            const double gdn_27 = dup.query(4, 0, true, 1.0);
+            dup.rescale_for_rows(27, 66);
+            CHECK(std::abs(dup.query(4, 0, true, 1.0) - gdn_27 * 2.0) < 1.0,
+                  "duplex 27->66 rescales cleanly and clamps at 2.0x");
+        }
+        // Tiny-chunk transitions (<16 rows in either direction) still perform a full reset.
+        ema.rescale_for_rows(1024, 8);
         CHECK(ema.class_ema[0] == 0.0 && ema.class_ema[1] == 0.0 &&
               ema.first_trans_ema == 0.0 && ema.scalar_ema == 0.0,
-              "rescale_for_rows to <128 rows resets all buckets");
+              "rescale_for_rows to <16 rows resets all buckets");
         ema.observe(3, 0, false, 12.0e6);
-        ema.rescale_for_rows(32, 512);
+        ema.rescale_for_rows(8, 512);
         CHECK(ema.class_ema[0] == 0.0 && ema.scalar_ema == 0.0,
-              "rescale_for_rows from <128 rows resets all buckets");
+              "rescale_for_rows from <16 rows resets all buckets");
         ema.observe(3, 0, false, 12.0e6);
         ema.rescale_for_rows(0, 512);
         CHECK(ema.class_ema[0] == 0.0 && ema.scalar_ema == 0.0,
@@ -2461,6 +2501,12 @@ static void test_pf_delta_interleaved_dual_bank_and_effective_floor() {
               "Q4_0 single-bank keeps worst-case max=9");
         CHECK(llama_moe::pf_delta_prealloc_bank_target(q4_layers, /*n_banks=*/2, 23, 10, 8) == 4,
               "Q4_0 small batch n_rows=10 (80 routes, cs=23) clamps target to ceil(80/23)=4");
+        CHECK(llama_moe::pf_delta_prealloc_bank_target(q4_layers, /*n_banks=*/2, 23, 10, 8, 256, 84) == 3,
+              "Q4_0 small batch n_rows=10 with n_expert=256 resident=84 tightens target to 3 chunks");
+        CHECK(llama_moe::pf_delta_prealloc_bank_target(q4_layers, /*n_banks=*/2, 23, 27, 8, 256, 84) == 5,
+              "Q4_0 duplex audio n_rows=27 with n_expert=256 resident=84 tightens target from 8 to 5 chunks");
+        CHECK(llama_moe::pf_delta_prealloc_bank_target(q4_layers, /*n_banks=*/2, 23, 512, 8, 256, 84) == 8,
+              "Q4_0 wide prefill n_rows=512 with n_expert=256 resident=84 keeps full target=8");
         CHECK(llama_moe::pf_delta_min_dual_bank_chunks(8) == 4,
               "Q4_0 target=8 min_dual_bank_chunks=4 (92 slots/bank)");
         // Under tight RAM, Q4_0 stopping at 1+1, 2+2, or 3+3 (< min_dual=4) MUST collapse to
@@ -2600,6 +2646,76 @@ static void test_pf_delta_interleaved_dual_bank_and_effective_floor() {
     }
 }
 
+static void test_pf_delta_retain_audit_fixes() {
+    // P1-1: prealloc_pf_delta_pool_async(n_rows) forwards n_rows when interleaved or pf_delta_retain,
+    // keeping Turn 2+ duplex async prealloc tightened to actual batch size instead of 256-expert worst case.
+    CHECK(llama_moe::pf_delta_resolve_target_rows(false, false, 66) == 0,
+          "non-interleaved non-retain ignores n_rows (legacy sizing unchanged)");
+    CHECK(llama_moe::pf_delta_resolve_target_rows(true, false, 66) == 66,
+          "interleaved mode forwards positive n_rows");
+    CHECK(llama_moe::pf_delta_resolve_target_rows(false, true, 27) == 27,
+          "pf_delta_retain forwards duplex n_rows=27");
+    CHECK(llama_moe::pf_delta_resolve_target_rows(false, true, 0) == 0,
+          "pf_delta_retain with startup n_rows=0 stays 0");
+    CHECK(llama_moe::pf_delta_resolve_target_rows(false, true, -5) == 0,
+          "negative n_rows clamped to 0");
+    {
+        std::vector<int32_t> layers(40, llama_moe::compute_pf_delta_layer_target_chunks(256, 84, true, 23));
+        const int32_t rows_retain = llama_moe::pf_delta_resolve_target_rows(false, true, 27);
+        const int32_t rows_legacy = llama_moe::pf_delta_resolve_target_rows(false, false, 27);
+        CHECK(llama_moe::pf_delta_prealloc_bank_target(layers, 1, 23, rows_retain, 8, 256, 84) == 5,
+              "Turn 2+ duplex audio (n_rows=27, pf_delta_retain=1) tightens async prealloc to 5 chunks");
+        CHECK(llama_moe::pf_delta_prealloc_bank_target(layers, 1, 23, rows_legacy, 8, 256, 84) == 8,
+              "legacy non-retain async prealloc keeps full 8-chunk target");
+    }
+
+    // P1-2: pressure_step() resolves pressure after releasing retained pf_delta when refreshed avail >= low_eff_kb.
+    CHECK(llama_moe::pf_delta_pressure_resolved_after_release(
+              /*pf_delta_freed=*/256u * 1024u * 1024u, /*refreshed_avail_kb=*/1700LL * 1024, /*low_eff_kb=*/1500LL * 1024),
+          "freed delta chunks pushing avail >= low_eff_kb resolves pressure without evicting Decode chunks");
+    CHECK(!llama_moe::pf_delta_pressure_resolved_after_release(
+              /*pf_delta_freed=*/0u, /*refreshed_avail_kb=*/1700LL * 1024, /*low_eff_kb=*/1500LL * 1024),
+          "0 freed delta bytes does not claim delta-resolved pressure");
+    CHECK(!llama_moe::pf_delta_pressure_resolved_after_release(
+              /*pf_delta_freed=*/128u * 1024u * 1024u, /*refreshed_avail_kb=*/1400LL * 1024, /*low_eff_kb=*/1500LL * 1024),
+          "still below low_eff_kb after delta release must continue to paging release");
+
+    // P1-3: progressive_boot_step() releases retained/borrowed pf_delta when !in_shared_tick.
+    CHECK(llama_moe::pf_delta_should_release_for_progressive_boot(false, true, false, false),
+          "!in_shared_tick with retained pf_delta_in_use must release delta pool");
+    CHECK(llama_moe::pf_delta_should_release_for_progressive_boot(false, false, true, false),
+          "!in_shared_tick with active prealloc must release delta pool");
+    CHECK(llama_moe::pf_delta_should_release_for_progressive_boot(false, false, false, true),
+          "!in_shared_tick with pf_borrowed chunks must release delta pool");
+    CHECK(!llama_moe::pf_delta_should_release_for_progressive_boot(false, false, false, false),
+          "!in_shared_tick with no active/borrowed delta is a no-op");
+    CHECK(!llama_moe::pf_delta_should_release_for_progressive_boot(true, true, true, true),
+          "in_shared_tick skips redundant release (chunk_paging_tick already released)");
+
+    // P0: chunk_paging_tick / k8_release_chunk / chunk_paging_alloc_next retain owned pf_delta
+    // across Decode online rebalancing ticks when pf_delta_retain=1, no borrowed chunks, and
+    // MemAvailable >= soft_floor_kb, while still releasing when disabled, borrowed, or low RAM.
+    constexpr int64_t kSoftKb = 1500LL * 1024;
+    CHECK(llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/false, /*has_pf_borrowed=*/false, /*avail_kb=*/4000LL * 1024, kSoftKb),
+          "non-retain mode releases pf_delta on chunk_paging ops (legacy behavior)");
+    CHECK(llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/true, /*has_pf_borrowed=*/true, /*avail_kb=*/4000LL * 1024, kSoftKb),
+          "borrowed pool chunks must always be returned before chunk_paging ops");
+    CHECK(llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/true, /*has_pf_borrowed=*/false, /*avail_kb=*/1499LL * 1024, kSoftKb),
+          "avail_kb below soft_floor_kb releases retained pf_delta on chunk_paging ops");
+    CHECK(!llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/true, /*has_pf_borrowed=*/false, /*avail_kb=*/1500LL * 1024, kSoftKb),
+          "avail_kb == soft_floor_kb retains owned pf_delta across chunk_paging ops");
+    CHECK(!llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/true, /*has_pf_borrowed=*/false, /*avail_kb=*/3500LL * 1024, kSoftKb),
+          "healthy avail_kb retains owned pf_delta across chunk_paging ops / online rebalance");
+    CHECK(!llama_moe::pf_delta_should_release_for_chunk_paging_op(
+              /*pf_delta_retain=*/true, /*has_pf_borrowed=*/false, /*avail_kb=*/0, kSoftKb),
+          "unavailable MemAvailable probe (<=0) retains owned pf_delta when pf_delta_retain=1");
+}
+
 int main() {
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
@@ -2631,6 +2747,7 @@ int main() {
     test_chained_prefill_priority_wiring_and_tail_demotion();
     test_speculative_tail_refresh_eviction_guard();
     test_pf_delta_interleaved_dual_bank_and_effective_floor();
+    test_pf_delta_retain_audit_fixes();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

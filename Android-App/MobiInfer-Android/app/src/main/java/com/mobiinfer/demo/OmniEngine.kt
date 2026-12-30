@@ -438,6 +438,34 @@ class OmniEngine : AutoCloseable {
         }
     }
 
+    /**
+     * Transcribes a recorded 16 kHz mono WAV file offline using the already-loaded
+     * audio + LLM context without reloading weights. Restores session mode and resets
+     * KV state before returning so the engine remains clean for warm reuse.
+     */
+    fun transcribeWav(
+        wavFile: File,
+        systemPrompt: String,
+        maxTokens: Int = 96,
+    ): String = synchronized(lock) {
+        rwLock.write {
+            val handle = nativeHandle
+            if (handle == 0L || stopRequested || !wavFile.isFile) return@write ""
+            latestDecodeListener = null
+            nativeTranscribeWav(handle, wavFile.absolutePath, systemPrompt, maxTokens)
+        }
+    }
+
+    /** Interrupts an in-flight [transcribeWav] without poisoning the engine for warm reuse. */
+    fun cancelTranscribe() {
+        synchronized(handleLock) {
+            val handle = nativeHandle
+            if (handle != 0L) {
+                nativeCancelTranscribe(handle)
+            }
+        }
+    }
+
     /** Stops the current session at the next native interruption point. Call [close] to release it. */
     fun requestStop() {
         synchronized(handleLock) {
@@ -575,6 +603,15 @@ class OmniEngine : AutoCloseable {
     private external fun nativeRequestStop(handle: Long)
 
     private external fun nativeReset(handle: Long): Boolean
+
+    private external fun nativeCancelTranscribe(handle: Long)
+
+    private external fun nativeTranscribeWav(
+        handle: Long,
+        wavPath: String,
+        systemPrompt: String,
+        maxTokens: Int,
+    ): String
 
     fun getSessionPerfStats(): String = rwLock.read {
         val handle = nativeHandle

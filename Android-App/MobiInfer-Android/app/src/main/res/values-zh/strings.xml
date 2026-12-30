@@ -1008,6 +1008,10 @@
     <string name="omni_voice_recording">正在录音…</string>
     <string name="omni_voice_processing">正在处理音频…</string>
     <string name="omni_voice_short">录音太短，请重试。</string>
+    <string name="omni_voice_hud_send">松开发送 · 上滑取消</string>
+    <string name="omni_voice_hud_limit">已达时长上限，松开发送</string>
+    <string name="omni_voice_hud_cancel">松开取消发送</string>
+    <string name="omni_voice_no_speech">未识别到语音内容，请靠近麦克风重试</string>
     <string name="omni_voice_error">Omni 语音会话失败，请检查模型文件并停止正在运行的本地 API。</string>
     <string name="omni_voice_playback_error">无法播放语音回复。</string>
     <string name="omni_chat_unavailable">此 Omni 模型需要专用的对话模式。</string>
@@ -1131,6 +1135,9 @@
     <string name="omni_voice_video_call_title">实时视频通话（全双工边看边聊）</string>
     <string name="live_camera_video_call">实时视频通话（边看边聊 / 随时打断）</string>
     <string name="omni_video_call_transcript_tag">[实时视频通话]</string>
+    <string name="omni_call_turn_transcribing">语音转写中…</string>
+    <string name="omni_call_turn_voice_message">语音消息 (%1$.1f s)</string>
+    <string name="omni_call_backfill_finishing">正在收尾通话转写…</string>
     <string name="omni_duplex_tool_running">后台执行中：%1$s…</string>
     <string name="omni_duplex_tool_done">后台已完成：%1$s</string>
     <string name="omni_duplex_tool_chat_tag">[通话后台任务 · %1$s]</string>

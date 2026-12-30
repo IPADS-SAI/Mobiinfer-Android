@@ -100,6 +100,28 @@ class CameraAdaptiveFpsAndWarmPoolTest {
     }
 
     @Test
+    fun forceBypassesBothSamplingIntervalsAndSurvivesThermalRejection() {
+        val gate = CameraAdaptiveFpsGate.forLiveVideo()
+        val frame = ByteArray(256)
+        assertTrue(gate.shouldSubmitFrame(frame, 1_000L))
+        assertFalse(gate.isSampleDue(10L, 200L))
+        assertFalse(gate.isSampleDue(10L, 250L))
+
+        gate.forceNextFrame()
+        assertTrue(gate.isSampleDue(10L, 200L))
+        assertTrue(gate.isSampleDue(10L, 250L))
+        assertFalse(gate.shouldSubmitFrame(frame, 1_010L, thermalLevel = 4))
+        assertTrue(gate.snapshot().forcePending)
+        assertFalse(gate.isSampleDue(10L, 200L))
+        assertFalse(gate.isSampleDue(10L, 250L))
+
+        assertTrue(gate.isSampleDue(250L, 250L))
+        assertTrue(gate.shouldSubmitFrame(frame, 1_260L, thermalLevel = 3))
+        assertFalse(gate.snapshot().forcePending)
+        assertFalse(gate.isSampleDue(10L, 200L))
+    }
+
+    @Test
     fun thermalLevelFourLimitsMovingAndForcedFramesToThreeSeconds() {
         val gate = CameraAdaptiveFpsGate()
         val frame = ByteArray(256)

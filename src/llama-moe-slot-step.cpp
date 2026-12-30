@@ -414,7 +414,8 @@ void llama_moe_slot_runtime::impl::commit_step_transitions(const llama_moe::step
                 stage2_n_tables > 0) {
                 int32_t n_warm_prom = 0;
                 for (auto & st : layers) {
-                    if (!st.enabled || st.slab_released || !st.stage2_slot_table) {
+                    if (!st.enabled || st.slab_released || !st.stage2_slot_table ||
+                        !layer_stage2_window_meets_floor(st, /*check_backed=*/true)) {
                         continue;
                     }
                     // Also assert stage2_want_hot on already-hot layers so Phase 2
@@ -488,12 +489,15 @@ void llama_moe_slot_runtime::impl::commit_step_transitions(const llama_moe::step
                             st.stage2_hit_streak  = 0;
                             st.stage2_miss_streak = 0;
                             any_changed = true;
-                        } else if (!is_hot && want_hot) {
+                        } else if (!is_hot && want_hot &&
+                                   layer_stage2_window_meets_floor(st, /*check_backed=*/true)) {
                             st.stage2_hot.store(true, std::memory_order_release);
                             st.stage2_miss_streak = 0;
                             mark_stage2_table_dirty(st);
                             any_grad    = true;
                             any_changed = true;
+                        } else if (!is_hot && want_hot) {
+                            st.stage2_want_hot.store(false, std::memory_order_release);
                         }
                     }
 

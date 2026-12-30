@@ -42,7 +42,13 @@ internal class OmniVideoFrameCoalescer(
     }
 
     @Synchronized
-    fun offer(frame: Frame, nowMs: Long, isSpeakingOrDecoding: Boolean, forced: Boolean = false): Frame? {
+    fun offer(
+        frame: Frame,
+        nowMs: Long,
+        isSpeakingOrDecoding: Boolean,
+        forced: Boolean = false,
+        hasCapacity: Boolean = true,
+    ): Frame? {
         if (frame.generation != generation || isExpired(frame, nowMs) ||
             (!forced && frame.capturedAtMs < newestCaptureMs)
         ) {
@@ -53,7 +59,8 @@ internal class OmniVideoFrameCoalescer(
         newestCaptureMs = maxOf(newestCaptureMs, frame.capturedAtMs)
         val previous = pending
         val timedOut = previous != null && nowMs - deferredSinceMs >= maxDeferralMs
-        if (forced || timedOut || !isSpeakingOrDecoding) {
+        // A deadline must not turn a video-only frame into an empty JNI push.
+        if (hasCapacity && (forced || timedOut || !isSpeakingOrDecoding)) {
             if (previous != null && previous.capturedAtMs <= frame.capturedAtMs) {
                 pending = null
                 if (isExpired(previous, nowMs)) staleDropped++ else coalescedReplaced++

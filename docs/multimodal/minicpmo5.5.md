@@ -444,9 +444,7 @@ loads HiFT while the Vulkan lane prepares Token2Mel. Omni retries through
 the standard Token2Wav loader if split loading fails. Set
 `OMNI_PARALLEL_INIT=0` to select serial startup.
 
-For C++ GGUF duplex speech, `OMNI_T2W_FIRST_CHUNK_TOKENS` sets the first window of each speaking turn, including its three lookahead tokens. The default is 16 (13 + 3). Use a value from 16 to 28, where 28 selects the standard 25 + 3 window from the start. Invalid values use 16.
-
-With a 16-token first window, set `OMNI_T2W_SECOND_CHUNK_TOKENS=16` to reuse the first graph for the second window. Both windows (13 + 3 each) can then finish within one 26-token TTS packet. Unset or unsupported values and other first-window sizes keep the default second window of 28. Subsequent streaming windows use 25 + 3. A shorter second window can deliver speech sooner but leaves less queued audio while the third window runs.
+For C++ GGUF duplex speech, `OMNI_T2W_FIRST_CHUNK_TOKENS` sets the size of the first two non-final windows in each speaking turn, including three lookahead tokens. The default is 28 (25 + 3). Values outside 16–28 also select 28. Later streaming windows always use 28. With a setting of 16, the first two windows each advance by 13 tokens. The second needs one more token after a full 25-token packet. The final window uses the full graph to drain the remaining audio.
 
 Set `OMNI_T2W_NT=2` to opt into the two-step ODE profile with a matching `token2wav-gguf/prompt_cache-nt2.gguf`. If the two-step cache is unavailable or fails validation, the engine tries `prompt_cache-nt3.gguf` and then `prompt_cache.gguf` before the other installed defaults. `OMNI_T2W_PROMPT_CACHE` takes precedence for explicit profile and voice selections.
 

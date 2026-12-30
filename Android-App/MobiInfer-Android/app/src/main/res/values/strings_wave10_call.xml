@@ -5,15 +5,25 @@
     <string name="omni_share_call_subtitle">Talk while sharing another app or your screen</string>
     <string name="omni_recap_spoken">Spoken turn (%1$.1f s)</string>
     <string name="omni_recap_duration">Duration · %1$.1f s</string>
+    <string name="omni_recap_duration_short">%1$ds</string>
     <string name="omni_recap_turns">Turns · %1$d</string>
+    <string name="omni_recap_turns_short">%1$d turns</string>
     <string name="omni_recap_interrupted">Interrupted · %1$d</string>
     <string name="omni_recap_notes">Notes</string>
     <string name="omni_recap_tools">Tool results</string>
     <string name="omni_recap_throughput">Prefill %1$s · Decode %2$s tok/s</string>
+    <string name="omni_recap_perf_compact">%1$s tok/s · Prefill %2$s · %3$d underruns</string>
     <string name="omni_recap_audio">DSpark %1$s · TTS RTF %2$s · T2W RTF %3$s</string>
     <string name="omni_recap_underruns">Audio underruns · %1$d</string>
     <string name="omni_recap_copy_failed">Could not copy the call summary.</string>
     <string name="advanced_inference_expanded">Expanded</string>
     <string name="advanced_inference_collapsed">Collapsed</string>
     <string name="omni_vc_fetch_link">Fetch a link</string>
+    <string name="omni_duplex_media_audio_title">Media audio (allow screen recording)</string>
+    <string name="omni_duplex_media_audio_subtitle">Off by default (call audio with hardware echo cancellation). Turn on to use media audio so screen recorders can capture AI voice.</string>
+    <string name="omni_duplex_barge_in_sensitivity_title">Interrupt sensitivity</string>
+    <string name="omni_duplex_barge_in_sensitivity_subtitle">Controls how easily your voice interrupts AI playback.</string>
+    <string name="omni_duplex_barge_in_sensitivity_high">High</string>
+    <string name="omni_duplex_barge_in_sensitivity_balanced">Balanced</string>
+    <string name="omni_duplex_barge_in_sensitivity_low">Low</string>
 </resources>

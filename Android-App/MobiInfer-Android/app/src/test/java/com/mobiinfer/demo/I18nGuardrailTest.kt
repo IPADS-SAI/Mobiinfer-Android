@@ -254,6 +254,10 @@ class I18nGuardrailTest {
         fun isAllowedCjkLine(fileName: String, code: String): Boolean = when (fileName) {
             "LocaleManager.kt" -> code.contains("ZH(\"zh\", \"中文\")")
             "SystemPrompts.kt" -> code.startsWith("private const val BASE_ZH =")
+            "OmniVoiceSession.kt" -> code.startsWith("private const val TRANSCRIBE_PROMPT_ZH =") ||
+                code.startsWith("private const val DUPLEX_LANG_RULE_")
+            "OmniDuplexToolBridge.kt" -> code.startsWith("private const val DUPLEX_PROMPT_ZH_") ||
+                code.startsWith("private const val SPOKEN_TORCH_")
             "TtsActivity.kt" -> code.contains("\"默认女声.wav\"") || code.contains("\"默认男声.wav\"")
             else -> false
         }

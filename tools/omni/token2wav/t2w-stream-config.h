@@ -4,36 +4,38 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <cstring>
 #include <string>
 #include <vector>
 
 namespace omni::flow {
 
 constexpr int kFastStartWindow = Token2Mel::kMinFirstChunkTokens;
+constexpr int kDefaultFirstWindow = Token2Mel::kDt;
+constexpr int kFastStartWindows = 2;
+
+constexpr int duplex_t2w_fast_start_windows(int first_window) {
+    return first_window < Token2Mel::kDt ? kFastStartWindows : 0;
+}
 
 // The setting counts the complete window, including the three lookahead tokens.
+// Default to the full steady 28-token (25 main + 3 lookahead) window so Chunk 1
+// emits ~840 ms PCM (>= 480 ms prefill) without an early 13+13 crossfade seam.
+// Explicit OMNI_T2W_FIRST_CHUNK_TOKENS overrides in [16, 28] remain supported.
 inline int first_chunk_tokens(const char * value) {
     if (!value || !*value) {
-        return kFastStartWindow;
+        return kDefaultFirstWindow;
     }
     int tokens = 0;
     for (const char * digit = value; *digit; ++digit) {
         if (*digit < '0' || *digit > '9') {
-            return kFastStartWindow;
+            return kDefaultFirstWindow;
         }
         tokens = tokens * 10 + (*digit - '0');
         if (tokens > Token2Mel::kDt) {
-            return kFastStartWindow;
+            return kDefaultFirstWindow;
         }
     }
-    return tokens >= kFastStartWindow ? tokens : kFastStartWindow;
-}
-
-// Reuse the existing short graph only with the standard fast-start window.
-inline int second_chunk_tokens(const char * value, int first_window) {
-    return first_window == kFastStartWindow && value && std::strcmp(value, "16") == 0
-        ? kFastStartWindow : Token2Mel::kDt;
+    return tokens >= kFastStartWindow ? tokens : kDefaultFirstWindow;
 }
 
 struct DuplexT2WWindow {
@@ -53,22 +55,20 @@ inline DuplexT2WWindow duplex_t2w_window(size_t buffered, size_t window, bool fi
     return {window, window - Token2Mel::kPreLookahead, false};
 }
 
-struct DuplexT2WSchedule {
-    int first;
-    int second;
-
-    size_t window(size_t index) const {
-        return index == 0 ? first : index == 1 ? second : Token2Mel::kDt;
+inline bool duplex_t2w_ready_to_enqueue(size_t total, int first_window) {
+    const size_t first_hop = first_window - Token2Mel::kPreLookahead;
+    const size_t ramp = duplex_t2w_fast_start_windows(first_window) * first_hop;
+    if (total == 0) {
+        return false;
     }
+    return total <= ramp ? total % first_hop == 0 : (total - ramp) % Token2Mel::kChunkMain == 0;
+}
 
-    bool ready_to_enqueue(size_t total) const {
-        // The three prefix tokens cover the first window's lookahead.
-        const size_t first_hop = first - Token2Mel::kPreLookahead;
-        const size_t second_end = first_hop + second - Token2Mel::kPreLookahead;
-        return total == first_hop ||
-               (total >= second_end && (total - second_end) % Token2Mel::kChunkMain == 0);
-    }
-};
+// A full 25-token chunk already travels with its end marker. Only a short
+// startup window can need audio sooner, including across chunk boundaries.
+inline bool duplex_t2w_enqueue_mid_chunk(size_t total, int first_window, bool last_step) {
+    return !last_step && first_window < Token2Mel::kDt && duplex_t2w_ready_to_enqueue(total, first_window);
+}
 
 inline bool t2w_requests_nt2(const std::string & cache_override, const std::string & nt) {
     return cache_override == "nt2" || cache_override == "2" ||

@@ -63,6 +63,7 @@ internal class ChatModelSessionCoordinator(
     private val onEnsureLiveEngineInstance: () -> Boolean,
     private val onClearAttachedDocument: () -> Unit,
     private val onCollapseAppBar: () -> Unit,
+    private val onRestoreDraftText: (String) -> Unit,
     private val onEnableInput: (Boolean) -> Unit,
     private val onShowLoading: (Boolean) -> Unit,
     private val onToolbarModelSelected: () -> Unit,
@@ -178,7 +179,7 @@ internal class ChatModelSessionCoordinator(
             chatMediaCoordinatorIfReady()?.clearPendingMedia()
             return
         }
-        pendingPrompt?.let { etInput.setText(it) }
+        pendingPrompt?.let(onRestoreDraftText)
         pendingPrompt = null
         pendingDocument?.let { doc ->
             documentAttachmentCoordinator.restoreAttachedDocument(doc)
