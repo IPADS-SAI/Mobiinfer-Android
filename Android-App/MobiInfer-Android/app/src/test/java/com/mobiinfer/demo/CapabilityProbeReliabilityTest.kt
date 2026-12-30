@@ -429,6 +429,98 @@ class CapabilityProbeReliabilityTest {
         assertTrue(File(context.noBackupFilesDir, "capability/tier1.json").isFile)
     }
 
+    @Test
+    fun transientIsolatedHtpFailureAllowsCrashGuardedInProcessFallbackAndReconciles() {
+        val binderDied = tier0.withBackends(
+            mapOf(
+                ProbeBackend.HEXAGON to BackendCapability(
+                    status = CapabilityStatus.FAILED,
+                    reasonCode = "hexagon_binder_died",
+                ),
+                ProbeBackend.VULKAN to vk,
+            ),
+        )
+        assertTrue(
+            CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
+                profile = binderDied,
+                initAllowHtp = true,
+                mediaTek = false,
+            ),
+        )
+        assertFalse(
+            CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
+                profile = binderDied,
+                initAllowHtp = false,
+                mediaTek = false,
+            ),
+        )
+        assertFalse(
+            CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
+                profile = binderDied,
+                initAllowHtp = true,
+                mediaTek = true,
+            ),
+        )
+
+        val unsupportedLowArch = tier0.withBackends(
+            mapOf(
+                ProbeBackend.HEXAGON to BackendCapability(
+                    status = CapabilityStatus.UNSUPPORTED,
+                    reasonCode = "raw_arch_below_supported_floor",
+                    rawArch = 68,
+                ),
+                ProbeBackend.VULKAN to vk,
+            ),
+        )
+        assertFalse(
+            CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
+                profile = unsupportedLowArch,
+                initAllowHtp = true,
+                mediaTek = false,
+            ),
+        )
+
+        val missingFastrpc = tier0.withBackends(
+            mapOf(
+                ProbeBackend.HEXAGON to BackendCapability(
+                    status = CapabilityStatus.NOT_PRESENT,
+                    reasonCode = "fastrpc_library_missing",
+                    rawArch = 0,
+                ),
+                ProbeBackend.VULKAN to vk,
+            ),
+        )
+        assertFalse(
+            CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
+                profile = missingFastrpc,
+                initAllowHtp = true,
+                mediaTek = false,
+            ),
+        )
+
+        val reconciled = checkNotNull(
+            CapabilityProbePolicy.reconcileInProcessHtpProfile(
+                profile = binderDied,
+                probedBackend = RuntimeBackend.NPU_HEXAGON,
+                probedDesc = "Qualcomm Hexagon NPU (HTP0, v81)",
+                fallbackTier0 = { tier0 },
+            ),
+        )
+        assertTrue(CapabilityProbePolicy.ready(reconciled, ProbeBackend.HEXAGON))
+        assertEquals(81, reconciled.backends[ProbeBackend.HEXAGON]?.selectedSkel)
+        val runtime = RuntimeCapabilities(
+            profile = reconciled,
+            enabledMask = CapabilityProbePolicy.ALL,
+            activeBackend = RuntimeBackend.NPU_HEXAGON,
+            temporaryFallback = false,
+            retryHtpOnRestart = false,
+            imageSkels = setOf(75, 79, 81),
+            hyperOsDmaBufCapped = false,
+        )
+        assertTrue(runtime.admitted(ProbeBackend.HEXAGON))
+        assertEquals(VmemTier.HIGH, runtime.imagePolicy(lowMemory = false)?.vmemTier)
+    }
+
     private class FakeSharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
 

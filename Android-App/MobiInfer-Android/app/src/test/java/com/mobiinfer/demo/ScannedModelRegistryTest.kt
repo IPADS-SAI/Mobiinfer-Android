@@ -596,6 +596,42 @@ class ScannedModelRegistryTest {
     }
 
     @Test
+    fun localModelContextLimitFollowsGgufMetadataUpTo128kWhileKeepingLowVmemCap() {
+        val root = Files.createTempDirectory("local-ctx-limit").toFile()
+        try {
+            val file = File(root, "llama-64k-q4_k_m.gguf")
+            file.writeBytes(
+                GgufBuilder()
+                    .addString("general.architecture", "llama")
+                    .addString("general.name", "Llama-64K")
+                    .addUint32("llama.context_length", 65_536u)
+                    .build("w"),
+            )
+            val scanned = ScannedModelRegistry.scanRoot(root).single()
+            assertEquals(65_536, scanned.contextLengthFromMetadata)
+            assertEquals(65_536, scanned.maxContextSize)
+            assertEquals(2_048, ModelPrefsStore.effectiveMaxContextSizeFor(scanned, 16_000L, lowVmem = true))
+
+            val restored = ScannedModelRegistry.parseSnapshot(ScannedModelRegistry.serializeSnapshot(listOf(scanned))).single()
+            assertEquals(65_536, restored.contextLengthFromMetadata)
+            assertEquals(65_536, restored.maxContextSize)
+
+            val unknownCtx = localModelInfo(
+                id = "local-unknown-ctx",
+                displayName = "Unknown Ctx (Local)",
+                ggufFileName = "unknown.gguf",
+                localRelativePath = "unknown.gguf",
+                ggufBytes = 1024L,
+                quant = "Q4_K_M",
+                architecture = "llama",
+            )
+            assertEquals(ModelPrefsStore.MAX_ULTRA_LONG_CONTEXT_SIZE, unknownCtx.maxContextSize)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun unrelatedModelsStayIndependentAndDraftRequiresValidStandaloneMetadata() {
         val root = Files.createTempDirectory("local-bundle-siblings").toFile()
         try {

@@ -25,6 +25,8 @@
 #   --apk <path>           Use an existing release APK instead of building
 #   --debug-apk <path>     Use an existing debug APK instead of building
 #                          (implies --with-debug)
+#   --from-apk <path>      Optional previous release APK for binary delta patch
+#   --from-debug-apk <p>   Optional previous debug APK for binary delta patch
 #   --notes-file <path>    Chinese release notes (default: generated one-liner)
 #   --notes-en-file <path> English release notes for update.json notes.en
 #                          (default: falls back to notes.zh)
@@ -93,6 +95,8 @@ fi
 TAG=""
 APK=""
 DEBUG_APK_SRC=""
+FROM_APK=""
+FROM_DEBUG_APK=""
 NOTES_FILE=""
 NOTES_EN_FILE=""
 MIN_SUPPORTED=0
@@ -133,6 +137,8 @@ while [[ $# -gt 0 ]]; do
         --tag)           TAG=${2:?}; shift 2 ;;
         --apk)           APK=${2:?}; DO_BUILD=0; shift 2 ;;
         --debug-apk)     DEBUG_APK_SRC=${2:?}; DO_DEBUG=1; DO_DEBUG_BUILD=0; shift 2 ;;
+        --from-apk)      FROM_APK=${2:?}; shift 2 ;;
+        --from-debug-apk) FROM_DEBUG_APK=${2:?}; shift 2 ;;
         --notes-file)    NOTES_FILE=${2:?}; shift 2 ;;
         --notes-en-file) NOTES_EN_FILE=${2:?}; shift 2 ;;
         --min-supported) MIN_SUPPORTED=${2:?}; shift 2 ;;
@@ -173,6 +179,12 @@ if [[ -n "$APK" && ! -f "$APK" ]]; then
 fi
 if [[ -n "$DEBUG_APK_SRC" && ! -f "$DEBUG_APK_SRC" ]]; then
     die "debug APK not found: $DEBUG_APK_SRC"
+fi
+if [[ -n "$FROM_APK" && ! -f "$FROM_APK" ]]; then
+    die "previous release APK not found: $FROM_APK"
+fi
+if [[ -n "$FROM_DEBUG_APK" && ! -f "$FROM_DEBUG_APK" ]]; then
+    die "previous debug APK not found: $FROM_DEBUG_APK"
 fi
 if (( DO_PUSH )) && [[ -z "$GITCODE_REPO" ]]; then
     die "GITCODE_REPO is unset (scripts/release.local.env)"
@@ -305,7 +317,7 @@ for a in assets:
             while read -r asset_id asset_name; do
                 [[ -n "$asset_id" ]] || continue
                 case "$asset_name" in
-                    MobiInfer-Android-*.apk|SHA256SUMS)
+                    MobiInfer-Android-*.apk|MobiInfer-Android-*.mpatch|SHA256SUMS)
                         gc release delete-asset "$TAG" "$asset_id" -R "$GITCODE_REPO" --yes >/dev/null
                         ;;
                 esac
@@ -375,6 +387,78 @@ if (( DO_DEBUG )); then
     fi
 fi
 
+# ---------------------------------------------------------------- binary delta patches (optional)
+
+REL_PATCH_FILE=""
+REL_PATCH_FROM_CODE=""
+REL_PATCH_FROM_SHA=""
+REL_PATCH_SHA=""
+REL_PATCH_SIZE=""
+REL_PATCH_GITCODE_URL=""
+REL_PATCH_GITHUB_URL=""
+DBG_PATCH_FILE=""
+DBG_PATCH_FROM_CODE=""
+DBG_PATCH_FROM_SHA=""
+DBG_PATCH_SHA=""
+DBG_PATCH_SIZE=""
+DBG_PATCH_GITCODE_URL=""
+DBG_PATCH_GITHUB_URL=""
+
+build_delta_patch() {
+    local old_apk=$1 new_apk=$2 suffix=$3 prefix=$4
+    local old_badging old_code old_sha patch_name patch_path patch_size patch_sha new_size
+    old_badging=$("$AAPT2" dump badging "$old_apk")
+    old_code=$(sed -nE "s/.*versionCode='([0-9]+)'.*/\1/p" <<<"$old_badging" | head -1)
+    [[ -n "$old_code" && "$old_code" -lt "$VERSION_CODE" ]] \
+        || die "delta base $old_apk versionCode ($old_code) must be < $VERSION_CODE"
+    old_sha=$(sha256_of "$old_apk")
+    new_size=$(size_of "$new_apk")
+    patch_name="MobiInfer-Android-v$VERSION_NAME${suffix}-from-${old_code}.mpatch"
+    patch_path="$DIST/$patch_name"
+    log "generating delta patch $patch_name"
+    python3 -B "$ROOT/scripts/make-apk-patch.py" --verify "$old_apk" "$new_apk" "$patch_path"
+    patch_size=$(size_of "$patch_path")
+    if (( new_size > 0 && patch_size * 100 >= new_size * 75 )); then
+        log "skipping $patch_name ($patch_size B >= 75% of $new_size B full APK)"
+        rm -f "$patch_path"
+        return 0
+    fi
+    patch_sha=$(sha256_of "$patch_path")
+    printf -v "${prefix}_PATCH_FILE" '%s' "$patch_path"
+    printf -v "${prefix}_PATCH_FROM_CODE" '%s' "$old_code"
+    printf -v "${prefix}_PATCH_FROM_SHA" '%s' "$old_sha"
+    printf -v "${prefix}_PATCH_SHA" '%s' "$patch_sha"
+    printf -v "${prefix}_PATCH_SIZE" '%s' "$patch_size"
+}
+
+if [[ -n "$FROM_APK" ]]; then
+    build_delta_patch "$FROM_APK" "$DIST_APK" "" "REL"
+    if [[ -n "$REL_PATCH_FILE" ]]; then
+        if (( DO_PUSH )); then
+            gc release upload "$TAG" "$REL_PATCH_FILE" -R "$GITCODE_REPO"
+            [[ -n "$GITCODE_REPO" ]] && REL_PATCH_GITCODE_URL="https://gitcode.com/$GITCODE_REPO/releases/download/$TAG/$(basename "$REL_PATCH_FILE")"
+        fi
+        if (( DO_GITHUB )); then
+            gh release upload "$TAG" "$REL_PATCH_FILE" -R "$GITHUB_REPO" --clobber
+            [[ -n "$GITHUB_REPO" ]] && REL_PATCH_GITHUB_URL="https://github.com/$GITHUB_REPO/releases/download/$TAG/$(basename "$REL_PATCH_FILE")"
+        fi
+    fi
+fi
+
+if (( DO_DEBUG )) && [[ -n "$FROM_DEBUG_APK" ]]; then
+    build_delta_patch "$FROM_DEBUG_APK" "$DEBUG_APK" "-debug" "DBG"
+    if [[ -n "$DBG_PATCH_FILE" ]]; then
+        if (( DO_PUSH )); then
+            gc release upload "$TAG" "$DBG_PATCH_FILE" -R "$GITCODE_REPO"
+            [[ -n "$GITCODE_REPO" ]] && DBG_PATCH_GITCODE_URL="https://gitcode.com/$GITCODE_REPO/releases/download/$TAG/$(basename "$DBG_PATCH_FILE")"
+        fi
+        if (( DO_GITHUB )); then
+            gh release upload "$TAG" "$DBG_PATCH_FILE" -R "$GITHUB_REPO" --clobber
+            [[ -n "$GITHUB_REPO" ]] && DBG_PATCH_GITHUB_URL="https://github.com/$GITHUB_REPO/releases/download/$TAG/$(basename "$DBG_PATCH_FILE")"
+        fi
+    fi
+fi
+
 # ---------------------------------------------------------------- update.json
 
 GITCODE_URL=""
@@ -413,6 +497,12 @@ GITCODE_URL="$GITCODE_URL" CHENGDU_URL="$CHENGDU_URL" GITHUB_URL="$GITHUB_URL" \
 DEBUG_ENABLED="$DO_DEBUG" DEBUG_SHA256="$DEBUG_SHA" DEBUG_SIZE="$DEBUG_SIZE" \
 GITCODE_DEBUG_URL="$GITCODE_DEBUG_URL" CHENGDU_DEBUG_URL="$CHENGDU_DEBUG_URL" \
 GITHUB_DEBUG_URL="$GITHUB_DEBUG_URL" \
+REL_PATCH_FROM_CODE="$REL_PATCH_FROM_CODE" REL_PATCH_FROM_SHA="$REL_PATCH_FROM_SHA" \
+REL_PATCH_SHA="$REL_PATCH_SHA" REL_PATCH_SIZE="$REL_PATCH_SIZE" \
+REL_PATCH_GITCODE_URL="$REL_PATCH_GITCODE_URL" REL_PATCH_GITHUB_URL="$REL_PATCH_GITHUB_URL" \
+DBG_PATCH_FROM_CODE="$DBG_PATCH_FROM_CODE" DBG_PATCH_FROM_SHA="$DBG_PATCH_FROM_SHA" \
+DBG_PATCH_SHA="$DBG_PATCH_SHA" DBG_PATCH_SIZE="$DBG_PATCH_SIZE" \
+DBG_PATCH_GITCODE_URL="$DBG_PATCH_GITCODE_URL" DBG_PATCH_GITHUB_URL="$DBG_PATCH_GITHUB_URL" \
 python3 - > "$UPDATE_JSON_TMP" <<'PY'
 import json, os, re, sys
 from datetime import datetime, timezone
@@ -475,6 +565,32 @@ doc = {
     "notes": {"zh": notes_zh, "en": notes_en},
 }
 
+def build_patch_list(prefix):
+    from_code_raw = env.get(f"{prefix}_PATCH_FROM_CODE", "").strip()
+    if not from_code_raw:
+        return []
+    from_code = int(from_code_raw)
+    from_sha = env[f"{prefix}_PATCH_FROM_SHA"].strip()
+    p_sha = env[f"{prefix}_PATCH_SHA"].strip()
+    p_size = int(env[f"{prefix}_PATCH_SIZE"])
+    p_urls = [u for u in (env.get(f"{prefix}_PATCH_GITCODE_URL", ""), env.get(f"{prefix}_PATCH_GITHUB_URL", "")) if u]
+    if not p_urls and not (env.get("GITCODE_URL") or env.get("GITHUB_URL")):
+        return []
+    if from_code <= 0 or p_size <= 0 or not HEX64.match(from_sha) or not HEX64.match(p_sha) or not p_urls:
+        raise ValueError(f"invalid {prefix} delta patch metadata")
+    validate_urls(f"{prefix}.patchUrls", p_urls)
+    return [{
+        "fromVersionCode": from_code,
+        "fromSha256": from_sha,
+        "patchSha256": p_sha,
+        "patchSizeBytes": p_size,
+        "patchUrls": p_urls,
+    }]
+
+rel_patches = build_patch_list("REL")
+if rel_patches:
+    doc["patches"] = rel_patches
+
 if env.get("DEBUG_ENABLED") == "1":
     dbg_sha = env["DEBUG_SHA256"]
     dbg_size = int(env["DEBUG_SIZE"])
@@ -500,6 +616,9 @@ if env.get("DEBUG_ENABLED") == "1":
         "sha256": dbg_sha,
         "sizeBytes": dbg_size,
     }
+    dbg_patches = build_patch_list("DBG")
+    if dbg_patches:
+        doc["debug"]["patches"] = dbg_patches
 
 json.dump(doc, sys.stdout, ensure_ascii=False, indent=2)
 print()
@@ -566,12 +685,16 @@ if (( VERIFY )); then
         if (( DO_DEBUG )); then
             verify_sha "$GITCODE_DEBUG_URL" "$DEBUG_SHA"
         fi
+        [[ -n "$REL_PATCH_GITCODE_URL" ]] && verify_sha "$REL_PATCH_GITCODE_URL" "$REL_PATCH_SHA"
+        [[ -n "$DBG_PATCH_GITCODE_URL" ]] && verify_sha "$DBG_PATCH_GITCODE_URL" "$DBG_PATCH_SHA"
     fi
     if (( DO_GITHUB )) && [[ -n "$GITHUB_URL" ]]; then
         verify_sha "$GITHUB_URL"
         if (( DO_DEBUG )); then
             verify_sha "$GITHUB_DEBUG_URL" "$DEBUG_SHA"
         fi
+        [[ -n "$REL_PATCH_GITHUB_URL" ]] && verify_sha "$REL_PATCH_GITHUB_URL" "$REL_PATCH_SHA"
+        [[ -n "$DBG_PATCH_GITHUB_URL" ]] && verify_sha "$DBG_PATCH_GITHUB_URL" "$DBG_PATCH_SHA"
         gh_manifest_url="https://github.com/$GITHUB_REPO/releases/download/$TAG/update.json"
         gh_manifest_code=$(curl -fsSL --max-time 30 "$gh_manifest_url" \
             | python3 -c 'import json, sys; print(json.load(sys.stdin)["versionCode"])')

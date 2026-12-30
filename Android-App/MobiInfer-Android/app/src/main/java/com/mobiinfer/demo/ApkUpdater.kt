@@ -55,12 +55,14 @@ object ApkUpdater {
     /** Same path as the cache-path declared in res/xml/file_paths.xml. */
     fun apkFile(context: Context): File = File(context.cacheDir, "updates/update.apk")
 
-    /** Removes stale `.apk` and `.part` files inside `cacheDir/updates`. */
+    /** Removes stale `.apk`, `.mpatch`, and `.part` files inside `cacheDir/updates`. */
     fun cleanStaleCache(context: Context) {
         val dir = apkFile(context).parentFile ?: return
         if (!dir.isDirectory) return
         dir.listFiles()?.forEach { file ->
-            if (file.isFile && (file.name.endsWith(".apk") || file.name.endsWith(".part") || file.name.endsWith(".tmp"))) {
+            if (file.isFile && (file.name.endsWith(".apk") || file.name.endsWith(".mpatch") ||
+                    file.name.endsWith(".part") || file.name.endsWith(".tmp"))
+            ) {
                 file.delete()
             }
         }
@@ -110,6 +112,19 @@ object ApkUpdater {
                 }
             }
 
+            // Fast-path binary delta update: if the installed base.apk matches
+            // a published patch entry (versionCode + exact SHA-256), download
+            // the small .mpatch and reconstruct the full signed APK locally.
+            // Any failure falls through cleanly to the full-APK mirror loop.
+            val matchedPatch = findMatchingPatch(context, info)
+            if (matchedPatch != null) {
+                if (tryDownloadAndApplyPatch(context, matchedPatch, info, out, onProgress)) {
+                    return@withContext out
+                }
+                Log.w(TAG, "delta patch path failed; falling back to full APK mirrors")
+                out.delete()
+            }
+
             val rankedMirrors = if (mirrors.size > 1) {
                 probeAndRankMirrors(mirrors)
             } else {
@@ -136,6 +151,95 @@ object ApkUpdater {
             null
         } finally {
             activeDownloads.decrementAndGet()
+        }
+    }
+
+    internal fun findMatchingPatch(context: Context, info: UpdateInfo): UpdatePatchInfo? {
+        if (info.patches.isEmpty()) return null
+        val installedCode = UpdateChecker.installedVersionCode(context)
+        if (installedCode <= 0L) return null
+        val candidates = info.patches.filter {
+            it.fromVersionCode == installedCode &&
+                (info.sizeBytes <= 0L || it.patchSizeBytes < info.sizeBytes)
+        }
+        if (candidates.isEmpty()) return null
+        val sourceDir = context.applicationInfo.sourceDir?.takeIf { it.isNotBlank() } ?: return null
+        val baseApk = File(sourceDir)
+        val baseSha = ApkDeltaPatcher.sha256Hex(baseApk) ?: return null
+        return candidates.firstOrNull { ApkMirrorSelector.matchesSha256(baseSha, it.fromSha256) }
+    }
+
+    private suspend fun tryDownloadAndApplyPatch(
+        context: Context,
+        patch: UpdatePatchInfo,
+        info: UpdateInfo,
+        outApk: File,
+        onProgress: (Int) -> Unit,
+    ): Boolean {
+        val sourceDir = context.applicationInfo.sourceDir?.takeIf { it.isNotBlank() } ?: return false
+        val baseApk = File(sourceDir)
+        if (!baseApk.isFile || !baseApk.canRead()) return false
+        val patchMirrors = ApkMirrorSelector.normalizeMirrorUrls(patch.patchUrls)
+        if (patchMirrors.isEmpty()) return false
+        val rankedPatchMirrors = if (patchMirrors.size > 1) {
+            probeAndRankMirrors(patchMirrors)
+        } else {
+            patchMirrors
+        }
+        val patchFile = File(outApk.parentFile, "update.mpatch")
+        val patchPart = File(outApk.parentFile, "update.mpatch.part")
+        try {
+            var downloaded = false
+            for (url in rankedPatchMirrors) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    if (fetchVerifiedFile(
+                            url = url,
+                            out = patchFile,
+                            tmp = patchPart,
+                            expectedSha256 = patch.patchSha256,
+                            expectedSizeBytes = patch.patchSizeBytes,
+                            onProgress = { pct -> onProgress((pct * 85) / 100) },
+                        )
+                    ) {
+                        downloaded = true
+                        break
+                    }
+                    Log.w(TAG, "rejected delta patch mirror $url")
+                } catch (e: CancellationException) {
+                    patchPart.delete()
+                    throw e
+                } catch (t: Throwable) {
+                    Log.w(TAG, "delta patch mirror failed $url: ${t.javaClass.simpleName}")
+                } finally {
+                    patchPart.delete()
+                }
+            }
+            if (!downloaded) return false
+            currentCoroutineContext().ensureActive()
+            val applied = ApkDeltaPatcher.apply(
+                baseApk = baseApk,
+                patchFile = patchFile,
+                outputApk = outApk,
+                expectedSha256 = info.sha256,
+                expectedSizeBytes = info.sizeBytes,
+                onProgress = { pct -> onProgress(85 + (pct * 15) / 100) },
+            )
+            if (!applied) {
+                Log.w(TAG, "delta patch apply failed checksum/size verification")
+                outApk.delete()
+                return false
+            }
+            if (!isInstallable(context, outApk)) {
+                Log.w(TAG, "delta-reconstructed APK failed installability/signer check")
+                outApk.delete()
+                return false
+            }
+            Log.i(TAG, "delta OTA update succeeded (${patch.patchSizeBytes} B patch -> ${outApk.length()} B APK)")
+            return true
+        } finally {
+            patchFile.delete()
+            patchPart.delete()
         }
     }
 
@@ -291,8 +395,24 @@ object ApkUpdater {
         return null
     }
 
-    private fun fetch(url: String, out: File, info: UpdateInfo, onProgress: (Int) -> Unit): Boolean {
-        val tmp = File(out.parentFile, "update.apk.part")
+    private fun fetch(url: String, out: File, info: UpdateInfo, onProgress: (Int) -> Unit): Boolean =
+        fetchVerifiedFile(
+            url = url,
+            out = out,
+            tmp = File(out.parentFile, "update.apk.part"),
+            expectedSha256 = info.sha256,
+            expectedSizeBytes = info.sizeBytes,
+            onProgress = onProgress,
+        )
+
+    private fun fetchVerifiedFile(
+        url: String,
+        out: File,
+        tmp: File,
+        expectedSha256: String,
+        expectedSizeBytes: Long,
+        onProgress: (Int) -> Unit,
+    ): Boolean {
         tmp.delete()
 
         val conn = openHttpsFollowingSafeRedirects(url) ?: return false
@@ -301,7 +421,7 @@ object ApkUpdater {
                 Log.w(TAG, "HTTP ${conn.responseCode} for $url")
                 return false
             }
-            val total = conn.contentLengthLong.takeIf { it > 0 } ?: info.sizeBytes
+            val total = conn.contentLengthLong.takeIf { it > 0 } ?: expectedSizeBytes
             val digest = MessageDigest.getInstance("SHA-256")
             var read = 0L
             var lastPercent = -1
@@ -313,7 +433,7 @@ object ApkUpdater {
                         val n = input.read(buffer)
                         if (n < 0) break
                         read += n
-                        if (info.sizeBytes > 0 && read > info.sizeBytes) {
+                        if (expectedSizeBytes > 0 && read > expectedSizeBytes) {
                             Log.w(TAG, "body exceeds declared size for $url")
                             tmp.delete()
                             return false
@@ -332,13 +452,13 @@ object ApkUpdater {
             }
 
             val sha256 = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
-            if (!ApkMirrorSelector.matchesSha256(sha256, info.sha256)) {
+            if (!ApkMirrorSelector.matchesSha256(sha256, expectedSha256)) {
                 Log.w(TAG, "sha256 mismatch for $url")
                 tmp.delete()
                 return false
             }
-            if (info.sizeBytes > 0 && read != info.sizeBytes) {
-                Log.w(TAG, "size mismatch for $url: $read != ${info.sizeBytes}")
+            if (expectedSizeBytes > 0 && read != expectedSizeBytes) {
+                Log.w(TAG, "size mismatch for $url: $read != $expectedSizeBytes")
                 tmp.delete()
                 return false
             }
