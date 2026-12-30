@@ -37,6 +37,28 @@ extern "C" {
     GGML_BACKEND_API void    ggml_numa_init(enum ggml_numa_strategy numa); // call once for better performance on NUMA systems
     GGML_BACKEND_API bool    ggml_is_numa(void); // true if init detected that system has >1 NUMA node
 
+    // Optional provider for the generic CPU MUL_MAT_ID path. Prepare runs once
+    // per op with weight->ne[2] row counts. Read may run on multiple workers
+    // and must return immutable storage with the original matrix layout, valid
+    // until the next prepare or unregister. False/null use the original bytes.
+    struct ggml_cpu_moe_provider {
+        void * opaque;
+        bool (*prepare)(void * opaque, const struct ggml_tensor * weight, const struct ggml_tensor * x,
+                        const struct ggml_tensor * ids, const int64_t * usage);
+        const void * (*read)(void * opaque, const struct ggml_tensor * weight, int expert);
+        // Optional single-token SwiGLU split. Only down is live on success.
+        // Return false without writing graph storage to use the normal ops.
+        bool (*fuse)(void * opaque, const struct ggml_tensor * up, const struct ggml_tensor * gate,
+                     struct ggml_tensor * down);
+    };
+
+    // Register each stable weight data address once. All weights sharing an
+    // opaque pointer share a single active op. Concurrent ops fall back to the
+    // original weights. Serialize registration and teardown per model, outside
+    // callbacks. Unregister before releasing the weight or the provider.
+    GGML_BACKEND_API bool ggml_cpu_moe_register(const struct ggml_tensor * weight, struct ggml_cpu_moe_provider provider);
+    GGML_BACKEND_API void ggml_cpu_moe_unregister(const struct ggml_tensor * weight);
+
     GGML_BACKEND_API struct ggml_tensor * ggml_new_i32(struct ggml_context * ctx, int32_t value);
     GGML_BACKEND_API struct ggml_tensor * ggml_new_f32(struct ggml_context * ctx, float value);
 

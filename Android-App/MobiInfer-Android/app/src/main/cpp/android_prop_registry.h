@@ -23,6 +23,7 @@ namespace prop_keys {
 
 // Process-init OpenMP / HTP / backend selection
 inline constexpr const char * kForceBackend         = "debug.mobiinfer.force_backend";
+inline constexpr const char * kMoeVulkanExperts     = "debug.mobiinfer.moe_vulkan_experts";
 inline constexpr const char * kDenseServerFirst     = "debug.mobiinfer.dense_server_first";
 inline constexpr const char * kKmpAffinity          = "debug.mobiinfer.kmp_affinity";
 inline constexpr const char * kKmpBlocktime         = "debug.mobiinfer.kmp_blocktime";
@@ -455,6 +456,10 @@ inline AndroidPressurePropOverrides read_android_pressure_props(
 }
 
 // Single-property typed accessors so callers never scatter raw `debug.mobiinfer.*` strings.
+inline std::string read_android_moe_vulkan_experts_prop() {
+    return android_prop_get(prop_keys::kMoeVulkanExperts);
+}
+
 inline std::string read_android_force_backend_prop() {
     return android_prop_get(prop_keys::kForceBackend);
 }

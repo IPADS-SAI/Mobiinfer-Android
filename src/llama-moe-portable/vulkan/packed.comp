@@ -1,0 +1,143 @@
+#version 450
+// Q2_K or Q3_K x Q8_K decode. Only Vulkan 1.0 integer and floating-point
+// operations are used. The host validates WIDTH and BLOCKS.
+layout(local_size_x=64) in;
+layout(constant_id=0) const uint WIDTH=1u;
+layout(constant_id=1) const uint BLOCKS=1u;
+layout(set=0,binding=0,std430) readonly buffer Weights { uint w[]; };
+layout(set=0,binding=1,std430) readonly buffer Activations { uint x[]; };
+layout(set=0,binding=2,std430) writeonly buffer Result { float y[]; };
+layout(push_constant) uniform Params { uint rows; uint xstride; uint n; } p;
+shared ivec2 dots[64];
+shared vec2 scales[64];
+
+#ifdef MOE_Q3_K
+// Each Q3_K block occupies 55 half-words. Read aligned uint words and
+// reconstruct the 4-byte fields even when the block begins at byte 2.
+uint load4(uint base, uint i, bool odd) {
+    uint lo=w[base+i];
+    return odd ? (lo>>16u)|(w[base+i+1u]<<16u) : lo;
+}
+uvec4 load16(uint base, uint i, bool odd) {
+    return uvec4(load4(base,i,odd),load4(base,i+1u,odd),load4(base,i+2u,odd),load4(base,i+3u,odd));
+}
+#endif
+
+// In modulo-2^32 arithmetic, (q0+2^16 q2)*(v2+2^16 v0) places
+// q0*v0 + q2*v2 in the high half, with q0*v2 as a signed residual.
+// Do the same with odd bytes. Accumulate four words before rounding.
+// The total residual magnitude is <= 8*7*128, safely below 2^15.
+uint packed4(uint a,uint b) {
+#ifdef MOE_Q3_K
+    const uint mask=0x00070007u;
+#else
+    const uint mask=0x00030003u;
+#endif
+    uint even=uint(bitfieldExtract(int(b),16,8)+(int(b<<24u)>>8));
+    uint odd=uint((int(b)>>24)+(bitfieldExtract(int(b),8,8)*65536));
+    return (a&mask)*even+((a>>8u)&mask)*odd;
+}
+int d16(uvec4 qs,uint ai,uint shift) {
+    uvec4 q=qs>>shift;
+    uint packedSum=packed4(q.x,x[ai])+packed4(q.y,x[ai+1u])
+                  +packed4(q.z,x[ai+2u])+packed4(q.w,x[ai+3u]);
+    return int(packedSum+0x8000u)>>16;
+}
+
+void main(){
+    uint tid=gl_LocalInvocationID.x,lane=tid%WIDTH;
+    uint row=(64u*gl_WorkGroupID.x+tid)/WIDTH,e=gl_WorkGroupID.y;
+#ifdef MOE_Q3_K
+    uint startBlock=min(row,p.rows-1u)*BLOCKS;
+#else
+    uint wi=x[e]+min(row,p.rows-1u)*BLOCKS*21u;
+#endif
+    uint xi=p.n+e*p.xstride;
+    const uint parts=max(1u,WIDTH/BLOCKS);
+    const uint batch=WIDTH/parts;
+    // Each 16-byte Q2 group contains four planes. For up to four
+    // collaborators per block, one lane handles all four of its planes.
+    const uint groups=min(parts,4u);
+    const uint planeLanes=parts/groups;
+    uint sub=lane%parts;
+    float sum=0.0;
+    for(uint b=0u;b<BLOCKS;b+=batch){
+        uint block=min(b+lane/parts,BLOCKS-1u);
+#ifdef MOE_Q3_K
+        uint xb=xi+73u*block;
+        uint halfOffset=(startBlock+block)*55u;
+        bool odd=(halfOffset&1u)!=0u;
+        uint wb=x[e]+halfOffset/2u;
+        // 32 bytes of high masks, 64 of low bits, 12 of packed scales,
+        // then a single F16 multiplier. Never load past the last half.
+        uint hi=load4(wb,26u,odd);
+#else
+        uint wb=wi+21u*block,xb=xi+73u*block;
+#endif
+        ivec2 pair=ivec2(0);
+        for(uint group=sub%groups;group<4u;group+=groups){
+#ifdef MOE_Q3_K
+            uvec4 qs=load16(wb,8u+group*4u,odd);
+            uvec4 hm=load16(wb,(group&1u)*4u,odd);
+#else
+            uint q=wb+4u+group*4u;
+            uvec4 qs=uvec4(w[q],w[q+1u],w[q+2u],w[q+3u]);
+#endif
+            uint j0=(group>>1u)*8u+(group&1u);
+            for(uint plane=sub/groups;plane<4u;plane+=planeLanes){
+                uint j=j0+plane*2u;
+#ifndef MOE_Q3_K
+                uint sc=(w[wb+j/4u]>>((j&3u)*8u))&255u;
+#endif
+                int bs=bitfieldExtract(int(x[xb+65u+j/2u]),int((j&1u)*16u),16);
+#ifdef MOE_Q3_K
+                // GGML stores each signed 6-bit scale as low nibbles in
+                // bytes 0..7 and high pairs in bytes 8..11, biased by 32.
+                uint off=(j&3u)*8u;
+                uint lo=load4(wb,24u+((j/4u)&1u),odd);
+                int scale=int(((lo>>(off+4u*(j/8u)))&15u)|(((hi>>(off+2u*(j/4u)))&3u)<<4u))-32;
+                // Accumulate [0,7] digits, then unbias using Q8_K's sum.
+                uvec4 digits=((qs>>(plane*2u))&0x03030303u)|(((hm>>(j/2u))&0x01010101u)<<2u);
+                pair.y+=(d16(digits,xb+1u+j*4u,0u)-4*bs)*scale;
+#else
+                int val=d16(qs,xb+1u+j*4u,plane*2u);
+                pair+=ivec2(bs*int(sc>>4u),val*int(sc&15u));
+#endif
+            }
+        }
+        if(WIDTH==1u){
+#ifdef MOE_Q3_K
+            vec2 dm=vec2(unpackHalf2x16(w[wb+27u]>>(odd?16u:0u)).x,0.0);
+#else
+            vec2 dm=unpackHalf2x16(w[wb+20u]);
+#endif
+            vec2 factor=vec2(-dm.y,dm.x)*uintBitsToFloat(x[xb]);
+            sum=fma(factor.x,float(pair.x),sum);
+            sum=fma(factor.y,float(pair.y),sum);
+        }else{
+            dots[tid]=pair;
+            if(sub==0u){
+#ifdef MOE_Q3_K
+                vec2 dm=vec2(unpackHalf2x16(w[wb+27u]>>(odd?16u:0u)).x,0.0);
+#else
+                vec2 dm=unpackHalf2x16(w[wb+20u]);
+#endif
+                scales[tid]=vec2(-dm.y,dm.x)*uintBitsToFloat(x[xb]);
+            }
+            barrier();
+            if(lane==0u){
+                for(uint k=0u;k<min(batch,BLOCKS-b);k++){
+                    uint start=tid+k*parts;
+                    ivec2 v=dots[start];
+                    for(uint s=1u;s<parts;s++)v+=dots[start+s];
+                    sum=fma(scales[start].x,float(v.x),sum);
+                    sum=fma(scales[start].y,float(v.y),sum);
+                }
+            }
+            // The previous shared writes have been consumed. A second
+            // barrier is necessary only when another batch will overwrite them.
+            if(BLOCKS>batch)barrier();
+        }
+    }
+    if(row<p.rows && lane==0u)y[e*p.rows+row]=sum;
+}
