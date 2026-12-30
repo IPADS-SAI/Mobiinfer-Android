@@ -5,11 +5,11 @@ import android.os.StatFs
 import android.system.ErrnoException
 import android.system.Os
 import kotlinx.coroutines.ensureActive
-import kotlin.coroutines.coroutineContext
 import java.io.Closeable
-import java.io.IOException
 import java.io.File
+import java.io.IOException
 import java.util.Locale
+import kotlin.coroutines.coroutineContext
 
 /**
  * Preflight free-storage checker executed before starting or resuming a multi-GB
@@ -119,6 +119,7 @@ object StoragePreflight {
         val jobContext = coroutineContext
         val root = File(ModelStorage.modelDir(context))
         val required = remainingForModel(context, model, assumeCopy = false, checkCancelled = jobContext::ensureActive)
+        jobContext.ensureActive()
         return modelReservations.reserve(volumeKey(root), required) { readAvailableBytes(root) }
             ?: throw AppErrorException(AppError.DownloadOutOfSpace)
     }
@@ -235,8 +236,9 @@ object StoragePreflight {
         model: ModelInfo,
         safetyMarginBytes: Long = DEFAULT_SAFETY_MARGIN_BYTES,
         assumeCopy: Boolean = false,
+        checkCancelled: () -> Unit = {},
     ): SpaceDecision {
-        val remaining = remainingForModel(context, model, assumeCopy)
+        val remaining = remainingForModel(context, model, assumeCopy, checkCancelled)
         return decideDownloadSpace(
             requiredBytes = remaining,
             availableBytes = availableForModelDownload(File(ModelStorage.modelDir(context))),

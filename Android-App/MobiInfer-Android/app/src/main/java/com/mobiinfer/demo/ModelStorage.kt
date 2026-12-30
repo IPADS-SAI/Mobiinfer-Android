@@ -751,7 +751,10 @@ object ModelStorage {
         rollback: ArrayDeque<() -> Boolean>,
     ): Boolean {
         if (linkVerifiedOmniSidecar(source, target, digest, hardLink = hardLink)) {
-            rollback.addFirst { target.delete() }
+            rollback.addFirst {
+                invalidateDigestCacheUnder(target)
+                target.delete()
+            }
             return true
         }
         if (entryExists(target) || entryExists(File(target.path + ".part"))) return false
@@ -761,13 +764,19 @@ object ModelStorage {
             // Check the actual source even when its cached fingerprint matched.
             if (computeDigest(source, "SHA-256") != digest) return false
             if (source.renameTo(target)) {
-                rollback.addFirst { target.renameTo(source) }
+                rollback.addFirst {
+                    invalidateDigestCacheUnder(target)
+                    target.renameTo(source)
+                }
             } else {
                 source.copyTo(staging)
                 if (computeDigest(staging, "SHA-256") != digest || entryExists(target) ||
                     entryExists(File(target.path + ".part")) || !staging.renameTo(target)
                 ) return false
-                rollback.addFirst { target.delete() }
+                rollback.addFirst {
+                    invalidateDigestCacheUnder(target)
+                    target.delete()
+                }
             }
             recordVerifiedSha256Internal(target, digest)
             true

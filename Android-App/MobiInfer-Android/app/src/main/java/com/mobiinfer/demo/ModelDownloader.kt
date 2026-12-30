@@ -388,7 +388,7 @@ object ModelDownloader {
                     // The filesystem may reject links for an individual file even if the
                     // preflight probe worked. Recheck under the lock before writing data.
                     val needed = remainingCopyBudget ?: StoragePreflight.checkModelDownloadSpace(
-                        context, model, assumeCopy = true,
+                        context, model, assumeCopy = true, checkCancelled = checkCancelled,
                     ).remainingDownloadBytes
                     val required = maxOf(needed, from.length())
                     val space = requireNotNull(reservation)

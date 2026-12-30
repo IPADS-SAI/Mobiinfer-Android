@@ -1266,8 +1266,12 @@ internal class OmniVoiceSession {
                         val wasInitialOpenUnit = !initialOpenUnitSent
                         initialOpenUnitSent = true
                         val plan = synchronized(replyLock) {
-                            if (hasUserSpeech) {
-                                trailingMicGeneration = captured.micGen
+                            val micGeneration = call.micGen.get()
+                            if (trailingMicGeneration != micGeneration || call.isMicSuppressed()) {
+                                trailingSilence.clear()
+                            }
+                            if (hasUserSpeech && captured.micGen == micGeneration && !call.isMicSuppressed()) {
+                                trailingMicGeneration = micGeneration
                                 trailingSilence.onSpeech()
                             }
                             val decision = planDuplexAudioUnitDispatch(
