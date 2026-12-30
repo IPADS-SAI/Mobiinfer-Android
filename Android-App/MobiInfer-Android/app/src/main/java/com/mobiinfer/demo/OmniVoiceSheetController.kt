@@ -55,6 +55,7 @@ internal class OmniVoiceSheetController(
     private val onToolActivity: (tag: String, summary: String) -> Unit = { _, _ -> },
     private val onSessionStateChanged: () -> Unit,
     private val onRecap: (String, MeetingMinutesExporter.Session, Long) -> Unit,
+    private val onSessionIdle: () -> Unit = {},
 ) {
     private var sheet: VoiceSheet? = null
     private var runningSheet: VoiceSheet? = null
@@ -98,8 +99,13 @@ internal class OmniVoiceSheetController(
                 worker = null
                 if (runningSheet === current) runningSheet = null
                 current.publishRecap()
-                onSessionStateChanged()
-                current.transcription?.let { onTranscription(it, model) }
+                dispatchSessionExit(
+                    pendingTranscription = current.transcription,
+                    isStillActive = { isActive },
+                    onSessionStateChanged = onSessionStateChanged,
+                    onTranscription = { onTranscription(it, model) },
+                    onSessionIdle = onSessionIdle,
+                )
             }
         }
     }
@@ -489,6 +495,9 @@ internal class OmniVoiceSheetController(
             worker?.cancel()
             session.stop()
             onSessionStateChanged()
+            if (!isActive) {
+                onSessionIdle()
+            }
         }
 
         fun publishRecap(target: CallRecap? = callRecap) {
@@ -823,10 +832,32 @@ internal class OmniVoiceSheetController(
         }
     }
 
-    private companion object {
+    internal companion object {
         const val TAG = "OmniVoiceSheet"
         const val MAX_PREVIEW_PIXELS = 640L * 480
         const val VIDEO_CALL_PREVIEW_HEIGHT_DP = 340f
         val nextCallSessionId = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+
+        /**
+         * Delivers post-session callbacks in non-blocking order: UI state refreshes
+         * first, any pending voice-to-text transcription is delivered before background
+         * history restore claims `isBusy()`, and [onSessionIdle] runs only after the
+         * sheet is fully idle so auto-send is never blocked as `BUSY`.
+         */
+        internal fun dispatchSessionExit(
+            pendingTranscription: String?,
+            isStillActive: () -> Boolean,
+            onSessionStateChanged: () -> Unit,
+            onTranscription: (String) -> Unit,
+            onSessionIdle: () -> Unit,
+        ) {
+            onSessionStateChanged()
+            if (pendingTranscription != null) {
+                onTranscription(pendingTranscription)
+            }
+            if (!isStillActive()) {
+                onSessionIdle()
+            }
+        }
     }
 }

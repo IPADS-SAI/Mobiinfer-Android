@@ -144,8 +144,7 @@ internal class ImageToolCoordinator(
     private val engineProvider: () -> LlamaEngine,
     private val isModelReady: () -> Boolean,
     private val setModelReady: (Boolean) -> Unit,
-    private val isPendingRestore: () -> Boolean,
-    private val setPendingRestore: (Boolean) -> Unit,
+    private val onMarkPendingRestore: () -> Unit,
     private val isInlineBusy: () -> Boolean,
     private val isReseedBusy: () -> Boolean,
     private val contextRefreshJobProvider: () -> Job?,
@@ -1046,9 +1045,8 @@ internal class ImageToolCoordinator(
         val ctx = activity.applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
         if (!LlamaEngine.modelsExist(ctx, model)) return false
-        val hadPendingRestore = isPendingRestore()
         return try {
-            setPendingRestore(false)
+            onMarkPendingRestore()
             contextRefreshJobProvider()?.join()
             if (!canUpdateUi(work)) return false
             val mmproj = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
@@ -1071,7 +1069,6 @@ internal class ImageToolCoordinator(
         } catch (e: Exception) {
             Log.e(TAG, "Failed to reload the chat model after image generation", e)
             if (canUpdateUi(work)) {
-                if (hadPendingRestore) setPendingRestore(true)
                 setModelReady(false)
             }
             false

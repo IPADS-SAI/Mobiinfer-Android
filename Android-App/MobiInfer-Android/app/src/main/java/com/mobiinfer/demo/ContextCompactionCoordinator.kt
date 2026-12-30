@@ -37,7 +37,9 @@ internal class ContextCompactionCoordinator(
     private val currentConversationMessages: () -> List<ChatMessage>,
     private val expectedChatSystemPrompt: () -> String,
     private val chatSystemPrompt: () -> String,
-    private val onClearPendingRestore: () -> Unit,
+    private val captureReplayTarget: () -> ConversationReplay.Target?,
+    private val capturePendingRestoreGeneration: () -> Long,
+    private val onCompactionRestored: (ConversationReplay.Target?, List<ChatHistoryTurn>, Long) -> Boolean,
     private val onEnableInput: (Boolean) -> Unit,
 ) {
     private var compactJob: Job? = null
@@ -46,9 +48,11 @@ internal class ContextCompactionCoordinator(
     val isCompacting: Boolean
         get() = compactJob?.isActive == true
 
-    fun cancel() {
-        compactJob?.cancel()
+    fun cancel(): Job? {
+        val job = compactJob
         compactJob = null
+        job?.cancel()
+        return job
     }
 
     fun resetSessionState() {
@@ -129,10 +133,13 @@ internal class ContextCompactionCoordinator(
     ) {
         val appCtx = activity.applicationContext
         val engine = engineProvider()
+        val replayTarget = captureReplayTarget()
+        val capturedRestoreGen = capturePendingRestoreGeneration()
         onEnableInput(false)
         compactJob = activity.lifecycleScope.launch(Dispatchers.Main) {
             val selfJob = coroutineContext[Job]
             try {
+                val prompt = chatSystemPrompt()
                 withContext(Dispatchers.IO) {
                     val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
                     if (agentToolsCoordinator.isAnyToolEnabled()) {
@@ -141,7 +148,7 @@ internal class ContextCompactionCoordinator(
                     val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
                     engine.resetAndRestoreConversation(
                         turns = plan.compactedTurns,
-                        systemPrompt = chatSystemPrompt(),
+                        systemPrompt = prompt,
                         toolEnabled = toolEnabled,
                         toolSchemasOverride = toolSchemas,
                     )
@@ -150,7 +157,7 @@ internal class ContextCompactionCoordinator(
                 if (loadToken != currentConversationLoadToken() || conversationId != currentConversationId()) {
                     return@launch
                 }
-                onClearPendingRestore()
+                if (!onCompactionRestored(replayTarget, plan.compactedTurns, capturedRestoreGen)) return@launch
                 sessionTracker.record(
                     conversationId = conversationId,
                     loadToken = loadToken,
@@ -286,6 +293,26 @@ internal class ContextCompactionCoordinator(
 
         internal fun toHistoryTurns(messages: List<LocalServerChatClient.ChatMessage>): List<ChatHistoryTurn> =
             ServerFirstChatBridge.messagesToHistoryTurns(messages)
+
+        internal fun fitHistoryForEagerReplay(
+            turns: List<ChatHistoryTurn>,
+            contextSize: Int,
+            toolSchemasJson: String?,
+        ): List<ChatHistoryTurn> {
+            if (contextSize <= 0 || turns.isEmpty()) return turns
+            val systemTurns = turns.filter { it.role == "system" }
+            val result = ContextFolder.fold(
+                systemPrompt = systemTurns.joinToString("\n") { it.text },
+                history = toBridgeMessages(turns),
+                currentMessages = emptyList(),
+                contextSize = contextSize,
+                toolSchemasJson = toolSchemasJson,
+            )
+            check(result.stats.foldedEstTokens < contextSize) {
+                "Conversation history exceeds the available context size for replay"
+            }
+            return if (result.stats.didFold) systemTurns + toHistoryTurns(result.messages) else turns
+        }
 
         /**
          * Pure, deterministic planner for manual context compaction.

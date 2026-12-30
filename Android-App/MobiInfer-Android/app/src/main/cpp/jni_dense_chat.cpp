@@ -787,9 +787,11 @@ int DenseSession::generic_restore_eval_text(const std::string & formatted) {
         mtmd_input_chunks_free(chunks);
     } else {
         auto tokens = common_tokenize(context_, formatted, current_position_ == 0, true);
-        const int max_batch_size = n_ctx_ - kOverflowHeadroom;
-        if (static_cast<int>(tokens.size()) > max_batch_size) {
-            tokens.resize(max_batch_size);
+        const int remaining = std::max(0, n_ctx_ - kOverflowHeadroom - current_position_);
+        if (tokens.size() > static_cast<size_t>(remaining)) {
+            LOGe("%s: history exceeds the remaining context (%zu tokens, %d available)",
+                 __func__, tokens.size(), remaining);
+            return 2;
         }
         if (decode_tokens_in_batches(tokens, current_position_, false)) {
             return 2;

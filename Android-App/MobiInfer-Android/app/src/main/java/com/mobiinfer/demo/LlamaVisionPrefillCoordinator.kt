@@ -274,6 +274,8 @@ internal class LlamaVisionPrefillCoordinator(
                 }
             }
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Log.w(TAG, "Failed to read image URI: $uriString", e)
         null

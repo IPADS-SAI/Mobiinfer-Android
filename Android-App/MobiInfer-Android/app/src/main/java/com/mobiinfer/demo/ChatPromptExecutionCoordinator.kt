@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -45,8 +46,8 @@ internal class ChatPromptExecutionCoordinator(
     private val engineProvider: () -> LlamaEngine,
     private val nextMessageId: () -> Long,
     private val contextRefreshJobProvider: () -> Job?,
-    private val isPendingRestore: () -> Boolean,
-    private val onClearPendingRestore: () -> Unit,
+    private val capturePendingRestore: () -> Pair<Boolean, Long>,
+    private val onClearPendingRestoreIfGenerationMatches: (Long) -> Boolean,
     private val isImageMode: () -> Boolean,
     private val isH3VideoMode: () -> Boolean,
     private val isOmniDuplexMode: () -> Boolean = { false },
@@ -70,6 +71,19 @@ internal class ChatPromptExecutionCoordinator(
 
     val isGenerating: Boolean
         get() = generationJob?.isActive == true
+
+    internal enum class PreTurnContextSyncAction {
+        NONE,
+        RESTORE_HISTORY,
+        RESET_EMPTY_CONTEXT,
+        REFRESH_SYSTEM_PROMPT,
+    }
+
+    internal data class PreTurnContextSyncPlan(
+        val action: PreTurnContextSyncAction,
+        val turnsToRestore: List<ChatHistoryTurn> = emptyList(),
+        val failClosedOnError: Boolean = false,
+    )
 
     companion object {
         private const val TAG = "MainActivity"
@@ -116,6 +130,96 @@ internal class ChatPromptExecutionCoordinator(
                 status = effectiveStatus,
                 excludeUserFromHistory = excludeUser,
             )
+        }
+
+        /**
+         * Determines whether the engine must restore prior conversation history,
+         * reset an empty/fresh chat context, or refresh a stale system prompt
+         * before sending the current turn (text or media prefill).
+         *
+         * When [pendingRestore] is `true`, non-empty [priorTurns] ALWAYS trigger
+         * a fail-closed [PreTurnContextSyncAction.RESTORE_HISTORY] even when
+         * [isFirstUserTurn] is `false` (for example, switching from an Omni
+         * voice/duplex turn back to text chat while the LLM remains resident).
+         */
+        internal fun planPreTurnContextSync(
+            pendingRestore: Boolean,
+            priorTurns: List<ChatHistoryTurn>,
+            isFirstUserTurn: Boolean,
+            resetStatsForTextOnlyTurn: Boolean,
+            appliedSystemPrompt: String?,
+            expectedSystemPrompt: String,
+            hasCommittedTurns: Boolean,
+        ): PreTurnContextSyncPlan {
+            if (pendingRestore) {
+                return if (priorTurns.isNotEmpty()) {
+                    PreTurnContextSyncPlan(
+                        action = PreTurnContextSyncAction.RESTORE_HISTORY,
+                        turnsToRestore = priorTurns,
+                        failClosedOnError = true,
+                    )
+                } else {
+                    PreTurnContextSyncPlan(
+                        action = PreTurnContextSyncAction.RESET_EMPTY_CONTEXT,
+                        failClosedOnError = true,
+                    )
+                }
+            }
+            if (shouldResetContextBeforeFirstTurn(
+                    isFirstUserTurn = isFirstUserTurn,
+                    resetStatsForTextOnlyTurn = resetStatsForTextOnlyTurn,
+                    appliedSystemPrompt = appliedSystemPrompt,
+                    expectedSystemPrompt = expectedSystemPrompt,
+                    hasCommittedTurns = hasCommittedTurns,
+                    pendingRestore = false,
+                )
+            ) {
+                return PreTurnContextSyncPlan(
+                    action = if (hasCommittedTurns) {
+                        PreTurnContextSyncAction.RESET_EMPTY_CONTEXT
+                    } else {
+                        PreTurnContextSyncAction.REFRESH_SYSTEM_PROMPT
+                    },
+                    failClosedOnError = hasCommittedTurns,
+                )
+            }
+            return PreTurnContextSyncPlan(action = PreTurnContextSyncAction.NONE)
+        }
+
+        /**
+         * Executes a [PreTurnContextSyncPlan] with fail-closed semantics for
+         * history restores and isolation resets: [onSuccess] is invoked strictly
+         * after the native/bridge context sync succeeds, so any error preserves
+         * `pendingRestore` and prevents the caller from sending an amnesic turn.
+         */
+        internal suspend fun executePreTurnContextSync(
+            plan: PreTurnContextSyncPlan,
+            resetAndRestore: suspend (List<ChatHistoryTurn>) -> Unit,
+            resetEmptyContext: suspend () -> Unit,
+            onSuccess: suspend (List<ChatHistoryTurn>) -> Unit,
+            onSoftPromptRefreshFailure: (Exception) -> Unit = {},
+        ) {
+            when (plan.action) {
+                PreTurnContextSyncAction.NONE -> return
+                PreTurnContextSyncAction.RESTORE_HISTORY -> {
+                    resetAndRestore(plan.turnsToRestore)
+                    onSuccess(plan.turnsToRestore)
+                }
+                PreTurnContextSyncAction.RESET_EMPTY_CONTEXT,
+                PreTurnContextSyncAction.REFRESH_SYSTEM_PROMPT -> {
+                    try {
+                        resetEmptyContext()
+                        onSuccess(emptyList())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (plan.failClosedOnError) {
+                            throw e
+                        }
+                        onSoftPromptRefreshFailure(e)
+                    }
+                }
+            }
         }
 
         /**
@@ -297,6 +401,7 @@ internal class ChatPromptExecutionCoordinator(
                 documentName = attachedDoc?.fileName,
                 documentMeta = attachedDoc?.let { documentAttachmentCoordinator.formatDocumentMeta(it) },
                 promptText = promptOverride,
+                excludeFromHistory = true,
             )
             messages.add(userMessage)
             chatAdapter.submitList(messages.toList()) {
@@ -336,35 +441,70 @@ internal class ChatPromptExecutionCoordinator(
             var replyComplete = false
             try {
                 pendingRefresh?.join()
-                val pendingRestoreBeforeTurn = isPendingRestore()
-                val hasCommittedTurnsBeforeTurn = engine.hasCommittedConversationTurns
-                val mustResetForIsolation = hasCommittedTurnsBeforeTurn || pendingRestoreBeforeTurn
-                if (engine.isReady && shouldResetContextBeforeFirstTurn(
-                        isFirstUserTurn = conversationDrawerController.historyReplay.isFirstUserTurn(pendingRestoreBeforeTurn),
+                if (engine.isReady) {
+                    val replay = conversationDrawerController.historyReplay
+                    val (pendingRestoreBeforeTurn, capturedRestoreGen) = capturePendingRestore()
+                    check(!wasImagePrefilled || !pendingRestoreBeforeTurn) {
+                        "Conversation context changed after media prefill. Attach the media again."
+                    }
+                    val replayTarget = replay.capture()
+                    val excludeIds = buildSet {
+                        userMsgId?.let(::add)
+                        add(aiMsgId)
+                    }
+                    val priorTurns = if (pendingRestoreBeforeTurn) {
+                        replay.snapshotHistoryTurns(excludeIds)
+                    } else {
+                        emptyList()
+                    }
+                    val syncPlan = planPreTurnContextSync(
+                        pendingRestore = pendingRestoreBeforeTurn,
+                        priorTurns = priorTurns,
+                        isFirstUserTurn = replay.isFirstUserTurn(pendingRestoreBeforeTurn),
                         resetStatsForTextOnlyTurn = resetStatsForTextOnlyTurn,
                         appliedSystemPrompt = engine.appliedSystemPrompt,
                         expectedSystemPrompt = expectedChatSystemPrompt(),
-                        hasCommittedTurns = hasCommittedTurnsBeforeTurn,
-                        pendingRestore = pendingRestoreBeforeTurn,
+                        hasCommittedTurns = engine.hasCommittedConversationTurns,
                     )
-                ) {
-                    try {
-                        val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
-                        if (agentToolsCoordinator.isAnyToolEnabled()) {
-                            agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
-                        }
-                        val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
-                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
-                        withContext(Dispatchers.Main) { onClearPendingRestore() }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (mustResetForIsolation) {
-                            Log.e(TAG, "Aborting turn: required conversation isolation reset failed", e)
-                            throw e
-                        }
-                        Log.w(TAG, "Failed to refresh system prompt before first turn", e)
-                    }
+                    executePreTurnContextSync(
+                        plan = syncPlan,
+                        resetAndRestore = { turns ->
+                            val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
+                            if (agentToolsCoordinator.isAnyToolEnabled()) {
+                                agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                            }
+                            val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                            engine.resetAndRestoreConversation(
+                                turns = turns,
+                                systemPrompt = chatSystemPrompt(),
+                                toolEnabled = toolEnabled,
+                                toolSchemasOverride = toolSchemas,
+                            )
+                        },
+                        resetEmptyContext = {
+                            val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
+                            if (agentToolsCoordinator.isAnyToolEnabled()) {
+                                agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                            }
+                            val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                            engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                        },
+                        onSuccess = { restoredTurns ->
+                            withContext(Dispatchers.Main) {
+                                coroutineContext.ensureActive()
+                                if (replayTarget != null && !replay.isCurrent(replayTarget)) {
+                                    throw CancellationException("Conversation changed")
+                                }
+                                check(onClearPendingRestoreIfGenerationMatches(capturedRestoreGen)) {
+                                    "Conversation history changed during text context sync"
+                                }
+                                replay.markRestored(replayTarget, restoredTurns)
+                            }
+                        },
+                        onSoftPromptRefreshFailure = { e ->
+                            Log.w(TAG, "Failed to refresh system prompt before first turn", e)
+                        },
+                    )
                 }
                 if (!engine.isReady) {
                     Log.w(TAG, "Aborting sendPrompt: engine is no longer ready (${engine.state.value})")
@@ -374,6 +514,11 @@ internal class ChatPromptExecutionCoordinator(
                     return@launch
                 }
 
+                if (!userMessageAlreadyAdded) {
+                    val index = messages.indexOfFirst { it.id == userMsgId }
+                    val user = messages.getOrNull(index) as? ChatMessage.UserMessage
+                    if (user != null) messages[index] = user.copy(excludeFromHistory = false)
+                }
                 val inferenceStartNs = System.nanoTime()
                 if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
                 engine.clearContextFoldStats()

@@ -922,7 +922,6 @@ internal class OmniVoiceSession {
         val retainedUtterances = LinkedHashMap<Long, CapturedUtterance>()
         val callOk: Boolean
         val teardownOk: Boolean
-        var backfillHandled = false
         try {
             var enteredCommunicationMode = false
             try {
@@ -960,24 +959,21 @@ internal class OmniVoiceSession {
             withContext(NonCancellable + Dispatchers.Main) { call.onCallEnded() }
 
             val pendingBackfill = synchronized(retainedUtterances) { retainedUtterances.entries.map { it.key to it.value } }
-            backfillHandled = true
-            if (pendingBackfill.isNotEmpty()) {
-                val canTranscribe = callOk && teardownOk && !focusLost.get() &&
-                    engine.isRestartable && !backfillCancelled.get()
-                if (canTranscribe) {
-                    transcribeRetainedUtterances(engine, call, utterances, pendingBackfill)
-                } else {
-                    emitBackfillFallbacks(call, utterances, pendingBackfill)
+            val canTranscribe = callOk && teardownOk && !focusLost.get() &&
+                engine.isRestartable && !backfillCancelled.get()
+            if (pendingBackfill.isNotEmpty() && canTranscribe) {
+                transcribeRetainedUtterances(engine, call, utterances, pendingBackfill) { turnId ->
+                    synchronized(retainedUtterances) { retainedUtterances.remove(turnId) }
                 }
             }
         } finally {
-            if (!backfillHandled) {
+            try {
+                // Cancellation can arrive before the ASR child enters its own cleanup.
                 val remaining = synchronized(retainedUtterances) { retainedUtterances.entries.map { it.key to it.value } }
-                if (remaining.isNotEmpty()) {
-                    emitBackfillFallbacks(call, utterances, remaining)
-                }
+                emitBackfillFallbacks(call, utterances, remaining)
+            } finally {
+                utterances?.clearAll()
             }
-            utterances?.clearAll()
         }
         return callOk && teardownOk && !focusLost.get()
     }
@@ -1000,10 +996,11 @@ internal class OmniVoiceSession {
         call: DuplexCall,
         utterances: DuplexUtteranceRecorder?,
         pendingBackfill: List<Pair<Long, CapturedUtterance>>,
+        onResolved: (Long) -> Unit,
     ) {
         backfillingOnly.set(true)
-        withContext(Dispatchers.Main) { call.onBackfillStateChanged(true) }
         try {
+            withContext(Dispatchers.Main) { call.onBackfillStateChanged(true) }
             coroutineScope {
                 val job = launch(Dispatchers.IO) {
                     runUtteranceBackfill(
@@ -1016,11 +1013,13 @@ internal class OmniVoiceSession {
                         discard = { utterances?.discardTurn(it) },
                         onTranscribed = { turnId, clean ->
                             withContext(NonCancellable + Dispatchers.Main) {
+                                onResolved(turnId)
                                 call.onUserTurnTranscribed(turnId, clean)
                             }
                         },
                         onFallback = { turnId, durationMs ->
                             withContext(NonCancellable + Dispatchers.Main) {
+                                onResolved(turnId)
                                 call.onUserTurnBackfillFallback(turnId, durationMs)
                             }
                         },
@@ -3291,9 +3290,8 @@ internal class OmniVoiceSession {
                     } catch (e: Exception) {
                         runCatchingNonCancellation { Log.w(TAG, "Post-call ASR backfill failed for turn=$turnId", e) }
                         ""
-                    } finally {
-                        discard(capture.turnId)
                     }
+                    discard(capture.turnId)
                     val clean = sanitizeHeldTranscript(raw)
                     resolved.add(turnId)
                     if (clean.isNotBlank()) {
