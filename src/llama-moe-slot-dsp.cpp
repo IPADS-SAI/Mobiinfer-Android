@@ -3,6 +3,7 @@
 
 #include "llama-moe-slot-impl.h"
 #include "llama-moe-dsp-slot-plan.h"
+#include "llama-moe-yield-internal.h"
 
 #include <unordered_set>
 
@@ -20,6 +21,7 @@ bool stage2_miss_trampoline(
         return false;
     }
     try {
+        llama_moe_detail::scoped_stage2_miss_suppress stage2_suppress;
         const int64_t t0 = now_ns();
         rt->process(layer, expert_ids, slot_ids, /*deferred=*/false, /*lookahead_pred=*/nullptr);
         rt->add_process_ns(now_ns() - t0);

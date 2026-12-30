@@ -3,7 +3,60 @@
 // paging, window finalization, publish tail, and main process() entry point.
 
 #include "llama-moe-slot-impl.h"
+#include "llama-context.h"
 #include "llama-moe-prefill-error.h"
+#include "llama-moe-yield-internal.h"
+
+#include <cstring>
+
+namespace llama_moe_detail {
+namespace {
+thread_local llama_moe_bubble_yield_hooks tl_bubble_yield_hooks{};
+thread_local bool tl_stage2_miss_active = false;
+} // namespace
+
+LLAMA_API llama_moe_bubble_yield_hooks get_thread_bubble_yield_hooks() noexcept {
+    return tl_bubble_yield_hooks;
+}
+
+LLAMA_API bool is_stage2_miss_active() noexcept {
+    return tl_stage2_miss_active;
+}
+
+LLAMA_API bool set_stage2_miss_active(bool active) noexcept {
+    const bool prev = tl_stage2_miss_active;
+    tl_stage2_miss_active = active;
+    return prev;
+}
+} // namespace llama_moe_detail
+
+extern "C" struct llama_moe_bubble_yield_hooks llama_moe_set_thread_bubble_yield_hooks(
+        struct llama_moe_bubble_yield_hooks hooks) {
+    const auto prev = llama_moe_detail::tl_bubble_yield_hooks;
+    llama_moe_detail::tl_bubble_yield_hooks = hooks;
+    return prev;
+}
+
+extern "C" void llama_moe_sync_htp_backends(struct llama_context * ctx) {
+    if (!ctx) {
+        return;
+    }
+    ggml_backend_sched_t sched = ctx->get_sched();
+    if (!sched) {
+        return;
+    }
+    const int n_backends = ggml_backend_sched_get_n_backends(sched);
+    for (int i = 0; i < n_backends; ++i) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        if (!b) {
+            continue;
+        }
+        const char * name = ggml_backend_name(b);
+        if (name != nullptr && std::strncmp(name, "HTP", 3) == 0) {
+            ggml_backend_synchronize(b);
+        }
+    }
+}
 
 using namespace llama_moe_detail;
 
@@ -740,6 +793,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
         });
     }
 
+    const bool yield_ok = can_yield_during_install(*this, state, layer, window_mode);
     llama_moe_slot_runtime::impl::install_timing timing;
     {
         moe_handoff_span loading(handoff_trace, "LOAD_WAIT_BEGIN", "LOAD_WAIT_END", trace_context);
@@ -747,7 +801,22 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
         if (managed) {
             process_lock.release();
             try {
+                bool has_joined = false;
+                if (pending.empty() && yield_ok) {
+                    for (size_t i = 0; i < state.manager->selected_size(); ++i) {
+                        const int32_t expert = state.manager->selected_ids()[i];
+                        if (state.requests[(size_t) expert].action == llama_moe::slot_manager::outcome::joined) {
+                            has_joined = true;
+                            break;
+                        }
+                    }
+                }
                 {
+                    moe_bubble_yield_guard bubble_guard(
+                        layer,
+                        !pending.empty() ? (int32_t) pending.size() : (has_joined ? 1 : 0),
+                        !window_mode,
+                        yield_ok);
                     auto needed = io_budget ? io_budget->begin_needed(io_needed_snapshot.data(), io_needed_count, &needed_trace) :
                         llama_moe::io_admission::needed_scope{};
                     {
@@ -764,7 +833,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
                         auto & r = state.requests[(size_t) expert];
                         if (r.action == llama_moe::slot_manager::outcome::joined) r.request = wait_managed(state, r.request, trace_context, timing);
                     }
-                } // Needed scope is cleared before taking L, including exceptions.
+                } // Needed scope & bubble_guard are cleared before taking L, including exceptions.
                 process_lock.acquire();
                 const auto & experts = state.scratch_experts;
                 auto & slots = state.scratch_slots;
@@ -789,6 +858,8 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
                 ? adaptive_lookahead.demand_gate().acquire_demand()
                 : llama_moe::demand_priority_gate::demand_scope{};
             try {
+                moe_bubble_yield_guard bubble_guard(
+                    layer, (int32_t) pending.size(), !window_mode, yield_ok);
                 timing = install_pending(state, pending, window_mode, nullptr,
                                          pf_freq.empty() ? nullptr : &pf_freq);
             } catch (...) {

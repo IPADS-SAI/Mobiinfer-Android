@@ -3,6 +3,7 @@
 
 #include "llama-moe-slot-impl.h"
 #include "llama-moe-prefill-io.h"
+#include "llama-moe-yield-internal.h"
 
 using namespace llama_moe_detail;
 
@@ -28,9 +29,27 @@ void llama_moe_slot_runtime::process_prefill_phase_b(int layer, ggml_tensor * id
         const int64_t tw0 = now_ns();
         auto & bp = pimpl->bank_pf[layer & 1];
         std::unique_lock<std::mutex> lk(pimpl->prefill_pf_mtx);
-        pimpl->prefill_pf_cv.wait(lk, [&]() {
-            return bp.layer != layer || bp.complete || pimpl->prefill_pf_stop_flag;
-        });
+        if (bp.layer == layer && !bp.complete && !pimpl->prefill_pf_stop_flag) {
+            const bool yield_ok = llama_moe_detail::can_yield_during_install(
+                *pimpl, state, layer, /*window_mode=*/false);
+            if (yield_ok && llama_moe_detail::bubble_yield_wanted()) {
+                lk.unlock();
+                {
+                    llama_moe_detail::moe_bubble_yield_guard bubble_guard(
+                        layer, std::max<int32_t>(1, (int32_t) pbs.experts.size()),
+                        /*is_prefill=*/true, yield_ok);
+                    std::unique_lock<std::mutex> wait_lk(pimpl->prefill_pf_mtx);
+                    pimpl->prefill_pf_cv.wait(wait_lk, [&]() {
+                        return bp.layer != layer || bp.complete || pimpl->prefill_pf_stop_flag;
+                    });
+                }
+                lk.lock();
+            } else {
+                pimpl->prefill_pf_cv.wait(lk, [&]() {
+                    return bp.layer != layer || bp.complete || pimpl->prefill_pf_stop_flag;
+                });
+            }
+        }
         const int64_t dw = now_ns() - tw0;
         pimpl->prefill_split_wait_b_ns.fetch_add(dw, std::memory_order_relaxed);
         std::vector<llama_moe_slot_runtime::impl::pending_install> phase_b_missing;
@@ -483,9 +502,24 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
             return r;
         };
         if (!bp.complete && count_ready() < min_ready) {
-            prefill_pf_cv.wait(lk, [&]() {
-                return bp.complete || prefill_pf_stop_flag || count_ready() >= min_ready;
-            });
+            const bool yield_ok = llama_moe_detail::can_yield_during_install(
+                *this, state, layer, /*window_mode=*/false);
+            if (yield_ok && llama_moe_detail::bubble_yield_wanted()) {
+                lk.unlock();
+                {
+                    llama_moe_detail::moe_bubble_yield_guard bubble_guard(
+                        layer, std::max<int32_t>(1, n_unique), /*is_prefill=*/true, yield_ok);
+                    std::unique_lock<std::mutex> wait_lk(prefill_pf_mtx);
+                    prefill_pf_cv.wait(wait_lk, [&]() {
+                        return bp.complete || prefill_pf_stop_flag || count_ready() >= min_ready;
+                    });
+                }
+                lk.lock();
+            } else {
+                prefill_pf_cv.wait(lk, [&]() {
+                    return bp.complete || prefill_pf_stop_flag || count_ready() >= min_ready;
+                });
+            }
         }
         bp_failed          = bp.failed;
         bp_needs_main_sync = bp.needs_main_sync;
@@ -798,9 +832,24 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         prefill_pf_cv.notify_one();
 
         if (!bp.complete) {
-            prefill_pf_cv.wait(lk, [&]() {
-                return bp.complete || prefill_pf_stop_flag;
-            });
+            const bool yield_ok = llama_moe_detail::can_yield_during_install(
+                *this, state, layer, /*window_mode=*/false);
+            if (yield_ok && llama_moe_detail::bubble_yield_wanted()) {
+                lk.unlock();
+                {
+                    llama_moe_detail::moe_bubble_yield_guard bubble_guard(
+                        layer, std::max<int32_t>(1, n_unique), /*is_prefill=*/true, yield_ok);
+                    std::unique_lock<std::mutex> wait_lk(prefill_pf_mtx);
+                    prefill_pf_cv.wait(wait_lk, [&]() {
+                        return bp.complete || prefill_pf_stop_flag;
+                    });
+                }
+                lk.lock();
+            } else {
+                prefill_pf_cv.wait(lk, [&]() {
+                    return bp.complete || prefill_pf_stop_flag;
+                });
+            }
         }
         bp_failed          = bp.failed;
         bp_needs_main_sync = bp.needs_main_sync;

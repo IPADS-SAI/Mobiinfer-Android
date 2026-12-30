@@ -14,6 +14,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -241,6 +244,12 @@ struct vision_ctx {
     // Optional shared mutex serializing accelerator ops when sharing HTP0 with ctx_llama
     std::mutex * compute_mtx = nullptr;
 
+    // Optional cooperative shared-HTP arbiter hooks (replaces compute_mtx when active)
+    vision_htp_yield_hooks htp_yield{};
+
+    mutable std::mutex lock_wait_mtx;
+    vision_lock_wait_stats lock_wait_stats{};
+
     // Auto-probed Flash Attention support on active backend (e.g. Hexagon HTP0 / Vulkan0)
     bool use_flash_attn = false;
 
@@ -252,6 +261,7 @@ struct vision_ctx {
         int nx = 0;
         int ny = 0;
         int batch_size = 0;
+        std::vector<const ggml_tensor *> yield_nodes;
     } graph_cache;
 
     ggml_backend_ptr backend_cpu_owner;
@@ -578,6 +588,60 @@ struct vision_graph {
     // - 4x mode (proj_scale_factor == 2): all ViT layers at full resolution ->
     //   post_ln -> final 2x2 downsample MLP (GELU_ERF). Output grid = (H_p / 2, W_p / 2).
     // Matches clip_graph_minicpmv4_7::build in tools/mtmd/models/minicpmv.cpp.
+    std::vector<std::pair<const ggml_tensor *, double>> stage_candidates;
+    double stage_tail_weight = 0.0;
+
+    void select_yield_nodes(std::vector<const ggml_tensor *> * out_yield_nodes) const {
+        if (!out_yield_nodes) {
+            return;
+        }
+        out_yield_nodes->clear();
+        if (stage_candidates.empty()) {
+            return;
+        }
+        const int max_possible_stages = (int) stage_candidates.size() + 1;
+        const int target_stages = ctx->htp_yield.max_stages > 0
+            ? std::max(1, std::min(ctx->htp_yield.max_stages, max_possible_stages))
+            : vision_parse_htp_stages_env(std::getenv("OMNI_VISION_HTP_STAGES"), max_possible_stages);
+        if (target_stages <= 1) {
+            return;
+        }
+
+        double total_work = stage_tail_weight;
+        std::vector<double> prefix_work(stage_candidates.size(), 0.0);
+        for (size_t i = 0; i < stage_candidates.size(); ++i) {
+            total_work += stage_candidates[i].second;
+            prefix_work[i] = total_work - stage_tail_weight;
+        }
+        if (total_work <= 0.0) {
+            return;
+        }
+
+        out_yield_nodes->reserve((size_t) (target_stages - 1));
+        int last_idx = -1;
+        const int n_cand = (int) stage_candidates.size();
+        for (int k = 1; k < target_stages; ++k) {
+            const double target_w = total_work * (double) k / (double) target_stages;
+            int idx = last_idx + 1;
+            const int max_idx = n_cand - (target_stages - k);
+            if (idx > max_idx) {
+                break;
+            }
+            while (idx < max_idx && prefix_work[(size_t) idx] < target_w) {
+                ++idx;
+            }
+            if (idx > last_idx + 1) {
+                const double d_cur  = std::fabs(prefix_work[(size_t) idx] - target_w);
+                const double d_prev = std::fabs(prefix_work[(size_t) (idx - 1)] - target_w);
+                if (d_prev < d_cur) {
+                    --idx;
+                }
+            }
+            out_yield_nodes->push_back(stage_candidates[(size_t) idx].first);
+            last_idx = idx;
+        }
+    }
+
     ggml_cgraph * build_minicpm_o_4_7() {
         const int scale_factor = hparams.proj_scale_factor > 0 ? hparams.proj_scale_factor : 4;
         const bool is_4x       = (scale_factor == 2);
@@ -699,6 +763,7 @@ struct vision_graph {
                 }
                 input = ggml_add(ctx0, input, cur);
                 cb(input, "layer_out", il);
+                stage_candidates.push_back({ input, (double) n_pos_layer });
             }
             return input;
         };
@@ -781,6 +846,7 @@ struct vision_graph {
 
                 inpL = ggml_add(ctx0, cur, mean_res);
                 cb(inpL, "vit_merger_ds_out", -1);
+                stage_candidates.push_back({ inpL, 1.15 * (double) n_pos });
             }
 
             inpL = build_vit_layers(inpL, insert_lid + 1, n_layer, n_ds);
@@ -788,6 +854,7 @@ struct vision_graph {
             // 4x mode: skip ViT merger and run all ViT layers at full patch resolution
             inpL = build_vit_layers(inpL, 0, n_layer, n_pos);
         }
+        stage_tail_weight = 1.5 * (double) (is_4x ? n_pos : n_ds);
 
         if (model.post_ln_w) {
             inpL = build_norm(inpL, model.post_ln_w, model.post_ln_b, NORM_TYPE_NORMAL, eps, -1);
@@ -962,7 +1029,9 @@ private:
             cb(cur, "layer_out", il);
 
             inpL = cur;
+            stage_candidates.push_back({ inpL, (double) n_pos });
         }
+        stage_tail_weight = 0.5 * (double) n_pos;
 
         // post-layernorm
         if (model.post_ln_w) {
@@ -1182,7 +1251,11 @@ private:
 
 };
 
-static ggml_cgraph * vision_image_build_graph(vision_ctx * ctx, const vision_image_f32 & img, int n_batch) {
+static ggml_cgraph * vision_image_build_graph(
+        vision_ctx * ctx,
+        const vision_image_f32 & img,
+        int n_batch,
+        std::vector<const ggml_tensor *> * out_yield_nodes = nullptr) {
     vision_graph graph(ctx, img, n_batch);
 
     ggml_cgraph * res;
@@ -1202,6 +1275,7 @@ static ggml_cgraph * vision_image_build_graph(vision_ctx * ctx, const vision_ima
                 res = graph.build_minicpmv();
             } break;
     }
+    graph.select_yield_nodes(out_yield_nodes);
     return res;
 }
 
@@ -2736,10 +2810,41 @@ static bool vision_encode(vision_ctx * ctx, int n_threads, const vision_image_f3
         pixels = ctx->planar_input.data();
     }
 
-    // Acquire the shared accelerator lock after host pixel preparation.
+    // Acquire the shared accelerator lock/arbiter after host pixel preparation.
+    const vision_htp_yield_hooks htp_hooks = ctx->htp_yield;
+    const bool use_htp_arbiter = (htp_hooks.acquire != nullptr && htp_hooks.release != nullptr);
+    struct VisionHtpBatonGuard {
+        const vision_htp_yield_hooks * hooks = nullptr;
+        bool active = false;
+        VisionHtpBatonGuard(const vision_htp_yield_hooks * h, bool enable) : hooks(h) {
+            if (enable && hooks && hooks->acquire && hooks->release) {
+                hooks->acquire(hooks->user_data);
+                active = true;
+            }
+        }
+        ~VisionHtpBatonGuard() noexcept {
+            if (active && hooks && hooks->release) {
+                hooks->release(hooks->user_data);
+                active = false;
+            }
+        }
+        VisionHtpBatonGuard(const VisionHtpBatonGuard &) = delete;
+        VisionHtpBatonGuard & operator=(const VisionHtpBatonGuard &) = delete;
+    } htp_baton(&htp_hooks, use_htp_arbiter);
+
     std::unique_lock<std::mutex> compute_lk;
-    if (ctx->compute_mtx != nullptr) {
+    if (!use_htp_arbiter && ctx->compute_mtx != nullptr) {
+        const auto wait_t0 = std::chrono::steady_clock::now();
         compute_lk = std::unique_lock<std::mutex>(*ctx->compute_mtx);
+        const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - wait_t0).count();
+        const uint64_t wait_ns = dt > 0 ? static_cast<uint64_t>(dt) : 0ULL;
+        std::lock_guard<std::mutex> stat_lk(ctx->lock_wait_mtx);
+        ++ctx->lock_wait_stats.acquires;
+        ctx->lock_wait_stats.wait_ns_sum += wait_ns;
+        if (wait_ns > ctx->lock_wait_stats.wait_ns_max) {
+            ctx->lock_wait_stats.wait_ns_max = wait_ns;
+        }
     }
 
     auto & cache = ctx->graph_cache;
@@ -2747,7 +2852,8 @@ static bool vision_encode(vision_ctx * ctx, int n_threads, const vision_image_f3
         cache = {};
         ctx->debug_print_tensors.clear();
         ggml_backend_sched_reset(ctx->sched.get());
-        ggml_cgraph * graph = vision_image_build_graph(ctx, first, batch_size);
+        std::vector<const ggml_tensor *> yield_nodes;
+        ggml_cgraph * graph = vision_image_build_graph(ctx, first, batch_size, &yield_nodes);
         ggml_tensor * input = ggml_graph_get_tensor(graph, "inp_raw");
         GGML_ASSERT(input && input->type == GGML_TYPE_F32 && (input->flags & GGML_TENSOR_FLAG_INPUT));
         if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), graph)) {
@@ -2756,7 +2862,12 @@ static bool vision_encode(vision_ctx * ctx, int n_threads, const vision_image_f3
         }
         const int patch = ctx->model.hparams.patch_size;
         vision_set_shape_inputs(ctx, graph, first.nx / patch, first.ny / patch);
-        cache = {graph, input, first.nx, first.ny, batch_size};
+        cache.graph       = graph;
+        cache.pixels      = input;
+        cache.nx          = first.nx;
+        cache.ny          = first.ny;
+        cache.batch_size  = batch_size;
+        cache.yield_nodes = std::move(yield_nodes);
     }
 
     ggml_cgraph * gf = cache.graph;
@@ -2773,8 +2884,61 @@ static bool vision_encode(vision_ctx * ctx, int n_threads, const vision_image_f3
         }
     }
 
+    struct VisionEvalCbCtx {
+        const std::vector<const ggml_tensor *> * yield_nodes = nullptr;
+        vision_htp_yield_hooks hooks{};
+    };
+    auto eval_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+        auto * cb_ctx = static_cast<VisionEvalCbCtx *>(user_data);
+        if (!cb_ctx || !cb_ctx->yield_nodes) {
+            return !ask;
+        }
+        if (ask) {
+            for (const ggml_tensor * cut : *cb_ctx->yield_nodes) {
+                if (cut == t) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (cb_ctx->hooks.should_yield && cb_ctx->hooks.yield &&
+            cb_ctx->hooks.should_yield(cb_ctx->hooks.user_data)) {
+            cb_ctx->hooks.yield(cb_ctx->hooks.user_data);
+        }
+        return true;
+    };
+
+    struct VisionEvalCbGuard {
+        ggml_backend_sched_t sched = nullptr;
+        bool installed = false;
+        VisionEvalCbGuard(ggml_backend_sched_t s, ggml_backend_sched_eval_callback cb, void * ud, bool enable)
+            : sched(s) {
+            if (enable && sched && cb) {
+                ggml_backend_sched_set_eval_callback(sched, cb, ud);
+                installed = true;
+            }
+        }
+        ~VisionEvalCbGuard() noexcept {
+            if (installed && sched) {
+                ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
+                installed = false;
+            }
+        }
+        VisionEvalCbGuard(const VisionEvalCbGuard &) = delete;
+        VisionEvalCbGuard & operator=(const VisionEvalCbGuard &) = delete;
+    };
+
+    VisionEvalCbCtx eval_cb_ctx{ &cache.yield_nodes, htp_hooks };
+    const bool enable_staged_yield =
+        use_htp_arbiter &&
+        htp_hooks.should_yield != nullptr &&
+        htp_hooks.yield != nullptr &&
+        !cache.yield_nodes.empty();
+    VisionEvalCbGuard eval_cb_guard(ctx->sched.get(), eval_cb, &eval_cb_ctx, enable_staged_yield);
+
     auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
+        ggml_backend_sched_synchronize(ctx->sched.get());
         cache = {};
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
@@ -2875,6 +3039,76 @@ void vision_set_compute_mutex(struct vision_ctx * ctx, std::mutex * mtx) {
         std::lock_guard<std::mutex> lock(ctx->encode_mtx);
         ctx->compute_mtx = mtx;
     }
+}
+
+int vision_parse_htp_stages_env(const char * raw, int max_stages) {
+    const int cap = std::max(1, max_stages);
+    // Default 1 (monolithic ViT inside LLM Prefill UFS bubbles): avoids rapid
+    // cross-thread HTP dspqueue switching (and intermittent 1s DSPQUEUE_TIMEOUT
+    // retries under oppoll=0) while still cutting ViT wait by >95%.
+    // Values >= 2 opt into FLOP-balanced mid-ViT cooperative staging.
+    const int def = 1;
+    if (raw == nullptr) {
+        return def;
+    }
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
+        ++raw;
+    }
+    if (*raw == '\0') {
+        return def;
+    }
+    errno = 0;
+    char * end = nullptr;
+    const long val = std::strtol(raw, &end, 10);
+    if (end == raw || errno == ERANGE) {
+        return def;
+    }
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (*end != '\0' || val <= 0) {
+        return def;
+    }
+    if (val > cap) {
+        return cap;
+    }
+    return static_cast<int>(val);
+}
+
+void vision_set_htp_yield_hooks(struct vision_ctx * ctx, const struct vision_htp_yield_hooks * hooks) {
+    if (!ctx) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->encode_mtx);
+    const int prev_max = ctx->htp_yield.max_stages;
+    if (hooks != nullptr) {
+        ctx->htp_yield = *hooks;
+    } else {
+        ctx->htp_yield = {};
+    }
+    if (ctx->htp_yield.max_stages != prev_max) {
+        ctx->graph_cache = {};
+    }
+}
+
+void vision_get_lock_wait_stats(const struct vision_ctx * ctx, struct vision_lock_wait_stats * out) {
+    if (!out) {
+        return;
+    }
+    *out = {};
+    if (!ctx) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->lock_wait_mtx);
+    *out = ctx->lock_wait_stats;
+}
+
+void vision_reset_lock_wait_stats(struct vision_ctx * ctx) {
+    if (!ctx) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->lock_wait_mtx);
+    ctx->lock_wait_stats = {};
 }
 
 const char * vision_backend_name(const struct vision_ctx * ctx) {

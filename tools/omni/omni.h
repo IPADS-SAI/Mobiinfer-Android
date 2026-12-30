@@ -19,6 +19,7 @@
 #include <functional>
 
 #include "omni_async_pipeline.h"
+#include "omni_htp_arbiter.h"
 #include <atomic>
 #include <map>
 #include <random>
@@ -691,6 +692,10 @@ struct omni_context {
 
     // llama inference mutex - 保护 ctx_llama 的推理操作
     std::mutex llama_mtx;
+
+    // Fine-grained shared-HTP0 baton enabling MoE UFS-bubble interleaving with Vision
+    OmniHtpArbiter htp_arbiter;
+    bool htp_bubble_yield_enabled = true;
 
     // Serializes APM GPU encode and Token2Wav Vulkan DiT inference on shared mobile GPU (Vulkan0)
     bool token2wav_use_vulkan = false;

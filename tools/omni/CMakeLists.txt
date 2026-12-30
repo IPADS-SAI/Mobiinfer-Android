@@ -13,6 +13,7 @@ add_library(omni
             omni.cpp
             omni.h
             omni_async_pipeline.h
+            omni_htp_arbiter.h
             omni_speech_pipeline.h
             duplex-cpu-budget.cpp
             duplex-cpu-budget.h
@@ -199,6 +200,13 @@ if (LLAMA_BUILD_TESTS)
     target_compile_features(test-omni-fc-protocol PRIVATE cxx_std_17)
     add_test(NAME test-omni-fc-protocol COMMAND test-omni-fc-protocol)
     set_tests_properties(test-omni-fc-protocol PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
+
+    add_executable(test-omni-htp-arbiter test/test-omni-htp-arbiter.cpp)
+    target_link_libraries(test-omni-htp-arbiter PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_include_directories(test-omni-htp-arbiter PRIVATE ../../src)
+    target_compile_features(test-omni-htp-arbiter PRIVATE cxx_std_17)
+    add_test(NAME test-omni-htp-arbiter COMMAND test-omni-htp-arbiter)
+    set_tests_properties(test-omni-htp-arbiter PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
 endif()
 
 # 双工模式测试
