@@ -886,7 +886,7 @@ static int test_adreno_fast_mm_eligibility() {
             true, true, true, true, true, true, true,
             64, 16, 256, 256, 1, 1, 1, 1, 1024,
             9216, 16384, 32768ULL, 65535, 65535)) {
-        return 77;
+        return 78;
     }
     return 0;
 }
@@ -1239,6 +1239,7 @@ int main(int argc, char ** argv) {
     }
     rc = test_adreno_fast_mm_eligibility();
     if (rc != 0) {
+        std::fprintf(stderr, "Adreno matrix multiply eligibility check failed (%d)\n", rc);
         return rc;
     }
     rc = test_complete_pending_submit();

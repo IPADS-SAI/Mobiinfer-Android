@@ -2,11 +2,13 @@ package com.mobiinfer.demo
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -59,8 +61,8 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
         try {
             worker.await()
         } finally {
-            worker.cancel()
             session.cancel()
+            worker.cancel()
         }
     }
 
@@ -123,10 +125,13 @@ internal class ModelDownloadHttp(private val client: OkHttpClient = defaultClien
                             if (nonPreferred.incrementAndGet() == calls.size) {
                                 winner.complete(checkNotNull(fullResponse.get()))
                             }
-                            if (retained) consumed.await()
-                        } else if (winner.complete(candidate)) {
-                            consumed.await()
+                            if (!retained) return@execute
+                        } else if (!winner.complete(candidate)) {
+                            return@execute
                         }
+                        // The transfer owns the body until its read has unwound.
+                        // Session cancellation closes the socket to unblock that read.
+                        withContext(NonCancellable) { consumed.await() }
                     }
                 } catch (error: IOException) {
                     coroutineContext.ensureActive()
