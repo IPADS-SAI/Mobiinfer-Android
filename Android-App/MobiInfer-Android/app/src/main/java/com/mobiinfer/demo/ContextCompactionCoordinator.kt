@@ -37,7 +37,9 @@ internal class ContextCompactionCoordinator(
     private val currentConversationMessages: () -> List<ChatMessage>,
     private val expectedChatSystemPrompt: () -> String,
     private val chatSystemPrompt: () -> String,
-    private val onClearPendingRestore: () -> Unit,
+    private val captureReplayTarget: () -> ConversationReplay.Target?,
+    private val capturePendingRestoreGeneration: () -> Long,
+    private val onCompactionRestored: (ConversationReplay.Target?, List<ChatHistoryTurn>, Long) -> Unit,
     private val onEnableInput: (Boolean) -> Unit,
 ) {
     private var compactJob: Job? = null
@@ -131,6 +133,8 @@ internal class ContextCompactionCoordinator(
     ) {
         val appCtx = activity.applicationContext
         val engine = engineProvider()
+        val replayTarget = captureReplayTarget()
+        val capturedRestoreGen = capturePendingRestoreGeneration()
         onEnableInput(false)
         compactJob = activity.lifecycleScope.launch(Dispatchers.Main) {
             val selfJob = coroutineContext[Job]
@@ -152,7 +156,7 @@ internal class ContextCompactionCoordinator(
                 if (loadToken != currentConversationLoadToken() || conversationId != currentConversationId()) {
                     return@launch
                 }
-                onClearPendingRestore()
+                onCompactionRestored(replayTarget, plan.compactedTurns, capturedRestoreGen)
                 sessionTracker.record(
                     conversationId = conversationId,
                     loadToken = loadToken,

@@ -44,6 +44,7 @@ internal class OmniVoiceSheetController(
     private val onSpokenReply: (transcript: String, reply: String) -> Unit,
     private val onToolActivity: (tag: String, summary: String) -> Unit = { _, _ -> },
     private val onSessionStateChanged: () -> Unit,
+    private val onSessionIdle: () -> Unit = {},
 ) {
     private var sheet: VoiceSheet? = null
     private var worker: Job? = null
@@ -67,8 +68,13 @@ internal class OmniVoiceSheetController(
                 current.showError()
             } finally {
                 worker = null
-                onSessionStateChanged()
-                current.transcription?.let(onTranscription)
+                dispatchSessionExit(
+                    pendingTranscription = current.transcription,
+                    isStillActive = { isActive },
+                    onSessionStateChanged = onSessionStateChanged,
+                    onTranscription = onTranscription,
+                    onSessionIdle = onSessionIdle,
+                )
             }
         }
     }
@@ -383,6 +389,9 @@ internal class OmniVoiceSheetController(
             worker?.cancel()
             session.stop()
             onSessionStateChanged()
+            if (!isActive) {
+                onSessionIdle()
+            }
         }
 
         fun showError() {
@@ -697,11 +706,33 @@ internal class OmniVoiceSheetController(
         }
     }
 
-    private companion object {
+    internal companion object {
         const val TAG = "OmniVoiceSheet"
         const val DUPLEX_CAMERA_MAX_EDGE = 448
         const val DUPLEX_CAMERA_JPEG_QUALITY = 80
         const val MAX_PREVIEW_PIXELS = 640L * 480
         const val VIDEO_CALL_PREVIEW_HEIGHT_DP = 340f
+
+        /**
+         * Delivers post-session callbacks in non-blocking order: UI state refreshes
+         * first, any pending voice-to-text transcription is delivered before background
+         * history restore claims `isBusy()`, and [onSessionIdle] runs only after the
+         * sheet is fully idle so auto-send is never blocked as `BUSY`.
+         */
+        internal fun dispatchSessionExit(
+            pendingTranscription: String?,
+            isStillActive: () -> Boolean,
+            onSessionStateChanged: () -> Unit,
+            onTranscription: (String) -> Unit,
+            onSessionIdle: () -> Unit,
+        ) {
+            onSessionStateChanged()
+            if (pendingTranscription != null) {
+                onTranscription(pendingTranscription)
+            }
+            if (!isStillActive()) {
+                onSessionIdle()
+            }
+        }
     }
 }

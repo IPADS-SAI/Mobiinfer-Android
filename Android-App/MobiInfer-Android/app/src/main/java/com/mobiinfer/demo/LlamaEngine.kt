@@ -2453,13 +2453,13 @@ class LlamaEngine private constructor(
                         visionLoadedOnServer = it
                     }
                     lifecycleTracker.recordContextReset("omni_borrowed_llm")
+                    if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
+                        localApiCoordinator.ensureSilentLoopbackListenerLocked()
+                    }
                     if (_state.value is LlamaState.Generating) {
                         _state.value = LlamaState.ModelReady
                     }
                     pressureController.attach()
-                    if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
-                        localApiCoordinator.ensureSilentLoopbackListenerLocked()
-                    }
                     RuntimeLogBuffer.log("omni", "Resumed resident ${model.id} LLM after Omni session")
                 }
             }

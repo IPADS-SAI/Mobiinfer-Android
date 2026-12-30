@@ -61,7 +61,7 @@ internal class ChatMediaCoordinator(
     private val onRefreshSendButtonState: () -> Unit,
     private val onScrollToBottom: () -> Unit,
     private val onPersistConversation: () -> Unit,
-    private val onPrepareFirstTurnContextIfNeeded: suspend () -> Unit,
+    private val onPrepareFirstTurnContextIfNeeded: suspend (pendingUserMessageId: Long?) -> Unit,
     private val onSendPrompt: (
         userMsg: String,
         userMessageAlreadyAdded: Boolean,
@@ -378,19 +378,20 @@ internal class ChatMediaCoordinator(
                     prompt = prompt,
                     preferRawRgb = engine.prefersDirectRgbImagePrefill(),
                 )
-                if (userMessageId == null) {
-                    withContext(Dispatchers.Main) {
-                        prefillingMessageId = addImageUserMessage(
+                var currentMessageId = userMessageId
+                if (currentMessageId == null) {
+                    currentMessageId = withContext(Dispatchers.Main) {
+                        addImageUserMessage(
                             uri = uri,
                             image = image,
                             persistUri = persistUriPermission,
                             attachedDoc = attachedDoc,
                             promptOverride = promptOverride,
-                        )
+                        ).also { prefillingMessageId = it }
                     }
                 }
 
-                onPrepareFirstTurnContextIfNeeded()
+                onPrepareFirstTurnContextIfNeeded(currentMessageId)
                 engine.resetPerformanceStats()
                 val prefillStartNs = System.nanoTime()
                 engine.prefillImage(
@@ -467,7 +468,7 @@ internal class ChatMediaCoordinator(
                 messages.add(videoMessage)
                 chatAdapter.submitList(messages.toList()) { onScrollToBottom() }
 
-                onPrepareFirstTurnContextIfNeeded()
+                onPrepareFirstTurnContextIfNeeded(msgId)
                 engine.resetPerformanceStats()
                 engine.prefillVideoFrames(extracted.frames) { current, total ->
                     withContext(Dispatchers.Main) {

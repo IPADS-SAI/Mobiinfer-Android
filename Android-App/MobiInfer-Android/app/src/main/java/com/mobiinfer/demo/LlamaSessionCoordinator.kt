@@ -14,7 +14,7 @@ import kotlinx.coroutines.withContext
  * snapshot controls) for [LlamaEngine].
  */
 internal class LlamaSessionCoordinator(
-    private val context: Context,
+    private val context: Context?,
     private val llamaDispatcher: CoroutineDispatcher,
     private val serverFirstBridge: ServerFirstChatBridge,
     private val pendingNativeImages: MutableList<ByteArray>,
@@ -43,6 +43,13 @@ internal class LlamaSessionCoordinator(
     private val consumePendingPressure: suspend () -> Unit,
     private val nativeMoeStats: () -> String = { "" },
     private val setVisionLoadedOnServer: (Boolean) -> Unit = {},
+    private val logInfo: (String) -> Unit = { Log.i(TAG, it) },
+    private val logWarn: (String, Throwable?) -> Unit = { msg, err ->
+        if (err != null) Log.w(TAG, msg, err) else Log.w(TAG, msg)
+    },
+    private val logError: (String, Throwable?) -> Unit = { msg, err ->
+        if (err != null) Log.e(TAG, msg, err) else Log.e(TAG, msg)
+    },
 ) {
     companion object {
         private const val TAG = "LlamaEngine"
@@ -60,17 +67,18 @@ internal class LlamaSessionCoordinator(
 
     fun setKvSnapshotEnabledLive(enabled: Boolean) {
         RuntimeLogBuffer.log("kv-snapshot", "Enabled=$enabled")
+        val ctx = context ?: return
         if (!isNativeLoaded()) return
         try {
             nativeConfigureKvSnapshots(
-                LlamaEngine.kvSnapshotDir(context).absolutePath,
+                LlamaEngine.kvSnapshotDir(ctx).absolutePath,
                 enabled,
                 ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES,
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            Log.w(TAG, "Failed to update live KV snapshot toggle", e)
+            logWarn("Failed to update live KV snapshot toggle", e)
         }
     }
 
@@ -91,11 +99,12 @@ internal class LlamaSessionCoordinator(
                 return true
             }
         }
-        val cleared = LlamaEngineRuntimeHelpers.clearKvSnapshotsFallback(context.filesDir, context.cacheDir)
+        val ctx = context ?: return false
+        val cleared = LlamaEngineRuntimeHelpers.clearKvSnapshotsFallback(ctx.filesDir, ctx.cacheDir)
         if (cleared) {
             RuntimeLogBuffer.log("kv-snapshot", "Cleared snapshots (fallback)")
         } else {
-            Log.w(TAG, "Failed to clear KV snapshots (fallback)")
+            logWarn("Failed to clear KV snapshots (fallback)", null)
         }
         return cleared
     }
@@ -115,7 +124,7 @@ internal class LlamaSessionCoordinator(
         } finally {
             if (state is LlamaState.ModelReady) setState(LlamaState.ModelReady)
         }
-        Log.i(TAG, "System prompt re-applied mid-conversation")
+        logInfo("System prompt re-applied mid-conversation")
     }
 
     suspend fun setSystemPromptOnDispatcher(prompt: String) = withContext(llamaDispatcher) {
@@ -125,7 +134,7 @@ internal class LlamaSessionCoordinator(
             "Cannot process system prompt in ${state.javaClass.simpleName}!"
         }
 
-        Log.i(TAG, "Sending system prompt...")
+        logInfo("Sending system prompt...")
         setReadyForSystemPrompt(false)
         setState(LlamaState.ProcessingSystemPrompt)
         if (prompt.isNotBlank()) processSystemPromptNative(prompt).let { result ->
@@ -138,7 +147,7 @@ internal class LlamaSessionCoordinator(
         }
         setAppliedSystemPrompt(prompt)
         serverFirstBridge.setSystemPrompt(prompt)
-        Log.i(TAG, "System prompt processed! Awaiting user prompt...")
+        logInfo("System prompt processed! Awaiting user prompt...")
         setState(LlamaState.ModelReady)
         consumePendingPressure()
     }
@@ -151,7 +160,7 @@ internal class LlamaSessionCoordinator(
             fullResetNative()
             syncVisionLoadedFromNativeStats()
         } catch (e: Exception) {
-            Log.e(TAG, "fullReset failed", e)
+            logError("fullReset failed", e)
             setState(LlamaState.Error(e))
             throw e
         }
@@ -163,7 +172,7 @@ internal class LlamaSessionCoordinator(
         setLastServerTurnMetrics(null)
         setNativeHistorySyncedWithBridge(true)
         setReadyForSystemPrompt(true)
-        Log.i(TAG, "Context fully reset - context recreated, ready for new conversation")
+        logInfo("Context fully reset - context recreated, ready for new conversation")
         consumePendingPressure()
     }
 
@@ -205,7 +214,7 @@ internal class LlamaSessionCoordinator(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "setToolSchemas failed", e)
+            logWarn("setToolSchemas failed", e)
         }
         if (prompt.isNotBlank()) processSystemPromptNative(prompt).let { result ->
             if (result != 0) {
@@ -229,9 +238,9 @@ internal class LlamaSessionCoordinator(
         try {
             applySystemPromptLocked(prompt, toolEnabled, toolSchemasOverride)
             setState(LlamaState.ModelReady)
-            Log.i(TAG, "Context reset and system prompt applied")
+            logInfo("Context reset and system prompt applied")
         } catch (e: Exception) {
-            Log.e(TAG, "resetContextWithSystemPrompt failed", e)
+            logError("resetContextWithSystemPrompt failed", e)
             setAppliedSystemPrompt(null)
             setState(LlamaState.Error(e))
             throw e
@@ -258,12 +267,16 @@ internal class LlamaSessionCoordinator(
                 syncVisionLoadedFromNativeStats()
                 lifecycleTracker.recordContextReset("reset_and_restore")
                 setAppliedSystemPrompt(null)
+                serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = false)
+                pendingNativeImages.clear()
+                setPendingNativeVideoPrefill(false)
+                setLastServerTurnMetrics(null)
             }
             val turnsToRestore = LlamaEngineRuntimeHelpers.prependSystemPromptTurnIfNeeded(turns, systemPrompt)
             restoreTurnsLocked(turnsToRestore)
             setState(LlamaState.ModelReady)
         } catch (e: Exception) {
-            Log.e(TAG, "resetAndRestoreConversation failed", e)
+            logError("resetAndRestoreConversation failed", e)
             setAppliedSystemPrompt(null)
             setState(LlamaState.Error(e))
             throw e
@@ -287,7 +300,7 @@ internal class LlamaSessionCoordinator(
             turns = turns,
             readUriBytes = readUriBytes,
             onMissingUri = { uriString ->
-                Log.w(TAG, "restoreConversation: image URI no longer readable, skipping: $uriString")
+                logWarn("restoreConversation: image URI no longer readable, skipping: $uriString", null)
             },
         )
         val result = restoreHistoryNative(
@@ -305,7 +318,7 @@ internal class LlamaSessionCoordinator(
         setPendingNativeVideoPrefill(false)
         setLastServerTurnMetrics(null)
         setNativeHistorySyncedWithBridge(true)
-        Log.i(TAG, "Restored conversation: ${turns.size} turns, ${payload.images.size} images")
+        logInfo("Restored conversation: ${turns.size} turns, ${payload.images.size} images")
     }
 
     fun syncBridgeHistoryToNativeLocked() {
@@ -319,7 +332,7 @@ internal class LlamaSessionCoordinator(
         val counts = IntArray(textTurns.size) { 0 }
         val rc = restoreHistoryNative(roles, texts, counts, emptyArray())
         if (rc != 0) {
-            Log.w(TAG, "Failed to sync bridge text history back to native (code=$rc)")
+            logWarn("Failed to sync bridge text history back to native (code=$rc)", null)
         } else {
             setNativeHistorySyncedWithBridge(true)
         }

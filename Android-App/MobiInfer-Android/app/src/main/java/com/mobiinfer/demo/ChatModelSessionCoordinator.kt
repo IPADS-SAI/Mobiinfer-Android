@@ -390,8 +390,8 @@ internal class ChatModelSessionCoordinator(
             CriticalLog.log(
                 "chat",
                 "canReuseLoadedChatModel: isModelReady=${isModelReady()} liveReady=$liveEngineReady reacquired=$reacquired " +
-                    "loaded=${LlamaEngine.loadedModelId} selected=${selected.id} budgetReload=$budgetReload " +
-                    "configStale=$configStale expectedTool=$lastSystemPromptHadImageTool"
+                    "loaded=${LlamaEngine.loadedModelId} selected=${selected.id} pendingRestore=${isPendingRestore()} " +
+                    "budgetReload=$budgetReload configStale=$configStale expectedTool=$lastSystemPromptHadImageTool"
             )
         }
         if (promptStaleForTool) {
@@ -400,10 +400,10 @@ internal class ChatModelSessionCoordinator(
                 "system prompt out of date (applied=$lastSystemPromptHadImageTool): reloading"
             )
         }
-        // A lazy model switch can leave the previous conversation resident
-        // until the selected model matches again. This also gates media sends.
+        // Pending conversation restore is handled in-place by sendPrompt() and
+        // prepareFirstTurnContextBeforeImagePrefill() without unloading resident weights.
         if (!LlamaEngine.canReuseLoadedWeights(appCtx, selected)) return false
-        return !isPendingRestore() && MainActivityLifecycleGuard.shouldReuseLoadedModel(
+        return MainActivityLifecycleGuard.shouldReuseLoadedModel(
             activityModelReady = isModelReady(),
             engineInitialized = engineInitialized,
             engineIsReady = engine != null && engine.isReady,
@@ -775,9 +775,11 @@ internal class ChatModelSessionCoordinator(
         pendingUserId: Long? = null,
         replayHistory: suspend (List<ChatHistoryTurn>) -> Unit = ::restoreHistoryTurns,
     ) {
-        // Let the load owner recover the draft on read or replay failure. Continuing
-        // would send the follow-up as a fresh question with no preceding context.
-        historyReplay.restore(target, pendingUserId) { turns ->
+        // Replay from the authoritative in-memory timeline so newly appended Omni
+        // turns cannot race with asynchronous ConversationStore.writeScope saves,
+        // while keeping the pending outgoing prompt excluded by message ID.
+        val excludeIds = pendingUserId?.let(::setOf) ?: emptySet()
+        historyReplay.restoreFromMemory(target, excludeIds) { turns ->
             if (turns.isNotEmpty()) replayHistory(turns)
         }
     }

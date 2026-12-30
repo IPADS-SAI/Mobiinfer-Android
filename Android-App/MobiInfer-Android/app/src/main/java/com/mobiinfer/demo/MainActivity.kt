@@ -129,7 +129,7 @@ class MainActivity : AppCompatActivity() {
     private val imagesCompletedDuringLoad = mutableListOf<ImageToolCoordinator.CompletedDraw>()
     // Set when the UI is showing a conversation whose history still needs to be
     // pushed into the engine (cold start, model reload, or conversation switch).
-    private var pendingRestore = false
+    private val pendingRestoreState = PendingRestoreState()
     private val scrollAnchorController = ChatScrollAnchorController(
         recyclerViewProvider = { if (::recyclerChat.isInitialized) recyclerChat else null },
         chatAdapterProvider = { chatAdapter },
@@ -245,7 +245,12 @@ class MainActivity : AppCompatActivity() {
             currentConversationMessages = { conversationDrawerController.currentConversationMessages() },
             expectedChatSystemPrompt = ::expectedChatSystemPrompt,
             chatSystemPrompt = ::chatSystemPrompt,
-            onClearPendingRestore = { pendingRestore = false },
+            captureReplayTarget = { conversationDrawerController.historyReplay.capture() },
+            capturePendingRestoreGeneration = { pendingRestoreState.generation },
+            onCompactionRestored = { replayTarget, compactedTurns, capturedGen ->
+                conversationDrawerController.historyReplay.markRestored(replayTarget, compactedTurns)
+                pendingRestoreState.clearIfGenerationMatches(capturedGen)
+            },
             onEnableInput = ::enableInput,
         )
     }
@@ -392,8 +397,8 @@ class MainActivity : AppCompatActivity() {
             engineProvider = { engine },
             isModelReady = { isModelReady },
             setModelReady = { isModelReady = it },
-            isPendingRestore = { pendingRestore },
-            setPendingRestore = { pendingRestore = it },
+            isPendingRestore = { pendingRestoreState.isPending },
+            setPendingRestore = { pendingRestoreState.setPending(it) },
             isInlineBusy = { isInlineDownloading || isInlineModelLoadActive() },
             isReseedBusy = {
                 isBusy() || isInlineDownloading || isVideoProcessingActive() || isDocumentExtracting() ||
@@ -489,23 +494,27 @@ class MainActivity : AppCompatActivity() {
         )
     }
     private val liveCameraSheetController by liveCameraSheetDelegate
-    private val omniVoiceSheetDelegate = lazy {
+    private val omniVoiceSheetDelegate: Lazy<OmniVoiceSheetController> = lazy {
         OmniVoiceSheetController(
             activity = this,
             onTranscription = ::sendVoiceTranscription,
             onSpokenReply = ::appendSpokenReply,
             onToolActivity = ::appendSpokenReply,
             onSessionStateChanged = ::refreshSendButtonState,
+            onSessionIdle = { restorePendingConversationIfReady() },
         )
     }
-    private val omniVoiceSheetController by omniVoiceSheetDelegate
-    private val omniVideoCallDelegate = lazy {
+    private val omniVoiceSheetController: OmniVoiceSheetController by omniVoiceSheetDelegate
+    private val omniVideoCallDelegate: Lazy<OmniVideoCallController> = lazy {
         OmniVideoCallController(
             activity = this,
             onSpokenReply = ::appendCallTurn,
             onToolActivity = ::appendCallTurn,
             onRecap = ::appendCallRecap,
-            onSessionStateChanged = ::refreshSendButtonState,
+            onSessionStateChanged = {
+                refreshSendButtonState()
+                restorePendingConversationIfReady()
+            },
             onTranscriptFinished = ::scrollToBottom,
             requestCameraPermission = { result ->
                 if (pendingOmniCameraPermission == null) {
@@ -544,8 +553,10 @@ class MainActivity : AppCompatActivity() {
             engineProvider = { engine },
             nextMessageId = { messageIdCounter++ },
             contextRefreshJobProvider = { contextRefreshJob },
-            isPendingRestore = { pendingRestore },
-            onClearPendingRestore = { pendingRestore = false },
+            capturePendingRestore = { pendingRestoreState.capture() },
+            onClearPendingRestoreIfGenerationMatches = { gen ->
+                pendingRestoreState.clearIfGenerationMatches(gen)
+            },
             isImageMode = ::isImageMode,
             isH3VideoMode = ::isH3VideoMode,
             isOmniDuplexMode = { isOmniDuplexMode() },
@@ -602,8 +613,8 @@ class MainActivity : AppCompatActivity() {
             engineProvider = { engine },
             isModelReady = { isModelReady },
             setModelReady = { isModelReady = it },
-            isPendingRestore = { pendingRestore },
-            setPendingRestore = { pendingRestore = it },
+            isPendingRestore = { pendingRestoreState.isPending },
+            setPendingRestore = { pendingRestoreState.setPending(it) },
             isActivityResumed = { isActivityResumed },
             isNavigatingInternalActivity = { navigatingInternalActivity },
             isInlineDownloading = { isInlineDownloading },
@@ -1130,12 +1141,14 @@ class MainActivity : AppCompatActivity() {
             // Cancellation can return before a native turn finishes writing its state.
             // Keep the reset pending until the resident model is ready again.
             val state = if (::engine.isInitialized) engine.state.value else null
-            pendingRestore = state is LlamaState.ModelReady ||
-                state is LlamaState.PrefillingImage ||
-                state is LlamaState.ProcessingUserPrompt ||
-                state is LlamaState.Generating ||
-                state is LlamaState.ProcessingSystemPrompt
-            if (pendingRestore && state !is LlamaState.ModelReady) {
+            pendingRestoreState.setPending(
+                state is LlamaState.ModelReady ||
+                    state is LlamaState.PrefillingImage ||
+                    state is LlamaState.ProcessingUserPrompt ||
+                    state is LlamaState.Generating ||
+                    state is LlamaState.ProcessingSystemPrompt
+            )
+            if (pendingRestoreState.isPending && state !is LlamaState.ModelReady) {
                 enableInput(false)
             } else if (!restorePendingConversationIfReady() && !isBusy()) {
                 enableInput(true)
@@ -1153,7 +1166,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         isLoadingConversation = true
-        pendingRestore = false
+        pendingRestoreState.clearUnconditionally()
         messages.clear()
         chatAdapter.submitList(emptyList())
         enableInput(false)
@@ -1186,13 +1199,12 @@ class MainActivity : AppCompatActivity() {
             }
             messages.addAll(loaded.rows)
             messageIdCounter = (loaded.rows.maxOfOrNull { it.id } ?: 0L) + 1L
-            conversationDrawerController.historyReplay.rememberLoaded(loaded)
             imagesCompletedDuringLoad.forEach { addCompletedImage(it) }
             imagesCompletedDuringLoad.clear()
             chatAdapter.submitList(messages.toList())
             conversationDrawerController.submitList(list, currentConversationId)
 
-            pendingRestore = restoreContext
+            pendingRestoreState.setPending(restoreContext)
             if (!restorePendingConversationIfReady() && !isBusy()) {
                 enableInput(true)
             }
@@ -1209,8 +1221,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun persistDuringStreaming() = conversationDrawerController.persistDuringStreaming()
 
+    private fun ensureCurrentConversationId(): String =
+        ConversationReplay.ensureConversationId(currentConversationId).also { currentConversationId = it }
+
+    private fun isOmniSessionActive(): Boolean =
+        heldVoiceJob?.isCompleted == false ||
+            (omniVoiceSheetDelegate.isInitialized() && omniVoiceSheetController.isActive) ||
+            (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isActive)
+
     private fun restorePendingConversationIfReady(): Boolean {
-        if (!pendingRestore || isGenerationActive() || !::engine.isInitialized ||
+        if (!pendingRestoreState.isPending ||
+            (contextRefreshJob?.isActive == true && pendingRestoreState.isRestoreInFlightForCurrentGeneration()) ||
+            isFinishing || isDestroyed || isLoadingConversation ||
+            isGenerationActive() || isOmniSessionActive() || !::engine.isInitialized ||
             !MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
                 engineLoadedModelId = loadedModelId,
@@ -1229,9 +1252,9 @@ class MainActivity : AppCompatActivity() {
     private fun restoreCurrentConversationHistory() {
         val replay = conversationDrawerController.historyReplay
         val target = replay.capture() ?: return
-        pendingRestore = false
-        resetManualCompactionState()
         if (!::engine.isInitialized) return
+        val restoreGen = pendingRestoreState.beginInFlightRestore()
+        resetManualCompactionState()
         val prev = contextRefreshJob
         enableInput(false)
         contextRefreshJob = lifecycleScope.launch(Dispatchers.Main) {
@@ -1239,42 +1262,44 @@ class MainActivity : AppCompatActivity() {
             try {
                 prev?.join()
                 if (!engine.isReady) {
-                    if (replay.isCurrent(target)) pendingRestore = true
                     return@launch
                 }
-                replay.restore(target) { turns ->
+                replay.restoreFromMemory(target) { turns ->
                     val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
                     if (agentToolsCoordinator.isAnyToolEnabled()) {
                         agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
                     }
                     val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                    val prompt = withContext(Dispatchers.Main) { chatSystemPrompt() }
                     if (turns.isEmpty()) {
                         // A draft or an all-excluded history still needs to discard the old session.
-                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                        engine.resetContextWithSystemPrompt(prompt, toolEnabled, toolSchemas)
                     } else {
                         engine.resetAndRestoreConversation(
                             turns = turns,
-                            systemPrompt = chatSystemPrompt(),
+                            systemPrompt = prompt,
                             toolEnabled = toolEnabled,
                             toolSchemasOverride = toolSchemas,
                         )
                     }
+                }
+                if (replay.isCurrent(target)) {
+                    pendingRestoreState.clearIfGenerationMatches(restoreGen)
                 }
                 refreshConversationList()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DualStackBusyException) {
                 Log.i(TAG, "Deferring conversation history restore while image stack is busy: ${e.message}")
-                if (replay.isCurrent(target)) pendingRestore = true
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to restore conversation history", e)
                 if (replay.isCurrent(target)) {
-                    pendingRestore = true
                     if (e is java.io.IOException) showConversationStorageError()
                     else ChatStreamErrorFormatter.showChatModelLoadError(this@MainActivity, e)
                 }
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
+                    pendingRestoreState.endInFlightRestore(restoreGen)
                     if (contextRefreshJob === selfJob) {
                         contextRefreshJob = null
                         if (engine.isReady && !isBusy()) {
@@ -1296,29 +1321,69 @@ class MainActivity : AppCompatActivity() {
         drawerLayout.closeDrawers()
     }
 
-    private suspend fun prepareFirstTurnContextBeforeImagePrefill() {
+    private suspend fun prepareFirstTurnContextBeforeImagePrefill(pendingUserMessageId: Long? = null) {
         val pendingRefresh = withContext(Dispatchers.Main) { contextRefreshJob }
         pendingRefresh?.join()
         if (!::engine.isInitialized || !engine.isReady) return
-        val (isFirstUserTurn, wasPendingRestore) = withContext(Dispatchers.Main) {
-            conversationDrawerController.historyReplay.isFirstUserTurn(pendingRestore) to pendingRestore
+        val replay = conversationDrawerController.historyReplay
+        val (replayTarget, capturedGen, syncPlan) = withContext(Dispatchers.Main) {
+            val (wasPendingRestore, gen) = pendingRestoreState.capture()
+            val target = replay.capture()
+            val excludeIds = pendingUserMessageId?.let(::setOf) ?: emptySet()
+            val priorTurns = if (wasPendingRestore) {
+                replay.snapshotHistoryTurns(excludeIds)
+            } else {
+                emptyList()
+            }
+            val plan = ChatPromptExecutionCoordinator.planPreTurnContextSync(
+                pendingRestore = wasPendingRestore,
+                priorTurns = priorTurns,
+                isFirstUserTurn = replay.isFirstUserTurn(wasPendingRestore),
+                resetStatsForTextOnlyTurn = true,
+                appliedSystemPrompt = engine.appliedSystemPrompt,
+                expectedSystemPrompt = expectedChatSystemPrompt(),
+                hasCommittedTurns = engine.hasCommittedConversationTurns,
+            )
+            Triple(target, gen, plan)
         }
-        val needsReset = ChatPromptExecutionCoordinator.shouldResetContextBeforeFirstTurn(
-            isFirstUserTurn = isFirstUserTurn,
-            resetStatsForTextOnlyTurn = true,
-            appliedSystemPrompt = engine.appliedSystemPrompt,
-            expectedSystemPrompt = expectedChatSystemPrompt(),
-            hasCommittedTurns = engine.hasCommittedConversationTurns,
-            pendingRestore = wasPendingRestore,
+        ChatPromptExecutionCoordinator.executePreTurnContextSync(
+            plan = syncPlan,
+            resetAndRestore = { turns ->
+                val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+                if (agentToolsCoordinator.isAnyToolEnabled()) {
+                    agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                }
+                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                val prompt = withContext(Dispatchers.Main) { chatSystemPrompt() }
+                engine.resetAndRestoreConversation(
+                    turns = turns,
+                    systemPrompt = prompt,
+                    toolEnabled = toolEnabled,
+                    toolSchemasOverride = toolSchemas,
+                )
+            },
+            resetEmptyContext = {
+                val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+                if (agentToolsCoordinator.isAnyToolEnabled()) {
+                    agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                }
+                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                val prompt = withContext(Dispatchers.Main) { chatSystemPrompt() }
+                engine.resetContextWithSystemPrompt(prompt, toolEnabled, toolSchemas)
+            },
+            onSuccess = { restoredTurns ->
+                withContext(Dispatchers.Main) {
+                    if (replayTarget != null && !replay.isCurrent(replayTarget)) {
+                        throw CancellationException("Conversation changed")
+                    }
+                    replay.markRestored(replayTarget, restoredTurns)
+                    pendingRestoreState.clearIfGenerationMatches(capturedGen)
+                }
+            },
+            onSoftPromptRefreshFailure = { e ->
+                Log.w(TAG, "Failed to refresh system prompt before image prefill", e)
+            },
         )
-        if (!needsReset) return
-        val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-        if (agentToolsCoordinator.isAnyToolEnabled()) {
-            agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
-        }
-        val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
-        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
-        withContext(Dispatchers.Main) { pendingRestore = false }
     }
 
     private fun clearEngineContext() {
@@ -1335,9 +1400,10 @@ class MainActivity : AppCompatActivity() {
                 settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
             )
         ) {
-            pendingRestore = true
+            pendingRestoreState.markPending()
             return
         }
+        val clearGen = pendingRestoreState.generation
         val prev = contextRefreshJob
         resetManualCompactionState()
         enableInput(false)
@@ -1346,7 +1412,9 @@ class MainActivity : AppCompatActivity() {
             try {
                 prev?.join()
                 if (!engine.isReady) {
-                    withContext(NonCancellable + Dispatchers.Main) { pendingRestore = true }
+                    withContext(NonCancellable + Dispatchers.Main) {
+                        pendingRestoreState.markPendingIfGenerationMatches(clearGen)
+                    }
                     return@launch
                 }
                 val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
@@ -1354,18 +1422,25 @@ class MainActivity : AppCompatActivity() {
                     agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
                 }
                 val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
-                engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
-                withContext(NonCancellable + Dispatchers.Main) { pendingRestore = false }
+                val prompt = withContext(Dispatchers.Main) { chatSystemPrompt() }
+                engine.resetContextWithSystemPrompt(prompt, toolEnabled, toolSchemas)
+                withContext(NonCancellable + Dispatchers.Main) {
+                    pendingRestoreState.clearIfGenerationMatches(clearGen)
+                }
                 CriticalLog.log("chat", "context cleared and system prompt re-applied")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DualStackBusyException) {
                 Log.i(TAG, "Deferring clearContext while image stack is busy: ${e.message}")
-                withContext(NonCancellable + Dispatchers.Main) { pendingRestore = true }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    pendingRestoreState.markPendingIfGenerationMatches(clearGen)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "clearContext failed", e)
                 CriticalLog.log("chat", "clearContext failed: ${e.javaClass.simpleName}")
-                withContext(NonCancellable + Dispatchers.Main) { pendingRestore = true }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    pendingRestoreState.markPendingIfGenerationMatches(clearGen)
+                }
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (contextRefreshJob === selfJob) {
@@ -1774,8 +1849,8 @@ class MainActivity : AppCompatActivity() {
                             settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
                         )
                         if (!prepareChatAfterSettingsLoad() && canObserverSync) {
-                            if (pendingRestore) {
-                                restoreCurrentConversationHistory()
+                            if (pendingRestoreState.isPending) {
+                                restorePendingConversationIfReady()
                             } else {
                                 // Switching UI language restarts MainActivity while keeping the
                                 // singleton LlamaEngine resident. Refresh the KV system prompt
@@ -1958,7 +2033,7 @@ class MainActivity : AppCompatActivity() {
             return false
         }
 
-        val conversationId = currentConversationId
+        val conversationId = ensureCurrentConversationId()
         val turn = OmniVoiceSession.Turn(reply = true)
         val session = OmniVoiceSession()
         heldVoiceTurn = turn
@@ -1994,6 +2069,7 @@ class MainActivity : AppCompatActivity() {
                 heldVoiceJob = null
                 heldVoiceSession = null
                 refreshSendButtonState()
+                restorePendingConversationIfReady()
             }
         }
         heldVoiceJob?.start()
@@ -2150,9 +2226,7 @@ class MainActivity : AppCompatActivity() {
 
     /** True while a draw, image prefill, context refresh, or stream owns the chat. */
     private fun isBusy(): Boolean =
-        heldVoiceJob?.isCompleted == false ||
-            (omniVoiceSheetDelegate.isInitialized() && omniVoiceSheetController.isActive) ||
-            (omniVideoCallDelegate.isInitialized() && omniVideoCallController.isActive) ||
+        isOmniSessionActive() ||
             isImageStackBusy() ||
             isGenerationActive() ||
             isContextCompacting() ||
@@ -2484,7 +2558,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         hideComposerKeyboard()
-        val conversation = currentConversationId ?: ConversationStore.newDraftId().also { currentConversationId = it }
+        val conversation = ensureCurrentConversationId()
         omniConversationId = conversation
         omniVideoCallController.show(model, request.preferFrontCamera, request.startWithCameraOn, screenConsent)
     }
@@ -2496,6 +2570,7 @@ class MainActivity : AppCompatActivity() {
         etInput.clearFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(etInput.windowToken, 0)
+        ensureCurrentConversationId()
         omniVoiceSheetController.show(model, autoStartVideoCall = autoStartVideoCall)
     }
 
@@ -2522,6 +2597,7 @@ class MainActivity : AppCompatActivity() {
         callRecap: MeetingMinutesExporter.Session? = null,
     ) {
         if (transcript.isBlank() && reply.isBlank()) return
+        ensureCurrentConversationId()
         scrollAnchorController.resetForNewOutgoingTurn()
         if (transcript.isNotBlank()) {
             messages.add(ChatMessage.UserMessage(id = messageIdCounter++, text = transcript))
@@ -2530,7 +2606,7 @@ class MainActivity : AppCompatActivity() {
             messages.add(ChatMessage.AiMessage(id = messageIdCounter++, text = reply, replyComplete = true, callRecap = callRecap))
         }
         // Next text turn replays the saved timeline, including the exchanges handled by Omni.
-        pendingRestore = true
+        pendingRestoreState.markPending()
         chatAdapter.submitList(messages.toList()) { scrollToBottom() }
         persistCurrentConversation()
     }
@@ -2914,14 +2990,14 @@ class MainActivity : AppCompatActivity() {
                     resetManualCompactionState(cancelInFlight = true)
                     clearChatUI(retainHistory = true)
                     updateUIForModelType()
-                    pendingRestore = currentConversationId != null
+                    pendingRestoreState.setPending(currentConversationId != null)
                 }
                 MainActivityLifecycleGuard.PostModelSwitchAction.KEEP_RESIDENT_CHAT -> {
                     updateUIForModelType()
                 }
                 MainActivityLifecycleGuard.PostModelSwitchAction.RESET_RESIDENT_CONTEXT -> {
                     updateUIForModelType()
-                    pendingRestore = false
+                    pendingRestoreState.clearUnconditionally()
                     clearEngineContext()
                 }
             }
@@ -2976,7 +3052,7 @@ class MainActivity : AppCompatActivity() {
                 hasVisibleTurns = hasVisibleTurns,
             )
         ) {
-            pendingRestore = true
+            pendingRestoreState.markPending()
         }
         if (isActivityResumed && HtpLifecycleDefenseManager.consumePendingThermalNotice()) {
             Toast.makeText(this, R.string.thermal_critical_unload_notice, Toast.LENGTH_LONG).show()
@@ -3003,7 +3079,7 @@ class MainActivity : AppCompatActivity() {
                 hasVisibleTurns = hasVisibleTurns,
             )
         ) {
-            pendingRestore = true
+            pendingRestoreState.markPending()
         }
         if (!engineReady || defensiveUnloadHappened) {
             resetManualCompactionState(cancelInFlight = true)
