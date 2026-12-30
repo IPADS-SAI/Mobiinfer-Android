@@ -144,7 +144,12 @@ internal class ImageToolCoordinator(
 
     internal data class ImageWork(val conversationId: String, val loadToken: Long, val token: Long)
 
+    private class ToolReply(val work: ImageWork, val assistantId: Long) {
+        var resultId: Long? = null
+    }
+
     private var activeWork: ImageWork? = null
+    private var pendingToolReply: ToolReply? = null
     private var hostDetached = false
 
     internal fun startImageWork(): ImageWork? {
@@ -188,6 +193,9 @@ internal class ImageToolCoordinator(
      */
     fun cancelImageJob() {
         val job = imageJob ?: return
+        pendingToolReply?.let { reply ->
+            finishFailedToolReply(reply, activity.getString(R.string.error_image_generation_cancelled))
+        }
         activeWork = null
         imageJob = null
         job.cancel()
@@ -523,33 +531,51 @@ internal class ImageToolCoordinator(
      */
     fun launchToolFlow(aiMsgId: Long, call: ImageTool.Call) {
         val work = startImageWork() ?: return
+        val reply = ToolReply(work, aiMsgId)
         if (!checkImageActivation()) {
-            finishUnavailableImageReply(work, aiMsgId)
+            finishFailedToolReply(reply, activity.getString(R.string.imagegen_backend_unavailable))
             onImageStackIdle()
             return
         }
+        pendingToolReply = reply
         ImageIdleReleaseController.onDrawStarted()
         launchImageJob(isStandaloneDraw = false) {
-            val ok = runImageGenerationForTool(work, aiMsgId, call)
-            if (!ok && LlamaEngine.imageActivation() != ImageActivation.READY) {
-                finishUnavailableImageReply(work, aiMsgId)
-            }
-            Log.i(TAG, "Image tool finished: served=$ok")
-            CriticalLog.log("image", "tool flow finished: served=$ok")
-        }.invokeOnCompletion { cause ->
-            if (cause != null && cause !is CancellationException) {
-                CriticalLog.log("image", "tool flow failed: ${cause.javaClass.simpleName}: ${cause.message}")
+            try {
+                val served = runImageGenerationForTool(reply, call)
+                if (!served) {
+                    val message = if (LlamaEngine.imageActivation() == ImageActivation.READY) {
+                        R.string.image_generate_failed
+                    } else {
+                        R.string.imagegen_backend_unavailable
+                    }
+                    finishFailedToolReply(reply, activity.getString(message))
+                }
+                Log.i(TAG, "Image tool finished: served=$served")
+                CriticalLog.log("image", "tool flow finished: served=$served")
+            } catch (e: CancellationException) {
+                finishFailedToolReply(reply, activity.getString(R.string.error_image_generation_cancelled))
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Image tool flow failed", e)
+                CriticalLog.log("image", "tool flow failed: ${e.javaClass.simpleName}: ${e.message}")
+                finishFailedToolReply(reply, activity.getString(R.string.image_generate_failed))
+                releaseToolImageContextIfAllowed(
+                    imageStackCoordinator.imageEngine,
+                    forceEvenIfApiRunning = false,
+                )
+            } finally {
+                if (pendingToolReply === reply) pendingToolReply = null
             }
         }
     }
 
-    // The chat stream already handed off its reply. A rejected tool must
-    // finish a still-owned row even when no image placeholder was created.
-    private fun finishUnavailableImageReply(work: ImageWork, id: Long) {
-        if (!canUpdateUi(work)) return
-        val message = activity.getString(R.string.imagegen_backend_unavailable)
-        val reply = closePendingImageReply(messages, id, message) ?: return
-        onSetAiText(id, reply.text, false, false)
+    // The text stream has handed off ownership. Finish both placeholders
+    // before image work goes idle so the next send can restore clean history.
+    private fun finishFailedToolReply(reply: ToolReply, status: String) {
+        if (!canUpdateUi(reply.work)) return
+        val assistant = closePendingImageReply(messages, reply.assistantId, status, reply.resultId) ?: return
+        setPendingRestore(true)
+        onSetAiText(reply.assistantId, assistant.text, false, false)
         onPersistConversation()
         onRefreshConversationList()
     }
@@ -667,16 +693,17 @@ internal class ImageToolCoordinator(
      * the result back so the model can close the answer.
      */
     private suspend fun runImageGenerationForTool(
-        work: ImageWork,
-        aiMsgId: Long,
-        call: ImageTool.Call
+        reply: ToolReply,
+        call: ImageTool.Call,
     ): Boolean {
+        val work = reply.work
+        val aiMsgId = reply.assistantId
         if (!canUpdateUi(work)) return false
         val ctx = activity.applicationContext
         if (!checkImageActivation()) return false
         val imageModel = imageStackCoordinator.imageModelForTool()
         if (!imageModel.checkActivation(activity)) {
-            finishUnavailableImageReply(work, aiMsgId)
+            finishFailedToolReply(reply, activity.getString(R.string.imagegen_backend_unavailable))
             return false
         }
         val prompt = call.prompt
@@ -685,6 +712,7 @@ internal class ImageToolCoordinator(
         // ahead of the assistant message that asked for it.
         val request = imageStackCoordinator.currentImageRequest(prompt, imageModel)
         val resultId = addImageResultPlaceholder(request, requestedByModel = true, beforeId = aiMsgId)
+        reply.resultId = resultId
         onSubmitMessages(true)
 
         val startNs = SystemClock.elapsedRealtime()
@@ -707,7 +735,7 @@ internal class ImageToolCoordinator(
         // runs inside it.
         onCancelActiveGeneration()
         ImageLocalApiController.beginInteractiveEngineSession()
-        var cancelledInDraw = false
+        var cancellation: CancellationException? = null
         val drawResult: Pair<ImageEngine, Long?>? = try {
             val outcome = try {
                 // Preparation and generation run detached under one continuous
@@ -757,12 +785,9 @@ internal class ImageToolCoordinator(
                     }
                 }
             } catch (e: CancellationException) {
-                // Nothing to do about it here, but it must not be silent: it is
-                // the difference between "the user cancelled" and "the draw
-                // failed", and only the log can tell them apart.
                 CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
                 drawUi.stop()
-                cancelledInDraw = true
+                cancellation = e
                 null
             } catch (e: Exception) {
                 Log.e(TAG, "Image tool: preparation failed", e)
@@ -797,7 +822,7 @@ internal class ImageToolCoordinator(
                     forceEvenIfApiRunning = false,
                 )
             }
-            if (cancelledInDraw) return false
+            cancellation?.let { throw it }
             return false
         }
         val (imageEngine, usedSeed) = drawResult
@@ -818,13 +843,6 @@ internal class ImageToolCoordinator(
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return true
         }
-        // The draw is over; from here the model is the one that will be busy.
-        markAssistantWaitingForImage(aiMsgId, false)
-        // Put the bubble on screen now, before the reload: the chat model may
-        // have been unloaded to make room for the image stack, and reloading it
-        // takes tens of seconds during which the reply used to be invisible.
-        onSetAiText(aiMsgId, "", true, false)
-        chatAdapter.showPendingReply(aiMsgId, waiting = false)
         CriticalLog.log("image", "tool generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
         if (usedSeed == null) {
             val appError = AppErrorFormatter.classifyImageGenError(imageEngine.lastError, isInit = false)
@@ -832,6 +850,13 @@ internal class ImageToolCoordinator(
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return false
         }
+        // The draw is over; from here the model is the one that will be busy.
+        markAssistantWaitingForImage(aiMsgId, false)
+        // Put the bubble on screen now, before the reload: the chat model may
+        // have been unloaded to make room for the image stack, and reloading it
+        // takes tens of seconds during which the reply used to be invisible.
+        onSetAiText(aiMsgId, "", true, false)
+        chatAdapter.showPendingReply(aiMsgId, waiting = false)
         finishImageResult(
             work, resultId, outFile.absolutePath, request, usedSeed, drawMs,
             requestedByModel = true, beforeAiId = aiMsgId,
@@ -877,8 +902,8 @@ internal class ImageToolCoordinator(
             // stacks do not remain co-resident during the rest of the chat.
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
         }
-        val reply = ImageTool.formatImageReply(prompt, outFile.name)
-        onAppendAiText(aiMsgId, reply, true)
+        val imageReply = ImageTool.formatImageReply(prompt, outFile.name)
+        onAppendAiText(aiMsgId, imageReply, true)
         CriticalLog.log("image", "tool continuation: history has ${messages.size} messages")
         // The instruction goes in the prompt, not in the bubble: the bubble is
         // what the user reads, the prompt is what the model answers. Sending a
@@ -1004,10 +1029,12 @@ internal fun closePendingImageReply(
     messages: MutableList<ChatMessage>,
     id: Long,
     status: String,
+    imageId: Long? = null,
 ): ChatMessage.AiMessage? {
     val index = messages.indexOfFirst { it.id == id }
     val reply = messages.getOrNull(index) as? ChatMessage.AiMessage ?: return null
     if (!reply.isGenerating && !reply.waitingForImage) return null
+    imageId?.let { failPendingImage(messages, it, status) }
     return reply.copy(isGenerating = false, waitingForImage = false, status = status)
         .also { messages[index] = it }
 }

@@ -488,6 +488,7 @@
 <string name="debug_logs_unavailable">Dieser Build enthält keinen Debug-Log-Viewer</string>
 <string name="image_result_desc">Erzeugtes Ergebnis</string>
 <string name="image_generating">Bild wird erzeugt…</string>
+<string name="image_tool_declined">Unerwartete Bilderzeugung übersprungen. Bitte stelle deine Frage erneut.</string>
 <string name="image_generate_failed">Bilderzeugung fehlgeschlagen</string>
 <string name="image_error">Fehler: %1$s</string>
 <string name="model_desc_moss_fp16">MOSS-Image Text-zu-Bild, FP16 4-Schritt-Distillat (beste Qualität, ~16 GB)</string>

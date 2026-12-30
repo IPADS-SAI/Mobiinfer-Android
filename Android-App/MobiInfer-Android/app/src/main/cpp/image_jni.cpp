@@ -486,6 +486,7 @@ static jboolean init_imagegen_locked(
     // next prompt: on memory-tight devices the diffusion model cannot fit
     // beside it on the DSP.
     params.release_te_after_encode = true;
+    android_image_policy::apply_moss_placement(capability, params, rt_cfg);
     params.on_load_step            = step_trampoline;
     params.on_load_step_user_data  = nullptr;
 
@@ -550,12 +551,12 @@ static jboolean init_imagegen_locked(
         LOG_I("imagegen initEx: dit=%s te=%s vae=%s tok=%s conn=%s moeMode=%u moeBackend=%s moeBudgetMb=%lld threads=%d backend=%s arch=%s mbuf=%s",
               model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), conn.c_str(),
               moe_mode, moe_backend_str.c_str(), static_cast<long long>(moe_budget_mb),
-              nThreads, be.c_str(),
+              nThreads, params.backend ? params.backend : "auto",
               arch.empty() ? "auto" : arch.c_str(),
               effective_mbuf.empty() ? "default" : effective_mbuf.c_str());
     } else {
         LOG_I("imagegen init: dit=%s te=%s vae=%s tok=%s threads=%d backend=%s arch=%s mbuf=%s",
-              model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), nThreads, be.c_str(),
+              model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), nThreads, params.backend ? params.backend : "auto",
               arch.empty() ? "auto" : arch.c_str(),
               effective_mbuf.empty() ? "default" : effective_mbuf.c_str());
     }

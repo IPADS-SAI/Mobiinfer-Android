@@ -518,6 +518,7 @@
     <!-- Text-to-image (stable-diffusion.cpp) -->
     <string name="image_result_desc">生成结果</string>
     <string name="image_generating">正在生成图片…</string>
+    <string name="image_tool_declined">已拦截非预期的生图请求，请重试提问。</string>
     <string name="image_generate_failed">图片生成失败</string>
     <string name="image_error">错误: %1$s</string>
     <string name="model_desc_moss_fp16">MOSS-Image 文生图，FP16 4 步蒸馏（画质最佳，约 16GB）</string>

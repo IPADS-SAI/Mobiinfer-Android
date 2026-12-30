@@ -1083,6 +1083,37 @@ static void test_apply_capability_config_transaction_and_overrides() {
     CHECK(ram_tier_to_imagegen_c(mobiinfer::RamTier::RAM_16G) == IMAGEGEN_RAM_TIER_16G);
 }
 
+static void test_moss_placement() {
+    imagegen_capability_config_v1 caps{};
+    caps.hexagon_arch = 75;
+    imagegen_runtime_config_v1 runtime{};
+    runtime.hexagon_mbuf = "256M,512M,1280M";
+    runtime.capacity_margin_mb = 768;
+    imagegen_params params{};
+    params.backend = "diffusion=HTP0,te=HTP0,vae=HTP0";
+    params.diffusion_model_path = "/models/moss-turbo8-q4km-f16t.gguf";
+    android_image_policy::apply_moss_placement(caps, params, runtime);
+    CHECK(!params.params_backend && !params.disable_prefetch);
+    caps.flags = IMAGEGEN_CAP_FLAG_HYPEROS_DMABUF_CAP;
+    caps.hexagon_arch = 79;
+    android_image_policy::apply_moss_placement(caps, params, runtime);
+    CHECK(!params.params_backend);
+    caps.hexagon_arch = 75;
+    auto other = params;
+    other.diffusion_model_path = "/models/other.gguf";
+    android_image_policy::apply_moss_placement(caps, other, runtime);
+    CHECK(!other.params_backend && runtime.capacity_margin_mb == 768);
+    auto low = params;
+    caps.flags |= IMAGEGEN_CAP_FLAG_LOW_MEMORY_PRESSURE;
+    android_image_policy::apply_moss_placement(caps, low, runtime);
+    CHECK(runtime.capacity_margin_mb == 768);
+    caps.flags = IMAGEGEN_CAP_FLAG_HYPEROS_DMABUF_CAP;
+    android_image_policy::apply_moss_placement(caps, params, runtime);
+    CHECK(std::string_view(params.backend) == "diffusion=HTP0,te=cpu,vae=HTP0");
+    CHECK(params.params_backend && std::string_view(params.params_backend) == "diffusion=disk,te=cpu,vae=HTP0");
+    CHECK(params.disable_prefetch && runtime.capacity_margin_mb == 384);
+}
+
 static void test_android_image_limits() {
     using namespace android_image_policy;
     CHECK(htp_init_failed("[sdcpp:E] failed to initialize backend 'HTP0' --- ggml_extend_backend.cpp:1379"));
@@ -1182,6 +1213,7 @@ int main() {
     test_scoped_env_restoration();
     test_runtime_config_init_defaults();
     test_arm64_cpu_capability_gate();
+    test_moss_placement();
     test_android_image_limits();
 #ifdef IMAGEGEN_TEST_PUBLIC_ABI
     test_android_image_runtime();

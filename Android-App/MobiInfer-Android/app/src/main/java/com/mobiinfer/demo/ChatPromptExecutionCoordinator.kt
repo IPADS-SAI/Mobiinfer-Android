@@ -12,6 +12,7 @@ import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.tools.AgentToolsCoordinator
 import com.mobiinfer.demo.tools.AgentToolsEngine
 import com.mobiinfer.demo.tools.AgentToolsProtocol
+import com.mobiinfer.demo.tools.ToolExecutionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -377,16 +378,39 @@ internal class ChatPromptExecutionCoordinator(
                 val inferenceStartNs = System.nanoTime()
                 if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
                 engine.clearContextFoldStats()
-                val completion = ReplyCompletion()
+                var completion = ReplyCompletion()
                 val turnObserver = startTurnFoldAndPrefillObserver(this, engine, aiMsgId)
                 val appliedFoldStats: ContextFolder.FoldStats?
+                var deniedImageCall = false
                 try {
-                    engine.streamChatPrompt(promptOverride ?: userMsg, completion = completion).collect { token ->
+                    fun appendToken(token: String) {
                         turnObserver.onFirstToken()
                         response.append(token)
                         val visible = AgentToolsProtocol.stripToolCalls(response.toString())
                         setAiText(aiMsgId, visible)
                         onPersistDuringStreaming()
+                    }
+                    engine.streamChatPrompt(promptOverride ?: userMsg, completion = completion).collect(::appendToken)
+                    if (LlamaEngine.isImageToolEnabled(appCtx)) {
+                        val call = ImageTool.parse(AssistantReply.parse(response.toString()).answer)
+                        if (call != null && !ImageTool.requestedByUser(userMsg)) {
+                            // Resolve the rejected call once, keeping the tool schema and KV prefix.
+                            // Never dispatch a second tool call from this text-only round.
+                            deniedImageCall = true
+                            Log.i(TAG, "Image tool declined: no drawing request in current turn")
+                            val instruction = "No image requested. Answer the last user question directly in text without tools."
+                            response.clear()
+                            setAiText(aiMsgId, "")
+                            completion = ReplyCompletion()
+                            engine.streamToolFollowUp(
+                                results = listOf(ToolExecutionResult("", ImageTool.NAME, instruction, isError = true)),
+                                forceFinalSynthesis = true,
+                                legacyFallbackPrompt = instruction,
+                                completion = completion,
+                            ).collect(::appendToken)
+                        } else {
+                            imageCall = call
+                        }
                     }
                 } finally {
                     appliedFoldStats = turnObserver.finishAndCaptureFoldStats()
@@ -415,15 +439,17 @@ internal class ChatPromptExecutionCoordinator(
                 status = truncationStatus
                 truncationNotice?.let { Toast.makeText(activity, it, Toast.LENGTH_LONG).show() }
 
-                if (LlamaEngine.isImageToolEnabled(appCtx)) {
-                    imageCall = ImageTool.parse(response.toString())
+                if (deniedImageCall && status == null &&
+                    AssistantReply.parse(AgentToolsProtocol.stripToolCalls(response.toString())).answer.isBlank()
+                ) {
+                    status = activity.getString(R.string.image_tool_declined)
                 }
                 DebugLogBridge.dump(
                     "image-tool",
                     "call=${imageCall?.prompt ?: "none"}\n--- model output ---\n$response",
                 )
                 var finalAnswerComplete = completion.confirmed
-                if (imageCall == null && agentToolsCoordinator.isAnyToolEnabled() &&
+                if (!deniedImageCall && imageCall == null && agentToolsCoordinator.isAnyToolEnabled() &&
                     AgentToolsProtocol.parseAgentToolCalls(response.toString()).isNotEmpty()
                 ) {
                     val followUpResult = runAgentToolsFollowUpLoop(aiMsgId, userMsg, response.toString())
