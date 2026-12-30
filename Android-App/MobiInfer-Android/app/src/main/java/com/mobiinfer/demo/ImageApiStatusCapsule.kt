@@ -167,7 +167,6 @@ internal class ImageApiStatusCapsule(
     private fun copyCurl(baseUrl: String, includeRealApiKey: Boolean) {
         val modelId = currentInfo.loadedModelId
             ?: ImageLocalApiController.resolveDefaultImageModel(activity.applicationContext)?.id
-            ?: ModelInfo.DEFAULT_IMAGE_MODEL_ID
         val authEnabled = ImageLocalApiController.hasActiveApiKey()
         val apiKey = if (includeRealApiKey && authEnabled) ImageLocalApiController.activeApiKey() else null
         val snippet = ImageApiSnippetBuilder.buildCurlCommand(

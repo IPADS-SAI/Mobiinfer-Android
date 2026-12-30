@@ -50,6 +50,7 @@ internal class ImageProgressUi(
     @Volatile private var totalSteps = 0
     private var shownPercent = 0
     private var lastStageTitle = 0
+    @Volatile private var preparationLabel: String? = null
 
     private var cachedEta = ""
     private var cachedEtaStage = -1
@@ -149,6 +150,11 @@ internal class ImageProgressUi(
         )
     }
 
+    fun setPreparationLabel(label: String?) {
+        preparationLabel = label
+        runOnUi { if (isHostActive()) publish(stageTitleResFor(currentStage)) }
+    }
+
     fun onStart() {
         publish(R.string.image_stage_loading_title)
         startTicking()
@@ -205,7 +211,7 @@ internal class ImageProgressUi(
     private fun postLabel(percent: Int) {
         val stageTitleRes = lastStageTitle
         val stageTitle = formatLocalizedString(stageTitleRes, emptyArray())
-        val label = if (cachedEta.isEmpty()) {
+        val label = preparationLabel ?: if (cachedEta.isEmpty()) {
             formatLocalizedString(R.string.image_progress_label_short, arrayOf<Any>(percent, stageTitle))
         } else {
             formatLocalizedString(R.string.image_progress_label, arrayOf<Any>(percent, stageTitle, cachedEta))

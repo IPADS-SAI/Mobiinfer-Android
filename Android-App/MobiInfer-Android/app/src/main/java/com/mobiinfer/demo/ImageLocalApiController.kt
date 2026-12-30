@@ -224,11 +224,11 @@ object ImageLocalApiController {
     fun installedImageModels(context: Context): List<ModelInfo> {
         val appCtx = context.applicationContext
         return ModelInfo.AVAILABLE_MODELS.filter { model ->
-            model.isImage && ModelStorage.modelsExist(appCtx, model)
+            model.isImage && !model.isH3Video && ModelStorage.modelsExist(appCtx, model)
         }
     }
 
-    /** Picks the active selected image model if installed, else default Q4, else first installed. */
+    /** Picks a default from installed still-image checkpoints for the Local API. */
     fun resolveDefaultImageModel(context: Context): ModelInfo? {
         val appCtx = context.applicationContext
         val installed = installedImageModels(appCtx)
@@ -237,12 +237,25 @@ object ImageLocalApiController {
 
     /** Resolves the default image model from a pre-scanned list without extra disk I/O. */
     fun resolveDefaultImageModelFrom(context: Context, installed: List<ModelInfo>): ModelInfo? {
-        if (installed.isEmpty()) return null
         val storedId = ModelPrefsStore.prefs(context.applicationContext)
             .getString(ModelPrefsStore.KEY_SELECTED_MODEL, null)
-        return installed.firstOrNull { it.id == storedId }
-            ?: installed.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
-            ?: installed.first()
+        return resolveInstalledDefaultImageModel(storedId, installed) {
+            it.currentCompatibility().selectedBackend != null
+        }
+    }
+
+    internal fun resolveInstalledDefaultImageModel(
+        selectedId: String?,
+        installed: List<ModelInfo>,
+        isCompatible: (ModelInfo) -> Boolean,
+    ): ModelInfo? {
+        val model = ImageStackLifecycleCoordinator.resolveImageModelForTool(
+            selected = installed.firstOrNull { it.id == selectedId },
+            installed = { installed },
+            isCompatible = isCompatible,
+        )
+        // The API only serves checkpoints that are already installed.
+        return model.takeIf { it in installed }
     }
 
     fun computeDisplayUrl(port: Int, bindHost: String): String {
@@ -332,7 +345,7 @@ object ImageLocalApiController {
             activeApiKey = cleanKey
             releaseGate.onServerStarted()
             val displayUrl = computeDisplayUrl(boundPort, bindHost)
-            val defaultModel = resolveDefaultImageModel(appCtx)
+            val defaultModel = resolveDefaultImageModelFrom(appCtx, installed)
             val info = RunningInfo(
                 epoch = epoch,
                 running = true,
@@ -352,7 +365,7 @@ object ImageLocalApiController {
                 context = appCtx,
                 port = boundPort,
                 endpoint = displayUrl,
-                modelName = defaultModel?.displayName ?: ModelInfo.DEFAULT_IMAGE_MODEL_ID,
+                modelName = defaultModel?.displayName ?: appCtx.getString(R.string.image_api_model_missing),
                 lanEnabled = lanEnabled,
             )
             RuntimeLogBuffer.log(
@@ -417,7 +430,7 @@ object ImageLocalApiController {
         val appCtx = context.applicationContext
         val modelName = info.loadedModelId?.let { id ->
             ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == id }?.displayName ?: id
-        } ?: resolveDefaultImageModel(appCtx)?.displayName ?: ModelInfo.DEFAULT_IMAGE_MODEL_ID
+        } ?: resolveDefaultImageModel(appCtx)?.displayName ?: appCtx.getString(R.string.image_api_model_missing)
         ImageApiForegroundService.start(
             context = appCtx,
             port = info.port,
