@@ -885,10 +885,9 @@
     <string name="h3_video_prompt_hint">Prompt</string>
     <string name="h3_video_prompt_default">A red sports car drifts around a smoking corner at night, headlights sweeping across wet asphalt, cinematic lighting, motion blur</string>
     <string name="h3_video_generate">Video generieren</string>
-    <string name="h3_video_generating">Video + Audio wird auf Hexagon HTP generiert. Bildschirm eingeschaltet lassen...</string>
+    <string name="h3_video_regenerate">Neu generieren</string>
     <string name="h3_video_generating_for">Generiere %1$.1f s Video + Audio auf Hexagon HTP (ca. %2$d Min.). Bildschirm eingeschaltet lassen...</string>
     <string name="h3_video_generating_short">Generiere...</string>
-    <string name="h3_video_loading_prepare">Bereit zur Generierung. Das Chat-Modell und ein geladenes Bildmodell werden zuerst entladen, um Platz für den ca. 21 GB großen H3-Stack zu schaffen.</string>
     <string name="h3_video_ready">%1$s ist bereit: %2$dx%3$d, %4$.1f s, 2-Schritt-Video + Stereo-Audio.</string>
     <string name="h3_video_length_label">Clip-Länge</string>
     <string name="h3_video_length_45s">4,5 s</string>
@@ -905,7 +904,14 @@
     <string name="h3_video_generate_failed">Generierung fehlgeschlagen: %1$s</string>
     <string name="h3_video_still_generating">Die Generierung läuft noch. Bildschirm eingeschaltet lassen.</string>
     <string name="h3_video_prompt_empty">Gib zuerst einen Prompt ein.</string>
-    <string name="h3_video_save">In Galerie speichern</string>
+    <string name="h3_video_save">Speichern</string>
+    <string name="h3_video_preview">Videovorschau</string>
+    <string name="h3_video_play">Abspielen</string>
+    <string name="h3_video_pause">Pause</string>
+    <string name="h3_video_seek">Wiedergabefortschritt</string>
+    <string name="h3_video_mute">Stummschalten</string>
+    <string name="h3_video_unmute">Ton einschalten</string>
+    <string name="h3_video_toggle_controls">Wiedergabesteuerung ein- oder ausblenden</string>
     <string name="h3_video_saved">Video in Movies/MobiInfer gespeichert</string>
     <string name="h3_video_save_failed">Video konnte nicht gespeichert werden</string>
     <string name="h3_video_license_note">Gewichte sind nicht enthalten. MiniMax-H3 wird gemäß der MiniMax H3 Community License nur für persönliche, nicht kommerzielle Tests verwendet; prüfe und akzeptiere die Lizenz vor dem Herunterladen.</string>
