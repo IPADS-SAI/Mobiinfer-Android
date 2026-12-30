@@ -59,6 +59,9 @@ object ModelPrefsStore {
     const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
     const val KEY_IMAGE_API_PORT = "image_api_port"
     const val KEY_IMAGE_API_LAN_ENABLED = "image_api_lan_enabled"
+    // Optional custom HTTPS Hugging Face mirror base URL. Empty string means
+    // official https://huggingface.co (default).
+    const val KEY_HF_MIRROR_URL = "hf_mirror_url"
 
     // Text-to-image generation defaults. Kept in prefs (not per-model) so a
     // MOSS fp16 <-> q4 switch keeps the user's size/step choices; the step
@@ -666,6 +669,24 @@ object ModelPrefsStore {
         KV_PRECISION_Q8_0 -> KV_PRECISION_Q8_0
         KV_PRECISION_TQ4_0 -> KV_PRECISION_TQ4_0
         else -> KV_PRECISION_AUTO
+    }
+
+    internal fun getHfMirrorUrl(preferences: SharedPreferences): String =
+        ModelDownloadMirrors.sanitizeHfMirrorUrl(
+            preferences.getString(KEY_HF_MIRROR_URL, "")
+        )
+
+    fun getHfMirrorUrl(context: Context): String =
+        getHfMirrorUrl(prefs(context))
+
+    internal fun setHfMirrorUrl(preferences: SharedPreferences, mirrorUrl: String?) {
+        preferences.edit()
+            .putString(KEY_HF_MIRROR_URL, ModelDownloadMirrors.sanitizeHfMirrorUrl(mirrorUrl))
+            .apply()
+    }
+
+    fun setHfMirrorUrl(context: Context, mirrorUrl: String?) {
+        setHfMirrorUrl(prefs(context), mirrorUrl)
     }
 
     fun getKvCachePrecision(context: Context): String =

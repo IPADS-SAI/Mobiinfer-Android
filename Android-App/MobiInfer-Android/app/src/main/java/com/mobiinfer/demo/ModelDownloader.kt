@@ -214,6 +214,7 @@ object ModelDownloader {
             languageTag = LocaleManager.currentLanguage(context).tag,
             timeZoneId = TimeZone.getDefault().id,
         )
+        val hfMirrorUrl = ModelPrefsStore.getHfMirrorUrl(context)
 
         // Bundle models (e.g. the 4.7 / Qwen4 Hexagon packages) are more than
         // a single gguf/mmproj pair: a hosted checksum manifest enumerates
@@ -238,19 +239,27 @@ object ModelDownloader {
             val bytes: Long?,
             /** Save into `<models>/shared/` instead of the per-model directory. */
             val shared: Boolean = false,
+            val orderedFailover: Boolean = false,
         )
 
         fun fileSpec(file: PackageFile, kind: String): FileSpec {
             val sources = ModelDownloadMirrors.buildModelFileSources(
-                model, file.remotePath, preferGlobalMirrors,
+                model, file.remotePath, preferGlobalMirrors, hfMirrorUrl,
             ).mapTo(mutableListOf()) { FileSource(it.label, URL(it.url)) }
             if (!file.directUrl.isNullOrBlank()) {
-                sources.add(FileSource(context.getString(R.string.source_direct), URL(file.directUrl)))
+                val directUrl = ModelDownloadMirrors.rewriteHfUrlOrigin(file.directUrl, hfMirrorUrl)
+                    ?: file.directUrl
+                if (sources.none { it.url.toExternalForm() == directUrl }) {
+                    sources.add(FileSource(context.getString(R.string.source_direct), URL(directUrl)))
+                }
             }
             if (sources.isEmpty()) {
                 throw RuntimeException("Model ${model.id} has no $kind download source configured")
             }
-            return FileSpec(file.path, sources, file.md5, file.bytes)
+            val orderedFailover = ModelDownloadMirrors.shouldPrioritizeMirrorSources(
+                hfMirrorUrl, sources.map { it.url.toExternalForm() },
+            )
+            return FileSpec(file.path, sources, file.md5, file.bytes, orderedFailover = orderedFailover)
         }
 
         val files = mutableListOf(fileSpec(model.gguf, "GGUF"))
@@ -282,12 +291,14 @@ object ModelDownloader {
                         hfBranch = srcOverride.hfBranch,
                         relativePath = srcOverride.remotePath,
                         preferGlobal = preferGlobalMirrors,
+                        hfMirrorUrl = hfMirrorUrl,
                     )
                 } else {
                     ModelDownloadMirrors.buildModelFileSources(
                         model = model,
                         relativePath = name,
                         preferGlobal = preferGlobalMirrors,
+                        hfMirrorUrl = hfMirrorUrl,
                     )
                 }.map { FileSource(it.label, URL(it.url)) }
                 files.add(
@@ -297,6 +308,9 @@ object ModelDownloader {
                         null,
                         model.extraFileBytes[name],
                         shared = true,
+                        orderedFailover = ModelDownloadMirrors.shouldPrioritizeMirrorSources(
+                            hfMirrorUrl, extraSources.map { it.url.toExternalForm() },
+                        ),
                     )
                 )
             }
@@ -311,11 +325,15 @@ object ModelDownloader {
             sink.checkCancelled()
             if (!file.shared) {
                 downloadFileMultiSource(
-                    context, dir, file.name, file.sources, file.md5, sink, expectedBytes = file.bytes,
+                    context, dir, file.name, file.sources, file.md5, sink,
+                    expectedBytes = file.bytes, orderedFailover = file.orderedFailover,
                 )
                 continue
             }
-            stageSharedFile(context, model, transaction, file.name, file.sources, file.bytes, sink)
+            stageSharedFile(
+                context, model, transaction, file.name, file.sources, file.bytes, sink,
+                orderedFailover = file.orderedFailover,
+            )
         }
         commitDownload(context, model, transaction, sink, beforeInstall)
     }
@@ -328,6 +346,7 @@ object ModelDownloader {
         sources: List<FileSource>,
         expectedBytes: Long?,
         sink: ProgressSink,
+        orderedFailover: Boolean = false,
     ) {
         val size = expectedBytes ?: ModelStorage.expectedExtraFileBytes(name)
         val stage = File(transaction.shared, name)
@@ -366,7 +385,10 @@ object ModelDownloader {
             sink.message(context.getString(R.string.download_file_ready, name))
         } else {
             check(sources.isNotEmpty()) { "Model ${model.id} has extraFile $name but no valid remote repo" }
-            downloadFileMultiSource(context, transaction.shared, name, sources, null, sink, expectedBytes = size)
+            downloadFileMultiSource(
+                context, transaction.shared, name, sources, null, sink,
+                expectedBytes = size, orderedFailover = orderedFailover,
+            )
         }
     }
 
@@ -735,8 +757,41 @@ object ModelDownloader {
         expectedSha256: String? = null,
         expectedBytes: Long? = null,
         beforeWrite: (Long) -> Unit = {},
+        orderedFailover: Boolean = false,
     ) {
         sink.checkCancelled()
+        if (orderedFailover && sources.size > 1) {
+            // Explicit HF mirror enabled: try sources sequentially in priority
+            // order (HuggingFace mirror first) instead of racing them, so parallel
+            // mirrors do not bypass the configured endpoint. ModelScope/direct
+            // sources serve only as failover when earlier sources fail. Pause and
+            // cancellation always abort immediately.
+            var lastError: Exception? = null
+            val priorErrors = mutableListOf<Exception>()
+            for (source in sources) {
+                sink.checkCancelled()
+                try {
+                    downloadFileMultiSource(
+                        context, dir, fileName, listOf(source), expectedMd5, sink,
+                        expectedSha256, expectedBytes, beforeWrite = beforeWrite, orderedFailover = false,
+                    )
+                    return
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    sink.checkCancelled()
+                    Log.w(TAG, "$fileName: source [${source.label}] failed (${e.message}); failing over")
+                    lastError?.let { priorErrors += it }
+                    lastError = e
+                }
+            }
+            val finalError = lastError ?: RuntimeException("$fileName: all download mirrors failed")
+            for (prior in priorErrors) {
+                if (prior !== finalError) finalError.addSuppressed(prior)
+            }
+            throw finalError
+        }
+
         val targetFile = File(dir, fileName)
         val tmpFile = File(dir, "$fileName.tmp")
         val legacyPart = File(dir, "$fileName.part")
@@ -888,10 +943,12 @@ object ModelDownloader {
         reservation: StoragePreflight.Reservation,
         deferManifestPath: String? = null,
     ) {
+        val hfMirrorUrl = ModelPrefsStore.getHfMirrorUrl(context)
         val manifestSources = ModelDownloadMirrors.buildModelFileSources(
             model = model,
             relativePath = manifestName,
             preferGlobal = preferGlobalMirrors,
+            hfMirrorUrl = hfMirrorUrl,
         )
         if (manifestSources.isEmpty()) {
             throw RuntimeException("Model ${model.id} has no remote repo for bundle manifest $manifestName")
@@ -979,6 +1036,7 @@ object ModelDownloader {
                 model = model,
                 relativePath = relativePath,
                 preferGlobal = preferGlobalMirrors,
+                hfMirrorUrl = hfMirrorUrl,
             ).map { FileSource(it.label, URL(it.url)) }
             if (entrySources.isEmpty()) {
                 throw RuntimeException("Invalid or unresolvable bundle entry path: $relativePath")
@@ -992,6 +1050,9 @@ object ModelDownloader {
                 null,
                 sink,
                 sha256,
+                orderedFailover = ModelDownloadMirrors.shouldPrioritizeMirrorSources(
+                    hfMirrorUrl, entrySources.map { it.url.toExternalForm() },
+                ),
                 beforeWrite = { bytes -> StoragePreflight.coverBundleWrite(dir, reservation, bytes) },
             )
         }

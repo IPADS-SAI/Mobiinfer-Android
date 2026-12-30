@@ -782,6 +782,14 @@
     <string name="orphaned_models_title">發現舊版殘留模型檔案（%1$s）</string>
     <string name="orphaned_models_subtitle">檢測到 %1$d 個已棄用或未收錄的模型目錄（%2$s），可安全清理以釋放儲存空間。</string>
     <string name="orphaned_models_clean_action">清理釋放空間</string>
+    <string name="hf_mirror_title">Hugging Face 鏡像</string>
+    <string name="hf_mirror_description">對所有含 Hugging Face 下載來源的模型透過鏡像端點下載（如 hf-mirror.com）。自訂端點須使用 HTTPS。僅在鏡像下載失敗時才回退 ModelScope；無 Hugging Face 來源的模型維持原有下載方式不變。</string>
+    <string name="hf_mirror_current_format">目前：%1$s</string>
+    <string name="hf_mirror_option_official">官方源（huggingface.co）</string>
+    <string name="hf_mirror_option_custom">自訂鏡像地址…</string>
+    <string name="hf_mirror_custom_dialog_title">自訂 Hugging Face 鏡像</string>
+    <string name="hf_mirror_invalid_url">地址無效。請填寫不含帳號密碼、查詢參數或錨點的 HTTPS 基礎地址。</string>
+    <string name="hf_mirror_updated_toast">Hugging Face 鏡像已更新</string>
     <string name="orphaned_models_confirm_title">清理舊版殘留模型檔案</string>
     <string name="orphaned_models_confirm_message">將永久刪除以下 %1$d 個舊版/未收錄目錄（共約 %2$s）：\n%3$s\n\n目前目錄中已安裝的模型不受影響，確認清理嗎？</string>
     <string name="orphaned_models_clean_done">已清理 %1$d 個殘留目錄，釋放 %2$s</string>

@@ -209,17 +209,22 @@ object ResidualAdapterManager {
 
     /**
      * Builds ordered, validated HTTPS mirror candidates for [spec]:
+     * - [hfMirrorUrl] set to a custom HTTPS mirror: HuggingFace (via mirror) first, ModelScope fallback
      * - [preferGlobal] == `true`: HuggingFace first (if present), ModelScope fallback
      * - [preferGlobal] == `false`: ModelScope first, HuggingFace fallback (if present)
      */
     fun buildOrderedSources(
         preferGlobal: Boolean,
         spec: AdapterSpec = QWEN4,
+        hfMirrorUrl: String? = null,
     ): List<RemoteMirrorSource> {
         val raw = mutableListOf<RemoteMirrorSource>()
+        val customMirror = ModelDownloadMirrors.sanitizeHfMirrorUrl(hfMirrorUrl)
         val ms = RemoteMirrorSource(ModelDownloadMirrors.LABEL_MODELSCOPE, spec.modelscopeUrl)
-        val hf = spec.huggingFaceUrl?.let { RemoteMirrorSource(ModelDownloadMirrors.LABEL_HUGGINGFACE, it) }
-        if (preferGlobal) {
+        val hf = spec.huggingFaceUrl
+            ?.let { ModelDownloadMirrors.rewriteHfUrlOrigin(it, customMirror) }
+            ?.let { RemoteMirrorSource(ModelDownloadMirrors.LABEL_HUGGINGFACE, it) }
+        if (preferGlobal || customMirror.isNotEmpty()) {
             if (hf != null) raw.add(hf)
             raw.add(ms)
         } else {
@@ -273,7 +278,11 @@ object ResidualAdapterManager {
             ?: throw IOException("Residual adapter is not configured for model: ${modelId ?: "<none>"}")
         return ensureDownloaded(
             filesDir = context.filesDir,
-            sources = buildOrderedSources(shouldPreferGlobal(context), spec),
+            sources = buildOrderedSources(
+                shouldPreferGlobal(context),
+                spec,
+                ModelPrefsStore.getHfMirrorUrl(context),
+            ),
             expectedSizeBytes = spec.expectedSizeBytes,
             maxDownloadBytes = MAX_DOWNLOAD_BYTES,
             expectedSha256 = spec.expectedSha256,
