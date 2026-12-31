@@ -419,38 +419,54 @@ llama_context * DenseSession::init_context(llama_model * model, int n_ctx) {
     if (active_backend != RuntimeBackend::NPU_HEXAGON) {
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
-    ggml_type resolved_kv = moe_should_use_q8_kv(effective_n_ctx, low_vmem)
-        ? GGML_TYPE_Q8_0
-        : GGML_TYPE_F16;
+    const MoeKvType default_kv = moe_should_use_q8_kv(effective_n_ctx, low_vmem)
+        ? MoeKvType::Q8_0
+        : MoeKvType::F16;
     std::string kv_pref = read_android_kv_type_prop();
     if (kv_pref.empty()) {
         kv_pref = read_app_kv_cache_pref(pressure_controller().get_cache_dir());
     }
-    if (!kv_pref.empty()) {
-        (void) parse_htp_kv_cache_type(kv_pref, resolved_kv);
+    const bool is_vulkan = (active_backend == RuntimeBackend::GPU_VULKAN);
+    const MoeKvTypeResolution resolved_kv = moe_resolve_kv_type_pair_pref(
+        kv_pref,
+        default_kv,
+        effective_n_ctx,
+        low_vmem,
+        is_vulkan,
+        /*allow_ultralong_f16_upgrade=*/true,
+        [&]() { return probe_gguf_supports_tq4_kv(loaded_model_path_); });
+    if (resolved_kv.invalid_k || resolved_kv.invalid_v) {
+        LOGw("%s: unsupported KV cache preference '%s'; using %s/%s",
+             __func__, kv_pref.c_str(),
+             moe_kv_type_canonical_name(resolved_kv.type_k),
+             moe_kv_type_canonical_name(resolved_kv.type_v));
     }
-    if (resolved_kv == GGML_TYPE_TQ4_0) {
-        const bool is_vulkan = (active_backend == RuntimeBackend::GPU_VULKAN);
-        if (is_vulkan || !probe_gguf_supports_tq4_kv(loaded_model_path_)) {
-            LOGw("%s: TQ4_0 KV cache unsupported (%s); falling back to Q8_0",
-                 __func__, is_vulkan ? "Vulkan backend" : "model head_dim not multiple of 128");
-            resolved_kv = GGML_TYPE_Q8_0;
-        }
+    if (resolved_kv.tq_fallback) {
+        LOGw("%s: TurboQuant KV cache unsupported (%s); falling back to %s/%s",
+             __func__,
+             is_vulkan ? "Vulkan backend" : "model head_dim not multiple of 128",
+             moe_kv_type_canonical_name(resolved_kv.type_k),
+             moe_kv_type_canonical_name(resolved_kv.type_v));
     }
-    if (effective_n_ctx > 32768 && !low_vmem && resolved_kv == GGML_TYPE_F16) {
-        LOGw("%s: upgrading F16 KV cache to Q8_0 for ultra-long context (%d)", __func__, effective_n_ctx);
-        resolved_kv = GGML_TYPE_Q8_0;
+    if (resolved_kv.ultralong_upgraded_f16) {
+        LOGw("%s: upgrading F16 KV cache to %s/%s for ultra-long context (%d)",
+             __func__,
+             moe_kv_type_canonical_name(resolved_kv.type_k),
+             moe_kv_type_canonical_name(resolved_kv.type_v),
+             effective_n_ctx);
     }
-    if (resolved_kv != GGML_TYPE_F16) {
-        ctx_params.type_k = resolved_kv;
-        ctx_params.type_v = resolved_kv;
+    const ggml_type kv_type_k = moe_kv_type_to_ggml(resolved_kv.type_k);
+    const ggml_type kv_type_v = moe_kv_type_to_ggml(resolved_kv.type_v);
+    if (kv_type_k != GGML_TYPE_F16 || kv_type_v != GGML_TYPE_F16) {
+        ctx_params.type_k = kv_type_k;
+        ctx_params.type_v = kv_type_v;
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
     if (hybrid_moe_) {
         // Prevent MUL_MAT_ID from migrating the mapped expert tensors to Vulkan.
         ctx_params.op_offload = false;
         // Quantized V still requires flash attention after KV preference resolution.
-        if (resolved_kv == GGML_TYPE_F16) ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        if (ctx_params.type_v == GGML_TYPE_F16) ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }
     RuntimeKvPagedConfig kv_paged_cfg{};
     dense_sampling_override_ = {};
@@ -474,9 +490,9 @@ llama_context * DenseSession::init_context(llama_model * model, int n_ctx) {
     ctx_params.kv_paged_explicit   = true;
     ctx_params.kv_page_size        = kv_paged.page_size;
     ctx_params.kv_paged_init_pages = kv_paged.init_pages;
-    LOGi("%s: n_ctx=%d n_batch=%d n_ubatch=%d kv_type=%s kv_paged=%d(%u/%u)",
+    LOGi("%s: n_ctx=%d n_batch=%d n_ubatch=%d kv_type=%s/%s kv_paged=%d(%u/%u)",
          __func__, effective_n_ctx, ctx_params.n_batch, ctx_params.n_ubatch,
-         ggml_type_name(ctx_params.type_k),
+         ggml_type_name(ctx_params.type_k), ggml_type_name(ctx_params.type_v),
          kv_paged.enabled ? 1 : 0, kv_paged.page_size, kv_paged.init_pages);
     ctx_params.n_threads = kNumThreads;
     ctx_params.n_threads_batch = kNumThreads;
