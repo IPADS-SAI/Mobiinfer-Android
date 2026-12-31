@@ -291,6 +291,7 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<uint64_t> stage2_step_checks{0}, stage2_steps_completed{0};
     std::atomic<uint64_t> stage2_cpu_fallbacks{0}, stage2_miss_callbacks{0};
     void report_stage2_attribution() const;
+    uint64_t stage2_attrib_flushes = 0; // flush_ubatch runs on the decode thread only
     uint64_t stage2_steps_run = 0;
     uint64_t stage2_decode_steps = 0;
     uint64_t stage2_last_grad_step = 0;
