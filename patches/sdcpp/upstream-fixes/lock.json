@@ -2,7 +2,7 @@
   "lock_version": 2,
   "layer_id": "upstream-fixes",
   "layer_toml_sha256": "dd8fbd151628c115ba872e2556e1246f976f2ea88409474b25fa138c4d0d52e3",
-  "series_sha256": "a2d8c462b98b2dfe5ac63d577dec36f32497682caba1520d7feb2975a12424f0",
+  "series_sha256": "c0626c8b7669774bad63fd5f0f60937d39fa468a0bbefab28445f9b7034b6e7e",
   "patches": [
     {
       "name": "ggml-core-ops-and-sched.patch",
@@ -19,6 +19,10 @@
     {
       "name": "ggml-backend-checked-sync.patch",
       "sha256": "02e98d9a17629911220de3a3bb1f6ba1cce59c4069c2f05984731cd585fe8f4a"
+    },
+    {
+      "name": "ggml-backend-preserve-intermediates.patch",
+      "sha256": "8c9b27e8dbcdb0208a282710293f554933cdcaad5fe9748426bb8c069798581d"
     }
   ],
   "overlays": [

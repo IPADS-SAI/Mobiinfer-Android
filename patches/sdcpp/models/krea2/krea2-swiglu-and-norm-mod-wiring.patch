@@ -1,0 +1,51 @@
+diff --git a/src/model/diffusion/krea2.hpp b/src/model/diffusion/krea2.hpp
+index a79e992..f783b50 100644
+--- a/src/model/diffusion/krea2.hpp
++++ b/src/model/diffusion/krea2.hpp
+@@ -187,7 +187,7 @@ namespace Krea2 {
+             if (ctx->weight_adapter) {
+                 scale = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, scale, prefix + "scale.weight");
+             }
+-            scale = ggml_add(ctx->ggml_ctx, scale, ggml_ext_ones(ctx->ggml_ctx, scale->ne[0], 1, 1, 1));
++            scale = ggml_scale_bias(ctx->ggml_ctx, scale, 1.0f, 1.0f);
+             x     = ggml_rms_norm(ctx->ggml_ctx, x, eps);
+             x     = ggml_mul_inplace(ctx->ggml_ctx, x, scale);
+             return x;
+@@ -208,9 +208,9 @@ namespace Krea2 {
+             auto up   = std::dynamic_pointer_cast<Linear>(blocks["up"]);
+             auto down = std::dynamic_pointer_cast<Linear>(blocks["down"]);
+ 
+-            auto gated = ggml_silu(ctx->ggml_ctx, gate->forward(ctx, x));
+-            auto up_x  = up->forward(ctx, x);
+-            x          = ggml_mul(ctx->ggml_ctx, gated, up_x);
++            auto gate_x = gate->forward(ctx, x);
++            auto up_x   = up->forward(ctx, x);
++            x           = ggml_swiglu_split(ctx->ggml_ctx, gate_x, up_x);
+             return down->forward(ctx, x);
+         }
+     };
+@@ -318,9 +318,12 @@ namespace Krea2 {
+             if (ctx->weight_adapter) {
+                 lin = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, lin, prefix + "lin.weight");
+             }
+-            lin      = ggml_repeat(ctx->ggml_ctx, lin, vec);
++            if (!ggml_are_same_shape(lin, vec)) {
++                lin = ggml_repeat(ctx->ggml_ctx, lin, vec);
++            }
+             auto out = ggml_add(ctx->ggml_ctx, vec, lin);
+-            return ggml_ext_chunk(ctx->ggml_ctx, out, 6, 0);
++            const bool single_row = (out->ne[1] == 1 && out->ne[2] == 1 && out->ne[3] == 1);
++            return ggml_ext_chunk(ctx->ggml_ctx, out, 6, 0, !single_row);
+         }
+     };
+ 
+@@ -345,7 +348,8 @@ namespace Krea2 {
+                 lin = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, lin, prefix + "lin.weight");
+             }
+             auto out = ggml_add(ctx->ggml_ctx, lin, vec);
+-            return ggml_ext_chunk(ctx->ggml_ctx, out, 2, 1);
++            const bool single_batch = (out->ne[2] == 1 && out->ne[3] == 1);
++            return ggml_ext_chunk(ctx->ggml_ctx, out, 2, 1, !single_batch);
+         }
+     };
+ 

@@ -2,11 +2,15 @@
   "lock_version": 2,
   "layer_id": "models/krea2",
   "layer_toml_sha256": "d43b34fb046c90e733ed030cf36dc60e35ba056bec13f785b0db704b5a0eb73a",
-  "series_sha256": "d10a32d830eec09723ac540e6d85ed0efd3dd0a200ada34f176c2df17e594aef",
+  "series_sha256": "bc1fdf59cc09c5cdf51d3aeb5fa147fc4a506e245f864f57f5c357e868eb9cd5",
   "patches": [
     {
       "name": "krea2-prelude-cut.patch",
       "sha256": "19ecb38ad0bd7781baf8c3cb288b445abc05b830f52093d63d69be998ee34956"
+    },
+    {
+      "name": "krea2-swiglu-and-norm-mod-wiring.patch",
+      "sha256": "2536222c2ecd9d95b4d85ec1a6456e3a6efc9cb3cd228f7008e2b6270c0d822b"
     }
   ],
   "overlays": []

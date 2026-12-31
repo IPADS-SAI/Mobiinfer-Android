@@ -1,0 +1,58 @@
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index 6ec5a29..b55a80c 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -210,6 +210,7 @@ namespace sd {
+             }
+             const bool trace = getenv("SD_WORKSPACE_TRACE") != nullptr;
+             auto signature = ggml_graph_cut::graph_layout(graph, true, true);
++            signature.push_back(sd_get_backend_eval_callback() != nullptr ? 1ULL : 0ULL);
+             if (signature != reservation_) {
+                 if (release_fence_) {
+                     release_fence_();
+@@ -331,6 +332,33 @@ namespace sd {
+         for (int i = 0; i < graph->n_leafs; ++i) {
+             copy_graph->leafs[i] = copies.at(graph->leafs[i]);
+         }
++        // Mirror build_segment_graph(): ggml_new_graph_custom + direct array
++        // population leaves visited_hash_set and use_counts empty, causing
++        // backend graph_optimize passes that consult ggml_node_get_use_count()
++        // to see zero uses and diverge between measure() and allocate().
++        ggml_hash_set_reset(&copy_graph->visited_hash_set);
++        memset(copy_graph->use_counts, 0,
++               copy_graph->visited_hash_set.size * sizeof(int32_t));
++        for (int i = 0; i < copy_graph->n_leafs; ++i) {
++            ggml_hash_find_or_insert(&copy_graph->visited_hash_set, copy_graph->leafs[i]);
++        }
++        for (int i = 0; i < copy_graph->n_nodes; ++i) {
++            ggml_hash_find_or_insert(&copy_graph->visited_hash_set, copy_graph->nodes[i]);
++        }
++        for (int i = 0; i < copy_graph->n_nodes; ++i) {
++            ggml_tensor* node = copy_graph->nodes[i];
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                ggml_tensor* src = node->src[s];
++                if (src == nullptr) {
++                    continue;
++                }
++                const size_t pos = ggml_hash_find(&copy_graph->visited_hash_set, src);
++                if (pos != GGML_HASHSET_FULL &&
++                    ggml_bitset_get(copy_graph->visited_hash_set.used, pos)) {
++                    copy_graph->use_counts[pos]++;
++                }
++            }
++        }
+         Measurement result;
+         result.scheduler = true;
+         auto scheduler   = make_scheduler(graph_size);
+diff --git a/src/core/ggml_graph_cut.cpp b/src/core/ggml_graph_cut.cpp
+index 2777c22..d16d0d9 100644
+--- a/src/core/ggml_graph_cut.cpp
++++ b/src/core/ggml_graph_cut.cpp
+@@ -712,6 +712,7 @@ namespace sd::ggml_graph_cut {
+             }
+         };
+         params.user_data = &deps;
++        params.preserve_intermediates = (sd_get_backend_eval_callback() != nullptr);
+         ggml_backend_graph_alloc_deps(backend, graph, &params);
+         if (deps.empty()) {
+             return true;

@@ -994,6 +994,68 @@ void test_graph_cache_and_dynamic_mbuf_config() {
     }
 }
 
+void test_dit_fusion_config_toggles() {
+    auto lookup_from = [](const std::unordered_map<std::string, std::string> & env) {
+        return [env](const char * name) -> const char * {
+            const auto it = env.find(name);
+            return it == env.end() ? nullptr : it->second.c_str();
+        };
+    };
+
+    const ggml_hexagon_sd_runtime_overrides none;
+    // Defaults: all three shared DiT fusion toggles enabled, zero warnings.
+    {
+        const auto cfg = ggml_hexagon_sd_resolve_config(81, none, lookup_from({}));
+        check_eq_bool("dit_cfg.def.nx_swiglu", cfg.nx_swiglu, true);
+        check_eq_bool("dit_cfg.def.dead_alloc", cfg.nx_swiglu_dead_alloc, true);
+        check_eq_bool("dit_cfg.def.norm_hoist", cfg.norm_mod_hoist_fuse, true);
+        check_eq_size("dit_cfg.def.warnings", cfg.warnings.size(), 0);
+    }
+
+    // Legacy GGML_HEXAGON_* toggles are ignored and recorded in ignored_legacy_envs.
+    {
+        const auto cfg = ggml_hexagon_sd_resolve_config(81, none, lookup_from({
+            { "GGML_HEXAGON_NX_SWIGLU", "0" },
+            { "GGML_HEXAGON_NX_SWIGLU_DEAD_ALLOC", "0" },
+            { "GGML_HEXAGON_NORM_MOD_HOIST_FUSE", "0" },
+            { "GGML_HEXAGON_KREA_NORM_MOD_FUSE", "0" },
+        }));
+        check_eq_bool("dit_cfg.legacy.nx_swiglu", cfg.nx_swiglu, true);
+        check_eq_bool("dit_cfg.legacy.dead_alloc", cfg.nx_swiglu_dead_alloc, true);
+        check_eq_bool("dit_cfg.legacy.norm_hoist", cfg.norm_mod_hoist_fuse, true);
+        check_eq_size("dit_cfg.legacy.ignored", cfg.ignored_legacy_envs.size(), 4);
+    }
+
+    // SD_HEXAGON_NORM_MOD_HOIST_FUSE overrides fallback SD_HEXAGON_KREA_NORM_MOD_FUSE.
+    {
+        const auto cfg_fallback = ggml_hexagon_sd_resolve_config(81, none, lookup_from({
+            { "SD_HEXAGON_NX_SWIGLU", "0" },
+            { "SD_HEXAGON_NX_SWIGLU_DEAD_ALLOC", "off" },
+            { "SD_HEXAGON_KREA_NORM_MOD_FUSE", "0" },
+        }));
+        check_eq_bool("dit_cfg.fb.nx_swiglu", cfg_fallback.nx_swiglu, false);
+        check_eq_bool("dit_cfg.fb.dead_alloc", cfg_fallback.nx_swiglu_dead_alloc, false);
+        check_eq_bool("dit_cfg.fb.norm_hoist", cfg_fallback.norm_mod_hoist_fuse, false);
+
+        const auto cfg_override = ggml_hexagon_sd_resolve_config(81, none, lookup_from({
+            { "SD_HEXAGON_NORM_MOD_HOIST_FUSE", "1" },
+            { "SD_HEXAGON_KREA_NORM_MOD_FUSE", "0" },
+        }));
+        check_eq_bool("dit_cfg.ov.norm_hoist", cfg_override.norm_mod_hoist_fuse, true);
+    }
+
+    // Invalid boolean emits warning and keeps default true.
+    {
+        const auto cfg = ggml_hexagon_sd_resolve_config(81, none, lookup_from({
+            { "SD_HEXAGON_NX_SWIGLU", "maybe" },
+            { "SD_HEXAGON_NORM_MOD_HOIST_FUSE", "bogus" },
+        }));
+        check_eq_bool("dit_cfg.bad.nx_swiglu", cfg.nx_swiglu, true);
+        check_eq_bool("dit_cfg.bad.norm_hoist", cfg.norm_mod_hoist_fuse, true);
+        check_eq_size("dit_cfg.bad.warnings", cfg.warnings.size(), 2);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1006,6 +1068,7 @@ int main() {
     test_moss_fusion_arch_gate();
     test_moss_qk_norm_dma64_gating();
     test_graph_cache_and_dynamic_mbuf_config();
+    test_dit_fusion_config_toggles();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-memory-policy: %d failure(s)\n", g_failures);

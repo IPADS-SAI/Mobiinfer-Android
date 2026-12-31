@@ -67,6 +67,9 @@ struct ggml_hexagon_sd_resolved_config {
     uint64_t    wait_timeout_ms     = 30000;
     size_t      graph_cache_entries = GGML_HEXAGON_SD_GRAPH_CACHE_DEFAULT_ENTRIES;
     bool        mbuf_dynamic_guard  = true;
+    bool        nx_swiglu           = true;
+    bool        nx_swiglu_dead_alloc = true;
+    bool        norm_mod_hoist_fuse = true;
     int         opfusion          = 1;
     std::string opfilter;
     bool        batch_stats       = false;
@@ -216,6 +219,10 @@ inline ggml_hexagon_sd_resolved_config ggml_hexagon_sd_resolve_config(
         "GGML_HEXAGON_WAIT_TIMEOUT_MS",
         "GGML_HEXAGON_GRAPH_CACHE_ENTRIES",
         "GGML_HEXAGON_MBUF_DYNAMIC_GUARD",
+        "GGML_HEXAGON_NX_SWIGLU",
+        "GGML_HEXAGON_NX_SWIGLU_DEAD_ALLOC",
+        "GGML_HEXAGON_NORM_MOD_HOIST_FUSE",
+        "GGML_HEXAGON_KREA_NORM_MOD_FUSE",
         "GGML_HEXAGON_OPFUSION",
         "GGML_HEXAGON_OPFILTER",
         "GGML_HEXAGON_BATCHSTATS",
@@ -392,7 +399,14 @@ inline ggml_hexagon_sd_resolved_config ggml_hexagon_sd_resolve_config(
               GGML_HEXAGON_SD_GRAPH_CACHE_MIN_ENTRIES,
               GGML_HEXAGON_SD_GRAPH_CACHE_MAX_ENTRIES,
               cfg.graph_cache_entries);
-    cfg.mbuf_dynamic_guard = resolve_tri_bool(-1, "SD_HEXAGON_MBUF_DYNAMIC_GUARD", true);
+    cfg.mbuf_dynamic_guard   = resolve_tri_bool(-1, "SD_HEXAGON_MBUF_DYNAMIC_GUARD", true);
+    cfg.nx_swiglu            = resolve_tri_bool(-1, "SD_HEXAGON_NX_SWIGLU", true);
+    cfg.nx_swiglu_dead_alloc = resolve_tri_bool(-1, "SD_HEXAGON_NX_SWIGLU_DEAD_ALLOC", true);
+    if (lookup_nonempty(lookup, "SD_HEXAGON_NORM_MOD_HOIST_FUSE") != nullptr) {
+        cfg.norm_mod_hoist_fuse = resolve_tri_bool(-1, "SD_HEXAGON_NORM_MOD_HOIST_FUSE", true);
+    } else {
+        cfg.norm_mod_hoist_fuse = resolve_tri_bool(-1, "SD_HEXAGON_KREA_NORM_MOD_FUSE", true);
+    }
     read_int("SD_HEXAGON_OPFUSION", 0, 1, cfg.opfusion);
     read_int("SD_HEXAGON_ETM",      0, 1, cfg.etm);
     read_size("SD_HEXAGON_NHVX",    0, 32, cfg.nhvx);

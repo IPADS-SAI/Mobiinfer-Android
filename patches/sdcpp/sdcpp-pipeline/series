@@ -4,3 +4,4 @@ sd-moe-bridge.patch
 sd-conditioner-vae-common.patch
 sd-pipeline-dsp-error-and-vae-guard.patch
 sd-runner-multi-graph-cache.patch
+sd-pipeline-preserve-intermediates-and-use-counts.patch

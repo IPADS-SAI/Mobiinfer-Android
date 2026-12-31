@@ -130,6 +130,13 @@ jobs:
           LD_LIBRARY_PATH="build/imagegen-host/bin:build/imagegen-host:${LD_LIBRARY_PATH:-}" \
             ./build/imagegen-host/test-dsp-error-propagation
 
+      - name: Build and run Krea 2 fusion CPU regression
+        run: |
+          set -euo pipefail
+          cmake --build build/imagegen-host --parallel 4 --target test-krea2-fusion
+          ctest --test-dir build/imagegen-host -R '^test-krea2-fusion$' \
+            --output-on-failure --no-tests=error
+
       - name: Show ccache statistics
         if: always()
         run: command -v ccache >/dev/null && ccache -s || true

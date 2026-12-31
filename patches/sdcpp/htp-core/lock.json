@@ -2,7 +2,7 @@
   "lock_version": 2,
   "layer_id": "htp-core",
   "layer_toml_sha256": "8f4eec510a04e7bf3b97c192b92b15aa12724f1cf2987f3fc0a4d578e5c27127",
-  "series_sha256": "af47768a6e1af66e492f1c347199509f2677f967afb3ad63e69348c8006f56f7",
+  "series_sha256": "a5044dbdad2e1367ebb24b8786b6016d010ed8d4cdd3f7d39f5cc8b9bf1de7a4",
   "patches": [
     {
       "name": "hexagon-backend-driver.patch",
@@ -27,9 +27,18 @@
     {
       "name": "hexagon-multi-graph-cache-and-mbuf-guard.patch",
       "sha256": "237521cade4078ff2eb2c28b6c798d6bdff72412903ab3308ad9c71c9d76d670"
+    },
+    {
+      "name": "hexagon-shared-swiglu-and-norm-mod-fusion.patch",
+      "sha256": "9556de6a1d9da63d4e3247d6368365ed54e7d4aa14b291af322df39268389706"
     }
   ],
   "overlays": [
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-dit-matchers.h",
+      "mode": "100644",
+      "sha256": "0f81660c5cfb5456d52850e16f0ae6993f2ac385252408310db1868154ddce25"
+    },
     {
       "path": "ggml/src/ggml-hexagon/ggml-hexagon-image-skel.h",
       "mode": "100644",
@@ -43,7 +52,7 @@
     {
       "path": "ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h",
       "mode": "100644",
-      "sha256": "8eabde76bb48072998212fcadd42158f724e829c19ba28bb010b7c4978368e9f"
+      "sha256": "b163a9fc66d863c43f0333fe11f0da171563e54704b4466dca1e5eece5c4d946"
     },
     {
       "path": "ggml/src/ggml-hexagon/ggml-hexagon-sd-graph-cache.h",

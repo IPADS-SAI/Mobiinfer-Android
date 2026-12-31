@@ -2,7 +2,7 @@
   "lock_version": 2,
   "layer_id": "sdcpp-pipeline",
   "layer_toml_sha256": "96058ce6e177bdacff02a1c0a43a9ecd49b6ee557da5f620a6798004b0479054",
-  "series_sha256": "3aad0ded39a5d9a5870d1a256ceb933b2bbd3d56997f54fa41f33965f2611712",
+  "series_sha256": "71b7b7e10f0e8adddf298e8665e65e0508cad9017f8a80b088ba54cd71acd070",
   "patches": [
     {
       "name": "sd-runtime-and-memory.patch",
@@ -27,6 +27,10 @@
     {
       "name": "sd-runner-multi-graph-cache.patch",
       "sha256": "3fe5a5acc9793959158dad6987455d8cacb2bc3f8280a987f430cfa82a021bf8"
+    },
+    {
+      "name": "sd-pipeline-preserve-intermediates-and-use-counts.patch",
+      "sha256": "fef9b2a35fff10abd17390857463eb65bdf5873f77daef154b5c39bbdf51a397"
     }
   ],
   "overlays": [
