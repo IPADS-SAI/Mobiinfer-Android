@@ -7,9 +7,87 @@
 #include <cstdint>
 #include <vector>
 
+// Single source of truth for MiniCPM-o Omni memory headroom and HyperOS DMA-BUF
+// gating. Must match EngineCapabilityArbitrator.OMNI_* constants in Kotlin 1-to-1.
+inline constexpr int     kOmniMemoryPolicyVersion           = 1;
+inline constexpr int32_t kOmniAudioBorrowHeadroomMib        = 1450;
+inline constexpr int32_t kOmniVideoBorrowHeadroomMib        = 2600;
+inline constexpr int32_t kOmniDsparkHeadroomMib             = 320;
+inline constexpr int32_t kOmniHyperOsDmaBufHardCapMib       = 1536;
+inline constexpr int32_t kOmniHyperOsBorrowCushionMib       = 512;
+inline constexpr int32_t kOmniHyperOsVoiceMinAvailMib       = 2048;
+inline constexpr int32_t kOmniStandaloneDsparkMinAvailMib   = 5200;
+inline constexpr int32_t kOmniDuplexHighHeadroomMinAvailMib = 7000;
+inline constexpr int32_t kOmniVideoSoftShrinkMib            = 1500;
+inline constexpr int32_t kOmniVideoSoftGrowHighMib          = 1850;
+inline constexpr int32_t kOmniVideoEmergencyFloorMib        = 800;
+
+inline bool omni_ram_tier_admits_native_init(int64_t physical_ram_bytes) {
+    if (physical_ram_bytes <= 0) {
+        return true;
+    }
+    return mobiinfer::ram_tier_from_bytes(static_cast<uint64_t>(physical_ram_bytes)) !=
+           mobiinfer::RamTier::RAM_LE_6G;
+}
+
 inline bool omni_requires_low_ram_video_ceiling(int64_t physical_ram_bytes) {
     // ci-allow-ram-threshold: DMA64 video admission uses a measured 14 GiB safety cutoff, independent of decimal RAM tiers.
     return physical_ram_bytes < 14LL * 1024 * 1024 * 1024;
+}
+
+inline bool omni_requires_constrained_video_ceiling(
+        int64_t physical_ram_bytes, bool hyperos_dmabuf_capped = false) {
+    return hyperos_dmabuf_capped || omni_requires_low_ram_video_ceiling(physical_ram_bytes);
+}
+
+inline int32_t omni_borrow_base_headroom_mib(bool is_video, bool hyperos_dmabuf_capped = false) {
+    const int32_t base = is_video ? kOmniVideoBorrowHeadroomMib : kOmniAudioBorrowHeadroomMib;
+    if (!hyperos_dmabuf_capped) {
+        return base;
+    }
+    return is_video ? (kOmniVideoBorrowHeadroomMib + kOmniHyperOsBorrowCushionMib)
+                    : std::max(base, kOmniHyperOsVoiceMinAvailMib);
+}
+
+inline int32_t omni_borrow_total_headroom_mib(
+        bool is_video, bool has_draft, bool hyperos_dmabuf_capped = false) {
+    const int32_t draft_mib = (has_draft && !hyperos_dmabuf_capped) ? kOmniDsparkHeadroomMib : 0;
+    return omni_borrow_base_headroom_mib(is_video, hyperos_dmabuf_capped) + draft_mib;
+}
+
+inline bool omni_allow_dspark_draft(
+        bool has_draft, bool has_borrowed, bool is_video, int64_t avail_mb,
+        int64_t physical_ram_bytes, bool hyperos_dmabuf_capped = false) {
+    if (!has_draft || hyperos_dmabuf_capped) {
+        return false;
+    }
+    if (physical_ram_bytes > 0) {
+        const auto tier = mobiinfer::ram_tier_from_bytes(static_cast<uint64_t>(physical_ram_bytes));
+        if (tier == mobiinfer::RamTier::RAM_LE_6G || tier == mobiinfer::RamTier::RAM_8G) {
+            return false;
+        }
+    }
+    if (has_borrowed) {
+        return (!is_video && avail_mb < 0) ||
+               avail_mb >= omni_borrow_total_headroom_mib(is_video, /*has_draft=*/true, /*hyperos_dmabuf_capped=*/false);
+    }
+    return avail_mb < 0 || avail_mb >= kOmniStandaloneDsparkMinAvailMib;
+}
+
+inline bool omni_allow_duplex_pf_delta_retain(
+        bool is_duplex, int prefill_banks, int64_t avail_mb,
+        int64_t physical_ram_bytes, bool hyperos_dmabuf_capped = false) {
+    if (!is_duplex || prefill_banks < 2 || hyperos_dmabuf_capped ||
+        avail_mb < kOmniDuplexHighHeadroomMinAvailMib) {
+        return false;
+    }
+    if (physical_ram_bytes > 0) {
+        const auto tier = mobiinfer::ram_tier_from_bytes(static_cast<uint64_t>(physical_ram_bytes));
+        if (tier < mobiinfer::RamTier::RAM_16G) {
+            return false;
+        }
+    }
+    return true;
 }
 
 inline bool omni_can_share_vision_htp(bool has_headroom, bool has_moe_telemetry, int window) {
@@ -54,7 +132,11 @@ struct OmniPagedMoeProfile {
 // slots. The pager enforces this budget with the allocated chunk sizes.
 inline OmniPagedMoeProfile omni_paged_moe_profile(
         int64_t available_mib, int64_t reserve_mib, int64_t draft_mib, int64_t expert_slot_mib,
-        int64_t physical_ram_bytes = 0, bool is_video = false, int64_t dense_bytes = 0) {
+        int64_t physical_ram_bytes = 0, bool is_video = false, int64_t dense_bytes = 0,
+        bool hyperos_dmabuf_capped = false) {
+    if (!omni_ram_tier_admits_native_init(physical_ram_bytes)) {
+        return {};
+    }
     if (available_mib <= reserve_mib) {
         return {};
     }
@@ -62,17 +144,24 @@ inline OmniPagedMoeProfile omni_paged_moe_profile(
     if (expert_slot_mib <= 0 || budget < 24 * expert_slot_mib) {
         return {};
     }
-    if (is_video && omni_requires_low_ram_video_ceiling(physical_ram_bytes)) {
+    if (is_video && omni_requires_constrained_video_ceiling(physical_ram_bytes, hyperos_dmabuf_capped)) {
         return {16, 8, 3, 112, 0,
                 static_cast<int>(std::min<int64_t>(budget, INT32_MAX))};
     }
 
-    const bool allow_draft = draft_mib > 0 && budget - draft_mib >= 40 * expert_slot_mib;
+    const auto tier = physical_ram_bytes > 0
+        ? mobiinfer::ram_tier_from_bytes(static_cast<uint64_t>(physical_ram_bytes))
+        : mobiinfer::RamTier::UNKNOWN;
+    const bool draft_tier_allowed = tier != mobiinfer::RamTier::RAM_8G &&
+                                    tier != mobiinfer::RamTier::RAM_LE_6G;
+    const bool allow_draft = !hyperos_dmabuf_capped && draft_tier_allowed &&
+                             draft_mib > 0 && budget - draft_mib >= 40 * expert_slot_mib;
     const int64_t expert_budget = budget - (allow_draft ? draft_mib : 0);
     const bool cap_hq4_video = is_video && omni_hq4_class_dense(dense_bytes) &&
-        mobiinfer::ram_tier_from_bytes(static_cast<uint64_t>(physical_ram_bytes)) == mobiinfer::RamTier::RAM_16G;
+        tier == mobiinfer::RamTier::RAM_16G;
+    const bool cap_hyperos_voice = hyperos_dmabuf_capped && !is_video;
     const int64_t slots = std::min(expert_budget / expert_slot_mib,
-                                  cap_hq4_video ? int64_t{40} : INT64_MAX);
+                                  (cap_hq4_video || cap_hyperos_voice) ? int64_t{40} : INT64_MAX);
     const int mib = static_cast<int>(std::min<int64_t>(expert_budget, INT32_MAX));
     if (slots >= 168) {
         return {160, 24, 7, 192, allow_draft ? 4 : 0, mib};
@@ -102,12 +191,15 @@ struct OmniFixedWindowMoeProfile {
 
 // Size fixed-window (!dma64) Hexagon LES from live MemAvailable, probed model
 // memory (dense weights + sidecars + KV context scaling), draft size, packed
-// expert slot width, and physical RAM. Low-RAM devices (< 14 GiB) always keep
-// the conservative W=16, DSpark=OFF video ceiling, while 16 GiB+ devices scale
-// W and DSpark dynamically by actual expert slot and reserve headroom.
+// expert slot width, and physical RAM. Low-RAM devices (< 14 GiB) and HyperOS
+// DMA-BUF-capped devices always keep the conservative W=16, DSpark=OFF video
+// ceiling, while 16 GiB+ unconstrained devices scale W and DSpark dynamically.
 inline OmniFixedWindowMoeProfile omni_fixed_window_moe_profile(
         int64_t available_mib, int64_t reserve_mib, int64_t draft_mib, int64_t expert_slot_mib,
-        int64_t physical_ram_bytes, bool is_video) {
+        int64_t physical_ram_bytes, bool is_video, bool hyperos_dmabuf_capped = false) {
+    if (!omni_ram_tier_admits_native_init(physical_ram_bytes)) {
+        return {0, 0};
+    }
     constexpr int64_t kVideoMinAvailMib       = 5000;
     constexpr int64_t kAudioMinAvailMib       = 3200;
     constexpr int64_t kFullDraftSafetyCushion = 2048;
@@ -117,12 +209,21 @@ inline OmniFixedWindowMoeProfile omni_fixed_window_moe_profile(
     }
 
     if (!is_video) {
+        if (hyperos_dmabuf_capped) {
+            return {32, 0};
+        }
+        const auto tier = physical_ram_bytes > 0
+            ? mobiinfer::ram_tier_from_bytes(static_cast<uint64_t>(physical_ram_bytes))
+            : mobiinfer::RamTier::UNKNOWN;
+        const bool draft_tier_allowed = tier != mobiinfer::RamTier::RAM_8G &&
+                                        tier != mobiinfer::RamTier::RAM_LE_6G;
         const int64_t budget_mib = available_mib > 0 ? available_mib - 4200 : 2200;
-        const bool allow_draft = draft_mib > 0 && budget_mib >= std::max<int64_t>(2100, draft_mib);
+        const bool allow_draft = draft_tier_allowed && draft_mib > 0 &&
+                                 budget_mib >= std::max<int64_t>(2100, draft_mib);
         return {48, allow_draft ? 2 : 0};
     }
 
-    if (omni_requires_low_ram_video_ceiling(physical_ram_bytes)) {
+    if (omni_requires_constrained_video_ceiling(physical_ram_bytes, hyperos_dmabuf_capped)) {
         return {16, 0};
     }
 
@@ -182,8 +283,9 @@ inline int omni_progressive_boot_window(int window, bool is_video) {
 }
 
 inline int omni_duplex_graph_cache_size(
-        bool is_duplex, int64_t avail_mb, int64_t physical_ram_bytes) {
-    if (is_duplex && avail_mb >= 7000 &&
+        bool is_duplex, int64_t avail_mb, int64_t physical_ram_bytes,
+        bool hyperos_dmabuf_capped = false) {
+    if (is_duplex && !hyperos_dmabuf_capped && avail_mb >= kOmniDuplexHighHeadroomMinAvailMib &&
         (physical_ram_bytes <= 0 || !omni_requires_low_ram_video_ceiling(physical_ram_bytes))) {
         return 16;
     }

@@ -306,6 +306,7 @@ static bool cross_platform_mkdir_p(const std::string& path) {
 }
 
 // 前向声明：Python Token2Wav 服务函数（定义在文件后面）
+#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 static bool start_python_t2w_service(struct omni_context * ctx_omni);
 static void stop_python_t2w_service(struct omni_context * ctx_omni);
 static bool send_python_t2w_command(struct omni_context * ctx_omni, const std::string& cmd_json, std::string& response);
@@ -313,6 +314,10 @@ static bool init_python_t2w_model(struct omni_context * ctx_omni, const std::str
 static bool set_python_t2w_ref_audio(struct omni_context * ctx_omni, const std::string& ref_audio_path);
 static bool process_python_t2w_tokens(struct omni_context * ctx_omni, const std::vector<int32_t>& tokens, bool last_chunk, const std::string& output_path, double& inference_time_ms, double& audio_duration);
 static bool reset_python_t2w_cache(struct omni_context * ctx_omni);
+#else
+static bool start_python_t2w_service(struct omni_context * ctx_omni);
+static void stop_python_t2w_service(struct omni_context * ctx_omni);
+#endif
 
 static bool read_wav_pcm16_data(const std::string & wav_path, std::vector<int16_t> & pcm) {
     return voxcpm2::parse_wav_pcm16_file(wav_path, pcm);
@@ -1831,6 +1836,10 @@ static bool encode_image_with_vision_chunks(vision_ctx * ctx_vision, int n_threa
     }
 
     const int n_embd = vision_n_mmproj_embd(ctx_vision);
+    if (n_embd <= 0) {
+        LOG_ERR("%s: invalid vision embedding dimension %d\n", __func__, n_embd);
+        return false;
+    }
     const int n_total = (int) img_res_v.entries.size();
     if (n_total <= 0) {
         LOG_ERR("%s: preprocess returned 0 entries\n", __func__);
@@ -1843,6 +1852,10 @@ static bool encode_image_with_vision_chunks(vision_ctx * ctx_vision, int n_threa
     int ov_gh = 0, ov_gw = 0;
     vision_image_grid_dims(ctx_vision, img_res_v.entries[0].get(), &ov_gh, &ov_gw);
     const int ov_tokens = vision_n_output_tokens_for_image(ctx_vision, img_res_v.entries[0].get());
+    if (ov_tokens <= 0) {
+        LOG_ERR("%s: invalid overview token count %d\n", __func__, ov_tokens);
+        return false;
+    }
     int total_tokens = ov_tokens;
 
     int sl_gh = 0, sl_gw = 0;
@@ -1852,12 +1865,21 @@ static bool encode_image_with_vision_chunks(vision_ctx * ctx_vision, int n_threa
     if (n_slices > 0) {
         vision_image_grid_dims(ctx_vision, img_res_v.entries[1].get(), &sl_gh, &sl_gw);
         uniform_slice_tokens = vision_n_output_tokens_for_image(ctx_vision, img_res_v.entries[1].get());
+        if (uniform_slice_tokens <= 0) {
+            LOG_ERR("%s: invalid slice token count %d\n", __func__, uniform_slice_tokens);
+            return false;
+        }
         const int ref_nx = img_res_v.entries[1]->nx;
         const int ref_ny = img_res_v.entries[1]->ny;
         for (int i = 2; i < n_total; ++i) {
+            const int slice_tokens = vision_n_output_tokens_for_image(ctx_vision, img_res_v.entries[i].get());
+            if (slice_tokens <= 0) {
+                LOG_ERR("%s: invalid slice %d token count %d\n", __func__, i, slice_tokens);
+                return false;
+            }
             if (img_res_v.entries[i]->nx != ref_nx ||
                 img_res_v.entries[i]->ny != ref_ny ||
-                vision_n_output_tokens_for_image(ctx_vision, img_res_v.entries[i].get()) != uniform_slice_tokens) {
+                slice_tokens != uniform_slice_tokens) {
                 slices_uniform = false;
                 break;
             }
@@ -1937,6 +1959,10 @@ static bool encode_image_with_vision_chunks(vision_ctx * ctx_vision, int n_threa
             const int64_t t_step_us = ggml_time_us();
             for (int i = 1; i < n_total; i++) {
                 const int sl_tokens = vision_n_output_tokens_for_image(ctx_vision, img_res_v.entries[i].get());
+                if (sl_tokens <= 0) {
+                    LOG_ERR("Invalid token count %d for slice %d of %d\n", sl_tokens, i, n_slices);
+                    return false;
+                }
                 vision_chunks[i].resize((size_t) n_embd * sl_tokens);
                 bool encoded = time_encode([&] {
                     return vision_image_encode(ctx_vision, n_threads, img_res_v.entries[i].get(), vision_chunks[i].data());
@@ -1990,6 +2016,11 @@ void omni_bench_vision(struct vision_ctx * ctx_vision, int n_threads, const char
 
     int n_embd = vision_n_mmproj_embd(ctx_vision);
     int n_tokens = vision_n_output_tokens(ctx_vision);
+    if (n_embd <= 0 || n_tokens <= 0) {
+        vision_image_u8_free(img);
+        LOG_ERR("bench: invalid vision dimensions (n_embd=%d n_tokens=%d)\n", n_embd, n_tokens);
+        return;
+    }
     const int per_image_floats = n_embd * n_tokens;
     const int bench_runs = 3;
 
@@ -2150,6 +2181,10 @@ static bool encode_image_with_vision(vision_ctx * ctx_vision, int n_threads, con
     }
 
     const int n_embd = vision_n_mmproj_embd(ctx_vision);
+    if (n_embd <= 0) {
+        LOG_ERR("%s: invalid vision embedding dimension %d\n", __func__, n_embd);
+        return false;
+    }
     int n_img_pos_out = 0;
 
     for (size_t i = 0; i < vision_chunks.size(); i++) {
@@ -2204,6 +2239,10 @@ struct omni_embed * omni_image_embed_make_with_bytes(struct vision_ctx * ctx_vis
     vision_image_u8_free(img);
 
     const int n_embd = vision_n_mmproj_embd(ctx_vision);
+    if (n_embd <= 0) {
+        LOG_ERR("%s: invalid vision embedding dimension %d\n", __func__, n_embd);
+        return NULL;
+    }
     size_t total_floats = 0;
     for (const auto & ch : vision_chunks) {
         total_floats += ch.size();
@@ -5625,8 +5664,8 @@ static vision_handle omni_load_vision(omni_context * ctx_omni, const std::string
     const bool is_pad4320_gguf = (vision_lower.find("pad4320") != std::string::npos);
     const char * htp_vision_env = std::getenv("OMNI_VISION_ALLOW_HTP");
     const bool htp_env_disabled = (htp_vision_env != nullptr && std::strcmp(htp_vision_env, "0") == 0);
-    const bool allow_htp_shared = share_htp && is_pad4320_gguf && !htp_env_disabled &&
-                                  ctx_omni->ctx_llama != nullptr;
+    const bool allow_htp_shared = share_htp && ctx_omni->allow_vision_htp && is_pad4320_gguf &&
+                                  !htp_env_disabled && ctx_omni->ctx_llama != nullptr;
 
     vision_context_params vparams;
     vparams.use_gpu           = true;
@@ -5846,7 +5885,9 @@ bool omni_enable_vision(omni_context * ctx, const std::string & path, bool enfor
 struct omni_context * omni_init(struct common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,
                                 int tts_gpu_layers, const std::string & token2wav_device, bool duplex_mode,
                                 llama_model * existing_model, llama_context * existing_ctx,
-                                const std::string & base_output_dir, bool audio_use_gpu) try {
+                                const std::string & base_output_dir, bool audio_use_gpu,
+                                const std::string & prompt_cache_override,
+                                bool allow_vision_htp) try {
     using clock = std::chrono::steady_clock;
     const auto started = clock::now();
     const auto elapsed_ms = [](clock::time_point since) {
@@ -5874,16 +5915,21 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     const auto vision_override = omni_init_env("Omni_BACKEND_DEVICE").value_or("");
     const auto audition_override = omni_init_env("MTMD_BACKEND_DEVICE").value_or("");
     const auto vision_htp = omni_init_env("OMNI_VISION_ALLOW_HTP");
-    const auto prompt_cache = omni_init_env("OMNI_T2W_PROMPT_CACHE");
+    const auto env_prompt_cache = omni_init_env("OMNI_T2W_PROMPT_CACHE");
+    const std::string resolved_prompt_cache = omni::flow::resolve_t2w_prompt_cache_override(
+        prompt_cache_override, env_prompt_cache.value_or(""));
     const auto vocoder_device = omni_init_env("OMNI_VOC_DEVICE");
+#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     const auto python_gpu = omni_init_env("PYTHON_T2W_GPU");
     const auto cuda_visible = omni_init_env("CUDA_VISIBLE_DEVICES");
+#endif
 
     // Each lane fills only its own resource slots. Keep them private until the
     // join, then assemble the session. omni_free handles rollback in dependency order.
     auto pending = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context(), omni_free);
     auto * ctx_omni = pending.get();
     ctx_omni->use_tts = use_tts;
+    ctx_omni->allow_vision_htp = allow_vision_htp;
 #ifdef __ANDROID__
     std::string perf_prompt_cache = "none", perf_vocoder = "none";
     const char * perf_t2m_request = "none";
@@ -6053,7 +6099,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             auto paths = omni_sidecars::resolve_token2wav(dir, precision);
             if (!paths) continue;
             auto caches = omni::flow::t2w_prompt_cache_candidates(
-                dir, duplex_mode, prompt_cache.value_or(""), requested_nt);
+                dir, duplex_mode, resolved_prompt_cache, requested_nt);
             caches.erase(std::remove_if(caches.begin(), caches.end(), [](const std::string & path) {
                 return !omni::flow::t2w_prompt_cache_is_usable(path);
             }), caches.end());
@@ -6104,7 +6150,8 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     std::string vision_lower = params->vpm_model;
     std::transform(vision_lower.begin(), vision_lower.end(), vision_lower.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const bool allow_htp_vision = media_type == 2 && vision_lower.find("pad4320") != std::string::npos &&
+    const bool allow_htp_vision = allow_vision_htp && media_type == 2 &&
+                                  vision_lower.find("pad4320") != std::string::npos &&
                                   vision_htp != "0";
 
     auto speculative = params->speculative;
@@ -6898,7 +6945,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
         // ==================== 初始化 Python Token2Wav ====================
         // 🔧 默认使用 Python Token2Wav（精度更高）
-
+#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
         // 设置 Python T2W 脚本目录和模型目录
         // Python T2W 脚本目录：tools/omni/pyt2w/
         // Python T2W 模型目录：dependencies/token2wav/
@@ -6993,6 +7040,12 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
             // 如果 Python 初始化失败，回退到 C++ 实现
             if (!ctx_omni->use_python_token2wav) {
+#else
+        if (ctx_omni->use_python_token2wav) {
+            (void) start_python_t2w_service(ctx_omni);
+            ctx_omni->use_python_token2wav = false;
+            if (!ctx_omni->use_python_token2wav) {
+#endif
                 print_with_timestamp("Python T2W: 回退到 C++ 实现\n");
             }
         } else {
@@ -9257,7 +9310,7 @@ static bool generate_audio_tokens_local(
 }
 
 // Helper function to play WAV file (not available on iOS/Android)
-#if !TARGET_OS_IPHONE && !defined(__ANDROID__)
+#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 static void play_wav_file(const std::string& wav_file_path) {
 #ifndef _WIN32
     // Play audio asynchronously using fork() to avoid blocking TTS thread
@@ -9288,7 +9341,7 @@ static void play_wav_file(const std::string& wav_file_path) {
 
 
 // Helper function to move old output directory to old_output/<id>/ (not available on iOS/Android)
-#if !TARGET_OS_IPHONE && !defined(__ANDROID__)
+#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 static void move_old_output_to_archive() {
     const std::string base_output_dir = "./tools/omni/output";
     const std::string old_output_base_dir = "./old_output";
@@ -11584,11 +11637,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
 
 // 启动 Python Token2Wav 服务进程
 static bool start_python_t2w_service(struct omni_context * ctx_omni) {
-#if TARGET_OS_IPHONE || defined(__ANDROID__)
-    (void) ctx_omni;
-    LOG_WRN("Python T2W: subprocess service is not supported on mobile platforms (Android/iOS)\n");
-    return false;
-#else
+#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     if (ctx_omni->python_t2w_initialized) {
         return true;  // 已经启动
     }
@@ -11754,15 +11803,16 @@ static bool start_python_t2w_service(struct omni_context * ctx_omni) {
     LOG_ERR("Python T2W: 服务未能正常启动\n");
     stop_python_t2w_service(ctx_omni);
     return false;
-#endif // !TARGET_OS_IPHONE && !defined(__ANDROID__)
+#else
+    (void) ctx_omni;
+    LOG_WRN("Python T2W: subprocess service is not supported on mobile platforms (Android/iOS)\n");
+    return false;
+#endif // !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 }
 
 // 停止 Python Token2Wav 服务进程
 static void stop_python_t2w_service(struct omni_context * ctx_omni) {
-#if TARGET_OS_IPHONE || defined(__ANDROID__)
-    (void) ctx_omni;
-    return;
-#else
+#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     if (ctx_omni->python_t2w_stdin) {
         // 发送退出命令
         fprintf(ctx_omni->python_t2w_stdin, "{\"cmd\":\"quit\"}\n");
@@ -11809,9 +11859,12 @@ static void stop_python_t2w_service(struct omni_context * ctx_omni) {
     
     ctx_omni->python_t2w_initialized = false;
     print_with_timestamp("Python T2W: 服务已停止\n");
-#endif // !TARGET_OS_IPHONE && !defined(__ANDROID__)
+#else
+    (void) ctx_omni;
+#endif // !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 }
 
+#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 // 发送命令到 Python 服务并获取响应
 static bool send_python_t2w_command(struct omni_context * ctx_omni, const std::string& cmd_json, std::string& response) {
     if (!ctx_omni->python_t2w_initialized || !ctx_omni->python_t2w_stdin || !ctx_omni->python_t2w_stdout) {
@@ -12286,6 +12339,7 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
     print_with_timestamp("T2W(Python) 线程: 停止\n");
     fflush(stdout);
 }
+#endif // !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 
 // C++ Token2Wav thread function (原实现，保留作为备选)
 // ==============================================================================
@@ -12878,11 +12932,13 @@ void t2w_thread_func(struct omni_context * ctx_omni, common_params *params) {
     if (ctx_omni && ctx_omni->apply_cpumask_to_speech) {
         omni_apply_ctx_cpu_affinity(ctx_omni);
     }
+#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     if (ctx_omni->use_python_token2wav) {
         t2w_thread_func_python(ctx_omni, params);
-    } else {
-        t2w_thread_func_cpp(ctx_omni, params);
+        return;
     }
+#endif
+    t2w_thread_func_cpp(ctx_omni, params);
 }
 
 // ============================================================================

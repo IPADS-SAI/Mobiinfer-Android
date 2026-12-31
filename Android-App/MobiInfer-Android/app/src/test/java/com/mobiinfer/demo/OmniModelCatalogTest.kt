@@ -309,6 +309,8 @@ class OmniModelCatalogTest {
             Int::class.javaPrimitiveType,
             String::class.java,
             Boolean::class.javaPrimitiveType,
+            String::class.java,
+            Boolean::class.javaPrimitiveType,
         )
         assertTrue("nativeInit must be native", Modifier.isNative(nativeInit.modifiers))
         assertEquals(Long::class.javaPrimitiveType, nativeInit.returnType)
