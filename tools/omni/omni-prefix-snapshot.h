@@ -14,11 +14,12 @@ struct OmniPrefixSnapshot {
     std::vector<llama_token> tokens;
     std::future<void> writer;
     bool has_draft = false;
+    bool restored_capture = false;
     int lock_fd = -1;
     ~OmniPrefixSnapshot();
 
     static std::shared_ptr<OmniPrefixSnapshot> prepare(
         omni_context & ctx, const std::string & prefix, const std::string & suffix, const std::string & ref);
-    bool restore(omni_context & ctx);
+    bool restore(omni_context & ctx, bool reuse_capture = false);
     void save(const omni_context & ctx);
 };

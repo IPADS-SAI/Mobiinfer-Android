@@ -118,7 +118,9 @@ std::shared_ptr<OmniPrefixSnapshot> OmniPrefixSnapshot::prepare(
     }
 }
 
-bool OmniPrefixSnapshot::restore(omni_context & ctx) {
+bool OmniPrefixSnapshot::restore(omni_context & ctx, bool reuse_capture) {
+    restored_capture = false;
+    llama_kv_snapshot_capture capture;
     const auto start = ggml_time_us();
     bool loaded = false;
     try {
@@ -129,9 +131,13 @@ bool OmniPrefixSnapshot::restore(omni_context & ctx) {
         loaded = store->load_session_snapshot(ctx.ctx_llama, 0,
             llama_kv_snapshot_store::compute_key(spec, tokens.data(), tokens.size()), spec,
             nullptr, tokens.data(), tokens.size(), ctx.ctx_dft, has_draft ? &draft_spec : nullptr,
-            /*require_draft=*/has_draft);
+            /*require_draft=*/has_draft, nullptr, reuse_capture ? &capture : nullptr);
     } catch (const std::exception & e) {
         LOG_WRN("omni: prefix snapshot restore failed: %s\n", e.what());
+    }
+    if (!loaded && reuse_capture) {
+        capture = {}; // release read buffers before retrying the ordinary path
+        return restore(ctx, false);
     }
     if (!loaded) {
         // Even a partially failed target/draft restore must leave an empty prefill.
@@ -149,7 +155,29 @@ bool OmniPrefixSnapshot::restore(omni_context & ctx) {
     ctx.spec_suspended = false;
     ctx.spec_prompt_tokens = ctx.ctx_spec ? tokens : std::vector<llama_token>{};
     if (ctx.ctx_spec) common_speculative_begin(ctx.ctx_spec, 0, ctx.spec_prompt_tokens);
-    LOG_INF("omni: prefix snapshot hit tokens=%zu restore_ms=%.3f\n", tokens.size(), (ggml_time_us() - start) / 1000.0);
+    if (reuse_capture) {
+        try {
+            // Match save_system_state_snapshot's begin -> finish -> begin contract.
+            // Empty begin above discarded pending rows before restoring the paired state.
+            if (ctx.ctx_spec && !common_speculative_finish(ctx.ctx_spec, 0)) {
+                capture = {};
+                return restore(ctx, false);
+            }
+            ctx.system_snapshot_n_past = ctx.n_past;
+            ctx.system_snapshot_canvas_pos = ctx.canvas_pos;
+            ctx.system_snapshot_spec_tokens = ctx.spec_prompt_tokens;
+            ctx.system_state_snapshot = std::move(capture.target);
+            ctx.system_dft_state_snapshot = std::move(capture.draft);
+            if (ctx.ctx_spec) common_speculative_begin(ctx.ctx_spec, 0, ctx.spec_prompt_tokens);
+            restored_capture = true;
+        } catch (const std::exception & e) {
+            LOG_WRN("omni: prefix capture reuse failed: %s\n", e.what());
+            capture = {};
+            return restore(ctx, false);
+        }
+    }
+    LOG_INF("omni: prefix snapshot hit tokens=%zu restore_ms=%.3f reuse_capture=%d\n",
+            tokens.size(), (ggml_time_us() - start) / 1000.0, restored_capture);
     return true;
 }
 

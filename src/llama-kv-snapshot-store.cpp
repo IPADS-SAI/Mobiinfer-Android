@@ -1369,7 +1369,10 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         llama_context                        * ctx_dft,
         const llama_kv_snapshot_context_spec * dft_spec,
         bool                                   require_draft,
-        bool                                 * out_dft_restored) {
+        bool                                 * out_dft_restored,
+        llama_kv_snapshot_capture            * out_capture) {
+    if (out_capture) *out_capture = {};
+    llama_kv_snapshot_capture capture;
     if (out_dft_restored != nullptr) {
         *out_dft_restored = false;
     }
@@ -1466,7 +1469,8 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         return false;
     }
 
-    auto validate_header = [&](const std::string & path, uint64_t file_size, std::vector<llama_token> & tok_buf) -> bool {
+    auto validate_header = [&](const std::string & path, uint64_t file_size, std::vector<llama_token> & tok_buf,
+                               std::vector<uint8_t> & state) -> bool {
         const uint64_t hdr_bytes = 12ULL + (uint64_t) rec.n_tokens * sizeof(llama_token);
         if (file_size < hdr_bytes) {
             return false;
@@ -1484,18 +1488,31 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         if (magic != k_state_seq_magic || ver != k_state_seq_version || tok_cnt != rec.n_tokens) {
             return false;
         }
-        if (expected_tokens != nullptr && tok_cnt > 0) {
+        if ((expected_tokens != nullptr || out_capture) && tok_cnt > 0) {
             if (!hf.read(reinterpret_cast<char *>(tok_buf.data()),
                          (std::streamsize) ((size_t) tok_cnt * sizeof(llama_token))) ||
-                std::memcmp(tok_buf.data(), expected_tokens, (size_t) tok_cnt * sizeof(llama_token)) != 0) {
+                (expected_tokens && std::memcmp(tok_buf.data(), expected_tokens, (size_t) tok_cnt * sizeof(llama_token)) != 0)) {
                 return false;
             }
+        }
+        if (out_capture) {
+            const size_t memory_header = sizeof(uint32_t) + sizeof(seq_id);
+            const uint64_t payload = file_size - hdr_bytes;
+            if (payload == 0 || payload > max_bytes_ ||
+                payload > (std::numeric_limits<size_t>::max)() - memory_header ||
+                payload > (uint64_t) (std::numeric_limits<std::streamsize>::max)()) return false;
+            state.resize(memory_header + (size_t) payload);
+            const uint32_t magic = LLAMA_STATE_SEQ_MEMORY_MAGIC;
+            std::memcpy(state.data(), &magic, sizeof(magic));
+            std::memcpy(state.data() + sizeof(magic), &seq_id, sizeof(seq_id));
+            if (!hf.read(reinterpret_cast<char *>(state.data() + memory_header), (std::streamsize) payload) ||
+                hf.peek() != std::char_traits<char>::eof()) return false;
         }
         return true;
     };
 
     std::vector<llama_token> loaded_tokens((size_t) rec.n_tokens);
-    if (!validate_header(snap_path, disk_size, loaded_tokens)) {
+    if (!validate_header(snap_path, disk_size, loaded_tokens, capture.target)) {
         LLAMA_LOG_WARN("%s: snapshot %s failed header integrity check, removing\n", __func__, key.c_str());
         remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
         persist_index_locked();
@@ -1511,7 +1528,7 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         if (!resolve_safe_child_locked(draft_snapshot_filename_for_key(key), dft_path) ||
             !verify_regular_contained_file_locked(dft_path, &dft_disk_size) ||
             dft_disk_size != rec.dft_size_bytes ||
-            !validate_header(dft_path, dft_disk_size, dft_loaded_tokens)) {
+            !validate_header(dft_path, dft_disk_size, dft_loaded_tokens, capture.draft)) {
             LLAMA_LOG_WARN("%s: draft snapshot %s missing/truncated/corrupt, removing entry\n", __func__, key.c_str());
             remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
             persist_index_locked();
@@ -1520,12 +1537,18 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         }
     }
 
+    auto load = [&](llama_context * context, const std::string & path, std::vector<llama_token> & toks,
+                    const std::vector<uint8_t> & state, size_t & count) {
+        if (out_capture) {
+            const size_t read = llama_state_seq_set_data(context, state.data(), state.size(), seq_id);
+            count = toks.size();
+            return read == state.size() ? read : size_t(0);
+        }
+        return llama_state_seq_load_file(context, path.c_str(), seq_id,
+            toks.empty() ? nullptr : toks.data(), toks.size(), &count);
+    };
     size_t loaded_n_tokens = 0;
-    const size_t nread = llama_state_seq_load_file(
-            ctx, snap_path.c_str(), seq_id,
-            loaded_tokens.empty() ? nullptr : loaded_tokens.data(),
-            loaded_tokens.size(),
-            &loaded_n_tokens);
+    const size_t nread = load(ctx, snap_path, loaded_tokens, capture.target, loaded_n_tokens);
 
     if (nread == 0 || loaded_n_tokens != (size_t) rec.n_tokens) {
         LLAMA_LOG_WARN("%s: snapshot %s transient load failure (nread=%zu, loaded=%zu, expected=%u); keeping file intact\n",
@@ -1548,11 +1571,7 @@ bool llama_kv_snapshot_store::load_session_snapshot(
     bool dft_restored = false;
     if (dft_spec_matches) {
         size_t dft_loaded_n_tokens = 0;
-        const size_t dft_nread = llama_state_seq_load_file(
-                ctx_dft, dft_path.c_str(), seq_id,
-                dft_loaded_tokens.empty() ? nullptr : dft_loaded_tokens.data(),
-                dft_loaded_tokens.size(),
-                &dft_loaded_n_tokens);
+        const size_t dft_nread = load(ctx_dft, dft_path, dft_loaded_tokens, capture.draft, dft_loaded_n_tokens);
         const bool dft_tokens_ok = (dft_nread > 0 && dft_loaded_n_tokens == (size_t) rec.n_tokens) &&
             (loaded_n_tokens == 0 ||
              std::memcmp(dft_loaded_tokens.data(), loaded_tokens.data(), loaded_n_tokens * sizeof(llama_token)) == 0);
@@ -1590,6 +1609,10 @@ bool llama_kv_snapshot_store::load_session_snapshot(
     }
     if (out_dft_restored != nullptr) {
         *out_dft_restored = dft_restored;
+    }
+    if (out_capture) {
+        if (!dft_restored) capture.draft.clear();
+        *out_capture = std::move(capture);
     }
     return true;
 }
