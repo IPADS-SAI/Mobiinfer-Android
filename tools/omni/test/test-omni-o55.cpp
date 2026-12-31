@@ -3,6 +3,7 @@
 #include "duplex-cpu-budget.h"
 #include "duplex-model-fixture.h"
 #include "omni.h"
+#include "omni-pcm-wav.h"
 #include "sidecar-paths.h"
 #include "vision.h"
 #include "omni-impl.h"
@@ -39,6 +40,9 @@
 #include <future>
 #include <vector>
 #include <utility>
+#include <iterator>
+#include <cstdint>
+#include <random>
 
 #if defined(__has_feature)
 #  if __has_feature(address_sanitizer)
@@ -4101,6 +4105,385 @@ static int test_duplex_warm_prefix() {
     return 0;
 }
 
+// Verbatim copy of the Android JNI temp-WAV writer (writePcm16kWav at dev ebcd00f5,
+// minus logging). It is the oracle for the in-memory WAV handoff.
+static bool legacy_write_pcm16k_wav(const std::string & path, const float * samples, int32_t count) {
+    if (path.empty() || samples == nullptr || count <= 0 ||
+            count > (std::numeric_limits<int32_t>::max() - 36) / 2) {
+        return false;
+    }
+    FILE * f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        return false;
+    }
+
+    constexpr int32_t kSampleRate    = 16000;
+    constexpr int16_t kNumChannels   = 1;
+    constexpr int16_t kBitsPerSample = 16;
+    constexpr int16_t kAudioFormat   = 1;
+    constexpr int32_t kFmtSize       = 16;
+    const int32_t data_size  = count * kNumChannels * (kBitsPerSample / 8);
+    const int32_t chunk_size = 36 + data_size;
+    const int32_t byte_rate  = kSampleRate * kNumChannels * (kBitsPerSample / 8);
+    const int16_t block_align = kNumChannels * (kBitsPerSample / 8);
+
+    bool ok = true;
+    ok = ok && std::fwrite("RIFF", 1, 4, f) == 4;
+    ok = ok && std::fwrite(&chunk_size, 4, 1, f) == 1;
+    ok = ok && std::fwrite("WAVE", 1, 4, f) == 4;
+    ok = ok && std::fwrite("fmt ", 1, 4, f) == 4;
+    ok = ok && std::fwrite(&kFmtSize, 4, 1, f) == 1;
+    ok = ok && std::fwrite(&kAudioFormat, 2, 1, f) == 1;
+    ok = ok && std::fwrite(&kNumChannels, 2, 1, f) == 1;
+    ok = ok && std::fwrite(&kSampleRate, 4, 1, f) == 1;
+    ok = ok && std::fwrite(&byte_rate, 4, 1, f) == 1;
+    ok = ok && std::fwrite(&block_align, 2, 1, f) == 1;
+    ok = ok && std::fwrite(&kBitsPerSample, 2, 1, f) == 1;
+    ok = ok && std::fwrite("data", 1, 4, f) == 4;
+    ok = ok && std::fwrite(&data_size, 4, 1, f) == 1;
+
+    constexpr int32_t kPcmBlockSamples = 2048;
+    int16_t pcm16[kPcmBlockSamples];
+    for (int32_t offset = 0; ok && offset < count;) {
+        const int32_t block = std::min(kPcmBlockSamples, count - offset);
+        for (int32_t i = 0; i < block; ++i) {
+            const float clamped = std::max(-1.0f, std::min(1.0f, samples[offset + i]));
+            pcm16[i] = static_cast<int16_t>(clamped * 32767.0f);
+        }
+        const size_t written = static_cast<size_t>(block);
+        ok = std::fwrite(pcm16, sizeof(int16_t), written, f) == written;
+        offset += block;
+    }
+
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok) {
+        ::remove(path.c_str());
+    }
+    return ok;
+}
+
+static std::vector<uint8_t> read_test_file_bytes(const std::string & path) {
+    std::ifstream file(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
+// Microphone-like PCM plus edge values: clamp bounds, out-of-range, infinities,
+// signed zero, quantization boundaries and subnormals.
+static std::vector<float> make_pcm_fixture(int32_t count, uint32_t seed, float gain = 1.0f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> noise(-1.25f, 1.25f);
+    std::vector<float> pcm(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+        const float tone = 0.4f * std::sin(0.0625f * static_cast<float>(i) * static_cast<float>(1 + seed % 7));
+        pcm[static_cast<size_t>(i)] = gain * (seed % 2 ? noise(rng) : tone + 0.05f * noise(rng));
+    }
+    const float edges[] = {
+        0.0f, -0.0f, 1.0f, -1.0f, 1.0001f, -1.0001f,
+        std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+        1.0f / 32767.0f, -1.0f / 32767.0f, 0.5f / 32767.0f, -0.5f / 32767.0f,
+        32766.5f / 32767.0f, std::nextafter(1.0f, 0.0f), std::nextafter(-1.0f, 0.0f),
+        std::numeric_limits<float>::denorm_min(), std::numeric_limits<float>::max(),
+        -std::numeric_limits<float>::max(), std::numeric_limits<float>::quiet_NaN(),
+    };
+    for (size_t i = 0; i < std::size(edges) && i < pcm.size(); ++i) {
+        pcm[(i * 7919u) % pcm.size()] = edges[i];
+    }
+    return pcm;
+}
+
+static std::shared_ptr<const audition_audio_u8> make_inmemory_wav(const std::vector<float> & pcm) {
+    auto wav = std::make_shared<audition_audio_u8>();
+    if (!omni_pcm16k_to_wav(pcm.data(), static_cast<int32_t>(pcm.size()), wav->buf)) {
+        return nullptr;
+    }
+    return wav;
+}
+
+static bool same_prefix_state(const audition_prefix_state & a, const audition_prefix_state & b) {
+    return a.kv == b.kv && a.n_used == b.n_used && a.iter == b.iter && a.mel_samples == b.mel_samples &&
+           std::memcmp(&a.mel_max, &b.mel_max, sizeof(a.mel_max)) == 0 && a.fixed_mel_floor == b.fixed_mel_floor;
+}
+
+// The JNI layer hands PCM units to the audio encoder as in-memory WAV bytes instead of
+// temporary WAV files. The bytes, the decoded mel, the APM output and the LLM/APM state
+// after a full prefill must equal the temporary-file path bit for bit.
+static int test_inmemory_pcm_wav_parity() {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = fs::temp_directory_path() / ("test-pcm-wav-" + std::to_string(stamp));
+    CHECK(fs::create_directory(dir));
+    struct cleanup_directory {
+        fs::path path;
+        ~cleanup_directory() {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    } cleanup{dir};
+    const auto legacy_path = (dir / "legacy.wav").string();
+
+    // 1. Byte parity with the removed writer, across block boundaries and edge values.
+    std::vector<uint8_t> reused;
+    int byte_cases = 0;
+    for (int32_t count : {1, 2, 17, 1599, 1600, 1601, 2047, 2048, 2049, 4096, 16000, 16001, 48007}) {
+        for (uint32_t seed : {1u, 2u, 3u, 4u}) {
+            const auto pcm = make_pcm_fixture(count, seed * 977u + static_cast<uint32_t>(count));
+            CHECK(legacy_write_pcm16k_wav(legacy_path, pcm.data(), count));
+            const auto legacy = read_test_file_bytes(legacy_path);
+            std::vector<uint8_t> fresh;
+            CHECK(omni_pcm16k_to_wav(pcm.data(), count, fresh));
+            CHECK(fresh == legacy && fresh.size() == 44u + 2u * static_cast<size_t>(count));
+            // A reused buffer (larger or smaller) must hold exactly the new image.
+            CHECK(omni_pcm16k_to_wav(pcm.data(), count, reused));
+            CHECK(reused == legacy);
+            ++byte_cases;
+        }
+    }
+    {
+        // Shrinking reuse: a large previous image must not leak into a short one.
+        const auto pcm = make_pcm_fixture(3, 5u);
+        CHECK(legacy_write_pcm16k_wav(legacy_path, pcm.data(), 3));
+        CHECK(reused.size() > 50 && omni_pcm16k_to_wav(pcm.data(), 3, reused));
+        CHECK(reused == read_test_file_bytes(legacy_path));
+        ++byte_cases;
+    }
+    const float one = 0.5f;
+    std::vector<uint8_t> rejected{1, 2, 3};
+    for (int32_t count : {0, -1, (std::numeric_limits<int32_t>::max() - 36) / 2 + 1}) {
+        CHECK(!legacy_write_pcm16k_wav(legacy_path, &one, count));
+        CHECK(!omni_pcm16k_to_wav(&one, count, rejected));
+    }
+    CHECK(!legacy_write_pcm16k_wav(legacy_path, nullptr, 1) && !omni_pcm16k_to_wav(nullptr, 1, rejected));
+    CHECK((rejected == std::vector<uint8_t>{1, 2, 3}));
+
+    // 2. APM parity: mel, embeddings and streaming APM state, file bytes vs in-memory bytes.
+    const auto audio_path = (dir / "audio.gguf").string();
+    CHECK(write_duplex_audio_fixture(audio_path));
+    using audition_ptr = std::unique_ptr<audition_ctx, decltype(&audition_free)>;
+    audition_ptr apm_file(audition_init(audio_path.c_str(), {false, GGML_LOG_LEVEL_ERROR}), audition_free);
+    audition_ptr apm_mem(audition_init(audio_path.c_str(), {false, GGML_LOG_LEVEL_ERROR}), audition_free);
+    CHECK(apm_file && apm_mem);
+    audition_set_streaming_mel_floor(apm_file.get(), true);
+    audition_set_streaming_mel_floor(apm_mem.get(), true);
+    const int n_embd = audition_n_mmproj_embd(apm_file.get());
+    CHECK(n_embd > 0);
+    int apm_units = 0;
+    // Mel parity covers short, unaligned and long units; >5 s in total crosses the dynamic
+    // mel-floor switch. The synthetic encoder holds 64 positions, so only the short units
+    // (mel only for the rest) also run through the APM.
+    for (int32_t count : {700, 1600, 2049, 16000, 24001, 3200, 16000, 32000, 1601}) {
+        const auto pcm = make_pcm_fixture(count, 100u + static_cast<uint32_t>(apm_units), 0.8f);
+        CHECK(legacy_write_pcm16k_wav(legacy_path, pcm.data(), count));
+        audition_audio_u8 from_file{};
+        from_file.buf = read_test_file_bytes(legacy_path);
+        const auto from_mem = make_inmemory_wav(pcm);
+        CHECK(from_mem && from_mem->buf == from_file.buf);
+
+        audition_audio_f32 * mel_file = nullptr;
+        audition_audio_f32 * mel_mem = nullptr;
+        CHECK(audition_audio_preprocess(apm_file.get(), &from_file, &mel_file));
+        CHECK(audition_audio_preprocess(apm_mem.get(), from_mem.get(), &mel_mem));
+        std::unique_ptr<audition_audio_f32, decltype(&audition_audio_f32_free)> mf(mel_file, audition_audio_f32_free);
+        std::unique_ptr<audition_audio_f32, decltype(&audition_audio_f32_free)> mm(mel_mem, audition_audio_f32_free);
+        CHECK(mf->nx == mm->nx && mf->ny == mm->ny && mf->buf.size() == mm->buf.size() && !mf->buf.empty());
+        CHECK(std::memcmp(mf->buf.data(), mm->buf.data(), mf->buf.size() * sizeof(float)) == 0);
+
+        if (count > 3200) {
+            ++apm_units;
+            continue;
+        }
+        audition_whisper_clear_kv_cache(apm_file.get());
+        audition_whisper_clear_kv_cache(apm_mem.get());
+        const int tokens = audition_n_output_tokens(apm_file.get(), mf.get());
+        CHECK(tokens > 0 && tokens == audition_n_output_tokens(apm_mem.get(), mm.get()));
+        std::vector<float> emb_file(static_cast<size_t>(tokens) * n_embd);
+        std::vector<float> emb_mem(emb_file.size());
+        CHECK(audition_audio_encode(apm_file.get(), 1, mf.get(), emb_file.data(), emb_file.size()));
+        CHECK(audition_audio_encode(apm_mem.get(), 1, mm.get(), emb_mem.data(), emb_mem.size()));
+        CHECK(std::memcmp(emb_file.data(), emb_mem.data(), emb_file.size() * sizeof(float)) == 0);
+
+        audition_prefix_state state_file;
+        audition_prefix_state state_mem;
+        CHECK(audition_capture_prefix_state(apm_file.get(), state_file, SIZE_MAX));
+        CHECK(audition_capture_prefix_state(apm_mem.get(), state_mem, SIZE_MAX));
+        CHECK(same_prefix_state(state_file, state_mem));
+        ++apm_units;
+    }
+
+    // 3. End to end through the production entry points with the real APM and no encoder hooks.
+    auto model = make_duplex_hybrid_model();
+    CHECK(model && llama_model_is_hybrid(model.get()));
+    std::vector<std::vector<float>> units;
+    for (int32_t count : {1600, 2049, 3200}) {
+        units.push_back(make_pcm_fixture(count, 300u + static_cast<uint32_t>(units.size()), 0.6f));
+    }
+    struct run_result {
+        std::vector<uint8_t> llm;
+        audition_prefix_state apm;
+        std::vector<std::string> frames;
+    };
+    enum class handoff { file, memory, memory_quiet, none };
+    // Every stream_prefill route an Android audio unit can take. The JNI context runs with
+    // async on: nativePrefillUnit reaches simplex_async or duplex_direct (then
+    // nativeDecodeUnit), nativeDuplexPushUnit reaches duplex_session.
+    enum class route { sync, simplex_async, duplex_direct, duplex_session };
+    const auto run = [&](handoff mode, route path_kind, run_result & out) -> int {
+        const bool duplex = path_kind == route::duplex_direct || path_kind == route::duplex_session;
+        const bool session = path_kind == route::duplex_session;
+        auto cparams = llama_context_default_params();
+        cparams.n_ctx = 4096;
+        cparams.n_batch = cparams.n_ubatch = 32;
+        cparams.n_threads = cparams.n_threads_batch = 1;
+        llama_context_ptr llm(llama_init_from_model(model.get(), cparams));
+        CHECK(llm);
+        common_params config;
+        config.n_ctx = 4096;
+        config.n_batch = 32;
+        config.n_predict = 2;
+        config.cpuparams.n_threads = 1;
+        auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+        ctx->owns_model = false;
+        ctx->params = &config;
+        ctx->ctx_llama = llm.get();
+        ctx->model = model.get();
+        ctx->duplex_mode = ctx->duplex_slot_protocol = duplex;
+        ctx->async = path_kind != route::sync;
+        ctx->media_type = 1;
+        ctx->force_listen_count = 64;
+        ctx->audio_voice_clone_prompt = "<|im_start|>abc abc";
+        ctx->audio_assistant_prompt = "<|im_end|>cab";
+        ctx->ctx_audio = audition_init(audio_path.c_str(), {false, GGML_LOG_LEVEL_ERROR});
+        CHECK(ctx->ctx_audio);
+        audition_set_streaming_mel_floor(ctx->ctx_audio, true);
+        if (path_kind == route::simplex_async) {
+            ctx->llm_thread_info = new LLMThreadInfo(1000); // as omni_init; freed by omni_free
+        }
+        if (session) {
+            CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+            OmniDuplexFrame both;
+            both.aud_fname = (dir / "unused.wav").string();
+            both.aud_wav = make_inmemory_wav(units[0]);
+            CHECK(omni_duplex_push_frame(ctx.get(), both) == -1);
+        } else {
+            CHECK(stream_prefill(ctx.get(), "", "", 0));
+        }
+        for (size_t i = 0; i < units.size(); ++i) {
+            const auto & pcm = mode == handoff::memory_quiet
+                ? make_pcm_fixture(static_cast<int32_t>(units[i].size()), 300u + static_cast<uint32_t>(i), 0.3f)
+                : units[i];
+            std::string path;
+            std::shared_ptr<const audition_audio_u8> wav;
+            if (mode == handoff::file) {
+                path = (dir / ("unit_" + std::to_string(i) + ".wav")).string();
+                CHECK(legacy_write_pcm16k_wav(path, pcm.data(), static_cast<int32_t>(pcm.size())));
+            } else if (mode != handoff::none) {
+                wav = make_inmemory_wav(pcm);
+                CHECK(wav);
+            }
+            // Without audio the duplex control is a silent continuation tick: a text event would
+            // sample a token, and this fixture context has no sampler.
+            const std::string text = mode == handoff::none && !duplex ? "abc" : "";
+            if (session) {
+                OmniDuplexFrame frame;
+                frame.aud_fname = path;
+                frame.aud_wav = wav;
+                frame.text = text;
+                frame.user_seq = static_cast<int64_t>(i) + 1;
+                CHECK(omni_duplex_push_frame(ctx.get(), frame) == static_cast<int64_t>(i) + 1);
+            } else {
+                CHECK(stream_prefill(ctx.get(), path, "", static_cast<int>(i) + 1, -1, text, nullptr, nullptr, wav));
+                if (path_kind == route::simplex_async) {
+                    ctx->llm_thread_info->wait_for_prefill();
+                } else if (duplex) {
+                    CHECK(stream_decode(ctx.get(), "", static_cast<int>(i)));
+                    out.frames.push_back(std::to_string(ctx->ended_with_listen.load()) + "|" +
+                                         std::to_string(ctx->n_past));
+                }
+            }
+        }
+        if (!duplex && mode != handoff::none) {
+            // A wrapped unit counter reaches index 0 after initialization; it stays a user unit.
+            std::string path;
+            std::shared_ptr<const audition_audio_u8> wav;
+            if (mode == handoff::file) {
+                path = (dir / "unit_wrap.wav").string();
+                CHECK(legacy_write_pcm16k_wav(path, units[0].data(), static_cast<int32_t>(units[0].size())));
+            } else {
+                wav = make_inmemory_wav(mode == handoff::memory_quiet
+                    ? make_pcm_fixture(static_cast<int32_t>(units[0].size()), 300u, 0.3f) : units[0]);
+            }
+            CHECK(stream_prefill(ctx.get(), path, "", 0, -1, "", nullptr, nullptr, wav));
+            if (path_kind == route::simplex_async) {
+                ctx->llm_thread_info->wait_for_prefill();
+            }
+        }
+        if (session) {
+            // Units were queued back to back with no caller-held references; collect them now.
+            for (size_t i = 0; i < units.size(); ++i) {
+                OmniDuplexFrameResult res{};
+                CHECK(omni_duplex_wait_next_frame(ctx.get(), &res, 10000));
+                CHECK(res.ok && res.user_seq == static_cast<int64_t>(i) + 1);
+                out.frames.push_back(std::to_string(res.is_speak) + "|" + std::to_string(res.n_past_after) + "|" + res.text);
+            }
+        }
+        // Capture before cleanup: omni_prepare_for_reuse resets the streaming mel history.
+        llama_synchronize(llm.get());
+        out.llm.resize(llama_state_seq_get_size(llm.get(), 0));
+        CHECK(llama_state_seq_get_data(llm.get(), out.llm.data(), out.llm.size(), 0) == out.llm.size());
+        CHECK(audition_capture_prefix_state(ctx->ctx_audio, out.apm, SIZE_MAX));
+        omni_prepare_for_reuse(ctx.get());
+        ctx.reset();
+        return 0;
+    };
+
+    for (route path_kind : {route::sync, route::simplex_async, route::duplex_direct, route::duplex_session}) {
+        const bool duplex = path_kind == route::duplex_direct || path_kind == route::duplex_session;
+        run_result file{};
+        run_result memory{};
+        run_result quiet{};
+        run_result none{};
+        CHECK(run(handoff::file, path_kind, file) == 0);
+        const auto files_before = std::distance(fs::directory_iterator(dir), fs::directory_iterator{});
+        CHECK(run(handoff::memory, path_kind, memory) == 0);
+        CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator{}) == files_before);
+        CHECK(run(handoff::memory_quiet, path_kind, quiet) == 0);
+        CHECK(run(handoff::none, path_kind, none) == 0);
+
+        CHECK(!file.llm.empty() && file.llm == memory.llm);
+        CHECK(same_prefix_state(file.apm, memory.apm) && file.apm.n_used > 0);
+        CHECK(file.frames == memory.frames);
+        // Controls: the in-memory audio is really encoded and the comparison is sensitive.
+        CHECK(!same_prefix_state(memory.apm, quiet.apm) && memory.llm != quiet.llm);
+        CHECK(!same_prefix_state(memory.apm, none.apm) && memory.llm != none.llm);
+        static const char * const names[] = {"sync", "simplex async", "duplex direct", "duplex session"};
+        std::printf("in-memory PCM handoff (%s): llm=%zu apm=%zu bytes, bit-identical to temp WAV\n",
+                    names[static_cast<int>(path_kind)], file.llm.size(), file.apm.kv.size());
+        (void) duplex;
+    }
+
+    // 4. Contract: in-memory audio is a user unit and excludes an audio path.
+    {
+        auto cparams = llama_context_default_params();
+        cparams.n_ctx = 512;
+        cparams.n_batch = cparams.n_ubatch = 32;
+        llama_context_ptr llm(llama_init_from_model(model.get(), cparams));
+        common_params config;
+        config.n_ctx = 512;
+        config.n_batch = 32;
+        auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+        ctx->owns_model = false;
+        ctx->params = &config;
+        ctx->ctx_llama = llm.get();
+        ctx->model = model.get();
+        const auto wav = make_inmemory_wav(units[0]);
+        CHECK(!stream_prefill(ctx.get(), "", "", 0, -1, "", nullptr, nullptr, wav));
+        CHECK(!stream_prefill(ctx.get(), legacy_path, "", 1, -1, "", nullptr, nullptr, wav));
+        CHECK(!ctx->system_prompt_initialized && ctx->n_past == 0);
+    }
+
+    std::printf("in-memory PCM WAV parity: %d byte cases, %d APM units\n", byte_cases, apm_units);
+    return 0;
+}
+
 static void set_test_env(const char * name, const char * value) {
 #ifdef _WIN32
     _putenv_s(name, value ? value : "");
@@ -6224,6 +6607,31 @@ static int test_duplex_audio_first_slow_vision_zero_block() {
             std::chrono::duration<double, std::milli>(clock::now() - t_preempt).count();
         CHECK(preempt_ms < 500.0);
 
+        // 2b. Audio + image + event text: audio presence keeps the slow vision off the audio path,
+        //     whether the audio arrives as a file path or as in-memory WAV bytes.
+        ctx->ctx_sampler = common_sampler_init(model.get(), config.sampling);
+        int64_t seq = 7;
+        for (bool in_memory : {false, true}) {
+            OmniDuplexFrame ev;
+            if (in_memory) {
+                ev.aud_wav = make_inmemory_wav(std::vector<float>(1600, 0.1f));
+            } else {
+                ev.aud_fname = "event_audio.wav";
+            }
+            ev.raw_rgb = make_valid_test_rgb(static_cast<uint8_t>(seq));
+            ev.text = "<tool_response>ok</tool_response>";
+            ev.user_seq = seq;
+            const auto t_event = clock::now();
+            CHECK(omni_duplex_push_frame(ctx.get(), ev) == seq);
+            OmniDuplexFrameResult ev_res{};
+            CHECK(omni_duplex_wait_next_frame(ctx.get(), &ev_res, 3000));
+            CHECK(ev_res.ok && ev_res.user_seq == seq);
+            const double event_ms =
+                std::chrono::duration<double, std::milli>(clock::now() - t_event).count();
+            CHECK(event_ms < 500.0);
+            ++seq;
+        }
+
         stop_sleep.store(true, std::memory_order_release);
         omni_prepare_for_reuse(ctx.get());
         omni_duplex_set_encoder_hooks(ctx.get(), nullptr, nullptr);
@@ -7092,6 +7500,7 @@ int main(int argc, char ** argv) {
 #endif
     if (test_first_tts_conditioning_kv_parity() != 0) return 1;
     if (test_duplex_warm_prefix() != 0) return 1;
+    if (test_inmemory_pcm_wav_parity() != 0) return 1;
     if (test_sidecar_paths() != 0) return 1;
     if (test_omni_o55_vpm() != 0) return 1;
     if (test_concurrent_backend_registration() != 0) return 1;

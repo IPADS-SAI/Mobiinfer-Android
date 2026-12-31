@@ -33,6 +33,7 @@ struct vision_ctx;
 struct vision_image_u8;
 struct audition_ctx;
 struct audition_audio_f32;
+struct audition_audio_u8;
 struct audition_prefix_state;
 struct common_speculative;
 
@@ -299,6 +300,7 @@ struct projector_model {
 using audio_output_cb_t = std::function<void(const float * samples, int n_samples, int sample_rate, bool is_final, uint64_t generation)>;
 
 // Optional internal encoder hooks (nullptr in production; used by host concurrency tests).
+// The audio hook receives only the path; it is empty for in-memory (aud_wav) audio.
 using omni_duplex_vision_encode_hook_t = std::function<bool(
     const std::string & img_fname,
     const vision_image_u8 * raw_rgb,
@@ -996,7 +998,9 @@ bool stream_prefill(struct omni_context * ctx_omni,
                             int max_slice_nums = -1,  // -1 表示使用全局设置，>=1 表示本次 prefill 的 slice 数量
                             std::string text = "",
                             const OmniDuplexFrameTag * frame = nullptr,
-                            std::shared_ptr<const vision_image_u8> raw_rgb = nullptr);
+                            std::shared_ptr<const vision_image_u8> raw_rgb = nullptr,
+                            // In-memory WAV bytes for a user unit (exclusive with aud_fname; not for system prompt init).
+                            std::shared_ptr<const audition_audio_u8> aud_wav = nullptr);
 
 bool stream_decode(struct omni_context * ctx_omni,
                         std::string debug_dir,
@@ -1030,6 +1034,7 @@ struct OmniDuplexFrame {
     int max_slice_nums = -1;        // 与 stream_prefill 同义；-1 表示用全局
     int64_t user_seq = 0;           // 调用方自定义序号，原样回传到 result
     std::shared_ptr<const vision_image_u8> raw_rgb; // Owned live snapshot, exclusive with img_fname.
+    std::shared_ptr<const audition_audio_u8> aud_wav; // Owned in-memory WAV bytes, exclusive with aud_fname.
 };
 
 struct OmniDuplexFrameResult {

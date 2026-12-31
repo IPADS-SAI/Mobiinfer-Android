@@ -2240,7 +2240,7 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
 
 bool audition_audio_preprocess(
     audition_ctx * ctx,
-    audition_audio_u8 * audio,
+    const audition_audio_u8 * audio,
     audition_audio_f32 ** out_mel) {
     const unsigned char * audio_data = audio->buf.data();
     size_t audio_data_len = audio->buf.size();
