@@ -203,6 +203,9 @@ public:
         try {
             sync_before_yield();
         } catch (...) {
+            // Fail closed: keep Owner::LLM if HTP drain threw instead of handing
+            // an unsynchronized session to Vision.
+            return 0;
         }
         uint64_t token = 0;
         {
