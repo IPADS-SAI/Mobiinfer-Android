@@ -613,6 +613,106 @@ void test_runtime_boundaries() {
     REQUIRE(llama_set_sampler(ctx.get(), 0, nullptr), "disable backend sampling");
 }
 
+// Logit-level companion of test-qwen35-q80-paged-kv Test 6: on this synthetic Qwen4 hybrid the
+// recurrent rollback plane visibly changes the logits, so reading the wrong plane is detected
+// directly. Every scenario must match a plain decode of the same tokens (up to rounding from
+// the different batch splits; a wrong plane changes the logits by ~1e-1 here).
+void test_rollback_index_follows_sequences() {
+    auto model = make_synthetic_qwen4_model(/*n_layer=*/ 8, /*n_ctx_train=*/ 512, /*seed=*/ 20261231, /*with_ple=*/ false);
+    ScopedEnv env_rs("LLAMA_QWEN4_RS", "4");
+
+    auto decode = [](llama_context * ctx, const std::vector<llama_token> & toks, llama_pos pos0,
+                     std::vector<llama_seq_id> seqs) {
+        llama_batch batch = llama_batch_init((int32_t) toks.size(), 0, (int32_t) seqs.size());
+        for (size_t i = 0; i < toks.size(); ++i) {
+            batch.token[i]    = toks[i];
+            batch.pos[i]      = pos0 + (llama_pos) i;
+            batch.n_seq_id[i] = (int32_t) seqs.size();
+            for (size_t j = 0; j < seqs.size(); ++j) {
+                batch.seq_id[i][j] = seqs[j];
+            }
+            batch.logits[i] = i + 1 == toks.size();
+        }
+        batch.n_tokens = (int32_t) toks.size();
+        const int rc = llama_decode(ctx, batch);
+        llama_batch_free(batch);
+        REQUIRE(rc == 0, "llama_decode failed");
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        REQUIRE(logits != nullptr, "logits null");
+        return std::vector<float>(logits, logits + kSynthVocabSize);
+    };
+
+    const float tol = 1e-4f;
+    const std::vector<llama_token> accepted = { 1, 5, 9, 11, 13 }; // prompt + 2 accepted drafts
+    const llama_token next = 23;
+
+    auto ref = make_ctx(model.get());
+    REQUIRE(llama_n_rs_seq(ref.get()) == 4, "rollback ring enabled");
+    decode(ref.get(), accepted, 0, { 0 });
+    const auto logits_accepted = decode(ref.get(), { next }, 5, { 0 });
+    auto ref_fresh = make_ctx(model.get());
+    const auto logits_fresh = decode(ref_fresh.get(), { 7, 3, 8 }, 0, { 0 });
+
+    // verify positions 3..6 for `seq`, then keep [0, 5): rollback selects plane 2
+    auto verify_and_rollback = [&](llama_context * ctx, llama_seq_id seq) {
+        decode(ctx, { 1, 5, 9 }, 0, { seq });
+        decode(ctx, { 11, 13, 17, 19 }, 3, { seq });
+        REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx), seq, 5, -1), "rollback accepted");
+    };
+
+    // copy after rollback: the copy continues from the accepted state
+    {
+        auto ctx = make_ctx(model.get(), false, 2);
+        verify_and_rollback(ctx.get(), 0);
+        llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
+        CHECK(max_abs_diff(logits_accepted, decode(ctx.get(), { next }, 5, { 1 })) <= tol, "copied sequence continues from the accepted state");
+        CHECK(max_abs_diff(logits_accepted, decode(ctx.get(), { next }, 5, { 0 })) <= tol, "source continues from the accepted state");
+    }
+
+    // a sequence id reused after its rolled-back sequence was removed starts from the zero state
+    for (int via_keep = 0; via_keep < 2; ++via_keep) {
+        auto ctx = make_ctx(model.get(), false, 2);
+        const llama_seq_id victim = via_keep ? 1 : 0;
+        verify_and_rollback(ctx.get(), victim);
+        if (via_keep) {
+            llama_memory_seq_keep(llama_get_memory(ctx.get()), 0);
+        } else {
+            REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), victim, 0, 1000), "finite full removal");
+        }
+        CHECK(max_abs_diff(logits_fresh, decode(ctx.get(), { 7, 3, 8 }, 0, { victim })) <= tol, "reused sequence id starts fresh");
+    }
+
+    // seq 1 reached position 4 via rollback (plane 2), seq 0 via plain decode (plane 0): a token
+    // for { 1, 0 } continues from seq 1's cell and must read seq 1's plane
+    {
+        auto ctx = make_ctx(model.get(), false, 2);
+        verify_and_rollback(ctx.get(), 1);
+        decode(ctx.get(), accepted, 0, { 0 });
+        CHECK(max_abs_diff(logits_accepted, decode(ctx.get(), { next }, 5, { 1, 0 })) <= tol, "shared token reads the first sequence's plane");
+    }
+
+    // a rolled-back tail shared by seqs { 1, 2 } is not disturbed by a batch for other sequences
+    {
+        auto ctx = make_ctx(model.get(), false, 4);
+        decode(ctx.get(), { 2, 4 }, 0, { 0 });
+        verify_and_rollback(ctx.get(), 1);
+        llama_memory_seq_cp(llama_get_memory(ctx.get()), 1, 2, -1, -1);
+        decode(ctx.get(), { 6, 8 }, 0, { 3 });
+
+        llama_batch batch = llama_batch_init(2, 0, 1);
+        const llama_seq_id seqs[2] = { 0, 3 };
+        for (int k = 0; k < 2; ++k) {
+            batch.token[k] = 10 + k; batch.pos[k] = 2; batch.n_seq_id[k] = 1; batch.seq_id[k][0] = seqs[k]; batch.logits[k] = 1;
+        }
+        batch.n_tokens = 2;
+        REQUIRE(llama_decode(ctx.get(), batch) == 0, "batch for seqs 0 and 3");
+        llama_batch_free(batch);
+
+        CHECK(max_abs_diff(logits_accepted, decode(ctx.get(), { next }, 5, { 1 })) <= tol, "untouched shared tail keeps its plane (seq 1)");
+        CHECK(max_abs_diff(logits_accepted, decode(ctx.get(), { next }, 5, { 2 })) <= tol, "untouched shared tail keeps its plane (seq 2)");
+    }
+}
+
 void test_deferred_commit_exact_parity() {
     auto model = make_synthetic_qwen4_model(/*n_layer=*/ 8, /*n_ctx_train=*/ 512, /*seed=*/ 20261215, /*with_ple=*/ true);
 
@@ -807,6 +907,7 @@ int main() {
     test_interrupted_hybrid_read();
     test_runtime_boundaries();
     test_deferred_commit_exact_parity();
+    test_rollback_index_follows_sequences();
     std::printf("test-gdn-deferred-commit: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
