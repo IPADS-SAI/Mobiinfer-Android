@@ -7113,6 +7113,15 @@ static int test_persistent_duplex_prefix() {
     p.n_ctx = 2048;
     CHECK(!prepare(*cold)); // prefix prefill would require a rollover
     p.n_ctx = 4096;
+    {
+        llama_model_kv_override o{};
+        std::snprintf(o.key, sizeof(o.key), "%s", "general.test_override");
+        o.tag = LLAMA_KV_OVERRIDE_TYPE_INT;
+        o.val_i64 = 1;
+        p.kv_overrides = {o, llama_model_kv_override{}};
+        CHECK(!prepare(*cold)); // metadata overrides are not part of the key
+        p.kv_overrides.clear();
+    }
     auto original = prepare(*cold);
     CHECK(original);
     CHECK(!prepare(*cold)); // concurrent owners must fall back, not race the index

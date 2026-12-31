@@ -73,6 +73,9 @@ std::shared_ptr<OmniPrefixSnapshot> OmniPrefixSnapshot::prepare(
     const auto & p = *ctx.params;
     // Mutable adapters and residual projections need their own identity contract.
     if (!p.lora_adapters.empty() || !p.control_vectors.empty() || !p.residual_proj_path.empty()) return {};
+    // GGUF metadata overrides (e.g. RMS epsilon) change prefix KV but are not keyed.
+    if (std::any_of(p.kv_overrides.begin(), p.kv_overrides.end(),
+                    [](const llama_model_kv_override & o) { return o.key[0] != 0; })) return {};
     try {
         auto result = std::make_shared<OmniPrefixSnapshot>();
         result->tokens = common_tokenize(ctx.ctx_llama, prefix, false, true);
