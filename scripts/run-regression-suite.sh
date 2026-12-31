@@ -425,6 +425,8 @@ run_tier_l0() {
             "python3 -B bench/t2i/run_t2i_bench.py --self-test && python3 -B -m unittest -v bench/t2i/test_t2i_bench.py"
         run_check L0 "bench_device_regress_unittest" \
             "python3 -B -m unittest -v bench/device_regress/test_device_regress.py"
+        run_check L0 "bench_omni_duplex_ab_unittest" \
+            "python3 -B -m unittest discover -s bench/omni_duplex_ab -p 'test_*.py' -v"
         run_check L0 "bench_qwen4_multiturn_unittest" \
             "cd bench/qwen4-multiturn && python3 -B -m unittest -v test_run.py"
         run_check L0 "tools_imagegen_prepare_sdcpp" \
