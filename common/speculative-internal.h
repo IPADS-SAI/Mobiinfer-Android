@@ -226,7 +226,8 @@ struct common_speculative_io_tracker {
             const common_speculative_io_adaptive_config & cfg,
             const llama_moe_io_telemetry & io_snap,
             size_t sid,
-            bool deterministic = false) {
+            bool deterministic = false,
+            int32_t cur_n_kv = -1) {
         if (!zero_step_active[sid]) {
             return;
         }
@@ -247,6 +248,14 @@ struct common_speculative_io_tracker {
             zobs.n_expert        = n_tgt_expert;
             zobs.window_ratio    = win_ratio;
             state[sid].observe(cfg, zobs, step_caller_cap[sid]);
+            return;
+        }
+        // A k=0 (nospec) step commits exactly one target token. If the caller skipped
+        // draft() in between (Omni chunk step 0 / n_draft_req == 0, server steps that
+        // bypass drafting), or prefill / KV shift / rollback intervened, the elapsed
+        // wall-clock and MoE deltas span more than one k=0 decode and must not be fed
+        // into the k=0 cost estimators. Callers that pass no position keep the old path.
+        if (cur_n_kv >= 0 && cur_n_kv != step_n_kv[sid] + 1) {
             return;
         }
         const int64_t settle_us = ggml_time_us();

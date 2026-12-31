@@ -1599,6 +1599,94 @@ static void test_ngram_window_per_draft_family() {
     }
 }
 
+// A pending k=0 sample must describe exactly one committed target token. Omni duplex skips
+// draft() on chunk step 0 (and when n_draft_req == 0); the server can skip drafting too. The
+// next settle must not charge the inter-chunk wait / prefill misses to the k=0 cost model.
+static void test_zero_step_settle_requires_one_token() {
+    common_speculative_io_adaptive_config cfg{};
+    cfg.enabled = true;
+
+    auto arm = [](common_speculative_io_tracker & tr, int64_t age_us, bool det) {
+        tr.zero_step_active[0]   = 1;
+        tr.step_deterministic[0] = det ? 1 : 0;
+        tr.step_start_us[0]      = ggml_time_us() - age_us;
+        tr.step_snap[0]          = llama_moe_io_telemetry{};
+        tr.step_caller_cap[0]    = 5;
+        tr.step_n_kv[0]          = 4096;
+    };
+    llama_moe_io_telemetry gap{};   // chunk boundary: ~1.2 s, prefill misses, I/O wait
+    gap.total_unique  = 3000;
+    gap.total_miss    = 2400;
+    gap.total_wait_ns = 600000000;
+    gap.window_width  = 192;
+    gap.window_max_rows = 8;
+    llama_moe_io_telemetry one = gap; // genuine k=0 decode: ~69 ms, warm window
+    one.total_unique  = 100;
+    one.total_miss    = 2;
+    one.total_wait_ns = 1000000;
+
+    // Stale: position moved by 66 (prefill + step 0) -> discarded, flag cleared.
+    {
+        common_speculative_io_tracker tr;
+        tr.init(1, 256);
+        arm(tr, 1200000, false);
+        tr.settle_zero_step(cfg, gap, 0, false, 4162);
+        CHECK(tr.zero_step_active[0] == 0);
+        CHECK(tr.state[0].stats.n_updates == 0u);
+        CHECK(tr.state[0].obs_comp_cnt[0] == 0u);
+    }
+    // Skipped draft step: two tokens committed -> discarded.
+    {
+        common_speculative_io_tracker tr;
+        tr.init(1, 256);
+        arm(tr, 140000, false);
+        tr.settle_zero_step(cfg, one, 0, false, 4098);
+        CHECK(tr.state[0].stats.n_updates == 0u);
+    }
+    // Warm k=0 cost estimate must survive a chunk boundary untouched.
+    {
+        common_speculative_io_tracker tr;
+        tr.init(1, 256);
+        arm(tr, 69000, false);
+        tr.settle_zero_step(cfg, one, 0, false, 4097);
+        const float warm = tr.state[0].obs_comp_ms_ema[0];
+        const float miss1 = tr.state[0].miss1_ema;
+        CHECK(tr.state[0].obs_comp_cnt[0] == 1u);
+        arm(tr, 1200000, false);
+        tr.settle_zero_step(cfg, gap, 0, false, 4162);
+        CHECK(tr.state[0].obs_comp_cnt[0] == 1u);
+        CHECK(tr.state[0].obs_comp_ms_ema[0] == warm);
+        CHECK(tr.state[0].miss1_ema == miss1);
+    }
+    // Genuine consecutive k=0 step -> recorded exactly as before.
+    {
+        common_speculative_io_tracker tr;
+        tr.init(1, 256);
+        arm(tr, 69000, false);
+        tr.settle_zero_step(cfg, one, 0, false, 4097);
+        CHECK(tr.state[0].stats.n_updates == 1u);
+        CHECK(tr.state[0].obs_comp_cnt[0] == 1u);
+        CHECK(tr.state[0].obs_comp_ms_ema[0] > 50.0f && tr.state[0].obs_comp_ms_ema[0] < 200.0f);
+    }
+    // Callers that pass no position keep the previous behavior.
+    {
+        common_speculative_io_tracker tr;
+        tr.init(1, 256);
+        arm(tr, 69000, false);
+        tr.settle_zero_step(cfg, one, 0, false);
+        CHECK(tr.state[0].stats.n_updates == 1u);
+    }
+    // Deterministic mode never reads wall-clock and is unchanged (still settles).
+    {
+        common_speculative_io_tracker tr;
+        tr.init(1, 256);
+        arm(tr, 1200000, true);
+        tr.settle_zero_step(cfg, gap, 0, true, 4162);
+        CHECK(tr.state[0].stats.n_updates == 1u);
+        CHECK(tr.state[0].obs_comp_cnt[0] == 0u);
+    }
+}
+
 void test_deterministic_mode_ignores_wall_clock_and_moe_cache_jitter() {
     // Regression test for VLM/text greedy determinism across repeats:
     // Repeated identical greedy/seeded requests see wildly different wall-clock latency
@@ -1866,6 +1954,7 @@ void test_cold_step0_compute_outlier_does_not_trigger_blackout() {
 
 int main() {
     test_ngram_window_per_draft_family();
+    test_zero_step_settle_requires_one_token();
     test_window_max_rows_hard_cap();
     test_low_w_prose_contracts_to_1();
     test_low_w_code_preserves_depth();
