@@ -904,6 +904,17 @@ target_include_directories(test-htp-prof-contract PRIVATE
 llama_test(test-htp-prof-contract)
 set_tests_properties(test-htp-prof-contract PROPERTIES TIMEOUT 30)
 
+if (NOT WIN32)
+    add_executable(test-htp-work-queue test-htp-work-queue.c)
+    set_property(TARGET test-htp-work-queue PROPERTY C_STANDARD 11)
+    target_include_directories(test-htp-work-queue PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/htp-work-queue-stubs
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+    target_link_libraries(test-htp-work-queue PRIVATE Threads::Threads)
+    llama_test(test-htp-work-queue)
+    set_tests_properties(test-htp-work-queue PROPERTIES TIMEOUT 30)
+endif()
+
 # Elastic window / HTP slab device harnesses.
 llama_build(moe-window-resize.cpp)
 llama_build(test-htp-many-mmaps.cpp)
@@ -1510,6 +1521,7 @@ set(MOBI_L0_CTESTS
     test-htp-prof-contract
     test-htp-repack-partial
     test-htp-slab-table
+    test-htp-work-queue
     test-http-url
     test-image-policy
     test-jni-c-abi-guard
