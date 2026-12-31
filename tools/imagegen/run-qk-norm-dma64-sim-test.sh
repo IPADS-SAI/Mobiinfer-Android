@@ -376,7 +376,7 @@ PYEOF
     "$HBIN/hexagon-clang" "-m${ARCH}" "-mhvx=${ARCH}" -mhvx-length=128B -mhmx -O3 -DNDEBUG \
         -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers \
         -I "$TMP/stubs" -I "$HTP_DIR" -I "$HEX_DIR" -I "$GGML_DIR/src" -I "$GGML_DIR/include" \
-        "$HERE/test_qk_norm_dma64_sim.c" -lhexagon -lm -o "$SIM_ELF"
+        "$HERE/h3-v2b-sim-stubs.c" "$HERE/test_qk_norm_dma64_sim.c" -lhexagon -lm -o "$SIM_ELF"
 
     "$HBIN/hexagon-sim" "-m${ARCH}" "$SIM_ELF" 2>&1 | tee "$TMP/sim-$ARCH.out"
     if grep -q "^FAIL" "$TMP/sim-$ARCH.out" || ! grep -q "^PASS: test_qk_norm_dma64_sim" "$TMP/sim-$ARCH.out"; then

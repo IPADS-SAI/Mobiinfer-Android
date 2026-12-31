@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "82e4a3865087e6abad7efa0657c988472d42e32b",
+  "source_tree": "28bb1db1bb261c0d30be06ebef1cf617b89764fe",
   "series_file": "series",
-  "series_sha256": "6a403c1c80fa323e83e93af17aeab711b2049d530341c677a0b953dee53a88c2",
+  "series_sha256": "155842ec5f927e03b33c134c2309f903b304ad625f82c977f7ee79ae4bf3151d",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -128,6 +128,14 @@
     {
       "name": "114-hexagon-fa-unmasked-vtcm.patch",
       "sha256": "591c1b6c67b285d06bd03cc13355debe188fcf6f4a98923e1515eb98564e5ad6"
+    },
+    {
+      "name": "115-h3-rope-bit-exact.patch",
+      "sha256": "3a623a9d984476946b4f1203dcd86b651550fd285b90ba9ea23be4c7fe13773a"
+    },
+    {
+      "name": "116-h3-mega-v13.patch",
+      "sha256": "3b5665c735652ab980ddeec511eb43f03a0d4793516159a9c1bf1c6f852560bf"
     }
   ],
   "features": {
