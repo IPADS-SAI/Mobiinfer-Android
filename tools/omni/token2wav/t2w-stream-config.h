@@ -75,6 +75,14 @@ inline bool t2w_requests_nt2(const std::string & cache_override, const std::stri
            (cache_override.empty() && (nt == "2" || nt == "nt2"));
 }
 
+// Prefer an explicit caller-supplied prompt cache path/token over the process
+// environment override so runtime callers (e.g. Android JNI) never mutate environ.
+inline std::string resolve_t2w_prompt_cache_override(
+        const std::string & explicit_override,
+        const std::string & env_override) {
+    return !explicit_override.empty() ? explicit_override : env_override;
+}
+
 std::vector<std::string> t2w_prompt_cache_candidates(
         const std::string & dir, bool duplex, const std::string & cache_override, const std::string & nt);
 bool t2w_prompt_cache_is_usable(const std::string & path);

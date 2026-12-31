@@ -162,6 +162,40 @@ internal class OmniVideoCallController(
         activeCallUi?.close()
     }
 
+    internal class BoundedPerfSnapshotQueue(
+        maxCapacity: Int = MAX_PERF_SNAPSHOTS,
+    ) {
+        private val cap: Int = maxCapacity.coerceAtLeast(1)
+        private val lock = Any()
+        private val deque = ArrayDeque<Pair<String, Int>>(cap)
+        private var dropped: Int = 0
+
+        val droppedCount: Int
+            get() = synchronized(lock) { dropped }
+
+        val size: Int
+            get() = synchronized(lock) { deque.size }
+
+        fun offer(snapshot: Pair<String, Int>) {
+            synchronized(lock) {
+                if (deque.size >= cap) {
+                    deque.removeFirst()
+                    dropped++
+                }
+                deque.addLast(snapshot)
+            }
+        }
+
+        fun toList(): List<Pair<String, Int>> = synchronized(lock) { deque.toList() }
+
+        fun clear() {
+            synchronized(lock) {
+                deque.clear()
+                dropped = 0
+            }
+        }
+    }
+
     private enum class PendingQuickTool {
         NONE,
         SAVE_NOTE,
@@ -196,7 +230,7 @@ internal class OmniVideoCallController(
         private var recapPublished = false
         private var publishedRecapMode: DuplexCallMode? = null
         private var publishedRecapDurationMs = 0L
-        private val perfSnapshots = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, Int>>()
+        private val perfSnapshots = BoundedPerfSnapshotQueue(MAX_PERF_SNAPSHOTS)
         private val recap = localizedDuplexCallRecap(activity)
         private var everVideo = false
         val isBackfillingOnly: Boolean get() = session.isBackfillingOnly
@@ -690,6 +724,24 @@ internal class OmniVideoCallController(
                         Toast.makeText(activity, R.string.omni_vc_no_vision_toast, Toast.LENGTH_SHORT).show()
                         return@launch
                     }
+                    val upgradeAdmitted = withContext(Dispatchers.IO) {
+                        runCatchingNonCancellation {
+                            OmniVoiceSession.arbitrateInSessionUpgrade(
+                                context = activity.applicationContext,
+                                model = model,
+                                hasVision = true,
+                                duplexMode = true,
+                            )
+                            true
+                        }.onFailure { err ->
+                            Log.w(TAG, "Mid-call vision upgrade blocked: ${err.message}", err)
+                        }.getOrDefault(false)
+                    }
+                    if (closed || duplexCall !== call || !call.active.get()) return@launch
+                    if (!upgradeAdmitted) {
+                        Toast.makeText(activity, R.string.omni_wechat_vision_failed, Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
                     val ready = runCatchingNonCancellation { call.enableVision(path, model) }
                         .onFailure { Log.w(TAG, "Could not enable Vision for the active call", it) }
                         .getOrDefault(false)
@@ -950,6 +1002,36 @@ internal class OmniVideoCallController(
         }
 
         suspend fun runSession() {
+            // Pre-validate model/runtime capability, VMEM/RAM floor, quarantine, and busy peers
+            // before requesting foreground services or screen projection. Idle peer eviction is
+            // executed inside OmniVoiceSession.runDuplexCall().
+            val precheckHasVision = startWithCameraOn || isSharing
+            val (precheckMemory, precheck) = withContext(Dispatchers.IO) {
+                val appCtx = activity.applicationContext
+                val (probed, runtime) = EngineCapabilityArbitrator.awaitRuntimeCapabilities(appCtx)
+                val memory = EngineCapabilityArbitrator.sampleLiveMemory(appCtx)
+                val decision = EngineCapabilityArbitrator.evaluateOmniDuplex(
+                    model = model,
+                    runtime = runtime,
+                    probed = probed,
+                    sdkInt = Build.VERSION.SDK_INT,
+                    abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty(),
+                    hasVision = precheckHasVision,
+                    duplexMode = true,
+                    memory = memory,
+                    stacks = EngineCapabilityArbitrator.snapshotActiveStacks(),
+                    allowBorrowResidentLlm = true,
+                )
+                memory to decision
+            }
+            if (precheck.status == EngineCapabilityArbitrator.DecisionStatus.REJECT) {
+                OmniVoiceSession.throwForRejectedDecision(
+                    decision = precheck,
+                    memory = precheckMemory,
+                    hasVision = precheckHasVision,
+                )
+            }
+
             var foregroundServiceMs = 0L
             if (screenShareConsent == null) {
                 val startedAt = SystemClock.elapsedRealtime()
@@ -1032,7 +1114,7 @@ internal class OmniVideoCallController(
                     if (requestId == pendingQuickToolGen) clearPendingQuickTool()
                     if (requestId == quickToolPromptGen) showQuickPromptError(cameraMissing)
                 },
-                onPerfStats = { stats, underruns -> perfSnapshots.add(stats to underruns) },
+                onPerfStats = { stats, underruns -> perfSnapshots.offer(stats to underruns) },
                 onListening = { _ ->
                     if (!closed && call.active.get()) {
                         if (duplexCall == null) {
@@ -1839,6 +1921,7 @@ internal class OmniVideoCallController(
         const val MIN_HD_PREVIEW_PIXELS = 960L * 540L
         const val MAX_PREVIEW_PIXELS = 1280L * 960L
         const val MAX_SUBTITLE_CHARS = 152
+        const val MAX_PERF_SNAPSHOTS = 64
 
         const val COLOR_DOT_CONNECTING = 0xFFF59E0B.toInt()
         const val COLOR_DOT_LIVE = 0xFF34D399.toInt()

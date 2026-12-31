@@ -521,6 +521,8 @@ struct omni_context {
     
     bool async = false;
     bool apply_cpumask_to_speech = false;
+    // Explicit session policy controlling shared HTP vision offload without mutating process env.
+    bool allow_vision_htp = true;
     std::thread llm_thread;
     std::thread tts_thread;
     std::thread t2w_thread;
@@ -949,7 +951,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                                 bool duplex_mode = false,
                                 llama_model * existing_model = nullptr, llama_context * existing_ctx = nullptr,
                                 const std::string & base_output_dir = "./tools/omni/output",
-                                bool audio_use_gpu = true);
+                                bool audio_use_gpu = true,
+                                const std::string & prompt_cache_override = "",
+                                bool allow_vision_htp = true);
 
 // Stage and publish an encoder without resetting the live session. Idempotent
 // once loaded. The caller must keep the context alive through the operation.

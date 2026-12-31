@@ -1,6 +1,8 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import com.mobiinfer.demo.capability.CompatibilityReasonCode
+import com.mobiinfer.demo.capability.CompatibilityStatus
 import com.mobiinfer.demo.capability.ModelCapabilitySpec
 import com.mobiinfer.demo.imagegen.MemoryBudget
 import kotlinx.coroutines.withTimeoutOrNull
@@ -51,6 +53,39 @@ internal object EngineCapabilityArbitrator {
     /** Minimum live MemAvailable required to run ImageGen even when no peer stack is loaded. */
     const val IMAGE_SOLO_MIN_AVAIL_RAM_BYTES: Long = MemoryBudget.IMAGE_SYSTEM_RESERVE_BYTES
 
+    /**
+     * Single source of truth for MiniCPM-o Omni memory headroom and HyperOS DMA-BUF
+     * policy. Must stay 1-to-1 with `tools/omni/omni-impl.h::kOmni*`.
+     */
+    const val OMNI_MEMORY_POLICY_VERSION: Int = 1
+    const val OMNI_AUDIO_BORROW_HEADROOM_MIB: Long = 1450L
+    const val OMNI_VIDEO_BORROW_HEADROOM_MIB: Long = 2600L
+    const val OMNI_DSPARK_HEADROOM_MIB: Long = 320L
+    const val OMNI_HYPEROS_BORROW_CUSHION_MIB: Long = 512L
+    const val OMNI_HYPEROS_VOICE_MIN_AVAIL_MIB: Long = 2048L
+    const val OMNI_STANDALONE_DSPARK_MIN_AVAIL_MIB: Long = 5200L
+    const val OMNI_DUPLEX_HIGH_HEADROOM_MIN_AVAIL_MIB: Long = 7000L
+
+    /** Unified base MemAvailable headroom (MiB) mirrored 1-to-1 with `omni_borrow_base_headroom_mib`. */
+    fun omniBorrowBaseHeadroomMiB(
+        hasVision: Boolean,
+        hyperOsDmaBufCapped: Boolean = false,
+    ): Long = if (!hyperOsDmaBufCapped) {
+        if (hasVision) OMNI_VIDEO_BORROW_HEADROOM_MIB else OMNI_AUDIO_BORROW_HEADROOM_MIB
+    } else if (hasVision) {
+        OMNI_VIDEO_BORROW_HEADROOM_MIB + OMNI_HYPEROS_BORROW_CUSHION_MIB
+    } else {
+        maxOf(OMNI_AUDIO_BORROW_HEADROOM_MIB, OMNI_HYPEROS_VOICE_MIN_AVAIL_MIB)
+    }
+
+    /** Unified total borrow headroom (MiB) mirrored 1-to-1 with `omni_borrow_total_headroom_mib`. */
+    fun omniBorrowTotalHeadroomMiB(
+        hasVision: Boolean,
+        hasDraft: Boolean,
+        hyperOsDmaBufCapped: Boolean = false,
+    ): Long = omniBorrowBaseHeadroomMiB(hasVision, hyperOsDmaBufCapped) +
+        if (hasDraft && !hyperOsDmaBufCapped) OMNI_DSPARK_HEADROOM_MIB else 0L
+
     /** Bounded wait budget when a cold caller awaits Tier 1 capability probing. */
     const val PROBE_AWAIT_TIMEOUT_MS: Long = 30_000L
 
@@ -61,6 +96,7 @@ internal object EngineCapabilityArbitrator {
         VLM_PREWARM("VLM_PREWARM"),
         IMAGE_GEN("IMAGE_GEN"),
         LOCAL_SERVER("LOCAL_SERVER"),
+        OMNI_DUPLEX("OMNI_DUPLEX"),
     }
 
     enum class PeerStack(val wireName: String) {
@@ -789,6 +825,289 @@ internal object EngineCapabilityArbitrator {
         }
         return ArbitrationDecision(
             engine = EngineKind.LOCAL_SERVER,
+            status = if (advisories.isEmpty()) DecisionStatus.ADMIT else DecisionStatus.ADMIT_DEGRADED,
+            reasons = advisories,
+            memoryWindow = window,
+        )
+    }
+
+    /**
+     * Evaluates capability compatibility ([RuntimeModelCompatibility]), session
+     * quarantine, [RamTier], [VmemTier], HyperOS 1.5 GiB DMA-BUF cap, peer stack
+     * ownership, and unified live memory headroom before launching or upgrading a
+     * MiniCPM-o Omni voice/video session.
+     */
+    fun evaluateOmniDuplex(
+        model: ModelInfo,
+        runtime: RuntimeCapabilities?,
+        probed: Boolean,
+        sdkInt: Int,
+        abi: String,
+        hasVision: Boolean,
+        duplexMode: Boolean,
+        memory: LiveMemorySignal = LiveMemorySignal.UNKNOWN,
+        stacks: ActiveStacksSnapshot = ActiveStacksSnapshot(),
+        allowBorrowResidentLlm: Boolean = true,
+        quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
+    ): ArbitrationDecision {
+        val ctx = resolveMemoryContext(
+            runtime = runtime,
+            fallbackRamBytes = 0L,
+            memory = memory,
+            quarantine = quarantine,
+        )
+        val effectiveSdk = runtime?.profile?.sdkInt?.takeIf { it > 0 } ?: sdkInt
+        val effectiveAbi = runtime?.profile?.abi?.takeIf { it.isNotBlank() } ?: abi
+        val minAvailMiB = omniBorrowBaseHeadroomMiB(
+            hasVision = hasVision,
+            hyperOsDmaBufCapped = ctx.hyperOsCapped,
+        )
+        val minAvailBytes = minAvailMiB * 1024L * 1024L
+
+        val window = MemoryWindowPolicy(
+            ramTier = ctx.ramTier,
+            vmemTier = ctx.vmemTier,
+            hyperOsDmaBufCapped = ctx.hyperOsCapped,
+            lowMemory = memory.lowMemory,
+            dmaBufHardCapMib = ctx.dmaBufHardCapMib,
+            minAvailableRamBytes = minAvailBytes,
+            allowPeerCoexistence = false,
+            sessionPolicy = ctx.sessionPolicy,
+        )
+
+        // 1. Platform ABI / SDK floor.
+        val platformReasons = checkNativeAbiAndSdk(
+            sdkInt = effectiveSdk,
+            abi = effectiveAbi,
+            minSdkInt = ModelCapabilitySpec.DEFAULT_MIN_SDK_INT,
+        )
+        if (platformReasons.isNotEmpty()) {
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = platformReasons,
+                memoryWindow = window,
+                hardBlocked = true,
+            )
+        }
+
+        // 2. Tier 1 probe completeness and RuntimeModelCompatibility gate.
+        val compat = RuntimeModelCompatibility.evaluate(
+            model = model,
+            runtime = runtime,
+            probed = probed,
+            sdkInt = effectiveSdk,
+            abi = effectiveAbi,
+            quarantine = quarantine,
+        )
+        if (!probed || CompatibilityReasonCode.BACKEND_PROBE_PENDING in compat.reasonCodes) {
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.PENDING,
+                reasons = listOf(ArbitrationReason.PROBE_PENDING),
+                memoryWindow = window,
+            )
+        }
+        if (CompatibilityReasonCode.BACKEND_QUARANTINED in compat.reasonCodes) {
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = listOf(ArbitrationReason.BACKEND_QUARANTINED),
+                memoryWindow = window,
+            )
+        }
+        if (compat.status == CompatibilityStatus.PENDING) {
+            if (runtime == null) {
+                return ArbitrationDecision(
+                    engine = EngineKind.OMNI_DUPLEX,
+                    status = DecisionStatus.REJECT,
+                    reasons = listOf(ArbitrationReason.RUNTIME_UNAVAILABLE),
+                    memoryWindow = window,
+                )
+            }
+            if (runtime.temporaryFallback && runtime.retryHtpOnRestart) {
+                return ArbitrationDecision(
+                    engine = EngineKind.OMNI_DUPLEX,
+                    status = DecisionStatus.PENDING,
+                    reasons = listOf(ArbitrationReason.RUNTIME_UNAVAILABLE),
+                    memoryWindow = window,
+                )
+            }
+            // Probe completed but target backend was not admitted: classify concrete
+            // hardware/RAM/VMEM cause instead of leaving callers stuck in PENDING.
+            if (ctx.ramTier == RamTier.RAM_LE_6G) {
+                return ArbitrationDecision(
+                    engine = EngineKind.OMNI_DUPLEX,
+                    status = DecisionStatus.REJECT,
+                    reasons = listOf(ArbitrationReason.RAM_TIER_TOO_LOW),
+                    memoryWindow = window,
+                    hardBlocked = true,
+                )
+            }
+            if (ctx.vmemTier == VmemTier.NONE) {
+                return ArbitrationDecision(
+                    engine = EngineKind.OMNI_DUPLEX,
+                    status = DecisionStatus.REJECT,
+                    reasons = listOf(ArbitrationReason.VMEM_TIER_NONE),
+                    memoryWindow = window,
+                )
+            }
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = listOf(ArbitrationReason.BACKEND_NOT_ADMITTED),
+                memoryWindow = window,
+            )
+        }
+        if (compat.status == CompatibilityStatus.UNAVAILABLE) {
+            val mapped = ArrayList<ArbitrationReason>(2)
+            if (CompatibilityReasonCode.SDK_VERSION_TOO_LOW in compat.reasonCodes) {
+                mapped.add(ArbitrationReason.SDK_TOO_LOW)
+            }
+            if (CompatibilityReasonCode.UNSUPPORTED_ABI in compat.reasonCodes) {
+                mapped.add(ArbitrationReason.UNSUPPORTED_ABI)
+            }
+            if (mapped.isEmpty()) {
+                mapped.add(ArbitrationReason.BACKEND_NOT_ADMITTED)
+            }
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = mapped,
+                memoryWindow = window,
+                hardBlocked = compat.hardBlocked,
+            )
+        }
+
+        // 3. Hard Hexagon quarantine, RAM tier floor, and VMEM floor.
+        val requiresHexagon = duplexMode || model.supportsDuplex || model.expertsDirectory != null ||
+            runtime?.activeBackend?.isHexagonNpu == true
+        if (requiresHexagon && quarantine.isQuarantined(RuntimeBackendQuarantine.Backend.HEXAGON)) {
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = listOf(ArbitrationReason.BACKEND_QUARANTINED),
+                memoryWindow = window,
+            )
+        }
+        if (ctx.ramTier == RamTier.RAM_LE_6G) {
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = listOf(ArbitrationReason.RAM_TIER_TOO_LOW),
+                memoryWindow = window,
+                hardBlocked = true,
+            )
+        }
+        if (requiresHexagon && runtime != null && ctx.vmemTier == VmemTier.NONE) {
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = listOf(ArbitrationReason.VMEM_TIER_NONE),
+                memoryWindow = window,
+                hardBlocked = ctx.ramTier == RamTier.RAM_LE_6G,
+            )
+        }
+
+        // 4. Busy peer stacks cannot be evicted mid-request.
+        if (stacks.imageBusy) {
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = listOf(ArbitrationReason.PEER_IMAGE_BUSY),
+                memoryWindow = window,
+            )
+        }
+        if (stacks.ttsBusy) {
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = listOf(ArbitrationReason.PEER_TTS_BUSY),
+                memoryWindow = window,
+            )
+        }
+        if (stacks.llmBusy || stacks.llmLocalApiExposed) {
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = listOf(ArbitrationReason.PEER_LLM_BUSY),
+                memoryWindow = window,
+            )
+        }
+
+        // 5. Evict idle ImageGen / VoxCPM TTS stacks (and non-borrowable idle LLM,
+        // or borrowable idle LLM when OS already reports lowMemory) before checking
+        // standalone live memory availability.
+        val evictTargets = linkedSetOf<PeerStack>()
+        val evictReasons = ArrayList<ArbitrationReason>(5)
+        if (stacks.imageLoaded) {
+            evictTargets.add(PeerStack.IMAGE)
+            evictReasons.add(ArbitrationReason.EVICT_IDLE_IMAGE_REQUIRED)
+        }
+        if (stacks.ttsLoaded) {
+            evictTargets.add(PeerStack.TTS)
+            evictReasons.add(ArbitrationReason.EVICT_IDLE_TTS_REQUIRED)
+        }
+        if (stacks.llmLoaded && (!allowBorrowResidentLlm || memory.lowMemory)) {
+            evictTargets.add(PeerStack.LLM)
+            evictReasons.add(ArbitrationReason.EVICT_IDLE_LLM_REQUIRED)
+        }
+        if (evictTargets.isNotEmpty()) {
+            if (ctx.hyperOsCapped) evictReasons.add(ArbitrationReason.HYPEROS_DMABUF_CAPPED)
+            if (memory.lowMemory) evictReasons.add(ArbitrationReason.OS_LOW_MEMORY)
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.EVICT_IDLE_PEER_FIRST,
+                reasons = evictReasons,
+                evictTargets = evictTargets,
+                memoryWindow = window,
+            )
+        }
+
+        // 6. Live memory window. When borrowing an idle resident LLM, native init can
+        // reclaim MoE growth chunks (or fall back to standalone unload) unless the OS
+        // is already reporting hard lowMemory.
+        val borrowingResidentLlm = stacks.llmLoaded && allowBorrowResidentLlm
+        if (memory.lowMemory) {
+            if (borrowingResidentLlm) {
+                return ArbitrationDecision(
+                    engine = EngineKind.OMNI_DUPLEX,
+                    status = DecisionStatus.EVICT_IDLE_PEER_FIRST,
+                    reasons = listOf(ArbitrationReason.EVICT_IDLE_LLM_REQUIRED, ArbitrationReason.OS_LOW_MEMORY),
+                    evictTargets = setOf(PeerStack.LLM),
+                    memoryWindow = window,
+                )
+            }
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = listOf(ArbitrationReason.OS_LOW_MEMORY),
+                memoryWindow = window,
+            )
+        }
+        if (!borrowingResidentLlm && memory.availableRamBytes in 0 until minAvailBytes) {
+            return ArbitrationDecision(
+                engine = EngineKind.OMNI_DUPLEX,
+                status = DecisionStatus.REJECT,
+                reasons = listOf(ArbitrationReason.AVAILABLE_RAM_BELOW_WINDOW),
+                memoryWindow = window,
+            )
+        }
+
+        // 7. Advisory degradation flags (HyperOS DMA-BUF cap, constrained VMEM/RAM, crown warning).
+        val advisories = ArrayList<ArbitrationReason>(4)
+        if (ctx.hyperOsCapped) advisories.add(ArbitrationReason.HYPEROS_DMABUF_CAPPED)
+        if (requiresHexagon && runtime != null && ctx.vmemTier == VmemTier.CONSTRAINED) {
+            advisories.add(ArbitrationReason.VMEM_CONSTRAINED)
+        }
+        if (ctx.ramTier == RamTier.RAM_8G || ctx.ramTier == RamTier.UNKNOWN ||
+            (hasVision && ctx.ramTier == RamTier.RAM_12G) ||
+            compat.status == CompatibilityStatus.NOT_RECOMMENDED
+        ) {
+            advisories.add(ArbitrationReason.RAM_TIER_CONSTRAINED)
+        }
+        return ArbitrationDecision(
+            engine = EngineKind.OMNI_DUPLEX,
             status = if (advisories.isEmpty()) DecisionStatus.ADMIT else DecisionStatus.ADMIT_DEGRADED,
             reasons = advisories,
             memoryWindow = window,

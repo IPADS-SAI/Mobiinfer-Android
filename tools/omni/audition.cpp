@@ -531,11 +531,12 @@ struct audition_graph {
         {
             // sequence length after conv
             const int n_tokens = ctx->conv_output_tokens(n_frames);
-            GGML_ASSERT(cur->ne[0] == n_tokens);
-            chunk_tokens = n_tokens;
-            if (n_tokens <= 0) {
-                throw std::runtime_error("build_whisper: n_tokens after conv2 must be positive");
+            if (n_tokens <= 0 || cur->ne[0] != n_tokens) {
+                LOG_ERR("%s: conv2 output length mismatch (got %lld, expected %d)\n",
+                        __func__, (long long) cur->ne[0], n_tokens);
+                return nullptr;
             }
+            chunk_tokens = n_tokens;
 
             const auto & kv_cache = ctx->whisper_kv_cache;
             const int pe_token_offset = kv_cache.buffer ? kv_cache.n_used : 0;
@@ -781,7 +782,11 @@ struct audition_graph {
                     ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[1], ctx->output_tokens(n_frames)));
             }
         }
-        GGML_ASSERT(cur->ne[1] == ctx->output_tokens(n_frames));
+        if (cur->ne[1] != ctx->output_tokens(n_frames)) {
+            LOG_ERR("%s: whisper output token mismatch (got %lld, expected %d)\n",
+                    __func__, (long long) cur->ne[1], ctx->output_tokens(n_frames));
+            return nullptr;
+        }
 
         ggml_build_forward_expand(gf, cur);
 
@@ -979,7 +984,7 @@ struct audition_model_loader {
                 }
 
             } else {
-                GGML_ASSERT(false && "unknown modality");
+                throw std::runtime_error("audition_model_loader: unknown modality");
             }
 
             // default warmup value
@@ -1463,16 +1468,30 @@ whisper_preprocessor::whisper_filters audition_get_mel_filters(const struct audi
 // audition query
 //
 int audition_n_output_tokens(const struct audition_ctx * ctx, struct audition_audio_f32 * audio) {
+    if (!ctx || !audio) {
+        LOG_ERR("%s: null argument\n", __func__);
+        return -1;
+    }
     return ctx->output_tokens(audio->nx);
 }
 
 int audition_n_mmproj_embd(const struct audition_ctx * ctx) {
+    if (!ctx) {
+        LOG_ERR("%s: null audition_ctx\n", __func__);
+        return -1;
+    }
     switch (ctx->model.model_type) {
         case MiniCPM_o:
             // 返回whisper音频投影器的输出维度
+            if (!ctx->model.whisper_proj_2_w) {
+                LOG_ERR("%s: missing whisper_proj_2_w tensor\n", __func__);
+                return -1;
+            }
             return ctx->model.whisper_proj_2_w->ne[1];
         default:
-            GGML_ABORT("Unknown projector type");
+            LOG_ERR("%s: unknown audio projector type %d\n",
+                    __func__, static_cast<int>(ctx->model.model_type));
+            return -1;
     }
 }
 
@@ -1483,32 +1502,63 @@ int audition_n_mmproj_embd(const struct audition_ctx * ctx) {
 static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, audition_audio_f32 & mel,
                                       bool is_audio, float * vec, size_t capacity,
                                       std::mutex * vulkan_mtx = nullptr) {
+    if (!ctx) {
+        LOG_ERR("%s: null audition_ctx\n", __func__);
+        return false;
+    }
+    if (ctx->model.model_type != MiniCPM_o) {
+        LOG_ERR("%s: unknown audio projector type %d\n",
+                __func__, static_cast<int>(ctx->model.model_type));
+        return false;
+    }
+    const int max_tokens = ctx->max_context_tokens();
+    const int64_t chunk_tokens = ctx->conv_output_tokens(mel.nx);
+    if (mel.nx <= 0 || chunk_tokens <= 0 || chunk_tokens > max_tokens) {
+        LOG_ERR("%s: audio chunk (frames=%d, tokens=%lld) does not fit encoder context (max=%d)\n",
+                __func__, mel.nx, (long long) chunk_tokens, max_tokens);
+        return false;
+    }
+    const int expected_mels = ctx->model.hparams.n_mel_bins;
+    if (mel.ny <= 0 || expected_mels <= 0 || mel.ny != expected_mels) {
+        LOG_ERR("%s: mel bin count mismatch (got %d, expected %d)\n",
+                __func__, mel.ny, expected_mels);
+        return false;
+    }
+    if (!ctx->model.whisper_e_conv_1_w || !ctx->model.whisper_e_conv_2_w ||
+        ctx->model.whisper_e_conv_1_w->ne[1] != mel.ny) {
+        LOG_ERR("%s: whisper conv1 weight missing or incompatible with mel bins (%d)\n",
+                __func__, mel.ny);
+        return false;
+    }
     const int rows = ctx->output_tokens(mel.nx);
     const int width = audition_n_mmproj_embd(ctx);
     if (!vec || rows <= 0 || width <= 0 || capacity / size_t(width) < size_t(rows)) {
         LOG_ERR("%s: insufficient destination space for the audio embeddings\n", __func__);
         return false;
     }
+    const size_t input_elements = size_t(mel.nx) * size_t(mel.ny);
+    if (is_audio && mel.buf.size() < input_elements) {
+        LOG_ERR("%s: mel buffer is smaller than the declared input shape\n", __func__);
+        return false;
+    }
+    if (is_audio) {
+        for (size_t i = 0; i < input_elements; ++i) {
+            if (!std::isfinite(mel.buf[i])) {
+                LOG_ERR("%s: mel buffer contains non-finite value at index %zu\n", __func__, i);
+                return false;
+            }
+        }
+    }
 
-    // 阶段4：如果是音频且未启用流式模式，自动清空 KV cache
+    // 阶段4：如果是音频且未启用流式模式，自动清空 KV cache（前置校验通过后才改动状态）
     if (is_audio && !ctx->whisper_streaming_mode) {
         if (ctx->whisper_kv_cache.buffer != nullptr && ctx->whisper_kv_cache.iter > 0) {
             LOG_INF("%s: Streaming mode disabled, clearing KV cache before encoding\n", __func__);
             audition_whisper_clear_kv_cache(ctx);
         }
     }
-    
+
     auto & kv_cache = ctx->whisper_kv_cache;
-    const int max_tokens = ctx->max_context_tokens();
-    const int64_t chunk_tokens = ctx->conv_output_tokens(mel.nx);
-    if (mel.nx <= 0 || chunk_tokens > max_tokens) {
-        throw std::runtime_error("Audio chunk must fit in the encoder context");
-    }
-    const size_t input_elements = size_t(mel.nx) * mel.ny;
-    if (is_audio && (mel.ny <= 0 || mel.buf.size() < input_elements)) {
-        LOG_ERR("%s: mel buffer is smaller than the declared input shape\n", __func__);
-        return false;
-    }
     if (kv_cache.n_used > max_tokens - chunk_tokens) {
         LOG_DBG("%s: Whisper KV cache full, restarting at position zero\n", __func__);
         reset_whisper_kv(kv_cache);
@@ -1526,14 +1576,21 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
             audition_graph_cache candidate;
             candidate.arena.reset(ggml_init({ctx->graph_meta_size, nullptr, true}));
             if (candidate.arena) {
-                audition_graph graph(ctx, mel, candidate.arena.get());
-                auto * gf = graph.build_whisper();
-                candidate.sched = ctx->new_scheduler(2 * ggml_graph_n_nodes(gf));
-                if (ggml_backend_sched_alloc_graph_in_workspace(candidate.sched.get(), gf, ctx->workspace.get())) {
-                    candidate.graph = gf;
-                    candidate.input = graph.input;
-                    candidate.chunk_tokens = graph.chunk_tokens;
-                    entry = std::move(candidate);
+                try {
+                    audition_graph graph(ctx, mel, candidate.arena.get());
+                    auto * gf = graph.build_whisper();
+                    if (gf) {
+                        candidate.sched = ctx->new_scheduler(2 * ggml_graph_n_nodes(gf));
+                        if (ggml_backend_sched_alloc_graph_in_workspace(candidate.sched.get(), gf, ctx->workspace.get())) {
+                            candidate.graph = gf;
+                            candidate.input = graph.input;
+                            candidate.chunk_tokens = graph.chunk_tokens;
+                            entry = std::move(candidate);
+                        }
+                    }
+                } catch (const std::exception & e) {
+                    LOG_ERR("%s: streaming whisper graph build failed: %s\n", __func__, e.what());
+                    return false;
                 }
             }
         }
@@ -1553,20 +1610,38 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
             ggml_backend_sched_reset(sched);
             ggml_reset(ctx->ctx_compute.get());
             cache.graph = nullptr;
-            auto build = [&] {
-                audition_graph graph(ctx, mel, ctx->ctx_compute.get());
-                cache.graph = graph.build_whisper();
-                cache.input = graph.input;
-                cache.chunk_tokens = graph.chunk_tokens;
+            auto build = [&]() -> bool {
+                try {
+                    audition_graph graph(ctx, mel, ctx->ctx_compute.get());
+                    cache.graph = graph.build_whisper();
+                    if (!cache.graph) {
+                        return false;
+                    }
+                    cache.input = graph.input;
+                    cache.chunk_tokens = graph.chunk_tokens;
+                    return true;
+                } catch (const std::exception & e) {
+                    LOG_ERR("%s: whisper graph build failed: %s\n", __func__, e.what());
+                    cache.graph = nullptr;
+                    return false;
+                }
             };
-            build();
+            if (!build()) {
+                ggml_backend_sched_reset(sched);
+                cache.graph = nullptr;
+                return false;
+            }
             bool allocated = false;
             if (ctx->share_workspace) {
                 allocated = ggml_backend_sched_alloc_graph_in_workspace(sched, cache.graph, ctx->workspace.get());
                 if (!allocated) {
                     ggml_backend_sched_reset(sched);
                     ggml_reset(ctx->ctx_compute.get());
-                    build();
+                    if (!build()) {
+                        ggml_backend_sched_reset(sched);
+                        cache.graph = nullptr;
+                        return false;
+                    }
                 }
             }
             if (!allocated && !ggml_backend_sched_alloc_graph(sched, cache.graph)) {
@@ -1588,7 +1663,9 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
                 // do nothing - this projector type doesn't need additional input setup
             } break;
         default:
-            GGML_ABORT("Unknown projector type");
+            LOG_ERR("%s: unknown audio projector type %d\n",
+                    __func__, static_cast<int>(ctx->model.model_type));
+            return false;
     }
 
     // ggml_backend_cpu_set_n_threads(ctx->backend_cpu, n_threads);
@@ -1669,7 +1746,8 @@ static bool audition_audio_encode_one(audition_ctx * ctx, int n_threads, auditio
 
 bool audition_audio_batch_encode(audition_ctx * ctx, int n_threads, const audition_audio_f32_batch * audios,
                                  float * vec, size_t capacity) {
-    if (audios->entries.size() != 1) {
+    if (!ctx || !audios || !vec || audios->entries.size() != 1 || !audios->entries[0]) {
+        LOG_ERR("%s: invalid batch arguments\n", __func__);
         return false;
     }
     return audition_audio_encode_one(ctx, n_threads, *audios->entries[0], audios->is_audio, vec, capacity);
@@ -1677,6 +1755,10 @@ bool audition_audio_batch_encode(audition_ctx * ctx, int n_threads, const auditi
 
 bool audition_audio_encode(audition_ctx * ctx, int n_threads, audition_audio_f32 * audio, float * vec, size_t capacity,
                            std::mutex * vulkan_mtx) {
+    if (!ctx || !audio || !vec) {
+        LOG_ERR("%s: null argument\n", __func__);
+        return false;
+    }
     return audition_audio_encode_one(ctx, n_threads, *audio, true, vec, capacity, vulkan_mtx);
 }
 

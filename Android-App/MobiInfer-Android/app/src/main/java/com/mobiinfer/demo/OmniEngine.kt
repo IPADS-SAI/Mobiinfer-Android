@@ -53,22 +53,60 @@ fun interface AudioChunkListener {
  * Kept strictly separate from [LlamaEngine] (text/VLM) and [TtsEngine] (VoxCPM2)
  * so existing JNI contracts remain unchanged.
  */
-class OmniEngine : AutoCloseable {
+class OmniEngine internal constructor(
+    private val nativeBridge: NativeBridge?,
+) : AutoCloseable {
+
+    constructor() : this(nativeBridge = null)
+
+    internal interface NativeBridge {
+        fun init(
+            modelDir: String,
+            llmPath: String,
+            visionPath: String,
+            audioPath: String,
+            ttsPath: String,
+            expertsDir: String,
+            useTts: Boolean,
+            duplexMode: Boolean,
+            nCtx: Int,
+            nThreads: Int,
+            cacheDir: String,
+            isolateDraftSearch: Boolean,
+            promptCache: String,
+            hyperOsDmaBufCapped: Boolean,
+        ): Long
+
+        fun duplexBegin(
+            handle: Long,
+            systemPrompt: String,
+            refAudioPath: String,
+            forceListenCount: Int,
+            lsThreshold: Float,
+        ): Boolean = true
+
+        fun duplexBargeIn(handle: Long): Long = 0L
+
+        fun duplexEnd(handle: Long): Boolean = true
+
+        fun requestStop(handle: Long) = Unit
+
+        fun cancelTranscribe(handle: Long) = Unit
+
+        fun free(handle: Long) = Unit
+    }
 
     companion object {
-        private val promptCacheEnvironmentLock = Any()
-
         internal fun requestsNt2PromptCache(cacheOverride: String?, timesteps: String?): Boolean =
             cacheOverride == "2" || cacheOverride == "nt2" ||
                 cacheOverride?.substringAfterLast('/') == "prompt_cache-nt2.gguf" ||
                 (cacheOverride.isNullOrEmpty() && (timesteps == "2" || timesteps == "nt2"))
 
-        internal fun requestsNt2PromptCache(): Boolean = synchronized(promptCacheEnvironmentLock) {
+        internal fun requestsNt2PromptCache(): Boolean =
             requestsNt2PromptCache(
                 android.system.Os.getenv("OMNI_T2W_PROMPT_CACHE"),
                 android.system.Os.getenv("OMNI_T2W_NT"),
             )
-        }
         private const val TAG = "OmniEngine"
         const val INPUT_SAMPLE_RATE = 16000
         const val OUTPUT_SAMPLE_RATE = 24000
@@ -204,40 +242,56 @@ class OmniEngine : AutoCloseable {
         cacheDir: File? = null,
         promptCache: String? = null,
         sidecarView: File? = null,
+        hyperOsDmaBufCapped: Boolean = LlamaEngine.isHyperOsDmaBufCapped(),
     ): Boolean {
-        ensureNativeLibraryLoaded()
+        if (nativeBridge == null) {
+            ensureNativeLibraryLoaded()
+        }
         requestStop()
         synchronized(lock) {
             return rwLock.write {
                 releaseLocked()
-                val handle = synchronized(promptCacheEnvironmentLock) {
-                    val previous = android.system.Os.getenv("OMNI_T2W_PROMPT_CACHE")
-                    try {
-                        if (promptCache != null) android.system.Os.setenv("OMNI_T2W_PROMPT_CACHE", promptCache, true)
-                        nativeInit(
-                            modelDir = modelDir,
-                            llmPath = llmPath,
-                            visionPath = visionPath,
-                            audioPath = audioPath,
-                            ttsPath = ttsPath,
-                            expertsDir = expertsDir,
-                            useTts = useTts,
-                            duplexMode = duplexMode,
-                            nCtx = nCtx,
-                            nThreads = nThreads,
-                            cacheDir = cacheDir?.absolutePath.orEmpty(),
-                            isolateDraftSearch = sidecarView != null && File(llmPath).startsWith(sidecarView),
-                        )
-                    } finally {
-                        if (promptCache != null) {
-                            if (previous == null) android.system.Os.unsetenv("OMNI_T2W_PROMPT_CACHE")
-                            else android.system.Os.setenv("OMNI_T2W_PROMPT_CACHE", previous, true)
-                        }
-                    }
+                val cacheDirPath = cacheDir?.absolutePath.orEmpty()
+                val isolateDraftSearch = sidecarView != null && File(llmPath).startsWith(sidecarView)
+                val explicitPromptCache = promptCache.orEmpty()
+                val handle = if (nativeBridge != null) {
+                    nativeBridge.init(
+                        modelDir = modelDir,
+                        llmPath = llmPath,
+                        visionPath = visionPath,
+                        audioPath = audioPath,
+                        ttsPath = ttsPath,
+                        expertsDir = expertsDir,
+                        useTts = useTts,
+                        duplexMode = duplexMode,
+                        nCtx = nCtx,
+                        nThreads = nThreads,
+                        cacheDir = cacheDirPath,
+                        isolateDraftSearch = isolateDraftSearch,
+                        promptCache = explicitPromptCache,
+                        hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+                    )
+                } else {
+                    nativeInit(
+                        modelDir = modelDir,
+                        llmPath = llmPath,
+                        visionPath = visionPath,
+                        audioPath = audioPath,
+                        ttsPath = ttsPath,
+                        expertsDir = expertsDir,
+                        useTts = useTts,
+                        duplexMode = duplexMode,
+                        nCtx = nCtx,
+                        nThreads = nThreads,
+                        cacheDir = cacheDirPath,
+                        isolateDraftSearch = isolateDraftSearch,
+                        promptCache = explicitPromptCache,
+                        hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+                    )
                 }
                 if (handle == 0L) {
                     releaseLocked()
-                    Log.e(TAG, "OmniEngine nativeInit failed for llm=$llmPath")
+                    runCatching { Log.e(TAG, "OmniEngine nativeInit failed for llm=$llmPath") }
                     false
                 } else {
                     this.sidecarView = sidecarView
@@ -260,6 +314,7 @@ class OmniEngine : AutoCloseable {
         nCtx: Int = 8192,
         nThreads: Int = 4,
         cacheDir: File? = null,
+        hyperOsDmaBufCapped: Boolean = LlamaEngine.isHyperOsDmaBufCapped(),
     ): Boolean {
         val llmPath = File(modelDir, model.ggufFileName).absolutePath
         val visionPath = if (duplexMode) ModelStorage.resolveOmniVideoPath(modelDir, model).orEmpty()
@@ -287,6 +342,7 @@ class OmniEngine : AutoCloseable {
                 nThreads = nThreads,
                 cacheDir = cacheDir,
                 sidecarView = view,
+                hyperOsDmaBufCapped = hyperOsDmaBufCapped,
             )
             return initialized
         } finally {
@@ -298,10 +354,12 @@ class OmniEngine : AutoCloseable {
         systemPrompt: String = "",
         refAudioPath: String = "",
     ): Boolean = synchronized(lock) {
-        val handle = nativeHandle
-        if (handle == 0L) return false
-        latestDecodeListener = null
-        nativeInitSystemPrompt(handle, systemPrompt, refAudioPath)
+        rwLock.write {
+            val handle = nativeHandle
+            if (handle == 0L) return@write false
+            latestDecodeListener = null
+            nativeInitSystemPrompt(handle, systemPrompt, refAudioPath)
+        }
     }
 
     fun prefillUnit(
@@ -311,9 +369,11 @@ class OmniEngine : AutoCloseable {
         unitIndex: Int = 0,
         isEnd: Boolean = false,
     ): Boolean = synchronized(lock) {
-        val handle = nativeHandle
-        if (handle == 0L) return false
-        nativePrefillUnit(handle, audioPcm16k, imageBytes, text, unitIndex, isEnd)
+        rwLock.write {
+            val handle = nativeHandle
+            if (handle == 0L) return@write false
+            nativePrefillUnit(handle, audioPcm16k, imageBytes, text, unitIndex, isEnd)
+        }
     }
 
     /**
@@ -327,25 +387,27 @@ class OmniEngine : AutoCloseable {
         listener: AudioChunkListener? = null,
         speak: Boolean = true,
     ): OmniUnitResult = synchronized(lock) {
-        val handle = nativeHandle
-        if (handle == 0L) {
-            return OmniUnitResult(
-                text = "",
-                isListen = false,
-                endOfTurn = true,
-                audioSampleCount = 0,
-                ok = false,
-            )
-        }
-        latestDecodeListener = if (speak) listener else null
-        val deliverAudio = speak && (listener != null || persistentAudioListener != null)
-        try {
-            val result = parseUnitResultJson(nativeDecodeUnit(handle, maxTokens, deliverAudio, speak))
-            if (!result.ok) latestDecodeListener = null
-            result
-        } catch (error: Throwable) {
-            latestDecodeListener = null
-            throw error
+        rwLock.write {
+            val handle = nativeHandle
+            if (handle == 0L) {
+                return@write OmniUnitResult(
+                    text = "",
+                    isListen = false,
+                    endOfTurn = true,
+                    audioSampleCount = 0,
+                    ok = false,
+                )
+            }
+            latestDecodeListener = if (speak) listener else null
+            val deliverAudio = speak && (listener != null || persistentAudioListener != null)
+            try {
+                val result = parseUnitResultJson(nativeDecodeUnit(handle, maxTokens, deliverAudio, speak))
+                if (!result.ok) latestDecodeListener = null
+                result
+            } catch (error: Throwable) {
+                latestDecodeListener = null
+                throw error
+            }
         }
     }
 
@@ -365,7 +427,11 @@ class OmniEngine : AutoCloseable {
             val handle = nativeHandle
             if (handle == 0L) return@write false
             latestDecodeListener = null
-            nativeDuplexBegin(handle, systemPrompt, refAudioPath, forceListenCount, lsThreshold)
+            if (nativeBridge != null) {
+                nativeBridge.duplexBegin(handle, systemPrompt, refAudioPath, forceListenCount, lsThreshold)
+            } else {
+                nativeDuplexBegin(handle, systemPrompt, refAudioPath, forceListenCount, lsThreshold)
+            }
         }
     }
 
@@ -412,9 +478,10 @@ class OmniEngine : AutoCloseable {
         if (h == 0L) "" else nativeDuplexPeekLiveText(h)
     }
 
-    fun duplexBargeIn(): Long = synchronized(handleLock) {
+    fun duplexBargeIn(): Long = rwLock.read {
         val handle = nativeHandle
-        if (handle != 0L) nativeDuplexBargeIn(handle) else -1L
+        if (handle == 0L) return@read -1L
+        if (nativeBridge != null) nativeBridge.duplexBargeIn(handle) else nativeDuplexBargeIn(handle)
     }
 
     fun duplexEnd(): Boolean {
@@ -424,7 +491,7 @@ class OmniEngine : AutoCloseable {
                 val handle = nativeHandle
                 if (handle == 0L) return@write false
                 latestDecodeListener = null
-                nativeDuplexEnd(handle)
+                if (nativeBridge != null) nativeBridge.duplexEnd(handle) else nativeDuplexEnd(handle)
             }
         }
     }
@@ -461,7 +528,7 @@ class OmniEngine : AutoCloseable {
         synchronized(handleLock) {
             val handle = nativeHandle
             if (handle != 0L) {
-                nativeCancelTranscribe(handle)
+                if (nativeBridge != null) nativeBridge.cancelTranscribe(handle) else nativeCancelTranscribe(handle)
             }
         }
     }
@@ -472,7 +539,7 @@ class OmniEngine : AutoCloseable {
             val handle = nativeHandle
             if (handle != 0L) {
                 stopRequested = true
-                nativeRequestStop(handle)
+                if (nativeBridge != null) nativeBridge.requestStop(handle) else nativeRequestStop(handle)
             }
         }
     }
@@ -499,7 +566,7 @@ class OmniEngine : AutoCloseable {
         try {
             if (handle != 0L) {
                 latestDecodeListener = null
-                nativeFree(handle)
+                if (nativeBridge != null) nativeBridge.free(handle) else nativeFree(handle)
             }
         } finally {
             sidecarView?.let(ModelStorage::deleteDirectoryTreeSafe)
@@ -533,6 +600,8 @@ class OmniEngine : AutoCloseable {
         nThreads: Int,
         cacheDir: String,
         isolateDraftSearch: Boolean,
+        promptCache: String,
+        hyperOsDmaBufCapped: Boolean,
     ): Long
 
     private external fun nativeEnableVision(handle: Long, visionPath: String): Boolean
