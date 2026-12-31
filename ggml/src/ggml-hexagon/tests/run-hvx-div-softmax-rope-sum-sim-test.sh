@@ -273,6 +273,7 @@ TARGETS = [
     ("mrope_cache_init_ex", 1, 0x400),
     ("rope_cache_init", 0, 0x400),
     ("rope_cache_hvx_32", 0, 0x400),
+    ("rope_yarn_scale_hvx_32", 0, 0x400),
     ("sum_rows_ne4_block_hvx", 0, 0x400),
 ]
 
