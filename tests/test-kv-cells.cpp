@@ -182,7 +182,7 @@ struct ref_kv_cells {
         }
         const llama_pos p_old = pos[i];
         pos[i]   /= d;
-        shift[i] += p_old - pos[i];
+        shift[i] += pos[i] - p_old; // shift accumulates (new - old), as in pos_add
         for (llama_seq_id cur : seq[i]) {
             sp_inc(cur, pos[i]);
         }
@@ -450,9 +450,9 @@ static void test_deterministic_semantics() {
     CHECK(cells.get_shift(8191) == -10);
     CHECK(cells.seq_pos_max(0) == 40);
 
-    cells.pos_div(8191, 2); // 40 -> 20, shift += 20 -> +10
+    cells.pos_div(8191, 2); // 40 -> 20, shift += (20 - 40) -> -30: the key was computed at 50 and now sits at 20
     CHECK(cells.pos_get(8191) == 20);
-    CHECK(cells.get_shift(8191) == 10);
+    CHECK(cells.get_shift(8191) == -30);
     CHECK(cells.seq_pos_max(0) == 20);
 
     // pos_add pushing pos < 0 evicts cell 8191 and shrinks used_max_p1 to 5001
