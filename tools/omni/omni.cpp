@@ -2338,7 +2338,7 @@ bool audition_read_binary_file(const char * fname, std::vector<uint8_t> * buf_re
 }
 
 static struct omni_embed * omni_audio_embed_make_with_bytes(
-        audition_ctx * ctx_audio, int n_threads, audition_audio_u8 * audio, std::mutex * vulkan_mtx = nullptr) {
+        audition_ctx * ctx_audio, int n_threads, const audition_audio_u8 * audio, std::mutex * vulkan_mtx = nullptr) {
     // audition_audio_preprocess() allocates *out_mel itself; a pre-allocated object would leak.
     audition_audio_f32 * res_auds = nullptr;
     // printf("omni_audio_embed_make_with_bytes 1 :\n");
@@ -2405,7 +2405,7 @@ static struct omni_embed * omni_encode_audio_file_locked(
         struct omni_context * ctx_omni,
         int n_threads,
         const std::string & audio_path,
-        audition_audio_u8 * audio = nullptr) {
+        const audition_audio_u8 * audio = nullptr) {
     if (!ctx_omni || !ctx_omni->ctx_audio) {
         return nullptr;
     }
@@ -5089,6 +5089,7 @@ bool sliding_window_enforce(struct omni_context * ctx_omni) {
 
 struct DuplexEncodeReq {
     std::string aud_fname;
+    std::shared_ptr<const audition_audio_u8> aud_wav;  // In-memory WAV, exclusive with aud_fname.
     std::string img_fname;
     std::shared_ptr<const vision_image_u8> raw_rgb;
     std::string user_text;
@@ -5249,7 +5250,8 @@ static bool duplex_prefill(omni_context * ctx_omni,
                            const std::string & img_fname,
                            int index, int max_slice_nums,
                            const std::string & user_text, const OmniDuplexFrameTag * tag,
-                           std::shared_ptr<const vision_image_u8> raw_rgb);
+                           std::shared_ptr<const vision_image_u8> raw_rgb,
+                           std::shared_ptr<const audition_audio_u8> aud_wav);
 static bool duplex_decode(omni_context * ctx_omni,
                           const std::string & debug_dir,
                           int round_idx, bool generate_audio, const OmniDuplexFrameTag * tag);
@@ -13294,7 +13296,7 @@ static void duplex_audio_encoder_thread_func(omni_context * ctx_omni, common_par
         const auto & req = task.request;
         auto & packet = *task.packet;
         const bool image_requested = task.vision_requested;
-        const bool has_aud = !req.aud_fname.empty();
+        const bool has_aud = !req.aud_fname.empty() || req.aud_wav != nullptr;
         const bool has_text = !req.user_text.empty();
         const bool silent_elided = !has_aud && !image_requested && !has_text;
 
@@ -13307,7 +13309,7 @@ static void duplex_audio_encoder_thread_func(omni_context * ctx_omni, common_par
                     audio_ok = ctx_omni->duplex_audio_encode_hook(req.aud_fname, hidden_size, packet.audio_embed);
                 } else {
                     auto * embeds = omni_encode_audio_file_locked(
-                        ctx_omni, params ? params->cpuparams.n_threads : 1, req.aud_fname);
+                        ctx_omni, params ? params->cpuparams.n_threads : 1, req.aud_fname, req.aud_wav.get());
                     if (embeds && embeds->n_pos > 0 && embeds->embed != nullptr) {
                         packet.audio_embed.assign(
                             embeds->embed, embeds->embed + static_cast<size_t>(embeds->n_pos) * hidden_size);
@@ -13329,7 +13331,7 @@ static void duplex_audio_encoder_thread_func(omni_context * ctx_omni, common_par
                 !omni_embeddings_finite(packet.audio_embed.data(), packet.audio_embed.size())) {
                 if (omni_audio_current(ctx_omni, task.generation) && dup->running.load()) {
                     LOG_WRN("Duplex encoder: audio encode returned empty or non-finite for %s\n",
-                            req.aud_fname.c_str());
+                            req.aud_wav ? "<in-memory>" : req.aud_fname.c_str());
                 }
                 packet.audio_embed.clear();
             }
@@ -15364,7 +15366,8 @@ static bool duplex_prefill(omni_context * ctx_omni,
                            const std::string & img_fname,
                            int index, int max_slice_nums,
                            const std::string & user_text, const OmniDuplexFrameTag * tag,
-                           std::shared_ptr<const vision_image_u8> raw_rgb) {
+                           std::shared_ptr<const vision_image_u8> raw_rgb,
+                           std::shared_ptr<const audition_audio_u8> aud_wav) {
     if (!ctx_omni || !ctx_omni->duplex) {
         LOG_ERR("duplex_prefill: pipeline not initialized\n");
         return false;
@@ -15373,13 +15376,13 @@ static bool duplex_prefill(omni_context * ctx_omni,
 
     const bool image_requested = raw_rgb || !img_fname.empty();
     const bool has_img = image_requested && omni_vision_loaded(ctx_omni);
-    const bool has_aud = !aud_fname.empty();
+    const bool has_aud = !aud_fname.empty() || aud_wav != nullptr;
     const bool has_text = !user_text.empty();
     const bool vision_required_for_event = !has_aud && has_img && has_text;
     const bool has_audio_or_text = has_aud || has_text;
 
     auto task = std::make_unique<DuplexAudioTask>();
-    task->request = {aud_fname, img_fname, raw_rgb, user_text, index, max_slice_nums};
+    task->request = {aud_fname, std::move(aud_wav), img_fname, raw_rgb, user_text, index, max_slice_nums};
     task->packet->index = index;
     task->packet->user_text = user_text;
     task->vision_requested = image_requested;
@@ -15693,11 +15696,17 @@ static bool valid_live_rgb(const vision_image_u8 * rgb, const std::string & img_
 }
 
 bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text, const OmniDuplexFrameTag * frame,
-                    std::shared_ptr<const vision_image_u8> raw_rgb) {
+                    std::shared_ptr<const vision_image_u8> raw_rgb, std::shared_ptr<const audition_audio_u8> aud_wav) {
 
     if (!ctx_omni || ctx_omni->session_stop_event.load()) {
         return false;
     }
+    // In-memory audio is a user unit; system prompt initialization keys its reference audio by path.
+    if (aud_wav && (!aud_fname.empty() || (index == 0 && !ctx_omni->system_prompt_initialized))) {
+        LOG_ERR("stream_prefill: in-memory audio needs an initialized system prompt and no audio path\n");
+        return false;
+    }
+    const bool has_aud = !aud_fname.empty() || aud_wav != nullptr;
     auto * vision = ctx_omni->ctx_vision.load(std::memory_order_acquire);
     const bool has_duplex_vision = omni_vision_loaded(ctx_omni);
     if (!valid_live_rgb(raw_rgb.get(), img_fname) || ((raw_rgb || !img_fname.empty()) && !has_duplex_vision)) {
@@ -15714,7 +15723,8 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
     //   仍沿用下方原逻辑；线程启动点会在原逻辑末尾调用 duplex_start_threads。
     if (ctx_omni->duplex_mode && ctx_omni->async && index > 0
         && ctx_omni->system_prompt_initialized && ctx_omni->duplex != nullptr) {
-        return duplex_prefill(ctx_omni, aud_fname, img_fname, index, max_slice_nums, text, frame, std::move(raw_rgb));
+        return duplex_prefill(ctx_omni, aud_fname, img_fname, index, max_slice_nums, text, frame, std::move(raw_rgb),
+                              std::move(aud_wav));
     }
     if (raw_rgb || (!img_fname.empty() && !vision)) return false;
 
@@ -16014,13 +16024,15 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
                     return false;
                 }
                 LOG_INF("%s: prefilled %d vision chunks\n", __func__, (int) vision_chunks.size());
-                if (use_slot_proto && aud_fname.empty()) {
+                if (use_slot_proto && !has_aud) {
                     eval_string(ctx_omni, ctx_omni->params, "<ai_spoken_slot>", ctx_omni->params->n_batch, &ctx_omni->n_past, false);
                 }
             }
-            if (aud_fname.length() > 0) {
-                print_with_timestamp("stream_prefill(index=%d): processing user audio: %s\n", index, aud_fname.c_str());
-                auto * embeds = omni_encode_audio_file_locked(ctx_omni, ctx_omni->params->cpuparams.n_threads, aud_fname);
+            if (has_aud) {
+                print_with_timestamp("stream_prefill(index=%d): processing user audio: %s\n", index,
+                                     aud_wav ? "<in-memory>" : aud_fname.c_str());
+                auto * embeds = omni_encode_audio_file_locked(ctx_omni, ctx_omni->params->cpuparams.n_threads, aud_fname,
+                                                              aud_wav.get());
                 if (embeds != nullptr && embeds->n_pos > 0) {
                     if (ctx_omni->generation_interrupted()) {
                         omni_embed_free(embeds);
@@ -16068,9 +16080,10 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
             }
             //audio
             // 只有在音频路径非空时才处理音频
-            if (aud_fname.length() > 0) {
-                LOG_INF("%s: aud_fname:%s\n", __func__, aud_fname.c_str());
-                auto * audio_embeds = omni_encode_audio_file_locked(ctx_omni, ctx_omni->params->cpuparams.n_threads, aud_fname);
+            if (has_aud) {
+                LOG_INF("%s: aud_fname:%s\n", __func__, aud_wav ? "<in-memory>" : aud_fname.c_str());
+                auto * audio_embeds = omni_encode_audio_file_locked(ctx_omni, ctx_omni->params->cpuparams.n_threads, aud_fname,
+                                                                    aud_wav.get());
                 // 🔧 [修复] 音频太短时会在 audition_audio_preprocess 中自动 pad 静音到 100ms
                 // 这里做安全检查，如果仍然失败则跳过该帧音频（保持 audio_embed 为空）
                 if (audio_embeds != nullptr && audio_embeds->n_pos > 0) {
@@ -16080,7 +16093,8 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
                     std::memcpy(omni_embeds->audio_embed.data(), audio_embeds->embed, omni_embeds->audio_embed.size() * sizeof(float));
                     omni_embed_free(audio_embeds);
                 } else {
-                    LOG_WRN("%s: audio encoding failed, skipping audio for this frame: %s\n", __func__, aud_fname.c_str());
+                    LOG_WRN("%s: audio encoding failed, skipping audio for this frame: %s\n", __func__,
+                            aud_wav ? "<in-memory>" : aud_fname.c_str());
                 }
             }
             omni_embeds->index = index;
@@ -16894,7 +16908,7 @@ static void duplex_session_prefill_worker_func(omni_context * ctx_omni) {
         bool ok = !stop_requested &&
                   stream_prefill(ctx_omni, pf.frame.aud_fname, pf.frame.img_fname,
                                  tag.frame_id, pf.frame.max_slice_nums, pf.frame.text, &tag,
-                                 std::move(pf.frame.raw_rgb));
+                                 std::move(pf.frame.raw_rgb), std::move(pf.frame.aud_wav));
 
         OmniDuplexInflightFrame inf;
         inf.frame_id       = pf.frame_id;
@@ -17044,6 +17058,7 @@ int64_t omni_duplex_push_frame(struct omni_context * ctx_omni,
     if (!ctx_omni || !ctx_omni->duplex_session) return -1;
     if ((frame.raw_rgb || !frame.img_fname.empty()) && !omni_vision_loaded(ctx_omni)) return -1;
     if (!valid_live_rgb(frame.raw_rgb.get(), frame.img_fname)) return -1;
+    if (frame.aud_wav && !frame.aud_fname.empty()) return -1;
     DuplexSession * sess = ctx_omni->duplex_session;
     if (!sess->running.load()) return -1;
 
