@@ -42,12 +42,34 @@ static constexpr uint32_t ggml_vk_adreno_fast_mm_tier(uint32_t n) {
     return n <= 32u ? 0u : (n <= 64u ? 1u : 2u);
 }
 
+enum class ggml_vk_adreno_fast_mm_mode {
+    none,
+    f16_acc,
+    f32_acc,
+};
+
+// Select the Adreno 4x8 register-tiled GEMM accumulation mode:
+// - Explicit GGML_PREC_F32 on F32 activations falls back to the standard FP32 path
+//   so B_T FP16 packing never truncates F32 activations.
+// - Explicit GGML_PREC_F32 on F16 activations (lossless F16 B_T transpose) selects f32_acc.
+// - GGML_PREC_DEFAULT uses f16_acc by default (peak Adreno throughput) or f32_acc when
+//   force_f32_acc (GGML_VK_ADRENO_FAST_MM_FP32=1) is enabled.
+static constexpr ggml_vk_adreno_fast_mm_mode ggml_vk_adreno_fast_mm_select_mode(
+        bool is_default_prec,
+        bool src1_is_f16,
+        bool force_f32_acc) {
+    if (!is_default_prec) {
+        return src1_is_f16 ? ggml_vk_adreno_fast_mm_mode::f32_acc : ggml_vk_adreno_fast_mm_mode::none;
+    }
+    return force_f32_acc ? ggml_vk_adreno_fast_mm_mode::f32_acc : ggml_vk_adreno_fast_mm_mode::f16_acc;
+}
+
 // Eligibility gate for the zero-shared-memory Adreno register-tiled GEMM path.
 // Kept pure so every boundary and overflow invariant is host unit-testable.
 static constexpr bool ggml_vk_adreno_fast_mm_eligible(
         bool enabled,
         bool fp16,
-        bool is_default_prec,
+        bool prec_allows_f16,
         bool src0_supported_type,
         bool src1_is_f32_or_f16,
         bool src0_contiguous,
@@ -66,7 +88,7 @@ static constexpr bool ggml_vk_adreno_fast_mm_eligible(
         uint64_t max_storage_buffer_range,
         uint32_t max_wg_x,
         uint32_t max_wg_y) {
-    if (!enabled || !fp16 || !is_default_prec || !src0_supported_type || !src1_is_f32_or_f16 ||
+    if (!enabled || !fp16 || !prec_allows_f16 || !src0_supported_type || !src1_is_f32_or_f16 ||
         !src0_contiguous || !src1_dim01_contiguous) {
         return false;
     }
@@ -83,7 +105,8 @@ static constexpr bool ggml_vk_adreno_fast_mm_eligible(
     const uint64_t batch_b = uint64_t(ne12) * uint64_t(ne13);
     const uint64_t batch_a = uint64_t(ne02) * uint64_t(ne03);
     const uint64_t num_blocks_row = uint64_t(k) / uint64_t(k_align);
-    // 32-bit shader indexing bounds for A blocks, B_T f16vec4 elements, and D floats (including stride_d padding).
+    // 32-bit shader indexing bounds for A blocks, B_T f16vec4 elements, src1 vec4 elements,
+    // and D floats (including stride_d padding).
     if (batch_a > UINT32_MAX || batch_b > UINT32_MAX) {
         return false;
     }
@@ -112,6 +135,7 @@ static constexpr bool ggml_vk_adreno_fast_mm_eligible(
     }
     const uint64_t d_bytes = d_elems_per_batch * batch_b * 4u;
     if (src0_nbytes == 0u || src1_span_bytes == 0u ||
+        (src1_span_bytes >> 3u) > UINT32_MAX ||
         src0_nbytes > max_storage_buffer_range ||
         src1_span_bytes > max_storage_buffer_range ||
         b_t_bytes > max_storage_buffer_range ||

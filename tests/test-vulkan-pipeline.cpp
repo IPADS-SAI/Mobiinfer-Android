@@ -888,6 +888,24 @@ static int test_adreno_fast_mm_eligibility() {
             9216, 16384, 32768ULL, 65535, 65535)) {
         return 78;
     }
+    // Reject src1 32-bit vec4 index overflow ((src1_span_bytes >> 3) > UINT32_MAX)
+    if (ggml_vk_adreno_fast_mm_eligible(
+            true, true, true, true, true, true, true,
+            64, 16, 256, 256, 1, 1, 1, 1, 64,
+            9216, (uint64_t(UINT32_MAX) + 1ULL) << 3u, UINT64_MAX, 65535, 65535)) {
+        return 79;
+    }
+    // Verify accumulation mode selection across default, GGML_PREC_F32, and opt-in FP32 env override
+    if (ggml_vk_adreno_fast_mm_select_mode(true,  false, false) != ggml_vk_adreno_fast_mm_mode::f16_acc ||
+        ggml_vk_adreno_fast_mm_select_mode(true,  true,  false) != ggml_vk_adreno_fast_mm_mode::f16_acc ||
+        ggml_vk_adreno_fast_mm_select_mode(true,  false, true)  != ggml_vk_adreno_fast_mm_mode::f32_acc ||
+        ggml_vk_adreno_fast_mm_select_mode(true,  true,  true)  != ggml_vk_adreno_fast_mm_mode::f32_acc ||
+        ggml_vk_adreno_fast_mm_select_mode(false, true,  false) != ggml_vk_adreno_fast_mm_mode::f32_acc ||
+        ggml_vk_adreno_fast_mm_select_mode(false, true,  true)  != ggml_vk_adreno_fast_mm_mode::f32_acc ||
+        ggml_vk_adreno_fast_mm_select_mode(false, false, false) != ggml_vk_adreno_fast_mm_mode::none ||
+        ggml_vk_adreno_fast_mm_select_mode(false, false, true)  != ggml_vk_adreno_fast_mm_mode::none) {
+        return 80;
+    }
     return 0;
 }
 

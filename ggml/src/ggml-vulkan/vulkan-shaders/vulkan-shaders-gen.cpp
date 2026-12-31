@@ -751,6 +751,7 @@ void process_shaders() {
     string_to_spv("transpose_b_f16_f16", "transpose_b_f16.comp", {{"DATA_B_F16", "1"}});
     for (const std::string& t : {"f16", "q4_0", "q8_0", "q4_k", "q5_k", "q6_k"}) {
         string_to_spv("mul_mm_adreno_" + t, "mul_mm_adreno.comp", {{"DATA_A_" + to_uppercase(t), "1"}});
+        string_to_spv("mul_mm_adreno_" + t + "_f32acc", "mul_mm_adreno.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"ACCUM_F32", "1"}});
     }
 
     for (std::string t : {"q1_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl"}) {
