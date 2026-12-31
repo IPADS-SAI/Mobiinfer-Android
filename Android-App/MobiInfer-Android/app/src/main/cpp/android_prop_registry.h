@@ -32,6 +32,8 @@ inline constexpr const char * kHtpPoll              = "debug.mobiinfer.htp_poll"
 inline constexpr const char * kHtpProfile           = "debug.mobiinfer.htp_profile";
 inline constexpr const char * kHtpSessions          = "debug.mobiinfer.htp_sessions";
 inline constexpr const char * kHexagonMbuf          = "debug.mobiinfer.hexagon_mbuf";
+inline constexpr const char * kOmniTtsGpuLayers     = "debug.mobiinfer.omni_tts_gpu_layers";
+inline constexpr const char * kOmniVideoSpeechBudget = "debug.mobiinfer.omni_video_speech_budget";
 inline constexpr const char * kDmaPaceMode          = "debug.mobiinfer.dma_pace_mode";
 inline constexpr const char * kHyperOsDmaBufCap     = "debug.mobiinfer.hyperos_dmabuf_cap";
 
