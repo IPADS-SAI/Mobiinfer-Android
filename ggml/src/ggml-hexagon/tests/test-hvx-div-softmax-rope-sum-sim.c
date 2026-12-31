@@ -419,6 +419,181 @@ static int run_parity(void) {
                 }
             }
         }
+
+        // 3f. YaRN RoPE parity (ext_factor != 0: d=128 & d=72 tail, with/without freq_factors, degenerate corr_dims)
+        {
+            static float ff_yarn[64] __attribute__((aligned(128)));
+            for (uint32_t k = 0; k < 64u; ++k) {
+                ff_yarn[k] = 1.0f + 0.05f * (float) (k % 13u);
+            }
+            float yarn_corr[2]     = { 12.0f, 44.0f };
+            float yarn_corr_deg[2] = { 16.0f, 16.0f };
+            const float yarn_fs = 0.25f;
+            const float yarn_ef = 1.0f;
+            const double mscale_ref = 1.0 * (1.0 + 0.1 * log(1.0 / (double) yarn_fs));
+
+            const uint32_t yarn_dims[2] = { 128u, 72u };
+            for (uint32_t di = 0; di < 2u; ++di) {
+                const uint32_t d = yarn_dims[di];
+                const uint32_t n_pairs = d / 2u;
+                for (int use_ff = 0; use_ff <= 1; ++use_ff) {
+                    const float * ff_ptr = use_ff ? ff_yarn : NULL;
+                    sim_rope_cache_init(37.0f, yarn_fs, ff_ptr, yarn_corr, d, yarn_ef, 1.0f,
+                                        cache, theta_scale, theta_powers, theta_scale_32);
+                    for (uint32_t k = 0; k < n_pairs; ++k) {
+                        const double ff = ff_ptr ? (double) ff_ptr[k] : 1.0;
+                        const double th_ext = (37.0 * pow((double) theta_scale, (double) k)) / ff;
+                        const double th_int = (double) yarn_fs * th_ext;
+                        const double y = ((double) k - (double) yarn_corr[0]) / fmax(0.001, (double) (yarn_corr[1] - yarn_corr[0]));
+                        const double ramp_mix = (1.0 - fmin(1.0, fmax(0.0, y))) * (double) yarn_ef;
+                        const double th = th_int * (1.0 - ramp_mix) + th_ext * ramp_mix;
+                        const uint32_t blk = k / 32u, lane = k % 32u;
+                        const double c_got = cache[blk * 64u + lane];
+                        const double s_got = cache[blk * 64u + 32u + lane];
+                        if (isnan(c_got) || isnan(s_got) ||
+                            fabs(c_got - cos(th) * mscale_ref) > 5e-5 ||
+                            fabs(s_got - sin(th) * mscale_ref) > 5e-5) {
+                            printf("FAIL [rope_yarn_d%u_ff%d] k=%u cos=(%g,%g) sin=(%g,%g)\n",
+                                   (unsigned) d, use_ff, (unsigned) k,
+                                   c_got, cos(th) * mscale_ref, s_got, sin(th) * mscale_ref);
+                            fails++;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Degenerate corr_dims (low == high)
+            sim_rope_cache_init(23.0f, yarn_fs, NULL, yarn_corr_deg, 128u, yarn_ef, 1.0f,
+                                cache, theta_scale, theta_powers, theta_scale_32);
+            for (uint32_t k = 0; k < 64u; ++k) {
+                const double th_ext = 23.0 * pow((double) theta_scale, (double) k);
+                const double th_int = (double) yarn_fs * th_ext;
+                const double y = ((double) k - (double) yarn_corr_deg[0]) / 0.001;
+                const double ramp_mix = (1.0 - fmin(1.0, fmax(0.0, y))) * (double) yarn_ef;
+                const double th = th_int * (1.0 - ramp_mix) + th_ext * ramp_mix;
+                const uint32_t blk = k / 32u, lane = k % 32u;
+                const double c_got = cache[blk * 64u + lane];
+                const double s_got = cache[blk * 64u + 32u + lane];
+                if (isnan(c_got) || isnan(s_got) ||
+                    fabs(c_got - cos(th) * mscale_ref) > 5e-5 ||
+                    fabs(s_got - sin(th) * mscale_ref) > 5e-5) {
+                    printf("FAIL [rope_yarn_deg] k=%u cos=(%g,%g) sin=(%g,%g)\n",
+                           (unsigned) k, c_got, cos(th) * mscale_ref, s_got, sin(th) * mscale_ref);
+                    fails++;
+                    break;
+                }
+            }
+
+            // 3g. YaRN M-RoPE parity (contig, IMROPE mod3 fast, IMROPE general fallback, Vision d=72)
+            sim_mrope_cache_init(11.0f, 2.0f, 9.0f, 0.0f, sections_ct, false, false,
+                                 yarn_fs, NULL, yarn_corr, 128u, yarn_ef, 1.0f,
+                                 cache, theta_scale, theta_powers, theta_scale_32);
+            for (uint32_t k = 0; k < 64u; ++k) {
+                const double pos = (k < 16u) ? 11.0 : (k < 40u) ? 2.0 : 9.0;
+                const double th_ext = pos * pow((double) theta_scale, (double) k);
+                const double th_int = (double) yarn_fs * th_ext;
+                const double y = ((double) k - (double) yarn_corr[0]) / (double) (yarn_corr[1] - yarn_corr[0]);
+                const double ramp_mix = (1.0 - fmin(1.0, fmax(0.0, y))) * (double) yarn_ef;
+                const double th = th_int * (1.0 - ramp_mix) + th_ext * ramp_mix;
+                const uint32_t blk = k / 32u, lane = k % 32u;
+                const double c_got = cache[blk * 64u + lane];
+                const double s_got = cache[blk * 64u + 32u + lane];
+                if (isnan(c_got) || isnan(s_got) ||
+                    fabs(c_got - cos(th) * mscale_ref) > 5e-5 ||
+                    fabs(s_got - sin(th) * mscale_ref) > 5e-5) {
+                    printf("FAIL [mrope_yarn_contig] k=%u cos=(%g,%g) sin=(%g,%g)\n",
+                           (unsigned) k, c_got, cos(th) * mscale_ref, s_got, sin(th) * mscale_ref);
+                    fails++;
+                    break;
+                }
+            }
+
+            sim_mrope_cache_init(7.0f, 3.0f, 5.0f, 0.0f, sections_im, true, false,
+                                 yarn_fs, NULL, yarn_corr, 128u, yarn_ef, 1.0f,
+                                 cache, theta_scale, theta_powers, theta_scale_32);
+            for (uint32_t k = 0; k < 64u; ++k) {
+                const double pos = (k % 3u == 0u) ? 7.0 : (k % 3u == 1u) ? 3.0 : 5.0;
+                const double th_ext = pos * pow((double) theta_scale, (double) k);
+                const double th_int = (double) yarn_fs * th_ext;
+                const double y = ((double) k - (double) yarn_corr[0]) / (double) (yarn_corr[1] - yarn_corr[0]);
+                const double ramp_mix = (1.0 - fmin(1.0, fmax(0.0, y))) * (double) yarn_ef;
+                const double th = th_int * (1.0 - ramp_mix) + th_ext * ramp_mix;
+                const uint32_t blk = k / 32u, lane = k % 32u;
+                const double c_got = cache[blk * 64u + lane];
+                const double s_got = cache[blk * 64u + 32u + lane];
+                if (isnan(c_got) || isnan(s_got) ||
+                    fabs(c_got - cos(th) * mscale_ref) > 5e-5 ||
+                    fabs(s_got - sin(th) * mscale_ref) > 5e-5) {
+                    printf("FAIL [mrope_yarn_imrope] k=%u cos=(%g,%g) sin=(%g,%g)\n",
+                           (unsigned) k, c_got, cos(th) * mscale_ref, s_got, sin(th) * mscale_ref);
+                    fails++;
+                    break;
+                }
+            }
+
+            // General fallback path (3 * sections[1] = 60 < 64) with freq_factors
+            const int32_t sections_im_gen[4] = { 24, 20, 20, 0 };
+            sim_mrope_cache_init(7.0f, 3.0f, 5.0f, 9.0f, sections_im_gen, true, false,
+                                 yarn_fs, ff_yarn, yarn_corr, 128u, yarn_ef, 1.0f,
+                                 cache, theta_scale, theta_powers, theta_scale_32);
+            for (uint32_t k = 0; k < 64u; ++k) {
+                double pos;
+                if      (k % 3u == 0u && k < 72u) pos = 7.0;
+                else if (k % 3u == 1u && k < 60u) pos = 3.0;
+                else if (k % 3u == 2u && k < 60u) pos = 5.0;
+                else                              pos = 9.0;
+                const double th_ext = (pos * pow((double) theta_scale, (double) k)) / (double) ff_yarn[k];
+                const double th_int = (double) yarn_fs * th_ext;
+                const double y = ((double) k - (double) yarn_corr[0]) / (double) (yarn_corr[1] - yarn_corr[0]);
+                const double ramp_mix = (1.0 - fmin(1.0, fmax(0.0, y))) * (double) yarn_ef;
+                const double th = th_int * (1.0 - ramp_mix) + th_ext * ramp_mix;
+                const uint32_t blk = k / 32u, lane = k % 32u;
+                const double c_got = cache[blk * 64u + lane];
+                const double s_got = cache[blk * 64u + 32u + lane];
+                if (isnan(c_got) || isnan(s_got) ||
+                    fabs(c_got - cos(th) * mscale_ref) > 5e-5 ||
+                    fabs(s_got - sin(th) * mscale_ref) > 5e-5) {
+                    printf("FAIL [mrope_yarn_gen] k=%u cos=(%g,%g) sin=(%g,%g)\n",
+                           (unsigned) k, c_got, cos(th) * mscale_ref, s_got, sin(th) * mscale_ref);
+                    fails++;
+                    break;
+                }
+            }
+
+            // Vision M-RoPE under YaRN (d=72, indep_sects=true, vis_theta_powers)
+            static float vis_tp_yarn[128] __attribute__((aligned(128)));
+            const int32_t sections_vis_y[4] = { 18, 18, 18, 18 };
+            const float vis_scale_y = powf(10000.0f, -2.0f / 36.0f);
+            for (uint32_t k = 0; k < 64u; ++k) {
+                vis_tp_yarn[k] = (k < 36u) ? powf(vis_scale_y, (float) (k % 18u)) : 0.0f;
+            }
+            extern void sim_mrope_cache_init_ex(float, float, float, float, const int32_t[4], bool, bool,
+                                                float, const float *, float *, uint32_t, float, float,
+                                                float *, float, const float *, float, const float *);
+            sim_mrope_cache_init_ex(17.0f, 43.0f, 0.0f, 0.0f, sections_vis_y, false, true,
+                                    yarn_fs, NULL, yarn_corr, 72u, yarn_ef, 1.0f,
+                                    cache, vis_scale_y, theta_powers, theta_scale_32, vis_tp_yarn);
+            for (uint32_t k = 0; k < 36u; ++k) {
+                const double pos = (k < 18u) ? 17.0 : 43.0;
+                const double th_ext = pos * pow((double) vis_scale_y, (double) (k % 18u));
+                const double th_int = (double) yarn_fs * th_ext;
+                const double y = ((double) k - (double) yarn_corr[0]) / (double) (yarn_corr[1] - yarn_corr[0]);
+                const double ramp_mix = (1.0 - fmin(1.0, fmax(0.0, y))) * (double) yarn_ef;
+                const double th = th_int * (1.0 - ramp_mix) + th_ext * ramp_mix;
+                const uint32_t blk = k / 32u, lane = k % 32u;
+                const double c_got = cache[blk * 64u + lane];
+                const double s_got = cache[blk * 64u + 32u + lane];
+                if (isnan(c_got) || isnan(s_got) ||
+                    fabs(c_got - cos(th) * mscale_ref) > 5e-5 ||
+                    fabs(s_got - sin(th) * mscale_ref) > 5e-5) {
+                    printf("FAIL [mrope_yarn_vision_72] k=%u cos=(%g,%g) sin=(%g,%g)\n",
+                           (unsigned) k, c_got, cos(th) * mscale_ref, s_got, sin(th) * mscale_ref);
+                    fails++;
+                    break;
+                }
+            }
+        }
     }
 
     // 4. sum_rows_ne4_block_hvx parity (clamp=0/1, tails)
