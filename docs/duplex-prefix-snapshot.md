@@ -46,11 +46,11 @@ owner falls back to prefill. Windows currently retains normal prefill.
 This feature does not persist Token2Wav's separate prompt cache or sampling
 logits; duplex user-input prefill produces fresh logits before sampling.
 
-Set `OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE=1` before begin to additionally reuse
-validated disk payloads as the in-memory rollover/reconnect captures. This
-option defaults off and requires persistence to be enabled. On a hit it
-restores target and draft from the retained bytes, avoiding state serialization
-on the begin path. Logs report `reuse_capture=1` when used. Failure retries the
-ordinary disk restore/capture path, then normal prefill if needed. Other values
-leave the ordinary path active. This option currently requires a process
-environment variable; the Android persistence property alone does not enable it.
+When persistence is enabled, a hit reuses the validated disk payloads as the
+in-memory rollover/reconnect captures. Target and draft are restored from the
+retained bytes, so the begin path performs no second state serialization. Logs
+report `reuse_capture=1`. Any failure retries the ordinary disk restore and
+capture path, then normal prefill if needed. Set
+`OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE=0` to force the ordinary load-then-capture
+path (kill switch). Models that don't need snapshot rollover always use the
+ordinary path.
