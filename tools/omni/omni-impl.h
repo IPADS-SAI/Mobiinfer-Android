@@ -240,6 +240,18 @@ inline int omni_prefill_batch_rows(int configured, int context_rows) {
     return std::max(1, std::min(configured, context_rows));
 }
 
+inline bool omni_duplex_can_speculate(int decode_step, bool has_spec, bool suspended) {
+    // Step zero belongs to the response unit (LISTEN/SPEAK), not each TTS bundle.
+    return decode_step != 0 && has_spec && !suspended;
+}
+
+inline int omni_duplex_reply_rows(int chunk_limit, int chunk_tokens, int generated, int remaining) {
+    // TTS emission boundaries do not constrain verification. The spoken-token
+    // unit limit, generation guard and remaining reply budget still do.
+    const int chunk_rows = chunk_limit > 0 ? chunk_limit - chunk_tokens : 96;
+    return std::min({chunk_rows, 96 - generated, remaining});
+}
+
 inline int omni_duplex_draft_count(int configured, int reply_rows, int batch_rows,
         int ubatch_rows, int rollback_rows, int moe_rows, int kv_rows) {
     const int verify_rows = std::min({reply_rows, batch_rows, ubatch_rows, kv_rows});

@@ -14607,7 +14607,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
             // Preserve the step-0 binary decision and avoid requesting a
             // hidden row for tokens that can be evaluated with the unit close.
-            if (chunk_decode_step == 0 || ctx_omni->ctx_spec == nullptr || ctx_omni->spec_suspended) {
+            if (!omni_duplex_can_speculate(chunk_decode_step, ctx_omni->ctx_spec != nullptr, ctx_omni->spec_suspended)) {
                 std::unique_lock<std::mutex> llama_lock(ctx_omni->llama_mtx);
                 const llama_token sampled_token = sample_anchor();
                 const std::string piece = token_to_piece_str(sampled_token);
@@ -14646,8 +14646,8 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             {
                 std::unique_lock<std::mutex> llama_lock(ctx_omni->llama_mtx);
 
-                const int remaining_chunk = max_chunk_tokens > 0 ? max_chunk_tokens - current_chunk_tokens : 96;
-                const int reply_rows = std::min({remaining_chunk, 96 - total_tokens_generated, remaining_tokens()});
+                const int reply_rows = omni_duplex_reply_rows(max_chunk_tokens, current_chunk_tokens,
+                    total_tokens_generated, remaining_tokens());
                 // Shorten verification at the live unit boundary. Start KV
                 // rollover only on the next unit when snapshot protection is on.
                 const int kv_rows = snapshot_rollover
