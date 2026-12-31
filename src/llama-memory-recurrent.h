@@ -156,6 +156,7 @@ public:
         llama_pos pos  = -1;
         int32_t   src  = -1; // used to know where states should be copied from
         int32_t   src0 = -1; // like src, but only used when setting the inputs (allowing to copy once)
+        uint32_t  rs0  = 0;  // rollback plane to read src0 from, staged together with src0
         int32_t   tail = -1;
 
         // number of valid rollback planes produced by the last graph for this
