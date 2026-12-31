@@ -1561,13 +1561,18 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         }
     } else {
         // Multi-stripe path (e.g. 32K..128K): re-DMA only stripes that contain at least 1 run.
+        uint32_t run_cursor = 0u;
         for (uint32_t col_base = 0u; col_base < nek1; col_base += max_stripe_cols) {
             const uint32_t stripe_cols = MIN(max_stripe_cols, nek1 - col_base);
             const uint32_t col_end     = col_base + stripe_cols;
-            if (runs[tot_runs - 1u].start + runs[tot_runs - 1u].len <= col_base) {
+            // runs[] is strictly ascending and non-overlapping; skip stripes with no intersecting run.
+            while (run_cursor < tot_runs && runs[run_cursor].start + runs[run_cursor].len <= col_base) {
+                run_cursor++;
+            }
+            if (run_cursor >= tot_runs) {
                 break;
             }
-            if (runs[0].start >= col_end) {
+            if (runs[run_cursor].start >= col_end) {
                 continue;
             }
             const size_t     stripe_bytes  = (size_t) stripe_cols * sizeof(__fp16);
