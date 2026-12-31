@@ -24,8 +24,6 @@
 
 ## 最新动态
 
-- **v0.5.16**：首次安装后，在 **模型管理（Model Management）→ 双工（Duplex）** 下载 **Crown HQ3** 或 **Crown HQ4**，再选择 **通话（Call）** 或 **按住说话（Hold-to-talk）**。源码构建使用 AGP 9.1.1 和 Gradle 9.3.1。双工环境变量见 [MiniCPM-o 5.5 开发指南](docs/multimodal/minicpmo5.5.md#full-duplex-runtime-settings)。
-
 - [2026.12.30] 🔥 发布 **MobiInfer-Android v0.5.15**：**Day-0 适配 MiniCPM-o 5.5 端侧全双工音视频通话与共享屏幕对话**。
 - [2026.12.27] 🚀 发布 **MobiInfer-Android v0.5.13**：上线 Qwen4 自研 **H-Quant 五档精度**与 **DFlashSpine** 投机解码，全面优化内存回收与稳定性。
 - [2026.12.25] 🚀 发布 **MobiInfer-Android v0.5.12**：新增折叠屏/大屏适配、看图预热与高清 OCR 切换、Krea 2 文生图与独立生图 API；改用 FastRPC 动态识别 Hexagon NPU 架构，新增 `IQ{2,3,5}_NL_G16` 量化并让 `IQ4_NL` 追平 `Q4_0`，大幅加固全机型稳定性。
