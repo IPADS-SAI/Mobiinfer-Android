@@ -34,7 +34,7 @@ std::string file_identity(const std::string & path) {
     if (ec) throw std::runtime_error("model size unavailable");
     const auto stamp = fs::last_write_time(canonical, ec);
     if (ec) throw std::runtime_error("model timestamp unavailable");
-    return canonical.string() + ":" + std::to_string(size) + ":" + std::to_string(stamp.time_since_epoch().count());
+    return canonical.string() + ":" + std::to_string(size) + ":" + std::to_string(static_cast<long long>(stamp.time_since_epoch().count()));
 }
 
 std::string expert_identity(const std::string & path) {
