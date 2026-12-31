@@ -1662,11 +1662,6 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onDrawerDismissRequest = { closeDrawer() },
-            onDrawerOpenChanged = { open ->
-                if (::homeUi.isInitialized && homeUi.drawerVisible != open) {
-                    homeUi.drawerVisible = open
-                }
-            },
         )
     }
 

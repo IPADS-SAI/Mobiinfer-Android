@@ -39,7 +39,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mobiinfer.demo.R
 import io.noties.markwon.Markwon
-import kotlinx.coroutines.launch
 
 /**
  * Maximum width of the centered homepage content column. Matches the legacy
@@ -73,12 +72,14 @@ internal data class HomeScreenLoadingState(
  * MainActivity / the existing coordinators from their current state machines;
  * HomeScreen only renders these values and never owns business state.
  *
- * @param drawerVisible whether the drawer is open. The host flips this when
- *   opening the drawer from the menu callback and when closing it via the
- *   scrim, back key or any drawer action, and runs the legacy onDrawerClosed
- *   side effects (for example clearing batch selection) on the transition to
- *   false. Ignored when the host owns the drawer container
- *   (renderDrawerOverlay=false).
+ * @param drawerVisible intended drawer visibility, the single source of truth
+ *   for the drawer. The host sets it to true from the menu callback and to
+ *   false through closeDrawer() for the scrim tap, back key and every drawer
+ *   action, running the legacy onDrawerClosed side effects (for example
+ *   clearing batch selection) on the transition to false. [HomeScreen] only
+ *   animates the Material drawer state toward this value and never reports
+ *   animation state back to the host. Ignored when the host owns the drawer
+ *   container (renderDrawerOverlay=false).
  */
 internal data class HomeScreenState(
     val topChrome: HomeTopChromeState,
@@ -102,7 +103,6 @@ internal class HomeScreenCallbacks(
     val drawer: HomeDrawerCallbacks,
     val input: HomeInputBarCallbacks = HomeInputBarCallbacks(),
     val onDrawerDismissRequest: () -> Unit = {},
-    val onDrawerOpenChanged: (Boolean) -> Unit = {},
 )
 
 /**
@@ -123,7 +123,10 @@ internal class HomeScreenCallbacks(
  *    drawer.
  * 4. Drawer overlay: ModalNavigationDrawer with scrim and [HomeDrawer] at its
  *    fixed 304dp width; a transparent click layer outside the drawer restores
- *    scrim-tap dismissal with drag gestures disabled.
+ *    scrim-tap dismissal with drag gestures disabled. The host owns the
+ *    intended open/closed state in [HomeScreenState.drawerVisible]; the drawer
+ *    state follows that value in one direction and a scrim tap is reported
+ *    back through [HomeScreenCallbacks.onDrawerDismissRequest].
  *
  * Insets boundary: this screen does not add or consume window insets (no
  * systemBarsPadding / imePadding / fitsSystemWindows). The host keeps the
@@ -195,17 +198,8 @@ internal fun HomeScreen(
         val drawerState = rememberDrawerState(
             initialValue = if (state.drawerVisible) DrawerValue.Open else DrawerValue.Closed
         )
-        val latestDrawerVisible = rememberUpdatedState(state.drawerVisible)
         LaunchedEffect(state.drawerVisible) {
             if (state.drawerVisible) drawerState.open() else drawerState.close()
-        }
-        LaunchedEffect(drawerState.currentValue) {
-            val isOpen = drawerState.currentValue == DrawerValue.Open
-            if (isOpen) {
-                callbacks.onDrawerOpenChanged(true)
-            } else if (latestDrawerVisible.value) {
-                callbacks.onDrawerDismissRequest()
-            }
         }
 
         val content: @Composable () -> Unit = {
@@ -256,7 +250,6 @@ internal fun HomeScreen(
         }
 
         if (renderDrawerOverlay) {
-            val scope = rememberCoroutineScope()
             Box(modifier = Modifier.fillMaxSize()) {
                 ModalNavigationDrawer(
                     drawerState = drawerState,
@@ -283,7 +276,9 @@ internal fun HomeScreen(
                 )
                 // ModalNavigationDrawer disables scrim-click dismissal together
                 // with drag gestures; keep the legacy scrim tap closing the
-                // drawer without re-enabling full-screen horizontal drags.
+                // drawer without re-enabling full-screen horizontal drags. The
+                // tap is forwarded to the host so all close requests change the
+                // single drawer state that the animation follows.
                 if (drawerState.targetValue == DrawerValue.Open ||
                     drawerState.currentValue == DrawerValue.Open
                 ) {
@@ -295,7 +290,7 @@ internal fun HomeScreen(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                                 onClickLabel = stringResource(R.string.sheet_close),
-                                onClick = { scope.launch { drawerState.close() } },
+                                onClick = callbacks.onDrawerDismissRequest,
                             ),
                     )
                 }
