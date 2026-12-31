@@ -28,3 +28,4 @@
 112-android-openmp-reproducible-paths.patch
 113-hexagon-fa-unmasked-alias-sp-and-direct-sfm.patch
 114-hexagon-fa-unmasked-vtcm.patch
+115-hexagon-repeat-dma-coherency.patch

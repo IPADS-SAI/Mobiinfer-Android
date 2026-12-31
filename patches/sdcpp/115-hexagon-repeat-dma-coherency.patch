@@ -1,0 +1,42 @@
+diff --git a/ggml/src/ggml-hexagon/htp/repeat-ops.c b/ggml/src/ggml-hexagon/htp/repeat-ops.c
+index be94ac0..74ca083 100644
+--- a/ggml/src/ggml-hexagon/htp/repeat-ops.c
++++ b/ggml/src/ggml-hexagon/htp/repeat-ops.c
+@@ -247,8 +247,6 @@ int op_repeat(struct htp_ops_context * octx) {
+             return HTP_STATUS_NO_SUPPORT;
+     }
+ 
+-    const bool use_dma = htp_tensor_is_extended(src0) || htp_tensor_is_extended(dst);
+-
+     const uint32_t total_dst_rows  = dst->ne[1] * dst->ne[2] * dst->ne[3];
+     const size_t dst_row_size = dst->ne[0] * type_size;
+ 
+@@ -269,17 +267,21 @@ int op_repeat(struct htp_ops_context * octx) {
+ 
+     const uint32_t n_threads = octx->n_threads;
+     size_t vtcm_per_thread = 0;
+-    if (use_dma) {
+-        if (!octx->ctx->vtcm_base || n_threads == 0) {
+-            return HTP_STATUS_NO_SUPPORT;
+-        }
++    if (octx->ctx->vtcm_base && n_threads > 0) {
+         vtcm_per_thread = hex_align_down(octx->ctx->vtcm_size / n_threads, VLEN);
+         if (vtcm_per_thread > DMA_MAX_2D_ROW_SIZE) {
+             vtcm_per_thread = hex_align_down(DMA_MAX_2D_ROW_SIZE, VLEN);
+         }
+-        if (vtcm_per_thread < VLEN) {
+-            return HTP_STATUS_NO_SUPPORT;
+-        }
++    }
++    // Always use DMA when VTCM is available (not only for extended >4GB tensors).
++    // The non-DMA path accesses DDR through DSP L2 cache, which is not fully
++    // coherent with surrounding DMA-bypass ops inside an OPBATCH on 32-bit VA
++    // (hex_l2flush steps by 128B instead of 64B and dst dirty ranges are not
++    // flushed before execute_op), causing non-deterministic data corruption.
++    const bool is_extended = htp_tensor_is_extended(src0) || htp_tensor_is_extended(dst);
++    const bool use_dma     = (vtcm_per_thread >= VLEN);
++    if (is_extended && !use_dma) {
++        return HTP_STATUS_NO_SUPPORT;
+     }
+ 
+     struct htp_repeat_context rctx = {
