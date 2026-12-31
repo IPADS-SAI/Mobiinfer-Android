@@ -113,6 +113,40 @@ class shared_slot_cache {
         new_list.tail = index;
     }
 
+    // Unlink `index` from its current frequency class list and place it at the
+    // head of class 0 as a free slot (`key == -1`). Does not reset `clocks` or
+    // frequency history so hot experts stay prioritized on later re-admission.
+    void unlink_to_free(int32_t index) noexcept {
+        auto & entry = slots[index];
+        auto & old_list = classes[entry.frequency_class];
+        if (entry.prev >= 0) {
+            slots[entry.prev].next = entry.next;
+        } else {
+            old_list.head = entry.next;
+        }
+        if (entry.next >= 0) {
+            slots[entry.next].prev = entry.prev;
+        } else {
+            old_list.tail = entry.prev;
+        }
+
+        if (entry.key >= 0) {
+            entries[entry.key].slot = -1;
+            entry.key = -1;
+        }
+
+        auto & free_list = classes[0];
+        entry.frequency_class = 0;
+        entry.prev = -1;
+        entry.next = free_list.head;
+        if (free_list.head >= 0) {
+            slots[free_list.head].prev = index;
+        } else {
+            free_list.tail = index;
+        }
+        free_list.head = index;
+    }
+
     int32_t victim(int32_t layer, const std::vector<uint8_t> & selected) const {
         int32_t best = -1;
         double best_score = -1.0;
@@ -200,6 +234,73 @@ public:
     void advance(int32_t layer) {
         assert(layer >= 0 && std::size_t(layer) < clocks.size());
         ++clocks[layer];
+    }
+
+    bool slot_occupied(int32_t index) const noexcept {
+        return index >= 0 && std::size_t(index) < slots.size() && slots[index].key >= 0;
+    }
+
+    // Evict a specific occupied slot and return it to the head of class 0.
+    bool evict_slot(int32_t index) noexcept {
+        if (!slot_occupied(index)) {
+            return false;
+        }
+        unlink_to_free(index);
+        return true;
+    }
+
+    // Evict up to `max_evict` coldest occupied slots not marked in
+    // `protected_slots` (indexed by slot index; empty means protect none).
+    // Appends evicted slot indices to `out_slots` (cleared first).
+    // Linear O(capacity + max_evict * class_count) with zero heap allocations
+    // when `out_slots` is pre-reserved.
+    std::size_t evict_coldest_batch(
+            std::size_t max_evict,
+            const std::vector<uint8_t> & protected_slots,
+            std::vector<int32_t> & out_slots) noexcept {
+        out_slots.clear();
+        if (max_evict == 0) {
+            return 0;
+        }
+        // Class 0 holds all free slots at its head; skip past them once.
+        int32_t c0_cursor = classes[0].head;
+        while (c0_cursor >= 0 && slots[c0_cursor].key < 0) {
+            c0_cursor = slots[c0_cursor].next;
+        }
+
+        while (out_slots.size() < max_evict) {
+            int32_t best = -1;
+            double best_score = -1.0;
+            for (int c = 0; c < class_count; ++c) {
+                const int32_t start = (c == 0) ? c0_cursor : classes[c].head;
+                for (int32_t index = start; index >= 0; index = slots[index].next) {
+                    const int32_t owner = slots[index].key;
+                    if (owner < 0) {
+                        continue;
+                    }
+                    if (std::size_t(index) < protected_slots.size() && protected_slots[index]) {
+                        continue;
+                    }
+                    const int32_t owner_layer = owner / expert_count;
+                    const int64_t age = clocks[owner_layer] - entries[owner].last_use;
+                    const double score = std::ldexp(double(age), -c); // age / 2^class
+                    if (best < 0 || score > best_score) {
+                        best = index;
+                        best_score = score;
+                    }
+                    break;
+                }
+            }
+            if (best < 0) {
+                break;
+            }
+            if (best == c0_cursor) {
+                c0_cursor = slots[best].next;
+            }
+            unlink_to_free(best);
+            out_slots.push_back(best);
+        }
+        return out_slots.size();
     }
 };
 

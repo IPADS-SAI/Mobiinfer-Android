@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace portable_moe {
 
@@ -20,6 +21,7 @@ struct Provider::Data {
     VulkanExperts gpu;
 #endif
     Cache cache;
+    mutable std::mutex ctrl_mu;
     std::vector<const ggml_tensor *> bound;
     std::vector<std::vector<float>> routers;
     std::vector<float> input, scores;
@@ -64,10 +66,13 @@ struct Provider::Data {
     }
 
     ~Data() {
+        std::lock_guard<std::mutex> lock(ctrl_mu);
         for (const auto * weight : bound) ggml_cpu_moe_unregister(weight);
+        bound.clear();
     }
 
     size_t bind(const llama_model * model) {
+        std::lock_guard<std::mutex> lock(ctrl_mu);
         if (!model || !bound.empty()) return 0;
         std::vector<const ggml_tensor *> weights;
         std::vector<bool> active(index.layers.size(), false);
@@ -185,7 +190,7 @@ struct Provider::Data {
             const auto & block = d.index.layers[l];
             const auto * usage = d.gpu.plan(block, up, gate, down);
             if (!usage || !d.prepare(w, up->src[1], up->src[2], usage)) {
-                d.gpu.decline();
+                if (d.gpu.enabled()) d.gpu.decline();
                 return false;
             }
             // On a declined dispatch the original CPU projections can reuse
@@ -201,6 +206,164 @@ struct Provider::Data {
         }
     }
 #endif
+
+    void reset_operator_state() noexcept {
+        current = nullptr;
+        projection = nullptr;
+        layer = SIZE_MAX;
+        seen = 0;
+        selected.clear();
+    }
+
+    void shrink_transient_buffers() noexcept {
+        std::vector<float>().swap(input);
+        std::vector<float>().swap(scores);
+        std::vector<int32_t>().swap(ranked);
+        std::vector<uint32_t>().swap(routed);
+        std::vector<uint32_t>().swap(selected);
+    }
+
+    size_t gpu_allocated_bytes() const noexcept {
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+        return gpu.allocated_bytes();
+#else
+        return 0;
+#endif
+    }
+
+    size_t allocated_bytes() const noexcept {
+        return cache.allocated_bytes() + gpu_allocated_bytes();
+    }
+
+    template <typename Fn>
+    bool run_exclusive(Fn && fn) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(ctrl_mu);
+            if (bound.empty()) {
+                fn();
+                return true;
+            }
+            auto trampoline = [](void * ctx) {
+                (*static_cast<Fn *>(ctx))();
+            };
+            // Never bypass ggml-cpu lease mutual exclusion when weights are bound.
+            return ggml_cpu_moe_run_exclusive(this, trampoline, &fn);
+        } catch (...) {
+            // Never propagate exceptions out of pressure-reclaim paths.
+            return false;
+        }
+    }
+
+    TrimStats trim_to_bytes_exclusive(size_t target_bytes) noexcept {
+        TrimStats out{};
+        run_exclusive([&]() noexcept {
+            const size_t vk_before = gpu_allocated_bytes();
+            reset_operator_state();
+            size_t vk_reclaimed = 0;
+            size_t vk_after = vk_before;
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+            const size_t total_before = cache.allocated_bytes() + vk_before;
+            if (target_bytes == 0) {
+                vk_reclaimed = gpu.reclaim();
+                vk_after = gpu.allocated_bytes();
+            } else if (vk_before > 0 && (total_before > target_bytes || vk_before > target_bytes)) {
+                vk_reclaimed += gpu.trim_overlap();
+                vk_after = gpu.allocated_bytes();
+                if (vk_after > target_bytes) {
+                    vk_reclaimed += gpu.reclaim();
+                    vk_after = gpu.allocated_bytes();
+                }
+            }
+#endif
+            const size_t cpu_target = (target_bytes > vk_after) ? (target_bytes - vk_after) : 0;
+            out = (target_bytes == 0) ? cache.reclaim() : cache.trim_to_bytes(cpu_target);
+            if (target_bytes == 0) {
+                shrink_transient_buffers();
+            }
+            out.vulkan_reclaimed = vk_reclaimed;
+            out.bytes_before = out.bytes_before + vk_before;
+            out.bytes_after = out.bytes_after + vk_after;
+            out.reclaimed_bytes = out.cpu_reclaimed + out.vulkan_reclaimed;
+        });
+        return out;
+    }
+
+    TrimStats trim_level_exclusive(TrimLevel level) noexcept {
+        if (level == TrimLevel::critical) {
+            return trim_to_bytes_exclusive(0);
+        }
+        TrimStats out{};
+        run_exclusive([&]() noexcept {
+            const size_t vk_before = gpu_allocated_bytes();
+            reset_operator_state();
+            size_t vk_reclaimed = 0;
+            size_t vk_after = vk_before;
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+            if (level == TrimLevel::low) {
+                vk_reclaimed = gpu.reclaim();
+            } else {
+                vk_reclaimed = gpu.trim_overlap();
+            }
+            vk_after = gpu.allocated_bytes();
+#endif
+            out = cache.trim(level);
+            out.vulkan_reclaimed = vk_reclaimed;
+            out.bytes_before = out.bytes_before + vk_before;
+            out.bytes_after = out.bytes_after + vk_after;
+            out.reclaimed_bytes = out.cpu_reclaimed + out.vulkan_reclaimed;
+        });
+        return out;
+    }
+
+    TrimStats trim_ratio_exclusive(double keep_ratio) noexcept {
+        if (!(keep_ratio > 0.0)) {
+            return trim_to_bytes_exclusive(0);
+        }
+        TrimStats out{};
+        run_exclusive([&]() noexcept {
+            const size_t cpu_before = cache.allocated_bytes();
+            const size_t vk_before = gpu_allocated_bytes();
+            const size_t total_before = cpu_before + vk_before;
+            if (keep_ratio >= 1.0) {
+                out.bytes_before = total_before;
+                out.bytes_after = total_before;
+                out.slots_remaining = cache.allocated_slots();
+                return;
+            }
+            if (total_before == 0) {
+                // Cancel any unstarted quiescent jobs even if nothing is allocated yet.
+                out = cache.trim_to_bytes(0);
+                return;
+            }
+            const size_t target = static_cast<size_t>(std::floor(static_cast<double>(total_before) * keep_ratio));
+            reset_operator_state();
+            size_t vk_reclaimed = 0;
+            size_t vk_after = vk_before;
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+            if (target == 0) {
+                vk_reclaimed = gpu.reclaim();
+                vk_after = gpu.allocated_bytes();
+            } else if (vk_before > 0) {
+                vk_reclaimed += gpu.trim_overlap();
+                vk_after = gpu.allocated_bytes();
+                if (vk_after > target) {
+                    vk_reclaimed += gpu.reclaim();
+                    vk_after = gpu.allocated_bytes();
+                }
+            }
+#endif
+            const size_t cpu_target = (target > vk_after) ? (target - vk_after) : 0;
+            out = (target == 0) ? cache.reclaim() : cache.trim_to_bytes(cpu_target);
+            if (target == 0) {
+                shrink_transient_buffers();
+            }
+            out.vulkan_reclaimed = vk_reclaimed;
+            out.bytes_before = out.bytes_before + vk_before;
+            out.bytes_after = out.bytes_after + vk_after;
+            out.reclaimed_bytes = out.cpu_reclaimed + out.vulkan_reclaimed;
+        });
+        return out;
+    }
 
     static bool prepare_cb(void * opaque, const ggml_tensor * w, const ggml_tensor * x,
                            const ggml_tensor * ids, const int64_t * usage) noexcept {
@@ -241,6 +404,26 @@ Counters Provider::counters() const {
     result.gpu = data_->gpu.counters();
 #endif
     return result;
+}
+
+size_t Provider::allocated_bytes() const noexcept {
+    return data_ ? data_->allocated_bytes() : 0;
+}
+
+TrimStats Provider::trim_to_bytes(size_t target_bytes) noexcept {
+    return data_ ? data_->trim_to_bytes_exclusive(target_bytes) : TrimStats{};
+}
+
+TrimStats Provider::trim_ratio(double keep_ratio) noexcept {
+    return data_ ? data_->trim_ratio_exclusive(keep_ratio) : TrimStats{};
+}
+
+TrimStats Provider::trim(TrimLevel level) noexcept {
+    return data_ ? data_->trim_level_exclusive(level) : TrimStats{};
+}
+
+TrimStats Provider::reclaim() noexcept {
+    return data_ ? data_->trim_to_bytes_exclusive(0) : TrimStats{};
 }
 
 } // namespace portable_moe
