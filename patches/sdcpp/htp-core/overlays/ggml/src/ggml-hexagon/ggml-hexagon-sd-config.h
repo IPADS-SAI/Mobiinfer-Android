@@ -63,6 +63,7 @@ struct ggml_hexagon_sd_resolved_config {
     size_t      opbufs            = 16;
     size_t      optrace           = 0;      // 0 = derive opbatch * 256
     size_t      oppoll            = 0;
+    uint64_t    wait_timeout_ms   = 30000;
     int         opfusion          = 1;
     std::string opfilter;
     bool        batch_stats       = false;
@@ -209,6 +210,7 @@ inline ggml_hexagon_sd_resolved_config ggml_hexagon_sd_resolve_config(
         "GGML_HEXAGON_OPBUFS",
         "GGML_HEXAGON_OPTRACE",
         "GGML_HEXAGON_OPPOLL",
+        "GGML_HEXAGON_WAIT_TIMEOUT_MS",
         "GGML_HEXAGON_OPFUSION",
         "GGML_HEXAGON_OPFILTER",
         "GGML_HEXAGON_BATCHSTATS",
@@ -375,6 +377,11 @@ inline ggml_hexagon_sd_resolved_config ggml_hexagon_sd_resolve_config(
         }
     } else {
         read_size("SD_HEXAGON_OPPOLL", 0, 10000000, cfg.oppoll);
+    }
+    {
+        size_t wait_ms = static_cast<size_t>(cfg.wait_timeout_ms);
+        read_size("SD_HEXAGON_WAIT_TIMEOUT_MS", 1000, 600000, wait_ms);
+        cfg.wait_timeout_ms = static_cast<uint64_t>(wait_ms);
     }
     read_int("SD_HEXAGON_OPFUSION", 0, 1, cfg.opfusion);
     read_int("SD_HEXAGON_ETM",      0, 1, cfg.etm);

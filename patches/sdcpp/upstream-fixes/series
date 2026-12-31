@@ -1,3 +1,4 @@
 ggml-core-ops-and-sched.patch
 sdcpp-io-tokenizer-and-cores.patch
 reproducible-build-paths.patch
+ggml-backend-checked-sync.patch

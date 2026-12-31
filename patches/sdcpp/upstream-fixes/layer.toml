@@ -1,6 +1,7 @@
 layer_id = "upstream-fixes"
 owned_prefixes = [
   "ggml/include/ggml.h",
+  "ggml/include/ggml-backend.h",
   "ggml/include/ggml-rpc.h",
   "ggml/src/ggml.c",
   "ggml/src/ggml-quants.c",

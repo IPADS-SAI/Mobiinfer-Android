@@ -1,0 +1,316 @@
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 7a65d81..fd507b2 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -213,6 +213,13 @@ extern "C" {
+ 
+     // Split buffer type for tensor parallelism (old)
+     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
++    // Optional ggml_backend_synchronize_checked registry extension. Performs the
++    // same wait as synchronize and returns false if outputs must not be used.
++    typedef bool                         (*ggml_backend_synchronize_checked_t)(ggml_backend_t backend);
++    // Optional checked event synchronization/wait registry extensions. Return
++    // false if the waited backend/event exited on error, timed out, or is stale.
++    typedef bool                         (*ggml_backend_event_synchronize_checked_t)(ggml_backend_dev_t dev, ggml_backend_event_t event);
++    typedef bool                         (*ggml_backend_event_wait_checked_t)(ggml_backend_t backend, ggml_backend_event_t event);
+     // Set the number of threads for the backend
+     typedef void                         (*ggml_backend_set_n_threads_t)(ggml_backend_t backend, int n_threads);
+     // Get additional buffer types provided by the device (returns a NULL-terminated array)
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 3d95894..953d986 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -593,9 +593,28 @@ enum ggml_status ggml_backend_graph_plan_compute(ggml_backend_t backend, ggml_ba
+     return backend->iface.graph_plan_compute(backend, plan);
+ }
+ 
++static bool ggml_backend_synchronize_checked_or_void(ggml_backend_t backend) {
++    if (backend == NULL) {
++        return true;
++    }
++    ggml_backend_reg_t reg = backend->device != NULL ? backend->device->reg : NULL;
++    if (reg != NULL) {
++        auto checked_sync = reinterpret_cast<ggml_backend_synchronize_checked_t>(
++            ggml_backend_reg_get_proc_address(reg, "ggml_backend_synchronize_checked"));
++        if (checked_sync != NULL) {
++            return checked_sync(backend);
++        }
++    }
++    ggml_backend_synchronize(backend);
++    return true;
++}
++
+ enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+     enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
+-    ggml_backend_synchronize(backend);
++    const bool sync_ok = ggml_backend_synchronize_checked_or_void(backend);
++    if (err == GGML_STATUS_SUCCESS && !sync_ok) {
++        return GGML_STATUS_FAILED;
++    }
+     return err;
+ }
+ 
+@@ -934,10 +953,14 @@ struct ggml_backend_sched_split {
+ struct ggml_backend_sched {
+     bool is_reset; // true if the scheduler has been reset since the last graph split
+     bool is_alloc;
++    bool alloc_sync_failed;
+ 
+     int n_backends;
+ 
+     ggml_backend_t backends[GGML_SCHED_MAX_BACKENDS];
++    ggml_backend_synchronize_checked_t checked_sync[GGML_SCHED_MAX_BACKENDS];
++    ggml_backend_event_synchronize_checked_t checked_event_sync[GGML_SCHED_MAX_BACKENDS];
++    ggml_backend_event_wait_checked_t checked_event_wait[GGML_SCHED_MAX_BACKENDS];
+     ggml_backend_buffer_type_t bufts[GGML_SCHED_MAX_BACKENDS];
+     ggml_gallocr_t galloc;
+ 
+@@ -1817,8 +1840,16 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+ 
+         // the re-allocation may cause the split inputs to be moved to a different address
+         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
++        sched->alloc_sync_failed = false;
+         for (int i = 0; i < sched->n_backends; i++) {
+-            ggml_backend_synchronize(sched->backends[i]);
++            if (sched->checked_sync[i]) {
++                if (!sched->checked_sync[i](sched->backends[i])) {
++                    sched->alloc_sync_failed = true;
++                    return false;
++                }
++            } else {
++                ggml_backend_synchronize(sched->backends[i]);
++            }
+         }
+ 
+         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+@@ -1840,7 +1871,48 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
+         ggml_backend_buffer_is_host(t->buffer);
+ }
+ 
+-static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
++static bool ggml_backend_sched_wait(ggml_backend_sched_t sched, int id) {
++    GGML_ASSERT(id >= 0 && id < sched->n_backends);
++    if (sched->checked_sync[id]) {
++        return sched->checked_sync[id](sched->backends[id]);
++    }
++    ggml_backend_synchronize(sched->backends[id]);
++    return true;
++}
++
++static bool ggml_backend_sched_wait_event_host(ggml_backend_sched_t sched, int id) {
++    GGML_ASSERT(id >= 0 && id < sched->n_backends);
++    ggml_backend_event_t ev = sched->events[id][sched->cur_copy];
++    if (ev != NULL) {
++        if (sched->checked_event_sync[id]) {
++            return sched->checked_event_sync[id](ev->device, ev);
++        }
++        ggml_backend_event_synchronize(ev);
++        if (sched->checked_sync[id]) {
++            return sched->checked_sync[id](sched->backends[id]);
++        }
++        return true;
++    }
++    return ggml_backend_sched_wait(sched, id);
++}
++
++static bool ggml_backend_sched_wait_event_device(ggml_backend_sched_t sched, int id) {
++    GGML_ASSERT(id >= 0 && id < sched->n_backends);
++    ggml_backend_event_t ev = sched->events[id][sched->cur_copy];
++    if (ev != NULL) {
++        if (sched->checked_event_wait[id]) {
++            return sched->checked_event_wait[id](sched->backends[id], ev);
++        }
++        ggml_backend_event_wait(sched->backends[id], ev);
++        if (sched->checked_sync[id]) {
++            return sched->checked_sync[id](sched->backends[id]);
++        }
++        return true;
++    }
++    return ggml_backend_sched_wait(sched, id);
++}
++
++static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+     const int split_backend_id = split->backend_id;
+     ggml_backend_t split_backend = sched->backends[split_backend_id];
+     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+@@ -1848,38 +1920,40 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+ 
+     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+-        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+-            ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+-        } else {
+-            ggml_backend_synchronize(split_backend);
++        if (!ggml_backend_sched_wait_event_host(sched, split_backend_id)) {
++            return false;
+         }
+         ggml_backend_tensor_copy(input, input_cpy);
+-        return;
++        return true;
+     }
+ 
+     // wait for the split backend to finish using the input before overwriting it
+-    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+-        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+-    } else {
+-        ggml_backend_synchronize(split_backend);
++    if (!ggml_backend_sched_wait_event_device(sched, split_backend_id)) {
++        return false;
+     }
+ 
+     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+-        return;
++        return true;
+     }
+ 
+     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
+     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
+     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+-        ggml_backend_synchronize(input_backend);
+-        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+-            ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+-        } else {
+-            ggml_backend_synchronize(split_backend);
++        const int input_backend_id = ggml_backend_sched_backend_id(sched, input_backend);
++        if (input_backend_id >= 0) {
++            if (!ggml_backend_sched_wait(sched, input_backend_id)) {
++                return false;
++            }
++        } else if (!ggml_backend_synchronize_checked_or_void(input_backend)) {
++            return false;
++        }
++        if (!ggml_backend_sched_wait_event_host(sched, split_backend_id)) {
++            return false;
+         }
+         ggml_backend_tensor_copy(input, input_cpy);
+     }
++    return true;
+ }
+ 
+ static int64_t  g_split_compute_us = 0;
+@@ -1910,10 +1984,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // this split, the allocator may have reused buffer regions across splits
+         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+             const int64_t t_sync = ggml_time_us();
+-            if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+-                ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
+-            } else {
+-                ggml_backend_synchronize(sched->backends[prev_backend_id]);
++            if (!ggml_backend_sched_wait_event_host(sched, prev_backend_id)) {
++                return GGML_STATUS_FAILED;
+             }
+             g_split_switch_sync_us += ggml_time_us() - t_sync;
+             g_split_switches++;
+@@ -1924,12 +1996,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         const int64_t t_copyin = ggml_time_us();
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
++                if (!ggml_backend_sched_copy_input(sched, split, split->inputs[input_id])) {
++                    return GGML_STATUS_FAILED;
++                }
+             }
+         }
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
++                if (!ggml_backend_sched_copy_input(sched, split, split->inputs[input_id])) {
++                    return GGML_STATUS_FAILED;
++                }
+             }
+         }
+ 
+@@ -1968,7 +2044,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                 }
+ 
+                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
+-                ggml_backend_synchronize(split_backend);
++                if (!ggml_backend_sched_wait(sched, split_backend_id)) {
++                    return GGML_STATUS_FAILED;
++                }
+ 
+                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
+                     break;
+@@ -2053,6 +2131,16 @@ ggml_backend_sched_t ggml_backend_sched_new(
+ 
+     for (int b = 0; b < n_backends; b++) {
+         sched->backends[b] = backends[b];
++        ggml_backend_dev_t dev = ggml_backend_get_device(backends[b]);
++        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : NULL;
++        if (reg) {
++            sched->checked_sync[b] = reinterpret_cast<ggml_backend_synchronize_checked_t>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_synchronize_checked"));
++            sched->checked_event_sync[b] = reinterpret_cast<ggml_backend_event_synchronize_checked_t>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_event_synchronize_checked"));
++            sched->checked_event_wait[b] = reinterpret_cast<ggml_backend_event_wait_checked_t>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_event_wait_checked"));
++        }
+         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
+         GGML_ASSERT(ggml_backend_supports_buft(backends[b], sched->bufts[b]));
+ 
+@@ -2162,9 +2250,13 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
+     return true;
+ }
+ 
++static bool ggml_backend_sched_wait_all(ggml_backend_sched_t sched, bool checked);
++
+ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
+-    ggml_backend_sched_synchronize(sched);
++    if (err == GGML_STATUS_SUCCESS && !ggml_backend_sched_wait_all(sched, true)) {
++        return GGML_STATUS_FAILED;
++    }
+     return err;
+ }
+ 
+@@ -2174,19 +2266,30 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+         ggml_backend_sched_reset(sched);
+     }
+ 
+-    if (!sched->is_alloc) {
+-        if (!ggml_backend_sched_alloc_graph(sched, graph)) {
+-            return GGML_STATUS_ALLOC_FAILED;
++    sched->alloc_sync_failed = false;
++    enum ggml_status status = sched->is_alloc || ggml_backend_sched_alloc_graph(sched, graph)
++        ? ggml_backend_sched_compute_splits(sched)
++        : (sched->alloc_sync_failed ? GGML_STATUS_FAILED : GGML_STATUS_ALLOC_FAILED);
++    if (status != GGML_STATUS_SUCCESS) {
++        // Drain any pending async work before callers invoke void synchronization during cleanup.
++        // If any backend reports an async/sync failure, surface GGML_STATUS_FAILED rather than
++        // misreporting it as GGML_STATUS_ALLOC_FAILED.
++        if (!ggml_backend_sched_wait_all(sched, true)) {
++            return GGML_STATUS_FAILED;
+         }
+     }
+-
+-    return ggml_backend_sched_compute_splits(sched);
++    return status;
+ }
+ 
+-void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
++static bool ggml_backend_sched_wait_all(ggml_backend_sched_t sched, bool checked) {
+     GGML_ASSERT(sched);
++    bool ok = true;
+     for (int i = 0; i < sched->n_backends; i++) {
+-        ggml_backend_synchronize(sched->backends[i]);
++        if (!checked) {
++            ggml_backend_synchronize(sched->backends[i]);
++        } else if (!ggml_backend_sched_wait(sched, i)) {
++            ok = false;
++        }
+     }
+     if (!sched->is_alloc) {
+         // if the graph is not already allocated, always use copy 0 after a synchronization
+@@ -2194,6 +2297,11 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+         // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
+         sched->next_copy = 0;
+     }
++    return ok;
++}
++
++void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
++    ggml_backend_sched_wait_all(sched, false);
+ }
+ 
+ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {
