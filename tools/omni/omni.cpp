@@ -15735,7 +15735,7 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
             auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
             const char * reuse = std::getenv("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE");
             return ctx_omni->prefix_snapshot->restore(*ctx_omni,
-                reuse && std::string(reuse) == "1" && omni_requires_snapshot_rollover(ctx_omni));
+                !(reuse && std::string(reuse) == "0") && omni_requires_snapshot_rollover(ctx_omni));
         }();
         const bool restored = warm_restored || disk_restored;
         if (disk_restored) {

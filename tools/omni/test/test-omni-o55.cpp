@@ -7074,7 +7074,7 @@ static int test_persistent_duplex_prefix(bool reuse_capture, bool with_draft = f
         ? std::optional<std::string>(std::getenv("OMNI_PREFIX_SNAPSHOT_DIR")) : std::nullopt,
         std::getenv("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE")
         ? std::optional<std::string>(std::getenv("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE")) : std::nullopt};
-    set_test_env("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE", reuse_capture ? "1" : nullptr);
+    set_test_env("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE", reuse_capture ? nullptr : "0"); // default on; "0" = legacy recapture
     auto model = make_duplex_hybrid_model();
     CHECK(model);
     auto cp = llama_context_default_params();
