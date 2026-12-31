@@ -479,10 +479,13 @@ On a 2+6 Oryon topology, each pool gets three performance cores and both prime c
 | Variable | Values and effect |
 | --- | --- |
 | `OMNI_DUPLEX_CPU_AFFINITY` | Disabled by default. Set `1`, `true`, `on`, or `yes` to opt in on Android. `force` also enables it on Linux hosts, lowers the minimum to four usable CPUs, and treats unavailable frequency data as a uniform topology. Values are case-insensitive. |
+| `OMNI_DUPLEX_VIDEO_SPEECH_BUDGET` | Default `0`. Set `1` before context creation to enable topology-based affinity in full-duplex video sessions with CPU TTS and CPU vocoder, capping each pool at two threads (including callers), with polling disabled. This enables affinity even when `OMNI_DUPLEX_CPU_AFFINITY` is unset or disabled; `force` retains its host-testing behavior. Lower explicit pool limits are preserved. |
 | `OMNI_DUPLEX_TTS_THREADS` | Maximum threads for the TTS pool. Accepts a decimal integer from 1 to 512, with a default of 3. |
 | `OMNI_DUPLEX_VOCODER_THREADS` | Maximum threads for the CPU vocoder pool. Accepts a decimal integer from 1 to 512, with a default of 3. |
 
 Thread limits are capped by the available cores after reserving headroom and keeping at least one core per stage. Invalid limits use the defaults. CPU Token2Mel and an uncoordinated vocoder still use `TOKEN2WAV_THREADS`. Simplex sessions and sessions with an explicit NUMA strategy use the existing settings. The standard opt-in requires Android and at least six usable CPUs.
+
+The video speech budget is selected at context initialization (`media_type=2`); voice-only contexts retain their existing settings, including when later upgraded to video without recreating the context. On a 2+6 topology it assigns TTS CPUs 5/4 and vocoder CPUs 3/2, leaving four CPUs outside those pools. These masks separate the two speech stages, but do not reserve cores against VPM/APM, Token2Mel, or other process threads. Consequently, four speech workers is not a guarantee of eight total runnable threads. Unknown frequency data, a restricted mask, unsupported platforms, or explicit NUMA settings retain the existing scheduling path; a pool allocation failure uses the existing CPU backend fallback. The initialization log reports the planned thread counts (zero means existing settings), and pool logs confirm attachment. Disable the flag and recreate the context to revert. Validate token parity and end-to-end latency on the target device before enabling it in a deployment.
 
 ### 5.2 Kotlin Simplex & Full-Duplex Usage Example
 

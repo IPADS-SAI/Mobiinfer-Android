@@ -1125,6 +1125,57 @@ static bool check_cpu_budget(const omni::duplex_cpu::budget & budget,
     return true;
 }
 
+static int test_video_speech_cpu_budget() {
+    using namespace omni::duplex_cpu;
+    const std::vector<core> oryon{
+        {0, 3500000}, {1, 3500000}, {2, 3500000}, {3, 3500000},
+        {4, 3500000}, {5, 3500000}, {6, 4320000}, {7, 4320000},
+    };
+    // Every gate is required; voice/simplex/offloaded sessions preserve all
+    // original options, including an explicitly selected affinity policy.
+    for (const char * affinity : {"0", "1", "force"}) {
+        const auto original = parse_options(affinity, "4", "3");
+        for (int flags = 0; flags < 32; ++flags) {
+            const auto config = omni_video_speech_cpu_options(original,
+                flags & 1, flags & 2, flags & 4, flags & 8, flags & 16);
+            if (flags != 31) {
+                CHECK(config.policy == original.policy);
+                CHECK(config.tts_limit == original.tts_limit);
+                CHECK(config.vocoder_limit == original.vocoder_limit);
+            } else {
+                CHECK(config.tts_limit == 2 && config.vocoder_limit == 2);
+                CHECK(config.policy == (original.policy == options::mode::force
+                    ? options::mode::force : options::mode::automatic));
+                CHECK(check_cpu_budget(plan(oryon, true, config), {4, 5}, {2, 3}));
+            }
+        }
+    }
+    const auto config = omni_video_speech_cpu_options(parse_options(nullptr, nullptr, nullptr),
+                                                     true, true, true, true, true);
+    CHECK(check_cpu_budget(plan(oryon, false, config), {}, {}));
+    auto unknown = oryon;
+    unknown[0].max_khz = 0;
+    CHECK(check_cpu_budget(plan(unknown, true, config), {}, {}));
+    CHECK(check_cpu_budget(plan({{0, 1}, {1, 1}, {2, 1}, {3, 1}}, true, config), {}, {}));
+    const auto narrow = omni_video_speech_cpu_options(parse_options("1", "1", "1"),
+                                                     true, true, true, true, true);
+    CHECK(check_cpu_budget(plan(oryon, true, narrow), {5}, {4}));
+    // Never exceed four speech workers even when the caller requests more.
+    for (int cores = 6; cores <= 16; ++cores) {
+        std::vector<core> uniform;
+        for (int id = 0; id < cores; ++id) {
+            uniform.push_back({id, 3000});
+        }
+        const auto allocation = plan(uniform, true, config);
+        CHECK(allocation.tts.threads > 0 && allocation.tts.threads <= 2);
+        CHECK(allocation.vocoder.threads > 0 && allocation.vocoder.threads <= 2);
+        for (int id = 0; id < GGML_MAX_N_THREADS; ++id) {
+            CHECK(!(allocation.tts.cpumask[id] && allocation.vocoder.cpumask[id]));
+        }
+    }
+    return 0;
+}
+
 static int test_duplex_cpu_budget() {
     using namespace omni::duplex_cpu;
     const std::vector<core> oryon{
@@ -4259,7 +4310,7 @@ static int test_tts_sampling_equivalence() {
     return 0;
 }
 
-static int test_tts_embeddings_only() {
+static int test_tts_embeddings_only(int baseline_threads = 1, int turbo_threads = 1) {
     llama_backend_init();
     auto model = make_kv_test_model(0.03f, 64);
     CHECK(model);
@@ -4267,14 +4318,15 @@ static int test_tts_embeddings_only() {
     params.n_ctx = 256;
     params.n_batch = 8;
     params.n_ubatch = 4;
-    params.n_threads = params.n_threads_batch = 1;
+    params.n_threads = params.n_threads_batch = baseline_threads;
     auto turbo_params = omni_tts_context_params(params);
+    turbo_params.n_threads = turbo_params.n_threads_batch = turbo_threads;
     params.embeddings = true;
     params.pooling_type = LLAMA_POOLING_TYPE_NONE;
     llama_context_ptr baseline(llama_init_from_model(model.get(), params));
     llama_context_ptr turbo(llama_init_from_model(model.get(), turbo_params));
     CHECK(baseline && turbo);
-    CHECK(llama_n_threads(turbo.get()) == 1 && llama_n_threads_batch(turbo.get()) == 1);
+    CHECK(llama_n_threads(turbo.get()) == turbo_threads && llama_n_threads_batch(turbo.get()) == turbo_threads);
     CHECK(llama_n_batch(turbo.get()) == 8 && llama_n_ubatch(turbo.get()) == 4);
 
     omni_context original, optimized;
@@ -7086,7 +7138,10 @@ int main(int argc, char ** argv) {
     if (test_tts_context_settings() != 0) return 1;
     if (test_tts_sampling_equivalence() != 0) return 1;
     if (test_tts_embeddings_only() != 0) return 1;
+    // Thread budgeting must preserve exact TTS hidden states and KV on the host fixture.
+    if (test_tts_embeddings_only(4, 2) != 0) return 1;
     if (test_duplex_cpu_budget() != 0) return 1;
+    if (test_video_speech_cpu_budget() != 0) return 1;
 #if defined(__linux__)
     if (test_duplex_cpu_pool_affinity() != 0) return 1;
 #endif

@@ -6264,8 +6264,19 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     };
     // Detect duplex CPU budget BEFORE narrowing affinity so OMNI_DUPLEX_CPU_AFFINITY=1
     // still sees the full SoC core topology.
+    const bool video_speech_budget = tts_env_int("OMNI_DUPLEX_VIDEO_SPEECH_BUDGET", 0, 1, 0) == 1;
+    const auto speech_options = omni_video_speech_cpu_options(
+        omni::duplex_cpu::parse_options(
+            common_runtime_config::raw_env("OMNI_DUPLEX_CPU_AFFINITY"),
+            common_runtime_config::raw_env("OMNI_DUPLEX_TTS_THREADS"),
+            common_runtime_config::raw_env("OMNI_DUPLEX_VOCODER_THREADS")),
+        video_speech_budget, duplex_mode, media_type == 2, cpu_tts, cpu_vocoder);
     const auto speech_cpu = duplex_mode && cpu_tts && cpu_vocoder && params->numa == GGML_NUMA_STRATEGY_DISABLED
-        ? omni::duplex_cpu::detect() : omni::duplex_cpu::budget{};
+        ? omni::duplex_cpu::detect(speech_options) : omni::duplex_cpu::budget{};
+    if (video_speech_budget && duplex_mode && media_type == 2) {
+        LOG_INF("Duplex video speech budget plan: TTS=%d vocoder=%d (0=existing settings; pool poll=0)\n",
+                speech_cpu.tts.threads, speech_cpu.vocoder.threads);
+    }
     const auto default_tts_ctx_params = omni_tts_context_params(common_context_params_to_llama(*params));
     const int planned_tts_threads = speech_cpu.tts.threads > 0
         ? speech_cpu.tts.threads

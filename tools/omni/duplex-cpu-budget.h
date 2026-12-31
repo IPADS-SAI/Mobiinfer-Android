@@ -32,6 +32,7 @@ struct budget {
 options parse_options(const char * affinity, const char * tts_threads, const char * vocoder_threads);
 budget plan(const std::vector<core> & allowed, bool android, const options & config = {});
 budget detect();
+budget detect(const options & config);
 ggml_threadpool_t make_pool(const stage & allocation);
 
 } // namespace omni::duplex_cpu
