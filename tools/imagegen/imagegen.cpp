@@ -776,7 +776,51 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
             if (params->max_vram != nullptr && params->max_vram[0] != '\0') {
                 sp.max_vram = params->max_vram;
             }
-            sp.disable_prefetch = params->disable_prefetch;
+            // Next-segment prefetch policy. MiniMax-H3 video params stream
+            // quantized segments from disk (audio_vae_path marks the video
+            // family) and enable capacity-bounded async prefetch by default,
+            // so callers do not need to flip the legacy switch. Resolution:
+            // SD_H3_DISABLE_PREFETCH=1 (or true/on/yes) opts out, =0
+            // (false/off/no) states enable explicitly, unset uses the H3
+            // default (enabled). Non-video models keep the legacy
+            // imagegen_params.disable_prefetch value. When an H3 video caller
+            // set the legacy flag but ends up enabled the override is logged
+            // rather than applied silently.
+            const bool h3_video =
+                params->audio_vae_path != nullptr && params->audio_vae_path[0] != '\0';
+            bool disable_prefetch        = params->disable_prefetch;
+            const char * prefetch_source = "legacy_param";
+            if (h3_video) {
+                disable_prefetch = false;
+                prefetch_source  = "h3_default";
+                const char * prefetch_env = getenv("SD_H3_DISABLE_PREFETCH");
+                if (prefetch_env != nullptr && prefetch_env[0] != '\0') {
+                    std::string value = trim_ascii(prefetch_env);
+                    for (char & c : value) {
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    }
+                    if (value == "1" || value == "true" || value == "on" || value == "yes") {
+                        disable_prefetch = true;
+                        prefetch_source  = "env";
+                    } else if (value == "0" || value == "false" || value == "off" || value == "no") {
+                        disable_prefetch = false;
+                        prefetch_source  = "env";
+                    } else {
+                        imagegen_trace("h3 prefetch: ignoring invalid SD_H3_DISABLE_PREFETCH='%s'", prefetch_env);
+                    }
+                }
+            }
+            if (h3_video) {
+                if (params->disable_prefetch && !disable_prefetch) {
+                    imagegen_trace("h3 prefetch: legacy disable_prefetch=1 overridden -> enabled "
+                                   "(source=%s; set SD_H3_DISABLE_PREFETCH=1 to disable)",
+                                   prefetch_source);
+                } else {
+                    imagegen_trace("h3 prefetch: disable_prefetch=%d source=%s",
+                                   disable_prefetch ? 1 : 0, prefetch_source);
+                }
+            }
+            sp.disable_prefetch = disable_prefetch;
 
             if (params->n_threads > 0) {
                 sp.n_threads = params->n_threads;

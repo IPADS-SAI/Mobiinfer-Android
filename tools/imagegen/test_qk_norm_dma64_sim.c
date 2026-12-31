@@ -269,7 +269,7 @@ static bool build_kparams(
                                     n_threads, pipeline, false, aligned_tile_size, bias_size, f16_tiled,
                                     vtcm_budget, HTP_MM_HMX_WREFILL_BYTES, 1, 0,
                                     &m_chunk, &n_chunk, &act_threads, &vtcm_size,
-                                    (uint32_t) hd, (uint32_t) dim)) {
+                                    (uint32_t) hd, (uint32_t) dim, 2u)) {
         return false;
     }
     if (force_m_chunk > 0 && (size_t) force_m_chunk < m_chunk) {
