@@ -2000,9 +2000,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * dsp_slot_table = (use_slots && !prefill_split_overlap && layer_decode_window && !split_experts)
         ? moe_slots->layer_dsp_slot_table(il, (int) n_tokens)
         : nullptr;
-    const bool dsp_stage2_eligible = use_slots && !prefill_split_overlap && layer_decode_window && !split_experts &&
-        n_tokens == (int64_t) ubatch.n_tokens &&
-        dsp_slot_table == nullptr && moe_slots->layer_dsp_stage2_eligible(il, (int) n_tokens);
+    using stage2_reason = llama_moe::stage2_reason;
+    const auto stage2_why = llama_moe::stage2_first_failure([&](stage2_reason why) {
+        switch (why) {
+            case stage2_reason::no_slots:        return use_slots;
+            case stage2_reason::prefill_overlap: return !prefill_split_overlap;
+            case stage2_reason::graph_no_window: return layer_decode_window;
+            case stage2_reason::split_experts:   return !split_experts;
+            case stage2_reason::cropped_rows:    return n_tokens == (int64_t) ubatch.n_tokens;
+            case stage2_reason::stage1:          return dsp_slot_table == nullptr;
+            default: return true;
+        }
+    });
+    const auto stage2_selection = stage2_why == stage2_reason::engaged
+        ? moe_slots->layer_dsp_stage2_reason(il, (int) n_tokens) : stage2_why;
+    const bool dsp_stage2_eligible = stage2_selection == stage2_reason::engaged;
+    if (moe_slots) moe_slots->record_stage2_graph_reason(stage2_selection);
     const bool can_decode_split = llama_moe::route::decode_split_allowed(
         layer_decode_window, split_experts, split_layout, arch == LLM_ARCH_STEP35, has_loras);
     const bool decode_split_enabled = use_slots && !prefill_split_overlap &&

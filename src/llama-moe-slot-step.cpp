@@ -110,6 +110,7 @@ void llama_moe_slot_runtime::impl::log_merge_gate_step() {
 
 
 void llama_moe_slot_runtime::impl::flush_ubatch(const char * kind, uint64_t idx) {
+    report_stage2_attribution();
     if (cur.n_layers <= 0) {
         return;
     }

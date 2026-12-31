@@ -20,6 +20,7 @@ bool stage2_miss_trampoline(
     if (!rt || !expert_ids || !slot_ids) {
         return false;
     }
+    rt->record_stage2_callback(/*dsp_miss=*/true);
     try {
         llama_moe_detail::scoped_stage2_miss_suppress stage2_suppress;
         const int64_t t0 = now_ns();
@@ -49,6 +50,7 @@ void map_custom_stage2_cpu_fallback(
         return;
     }
     auto * rt = static_cast<llama_moe_slot_runtime *>(desc->runtime_ctx);
+    rt->record_stage2_callback(/*dsp_miss=*/false);
     try {
         const int64_t t0 = now_ns();
         rt->process(desc->layer, dst->src[1], dst, /*deferred=*/false, /*lookahead_pred=*/nullptr);
@@ -1056,29 +1058,75 @@ ggml_tensor * llama_moe_slot_runtime::layer_dsp_slot_table(int layer, int n_rows
     return st.dsp_slot_table;
 }
 
+llama_moe::stage2_reason llama_moe_slot_runtime::layer_dsp_stage2_reason(int layer, int n_rows) const {
+    using reason = llama_moe::stage2_reason;
+    return llama_moe::stage2_first_failure([&](reason why) {
+        switch (why) {
+            case reason::no_runtime: return pimpl != nullptr;
+            case reason::no_env: return pimpl->env.dsp_slot_map_stage2;
+            case reason::no_window: return pimpl->decode_window > 0;
+            case reason::was_not_window: return pimpl->was_window.load(std::memory_order_acquire);
+            case reason::shared_cache: return !pimpl->shared_decode_cache;
+            case reason::direct_buft: return !pimpl->direct_buft;
+            case reason::matmul_split: return pimpl->matmul_split <= 0;
+            case reason::no_tables: return pimpl->stage2_n_tables > 0;
+            case reason::max_ids: return pimpl->stage2_max_ids > 0;
+            case reason::rows: return pimpl->stage2_rows_allowed(n_rows);
+            case reason::invalid_layer: return layer >= 0 && layer < (int) pimpl->layers.size();
+            case reason::disabled_layer: return pimpl->layers[(size_t) layer].enabled;
+            case reason::slab_released: return !pimpl->layers[(size_t) layer].slab_released;
+            case reason::floor: return pimpl->layer_stage2_window_meets_floor(pimpl->layers[(size_t) layer], /*check_backed=*/true);
+            case reason::table: return pimpl->layers[(size_t) layer].stage2_slot_table != nullptr;
+            case reason::hit_log: return pimpl->layers[(size_t) layer].stage2_hit_log != nullptr;
+            case reason::desc_magic: return pimpl->layers[(size_t) layer].stage2_desc.magic == GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
+            case reason::runtime_ctx: return pimpl->layers[(size_t) layer].stage2_desc.runtime_ctx != nullptr;
+            case reason::cold_streak: return pimpl->env.dsp_slot_map_stage2_streak <= 0 ||
+                pimpl->layers[(size_t) layer].stage2_hot.load(std::memory_order_acquire);
+            default: return true; // graph gates are checked by the caller
+        }
+    }, reason::no_runtime);
+}
+
 bool llama_moe_slot_runtime::layer_dsp_stage2_eligible(int layer, int n_rows) const {
-    if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
-        pimpl->decode_window <= 0 ||
-        !pimpl->was_window.load(std::memory_order_acquire) ||
-        pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0 ||
-        pimpl->stage2_n_tables <= 0 || pimpl->stage2_max_ids <= 0 ||
-        !pimpl->stage2_rows_allowed(n_rows) ||
-        layer < 0 || layer >= (int) pimpl->layers.size()) {
-        return false;
+    return layer_dsp_stage2_reason(layer, n_rows) == llama_moe::stage2_reason::engaged;
+}
+
+void llama_moe_slot_runtime::record_stage2_graph_reason(llama_moe::stage2_reason reason) {
+    if (pimpl) {
+        pimpl->stage2_graph_reasons[(size_t) reason].fetch_add(1, std::memory_order_relaxed);
     }
-    const auto & st = pimpl->layers[(size_t) layer];
-    if (!st.enabled || st.slab_released ||
-        !pimpl->layer_stage2_window_meets_floor(st, /*check_backed=*/true) ||
-        !st.stage2_slot_table || !st.stage2_hit_log ||
-        st.stage2_desc.magic != GGML_HEXAGON_MOE_SLOT_MAP_MAGIC ||
-        !st.stage2_desc.runtime_ctx) {
-        return false;
+}
+
+void llama_moe_slot_runtime::record_stage2_callback(bool dsp_miss) {
+    if (pimpl) {
+        (dsp_miss ? pimpl->stage2_miss_callbacks : pimpl->stage2_cpu_fallbacks)
+            .fetch_add(1, std::memory_order_relaxed);
     }
-    if (pimpl->env.dsp_slot_map_stage2_streak > 0 &&
-        !st.stage2_hot.load(std::memory_order_acquire)) {
-        return false;
+}
+
+void llama_moe_slot_runtime::impl::report_stage2_attribution() const {
+    uint64_t total = 0;
+    uint64_t engaged = 0;
+    std::string failures;
+    for (size_t i = 0; i < (size_t) llama_moe::stage2_reason::count; ++i) {
+        const uint64_t n = stage2_graph_reasons[i].load(std::memory_order_relaxed);
+        total += n;
+        if (i == (size_t) llama_moe::stage2_reason::engaged) {
+            engaged = n;
+        } else if (n) {
+            if (!failures.empty()) failures += ",";
+            failures += llama_moe::stage2_reason_name((llama_moe::stage2_reason) i);
+            failures += "=" + std::to_string(n);
+        }
     }
-    return true;
+    if (!total) return;
+    moe_log("stage2-attrib: runtime=%p scope=cumulative_graph_layer_checks engaged=%llu/%llu "
+            "step_checks=%llu steps_completed=%llu cpu_fallbacks=%llu miss_callbacks=%llu fail{%s}",
+            (void *) owner_runtime, (unsigned long long) engaged, (unsigned long long) total,
+            (unsigned long long) stage2_step_checks.load(std::memory_order_relaxed),
+            (unsigned long long) stage2_steps_completed.load(std::memory_order_relaxed),
+            (unsigned long long) stage2_cpu_fallbacks.load(std::memory_order_relaxed),
+            (unsigned long long) stage2_miss_callbacks.load(std::memory_order_relaxed), failures.c_str());
 }
 
 ggml_tensor * llama_moe_slot_runtime::build_stage2_slot_ids_tensor(
@@ -1118,6 +1166,7 @@ ggml_tensor * llama_moe_slot_runtime::build_stage2_slot_ids_tensor(
 }
 
 bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
+    if (pimpl) pimpl->stage2_step_checks.fetch_add(1, std::memory_order_relaxed);
     if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
         pimpl->stage2_n_tables <= 0 || pimpl->decode_window <= 0 ||
         !pimpl->was_window.load(std::memory_order_acquire) ||
@@ -1317,8 +1366,10 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
                 pimpl->stage2_dsp_hits.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        pimpl->stage2_steps_completed.fetch_add(1, std::memory_order_relaxed);
         ++pimpl->stage2_steps_run;
         if (pimpl->stage2_steps_run == 1 || (pimpl->stage2_steps_run % 16) == 0) {
+            pimpl->report_stage2_attribution();
             int32_t hot_now = 0;
             for (const auto & st : pimpl->layers) {
                 if (st.stage2_slot_table &&
