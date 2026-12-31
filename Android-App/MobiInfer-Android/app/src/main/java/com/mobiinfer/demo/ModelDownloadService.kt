@@ -479,11 +479,17 @@ class ModelDownloadService : Service() {
             sendStop(context, ACTION_PAUSE, modelId, expectedNotificationId)
         }
 
-        fun discard(
+        fun discard(context: Context, model: ModelInfo, expectedNotificationId: Int = 0): Boolean {
+            val backend = LlamaEngine.backendFor(model.id)
+            if (RuntimeModelCompatibility.transferTarget(model, backend, includeRetired = true) == null) return false
+            return discard(context, model.id, expectedNotificationId, backend)
+        }
+
+        internal fun discard(
             context: Context,
             modelId: String,
             expectedNotificationId: Int = 0,
-            backend: RuntimeBackend = LlamaEngine.getActiveBackend(),
+            backend: RuntimeBackend,
         ): Boolean = sendStop(context, ACTION_DISCARD, modelId, expectedNotificationId, backend)
 
         private fun sendStop(

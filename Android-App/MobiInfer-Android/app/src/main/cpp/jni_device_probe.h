@@ -66,9 +66,8 @@ void htp_probe_log_detect_sessions_done(int sessions);
 // Probe whether HTP0 can open a FastRPC session (cached across calls).
 bool probe_hexagon_session_usable(ggml_backend_dev_t htp0);
 
-// Resolve effective runtime backend (honoring debug.mobiinfer.force_backend)
-// and populate a human-readable description.
-RuntimeBackend resolve_runtime_backend(bool allow_htp, std::string & desc_out);
+// Honor the admitted probe mask and debug.mobiinfer.force_backend.
+RuntimeBackend resolve_runtime_backend(int allowed, std::string & desc_out);
 
 // Dense VLM architectures supported for Hexagon HTP vision offloading.
 bool is_htp_dense_vlm_arch(const char * architecture);

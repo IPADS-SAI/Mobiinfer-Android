@@ -292,7 +292,7 @@ bool is_shared_llm_borrowed_by_omni() {
 } // namespace mobiinfer
 
 static std::mutex       g_backend_mu;
-static bool             g_allow_htp = true;
+static int              g_registered_backends = 0;
 static RuntimeBackend   g_active_backend = RuntimeBackend::CPU;
 static std::string      g_backend_description = "CPU";
 
@@ -314,10 +314,10 @@ static void set_active_backend(RuntimeBackend backend, const std::string & desc)
     g_backend_description = desc;
 }
 
-static RuntimeBackend refresh_runtime_backend() {
+static RuntimeBackend refresh_runtime_backend(int allowed = g_registered_backends) {
     std::lock_guard<std::mutex> lk(g_backend_mu);
     std::string desc;
-    g_active_backend = mobiinfer::resolve_runtime_backend(g_allow_htp, desc);
+    g_active_backend = mobiinfer::resolve_runtime_backend(allowed, desc);
     g_backend_description = desc;
     return g_active_backend;
 }
@@ -436,7 +436,8 @@ static void throw_illegal_state(JNIEnv * env, const std::string & message) {
     }
 }
 
-static void unload_native_state() {
+// A deferred Omni release is safe for shutdown but cannot authorize an immediate reload.
+static bool unload_native_state() {
     {
         std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
         g_residual_proj_path.clear();
@@ -452,7 +453,7 @@ static void unload_native_state() {
             if (!released) {
                 LOGw("unload_native_state: Omni lease still active after 2500ms; deferring MoeRuntime teardown until Omni releases");
                 g_omni_deferred_unload = true;
-                return;
+                return false;
             }
         }
         g_omni_deferred_unload = false;
@@ -465,11 +466,12 @@ static void unload_native_state() {
         dense_session().set_is_moe(false);
         dense_session().set_minicpmv_version(0);
         g_experts_path.clear();
-        return;
+        return true;
     }
     dense_session().unload();
     g_moe = false;
     g_experts_path.clear();
+    return true;
 }
 
 static int apply_system_prompt(JNIEnv * env, jstring jsystem_prompt, bool keep_state) {
@@ -569,16 +571,17 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const int allowed = mobiinfer::android_restrict_backends(
                 mobiinfer::kProbeVulkan | (allowHtp == JNI_TRUE ? mobiinfer::kProbeHtp : 0));
         if (allowed < 0) throw std::runtime_error("Could not restrict backend registration");
-        g_allow_htp = (allowed & mobiinfer::kProbeHtp) != 0;
+        g_registered_backends = allowed;
+        const bool allow_htp = (allowed & mobiinfer::kProbeHtp) != 0;
         const char * probe_path = probe_path_str.empty() ? nullptr : probe_path_str.c_str();
         const auto * path_to_backend = backend_path.c_str();
         LOGi("Loading backends from %s", path_to_backend);
         const std::string merged_adsp = mobiinfer::android_ensure_adsp_library_path(path_to_backend);
         LOGi("ADSP_LIBRARY_PATH=%s", merged_adsp.c_str());
-        mobiinfer::ScopedHtpProbeFile htp_probe_guard(g_allow_htp ? probe_path : nullptr);
+        mobiinfer::ScopedHtpProbeFile htp_probe_guard(allow_htp ? probe_path : nullptr);
 
         std::string soc_model;
-        if (g_allow_htp) {
+        if (allow_htp) {
             mobiinfer::htp_probe_log_detect_sessions_begin();
             g_htp_sessions = detect_htp_sessions(soc_model);
             mobiinfer::htp_probe_log_detect_sessions_done(g_htp_sessions);
@@ -920,7 +923,8 @@ static std::string format_hexagon_quarantine_reload_error(
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_path,
-                                         jstring jexperts_path, jint memory_budget_mb, jint context_size) {
+                                         jstring jexperts_path, jint memory_budget_mb, jint context_size,
+                                         jint requested_backend) {
 try {
     g_htp_load_rejected.store(false);
     clear_last_error();
@@ -931,11 +935,15 @@ try {
         set_last_error(msg);
         return 5;
     }
+    const int candidates = mobiinfer::android_model_backends(g_registered_backends, requested_backend);
+    if (candidates < 0) {
+        set_last_error("Invalid model backend");
+        return 3;
+    }
     auto & dense = dense_session();
     if (g_moe_runtime || dense.has_loaded_state()) {
         LOGw("%s: cleaning up stale native state before loading new model", __func__);
-        unload_native_state();
-        if (mobiinfer::is_shared_llm_borrowed_by_omni()) {
+        if (!unload_native_state() || mobiinfer::is_shared_llm_borrowed_by_omni()) {
             set_last_error("Resident LLM is currently in use by Omni voice session");
             return 1;
         }
@@ -947,7 +955,7 @@ try {
             return 5;
         }
     }
-    RuntimeBackend active_backend = refresh_runtime_backend();
+    RuntimeBackend active_backend = refresh_runtime_backend(candidates);
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
     g_experts_path.clear();
     bool kotlin_dense_sf_opt_in = false;
@@ -1994,10 +2002,22 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unuse
 }
 
 extern "C"
-JNIEXPORT void JNICALL
-Java_com_mobiinfer_demo_LlamaEngine_unload(JNIEnv * /*env*/, jobject /*unused*/) {
-    jni_guard::jni_catch_all_void(
-        []() { unload_native_state(); },
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_unload(JNIEnv *, jobject, jboolean for_retry) {
+    return jni_guard::jni_catch_all(
+        [for_retry]() -> jboolean {
+            if (!unload_native_state()) return JNI_FALSE;
+            if (for_retry != JNI_TRUE) return JNI_TRUE;
+            // An HTP fault can become permanent during teardown. Do not announce a
+            // retry, even on CPU, if only restarting the process can recover it.
+            const auto snap = query_hexagon_rpcmem_quarantine(/*settle_quiescent_fatal=*/true);
+            if (ggml_hexagon_rpcmem_quarantine_should_block_reload(snap)) {
+                LOGe("%s", format_hexagon_quarantine_reload_error(snap).c_str());
+                return JNI_FALSE;
+            }
+            return JNI_TRUE;
+        },
+        JNI_FALSE,
         [](const char * msg) { LOGe("unload threw: %s", msg); });
 }
 

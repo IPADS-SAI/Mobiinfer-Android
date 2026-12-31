@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.system.Os
 import android.util.Log
@@ -72,6 +73,13 @@ class LlamaEngine private constructor(
         private val loadedBinding = LoadedModelBinding()
         val loadedModelId: String? get() = loadedBinding.model?.id
         internal val loadedModelInfo: ModelInfo? get() = loadedBinding.model
+
+        /** A reply must describe the resident weights, even after a per-load fallback. */
+        internal fun loadedModelForDisplay(): ModelInfo? {
+            val model = loadedModelInfo ?: return null
+            val actual = getLoadedBackend() ?: return null
+            return model.forLoadedBackendDisplay(actual)
+        }
 
         internal fun hasLoadedWeights(model: ModelInfo): Boolean = loadedBinding.matching(model) != null
 
@@ -180,6 +188,32 @@ class LlamaEngine private constructor(
                 CapabilityProbePolicy.isMediaTekSoc(socModel)
 
         fun getActiveBackend(): RuntimeBackend = _activeBackend.value
+
+        internal fun routingCapabilities(): RuntimeCapabilities? =
+            runtimeCapabilities?.withLatestProfile(CapabilityProbeCoordinator.cachedProfile())
+
+        internal fun backendFor(modelId: String?): RuntimeBackend =
+            routingCapabilities()?.backendFor(modelId) ?: getActiveBackend()
+
+        internal fun installedVariant(model: ModelInfo): ModelInfo =
+            routingCapabilities()?.installedVariant(model) ?: model
+
+        private val weightScanLock = Any()
+
+        /** Called only from the engine or IO dispatcher. Model access on Main stays in memory. */
+        internal fun refreshInstalledWeights(context: Context) = synchronized(weightScanLock) {
+            val runtime = runtimeCapabilities ?: return@synchronized
+            val updated = runtime.withInstalledWeights { model ->
+                try {
+                    ModelStorage.isLoadCandidate(ModelDownloader.installedDirectory(context, model), model)
+                } catch (e: SecurityException) {
+                    false
+                } catch (e: java.io.IOException) {
+                    false
+                }
+            }
+            if (runtimeCapabilities === runtime) runtimeCapabilities = updated
+        }
 
         fun getActiveBackendDescription(): String = activeBackendDescription
 
@@ -499,7 +533,7 @@ class LlamaEngine private constructor(
             backendProbed = _backendProbed.value,
             activeBackend = getActiveBackend(),
             temporaryFallback = temporaryBackendFallback,
-            modelsExistCheck = { model -> modelsExist(context, model) }
+            modelsExistCheck = { model -> modelsExist(context, installedVariant(model)) }
         )
         fun markModelSwitched(context: Context) = ModelPrefsStore.markModelSwitched(context)
         fun consumeModelSwitched(context: Context): Boolean = ModelPrefsStore.consumeModelSwitched(context)
@@ -684,7 +718,7 @@ class LlamaEngine private constructor(
             onProgress: (DownloadProgress) -> Unit
         ) {
             awaitBackendProbed()
-            val backend = getActiveBackend()
+            val backend = backendFor(modelId)
             val model = ModelInfo.findModelFor(modelId, backend)
                 ?: throw IllegalStateException("Model '$modelId' is not supported on backend $backend")
             ModelDownloader.downloadModels(context, model, onProgress = onProgress)
@@ -1147,7 +1181,9 @@ class LlamaEngine private constructor(
     private external fun nativeIsLowVmem(): Boolean
     private external fun setDmaPaceModeNative(mode: Int)
     private external fun getDmaPaceModeNative(): Int
-    private external fun load(modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int): Int
+    private external fun load(
+        modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int, requestedBackend: Int,
+    ): Int
     private external fun setImageTokenLimitsNative(minTokens: Int, maxTokens: Int)
     private external fun setElasticResizeEnabledNative(enabled: Boolean)
     // image_max_slice_nums: 1..9 (or -1 for model default).  See JNI for
@@ -1212,7 +1248,7 @@ class LlamaEngine private constructor(
     private external fun wasContextTruncatedNative(): Boolean
     private external fun fullReset()
     private external fun nativeCancelGeneration()
-    private external fun unload()
+    private external fun unload(forRetry: Boolean = false): Boolean
     private external fun shutdown()
     private external fun nativePressureStep(
         lowMb: Int,
@@ -1396,6 +1432,7 @@ class LlamaEngine private constructor(
                     imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
                     hyperOsDmaBufCapped = hyperOsDmaBufCapped,
                 )
+                refreshInstalledWeights(context)
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
@@ -1459,8 +1496,8 @@ class LlamaEngine private constructor(
                 activeBackend = getActiveBackend(),
             )
         } ?: throw ModelActivationException(context.getString(R.string.model_activation_variant))
-        targetModelInfo.requireActivation(context)
-        val isTargetMoe = targetModelInfo.expertsDirectory != null && getActiveBackend().isHexagonNpu
+        val targetBackend = targetModelInfo.requireActivation(context)
+        val isTargetMoe = targetModelInfo.expertsDirectory != null && targetBackend.isHexagonNpu
         withDualStackLlmLease(
             isTargetMoe = isTargetMoe,
             exposingExternalApi = fromApiSettings,
@@ -1482,7 +1519,8 @@ class LlamaEngine private constructor(
             check(!_nativeCallTimedOut) {
                 "A previous native call timed out. Restart the app before loading a model."
             }
-            modelInfo.requireActivation(context)
+            val executionPlan = modelInfo.currentExecutionPlan()
+            val firstBackend = executionPlan.verdict.requireActivation(context)
             if (_state.value is LlamaState.Error && nativeLoaded) {
                 // Recover from a previous load or generation failure by tearing down
                 // any leftover native context/runtime before starting a fresh load.
@@ -1504,6 +1542,7 @@ class LlamaEngine private constructor(
             check(!ModelDownloadController.isChangingModelFiles(modelInfo.id)) {
                 context.getString(R.string.toast_downloading)
             }
+            var needsUnload = false
             try {
                 Log.i(TAG, "Checking access to model file... \n$pathToModel")
                 File(pathToModel).let {
@@ -1544,71 +1583,109 @@ class LlamaEngine private constructor(
                 loadedMemoryBudgetMb = effectiveBudgetMb
                 loadedRequestedContextSize = requestedContextSize
                 loadedContextSize = requestedContextSize
-                loadedKvPaged = PrefillProgress.usesPagedKvCache(requestedContextSize, isLowVmemDevice())
-                val visionPreset = getVisionResolutionPreset(context)
-                val (imageMinTok, imageMaxTok) = VisionResolutionPreset.resolveTokenLimits(
-                    model = modelInfo,
-                    preset = visionPreset,
-                    lowVmem = isLowVmemDevice(),
-                )
-                setImageTokenLimitsNative(imageMinTok, imageMaxTok)
-                visionPrefillCoordinator.recordAppliedTokenLimits(imageMinTok, imageMaxTok)
-                setElasticResizeEnabledNative(elasticEnabled)
-                setEnableThinkingNative(getEnableThinking(context))
-                setSamplingTemperatureNative(getSamplingTemperature(context))
-                syncResidualProjectionForModelLocked(modelInfo)
-                ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
-                lastPressureTier = 0
-                preLoadMemAvailableMb = MessageDiagnosticsSnapshot.readProcMemAvailableMb()
-                withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
-                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize)
-                }.let {
-                    if (it != 0) throw modelLoadFailure(AppError.LoadStage.MODEL, it, "Failed to load model (code: $it)${nativeErrorSuffix()}")
-                }
-
-                if (pathToMmproj != null) {
-                    Log.i(TAG, "Checking access to mmproj file... \n$pathToMmproj")
-                    File(pathToMmproj).let {
-                        require(it.exists()) { "mmproj file not found: $pathToMmproj" }
-                        require(it.isFile) { "Not a valid mmproj file: $pathToMmproj" }
-                        require(it.canRead()) { "Cannot read mmproj file: $pathToMmproj" }
-                    }
-
-                    val sliceCap = getImageMaxSliceNums(context)
-                    Log.i(TAG, "Loading mmproj (image_max_slice_nums=$sliceCap)... \n$pathToMmproj")
-                    if (modelInfo.mmprojFileName == null) {
-                        RuntimeLogBuffer.log(
-                            "vision",
-                            "Loading sideloaded mmproj: ${File(pathToMmproj).name} (image_tokens=${modelInfo.imageMinTokens}..${modelInfo.imageMaxTokens})"
-                        )
-                    }
-                    withNativeTimeout("load mmproj", LOAD_TIMEOUT_SECONDS) {
-                        loadMmproj(pathToMmproj, sliceCap)
+                val plannedBackend = ModelLoadFallback.run(
+                    plan = executionPlan,
+                    release = {
+                        // Stay in LoadingModel and hold the same dispatcher and lease throughout.
+                        needsUnload = false
+                        withNativeTimeout("release failed load", PREPARE_TIMEOUT_SECONDS) {
+                            unload(forRetry = true)
+                        }.also { released -> if (released) _mmprojLoaded = false }
+                    },
+                    stillAdmitted = { next ->
+                        !destroyed.get() && nativeLoaded && !_nativeCallTimedOut &&
+                            !ModelDownloadController.isChangingModelFiles(modelInfo.id) &&
+                            next in modelInfo.currentExecutionPlan().admitted
+                    },
+                    onRetry = { error, next ->
+                        val detail = "Model load fallback: model=${modelInfo.id} stage=${error.failure.stage} " +
+                            "code=${error.failure.code} from=$firstBackend to=$next released=true"
+                        Log.w(TAG, detail, error)
+                        RuntimeLogBuffer.log("model", detail)
+                        CriticalLog.log("llama", detail)
+                    },
+                ) {
+                    val requestedBackend = executionPlan.nativeLoadCode(backend)
+                    val lowVmem = backend.isHexagonNpu && isLowVmemDevice()
+                    loadedKvPaged = PrefillProgress.usesPagedKvCache(requestedContextSize, lowVmem)
+                    val visionPreset = getVisionResolutionPreset(context)
+                    val (imageMinTok, imageMaxTok) = VisionResolutionPreset.resolveTokenLimits(
+                        model = modelInfo,
+                        preset = visionPreset,
+                        lowVmem = lowVmem,
+                    )
+                    setImageTokenLimitsNative(imageMinTok, imageMaxTok)
+                    visionPrefillCoordinator.recordAppliedTokenLimits(imageMinTok, imageMaxTok)
+                    setElasticResizeEnabledNative(elasticEnabled)
+                    setEnableThinkingNative(getEnableThinking(context))
+                    setSamplingTemperatureNative(getSamplingTemperature(context))
+                    syncResidualProjectionForModelLocked(modelInfo, backend)
+                    ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
+                    lastPressureTier = 0
+                    preLoadMemAvailableMb = MessageDiagnosticsSnapshot.readProcMemAvailableMb()
+                    val allowFault = hasFallback && BuildConfig.DEBUG &&
+                        (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                    if (allowFault) ModelLoadFault.check(context.filesDir, modelInfo.id, backend, "BEFORE_LOAD")
+                    needsUnload = true
+                    withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
+                        load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize, requestedBackend)
                     }.let {
-                        if (it != 0) {
-                            if (modelInfo.mmprojFileName != null && !modelInfo.mmprojOptionalForInference) {
-                                throw NativeLoadException(AppError.LoadStage.VISION, it, "Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
+                        if (it != 0) throw modelLoadFailure(AppError.LoadStage.MODEL, it, "Failed to load model (code: $it)${nativeErrorSuffix()}")
+                    }
+
+                    if (hasFallback) {
+                        loadedOn = RuntimeBackend.fromNativeCode(nativeGetActiveBackend())
+                        if (allowFault && loadedOn == backend) ModelLoadFault.check(context.filesDir, modelInfo.id, backend, "MODEL")
+                    }
+
+                    if (pathToMmproj != null) {
+                        Log.i(TAG, "Checking access to mmproj file... \n$pathToMmproj")
+                        File(pathToMmproj).let {
+                            require(it.exists()) { "mmproj file not found: $pathToMmproj" }
+                            require(it.isFile) { "Not a valid mmproj file: $pathToMmproj" }
+                            require(it.canRead()) { "Cannot read mmproj file: $pathToMmproj" }
+                        }
+
+                        val sliceCap = getImageMaxSliceNums(context)
+                        Log.i(TAG, "Loading mmproj (image_max_slice_nums=$sliceCap)... \n$pathToMmproj")
+                        if (modelInfo.mmprojFileName == null) {
+                            RuntimeLogBuffer.log(
+                                "vision",
+                                "Loading sideloaded mmproj: ${File(pathToMmproj).name} (image_tokens=${modelInfo.imageMinTokens}..${modelInfo.imageMaxTokens})"
+                            )
+                        }
+                        withNativeTimeout("load mmproj", LOAD_TIMEOUT_SECONDS) {
+                            loadMmproj(pathToMmproj, sliceCap)
+                        }.let {
+                            if (it != 0) {
+                                if (modelInfo.mmprojFileName != null && !modelInfo.mmprojOptionalForInference) {
+                                    throw NativeLoadException(AppError.LoadStage.VISION, it, "Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
+                                }
+                                Log.w(TAG, "Failed to load mmproj (code: $it)${nativeErrorSuffix()}, continuing without vision support")
+                            } else {
+                                _mmprojLoaded = true
+                                // Upstream master mtmd dropped mtmd_get_minicpmv_version, so the
+                                // native side can no longer auto-detect which MiniCPM-V family
+                                // an mmproj belongs to.  Push the version down from Kotlin based
+                                // on the selected ModelInfo id; native uses this to (a) flip
+                                // n_ctx to V46_CONTEXT_SIZE on prepare() and (b) pick the right
+                                // assistant-turn prefix.  Mirrors iOS opt-r1, which routes the
+                                // same hint through the MBMtmd bridge / MTMDParams.
+                                val mv = inferMinicpmvVersion(modelInfo)
+                                setMinicpmvVersionNative(mv)
+                                Log.i(TAG, "mmproj loaded successfully! minicpmv_version=$mv")
                             }
-                            Log.w(TAG, "Failed to load mmproj (code: $it)${nativeErrorSuffix()}, continuing without vision support")
-                        } else {
-                            _mmprojLoaded = true
-                            // Upstream master mtmd dropped mtmd_get_minicpmv_version, so the
-                            // native side can no longer auto-detect which MiniCPM-V family
-                            // an mmproj belongs to.  Push the version down from Kotlin based
-                            // on the selected ModelInfo id; native uses this to (a) flip
-                            // n_ctx to V46_CONTEXT_SIZE on prepare() and (b) pick the right
-                            // assistant-turn prefix.  Mirrors iOS opt-r1, which routes the
-                            // same hint through the MBMtmd bridge / MTMDParams.
-                            val mv = inferMinicpmvVersion(modelInfo)
-                            setMinicpmvVersionNative(mv)
-                            Log.i(TAG, "mmproj loaded successfully! minicpmv_version=$mv")
                         }
                     }
-                }
 
-                withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
-                    if (it != 0) throw modelLoadFailure(AppError.LoadStage.PREPARE, it, "Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
+                    if (allowFault && loadedOn == backend) {
+                        ModelLoadFault.check(context.filesDir, modelInfo.id, backend, "PREPARE")
+                    }
+                    withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
+                        if (it != 0) throw modelLoadFailure(AppError.LoadStage.PREPARE, it, "Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
+                    }
                 }
+                val lowVmem = plannedBackend.isHexagonNpu && isLowVmemDevice()
                 val statsJson = runCatchingNonCancellation { nativeMoeStats() }.getOrNull()
                 val authoritativeContextSize = MemoryPressureController.parseContextSizeFromStats(
                     statsJson = statsJson,
@@ -1628,7 +1705,7 @@ class LlamaEngine private constructor(
                 loadedContextSize = authoritativeContextSize
                 val authoritativeKvPaged = MemoryPressureController.parseKvPagedActiveFromStats(
                     statsJson = statsJson,
-                    fallback = PrefillProgress.usesPagedKvCache(authoritativeContextSize, isLowVmemDevice()),
+                    fallback = PrefillProgress.usesPagedKvCache(authoritativeContextSize, lowVmem),
                 )
                 if (authoritativeKvPaged != loadedKvPaged) {
                     Log.i(
@@ -1639,7 +1716,7 @@ class LlamaEngine private constructor(
                 }
                 loadedKvPaged = authoritativeKvPaged
                 val actualBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
-                    .getOrDefault(getActiveBackend())
+                    .getOrDefault(plannedBackend)
                 val rawActualDesc = runCatchingNonCancellation { nativeGetBackendDescription() }
                     .getOrDefault(getActiveBackendDescription())
                 val actualDesc = formatBackendDescription(
@@ -1660,7 +1737,7 @@ class LlamaEngine private constructor(
                 CriticalLog.log("llama", "model ready: ${modelInfo.id} ($actualBackend)")
                 DebugLogBridge.dump(
                     "backend",
-                    "loaded: model=${modelInfo.id} probed=${getActiveBackend()} actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
+                    "loaded: model=${modelInfo.id} probed=${getActiveBackend()} planned=$plannedBackend actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
                 )
                 loadedBinding.publish(modelInfo)
                 loadedModelIsMoe = (modelInfo.expertsDirectory != null && actualBackend.isHexagonNpu)
@@ -1704,7 +1781,7 @@ class LlamaEngine private constructor(
                 RuntimeLogBuffer.log("model", "Load failed (${modelInfo.id}): ${e.message}")
                 CriticalLog.log("llama", "loadModel failed (${modelInfo.id}): ${e.message}")
                 detachPressureOwner()
-                if (e !is LlamaEngineRuntimeHelpers.NativeCallTimeoutException && nativeLoaded) {
+                if (needsUnload && nativeLoaded && !_nativeCallTimedOut) {
                     runCatchingNonCancellation { unload() }
                         .onFailure { Log.w(TAG, "unload after loadModel failure failed", it) }
                 }
@@ -1958,11 +2035,11 @@ class LlamaEngine private constructor(
             true
         }
 
-    private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo) {
+    private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo, plannedBackend: RuntimeBackend) {
         if (!nativeLoaded || _nativeCallTimedOut) return
         val spec = ResidualAdapterManager.adapterForModelId(modelInfo.id)
         val applicable = spec != null &&
-            ResidualAdapterManager.isApplicableModel(modelInfo, getActiveBackend())
+            ResidualAdapterManager.isApplicableModel(modelInfo, plannedBackend)
         if (!applicable || !isResidualAdapterEnabled(context, modelInfo.id)) {
             setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
             return

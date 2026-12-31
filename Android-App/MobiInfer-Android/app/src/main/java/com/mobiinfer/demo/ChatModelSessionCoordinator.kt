@@ -287,9 +287,10 @@ internal class ChatModelSessionCoordinator(
             val residentVideo = residentVision && engineProvider().isVideoUnderstandingSupported
             val context = activity.applicationContext
             val choices = withContext(Dispatchers.IO) {
+                LlamaEngine.refreshInstalledWeights(context)
                 chatModelChoices(
                     // The same completeness check filters retired tiers and ranks the visible rows.
-                    models = ModelInfo.availableModelsFor(backend) { true },
+                    models = ModelInfo.availableModelsFor(backend) { true }.map(LlamaEngine::installedVariant),
                     isInstalled = { LlamaEngine.modelsExist(context, it) },
                     hasDiskVision = { LlamaEngine.hasVisionSupport(context, it) },
                     residentModel = resident,
@@ -545,8 +546,9 @@ internal class ChatModelSessionCoordinator(
         val pendingVideo = mediaCoordinator?.pendingVideo
         if (pendingText == null && pendingImage == null && pendingVideo == null) return null
         if (isInlineModelLoad) return null
+        val selected = LlamaEngine.getSelectedModel(appCtx)
         val selectedForLoad = RuntimeModelCompatibility.resumeModel(
-            LlamaEngine.getSelectedModel(appCtx), LlamaEngine.getActiveBackend(), modelId, downloaded,
+            selected, LlamaEngine.backendFor(selected.id), modelId, downloaded,
         )
         if (selectedForLoad == null || (downloaded != null && hasNewDraft()) ||
             !selectedForLoad.checkActivation(activity)
@@ -652,6 +654,7 @@ internal class ChatModelSessionCoordinator(
                             text = "",
                             isGenerating = true,
                             isLoadingPlaceholder = true,
+                            modelName = selectedForLoad.family.title,
                         )
                     )
                     chatAdapter.setActiveAiMessage(placeholderId)

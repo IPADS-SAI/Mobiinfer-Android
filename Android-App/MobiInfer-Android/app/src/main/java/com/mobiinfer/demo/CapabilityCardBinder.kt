@@ -161,11 +161,7 @@ internal object CapabilityCardBinder {
     fun effectiveRuntime(
         baseRuntime: RuntimeCapabilities?,
         latestProfile: DeviceCapabilityProfile?,
-    ): RuntimeCapabilities? {
-        if (baseRuntime == null) return null
-        if (latestProfile == null) return baseRuntime
-        return baseRuntime.copy(profile = latestProfile)
-    }
+    ): RuntimeCapabilities? = baseRuntime?.withLatestProfile(latestProfile)
 
     /**
      * Selects the backend probe mask for a user-initiated manual re-probe.
@@ -286,6 +282,7 @@ internal object CapabilityCardBinder {
         return when {
             freshHtpReady && !baseRuntime.activeBackend.isHexagonNpu -> true
             freshVkReady && baseRuntime.activeBackend == RuntimeBackend.CPU -> true
+            freshVkReady && !CapabilityProbePolicy.enabled(baseRuntime.enabledMask, ProbeBackend.VULKAN) -> true
             else -> false
         }
     }

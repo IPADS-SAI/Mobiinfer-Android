@@ -1,5 +1,6 @@
 #include "jni_device_probe.h"
 
+#include "android_backend_policy.h"
 #include "android_env_guard.h"
 #include "android_prop_registry.h"
 #include "hexagon_arch.h"
@@ -351,14 +352,15 @@ bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
     return usable;
 }
 
-RuntimeBackend resolve_runtime_backend(bool allow_htp, std::string & desc_out) {
+RuntimeBackend resolve_runtime_backend(int allowed, std::string & desc_out) {
     std::string force = read_android_force_backend_prop();
     std::transform(force.begin(), force.end(), force.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
 
-    ggml_backend_dev_t htp0 = allow_htp ? ggml_backend_dev_by_name("HTP0") : nullptr;
-    ggml_backend_dev_t vk0  = find_vulkan_gpu_device();
+    const int candidates = allowed & android_allowed_backends(force);
+    ggml_backend_dev_t htp0 = (candidates & kProbeHtp) ? ggml_backend_dev_by_name("HTP0") : nullptr;
+    ggml_backend_dev_t vk0  = (candidates & kProbeVulkan) ? find_vulkan_gpu_device() : nullptr;
 
     auto make_htp_desc = [&]() -> std::string {
         const int arch = query_hexagon_arch();
@@ -376,34 +378,19 @@ RuntimeBackend resolve_runtime_backend(bool allow_htp, std::string & desc_out) {
         return "CPU (ARM KleidiAI)";
     };
 
-    if (force == "cpu") {
-        desc_out = make_cpu_desc();
-        return RuntimeBackend::CPU;
-    }
-    if (force == "vulkan" || force == "gpu") {
-        if (vk0) {
-            desc_out = make_vk_desc();
-            return RuntimeBackend::GPU_VULKAN;
-        }
-        LOGw("force_backend=%s requested, but no Vulkan GPU device is available; falling back to CPU", force.c_str());
-        desc_out = make_cpu_desc();
-        return RuntimeBackend::CPU;
-    }
-    if (force == "htp" || force == "npu") {
-        if (probe_hexagon_session_usable(htp0)) {
-            desc_out = make_htp_desc();
-            return RuntimeBackend::NPU_HEXAGON;
-        }
-        LOGw("force_backend=%s requested, but HTP0 session is unavailable; probing GPU/CPU", force.c_str());
-    }
-
     if (probe_hexagon_session_usable(htp0)) {
         desc_out = make_htp_desc();
         return RuntimeBackend::NPU_HEXAGON;
     }
+    if ((allowed & kProbeHtp) && (force == "htp" || force == "npu")) {
+        LOGw("force_backend=%s requested, but HTP0 session is unavailable; probing GPU/CPU", force.c_str());
+    }
     if (vk0) {
         desc_out = make_vk_desc();
         return RuntimeBackend::GPU_VULKAN;
+    }
+    if ((allowed & kProbeVulkan) && (force == "vulkan" || force == "gpu")) {
+        LOGw("force_backend=%s requested, but no Vulkan GPU device is available; falling back to CPU", force.c_str());
     }
     desc_out = make_cpu_desc();
     return RuntimeBackend::CPU;

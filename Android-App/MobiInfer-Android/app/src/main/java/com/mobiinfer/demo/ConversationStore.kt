@@ -622,6 +622,8 @@ object ConversationStore {
                                 status = o.optString("status", "").takeIf { it.isNotBlank() },
                                 replyComplete = o.opt("replyComplete") == true,
                                 callRecap = o.optJSONObject("callRecap")?.let(MeetingMinutesExporter::fromJson),
+                                modelName = (o.opt("modelName") as? String)?.takeIf { it.isNotBlank() },
+                                backend = RuntimeBackend.entries.firstOrNull { it.name == o.opt("backend") },
                             )
                         )
                     }
@@ -763,6 +765,8 @@ object ConversationStore {
                                 put("id", m.id)
                                 put("text", m.text)
                                 if (m.hasCompletedReply()) put("replyComplete", true)
+                                m.modelName?.let { put("modelName", it) }
+                                m.backend?.let { put("backend", it.name) }
                                 m.callRecap?.let { put("callRecap", MeetingMinutesExporter.toJson(it)) }
                                 if (!m.isGenerating && !m.status.isNullOrBlank()) {
                                     put("status", m.status)

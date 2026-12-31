@@ -30,6 +30,19 @@ inline int android_allowed_backends() {
     return android_allowed_backends(read_android_force_backend_prop());
 }
 
+// Kotlin load codes are independent of RuntimeBackend ordinals and probe bits.
+// Narrow candidates for one load only. Unlike android_restrict_backends this
+// never changes registration, so a later tiled model can still use Hexagon.
+inline constexpr int android_model_backends(int enabled, int requested_backend) {
+    switch (requested_backend) {
+        case 0: return 0;                        // CPU only
+        case 1: return enabled & kProbeVulkan;   // Standard weights, CPU fallback
+        case 2: return enabled;                  // Default order, tiled weights require HTP at load
+        case 3: return enabled & kProbeHtp;      // HTP without an unapproved Vulkan fallback
+        default: return -1;
+    }
+}
+
 // Registry construction is process-wide. Narrow the policy before loading the
 // main library, preserving any existing explicit disable value.
 inline int android_restrict_backends(int requested) {

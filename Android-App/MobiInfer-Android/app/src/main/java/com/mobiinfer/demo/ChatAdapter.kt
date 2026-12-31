@@ -179,18 +179,6 @@ class ChatAdapter(
         private val imageDecodeExecutor = Executors.newFixedThreadPool(2) { r ->
             Thread(r, "chat-image-decode").apply { isDaemon = true }
         }
-
-        /**
-         * The name of the selected checkpoint for a bound row, or null.
-         *
-         * A View's context is not usable before it is attached
-         * (applicationContext is still null), and binding does run that early
-         * for the first submitList(); resolving the model there threw.
-         */
-        private fun modelNameOrNull(view: View): String? {
-            val context = (view.context as? Context)?.applicationContext ?: return null
-            return LlamaEngine.getSelectedModel(context).displayName
-        }
     }
 
     private var onSuggestionClick: ((String) -> Unit)? = null
@@ -1083,7 +1071,7 @@ class ChatAdapter(
                 tvCompactionBadge.visibility = View.GONE
                 return
             }
-            tvAiModel.text = modelNameOrNull(itemView).orEmpty()
+            tvAiModel.text = item.modelName ?: itemView.context.getString(R.string.app_title)
             val showStatusInPrefillSpinner = item.isGenerating &&
                 item.text.isEmpty() &&
                 !item.isLoadingPlaceholder &&
@@ -1564,6 +1552,7 @@ class ChatAdapter(
                     // Completed replies own their file action. Rebind an identical
                     // looking row from a different load, even if ids are reused.
                     (oldItem === newItem || !oldItem.replyComplete && !newItem.replyComplete) &&
+                            oldItem.modelName == newItem.modelName &&
                             oldItem.isGenerating == newItem.isGenerating &&
                             oldItem.isLoadingPlaceholder == newItem.isLoadingPlaceholder &&
                             oldItem.waitingForImage == newItem.waitingForImage &&

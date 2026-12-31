@@ -63,6 +63,9 @@ sealed class ChatMessage {
         // Legacy rows and streaming checkpoints still support normal reading and copying.
         val replyComplete: Boolean = false,
         val callRecap: MeetingMinutesExporter.Session? = null,
+        // Frozen at generation time. A later selection or load cannot relabel a saved reply.
+        val modelName: String? = null,
+        val backend: RuntimeBackend? = null,
     ) : ChatMessage()
 
     /**

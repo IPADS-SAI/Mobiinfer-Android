@@ -165,6 +165,17 @@ static void test_backend_probe_policy() {
     CHECK(android_allowed_backends("GPU") == kProbeVulkan, "forced GPU skips HTP");
     CHECK(android_allowed_backends("vulkan") == kProbeVulkan, "forced Vulkan skips HTP");
     CHECK(android_allowed_backends("htp") == both, "HTP preference retains GPU fallback");
+    CHECK(android_model_backends(both, 0) == 0, "CPU model skips all accelerators");
+    CHECK(android_model_backends(both, 1) == kProbeVulkan, "standard package skips HTP on dual-backend devices");
+    CHECK(android_model_backends(both, 2) == both, "a subsequent Hexagon package keeps the default order");
+    CHECK(android_model_backends(kProbeHtp, 1) == 0, "standard package falls back to CPU without Vulkan");
+    CHECK(android_model_backends(kProbeVulkan, 2) == kProbeVulkan, "a model cannot re-enable HTP");
+    CHECK(android_model_backends(0, 1) == 0 && android_model_backends(0, 2) == 0, "CPU-only stays CPU-only");
+    CHECK(android_model_backends(both, 3) == kProbeHtp, "HTP-only load skips quarantined Vulkan");
+    CHECK(android_model_backends(kProbeHtp, 3) == kProbeHtp, "HTP-only retains admitted HTP");
+    CHECK(android_model_backends(kProbeVulkan, 3) == 0, "HTP-only cannot promote Vulkan or re-enable HTP");
+    CHECK(android_model_backends(0, 3) == 0, "HTP-only respects CPU-only registration");
+    CHECK(android_model_backends(both, -1) < 0 && android_model_backends(both, 4) < 0, "invalid JNI load codes fail");
     scoped.set("GGML_DISABLE_VULKAN", "");
     CHECK(android_allowed_backends("") == kProbeHtp, "an empty Vulkan disable flag still applies");
     CHECK(android_allowed_backends("GPU") == 0, "forced GPU respects a Vulkan disable flag");

@@ -420,7 +420,13 @@ internal class ChatPromptExecutionCoordinator(
         mediaCoordinator?.clearPrefillState()
 
         val aiMsgId = nextMessageId()
-        messages.add(ChatMessage.AiMessage(id = aiMsgId, text = "", isGenerating = true))
+        val loaded = LlamaEngine.loadedModelForDisplay()
+        messages.add(
+            ChatMessage.AiMessage(
+                id = aiMsgId, text = "", isGenerating = true,
+                modelName = loaded?.displayName, backend = loaded?.backend,
+            )
+        )
         activeReplyMessageId = aiMsgId
         activeReplyUserMessageId = userMsgId
         chatAdapter.setActiveAiMessage(aiMsgId)

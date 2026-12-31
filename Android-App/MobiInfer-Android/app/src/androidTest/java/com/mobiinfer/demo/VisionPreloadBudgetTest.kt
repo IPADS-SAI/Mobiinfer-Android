@@ -338,15 +338,16 @@ class VisionPreloadBudgetTest {
         }
     }
 
-    private fun invokeNativeVoid(name: String) {
-        val method = findNativeMethod(name)
-        try {
-            method.invoke(engine)
+    private fun nativeUnload() {
+        val method = findNativeMethod("unload", java.lang.Boolean.TYPE)
+        val released = try {
+            method.invoke(engine, false)
         } catch (e: InvocationTargetException) {
-            throw AssertionError("$name threw ${e.targetException}", e.targetException)
+            throw AssertionError("unload threw ${e.targetException}", e.targetException)
         } catch (e: Throwable) {
-            throw AssertionError("$name invoke failed: ${e.message}", e)
+            throw AssertionError("unload invoke failed: ${e.message}", e)
         }
+        check(released == true) { "Native teardown failed or deferred" }
     }
 
     private fun lastErrorNative(): String = try {
@@ -372,11 +373,10 @@ class VisionPreloadBudgetTest {
             staged.expertsDir.absolutePath,
             budgetMb,
             contextSize,
+            RuntimeBackend.NPU_HEXAGON.nativeLoadCode,
         )
 
     private fun nativeLoadMmproj(path: String): Int = invokeNativeInt("loadMmproj", path, 9)
-
-    private fun nativeUnload() = invokeNativeVoid("unload")
 
     // ------------------------------------------------------------------
     // Plan probes (fast: MoeRuntime ctor + setVisionPath, without start())
