@@ -9,6 +9,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "llama-model.h"
 #include "llama-moe-prefill-error.h"
@@ -1030,6 +1031,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             sync_backends_no_perf();
         }
     }
+    ubatch_graph_submitted = false;
     if (memory) {
         if (memory->is_evicted() && !memory->ensure_buffers()) {
             LLAMA_LOG_ERROR("%s: failed to reallocate evicted memory buffers\n", __func__);
@@ -1565,6 +1567,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const bool moe_stage2_step = step && moe_slots->begin_graph_step(step->epoch, (int) ubatch.n_tokens);
     step_unwind.stage2 = moe_stage2_step;
+    // from here on the graph may write the recurrent state rows in place
+    ubatch_graph_submitted = true;
     auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     bool drained = status != GGML_STATUS_SUCCESS;
     if (moe_stage2_step && !drained) {
@@ -2188,6 +2192,16 @@ int llama_context::decode_run(const llama_batch & batch_inp, const decode_tree_v
     return 0;
 }
 
+static llama_memory_recurrent * get_memory_recurrent_any(llama_memory_i * memory) {
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory)) {
+        return hyb->get_mem_recr();
+    }
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) {
+        return hyb->get_mem_recr();
+    }
+    return dynamic_cast<llama_memory_recurrent *>(memory);
+}
+
 int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const decode_batch_info & info,
                                       llama_decode_progress_callback callback, void * data) {
     const uint32_t n_tokens_all  = info.n_tokens_all;
@@ -2198,6 +2212,18 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
 
     do {
         if (!flush_pending_gdn_commit()) {
+            // The replay updates the live recurrent row layer by layer; after a failure it
+            // may be partially applied, and replaying it again would apply it twice.
+            // Remove the sequences that own recurrent state instead of keeping them stale.
+            if (auto * mem_recr = get_memory_recurrent_any(memory.get())) {
+                mem_recr->clear_pending_gdn_commit();
+                for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (mem_recr->seq_pos_max(s) >= 0) {
+                        LLAMA_LOG_WARN("decode: deferred GDN commit failed, removing seq_id = %d\n", s);
+                        memory->seq_rm(s, -1, -1);
+                    }
+                }
+            }
             return -3;
         }
         const auto & ubatch = mctx->get_ubatch();
@@ -2236,10 +2262,18 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
                 moe_slots->set_prefill_warm_enabled(want_warm);
             }
         }
+        auto * mem_recr = get_memory_recurrent_any(memory.get());
+        if (mem_recr) {
+            // only a transaction opened by this ubatch's apply() may be rolled back
+            mem_recr->ubatch_tx_discard();
+        }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx, status);
 
         if (!res) {
             return decode_rollback_ubatch(ubatch, status);
+        }
+        if (mem_recr) {
+            mem_recr->ubatch_tx_discard();
         }
 
         const int extract_ret = decode_extract_outputs(res, ubatch, n_outputs_prev, n_tokens_prev,
@@ -2262,8 +2296,23 @@ int llama_context::decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_stat
     if (moe_slots) {
         moe_slots->reset_prefill_turn_tokens();
     }
-    if (auto * mem_recr = get_memory_recurrent()) {
-        mem_recr->clear_pending_gdn_commit();
+    // Recurrent states are updated in place and cannot be truncated back to the
+    // pre-ubatch position by seq_rm(), so restore the metadata captured in apply().
+    // Sequences whose pre-ubatch state rows the graph may already have overwritten
+    // are removed entirely: an empty sequence is consistent; a stale one is not.
+    std::vector<llama_seq_id> lost;
+    bool recr_restored = false;
+    if (auto * mem_recr = get_memory_recurrent_any(memory.get())) {
+        recr_restored = mem_recr->ubatch_tx_rollback(ubatch_graph_submitted, lost);
+        if (!recr_restored) {
+            mem_recr->clear_pending_gdn_commit();
+        }
+    }
+    bool seq_lost[LLAMA_MAX_SEQ] = {};
+    for (const llama_seq_id s : lost) {
+        if (s >= 0 && s < LLAMA_MAX_SEQ) {
+            seq_lost[s] = true;
+        }
     }
     // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
     llama_pos pos_min[LLAMA_MAX_SEQ];
@@ -2283,9 +2332,29 @@ int llama_context::decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_stat
             continue;
         }
 
+        if (recr_restored && !seq_lost[s]) {
+            // a restored recurrent tail at or past pos_min means the ubatch overlapped
+            // existing positions; truncating the other parts would desync them
+            const llama_pos recr_max = get_memory_recurrent_any(memory.get())->seq_pos_max(s);
+            if (recr_max >= pos_min[s]) {
+                seq_lost[s] = true;
+            }
+        }
+        if (seq_lost[s]) {
+            continue;
+        }
+
         LLAMA_LOG_WARN("decode: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", s, pos_min[s]);
 
         memory->seq_rm(s, pos_min[s], -1);
+    }
+
+    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (!seq_lost[s]) {
+            continue;
+        }
+        LLAMA_LOG_WARN("decode: recurrent state of seq_id = %d cannot be restored, removing the sequence\n", s);
+        memory->seq_rm(s, -1, -1);
     }
 
     switch (status) {

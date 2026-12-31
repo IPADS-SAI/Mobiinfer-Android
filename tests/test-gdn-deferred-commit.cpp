@@ -799,6 +799,187 @@ void test_deferred_commit_exact_parity() {
     }
 }
 
+// llama_decode failure semantics for hybrid recurrent memory: a ubatch that fails must not
+// stay in memory. Recurrent states are updated in place, so once the graph has started the
+// pre-ubatch state of the affected sequence may be gone; it must then be removed entirely
+// (detectable through seq_pos_max == -1), never left at advanced positions with stale state.
+// Other sequences must be untouched.
+struct abort_after_nodes {
+    int calls     = 0;
+    int threshold = -1;
+};
+
+bool abort_after_nodes_cb(void * data) {
+    auto * a = static_cast<abort_after_nodes *>(data);
+    return a->threshold >= 0 && a->calls++ >= a->threshold;
+}
+
+std::vector<uint8_t> seq_state_bytes(llama_context * ctx, llama_seq_id seq_id) {
+    std::vector<uint8_t> buf(llama_state_seq_get_size(ctx, seq_id));
+    buf.resize(llama_state_seq_get_data(ctx, buf.data(), buf.size(), seq_id));
+    return buf;
+}
+
+int decode_seq_rc(llama_context * ctx, const std::vector<llama_token> & toks, llama_pos pos0, llama_seq_id seq_id) {
+    llama_batch batch = llama_batch_init((int32_t) toks.size(), 0, 1);
+    batch.n_tokens = (int32_t) toks.size();
+    for (size_t i = 0; i < toks.size(); ++i) {
+        batch.token[i]     = toks[i];
+        batch.pos[i]       = pos0 + (llama_pos) i;
+        batch.n_seq_id[i]  = 1;
+        batch.seq_id[i][0] = seq_id;
+        batch.logits[i]    = (i + 1 == toks.size()) ? 1 : 0;
+    }
+    const int rc = llama_decode(ctx, batch);
+    llama_batch_free(batch);
+    return rc;
+}
+
+std::vector<float> decode_seq_logits(llama_context * ctx, const std::vector<llama_token> & toks, llama_pos pos0, llama_seq_id seq_id) {
+    REQUIRE(decode_seq_rc(ctx, toks, pos0, seq_id) == 0, "llama_decode failed");
+    const float * logits = llama_get_logits_ith(ctx, -1);
+    REQUIRE(logits != nullptr, "logits null");
+    return std::vector<float>(logits, logits + kSynthVocabSize);
+}
+
+void test_aborted_decode_rollback() {
+    for (const bool ring : { false, true }) {
+        ScopedEnv rs_env("LLAMA_QWEN4_RS", ring ? "4" : nullptr);
+        auto model = make_synthetic_qwen4_model(/*n_layer=*/ 8, /*n_ctx_train=*/ 512, /*seed=*/ 20261231, /*with_ple=*/ false);
+
+        struct scenario {
+            uint32_t n_ubatch;
+            std::vector<llama_token> failing;
+            bool second_ubatch;
+        };
+        const scenario scenarios[] = {
+            { 32, { 23 },                             false },
+            { 32, { 23, 29, 31 },                     false },
+            { 4,  { 23, 29, 31, 37, 41, 43, 47, 53 }, true  },
+        };
+        const std::vector<llama_token> prefix    = { 1, 5, 9, 11, 13, 17 };
+        const std::vector<llama_token> bystander = { 7, 3, 44, 12, 90 };
+
+        for (const auto & sc : scenarios) {
+            abort_after_nodes ab;
+            auto make = [&](abort_after_nodes * a) {
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx = 512; cp.n_batch = 64; cp.n_ubatch = sc.n_ubatch;
+                cp.n_seq_max = 2; cp.kv_unified = true;
+                cp.n_threads = 2; cp.n_threads_batch = 2;
+                cp.n_rs_seq = ring ? 4 : 0;
+                cp.abort_callback = abort_after_nodes_cb; cp.abort_callback_data = a;
+                llama_context_ptr c(llama_init_from_model(model.get(), cp));
+                REQUIRE(c != nullptr, "llama_init_from_model failed");
+                return c;
+            };
+            auto ctx = make(&ab);
+            abort_after_nodes ab_ref;
+            auto ref = make(&ab_ref);
+
+            decode_seq_logits(ctx.get(), bystander, 0, 1);
+            decode_seq_logits(ref.get(), bystander, 0, 1);
+            decode_seq_logits(ctx.get(), prefix, 0, 0);
+            decode_seq_logits(ref.get(), prefix, 0, 0);
+            auto * mem = llama_get_memory(ctx.get());
+            const llama_pos p = (llama_pos) prefix.size();
+            const auto pre0 = seq_state_bytes(ctx.get(), 0);
+            const auto pre1 = seq_state_bytes(ctx.get(), 1);
+
+            int threshold = 40;
+            if (sc.second_ubatch) {
+                // count the graph nodes of one ubatch so the abort lands inside the second one
+                abort_after_nodes probe;
+                probe.threshold = 1 << 30;
+                auto c = make(&probe);
+                decode_seq_logits(c.get(), prefix, 0, 0);
+                probe.calls = 0;
+                decode_seq_logits(c.get(), std::vector<llama_token>(sc.failing.begin(), sc.failing.begin() + 4), p, 0);
+                threshold = probe.calls + 40;
+            }
+            ab.calls = 0;
+            ab.threshold = threshold;
+            const int rc = decode_seq_rc(ctx.get(), sc.failing, p, 0);
+            ab.threshold = -1;
+            CHECK(rc == 2, "aborted decode must return 2");
+
+            const llama_pos pmax = llama_memory_seq_pos_max(mem, 0);
+            const bool exact   = pmax == p - 1 && seq_state_bytes(ctx.get(), 0) == pre0;
+            const bool dropped = pmax == -1 && llama_memory_seq_pos_min(mem, 0) == -1;
+            CHECK(exact || dropped, "failed ubatch left seq 0 at pos_max=" + std::to_string(pmax) +
+                  " (expected " + std::to_string(p - 1) + " with pre-state, or -1)");
+
+            // the bystander sequence is untouched and continues exactly
+            CHECK(llama_memory_seq_pos_max(mem, 1) == (llama_pos) bystander.size() - 1, "bystander positions changed");
+            CHECK(seq_state_bytes(ctx.get(), 1) == pre1, "bystander state changed");
+            const float d1 = max_abs_diff(decode_seq_logits(ctx.get(), { 55 }, (llama_pos) bystander.size(), 1),
+                                          decode_seq_logits(ref.get(), { 55 }, (llama_pos) bystander.size(), 1));
+            CHECK(d1 <= 1e-4f, "bystander continuation diverged: " + std::to_string(d1));
+
+            // seq 0 recovers: re-decode from the reported position and match the reference
+            std::vector<llama_token> redo;
+            llama_pos from = 0;
+            if (dropped) {
+                redo = prefix;
+            } else {
+                from = p;
+            }
+            redo.insert(redo.end(), sc.failing.begin(), sc.failing.end());
+            const float d0 = max_abs_diff(decode_seq_logits(ctx.get(), redo, from, 0),
+                                          decode_seq_logits(ref.get(), sc.failing, p, 0));
+            CHECK(d0 <= 1e-4f, "seq 0 continuation after recovery diverged: " + std::to_string(d0));
+        }
+    }
+
+    // A failed deferred GDN commit replay (run at the start of the next decode) may leave the
+    // live row partially updated; the sequence must not be kept with the replay still pending.
+    {
+        ScopedEnv rs_env("LLAMA_QWEN4_RS", "4");
+        ScopedEnv defer_env("LLAMA_GDN_DEFERRED_COMMIT", "1");
+        auto model = make_synthetic_qwen4_model(/*n_layer=*/ 8, /*n_ctx_train=*/ 512, /*seed=*/ 12345, /*with_ple=*/ false);
+        for (const int threshold : { 0, 5, 10, 20 }) {
+            abort_after_nodes ab, ab_ref;
+            auto make = [&](abort_after_nodes * a) {
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx = 512; cp.n_batch = 64; cp.n_ubatch = 32; cp.n_seq_max = 1;
+                cp.n_threads = 2; cp.n_threads_batch = 2; cp.n_rs_seq = 4;
+                cp.abort_callback = abort_after_nodes_cb; cp.abort_callback_data = a;
+                llama_context_ptr c(llama_init_from_model(model.get(), cp));
+                REQUIRE(c != nullptr, "llama_init_from_model failed");
+                return c;
+            };
+            auto ctx = make(&ab);
+            auto ref = make(&ab_ref);
+            const std::vector<llama_token> prefix = { 1, 5, 9, 11, 13, 17 };
+            const std::vector<llama_token> verify = { 23, 29, 31 };
+            for (auto * c : { ctx.get(), ref.get() }) {
+                decode_seq_logits(c, prefix, 0, 0);
+                decode_seq_logits(c, verify, 6, 0);
+            }
+            ab.calls = 0;
+            ab.threshold = threshold;
+            const int rc = decode_seq_rc(ctx.get(), { 37 }, 9, 0);
+            ab.threshold = -1;
+            CHECK(rc != 0, "aborted decode must fail");
+            auto * mem = llama_get_memory(ctx.get());
+            const llama_pos pmax = llama_memory_seq_pos_max(mem, 0);
+            CHECK(pmax == 8 || pmax == -1, "unexpected pos_max after failed decode: " + std::to_string(pmax));
+            std::vector<llama_token> redo;
+            llama_pos from = 9;
+            if (pmax == -1) {
+                redo = prefix;
+                redo.insert(redo.end(), verify.begin(), verify.end());
+                from = 0;
+            }
+            redo.push_back(37);
+            const float d = max_abs_diff(decode_seq_logits(ctx.get(), redo, from, 0),
+                                         decode_seq_logits(ref.get(), { 37 }, 9, 0));
+            CHECK(d <= 1e-4f, "continuation after failed deferred commit diverged (threshold " +
+                  std::to_string(threshold) + "): " + std::to_string(d));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -807,6 +988,7 @@ int main() {
     test_interrupted_hybrid_read();
     test_runtime_boundaries();
     test_deferred_commit_exact_parity();
+    test_aborted_decode_rollback();
     std::printf("test-gdn-deferred-commit: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
