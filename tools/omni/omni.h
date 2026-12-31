@@ -311,14 +311,53 @@ using omni_duplex_audio_encode_hook_t = std::function<bool(
     int hidden_size,
     std::vector<float> & audio_embed_out)>;
 
+// Per-invocation B=1 accounting; only the decode worker writes this state.
+// End-token/unit-close evaluations are excluded, matching the existing b1_calls.
+struct OmniDuplexB1Stats {
+    enum Reason { step0, no_rows, empty_draft, suspended, unavailable, reason_count };
+    struct Bucket { int64_t calls = 0; double ms = 0; };
+    int64_t b1_calls = 0;
+    double b1_ms = 0;
+    std::array<Bucket, reason_count> reasons{};
+    Bucket empty_confidence; // subset of empty_draft, not an additional reason
+
+    static Reason target_only_reason(int decode_step, bool has_spec, bool is_suspended) {
+        if (decode_step == 0) { return step0; }
+        if (is_suspended) { return suspended; }
+        return has_spec ? empty_draft : unavailable;
+    }
+
+    void record(Reason reason, double ms = 0, bool confidence = false) {
+        ++b1_calls;
+        b1_ms += ms;
+        ++reasons[reason].calls;
+        reasons[reason].ms += ms;
+        if (reason == empty_draft && confidence) {
+            ++empty_confidence.calls;
+            empty_confidence.ms += ms;
+        }
+    }
+
+    void add(const OmniDuplexB1Stats & other) {
+        b1_calls += other.b1_calls;
+        b1_ms += other.b1_ms;
+        for (size_t i = 0; i < reasons.size(); ++i) {
+            reasons[i].calls += other.reasons[i].calls;
+            reasons[i].ms += other.reasons[i].ms;
+        }
+        empty_confidence.calls += other.empty_confidence.calls;
+        empty_confidence.ms += other.empty_confidence.ms;
+    }
+};
+
 #ifdef __ANDROID__
 struct OmniDuplexPerf {
-    struct Turn {
+    struct Turn : OmniDuplexB1Stats {
         uint64_t id = 0;
         const char * outcome = nullptr;
         double vpm_ms = 0, apm_ms = 0, prefill_ms = 0, decode_ms = 0;
-        double draft_ms = 0, verify_ms = 0, b1_ms = 0, tts_wait_ms = 0;
-        int64_t b1_calls = 0, verify_calls = 0;
+        double draft_ms = 0, verify_ms = 0, tts_wait_ms = 0;
+        int64_t verify_calls = 0;
         double tts_ms = 0, tts_audio_ms = 0, t2w_ms = 0, audio_ms = 0;
         int64_t silent_elided = 0, prefill_tok = 0, decode_tok = 0;
         int64_t dspark_drafted = 0, dspark_accepted = 0, vpm_frames = 0;
@@ -409,6 +448,7 @@ struct OmniDuplexPrefixKey {
 };
 
 struct omni_context {
+    OmniDuplexB1Stats last_decode_b1; // Read only after duplex_do_decode returns; ms is Android-only.
 #ifdef __ANDROID__
     OmniDuplexPerf duplex_perf;
 #endif

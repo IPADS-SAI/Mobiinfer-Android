@@ -79,14 +79,23 @@ void OmniDuplexPerf::emit(Turn & turn) {
         "turn_id=%llu outcome=%s vpm_ms=%.1f apm_ms=%.1f silent_elided=%" PRId64 " "
         "prefill_tok=%" PRId64 " prefill_ms=%.1f prefill_tps=%.1f decode_tok=%" PRId64 " decode_ms=%.1f decode_tps=%.1f "
         "draft_ms=%.1f verify_ms=%.1f b1_calls=%" PRId64 " verify_calls=%" PRId64 " b1_ms=%.1f tts_wait_ms=%.1f "
-        "dspark_drafted=%" PRId64 " dspark_accepted=%" PRId64 " tts_ms=%.1f tts_rtf=%.3f t2w_ms=%.1f t2w_rtf=%.3f audio_dur_ms=%.1f",
+        "dspark_drafted=%" PRId64 " dspark_accepted=%" PRId64 " tts_ms=%.1f tts_rtf=%.3f t2w_ms=%.1f t2w_rtf=%.3f audio_dur_ms=%.1f "
+        "b1_step0_calls=%" PRId64 " b1_step0_ms=%.1f b1_no_rows_calls=%" PRId64 " b1_no_rows_ms=%.1f "
+        "b1_empty_draft_calls=%" PRId64 " b1_empty_draft_ms=%.1f b1_suspended_calls=%" PRId64 " b1_suspended_ms=%.1f "
+        "b1_unavailable_calls=%" PRId64 " b1_unavailable_ms=%.1f b1_empty_confidence_calls=%" PRId64 " b1_empty_confidence_ms=%.1f",
         static_cast<unsigned long long>(turn.id), turn.outcome,
         turn.vpm_ms, turn.apm_ms, turn.silent_elided,
         turn.prefill_tok, turn.prefill_ms, ratio(1000.0 * turn.prefill_tok, turn.prefill_ms),
         turn.decode_tok, turn.decode_ms, ratio(1000.0 * turn.decode_tok, turn.decode_ms),
         turn.draft_ms, turn.verify_ms, turn.b1_calls, turn.verify_calls, turn.b1_ms, turn.tts_wait_ms,
         turn.dspark_drafted, turn.dspark_accepted, turn.tts_ms, ratio(turn.tts_ms, turn.audio_ms),
-        turn.t2w_ms, ratio(turn.t2w_ms, turn.audio_ms), turn.audio_ms);
+        turn.t2w_ms, ratio(turn.t2w_ms, turn.audio_ms), turn.audio_ms,
+        turn.reasons[OmniDuplexB1Stats::step0].calls, turn.reasons[OmniDuplexB1Stats::step0].ms,
+        turn.reasons[OmniDuplexB1Stats::no_rows].calls, turn.reasons[OmniDuplexB1Stats::no_rows].ms,
+        turn.reasons[OmniDuplexB1Stats::empty_draft].calls, turn.reasons[OmniDuplexB1Stats::empty_draft].ms,
+        turn.reasons[OmniDuplexB1Stats::suspended].calls, turn.reasons[OmniDuplexB1Stats::suspended].ms,
+        turn.reasons[OmniDuplexB1Stats::unavailable].calls, turn.reasons[OmniDuplexB1Stats::unavailable].ms,
+        turn.empty_confidence.calls, turn.empty_confidence.ms);
     turn = {};
 }
 
@@ -118,7 +127,15 @@ std::string OmniDuplexPerf::snapshot_json() {
         << ",\"vpm_frames\":" << total.vpm_frames
         << ",\"vpm_ms\":" << total.vpm_ms
         << ",\"silent_elided\":" << total.silent_elided
-        << ",\"turns\":" << next_id << '}';
+        << ",\"turns\":" << next_id
+        << ",\"b1_calls\":" << total.b1_calls << ",\"b1_ms\":" << total.b1_ms;
+    const char * names[] = {"step0", "no_rows", "empty_draft", "suspended", "unavailable"};
+    for (size_t i = 0; i < total.reasons.size(); ++i) {
+        out << ",\"b1_" << names[i] << "_calls\":" << total.reasons[i].calls
+            << ",\"b1_" << names[i] << "_ms\":" << total.reasons[i].ms;
+    }
+    out << ",\"b1_empty_confidence_calls\":" << total.empty_confidence.calls
+        << ",\"b1_empty_confidence_ms\":" << total.empty_confidence.ms << '}';
     return out.str();
 }
 
@@ -14153,12 +14170,14 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     const auto & spec_types = params->speculative.types;
     const bool use_dspark = std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
                            != spec_types.end();
+    auto & b1 = ctx_omni->last_decode_b1;
+    b1 = {};
 #ifdef __ANDROID__
     int perf_decode_tok = 0;
     bool perf_final_queued = false;
     bool perf_eot = false;
-    int b1_calls = 0, verify_calls = 0;
-    double draft_ms = 0, verify_ms = 0, b1_ms = 0, tts_wait_ms = 0;
+    int verify_calls = 0;
+    double draft_ms = 0, verify_ms = 0, tts_wait_ms = 0;
     const auto elapsed_ms = [](std::chrono::steady_clock::time_point start) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     };
@@ -14170,9 +14189,8 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             turn.decode_tok += perf_decode_tok;
             turn.draft_ms += draft_ms;
             turn.verify_ms += verify_ms;
-            turn.b1_calls += b1_calls;
+            turn.add(b1);
             turn.verify_calls += verify_calls;
-            turn.b1_ms += b1_ms;
             turn.tts_wait_ms += tts_wait_ms;
             if (use_dspark) {
                 turn.dspark_drafted += spec_drafted_total;
@@ -14621,12 +14639,15 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 } else {
 #ifdef __ANDROID__
                     const auto b1_start = std::chrono::steady_clock::now();
-                    ++b1_calls;
 #endif
                     eval_ok = eval_id_with_hidden(ctx_omni, params, sampled_token, &ctx_omni->n_past, hidden_states);
 #ifdef __ANDROID__
-                    b1_ms += elapsed_ms(b1_start);
+                    const double b1_elapsed = elapsed_ms(b1_start);
+#else
+                    const double b1_elapsed = 0;
 #endif
+                    b1.record(OmniDuplexB1Stats::target_only_reason(chunk_decode_step,
+                        ctx_omni->ctx_spec != nullptr, ctx_omni->spec_suspended), b1_elapsed);
                 }
                 last_valid_logit_row = -1;
                 has_pending_tok = false;
@@ -14684,6 +14705,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 const llama_pos base_pos = start_pos_state.pos;
 
                 llama_tokens draft_tokens;
+                bool empty_confidence = false;
                 if (n_draft_req > 0 && params != nullptr && !ctx_omni->spec_suspended) {
                     const bool spec_deterministic =
                         params->sampling.temp <= 0.0f ||
@@ -14708,6 +14730,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     const auto draft_start = std::chrono::steady_clock::now();
 #endif
                     common_speculative_draft(ctx_omni->ctx_spec);
+                    empty_confidence = draft_tokens.empty() && dp.first_row_confidence_rejected;
 #ifdef __ANDROID__
                     draft_ms += elapsed_ms(draft_start);
 #endif
@@ -14719,6 +14742,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                         if (!dft_mem || !llama_memory_seq_rm(dft_mem, 0, base_pos, -1)) {
                             omni_suspend_draft(ctx_omni);
                             draft_tokens.clear();
+                            empty_confidence = false; // cleanup failure takes precedence
                         }
                     }
 
@@ -14739,13 +14763,16 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     float * hidden_states = nullptr;
 #ifdef __ANDROID__
                     const auto b1_start = std::chrono::steady_clock::now();
-                    ++b1_calls;
 #endif
                     const bool eval_ok = eval_id_with_hidden(
                         ctx_omni, params, anchor_tok, &ctx_omni->n_past, hidden_states);
 #ifdef __ANDROID__
-                    b1_ms += elapsed_ms(b1_start);
+                    const double b1_elapsed = elapsed_ms(b1_start);
+#else
+                    const double b1_elapsed = 0;
 #endif
+                    b1.record(n_draft_req == 0 ? OmniDuplexB1Stats::no_rows : OmniDuplexB1Stats::empty_draft,
+                        b1_elapsed, empty_confidence);
                     last_valid_logit_row = -1;
                     has_pending_tok      = false;
                     const std::string piece = eval_ok ? token_to_piece_str(anchor_tok) : std::string();
