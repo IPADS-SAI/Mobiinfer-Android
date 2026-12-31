@@ -198,3 +198,8 @@ for ARCH_NUM in 79 81 85; do
         -o "$TMP/test-dma-desc-host-v${ARCH_NUM}"
     "$TMP/test-dma-desc-host-v${ARCH_NUM}"
 done
+
+if [[ -f "$REPO_ROOT/tools/imagegen/test_sd_graph_cache.cpp" &&       -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-sd-graph-cache.h" ]]; then
+    "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror         -I "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon"         "$REPO_ROOT/tools/imagegen/test_sd_graph_cache.cpp"         -o "$TMP/test-sd-graph-cache"
+    "$TMP/test-sd-graph-cache"
+fi

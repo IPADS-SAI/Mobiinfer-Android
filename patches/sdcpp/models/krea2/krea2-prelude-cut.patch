@@ -1,0 +1,214 @@
+diff --git a/src/model/diffusion/krea2.hpp b/src/model/diffusion/krea2.hpp
+index 1558e4e..6abe1c2 100644
+--- a/src/model/diffusion/krea2.hpp
++++ b/src/model/diffusion/krea2.hpp
+@@ -632,7 +632,9 @@ namespace Krea2 {
+                              ggml_tensor* context,
+                              ggml_tensor* pe,
+                              std::vector<ggml_tensor*> ref_latents = {},
+-                             bool zero_timestep_refs               = false) {
++                             bool zero_timestep_refs               = false,
++                             ggml_tensor* timestep_emb             = nullptr,
++                             ggml_tensor* timestep_emb_0           = nullptr) {
+             int64_t W = x->ne[0];
+             int64_t H = x->ne[1];
+             int64_t N = x->ne[3];
+@@ -656,19 +658,27 @@ namespace Krea2 {
+             int64_t ref_len = img->ne[1] - img_len;
+             img             = first->forward(ctx, img);
+
+-            auto t    = ggml_ext_timestep_embedding(ctx->ggml_ctx, timestep, static_cast<int>(config.timestep_dim), 10000, 1000.f);
+-            t         = tmlp->forward(ctx, t);
+-            t         = ggml_reshape_3d(ctx->ggml_ctx, t, t->ne[0], 1, t->ne[1]);
+-            auto tvec = tproj->forward(ctx, t);
++            // Use host-precomputed sinusoidal embedding when supplied so the
++            // entire DiT graph stays single-backend (no CPU-only TIMESTEP_EMBEDDING
++            // split forcing ggml_backend_sched across every segment).
++            auto t_in  = timestep_emb != nullptr
++                             ? timestep_emb
++                             : ggml_ext_timestep_embedding(ctx->ggml_ctx, timestep, static_cast<int>(config.timestep_dim), 10000, 1000.f);
++            auto t_raw = tmlp->forward(ctx, t_in);
++            auto t     = ggml_reshape_3d(ctx->ggml_ctx, t_raw, t_raw->ne[0], 1, t_raw->ne[1]);
++            auto tvec  = tproj->forward(ctx, t);
+
+             ggml_tensor* tvec_0 = nullptr;
+             if (ref_latents.size() > 0 && zero_timestep_refs) {
+                 // "index_timestep_zero" mode: use timestep = 0 for ref latents
+-                auto timestep_0 = ggml_scale(ctx->ggml_ctx, timestep, 0.0f);
+-                auto t_0        = ggml_ext_timestep_embedding(ctx->ggml_ctx, timestep_0, static_cast<int>(config.timestep_dim), 10000, 1000.f);
+-                t_0             = tmlp->forward(ctx, t_0);
+-                t_0             = ggml_reshape_3d(ctx->ggml_ctx, t_0, t_0->ne[0], 1, t_0->ne[1]);
+-                tvec_0          = tproj->forward(ctx, t_0);
++                ggml_tensor* t_0_in = timestep_emb_0;
++                if (t_0_in == nullptr) {
++                    auto timestep_0 = ggml_scale(ctx->ggml_ctx, timestep, 0.0f);
++                    t_0_in          = ggml_ext_timestep_embedding(ctx->ggml_ctx, timestep_0, static_cast<int>(config.timestep_dim), 10000, 1000.f);
++                }
++                auto t_0 = tmlp->forward(ctx, t_0_in);
++                t_0      = ggml_reshape_3d(ctx->ggml_ctx, t_0, t_0->ne[0], 1, t_0->ne[1]);
++                tvec_0   = tproj->forward(ctx, t_0);
+             }
+
+             auto txt        = txtfusion->forward(ctx, context);
+@@ -676,6 +686,16 @@ namespace Krea2 {
+             int64_t txt_len = txt->ne[1];
+
+             auto hidden_states = ggml_concat(ctx->ggml_ctx, txt, img, 1);
++            // Cut all prelude outputs together so segmented runs evaluate
++            // first/tmlp/tproj/txtfusion/txtmlp once instead of cloning tmlp+tproj
++            // (148 MB) into all 28 block segments and the final layer.
++            sd::ggml_graph_cut::mark_graph_cut(t_raw, "krea2.prelude", "t");
++            sd::ggml_graph_cut::mark_graph_cut(tvec, "krea2.prelude", "tvec");
++            if (tvec_0 != nullptr) {
++                sd::ggml_graph_cut::mark_graph_cut(tvec_0, "krea2.prelude", "tvec_0");
++            }
++            sd::ggml_graph_cut::mark_graph_cut(hidden_states, "krea2.prelude", "hidden_states");
++
+             int64_t ref_start  = hidden_states->ne[1] - ref_len;
+             for (int i = 0; i < config.layers; ++i) {
+                 auto block    = std::dynamic_pointer_cast<KreaSingleStreamBlock>(blocks["blocks." + std::to_string(i)]);
+@@ -684,7 +704,8 @@ namespace Krea2 {
+             }
+
+             hidden_states = ggml_ext_slice(ctx->ggml_ctx, hidden_states, 1, txt_len, txt_len + img_len);
+-            hidden_states = last->forward(ctx, hidden_states, t);
++            auto t_last   = ggml_reshape_3d(ctx->ggml_ctx, t_raw, t_raw->ne[0], 1, t_raw->ne[1]);
++            hidden_states = last->forward(ctx, hidden_states, t_last);
+             hidden_states = DiT::unpatchify_and_crop(ctx->ggml_ctx, hidden_states, H, W, config.patch_size, config.patch_size, true);
+             return hidden_states;
+         }
+@@ -714,8 +735,42 @@ namespace Krea2 {
+         return result;
+     }
+
++    // Matches ggml_ext_timestep_embedding() + ggml_compute_forward_timestep_embedding_f32()
++    // bit-for-bit in float32, removing the CPU-only GGML_OP_TIMESTEP_EMBEDDING op
++    // from the Krea 2 DiT graph.
++    __STATIC_INLINE__ sd::Tensor<float> compute_krea2_timestep_embedding(
++        const sd::Tensor<float>& timesteps,
++        int dim,
++        int max_period,
++        float time_factor,
++        bool zero_input) {
++        const int64_t n    = timesteps.shape().empty() ? 1 : timesteps.shape()[0];
++        const int     half = dim / 2;
++        std::vector<float> out(static_cast<size_t>(n) * static_cast<size_t>(dim), 0.0f);
++        const float* src_data = timesteps.data();
++        const float  log_max  = std::log(static_cast<float>(max_period));
++        for (int64_t i = 0; i < n; ++i) {
++            const float t_val = zero_input ? 0.0f : (src_data[i] * time_factor);
++            float* dst        = out.data() + static_cast<size_t>(i) * static_cast<size_t>(dim);
++            for (int j = 0; j < half; ++j) {
++                const float freq = std::exp(-log_max * static_cast<float>(j) / static_cast<float>(half));
++                const float arg  = t_val * freq;
++                dst[j]           = std::cos(arg);
++                dst[j + half]    = std::sin(arg);
++            }
++            if (dim % 2 != 0) {
++                dst[2 * half] = 0.0f;
++            }
++        }
++        return sd::Tensor<float>({dim, n}, std::move(out));
++    }
++
+     struct Krea2Runner : public DiffusionModelRunner {
+         sd::PECache pe_cache_;
++        sd::Tensor<float> timestep_emb_buf_;
++        sd::Tensor<float> timestep_emb_zero_buf_;
++        std::vector<ggml_tensor*> prefer_evict_prelude_params_;
++        ggml_context* prefer_evict_ctx_ = nullptr;
+         Krea2Config config;
+         Krea2Model model;
+
+@@ -729,6 +784,45 @@ namespace Krea2 {
+             model.init(params_ctx, tensor_storage_map, prefix);
+         }
+
++        static bool prefer_evict_first_enabled() {
++            static const bool enabled = [] {
++                // Default OFF: evicting segment 0 (544 MB prelude) first trades
++                // hidden background prefetch of middle blocks for exposed
++                // synchronous wstart stall (+0.7-1.2s in segmented mode).
++                // Set SD_EVICT_PREFER_FIRST=1 to opt in explicitly.
++                const char* env = getenv("SD_EVICT_PREFER_FIRST"); // ci-allow-env: opt-in Krea 2 prelude eviction toggle (default OFF)
++                return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
++            }();
++            return enabled;
++        }
++
++        const std::vector<ggml_tensor*>& prefer_evict_prelude_params() {
++            if (prefer_evict_ctx_ != params_ctx) {
++                prefer_evict_prelude_params_.clear();
++                std::map<std::string, ggml_tensor*> params;
++                model.get_param_tensors(params, prefix);
++                const std::string p = prefix.empty() ? std::string() : prefix + ".";
++                auto has_prefix = [](const std::string& value, const std::string& head) {
++                    return value.size() >= head.size() && value.compare(0, head.size(), head) == 0;
++                };
++                for (const auto& pair : params) {
++                    if (pair.second == nullptr) {
++                        continue;
++                    }
++                    const std::string& name = pair.first;
++                    if (has_prefix(name, p + "txtfusion.") ||
++                        has_prefix(name, p + "txtmlp.") ||
++                        has_prefix(name, p + "tmlp.") ||
++                        has_prefix(name, p + "tproj.") ||
++                        has_prefix(name, p + "first.")) {
++                        prefer_evict_prelude_params_.push_back(pair.second);
++                    }
++                }
++                prefer_evict_ctx_ = params_ctx;
++            }
++            return prefer_evict_prelude_params_;
++        }
++
+         std::string get_desc() override {
+             return "krea2";
+         }
+@@ -742,13 +836,22 @@ namespace Krea2 {
+                                  const sd::Tensor<float>& context_tensor,
+                                  const std::vector<sd::Tensor<float>>& ref_latents_tensor = {},
+                                  const RefImageParams& ref_image_params                   = REF_IMAGE_PRESETS.at("krea2_ostris_edit")) {
+-            ggml_cgraph* gf        = new_graph_custom(KREA2_GRAPH_SIZE);
+-            ggml_tensor* x         = make_input(x_tensor);
+-            ggml_tensor* timesteps = make_input(timesteps_tensor);
++            ggml_cgraph* gf = new_graph_custom(KREA2_GRAPH_SIZE);
++            ggml_tensor* x  = make_input(x_tensor);
+             GGML_ASSERT(x->ne[3] == 1);
+             GGML_ASSERT(!context_tensor.empty());
+             ggml_tensor* context = make_input(context_tensor);
+
++            timestep_emb_buf_ = compute_krea2_timestep_embedding(
++                timesteps_tensor, static_cast<int>(config.timestep_dim), 10000, 1000.f, false);
++            ggml_tensor* timestep_emb   = make_input(timestep_emb_buf_);
++            ggml_tensor* timestep_emb_0 = nullptr;
++            if (!ref_latents_tensor.empty() && ref_image_params.force_ref_timestep_zero) {
++                timestep_emb_zero_buf_ = compute_krea2_timestep_embedding(
++                    timesteps_tensor, static_cast<int>(config.timestep_dim), 10000, 1000.f, true);
++                timestep_emb_0 = make_input(timestep_emb_zero_buf_);
++            }
++
+             std::vector<ggml_tensor*> ref_latents;
+             ref_latents.reserve(ref_latents_tensor.size());
+             for (const auto& ref_latent_tensor : ref_latents_tensor) {
+@@ -774,7 +877,9 @@ namespace Krea2 {
+             }));
+
+             auto runner_ctx  = get_context();
+-            ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, context, pe, ref_latents, ref_image_params.force_ref_timestep_zero);
++            ggml_tensor* out = model.forward(&runner_ctx, x, nullptr, context, pe, ref_latents,
++                                             ref_image_params.force_ref_timestep_zero,
++                                             timestep_emb, timestep_emb_0);
+             ggml_build_forward_expand(gf, out);
+             return gf;
+         }
+@@ -788,5 +893,8 @@ namespace Krea2 {
+             auto get_graph = [&]() -> ggml_cgraph* {
+                 return build_graph(x, timesteps, context, ref_latents, ref_image_params);
+             };
++            if (prefer_evict_first_enabled()) {
++                set_prefer_evict_params(prefer_evict_prelude_params());
++            }
+             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
+         }

@@ -945,6 +945,55 @@ void test_moss_qk_norm_dma64_gating() {
     }
 }
 
+void test_graph_cache_and_dynamic_mbuf_config() {
+    auto lookup_from = [](const std::unordered_map<std::string, std::string> & env) {
+        return [env](const char * name) -> const char * {
+            const auto it = env.find(name);
+            return it == env.end() ? nullptr : it->second.c_str();
+        };
+    };
+    const ggml_hexagon_sd_runtime_overrides none;
+
+    // Default graph_cache_entries matches GGML_HEXAGON_SD_GRAPH_CACHE_DEFAULT_ENTRIES (64).
+    {
+        const auto cfg = ggml_hexagon_sd_resolve_config(81, none, lookup_from({}));
+        check_eq_size("gcache.def.entries", cfg.graph_cache_entries, 64u);
+        check_eq_bool("gcache.def.dyn_guard", cfg.mbuf_dynamic_guard, true);
+        check_eq_size("gcache.def.warnings", cfg.warnings.size(), 0u);
+    }
+
+    // Valid upper bound 128 and dynamic guard disable.
+    {
+        const auto cfg = ggml_hexagon_sd_resolve_config(81, none, lookup_from({
+            { "SD_HEXAGON_GRAPH_CACHE_ENTRIES", "128" },
+            { "SD_HEXAGON_MBUF_DYNAMIC_GUARD", "0" },
+        }));
+        check_eq_size("gcache.max.entries", cfg.graph_cache_entries, 128u);
+        check_eq_bool("gcache.max.dyn_guard", cfg.mbuf_dynamic_guard, false);
+        check_eq_size("gcache.max.warnings", cfg.warnings.size(), 0u);
+    }
+
+    // Out-of-range 129 and 0 warn and keep default 64.
+    for (const char * bad : { "0", "129", "-4", "abc" }) {
+        const auto cfg = ggml_hexagon_sd_resolve_config(81, none, lookup_from({
+            { "SD_HEXAGON_GRAPH_CACHE_ENTRIES", bad },
+        }));
+        check_eq_size("gcache.bad.entries", cfg.graph_cache_entries, 64u);
+        check_eq_size("gcache.bad.warnings", cfg.warnings.size(), 1u);
+    }
+
+    // Legacy GGML_HEXAGON_* vars are ignored.
+    {
+        const auto cfg = ggml_hexagon_sd_resolve_config(81, none, lookup_from({
+            { "GGML_HEXAGON_GRAPH_CACHE_ENTRIES", "16" },
+            { "GGML_HEXAGON_MBUF_DYNAMIC_GUARD", "0" },
+        }));
+        check_eq_size("gcache.legacy.entries", cfg.graph_cache_entries, 64u);
+        check_eq_bool("gcache.legacy.dyn_guard", cfg.mbuf_dynamic_guard, true);
+        check_eq_size("gcache.legacy.ignored", cfg.ignored_legacy_envs.size(), 2u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -956,6 +1005,7 @@ int main() {
     test_sd_hexagon_wait_watchdog_and_recovery();
     test_moss_fusion_arch_gate();
     test_moss_qk_norm_dma64_gating();
+    test_graph_cache_and_dynamic_mbuf_config();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-memory-policy: %d failure(s)\n", g_failures);

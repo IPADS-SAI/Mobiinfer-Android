@@ -1,0 +1,71 @@
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 41b8bc1..e850ff0 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -1107,17 +1107,19 @@ bool GGMLRunner::fits(const std::vector<DeviceMemoryRequest>& requests,
+     return true;
+ }
+ 
+-uint64_t GGMLRunner::graph_cache_uid() {
++uint64_t GGMLRunner::graph_cache_uid(size_t segment_cache_slot) {
+     if (graph_cache_uid_ == 0) {
+         static std::atomic<uint64_t> next_uid{1};
+-        // Keep these uids disjoint from GGML's own small monotonic graph uids,
+-        // which the backend scheduler assigns to split graphs.
+-        graph_cache_uid_ = (1ULL << 63) | next_uid.fetch_add(1, std::memory_order_relaxed);
++        // Keep runner uids disjoint from GGML's own small monotonic graph uids
++        // (assigned by ggml_backend_sched to split graphs) and reserve the low
++        // 20 bits for per-segment slots (0 = monolithic, 1..N = segment idx+1)
++        // so multi-segment models populate distinct backend graph-cache slots.
++        graph_cache_uid_ = (1ULL << 63) | (next_uid.fetch_add(1, std::memory_order_relaxed) << 20);
+     }
+-    return graph_cache_uid_;
++    return graph_cache_uid_ | (static_cast<uint64_t>(segment_cache_slot) & ((1ULL << 20) - 1ULL));
+ }
+ 
+-bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
++bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads, size_t segment_cache_slot) {
+     if (sd_backend_is_cpu(runtime_backend)) {
+         sd_backend_cpu_set_n_threads(runtime_backend, n_threads);
+     }
+@@ -1136,11 +1138,12 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
+         const int64_t t_sched_end = PROFILE_SEGMENTS_NOW();
+         g_sched_compute_us += t_sched_end - t_sched_start;
+     } else {
+-        // Pin the graph's uid so the Hexagon backend can reuse its cached op
+-        // node descriptors across repeated executions (e.g. denoise steps).
+-        // Distinct weights/layouts/tensors produce a different backend-verified
++        // Pin the graph's uid per (runner, segment) so the Hexagon backend can
++        // reuse its cached op node descriptors across repeated executions (e.g.
++        // denoise steps) without thrashing between segments. Distinct weights,
++        // layouts, or tensor addresses produce a different backend-verified
+         // graph signature, so a stale cache entry is never reused.
+-        graph->uid = graph_cache_uid();
++        graph->uid = graph_cache_uid(segment_cache_slot);
+         const int64_t t_sched_start = PROFILE_SEGMENTS_NOW();
+         status = sd_backend_graph_compute_with_eval_callback(runtime_backend, graph,
+                                                              sd_get_backend_eval_callback(),
+@@ -1435,7 +1438,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             if (segment_overlap_begin_) {
+                 segment_overlap_begin_(index, plan.segments.size());
+             }
+-            return execute_segment(segment_graph, n_threads);
++            return execute_segment(segment_graph, n_threads, segmented ? (index + 1) : 0);
+         }();
+         const int64_t t_seg_exec_end = PROFILE_SEGMENTS_NOW();
+         g_seg_exec_us += t_seg_exec_end - t_seg_exec_start;
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index b41b1b1..1725248 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -151,8 +151,8 @@ private:
+                                                      size_t pending_cache_bytes) const;
+     bool fits(const std::vector<DeviceMemoryRequest>& requests,
+               const std::vector<ggml_tensor*>& params) const;
+-    bool execute_segment(ggml_cgraph* graph, int n_threads);
+-    uint64_t graph_cache_uid();
++    bool execute_segment(ggml_cgraph* graph, int n_threads, size_t segment_cache_slot = 0);
++    uint64_t graph_cache_uid(size_t segment_cache_slot = 0);
+     std::optional<sd::Tensor<float>> execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
+ 
+ protected:

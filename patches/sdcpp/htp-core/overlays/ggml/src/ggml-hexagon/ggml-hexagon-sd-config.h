@@ -16,6 +16,7 @@
 //      a Hexagon SDK or Android device.
 
 #include "ggml-hexagon-mem-policy.h"
+#include "ggml-hexagon-sd-graph-cache.h"
 
 #include <cerrno>
 #include <climits>
@@ -63,7 +64,9 @@ struct ggml_hexagon_sd_resolved_config {
     size_t      opbufs            = 16;
     size_t      optrace           = 0;      // 0 = derive opbatch * 256
     size_t      oppoll            = 0;
-    uint64_t    wait_timeout_ms   = 30000;
+    uint64_t    wait_timeout_ms     = 30000;
+    size_t      graph_cache_entries = GGML_HEXAGON_SD_GRAPH_CACHE_DEFAULT_ENTRIES;
+    bool        mbuf_dynamic_guard  = true;
     int         opfusion          = 1;
     std::string opfilter;
     bool        batch_stats       = false;
@@ -211,6 +214,8 @@ inline ggml_hexagon_sd_resolved_config ggml_hexagon_sd_resolve_config(
         "GGML_HEXAGON_OPTRACE",
         "GGML_HEXAGON_OPPOLL",
         "GGML_HEXAGON_WAIT_TIMEOUT_MS",
+        "GGML_HEXAGON_GRAPH_CACHE_ENTRIES",
+        "GGML_HEXAGON_MBUF_DYNAMIC_GUARD",
         "GGML_HEXAGON_OPFUSION",
         "GGML_HEXAGON_OPFILTER",
         "GGML_HEXAGON_BATCHSTATS",
@@ -383,6 +388,11 @@ inline ggml_hexagon_sd_resolved_config ggml_hexagon_sd_resolve_config(
         read_size("SD_HEXAGON_WAIT_TIMEOUT_MS", 1000, 600000, wait_ms);
         cfg.wait_timeout_ms = static_cast<uint64_t>(wait_ms);
     }
+    read_size("SD_HEXAGON_GRAPH_CACHE_ENTRIES",
+              GGML_HEXAGON_SD_GRAPH_CACHE_MIN_ENTRIES,
+              GGML_HEXAGON_SD_GRAPH_CACHE_MAX_ENTRIES,
+              cfg.graph_cache_entries);
+    cfg.mbuf_dynamic_guard = resolve_tri_bool(-1, "SD_HEXAGON_MBUF_DYNAMIC_GUARD", true);
     read_int("SD_HEXAGON_OPFUSION", 0, 1, cfg.opfusion);
     read_int("SD_HEXAGON_ETM",      0, 1, cfg.etm);
     read_size("SD_HEXAGON_NHVX",    0, 32, cfg.nhvx);

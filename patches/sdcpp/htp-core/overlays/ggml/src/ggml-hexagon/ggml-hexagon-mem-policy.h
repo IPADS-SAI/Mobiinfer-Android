@@ -274,3 +274,63 @@ inline ggml_hexagon_resolved_memory_policy ggml_hexagon_resolve_memory_policy(
     res.source         = had_fallback ? (base_source + "+fallback") : base_source;
     return res;
 }
+
+// Dynamic OS-headroom backstop constants for high-RAM (>= 16 GB) devices that
+// raise configured total MBUF above the 6144 MiB policy floor (up to 8192 MiB):
+//   - Policy floor (6144 MiB): preserves the baseline 16 GB v81+ cap (e.g.
+//     untiled 1024x1024 VAE). Because the guard clamps at this floor, 2560 MiB
+//     is an expansion reserve target that gates and rolls back optional
+//     > 6144 MiB residency, NOT a guaranteed OS reserve below 6144 MiB.
+//   - Callers wanting a strict guaranteed reserve without a floor can pass
+//     policy_floor_bytes = 0.
+inline constexpr size_t kGgmlHexagonDynamicGuardPolicyFloorBytes =
+    ggml_hexagon_mem_policy_detail::mib(6144);
+inline constexpr size_t kGgmlHexagonDynamicGuardReserveBytes =
+    ggml_hexagon_mem_policy_detail::mib(2560);
+inline constexpr size_t kGgmlHexagonDynamicGuardStepBytes =
+    ggml_hexagon_mem_policy_detail::mib(256);
+
+// Compute the effective reported Hexagon residency ceiling under live OS
+// MemAvailable pressure.
+//
+// Accounting:
+//   - `live_bytes` tracks all alive rpcmem allocations (active buffers plus
+//     unused slabs parked in rpcmem_pool), which Linux has already subtracted
+//     from `avail_bytes` (MemAvailable).
+//   - `pooled_bytes` tracks unused slabs sitting in rpcmem_pool. ModelManager
+//     only tracks active buffers, so excluding `pooled_bytes` from `active_live`
+//     prevents idle pooled slabs from inflating the reported active ceiling.
+//   - When `avail_bytes < reserve_bytes`, the reserve deficit is subtracted
+//     from `active_live` (rather than clamping `avail - reserve` to 0), pulling
+//     the reported cap down toward `policy_floor_bytes` (e.g. 7168 MiB live +
+//     1536 MiB avail - 2560 MiB reserve -> 6144 MiB).
+inline size_t ggml_hexagon_apply_dynamic_mbuf_guard(
+        size_t configured_total_bytes,
+        size_t live_bytes,
+        size_t pooled_bytes,
+        size_t avail_bytes,
+        size_t policy_floor_bytes = kGgmlHexagonDynamicGuardPolicyFloorBytes,
+        size_t reserve_bytes      = kGgmlHexagonDynamicGuardReserveBytes,
+        size_t step_bytes         = kGgmlHexagonDynamicGuardStepBytes) {
+    if (configured_total_bytes <= policy_floor_bytes) {
+        return configured_total_bytes;
+    }
+
+    const size_t active_live = live_bytes > pooled_bytes ? (live_bytes - pooled_bytes) : 0;
+
+    size_t safe_raw = 0;
+    if (avail_bytes >= reserve_bytes) {
+        const size_t surplus = avail_bytes - reserve_bytes;
+        safe_raw = surplus > SIZE_MAX - active_live ? SIZE_MAX : (active_live + surplus);
+    } else {
+        const size_t deficit = reserve_bytes - avail_bytes;
+        safe_raw = active_live > deficit ? (active_live - deficit) : 0;
+    }
+
+    const size_t quantized = step_bytes > 0 ? (safe_raw / step_bytes) * step_bytes : safe_raw;
+    size_t guarded = quantized < policy_floor_bytes ? policy_floor_bytes : quantized;
+    if (guarded > configured_total_bytes) {
+        guarded = configured_total_bytes;
+    }
+    return guarded;
+}
