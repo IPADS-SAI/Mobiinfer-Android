@@ -11,6 +11,8 @@ endif()
 
 add_library(omni
             omni.cpp
+            omni-prefix-snapshot.cpp
+            omni-prefix-snapshot.h
             omni.h
             omni_async_pipeline.h
             omni_htp_arbiter.h

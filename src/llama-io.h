@@ -2,8 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+
+// Header marker for host/device state_seq_get_data captures (absent from sequence files).
+constexpr uint32_t LLAMA_STATE_SEQ_MEMORY_MAGIC = 0xaf143cd8;
 
 struct ggml_tensor;
 

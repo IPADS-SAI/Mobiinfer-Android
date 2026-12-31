@@ -471,6 +471,7 @@ struct omni_context {
     // A key marks the existing rollover snapshot as reusable across calls on this engine.
     bool retain_duplex_prefix = false;
     std::optional<OmniDuplexPrefixKey> duplex_prefix_key;
+    std::shared_ptr<struct OmniPrefixSnapshot> prefix_snapshot;
     std::shared_ptr<const audition_prefix_state> duplex_audio_prefix;
 
     // Dynamic LLM hidden size (replaces hardcoded 4096)

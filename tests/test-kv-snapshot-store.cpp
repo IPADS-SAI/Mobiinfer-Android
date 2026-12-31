@@ -1135,6 +1135,18 @@ static void test_draft_sidecar_roundtrip_and_safety(llama_model * model) {
         CHECK(!store.has_snapshot(key, spec_tgt, &spec_dft_wrong_type, /*require_draft=*/true),
               "has_snapshot(require_draft=true) false on draft KV type mismatch");
 
+        // The background-writer API must produce the same paired sequence files.
+        std::vector<uint8_t> target(llama_state_seq_get_size(ctx_tgt_ref.get(), 0));
+        std::vector<uint8_t> draft(llama_state_seq_get_size(ctx_dft_ref.get(), 0));
+        CHECK(llama_state_seq_get_data(ctx_tgt_ref.get(), target.data(), target.size(), 0) == target.size(), "capture target");
+        CHECK(llama_state_seq_get_data(ctx_dft_ref.get(), draft.data(), draft.size(), 0) == draft.size(), "capture draft");
+        CHECK(!store.save_captured_snapshot({}, prefix, spec_tgt), "empty capture rejected");
+        CHECK(!store.save_captured_snapshot(target, prefix, spec_tgt, draft), "missing draft spec rejected");
+        auto bad_capture = target;
+        bad_capture[0] ^= 1;
+        CHECK(!store.save_captured_snapshot(bad_capture, prefix, spec_tgt), "invalid capture header rejected");
+        CHECK(store.save_captured_snapshot(target, prefix, spec_tgt, draft, &spec_dft), "save captured pair");
+
         const auto st = store.stats();
         CHECK(st.entry_count == 1 && st.total_bytes == tgt_bytes + dft_bytes,
               "total_bytes accounts for target + draft (%llu vs %llu)",
