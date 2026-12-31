@@ -1410,6 +1410,14 @@ endif()
 llama_test(test-htp-repack-partial)
 set_tests_properties(test-htp-repack-partial PROPERTIES TIMEOUT 60)
 
+# Pure-host HTP DMA 64-bit address arithmetic overflow regression tests.
+add_executable(test-htp-dma-addr-overflow test-htp-dma-addr-overflow.c)
+target_compile_features(test-htp-dma-addr-overflow PRIVATE c_std_11)
+target_include_directories(test-htp-dma-addr-overflow PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+llama_test(test-htp-dma-addr-overflow)
+set_tests_properties(test-htp-dma-addr-overflow PROPERTIES TIMEOUT 30)
+
 # -----------------------------------------------------------------------------
 # Single source of truth for MobiInfer offline host CI CTest labels:
 #   - mobi-l0   : run by `scripts/run-regression-suite.sh --tier L0` and Core CI `host`
@@ -1445,6 +1453,7 @@ set(MOBI_L0_CTESTS
     test-hexagon-rtt
     test-hexagon-wait
     test-htp-dcache
+    test-htp-dma-addr-overflow
     test-htp-mmap-mask
     test-htp-prof-contract
     test-htp-repack-partial
