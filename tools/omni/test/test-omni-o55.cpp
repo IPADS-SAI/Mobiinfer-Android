@@ -3506,7 +3506,7 @@ static int test_duplex_frame_admission() {
 
 static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int width = 32,
                                          int layers = 1, int heads = 1, int ffn_width = 0,
-                                         bool extra_eog = false) {
+                                         bool extra_eog = false, bool varied_embeddings = false) {
     gguf_context_ptr gguf(gguf_init_empty());
     if (!gguf) {
         return nullptr;
@@ -3551,11 +3551,18 @@ static llama_model_ptr make_kv_test_model(float weight, int vocab_size = 6, int 
     auto params = llama_model_default_params();
     params.devices = devices;
     params.n_gpu_layers = 0;
+    struct Weights { float value; bool varied; } weights{weight, varied_embeddings};
     return llama_model_ptr(llama_model_init_from_user(gguf.get(),
         [](ggml_tensor * tensor, void * data) {
-            std::vector<float> weights(ggml_nelements(tensor), *static_cast<float *>(data));
-            ggml_backend_tensor_set(tensor, weights.data(), 0, ggml_nbytes(tensor));
-        }, &weight, params));
+            const auto & config = *static_cast<Weights *>(data);
+            std::vector<float> values(ggml_nelements(tensor), config.value);
+            if (config.varied && std::strcmp(tensor->name, "token_embd.weight") == 0) {
+                for (size_t i = 0; i < values.size(); ++i) {
+                    values[i] *= 1.0f + 0.5f * std::sin(float(i));
+                }
+            }
+            ggml_backend_tensor_set(tensor, values.data(), 0, ggml_nbytes(tensor));
+        }, &weights, params));
 }
 
 static int test_simplex_eog() {
@@ -3582,7 +3589,27 @@ static int test_simplex_eog() {
     return 0;
 }
 
-static int test_duplex_verify_and_unit_close() {
+static void set_test_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static int test_duplex_verify_and_unit_close(bool step0_spec = false) {
+    const char * name = "OMNI_DSPARK_STEP0_SPEC";
+    const char * previous = std::getenv(name);
+    struct RestoreEnv {
+        const char * name;
+        std::optional<std::string> previous;
+        ~RestoreEnv() { set_test_env(name, previous ? previous->c_str() : nullptr); }
+    } restore{name, previous ? std::optional<std::string>(previous) : std::nullopt};
+    set_test_env(name, step0_spec ? "1" : "0");
     llama_backend_init();
     auto model = make_kv_test_model(0.03f, 12);
     CHECK(model);
@@ -3606,6 +3633,8 @@ static int test_duplex_verify_and_unit_close() {
         const bool token_cap = end_token == LLAMA_TOKEN_NULL;
         const bool no_snapshot = end_token == forced_listen_no_snapshot;
         const bool fail_close = end_token == forced_listen_failure || no_snapshot;
+        // Repeat terminal step-zero and failed-close recovery with the opt-in path.
+        if (step0_spec && !listen && !fail_close) { continue; }
         cparams.n_ubatch = fail_close ? 1 : 32;
         llama_context_ptr target(llama_init_from_model(model.get(), cparams));
         CHECK(target);
@@ -3706,6 +3735,7 @@ static int test_duplex_verify_and_unit_close() {
             CHECK(item && item->payload->token_ids == std::vector<llama_token>(4, 3));
             CHECK(item->payload->llm_finish && item->payload->is_end_of_turn);
         } else if (listen) {
+            CHECK(ctx.last_decode_b1.b1_calls == 0);
             CHECK(llama_perf_context(target.get()).n_p_eval == 3);
             CHECK(tts.stage->telemetry().depth == 0);
         } else if (end_token == turn_eos) {
@@ -4101,17 +4131,6 @@ static int test_duplex_warm_prefix() {
     return 0;
 }
 
-static void set_test_env(const char * name, const char * value) {
-#ifdef _WIN32
-    _putenv_s(name, value ? value : "");
-#else
-    if (value) {
-        setenv(name, value, 1);
-    } else {
-        unsetenv(name);
-    }
-#endif
-}
 
 static int test_duplex_b1_accounting() {
     using Stats = OmniDuplexB1Stats;
@@ -4145,7 +4164,11 @@ static int test_duplex_cross_bundle_verify() {
         std::optional<std::string> previous;
         ~RestoreEnv() { set_test_env(name, previous ? previous->c_str() : nullptr); }
     } restore{name, previous ? std::optional<std::string>(previous) : std::nullopt};
-    auto model = make_kv_test_model(0.03f, 12);
+    const char * step0_name = "OMNI_DSPARK_STEP0_SPEC";
+    const char * step0_previous = std::getenv(step0_name);
+    RestoreEnv restore_step0{step0_name,
+        step0_previous ? std::optional<std::string>(step0_previous) : std::nullopt};
+    auto model = make_kv_test_model(0.03f, 12, 32, 1, 1, 0, false, true);
     CHECK(model);
     auto cparams = llama_context_default_params();
     cparams.n_ctx = 256;
@@ -4156,11 +4179,18 @@ static int test_duplex_cross_bundle_verify() {
 
     for (int spoken_limit : {25, 32}) {
         llama_tokens reference;
+        std::vector<float> reference_hidden[2];
         // All paths use the same target and must commit the same spoken IDs.
-        enum Mode { absent, enabled, no_rows, empty, suspended };
-        for (Mode mode : {absent, enabled, no_rows, empty, suspended}) {
+        enum Mode { absent, enabled, no_rows, empty, suspended, rejected };
+        for (Mode mode : {absent, enabled, no_rows, empty, suspended, rejected}) {
             const bool speculative = mode != absent;
-            for (int first : {4, 7}) {
+            for (int config = 0; config < 8; ++config) {
+                const int first = config % 2 == 0 ? 4 : 7;
+                const bool step0_spec = config % 4 >= 2;
+                const bool binary = config < 4;
+                const int nonspoken = binary ? 1 : 0;
+                const int token_count = spoken_limit + nonspoken;
+                set_test_env(step0_name, step0_spec ? "1" : "0");
                 set_test_env(name, first == 4 ? "4" : "7");
                 llama_context_ptr target(llama_init_from_model(model.get(), cparams));
                 CHECK(target);
@@ -4179,7 +4209,23 @@ static int test_duplex_cross_bundle_verify() {
                 common_sampler_ptr sampler(common_sampler_init(model.get(), params.sampling));
                 common_speculative_ptr spec(common_speculative_init(params.speculative, 1));
                 CHECK(sampler && spec);
-                common_speculative_begin(spec.get(), 0, prompt);
+                llama_tokens draft_prompt = prompt;
+                // Seed an incorrect proposal after SPEAK to exercise row-zero
+                // rejection, pending target anchors and unaccepted KV trimming.
+                if (mode == rejected) { draft_prompt[3] = 10; }
+                common_speculative_begin(spec.get(), 0, draft_prompt);
+                if (mode == rejected) {
+                    llama_tokens draft;
+                    auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+                    dp.drafting = true;
+                    dp.n_max = 4;
+                    dp.id_last = 5;
+                    dp.prompt = &draft_prompt;
+                    dp.result = &draft;
+                    common_speculative_draft(spec.get());
+                    CHECK(!draft.empty() && draft.front() == 10);
+                    dp = {};
+                }
                 if (mode == empty) {
                     // Reused output diagnostics must not label a non-DSpark miss as confidence rejection.
                     llama_tokens draft;
@@ -4202,7 +4248,8 @@ static int test_duplex_cross_bundle_verify() {
                 ctx.ctx_sampler = sampler.get();
                 ctx.ctx_spec = speculative ? spec.get() : nullptr;
                 ctx.spec_suspended = mode == suspended;
-                ctx.duplex_mode = ctx.duplex_slot_protocol = ctx.ls_binary_mode = true;
+                ctx.duplex_mode = ctx.duplex_slot_protocol = true;
+                ctx.ls_binary_mode = binary;
                 ctx.special_token_listen = 4;
                 ctx.special_token_speak = 5;
                 ctx.slot_token_ai_spoken_end = 6;
@@ -4214,7 +4261,7 @@ static int test_duplex_cross_bundle_verify() {
                 ctx.ls_speak_threshold = 1.0f;
                 ctx.current_turn_ended = false;
                 ctx.n_past = prompt.size();
-                ctx.spec_prompt_tokens = prompt;
+                ctx.spec_prompt_tokens = draft_prompt;
                 ctx.max_new_speak_tokens_per_chunk = spoken_limit;
                 ctx.use_tts = true;
                 ctx.tts_thread_info = &tts;
@@ -4222,24 +4269,38 @@ static int test_duplex_cross_bundle_verify() {
                 CHECK(duplex_do_decode(&ctx, &params, "", -1, true, 0, 0));
                 llama_synchronize(target.get());
                 const auto perf = llama_perf_context(target.get());
-                CHECK(perf.n_eval == (mode == enabled ? 1 : spoken_limit + 1));
                 const auto & b1 = ctx.last_decode_b1;
+                // Folding SPEAK into the first verify may leave a one-row unit tail.
+                const int initial_b1 = step0_spec ? 0 : 1;
+                const int verify_tail = (token_count - initial_b1) % 5 == 1 ? 1 : 0;
+                if (mode == rejected) {
+                    CHECK(b1.b1_calls < spoken_limit);
+                } else {
+                    CHECK(b1.b1_calls == (mode == enabled ? initial_b1 + verify_tail : token_count));
+                }
                 int64_t reason_sum = 0;
                 for (const auto & bucket : b1.reasons) { reason_sum += bucket.calls; }
-                CHECK(reason_sum == b1.b1_calls && b1.b1_calls == perf.n_eval);
-                CHECK(b1.reasons[OmniDuplexB1Stats::step0].calls == 1);
-                CHECK(b1.reasons[OmniDuplexB1Stats::unavailable].calls == (mode == absent ? spoken_limit : 0));
+                CHECK(reason_sum == b1.b1_calls);
+                // The backend perf API clamps its public n_eval to at least one.
+                CHECK(std::max<int64_t>(1, b1.b1_calls) == perf.n_eval);
+                const int step0_fallback = step0_spec && mode != absent && mode != suspended ? 0 : 1;
+                CHECK(b1.reasons[OmniDuplexB1Stats::step0].calls == step0_fallback);
+                CHECK(b1.reasons[OmniDuplexB1Stats::unavailable].calls == (mode == absent ? token_count - 1 : 0));
                 // Empty attempts eventually reach a one-row unit tail, where no draft is requested.
-                CHECK(b1.reasons[OmniDuplexB1Stats::no_rows].calls ==
-                    (mode == no_rows ? spoken_limit : mode == empty ? 1 : 0));
-                CHECK(b1.reasons[OmniDuplexB1Stats::empty_draft].calls == (mode == empty ? spoken_limit - 1 : 0));
-                CHECK(b1.reasons[OmniDuplexB1Stats::suspended].calls == (mode == suspended ? spoken_limit : 0));
+                if (mode != rejected) {
+                    CHECK(b1.reasons[OmniDuplexB1Stats::no_rows].calls ==
+                        (mode == no_rows ? token_count - step0_fallback :
+                         mode == empty ? 1 : mode == enabled ? verify_tail : 0));
+                    CHECK(b1.reasons[OmniDuplexB1Stats::empty_draft].calls == (mode == empty ? token_count - step0_fallback - 1 : 0));
+                }
+                CHECK(b1.reasons[OmniDuplexB1Stats::suspended].calls == (mode == suspended ? token_count - 1 : 0));
                 CHECK(b1.empty_confidence.calls == 0);
-                CHECK(ctx.n_past == int(prompt.size()) + spoken_limit + 4);
+                CHECK(ctx.n_past == int(prompt.size()) + token_count + 3);
                 CHECK(ctx.canvas_pos.pos == ctx.n_past && ctx.canvas_pos.text_pos == ctx.n_past);
                 CHECK(llama_memory_seq_pos_max(llama_get_memory(target.get()), 0) == ctx.n_past - 1);
                 int spoken = 0;
                 llama_tokens tokens;
+                std::vector<float> hidden;
                 while (tts.stage->telemetry().depth > 0) {
                     const auto item = tts.stage->pop();
                     CHECK(item && item->payload);
@@ -4248,16 +4309,29 @@ static int test_duplex_cross_bundle_verify() {
                     CHECK(out.token_ids == llama_tokens(count, 3));
                     CHECK(out.hidden_states.size() == size_t(count * 32));
                     tokens.insert(tokens.end(), out.token_ids.begin(), out.token_ids.end());
+                    hidden.insert(hidden.end(), out.hidden_states.begin(), out.hidden_states.end());
                     spoken += count;
                     CHECK(out.llm_finish == (spoken == spoken_limit));
                     CHECK(!out.is_end_of_turn); // unit cap closes CHUNK, not TURN
-                    CHECK(out.n_past == int(prompt.size()) + 1 + spoken + (out.llm_finish ? 3 : 0));
+                    CHECK(out.n_past == int(prompt.size()) + nonspoken + spoken + (out.llm_finish ? 3 : 0));
                 }
                 CHECK(spoken == spoken_limit);
+                // Nonuniform token embeddings make a shifted hidden row observable.
+                bool distinct_rows = false;
+                for (size_t i = 32; i < hidden.size(); ++i) {
+                    distinct_rows |= std::fabs(hidden[i] - hidden[i - 32]) > 1e-7f;
+                }
+                CHECK(distinct_rows);
                 if (reference.empty()) { reference = tokens; }
+                auto & expected_hidden = reference_hidden[binary];
+                if (expected_hidden.empty()) { expected_hidden = hidden; }
+                CHECK(hidden.size() == expected_hidden.size());
+                for (size_t i = 0; i < hidden.size(); ++i) {
+                    CHECK(std::fabs(hidden[i] - expected_hidden[i]) < 1e-6f);
+                }
                 CHECK(tokens == reference);
-                std::printf("duplex cross-bundle fixture: first=%d spoken=%d mode=%d b1=%d\n",
-                            first, spoken_limit, int(mode), perf.n_eval);
+                std::printf("duplex cross-bundle fixture: first=%d spoken=%d mode=%d binary=%d step0_spec=%d b1=%d\n",
+                            first, spoken_limit, int(mode), int(binary), int(step0_spec), int(b1.b1_calls));
             }
         }
     }
@@ -5886,6 +5960,14 @@ static int test_dspark_htp_pinning() {
 
 static int test_prefill_and_verify_limits() {
     CHECK(!omni_duplex_can_speculate(0, true, false));
+    CHECK(omni_duplex_can_speculate(0, true, false, true));
+    CHECK(!omni_duplex_can_speculate(0, false, false, true));
+    CHECK(!omni_duplex_can_speculate(0, true, true, true));
+    CHECK(!omni_duplex_step0_spec_safe(false, true, 10, 0, 4096));
+    CHECK(omni_duplex_step0_spec_safe(true, true, 2048, 0, 4096));
+    CHECK(omni_duplex_step0_spec_safe(true, false, 2042, 0, 4096));
+    CHECK(!omni_duplex_step0_spec_safe(true, false, 2043, 0, 4096));
+    CHECK(!omni_duplex_step0_spec_safe(true, false, INT_MAX, 0, INT_MAX));
     CHECK(!omni_duplex_can_speculate(7, false, false));
     CHECK(!omni_duplex_can_speculate(7, true, true));
     CHECK(omni_duplex_can_speculate(1, true, false));
@@ -7323,6 +7405,7 @@ int main(int argc, char ** argv) {
     if (test_t2w_dsp_smoothness() != 0) return 1;
     if (test_simplex_eog() != 0) return 1;
     if (test_duplex_verify_and_unit_close() != 0) return 1;
+    if (test_duplex_verify_and_unit_close(true) != 0) return 1;
     if (test_duplex_b1_accounting() != 0) return 1;
     if (test_duplex_cross_bundle_verify() != 0) return 1;
     if (test_t2w_nt2_cache_selection() != 0) return 1;

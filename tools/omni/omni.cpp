@@ -14145,6 +14145,10 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     }
     const bool emit_tts = generate_audio && ctx_omni->use_tts;
     const bool snapshot_rollover = omni_requires_snapshot_rollover(ctx_omni);
+    const char * step0_env = common_runtime_config::raw_env("OMNI_DSPARK_STEP0_SPEC");
+    const bool step0_spec = omni_duplex_step0_spec_safe(
+        step0_env && std::strcmp(step0_env, "1") == 0, snapshot_rollover,
+        ctx_omni->n_past, ctx_omni->n_keep, params->n_ctx);
     const int sample_limit = duplex_kv_capacity(ctx_omni, params) - duplex_unit_close_tokens;
     const int verify_limit = std::min(sample_limit, duplex_rollover_threshold(ctx_omni, params));
     const int target_batch = (int) llama_n_batch(ctx_omni->ctx_llama);
@@ -14623,9 +14627,10 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 break;
             }
 
-            // Preserve the step-0 binary decision and avoid requesting a
-            // hidden row for tokens that can be evaluated with the unit close.
-            if (!omni_duplex_can_speculate(chunk_decode_step, ctx_omni->ctx_spec != nullptr, ctx_omni->spec_suspended)) {
+            // Both paths sample the same target anchor, including the step-0
+            // binary decision. End anchors use the unit close without hidden rows.
+            if (!omni_duplex_can_speculate(chunk_decode_step, ctx_omni->ctx_spec != nullptr,
+                    ctx_omni->spec_suspended, step0_spec)) {
                 std::unique_lock<std::mutex> llama_lock(ctx_omni->llama_mtx);
                 const llama_token sampled_token = sample_anchor();
                 const std::string piece = token_to_piece_str(sampled_token);
@@ -14662,7 +14667,7 @@ bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 continue;
             }
 
-            // chunk_decode_step >= 1 && ctx_omni->ctx_spec != nullptr:
+            // Eligible steps with a live speculative context:
             // Multi-token DSpark / common_speculative draft + single-batch verify with multi-row hidden states
             {
                 std::unique_lock<std::mutex> llama_lock(ctx_omni->llama_mtx);
