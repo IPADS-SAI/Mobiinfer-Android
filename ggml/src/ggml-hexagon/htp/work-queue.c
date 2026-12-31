@@ -18,6 +18,7 @@
 typedef struct {
     htp_thread_t th;
     work_queue_t queue;
+    atomic_uint  seqn; // per-worker dispatch counter (incremented only when id < n)
 } worker_context_t;
 
 struct work_queue_task_s {
@@ -29,11 +30,7 @@ struct work_queue_task_s {
 
 // internal structure kept in thread-local storage per instance of work queue
 struct work_queue_s {
-    atomic_uint        seqn;      // seqno used to detect new jobs
-    atomic_uint        idx_read;  // Updated by producer (pop/reclaim)
-    atomic_uint        idx_write; // Updated by producer (push)
-    uint32_t           idx_mask;
-    uint32_t           capacity;
+    struct work_queue_task_s task; // single synchronous active task
 
     qurt_thread_t      thread[HTP_MAX_NTHREADS];   // thread ID's of the workers
     worker_context_t   context[HTP_MAX_NTHREADS];  // worker contexts (0 = main, 1..n_workers = workers)
@@ -44,8 +41,6 @@ struct work_queue_s {
     atomic_uint        active;                     // workers are polling/active
     atomic_bool        killed;                     // threads need to exit
     bool               external_mem;               // memory owned externally
-
-    struct work_queue_task_s queue[] __attribute__((aligned(HEX_L2_LINE_SIZE)));
 };
 
 static void work_queue_thread(void * context) {
@@ -57,10 +52,10 @@ static void work_queue_thread(void * context) {
 
     unsigned int prev_seqn = 0;
 
-    while (!atomic_load_explicit(&q->killed, memory_order_relaxed)) {
-        unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_acquire);
+    while (!atomic_load_explicit(&q->killed, memory_order_acquire)) {
+        unsigned int seqn = atomic_load_explicit(&me->seqn, memory_order_acquire);
         if (seqn == prev_seqn) {
-            if (atomic_load_explicit(&q->active, memory_order_relaxed)) {
+            if (atomic_load_explicit(&q->active, memory_order_acquire)) {
                 hex_pause();
             } else {
                 qurt_hvx_unlock();
@@ -71,26 +66,10 @@ static void work_queue_thread(void * context) {
 
         prev_seqn = seqn;
 
-        // Process all active tasks in the queue
-        unsigned int ir = atomic_load_explicit(&q->idx_read, memory_order_relaxed);
-        unsigned int iw = atomic_load_explicit(&q->idx_write, memory_order_relaxed);
+        struct work_queue_task_s * task = &q->task;
+        task->func(&me->th, task->n_threads, id, task->data);
 
-        while (ir != iw) {
-            struct work_queue_task_s * task = &q->queue[ir];
-
-            unsigned int n = task->n_threads;
-            if (id < n) {
-                task->func(&me->th, n, id, task->data);
-
-                atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
-            } else {
-                while (atomic_load_explicit(&task->barrier, memory_order_relaxed) > 0) {
-                    hex_pause();
-                }
-            }
-
-            ir = (ir + 1) & q->idx_mask;
-        }
+        atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
     }
 
     FARF(HIGH, "work-queue: thread %u (tid %u) stopped", id, me->th.tid);
@@ -107,24 +86,19 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
         return false;
     }
 
-    unsigned int ir = atomic_load_explicit(&q->idx_read,  memory_order_relaxed);
-    unsigned int iw = atomic_load_explicit(&q->idx_write, memory_order_relaxed);
-
-    if (((iw + 1) & q->idx_mask) == ir) {
-        FARF(ERROR, "work-queue-push: queue is full\n");
-        return false;
-    }
-
-    struct work_queue_task_s * task = &q->queue[iw];
+    struct work_queue_task_s * task = &q->task;
     task->func      = func;
     task->data      = data;
     task->n_threads = n;
     atomic_store_explicit(&task->barrier, n, memory_order_relaxed);
 
-    atomic_store_explicit(&q->idx_write, (iw + 1) & q->idx_mask, memory_order_relaxed);
-
-    // publish job to workers (already awake and polling)
-    atomic_fetch_add_explicit(&q->seqn, 1, memory_order_release);
+    // Publish exclusively to the (n - 1) participating workers (already awake and polling).
+    // Idle workers (id >= n) never observe this dispatch or touch `task`, preventing
+    // double-execution, premature barrier release, and ring-slot reuse races.
+    for (unsigned int i = 1; i < n; i++) {
+        unsigned int next_seqn = atomic_load_explicit(&q->context[i].seqn, memory_order_relaxed) + 1;
+        atomic_store_explicit(&q->context[i].seqn, next_seqn, memory_order_release);
+    }
 
     // main thread runs job #0
     func(&q->context[0].th, n, 0, data);
@@ -135,18 +109,17 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
         hex_pause();
     }
 
-    atomic_thread_fence(memory_order_acquire);
-
-    atomic_store_explicit(&q->idx_read, (ir + 1) & q->idx_mask, memory_order_relaxed);
+    // Establish release-acquire synchronization with all participating workers' barrier decrements.
+    (void) atomic_load_explicit(&task->barrier, memory_order_acquire);
 
     return true;
 }
 
 size_t work_queue_sizeof(uint32_t n_threads, uint32_t capacity, uint32_t stack_size) {
-    capacity = hex_ceil_pow2(capacity);
+    (void) capacity;
     uint32_t n_workers = n_threads > 1 ? n_threads - 1 : 0;
     size_t size_stacks = stack_size * n_workers;
-    size_t size_q = hex_align_up(sizeof(struct work_queue_s) + capacity * sizeof(struct work_queue_task_s), HEX_L2_LINE_SIZE);
+    size_t size_q = hex_align_up(sizeof(struct work_queue_s), HEX_L2_LINE_SIZE);
     return size_stacks + size_q;
 }
 
@@ -155,21 +128,26 @@ size_t work_queue_alignof(void) {
 }
 
 work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t capacity, uint32_t stack_size, dma_queue_t * dma, struct htp_thread_trace * trace) {
-    capacity = hex_ceil_pow2(capacity);
+    (void) capacity;
+    if (n_threads == 0 || n_threads > HTP_MAX_NTHREADS) {
+        FARF(ERROR, "work-queue: invalid n-threads %u (max %u)", n_threads, HTP_MAX_NTHREADS);
+        return NULL;
+    }
+
     uint32_t n_workers = n_threads > 1 ? n_threads - 1 : 0;
     unsigned char * mem_blob = (unsigned char *) ptr;
 
     work_queue_t q = (work_queue_t) (mem_blob + stack_size * n_workers);
-    memset(q, 0, sizeof(struct work_queue_s) + capacity * sizeof(struct work_queue_task_s));
+    memset(q, 0, sizeof(struct work_queue_s));
 
     q->n_threads = n_threads;
     q->n_workers = n_workers;
     q->external_mem = true;
-    q->capacity = capacity;
 
     for (unsigned int i = 0; i < n_threads; i++) {
         htp_thread_init(&q->context[i].th, dma, trace);
         q->context[i].queue = q;
+        atomic_init(&q->context[i].seqn, 0);
     }
 
     for (unsigned int i = 0; i < n_workers; i++) {
@@ -177,18 +155,12 @@ work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t capacity, 
         q->thread[i] = 0;
     }
 
-    atomic_init(&q->idx_read,  0);
-    atomic_init(&q->idx_write, 0);
-    atomic_init(&q->seqn,      0);
-    atomic_init(&q->active,    0);
-    q->idx_mask  = capacity - 1;
-    q->killed    = 0;
-    for (int i = 0; i < (int) capacity; i++) {
-        atomic_init(&q->queue[i].barrier, 0);
-        q->queue[i].func      = NULL;
-        q->queue[i].data      = NULL;
-        q->queue[i].n_threads = 0;
-    }
+    atomic_init(&q->active, 0);
+    atomic_init(&q->killed, false);
+    atomic_init(&q->task.barrier, 0);
+    q->task.func      = NULL;
+    q->task.data      = NULL;
+    q->task.n_threads = 0;
 
     // launch the workers
     qurt_thread_attr_t attr;
@@ -227,9 +199,8 @@ work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t capacity, 
 void work_queue_free(work_queue_t q) {
     if (!q) { return; }
 
-    atomic_store_explicit(&q->killed,   1, memory_order_relaxed);
-    atomic_store_explicit(&q->active,   1, memory_order_release);
-    atomic_fetch_add_explicit(&q->seqn, 1, memory_order_release);
+    atomic_store_explicit(&q->killed, 1, memory_order_release);
+    atomic_store_explicit(&q->active, 1, memory_order_release);
     qurt_futex_wake(&q->active, q->n_workers);
 
     for (unsigned int i = 0; i < q->n_workers; i++) {
