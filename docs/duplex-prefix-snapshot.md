@@ -4,6 +4,17 @@ Set `OMNI_PREFIX_SNAPSHOT_DIR` to an app-private writable directory before
 starting the engine to reuse the MiniCPM-o 5.5 duplex text system prefix across
 process restarts. The default (unset or empty) leaves persistence disabled.
 
+On Android, run `adb shell setprop debug.mobiinfer.omni_prefix_snapshot 1`
+before initializing the engine. If `OMNI_PREFIX_SNAPSHOT_DIR` is not already
+set, this selects `<cache_dir>/omni-prefix-snapshot` (falling back to the
+engine's model base directory when `cache_dir` is empty). The override is
+restored on engine teardown; cached files survive process restarts. An explicit
+environment value, including an empty value, takes precedence. The property
+must be exactly `1`; unset or other values leave this override disabled.
+Use `adb shell setprop debug.mobiinfer.omni_prefix_snapshot 0` before the next
+engine initialization to disable the property override. If no base directory
+is available or the environment override fails, normal prefill remains active.
+
 The cache uses `omni-prefix-v1` beneath that directory. A successful first
 prefill captures attention and recurrent state, plus the synchronized draft
 state when present. An asynchronous writer saves immutable captures through

@@ -60,6 +60,7 @@ inline constexpr const char * kKvsnap               = "debug.mobiinfer.kvsnap";
 inline constexpr const char * kKvsnapMaxEntries     = "debug.mobiinfer.kvsnap_max_entries";
 inline constexpr const char * kKvsnapMaxMb          = "debug.mobiinfer.kvsnap_max_mb";
 inline constexpr const char * kKvsnapDir            = "debug.mobiinfer.kvsnap_dir";
+inline constexpr const char * kOmniPrefixSnapshot   = "debug.mobiinfer.omni_prefix_snapshot";
 inline constexpr const char * kCacheRamMib          = "debug.mobiinfer.cache_ram_mib";
 inline constexpr const char * kDynamicWindow        = "debug.mobiinfer.dynamic_window";
 inline constexpr const char * kSharedPfDecPool      = "debug.mobiinfer.shared_pf_dec_pool";
