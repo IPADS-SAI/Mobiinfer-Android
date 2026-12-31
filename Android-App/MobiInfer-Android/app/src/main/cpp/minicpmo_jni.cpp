@@ -995,6 +995,17 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
 
             const std::string base_dir = !cache_dir.empty() ? cache_dir :
                 (!model_dir.empty() ? model_dir : parentDirOf(llm_path));
+            // Persist across process restarts, outside the disposable session directory.
+            // An explicit env value (including empty/disabled) takes precedence.
+            if (!mobiinfer::android_env_is_set("OMNI_PREFIX_SNAPSHOT_DIR") &&
+                mobiinfer::android_prop_get(mobiinfer::prop_keys::kOmniPrefixSnapshot) == "1") {
+                const std::string snapshot_dir = base_dir + "/omni-prefix-snapshot";
+                if (base_dir.empty() || !handle->env_guard.set("OMNI_PREFIX_SNAPSHOT_DIR", snapshot_dir)) {
+                    LOG_E("nativeInit: could not enable prefix snapshots; using normal prefill");
+                } else {
+                    LOG_I("nativeInit: prefix snapshot directory=%s", snapshot_dir.c_str());
+                }
+            }
             std::string work_pattern = (base_dir.empty() ? "." : base_dir) + "/omni-session.XXXXXX";
             if (!mkdtemp(work_pattern.data())) {
                 LOG_E("nativeInit: could not create Omni session directory");
