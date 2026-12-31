@@ -15733,11 +15733,13 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
         }
         const bool disk_restored = ctx_omni->prefix_snapshot && [&] {
             auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
-            return ctx_omni->prefix_snapshot->restore(*ctx_omni);
+            const char * reuse = std::getenv("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE");
+            return ctx_omni->prefix_snapshot->restore(*ctx_omni,
+                reuse && std::string(reuse) == "1" && omni_requires_snapshot_rollover(ctx_omni));
         }();
         const bool restored = warm_restored || disk_restored;
         if (disk_restored) {
-            omni_save_system_state_snapshot(ctx_omni);
+            if (!ctx_omni->prefix_snapshot->restored_capture) omni_save_system_state_snapshot(ctx_omni);
             ctx_omni->duplex_prefix_key = std::move(key);
         }
         if (restored) {

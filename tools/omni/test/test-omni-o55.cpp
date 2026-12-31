@@ -7052,8 +7052,10 @@ static int test_duplex_barge_in_cascade_three_points() {
     return 0;
 }
 
-static int test_persistent_duplex_prefix() {
+static int test_persistent_duplex_prefix(bool reuse_capture, bool with_draft = false) {
 #ifdef _WIN32
+    (void) reuse_capture;
+    (void) with_draft;
     return 0; // persistence uses POSIX advisory locks; Windows retains normal prefill
 #else
     namespace fs = std::filesystem;
@@ -7061,14 +7063,18 @@ static int test_persistent_duplex_prefix() {
     fs::create_directory(dir);
     struct Cleanup {
         fs::path dir;
-        std::optional<std::string> previous;
+        std::optional<std::string> previous, previous_reuse;
         ~Cleanup() {
             set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", previous ? previous->c_str() : nullptr);
+            set_test_env("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE", previous_reuse ? previous_reuse->c_str() : nullptr);
             std::error_code ec;
             fs::remove_all(dir, ec);
         }
     } cleanup{dir, std::getenv("OMNI_PREFIX_SNAPSHOT_DIR")
-        ? std::optional<std::string>(std::getenv("OMNI_PREFIX_SNAPSHOT_DIR")) : std::nullopt};
+        ? std::optional<std::string>(std::getenv("OMNI_PREFIX_SNAPSHOT_DIR")) : std::nullopt,
+        std::getenv("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE")
+        ? std::optional<std::string>(std::getenv("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE")) : std::nullopt};
+    set_test_env("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE", reuse_capture ? "1" : nullptr);
     auto model = make_duplex_hybrid_model();
     CHECK(model);
     auto cp = llama_context_default_params();
@@ -7081,10 +7087,22 @@ static int test_persistent_duplex_prefix() {
     p.n_batch = 32;
     p.model.path = (dir / "fixture.identity").string();
     { std::ofstream identity(p.model.path); identity << "deterministic hybrid fixture v1"; }
+    p.speculative.types = {with_draft ? COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE : COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE};
+    if (with_draft) p.speculative.draft.mparams.path = p.model.path;
+    std::vector<llama_context_ptr> drafts;
+    std::vector<common_speculative_ptr> specs;
     auto setup = [&](llama_context * llm) {
         auto ctx = std::make_unique<omni_context>();
         ctx->model = model.get();
         ctx->ctx_llama = llm;
+        if (with_draft) {
+            drafts.emplace_back(llama_init_from_model(model.get(), cp));
+            ctx->ctx_dft = drafts.back().get();
+            p.speculative.draft.ctx_tgt = llm;
+            p.speculative.draft.ctx_dft = ctx->ctx_dft;
+        }
+        specs.emplace_back(common_speculative_init(p.speculative, 1));
+        ctx->ctx_spec = specs.back().get();
         ctx->params = &p;
         ctx->owns_model = false;
         ctx->use_tts = false;
@@ -7130,10 +7148,13 @@ static int test_persistent_duplex_prefix() {
     set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", p.model.path.c_str());
     CHECK(!prepare(*cold)); // a regular file cannot contain a snapshot directory
     set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", dir.string().c_str());
-    cold->ctx_dft = first.get();
-    p.speculative.draft.mparams.path = p.model.path;
-    CHECK(key(*prepare(*cold)) != original_key);
-    cold->ctx_dft = nullptr;
+    if (!with_draft) {
+        cold->ctx_dft = first.get();
+        p.speculative.draft.mparams.path = p.model.path;
+        CHECK(key(*prepare(*cold)) != original_key);
+        cold->ctx_dft = nullptr;
+        p.speculative.draft.mparams.path.clear();
+    }
     const auto live = llama_kv_snapshot_store::make_runtime_spec(first.get(), "fixture", GGML_TYPE_F16, GGML_TYPE_F16);
     const auto overridden = llama_kv_snapshot_store::make_runtime_spec(first.get(), "fixture", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
     CHECK(llama_kv_snapshot_store::compute_spec_hash(live) == llama_kv_snapshot_store::compute_spec_hash(overridden));
@@ -7149,6 +7170,8 @@ static int test_persistent_duplex_prefix() {
     CHECK(cold->prefix_snapshot && cold->prefix_snapshot->writer.valid());
     cold->prefix_snapshot->writer.get();
     const auto snapshot = cold->system_state_snapshot;
+    const auto draft_snapshot = cold->system_dft_state_snapshot;
+    CHECK(draft_snapshot.empty() != with_draft);
     const auto token_count = cold->n_past;
     CHECK(!snapshot.empty() && token_count > 0);
     const auto continue_turn = [&](llama_context * llm, std::vector<float> & logits, std::vector<llama_token> & tokens) {
@@ -7171,6 +7194,8 @@ static int test_persistent_duplex_prefix() {
     std::vector<llama_token> expected_tokens, restored_tokens;
     CHECK(continue_turn(first.get(), expected_logits, expected_tokens) == 0);
     cold.reset();
+    specs.clear();
+    drafts.clear();
     first.reset(); // No live context or in-memory prefix survives the round trip.
     llama_context_ptr second(llama_init_from_model(model.get(), cp));
     CHECK(second);
@@ -7182,9 +7207,39 @@ static int test_persistent_duplex_prefix() {
     CHECK(warm->n_past == token_count && warm->n_keep == token_count);
     CHECK(warm->canvas_pos.pos == token_count && warm->canvas_pos.text_pos == token_count);
     CHECK(warm->system_state_snapshot == snapshot && warm->system_prompt_initialized);
+    CHECK(warm->prefix_snapshot->restored_capture == reuse_capture);
+    CHECK(warm->system_snapshot_n_past == token_count);
+    CHECK(warm->system_snapshot_canvas_pos.pos == token_count &&
+          warm->system_snapshot_canvas_pos.text_pos == token_count);
+    CHECK(warm->system_snapshot_spec_tokens == warm->prefix_snapshot->tokens);
+    // Independently recapture exactly as omni_save_system_state_snapshot does.
+    std::vector<uint8_t> recaptured(llama_state_seq_get_size(second.get(), 0));
+    CHECK(llama_state_seq_get_data(second.get(), recaptured.data(), recaptured.size(), 0) == recaptured.size());
+    CHECK(recaptured == warm->system_state_snapshot);
+    CHECK(common_speculative_finish(warm->ctx_spec, 0));
+    CHECK(warm->system_dft_state_snapshot == draft_snapshot);
+    if (with_draft) {
+        recaptured.resize(llama_state_seq_get_size(warm->ctx_dft, 0));
+        CHECK(llama_state_seq_get_data(warm->ctx_dft, recaptured.data(), recaptured.size(), 0) == recaptured.size());
+        CHECK(recaptured == warm->system_dft_state_snapshot);
+    }
+    common_speculative_begin(warm->ctx_spec, 0, warm->spec_prompt_tokens);
+    CHECK(continue_turn(second.get(), restored_logits, restored_tokens) == 0);
+    CHECK(expected_logits == restored_logits && expected_tokens == restored_tokens);
+    // A reconnect must use the disk-derived in-memory capture, with no prefill.
+    omni_reset_session_for_reuse(warm.get());
+    const auto * capture_storage = warm->system_state_snapshot.data();
+    CHECK(stream_prefill(warm.get(), "", "", 0));
+    CHECK(warm->system_state_snapshot.data() == capture_storage && !warm->prefix_snapshot);
+    CHECK(warm->system_state_snapshot == snapshot && warm->n_past == token_count);
+    CHECK(warm->spec_prompt_tokens == warm->system_snapshot_spec_tokens);
+    restored_logits.clear();
+    restored_tokens.clear();
     CHECK(continue_turn(second.get(), restored_logits, restored_tokens) == 0);
     CHECK(expected_logits == restored_logits && expected_tokens == restored_tokens);
     warm.reset();
+    specs.clear();
+    drafts.clear();
     second.reset();
     for (const auto & file : fs::directory_iterator(dir / "omni-prefix-v1")) {
         if (file.path().filename().string().find("snap_") == 0 && file.path().extension() == ".bin")
@@ -7242,7 +7297,8 @@ int main(int argc, char ** argv) {
 #endif
     if (test_first_tts_conditioning_kv_parity() != 0) return 1;
     if (test_duplex_warm_prefix() != 0) return 1;
-    if (test_persistent_duplex_prefix() != 0) return 1;
+    if (test_persistent_duplex_prefix(false) != 0 || test_persistent_duplex_prefix(true) != 0 ||
+        test_persistent_duplex_prefix(true, true) != 0) return 1;
     if (test_sidecar_paths() != 0) return 1;
     if (test_omni_o55_vpm() != 0) return 1;
     if (test_concurrent_backend_registration() != 0) return 1;

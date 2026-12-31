@@ -47,6 +47,11 @@ struct llama_kv_snapshot_context_spec {
     uint32_t    format_ver = 1;
 };
 
+// Host captures, including the state_seq_get_data memory magic and sequence ID.
+struct llama_kv_snapshot_capture {
+    std::vector<uint8_t> target, draft;
+};
+
 struct llama_kv_snapshot_entry_info {
     std::string key;
     std::string spec_hash;
@@ -161,6 +166,8 @@ public:
     // snapshot header before succeeding.
     // Corrupt/truncated/mismatched files are rejected cleanly (and corrupt files removed
     // from disk/index) without leaving partial sequence state in `ctx` or `ctx_dft`.
+    // With out_capture, read each validated file once and restore from those bytes.
+    // Outputs are published only after successful restoration; empty on failure.
     bool load_session_snapshot(
             llama_context                        * ctx,
             llama_seq_id                           seq_id,
@@ -172,7 +179,8 @@ public:
             llama_context                        * ctx_dft           = nullptr,
             const llama_kv_snapshot_context_spec * dft_spec          = nullptr,
             bool                                   require_draft     = false,
-            bool                                 * out_dft_restored  = nullptr);
+            bool                                 * out_dft_restored  = nullptr,
+            llama_kv_snapshot_capture            * out_capture       = nullptr);
 
     // Remove a single snapshot by key. Returns true if an entry existed and was removed.
     bool remove_snapshot(const std::string & key);
