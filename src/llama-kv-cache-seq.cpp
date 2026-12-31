@@ -362,7 +362,9 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
         }
 
         cells.for_each_seq_cell_in_pos_range(seq_id_src, p0, p1, [&](uint32_t i) {
-            cells.seq_add(i, seq_id_dst);
+            if (!cells.seq_has(i, seq_id_dst)) {
+                cells.seq_add(i, seq_id_dst);
+            }
         });
 
         record_edit(seq_id_dst, p0);
