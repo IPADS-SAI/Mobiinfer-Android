@@ -66,7 +66,9 @@ No C++ changes are required.
 The cross-library MoE bridge infrastructure is **already unified** and does not need
 to be duplicated per model:
 
-- `patches/sdcpp/60-sd-moe-context.patch`: C ABI (`sd_moe_provider.h`), per-context
+- `patches/sdcpp/sdcpp-pipeline/sd-moe-bridge.patch` +
+  `patches/sdcpp/sdcpp-pipeline/overlays/include/sd_moe_provider.h` +
+  `patches/sdcpp/sdcpp-pipeline/overlays/src/core/moe_bridge.h`: C ABI (`sd_moe_provider.h`), per-context
   `BindingTable`, `custom_op_callback` (`n_tasks=1`/`ith==0`, explicit `nb[]` strided
   reads, exception/error short-circuit), `new_sd_ctx_with_moe`, atomic
   prepare/rollback, and drain/release on TE unload or context teardown.
@@ -84,11 +86,13 @@ Because upstream `stable-diffusion.cpp` does not share a single unified MoE base
 (each architecture writes its own router, weight naming, activation, and shared-expert
 handling), adding a **new MoE architecture** requires a thin per-architecture hook:
 
-1. **Add a thin forward-hook patch under `patches/sdcpp/`**
-   - Follow `patches/sdcpp/70-sd-moe-llada2.patch`: keep the model's router and
-     `shared_experts` untouched, and branch only the routed FFN to `moe_bridge` when
-     the layer is externally bound.
-   - Update `patches/sdcpp/series` and `patches/sdcpp/source.lock`, then re-run
+1. **Add a thin forward-hook patch under `patches/sdcpp/models/<model>/`**
+   - Follow `patches/sdcpp/models/llada2/llada2-moe-te.patch`: keep the model's router and
+     `shared_experts` untouched, declare `layer.toml` / `series` under `patches/sdcpp/models/<model>/`,
+     and branch only the routed FFN to `moe_bridge` when the layer is externally bound.
+   - Refresh only that model layer's `lock.json` via
+     `python3 tools/imagegen/prepare-sdcpp --update-lock --layer models/<model>` (root
+     `patches/sdcpp/source.lock` and `patches/sdcpp/series.toml` do not need changes), then re-run
      `python3 -m unittest discover -s tools/imagegen -p 'test_*.py' -v`.
 2. **Add tensor-name mapping in `tools/moe/sdcpp_experts.py`**
    - Map source tensor names to standard roles (e.g. `w1/w2/w3` -> `gate/down/up`).
@@ -103,7 +107,9 @@ handling), adding a **new MoE architecture** requires a thin per-architecture ho
 
 1. On a dedicated upgrade branch, bump `third_party/stable-diffusion.cpp` (and its
    nested `ggml` gitlink) to a pinned upstream commit that supports the architecture.
-2. Replay `patches/sdcpp/`, resolve any conflicts, update `patches/sdcpp/source.lock`,
+2. Replay `patches/sdcpp/`, resolve any conflicts, refresh per-layer `lock.json` files
+   and root `patches/sdcpp/source.lock` (`sd_commit`/`ggml_commit`/`base_tree`) via
+   `python3 tools/imagegen/prepare-sdcpp --update-lock`,
    and pass host CI + Android build + device MOSS regression before registering the model.
 
 ## 4. Chat, vision-language and MoE language models

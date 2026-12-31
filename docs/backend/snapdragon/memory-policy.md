@@ -127,7 +127,7 @@
                                      | C API: imagegen_init_v2(&params, moe, &rt_cfg)
                                      v
 +-------------------------------------------------------------------------+
-| 外挂补丁增量层 (patches/sdcpp/90, 95, 96)                                |
+| 外挂补丁分层 (patches/sdcpp/htp-core/ & patches/sdcpp/sdcpp-pipeline/)     |
 |                                                                         |
 |  [A] 公共 C API 透传与版本化配置                                          |
 |      imagegen_init_v2() -> sd_set_hexagon_mbuf() / sd_set_runtime_options()|
@@ -149,8 +149,8 @@
 
 ### 4.2 关键架构取舍
 
-1. **为什么以独立新增 patch 落地，而不修改既有大补丁**：
-   - `patches/sdcpp/20-ggml-hexagon.patch` 体积较大且承担基础后端移植；在 `patches/sdcpp/series` 末尾追加独立补丁（例如 `90-ggml-hexagon-memory-policy.patch`），并将全部查表/解析/回退逻辑放进新增独立头文件 `ggml-hexagon-mem-policy.h`，可使对 `ggml-hexagon.cpp` 的改动收敛在 ~25 行，显著降低未来同步上游 `sdcpp` / `ggml` 时的 rebase 冲突面。
+1. **为什么将策略逻辑独立为直拷头文件，保持驱动补丁极薄**：
+   - 将全部查表、解析与回退逻辑放入 `patches/sdcpp/htp-core/overlays/ggml/src/ggml-hexagon/{ggml-hexagon-mem-policy.h,ggml-hexagon-sd-config.h}` 作为独立 C/C++ 源码直接维护，使 `patches/sdcpp/htp-core/hexagon-backend-driver.patch` 对 `ggml-hexagon.cpp` 的内存策略接入点收敛在 ~25 行，显著降低未来同步上游 `sdcpp` / `ggml` 时的 rebase 冲突面。
 2. **为什么决策表下沉到 `ggml-hexagon` 初始化阶段而非 Kotlin/JNI 层**：
    - 当运行在映射表未收录的新 SoC 上时，Kotlin 层会传入 `null` 以委托 `ggml_hexagon_init()` 通过 `htpdrv_get_arch()` 在运行时向 DSP 探测真实架构版本。只有把架构查表放在 `opt_arch` 确定之后，未知 SoC 与非 Android 调用方（如 `sd-cli`、主机/设备端独立测试程序）才能统一享受到相同的安全窗口保护。
    - 同时与 `opt_vmem`、`opt_dma64`、`opt_ndev` 的架构分界逻辑共处同一初始化点，避免跨语言维护两份容易漂移的常量表。
@@ -218,7 +218,7 @@ ggml-hex: mem-policy arch=v75 dma64=0 vmem=3200M mbuf_dyn=256M mbuf_static=128M 
 4. **异常输入与边界回退**：空字符串、负数、超短下限（如 `1M`）、非法字符（如 `"abc,128M,xyz"`）、溢出值均不崩溃，合法字段生效、非法字段回退架构默认并产生结构化告警。
 
 ### 6.2 Android 构建与真机验证
-1. **补丁重放校验**：确认 `patches/sdcpp/series` 与 `patches/sdcpp/source.lock` 校验通过，Android Debug/Release 构建成功产出 `libimagegen.so`。
+1. **补丁重放校验**：确认 `patches/sdcpp/series.toml`、各层 `lock.json` 与 `patches/sdcpp/source.lock` 经 `tools/imagegen/prepare-sdcpp` 校验通过，Android Debug/Release 构建成功产出 `libimagegen.so`。
 2. **同进程跨引擎串配置验证（聊天 → 生图 → 聊天）**：先加载聊天模型（触发主引擎设置 `GGML_HEXAGON_MBUF`），再启动图像生成并检查 `pipeline.log` / `logcat` 中的 `mem-policy` 日志，确认图像引擎未受 `1536M` 污染，且切回聊天后主引擎行为不变。
 3. **高代际零回归验证（`v79 / v81 / v85`）**：在现有真机上验证默认档位下生图输出正确、步耗时无回退；并通过 `adb shell setprop debug.mobiinfer.sd_hexagon_mbuf 256M,128M,2560M` 在真机端验证低架构分块档位下完整文本编码 → 去噪 → VAE 解码全链路无报错、图像质量等价。
 4. **低架构真机补测项（`v73 / v75`）**：在具备 `v75`（32-bit 紧窗口）真机环境时，重点验证文本编码阶段不再出现 SMMU 映射失败与会话毒化，并校准 `default_reported_total` 的实际安全裕度。

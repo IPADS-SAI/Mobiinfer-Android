@@ -1,0 +1,4 @@
+sd-runtime-and-memory.patch
+sd-api-and-pipeline.patch
+sd-moe-bridge.patch
+sd-conditioner-vae-common.patch

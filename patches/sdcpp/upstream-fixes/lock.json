@@ -1,0 +1,32 @@
+{
+  "lock_version": 2,
+  "layer_id": "upstream-fixes",
+  "layer_toml_sha256": "68113a336fb2f0ae7e47e5b03a6929b1fb4f656cfac017cf418f808026e43e2a",
+  "series_sha256": "8982bdcb99caad8e98576fc346a4128f77d0f5aee07faf4311c9402ffeaaad53",
+  "patches": [
+    {
+      "name": "ggml-core-ops-and-sched.patch",
+      "sha256": "27bfcccd435ca6c574b1e144ef95308778e9d900680af850e9af23b432ef696d"
+    },
+    {
+      "name": "sdcpp-io-tokenizer-and-cores.patch",
+      "sha256": "814d601eb49823cab66cdfa808f3c13577e9cc245e0e2b858470f476e578f5b0"
+    },
+    {
+      "name": "reproducible-build-paths.patch",
+      "sha256": "6f293f048928b9fc009fe2ced644286c3210fc2a6d7827790f2248fed3ff3aaf"
+    }
+  ],
+  "overlays": [
+    {
+      "path": "src/core/physical_cores.h",
+      "mode": "100644",
+      "sha256": "e5d9bdc2dcdff2ab8d6e1e4cfdae5ccd2a65c002c142a472185e3eea1114b2e4"
+    },
+    {
+      "path": "src/tokenizers/fast_tokenizer_json.h",
+      "mode": "100644",
+      "sha256": "c03a99c6abaaa8b25cb41912db85f7b4924db5a895531ac42cbd0309143085a0"
+    }
+  ]
+}

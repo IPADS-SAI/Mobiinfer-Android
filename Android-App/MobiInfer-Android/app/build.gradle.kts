@@ -725,9 +725,14 @@ val imageGenBuildKey: String = run {
     feed("hexagonTools", hexagonToolsRoot?.let { runCatching { File(it).canonicalPath }.getOrNull() ?: it } ?: "UNSET")
     feedFile("source.lock", imageGenLockFile)
     if (imageGenPatchesDir.isDirectory) {
-        imageGenPatchesDir.listFiles { f -> f.isFile && (f.name == "series" || f.name.endsWith(".patch")) }
-            ?.sortedBy { it.name }
-            ?.forEach { feedFile("patch:${it.name}", it) }
+        imageGenPatchesDir.walkTopDown()
+            .onEnter { dir -> dir == imageGenPatchesDir || !dir.name.startsWith(".") }
+            .filter { f -> f.isFile && !f.name.startsWith(".") }
+            .sortedBy { it.relativeTo(imageGenPatchesDir).invariantSeparatorsPath }
+            .forEach { f ->
+                val rel = f.relativeTo(imageGenPatchesDir).invariantSeparatorsPath
+                feedFile("sdcpp:$rel", f)
+            }
     }
     if (imageGenSrcDir.isDirectory) {
         imageGenSrcDir.listFiles { f -> f.isFile && (f.name.endsWith(".h") || f.name.endsWith(".cpp") || f.name == "CMakeLists.txt" || f.name == "prepare-sdcpp") }

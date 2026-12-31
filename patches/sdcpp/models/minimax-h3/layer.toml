@@ -1,0 +1,7 @@
+layer_id = "models/minimax-h3"
+owned_prefixes = [
+  "src/model/diffusion/minimax_h3",
+  "src/model/vae/minimax_h3",
+  "src/model/te/clipproj_connector",
+  "src/name_conversion.cpp",
+]

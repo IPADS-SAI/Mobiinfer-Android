@@ -1,0 +1,8 @@
+{
+  "lock_version": 2,
+  "layer_id": "models/flux",
+  "layer_toml_sha256": "fcdb85058e7a2d5ea5ff2808d37950a3dc2d4bf841d5f96113e8811fbc9e10eb",
+  "series_sha256": "0b9b39391deee0529a2ecbc02665b6c2e60a16ceede2cc7a5269c791e09e828a",
+  "patches": [],
+  "overlays": []
+}

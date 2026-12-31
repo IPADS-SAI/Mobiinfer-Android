@@ -1,0 +1,8 @@
+{
+  "lock_version": 2,
+  "layer_id": "models/krea2",
+  "layer_toml_sha256": "d43b34fb046c90e733ed030cf36dc60e35ba056bec13f785b0db704b5a0eb73a",
+  "series_sha256": "004bcc7bf8395b4ca49a8299dce5d2fbff35e0f6fbc1267862b9ca468c65535e",
+  "patches": [],
+  "overlays": []
+}

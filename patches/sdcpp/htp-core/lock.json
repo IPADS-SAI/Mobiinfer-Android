@@ -1,0 +1,73 @@
+{
+  "lock_version": 2,
+  "layer_id": "htp-core",
+  "layer_toml_sha256": "8f4eec510a04e7bf3b97c192b92b15aa12724f1cf2987f3fc0a4d578e5c27127",
+  "series_sha256": "34eb9ee678ca7616d7c393a50c53053cc90d1f7115182f11b31c645512b87e7e",
+  "patches": [
+    {
+      "name": "hexagon-backend-driver.patch",
+      "sha256": "86f328b3f921a78a1fe35d1ee293f1e5bb92396aaa6e190871a8c87ed1929e9e"
+    },
+    {
+      "name": "hexagon-htp-existing-ops.patch",
+      "sha256": "64c066a4d9c1d69abc51ff6fddca10bd74fde777cd2de6a5a38a2bbe65637d70"
+    }
+  ],
+  "overlays": [
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-image-skel.h",
+      "mode": "100644",
+      "sha256": "689cf0498ecef2892432f8da0eb4e53b1d38aac540aca91630ac1630334da56c"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h",
+      "mode": "100644",
+      "sha256": "17ea02c4db65fc95e2e285919d691f452abed60b75980cba5725092fb57c106f"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h",
+      "mode": "100644",
+      "sha256": "7daf3212123a37bcf0c286326a61a650b97c3ec130ee86b698f5948e357a80c7"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/causal-conv1d-ops.c",
+      "mode": "100644",
+      "sha256": "0fd28d5197e8be2ea4adbebc502aeb6d1fb8fb747f608a066988ff42c0454e82"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/causal-conv1d-ops.h",
+      "mode": "100644",
+      "sha256": "1b25d950e45295010f0292580327983615271ce06eb521b9f6ef7999352ca08a"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c",
+      "mode": "100644",
+      "sha256": "c27013c3ae046fc3feae16dcff4c56849f827cc87b0ff83ff5c5e96cce505344"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/conv2dhmx-ops.h",
+      "mode": "100644",
+      "sha256": "05af7bbf645aaa2c3a2705dcbe5b68a2372c343f946ed73517d3926c42e0bab9"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/group-norm-ops.c",
+      "mode": "100644",
+      "sha256": "1a4c4725143a28faa04826f499d48b3ec691b73ac03098e5293cb52503a1f316"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/rope-apply-ops.c",
+      "mode": "100644",
+      "sha256": "8890d15c7672c4233fcd58376b4f41c03880f68770ac2504ff5cb5c6c5cc2f4f"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/rope-apply-ops.h",
+      "mode": "100644",
+      "sha256": "8bf3552d5d0b603330e4daeef8d9616a26aa81856ab124f742b000907a681d01"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/upscale-ops.c",
+      "mode": "100644",
+      "sha256": "d11530529fd3eaf8c8ea529e03828ef48f5cb61710d57abaf3b7ab0ae413a25c"
+    }
+  ]
+}

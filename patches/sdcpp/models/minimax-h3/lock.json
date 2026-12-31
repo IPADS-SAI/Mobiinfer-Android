@@ -1,0 +1,19 @@
+{
+  "lock_version": 2,
+  "layer_id": "models/minimax-h3",
+  "layer_toml_sha256": "0ff360eca5bba71533a82379528fddbba655f6d2b3a7e88b3236c222b3102bc9",
+  "series_sha256": "b16000e6b2c368767a3d3cf56fc2546ab5ab74ff9b5c25314c6f0c1a5d550c20",
+  "patches": [
+    {
+      "name": "minimax-h3-dit-vae-names.patch",
+      "sha256": "7da50ebfcf72fddc5818f2ffdbe346f661cc37acb959bb7576d69bc1f96320d0"
+    }
+  ],
+  "overlays": [
+    {
+      "path": "src/model/te/clipproj_connector.hpp",
+      "mode": "100644",
+      "sha256": "60b7a89ae0dbe71ebb18cb1a81612d71f2ed0c5b545b7351b772251054b25989"
+    }
+  ]
+}

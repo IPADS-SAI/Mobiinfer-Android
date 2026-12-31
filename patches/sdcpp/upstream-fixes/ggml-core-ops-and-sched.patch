@@ -1,0 +1,639 @@
+diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
+index 3b84ca2..f7efc49 100644
+--- a/ggml/include/ggml-rpc.h
++++ b/ggml/include/ggml-rpc.h
+@@ -11,7 +11,7 @@ extern "C" {
+ #define RPC_PROTO_PATCH_VERSION 3
+ 
+ #ifdef  __cplusplus
+-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
++static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+ #endif
+ 
+ #define GGML_RPC_MAX_SERVERS       16
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 49a6751..f328d04 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -607,6 +607,7 @@ extern "C" {
+         GGML_OP_SAGE_ATTN,
+         GGML_OP_SOL_ATTN,
+         GGML_OP_ROPE_APPLY,
++        GGML_OP_CAUSAL_CONV1D,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -646,6 +647,7 @@ extern "C" {
+         GGML_GLU_OP_GEGLU_ERF,
+         GGML_GLU_OP_GEGLU_QUICK,
+         GGML_GLU_OP_SWIGLU_CLAMP,
++        GGML_GLU_OP_SITU,
+ 
+         GGML_GLU_OP_COUNT,
+     };
+@@ -1300,6 +1302,7 @@ extern "C" {
+     // A: n columns, r rows,
+     // result is n / 2 columns, r rows,
+     // expects gate in second half of row, unless swapped is true
++    // SITU requires contiguous FP32 rows in [hidden, gate] order.
+     GGML_API struct ggml_tensor * ggml_glu(
+             struct ggml_context * ctx,
+              struct ggml_tensor * a,
+@@ -1880,6 +1883,39 @@ extern "C" {
+             struct ggml_tensor  * pe,
+             bool                  interleaved);
+ 
++    // Same as ggml_rope_apply, with an explicit destination type (F32 or F16).
++    // F16 rounds each rotated f32 element exactly like ggml_cast(a, F16) would,
++    // so a backend may write a cast's result directly and the copy is elided.
++    GGML_API struct ggml_tensor * ggml_rope_apply_ex(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * pe,
++            bool                  interleaved,
++            enum ggml_type        dst_type);
++
++    // Same as ggml_rope_apply_ex for the non-interleaved layout, with an
++    // optional compact cos/sin table attached as src[2] for backends that can
++    // consume it directly. packed_pe is F32 [32, head_dim/32, tokens]: the
++    // half_dim/32 cos vectors followed by the matching sin vectors, contiguous
++    // per token (4 * 32 floats for head_dim 128). The table must be bit-identical
++    // to the values in pe. Backends that ignore src[2] still compute the same op.
++    GGML_API struct ggml_tensor * ggml_rope_apply_packed(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * pe,
++            struct ggml_tensor  * packed_pe,
++            bool                  interleaved,
++            enum ggml_type        dst_type);
++
++    // Causal depthwise 1D convolution with optional SiLU:
++    //   y[c, t] = silu(sum_{k=0}^{K-1} x_pad[c, t - (K - 1) + k] * w[k, c])
++    // x: F32 [C, T], w: contiguous F32 [K, C], result: contiguous F32 [C, T].
++    GGML_API struct ggml_tensor * ggml_causal_conv1d(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * w,
++            bool                  silu);
++
+     // rotary position embedding
+     // if (mode & 1) - skip n_past elements (NOT SUPPORTED)
+     // if (mode & GGML_ROPE_TYPE_NEOX) - GPT-NeoX style
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index dc7367d..cfa1634 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -154,8 +154,13 @@ extern "C" {
+ 
+         // (optional) sort/optimize the nodes in the graph
+         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
++        // (optional) report allocation dependencies without reordering the graph
++        void                      (*graph_alloc_deps)  (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+     };
+ 
++    // Collect backend allocation dependencies for a graph without mutating it.
++    GGML_API void ggml_backend_graph_alloc_deps(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
++
+     struct ggml_backend {
+         ggml_guid_t guid;
+         struct ggml_backend_i iface;
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 48802d6..3d95894 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -9,6 +9,7 @@
+ #endif
+ 
+ #include "ggml-backend.h"
++#include <cstdlib>
+ #include "ggml-backend-impl.h"
+ #include "ggml-alloc.h"
+ #include "ggml-impl.h"
+@@ -714,6 +715,13 @@ static void ggml_backend_graph_optimize(ggml_backend_t backend, struct ggml_cgra
+     }
+ }
+ 
++void ggml_backend_graph_alloc_deps(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
++    GGML_ASSERT(backend);
++    if (backend->iface.graph_alloc_deps != NULL) {
++        backend->iface.graph_alloc_deps(backend, cgraph, params);
++    }
++}
++
+ // Backend device
+ 
+ const char * ggml_backend_dev_name(ggml_backend_dev_t device) {
+@@ -1414,9 +1422,21 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+     for (int i = 0; i < graph->n_nodes; i++) {
+         struct ggml_tensor * node = graph->nodes[i];
+         int * cur_backend_id = &tensor_backend_id(node);
+-        if (node->view_src != NULL && *cur_backend_id == -1) {
+-            *cur_backend_id = tensor_backend_id(node->view_src);
+-            SET_CAUSE(node, "4.vsrc");
++        if (node->view_src != NULL) {
++            int vsrc_backend_id = tensor_backend_id(node->view_src);
++            if (*cur_backend_id == -1) {
++                *cur_backend_id = vsrc_backend_id;
++                SET_CAUSE(node, "4.vsrc");
++            } else if (vsrc_backend_id != -1 &&
++                       *cur_backend_id != vsrc_backend_id &&
++                       !ggml_backend_sched_buffer_supported(sched, node->view_src, *cur_backend_id)) {
++                // An in-place / view op writes directly into view_src's buffer,
++                // so it cannot execute on a backend that cannot access view_src.
++                if (ggml_backend_supports_op(sched->backends[vsrc_backend_id], node)) {
++                    *cur_backend_id = vsrc_backend_id;
++                    SET_CAUSE(node, "4.vsrc");
++                }
++            }
+         }
+         for (int j = 0; j < GGML_MAX_SRC; j++) {
+             struct ggml_tensor * src = node->src[j];
+@@ -1862,11 +1882,24 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     }
+ }
+ 
++static int64_t  g_split_compute_us = 0;
++static uint64_t g_split_count      = 0;
++static int64_t  g_split_switch_sync_us = 0;
++static int64_t  g_split_copyin_us      = 0;
++static uint64_t g_split_switches       = 0;
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
++    g_split_compute_us = 0; g_split_count = 0;
++    g_split_switch_sync_us = 0; g_split_copyin_us = 0; g_split_switches = 0;
++    if (getenv("SD_PROFILE_SPLITS")) {
++        GGML_LOG_INFO("[splits] ENTER n_splits=%d n_backends=%d\n",
++                      sched->n_splits, sched->n_backends);
++    }
+ 
+     int prev_backend_id = -1;
++    const int64_t t_splits_start = ggml_time_us();
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+@@ -1876,15 +1909,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++            const int64_t t_sync = ggml_time_us();
+             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
+             } else {
+                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
+             }
++            g_split_switch_sync_us += ggml_time_us() - t_sync;
++            g_split_switches++;
+         }
+ 
+         // copy the input tensors to the split backend
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
++        const int64_t t_copyin = ggml_time_us();
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+                 ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+@@ -1896,8 +1933,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        g_split_copyin_us += ggml_time_us() - t_copyin;
+         if (!sched->callback_eval) {
++            const int64_t t_split = ggml_time_us();
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
++            if (getenv("SD_PROFILE_SPLITS")) {
++                g_split_compute_us += ggml_time_us() - t_split;
++                g_split_count++;
++            }
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
+@@ -1943,6 +1986,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         prev_backend_id = split_backend_id;
+     }
+ 
++    if (getenv("SD_PROFILE_SPLITS")) {
++        GGML_LOG_INFO("[splits] total=%.1fms compute=%.1fms switch_sync=%.1fms(n=%llu) copyin=%.1fms n=%llu\n",
++                      (ggml_time_us() - t_splits_start) / 1000.0,
++                      g_split_compute_us / 1000.0,
++                      g_split_switch_sync_us / 1000.0,
++                      (unsigned long long) g_split_switches,
++                      g_split_copyin_us / 1000.0,
++                      (unsigned long long) g_split_count);
++    }
++
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index fd55589..be567d1 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2081,6 +2081,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_rope_apply(params, tensor);
+             } break;
++        case GGML_OP_CAUSAL_CONV1D:
++            {
++                ggml_compute_forward_causal_conv1d(params, tensor);
++            } break;
+         case GGML_OP_ROPE:
+             {
+                 ggml_compute_forward_rope(params, tensor);
+@@ -2505,6 +2509,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+                 case GGML_GLU_OP_GEGLU_ERF:
+                 case GGML_GLU_OP_GEGLU_QUICK:
+                 case GGML_GLU_OP_SWIGLU_CLAMP:
++                case GGML_GLU_OP_SITU:
+                     {
+                         n_tasks = n_threads;
+                     } break;
+@@ -2553,6 +2558,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_ROPE:
+         case GGML_OP_ROPE_BACK:
+         case GGML_OP_ROPE_APPLY:
++        case GGML_OP_CAUSAL_CONV1D:
+         case GGML_OP_ADD_REL_POS:
+             {
+                 n_tasks = n_threads;
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 9cef95e..a0f4b24 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -481,7 +481,16 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+                    (src1->type == GGML_TYPE_BF16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
+         case GGML_OP_ROPE_APPLY:
+             return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+-                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
++                   (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && ggml_is_contiguous(op);
++        case GGML_OP_CAUSAL_CONV1D:
++            return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
++                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
++                   src0->ne[2] == 1 && src0->ne[3] == 1 &&
++                   src1->ne[2] == 1 && src1->ne[3] == 1 &&
++                   src1->ne[1] == src0->ne[0] && src1->ne[0] > 0 &&
++                   src0->nb[0] == sizeof(float) &&
++                   src1->nb[0] == sizeof(float) &&
++                   src1->nb[1] == src1->ne[0]*sizeof(float);
+         case GGML_OP_QUANTIZE_I8_CONVROT: {
+             const int group_size = ggml_get_op_params_i32(op, 0);
+             return src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I8 &&
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index e8ef14f..be6ab40 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -6286,13 +6286,61 @@ void ggml_compute_forward_clamp(
+     }
+ }
+ 
++// ggml_compute_forward_causal_conv1d
++
++void ggml_compute_forward_causal_conv1d(const ggml_compute_params * params, ggml_tensor * dst) {
++#pragma clang fp contract(off)
++    const ggml_tensor * x = dst->src[0];
++    const ggml_tensor * w = dst->src[1];
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1);
++    GGML_ASSERT(w->ne[1] == x->ne[0]);
++    GGML_ASSERT(x->nb[0] == sizeof(float));
++    GGML_ASSERT(w->nb[0] == sizeof(float) && w->nb[1] == w->ne[0]*sizeof(float));
++    GGML_ASSERT(ggml_is_contiguous(dst));
++
++    const int64_t C = x->ne[0];
++    const int64_t T = x->ne[1];
++    const int64_t K = w->ne[0];
++    const bool silu = ggml_get_op_params_i32(dst, 0) != 0;
++
++    const int64_t rows_per_thread = (T + params->nth - 1)/params->nth;
++    const int64_t t0 = rows_per_thread*params->ith;
++    const int64_t t1 = std::min(t0 + rows_per_thread, T);
++
++    std::vector<float> acc(C);
++    std::vector<float> prod(C);
++    const char * x_data = (const char *) x->data;
++    const float * w_data = (const float *) w->data;
++
++    for (int64_t t = t0; t < t1; ++t) {
++        for (int64_t c = 0; c < C; ++c) {
++            const float * wc = w_data + c*K;
++            for (int64_t k = 0; k < K; ++k) {
++                const int64_t ts = t - (K - 1) + k;
++                const float xv = ts < 0 ? 0.0f : *(const float *) (x_data + (size_t) ts*x->nb[1] + (size_t) c*sizeof(float));
++                prod[c] = xv * wc[k];
++                acc[c] = k == 0 ? prod[c] : acc[c] + prod[c];
++            }
++        }
++        float * out = (float *) ((char *) dst->data + (size_t) t*dst->nb[1]);
++        if (silu) {
++            ggml_vec_silu_f32(C, out, acc.data());
++        } else {
++            memcpy(out, acc.data(), (size_t) C*sizeof(float));
++        }
++    }
++}
++
+ // ggml_compute_forward_rope_apply
+ 
+ void ggml_compute_forward_rope_apply(const ggml_compute_params * params, ggml_tensor * dst) {
+     const ggml_tensor * x  = dst->src[0];
+     const ggml_tensor * pe = dst->src[1];
+-    GGML_ASSERT(x->type == GGML_TYPE_F32 && pe->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && pe->type == GGML_TYPE_F32 &&
++                (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16));
+     GGML_ASSERT(ggml_is_contiguous(dst));
++    const bool dst_f16 = dst->type == GGML_TYPE_F16;
+ 
+     const bool interleaved = ggml_get_op_params_i32(dst, 0) != 0;
+     const int64_t half_dim = x->ne[0]/2;
+@@ -6300,13 +6348,17 @@ void ggml_compute_forward_rope_apply(const ggml_compute_params * params, ggml_te
+     const int64_t rows_per_thread = (rows + params->nth - 1)/params->nth;
+     const int64_t begin = rows_per_thread*params->ith;
+     const int64_t end = std::min(begin + rows_per_thread, rows);
++    std::vector<float> rowf;
++    if (dst_f16) {
++        rowf.resize(x->ne[0]);
++    }
+     for (int64_t row = begin; row < end; ++row) {
+         const int64_t token = row % x->ne[2];
+         const int64_t head  = (row / x->ne[2]) % x->ne[1];
+         const int64_t batch = row / (x->ne[2]*x->ne[1]);
+         const char * x_row = (const char *) x->data + head*x->nb[1] + token*x->nb[2] + batch*x->nb[3];
+         const char * pe_row = (const char *) pe->data + token*pe->nb[3];
+-        float * out = (float *) dst->data + row*x->ne[0];
++        float * out = dst_f16 ? rowf.data() : (float *) dst->data + row*x->ne[0];
+         for (int64_t j = 0; j < half_dim; ++j) {
+             const int64_t i0 = interleaved ? 2*j : j;
+             const int64_t i1 = interleaved ? 2*j + 1 : j + half_dim;
+@@ -6325,6 +6377,12 @@ void ggml_compute_forward_rope_apply(const ggml_compute_params * params, ggml_te
+                 out[i1] = a*s + b*c;
+             }
+         }
++        if (dst_f16) {
++            // f16 dst is the graph's FA-ready K: round the f32 row exactly like
++            // ggml_cast's f32->f16 copy (round to nearest even).
++            ggml_fp16_t * out16 = (ggml_fp16_t *) dst->data + row*x->ne[0];
++            ggml_fp32_to_fp16_row(rowf.data(), out16, x->ne[0]);
++        }
+     }
+ }
+ 
+@@ -10625,6 +10683,29 @@ void ggml_compute_forward_unary(
+     }
+ }
+ 
++static void ggml_compute_forward_situ(const ggml_compute_params * params, ggml_tensor * dst) {
++    const auto * src = dst->src[0];
++    const int64_t nc = dst->ne[0];
++    const int64_t nr = ggml_nrows(dst);
++    const int64_t rows_per_thread = (nr + params->nth - 1) / params->nth;
++    const int64_t begin = params->ith * rows_per_thread;
++    const int64_t end = MIN(begin + rows_per_thread, nr);
++
++    const auto * input = static_cast<const float *>(src->data);
++    auto * output = static_cast<float *>(dst->data);
++    for (int64_t row = begin; row < end; ++row) {
++        const float * hidden = input + row * src->ne[0];
++        const float * gate   = hidden + nc;
++        float * out          = output + row * nc;
++        for (int64_t i = 0; i < nc; ++i) {
++            const float gate_tanh = 4.f * tanhf(gate[i] * 0.25f);
++            const float gate_sigmoid = 1.f / (1.f + expf(-gate[i]));
++            const float hidden_tanh = 25.f * tanhf(hidden[i] * (1.f / 25.f));
++            out[i] = (gate_tanh * gate_sigmoid) * hidden_tanh;
++        }
++    }
++}
++
+ //ggml_compute_forward_glu
+ 
+ void ggml_compute_forward_glu(
+@@ -10662,6 +10743,10 @@ void ggml_compute_forward_glu(
+             {
+                 ggml_compute_forward_swiglu_clamp(params, dst);
+             } break;
++        case GGML_GLU_OP_SITU:
++            {
++                ggml_compute_forward_situ(params, dst);
++            } break;
+         default:
+             {
+                 GGML_ABORT("fatal error");
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 19d7075..c4b8b56 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -61,6 +61,7 @@ void ggml_compute_forward_diag_mask_zero(const struct ggml_compute_params * para
+ void ggml_compute_forward_soft_max(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_soft_max_ext_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_rope_apply(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_causal_conv1d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_rope(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_rope_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_clamp(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index da9ccad..8bd476a 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1129,9 +1129,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SAGE_ATTN",
+     "SOL_ATTN",
+     "ROPE_APPLY",
++    "CAUSAL_CONV1D",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
++static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1249,9 +1250,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sage_attn(x,y,z)",
+     "sol_attn(x,y,z)",
+     "rope_apply(x,pe)",
++    "causal_conv1d(x,w)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
++static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -1290,9 +1292,10 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
+     "GEGLU_ERF",
+     "GEGLU_QUICK",
+     "SWIGLU_CLAMP",
++    "SITU",
+ };
+ 
+-static_assert(GGML_GLU_OP_COUNT == 7, "GGML_GLU_OP_COUNT != 7");
++static_assert(GGML_GLU_OP_COUNT == 8, "GGML_GLU_OP_COUNT != 8");
+ 
+ static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
+ static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN");
+@@ -2956,6 +2959,12 @@ static struct ggml_tensor * ggml_glu_impl(
+         bool                  swapped) {
+     GGML_ASSERT(ggml_is_contiguous_1(a));
+ 
++    if (op == GGML_GLU_OP_SITU) {
++        GGML_ASSERT(!b && !swapped);
++        GGML_ASSERT(a->type == GGML_TYPE_F32 && ggml_is_contiguous(a));
++        GGML_ASSERT(a->ne[0] > 0 && a->ne[0] % 2 == 0);
++    }
++
+     if (b) {
+         GGML_ASSERT(ggml_is_contiguous_1(b));
+         GGML_ASSERT(ggml_are_same_shape(a, b));
+@@ -4385,12 +4394,22 @@ struct ggml_tensor * ggml_rope_apply(
+         struct ggml_tensor  * a,
+         struct ggml_tensor  * pe,
+         bool                  interleaved) {
++    return ggml_rope_apply_ex(ctx, a, pe, interleaved, GGML_TYPE_F32);
++}
++
++struct ggml_tensor * ggml_rope_apply_ex(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * pe,
++        bool                  interleaved,
++        enum ggml_type        dst_type) {
+     GGML_ASSERT(a->type == GGML_TYPE_F32 && pe->type == GGML_TYPE_F32);
++    GGML_ASSERT(dst_type == GGML_TYPE_F32 || dst_type == GGML_TYPE_F16);
+     GGML_ASSERT(a->ne[0] % 2 == 0);
+     GGML_ASSERT(pe->ne[0] == 2 && pe->ne[1] == 2);
+     GGML_ASSERT(pe->ne[2] == a->ne[0]/2 && pe->ne[3] == a->ne[2]);
+ 
+-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, a->type, a->ne[0], a->ne[2], a->ne[1]*a->ne[3]);
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, dst_type, a->ne[0], a->ne[2], a->ne[1]*a->ne[3]);
+     ggml_set_op_params_i32(result, 0, interleaved ? 1 : 0);
+     result->op     = GGML_OP_ROPE_APPLY;
+     result->src[0] = a;
+@@ -4398,6 +4417,48 @@ struct ggml_tensor * ggml_rope_apply(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_rope_apply_packed(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * pe,
++        struct ggml_tensor  * packed_pe,
++        bool                  interleaved,
++        enum ggml_type        dst_type) {
++    GGML_ASSERT(!interleaved);
++    GGML_ASSERT(packed_pe != NULL && packed_pe->type == GGML_TYPE_F32);
++    GGML_ASSERT(a->ne[0] > 0 && a->ne[0] % 64 == 0);
++    GGML_ASSERT(packed_pe->ne[0] == 32 && packed_pe->ne[1] == a->ne[0] / 32 &&
++                packed_pe->ne[2] == a->ne[2] && packed_pe->ne[3] == 1);
++    GGML_ASSERT(packed_pe->nb[0] == sizeof(float) &&
++                packed_pe->nb[1] == 32 * sizeof(float) &&
++                packed_pe->nb[2] == (size_t) a->ne[0] * sizeof(float));
++    struct ggml_tensor * result = ggml_rope_apply_ex(ctx, a, pe, interleaved, dst_type);
++    result->src[2] = packed_pe;
++    return result;
++}
++
++// ggml_causal_conv1d
++
++struct ggml_tensor * ggml_causal_conv1d(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * w,
++        bool                  silu) {
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
++    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1);
++    GGML_ASSERT(w->ne[2] == 1 && w->ne[3] == 1);
++    GGML_ASSERT(w->ne[1] == x->ne[0]);
++    GGML_ASSERT(x->nb[0] == sizeof(float));
++    GGML_ASSERT(w->nb[0] == sizeof(float) && w->nb[1] == w->ne[0]*sizeof(float));
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[1]);
++    ggml_set_op_params_i32(result, 0, silu ? 1 : 0);
++    result->op     = GGML_OP_CAUSAL_CONV1D;
++    result->src[0] = x;
++    result->src[1] = w;
++    return result;
++}
++
+ // ggml_rope
+ 
+ static struct ggml_tensor * ggml_rope_impl(
+diff --git a/ggml/tests/test-backend-ops.cpp b/ggml/tests/test-backend-ops.cpp
+index 5e2db80..ccc1afa 100644
+--- a/ggml/tests/test-backend-ops.cpp
++++ b/ggml/tests/test-backend-ops.cpp
+@@ -8000,6 +8000,7 @@ struct test_group_norm_mul_add : public test_case {
+     const std::array<int64_t, 4> ne;
+     int num_groups;
+     float eps;
++    bool channel_affine;
+ 
+     std::string op_desc(ggml_tensor * t) override {
+         GGML_UNUSED(t);
+@@ -8009,24 +8010,26 @@ struct test_group_norm_mul_add : public test_case {
+     bool run_whole_graph() override { return true; }
+ 
+     std::string vars() override {
+-        return VARS_TO_STR4(type, ne, num_groups, eps);
++        return VARS_TO_STR5(type, ne, num_groups, eps, channel_affine);
+     }
+ 
+     test_group_norm_mul_add(ggml_type type = GGML_TYPE_F32,
+             std::array<int64_t, 4> ne = {128, 1, 1, 1},
+             int num_groups = 4,
+-            float eps = 1e-5f)
+-        : type(type), ne(ne), num_groups(num_groups), eps(eps) {}
++            float eps = 1e-5f, bool channel_affine = false)
++        : type(type), ne(ne), num_groups(num_groups), eps(eps), channel_affine(channel_affine) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+-        ggml_tensor * w = ggml_new_tensor(ctx, type, 4, ne.data());
+-        ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne.data());
++        const std::array<int64_t, 4> affine_ne = channel_affine ?
++            std::array<int64_t, 4>{1, 1, ne[2], 1} : ne;
++        ggml_tensor * w = ggml_new_tensor(ctx, type, 4, affine_ne.data());
++        ggml_tensor * b = ggml_new_tensor(ctx, type, 4, affine_ne.data());
+         ggml_set_param(a); ggml_set_param(w); ggml_set_param(b);
+         ggml_set_name(a, "a"); ggml_set_name(w, "w"); ggml_set_name(b, "b");
+         ggml_tensor * n = ggml_group_norm(ctx, a, num_groups, eps);
+-        ggml_tensor * m = ggml_mul(ctx, n, w);
+-        ggml_tensor * out = ggml_add(ctx, m, b);
++        ggml_tensor * m = channel_affine ? ggml_mul_inplace(ctx, n, w) : ggml_mul(ctx, n, w);
++        ggml_tensor * out = channel_affine ? ggml_add_inplace(ctx, m, b) : ggml_add(ctx, m, b);
+         ggml_set_name(out, "out");
+         return out;
+     }
+@@ -9744,7 +9747,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+         for (int v : {0, 1}) {
+             for (int op = 0; op < GGML_GLU_OP_COUNT; op++) {
+-                if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP) {
++                if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP || op == GGML_GLU_OP_SITU) {
+                     continue;
+                 }
+ 
+@@ -9759,6 +9762,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    test_cases.emplace_back(new test_glu(GGML_GLU_OP_SITU, GGML_TYPE_F32, { 130, 2, 2, 2 }));
++
+     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+         for (int v : {0, 1}) {
+             for (float alpha : {.5f, 1.702f}) {
+@@ -10311,6 +10316,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {64, 16, 1, 1}, {1, 64, 16, 1}, {1, 2, 0, 3}, {0, 0, 0, 0}, false, {32, 64, 16, 1})); // permuted src, strided dst
+ 
+     // CPY - different src/dst shapes (reshaping via CPY)
++    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {16, 64, 1, 1}, {32, 32, 1, 1},
++                                         {0, 0, 0, 0}, {0, 0, 0, 0}, true));
+     // Use permutations of {3, 5, 7, 32}. Total elements: 3*5*7*32 = 3360.
+     // Each src permutation is tested against canonical sorted and reverse dst (skip self).
+     {
+@@ -11526,6 +11533,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {9, 9, 1280, 1}));
+     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}));
+     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {9, 9, 1280, 1}));
++    test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}, 32, 1e-5f, true));
+     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 1, 1}, {256, 16, 1, 1}, -1));
+     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {256, 16, 2, 3}, -1));
+     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {128, 16, 2, 3}, -1));

@@ -35,9 +35,9 @@ set(IMAGEGEN_SOURCE_CACHE_DIR "${CMAKE_BINARY_DIR}/imagegen-source"
 # Re-run preparation on incremental builds when the pinned inputs change.
 set(_patch_dir "${IMAGEGEN_REPO_ROOT}/patches/sdcpp")
 set(_prepare "${CMAKE_CURRENT_SOURCE_DIR}/prepare-sdcpp")
-file(GLOB _patches CONFIGURE_DEPENDS "${_patch_dir}/*.patch")
+file(GLOB_RECURSE _patch_inputs CONFIGURE_DEPENDS "${_patch_dir}/*")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${_prepare}" "${_patch_dir}/source.lock" "${_patch_dir}/series" ${_patches})
+    "${_prepare}" "${_patch_dir}/source.lock" ${_patch_inputs})
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 if(SDCPP_SOURCE_DIR)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import hashlib
 import json
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -2545,6 +2546,551 @@ jbyte * raw = env->GetByteArrayElements(arr, nullptr);
             base_hits = guards.check_no_new_model_id_prefix_branching(git_root, "HEAD~1")
             self.assertEqual([h.rule for h in base_hits], ["diff_no_new_model_id_prefix_branching"])
             self.assertEqual(base_hits[0].location, f"{legacy_rel}:4")
+
+    def test_sdcpp_patch_lock_integrity_g2_v2_and_overlay_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            # Replace v1 fixture with a valid v2 layered fixture.
+            pdir = root / "patches/sdcpp"
+            shutil.rmtree(pdir)
+            pdir.mkdir(parents=True)
+            series_toml = (
+                "schema_version = 2\n\n"
+                "[[layers]]\n"
+                'id = "upstream-fixes"\n'
+                'path = "upstream-fixes"\n'
+                'mode = "explicit"\n\n'
+                "[[layers]]\n"
+                'id = "htp-core"\n'
+                'path = "htp-core"\n'
+                'mode = "explicit"\n\n'
+                "[[layers]]\n"
+                'id = "sdcpp-pipeline"\n'
+                'path = "sdcpp-pipeline"\n'
+                'mode = "explicit"\n\n'
+                "[models]\n"
+                'root = "models"\n'
+                'discovery = "lexicographic_disjoint"\n'
+            )
+            _write(root, "patches/sdcpp/series.toml", series_toml)
+            root_lock = {
+                "prepare_version": 2,
+                "sd_commit": "a" * 40,
+                "ggml_commit": "b" * 40,
+                "base_tree": "c" * 40,
+                "series_toml_file": "series.toml",
+                "series_toml_sha256": hashlib.sha256(series_toml.encode()).hexdigest(),
+                "source_tree_mode": "derived",
+                "features": {},
+            }
+            _write(root, "patches/sdcpp/source.lock", json.dumps(root_lock, indent=2) + "\n")
+
+            def write_layer(lid: str, rel_dir: str, prefixes: list[str], patches: dict[str, str], overlays: dict[str, str]) -> None:
+                lt = f'layer_id = "{lid}"\nowned_prefixes = {json.dumps(prefixes)}\n'
+                ser = "".join(f"{name}\n" for name in patches)
+                _write(root, f"patches/sdcpp/{rel_dir}/layer.toml", lt)
+                _write(root, f"patches/sdcpp/{rel_dir}/series", ser)
+                p_list = []
+                for name, body in patches.items():
+                    _write(root, f"patches/sdcpp/{rel_dir}/{name}", body)
+                    p_list.append({"name": name, "sha256": hashlib.sha256(body.encode()).hexdigest()})
+                o_list = []
+                for rel_ov in sorted(overlays):
+                    body = overlays[rel_ov]
+                    _write(root, f"patches/sdcpp/{rel_dir}/overlays/{rel_ov}", body)
+                    o_list.append({"path": rel_ov, "mode": "100644", "sha256": hashlib.sha256(body.encode()).hexdigest()})
+                ll = {
+                    "lock_version": 2,
+                    "layer_id": lid,
+                    "layer_toml_sha256": hashlib.sha256(lt.encode()).hexdigest(),
+                    "series_sha256": hashlib.sha256(ser.encode()).hexdigest(),
+                    "patches": p_list,
+                    "overlays": o_list,
+                }
+                _write(root, f"patches/sdcpp/{rel_dir}/lock.json", json.dumps(ll, indent=2) + "\n")
+
+            abi = "#pragma once\n"
+            _write(root, "src/moe/sd_moe_abi.h", abi)
+            write_layer("upstream-fixes", "upstream-fixes", ["src/core/"], {}, {})
+            write_layer("htp-core", "htp-core", ["ggml/src/ggml-hexagon/"], {}, {})
+            write_layer(
+                "sdcpp-pipeline",
+                "sdcpp-pipeline",
+                ["include/", "src/pipeline/"],
+                {},
+                {"include/sd_moe_provider.h": abi},
+            )
+            write_layer("models/moss", "models/moss", ["src/model/diffusion/moss_"], {}, {})
+            write_layer("models/krea2", "models/krea2", ["src/model/diffusion/krea2"], {}, {})
+
+            self.assertEqual(guards.check_sdcpp_patch_lock_integrity(root), [])
+
+            # 1. Tampered overlay SHA-256 fails G2.
+            _write(root, "patches/sdcpp/sdcpp-pipeline/overlays/include/sd_moe_provider.h", "#pragma once\n// drift\n")
+            hits_drift = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("overlay sha256 mismatch" in h.message for h in hits_drift))
+            self.assertTrue(any("byte-for-byte" in h.message for h in hits_drift))
+            _write(root, "patches/sdcpp/sdcpp-pipeline/overlays/include/sd_moe_provider.h", abi)
+
+            # 2. Numeric-prefix patch name fails G2.
+            bad_patch = (
+                "diff --git a/src/model/diffusion/krea2.hpp b/src/model/diffusion/krea2.hpp\n"
+                "--- a/src/model/diffusion/krea2.hpp\n"
+                "+++ b/src/model/diffusion/krea2.hpp\n"
+                "@@ -1 +1 @@\n-a\n+b\n"
+            )
+            write_layer("models/krea2", "models/krea2", ["src/model/diffusion/krea2"], {"001-krea.patch": bad_patch}, {})
+            hits_num = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("invalid v2 patch name" in h.message for h in hits_num))
+            (root / "patches/sdcpp/models/krea2/001-krea.patch").unlink()
+            write_layer("models/krea2", "models/krea2", ["src/model/diffusion/krea2"], {}, {})
+
+            # 3. Cross-model overlap fails G2.
+            write_layer("models/moss", "models/moss", ["src/model/diffusion/moss_"], {}, {"src/model/diffusion/moss_shared.hpp": "#pragma once\n"})
+            write_layer(
+                "models/krea2",
+                "models/krea2",
+                ["src/model/diffusion/krea2", "src/model/diffusion/moss_"],
+                {},
+                {"src/model/diffusion/moss_shared.hpp": "#pragma once\n"},
+            )
+            hits_ov = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("cross-model overlap" in h.message for h in hits_ov))
+            shutil.rmtree(root / "patches/sdcpp/models/krea2/overlays")
+            write_layer("models/krea2", "models/krea2", ["src/model/diffusion/krea2"], {}, {})
+
+            # 4. RAM threshold and Hexagon arch clamp repo invariants scan patches/sdcpp/models/**/overlays/** and htp-core/overlays/**.
+            ram_ov = (
+                "#pragma once\n"
+                "int pick(uint64_t total_ram_bytes) {\n"
+                "    if (total_ram_bytes <= 11000000000ULL) return 1;\n"
+                "    return 2;\n"
+                "}\n"
+            )
+            _write(root, "patches/sdcpp/models/moss/overlays/src/model/diffusion/moss_ram.hpp", ram_ov)
+            ram_hits = guards.check_no_duplicate_ram_thresholds(root)
+            self.assertTrue(
+                any("patches/sdcpp/models/moss/overlays/src/model/diffusion/moss_ram.hpp:3" == h.location for h in ram_hits),
+                f"expected RAM threshold hit in models/moss overlay, got {ram_hits}",
+            )
+
+            clamp_ov = (
+                "#pragma once\n"
+                "int clamp_arch(int raw_arch) {\n"
+                "    if (raw_arch < 73) return 73;\n"
+                "    return raw_arch;\n"
+                "}\n"
+            )
+            _write(root, "patches/sdcpp/htp-core/overlays/ggml/src/ggml-hexagon/clamp.h", clamp_ov)
+            clamp_hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertTrue(
+                any("patches/sdcpp/htp-core/overlays/ggml/src/ggml-hexagon/clamp.h:3" == h.location for h in clamp_hits),
+                f"expected arch clamp hit in htp-core overlay, got {clamp_hits}",
+            )
+
+    def test_sdcpp_overlay_diff_ratchets_and_lossless_relocation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ov_rel = "patches/sdcpp/sdcpp-pipeline/overlays/src/core/bad_overlay.cpp"
+            ov_code = (
+                "#include <cstdlib>\n"
+                "void bad(const char * s, uint64_t total_ram_bytes) {\n"
+                "    GGML_ABORT(\"boom\");\n"
+                "    setenv(\"FOO\", \"1\", 1);\n"
+                "    int n = std::atoi(s);\n"
+                "    io_uring_setup(1, nullptr);\n"
+                "    mallopt(1, 0);\n"
+                "    if (total_ram_bytes <= 11000000000ULL) return;\n"
+                "}\n"
+            )
+            hits = self._run_diff(root, ov_rel, ov_code, 3, ov_code.splitlines()[2:8])
+            rules = {h.rule for h in hits}
+            self.assertEqual(
+                rules,
+                {
+                    "diff_no_new_abort",
+                    "diff_no_bare_setenv",
+                    "diff_no_new_atoi",
+                    "diff_no_android_io_uring",
+                    "diff_no_unguarded_mallopt",
+                    "diff_no_duplicate_ram_thresholds",
+                },
+            )
+
+            # Lossless relocation from deleted legacy patch -> overlay for the SAME inner_target passes.
+            reloc_ov = "patches/sdcpp/sdcpp-pipeline/overlays/src/core/reloc.cpp"
+            reloc_line = "    int v = std::atoi(env);"
+            _write(root, reloc_ov, "void f(const char * env) {\n" + reloc_line + "\n}\n")
+            reloc_diff = (
+                "diff --git a/patches/sdcpp/98-old.patch b/patches/sdcpp/98-old.patch\n"
+                "deleted file mode 100644\n"
+                "--- a/patches/sdcpp/98-old.patch\n"
+                "+++ /dev/null\n"
+                "@@ -1,6 +0,0 @@\n"
+                "-diff --git a/src/core/reloc.cpp b/src/core/reloc.cpp\n"
+                "---- /dev/null\n"
+                "-+++ b/src/core/reloc.cpp\n"
+                "-@@ -0,0 +1,2 @@\n"
+                "-+void f(const char * env) {\n"
+                f"-+{reloc_line}\n"
+                "diff --git a/" + reloc_ov + " b/" + reloc_ov + "\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ b/" + reloc_ov + "\n"
+                "@@ -0,0 +1,3 @@\n"
+                "+void f(const char * env) {\n"
+                f"+{reloc_line}\n"
+                "+}\n"
+            )
+            added = guards.parse_added_diff_lines(reloc_diff)
+            removed_net = guards.parse_removed_sdcpp_net_lines(reloc_diff)
+            self.assertEqual(guards.run_diff_ratchet(root, added, removed_sdcpp_net=removed_net), [])
+
+            # Duplicating the relocated line (2 added vs 1 removed) still fails!
+            _write(root, reloc_ov, "void f(const char * env) {\n" + reloc_line + "\n" + reloc_line + "\n}\n")
+            dup_diff = reloc_diff.replace("@@ -0,0 +1,3 @@\n", "@@ -0,0 +1,4 @@\n").replace(
+                f"+{reloc_line}\n", f"+{reloc_line}\n+{reloc_line}\n", 1
+            )
+            dup_hits = guards.run_diff_ratchet(
+                root,
+                guards.parse_added_diff_lines(dup_diff),
+                removed_sdcpp_net=guards.parse_removed_sdcpp_net_lines(dup_diff),
+            )
+            self.assertEqual([h.rule for h in dup_hits], ["diff_no_new_atoi"])
+
+            # Resurrecting a dead line that a later legacy patch removed fails!
+            dead_diff = (
+                "diff --git a/patches/sdcpp/20-old.patch b/patches/sdcpp/20-old.patch\n"
+                "deleted file mode 100644\n"
+                "--- a/patches/sdcpp/20-old.patch\n"
+                "+++ /dev/null\n"
+                "@@ -1,5 +0,0 @@\n"
+                "-diff --git a/src/core/reloc.cpp b/src/core/reloc.cpp\n"
+                "---- a/src/core/reloc.cpp\n"
+                "-+++ b/src/core/reloc.cpp\n"
+                "-@@ -1,0 +1,1 @@\n"
+                f"-+{reloc_line}\n"
+                "diff --git a/patches/sdcpp/96-old.patch b/patches/sdcpp/96-old.patch\n"
+                "deleted file mode 100644\n"
+                "--- a/patches/sdcpp/96-old.patch\n"
+                "+++ /dev/null\n"
+                "@@ -1,5 +0,0 @@\n"
+                "-diff --git a/src/core/reloc.cpp b/src/core/reloc.cpp\n"
+                "---- a/src/core/reloc.cpp\n"
+                "-+++ b/src/core/reloc.cpp\n"
+                "-@@ -1,1 +1,0 @@\n"
+                f"--{reloc_line}\n"
+                "diff --git a/" + reloc_ov + " b/" + reloc_ov + "\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ b/" + reloc_ov + "\n"
+                "@@ -0,0 +1,2 @@\n"
+                "+void f(const char * env) {\n"
+                f"+{reloc_line}\n"
+            )
+            dead_hits = guards.run_diff_ratchet(
+                root,
+                guards.parse_added_diff_lines(dead_diff),
+                removed_sdcpp_net=guards.parse_removed_sdcpp_net_lines(dead_diff),
+            )
+            self.assertEqual([h.rule for h in dead_hits], ["diff_no_new_atoi"])
+
+            # Timestamp suffix on inner `+++ b/...\t2026-01-01` is stripped consistently during relocation.
+            ts_diff = reloc_diff.replace(
+                "-+++ b/src/core/reloc.cpp\n",
+                "-+++ b/src/core/reloc.cpp\t2026-01-01 00:00:00\n",
+            )
+            _write(root, reloc_ov, "void f(const char * env) {\n" + reloc_line + "\n}\n")
+            self.assertEqual(
+                guards.run_diff_ratchet(
+                    root,
+                    guards.parse_added_diff_lines(ts_diff),
+                    removed_sdcpp_net=guards.parse_removed_sdcpp_net_lines(ts_diff),
+                ),
+                [],
+            )
+
+            # B2.1: Cross-hunk -U0 target leak must NOT credit fileB's removed GGML_ABORT to fileA!
+            file_a_ov = "patches/sdcpp/sdcpp-pipeline/overlays/src/core/fileA.cpp"
+            smuggled = '    GGML_ABORT("smuggled");'
+            _write(root, file_a_ov, "void a() {\n" + smuggled + "\n}\n")
+            cross_hunk_diff = (
+                "diff --git a/patches/sdcpp/multi.patch b/patches/sdcpp/multi.patch\n"
+                "--- a/patches/sdcpp/multi.patch\n"
+                "+++ b/patches/sdcpp/multi.patch\n"
+                "@@ -1,3 +0,0 @@\n"
+                "-diff --git a/src/core/fileA.cpp b/src/core/fileA.cpp\n"
+                "---- a/src/core/fileA.cpp\n"
+                "-+++ b/src/core/fileA.cpp\n"
+                "@@ -50,2 +47,0 @@\n"
+                "-@@ -10,1 +10,2 @@\n"
+                f"-+{smuggled}\n"
+                f"diff --git a/{file_a_ov} b/{file_a_ov}\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                f"+++ b/{file_a_ov}\n"
+                "@@ -0,0 +1,3 @@\n"
+                "+void a() {\n"
+                f"+{smuggled}\n"
+                "+}\n"
+            )
+            cross_hits = guards.run_diff_ratchet(
+                root,
+                guards.parse_added_diff_lines(cross_hunk_diff),
+                removed_sdcpp_net=guards.parse_removed_sdcpp_net_lines(cross_hunk_diff),
+            )
+            self.assertEqual([h.rule for h in cross_hits], ["diff_no_new_abort"])
+
+            # B2.2: Deleting a block-commented GGML_ABORT in a legacy patch must NOT credit live code in an overlay!
+            comment_ov = "patches/sdcpp/sdcpp-pipeline/overlays/src/core/c.cpp"
+            dead_comment_abort = '    GGML_ABORT("dead-comment");'
+            _write(root, comment_ov, "void c() {\n" + dead_comment_abort + "\n}\n")
+            comment_launder_diff = (
+                "diff --git a/patches/sdcpp/98-comment.patch b/patches/sdcpp/98-comment.patch\n"
+                "deleted file mode 100644\n"
+                "--- a/patches/sdcpp/98-comment.patch\n"
+                "+++ /dev/null\n"
+                "@@ -1,7 +0,0 @@\n"
+                "-diff --git a/src/core/c.cpp b/src/core/c.cpp\n"
+                "---- /dev/null\n"
+                "-+++ b/src/core/c.cpp\n"
+                "-@@ -0,0 +1,3 @@\n"
+                "-+/*\n"
+                f"-+{dead_comment_abort}\n"
+                "-+*/\n"
+                f"diff --git a/{comment_ov} b/{comment_ov}\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                f"+++ b/{comment_ov}\n"
+                "@@ -0,0 +1,3 @@\n"
+                "+void c() {\n"
+                f"+{dead_comment_abort}\n"
+                "+}\n"
+            )
+            launder_hits = guards.run_diff_ratchet(
+                root,
+                guards.parse_added_diff_lines(comment_launder_diff),
+                removed_sdcpp_net=guards.parse_removed_sdcpp_net_lines(comment_launder_diff),
+            )
+            self.assertEqual([h.rule for h in launder_hits], ["diff_no_new_abort"])
+
+            # B2.3: End-to-end real git `--base` test for partial -U0 hunk edit + block-comment laundering.
+            git_root = root / "git_b2"
+            git_root.mkdir()
+            gcmd = [
+                "git", "-C", str(git_root),
+                "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+            ]
+            subprocess.run(gcmd + ["init", "-q"], check=True)
+            base_multi = (
+                "diff --git a/src/core/fileA.cpp b/src/core/fileA.cpp\n"
+                "--- a/src/core/fileA.cpp\n"
+                "+++ b/src/core/fileA.cpp\n"
+                "@@ -1 +1,2 @@\n"
+                " void a() {}\n"
+                "+int ok_a = 1;\n"
+                "diff --git a/src/core/fileB.cpp b/src/core/fileB.cpp\n"
+                "--- a/src/core/fileB.cpp\n"
+                "+++ b/src/core/fileB.cpp\n"
+                "@@ -1 +1,5 @@\n"
+                " void b() {\n"
+                "+    /*\n"
+                '+    GGML_ABORT("comment-in-b");\n'
+                "+    */\n"
+                '+    GGML_ABORT("live-in-b");\n'
+                " }\n"
+            )
+            _write(git_root, "patches/sdcpp/multi.patch", base_multi)
+            subprocess.run(gcmd + ["add", "."], check=True)
+            subprocess.run(gcmd + ["commit", "-q", "-m", "base"], check=True)
+
+            # Remove fileA section header and fileB's live & comment aborts, then try to smuggle BOTH into fileA overlay!
+            edited_multi = (
+                "diff --git a/src/core/fileB.cpp b/src/core/fileB.cpp\n"
+                "--- a/src/core/fileB.cpp\n"
+                "+++ b/src/core/fileB.cpp\n"
+                "@@ -1 +1,2 @@\n"
+                " void b() {\n"
+                " }\n"
+            )
+            _write(git_root, "patches/sdcpp/multi.patch", edited_multi)
+            _write(
+                git_root,
+                "patches/sdcpp/sdcpp-pipeline/overlays/src/core/fileA.cpp",
+                'void a() {\n    GGML_ABORT("live-in-b");\n    GGML_ABORT("comment-in-b");\n}\n',
+            )
+            _write(
+                git_root,
+                "patches/sdcpp/sdcpp-pipeline/overlays/src/core/fileB.cpp",
+                'void b() {\n    GGML_ABORT("comment-in-b");\n}\n',
+            )
+            subprocess.run(gcmd + ["add", "."], check=True)
+            subprocess.run(gcmd + ["commit", "-q", "-m", "attack"], check=True)
+            real_diff = guards.git_diff_against_base(git_root, "HEAD~1")
+            real_hits = guards.run_diff_ratchet(
+                git_root,
+                guards.parse_added_diff_lines(real_diff),
+                removed_sdcpp_net=guards.parse_removed_sdcpp_net_lines(
+                    real_diff, repo_root=git_root, base_ref="HEAD~1"
+                ),
+            )
+            # All 3 must be caught: fileB's live abort cannot credit fileA, and comment abort cannot credit fileA or fileB!
+            self.assertEqual([h.rule for h in real_hits], ["diff_no_new_abort"] * 3)
+
+    def test_sdcpp_empty_context_line_and_g2_v2_adversarial_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # B1: Empty context line ("") inside hunk must NOT exit hunk early in ratchet or target extractor.
+            patch_rel = "patches/sdcpp/htp-core/empty-ctx.patch"
+            patch_body = (
+                "diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "+++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "@@ -1,3 +1,7 @@\n"
+                " void f(int & x) {\n"
+                "\n"
+                '+    GGML_ABORT("bypassed");\n'
+                '+    setenv("EVIL", "1", 1);\n'
+                '+    int n = std::atoi("42");\n'
+                "+++ x;\n"
+                " }\n"
+            )
+            hits = self._run_diff(root, patch_rel, patch_body, 1, patch_body.splitlines())
+            self.assertEqual(
+                {h.rule for h in hits},
+                {"diff_no_new_abort", "diff_no_bare_setenv", "diff_no_new_atoi"},
+            )
+            targets, errs = guards._sdcpp_extract_patch_targets(root / patch_rel)
+            self.assertEqual(errs, [])
+            self.assertEqual(targets, ["ggml/src/ggml-hexagon/ggml-hexagon.cpp"])
+
+            # N1: Unquoted path with spaces in diff --git parses cleanly.
+            sp_patch = root / "spaces.patch"
+            sp_patch.write_text(
+                "diff --git a/assets/a lovely cat.png b/assets/a lovely cat.png\n"
+                "old mode 100644\n"
+                "new mode 100755\n",
+                encoding="utf-8",
+            )
+            sp_targets, sp_errs = guards._sdcpp_extract_patch_targets(sp_patch)
+            self.assertEqual(sp_errs, [])
+            self.assertEqual(sp_targets, ["assets/a lovely cat.png"])
+
+            # B3: minimal TOML parser handles quoted commas inside arrays without crashing.
+            self.assertEqual(
+                guards._sdcpp_parse_toml_minimal('items = ["a,b", "c"]\n'),
+                {"items": ["a,b", "c"]},
+            )
+
+            # B3 & N2: G2 v2 parity checks on synthetic repo.
+            _make_clean_repo(root)
+            pdir = root / "patches/sdcpp"
+            shutil.rmtree(pdir)
+            pdir.mkdir(parents=True)
+            series_toml = (
+                "schema_version = 2\n\n"
+                "[[layers]]\n"
+                'id = "htp-core"\n'
+                'path = "htp-core"\n'
+                'mode = "explicit"\n\n'
+                "[[layers]]\n"
+                'id = "sdcpp-pipeline"\n'
+                'path = "sdcpp-pipeline"\n'
+                'mode = "explicit"\n\n'
+                "[models]\n"
+                'root = "models"\n'
+                'discovery = "lexicographic_disjoint"\n'
+            )
+            _write(root, "patches/sdcpp/series.toml", series_toml)
+            base_root_lock = {
+                "prepare_version": 2,
+                "sd_commit": "a" * 40,
+                "ggml_commit": "b" * 40,
+                "base_tree": "c" * 40,
+                "series_toml_file": "series.toml",
+                "series_toml_sha256": hashlib.sha256(series_toml.encode()).hexdigest(),
+                "source_tree_mode": "derived",
+                "features": {},
+            }
+            _write(root, "patches/sdcpp/source.lock", json.dumps(base_root_lock, indent=2) + "\n")
+
+            def write_layer(lid: str, rel_dir: str, prefixes: list[str], patches: dict[str, str], overlays: dict[str, str]) -> None:
+                lt = f'layer_id = "{lid}"\nowned_prefixes = {json.dumps(prefixes)}\n'
+                ser = "".join(f"{n}\n" for n in patches)
+                _write(root, f"patches/sdcpp/{rel_dir}/layer.toml", lt)
+                _write(root, f"patches/sdcpp/{rel_dir}/series", ser)
+                p_list = []
+                for n, body in patches.items():
+                    _write(root, f"patches/sdcpp/{rel_dir}/{n}", body)
+                    p_list.append({"name": n, "sha256": hashlib.sha256(body.encode()).hexdigest()})
+                o_list = []
+                for rel_ov in sorted(overlays):
+                    body = overlays[rel_ov]
+                    _write(root, f"patches/sdcpp/{rel_dir}/overlays/{rel_ov}", body)
+                    o_list.append({"path": rel_ov, "mode": "100644", "sha256": hashlib.sha256(body.encode()).hexdigest()})
+                ll = {
+                    "lock_version": 2,
+                    "layer_id": lid,
+                    "layer_toml_sha256": hashlib.sha256(lt.encode()).hexdigest(),
+                    "series_sha256": hashlib.sha256(ser.encode()).hexdigest(),
+                    "patches": p_list,
+                    "overlays": o_list,
+                }
+                _write(root, f"patches/sdcpp/{rel_dir}/lock.json", json.dumps(ll, indent=2) + "\n")
+
+            abi = "#pragma once\n"
+            _write(root, "src/moe/sd_moe_abi.h", abi)
+            write_layer("htp-core", "htp-core", ["ggml/src/ggml-hexagon/", "include/"], {}, {})
+            write_layer(
+                "sdcpp-pipeline",
+                "sdcpp-pipeline",
+                ["include/"],
+                {},
+                {"include/sd_moe_provider.h": abi},
+            )
+            write_layer("models/krea2", "models/krea2", ["src/model/diffusion/krea2"], {}, {})
+            self.assertEqual(guards.check_sdcpp_patch_lock_integrity(root), [])
+
+            # 1. Non-standard -p1 prefix patch rejected by G2.
+            sneaky_patch = (
+                "--- krea2_dummy/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "+++ krea2_dummy/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "@@ -1 +1 @@\n-a\n+b\n"
+            )
+            write_layer("models/krea2", "models/krea2", ["krea2_dummy/"], {"sneaky.patch": sneaky_patch}, {})
+            hits_nonab = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("non-standard patch path prefix" in h.message for h in hits_nonab))
+            (root / "patches/sdcpp/models/krea2/sneaky.patch").unlink()
+            write_layer("models/krea2", "models/krea2", ["src/model/diffusion/krea2"], {}, {})
+
+            # 2. Path traversal in owned_prefixes rejected by G2.
+            write_layer("models/krea2", "models/krea2", ["../ggml/"], {}, {})
+            hits_trav = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("invalid owned_prefix" in h.message for h in hits_trav))
+            write_layer("models/krea2", "models/krea2", ["src/model/diffusion/krea2"], {}, {})
+
+            # 3. Cross-layer duplicate overlay across non-model layers rejected by G2.
+            write_layer("htp-core", "htp-core", ["ggml/src/ggml-hexagon/", "include/"], {}, {"include/sd_moe_provider.h": abi})
+            hits_dup_ov = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("duplicate overlay path" in h.message for h in hits_dup_ov))
+            shutil.rmtree(root / "patches/sdcpp/htp-core/overlays")
+            write_layer("htp-core", "htp-core", ["ggml/src/ggml-hexagon/", "include/"], {}, {})
+
+            # 4. Duplicate [[layers]] entry in series.toml rejected by G2.
+            dup_series = series_toml + '\n[[layers]]\nid = "htp-core"\npath = "htp-core"\nmode = "explicit"\n'
+            _write(root, "patches/sdcpp/series.toml", dup_series)
+            dup_lock = dict(base_root_lock, series_toml_sha256=hashlib.sha256(dup_series.encode()).hexdigest())
+            _write(root, "patches/sdcpp/source.lock", json.dumps(dup_lock, indent=2) + "\n")
+            hits_dup_l = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("duplicate layer id" in h.message for h in hits_dup_l))
+
+            # 5. `"source_tree": null` in derived mode rejected by G2.
+            _write(root, "patches/sdcpp/series.toml", series_toml)
+            null_lock = dict(base_root_lock, source_tree=None)
+            _write(root, "patches/sdcpp/source.lock", json.dumps(null_lock, indent=2) + "\n")
+            hits_null = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("must not be present in derived mode" in h.message for h in hits_null))
 
     def test_cli_main_passes_on_clean_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
