@@ -4114,146 +4114,6 @@ static void set_test_env(const char * name, const char * value) {
 #endif
 }
 
-static int test_persistent_duplex_prefix() {
-#ifdef _WIN32
-    return 0; // persistence uses POSIX advisory locks; Windows retains normal prefill
-#else
-    namespace fs = std::filesystem;
-    const auto dir = fs::current_path() / ("test-prefix-" + std::to_string(ggml_time_us()));
-    fs::create_directory(dir);
-    struct Cleanup {
-        fs::path dir;
-        std::optional<std::string> previous;
-        ~Cleanup() {
-            set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", previous ? previous->c_str() : nullptr);
-            std::error_code ec;
-            fs::remove_all(dir, ec);
-        }
-    } cleanup{dir, std::getenv("OMNI_PREFIX_SNAPSHOT_DIR")
-        ? std::optional<std::string>(std::getenv("OMNI_PREFIX_SNAPSHOT_DIR")) : std::nullopt};
-    auto model = make_duplex_hybrid_model();
-    CHECK(model);
-    auto cp = llama_context_default_params();
-    cp.n_ctx = 4096;
-    cp.n_batch = cp.n_ubatch = 32;
-    cp.n_threads = cp.n_threads_batch = 1;
-    cp.no_perf = false;
-    common_params p;
-    p.n_ctx = 4096;
-    p.n_batch = 32;
-    p.model.path = (dir / "fixture.identity").string();
-    { std::ofstream identity(p.model.path); identity << "deterministic hybrid fixture v1"; }
-    auto setup = [&](llama_context * llm) {
-        auto ctx = std::make_unique<omni_context>();
-        ctx->model = model.get();
-        ctx->ctx_llama = llm;
-        ctx->params = &p;
-        ctx->owns_model = false;
-        ctx->use_tts = false;
-        ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->retain_duplex_prefix = true;
-        ctx->media_type = 1;
-        ctx->audio_voice_clone_prompt = "<|im_start|>abc abc abc";
-        ctx->audio_assistant_prompt = "<|im_end|>cab cab";
-        return ctx;
-    };
-    const auto prepare = [&](omni_context & ctx, const std::string & ref = "") {
-        return OmniPrefixSnapshot::prepare(ctx, ctx.audio_voice_clone_prompt, ctx.audio_assistant_prompt, ref);
-    };
-    const auto key = [](const OmniPrefixSnapshot & snap) {
-        return llama_kv_snapshot_store::compute_key(snap.spec, snap.tokens.data(), snap.tokens.size());
-    };
-    llama_context_ptr first(llama_init_from_model(model.get(), cp));
-    CHECK(first);
-    auto cold = setup(first.get());
-    set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", nullptr);
-    CHECK(!prepare(*cold));
-    set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", dir.string().c_str());
-    CHECK(!prepare(*cold, "reference.wav"));
-    cold->duplex_slot_protocol = false;
-    CHECK(!prepare(*cold));
-    cold->duplex_slot_protocol = true;
-    p.n_ctx = 2048;
-    CHECK(!prepare(*cold)); // prefix prefill would require a rollover
-    p.n_ctx = 4096;
-    auto original = prepare(*cold);
-    CHECK(original);
-    CHECK(!prepare(*cold)); // concurrent owners must fall back, not race the index
-    const auto original_key = key(*original);
-    original.reset();
-    set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", p.model.path.c_str());
-    CHECK(!prepare(*cold)); // a regular file cannot contain a snapshot directory
-    set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", dir.string().c_str());
-    cold->ctx_dft = first.get();
-    p.speculative.draft.mparams.path = p.model.path;
-    CHECK(key(*prepare(*cold)) != original_key);
-    cold->ctx_dft = nullptr;
-    const auto live = llama_kv_snapshot_store::make_runtime_spec(first.get(), "fixture", GGML_TYPE_F16, GGML_TYPE_F16);
-    const auto overridden = llama_kv_snapshot_store::make_runtime_spec(first.get(), "fixture", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
-    CHECK(llama_kv_snapshot_store::compute_spec_hash(live) == llama_kv_snapshot_store::compute_spec_hash(overridden));
-    cold->audio_assistant_prompt += "a";
-    CHECK(key(*prepare(*cold)) != original_key);
-    cold->audio_assistant_prompt.pop_back();
-    p.swa_full = !p.swa_full;
-    CHECK(key(*prepare(*cold)) != original_key);
-    p.swa_full = !p.swa_full;
-    { std::ofstream identity(p.model.path, std::ios::app); identity << "changed"; }
-    CHECK(key(*prepare(*cold)) != original_key);
-    CHECK(stream_prefill(cold.get(), "", "", 0));
-    CHECK(cold->prefix_snapshot && cold->prefix_snapshot->writer.valid());
-    cold->prefix_snapshot->writer.get();
-    const auto snapshot = cold->system_state_snapshot;
-    const auto token_count = cold->n_past;
-    CHECK(!snapshot.empty() && token_count > 0);
-    const auto continue_turn = [&](llama_context * llm, std::vector<float> & logits, std::vector<llama_token> & tokens) {
-        llama_sampler_ptr greedy(llama_sampler_init_greedy());
-        llama_token input = 4;
-        for (int i = 0; i < 4; ++i) {
-            auto batch = llama_batch_get_one(&input, 1);
-            llama_pos pos[] = {token_count + i, token_count + i, token_count + i, token_count + i};
-            batch.pos = pos;
-            CHECK(llama_decode(llm, batch) == 0);
-            const auto * row = llama_get_logits_ith(llm, -1);
-            CHECK(row);
-            logits.insert(logits.end(), row, row + llama_vocab_n_tokens(llama_model_get_vocab(model.get())));
-            input = llama_sampler_sample(greedy.get(), llm, -1);
-            tokens.push_back(input);
-        }
-        return 0;
-    };
-    std::vector<float> expected_logits, restored_logits;
-    std::vector<llama_token> expected_tokens, restored_tokens;
-    CHECK(continue_turn(first.get(), expected_logits, expected_tokens) == 0);
-    cold.reset();
-    first.reset(); // No live context or in-memory prefix survives the round trip.
-    llama_context_ptr second(llama_init_from_model(model.get(), cp));
-    CHECK(second);
-    auto warm = setup(second.get());
-    const auto before_restore = llama_perf_context(second.get());
-    CHECK(stream_prefill(warm.get(), "", "", 0));
-    CHECK(llama_perf_context(second.get()).n_p_eval == before_restore.n_p_eval);
-    CHECK(llama_perf_context(second.get()).n_eval == before_restore.n_eval);
-    CHECK(warm->n_past == token_count && warm->n_keep == token_count);
-    CHECK(warm->canvas_pos.pos == token_count && warm->canvas_pos.text_pos == token_count);
-    CHECK(warm->system_state_snapshot == snapshot && warm->system_prompt_initialized);
-    CHECK(continue_turn(second.get(), restored_logits, restored_tokens) == 0);
-    CHECK(expected_logits == restored_logits && expected_tokens == restored_tokens);
-    warm.reset();
-    second.reset();
-    for (const auto & file : fs::directory_iterator(dir / "omni-prefix-v1")) {
-        if (file.path().filename().string().find("snap_") == 0 && file.path().extension() == ".bin")
-            fs::resize_file(file.path(), 7);
-    }
-    llama_context_ptr third(llama_init_from_model(model.get(), cp));
-    CHECK(third);
-    auto corrupt = setup(third.get());
-    CHECK(stream_prefill(corrupt.get(), "", "", 0));
-    CHECK(llama_perf_context(third.get()).n_p_eval > 1 && corrupt->system_state_snapshot == snapshot);
-    corrupt->prefix_snapshot->writer.get();
-    std::printf("persistent duplex prefix: fresh-context logits/tokens exact, corrupt-file prefill fallback passed\n");
-    return 0;
-#endif
-}
-
 static int test_tts_context_settings() {
     auto target = llama_context_default_params();
     target.n_ctx = 8192;
@@ -7201,6 +7061,146 @@ static int test_duplex_barge_in_cascade_three_points() {
         omni_duplex_set_encoder_hooks(ctx.get(), nullptr, nullptr);
     }
     return 0;
+}
+
+static int test_persistent_duplex_prefix() {
+#ifdef _WIN32
+    return 0; // persistence uses POSIX advisory locks; Windows retains normal prefill
+#else
+    namespace fs = std::filesystem;
+    const auto dir = fs::current_path() / ("test-prefix-" + std::to_string(ggml_time_us()));
+    fs::create_directory(dir);
+    struct Cleanup {
+        fs::path dir;
+        std::optional<std::string> previous;
+        ~Cleanup() {
+            set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", previous ? previous->c_str() : nullptr);
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{dir, std::getenv("OMNI_PREFIX_SNAPSHOT_DIR")
+        ? std::optional<std::string>(std::getenv("OMNI_PREFIX_SNAPSHOT_DIR")) : std::nullopt};
+    auto model = make_duplex_hybrid_model();
+    CHECK(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 4096;
+    cp.n_batch = cp.n_ubatch = 32;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.no_perf = false;
+    common_params p;
+    p.n_ctx = 4096;
+    p.n_batch = 32;
+    p.model.path = (dir / "fixture.identity").string();
+    { std::ofstream identity(p.model.path); identity << "deterministic hybrid fixture v1"; }
+    auto setup = [&](llama_context * llm) {
+        auto ctx = std::make_unique<omni_context>();
+        ctx->model = model.get();
+        ctx->ctx_llama = llm;
+        ctx->params = &p;
+        ctx->owns_model = false;
+        ctx->use_tts = false;
+        ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->retain_duplex_prefix = true;
+        ctx->media_type = 1;
+        ctx->audio_voice_clone_prompt = "<|im_start|>abc abc abc";
+        ctx->audio_assistant_prompt = "<|im_end|>cab cab";
+        return ctx;
+    };
+    const auto prepare = [&](omni_context & ctx, const std::string & ref = "") {
+        return OmniPrefixSnapshot::prepare(ctx, ctx.audio_voice_clone_prompt, ctx.audio_assistant_prompt, ref);
+    };
+    const auto key = [](const OmniPrefixSnapshot & snap) {
+        return llama_kv_snapshot_store::compute_key(snap.spec, snap.tokens.data(), snap.tokens.size());
+    };
+    llama_context_ptr first(llama_init_from_model(model.get(), cp));
+    CHECK(first);
+    auto cold = setup(first.get());
+    set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", nullptr);
+    CHECK(!prepare(*cold));
+    set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", dir.string().c_str());
+    CHECK(!prepare(*cold, "reference.wav"));
+    cold->duplex_slot_protocol = false;
+    CHECK(!prepare(*cold));
+    cold->duplex_slot_protocol = true;
+    p.n_ctx = 2048;
+    CHECK(!prepare(*cold)); // prefix prefill would require a rollover
+    p.n_ctx = 4096;
+    auto original = prepare(*cold);
+    CHECK(original);
+    CHECK(!prepare(*cold)); // concurrent owners must fall back, not race the index
+    const auto original_key = key(*original);
+    original.reset();
+    set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", p.model.path.c_str());
+    CHECK(!prepare(*cold)); // a regular file cannot contain a snapshot directory
+    set_test_env("OMNI_PREFIX_SNAPSHOT_DIR", dir.string().c_str());
+    cold->ctx_dft = first.get();
+    p.speculative.draft.mparams.path = p.model.path;
+    CHECK(key(*prepare(*cold)) != original_key);
+    cold->ctx_dft = nullptr;
+    const auto live = llama_kv_snapshot_store::make_runtime_spec(first.get(), "fixture", GGML_TYPE_F16, GGML_TYPE_F16);
+    const auto overridden = llama_kv_snapshot_store::make_runtime_spec(first.get(), "fixture", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    CHECK(llama_kv_snapshot_store::compute_spec_hash(live) == llama_kv_snapshot_store::compute_spec_hash(overridden));
+    cold->audio_assistant_prompt += "a";
+    CHECK(key(*prepare(*cold)) != original_key);
+    cold->audio_assistant_prompt.pop_back();
+    p.swa_full = !p.swa_full;
+    CHECK(key(*prepare(*cold)) != original_key);
+    p.swa_full = !p.swa_full;
+    { std::ofstream identity(p.model.path, std::ios::app); identity << "changed"; }
+    CHECK(key(*prepare(*cold)) != original_key);
+    CHECK(stream_prefill(cold.get(), "", "", 0));
+    CHECK(cold->prefix_snapshot && cold->prefix_snapshot->writer.valid());
+    cold->prefix_snapshot->writer.get();
+    const auto snapshot = cold->system_state_snapshot;
+    const auto token_count = cold->n_past;
+    CHECK(!snapshot.empty() && token_count > 0);
+    const auto continue_turn = [&](llama_context * llm, std::vector<float> & logits, std::vector<llama_token> & tokens) {
+        llama_sampler_ptr greedy(llama_sampler_init_greedy());
+        llama_token input = 4;
+        for (int i = 0; i < 4; ++i) {
+            auto batch = llama_batch_get_one(&input, 1);
+            llama_pos pos[] = {token_count + i, token_count + i, token_count + i, token_count + i};
+            batch.pos = pos;
+            CHECK(llama_decode(llm, batch) == 0);
+            const auto * row = llama_get_logits_ith(llm, -1);
+            CHECK(row);
+            logits.insert(logits.end(), row, row + llama_vocab_n_tokens(llama_model_get_vocab(model.get())));
+            input = llama_sampler_sample(greedy.get(), llm, -1);
+            tokens.push_back(input);
+        }
+        return 0;
+    };
+    std::vector<float> expected_logits, restored_logits;
+    std::vector<llama_token> expected_tokens, restored_tokens;
+    CHECK(continue_turn(first.get(), expected_logits, expected_tokens) == 0);
+    cold.reset();
+    first.reset(); // No live context or in-memory prefix survives the round trip.
+    llama_context_ptr second(llama_init_from_model(model.get(), cp));
+    CHECK(second);
+    auto warm = setup(second.get());
+    const auto before_restore = llama_perf_context(second.get());
+    CHECK(stream_prefill(warm.get(), "", "", 0));
+    CHECK(llama_perf_context(second.get()).n_p_eval == before_restore.n_p_eval);
+    CHECK(llama_perf_context(second.get()).n_eval == before_restore.n_eval);
+    CHECK(warm->n_past == token_count && warm->n_keep == token_count);
+    CHECK(warm->canvas_pos.pos == token_count && warm->canvas_pos.text_pos == token_count);
+    CHECK(warm->system_state_snapshot == snapshot && warm->system_prompt_initialized);
+    CHECK(continue_turn(second.get(), restored_logits, restored_tokens) == 0);
+    CHECK(expected_logits == restored_logits && expected_tokens == restored_tokens);
+    warm.reset();
+    second.reset();
+    for (const auto & file : fs::directory_iterator(dir / "omni-prefix-v1")) {
+        if (file.path().filename().string().find("snap_") == 0 && file.path().extension() == ".bin")
+            fs::resize_file(file.path(), 7);
+    }
+    llama_context_ptr third(llama_init_from_model(model.get(), cp));
+    CHECK(third);
+    auto corrupt = setup(third.get());
+    CHECK(stream_prefill(corrupt.get(), "", "", 0));
+    CHECK(llama_perf_context(third.get()).n_p_eval > 1 && corrupt->system_state_snapshot == snapshot);
+    corrupt->prefix_snapshot->writer.get();
+    std::printf("persistent duplex prefix: fresh-context logits/tokens exact, corrupt-file prefill fallback passed\n");
+    return 0;
+#endif
 }
 
 int main(int argc, char ** argv) {
