@@ -87,7 +87,6 @@ static inline void htp_get_rows_vtcm_layout_build(
     const size_t src1_raw_bytes = total_tasks * elem_size;
     const size_t src1_bytes = ((src1_raw_bytes + 127) & ~127) + 128;
 
-    L->src1_bytes = src1_bytes;
     const size_t src1_alloc_bytes = (src1_bytes + 255) & ~255;
 
     if (kernel_type != HTP_GET_ROWS_KERNEL_SAMETYPE) {
@@ -111,6 +110,8 @@ static inline void htp_get_rows_vtcm_layout_build(
         L->src0_bytes_per_hvx    = 2 * L->src0_spad_half_size;
         L->dst_bytes_per_hvx     = 2 * L->dst_spad_half_size;
     }
+
+    L->src1_bytes = src1_bytes;
 
     size_t off = 0;
     VTCM_LAYOUT_ALLOC(off, off_src1, src1_alloc_bytes);

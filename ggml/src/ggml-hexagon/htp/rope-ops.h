@@ -1,6 +1,8 @@
 #ifndef HTP_ROPE_OPS_H
 #define HTP_ROPE_OPS_H
 
+#include <string.h>
+
 #include "hex-common.h"
 #include "hex-fastdiv.h"
 #include "htp-tensor.h"
@@ -131,11 +133,17 @@ static inline void htp_rope_set_rows_vtcm_layout_build(
     uint32_t n_freq_factors,
     bool     has_rms_norm
 ) {
+    memset(L, 0, sizeof(*L));
+
+    const size_t head_dst_bytes = htp_tensor_get_row_size(dst_type, ne00);
+    if (head_dst_bytes == 0u || ne01 == 0u || n_hvx == 0u) {
+        return;
+    }
+
     const size_t src0_row_size             = (size_t) ne00 * sizeof(float);
     const size_t src0_row_size_aligned     = hex_round_up(src0_row_size, 128);
     const size_t theta_cache_size_aligned  = hex_round_up(src0_row_size, 256);
     const size_t src0_slot_bytes           = hex_round_up((size_t) ne01 * src0_row_size_aligned, 256);
-    const size_t head_dst_bytes            = htp_tensor_get_row_size(dst_type, ne00);
     const size_t dst_row_bytes             = (size_t) ne01 * head_dst_bytes;
     const size_t dst_slot_bytes            = hex_round_up(dst_row_bytes, 256);
     const size_t freq_factors_size_aligned = hex_round_up((size_t) n_freq_factors * sizeof(float), 256);
