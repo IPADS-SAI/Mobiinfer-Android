@@ -1,3 +1,4 @@
 hexagon-backend-driver.patch
 hexagon-htp-existing-ops.patch
 hexagon-abi-v2-soname-and-xqf.patch
+hexagon-rope-apply-vtcm-abi-v3.patch

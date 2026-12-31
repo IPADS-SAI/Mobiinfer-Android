@@ -49,6 +49,16 @@ struct htp_rope_apply_context {
 //   c  = matrix + 0*nb1   (cos)      s  = matrix + 1*nb1 (sin)
 //   c1 = matrix + 1*nb1 + 1*nb0      neg_s = matrix + 1*nb0   (interleaved only)
 // pe is a [2, 2, half_dim, ne2] view, so nb1 is NOT contiguous with nb0.
+#if defined(__GNUC__) || defined(__clang__)
+#define ROPE_NOINLINE __attribute__((noinline))
+#else
+#define ROPE_NOINLINE
+#endif
+
+static ROPE_NOINLINE void rope_copy_f16_f32_uu(uint8_t * dst, const uint8_t * src, uint32_t n) {
+    hvx_copy_f16_f32_uu(dst, src, n);
+}
+
 static void rope_apply_row_f32(const float * restrict src,
                                const uint8_t * restrict pe_row,
                                float * restrict dst,
@@ -83,11 +93,177 @@ static void rope_apply_row_f32(const float * restrict src,
 }
 
 
+// Pack the 4 components (m00, m01, m10, m11) of each 2x2 rotation matrix once
+// per token into 128B-aligned VTCM arrays so every head reuses VTCM instead of
+// re-reading pe from DDR. When pe has the standard contiguous [2, 2, half_dim]
+// layout, deinterleave 32 matrices (4 HVX vectors) at a time with two vdeal
+// stages; otherwise fall back to scalar gathers for arbitrary strides.
+static ROPE_NOINLINE void rope_pack_mat2x2(const uint8_t * restrict pe_row,
+                             uint32_t half_dim,
+                             uint32_t pe_mat_stride,
+                             uint32_t pe_nb0,
+                             uint32_t pe_nb1,
+                             float * restrict c0v,
+                             float * restrict nsv,
+                             float * restrict sv,
+                             float * restrict c1v) {
+    uint32_t j = 0;
+    const uint32_t epv = 128u / sizeof(float);
+    if (pe_nb0 == sizeof(float) &&
+        pe_nb1 == 2u * sizeof(float) &&
+        pe_mat_stride == 4u * sizeof(float)) {
+        const float * restrict p = (const float *) pe_row;
+        for (; j + epv <= half_dim; j += epv) {
+            const HVX_Vector v0 = hvx_vmemu(p + 4u * j + 0u * epv);
+            const HVX_Vector v1 = hvx_vmemu(p + 4u * j + 1u * epv);
+            const HVX_Vector v2 = hvx_vmemu(p + 4u * j + 2u * epv);
+            const HVX_Vector v3 = hvx_vmemu(p + 4u * j + 3u * epv);
+
+            const HVX_VectorPair p01  = Q6_W_vdeal_VVR(v1, v0, -4);
+            const HVX_VectorPair p23  = Q6_W_vdeal_VVR(v3, v2, -4);
+            const HVX_VectorPair even = Q6_W_vdeal_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -4);
+            const HVX_VectorPair odd  = Q6_W_vdeal_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -4);
+
+            hvx_vmem(c0v + j) = Q6_V_lo_W(even);
+            hvx_vmem(sv  + j) = Q6_V_hi_W(even);
+            hvx_vmem(nsv + j) = Q6_V_lo_W(odd);
+            hvx_vmem(c1v + j) = Q6_V_hi_W(odd);
+        }
+    }
+    for (; j < half_dim; j++) {
+        const uint8_t * m = pe_row + (size_t) j * pe_mat_stride;
+        c0v[j] = *(const float *) (m);
+        nsv[j] = *(const float *) (m + pe_nb0);
+        sv[j]  = *(const float *) (m + pe_nb1);
+        c1v[j] = *(const float *) (m + pe_nb1 + pe_nb0);
+    }
+}
+
+// Vectorised interleaved path: pairs (src[2*j], src[2*j+1]) are deinterleaved
+// via Q6_W_vdeal_VVR(v1, v0, -4), rotated using the pre-packed VTCM 2x2 table,
+// and re-interleaved via Q6_W_vshuff_VVR(o1, o0, -4). Preserves full general
+// 2x2 matrix semantics (m00, m01, m10, m11) and exact IEEE-754 rounding.
+static ROPE_NOINLINE void rope_apply_row_interleaved_f32_hvx(const float * restrict src,
+                                               float * restrict dst,
+                                               uint32_t half_dim,
+                                               const float * restrict c0v,
+                                               const float * restrict nsv,
+                                               const float * restrict sv,
+                                               const float * restrict c1v) {
+    const uint32_t epv = 128u / sizeof(float);
+    uint32_t j = 0;
+    for (; j + epv <= half_dim; j += epv) {
+        const HVX_Vector v0     = hvx_vmemu(src + 2u * j);
+        const HVX_Vector v1     = hvx_vmemu(src + 2u * j + epv);
+        const HVX_VectorPair ab = Q6_W_vdeal_VVR(v1, v0, -4);
+        const HVX_Vector va     = Q6_V_lo_W(ab);
+        const HVX_Vector vb     = Q6_V_hi_W(ab);
+
+        const HVX_Vector vc0 = hvx_vmemu(c0v + j);
+        const HVX_Vector vns = hvx_vmemu(nsv + j);
+        const HVX_Vector o0  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(va, vc0),
+                                                   hvx_vec_mul_f32_f32(vb, vns));
+
+        const HVX_Vector vs  = hvx_vmemu(sv  + j);
+        const HVX_Vector vc1 = hvx_vmemu(c1v + j);
+        const HVX_Vector o1  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(va, vs),
+                                                   hvx_vec_mul_f32_f32(vb, vc1));
+
+        const HVX_VectorPair out = Q6_W_vshuff_VVR(o1, o0, -4);
+        hvx_vmemu(dst + 2u * j)       = Q6_V_lo_W(out);
+        hvx_vmemu(dst + 2u * j + epv) = Q6_V_hi_W(out);
+    }
+    for (; j < half_dim; j++) {
+        const float a = src[2u * j + 0u];
+        const float b = src[2u * j + 1u];
+        dst[2u * j + 0u] = a * c0v[j] + b * nsv[j];
+        dst[2u * j + 1u] = a * sv[j]  + b * c1v[j];
+    }
+}
+
+static ROPE_NOINLINE bool rope_apply_row_interleaved_f32_hvx_a(const float * restrict src,
+                                                 float * restrict dst,
+                                                 uint32_t half_dim,
+                                                 const float * restrict c0v,
+                                                 const float * restrict nsv,
+                                                 const float * restrict sv,
+                                                 const float * restrict c1v) {
+    const uint32_t epv = 128u / sizeof(float);
+    if ((half_dim & (epv - 1u)) != 0u ||
+        ((((uintptr_t) src) | ((uintptr_t) dst) |
+          ((uintptr_t) c0v) | ((uintptr_t) nsv) |
+          ((uintptr_t) sv)  | ((uintptr_t) c1v)) & 127u) != 0u) {
+        return false;
+    }
+    for (uint32_t j = 0; j < half_dim; j += epv) {
+        const HVX_Vector v0     = hvx_vmem(src + 2u * j);
+        const HVX_Vector v1     = hvx_vmem(src + 2u * j + epv);
+        const HVX_VectorPair ab = Q6_W_vdeal_VVR(v1, v0, -4);
+        const HVX_Vector va     = Q6_V_lo_W(ab);
+        const HVX_Vector vb     = Q6_V_hi_W(ab);
+
+        const HVX_Vector vc0 = hvx_vmem(c0v + j);
+        const HVX_Vector vns = hvx_vmem(nsv + j);
+        const HVX_Vector o0  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(va, vc0),
+                                                   hvx_vec_mul_f32_f32(vb, vns));
+
+        const HVX_Vector vs  = hvx_vmem(sv  + j);
+        const HVX_Vector vc1 = hvx_vmem(c1v + j);
+        const HVX_Vector o1  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(va, vs),
+                                                   hvx_vec_mul_f32_f32(vb, vc1));
+
+        const HVX_VectorPair out = Q6_W_vshuff_VVR(o1, o0, -4);
+        hvx_vmem(dst + 2u * j)       = Q6_V_lo_W(out);
+        hvx_vmem(dst + 2u * j + epv) = Q6_V_hi_W(out);
+    }
+    return true;
+}
+
+// Direct f32->f16 store for the interleaved path. Each 32-pair iteration emits
+// 64 interleaved f32 values = 1 full 128B f16 HVX vector, matching
+// hvx_copy_f16_f32_uu bit-for-bit without the row_scratch round trip.
+static ROPE_NOINLINE bool rope_apply_row_interleaved_f16_hvx(const float * restrict src,
+                                               uint8_t * restrict dst,
+                                               uint32_t half_dim,
+                                               const float * restrict c0v,
+                                               const float * restrict nsv,
+                                               const float * restrict sv,
+                                               const float * restrict c1v) {
+    const uint32_t epv = 128u / sizeof(float);
+    if ((half_dim & (epv - 1u)) != 0u ||
+        ((((uintptr_t) src) | ((uintptr_t) dst) |
+          ((uintptr_t) c0v) | ((uintptr_t) nsv) |
+          ((uintptr_t) sv)  | ((uintptr_t) c1v)) & 127u) != 0u) {
+        return false;
+    }
+    for (uint32_t j = 0; j < half_dim; j += epv) {
+        const HVX_Vector v0     = hvx_vmem(src + 2u * j);
+        const HVX_Vector v1     = hvx_vmem(src + 2u * j + epv);
+        const HVX_VectorPair ab = Q6_W_vdeal_VVR(v1, v0, -4);
+        const HVX_Vector va     = Q6_V_lo_W(ab);
+        const HVX_Vector vb     = Q6_V_hi_W(ab);
+
+        const HVX_Vector vc0 = hvx_vmem(c0v + j);
+        const HVX_Vector vns = hvx_vmem(nsv + j);
+        const HVX_Vector o0  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(va, vc0),
+                                                   hvx_vec_mul_f32_f32(vb, vns));
+
+        const HVX_Vector vs  = hvx_vmem(sv  + j);
+        const HVX_Vector vc1 = hvx_vmem(c1v + j);
+        const HVX_Vector o1  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(va, vs),
+                                                   hvx_vec_mul_f32_f32(vb, vc1));
+
+        const HVX_VectorPair out = Q6_W_vshuff_VVR(o1, o0, -4);
+        hvx_vmem(dst + 4u * j) = hvx_vec_f32_to_f16(Q6_V_lo_W(out), Q6_V_hi_W(out));
+    }
+    return true;
+}
+
 // Vectorised non-interleaved path. src/dst halves are contiguous, so the only
 // strided access is the pe table: cos = pe_row[j*pe_mat_stride], sin = pe_row[j*pe_mat_stride+pe_nb1].
 // Pack the whole (cos,sin) table for this token once into scratch, then run the
 // rotation 128 floats at a time.
-static void rope_pack_cos_sin(const uint8_t * restrict pe_row, uint32_t half_dim,
+static ROPE_NOINLINE void rope_pack_cos_sin(const uint8_t * restrict pe_row, uint32_t half_dim,
                              uint32_t pe_mat_stride, uint32_t pe_nb1,
                              float * restrict cosv, float * restrict sinv) {
     for (uint32_t j = 0; j < half_dim; j++) {
@@ -97,7 +273,7 @@ static void rope_pack_cos_sin(const uint8_t * restrict pe_row, uint32_t half_dim
     }
 }
 
-static void rope_apply_row_f32_hvx(const float * restrict src,
+static ROPE_NOINLINE void rope_apply_row_f32_hvx(const float * restrict src,
                                    const uint8_t * restrict pe_row,
                                    float * restrict dst,
                                    uint32_t half_dim,
@@ -140,7 +316,7 @@ static void rope_apply_row_f32_hvx(const float * restrict src,
 // Aligned variant of the non-interleaved rotation: same operations and vector
 // width, used when src, dst halves, cos/sin and the half_dim stride are 128B
 // aligned.
-static bool rope_apply_row_f32_hvx_a(const float * restrict src,
+static ROPE_NOINLINE bool rope_apply_row_f32_hvx_a(const float * restrict src,
                                      float * restrict dst,
                                      uint32_t half_dim,
                                      const float * restrict cosv,
@@ -175,7 +351,7 @@ static bool rope_apply_row_f32_hvx_a(const float * restrict src,
 // whose pointers are 128B aligned skip the row_scratch round trip. The vector
 // pairing and hvx_vec_f32_to_f16 helper are the same as hvx_copy_f16_f32_uu,
 // so the stored bits match exactly.
-static bool rope_apply_row_f16_hvx(const float * restrict src,
+static ROPE_NOINLINE bool rope_apply_row_f16_hvx(const float * restrict src,
                                    uint8_t * restrict dst,
                                    uint32_t half_dim,
                                    const float * restrict cosv,
@@ -255,7 +431,7 @@ static void rope_apply_thread(unsigned int nth, unsigned int ith, void * data) {
     const uint32_t spad_dst  = htp_rope_apply_dst_slot_bytes(kp);
     uint8_t * const cos_sin_base = s_base + (size_t) HTP_ROPE_APPLY_PIPE_DEPTH * tile * ne1 * spad_row +
                                    (size_t) HTP_ROPE_APPLY_PIPE_DEPTH * tile * ne1 * spad_dst;
-    uint8_t * const row_scratch = cos_sin_base + htp_rope_apply_cos_sin_bytes(kp->half_dim);
+    uint8_t * const row_scratch = cos_sin_base + htp_rope_apply_cos_sin_bytes_ex(kp->half_dim, kp->interleaved);
 
 #if HTP_ROPE_APPLY_PIPE_DEPTH != 2
 #error "rope-apply pipeline: depth 2 is required (one read and one write slot in flight)"
@@ -287,7 +463,7 @@ static void rope_apply_thread(unsigned int nth, unsigned int ith, void * data) {
                            (size_t) ne1 * row_bytes, c);
         } else {
             dma_queue_push(dma_q, dma_make_data(s_vtcm, rctx->data_src0 + s0),
-                           spad_row, row_bytes, row_bytes, ne1);
+                           spad_row, kp->src0_row_stride, row_bytes, ne1);
         }
     }
 
@@ -315,7 +491,7 @@ static void rope_apply_thread(unsigned int nth, unsigned int ith, void * data) {
                                (size_t) ne1 * row_bytes, next_c);
             } else {
                 dma_queue_push(dma_q, dma_make_data(s_next, rctx->data_src0 + s1),
-                               spad_row, row_bytes, row_bytes, ne1);
+                               spad_row, kp->src0_row_stride, row_bytes, ne1);
             }
         }
 
@@ -329,17 +505,27 @@ static void rope_apply_thread(unsigned int nth, unsigned int ith, void * data) {
             const uint8_t * pe_r = (const uint8_t *) (uintptr_t) rctx->data_pe +
                                    (size_t) t * kp->pe_row_stride;
             if (kp->interleaved) {
+                // pack 2x2 rotation matrices once per token, then vectorise every head row
+                const size_t cs_stride = htp_rope_apply_cos_sin_stride(kp->half_dim);
+                float * c0v = (float *) (cos_sin_base + 0u * cs_stride);
+                float * nsv = (float *) (cos_sin_base + 1u * cs_stride);
+                float * sv  = (float *) (cos_sin_base + 2u * cs_stride);
+                float * c1v = (float *) (cos_sin_base + 3u * cs_stride);
+                rope_pack_mat2x2(pe_r, kp->half_dim, kp->pe_mat_stride, kp->pe_nb0, kp->pe_nb1,
+                                 c0v, nsv, sv, c1v);
                 for (uint32_t h = 0; h < ne1; h++) {
                     const float * srow = (const float *) (s_row_slot + ((size_t) tt * ne1 + h) * spad_row);
                     uint8_t * const drow = d_row_slot + ((size_t) h * c + tt) * spad_dst;
                     if (kp->dst_is_f16) {
-                        float * w = (float *) row_scratch;
-                        rope_apply_row_f32(srow, pe_r, w,
-                                           kp->half_dim, kp->pe_mat_stride, kp->pe_nb0, kp->pe_nb1, 1);
-                        hvx_copy_f16_f32_uu(drow, (const uint8_t *) w, kp->ne0);
-                    } else {
-                        rope_apply_row_f32(srow, pe_r, (float *) drow,
-                                           kp->half_dim, kp->pe_mat_stride, kp->pe_nb0, kp->pe_nb1, 1);
+                        if (!rope_apply_row_interleaved_f16_hvx(srow, drow, kp->half_dim, c0v, nsv, sv, c1v)) {
+                            float * w = (float *) row_scratch;
+                            rope_apply_row_interleaved_f32_hvx(srow, w, kp->half_dim, c0v, nsv, sv, c1v);
+                            rope_copy_f16_f32_uu(drow, (const uint8_t *) w, kp->ne0);
+                        }
+                    } else if (!rope_apply_row_interleaved_f32_hvx_a(srow, (float *) drow, kp->half_dim,
+                                                                     c0v, nsv, sv, c1v)) {
+                        rope_apply_row_interleaved_f32_hvx(srow, (float *) drow, kp->half_dim,
+                                                           c0v, nsv, sv, c1v);
                     }
                 }
             } else {
@@ -357,7 +543,7 @@ static void rope_apply_thread(unsigned int nth, unsigned int ith, void * data) {
                                                    kp->half_dim, 0, 0, cosv, sinv);
                             // Same f32->f16 rounding as ggml_cast's copy thread, so the
                             // elided cast node stays bit-exact.
-                            hvx_copy_f16_f32_uu(drow, (const uint8_t *) w, kp->ne0);
+                            rope_copy_f16_f32_uu(drow, (const uint8_t *) w, kp->ne0);
                         }
                     } else if (!rope_apply_row_f32_hvx_a(srow, (float *) drow, kp->half_dim, cosv, sinv)) {
                         rope_apply_row_f32_hvx(srow, (const uint8_t *) 0, (float *) drow,
@@ -418,17 +604,34 @@ int op_rope_apply(struct htp_ops_context * octx) {
         return HTP_STATUS_OK;
     }
 
+    const uint32_t row_bytes     = kparams->ne0 * sizeof(float);
+    const uint32_t dst_row_bytes = kparams->dst_is_f16 ? kparams->ne0 * sizeof(uint16_t) : row_bytes;
+    const uint32_t tile          = kparams->tok_tile ? kparams->tok_tile : 1;
+    if (kparams->ne0 != kparams->half_dim * 2u ||
+        kparams->ne2 == 0 ||
+        kparams->dst_row_bytes != dst_row_bytes ||
+        kparams->src0_row_stride < row_bytes ||
+        kparams->spad_row_bytes < row_bytes ||
+        htp_rope_apply_dst_slot_bytes(kparams) < dst_row_bytes ||
+        (tile > 1 && (kparams->src0_row_stride != row_bytes ||
+                      kparams->spad_row_bytes != row_bytes ||
+                      htp_rope_apply_dst_slot_bytes(kparams) != dst_row_bytes))) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
     if (!htp_ops_context_set_n_threads(octx, kparams->n_threads)) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
-    if (octx->ctx->vtcm_size < (size_t) kparams->vtcm_bytes) {
-        FARF(ERROR, "rope-apply : VTCM %zu < needed %u\n", octx->ctx->vtcm_size, kparams->vtcm_bytes);
+    const size_t half   = htp_rope_apply_vtcm_half_bytes(kparams);
+    const size_t needed = half * octx->n_threads * 2;
+    if (octx->ctx->vtcm_size < (size_t) kparams->vtcm_bytes || octx->ctx->vtcm_size < needed) {
+        FARF(ERROR, "rope-apply : VTCM %zu < needed %zu\n", octx->ctx->vtcm_size,
+             needed > (size_t) kparams->vtcm_bytes ? needed : (size_t) kparams->vtcm_bytes);
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
     uint8_t * const base = (uint8_t *) octx->ctx->vtcm_base;
-    const size_t half = htp_rope_apply_vtcm_half_bytes(kparams);
 
     struct htp_rope_apply_context rctx = {
         .octx              = octx,

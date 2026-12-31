@@ -2,7 +2,7 @@
   "lock_version": 2,
   "layer_id": "htp-core",
   "layer_toml_sha256": "8f4eec510a04e7bf3b97c192b92b15aa12724f1cf2987f3fc0a4d578e5c27127",
-  "series_sha256": "b650ce117888f63d29d138786cb65c29891b2eaf665122f2e7888c6379c9768c",
+  "series_sha256": "4ee347cefca618c3a8b0ef65dc3d21b72cad7e2d251a1c84564b25872d5b3d85",
   "patches": [
     {
       "name": "hexagon-backend-driver.patch",
@@ -15,6 +15,10 @@
     {
       "name": "hexagon-abi-v2-soname-and-xqf.patch",
       "sha256": "da0a31858475a653c9a966da44dcff97cab93914ae846432abe411a214e71554"
+    },
+    {
+      "name": "hexagon-rope-apply-vtcm-abi-v3.patch",
+      "sha256": "3fa7a766f851434b1b41efee9930b72cce5d4584931667feb62c11fe79f8ff92"
     }
   ],
   "overlays": [
@@ -61,12 +65,12 @@
     {
       "path": "ggml/src/ggml-hexagon/htp/rope-apply-ops.c",
       "mode": "100644",
-      "sha256": "8890d15c7672c4233fcd58376b4f41c03880f68770ac2504ff5cb5c6c5cc2f4f"
+      "sha256": "aa235ea76f8ed10f9387906f2ef5e24f56feea052df6619c4a6a04eb383b2b62"
     },
     {
       "path": "ggml/src/ggml-hexagon/htp/rope-apply-ops.h",
       "mode": "100644",
-      "sha256": "8bf3552d5d0b603330e4daeef8d9616a26aa81856ab124f742b000907a681d01"
+      "sha256": "a02891d8fd2cec1df1f8ce68f7ecf2a4817170a7790fc86c362edd29bf20174d"
     },
     {
       "path": "ggml/src/ggml-hexagon/htp/upscale-ops.c",

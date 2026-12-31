@@ -51,11 +51,20 @@ _Static_assert(sizeof(struct htp_rope_apply_kernel_params) <= 128, "htp_rope_app
 // Per-thread VTCM layout, shared by the host (kp->vtcm_bytes) and the DSP so the
 // offsets cannot drift:
 //   [ read slot 0 .. read slot D-1 ][ write slot 0 .. write slot D-1 ]
-//   [ packed (cos,sin) table ][ (f16 dst only) f32 row scratch ]
+//   [ packed pe table: (cos,sin) or 4-component 2x2 matrix for interleaved ]
+//   [ (f16 dst only) f32 row scratch ]
 // Each slot holds one tile of up to kp->tok_tile tokens.
-static inline uint32_t htp_rope_apply_cos_sin_bytes(uint32_t half_dim) {
-    const size_t n = (size_t) half_dim * 2 * sizeof(float);
+static inline uint32_t htp_rope_apply_cos_sin_stride(uint32_t half_dim) {
+    const size_t n = (size_t) half_dim * sizeof(float);
     return (uint32_t) ((n + 127) & ~(size_t) 127);
+}
+
+static inline uint32_t htp_rope_apply_cos_sin_bytes(uint32_t half_dim) {
+    return htp_rope_apply_cos_sin_stride(half_dim) * 2u;
+}
+
+static inline uint32_t htp_rope_apply_cos_sin_bytes_ex(uint32_t half_dim, uint32_t interleaved) {
+    return htp_rope_apply_cos_sin_stride(half_dim) * (interleaved ? 4u : 2u);
 }
 
 static inline uint32_t htp_rope_apply_dst_slot_bytes(const struct htp_rope_apply_kernel_params * kp) {
@@ -69,7 +78,7 @@ static inline uint32_t htp_rope_apply_vtcm_half_bytes(const struct htp_rope_appl
     const size_t tile = kp->tok_tile ? kp->tok_tile : 1;
     size_t n = (size_t) HTP_ROPE_APPLY_PIPE_DEPTH * tile * kp->ne1 * kp->spad_row_bytes +
                (size_t) HTP_ROPE_APPLY_PIPE_DEPTH * tile * kp->ne1 * htp_rope_apply_dst_slot_bytes(kp) +
-               htp_rope_apply_cos_sin_bytes(kp->half_dim);
+               htp_rope_apply_cos_sin_bytes_ex(kp->half_dim, kp->interleaved);
     if (kp->dst_is_f16) {
         n += (size_t) kp->spad_row_bytes + 128;
     }
