@@ -286,6 +286,11 @@ struct llama_moe_slot_runtime::impl {
 
     std::atomic<bool> stage2_step_active{false};
     int32_t stage2_step_n_rows = 0;
+    // Atomics permit reporting from the CPU custom-op worker as well as teardown.
+    std::atomic<uint64_t> stage2_graph_reasons[(size_t) llama_moe::stage2_reason::count]{};
+    std::atomic<uint64_t> stage2_step_checks{0}, stage2_steps_completed{0};
+    std::atomic<uint64_t> stage2_cpu_fallbacks{0}, stage2_miss_callbacks{0};
+    void report_stage2_attribution() const;
     uint64_t stage2_steps_run = 0;
     uint64_t stage2_decode_steps = 0;
     uint64_t stage2_last_grad_step = 0;

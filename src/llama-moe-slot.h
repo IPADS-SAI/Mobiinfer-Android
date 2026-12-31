@@ -4,6 +4,7 @@
 #include "ggml-backend.h"
 #include "llama-moe-config.h"
 #include "llama-moe-step.h"
+#include "llama-moe-stage2-attribution.h"
 
 #include <memory>
 #include <vector>
@@ -86,6 +87,9 @@ public:
     /// Stage-2: true when `layer` can run HTP_OP_MOE_MAP_SLOTS on DSP with
     /// early-break/resume on miss (partial-resident decode window, e.g. W < n_expert).
     bool layer_dsp_stage2_eligible(int layer, int n_rows) const;
+    llama_moe::stage2_reason layer_dsp_stage2_reason(int layer, int n_rows) const;
+    void record_stage2_graph_reason(llama_moe::stage2_reason reason);
+    void record_stage2_callback(bool dsp_miss);
     ggml_tensor * build_stage2_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,

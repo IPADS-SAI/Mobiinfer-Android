@@ -680,6 +680,12 @@ foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b test-moe-c-boundary-
     set_tests_properties(${test} PROPERTIES TIMEOUT 60)
 endforeach()
 
+# Ordered, lazy Stage-2 graph/runtime eligibility attribution (no backend).
+add_executable(test-moe-stage2-attribution test-moe-stage2-attribution.cpp)
+target_include_directories(test-moe-stage2-attribution PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_test(test-moe-stage2-attribution)
+set_tests_properties(test-moe-stage2-attribution PROPERTIES TIMEOUT 10)
+
 # Read-only moe_profile v1 schema/parser/serializer and MoE package verification tests.
 add_executable(test-moe-profile test-moe-profile.cpp)
 target_include_directories(test-moe-profile PRIVATE
@@ -1512,6 +1518,7 @@ set(MOBI_L0_CTESTS
     test-moe-route
     test-moe-runtime-config
     test-moe-shared-pf-dec-pool
+    test-moe-stage2-attribution
     test-moe-stage2-lifecycle
     test-moe-step
     test-moe-unmap-state
