@@ -129,11 +129,11 @@ interface HomeDrawerCallbacks {
  *
  * The host owns the drawer container, edge gestures, back handling and
  * open/close animation. Give this composable the drawer bounds with the
- * historical 304dp width (see [HomeDrawerWidth]) and pass any system bar /
- * display-cutout insets through [contentPadding] so the surface fills the
- * drawer while content keeps the former `fitsSystemWindows` padding; if an
- * outer container already applies those insets, leave [contentPadding] empty
- * to avoid double padding. The composable paints its own
+ * historical 304dp width (see [HomeDrawerWidth]); [HomeScreen]'s overlay adds
+ * system-bar, display-cutout and navigation-bar safe padding around the drawer
+ * content while the sheet surface stays full-bleed. Pass any extra host
+ * padding through [contentPadding]; when hosting [HomeDrawer] standalone, the
+ * host supplies its own safe-area padding. The composable paints its own
  * `settings_card_surface` background and fills the remaining height with the
  * conversation list.
  *
