@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import runpy
 import shutil
 import struct
@@ -949,6 +950,35 @@ class TestPrepareSdCpp(unittest.TestCase):
             j = json.loads(r.stdout)
             self.assertEqual(j["source_tree"], j1["source_tree"])
             self.assertEqual(j["source_key"], j1["source_key"])
+
+        # Verify HTP image ABI v2+ and dedicated image-specific SONAME target landed.
+        src = Path(j1["source_dir"])
+        htp_ops = (src / "ggml/src/ggml-hexagon/htp/htp-ops.h").read_text(encoding="utf-8")
+        m_abi = re.search(r"^\s*#\s*define\s+HTP_IMG_IFACE_ABI_VERSION\s+(\d+)u\b", htp_ops, re.MULTILINE)
+        self.assertIsNotNone(m_abi, "missing HTP_IMG_IFACE_ABI_VERSION definition")
+        assert m_abi is not None
+        self.assertGreaterEqual(int(m_abi.group(1)), 2)
+        htp_cmake = (src / "ggml/src/ggml-hexagon/htp/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("set(HTP_LIB ggml-htp-img-${DSP_VERSION})", htp_cmake)
+
+    def test_htp_abi_soname_xqf_patch_scoped_to_expected_files(self) -> None:
+        patch_path = REPO_ROOT / "patches/sdcpp/htp-core/hexagon-abi-v2-soname-and-xqf.patch"
+        self.assertTrue(patch_path.is_file(), f"missing {patch_path}")
+        touched = [
+            line.split(" b/", 1)[1].strip()
+            for line in patch_path.read_text(encoding="utf-8").splitlines()
+            if line.startswith("diff --git ")
+        ]
+        self.assertEqual(
+            touched,
+            [
+                "ggml/src/ggml-hexagon/CMakeLists.txt",
+                "ggml/src/ggml-hexagon/htp/CMakeLists.txt",
+                "ggml/src/ggml-hexagon/htp/cmake-toolchain.cmake",
+                "ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "ggml/src/ggml-hexagon/htp/ssm-conv.c",
+            ],
+        )
 
 
 if __name__ == "__main__":

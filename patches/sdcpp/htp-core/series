@@ -1,2 +1,3 @@
 hexagon-backend-driver.patch
 hexagon-htp-existing-ops.patch
+hexagon-abi-v2-soname-and-xqf.patch
