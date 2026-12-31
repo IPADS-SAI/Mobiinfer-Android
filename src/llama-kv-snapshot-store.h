@@ -104,6 +104,10 @@ public:
             ggml_type             type_k,
             ggml_type             type_v);
 
+    // Opt-in stricter spec: effective memory types, batching, SWA and recurrent execution config.
+    static llama_kv_snapshot_context_spec make_runtime_spec(
+            const llama_context * ctx, const std::string & model_id, ggml_type type_k, ggml_type type_v);
+
     // Compute a 64-hex-char SHA-256 digest of the context compatibility spec.
     static std::string compute_spec_hash(const llama_kv_snapshot_context_spec & spec);
 
@@ -138,6 +142,14 @@ public:
             llama_context                        * ctx_dft       = nullptr,
             const llama_kv_snapshot_context_spec * dft_spec      = nullptr,
             uint64_t                             * out_dft_bytes = nullptr);
+
+    // Persist immutable state_seq_get_data() captures without touching live contexts.
+    // Caller guarantees tokens/spec describe the captures (flags=0, sequence 0).
+    bool save_captured_snapshot(
+            const std::vector<uint8_t> & state, const std::vector<llama_token> & tokens,
+            const llama_kv_snapshot_context_spec & spec,
+            const std::vector<uint8_t> & draft = {},
+            const llama_kv_snapshot_context_spec * dft_spec = nullptr);
 
     // Validate compatibility spec, path containment, file integrity, and load sequence
     // `seq_id` into `ctx` (and optionally `ctx_dft` when a matching `.dft.bin` sidecar
@@ -182,6 +194,12 @@ public:
     std::vector<llama_kv_snapshot_entry_info> list_entries() const;
 
 private:
+    bool save_snapshot_impl(
+            llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens,
+            const llama_kv_snapshot_context_spec & spec, std::string * out_key, uint64_t * out_bytes,
+            llama_context * ctx_dft, const llama_kv_snapshot_context_spec * dft_spec, uint64_t * out_dft_bytes,
+            const std::vector<uint8_t> * state = nullptr, const std::vector<uint8_t> * draft = nullptr);
+
     struct entry_record {
         std::string key;
         std::string spec_hash;

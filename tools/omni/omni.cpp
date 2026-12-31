@@ -3,6 +3,7 @@
 #include "audition.h"
 #include "duplex-cpu-budget.h"
 #include "omni.h"
+#include "omni-prefix-snapshot.h"
 #include "sidecar-paths.h"
 #include "omni_speech_pipeline.h"
 #include "token2wav/token2wav-impl.h"
@@ -15723,9 +15724,22 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
         const bool matching_prefix = key && ctx_omni->duplex_prefix_key &&
             !ctx_omni->system_state_snapshot.empty() && *key == *ctx_omni->duplex_prefix_key;
         const auto & audio_prefix = ctx_omni->duplex_audio_prefix;
-        const bool restored = matching_prefix && omni_load_system_sequence(ctx_omni, /*warm_begin=*/ true) &&
+        const bool warm_restored = matching_prefix && omni_load_system_sequence(ctx_omni, /*warm_begin=*/ true) &&
             (ref.empty() || (audio_prefix && ctx_omni->ctx_audio &&
                              audition_restore_prefix_state(ctx_omni->ctx_audio, *audio_prefix)));
+        ctx_omni->prefix_snapshot.reset(); // join any previous immutable writer before reopening its store
+        if (!warm_restored && !matching_prefix) {
+            ctx_omni->prefix_snapshot = OmniPrefixSnapshot::prepare(*ctx_omni, voice_clone_prompt, assistant_prompt, ref);
+        }
+        const bool disk_restored = ctx_omni->prefix_snapshot && [&] {
+            auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
+            return ctx_omni->prefix_snapshot->restore(*ctx_omni);
+        }();
+        const bool restored = warm_restored || disk_restored;
+        if (disk_restored) {
+            omni_save_system_state_snapshot(ctx_omni);
+            ctx_omni->duplex_prefix_key = std::move(key);
+        }
         if (restored) {
             ctx_omni->n_keep = ctx_omni->n_past;
             LOG_INF("omni: restored duplex prefix (llm_bytes=%zu draft_bytes=%zu apm_bytes=%zu n_past=%d)\n",
@@ -15789,6 +15803,7 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
                 return false;
             }
             omni_save_system_state_snapshot(ctx_omni);
+            if (ctx_omni->prefix_snapshot) ctx_omni->prefix_snapshot->save(*ctx_omni);
             constexpr size_t max_snapshot_bytes = 128 * 1024 * 1024;
             const size_t llm_bytes = ctx_omni->system_state_snapshot.size();
             const size_t draft_bytes = ctx_omni->system_dft_state_snapshot.size();
