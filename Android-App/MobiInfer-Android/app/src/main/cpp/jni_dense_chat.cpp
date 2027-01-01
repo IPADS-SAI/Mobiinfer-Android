@@ -33,6 +33,8 @@ void DenseSession::reset_long_term_states(bool clear_kv_cache) {
     context_truncated_ = false;
     image_prefilled_ = false;
     vision_mode_ = false;
+    vision_reply_open_ = false;
+    vision_turn_close_.clear();
 
     if (clear_kv_cache && context_) {
         llama_memory_clear(llama_get_memory(context_), false);
@@ -168,6 +170,22 @@ std::string DenseSession::chat_add_and_format(
     return formatted;
 }
 
+void DenseSession::record_assistant_reply() {
+    chat_add_and_format(kRoleAssistant, strip_think_for_generic_history(assistant_ss_.str()));
+}
+
+// Hand-built vision ChatML renders "<|im_end|>\n" after each reply. The model
+// generates only <|im_end|>; a reply cut by the token limit or cancellation has
+// neither. Returns what the next turn must decode first, recording a cut reply.
+const std::string & DenseSession::close_vision_reply() {
+    if (vision_reply_open_) {
+        vision_reply_open_ = false;
+        record_assistant_reply();
+        vision_turn_close_ = "<|im_end|>\n";
+    }
+    return vision_turn_close_;
+}
+
 int DenseSession::decode_tokens_in_batches(
         const llama_tokens & tokens,
         llama_pos start_pos,
@@ -225,6 +243,8 @@ int DenseSession::apply_system_prompt(const std::string & prompt, bool keep_stat
     if (!keep_state) {
         reset_short_term_states();
     }
+    vision_reply_open_ = false;
+    vision_turn_close_.clear();
 
     if (current_position_ == 0 && use_qwen_text_template()) {
         // Qwen3.5 requires a user message. Render both together on the first
@@ -395,9 +415,18 @@ int DenseSession::prefill_image_bitmap(mtmd_bitmap * bitmap, const char * caller
         llama_memory_seq_rm(llama_get_memory(context_), 0, system_prompt_position_, -1);
         current_position_ = system_prompt_position_;
     };
+    const bool tools = !tool_schemas_json_.empty() || !tool_schemas_pending_json_.empty();
+    const std::string close = tools ? std::string() : close_vision_reply();
     if (tight_vmem && current_position_ > system_prompt_position_ + 1) {
+        // Drops the previous reply too, so it needs no end of turn.
         reclaim_vision_context();
+    } else if (!close.empty() && generic_restore_eval_text(close) != 0) {
+        LOGe("%s: failed to end the previous reply", caller);
+        mtmd_input_chunks_free(chunks);
+        return 5;
     }
+    vision_reply_open_ = false;
+    vision_turn_close_.clear();
 
     llama_pos new_n_past;
     bool eval_failed = mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
@@ -490,6 +519,9 @@ int DenseSession::process_user_prompt(
             LOGi("%s: live-updated dense sampler temperature to %.1f", __func__, static_cast<double>(desired_temp));
         }
     }
+    const bool vision_chatml = ctx_vision_ && tool_schemas_json_.empty() && tool_schemas_pending_json_.empty();
+    // Before reset_short_term_states(), which drops the text of a cut reply.
+    const std::string turn_close = vision_chatml ? close_vision_reply() : std::string();
     reset_short_term_states();
 
     LOGd("%s: User prompt received: \n%s", __func__, prompt.c_str());
@@ -530,6 +562,7 @@ int DenseSession::process_user_prompt(
              __func__, formatted_user_prompt.size());
         image_prefilled_ = false;
     } else if (ctx_vision_) {
+        formatted_user_prompt = turn_close;
         if (!(is_moe_ && image_prefilled_)) formatted_user_prompt += "<|im_start|>user\n";
         formatted_user_prompt += content_for_format + "<|im_end|>\n";
         formatted_user_prompt += assistant_turn_prefix();
@@ -640,6 +673,8 @@ int DenseSession::process_user_prompt(
         }
         qwen_text_tail_ = QwenTextTail::open;
     }
+    vision_turn_close_.clear();
+    vision_reply_open_ = vision_chatml;
     stop_generation_position_ = current_position_ + n_predict;
     return 0;
 }
@@ -692,7 +727,11 @@ DenseTokenStep DenseSession::generate_next_token() {
             qwen_text_tail_ = QwenTextTail::eog;
             return { true, {} };
         }
-        chat_add_and_format(kRoleAssistant, strip_think_for_generic_history(assistant_ss_.str()));
+        record_assistant_reply();
+        if (vision_reply_open_) {
+            vision_reply_open_ = false;
+            vision_turn_close_ = "\n";
+        }
         return { true, {} };
     }
 
