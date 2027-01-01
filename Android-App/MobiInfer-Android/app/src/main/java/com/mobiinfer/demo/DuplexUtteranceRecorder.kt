@@ -61,6 +61,9 @@ class DuplexUtteranceRecorder(
             previous
         } else {
             if (latestTurnId?.let { turnId <= it } == true) return
+            // Transcript publication can lag the next microphone unit after barge-in.
+            // Seal the previous turn before replacing it, subject to the retention limits.
+            previous?.let { finishTurn(it.id) }
             ActiveTurn(turnId, clockMs()).also {
                 active = it
                 latestTurnId = turnId
