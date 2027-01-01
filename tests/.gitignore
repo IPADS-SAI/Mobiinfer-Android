@@ -3,5 +3,7 @@
 !snapshots/
 *.o
 ggml-common.h
+!dense-jni-host/
+!dense-jni-host/android/
 **/*.swp
 !peg-parser

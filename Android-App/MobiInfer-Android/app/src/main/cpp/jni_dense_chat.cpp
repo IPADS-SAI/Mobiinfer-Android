@@ -706,12 +706,20 @@ DenseTokenStep DenseSession::generate_next_token() {
     auto new_token_chars = common_token_to_piece(context_, new_token_id);
     cached_token_chars_ += new_token_chars;
 
-    if (jni_utf8::is_valid_utf8(cached_token_chars_) ||
-        !jni_utf8::has_incomplete_utf8_tail(cached_token_chars_)) {
-        std::string emitted = cached_token_chars_;
+    size_t emit_bytes = cached_token_chars_.size();
+    if (jni_utf8::has_incomplete_utf8_tail(cached_token_chars_)) {
+        // Keep only the unfinished character. A limit or cancellation may
+        // prevent another token from arriving to complete it.
+        --emit_bytes;
+        while ((static_cast<unsigned char>(cached_token_chars_[emit_bytes]) & 0xC0) == 0x80) {
+            --emit_bytes;
+        }
+    }
+    if (emit_bytes > 0) {
+        std::string emitted = cached_token_chars_.substr(0, emit_bytes);
         LOGv("id: %d,\tcached: `%s`,\tnew: `%s`", new_token_id, cached_token_chars_.c_str(), new_token_chars.c_str());
-        assistant_ss_ << cached_token_chars_;
-        cached_token_chars_.clear();
+        assistant_ss_ << emitted;
+        cached_token_chars_.erase(0, emit_bytes);
         return { false, std::move(emitted) };
     }
 
