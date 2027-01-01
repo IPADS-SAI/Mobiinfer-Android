@@ -2300,7 +2300,8 @@ bool audition_read_binary_file(const char * fname, std::vector<uint8_t> * buf_re
 
 static struct omni_embed * omni_audio_embed_make_with_bytes(
         audition_ctx * ctx_audio, int n_threads, audition_audio_u8 * audio, std::mutex * vulkan_mtx = nullptr) {
-    audition_audio_f32 * res_auds = audition_audio_f32_init();
+    // audition_audio_preprocess() allocates *out_mel itself; a pre-allocated object would leak.
+    audition_audio_f32 * res_auds = nullptr;
     // printf("omni_audio_embed_make_with_bytes 1 :\n");
     if (!audition_audio_preprocess(ctx_audio, audio, &res_auds)) {
         LOG_ERR("%s: failed to preprocess audio file\n", __func__);
