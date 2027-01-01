@@ -100,8 +100,13 @@ void server_queue::pop_deferred_task(int id_slot) {
     condition_tasks.notify_one();
 }
 
-void server_queue::wait_until_no_sleep() {
+void server_queue::wait_until_no_sleep(bool hold) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (hold) {
+        // taken under the same lock start_loop() uses to decide to sleep, so an
+        // admitted handler can never observe an awake server that then unloads
+        ++n_sleep_holds;
+    }
     if (!sleeping) {
         return;
     } else {
@@ -115,6 +120,13 @@ void server_queue::wait_until_no_sleep() {
             return !sleeping || terminated;
         });
     }
+}
+
+void server_queue::release_sleep_hold() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    GGML_ASSERT(n_sleep_holds > 0);
+    --n_sleep_holds;
+    time_last_task = ggml_time_ms();
 }
 
 void server_queue::terminate() {
@@ -185,7 +197,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
-        if (idle_sleep_ms < 0) {
+        if (idle_sleep_ms < 0 || n_sleep_holds > 0) {
             return false;
         }
         int64_t now = ggml_time_ms();
