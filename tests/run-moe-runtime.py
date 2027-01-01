@@ -218,6 +218,13 @@ def check_prefill(probe: Path, lib_dir: Path, model: Path, pack: Path,
 
 
 def run_case(probe: Path, case: str, tmp: Path) -> None:
+    if case == "cpu-mmap-load":
+        # 24 MiB of routed weights, with no inference or full-size model needed.
+        model, _ = make_fixture("qwen3moe", 1, 64, tmp, expert_width=1024)
+        result = subprocess.run([probe, model], timeout=45)
+        if result.returncode:
+            sys.exit(result.returncode)  # Preserve SKIP=77 if pagemap is unavailable.
+        return
     if case == "prefetch-threshold":
         for arch, layers, experts in (("qwen3moe", 3, 8), ("qwen35moe", 4, 8),
                                       ("qwen3moe", 3, 4), ("qwen35moe", 3, 4)):

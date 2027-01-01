@@ -1745,6 +1745,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // On early return these locks must be released before the loader drops its mappings.
     llama_mlocks mlock_mmaps;
     bool prefetch = !demand_page_ple;
+    // Android's oversized standard-MoE CPU plan keeps weights file-backed, with
+    // an explicit empty accelerator list and repacking disabled. Populating its
+    // entire mapping would fault in every expert before the first routed read.
+    if (ml.use_mmap && hparams.n_expert && !moe_slot_bank_enabled() &&
+        params.load_mode == LLAMA_LOAD_MODE_MMAP && params.no_host && !params.use_extra_bufts &&
+        params.n_gpu_layers == 0 && params.devices && !params.devices[0]) {
+        prefetch = false;
+        LLAMA_LOG_INFO("%s: demand paging CPU MoE weights\n", __func__);
+    }
 #if defined(__ANDROID__)
     // The portable cache reads routed experts directly. Populating the entire
     // mapping first would read even the experts never selected by this chat.
