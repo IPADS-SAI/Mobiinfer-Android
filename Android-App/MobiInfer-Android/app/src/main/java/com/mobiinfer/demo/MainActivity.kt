@@ -1510,6 +1510,8 @@ class MainActivity : AppCompatActivity() {
             conversationDrawerController.setSelecting(false)
             conversationDrawerController.updateSelectionControls()
 
+            // A closed call can still publish its final turn or recap during teardown.
+            if (omniConversationId in ids) omniConversationId = null
             val current = currentConversationId
             val deleteToken = if (current in ids) {
                 // Silence callbacks and detach so queued checkpoints cannot recreate the chat.
