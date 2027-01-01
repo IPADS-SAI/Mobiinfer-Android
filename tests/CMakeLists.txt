@@ -248,6 +248,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     endif()
 
     if (LLAMA_BUILD_SERVER)
+        add_executable(test-http-url test-http-url.cpp)
+        target_compile_features(test-http-url PRIVATE cxx_std_17)
+        target_include_directories(test-http-url PRIVATE ../common ../vendor)
+        target_link_libraries(test-http-url PRIVATE cpp-httplib)
+        llama_test(test-http-url)
+
         add_executable(test-server-moe-prefill-error test-server-moe-prefill-error.cpp)
         target_include_directories(test-server-moe-prefill-error PRIVATE ../tools/server ../src)
         target_link_libraries(test-server-moe-prefill-error PRIVATE server-context llama llama-common)
@@ -1479,6 +1485,7 @@ set(MOBI_L0_CTESTS
     test-htp-prof-contract
     test-htp-repack-partial
     test-htp-slab-table
+    test-http-url
     test-image-policy
     test-jni-c-abi-guard
     test-jni-moe-plan
