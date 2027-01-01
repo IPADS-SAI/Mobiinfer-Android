@@ -1,6 +1,8 @@
 *
 !*.*
 !snapshots/
+!host-android/
+!host-android/android/
 *.o
 ggml-common.h
 **/*.swp

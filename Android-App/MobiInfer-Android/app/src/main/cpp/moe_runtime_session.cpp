@@ -76,6 +76,7 @@ inline void clear_local_conversation_state(ImplT & impl) {
     std::vector<common_chat_msg>().swap(impl.messages);
     std::vector<raw_buffer>().swap(impl.files);
     std::string().swap(impl.pending_media);
+    impl.pending_file_count = 0;
     std::string().swap(impl.response);
     std::string().swap(impl.reasoning);
     impl.reasoning_started         = false;
@@ -481,6 +482,7 @@ void MoeRuntime::addImage(const uint8_t * data, size_t size) {
     if (impl->reader) throw std::runtime_error("Cannot attach an image during generation");
     check_not_reset_dirty(*impl, "attach image");
     impl->files.emplace_back(data, data + size);
+    ++impl->pending_file_count;
     impl->pending_media += get_media_marker();
 }
 
@@ -491,6 +493,17 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     }
     if (impl->reader) throw std::runtime_error("A completion is already active");
     check_not_reset_dirty(*impl, "submit prompt");
+    // From here on the staged media belongs to this attempt. If it fails or
+    // returns before the request is posted, drop the media with the turn.
+    struct PendingMediaRollback {
+        MoeRuntime::Impl * impl;
+        bool armed = true;
+        ~PendingMediaRollback() {
+            if (armed) {
+                impl->discard_pending_media();
+            }
+        }
+    } media_rollback{impl.get()};
     // Clear prior turn's native diagnostics at submit() entry so any pre-slot
     // failure (vision reload, template error, early cancel) never leaks Turn N-1.
     {
@@ -720,6 +733,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
          (double) task.params.sampling.temp);
     reader->post_task(std::move(task));
     impl->pending_user_turn.emplace(std::move(msg));
+    media_rollback.armed = false; // finish() or the first result now owns the media
     impl->reader = std::move(reader);
     active_guard.flag = nullptr; // Ownership transferred to active request until finish().
 }
@@ -742,6 +756,7 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
             impl->messages.push_back(std::move(*impl->pending_user_turn));
             impl->pending_user_turn.reset();
             impl->pending_media.clear();
+            impl->pending_file_count = 0;
         }
         if (partial) {
             if (partial->is_progress) {
@@ -942,6 +957,7 @@ void MoeRuntime::restore(const std::vector<RestoreTurn> & turns) {
     impl->messages.clear();
     impl->files.clear();
     impl->pending_media.clear();
+    impl->pending_file_count = 0;
     impl->response.clear();
     for (const auto & turn : turns) {
         common_chat_msg msg;
