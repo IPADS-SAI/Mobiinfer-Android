@@ -282,6 +282,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         llama_test(test-server-hybrid-multiturn-cache)
         set_tests_properties(test-server-hybrid-multiturn-cache PROPERTIES TIMEOUT 60)
 
+        add_executable(test-server-reader-deadline test-server-reader-deadline.cpp)
+        target_include_directories(test-server-reader-deadline PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+        target_link_libraries(test-server-reader-deadline PRIVATE server-context llama llama-common Threads::Threads)
+        llama_test(test-server-reader-deadline)
+        set_tests_properties(test-server-reader-deadline PROPERTIES TIMEOUT 60)
+
         add_executable(test-server-mtmd-safety test-server-mtmd-safety.cpp)
         target_compile_features(test-server-mtmd-safety PRIVATE cxx_std_17)
         target_include_directories(test-server-mtmd-safety PRIVATE
@@ -1555,6 +1561,7 @@ set(MOBI_L0_CTESTS
     test-server-omni-safety
     test-omni-jni-safety
     test-server-paged-kv
+    test-server-reader-deadline
     test-server-runtime-config
     test-server-thermal-guard
     test-spec-adaptive-ngram
