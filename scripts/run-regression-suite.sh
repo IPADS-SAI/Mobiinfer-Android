@@ -49,6 +49,7 @@ HEXAGON_HOST_TEST_SCRIPTS=(
     ggml/src/ggml-hexagon/tests/run-repack-unaligned-k-test.sh
     ggml/src/ggml-hexagon/tests/run-shexp-vtcm-pin-test.sh
     ggml/src/ggml-hexagon/tests/run-slab-nx-colocated-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-solve-tri-kparams-test.sh
     ggml/src/ggml-hexagon/tests/run-swiglu-mmid-fusion-test.sh
     ggml/src/ggml-hexagon/tests/run-top-k-mask-fusion-test.sh
     ggml/src/ggml-hexagon/tests/run-wide-chunk-routes-test.sh

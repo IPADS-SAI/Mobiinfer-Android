@@ -1084,7 +1084,16 @@ static bool htp_kparams_solve_solve_tri(
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op;
 
+    if (!src0 || !src1 || !dst) {
+        return false;
+    }
     if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->ne[0] <= 0 || src1->ne[0] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0) {
+        return false;
+    }
+    if (src0->ne[0] > UINT32_MAX || src1->ne[0] > (int64_t) (UINT32_MAX - 31u)) {
         return false;
     }
     if (src0->ne[0] != src0->ne[1] || src0->ne[1] != src1->ne[1] ||
@@ -1092,14 +1101,40 @@ static bool htp_kparams_solve_solve_tri(
         !ggml_are_same_shape(src1, dst)) {
         return false;
     }
+    if (ggml_is_permuted(src0) || ggml_is_permuted(src1) || ggml_is_permuted(dst) ||
+        !ggml_is_contiguous_rows(src0) || !ggml_is_contiguous_rows(src1) || !ggml_is_contiguous_rows(dst) ||
+        src0->nb[0] != sizeof(float) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
+        (src0->ne[1] > 1 && src0->nb[1] != (size_t) src0->ne[0] * sizeof(float)) ||
+        (src1->ne[1] > 1 && src1->nb[1] != (size_t) src1->ne[0] * sizeof(float)) ||
+        (dst->ne[1]  > 1 && dst->nb[1]  != (size_t) dst->ne[0]  * sizeof(float))) {
+        return false;
+    }
+    if (htp_session_tensor_is_extended(sess, src0) ||
+        htp_session_tensor_is_extended(sess, src1) ||
+        htp_session_tensor_is_extended(sess, dst)) {
+        return false;
+    }
 
-    const uint32_t max_hvx_sess      = htp_session_n_hvx(sess);
+    const uint32_t max_hvx_sess = htp_session_n_hvx(sess);
+    if (max_hvx_sess == 0) {
+        return false;
+    }
+
+    const uint64_t total_batches_64 = (uint64_t) src0->ne[2] * (uint64_t) src0->ne[3];
+    if (total_batches_64 == 0 || total_batches_64 > UINT32_MAX) {
+        return false;
+    }
+
     const uint32_t k                 = (uint32_t) src1->ne[0];
     const uint32_t col_block         = 32;
     const uint32_t k_chunks          = (k + col_block - 1) / col_block;
-    const uint32_t total_batches     = (uint32_t) (src0->ne[2] * src0->ne[3]);
+    const uint32_t total_batches     = (uint32_t) total_batches_64;
     const bool     batched           = total_batches >= max_hvx_sess;
-    const uint32_t total_jobs        = batched ? total_batches : (total_batches * k_chunks);
+    const uint64_t total_jobs_64     = batched ? total_batches_64 : (total_batches_64 * (uint64_t) k_chunks);
+    if (total_jobs_64 == 0 || total_jobs_64 > UINT32_MAX) {
+        return false;
+    }
+    const uint32_t total_jobs        = (uint32_t) total_jobs_64;
     const uint32_t max_hvx           = (std::max)(1u, total_jobs);
     const uint32_t n_hvx             = (std::min)(max_hvx_sess, max_hvx);
     const uint32_t batch_size        = (uint32_t) dst->nb[2];
