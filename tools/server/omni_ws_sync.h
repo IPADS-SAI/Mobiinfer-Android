@@ -262,11 +262,14 @@ struct WsAudioCallbackState {
 
         const auto accept_write = [&] {
             std::lock_guard<std::mutex> lk(mtx);
-            if (detached || generation != response_generation || !is_current(generation) ||
-                response_id != resp_id) {
+            // A full-duplex tick changes response_id but keeps the generation of
+            // continuing speech, so PCM already in flight stays deliverable. It is
+            // still sent under its original id and does not mark the new response.
+            // Replacement turns, barge-in and stop advance the generation.
+            if (detached || generation != response_generation || !is_current(generation)) {
                 return false;
             }
-            emitted_audio = true;
+            emitted_audio = emitted_audio || response_id == resp_id;
             return true;
         };
         send_fn(*guard.get(), session_id, resp_id, resp_start, accept_write);

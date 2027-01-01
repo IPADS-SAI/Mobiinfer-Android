@@ -496,6 +496,39 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
     }
 }
 
+void test_ws_duplex_tick_keeps_inflight_audio() {
+    FakeWebSocket ws;
+    omni_context ctx;
+    WsAudioCallbackState<FakeWebSocket> audio;
+    audio.ws_lease = std::make_shared<WsTransportLease<FakeWebSocket>>(&ws);
+    const auto generation = ctx.audio_generation.load();
+    const auto current = [&](uint64_t g) { return g == ctx.audio_generation.load(); };
+    const float pcm = 0.25f;
+    audio.begin_response("tick1", generation, std::chrono::steady_clock::now());
+    audio.on_audio_chunk(&pcm, 1, generation, current,
+        [&](auto & transport, const auto &, const auto & id, auto, const auto & accept) {
+            // The next full-duplex tick starts while this PCM is being prepared;
+            // the speech continues in the same generation.
+            audio.begin_response("tick2", generation, std::chrono::steady_clock::now());
+            const bool allowed = accept();
+            CHECK(allowed);
+            if (allowed) transport.send(id);
+        });
+    CHECK(ws.sent == std::vector<std::string>{"tick1"});
+    // PCM of the earlier response does not make tick2 a speaking response.
+    CHECK(!audio.emitted_audio);
+
+    audio.on_audio_chunk(&pcm, 1, generation, current,
+        [&](auto &, const auto &, const auto &, auto, const auto & accept) {
+            // A replacement turn or barge-in still fences pending PCM.
+            audio.begin_response("replacement", omni_advance_audio_generation(&ctx),
+                                 std::chrono::steady_clock::now());
+            CHECK(!accept());
+        });
+    CHECK(ws.sent.size() == 1);
+    CHECK(!audio.emitted_audio);
+}
+
 // ----------------------------------------------------------------------------
 // Case 2: decode_thread (octx_mutex) vs /sessions/:id/close serialization race
 // ----------------------------------------------------------------------------
@@ -1687,6 +1720,7 @@ int main() {
     test_stream_metrics();
     test_simplex_prefill_barrier();
     test_ws_audio_cb_and_reuse_uaf_stress();
+    test_ws_duplex_tick_keeps_inflight_audio();
     test_ws_response_transition_waits_for_committed_pcm();
     test_force_listen_then_next_append_decodes();
     test_completed_queue_delivers_last_fragment();
