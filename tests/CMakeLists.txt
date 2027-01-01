@@ -1018,6 +1018,25 @@ target_link_libraries(test-jni-qwen-text PRIVATE llama-common)
 target_compile_features(test-jni-qwen-text PRIVATE cxx_std_17)
 llama_test(test-jni-qwen-text WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LLAMA_BUILD_TOOLS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(DENSE_JNI_SOURCE ${PROJECT_SOURCE_DIR}/Android-App/MobiInfer-Android/app/src/main/cpp)
+    add_executable(test-dense-jni-stream test-dense-jni-stream.cpp
+        ${DENSE_JNI_SOURCE}/jni_dense_chat.cpp
+        ${DENSE_JNI_SOURCE}/jni_dense_helpers.cpp
+        ${DENSE_JNI_SOURCE}/jni_dense_lifecycle.cpp)
+    target_include_directories(test-dense-jni-stream PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/dense-jni-host ${DENSE_JNI_SOURCE}
+        ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor
+        ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
+    target_compile_features(test-dense-jni-stream PRIVATE cxx_std_17)
+    # Inspect session state and discard unused Android device-policy sections.
+    target_compile_options(test-dense-jni-stream PRIVATE -fno-access-control -ffunction-sections -fdata-sections)
+    target_link_options(test-dense-jni-stream PRIVATE -Wl,--gc-sections)
+    target_link_libraries(test-dense-jni-stream PRIVATE llama-common mtmd llama ggml ggml-base)
+    llama_test(test-dense-jni-stream WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    set_tests_properties(test-dense-jni-stream PROPERTIES TIMEOUT 60)
+endif()
+
 if (UNIX)
     add_executable(test-android-env-guard test-android-env-guard.cpp)
     target_include_directories(test-android-env-guard PRIVATE
@@ -1615,6 +1634,7 @@ set(MOBI_L0_CTESTS
     test-jni-moe-plan
     test-jni-qwen-text
     test-jni-dense-media-marker
+    test-dense-jni-stream
     test-jni-utf8
     test-kv-block-index
     test-kv-cells
