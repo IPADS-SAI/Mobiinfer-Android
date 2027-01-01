@@ -638,7 +638,7 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
 
     octx->session_stop_event.store(false);
     octx->break_event.store(false);
-    octx->current_turn_ended = false;
+    octx->current_turn_ended = true; // a reused session starts between turns
     octx->llm_generation_done = false;
     octx->speek_done = true;
 
