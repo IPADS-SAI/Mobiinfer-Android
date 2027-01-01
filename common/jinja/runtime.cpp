@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <new>
 #include <cmath>
 
 #define FILENAME "jinja-runtime"
@@ -61,6 +62,8 @@ value statement::execute(context & ctx) {
     } catch (const rethrown_exception & /* ex */) {
         throw;
     } catch (const not_implemented_exception & /* ex */) {
+        throw;
+    } catch (const std::bad_alloc &) {
         throw;
     } catch (const std::exception & e) {
         const std::string & source = *ctx.src;

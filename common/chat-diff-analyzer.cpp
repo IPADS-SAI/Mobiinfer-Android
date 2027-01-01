@@ -8,7 +8,9 @@
 #include "peg-parser.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <new>
 #include <ostream>
 #include <sstream>
 
@@ -218,7 +220,14 @@ static std::string mode_to_str(T mode) {
     return os.str();
 }
 
+static std::atomic<size_t> g_analysis_count{ 0 };
+
+size_t autoparser::analysis_count() {
+    return g_analysis_count.load(std::memory_order_relaxed);
+}
+
 void autoparser::analyze_template(const common_chat_template & tmpl) {
+    g_analysis_count.fetch_add(1, std::memory_order_relaxed);
     jinja_caps = tmpl.original_caps();
     reasoning = analyze_reasoning(tmpl, jinja_caps.supports_tool_calls);
     content = analyze_content(tmpl, reasoning);
@@ -670,6 +679,8 @@ void analyze_reasoning::detect_history_stripping() {
             const std::string between = rendered.substr(first_user, second_user - first_user);
             strips_history_start = (between.find(start_tag) == std::string::npos);
         }
+    } catch (const std::bad_alloc &) {
+        throw;
     } catch (const std::exception &) {
         strips_history_start = false;
     }

@@ -8,6 +8,7 @@
 #include "peg-parser.h"
 
 #include <cctype>
+#include <new>
 #include <numeric>
 
 using json = nlohmann::ordered_json;
@@ -326,6 +327,8 @@ std::string apply_template(const common_chat_template & tmpl, const template_par
 
     try {
         return common_chat_template_direct_apply(tmpl, tmpl_params);
+    } catch (const std::bad_alloc &) {
+        throw;
     } catch (const std::exception & e) {
         LOG_DBG("Template application failed: %s\n", e.what());
         return ERR_TMPL;
