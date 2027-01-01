@@ -17,7 +17,6 @@ import java.util.zip.Inflater
 import java.util.zip.ZipInputStream
 import javax.xml.parsers.SAXParserFactory
 import kotlin.math.abs
-import kotlin.math.ceil
 
 /**
  * Pure-Kotlin, zero-dependency local document text extractor for on-device Q&A.
@@ -270,21 +269,23 @@ object DocumentTextExtractor {
 
     /**
      * Mixed CJK + ASCII token count estimator tuned for Qwen / Llama BPE tokenizers.
-     * CJK characters average ~0.75–0.85 tokens each; ASCII averages ~0.28 tokens/char.
+     * CJK characters average ~0.75–0.85 tokens each; other text averages ~0.28 tokens/char.
+     * Qwen splits ASCII digits individually, so numeric data needs one token per digit.
      */
     fun estimateTokens(text: String): Int {
         if (text.isBlank()) return 0
-        var cjkChars = 0
-        var otherChars = 0
-        for (i in 0 until text.length) {
-            val code = text[i].code
-            if (code >= 0x2E80) {
-                cjkChars++
-            } else {
-                otherChars++
-            }
+        var hundredths = 0L
+        for (ch in text) {
+            hundredths += tokenWeightHundredths(ch)
         }
-        return ceil(cjkChars * 0.85 + otherChars * 0.28).toInt().coerceAtLeast(1)
+        return ((hundredths + 99) / 100).toInt().coerceAtLeast(1)
+    }
+
+    // Share exact weights with prefix fitting so a fitted document respects its budget.
+    private fun tokenWeightHundredths(ch: Char): Int = when {
+        ch in '0'..'9' -> 100
+        ch.code >= 0x2E80 -> 85
+        else -> 28
     }
 
     /**
@@ -2339,11 +2340,12 @@ object DocumentTextExtractor {
             return if (charLimited.length < text.length) trimToCleanBoundary(charLimited) else charLimited
         }
         // Scan prefix accumulating token weight cleanly so mixed CJK/ASCII never overshoots.
-        var acc = 0.0
+        var acc = 0L
+        val budgetHundredths = maxTokens.toLong() * 100
         var cut = charLimited.length
         for (i in 0 until charLimited.length) {
-            acc += if (charLimited[i].code >= 0x2E80) 0.85 else 0.28
-            if (acc > maxTokens) {
+            acc += tokenWeightHundredths(charLimited[i])
+            if (acc > budgetHundredths) {
                 cut = i
                 break
             }
