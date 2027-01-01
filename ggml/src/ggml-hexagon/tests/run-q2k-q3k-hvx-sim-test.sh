@@ -77,7 +77,7 @@ for ARCH in $ARCHS; do
         case "$sym" in
             tiled_vec_dot_q2_k_32x1|tiled_vec_dot_q2_k_32x2|\
             tiled_vec_dot_q3_k_32x1|tiled_vec_dot_q3_k_32x2|tiled_vec_dot_q3_k_32x4|\
-            q3_k_compact_sb_32x4_aligned|\
+            tiled_vec_dot_q3_k_compact_32x1|q3_k_compact_sb_32x4_aligned|\
             tiled_vec_dot_q4_0_32x1|tiled_vec_dot_q4_0_32x2|tiled_vec_dot_q4_0_32x4)
                 if [ "$spills" -ne 0 ]; then
                     echo "ERROR: $sym has $spills HVX stack spills on $ARCH (expected 0)" >&2
