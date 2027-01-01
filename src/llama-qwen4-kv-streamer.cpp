@@ -77,6 +77,12 @@ llama_qwen4_kv_streamer::layer_view llama_qwen4_kv_streamer::gather_qsa_blocks(
     return layer_view{};
 }
 
+uint32_t llama_qwen4_kv_streamer::gather_qsa_blocks_direct(
+        uint32_t, const uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t,
+        void *, size_t, void *, size_t, uint32_t, bool) {
+    return 0;
+}
+
 void llama_qwen4_kv_streamer::flush_dirty_tail_blocks() {}
 llama_qwen4_kv_streamer::stats llama_qwen4_kv_streamer::get_stats() const { return stats{}; }
 void llama_qwen4_kv_streamer::reset_stats() {}
@@ -878,6 +884,49 @@ struct llama_qwen4_kv_streamer::impl {
             uint32_t         tail_tokens,
             uint32_t         slot_id,
             bool             allow_lru_insert) {
+        return gather_qsa_blocks_impl(
+            fa_idx, block_ids, n_blocks, compress_ratio, tail_start, tail_tokens,
+            nullptr, 0, nullptr, 0, slot_id, allow_lru_insert);
+    }
+
+    uint32_t gather_qsa_blocks_direct(
+            uint32_t         fa_idx,
+            const uint32_t * block_ids,
+            uint32_t         n_blocks,
+            uint32_t         compress_ratio,
+            uint32_t         tail_start,
+            uint32_t         tail_tokens,
+            uint8_t *        dst_k,
+            size_t           dst_k_bytes,
+            uint8_t *        dst_v,
+            size_t           dst_v_bytes,
+            uint32_t         slot_id,
+            bool             allow_lru_insert) {
+        if (dst_k == nullptr || dst_v == nullptr) {
+            throw std::invalid_argument("llama_qwen4_kv_streamer::gather_qsa_blocks_direct null dst buffer");
+        }
+        return gather_qsa_blocks_impl(
+            fa_idx, block_ids, n_blocks, compress_ratio, tail_start, tail_tokens,
+            dst_k, dst_k_bytes, dst_v, dst_v_bytes, slot_id, allow_lru_insert).n_tokens;
+    }
+
+    layer_view gather_qsa_blocks_impl(
+            uint32_t         fa_idx,
+            const uint32_t * block_ids,
+            uint32_t         n_blocks,
+            uint32_t         compress_ratio,
+            uint32_t         tail_start,
+            uint32_t         tail_tokens,
+            uint8_t *        dst_k,
+            size_t           dst_k_bytes,
+            uint8_t *        dst_v,
+            size_t           dst_v_bytes,
+            uint32_t         slot_id,
+            bool             allow_lru_insert) {
+        const bool direct = (dst_k != nullptr || dst_v != nullptr);
+        if (direct && (dst_k == nullptr || dst_v == nullptr)) {
+            throw std::invalid_argument("llama_qwen4_kv_streamer::gather_qsa_blocks_direct null dst buffer");
+        }
         if (fa_idx >= cfg_.n_fa_layers || slot_id >= cfg_.n_slots || compress_ratio == 0) {
             throw std::out_of_range("llama_qwen4_kv_streamer::gather_qsa_blocks out of range");
         }
@@ -924,16 +973,26 @@ struct llama_qwen4_kv_streamer::impl {
             }
         }
 
+        const uint64_t max_dst_k_toks = direct ? (dst_k_bytes / cfg_.k_row_bytes) : 0;
+        const uint64_t max_dst_v_toks = direct ? (dst_v_bytes / cfg_.v_row_bytes) : 0;
         uint64_t total_toks_u64 = 0;
         for (auto & r : runs) {
             if (r.len > cfg_.n_ctx_max - total_toks_u64) {
                 throw std::out_of_range("llama_qwen4_kv_streamer::gather_qsa_blocks total exceeds staging capacity");
             }
-            r.dst_tok = total_toks_u64;
+            if (direct) {
+                if (r.pos > max_dst_k_toks || r.len > max_dst_k_toks - r.pos ||
+                    r.pos > max_dst_v_toks || r.len > max_dst_v_toks - r.pos) {
+                    throw std::out_of_range("llama_qwen4_kv_streamer::gather_qsa_blocks_direct destination out of bounds");
+                }
+                r.dst_tok = r.pos;
+            } else {
+                r.dst_tok = total_toks_u64;
+            }
             total_toks_u64 += r.len;
         }
         const uint32_t total_toks = (uint32_t) total_toks_u64;
-        if (total_toks > staging_cap_tokens_.load(std::memory_order_acquire)) {
+        if (!direct && total_toks > staging_cap_tokens_.load(std::memory_order_acquire)) {
             ensure_staging_capacity(total_toks);
         }
 
@@ -946,20 +1005,25 @@ struct llama_qwen4_kv_streamer::impl {
             });
         }
 
-        // Claim slot_id exclusively via in_flight so no concurrent prefetch/write can overwrite slot.{k,v}_buf.
-        // Always clears dense_ready so a subsequent acquire_layer() never mistakes sparse data for a dense prefix.
+        // Claim slot_id exclusively via in_flight (protects slot.bounce in direct mode, and
+        // slot.{k,v}_buf + bounce in staging mode). Only clear staging readiness flags when
+        // staging slabs are actually overwritten.
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_done_.wait(lk, [&] { return !slots_[slot_id].in_flight; });
-            slots_[slot_id].in_flight    = true;
-            slots_[slot_id].dense_ready  = false;
-            slots_[slot_id].sparse_ready = false;
-            slots_[slot_id].last_error   = nullptr;
-            slots_[slot_id].fa_idx       = fa_idx;
-            slots_[slot_id].n_tokens     = 0;
+            slots_[slot_id].in_flight = true;
+            if (!direct) {
+                slots_[slot_id].dense_ready  = false;
+                slots_[slot_id].sparse_ready = false;
+                slots_[slot_id].last_error   = nullptr;
+                slots_[slot_id].fa_idx       = fa_idx;
+                slots_[slot_id].n_tokens     = 0;
+            }
         }
 
         auto & slot = slots_[slot_id];
+        uint8_t * const k_out = direct ? dst_k : slot.k_buf.data();
+        uint8_t * const v_out = direct ? dst_v : slot.v_buf.data();
         bool ok = false;
         uint64_t bytes_read       = 0;
         uint64_t syscalls         = 0;
@@ -973,6 +1037,7 @@ struct llama_qwen4_kv_streamer::impl {
             staging_slot &            s;
             uint32_t                  fa;
             uint32_t                  total_toks;
+            bool                      direct;
             bool &                    ok;
             uint64_t &                bytes_read;
             uint64_t &                syscalls;
@@ -986,11 +1051,13 @@ struct llama_qwen4_kv_streamer::impl {
                 const auto t1 = std::chrono::steady_clock::now();
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    s.fa_idx       = fa;
-                    s.dense_ready  = false;
-                    s.sparse_ready = ok;
-                    s.n_tokens     = ok ? total_toks : 0;
-                    s.in_flight    = false;
+                    if (!direct) {
+                        s.fa_idx       = fa;
+                        s.dense_ready  = false;
+                        s.sparse_ready = ok;
+                        s.n_tokens     = ok ? total_toks : 0;
+                    }
+                    s.in_flight = false;
                     if (ok) {
                         st.qsa_gather_calls++;
                         st.qsa_gather_bytes    += bytes_read;
@@ -1003,7 +1070,7 @@ struct llama_qwen4_kv_streamer::impl {
                 }
                 cv.notify_all();
             }
-        } guard{ mu_, cv_done_, slot, fa_idx, total_toks, ok, bytes_read, syscalls,
+        } guard{ mu_, cv_done_, slot, fa_idx, total_toks, direct, ok, bytes_read, syscalls,
                  cache_hits_loc, cache_misses_loc, cache_evict_loc, stats_, t0 };
 
         if (!runs.empty()) {
@@ -1091,9 +1158,9 @@ struct llama_qwen4_kv_streamer::impl {
                 const uint8_t * blk_data = h.buf.get();
                 for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
                     const auto & sl = slices[si];
-                    std::memcpy(slot.k_buf.data() + (size_t) (sl.dst_tok * k_row),
+                    std::memcpy(k_out + (size_t) (sl.dst_tok * k_row),
                                 blk_data + (size_t) (sl.sub * k_row), (size_t) (sl.cnt * k_row));
-                    std::memcpy(slot.v_buf.data() + (size_t) (sl.dst_tok * v_row),
+                    std::memcpy(v_out + (size_t) (sl.dst_tok * v_row),
                                 blk_data + cache_block_k_bytes_ + (size_t) (sl.sub * v_row), (size_t) (sl.cnt * v_row));
                 }
             }
@@ -1114,9 +1181,9 @@ struct llama_qwen4_kv_streamer::impl {
                         if (grp.blk == tb.blk_idx) {
                             for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
                                 const auto & sl = slices[si];
-                                std::memcpy(slot.k_buf.data() + (size_t) (sl.dst_tok * k_row),
+                                std::memcpy(k_out + (size_t) (sl.dst_tok * k_row),
                                             tb_data + (size_t) (sl.sub * k_row), (size_t) (sl.cnt * k_row));
-                                std::memcpy(slot.v_buf.data() + (size_t) (sl.dst_tok * v_row),
+                                std::memcpy(v_out + (size_t) (sl.dst_tok * v_row),
                                             tb_data + block_k_bytes_ + (size_t) (sl.sub * v_row), (size_t) (sl.cnt * v_row));
                             }
                             if (snap_max_blocks > 0 && allow_lru_insert) {
@@ -1172,7 +1239,8 @@ struct llama_qwen4_kv_streamer::impl {
                 struct gather_cached_ctx {
                     const impl *                              self;
                     uint32_t                                  fa_idx;
-                    staging_slot *                            slot;
+                    uint8_t *                                 k_out;
+                    uint8_t *                                 v_out;
                     const std::vector<block_slice> *          slices;
                     const std::vector<blk_group> *            groups;
                     const std::vector<size_t> *               miss_groups;
@@ -1183,7 +1251,7 @@ struct llama_qwen4_kv_streamer::impl {
                     std::atomic<uint64_t> *                   bytes_acc;
                 };
                 gather_cached_ctx ctx{
-                    this, fa_idx, &slot, &slices, &groups, &miss_groups, &miss_runs,
+                    this, fa_idx, k_out, v_out, &slices, &groups, &miss_groups, &miss_runs,
                     cache_from, &fetched_bufs, &syscalls_acc, &bytes_acc
                 };
 
@@ -1217,9 +1285,9 @@ struct llama_qwen4_kv_streamer::impl {
                                     uint64_t miss_toks = 0;
                                     for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
                                         const auto & sl = (*c->slices)[si];
-                                        std::memcpy(c->slot->k_buf.data() + (size_t) (sl.dst_tok * k_row),
+                                        std::memcpy(c->k_out + (size_t) (sl.dst_tok * k_row),
                                                     bs + (size_t) (sl.sub * k_row), (size_t) (sl.cnt * k_row));
-                                        std::memcpy(c->slot->v_buf.data() + (size_t) (sl.dst_tok * v_row),
+                                        std::memcpy(c->v_out + (size_t) (sl.dst_tok * v_row),
                                                     bs + self->block_k_bytes_ + (size_t) (sl.sub * v_row), (size_t) (sl.cnt * v_row));
                                         miss_toks += sl.cnt;
                                     }
@@ -1279,10 +1347,10 @@ struct llama_qwen4_kv_streamer::impl {
                                     uint64_t miss_toks = 0;
                                     for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
                                         const auto & sl = (*c->slices)[si];
-                                        std::memcpy(c->slot->k_buf.data() + (size_t) (sl.dst_tok * k_row),
+                                        std::memcpy(c->k_out + (size_t) (sl.dst_tok * k_row),
                                                     k_tmp.data() + (size_t) ((rel_tok + sl.sub) * k_row),
                                                     (size_t) (sl.cnt * k_row));
-                                        std::memcpy(c->slot->v_buf.data() + (size_t) (sl.dst_tok * v_row),
+                                        std::memcpy(c->v_out + (size_t) (sl.dst_tok * v_row),
                                                     v_tmp.data() + (size_t) ((rel_tok + sl.sub) * v_row),
                                                     (size_t) (sl.cnt * v_row));
                                         miss_toks += sl.cnt;
@@ -1384,8 +1452,8 @@ struct llama_qwen4_kv_streamer::impl {
             fa_idx,
             slot_id,
             total_toks,
-            slot.k_buf.data(),
-            slot.v_buf.data(),
+            k_out,
+            v_out,
             nullptr
         };
     }
@@ -2695,6 +2763,26 @@ llama_qwen4_kv_streamer::layer_view llama_qwen4_kv_streamer::gather_qsa_blocks(
         bool             allow_lru_insert) {
     return impl_->gather_qsa_blocks(
         fa_idx, block_ids, n_blocks, compress_ratio, tail_start, tail_tokens, slot_id, allow_lru_insert);
+}
+
+uint32_t llama_qwen4_kv_streamer::gather_qsa_blocks_direct(
+        uint32_t         fa_idx,
+        const uint32_t * block_ids,
+        uint32_t         n_blocks,
+        uint32_t         compress_ratio,
+        uint32_t         tail_start,
+        uint32_t         tail_tokens,
+        void *           dst_k,
+        size_t           dst_k_bytes,
+        void *           dst_v,
+        size_t           dst_v_bytes,
+        uint32_t         slot_id,
+        bool             allow_lru_insert) {
+    return impl_->gather_qsa_blocks_direct(
+        fa_idx, block_ids, n_blocks, compress_ratio, tail_start, tail_tokens,
+        static_cast<uint8_t *>(dst_k), dst_k_bytes,
+        static_cast<uint8_t *>(dst_v), dst_v_bytes,
+        slot_id, allow_lru_insert);
 }
 
 void llama_qwen4_kv_streamer::flush_dirty_tail_blocks() {

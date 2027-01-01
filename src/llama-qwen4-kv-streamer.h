@@ -240,6 +240,24 @@ public:
             uint32_t         slot_id = 0,
             bool             allow_lru_insert = true);
 
+    // Mode 2b (QSA Direct Scatter): gather selected blocks + optional tail directly into
+    // caller-owned row-major destination buffers indexed by token position [0, n_ctx_max),
+    // bypassing host staging slabs and eliminating the second host-to-host memcpy.
+    // Returns the total number of tokens scattered.
+    uint32_t gather_qsa_blocks_direct(
+            uint32_t         fa_idx,
+            const uint32_t * block_ids,
+            uint32_t         n_blocks,
+            uint32_t         compress_ratio,
+            uint32_t         tail_start,
+            uint32_t         tail_tokens,
+            void *           dst_k,
+            size_t           dst_k_bytes,
+            void *           dst_v,
+            size_t           dst_v_bytes,
+            uint32_t         slot_id = 0,
+            bool             allow_lru_insert = true);
+
     // Flush any dirty per-layer write-back tail blocks to backing storage.
     void  flush_dirty_tail_blocks();
 

@@ -3817,6 +3817,150 @@ int main() {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Test: gather_qsa_blocks_direct (zero-staging direct scatter parity,
+    //       interleaved & split layouts, LRU + dirty tail + cold miss,
+    //       zero staging RAM growth, and null/OOB negative guards)
+    // -------------------------------------------------------------------------
+    {
+        std::printf("\n--- Test: gather_qsa_blocks_direct (direct scatter parity & guards) ---\n");
+        for (int interleave : { 1, 0 }) {
+            const std::string tag = interleave ? "interleaved" : "split";
+            const std::string path = std::string("/tmp/test-qwen4-direct-scatter-") + tag + "-" + std::to_string(::getpid()) + ".bin";
+            const uint32_t n_ctx  = 512;
+            const uint32_t k_row  = 544; // Q8_0 (512 elems)
+            const uint32_t v_row  = 288; // Q4_0 (512 elems, asymmetric K/V)
+
+            llama_qwen4_kv_streamer::config cfg{};
+            cfg.n_fa_layers           = 2;
+            cfg.n_ctx_max             = n_ctx;
+            cfg.k_row_bytes           = k_row;
+            cfg.v_row_bytes           = v_row;
+            cfg.idx_row_bytes         = 0;
+            cfg.n_slots               = 2;
+            cfg.staging_cap_tokens    = 16; // deliberately tiny: direct scatter must NOT grow staging
+            cfg.block_tokens          = 64;
+            cfg.interleave_kv         = interleave;
+            cfg.o_direct              = 0;
+            cfg.n_io_threads          = 4;
+            cfg.qsa_block_cache_bytes = 512u * 1024u;
+            cfg.backing_path          = path;
+            cfg.unlink_on_open        = true;
+            cfg.unlink_on_close       = true;
+
+            llama_qwen4_kv_streamer streamer(cfg);
+            const size_t staging_before = streamer.staging_ram_bytes();
+
+            const uint32_t n_tok = 300;
+            std::vector<uint8_t> k_ref((size_t) n_tok * k_row);
+            std::vector<uint8_t> v_ref((size_t) n_tok * v_row);
+            for (uint32_t t = 0; t < n_tok; ++t) {
+                for (uint32_t b = 0; b < k_row; ++b) {
+                    k_ref[(size_t) t * k_row + b] = (uint8_t) ((t * 37u + b * 5u + 17u) & 0xFFu);
+                }
+                for (uint32_t b = 0; b < v_row; ++b) {
+                    v_ref[(size_t) t * v_row + b] = (uint8_t) ((t * 61u + b * 13u + 41u) & 0xFFu);
+                }
+            }
+            // Write bulk + unflushed dirty tail to exercise cold pread + dirty tail block hit
+            streamer.write_tokens(0, 0, 260, k_ref.data(), v_ref.data());
+            streamer.write_tokens(0, 260, 40, k_ref.data() + 260u * k_row, v_ref.data() + 260u * v_row);
+
+            // Unsorted + duplicate block IDs (r=4) + tail [288, 300) -> total 28 unique tokens (> staging_cap_tokens=16)
+            const uint32_t blks[] = { 64u, 3u, 15u, 3u, 0u, 40u };
+            const uint32_t unique_blks[] = { 0u, 3u, 15u, 40u, 64u };
+            const uint8_t kSentinel = 0xEE;
+
+            // Pass 1: cold miss + dirty tail hit (populates LRU); Pass 2: 100% LRU hit
+            for (int pass = 0; pass < 2; ++pass) {
+                std::vector<uint8_t> dst_k((size_t) n_ctx * k_row, kSentinel);
+                std::vector<uint8_t> dst_v((size_t) n_ctx * v_row, kSentinel);
+
+                const uint32_t scattered = streamer.gather_qsa_blocks_direct(
+                    0, blks, 6, 4, 288, 12,
+                    dst_k.data(), dst_k.size(), dst_v.data(), dst_v.size(),
+                    0, true);
+                check(scattered == 5u * 4u + 12u,
+                      (tag + " pass " + std::to_string(pass) + " direct scatter token count").c_str());
+
+                std::vector<uint8_t> selected(n_ctx, 0);
+                for (uint32_t b : unique_blks) {
+                    for (uint32_t j = 0; j < 4u; ++j) {
+                        selected[b * 4u + j] = 1;
+                    }
+                }
+                for (uint32_t t = 288u; t < 300u; ++t) {
+                    selected[t] = 1;
+                }
+
+                bool parity_ok = true;
+                bool sentinel_ok = true;
+                for (uint32_t t = 0; t < n_ctx; ++t) {
+                    if (selected[t]) {
+                        if (std::memcmp(dst_k.data() + (size_t) t * k_row, k_ref.data() + (size_t) t * k_row, k_row) != 0 ||
+                            std::memcmp(dst_v.data() + (size_t) t * v_row, v_ref.data() + (size_t) t * v_row, v_row) != 0) {
+                            parity_ok = false;
+                            break;
+                        }
+                    } else {
+                        for (uint32_t b = 0; b < k_row; ++b) {
+                            if (dst_k[(size_t) t * k_row + b] != kSentinel) {
+                                sentinel_ok = false;
+                                break;
+                            }
+                        }
+                        for (uint32_t b = 0; b < v_row && sentinel_ok; ++b) {
+                            if (dst_v[(size_t) t * v_row + b] != kSentinel) {
+                                sentinel_ok = false;
+                                break;
+                            }
+                        }
+                        if (!sentinel_ok) {
+                            break;
+                        }
+                    }
+                }
+                check(parity_ok, (tag + " pass " + std::to_string(pass) + " direct scatter K/V byte-exact").c_str());
+                check(sentinel_ok, (tag + " pass " + std::to_string(pass) + " unselected slots untouched").c_str());
+            }
+
+            check(streamer.staging_ram_bytes() == staging_before,
+                  (tag + " direct scatter does not grow staging RAM").c_str());
+
+            // Negative guards: null pointer & undersized destination buffer
+            {
+                std::vector<uint8_t> small_k((size_t) 10u * k_row, kSentinel);
+                std::vector<uint8_t> small_v((size_t) 10u * v_row, kSentinel);
+                bool caught_null = false;
+                try {
+                    streamer.gather_qsa_blocks_direct(
+                        0, unique_blks, 1, 4, 0, 0, nullptr, small_k.size(), small_v.data(), small_v.size(), 0, false);
+                } catch (const std::invalid_argument &) {
+                    caught_null = true;
+                }
+                check(caught_null, (tag + " direct scatter rejects null dst_k").c_str());
+
+                bool caught_oob = false;
+                try {
+                    streamer.gather_qsa_blocks_direct(
+                        0, unique_blks, 5, 4, 0, 0, small_k.data(), small_k.size(), small_v.data(), small_v.size(), 0, false);
+                } catch (const std::out_of_range &) {
+                    caught_oob = true;
+                }
+                check(caught_oob, (tag + " direct scatter rejects undersized dst buffer").c_str());
+
+                bool oob_untouched = true;
+                for (uint8_t c : small_k) {
+                    if (c != kSentinel) { oob_untouched = false; break; }
+                }
+                for (uint8_t c : small_v) {
+                    if (c != kSentinel) { oob_untouched = false; break; }
+                }
+                check(oob_untouched, (tag + " rejected OOB direct scatter writes 0 bytes").c_str());
+            }
+        }
+    }
+
     llama_backend_free();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
