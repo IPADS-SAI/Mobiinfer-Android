@@ -25,6 +25,15 @@ static common_http_url common_http_parse_url(const std::string & url) {
     }
 
     auto rest = url.substr(scheme_end + 3);
+    // Only the authority can contain userinfo. An '@' in an image path or
+    // query must not change the destination host or become Basic auth.
+    auto authority_end = rest.find_first_of("/?#");
+    parts.path = authority_end == std::string::npos ? "/" : rest.substr(authority_end);
+    if (parts.path.front() != '/') {
+        parts.path.insert(0, "/");
+    }
+    parts.path = parts.path.substr(0, parts.path.find('#'));
+    rest = rest.substr(0, authority_end);
     auto at_pos = rest.find('@');
 
     if (at_pos != std::string::npos) {
@@ -39,20 +48,33 @@ static common_http_url common_http_parse_url(const std::string & url) {
         rest = rest.substr(at_pos + 1);
     }
 
-    auto slash_pos = rest.find('/');
-
-    if (slash_pos != std::string::npos) {
-        parts.host = rest.substr(0, slash_pos);
-        parts.path = rest.substr(slash_pos);
-    } else {
-        parts.host = rest;
-        parts.path = "/";
+    parts.host = rest;
+    auto colon_pos = parts.host.find(':');
+    if (!parts.host.empty() && parts.host.front() == '[') {
+        const auto close = parts.host.find(']');
+        if (close == std::string::npos ||
+                (close + 1 < parts.host.size() && parts.host[close + 1] != ':')) {
+            throw std::runtime_error("invalid URL: malformed IPv6 authority");
+        }
+        // cpp-httplib only accepts hex digits and ':' inside brackets; anything else
+        // (IPv4-mapped forms, zone ids) would silently yield a wrong host.
+        if (close == 1 || parts.host.find_first_not_of("0123456789abcdefABCDEF:", 1) != close) {
+            throw std::runtime_error("unsupported IPv6 URL authority: " + parts.host);
+        }
+        colon_pos = parts.host.find(':', close + 1);
     }
 
-    auto colon_pos = parts.host.find(':');
-
     if (colon_pos != std::string::npos) {
-        parts.port = std::stoi(parts.host.substr(colon_pos + 1));
+        const auto port_str = parts.host.substr(colon_pos + 1);
+        const auto significant = port_str.find_first_not_of('0');
+        if (port_str.empty() || port_str.find_first_not_of("0123456789") != std::string::npos ||
+                (significant != std::string::npos && port_str.size() - significant > 5)) {
+            throw std::runtime_error("invalid URL port: " + port_str);
+        }
+        parts.port = significant == std::string::npos ? 0 : std::stoi(port_str.substr(significant));
+        if (parts.port < 1 || parts.port > 65535) {
+            throw std::runtime_error("invalid URL port: " + port_str);
+        }
         parts.host = parts.host.substr(0, colon_pos);
     } else if (parts.scheme == "http") {
         parts.port = 80;
@@ -84,6 +106,10 @@ static std::pair<httplib::Client, common_http_url> common_http_client(const std:
 #endif
 
     httplib::Client cli(parts.scheme + "://" + parts.host + ":" + std::to_string(parts.port));
+    if (!cli.is_valid()) {
+        // an invalid client has no implementation; configuring it would crash
+        throw std::runtime_error("error: invalid URL: " + url);
+    }
 
     if (!parts.user.empty()) {
         cli.set_basic_auth(parts.user, parts.password);
