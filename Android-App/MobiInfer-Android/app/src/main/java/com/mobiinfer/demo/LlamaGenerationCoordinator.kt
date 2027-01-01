@@ -71,6 +71,7 @@ internal class LlamaGenerationCoordinator(
     private val readPerformanceStatsNative: () -> DoubleArray,
     private val wasContextTruncatedNative: () -> Boolean,
     private val nativeErrorSuffix: () -> String,
+    private val logInfo: (String) -> Unit = { Log.i(TAG, it) },
 ) {
     internal data class NativePerfFallback(
         val evalTokens: Int = 0,
@@ -199,6 +200,13 @@ internal class LlamaGenerationCoordinator(
             isDenseUsingEmbeddedServer = denseEmbedded,
         )
     }
+
+    // Used only when the UI excludes a user turn. Direct JNI keeps its KV even
+    // when output never reaches the UI or is hidden there (for example, tool calls).
+    // Bridge sync does not prove agreement with retained UI history. Conservatively
+    // replay even if Stop preceded submission; embedded-server routes are exempt.
+    internal val needsDenseHistoryRestore: Boolean
+        get() = !isLoadedModelMoe() && !isLoadedDenseUsingEmbeddedServer()
 
     suspend fun streamTurn(
         collector: FlowCollector<String>,
@@ -394,8 +402,7 @@ internal class LlamaGenerationCoordinator(
                             inProgress = true,
                         ),
                     )
-                    Log.i(
-                        TAG,
+                    logInfo(
                         "Running local-LLM landmark compaction on ${plan.turnsToSummarize.size} turn(s) " +
                             "(estTokens=${plan.estimatedPromptTokens}, trigger=${plan.triggerTokens}, n_ctx=$activeContextSize)",
                     )
@@ -442,7 +449,7 @@ internal class LlamaGenerationCoordinator(
                     val foldSummary = "mode=$mode, foldedTurns=${stats.foldedTurns}, foldedTools=${stats.foldedToolMessages}, " +
                         "estTokens=${stats.originalEstTokens}->${stats.foldedEstTokens} " +
                         "(saved=${stats.savedEstTokens}, scale=${String.format(java.util.Locale.US, "%.2f", serverFirstBridge.tokenCalibrationScale)}, n_ctx=$activeContextSize)"
-                    Log.i(TAG, "$label: $foldSummary")
+                    logInfo("$label: $foldSummary")
                     RuntimeLogBuffer.log("context-fold", foldSummary)
                 } else {
                     setContextFoldStats(null)
@@ -457,7 +464,7 @@ internal class LlamaGenerationCoordinator(
             }
 
             publishFoldStats(serverFirstBridge.lastFoldStats, "Context folding applied")
-            Log.i(TAG, "Streaming user prompt via loopback LocalServerChatClient (127.0.0.1:$port)")
+            logInfo("Streaming user prompt via loopback LocalServerChatClient (127.0.0.1:$port)")
 
             suspend fun runStreamOnce(activeReq: LocalServerChatClient.ChatCompletionRequest) {
                 generateViaLocalServer(port, token, activeReq, formatter, completedRef).collect { chunk ->
@@ -576,7 +583,7 @@ internal class LlamaGenerationCoordinator(
             setState(LlamaState.ModelReady)
             completion?.record(completed, formatter)
         } catch (e: CancellationException) {
-            Log.i(TAG, "Loopback SSE generation cancelled.")
+            logInfo("Loopback SSE generation cancelled.")
             requestDiagnosticsStore.recordTurn(
                 requestSeq = reqSeq,
                 path = ExecutionPath.SERVER_FIRST,
@@ -710,8 +717,7 @@ internal class LlamaGenerationCoordinator(
                             inProgress = true,
                         ),
                     )
-                    Log.i(
-                        TAG,
+                    logInfo(
                         "Running local-LLM landmark compaction before tool follow-up on ${plan.turnsToSummarize.size} turn(s) " +
                             "(estTokens=${plan.estimatedPromptTokens}, trigger=${plan.triggerTokens}, n_ctx=$activeContextSize)",
                     )
@@ -756,7 +762,7 @@ internal class LlamaGenerationCoordinator(
                     val foldSummary = "mode=$mode, foldedTurns=${stats.foldedTurns}, foldedTools=${stats.foldedToolMessages}, " +
                         "estTokens=${stats.originalEstTokens}->${stats.foldedEstTokens} " +
                         "(saved=${stats.savedEstTokens}, scale=${String.format(java.util.Locale.US, "%.2f", serverFirstBridge.tokenCalibrationScale)}, n_ctx=$activeContextSize)"
-                    Log.i(TAG, "$label: $foldSummary")
+                    logInfo("$label: $foldSummary")
                     RuntimeLogBuffer.log("context-fold", foldSummary)
                 } else {
                     setContextFoldStats(null)
@@ -764,8 +770,7 @@ internal class LlamaGenerationCoordinator(
             }
 
             publishFoldStats(serverFirstBridge.lastFoldStats, "Tool follow-up context folding applied")
-            Log.i(
-                TAG,
+            logInfo(
                 "Streaming native role=\"tool\" follow-up (${toolMessages.size} tool msg(s), tool_choice=${request.toolChoice ?: "auto"}) via 127.0.0.1:$port",
             )
 
@@ -883,7 +888,7 @@ internal class LlamaGenerationCoordinator(
             setState(LlamaState.ModelReady)
             completion?.record(completed, formatter)
         } catch (e: CancellationException) {
-            Log.i(TAG, "Loopback SSE tool follow-up cancelled.")
+            logInfo("Loopback SSE tool follow-up cancelled.")
             requestDiagnosticsStore.recordTurn(
                 requestSeq = reqSeq,
                 path = ExecutionPath.SERVER_FIRST,
@@ -996,7 +1001,7 @@ internal class LlamaGenerationCoordinator(
             setPrefillProgress(null)
             setContextFoldStats(null)
             setLastServerTurnMetrics(null)
-            Log.i(TAG, "Sending user prompt...")
+            logInfo("Sending user prompt...")
             clearReadyForSystemPrompt()
             setState(LlamaState.ProcessingUserPrompt)
 
@@ -1022,7 +1027,7 @@ internal class LlamaGenerationCoordinator(
             }
             setPendingNativeVideoPrefill(false)
 
-            Log.i(TAG, "User prompt processed. Generating assistant prompt...")
+            logInfo("User prompt processed. Generating assistant prompt...")
             setState(LlamaState.Generating)
             while (!isCancelRequested()) {
                 generateNextTokenNative()?.let { utf8token ->
@@ -1040,10 +1045,10 @@ internal class LlamaGenerationCoordinator(
                 } ?: break
             }
             if (isCancelRequested()) {
-                Log.i(TAG, "Assistant generation aborted per requested.")
+                logInfo("Assistant generation aborted per requested.")
                 throw CancellationException("Generation cancelled")
             } else {
-                Log.i(TAG, "Assistant generation complete. Awaiting user prompt...")
+                logInfo("Assistant generation complete. Awaiting user prompt...")
             }
             val nativePerf = extractNativePerfFallback(
                 runCatchingNonCancellation { readPerformanceStatsNative() }.getOrNull()
@@ -1082,7 +1087,7 @@ internal class LlamaGenerationCoordinator(
                 completion?.recordNative(jniExecPath, nativeDiagnostics, nativeTruncated)
             }
         } catch (e: CancellationException) {
-            Log.i(TAG, "Assistant generation's flow collection cancelled.")
+            logInfo("Assistant generation's flow collection cancelled.")
             cancelGenerationNative()
             requestDiagnosticsStore.recordTurn(
                 requestSeq = reqSeq,
