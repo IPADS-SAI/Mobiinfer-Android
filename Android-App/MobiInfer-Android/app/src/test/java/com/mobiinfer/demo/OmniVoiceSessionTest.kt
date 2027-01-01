@@ -906,4 +906,74 @@ class OmniVoiceSessionTest {
         assertEquals(0.9f, recovered?.samples?.firstOrNull())
         assertTrue(recovered?.isFinal == true)
     }
+
+    @Test
+    fun builtInSpeakerBargeInGuardUsesConservativeAecAndEchoWindowPeak() {
+        // Headsets/earpieces retain the low AEC barge-in floor; built-in loudspeaker falls back to
+        // the conservative non-AEC playback guard to avoid OEM speakerphone self-barge-in.
+        assertTrue(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = false,
+                aecAttached = true,
+                builtInSpeaker = false,
+            ),
+        )
+        assertFalse(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = false,
+                aecAttached = true,
+                builtInSpeaker = true,
+            ),
+        )
+        assertFalse(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = true,
+                aecAttached = true,
+                builtInSpeaker = false,
+            ),
+        )
+
+        // Initial loudspeaker AEC settle grace window holds the playback level floor at 0.85f.
+        assertEquals(
+            OmniVoiceSession.SPEAKER_INITIAL_LEVEL_FLOOR,
+            OmniVoiceSession.resolveEffectivePlaybackLevel(0.1f, builtInSpeaker = true, playbackElapsedMs = 0L),
+            1e-6f,
+        )
+        assertEquals(
+            OmniVoiceSession.SPEAKER_INITIAL_LEVEL_FLOOR,
+            OmniVoiceSession.resolveEffectivePlaybackLevel(0.2f, builtInSpeaker = true, playbackElapsedMs = 740L),
+            1e-6f,
+        )
+        assertEquals(
+            0.95f,
+            OmniVoiceSession.resolveEffectivePlaybackLevel(0.95f, builtInSpeaker = true, playbackElapsedMs = 400L),
+            1e-6f,
+        )
+        assertEquals(
+            0.2f,
+            OmniVoiceSession.resolveEffectivePlaybackLevel(
+                0.2f,
+                builtInSpeaker = true,
+                playbackElapsedMs = OmniVoiceSession.SPEAKER_AEC_SETTLE_MS,
+            ),
+            1e-6f,
+        )
+        assertEquals(
+            0.2f,
+            OmniVoiceSession.resolveEffectivePlaybackLevel(0.2f, builtInSpeaker = false, playbackElapsedMs = 100L),
+            1e-6f,
+        )
+
+        // Echo-window peak tracks trailing 240 ms (6 slots) across afLatency and ring wrap-around.
+        val ring = java.util.concurrent.atomic.AtomicIntegerArray(OmniVoiceSession.PLAYBACK_LEVEL_RING_SIZE)
+        val chunk = OmniVoiceSession.PLAYBACK_LEVEL_CHUNK_FRAMES.toLong()
+        ring.set(510, 0.72f.toRawBits())
+        ring.set(511, 0.15f.toRawBits())
+        ring.set(0, 0.05f.toRawBits())
+        ring.set(1, 0.02f.toRawBits())
+        // At frame corresponding to slot 514 (index 2 after wrap), slot 510 is 4 slots back (within 6-slot window).
+        assertEquals(0.72f, OmniVoiceSession.computeEchoWindowPeakLevel(ring, 514L * chunk), 1e-6f)
+        // Once head moves 6 slots past slot 510 (slot 516), 0.72f expires and peak drops to 0.15f (slot 511).
+        assertEquals(0.15f, OmniVoiceSession.computeEchoWindowPeakLevel(ring, 516L * chunk), 1e-6f)
+    }
 }
