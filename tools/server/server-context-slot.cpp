@@ -96,6 +96,7 @@ void server_slot::reset() {
     SLT_DBG(*this, "%s", "\n");
 
     n_prompt_tokens_cache = 0;
+    n_spec_pending = 0;
     kv_snapshot_prefix_pending = false;
     skip_ram_checkpoints = false;
     t_vision_encode = 0.0;
@@ -833,7 +834,7 @@ bool server_context_impl::process_token(completion_token_output & result, server
     }
 
     // if context shifting is disabled, make sure that we don't run out of context
-    if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+    if (!params_base.ctx_shift && slot.prompt.n_tokens() - slot.n_spec_pending + 1 >= slot.n_ctx) {
         slot.truncated      = true;
         slot.stop           = STOP_TYPE_LIMIT;
         slot.has_next_token = false;

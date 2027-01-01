@@ -1115,6 +1115,19 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
         set_tests_properties(test-server-e2e-smoke PROPERTIES PROCESSORS 3)
     endif()
 
+    add_executable(test-server-spec-equivalence
+        test-server-spec-equivalence.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp)
+    target_compile_features(test-server-spec-equivalence PRIVATE cxx_std_17)
+    target_compile_definitions(test-server-spec-equivalence PRIVATE LLAMA_HTTP_NO_UI)
+    target_include_directories(test-server-spec-equivalence PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
+    target_link_libraries(test-server-spec-equivalence PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
+    llama_test(test-server-spec-equivalence)
+    set_tests_properties(test-server-spec-equivalence PROPERTIES TIMEOUT 120)
+
     add_executable(test-dspine-multiseq
         test-dspine-multiseq.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp)
@@ -1556,6 +1569,7 @@ set(MOBI_L0_CTESTS
     test-omni-jni-safety
     test-server-paged-kv
     test-server-runtime-config
+    test-server-spec-equivalence
     test-server-thermal-guard
     test-spec-adaptive-ngram
     test-spec-ddtree
