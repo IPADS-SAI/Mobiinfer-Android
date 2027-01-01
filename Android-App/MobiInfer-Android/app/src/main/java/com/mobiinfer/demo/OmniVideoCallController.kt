@@ -1330,6 +1330,19 @@ internal class OmniVideoCallController(
         private var frontId: String? = null
         private var backId: String? = null
         private var cameraId: String? = null
+        private var reopenPending = false
+        private var reopenAttempts = 0
+        private var availabilityRegistered = false
+        private val reopenRunnable = Runnable { attemptCameraReopen() }
+        private val cameraAvailabilityCallback = object : CameraManager.AvailabilityCallback() {
+            override fun onCameraAvailable(availableId: String) {
+                if (!reopenPending || released || !started || camera != null) return
+                if (cameraId == null || cameraId == availableId) {
+                    Log.i(TAG, "Camera $availableId became available again; scheduling preview reopen")
+                    scheduleReopenNow()
+                }
+            }
+        }
         private val fpsGate = CameraAdaptiveFpsGate.forLiveVideo()
         private val submissionSlot = CameraCaptureSlot()
         private var readyFrame: CapturedRgb? = null
@@ -1390,6 +1403,14 @@ internal class OmniVideoCallController(
                 }
             }
             onFlipAvailabilityChanged(frontId != null && backId != null)
+            reopenPending = false
+            reopenAttempts = 0
+            if (!availabilityRegistered) {
+                runCatchingNonCancellation {
+                    cameraManager?.registerAvailabilityCallback(cameraAvailabilityCallback, mainHandler)
+                    availabilityRegistered = true
+                }
+            }
             displayManager?.registerDisplayListener(this, mainHandler)
             preview.surfaceTexture?.let(::openCamera)
         }
@@ -1408,6 +1429,15 @@ internal class OmniVideoCallController(
         fun stop() {
             if (!started) return
             started = false
+            reopenPending = false
+            reopenAttempts = 0
+            mainHandler.removeCallbacks(reopenRunnable)
+            if (availabilityRegistered) {
+                availabilityRegistered = false
+                runCatchingNonCancellation {
+                    cameraManager?.unregisterAvailabilityCallback(cameraAvailabilityCallback)
+                }
+            }
             camGen.incrementAndGet()
             lastCapture = null
             closePreview()
@@ -1542,7 +1572,10 @@ internal class OmniVideoCallController(
             private fun isCurrent(): Boolean = analysisStream === this && camGen.get() == captureGen
 
             fun onImageAvailable(source: ImageReader) {
-                if (!isCurrent()) return
+                if (!isCurrent()) {
+                    runCatchingNonCancellation { source.acquireLatestImage()?.close() }
+                    return
+                }
                 val now = SystemClock.elapsedRealtime()
                 val request = synchronized(fpsGate) {
                     frameRequest.takeIf { fpsGate.isSampleDue(now - lastSampleMs, SAMPLE_INTERVAL_MS) }
@@ -1643,6 +1676,31 @@ internal class OmniVideoCallController(
             }
         }
 
+        private fun scheduleReopenNow() {
+            mainHandler.removeCallbacks(reopenRunnable)
+            mainHandler.postDelayed(reopenRunnable, CAMERA_REOPEN_AVAILABLE_DELAY_MS)
+        }
+
+        private fun scheduleCameraReopen(reason: String) {
+            if (released || !started) return
+            if (reopenAttempts >= CAMERA_REOPEN_MAX_ATTEMPTS) {
+                Log.w(TAG, "Camera recovery exhausted ($reason after $reopenAttempts attempts)")
+                return
+            }
+            reopenPending = true
+            val delayMs = computeCameraRecoveryBackoffMs(reopenAttempts)
+            reopenAttempts++
+            Log.w(TAG, "Camera interrupted ($reason); scheduling reopen attempt #$reopenAttempts in ${delayMs}ms")
+            mainHandler.removeCallbacks(reopenRunnable)
+            mainHandler.postDelayed(reopenRunnable, delayMs)
+        }
+
+        private fun attemptCameraReopen() {
+            if (!reopenPending || released || !started || camera != null) return
+            val texture = preview.surfaceTexture ?: return
+            openCamera(texture)
+        }
+
         @SuppressLint("MissingPermission")
         private fun openCamera(texture: SurfaceTexture) {
             val id = cameraId ?: return
@@ -1653,6 +1711,7 @@ internal class OmniVideoCallController(
             ) {
                 return
             }
+            mainHandler.removeCallbacks(reopenRunnable)
             closePreview()
             val opening = generation
             try {
@@ -1674,23 +1733,32 @@ internal class OmniVideoCallController(
                             device.close()
                             return
                         }
+                        reopenPending = false
+                        reopenAttempts = 0
                         camera = device
                         startPreview(device, target, opening, analysisSize)
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
                         device.close()
-                        if (opening == generation) closePreview()
+                        if (opening == generation) {
+                            closePreview()
+                            scheduleCameraReopen("disconnected")
+                        }
                     }
 
                     override fun onError(device: CameraDevice, error: Int) {
                         device.close()
-                        if (opening == generation) closePreview()
+                        if (opening == generation) {
+                            closePreview()
+                            scheduleCameraReopen("error=$error")
+                        }
                     }
                 }, mainHandler)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to open full-screen video call camera", e)
                 closePreview()
+                scheduleCameraReopen("open_exception")
             }
         }
 
@@ -1731,7 +1799,7 @@ internal class OmniVideoCallController(
             val handler = cameraHandler ?: return
             val reader = analysisSize?.let { size ->
                 runCatchingNonCancellation {
-                    ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
+                    ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, ANALYSIS_READER_MAX_IMAGES)
                 }.getOrNull()
             }
             val stream = AnalysisStream(handler, reader, camGen.get())
@@ -1829,7 +1897,7 @@ internal class OmniVideoCallController(
             CameraFrameCrop(0, 0, width, height, displayRotation, mirror = false, aspect = aspect)
     }
 
-    private companion object {
+    internal companion object {
         const val TAG = "OmniVideoCall"
         const val FORCED_CAPTURE_TIMEOUT_MS = 500L
         const val SAMPLE_INTERVAL_MS = 200L
@@ -1839,6 +1907,17 @@ internal class OmniVideoCallController(
         const val MIN_HD_PREVIEW_PIXELS = 960L * 540L
         const val MAX_PREVIEW_PIXELS = 1280L * 960L
         const val MAX_SUBTITLE_CHARS = 152
+        const val ANALYSIS_READER_MAX_IMAGES = 3
+        const val CAMERA_REOPEN_AVAILABLE_DELAY_MS = 250L
+        const val CAMERA_REOPEN_MAX_ATTEMPTS = 6
+
+        internal fun computeCameraRecoveryBackoffMs(attempt: Int): Long = when (attempt.coerceAtLeast(0)) {
+            0 -> 1_000L
+            1 -> 2_000L
+            2 -> 4_000L
+            3 -> 6_000L
+            else -> 10_000L
+        }
 
         const val COLOR_DOT_CONNECTING = 0xFFF59E0B.toInt()
         const val COLOR_DOT_LIVE = 0xFF34D399.toInt()
