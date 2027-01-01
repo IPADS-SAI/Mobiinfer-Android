@@ -6,6 +6,11 @@
 #include <nlohmann/json.hpp>
 
 #include <sstream>
+#include <cfenv>
+#include <charconv>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
 #include <string>
 #include <cctype>
 #include <vector>
@@ -259,6 +264,11 @@ static value tojson(const func_args & args) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
     return mk_val<value_string>(json_str);
+}
+
+static value float_to_string(const func_args & args) {
+    args.ensure_count(1, 1);
+    return mk_val<value_string>(float_to_repr(args.get_pos(0)->as_float()));
 }
 
 template<bool is_reject>
@@ -573,8 +583,9 @@ const func_builtins & value_float_t::get_builtins() const {
             args.ensure_vals<value_float>();
             return mk_val<value_float>(args.get_pos(0)->as_float());
         }},
-        {"safe", tojson},
-        {"string", tojson},
+        // str(x) / |safe use Python's repr spelling (nan, inf); tojson uses json.dumps' (NaN, Infinity)
+        {"safe", float_to_string},
+        {"string", float_to_string},
         {"tojson", tojson},
     };
     return builtins;
@@ -1404,6 +1415,96 @@ void global_from_json(context & ctx, const nlohmann::ordered_json & json_obj, bo
     }
 }
 
+std::string float_to_repr(double v) {
+    if (std::isnan(v)) {
+        return "nan";
+    }
+    if (std::isinf(v)) {
+        return v > 0 ? "inf" : "-inf";
+    }
+    // shortest digits that round-trip, laid out like Python's float repr
+    char buf[64];
+#if defined(__APPLE__) || defined(JINJA_FLOAT_REPR_PORTABLE)
+    // floating-point std::to_chars needs a recent Apple deployment target: search the
+    // shortest precision instead, trying the nearest decimal and its two neighbours
+    buf[0] = '\0';
+    // decide round-trips with default (nearest) rounding; restore the caller's mode on any exit
+    struct round_guard {
+        int saved = std::fegetround();
+        round_guard() { std::fesetround(FE_TONEAREST); }
+        ~round_guard() { std::fesetround(saved); }
+    } rounding;
+    for (int prec = 1; prec <= 17 && buf[0] == '\0'; prec++) {
+        char cand[64];
+        snprintf(cand, sizeof(cand), "%.*e", prec - 1, v);
+        if (strtod(cand, nullptr) == v) {
+            snprintf(buf, sizeof(buf), "%s", cand);
+            break;
+        }
+        // neighbours: adjust the last mantissa digit by -1/+1 (with carry/borrow)
+        for (int delta : {-1, +1}) {
+            std::string c(cand);
+            const size_t ep = c.find_first_of("eE");
+            size_t i = ep;
+            int carry = delta;
+            while (carry != 0 && i-- > 0) {
+                if (c[i] < '0' || c[i] > '9') {
+                    continue;
+                }
+                int d = (c[i] - '0') + carry;
+                carry = d < 0 ? -1 : (d > 9 ? 1 : 0);
+                c[i] = (char) ('0' + (d + 10) % 10);
+            }
+            if (carry != 0) {
+                continue; // digit overflow/underflow: covered by another precision
+            }
+            if (strtod(c.c_str(), nullptr) == v) {
+                snprintf(buf, sizeof(buf), "%s", c.c_str());
+                break;
+            }
+        }
+    }
+    if (buf[0] == '\0') {
+        snprintf(buf, sizeof(buf), "%.16e", v);
+    }
+#else
+    const auto res = std::to_chars(buf, buf + sizeof(buf) - 1, v, std::chars_format::scientific);
+    *res.ptr = '\0';
+#endif
+    const std::string s(buf);
+    const size_t epos = s.find_first_of("eE");
+    const int exp = (int) std::strtol(s.c_str() + epos + 1, nullptr, 10);
+    std::string digits;
+    for (size_t i = 0; i < epos; i++) {
+        if (s[i] >= '0' && s[i] <= '9') {
+            digits += s[i];
+        }
+    }
+    while (digits.size() > 1 && digits.back() == '0') {
+        digits.pop_back();
+    }
+    std::string out = std::signbit(v) ? "-" : "";
+    if (exp < -4 || exp >= 16) {
+        out += digits[0];
+        if (digits.size() > 1) {
+            out += '.';
+            out += digits.substr(1);
+        }
+        char ebuf[16];
+        snprintf(ebuf, sizeof(ebuf), "e%c%02d", exp < 0 ? '-' : '+', exp < 0 ? -exp : exp);
+        out += ebuf;
+    } else if (exp >= 0) {
+        if (digits.size() <= (size_t) exp + 1) {
+            out += digits + std::string(exp + 1 - digits.size(), '0') + ".0";
+        } else {
+            out += digits.substr(0, exp + 1) + "." + digits.substr(exp + 1);
+        }
+    } else {
+        out += "0." + std::string(-exp - 1, '0') + digits;
+    }
+    return out;
+}
+
 // recursively convert value to JSON string
 // TODO: avoid circular references
 static void value_to_json_internal(std::ostringstream & oss, const value & val, int curr_lvl, int indent, const std::string_view item_sep, const std::string_view key_sep) {
@@ -1421,7 +1522,14 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
     } else if (is_val<value_int>(val)) {
         oss << val->as_int();
     } else if (is_val<value_float>(val)) {
-        oss << val->as_float();
+        const double v = val->as_float();
+        if (std::isnan(v)) {
+            oss << "NaN";
+        } else if (std::isinf(v)) {
+            oss << (v > 0 ? "Infinity" : "-Infinity");
+        } else {
+            oss << float_to_repr(v);
+        }
     } else if (is_val<value_string>(val)) {
         oss << "\"";
         for (char c : val->as_string().str()) {
