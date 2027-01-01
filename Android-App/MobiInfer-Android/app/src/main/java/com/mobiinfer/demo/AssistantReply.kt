@@ -62,12 +62,26 @@ internal data class AssistantReply(
 
         private fun String.startsLine(index: Int) = index == 0 || this[index - 1] == '\n'
 
-        private fun String.hasCodeBefore(index: Int) =
-            lastIndexOf('`', index) >= 0 || lastIndexOf("~~~", index) >= 0
+        private fun String.hasCodeBefore(index: Int): Boolean {
+            if (lastIndexOf('`', index) >= 0 || lastIndexOf("~~~", index) >= 0) return true
+            // Markdown also allows indented code, without a fence or backticks.
+            // Count columns so tabs and mixed space/tab indentation work too.
+            var indent = 0
+            for (i in lastIndexOf('\n', index - 1) + 1 until index) {
+                indent = when (this[i]) {
+                    ' ' -> indent + 1
+                    '\t' -> (indent / 4 + 1) * 4
+                    else -> break
+                }
+            }
+            return indent >= 4
+        }
 
         private fun String.withoutPartialTag(tag: String): String {
             val index = lastIndexOf('<')
-            return if (index >= 0 && length - index < tag.length && tag.startsWith(substring(index))) {
+            return if (index >= 0 && length - index < tag.length && tag.startsWith(substring(index)) &&
+                (tag != OPEN || !hasCodeBefore(index))
+            ) {
                 substring(0, index)
             } else this
         }
