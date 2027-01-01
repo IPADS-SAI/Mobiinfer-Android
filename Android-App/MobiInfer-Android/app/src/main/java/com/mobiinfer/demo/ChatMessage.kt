@@ -59,6 +59,10 @@ sealed class ChatMessage {
         // Per-message memory / KV / n_ctx diagnostics snapshot rendered as the
         // always-on expandable 2nd metrics line on completed assistant turns.
         val diagnostics: MessageDiagnosticsSnapshot? = null,
+        // Only a successful terminal event can prove a reply is complete.
+        // Legacy rows and streaming checkpoints still support normal reading and copying.
+        val replyComplete: Boolean = false,
+        val callRecap: MeetingMinutesExporter.Session? = null,
     ) : ChatMessage()
 
     /**
@@ -101,7 +105,13 @@ sealed class ChatMessage {
         val isTextOnly: Boolean = false,
         // The home screen is currently in text-to-image mode, so the card
         // suggests image prompts instead of chat ones.
-        val isImageMode: Boolean = false
+        val isImageMode: Boolean = false,
+        // The selected model is MiniMax-H3 video+audio: keep the video entry
+        // card distinct from the image-generation card.
+        val isH3Video: Boolean = false,
+        // The selected model supports Full-Duplex Omni video/voice calls:
+        // highlight the 1-tap Live Video Call hero CTA on the home card.
+        val isOmniDuplex: Boolean = false,
     ) : ChatMessage()
 
     /**
@@ -131,3 +141,96 @@ data class InferenceMetrics(
     val contextLimitTokens: Int? = null,
     val contextFoldSavedTokens: Int? = null,
 )
+
+internal data class CallTurnMessageIds(
+    val userMessageId: Long?,
+    val aiMessageId: Long?,
+)
+
+internal data class DuplexTurnChatBubble(
+    val userText: String,
+    val expectBackfill: Boolean,
+)
+
+/**
+ * Resolves the initial user bubble text for a committed duplex call turn.
+ * Non-speech AI turns (such as tool-response follow-ups) omit the user bubble completely.
+ */
+internal fun resolveDuplexTurnChatBubble(
+    turn: OmniVoiceSession.DuplexTranscriptTurn,
+    transcribingPlaceholder: String,
+): DuplexTurnChatBubble {
+    val explicit = turn.explicitUserText.trim()
+    if (explicit.isNotEmpty()) return DuplexTurnChatBubble(explicit, expectBackfill = false)
+    val prompt = turn.promptLabel.trim()
+    if (prompt.isNotEmpty()) return DuplexTurnChatBubble(prompt, expectBackfill = false)
+    if (turn.userSpeechDurationMs > 0L && turn.reply.isNotBlank()) {
+        return DuplexTurnChatBubble(transcribingPlaceholder, expectBackfill = true)
+    }
+    return DuplexTurnChatBubble("", expectBackfill = false)
+}
+
+internal fun MutableList<ChatMessage>.appendCallTurnMessages(
+    transcript: String,
+    reply: String,
+    callRecap: MeetingMinutesExporter.Session?,
+    nextId: () -> Long,
+): CallTurnMessageIds {
+    if (transcript.isBlank() && reply.isBlank()) return CallTurnMessageIds(null, null)
+    removeAll { it is ChatMessage.WelcomeCard }
+    val userId = if (transcript.isNotBlank()) {
+        nextId().also { add(ChatMessage.UserMessage(id = it, text = transcript)) }
+    } else null
+    val aiId = if (reply.isNotBlank()) {
+        nextId().also {
+            add(ChatMessage.AiMessage(id = it, text = reply, replyComplete = true, callRecap = callRecap))
+        }
+    } else null
+    return CallTurnMessageIds(userId, aiId)
+}
+
+/**
+ * Replaces a call turn's placeholder user bubble text in-place with an offline ASR transcript,
+ * and optionally updates the associated call recap card's structured turns.
+ */
+internal fun MutableList<ChatMessage>.replaceCallTurnTranscript(
+    userMessageId: Long?,
+    placeholderText: String,
+    transcript: String,
+    recapMessageId: Long? = null,
+    updatedRecap: MeetingMinutesExporter.Session? = null,
+): Boolean {
+    val clean = transcript.trim()
+    if (clean.isEmpty()) return false
+    var changed = false
+    val userIndex = if (userMessageId != null) {
+        indexOfFirst { it is ChatMessage.UserMessage && it.id == userMessageId }
+    } else if (placeholderText.isNotBlank()) {
+        indexOfFirst { it is ChatMessage.UserMessage && it.text == placeholderText }
+    } else {
+        -1
+    }
+    if (userIndex >= 0) {
+        val existing = this[userIndex] as ChatMessage.UserMessage
+        if (existing.text != clean) {
+            this[userIndex] = existing.copy(text = clean)
+            changed = true
+        }
+    }
+    if (updatedRecap != null) {
+        val bounded = MeetingMinutesExporter.boundedSession(updatedRecap)
+        val recapIndex = if (recapMessageId != null) {
+            indexOfFirst { it is ChatMessage.AiMessage && it.id == recapMessageId && it.callRecap != null }
+        } else {
+            indexOfLast { it is ChatMessage.AiMessage && it.callRecap != null }
+        }
+        if (recapIndex >= 0) {
+            val existing = this[recapIndex] as ChatMessage.AiMessage
+            if (existing.callRecap != bounded) {
+                this[recapIndex] = existing.copy(callRecap = bounded)
+                changed = true
+            }
+        }
+    }
+    return changed
+}

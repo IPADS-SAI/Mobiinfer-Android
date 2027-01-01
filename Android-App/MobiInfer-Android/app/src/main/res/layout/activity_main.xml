@@ -377,9 +377,6 @@
         android:paddingEnd="12dp"
         android:paddingBottom="12dp">
 
-        <!-- Toggle row. Deep thinking is the only occupant today; the row is
-             kept so the button keeps its 6 dp gap below it without shifting
-             the input box. -->
         <LinearLayout
             android:id="@+id/layout_toggles"
             android:layout_width="match_parent"
@@ -389,32 +386,25 @@
             android:paddingBottom="6dp"
             android:clipChildren="false"
             android:clipToPadding="false"
-            android:gravity="start|center_vertical">
+            android:gravity="start|center_vertical"
+            android:visibility="gone">
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_think"
-                style="@style/Widget.Material3.Button.OutlinedButton"
+                style="@style/Widget.MobiInfer.ChatCapabilityToggle"
                 android:layout_width="wrap_content"
-                android:layout_height="28dp"
-                android:layout_gravity="center_vertical"
-                android:minWidth="0dp"
-                android:minHeight="0dp"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:paddingHorizontal="9dp"
-                android:stateListAnimator="@null"
+                android:layout_height="wrap_content"
                 android:text="@string/think_toggle"
-                android:textColor="@color/think_toggle_text"
-                android:textSize="11sp"
-                android:visibility="gone"
-                android:checkable="true"
-                android:checked="false"
-                app:backgroundTint="@color/think_toggle_background"
-                app:cornerRadius="14dp"
-                app:rippleColor="@android:color/transparent"
-                app:strokeColor="@color/think_toggle_stroke"
-                app:strokeWidth="1dp"
-                android:contentDescription="@string/think_toggle" />
+                android:visibility="gone" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_web_search"
+                style="@style/Widget.MobiInfer.ChatCapabilityToggle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:text="@string/web_search_toggle"
+                android:visibility="gone" />
         </LinearLayout>
 
         <!-- Attached local document preview chip (TXT / MD / DOCX / PDF). -->
@@ -590,6 +580,62 @@
                 app:tint="?attr/colorOnSecondaryContainer" />
         </LinearLayout>
 
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/hold_to_talk_hud"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginBottom="8dp"
+            android:visibility="gone"
+            app:cardBackgroundColor="?attr/colorSurface"
+            app:cardCornerRadius="18dp"
+            app:cardElevation="4dp"
+            app:strokeColor="?attr/colorOutlineVariant"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:orientation="vertical"
+                android:paddingHorizontal="16dp"
+                android:paddingVertical="10dp">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <com.mobiinfer.demo.HoldToTalkLevelView
+                        android:id="@+id/hold_to_talk_level"
+                        android:layout_width="42dp"
+                        android:layout_height="22dp"
+                        android:importantForAccessibility="no" />
+
+                    <Chronometer
+                        android:id="@+id/hold_to_talk_timer"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="10dp"
+                        android:fontFamily="monospace"
+                        android:textColor="?attr/colorOnSurface"
+                        android:textSize="16sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/hold_to_talk_hint"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:accessibilityLiveRegion="polite"
+                    android:gravity="center"
+                    android:text="@string/omni_voice_hud_send"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
         <LinearLayout
             android:id="@+id/layout_input"
             android:layout_width="match_parent"
@@ -598,6 +644,16 @@
             android:gravity="center_vertical"
             android:background="@drawable/bg_input_bar"
             android:padding="4dp">
+
+            <ImageButton
+                android:id="@+id/btn_voice_mode_toggle"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/omni_wechat_switch_voice"
+                android:src="@drawable/ic_mic"
+                android:visibility="gone"
+                app:tint="?attr/colorOnSurfaceVariant" />
 
             <com.google.android.material.textfield.TextInputEditText
                 android:id="@+id/et_input"
@@ -614,6 +670,24 @@
                 android:textSize="15sp"
                 android:enabled="false" />
 
+            <TextView
+                android:id="@+id/btn_hold_to_talk"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:accessibilityLiveRegion="polite"
+                android:background="?attr/selectableItemBackground"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:minHeight="48dp"
+                android:paddingHorizontal="8dp"
+                android:text="@string/omni_wechat_hold"
+                android:textAppearance="?attr/textAppearanceBodyLarge"
+                android:textColor="?attr/colorOnSurface"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
             <ImageButton
                 android:id="@+id/btn_document"
                 android:layout_width="40dp"
@@ -629,12 +703,57 @@
                 android:id="@+id/btn_image"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
-                android:layout_marginEnd="4dp"
+                android:layout_marginEnd="2dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:src="@drawable/ic_image"
                 android:contentDescription="@string/add_image"
                 android:enabled="false"
                 app:tint="?attr/colorOnSurfaceVariant" />
+
+            <ImageButton
+                android:id="@+id/btn_camera"
+                android:layout_width="44dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/live_camera_title"
+                android:enabled="false"
+                android:src="@drawable/ic_camera"
+                android:visibility="gone"
+                app:tint="?attr/colorOnSurfaceVariant" />
+
+            <ImageButton
+                android:id="@+id/btn_omni_voice"
+                android:layout_width="44dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/omni_voice_title"
+                android:tooltipText="@string/omni_voice_title"
+                android:enabled="false"
+                android:src="@drawable/ic_mic"
+                android:visibility="gone"
+                app:tint="?attr/colorOnSurfaceVariant" />
+
+            <ImageButton
+                android:id="@+id/btn_video_call"
+                android:layout_width="44dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/omni_video_call_entry"
+                android:tooltipText="@string/omni_video_call_entry"
+                android:enabled="false"
+                android:src="@drawable/ic_videocam"
+                android:visibility="gone"
+                app:tint="?attr/colorPrimary" />
+
+            <ImageButton
+                android:id="@+id/btn_omni_video_call"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/omni_wechat_call"
+                android:src="@drawable/ic_videocam"
+                android:visibility="gone"
+                app:tint="?attr/colorPrimary" />
 
             <ImageButton
                 android:id="@+id/btn_send"
@@ -876,6 +995,36 @@
                     android:text="@string/role_drawer_none_badge"
                     android:textColor="@color/settings_text_secondary"
                     android:textSize="11sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/btn_compact_context"
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:layout_marginHorizontal="8dp"
+                android:background="@drawable/bg_drawer_footer_row"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="12dp">
+
+                <ImageView
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_compress"
+                    app:tint="@color/settings_text_secondary" />
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="@string/compact_context_action"
+                    android:textColor="@color/settings_text_primary"
+                    android:textSize="13.5sp" />
             </LinearLayout>
 
             <LinearLayout

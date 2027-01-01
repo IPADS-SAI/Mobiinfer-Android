@@ -14,6 +14,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -24,6 +25,21 @@ import java.util.TimeZone
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+/**
+ * Optional binary delta patch entry inside `update.json` (both release and
+ * debug channels). Clients matching [fromVersionCode] and [fromSha256] on
+ * their installed `base.apk` can download the small patch and reconstruct
+ * the full signed APK locally, falling back to full [UpdateInfo.apkUrls] on
+ * any mismatch or error.
+ */
+data class UpdatePatchInfo(
+    val fromVersionCode: Long,
+    val fromSha256: String,
+    val patchSha256: String,
+    val patchSizeBytes: Long,
+    val patchUrls: List<String>,
+)
 
 /**
  * An update offered by the OTA manifest.
@@ -39,6 +55,7 @@ data class UpdateInfo(
     val apkUrls: List<String>,
     val notes: String,
     val minSupportedVersionCode: Long,
+    val patches: List<UpdatePatchInfo> = emptyList(),
 )
 
 /** Outcome of one manifest check, so callers can tell "no update" from "offline". */
@@ -49,17 +66,12 @@ sealed interface UpdateCheck {
 }
 
 /**
- * Fetches the update manifest by concurrently racing all validated HTTPS
- * manifest sources (primary manifest URL plus the global GitHub Releases
- * manifest) and compares its versionCode with ours.
+ * Checks the validated HTTPS manifest mirrors concurrently. A source that offers
+ * an update can finish the check early. To report up to date, every pending
+ * source must finish and at least one must supply a valid manifest.
  *
- * Checks are throttled to once a day. Responses are cached with per-URL ETags,
- * so a repeat check against the winning source costs one 304 and an ETag from
- * one origin is never sent to a different origin. The first source to return a
- * valid parsed manifest or 304 Not Modified wins immediately and cancels slower
- * siblings; failures (offline, timeout, 404, malformed JSON, SPA HTML) never
- * abort the race and [UpdateCheck.Failed] is returned only if every source
- * fails.
+ * A validated manifest body and its ETag are stored together per URL. On a 304
+ * the body is parsed with the current locale and compared with the installed version.
  */
 object UpdateChecker {
     private const val TAG = "UpdateChecker"
@@ -78,10 +90,15 @@ object UpdateChecker {
         data object Invalid : ManifestFetchResult
     }
 
+    private data class Candidate(val url: String, val etag: String?, val cachedInfo: UpdateInfo?)
+
     private sealed interface AttemptOutcome {
-        data class WonNotModified(val url: String) : AttemptOutcome
-        data class WonOk(val url: String, val info: UpdateInfo, val etag: String?) : AttemptOutcome
-        data class Failed(val url: String) : AttemptOutcome
+        data class Resolved(
+            val url: String,
+            val info: UpdateInfo,
+            val response: ManifestFetchResult.Ok? = null,
+        ) : AttemptOutcome
+        data object Failed : AttemptOutcome
         data class Cancelled(val cause: CancellationException) : AttemptOutcome
     }
 
@@ -148,87 +165,58 @@ object UpdateChecker {
             return UpdateCheck.Failed
         }
 
-        // Snapshot per-URL ETags before launching concurrent requests so
-        // SharedPreferences is never accessed concurrently across race threads.
-        val candidateInputs = validatedUrls.map { url ->
+        // Take a single snapshot so another check cannot change the pairing between
+        // these reads. Legacy ETags without a validated body require a full fetch.
+        val cached = prefs.all
+        val candidates = validatedUrls.map { url ->
             val etagKey = etagPrefKey(url)
-            // Skip If-None-Match on manual force checks so a user who previously
-            // dismissed an available update ("Later") is not falsely told "Up to date"
-            // by a cached 304 Not Modified response.
-            val savedEtag = if (force) {
-                null
-            } else {
-                prefs.getString(etagKey, null)?.takeIf { it.isNotBlank() }
-            }
-            url to savedEtag
+            val etag = (cached[etagKey] as? String)?.takeIf { it.isNotBlank() && !force }
+            val cachedInfo = etag?.let { (cached[manifestPrefKey(url)] as? String)?.let(parser) }
+            Candidate(url, etag.takeIf { cachedInfo != null }, cachedInfo)
         }
 
-        val winner = if (candidateInputs.size == 1) {
-            val (url, savedEtag) = candidateInputs[0]
-            evaluateCandidate(
-                url = url,
-                savedEtag = savedEtag,
-                fetcher = fetcher,
-                parser = parser,
-                logger = logger,
-            )
+        val resolved = if (candidates.size == 1) {
+            listOfNotNull(evaluateCandidate(candidates.single(), fetcher, parser, logger) as? AttemptOutcome.Resolved)
         } else {
-            raceCandidates(
-                candidateInputs = candidateInputs,
-                fetcher = fetcher,
-                parser = parser,
-                logger = logger,
-                raceDispatcher = raceDispatcher,
-            )
+            raceCandidates(candidates, installedVersionCode, fetcher, parser, logger, raceDispatcher)
         }
+        if (resolved.isEmpty()) return UpdateCheck.Failed
+        currentCoroutineContext().ensureActive()
 
-        return when (winner) {
-            is AttemptOutcome.WonNotModified -> {
-                prefs.edit().putLong(KEY_LAST_CHECK, nowMs).apply()
-                UpdateCheck.UpToDate
-            }
-            is AttemptOutcome.WonOk -> {
-                val etagKey = etagPrefKey(winner.url)
-                prefs.edit().apply {
-                    putLong(KEY_LAST_CHECK, nowMs)
-                    remove(KEY_LEGACY_ETAG)
-                    val nextEtag = winner.etag?.takeIf { it.isNotBlank() }
-                    if (nextEtag != null) {
-                        putString(etagKey, nextEtag)
-                    } else {
-                        remove(etagKey)
-                    }
-                }.apply()
-                if (winner.info.versionCode <= installedVersionCode) {
-                    UpdateCheck.UpToDate
+        prefs.edit().apply {
+            putLong(KEY_LAST_CHECK, nowMs)
+            remove(KEY_LEGACY_ETAG)
+            for (attempt in resolved) {
+                val response = attempt.response ?: continue
+                val etagKey = etagPrefKey(attempt.url)
+                val bodyKey = manifestPrefKey(attempt.url)
+                val etag = response.etag?.takeUnless(String::isBlank)
+                if (etag == null) {
+                    remove(etagKey)
+                    remove(bodyKey)
                 } else {
-                    UpdateCheck.Available(winner.info)
+                    putString(etagKey, etag)
+                    putString(bodyKey, response.body)
                 }
             }
-            is AttemptOutcome.Failed,
-            is AttemptOutcome.Cancelled,
-            null -> UpdateCheck.Failed
-        }
+        }.apply()
+        val info = resolved.maxBy { it.info.versionCode }.info
+        return if (info.versionCode > installedVersionCode) UpdateCheck.Available(info) else UpdateCheck.UpToDate
     }
 
     private suspend fun raceCandidates(
-        candidateInputs: List<Pair<String, String?>>,
+        candidates: List<Candidate>,
+        installedVersionCode: Long,
         fetcher: suspend (url: String, etag: String?) -> ManifestFetchResult,
         parser: (body: String) -> UpdateInfo?,
         logger: (String) -> Unit,
         raceDispatcher: CoroutineDispatcher,
-    ): AttemptOutcome? = coroutineScope {
-        val outcomes = Channel<AttemptOutcome>(capacity = candidateInputs.size)
-        val jobs = candidateInputs.map { (url, savedEtag) ->
+    ): List<AttemptOutcome.Resolved> = coroutineScope {
+        val outcomes = Channel<AttemptOutcome>(capacity = candidates.size)
+        val jobs = candidates.map { candidate ->
             launch(raceDispatcher) {
                 val outcome = try {
-                    evaluateCandidate(
-                        url = url,
-                        savedEtag = savedEtag,
-                        fetcher = fetcher,
-                        parser = parser,
-                        logger = logger,
-                    )
+                    evaluateCandidate(candidate, fetcher, parser, logger)
                 } catch (e: CancellationException) {
                     outcomes.trySend(AttemptOutcome.Cancelled(e))
                     throw e
@@ -237,81 +225,84 @@ object UpdateChecker {
             }
         }
 
-        var winningOutcome: AttemptOutcome? = null
-        var firstCancellation: CancellationException? = null
+        val resolved = mutableListOf<AttemptOutcome.Resolved>()
+        var remaining = candidates.size
+        suspend fun receive(): Boolean {
+            remaining--
+            return when (val outcome = outcomes.receive()) {
+                is AttemptOutcome.Resolved -> {
+                    resolved.add(outcome)
+                    outcome.info.versionCode > installedVersionCode
+                }
+                AttemptOutcome.Failed -> false
+                is AttemptOutcome.Cancelled -> throw outcome.cause
+            }
+        }
         try {
-            var remaining = jobs.size
             while (remaining > 0) {
-                when (val outcome = outcomes.receive()) {
-                    is AttemptOutcome.WonNotModified,
-                    is AttemptOutcome.WonOk -> {
-                        winningOutcome = outcome
-                        break
+                if (receive()) {
+                    // A peer may already be returning a more recent manifest.
+                    withTimeoutOrNull(200L) {
+                        while (remaining > 0) receive()
                     }
-                    is AttemptOutcome.Failed -> {
-                        remaining--
-                    }
-                    is AttemptOutcome.Cancelled -> {
-                        firstCancellation = outcome.cause
-                        break
-                    }
+                    break
                 }
             }
         } finally {
             jobs.forEach { it.cancel() }
             outcomes.close()
         }
-
-        currentCoroutineContext().ensureActive()
-        if (winningOutcome == null && firstCancellation != null) {
-            throw firstCancellation
-        }
-        winningOutcome
+        resolved
     }
 
     private suspend fun evaluateCandidate(
-        url: String,
-        savedEtag: String?,
+        candidate: Candidate,
         fetcher: suspend (url: String, etag: String?) -> ManifestFetchResult,
         parser: (body: String) -> UpdateInfo?,
         logger: (String) -> Unit,
     ): AttemptOutcome {
         currentCoroutineContext().ensureActive()
+        val url = candidate.url
         val result = try {
-            fetcher(url, savedEtag)
+            fetcher(url, candidate.etag)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Offline, DNS failure, TLS error, truncated body: let sibling sources win.
             logger("check failed for $url: ${e.javaClass.simpleName}")
-            return AttemptOutcome.Failed(url)
+            return AttemptOutcome.Failed
         }
 
         return when (result) {
-            ManifestFetchResult.NotModified -> AttemptOutcome.WonNotModified(url)
+            ManifestFetchResult.NotModified -> {
+                val info = candidate.cachedInfo
+                if (info == null) {
+                    logger("manifest returned HTTP 304 without a cached body for $url")
+                    AttemptOutcome.Failed
+                } else {
+                    AttemptOutcome.Resolved(url, info)
+                }
+            }
             is ManifestFetchResult.Ok -> {
                 val info = parser(result.body)
                 if (info == null) {
                     logger("manifest parse failed for $url")
-                    AttemptOutcome.Failed(url)
+                    AttemptOutcome.Failed
                 } else {
-                    AttemptOutcome.WonOk(
-                        url = url,
-                        info = info,
-                        etag = result.etag,
-                    )
+                    AttemptOutcome.Resolved(url, info, result)
                 }
             }
             is ManifestFetchResult.HttpError -> {
                 logger("manifest returned HTTP ${result.code} for $url")
-                AttemptOutcome.Failed(url)
+                AttemptOutcome.Failed
             }
             ManifestFetchResult.Invalid -> {
                 logger("manifest response invalid for $url")
-                AttemptOutcome.Failed(url)
+                AttemptOutcome.Failed
             }
         }
     }
+
+    private fun manifestPrefKey(url: String): String = "manifest_${etagPrefKey(url)}"
 
     /**
      * Scopes cached ETag storage to the exact manifest URL so an ETag from one
@@ -477,8 +468,41 @@ object UpdateChecker {
             apkUrls = urls,
             notes = pickNotes(context, o),
             minSupportedVersionCode = o.optLong("minSupportedVersionCode", 0L),
+            patches = parsePatches(o),
         )
     }.getOrNull()
+
+    internal fun parsePatches(o: JSONObject): List<UpdatePatchInfo> {
+        val arr = o.optJSONArray("patches") ?: return emptyList()
+        val list = ArrayList<UpdatePatchInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val fromCode = item.optLong("fromVersionCode", item.optLong("from_version_code", 0L))
+            val fromSha = item.optString("fromSha256").ifBlank { item.optString("from_sha256") }
+                .trim().lowercase(Locale.ROOT)
+            val patchSha = item.optString("patchSha256").ifBlank { item.optString("patch_sha256") }
+                .trim().lowercase(Locale.ROOT)
+            val patchSize = item.optLong("patchSizeBytes", item.optLong("patch_size_bytes", 0L))
+            val rawPatchUrlArray = item.optJSONArray("patchUrls") ?: item.optJSONArray("patch_urls")
+            val rawPatchUrls = rawPatchUrlArray
+                ?.let { a -> List(a.length()) { a.optString(it) } }
+                .orEmpty()
+            val singlePatchUrl = item.optString("patchUrl").ifBlank { item.optString("patch_url") }
+            val patchUrls = ApkMirrorSelector.normalizeMirrorUrls(rawPatchUrls, singlePatchUrl)
+            if (fromCode <= 0L || patchSize <= 0L || patchUrls.isEmpty()) continue
+            if (!ApkMirrorSelector.isValidSha256Hex(fromSha) || !ApkMirrorSelector.isValidSha256Hex(patchSha)) continue
+            list.add(
+                UpdatePatchInfo(
+                    fromVersionCode = fromCode,
+                    fromSha256 = fromSha,
+                    patchSha256 = patchSha,
+                    patchSizeBytes = patchSize,
+                    patchUrls = patchUrls,
+                ),
+            )
+        }
+        return list
+    }
 
     private fun pickNotes(context: Context, o: JSONObject): String {
         val notes = o.optJSONObject("notes") ?: return ""

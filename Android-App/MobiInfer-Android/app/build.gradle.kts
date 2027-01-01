@@ -4,6 +4,7 @@ import java.security.MessageDigest
 
 plugins {
     alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
 }
 
 private val MOBI_NDK_VERSION = "27.0.12077973"
@@ -135,8 +136,8 @@ android {
         // to the WebP icons in mipmap-{m,h,xh,xxh,xxxh}dpi/.
         minSdk = 24
         targetSdk = 36
-        versionCode = 32
-        versionName = "0.5.13"
+        versionCode = 37
+        versionName = "0.5.16.1"
 
         // Where UpdateChecker looks for the update manifest. Kept out of the
         // Kotlin source so the endpoint can move without editing code:
@@ -337,6 +338,7 @@ android {
     }
     buildFeatures {
         viewBinding = true
+        compose = true
     }
 
     sourceSets {
@@ -389,6 +391,11 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.ktx)
     implementation(libs.androidx.activity.ktx)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.graphics.shapes)
     implementation("androidx.coordinatorlayout:coordinatorlayout:1.2.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
 
@@ -400,6 +407,8 @@ dependencies {
         exclude(group = "org.jetbrains", module = "annotations-java5")
     }
     annotationProcessor("io.noties:prism4j-bundler:2.0.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     testImplementation(libs.junit)
     testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
@@ -481,6 +490,7 @@ tasks.register("buildGgmlCpu_v86") {
     inputs.property("ndkVersion", android.ndkVersion)
     inputs.property("kleidiaiSrc", System.getenv("KLEIDIAI_SRC") ?: "")
     inputs.file(File(repoRootDir, "CMakeLists.txt"))
+    inputs.file(File(repoRootDir, "cmake/reproducible-paths.cmake"))
     inputs.file(file("src/main/cpp/CMakeLists.txt"))
     inputs.files(fileTree(File(repoRootDir, "ggml")) {
         include("CMakeLists.txt", "cmake/**", "include/**", "src/**")
@@ -585,6 +595,11 @@ tasks.register("buildHtpSkels") {
     val outputsList = htpSkels.map { destDir.resolve("libggml-htp-$it.so") }
 
     inputs.dir(htpSrc)
+    inputs.files(
+        file("../../../cmake/reproducible-paths.cmake"),
+        file("../../../cmake/hexagon-reproducible.cmake"),
+        file("../../../cmake/hexagon-relative-source.py"),
+    )
     inputs.property("htpSkels", htpSkels)
     inputs.property("htpLto", htpLto)
     inputs.property("htpLinkThreads", htpLinkThreads)
@@ -672,10 +687,17 @@ val imageGenEnvGuardFile = file("src/main/cpp/android_env_guard.h")
 val imageGenPropRegistryFile = file("src/main/cpp/android_prop_registry.h")
 val imageGenJniUtf8File = file("src/main/cpp/jni_utf8.h")
 val imageGenRamTierFile = File(imageGenRepoRoot, "common/ram_tier.h")
+val imageGenReproducibleInputs = listOf(
+    "reproducible-paths.cmake",
+    "hexagon-reproducible.cmake",
+    "hexagon-relative-source.py",
+).map { File(imageGenRepoRoot, "cmake/$it") }
 val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
 val imageGenSourceCacheRoot = File(project.layout.buildDirectory.asFile.get(), "imagegen-source")
-val imageGenSkels = listOf("v73", "v75", "v79", "v81", "v85")
+val imageGenSkels: List<String> =
+    (project.findProperty("imageGenSkels") as String?)?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
+        ?: listOf("v73", "v75", "v79", "v81", "v85")
 // Guarded at runtime by CpuFeatures.imageGenCpuUnsupportedReason() and native
 // imagegen_check_cpu_support() (getauxval AT_HWCAP) before sdcpp/ggml-cpu runs.
 val imageGenCpuArmArch = "armv8.2-a+dotprod+fp16"
@@ -717,6 +739,7 @@ val imageGenBuildKey: String = run {
     feedFile("android_prop_registry.h", imageGenPropRegistryFile)
     feedFile("jni_utf8.h", imageGenJniUtf8File)
     feedFile("common/ram_tier.h", imageGenRamTierFile)
+    imageGenReproducibleInputs.forEach { feedFile("cmake:${it.name}", it) }
     digest.digest().joinToString("") { b -> "%02x".format(b) }.take(16)
 }
 
@@ -877,6 +900,7 @@ val buildImageGen = tasks.register("buildImageGen") {
     if (imageGenEnvGuardFile.isFile) inputs.file(imageGenEnvGuardFile)
     if (imageGenJniUtf8File.isFile) inputs.file(imageGenJniUtf8File)
     inputs.file(imageGenRamTierFile)
+    inputs.files(imageGenReproducibleInputs)
     inputs.file(imageGenLockFile)
     if (imageGenPatchesDir.isDirectory) inputs.dir(imageGenPatchesDir)
     outputs.file(imageGenStagedReady)
@@ -1075,7 +1099,7 @@ val prepareJniLibs = tasks.register("prepareJniLibs") {
                     imageGenLibNames.forEach { name ->
                         imageGenStagedDir.resolve(name).copyTo(outArm64.resolve(name), overwrite = true)
                     }
-                    logger.lifecycle("prepareJniLibs: packaged 7 verified imagegen libraries (key=$imageGenBuildKey)")
+                    logger.lifecycle("prepareJniLibs: packaged ${imageGenLibNames.size} verified imagegen libraries (key=$imageGenBuildKey)")
                 } else {
                     logger.lifecycle("prepareJniLibs: -PskipImageGen=1 and no matching bundle for key=$imageGenBuildKey; omitting imagegen libraries")
                 }

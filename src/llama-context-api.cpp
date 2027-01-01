@@ -53,6 +53,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_paged_init_pages         =*/ 0,
         /*.kv_paged                    =*/ false,
         /*.kv_paged_explicit           =*/ false,
+        /*.embeddings_only             =*/ false,
     };
 
     return result;

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace llama_moe {
 
@@ -163,6 +164,60 @@ inline paging_pressure_plan decide_paging_pressure(const paging_pressure_input &
     out.pool_mode = in.pool_mode;
     out.full_budget = in.full_budget;
     return out;
+}
+
+/// Remaining chunk-reclaim byte target for execute_paging_release() after any
+/// pf_delta_pool release.
+/// - When `avail_refreshed` is true, `avail_kb` already includes `delta_freed`,
+///   so chunk reclamation must cover the full remaining `(low_eff_kb - avail_kb)`
+///   deficit without double-counting `delta_freed`.
+/// - When `avail_refreshed` is false (MemAvailable probe failed), `avail_kb` is
+///   still pre-delta, so deduct `delta_freed` once from the pre-delta deficit.
+inline size_t paging_release_chunk_deficit_bytes(
+        int64_t low_eff_kb, int64_t avail_kb,
+        size_t delta_freed, bool avail_refreshed) {
+    if (low_eff_kb <= avail_kb) {
+        return 0;
+    }
+    const uint64_t diff_kb = (uint64_t) (low_eff_kb - avail_kb);
+    const size_t raw_deficit = diff_kb > std::numeric_limits<size_t>::max() / 1024ULL
+            ? std::numeric_limits<size_t>::max()
+            : (size_t) diff_kb * 1024ULL;
+    if (avail_refreshed) {
+        return raw_deficit;
+    }
+    return raw_deficit > delta_freed ? raw_deficit - delta_freed : 0;
+}
+
+struct paging_chunk_reclaim_result {
+    size_t  chunk_freed = 0;
+    int32_t n_freed     = 0;
+};
+
+/// Reclaim chunks via `free_next()` until `chunk_freed` covers `deficit_bytes`
+/// (or no reclaimable chunk remains). When `delta_freed == 0` and
+/// `deficit_bytes == 0`, frees at most one chunk (single-step shrink); when
+/// `delta_freed > 0` already covered the deficit (`deficit_bytes == 0`),
+/// frees zero chunks.
+template <typename FreeNextFn>
+inline paging_chunk_reclaim_result reclaim_paging_chunks_to_deficit(
+        size_t deficit_bytes, size_t delta_freed, FreeNextFn && free_next) {
+    paging_chunk_reclaim_result res;
+    if (delta_freed > 0 && deficit_bytes == 0) {
+        return res;
+    }
+    for (;;) {
+        const size_t one = free_next();
+        if (one == 0) {
+            break;
+        }
+        res.chunk_freed += one;
+        ++res.n_freed;
+        if (deficit_bytes == 0 || res.chunk_freed >= deficit_bytes) {
+            break;
+        }
+    }
+    return res;
 }
 
 } // namespace llama_moe

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_screen_share_channel">Screen sharing</string>
+    <string name="omni_screen_share_active">Screen sharing is active</string>
+    <string name="omni_screen_share_start">Share screen</string>
+    <string name="omni_screen_share_stop">Stop sharing screen</string>
+</resources>

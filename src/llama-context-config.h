@@ -156,9 +156,15 @@ enum class llama_kv_offload_force_mode : uint8_t {
 // from process environment variables (replacing scattered getenv() calls).
 struct llama_context_runtime_config {
     static constexpr int32_t  k_default_graph_cache_cap            = 8;
+    static constexpr uint32_t k_graph_cache_multi_max_tokens       = 128u;
     static constexpr uint32_t k_default_kv_offload_qsa_min_tokens  = 16384u;
     static constexpr size_t   k_default_kv_offload_min_bytes       = 32ULL * 1024ULL * 1024ULL;
     static constexpr uint32_t k_default_kv_offload_min_tokens      = 2048u;
+
+    static constexpr bool can_use_multi_graph_cache(
+            bool reuse_disable, int32_t cache_cap, uint32_t n_tokens) {
+        return !reuse_disable && cache_cap > 1 && n_tokens <= k_graph_cache_multi_max_tokens;
+    }
 #if defined(__ANDROID__)
     static constexpr bool     k_default_state_io_drop_cache        = true;
 #else
@@ -361,6 +367,15 @@ struct llama_context_runtime_config {
             out += kv;
         };
 
+        if (unified_window_mib) {
+            append("unified_window_mib=" + std::to_string(unified_window_mib));
+        }
+        if (unified_headroom_mib) {
+            append("unified_headroom_mib=" + std::to_string(unified_headroom_mib));
+        }
+        if (physical_verify) {
+            append("physical_verify=1");
+        }
         if (qwen4_rs != 0) {
             append("qwen4_rs=" + std::to_string(qwen4_rs));
         }

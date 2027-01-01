@@ -1182,7 +1182,11 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
             return false;
         }
 
-        if (op->op == GGML_OP_CUSTOM && opt_ndev > 1) {
+        // Stage-2 HTP_OP_MOE_MAP_SLOTS requires a single-session HTP0 backend:
+        // reject tensor-parallel mdev groups (mdev.count > 1) and secondary
+        // devices (HTP1+), while allowing single-session HTP0 graphs even when
+        // the Hexagon registry enumerates opt_ndev > 1.
+        if (op->op == GGML_OP_CUSTOM && (sess->mdev.count > 1 || dev_ctx->dev_id != 0)) {
             return false;
         }
 

@@ -13,6 +13,7 @@ enum htp_capability {
     HTP_CAP_Q4_BOUNDARY_STEPS = (1u << 3),
     HTP_CAP_MOE_MAP_SLOTS = (1u << 4),
     HTP_CAP_RESIDUAL_PROJ = (1u << 5),
+    HTP_CAP_DSPARK_ADD_ARGMAX = (1u << 6),
 };
 
 #endif // HTP_CAPS_H

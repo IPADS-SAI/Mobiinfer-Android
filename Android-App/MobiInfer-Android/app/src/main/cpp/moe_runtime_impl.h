@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -63,6 +64,7 @@ struct MoeRuntime::Impl {
     std::atomic<int> api_active_external_requests{0};
     std::atomic<uint64_t> slot_external_seq{0};
     std::atomic<bool> cancel_requested{false};
+    std::atomic<bool> llm_borrowed{false};
     std::mutex failure_mutex;
     std::atomic<bool> worker_failed{false};
     std::string worker_failure;
@@ -76,6 +78,10 @@ struct MoeRuntime::Impl {
     // or server_response_reader polling stall llamaDispatcher across rebind or
     // unload. Caller must hold api_mutex.
     void stop_api_http_locked(bool reset_routes);
+
+    // Re-arms the worker-thread pressure callback and spawns the embedded
+    // server_context start_loop() worker thread after a zero-reload park/borrow.
+    void respawn_server_worker();
 
     void check_worker() {
         std::lock_guard<std::mutex> lock(failure_mutex);
@@ -91,6 +97,7 @@ struct MoeRuntime::Impl {
     std::vector<common_chat_msg> messages;
     std::vector<raw_buffer> files;
     std::string pending_media;
+    std::optional<common_chat_msg> pending_user_turn;
     std::string response;
     std::string reasoning;
     bool reasoning_started = false;
@@ -108,7 +115,7 @@ struct MoeRuntime::Impl {
         if (out_state_changed) {
             *out_state_changed = false;
         }
-        if (!server || !worker.joinable() || is_cancelled_or_failed()) {
+        if (!server || !worker.joinable() || llm_borrowed.load(std::memory_order_acquire) || is_cancelled_or_failed()) {
             return false;
         }
         auto rd = server->get_response_reader();
@@ -131,11 +138,11 @@ struct MoeRuntime::Impl {
         return rp_res->ok;
     }
 
-    bool run_set_image_token_limits_sync(int min_tokens, int max_tokens, bool * out_applied_live = nullptr) {
+    bool run_set_image_token_limits_sync(int min_tokens, int max_tokens, int max_slice_nums = 0, bool * out_applied_live = nullptr) {
         if (out_applied_live) {
             *out_applied_live = false;
         }
-        if (!server || !worker.joinable() || is_cancelled_or_failed()) {
+        if (!server || !worker.joinable() || llm_borrowed.load(std::memory_order_acquire) || failed()) {
             return false;
         }
         auto rd = server->get_response_reader();
@@ -143,8 +150,9 @@ struct MoeRuntime::Impl {
         task.id = rd.get_new_id();
         task.image_token_limits.min_tokens = min_tokens;
         task.image_token_limits.max_tokens = max_tokens;
+        task.image_token_limits.max_slice_nums = max_slice_nums;
         rd.post_task(std::move(task));
-        auto res = rd.next([this] { return is_cancelled_or_failed(); });
+        auto res = rd.next([this] { return failed(); });
         if (!res || res->is_error()) {
             return false;
         }
@@ -161,6 +169,7 @@ struct MoeRuntime::Impl {
     bool is_moe = true;
     std::string backend_code = "hexagon";
     std::atomic<bool> vision_htp{true};
+    bool unload_mmproj_after_encode = false;
     bool dspark = true;
     // Filled once after all load retries and before starting the server worker.
     std::string active_draft_family;
@@ -207,6 +216,7 @@ struct MoeRuntime::Impl {
     int memory_budget_mb = 6000;
     int image_min_tokens = -1;
     int image_max_tokens = -1;
+    int image_max_slice_nums = -1;
     int cache_slots = 0;
     int prefetch = 0;
     bool custom_layer_windows = false;
@@ -307,7 +317,8 @@ struct MoeRuntime::Impl {
                                     bool enable_thinking,
                                     std::string & out_sys_prefix,
                                     std::string & out_key) const {
-        if (sys_text.empty() || !server || !worker.joinable() || vision_loaded) {
+        if (sys_text.empty() || !server || !worker.joinable() ||
+            llm_borrowed.load(std::memory_order_acquire) || vision_loaded) {
             return false;
         }
         llama_context * ctx = server->get_llama_context();
@@ -405,7 +416,7 @@ struct MoeRuntime::Impl {
     }
 
     bool run_slot_erase_sync() {
-        if (!server || !worker.joinable() || is_cancelled_or_failed()) {
+        if (!server || !worker.joinable() || llm_borrowed.load(std::memory_order_acquire) || is_cancelled_or_failed()) {
             return false;
         }
         auto rd = server->get_response_reader();
@@ -425,7 +436,8 @@ struct MoeRuntime::Impl {
         out_tokens = 0;
         out_bytes = 0;
         out_ms = 0.0;
-        if (!server || !worker.joinable() || is_cancelled_or_failed() || vision_loaded) {
+        if (!server || !worker.joinable() || llm_borrowed.load(std::memory_order_acquire) ||
+            is_cancelled_or_failed() || vision_loaded) {
             return false;
         }
         (void) run_slot_erase_sync();
@@ -460,7 +472,8 @@ struct MoeRuntime::Impl {
 
     bool run_sysprompt_prefill_and_save_sync(const std::string & sys_prefix,
                                              const std::string & key) {
-        if (!server || !worker.joinable() || is_cancelled_or_failed() || vision_loaded || !kvsnap_store) {
+        if (!server || !worker.joinable() || llm_borrowed.load(std::memory_order_acquire) ||
+            is_cancelled_or_failed() || vision_loaded || !kvsnap_store) {
             return false;
         }
         (void) run_slot_erase_sync();
@@ -553,7 +566,7 @@ struct MoeRuntime::Impl {
 
     void start_boot_pacer_if_needed() {
         stop_boot_pacer();
-        if (!server) {
+        if (!server || llm_borrowed.load(std::memory_order_acquire)) {
             return;
         }
         llama_context * ctx = server->get_llama_context();
@@ -586,6 +599,7 @@ struct MoeRuntime::Impl {
 
     void finish() {
         request_active.store(false, std::memory_order_release);
+        pending_user_turn.reset();
         if (!response.empty() || !reasoning.empty()) {
             common_chat_msg msg;
             msg.role = "assistant";

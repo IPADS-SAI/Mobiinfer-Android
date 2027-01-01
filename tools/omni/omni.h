@@ -1,18 +1,28 @@
+#pragma once
+
 #include "ggml.h"
 #include "llama.h"
 #include "tts-condition-graph.h"
 
+#include <cstdint>
 #include <thread>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <queue>
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <array>
 #include <functional>
+
+#include "omni_async_pipeline.h"
+#include "omni_htp_arbiter.h"
 #include <atomic>
 #include <map>
+#include <random>
 
 // Windows compatibility: pid_t is not defined on MSVC
 #ifdef _WIN32
@@ -20,8 +30,11 @@
 #endif
 
 struct vision_ctx;
+struct vision_image_u8;
 struct audition_ctx;
 struct audition_audio_f32;
+struct audition_prefix_state;
+struct common_speculative;
 
 // Forward declaration for C++ Token2Wav
 namespace omni {
@@ -49,6 +62,36 @@ struct DuplexFrameTiming {
     double ms_prefill_llm = 0;  // LLM prefill time (embedding injection into KV cache)
 };
 
+// Canvas M-RoPE position state (MiniCPM-o 5.5 / Qwen3.5-MoE)
+// pos tracks the M-RoPE spatial/temporal coordinate cursor; text_pos tracks monotonic token index.
+struct OmniCanvasPosState {
+    int32_t pos = 0;
+    int32_t text_pos = 0;
+};
+
+// Vision grid geometry metadata for an encoded image (overview + optional slices)
+struct OmniVisionGridInfo {
+    int llm_th = 0;       // overview grid height (in LLM tokens)
+    int llm_tw = 0;       // overview grid width  (in LLM tokens)
+    int slice_rows = 0;   // number of slice rows (0 if no slices)
+    int slice_cols = 0;   // number of slice cols (0 if no slices)
+    int slice_gh = 0;     // per-slice grid height (in LLM tokens)
+    int slice_gw = 0;     // per-slice grid width  (in LLM tokens)
+};
+
+// Spec describing an image group for Canvas M-RoPE 4D position layout
+struct OmniCanvasImageGroupSpec {
+    int llm_th = 0;
+    int llm_tw = 0;
+    int slice_rows = 0;
+    int slice_cols = 0;
+    int slice_gh = 0;
+    int slice_gw = 0;
+    bool has_image_tags = true;        // <image> before thumbnail, </image> after thumbnail
+    bool has_slice_tags = true;        // <slice> ... </slice> around each slice
+    bool has_trailing_newline = false; // trailing \n after slices when sliced
+};
+
 //
 // omni ctx
 //
@@ -58,9 +101,10 @@ struct omni_embed {
 };
 struct omni_embeds{
     // 🔧 [高清模式] vision_embed 改为二维 vector
-    // vision_embed[0] = overview embed (64 tokens * hidden_size)
-    // vision_embed[1..n] = slice embeds (各 64 tokens * hidden_size)
+    // vision_embed[0] = overview embed (variable tokens * hidden_size)
+    // vision_embed[1..n] = slice embeds (variable tokens * hidden_size)
     std::vector<std::vector<float>> vision_embed;
+    OmniVisionGridInfo vision_grid;
     std::vector<float> audio_embed;
     // 用户文本片段（与 audio/image 同为一种 modality 的载体）。
     // 非空时，LLM 线程会用 eval_string 将其作为 user-turn 的一部分投入 KV cache，
@@ -146,7 +190,19 @@ private:
     bool in_flight = false;
 };
 
+struct OmniSpeechAck;
+
+struct OmniSpeechTiming {
+    std::chrono::high_resolution_clock::time_point decode_start{};
+    int wav_turn_base = 0;
+};
+
 struct T2WOut {
+    OmniSpeechTiming timing;
+    uint64_t perf_turn_id = 0;
+    uint64_t audio_generation = 0;
+    std::shared_ptr<OmniSpeechAck> speech_ack;
+    bool reset_speech = false;
     std::vector<llama_token> audio_tokens;  // Audio token IDs (25 tokens per chunk)
     bool is_final = false;  // Whether this is the final chunk (turn end)
     bool is_chunk_end = false;  // Whether this is the end of a TTS chunk (flush buffer, but not final)
@@ -157,12 +213,20 @@ struct T2WOut {
 struct T2WThreadInfo {
     int MAX_QUEUE_SIZE;
     std::queue<T2WOut*> queue;
+    std::unique_ptr<OmniStageQueue<T2WOut>> stage;
     std::mutex mtx;
     std::condition_variable cv;
     std::chrono::steady_clock::time_point start;
     std::chrono::steady_clock::time_point end;
 
     T2WThreadInfo(int maxQueueSize) : MAX_QUEUE_SIZE(maxQueueSize) {}
+
+    ~T2WThreadInfo() {
+        while (!queue.empty()) {
+            delete queue.front();
+            queue.pop();
+        }
+    }
 };
 
 // Projector Semantic: 2-layer MLP (LLM hidden states -> TTS embedding)
@@ -228,17 +292,142 @@ struct projector_model {
 // samples: float32 PCM, caller retains ownership (copy if you need to keep it)
 // n_samples: number of float32 values
 // sample_rate: sample rate of the audio (e.g. 24000 for Python T2W)
-// is_final: true if this is the last chunk of the current generation
+// is_final: true if this is the last chunk of the current turn
+// generation: audio generation of the work that produced this chunk
 // ============================================================================
-using audio_output_cb_t = std::function<void(const float * samples, int n_samples, int sample_rate, bool is_final)>;
+// A final callback with zero samples marks the end of audio for the turn.
+using audio_output_cb_t = std::function<void(const float * samples, int n_samples, int sample_rate, bool is_final, uint64_t generation)>;
+
+// Optional internal encoder hooks (nullptr in production; used by host concurrency tests).
+using omni_duplex_vision_encode_hook_t = std::function<bool(
+    const std::string & img_fname,
+    const vision_image_u8 * raw_rgb,
+    int max_slice_nums,
+    std::vector<std::vector<float>> & vision_embed_out,
+    OmniVisionGridInfo * grid_out,
+    double * encode_ms_out)>;
+using omni_duplex_audio_encode_hook_t = std::function<bool(
+    const std::string & aud_fname,
+    int hidden_size,
+    std::vector<float> & audio_embed_out)>;
+
+#ifdef __ANDROID__
+struct OmniDuplexPerf {
+    struct Turn {
+        uint64_t id = 0;
+        const char * outcome = nullptr;
+        double vpm_ms = 0, apm_ms = 0, prefill_ms = 0, decode_ms = 0;
+        double draft_ms = 0, verify_ms = 0, b1_ms = 0, tts_wait_ms = 0;
+        int64_t b1_calls = 0, verify_calls = 0;
+        double tts_ms = 0, tts_audio_ms = 0, t2w_ms = 0, audio_ms = 0;
+        int64_t silent_elided = 0, prefill_tok = 0, decode_tok = 0;
+        int64_t dspark_drafted = 0, dspark_accepted = 0, vpm_frames = 0;
+        bool audio_done = false;
+        bool audio_error = false;
+    };
+
+    uint64_t begin();
+    void reset();
+    std::string snapshot_json();
+
+    template<class Record>
+    void record(uint64_t id, Record apply) {
+        std::lock_guard<std::mutex> lock(mtx);
+        apply(total);
+        auto & turn = turns[id % capacity];
+        if (id != 0 && turn.id == id) {
+            apply(turn);
+        }
+    }
+
+    template<class Update>
+    void update(uint64_t id, Update apply) {
+        if (!id) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        auto & turn = turns[id % capacity];
+        if (turn.id == id) {
+            apply(turn);
+        }
+    }
+
+    void finish(uint64_t id, const char * outcome, bool wait_for_audio);
+    void finish_audio(uint64_t id);
+    void interrupt();
+
+private:
+    static void emit(Turn & turn);
+    // Keep completed LLM turns available while earlier audio drains.
+    static constexpr size_t capacity = 64;
+    Turn turns[capacity];
+    Turn total;
+    uint64_t next_id = 0;
+    uint64_t active_id = 0;
+    std::mutex mtx;
+};
+#endif
+
+// Classifies whole token pieces so their text and hidden rows stay aligned.
+struct OmniToolCallParseState {
+    struct Result {
+        bool release_pending = false;
+        bool speak = false;
+        bool hold = false;
+    };
+    Result consume(std::string_view piece);
+
+    struct SpokenToken {
+        llama_token id;
+        std::string text;
+        std::vector<float> hidden;
+    };
+    std::vector<SpokenToken> pending;
+    bool in_fc_slot = false;
+
+private:
+    enum class Mode { speech, opening_tag, payload };
+    Mode mode = Mode::speech;
+    size_t tag_prefix = 0;
+    bool closing_prefix = false;
+    bool in_string = false;
+    bool escaped = false;
+};
+
+struct OmniDuplexPrefixKey {
+    std::string prefix;
+    std::string suffix;
+    std::string ref_audio_path;
+    std::vector<uint8_t> ref_audio_bytes;
+    int media_type;
+    bool vision_loaded;
+    bool use_tts;
+    int n_batch;
+    int n_audio_threads;
+
+    bool operator==(const OmniDuplexPrefixKey & other) const;
+};
 
 struct omni_context {
-    struct vision_ctx * ctx_vision = NULL;
+#ifdef __ANDROID__
+    OmniDuplexPerf duplex_perf;
+#endif
+    // Published once and retained until free, after the workers have joined.
+    std::atomic<struct vision_ctx *> ctx_vision{nullptr};
+    std::mutex vision_upgrade_mtx;
     struct audition_ctx * ctx_audio = NULL;
     
     struct llama_context * ctx_llama = NULL;
     struct llama_model * model = NULL;
     struct common_sampler * ctx_sampler = NULL;
+
+    // Speculative decoding (DSpark / DFlash / common_speculative) state for duplex decode
+    struct llama_model * model_dft = nullptr;
+    struct llama_context * ctx_dft = nullptr;
+    struct common_speculative * ctx_spec = nullptr;
+    bool owns_dft = false;
+    std::vector<llama_token> spec_prompt_tokens;
+    bool spec_suspended = false; // Owned by the target LLM worker.
     
     // 🔧 [单双工适配] 是否拥有模型（用于 omni_free 时决定是否释放模型）
     // true: omni_init 内部加载的模型，omni_free 时需要释放
@@ -253,6 +442,9 @@ struct omni_context {
     struct llama_context * ctx_tts_llama = NULL;
     struct llama_model * model_tts = NULL;
     struct common_sampler * ctx_tts_sampler = NULL;
+    std::vector<float> tts_logits;
+    std::vector<float> tts_code_embedding;
+    std::vector<std::pair<float, int>> tts_candidates;
     
     // struct TTSContext * ctx_tts = NULL;
     struct vocal_ctx * vocal = NULL;
@@ -265,6 +457,24 @@ struct omni_context {
     struct omni_output *omni_output = NULL;
     int n_past = 0;
     int n_keep = 0;
+
+    // Canvas M-RoPE position state (MiniCPM-o 5.5 / Qwen3.5-MoE)
+    OmniCanvasPosState canvas_pos;
+
+    // System prompt state snapshot for safe reset/rollover on hybrid GDN+Attention or M-RoPE models
+    std::vector<uint8_t> system_state_snapshot;
+    int system_snapshot_n_past = 0;
+    std::atomic<bool> system_snapshot_restore_failed{false};
+    OmniCanvasPosState system_snapshot_canvas_pos;
+    std::vector<uint8_t> system_dft_state_snapshot;
+    std::vector<llama_token> system_snapshot_spec_tokens;
+    // A key marks the existing rollover snapshot as reusable across calls on this engine.
+    bool retain_duplex_prefix = false;
+    std::optional<OmniDuplexPrefixKey> duplex_prefix_key;
+    std::shared_ptr<const audition_prefix_state> duplex_audio_prefix;
+
+    // Dynamic LLM hidden size (replaces hardcoded 4096)
+    int llm_n_embd = 0;
     
     // ==================== 轮次边界管理（用于智能滑动窗口） ====================
     // 每轮对话开始时的 n_past 位置
@@ -310,6 +520,7 @@ struct omni_context {
     int current_turn_id = 0;
     
     bool async = false;
+    bool apply_cpumask_to_speech = false;
     std::thread llm_thread;
     std::thread tts_thread;
     std::thread t2w_thread;
@@ -339,6 +550,21 @@ struct omni_context {
     std::map<int, DuplexFrameTiming> frame_timing;
     
     std::atomic<bool> speek_done{true};
+    std::mutex speek_mtx;
+    std::condition_variable speek_cv;
+    std::atomic<bool> tts_thread_running{false};
+    std::atomic<bool> t2w_thread_running{false};
+    std::atomic<uint64_t> audio_generation{0};
+    // Serializes cancellation with publication and retirement of duplex workers.
+    std::mutex duplex_lifecycle_mtx;
+
+    void set_speech_done(bool done) {
+        {
+            std::lock_guard<std::mutex> lock(speek_mtx);
+            speek_done = done;
+        }
+        speek_cv.notify_all();
+    }
     
     // 预热标志：第一轮对话视为预热（例如音色克隆参考音频），完成后设为 true
     std::atomic<bool> warmup_done{false};
@@ -346,12 +572,14 @@ struct omni_context {
     // ==================== 双工模式状态 ====================
     // 当前轮次是否已结束（用于决策是否允许切换到 listen 状态）
     // Python: self.current_turn_ended
-    bool current_turn_ended = true;
+    std::atomic<bool> current_turn_ended{true};
     
     // 打断事件标志
     // break_event: 打断当前生成，但保持会话活跃（用于双工模式的用户打断）
     //              打断后可继续调用 prefill/decode
     std::atomic<bool> break_event{false};
+    std::atomic<bool> tts_barge_reset{false};
+    std::atomic<bool> t2w_barge_reset{false};
     
     // A user interruption can be cleared by a TTS worker. A session close
     // stays latched until the handler has joined the inference threads.
@@ -394,6 +622,17 @@ struct omni_context {
     // TTS 采样温度（与 Python TTSSamplingParams.temperature 对齐，默认 0.8）
     // 通过 /v1/stream/update_session_config 的 "tts_temperature" 字段透传
     float tts_temperature = 0.8f;
+
+    // Audio-first duplex vision Drop-stale budget (ms).
+    // > 0: non-blocking audio + latest-frame-wins vision slot with stale cutoff (default 400 ms).
+    //   0: pure zero-wait async vision attachment without pre-encode stale timeout.
+    // < 0: legacy strict synchronous VPM/APM rendezvous fallback.
+    int duplex_vision_budget_ms = 400;
+
+    // Optional internal encoder hooks (nullptr in production; used by host concurrency tests).
+    std::atomic<bool> duplex_vision_hook_active{false};
+    omni_duplex_vision_encode_hook_t duplex_vision_encode_hook;
+    omni_duplex_audio_encode_hook_t  duplex_audio_encode_hook;
 
     // 是否启用双工模式
     // simplex: 单工模式，用户说完后模型回复，回复完用户再说
@@ -443,8 +682,24 @@ struct omni_context {
     bool text_streaming = false;
     bool text_done_flag = false;
 
+    // Live token-by-token clean spoken text accumulator for full-duplex subtitles
+    // (guarded by text_mtx; excludes control/slot tokens and <tool_call>...</tool_call>).
+    std::string live_duplex_spoken_text;
+    bool live_duplex_is_speaking = false;
+    bool live_duplex_reset_on_next_speak = false;
+
+    OmniToolCallParseState tool_call_parse_state; // guarded by text_mtx
+
     // llama inference mutex - 保护 ctx_llama 的推理操作
     std::mutex llama_mtx;
+
+    // Fine-grained shared-HTP0 baton enabling MoE UFS-bubble interleaving with Vision
+    OmniHtpArbiter htp_arbiter;
+    bool htp_bubble_yield_enabled = true;
+
+    // Serializes APM GPU encode and Token2Wav Vulkan DiT inference on shared mobile GPU (Vulkan0)
+    bool token2wav_use_vulkan = false;
+    std::mutex vulkan_mtx;
     
     // TTS weights loaded from GGUF file
     // emb_code: (num_audio_tokens=6562, hidden_size=768) - for converting audio token IDs to embeddings
@@ -453,10 +708,21 @@ struct omni_context {
     int emb_code_hidden_size = 0; // hidden_size = 768
     bool emb_code_stored_as_transposed = false; // true if stored as [hidden_size, num_audio_tokens] = [768, 6562]
     
-    // emb_text: (vocab_size=152064, hidden_size=768)
+    // emb_text: (vocab_size=152064 for o4.5, 248144 for o5.5; hidden_size=768)
     float * emb_text_weight = nullptr;
+    const ggml_fp16_t * emb_text_weight_f16 = nullptr;
+    ggml_fp16_t * emb_text_weight_f16_owned = nullptr;
+    void * emb_text_mmap_addr = nullptr;
+    size_t emb_text_mmap_size = 0;
     int emb_text_vocab_size = 0;
     int emb_text_hidden_size = 0;
+    int tts_emb_text_vocab_size = 0;
+    int tts_audio_bos_token_id = 151687;
+    int tts_text_eos_token_id  = 151692;
+
+    bool has_tts_emb_text() const {
+        return emb_text_weight != nullptr || emb_text_weight_f16 != nullptr;
+    }
     
     // projector_semantic: two-layer MLP (4096 -> 768 -> 768)
     // Legacy float* weights (kept for backward compatibility)
@@ -536,6 +802,7 @@ struct omni_context {
     // C++ Token2Wav session for audio synthesis
     std::unique_ptr<omni::flow::Token2WavSession> token2wav_session;
     bool token2wav_initialized = false;
+    int t2w_first_window = 28; // Effective C++ Token2Wav window including lookahead.
     std::string token2wav_model_dir;  // Directory containing token2wav GGUF models
     
     // 🔧 [Python Token2Wav] 使用 Python stepaudio2 库实现的 Token2Wav
@@ -582,7 +849,63 @@ struct omni_context {
     llama_token tts_bos_token_id = -1;           // <|tts_bos|>: TTS 开始（用于双工强制继续说话）
     llama_token special_token_unit_end = -1;     // </unit>: unit 结束标记（双工 chunk 边界）
     llama_token special_token_tts_pad = -1;      // <|tts_pad|>: TTS 填充（双工模式下禁止采样）
+
+    // ==================== MiniCPM-o 5.5 Duplex Slot Protocol & Binary L/S ====================
+    bool  duplex_slot_protocol = false;          // auto-enabled when vocab has all 6 duplex slot boundary tokens
+    bool  ls_binary_mode       = false;          // auto-enabled with duplex_slot_protocol (or configurable)
+    float ls_speak_threshold   = 0.3f;           // 2-way softmax threshold for <|speak|> vs <|listen|>
+
+    llama_token slot_token_user_video_start = -1; // <user_video_slot>
+    llama_token slot_token_user_video_end   = -1; // </user_video_slot>
+    llama_token slot_token_user_audio_start = -1; // <user_audio_slot>
+    llama_token slot_token_user_audio_end   = -1; // </user_audio_slot>
+    llama_token slot_token_input_event_start      = -1; // <input_event_slot>
+    llama_token slot_token_input_event_end        = -1; // </input_event_slot>
+    llama_token slot_token_standalone_event_start = -1; // <standalone_event>
+    llama_token slot_token_standalone_event_end   = -1; // </standalone_event>
+    llama_token slot_token_ai_spoken_start  = -1; // <ai_spoken_slot>
+    llama_token slot_token_ai_spoken_end    = -1; // </ai_spoken_slot>
+    llama_token slot_token_ai_fc_start      = -1; // <ai_non_spoken_slot> / <ai_fc_slot> (optional)
+    llama_token slot_token_ai_fc_end        = -1; // </ai_non_spoken_slot> / </ai_fc_slot> (optional)
+
+    // Dynamically resolved special/control token IDs filtered out before TTS condition building
+    std::vector<llama_token> tts_filtered_token_ids;
 };
+
+//
+// MiniCPM-o 5.5 helpers (M-RoPE canvas, binary L/S, dynamic TTS token filter)
+//
+int omni_model_n_pos_per_embd(const struct llama_model * model);
+
+void omni_fill_mrope_pos_1d(
+    std::vector<llama_pos> & pos_out,
+    int n_tokens,
+    int n_pos_per_embd,
+    OmniCanvasPosState & state);
+
+int omni_fill_mrope_pos_image_group(
+    std::vector<llama_pos> & pos_out,
+    const OmniCanvasImageGroupSpec & spec,
+    int n_pos_per_embd,
+    OmniCanvasPosState & state);
+
+bool omni_binary_listen_speak_decide(
+    float logit_listen,
+    float logit_speak,
+    float threshold,
+    bool mid_turn_locked,
+    bool interrupted);
+
+bool omni_is_valid_tts_token(const struct omni_context * ctx_omni, llama_token tid);
+
+std::string omni_format_duplex_event_text(
+    const struct omni_context * ctx_omni,
+    const std::string & raw_user_text);
+
+void omni_apply_duplex_step_logit_masks(
+    const struct omni_context * ctx_omni,
+    float * logits,
+    int decode_step_idx);
 
 //
 // omni embed
@@ -599,23 +922,58 @@ struct omni_embed * omni_audio_embed_make_with_filename(struct audition_ctx * ct
 //
 // omni main
 //
+// Resolve target KV settings for a new duplex HTP context.
+llama_context_params omni_duplex_htp_context_params(llama_context_params params, const char * kv_override,
+                                                   bool paging_env_selected = false);
+llama_context_params omni_tts_context_params(llama_context_params params);
+// -1 when no Vulkan override was supplied.
+int32_t omni_tts_vulkan_layers();
+int omni_tts_sample_nucleus(const float * logits, int count, std::mt19937 & rng,
+                            std::vector<std::pair<float, int>> & candidates);
+void omni_tts_apply_repetition_penalty(float * logits, int count, llama_token audio_bos,
+                                      const std::vector<llama_token> * history, bool simplex);
+
+// Under the target lock, trim the rejected suffix before publishing the accepted cursor.
+bool omni_commit_verified_prefix(
+    omni_context & ctx, const llama_batch & verified, int32_t n_committed, OmniCanvasPosState start);
+
+// Whether the environment requests parallel init. Backend eligibility is separate.
+bool omni_parallel_init_enabled();
+
+// Runs HTP on the caller and joins Vulkan and CPU workers before returning.
+using omni_init_lane = std::function<bool()>;
+bool omni_run_parallel_init(const std::array<omni_init_lane, 3> & lanes);
+
 struct omni_context * omni_init(struct common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,
                                 int tts_gpu_layers = -1, const std::string & token2wav_device = "gpu:0",
                                 bool duplex_mode = false,
                                 llama_model * existing_model = nullptr, llama_context * existing_ctx = nullptr,
-                                const std::string & base_output_dir = "./tools/omni/output");
+                                const std::string & base_output_dir = "./tools/omni/output",
+                                bool audio_use_gpu = true);
+
+// Stage and publish an encoder without resetting the live session. Idempotent
+// once loaded. The caller must keep the context alive through the operation.
+bool omni_enable_vision(struct omni_context * ctx, const std::string & path, bool enforce_low_ram_ceiling = false);
+bool omni_vision_loaded(const struct omni_context * ctx);
 
 void omni_free(struct omni_context * ctx_omni);
+void omni_request_stop(struct omni_context * ctx_omni);
 // Stop/join inference threads and clear queues so the same context can serve a
 // new session, without tearing down the loaded model (unlike omni_free).
 void omni_prepare_for_reuse(struct omni_context * ctx_omni);
+
+// Stop workers and reset call state, retaining any validated duplex prefix.
+void omni_reset_session_for_reuse(struct omni_context * ctx_omni);
+
+// Android full-duplex call metrics. A null context returns an empty JSON object.
+std::string omni_get_session_perf_stats(struct omni_context * ctx_omni);
 
 // Thread-safe registration, clearing, and dispatch for audio_output_cb.
 void omni_set_audio_output_cb(struct omni_context * ctx_omni, audio_output_cb_t cb);
 void omni_clear_audio_output_cb(struct omni_context * ctx_omni);
 void omni_invoke_audio_output_cb(struct omni_context * ctx_omni,
                                  const float * samples, int n_samples,
-                                 int sample_rate, bool is_final);
+                                 int sample_rate, bool is_final, uint64_t generation);
 
 // ANE/CoreML warmup — call once after omni_init to pre-load models into NPU
 void omni_warmup_ane(struct omni_context * ctx_omni);
@@ -626,18 +984,25 @@ bool omni_tts_queues_empty(struct omni_context * ctx_omni);
 // 停止所有线程（在 join 之前调用）
 void omni_stop_threads(struct omni_context * ctx_omni);
 
+struct OmniDuplexFrameTag {
+    int frame_id;
+    uint64_t generation;
+};
+
 bool stream_prefill(struct omni_context * ctx_omni,
                             std::string aud_fname,
                             std::string img_fname = "",
                             int index = 0,
                             int max_slice_nums = -1,  // -1 表示使用全局设置，>=1 表示本次 prefill 的 slice 数量
-                            std::string text = "");   // 用户文本片段：与 audio/image 同为一种 modality，
-                                                     // 在 index>=1 的用户输入阶段插入到当前 user turn 中。
-                                                     // 不会自动包裹任何 role/special token —— 调用方完全控制其字面值。
+                            std::string text = "",
+                            const OmniDuplexFrameTag * frame = nullptr,
+                            std::shared_ptr<const vision_image_u8> raw_rgb = nullptr);
 
 bool stream_decode(struct omni_context * ctx_omni,
                         std::string debug_dir,
-                        int round_idx = -1);  // round_idx: 由调用方指定的轮次索引，-1 表示使用内部计数
+                        int round_idx = -1,
+                        bool generate_audio = true,
+                        const OmniDuplexFrameTag * frame = nullptr);
 
 // ============================================================================
 // 高层 Duplex Session API（推荐外部调用方使用）
@@ -661,8 +1026,10 @@ bool stream_decode(struct omni_context * ctx_omni,
 struct OmniDuplexFrame {
     std::string aud_fname;          // 该帧音频文件路径，空字符串表示无音频
     std::string img_fname;          // 该帧图片文件路径，空字符串表示无图片
+    std::string text;               // 可选：注入本帧的用户/工具结果事件文本（如 <tool_response>...</tool_response>）
     int max_slice_nums = -1;        // 与 stream_prefill 同义；-1 表示用全局
     int64_t user_seq = 0;           // 调用方自定义序号，原样回传到 result
+    std::shared_ptr<const vision_image_u8> raw_rgb; // Owned live snapshot, exclusive with img_fname.
 };
 
 struct OmniDuplexFrameResult {
@@ -703,6 +1070,12 @@ bool omni_duplex_wait_next_frame(struct omni_context * ctx_omni,
                                  OmniDuplexFrameResult * out,
                                  int timeout_ms = -1);
 
+// Thread-safe non-blocking peek of the current duplex spoken turn's cumulative
+// clean spoken text while tokens are streaming (before wait_next_frame completes).
+// Returns empty string when not actively speaking or interrupted.
+std::string omni_duplex_peek_live_text(struct omni_context * ctx_omni,
+                                       bool * out_is_speaking = nullptr);
+
 // 结束会话：等所有已 push 但未完成的帧 LLM 完成（drain），停止 worker 线程并释放。
 // TTS / token2wav 后台音频生成线程不在此处停止，由 omni_free 负责。
 void omni_duplex_session_end(struct omni_context * ctx_omni);
@@ -716,19 +1089,20 @@ bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
                                  int max_wait_ms = 120000,
                                  int idle_ms = 3000);
 
+// After ending a duplex session, flush pending native Token2Wav audio and wait
+// for its WAV output. Call only after the caller has stopped submitting input.
+// The Python Token2Wav backend does not support this operation.
+bool omni_duplex_finish_tts_audio(struct omni_context * ctx_omni, int max_wait_ms = 120000);
+
+uint64_t omni_advance_audio_generation(omni_context * ctx);
 bool stop_speek(struct omni_context * ctx_omni);
 
 bool clean_kvcache(struct omni_context * ctx_omni);
 
 // TTS 推理函数声明（用于 test_tts_inference.cpp）
 bool load_tts_weights_from_gguf(struct omni_context * ctx_omni, const char * tts_model_path);
+bool tts_text_embedding_lookup(const struct omni_context * ctx_omni, llama_token token_id, float * embedding_out, int tts_n_embd);
 bool prefill_with_emb_tts(struct omni_context* ctx_omni, common_params* params, float* embed, int n_pos, int n_batch, int* n_past_tts);
-// sample_tts_token 参数说明：
-// - all_generated_tokens: 跨 chunk 累积的所有 tokens（用于判断是否是整个过程的第一个 token，即 re-forward condition）
-// - chunk_generated_tokens: 当前 chunk 内已生成的 tokens（用于 repetition penalty，与 Python generate_chunk 对齐）
-// - token_index_in_chunk: 当前 chunk 内的 token 索引（用于判断是否跳过 sampling processors）
-// - force_no_eos: 是否强制阻止 EOS token 被采样（用于 min_new_tokens 逻辑，与 Python generate_chunk 对齐）
-llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past_tts, const std::vector<llama_token> * all_generated_tokens = nullptr, const std::vector<llama_token> * chunk_generated_tokens = nullptr, int token_index_in_chunk = 0, bool force_no_eos = false);
 
 // Projector 函数声明（精度验证版本）
 bool projector_init(projector_model & model, const std::string & fname, bool use_cuda);

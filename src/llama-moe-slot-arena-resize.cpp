@@ -1138,8 +1138,9 @@ size_t llama_moe_slot_runtime::impl::k8_release_one() {
         return 0;
     }
     const int64_t t_unmap = timing ? now_ns() / 1000 : 0;
+    const bool stage2_floor_before = layer_stage2_window_meets_floor(st, /*check_backed=*/true);
     st.k8_missing |= (uint8_t) (1u << g);
-    invalidate_dsp_stage1_preserve_stage2_layer(st);
+    invalidate_dsp_stage1_preserve_stage2_layer(st, stage2_floor_before);
     int evicted = 0;
     for (int s = victim * per; s < (victim + 1) * per; ++s) {
         const int e = st.slot_to_expert[(size_t) s];
@@ -1153,6 +1154,9 @@ size_t llama_moe_slot_runtime::impl::k8_release_one() {
         st.slot_age[(size_t) s] = 0;
     }
     mark_stage2_table_dirty(st);
+    if (stage2_step_active.load(std::memory_order_acquire) && st.stage2_slot_table) {
+        sync_stage2_slot_table_locked(st);
+    }
     prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(), [&](const prewarm_place & v) {
         return v.layer == (int32_t) il && v.slot / per == victim;
     }), prewarm_placed.end());

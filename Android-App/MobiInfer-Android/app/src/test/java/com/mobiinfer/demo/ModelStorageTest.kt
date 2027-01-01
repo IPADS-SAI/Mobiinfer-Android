@@ -36,6 +36,41 @@ class ModelStorageTest {
     }
 
     @Test
+    fun checksumVerificationCanBeCancelledAfterReadingStarts() {
+        val payload = tempFolder.newFile().apply { writeBytes(ByteArray(5 * 1024 * 1024)) }
+        val stopped = kotlinx.coroutines.CancellationException("paused")
+        var shaReads = 0
+        val shaError = org.junit.Assert.assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            ModelStorage.cachedSha256(payload) { bytes ->
+                shaReads++
+                if (bytes > 0L) throw stopped
+            }
+        }
+        assertTrue(shaError === stopped)
+        assertEquals(2, shaReads)
+
+        var md5Reads = 0
+        val md5Error = org.junit.Assert.assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            ModelStorage.computeMd5(payload) {
+                if (++md5Reads == 2) throw stopped
+            }
+        }
+        assertTrue(md5Error === stopped)
+    }
+
+    @Test
+    fun deletingInstalledModelUnlinksExternalSymlinksWithoutDeletingTargets() {
+        val installed = tempFolder.newFolder("installed")
+        val external = tempFolder.newFolder("external")
+        val original = File(external, "weights.gguf").apply { writeText("preserved") }
+        Files.createSymbolicLink(File(installed, "external-model").toPath(), external.toPath())
+        File(installed, "local.gguf").writeText("removed")
+        assertTrue(ModelStorage.deleteDirectoryTreeSafe(installed))
+        assertFalse(installed.exists())
+        assertEquals("preserved", original.readText())
+    }
+
+    @Test
     fun resumablePayloadExcludesLegacyReadmeLogsAndEmptyFiles() {
         val root = tempFolder.newFolder("mix23-without-model-files")
         File(root, "README.md").writeBytes(ByteArray(5250))
@@ -249,6 +284,29 @@ class ModelStorageTest {
         assertEquals(weightsDigest, ModelStorage.cachedSha256(oldWeights))
         assertEquals(newManifestDigest, ModelStorage.cachedSha256(oldManifest))
         assertEquals(0, ModelStorage.sha256ComputeCount.get())
+    }
+
+    @Test
+    fun uncachedSha256ReportsBytesAndCancellationDoesNotCachePartialDigest() {
+        val file = tempFolder.newFile("legacy.gguf").apply {
+            writeBytes(ByteArray(1024 * 1024))
+        }
+        val bytesRead = mutableListOf<Long>()
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException::class.java) {
+            ModelStorage.cachedSha256(file) { bytes ->
+                bytesRead += bytes
+                if (bytes > 0L) throw java.util.concurrent.CancellationException("Paused")
+            }
+        }
+        assertEquals(0L, bytesRead.first())
+        assertTrue(bytesRead.last() in 1L until file.length())
+
+        bytesRead.clear()
+        val digest = ModelStorage.cachedSha256(file) { bytesRead += it }
+        assertNotNull(digest)
+        assertEquals(file.length(), bytesRead.last())
+        assertTrue(bytesRead.zipWithNext().all { (previous, next) -> next > previous })
+        assertEquals(digest, ModelStorage.cachedSha256(file) { error("Cached file was read again") })
     }
 
     @Test
@@ -532,11 +590,12 @@ class ModelStorageTest {
         mainGguf.parentFile!!.mkdirs()
         mainGguf.writeBytes(byteArrayOf(1, 2, 3))
 
-        val base = ModelInfo(
+        val base = localModelInfo(
             id = "local-abc12345",
             displayName = "bundle",
-            descriptionResName = "bundle",
             ggufFileName = "models/qwen35-les-hexagon.gguf",
+            ggufBytes = mainGguf.length(),
+            quant = "Q3_K",
             localRelativePath = "my-bundle/models/qwen35-les-hexagon.gguf",
             localBundleDir = "my-bundle",
         )
@@ -573,13 +632,15 @@ class ModelStorageTest {
         File(bundleDir, "SHA256SUMS").writeText("unrelated-checksum-lines")
         File(bundleDir, "README.md").writeText("unrelated-doc")
 
-        val model = ModelInfo(
+        val model = localModelInfo(
             id = "local-payload01",
             displayName = "bundle",
-            descriptionResName = "bundle",
             ggufFileName = "models/main.gguf",
+            ggufBytes = main.length(),
+            quant = "Q3_K",
             mmprojFileName = "models/mmproj.gguf",
             expertsDirectory = "experts-htp-tiled",
+            expertsLayerCount = 1,
             localRelativePath = "payload-bundle/models/main.gguf",
             localBundleDir = "payload-bundle",
         )

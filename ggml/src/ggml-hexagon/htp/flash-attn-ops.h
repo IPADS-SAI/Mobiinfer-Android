@@ -394,39 +394,35 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     size_t best_cost = SIZE_MAX, best_mn = 0;
     size_t best_Br = 0, best_Bc = 0;
 
+    size_t Bc = 0;
     for (size_t Br = Br_max; Br >= br_unit; Br -= br_unit) {
-        // Try all Bc candidates from Bc_limit down to bc_unit
-        for (size_t Bc = Bc_limit; Bc >= bc_unit; Bc -= bc_unit) {
-            size_t vtcm_needed = hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc, n_hvx, can_pipeline, is_q_fp32, has_mask, has_sinks, n_heads);
-            if (vtcm_needed <= vtcm_budget) {
-                // This Bc fits for this Br!
-                const size_t q_blocks       = (qo_len + Br - 1) / Br;
-                const size_t kv_blocks      = (kv_len + Bc - 1) / Bc;
-                const size_t actual_hvx     = n_hvx;
-                const size_t n_rows_g       = Br * gqa_factor;
-                const size_t n_row_vec_cnt  = (n_rows_g + 63) / 64;
-                const size_t n_use          = n_row_vec_cnt < actual_hvx ? n_row_vec_cnt : actual_hvx;
-                const size_t vecs_per_t     = n_use > 0 ? (n_row_vec_cnt + n_use - 1) / n_use : 1;
-
-                const size_t c_iter_actual  = c_iter_base + c_softmax * vecs_per_t;
-                const size_t q_blocks_nsp   = (q_blocks + q_split - 1) / (q_split ? q_split : 1);
-                const size_t cost           = q_blocks_nsp * (c_q_fixed + kv_blocks * c_iter_actual);
-                const size_t mn             = Br * Bc;
-
-                if (cost < best_cost || (cost == best_cost && mn > best_mn)) {
-                    best_cost = cost;
-                    best_mn   = mn;
-                    best_Br   = Br;
-                    best_Bc   = Bc;
-                }
-                // Since we iterate Bc from largest to smallest, this is the largest Bc that fits
-                // for this Br. We can break to the next Br.
-                break;
-            }
+        // VTCM usage is nondecreasing in both dimensions. The largest
+        // fitting Bc can only grow as Br shrinks. Walk that boundary once
+        // instead of rescanning the same wide, infeasible tiles for every Br.
+        while (Bc < Bc_limit &&
+               hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc + bc_unit, n_hvx,
+                   can_pipeline, is_q_fp32, has_mask, has_sinks, n_heads) <= vtcm_budget) {
+            Bc += bc_unit;
+        }
+        if (Bc == 0) {
+            continue;
         }
 
-        if (Br == br_unit) {
-            break;
+        const size_t q_blocks      = (qo_len + Br - 1) / Br;
+        const size_t kv_blocks     = (kv_len + Bc - 1) / Bc;
+        const size_t n_row_vec_cnt = (Br * gqa_factor + 63) / 64;
+        const size_t n_use         = n_row_vec_cnt < n_hvx ? n_row_vec_cnt : n_hvx;
+        const size_t vecs_per_t    = n_use > 0 ? (n_row_vec_cnt + n_use - 1) / n_use : 1;
+        const size_t c_iter_actual = c_iter_base + c_softmax * vecs_per_t;
+        const size_t q_blocks_nsp  = (q_blocks + q_split - 1) / (q_split ? q_split : 1);
+        const size_t cost          = q_blocks_nsp * (c_q_fixed + kv_blocks * c_iter_actual);
+        const size_t mn            = Br * Bc;
+
+        if (cost < best_cost || (cost == best_cost && mn > best_mn)) {
+            best_cost = cost;
+            best_mn   = mn;
+            best_Br   = Br;
+            best_Bc   = Bc;
         }
     }
 

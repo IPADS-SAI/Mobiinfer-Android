@@ -253,6 +253,7 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_copy_response"
+            android:layout_weight="1"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -272,7 +273,18 @@
             app:iconTint="?attr/colorPrimary" />
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_organize_call_recap"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minWidth="0dp"
+            android:text="@string/omni_meeting_minutes_organize"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_copy_code"
+            android:layout_weight="1"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -291,6 +303,17 @@
             app:iconPadding="4dp"
             app:iconSize="15dp"
             app:iconTint="?attr/colorPrimary" />
+
+        <androidx.appcompat.widget.AppCompatImageButton
+            android:id="@+id/btn_reply_file"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/reply_file_actions"
+            android:padding="14dp"
+            android:visibility="gone"
+            app:srcCompat="@drawable/ic_share"
+            app:tint="?attr/colorPrimary" />
 
     </LinearLayout>
 

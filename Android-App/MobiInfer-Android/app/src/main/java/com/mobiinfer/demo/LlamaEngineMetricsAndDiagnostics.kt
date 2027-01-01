@@ -122,7 +122,7 @@ internal object LlamaPerformanceStatsParser {
     }
 
     fun isVideoUnderstandingVersion(minicpmvVersion: Int): Boolean =
-        minicpmvVersion == 46 || minicpmvVersion == 460 || minicpmvVersion == 461
+        minicpmvVersion == 46 || minicpmvVersion == 460 || minicpmvVersion == 461 || minicpmvVersion == 55
 
     fun formatBackendDescription(
         probedDesc: String,

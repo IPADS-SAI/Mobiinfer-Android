@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
 #include <vector>
@@ -756,6 +757,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 pending.pos.back() != llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id)) {
             // A partial rollback invalidates the queued tail. Do not cache it.
             LOG_WRN("%s: deferred DFlash rows do not match the target prefix (seq=%d)\n", __func__, (int) seq_id);
+            pending_inject[seq_id].clear();
             return false;
         }
         return flush_pending_inject(seq_id);
@@ -2146,8 +2148,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // at the first position below the confidence threshold (with stricter cumulative
                 // survival gating for adaptive extension positions beyond n_base_pos).
                 const auto & plan = adapt_plan[seq_id];
-                const float eff_p_min     = plan.p_min;
+                const auto confidence_override = [&dp]() -> std::optional<float> {
+                    float value;
+                    if (dp.duplex_first_row_p_min_cal && common_runtime_config::parse_f32_env(
+                            common_runtime_config::raw_env("OMNI_DSPARK_CONF_THRESHOLD"), value)) {
+                        return std::clamp(value, 0.0f, 0.99f);
+                    }
+                    return std::nullopt;
+                }();
+                const float eff_p_min     = confidence_override.value_or(plan.p_min);
                 const float eff_p_min_ext = plan.p_min_ext;
+                float first_p_min = eff_p_min;
+                if (!confidence_override && dp.duplex_first_row_p_min_cal &&
+                    rt_cfg.dspark_media_features && plan.p_min == 0.50f) {
+                    // A single proposal pays for B=2 once its acceptance clears
+                    // the verify/B=1 cost ratio. Keep extension rows conservative.
+                    const int window = dp.eff_window_slots;
+                    first_p_min = window >= 56 ? 0.30f : window > 0 && window < 48 ? 0.40f : 0.35f;
+                }
                 const int32_t n_base_pos  = plan.n_base_pos;
                 const float * raw_conf = (eff_p_min > 0.0f || eff_p_min_ext > 0.0f || adapt_len_cfg.enabled)
                     ? llama_get_embeddings_pre_norm(ctx_dft)
@@ -2168,7 +2186,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         const float c = std::clamp(conf[(size_t) idx * n_embd_dec], 0.0f, 1.0f);
                         p_step = c;
                         cum_p *= c;
-                        if (eff_p_min > 0.0f && c < eff_p_min) {
+                        const float cutoff = i == 0 ? first_p_min : eff_p_min;
+                        if (cutoff > 0.0f && c < cutoff) {
                             io.step_pruned_prob[seq_id] = c;
                             break;
                         }

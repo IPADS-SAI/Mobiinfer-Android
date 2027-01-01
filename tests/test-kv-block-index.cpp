@@ -1386,6 +1386,112 @@ void test_kv_cache_edge_invalidation_and_synced_clip() {
     CHECK(std::find(sel_blks.begin(), sel_blks.end(), 0) == sel_blks.end());
     CHECK(std::find(sel_blks.begin(), sel_blks.end(), 5) == sel_blks.end());
 
+    // 1b. Narrowed k_sink < cached_n_sink_ and k_local < cached_w_loc_:
+    //     [32, 64) and [448, 480) MUST stay eligible instead of being silently dropped.
+    //     Use k_mid = 447 (total budget 511 < N=512) so the synced_mode_ candidate path runs.
+    {
+        CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, /*k_sink=*/ 64, /*w_loc=*/ 64, 511));
+        std::vector<int32_t> narrow_slots, narrow_blks;
+        CHECK(qidx.select_top_blocks(q_ones.data(), kNHeadKv, 0,
+                                     /*k_sink=*/ 32, /*k_local=*/ 32, /*k_mid=*/ 447,
+                                     narrow_slots, /*q_already_rotated=*/ false, &narrow_blks));
+        CHECK(narrow_slots.size() == 511u);
+        for (size_t i = 1; i < narrow_slots.size(); ++i) {
+            CHECK(narrow_slots[i] > narrow_slots[i - 1]);
+        }
+        // Only middle blocks [0..5] belong in out_selected_blocks (not virtual sink/local slices).
+        for (int32_t b : narrow_blks) {
+            CHECK(b >= 0 && b < 6);
+        }
+        // Verify cells inside [32, 64) and [448, 480) are actually present (never dropped).
+        CHECK(std::find(narrow_slots.begin(), narrow_slots.end(), 40) != narrow_slots.end());
+        CHECK(std::find(narrow_slots.begin(), narrow_slots.end(), 460) != narrow_slots.end());
+
+        // Plant a dominant key inside [32, 64) and verify narrowed selection picks it over weak mid blocks.
+        const std::vector<float> k_needle_sink(kNHeadKv * kNHd, 50.0f);
+        write_k_cell_f32(kv, 5, 40, k_needle_sink);
+        llama_kv_block_index sink_idx(cfg);
+        CHECK(sink_idx.sync_from_kv_cache(kv, 5, 0, 0, cells, /*k_sink=*/ 64, /*w_loc=*/ 64, 511));
+        std::vector<int32_t> pick_slots, pick_blks;
+        CHECK(sink_idx.select_top_blocks(q_ones.data(), kNHeadKv, 0,
+                                         /*k_sink=*/ 32, /*k_local=*/ 32, /*k_mid=*/ 32,
+                                         pick_slots, /*q_already_rotated=*/ false, &pick_blks));
+        CHECK(pick_slots.size() == 96u);
+        CHECK(std::find(pick_slots.begin(), pick_slots.end(), 40) != pick_slots.end());
+        CHECK(pick_blks.empty());
+        // Restore cell 40 for downstream checks.
+        write_k_cell_f32(kv, 5, 40, k_small);
+
+        // Symmetrically plant a dominant key inside narrowed local [448, 480) and verify selection.
+        write_k_cell_f32(kv, 5, 460, k_needle_sink);
+        llama_kv_block_index loc_idx(cfg);
+        CHECK(loc_idx.sync_from_kv_cache(kv, 5, 0, 0, cells, /*k_sink=*/ 64, /*w_loc=*/ 64, 511));
+        CHECK(loc_idx.select_top_blocks(q_ones.data(), kNHeadKv, 0,
+                                        /*k_sink=*/ 32, /*k_local=*/ 32, /*k_mid=*/ 32,
+                                        pick_slots, /*q_already_rotated=*/ false, &pick_blks));
+        CHECK(pick_slots.size() == 96u);
+        CHECK(std::find(pick_slots.begin(), pick_slots.end(), 460) != pick_slots.end());
+        CHECK(pick_blks.empty());
+        write_k_cell_f32(kv, 5, 460, k_small);
+
+        // Verify sync returns false when N <= k_sink + w_loc.
+        std::vector<int32_t> cells128(cells.begin(), cells.begin() + 128);
+        llama_kv_block_index edge_idx(cfg);
+        CHECK(!edge_idx.sync_from_kv_cache(kv, 5, 0, 0, cells128, /*k_sink=*/ 64, /*w_loc=*/ 64, 127));
+
+        // When cached_w_loc_ > block_size (production default w_loc=512 > 64), loc_min_/loc_max_
+        // only covers the trailing block [N - 64, N). Narrowing k_local < cached_w_loc_ exposes
+        // unindexed tokens in [N - cached_w_loc_, N - 64) and MUST return false rather than
+        // silently dropping them or scoring them with the unrelated [N - 64, N) envelope.
+        llama_kv_block_index wide_loc_idx(cfg);
+        CHECK(wide_loc_idx.sync_from_kv_cache(kv, 5, 0, 0, cells, /*k_sink=*/ 64, /*w_loc=*/ 128, 511));
+        CHECK(!wide_loc_idx.select_top_blocks(q_ones.data(), kNHeadKv, 0,
+                                              /*k_sink=*/ 64, /*k_local=*/ 64, /*k_mid=*/ 64,
+                                              pick_slots, /*q_already_rotated=*/ false, &pick_blks));
+        CHECK(!wide_loc_idx.select_top_blocks(q_ones.data(), kNHeadKv, 0,
+                                              /*k_sink=*/ 64, /*k_local=*/ 96, /*k_mid=*/ 64,
+                                              pick_slots, /*q_already_rotated=*/ false, &pick_blks));
+        // Sink narrowing remains sound (sink envelope covers full [0, cached_n_sink_)) when k_local >= cached_w_loc_.
+        CHECK(wide_loc_idx.select_top_blocks(q_ones.data(), kNHeadKv, 0,
+                                             /*k_sink=*/ 32, /*k_local=*/ 128, /*k_mid=*/ 64,
+                                             pick_slots, /*q_already_rotated=*/ false, &pick_blks));
+        CHECK(pick_slots.size() == 224u);
+        // Normal k_local == cached_w_loc_ succeeds as expected.
+        CHECK(wide_loc_idx.select_top_blocks(q_ones.data(), kNHeadKv, 0,
+                                             /*k_sink=*/ 64, /*k_local=*/ 128, /*k_mid=*/ 64,
+                                             pick_slots, /*q_already_rotated=*/ false, &pick_blks));
+        CHECK(pick_slots.size() == 256u);
+    }
+
+    // 1c. Small fixture coalesced span + memory_bytes() accounting + reset() capacity release.
+    {
+        std::vector<int32_t> frag_cells;
+        frag_cells.reserve(512);
+        for (int32_t i = 0; i < 512; ++i) frag_cells.push_back(i);
+        // Swap [0..31] into [448..479] so local window [448..511] spans [0..31] U [480..511] (span = 512).
+        for (int32_t i = 0; i < 32; ++i) {
+            std::swap(frag_cells[(size_t) i], frag_cells[(size_t) (448 + i)]);
+        }
+        llama_kv_block_index frag_idx(cfg);
+        CHECK(frag_idx.sync_from_kv_cache(kv, 5, 0, 0, frag_cells, 64, 64, 511));
+        CHECK(frag_idx.sync_from_kv_cache(kv, 5, 0, 0, frag_cells, 64, 64, 511)); // warm hit runs local-64 span
+        CHECK(frag_idx.last_sync_was_warm_hit());
+        const size_t row_nb = (size_t) kNHeadKv * (size_t) kNHd * sizeof(float);
+        // memory_bytes() accurately includes raw_k_buf_.capacity() + deq_k_buf_.capacity() + synced_cells_.capacity().
+        CHECK(frag_idx.memory_bytes() >= 512u * row_nb);
+        CHECK(frag_idx.memory_bytes() <= LLAMA_KV_SPAN_MAX_BUF_BYTES + 256u * row_nb);
+        // Verify envelope of block 1 ([128..191], untouched by swap) matches unfragmented qidx.
+        std::vector<float> fm, fx, fe, rm, rx, re;
+        CHECK(frag_idx.get_block_envelope_f32(1, fm, fx, fe));
+        CHECK(qidx.get_block_envelope_f32(1, rm, rx, re));
+        for (int32_t d = 0; d < kNHeadKv * kNHd; ++d) {
+            CHECK(std::fabs(fm[(size_t) d] - rm[(size_t) d]) < 1e-6f);
+            CHECK(std::fabs(fx[(size_t) d] - rx[(size_t) d]) < 1e-6f);
+        }
+        frag_idx.reset();
+        CHECK(frag_idx.memory_bytes() == 0u);
+    }
+
     // 2. P1-4: Intra-block cell substitution (same blk_cell0_[b], swapped inner cell at offset +17)
     //    MUST invalidate via blk_cells_hash_ and rebuild from block 1 onward!
     std::vector<int32_t> cells_swapped = cells;
@@ -1606,6 +1712,256 @@ void test_latency_microbench() {
     std::printf("[PASS] test_latency_microbench\n");
 }
 
+// ── Test 9: Fragmented Packed DMA Split, Cold-Start Chunking & Real KV Scenarios ──
+
+void test_fragmented_dma_and_bounded_chunking() {
+    // Use n_head=2, n_head_kv=2, n_hd=256 with F32 KV (row_nb = 2048 B):
+    //   LLAMA_KV_SPAN_SPLIT_GAP_BYTES (128 KiB) => split_gap_rows = 64
+    //   LLAMA_KV_SPAN_CHUNK_BYTES     (384 KiB) => chunk_rows     = 192 (3 blocks of 64)
+    //   LLAMA_KV_SPAN_MAX_BUF_BYTES   (512 KiB) => max_buf_rows   = 256
+    // This exercises every packed-split, gap-coalescing, dedup, and cold-chunking branch
+    // on real llama_kv_cache states at n_ctx=1024 in milliseconds even under ASan+UBSan.
+    constexpr int32_t kBigNHd   = 256;
+    constexpr int32_t kBigNHead = 2;
+    constexpr int32_t kBigKDim  = kNHeadKv * kBigNHd; // 512
+    constexpr size_t  kRowNb    = (size_t) kBigKDim * sizeof(float); // 2048 B
+
+    const std::string tgt_path = make_tmp_path("tgt_frag_chunk");
+    write_minicpm5_target_gguf(tgt_path, GGML_TYPE_F32, 9301, kBigNHead, kBigNHd, kBigNHd);
+
+    auto devs = cpu_only_devs();
+    llama_model_params mp = llama_model_default_params();
+    mp.devices = devs.data();
+    llama_model * model = llama_model_load_from_file(tgt_path.c_str(), mp);
+    CHECK(model != nullptr);
+
+    auto decode_seq = [](llama_context * ctx, llama_seq_id sid, int32_t pos0, int32_t n_tok) {
+        int32_t done = 0;
+        while (done < n_tok) {
+            const int32_t chunk = std::min<int32_t>(64, n_tok - done);
+            llama_batch batch = llama_batch_init(chunk, 0, 1);
+            batch.n_tokens = chunk;
+            for (int32_t i = 0; i < chunk; ++i) {
+                batch.token[i]     = (llama_token) ((pos0 + done + i) % (kNVocab - 4) + 3);
+                batch.pos[i]       = pos0 + done + i;
+                batch.n_seq_id[i]  = 1;
+                batch.seq_id[i][0] = sid;
+                batch.logits[i]    = (done + i + 1 == n_tok) ? 1 : 0;
+            }
+            CHECK(llama_decode(ctx, batch) == 0);
+            llama_batch_free(batch);
+            done += chunk;
+        }
+    };
+
+    // Part A: Direct llama_kv_fetch_cell_span path-fingerprint checks + Context Shift wrap
+    {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 1024;
+        cp.n_batch         = 64;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.type_k          = GGML_TYPE_F32;
+        cp.type_v          = GGML_TYPE_F32;
+        llama_context * ctx = llama_init_from_model(model, cp);
+        CHECK(ctx != nullptr);
+
+        llama_memory_t mem = llama_get_memory(ctx);
+        const auto * kv = dynamic_cast<const llama_kv_cache *>(ctx->get_memory());
+        CHECK(kv != nullptr);
+        ggml_tensor * k_raw = kv->get_k_raw(5);
+        CHECK(k_raw != nullptr && k_raw->nb[1] == kRowNb);
+
+        // Decode 1023 tokens and stamp each cell c with deterministic marker value (float)(c + 1).
+        decode_seq(ctx, 0, 0, 1023);
+        for (int32_t c = 0; c < 1023; ++c) {
+            std::vector<float> row((size_t) kBigKDim);
+            for (int32_t d = 0; d < kBigKDim; ++d) {
+                row[(size_t) d] = (float) (c + 1) + 0.001f * (float) d;
+            }
+            ggml_backend_tensor_set(k_raw, row.data(), (size_t) c * kRowNb, kRowNb);
+        }
+
+        // A1: Contiguous fast path -> packed=false, 1 call, exact bytes
+        {
+            std::vector<int32_t> c64(64);
+            for (int32_t i = 0; i < 64; ++i) c64[(size_t) i] = 200 + i;
+            std::vector<uint8_t> buf;
+            const auto sp = llama_kv_fetch_cell_span(k_raw, 0, c64, 0, 64, kRowNb, buf);
+            CHECK(!sp.packed);
+            CHECK(sp.dma_calls == 1u);
+            CHECK(sp.dma_bytes == 64u * kRowNb);
+        }
+
+        // A2: 2-run large gap (> 128 KiB) -> packed=true, 2 calls, exact 64*kRowNb bytes + parity
+        {
+            std::vector<int32_t> c_split;
+            for (int32_t i = 960; i < 992; ++i) c_split.push_back(i);
+            for (int32_t i = 10;  i < 42;  ++i) c_split.push_back(i);
+            std::vector<uint8_t> buf;
+            const auto sp = llama_kv_fetch_cell_span(k_raw, 0, c_split, 0, 64, kRowNb, buf);
+            CHECK(sp.packed);
+            CHECK(sp.dma_calls == 2u);
+            CHECK(sp.dma_bytes == 64u * kRowNb);
+            CHECK(buf.capacity() <= LLAMA_KV_SPAN_MAX_BUF_BYTES);
+            for (int32_t i = 0; i < 64; ++i) {
+                const float * got = reinterpret_cast<const float *>(sp.row_ptr(buf, c_split, i, kRowNb));
+                CHECK(std::fabs(got[0] - (float) (c_split[(size_t) i] + 1)) < 1e-6f);
+                CHECK(std::fabs(got[kBigKDim - 1] - ((float) (c_split[(size_t) i] + 1) + 0.001f * (float) (kBigKDim - 1))) < 1e-5f);
+            }
+        }
+
+        // A3: Small gaps (<= 128 KiB) coalesce into 1 run inside packed mode without RPC blowup
+        {
+            std::vector<int32_t> c_small;
+            for (int32_t i = 0; i < 16; ++i) c_small.push_back(i * 10); // span=151 > cnt+64=80, each gap=9 <= 64
+            std::vector<uint8_t> buf;
+            const auto sp = llama_kv_fetch_cell_span(k_raw, 0, c_small, 0, 16, kRowNb, buf);
+            CHECK(sp.packed);
+            CHECK(sp.dma_calls == 1u);
+            CHECK(sp.dma_bytes == 151u * kRowNb);
+            for (int32_t i = 0; i < 16; ++i) {
+                const float * got = reinterpret_cast<const float *>(sp.row_ptr(buf, c_small, i, kRowNb));
+                CHECK(std::fabs(got[0] - (float) (c_small[(size_t) i] + 1)) < 1e-6f);
+            }
+        }
+
+        // A4: Duplicate cell IDs across a large split gap are deduplicated
+        {
+            std::vector<int32_t> c_dup = { 5, 900, 5, 900, 5, 900 };
+            std::vector<uint8_t> buf;
+            const auto sp = llama_kv_fetch_cell_span(k_raw, 0, c_dup, 0, (int32_t) c_dup.size(), kRowNb, buf);
+            CHECK(sp.packed);
+            CHECK(sp.dma_calls == 2u);
+            CHECK(sp.dma_bytes == 2u * kRowNb);
+            for (int32_t i = 0; i < (int32_t) c_dup.size(); ++i) {
+                const float * got = reinterpret_cast<const float *>(sp.row_ptr(buf, c_dup, i, kRowNb));
+                CHECK(std::fabs(got[0] - (float) (c_dup[(size_t) i] + 1)) < 1e-6f);
+            }
+        }
+
+        // A5: Adversarial singletons spaced at exactly split_gap_rows (64 rows = 128 KiB):
+        //     dead-row budget caps total raw_buf <= LLAMA_KV_SPAN_MAX_BUF_BYTES (512 KiB).
+        {
+            std::vector<int32_t> c_adv;
+            for (int32_t i = 0; i < 15; ++i) c_adv.push_back(i * 65); // 0, 65, 130, ..., 910 (span=911 > 256)
+            std::vector<uint8_t> buf;
+            const auto sp = llama_kv_fetch_cell_span(k_raw, 0, c_adv, 0, (int32_t) c_adv.size(), kRowNb, buf);
+            CHECK(sp.packed);
+            CHECK(buf.capacity() <= LLAMA_KV_SPAN_MAX_BUF_BYTES);
+            CHECK(sp.dma_bytes   <= LLAMA_KV_SPAN_MAX_BUF_BYTES);
+            for (int32_t i = 0; i < (int32_t) c_adv.size(); ++i) {
+                const float * got = reinterpret_cast<const float *>(sp.row_ptr(buf, c_adv, i, kRowNb));
+                CHECK(std::fabs(got[0] - (float) (c_adv[(size_t) i] + 1)) < 1e-6f);
+            }
+        }
+
+        // A6: Long cold start (N=1023, 2.0 MiB raw K > 512 KiB cap) streams in bounded chunks
+        //     so memory_bytes() stays bounded instead of pinning 2.0 MiB in raw_k_buf_.
+        llama_kv_block_index_config cfg;
+        cfg.block_size = 64;
+        cfg.n_head_kv  = kNHeadKv;
+        cfg.n_hd       = kBigNHd;
+        cfg.dtype      = LLAMA_KV_BLOCK_DTYPE_F32;
+        llama_kv_block_index qidx(cfg);
+
+        std::vector<int32_t> cells;
+        kv->get_seq_cells(0, cells);
+        CHECK(cells.size() == 1023u);
+        CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, /*k_sink=*/ 64, /*w_loc=*/ 64, 1022));
+        CHECK(!qidx.last_sync_was_warm_hit());
+        // Raw KV is 1023 * 2048 B = 2046 KiB, but chunked scratch is <= 512 KiB (+ ~140 KiB F32 block metadata).
+        CHECK(qidx.memory_bytes() < 750u * 1024u);
+        // Verify chunked closed-block envelope matches exact analytical values for block 5 ([384..447]).
+        std::vector<float> mn, mx, me;
+        CHECK(qidx.get_block_envelope_f32(5, mn, mx, me));
+        CHECK(std::fabs(mn[0] - 385.0f) < 1e-4f);
+        CHECK(std::fabs(mx[0] - 448.0f) < 1e-4f);
+        CHECK(std::fabs(me[0] - 416.5f) < 1e-3f);
+
+        // A7: Real single-sequence Context Shift wrap -> find_slot wraps head to cell 64!
+        CHECK(llama_memory_seq_rm(mem, 0, 64, 64 + 512));
+        llama_memory_seq_add(mem, 0, 64 + 512, -1, -512);
+        int32_t next_pos = 1023 - 512; // 511
+        decode_seq(ctx, 0, next_pos++, 1);
+        kv->get_seq_cells(0, cells);
+        CHECK(cells.back() == 64); // real find_slot ring wrap!
+        CHECK(cells[cells.size() - 2] == 1022);
+        // Cold rebuild after shift, then 2 real WARM decode steps while loc64 straddles [960..1022, 64..66]
+        CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, /*k_sink=*/ 64, /*w_loc=*/ 64, next_pos - 1));
+        CHECK(!qidx.last_sync_was_warm_hit());
+        for (int step = 0; step < 2; ++step) {
+            decode_seq(ctx, 0, next_pos++, 1);
+            kv->get_seq_cells(0, cells);
+            CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, /*k_sink=*/ 64, /*w_loc=*/ 64, next_pos - 1));
+            CHECK(qidx.last_sync_was_warm_hit());
+            // Without split, loc64 span [64..1022] transfers 959 * kRowNb = 1918 KiB;
+            // with split, mid (<64 rows) + loc (64 rows in 2 runs) stays <= 130 * kRowNb!
+            CHECK(qidx.last_sync_dma_bytes() <= 130u * kRowNb);
+            CHECK(qidx.last_sync_dma_calls() <= 4u);
+        }
+        qidx.reset();
+        CHECK(qidx.memory_bytes() == 0u);
+        llama_free(ctx);
+    }
+
+    // Part B: Real multi-slot kv_unified=true (llama-server default) across another slot's KV gap
+    {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 1024;
+        cp.n_batch         = 64;
+        cp.n_seq_max       = 2;
+        cp.kv_unified      = true;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.type_k          = GGML_TYPE_F32;
+        cp.type_v          = GGML_TYPE_F32;
+        llama_context * ctx = llama_init_from_model(model, cp);
+        CHECK(ctx != nullptr);
+
+        const auto * kv = dynamic_cast<const llama_kv_cache *>(ctx->get_memory());
+        CHECK(kv != nullptr);
+
+        // Slot 0 prefills 256 cells [0..255], Slot 1 prefills 640 cells [256..895],
+        // then Slot 0 decodes at cell 896 -> loc64 straddles a 640-cell (1.28 MiB) gap!
+        decode_seq(ctx, 0, 0, 256);
+        decode_seq(ctx, 1, 0, 640);
+        int32_t s0_pos = 256;
+        decode_seq(ctx, 0, s0_pos++, 1);
+
+        std::vector<int32_t> cells0;
+        kv->get_seq_cells(0, cells0);
+        CHECK(cells0.size() == 257u);
+        CHECK(cells0[255] == 255 && cells0[256] == 896);
+
+        llama_kv_block_index_config cfg;
+        cfg.block_size = 64;
+        cfg.n_head_kv  = kNHeadKv;
+        cfg.n_hd       = kBigNHd;
+        cfg.dtype      = LLAMA_KV_BLOCK_DTYPE_F16;
+        llama_kv_block_index qidx(cfg);
+
+        CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells0, /*k_sink=*/ 64, /*w_loc=*/ 64, s0_pos - 1));
+        decode_seq(ctx, 0, s0_pos++, 1);
+        kv->get_seq_cells(0, cells0);
+        CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells0, /*k_sink=*/ 64, /*w_loc=*/ 64, s0_pos - 1));
+        CHECK(qidx.last_sync_was_warm_hit());
+        // Without split, loc64 span [194..897] transfers 704 * kRowNb = 1408 KiB (all of Slot 1's KV!);
+        // with split, mid + loc transfers <= 130 * kRowNb!
+        CHECK(qidx.last_sync_dma_bytes() <= 130u * kRowNb);
+        CHECK(qidx.last_sync_dma_calls() <= 4u);
+        CHECK(qidx.memory_bytes() <= LLAMA_KV_SPAN_MAX_BUF_BYTES + 128u * 1024u);
+
+        qidx.reset();
+        CHECK(qidx.memory_bytes() == 0u);
+        llama_free(ctx);
+    }
+
+    llama_model_free(model);
+    std::remove(tgt_path.c_str());
+    std::printf("[PASS] test_fragmented_dma_and_bounded_chunking\n");
+}
+
 } // namespace
 
 int main() {
@@ -1620,6 +1976,7 @@ int main() {
     test_simd_unaligned_head_dim_parity();
     test_kv_cache_edge_invalidation_and_synced_clip();
     test_latency_microbench();
+    test_fragmented_dma_and_bounded_chunking();
 
     llama_backend_free();
     std::printf("ALL test-kv-block-index TESTS PASSED\n");

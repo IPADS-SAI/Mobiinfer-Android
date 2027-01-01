@@ -22,6 +22,7 @@ size_t server_kv_snapshot_effective_resave_delta(
         size_t base_delta,
         size_t override_delta);
 size_t server_kv_snapshot_resolve_resave_delta(size_t n_tokens, size_t base_delta);
+int32_t server_kv_snapshot_stable_prefix(const llama_vocab * vocab, const server_tokens & input);
 uint64_t server_kv_snapshot_min_bytes_from_geometry(
         size_t    n_tokens,
         size_t    live_kv_cells,
@@ -40,12 +41,36 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
         ggml_type             type_k,
         ggml_type             type_v,
         bool                  allow_kv_payload);
+bool server_kv_snapshot_requires_strict_prefix(
+        common_context_seq_rm_type tgt_seq_rm_type,
+        bool                       require_dft,
+        common_context_seq_rm_type dft_seq_rm_type);
+bool server_kv_snapshot_allow_draft_restore_at_length(
+        bool                       has_dft_ctx,
+        common_context_seq_rm_type dft_seq_rm_type,
+        size_t                     entry_n_tokens,
+        size_t                     prompt_n_tokens);
+bool server_kv_snapshot_parse_moe_shrink_low_mb(const char * raw, int32_t & out_mb);
+int32_t server_kv_snapshot_compute_restore_reclaim_low_mb(
+        uint64_t restore_bytes,
+        bool     kv_needs_alloc,
+        bool     kv_streaming,
+        int32_t  base_low_mb);
+int32_t server_kv_snapshot_resolve_restore_reclaim_low_mb(
+        uint64_t restore_bytes,
+        bool     kv_needs_alloc,
+        bool     kv_streaming);
 
 namespace {
 
-constexpr size_t   k_kv_snapshot_adaptive_divisor    = 8u;
-constexpr size_t   k_kv_snapshot_max_resave_override = 1048576u; // 1M tokens upper clamp
-constexpr uint64_t k_kv_snapshot_file_header_bytes   = 12ULL;    // magic(4) + version(4) + n_tokens(4)
+constexpr size_t   k_kv_snapshot_adaptive_divisor          = 8u;
+constexpr uint32_t k_kv_snapshot_stable_min_tokens         = 256;
+constexpr size_t   k_kv_snapshot_max_resave_override       = 1048576u; // 1M tokens upper clamp
+constexpr int32_t  k_kv_snapshot_default_moe_shrink_low_mb = 1200;     // matches chunk_pager default prealloc reserve
+constexpr int32_t  k_kv_snapshot_max_moe_shrink_low_mb     = 65536;    // matches LLAMA_MOE_CHUNK_SHRINK_LOW_MB upper bound
+constexpr uint64_t k_kv_snapshot_max_restore_headroom_mb   = 4096ULL;
+constexpr uint64_t k_kv_snapshot_streaming_headroom_cap_mb = 256ULL;
+constexpr uint64_t k_kv_snapshot_file_header_bytes         = 12ULL;    // magic(4) + version(4) + n_tokens(4)
 constexpr uint64_t k_kv_snapshot_min_cell_meta_bytes =
     (uint64_t) sizeof(llama_pos) + (uint64_t) sizeof(uint32_t) + (uint64_t) sizeof(llama_seq_id);
 
@@ -92,6 +117,47 @@ uint64_t kv_snap_estimate_total_save_min_bytes(
 }
 
 } // namespace
+
+int32_t server_kv_snapshot_stable_prefix(const llama_vocab * vocab, const server_tokens & input) {
+    if (!vocab || vocab->get_type() == LLAMA_VOCAB_TYPE_NONE ||
+        input.has_media() || input.size() <= k_kv_snapshot_stable_min_tokens) {
+        return 0;
+    }
+    // Check for literal ChatML markers before tokenizing them. A non-ChatML
+    // vocabulary may lack the byte tokens needed to tokenize these strings.
+    const auto start = vocab->text_to_token("<|im_start|>");
+    const auto end = vocab->text_to_token("<|im_end|>");
+    const auto & tokens = input.get_tokens_no_media();
+    const auto begin = tokens.begin() + (tokens.front() == llama_vocab_bos(vocab) ? 1 : 0);
+    if (start == LLAMA_TOKEN_NULL || end == LLAMA_TOKEN_NULL || *begin != start) {
+        return 0;
+    }
+
+    // ChatML text prompts (including MiniCPM-o 5.5) render tools in the system
+    // turn. Identify its end directly in the prompt token stream so the latest
+    // user boundary remains available for in-memory checkpoints.
+    const auto system = common_tokenize(vocab, "<|im_start|>system\n", false, true);
+    const auto user = common_tokenize(vocab, "<|im_start|>user\n", false, true);
+    const auto turn_end = common_tokenize(vocab, "<|im_end|>\n", false, true);
+    if (system.size() <= 1 || user.size() <= 1 ||
+        system.front() != start || user.front() != start) {
+        return 0;
+    }
+    if ((size_t) (tokens.end() - begin) < system.size() ||
+        !std::equal(system.begin(), system.end(), begin)) {
+        return 0;
+    }
+    const auto content_begin = begin + system.size();
+    const auto boundary = std::find(content_begin, tokens.end(), start);
+    if ((size_t) (boundary - tokens.begin()) < k_kv_snapshot_stable_min_tokens ||
+        turn_end.empty() || (size_t) (boundary - content_begin) < turn_end.size() ||
+        !std::equal(turn_end.begin(), turn_end.end(), boundary - turn_end.size()) ||
+        (size_t) (tokens.end() - boundary) < user.size() ||
+        !std::equal(user.begin(), user.end(), boundary)) {
+        return 0;
+    }
+    return (int32_t) (boundary - tokens.begin());
+}
 
 size_t server_kv_snapshot_parse_resave_delta_override(const char * raw) {
     if (!raw || !*raw) {
@@ -142,6 +208,91 @@ size_t server_kv_snapshot_resolve_resave_delta(size_t n_tokens, size_t base_delt
     const size_t override_delta = server_kv_snapshot_parse_resave_delta_override(
         common_runtime_config::raw_env("LLAMA_KV_SNAPSHOT_RESAVE_DELTA"));
     return server_kv_snapshot_effective_resave_delta(n_tokens, base_delta, override_delta);
+}
+
+bool server_kv_snapshot_parse_moe_shrink_low_mb(const char * raw, int32_t & out_mb) {
+    if (!raw || !*raw) {
+        return false;
+    }
+    const char * b = raw;
+    while (*b && std::isspace(static_cast<unsigned char>(*b))) {
+        ++b;
+    }
+    const char * e = b + std::strlen(b);
+    while (e > b && std::isspace(static_cast<unsigned char>(*(e - 1)))) {
+        --e;
+    }
+    if (b == e) {
+        return false;
+    }
+    std::string trimmed(b, static_cast<size_t>(e - b));
+    errno = 0;
+    char * end = nullptr;
+    const long long parsed = std::strtoll(trimmed.c_str(), &end, 10);
+    if (errno == ERANGE || end == trimmed.c_str() || *end != '\0') {
+        return false;
+    }
+    if (parsed < 0 || parsed > k_kv_snapshot_max_moe_shrink_low_mb) {
+        return false;
+    }
+    out_mb = static_cast<int32_t>(parsed);
+    return true;
+}
+
+int32_t server_kv_snapshot_compute_restore_reclaim_low_mb(
+        uint64_t restore_bytes,
+        bool     kv_needs_alloc,
+        bool     kv_streaming,
+        int32_t  base_low_mb) {
+    if (!kv_needs_alloc || restore_bytes == 0ULL) {
+        return 0;
+    }
+    const uint64_t clamped_base = base_low_mb <= 0
+        ? 0ULL
+        : static_cast<uint64_t>(std::min<int32_t>(base_low_mb, k_kv_snapshot_max_moe_shrink_low_mb));
+
+    constexpr uint64_t k_mib = 1024ULL * 1024ULL;
+    const uint64_t restore_mib = (restore_bytes > (std::numeric_limits<uint64_t>::max)() - (k_mib - 1ULL))
+        ? ((std::numeric_limits<uint64_t>::max)() / k_mib)
+        : ((restore_bytes + (k_mib - 1ULL)) / k_mib);
+
+    uint64_t headroom_mb = 0ULL;
+    if (kv_streaming) {
+        // Streaming KV restores directly to the backing file with bounded RAM staging.
+        headroom_mb = std::min<uint64_t>(restore_mib, k_kv_snapshot_streaming_headroom_cap_mb);
+    } else {
+        // Non-streaming paged/evicted KV allocates target (+ optional draft) payload plus
+        // up to ~25% quantized growth rounding during ensure_capacity_for_restore().
+        const uint64_t quantum_margin_mb = restore_mib / 4ULL;
+        headroom_mb = std::min<uint64_t>(
+            kv_snap_sat_add_u64(restore_mib, quantum_margin_mb),
+            k_kv_snapshot_max_restore_headroom_mb);
+    }
+
+    const uint64_t total_mb = std::min<uint64_t>(
+        kv_snap_sat_add_u64(clamped_base, headroom_mb),
+        static_cast<uint64_t>(k_kv_snapshot_max_moe_shrink_low_mb));
+    return static_cast<int32_t>(total_mb);
+}
+
+int32_t server_kv_snapshot_resolve_restore_reclaim_low_mb(
+        uint64_t restore_bytes,
+        bool     kv_needs_alloc,
+        bool     kv_streaming) {
+    if (!kv_needs_alloc || restore_bytes == 0ULL) {
+        return 0;
+    }
+    int32_t base_low_mb = k_kv_snapshot_default_moe_shrink_low_mb;
+    int32_t parsed = 0;
+    if (server_kv_snapshot_parse_moe_shrink_low_mb(
+            common_runtime_config::raw_env("LLAMA_MOE_CHUNK_SHRINK_LOW_MB"), parsed)) {
+        base_low_mb = parsed;
+    } else if (server_kv_snapshot_parse_moe_shrink_low_mb(
+            common_runtime_config::raw_env("LLAMA_MOE_AUTO_LOW_MB"), parsed)) {
+        base_low_mb = parsed;
+    }
+    return server_kv_snapshot_compute_restore_reclaim_low_mb(
+        restore_bytes, kv_needs_alloc, kv_streaming, base_low_mb);
 }
 
 uint64_t server_kv_snapshot_min_bytes_from_geometry(
@@ -332,6 +483,25 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
     }
 
     return bytes;
+}
+
+bool server_kv_snapshot_requires_strict_prefix(
+        common_context_seq_rm_type tgt_seq_rm_type,
+        bool                       require_dft,
+        common_context_seq_rm_type dft_seq_rm_type) {
+    return tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
+        (require_dft && dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+}
+
+bool server_kv_snapshot_allow_draft_restore_at_length(
+        bool                       has_dft_ctx,
+        common_context_seq_rm_type dft_seq_rm_type,
+        size_t                     entry_n_tokens,
+        size_t                     prompt_n_tokens) {
+    // TAG_PROMPT_LOGITS replays the final token on an exact-length hit.
+    // Recurrent snapshots store only the tail state and cannot roll it back.
+    return has_dft_ctx && (entry_n_tokens < prompt_n_tokens ||
+        dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
 }
 
 void server_context_impl::emit_kv_diag_log(const std::string & line) const {
@@ -647,7 +817,9 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
         slot.diag_kv_snap_restore_status = "skip_media";
         return false;
     }
-    if (raw_prompt.size() < min_tokens) {
+    const size_t n_stable_prefix = server_kv_snapshot_stable_prefix(vocab, input_tokens);
+    const bool has_stable_prefix = n_stable_prefix >= k_kv_snapshot_stable_min_tokens;
+    if (raw_prompt.size() < (has_stable_prefix ? k_kv_snapshot_stable_min_tokens : min_tokens)) {
         slot.diag_kv_snap_restore_status = "skip_below_min_tokens";
         return false;
     }
@@ -683,8 +855,9 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
             return a.last_used_epoch_ms > b.last_used_epoch_ms;
         });
 
-    const bool require_strict_prefix = (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART);
     const bool require_dft = draft_requires_kv_snapshot(raw_prompt.size());
+    const bool require_strict_prefix = server_kv_snapshot_requires_strict_prefix(
+        ctx_tgt_seq_rm_type, require_dft, ctx_dft_seq_rm_type);
 
     bool saw_spec_mismatch   = false;
     bool saw_ram_covered     = false;
@@ -700,31 +873,72 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
             saw_spec_mismatch = true;
             continue;
         }
-        if (e.n_tokens < min_tokens || e.n_tokens <= in_ram_prefix) {
-            if (e.n_tokens <= in_ram_prefix && e.n_tokens >= min_tokens) {
-                saw_ram_covered = true;
-            }
+        const bool stable_snapshot = has_stable_prefix && e.n_tokens == n_stable_prefix;
+        if (e.n_tokens < (stable_snapshot ? k_kv_snapshot_stable_min_tokens : min_tokens)) {
             continue;
         }
-        if (require_strict_prefix ? (e.n_tokens >= raw_prompt.size()) : (e.n_tokens > raw_prompt.size())) {
-            if (require_strict_prefix && e.n_tokens == raw_prompt.size()) {
-                saw_strict_prefix = true;
-            }
+        if (e.n_tokens <= in_ram_prefix) {
+            saw_ram_covered = true;
             continue;
         }
-        if (require_dft &&
-            (!e.has_draft() ||
-             e.dft_spec_hash != want_dft_spec_hash ||
-             e.dft_n_ctx     != dft_spec.n_ctx ||
-             e.dft_type_k    != dft_spec.type_k ||
-             e.dft_type_v    != dft_spec.type_v)) {
-            saw_draft_mismatch = true;
+        if (e.n_tokens > raw_prompt.size()) {
             continue;
         }
         const std::string cand_key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), e.n_tokens);
         if (cand_key != e.key) {
             saw_key_miss = true;
             continue;
+        }
+        if (require_strict_prefix && e.n_tokens == raw_prompt.size()) {
+            saw_strict_prefix = true;
+            continue;
+        }
+
+        const bool will_load_dft = server_kv_snapshot_allow_draft_restore_at_length(
+                has_dft_ctx, ctx_dft_seq_rm_type, e.n_tokens, raw_prompt.size()) &&
+            e.has_draft() &&
+            e.dft_spec_hash == want_dft_spec_hash &&
+            e.dft_n_ctx     == dft_spec.n_ctx &&
+            e.dft_type_k    == dft_spec.type_k &&
+            e.dft_type_v    == dft_spec.type_v;
+        if (require_dft && !will_load_dft) {
+            saw_draft_mismatch = true;
+            continue;
+        }
+
+        // Before expanding paged KV or reallocating idle-evicted KV buffers for a
+        // matched snapshot, shrink any excess MoE growth/fallback slabs above base
+        // when live MemAvailable sits below the low-memory floor plus restore headroom.
+        // Strictly shrink-only: preserves MoE base windows/chunks, never triggers
+        // Tier-2 Flash KV offload, and is a no-op on non-MoE / resident non-paged KV.
+        const uint64_t restore_bytes = kv_snap_sat_add_u64(
+            e.size_bytes, will_load_dft ? e.dft_size_bytes : 0ULL);
+        const llama_memory_t tgt_mem = llama_get_memory(ctx_tgt);
+        const auto tgt_pstats = llama_context_get_pressure_stats(ctx_tgt);
+        const bool kv_streaming = (tgt_pstats.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING);
+        const bool tgt_evicted = (tgt_mem != nullptr && llama_memory_is_evicted(tgt_mem)) ||
+            (tgt_pstats.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT);
+        const llama_memory_t dft_mem = has_dft_ctx ? llama_get_memory(ctx_dft.get()) : nullptr;
+        const bool dft_evicted = has_dft_ctx && (
+            (dft_mem != nullptr && llama_memory_is_evicted(dft_mem)) ||
+            (llama_context_get_pressure_stats(ctx_dft.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT));
+        const bool kv_needs_alloc = params_base.kv_paged || tgt_evicted || dft_evicted;
+        const int32_t reclaim_low_mb = server_kv_snapshot_resolve_restore_reclaim_low_mb(
+            restore_bytes, kv_needs_alloc, kv_streaming);
+        if (reclaim_low_mb > 0) {
+            const size_t moe_freed = llama_moe_reclaim_growth(ctx_tgt, reclaim_low_mb);
+            if (moe_freed > 0) {
+                const std::string reclaim_line = string_format(
+                    "[kv-snapshot] pre-restore reclaimed %.2f MiB of MoE growth "
+                    "(restore=%.2f MiB, low_mb=%d, paged=%d, evicted=%d)",
+                    (double) moe_freed / (1024.0 * 1024.0),
+                    (double) restore_bytes / (1024.0 * 1024.0),
+                    (int) reclaim_low_mb,
+                    params_base.kv_paged ? 1 : 0,
+                    (tgt_evicted || dft_evicted) ? 1 : 0);
+                LOG_INF("%s\n", reclaim_line.c_str());
+                emit_kv_diag_log(reclaim_line);
+            }
         }
 
         if (!ensure_kv_resident_for_server("kv_snapshot_restore")) {
@@ -738,13 +952,15 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
         const int64_t t0 = ggml_time_us();
         std::vector<llama_token> loaded_tokens;
         bool dft_restored = false;
+        // The store checks the exact target and draft token IDs before loading KV.
         if (snap_store->load_session_snapshot(
                 ctx_tgt, slot.id, e.key, spec, &loaded_tokens, raw_prompt.data(), e.n_tokens,
-                has_dft_ctx ? ctx_dft.get() : nullptr,
-                has_dft_ctx ? &dft_spec : nullptr,
+                will_load_dft ? ctx_dft.get() : nullptr,
+                will_load_dft ? &dft_spec : nullptr,
                 require_dft,
                 &dft_restored)) {
-            if (has_dft_ctx && !dft_restored) {
+            slot.spec_suspended = has_dft_ctx && !dft_is_dspine && !dft_restored;
+            if (slot.spec_suspended) {
                 if (slots.size() == 1) {
                     llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
                 } else {
@@ -808,12 +1024,12 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
         return false;
     }
 
-    if (saw_key_miss) {
-        slot.diag_kv_snap_restore_status = "miss";
-    } else if (saw_draft_mismatch) {
+    if (saw_draft_mismatch) {
         slot.diag_kv_snap_restore_status = "skip_draft_mismatch";
     } else if (saw_strict_prefix) {
         slot.diag_kv_snap_restore_status = "skip_strict_prefix";
+    } else if (saw_key_miss) {
+        slot.diag_kv_snap_restore_status = "miss";
     } else if (saw_ram_covered) {
         slot.diag_kv_snap_restore_status = "skip_ram_covered";
     } else if (saw_spec_mismatch) {
@@ -907,14 +1123,18 @@ void server_context_impl::try_save_kv_snapshot_prefix(server_slot & slot, int32_
     if (!snap_store || !ctx_tgt || !slot.task || n_prefix <= 0) {
         return;
     }
+    const bool stable_snapshot = (uint32_t) n_prefix >= k_kv_snapshot_stable_min_tokens &&
+        n_prefix == server_kv_snapshot_stable_prefix(vocab, slot.task->tokens);
     if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
         slot.task->tokens.has_media() || slot.prompt.tokens.has_media() ||
-        n_swa != 0 || (uint32_t) n_prefix < min_tokens) {
+        n_swa != 0 ||
+        (uint32_t) n_prefix < (stable_snapshot ? k_kv_snapshot_stable_min_tokens : min_tokens)) {
         return;
     }
     const llama_tokens raw_prompt = slot.prompt.tokens.get_text_tokens();
     if (raw_prompt.size() != slot.prompt.tokens.size() ||
-        raw_prompt.size() < (size_t) n_prefix) {
+        raw_prompt.size() < (size_t) n_prefix ||
+        slot.prompt.tokens.get_common_prefix(slot.task->tokens) < (size_t) n_prefix) {
         return;
     }
     const auto spec = build_kv_snapshot_spec();
@@ -926,8 +1146,9 @@ void server_context_impl::try_save_kv_snapshot_prefix(server_slot & slot, int32_
     const auto dft_spec = save_dft ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
     const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), (size_t) n_prefix);
     if (snap_store->has_snapshot(key, spec, save_dft ? &dft_spec : nullptr, require_dft) ||
-        has_recent_kv_snapshot_prefix(*snap_store, spec, require_dft ? &dft_spec : nullptr,
-                                      raw_prompt, (size_t) n_prefix, min_tokens)) {
+        (!stable_snapshot &&
+         has_recent_kv_snapshot_prefix(*snap_store, spec, require_dft ? &dft_spec : nullptr,
+                                       raw_prompt, (size_t) n_prefix, min_tokens))) {
         return;
     }
 

@@ -13,14 +13,21 @@ No C++ changes are required.
    - Record exact filenames, remote subpaths, exact byte sizes, whether an external
      `tokenizer.json` or `connectors` file is required, and recommended `steps` / `cfg`.
 
-2. **Add an entry to `ModelInfo.AVAILABLE_MODELS`**
-   (`Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ModelInfo.kt`)
-   - `id` **must** start with `sd-` (or contain `stable-diffusion`) so
-     `ModelInfo.isImage` recognizes it as an image model.
-   - `ggufFileName` is the local filename saved on disk for the DiT checkpoint.
-     If the file lives inside a repository subdirectory, set `ggufRemoteName`
-     (e.g. `"TURBO/Krea-2-Turbo-Q4_K_M.gguf"`).
-   - `extraFiles` uses **fixed positional indices** (see `ModelStorage.kt`):
+2. **Register the checkpoint in [ImageModels.kt](../Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/model/definitions/ImageModels.kt)**
+   - Add a `singleModel(id, title, weights)` entry to `imageModels` in display order.
+     Use a stable, unique ID. The `sd-` prefix follows the existing naming convention.
+     `ModelInfo.isImage` checks the package type.
+   - Use `ImagePackage` for the weights. Follow the `moss` or `krea` helper to set
+     the description, checkpoint, `ModelSource`, `steps` and `cfg`.
+     [ModelCatalog](../Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/model/ModelResolver.kt)
+     already includes `imageModels`. The resolver currently exposes image packages on Hexagon.
+   - Set `PackageFile.path` to the local checkpoint filename and `bytes` to its exact
+     size. For a file in a remote subdirectory, supply the full `remotePath`
+     (e.g. `TURBO/Krea-2-Turbo-Q4_K_M.gguf`). See the [checksum guidance](../Android-App/AGENTS.md#6-model-consistency)
+     for standalone files and bundles.
+   - List shared filenames and exact byte lengths in an ordered `extraBytes` map.
+     Its key order defines `ModelInfo.extraFiles`. [ModelStorage.kt](../Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ModelStorage.kt)
+     reads the following positions.
      - `0`: text encoder (`llmPath`)
      - `1`: VAE (`vaePath`)
      - `2`: optional external `tokenizer.json`
@@ -34,16 +41,15 @@ No C++ changes are required.
      > does **not** automatically download, verify, or expand the `layer_*.bin` expert
      > shard files it references. External expert packs need dedicated download and
      > directory-isolation logic.
-   - Pin exact byte lengths in `ggufBytes` and `extraFileBytes` (used for progress
-     bars and skipping already-complete files).
-   - If shared `extraFiles` live in different upstream repositories, declare
-     per-file overrides via `extraFileSources` (`ExtraFileSource`). See
-     `sd-krea2-turbo-q4` and `sd-krea2-raw-q4` in `ModelInfo.kt` for a working example.
-   - Set `defaultSteps` and `defaultCfg`. Sibling quantizations that share the same
-     `extraFiles` filenames only download each shared file once under `files/models/shared/`.
+   - Use `extraSources` to override the source of a shared file. Key each
+     `ExtraFileSource` by its local filename, as in `kreaSources`. Checkpoints
+     reuse files with the same name in `files/models/shared/`, so share names
+     only for identical files.
 
 3. **Add localized descriptions**
-   - Add `<string name="model_desc_...">` matching `descriptionResName` to both:
+   - Add a `ModelDescriptionKey` and map it in `ModelTextCatalog.descriptionRes`
+     in [ModelTextCatalog.kt](../Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ModelTextCatalog.kt).
+     Pass that key to the image package. Add the matching `model_desc_...` string to
      - `Android-App/MobiInfer-Android/app/src/main/res/values/strings.xml`
      - each maintained locale overlay under `Android-App/MobiInfer-Android/app/src/main/res/values-*/strings.xml`
 
@@ -100,9 +106,20 @@ handling), adding a **new MoE architecture** requires a thin per-architecture ho
 2. Replay `patches/sdcpp/`, resolve any conflicts, update `patches/sdcpp/source.lock`,
    and pass host CI + Android build + device MOSS regression before registering the model.
 
-## 4. Chat / VLM / MoE LLM models (non-`sd-*`)
+## 4. Chat, vision-language and MoE language models
 
-These use the main-repo inference engine rather than `stable-diffusion.cpp`: configure
-`expertsDirectory`, `bundleManifestFile`, `mmprojFileName`, and `SHA256SUMS` in
-`ModelInfo.kt`, and keep the `llmIds` ordering assertion in
-`ModelInfoDualRepoTest.kt` in sync.
+Add a tier to its family in [model/definitions/](../Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/model/definitions/).
+Use `ModelFamily.variant` for a family with multiple tiers or `singleModel` for a
+standalone entry. Register a new list in `ModelCatalog.variants` in display order.
+
+- Use `ExternalMoEPackage` for Hexagon bundles. Record the layer count, expert
+  directory (`expertsDir`), manifest (defaults to `SHA256SUMS`) and applicable
+  hashes. Declare `projector` and `draft` files on the package when present.
+- Use `StandardGgufPackage` for standalone weights. If one tier has both a
+  Hexagon bundle and a portable GGUF, keep the same variant ID, assign each
+  backend to only one package and give each package a distinct storage
+  directory. See [Qwen4.kt](../Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/model/definitions/Qwen4.kt).
+
+Check backend availability and ordering in `CatalogCompatibilityTest.kt`.
+Update the `llmIds` assertion in `ModelInfoDualRepoTest.kt` when the visible
+language model list changes.

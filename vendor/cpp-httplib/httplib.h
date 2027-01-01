@@ -3766,6 +3766,11 @@ public:
 
   ReadResult read(std::string &msg);
   bool send(const std::string &data);
+  // Check permission after earlier writes and before starting this frame.
+  bool send_if(const std::string &data, const std::function<bool()> &accept_write);
+  // Serialize a state transition with send_if's permission check and write.
+  // The callback must not write to the socket.
+  void with_write_lock(const std::function<void()> &transition);
   bool send(const char *data, size_t len);
   void close(CloseStatus status = CloseStatus::Normal,
              const std::string &reason = "");
@@ -20144,6 +20149,19 @@ inline ReadResult WebSocket::read(std::string &msg) {
 
 inline bool WebSocket::send(const std::string &data) {
   return send_frame(Opcode::Text, data.data(), data.size());
+}
+
+inline bool WebSocket::send_if(const std::string &data,
+                               const std::function<bool()> &accept_write) {
+  std::lock_guard<std::mutex> lock(write_mutex_);
+  if (closed_ || !accept_write()) { return false; }
+  return detail::write_websocket_frame(strm_, Opcode::Text, data.data(),
+                                       data.size(), true, !is_server_);
+}
+
+inline void WebSocket::with_write_lock(const std::function<void()> &transition) {
+  std::lock_guard<std::mutex> lock(write_mutex_);
+  transition();
 }
 
 inline bool WebSocket::send(const char *data, size_t len) {

@@ -2412,8 +2412,16 @@ class MmprojModel(ModelBase):
             self.gguf_writer.add_vision_head_count(self.find_vparam(["num_attention_heads", "num_heads", "heads", "vt_num_attention_heads"]))
 
             # preprocessor config
-            image_mean = _MISTRAL_COMMON_DATASET_MEAN if self.is_mistral_format else self.preprocessor_config["image_mean"]
-            image_std = _MISTRAL_COMMON_DATASET_STD if self.is_mistral_format else self.preprocessor_config["image_std"]
+            if self.is_mistral_format:
+                image_mean = _MISTRAL_COMMON_DATASET_MEAN
+                image_std = _MISTRAL_COMMON_DATASET_STD
+            else:
+                image_mean = self.preprocessor_config.get("image_mean")
+                if image_mean is None:
+                    image_mean = self.preprocessor_config.get("norm_mean", [0.5, 0.5, 0.5])
+                image_std = self.preprocessor_config.get("image_std")
+                if image_std is None:
+                    image_std = self.preprocessor_config.get("norm_std", [0.5, 0.5, 0.5])
 
             self.gguf_writer.add_vision_image_mean(image_mean)
             self.gguf_writer.add_vision_image_std(image_std)
@@ -2589,6 +2597,10 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
     # For text conversion we route to a dedicated text-only class.
     # TODO: refactor this later to avoid adding exception here
     if model_type == ModelType.TEXT and arch in ("StepVLForConditionalGeneration", "Sarashina2VisionForCausalLM"):
+        return arch
+
+    # MiniCPMO keeps top-level architecture for both text and multimodal projection
+    if arch == "MiniCPMO":
         return arch
 
     # if "architectures" is found in the sub-config, use that instead

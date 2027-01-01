@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.annotation.RequiresApi
 
@@ -24,6 +26,7 @@ import androidx.annotation.RequiresApi
  * engine is resident.
  */
 class HtpLifecycleGuardService : Service() {
+    private var latestStartId = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -33,6 +36,7 @@ class HtpLifecycleGuardService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         isRunning = true
         return START_NOT_STICKY
     }
@@ -40,14 +44,21 @@ class HtpLifecycleGuardService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.i(TAG, "onTaskRemoved received; running HTP/DMA-BUF lifecycle defense")
         CriticalLog.log("htp-defense", "HtpLifecycleGuardService.onTaskRemoved received")
-        try {
-            HtpLifecycleDefenseManager.onTaskRemoved()
-        } catch (t: Throwable) {
-            Log.w(TAG, "HTP/DMA-BUF teardown in onTaskRemoved failed", t)
-        } finally {
-            isRunning = false
-            stopSelf()
-        }
+        val removingStart = latestStartId
+        Thread({
+            try {
+                HtpLifecycleDefenseManager.onTaskRemoved()
+            } catch (t: Throwable) {
+                Log.w(TAG, "HTP/DMA-BUF teardown in onTaskRemoved failed", t)
+            } finally {
+                Handler(Looper.getMainLooper()).post {
+                    if (removingStart == latestStartId) {
+                        isRunning = false
+                        stopSelf(removingStart)
+                    }
+                }
+            }
+        }, "HTP-task-removal").start()
         super.onTaskRemoved(rootIntent)
     }
 

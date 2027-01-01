@@ -6,12 +6,14 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import android.os.Build
 import android.os.Bundle
+import android.system.Os
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
 import java.io.FileInputStream
 
 /**
@@ -31,16 +33,25 @@ class MiniCPMApplication : Application() {
     internal var detectedProcessName: String? = null
         private set
 
+    private val warmConfigListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == ModelPrefsStore.KEY_SELECTED_MODEL || key == OmniVoicePresetRegistry.PREF_SELECTED_PRESET_ID) {
+            OmniWarmSessions.onConfigChanged()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         probeProcess = isProbeProcess()
         if (probeProcess) return
+        configureVulkanPipelineCache()
         LocaleManager.applyOnAppStart(this)
         ModelPrefsStore.seedDeviceDefaults(this)
         // Restore the last local-GGUF scan snapshot synchronously so a selected
         // scanned model still resolves before the first async filesystem scan.
         ScannedModelRegistry.loadCached(this)
         CoroutineScope(Dispatchers.IO).launch {
+            runCatchingNonCancellation { ModelStorage.reapAbandonedOmniSidecarViews(cacheDir) }
+                .onFailure { Log.w(TAG, "Could not reap abandoned Omni sidecar views", it) }
             // A killed process can leave an unpublished copy, or a published
             // model whose preference snapshot was not flushed before exit.
             runCatchingNonCancellation {
@@ -58,19 +69,40 @@ class MiniCPMApplication : Application() {
         // Persist sanitized uncaught-exception diagnostics so the next launch
         // can ask the user for explicit consent to upload the crash log.
         CrashReportStore.installUncaughtExceptionHandler(this)
+        ModelPrefsStore.prefs(this).registerOnSharedPreferenceChangeListener(warmConfigListener)
         trackForegroundActivities()
         // Install HTP / DMA-BUF graceful teardown defense lines (swipe-away,
         // background idle/trim unload, and thermal critical pre-emptive unload).
         HtpLifecycleDefenseManager.install(this)
     }
 
+    @Suppress("DEPRECATION")
+    private fun configureVulkanPipelineCache() {
+        // Optional startup optimization. Local JVM tests may lack Android's Os implementation.
+        runCatching {
+            val directory = File(cacheDir, "vk-pipeline-cache")
+            if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) return
+            pruneVulkanPipelineCaches(directory)
+            val info = packageManager.getPackageInfo(packageName, 0)
+            val version = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                info.versionCode.toLong()
+            }
+            Os.setenv("GGML_VK_PIPELINE_CACHE_BUILD", "a64-v${version}-t${info.lastUpdateTime}", false)
+            Os.setenv("GGML_VK_PIPELINE_CACHE_DIR", directory.absolutePath, false)
+        }.onFailure { Log.w(TAG, "Could not configure Vulkan pipeline cache", it) }
+    }
+
     private fun trackForegroundActivities() {
         val tracker = ImageIdleReleaseController.ProcessForegroundTracker(
             onProcessForeground = {
+                OmniWarmSessions.onAppForeground()
                 ImageIdleReleaseController.onForeground()
                 _isInBackground.value = false
             },
             onProcessBackground = {
+                OmniWarmSessions.onAppBackground()
                 ImageIdleReleaseController.onBackground()
                 _isInBackground.value = true
             },
@@ -116,6 +148,15 @@ class MiniCPMApplication : Application() {
     }
 
     companion object {
+        internal fun pruneVulkanPipelineCaches(directory: File) {
+            directory.listFiles { file ->
+                file.isFile && file.name.startsWith("vkpc-v1-") && file.name.endsWith(".bin")
+            }
+                ?.sortedWith(compareByDescending<File> { it.lastModified() }.thenBy { it.name })
+                ?.drop(2)
+                ?.forEach { it.delete() }
+        }
+
         private val TAG = MiniCPMApplication::class.java.simpleName
 
         internal fun isProbeProcessName(processName: String?): Boolean {

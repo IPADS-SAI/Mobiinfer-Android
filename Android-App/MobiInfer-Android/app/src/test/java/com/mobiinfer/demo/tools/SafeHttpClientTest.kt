@@ -21,7 +21,9 @@ import java.nio.charset.Charset
 import java.security.cert.Certificate
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -30,6 +32,10 @@ import java.util.zip.GZIPOutputStream
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocketFactory
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1078,6 +1084,156 @@ class SafeHttpClientTest {
             ErrorCode.NETWORK_ERROR,
         )
         assertEquals(listOf("https://104.18.7.160/mcp"), attemptedUrls)
+    }
+
+    @Test
+    fun dnsResolutionIsBoundedByDeadlineAndConnectTimeoutAndRespectsCoroutineCancellation() = runBlocking {
+        // 1) deadlineNanos computed BEFORE DNS resolution: DNS consuming totalBudgetMs returns TIMEOUT with 0 socket opens.
+        val nowNanos = AtomicLong(1_000_000_000L)
+        val socketOpens = AtomicInteger(0)
+        val fakeClockDnsClient = SafeHttpClient(
+            defaultConfig = Config(connectTimeoutMs = 5_000, totalBudgetMs = 200L),
+            dnsResolver = SsrfGuard.DnsResolver {
+                nowNanos.addAndGet(250_000_000L) // 250ms > 200ms budget
+                listOf(ipv4(93, 184, 216, 34))
+            },
+            connectionOpener = ConnectionOpener { url, _ ->
+                socketOpens.incrementAndGet()
+                FakeHttpsConnection(url, responseBody = """{"ok":true}""")
+            },
+            clockNanos = { nowNanos.get() },
+        )
+        assertFailure(fakeClockDnsClient.get("https://slow-dns.example.com/doc"), ErrorCode.TIMEOUT)
+        assertEquals(0, socketOpens.get())
+
+        // 2) Real wall-clock hung DNS is bounded by min(connectTimeoutMs, remainingBudgetMs).
+        val releaseHungDns = CountDownLatch(1)
+        try {
+            val hungDnsClient = SafeHttpClient(
+                defaultConfig = Config(connectTimeoutMs = 120, totalBudgetMs = 5_000L),
+                dnsResolver = SsrfGuard.DnsResolver {
+                    releaseHungDns.await(5, TimeUnit.SECONDS)
+                    listOf(ipv4(93, 184, 216, 34))
+                },
+                connectionOpener = ConnectionOpener { url, _ ->
+                    socketOpens.incrementAndGet()
+                    FakeHttpsConnection(url)
+                },
+            )
+            val startMs = System.nanoTime() / 1_000_000L
+            assertFailure(hungDnsClient.get("https://hung-dns.example.com/doc"), ErrorCode.TIMEOUT)
+            val elapsedMs = (System.nanoTime() / 1_000_000L) - startMs
+            assertTrue("Expected DNS timeout near 120ms (<1200ms), took ${elapsedMs}ms", elapsedMs < 1_200L)
+            assertEquals(0, socketOpens.get())
+
+            // 3) Coroutine cancellation interrupts hung DNS immediately via getSuspend.
+            val enteredDns = CountDownLatch(1)
+            val cancelClient = SafeHttpClient(
+                defaultConfig = Config(connectTimeoutMs = 10_000, totalBudgetMs = 15_000L),
+                dnsResolver = SsrfGuard.DnsResolver {
+                    enteredDns.countDown()
+                    releaseHungDns.await(15, TimeUnit.SECONDS)
+                    listOf(ipv4(93, 184, 216, 34))
+                },
+                connectionOpener = ConnectionOpener { url, _ -> FakeHttpsConnection(url) },
+            )
+            val cancelStartMs = System.nanoTime() / 1_000_000L
+            val deferred = async(Dispatchers.Default) {
+                cancelClient.getSuspend("https://cancel-dns.example.com/doc", dispatcher = Dispatchers.IO)
+            }
+            assertTrue("DNS resolver did not start in time", enteredDns.await(2, TimeUnit.SECONDS))
+            deferred.cancel()
+            try {
+                deferred.await()
+                fail("Expected CancellationException when cancelling hung DNS getSuspend")
+            } catch (_: CancellationException) {
+                // Expected.
+            }
+            val cancelElapsedMs = (System.nanoTime() / 1_000_000L) - cancelStartMs
+            assertTrue("Expected immediate DNS cancellation (<1200ms), took ${cancelElapsedMs}ms", cancelElapsedMs < 1_200L)
+        } finally {
+            releaseHungDns.countDown()
+        }
+    }
+
+    @Test
+    fun sniffsBomAndHtmlMetaCharsetIncludingGb2312GbkMappingWhenHeaderOmitsCharset() {
+        val gbCharset = Charset.forName("GB18030")
+        val utf8Bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        val utf16BeBom = byteArrayOf(0xFE.toByte(), 0xFF.toByte())
+        val utf16LeBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte())
+
+        val htmlGb2312 = "<!doctype html><html><head><!-- <meta charset=\"iso-8859-1\"> -->" +
+            "<meta charset=\"gb2312\"><title>中文标题</title></head><body>端侧大模型推理</body></html>"
+        val htmlHttpEquivGbk = "<html><head>" +
+            "<meta content='text/html; charset=gbk' http-equiv='Content-Type'>" +
+            "</head><body>混合专家模型加速</body></html>"
+        val htmlLateMetaPast2048 = "<html><head>" + " ".repeat(2_200) +
+            "<meta charset=\"iso-8859-1\"></head><body>默认UTF8文本</body></html>"
+
+        LoopbackHttpServer { req ->
+            when (req.path) {
+                "/bom-utf8" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "text/plain"),
+                    body = utf8Bom + "BOM UTF-8 你好".toByteArray(Charsets.UTF_8),
+                )
+                "/bom-utf16be" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "text/plain"),
+                    body = utf16BeBom + "BOM UTF-16BE 世界".toByteArray(Charsets.UTF_16BE),
+                )
+                "/bom-utf16le" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "text/html"),
+                    body = utf16LeBom + "<p>BOM UTF-16LE 测试</p>".toByteArray(Charsets.UTF_16LE),
+                )
+                "/meta-gb2312" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "text/html"),
+                    body = htmlGb2312.toByteArray(gbCharset),
+                )
+                "/meta-gbk-equiv" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "text/html"),
+                    body = htmlHttpEquivGbk.toByteArray(gbCharset),
+                )
+                "/meta-late" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "text/html"),
+                    body = htmlLateMetaPast2048.toByteArray(Charsets.UTF_8),
+                )
+                else -> RawHttpResponse(404, mapOf("Content-Type" to "text/plain"), ByteArray(0))
+            }
+        }.use { server ->
+            val client = SafeHttpClient(defaultConfig = loopbackConfig(), dnsResolver = loopbackDns())
+
+            val rUtf8Bom = assertSuccess(client.get("http://127.0.0.1:${server.port}/bom-utf8"))
+            assertEquals("UTF-8", rUtf8Bom.charsetName)
+            assertEquals("BOM UTF-8 你好", rUtf8Bom.body)
+            assertFalse(rUtf8Bom.body.startsWith("\uFEFF"))
+
+            val rUtf16Be = assertSuccess(client.get("http://127.0.0.1:${server.port}/bom-utf16be"))
+            assertEquals("UTF-16BE", rUtf16Be.charsetName)
+            assertEquals("BOM UTF-16BE 世界", rUtf16Be.body)
+
+            val rUtf16Le = assertSuccess(client.get("http://127.0.0.1:${server.port}/bom-utf16le"))
+            assertEquals("UTF-16LE", rUtf16Le.charsetName)
+            assertEquals("<p>BOM UTF-16LE 测试</p>", rUtf16Le.body)
+
+            val rGb2312 = assertSuccess(client.get("http://127.0.0.1:${server.port}/meta-gb2312"))
+            assertEquals("GB18030", rGb2312.charsetName)
+            assertTrue(rGb2312.body.contains("中文标题"))
+            assertTrue(rGb2312.body.contains("端侧大模型推理"))
+
+            val rGbk = assertSuccess(client.get("http://127.0.0.1:${server.port}/meta-gbk-equiv"))
+            assertEquals("GB18030", rGbk.charsetName)
+            assertTrue(rGbk.body.contains("混合专家模型加速"))
+
+            val rLate = assertSuccess(client.get("http://127.0.0.1:${server.port}/meta-late"))
+            assertEquals("UTF-8", rLate.charsetName)
+            assertTrue(rLate.body.contains("默认UTF8文本"))
+        }
     }
 
     // -------------------------------------------------------------------------

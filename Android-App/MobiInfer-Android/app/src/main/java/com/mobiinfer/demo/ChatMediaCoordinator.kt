@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
 import android.widget.Toast
@@ -7,6 +8,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.textfield.TextInputEditText
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -25,6 +27,11 @@ internal data class PendingImageSubmission(
     val stagedPreview: ConsumedStagedImage?,
     val attachedDoc: DocumentTextExtractor.ExtractedDocument? = null,
 )
+
+internal sealed interface ChatVideoSource {
+    data class Gallery(val uri: Uri) : ChatVideoSource
+    data class Camera(val frames: List<Bitmap>) : ChatVideoSource
+}
 
 /**
  * Coordinates image and video media selection, vision prefill, pending media
@@ -55,7 +62,8 @@ internal class ChatMediaCoordinator(
     private val onRefreshSendButtonState: () -> Unit,
     private val onScrollToBottom: () -> Unit,
     private val onPersistConversation: () -> Unit,
-    private val onPrepareFirstTurnContextIfNeeded: suspend () -> Unit,
+    private val onPrepareFirstTurnContextIfNeeded: suspend (pendingUserMessageId: Long) -> Unit,
+    private val onMediaPrefillInvalidated: () -> Unit,
     private val onSendPrompt: (
         userMsg: String,
         userMessageAlreadyAdded: Boolean,
@@ -75,10 +83,12 @@ internal class ChatMediaCoordinator(
     var pendingImageSubmission: PendingImageSubmission? = null
 
     // Video chosen before the model was ready; processed after it loads.
-    var pendingVideoUri: Uri? = null
+    var pendingVideo: ChatVideoSource? = null
 
     private var imagePrefillJob: Job? = null
+    private var videoPrefillJob: Job? = null
     private var prefillingMessageId: Long? = null
+    private var prefillingVideoMessageId: Long? = null
 
     var isProcessingVideo: Boolean = false
         private set
@@ -86,8 +96,27 @@ internal class ChatMediaCoordinator(
     val isPrefillingImage: Boolean
         get() = imagePrefillJob?.isActive == true
 
+    fun cancelActiveVideoPrefill() {
+        val job = videoPrefillJob ?: return
+        videoPrefillJob = null
+        job.cancel()
+        if (removePrefillingVideoMessage()) onMediaPrefillInvalidated()
+        isProcessingVideo = false
+    }
+
+    private fun removePrefillingVideoMessage(): Boolean {
+        val id = prefillingVideoMessageId ?: return false
+        prefillingVideoMessageId = null
+        val removed = messages.removeAll { it.id == id }
+        if (removed) chatAdapter.submitList(messages.toList())
+        return removed
+    }
+
     fun cancelActiveImagePrefill() {
-        imagePrefillJob?.cancel()
+        imagePrefillJob?.let {
+            it.cancel()
+            onMediaPrefillInvalidated()
+        }
         finishActiveImagePrefill(accepted = false)
     }
 
@@ -104,13 +133,13 @@ internal class ChatMediaCoordinator(
 
     fun clearPendingMedia() {
         pendingImageSubmission = null
-        pendingVideoUri = null
+        pendingVideo = null
     }
 
     fun restoreAndClearPendingMedia() {
         pendingImageSubmission?.let { restorePendingImageToComposer(it) }
         pendingImageSubmission = null
-        pendingVideoUri = null
+        pendingVideo = null
         pendingSuggestionImagePrompt = null
     }
 
@@ -136,19 +165,7 @@ internal class ChatMediaCoordinator(
             val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
             if (!selected.checkActivation(activity)) return@launch
             when (MediaAttachmentHelper.classifyMediaMime(mime, displayName)) {
-                MediaAttachmentHelper.MediaKind.VIDEO -> {
-                    if (!selected.supportsVideo) {
-                        Toast.makeText(activity, R.string.video_only_v46, Toast.LENGTH_LONG).show()
-                        return@launch
-                    }
-                    onClearStagedImage()
-                    if (!ensureModelLoadedForVideo(uri)) return@launch
-                    if (!engineProvider().isVideoUnderstandingSupported) {
-                        Toast.makeText(activity, R.string.video_only_v46, Toast.LENGTH_LONG).show()
-                        return@launch
-                    }
-                    handleSelectedVideo(uri)
-                }
+                MediaAttachmentHelper.MediaKind.VIDEO -> selectVideo(ChatVideoSource.Gallery(uri))
                 MediaAttachmentHelper.MediaKind.IMAGE -> {
                     if (!isSelectedModelVisionAvailable(selected)) {
                         Toast.makeText(
@@ -192,25 +209,38 @@ internal class ChatMediaCoordinator(
         }
     }
 
-    /**
-     * Video can be picked before the model is loaded, so stash it and let the
-     * inline loading flow resume [handleSelectedVideo] once ready.
-     */
-    fun ensureModelLoadedForVideo(uri: Uri): Boolean {
+    fun prefillCapturedFrames(frames: List<Bitmap>) {
+        if (frames.isNotEmpty()) selectVideo(ChatVideoSource.Camera(frames))
+    }
+
+    private fun selectVideo(source: ChatVideoSource) {
+        if (isProcessingVideo || isGenerationActive() || isPrefillingImage) {
+            Toast.makeText(activity, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
+            return
+        }
         if (isInlineBusy()) {
             Toast.makeText(activity, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
-            return false
+            return
         }
         val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
-        if (!selected.checkActivation(activity)) return false
+        if (!selected.checkActivation(activity)) return
+        if (!selected.supportsVideo) {
+            Toast.makeText(activity, R.string.video_understanding_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (source is ChatVideoSource.Gallery) {
+            MediaAttachmentHelper.takePersistableReadPermission(activity, source.uri)
+        }
+        onClearStagedImage()
         if (canReuseLoadedChatModel(selected, false)) {
-            return true
+            prefillVideo(source)
+            return
         }
         if (selected.isLocal && !LlamaEngine.modelsExist(activity.applicationContext, selected)) {
             Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
-            return false
+            return
         }
-        pendingVideoUri = uri
+        pendingVideo = source
         pendingImageSubmission = null
         onClearPendingTextAndImageRequest()
         if (!LlamaEngine.modelsExist(activity.applicationContext, selected)) {
@@ -218,7 +248,6 @@ internal class ChatMediaCoordinator(
         } else {
             onLoadModelThenSend()
         }
-        return false
     }
 
     fun restorePendingImageToComposer(submission: PendingImageSubmission) {
@@ -296,7 +325,7 @@ internal class ChatMediaCoordinator(
         }
         pendingImageSubmission = submission
         onClearPendingTextAndImageRequest()
-        pendingVideoUri = null
+        pendingVideo = null
 
         if (!LlamaEngine.modelsExist(activity.applicationContext, selected)) {
             onShowDownloadPrompt(selected)
@@ -359,6 +388,7 @@ internal class ChatMediaCoordinator(
         prefillingMessageId = userMessageId
         imagePrefillJob = activity.lifecycleScope.launch(Dispatchers.IO) {
             val selfJob = coroutineContext[Job]
+            var nativePrefillStarted = false
             try {
                 val engine = engineProvider()
                 val image = preparedImage ?: MediaAttachmentHelper.prepareImage(
@@ -367,21 +397,20 @@ internal class ChatMediaCoordinator(
                     prompt = prompt,
                     preferRawRgb = engine.prefersDirectRgbImagePrefill(),
                 )
-                if (userMessageId == null) {
-                    withContext(Dispatchers.Main) {
-                        prefillingMessageId = addImageUserMessage(
-                            uri = uri,
-                            image = image,
-                            persistUri = persistUriPermission,
-                            attachedDoc = attachedDoc,
-                            promptOverride = promptOverride,
-                        )
-                    }
+                val currentMessageId = userMessageId ?: withContext(Dispatchers.Main) {
+                    addImageUserMessage(
+                        uri = uri,
+                        image = image,
+                        persistUri = persistUriPermission,
+                        attachedDoc = attachedDoc,
+                        promptOverride = promptOverride,
+                    ).also { prefillingMessageId = it }
                 }
 
-                onPrepareFirstTurnContextIfNeeded()
+                onPrepareFirstTurnContextIfNeeded(currentMessageId)
                 engine.resetPerformanceStats()
                 val prefillStartNs = System.nanoTime()
+                nativePrefillStarted = true
                 engine.prefillImage(
                     imageData = image.bytes,
                     rawRgbBytes = image.rawRgbBytes,
@@ -405,13 +434,17 @@ internal class ChatMediaCoordinator(
                 }
             } catch (e: CancellationException) {
                 withContext(NonCancellable + Dispatchers.Main) {
-                    if (imagePrefillJob === selfJob) finishActiveImagePrefill(accepted = false)
+                    if (imagePrefillJob === selfJob) {
+                        if (nativePrefillStarted) onMediaPrefillInvalidated()
+                        finishActiveImagePrefill(accepted = false)
+                    }
                 }
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error processing image", e)
                 withContext(Dispatchers.Main) {
                     if (imagePrefillJob !== selfJob) return@withContext
+                    if (nativePrefillStarted) onMediaPrefillInvalidated()
                     finishActiveImagePrefill(accepted = false)
                     onEnableInput(true)
                     Toast.makeText(activity, activity.getString(R.string.toast_image_failed, e.message), Toast.LENGTH_SHORT).show()
@@ -420,65 +453,54 @@ internal class ChatMediaCoordinator(
         }
     }
 
-    /**
-     * Video-understanding pipeline (iOS-equivalent
-     * MBHomeViewController+CaptureVideo.processVideoFrame):
-     * extract up to 64 uniformly-sampled frames off the IO dispatcher,
-     * append a single chat cell with the first frame as thumbnail,
-     * then hand the frames to [LlamaEngine.prefillVideoFrames] which
-     * loops `prefillImage(...)` under a temporary slice=1 cap.
-     *
-     * Gated to MiniCPM-V-4.6 because that's where iOS enables the
-     * feature and where the native nCtx bump to 8192 takes effect
-     * (see prepare() in llama_jni.cpp).
-     */
-    fun handleSelectedVideo(uri: Uri) {
+    fun prefillVideo(source: ChatVideoSource) {
+        if (isProcessingVideo) return
         val engine = engineProvider()
         if (!engine.isVideoUnderstandingSupported) {
-            Toast.makeText(
-                activity,
-                R.string.video_only_v46,
-                Toast.LENGTH_LONG
-            ).show()
+            Toast.makeText(activity, R.string.video_understanding_unavailable, Toast.LENGTH_LONG).show()
             return
         }
 
+        val mediaUri = (source as? ChatVideoSource.Gallery)?.uri
         isProcessingVideo = true
-        MediaAttachmentHelper.takePersistableReadPermission(activity, uri)
-        activity.lifecycleScope.launch(Dispatchers.IO) {
+        onRefreshSendButtonState()
+        val job = activity.lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            val selfJob = coroutineContext[Job]
+            var nativePrefillStarted = false
             val msgId = nextMessageId()
             val startNs = System.nanoTime()
             try {
                 val appCtx = activity.applicationContext
-                val scaleFactor = LlamaEngine.getImageScaleFactor(appCtx)
-                val extracted = VideoFrameExtractor.extract(appCtx, uri, scaleFactor)
-                val info = VideoFrameExtractor.formatVideoInfo(appCtx, extracted)
-                Log.i(TAG, "Video info: $info")
-
-                withContext(Dispatchers.Main) {
-                    val videoMessage = ChatMessage.UserMessage(
-                        id = msgId,
-                        text = "",
-                        imageBitmap = extracted.thumbnail,
-                        imageInfo = info,
-                        isPrefilling = true,
-                        isVideo = true,
-                        imageUri = uri.toString()
-                    )
-                    messages.add(videoMessage)
-                    chatAdapter.submitList(messages.toList()) {
-                        onScrollToBottom()
+                val extracted = withContext(Dispatchers.IO) {
+                    val scale = LlamaEngine.getImageScaleFactor(appCtx)
+                    when (source) {
+                        is ChatVideoSource.Gallery -> VideoFrameExtractor.extract(appCtx, source.uri, scale)
+                        is ChatVideoSource.Camera -> VideoFrameExtractor.fromCapturedFrames(source.frames, scale)
                     }
                 }
+                val info = VideoFrameExtractor.formatVideoInfo(appCtx, extracted)
+                val videoMessage = ChatMessage.UserMessage(
+                    id = msgId,
+                    text = "",
+                    imageBitmap = extracted.thumbnail,
+                    imageInfo = info,
+                    isPrefilling = true,
+                    isVideo = true,
+                    imageUri = mediaUri?.toString(),
+                    excludeFromHistory = true,
+                )
+                prefillingVideoMessageId = msgId
+                messages.add(videoMessage)
+                chatAdapter.submitList(messages.toList()) { onScrollToBottom() }
 
-                onPrepareFirstTurnContextIfNeeded()
+                onPrepareFirstTurnContextIfNeeded(msgId)
                 engine.resetPerformanceStats()
+                nativePrefillStarted = true
                 engine.prefillVideoFrames(extracted.frames) { current, total ->
                     withContext(Dispatchers.Main) {
                         val index = messages.indexOfFirst { it.id == msgId }
-                        if (index >= 0) {
-                            val cur = messages[index] as ChatMessage.UserMessage
-                            messages[index] = cur.copy(
+                        if (videoPrefillJob === selfJob && index >= 0) {
+                            messages[index] = videoMessage.copy(
                                 imageInfo = activity.getString(R.string.video_processing_progress, info, current, total)
                             )
                             chatAdapter.submitList(messages.toList())
@@ -486,42 +508,43 @@ internal class ChatMediaCoordinator(
                     }
                 }
 
-                isImagePrefilled = true
-
                 val elapsedMs = (System.nanoTime() - startNs) / 1_000_000
+                isImagePrefilled = true
                 pendingImageProcessingMs = elapsedMs
-                withContext(Dispatchers.Main) {
-                    isProcessingVideo = false
-                    val index = messages.indexOfFirst { it.id == msgId }
-                    if (index >= 0) {
-                        val cur = messages[index] as ChatMessage.UserMessage
-                        messages[index] = cur.copy(
-                            imageInfo = activity.getString(R.string.video_preprocessing_done, info, elapsedMs / 1000.0),
-                            isPrefilling = false
-                        )
-                        chatAdapter.submitList(messages.toList())
-                    }
-                    onRefreshSendButtonState()
+                val index = messages.indexOfFirst { it.id == msgId }
+                if (index >= 0) {
+                    messages[index] = videoMessage.copy(
+                        imageInfo = activity.getString(R.string.video_preprocessing_done, info, elapsedMs / 1000.0),
+                        isPrefilling = false,
+                        excludeFromHistory = mediaUri == null,
+                    )
+                    chatAdapter.submitList(messages.toList())
                 }
+                prefillingVideoMessageId = null
                 onPersistConversation()
             } catch (e: CancellationException) {
-                isProcessingVideo = false
+                if (videoPrefillJob === selfJob) {
+                    if (nativePrefillStarted) onMediaPrefillInvalidated()
+                    removePrefillingVideoMessage()
+                }
                 throw e
             } catch (e: Exception) {
-                pendingImageProcessingMs = null
                 Log.e(TAG, "Error processing video", e)
-                withContext(Dispatchers.Main) {
-                    isProcessingVideo = false
-                    val index = messages.indexOfFirst { it.id == msgId }
-                    if (index >= 0) {
-                        messages.removeAt(index)
-                        chatAdapter.submitList(messages.toList())
-                    }
-                    onRefreshSendButtonState()
+                if (videoPrefillJob === selfJob) {
+                    if (nativePrefillStarted) onMediaPrefillInvalidated()
+                    removePrefillingVideoMessage()
                     Toast.makeText(activity, activity.getString(R.string.toast_video_failed, e.message), Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                if (videoPrefillJob === selfJob) {
+                    videoPrefillJob = null
+                    isProcessingVideo = false
+                    onRefreshSendButtonState()
                 }
             }
         }
+        videoPrefillJob = job
+        job.start()
     }
 
     companion object {

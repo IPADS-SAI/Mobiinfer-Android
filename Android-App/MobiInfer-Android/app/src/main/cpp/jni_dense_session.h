@@ -10,6 +10,9 @@
 #include "common.h"
 #include "jni_dense_helpers.h"
 #include "jni_device_probe.h"
+#include "jni_moe_plan.h"
+#include "jni_qwen_text.h"
+#include "llama-moe-portable/provider.hpp"
 #include "llama.h"
 #include "moe_config.h"
 #include "moe_runtime.h"
@@ -43,6 +46,8 @@ struct BackendLoadPlan {
     float              tensor_split[2]  = { 1.0f, 1.0f };
     RuntimeBackend     active_backend   = RuntimeBackend::CPU;
     bool               large_file_mmap  = false;
+    StandardMoePlan    standard_moe{};
+    llama_model_tensor_buft_override host_weights[3]{};
 };
 
 struct DenseTokenStep {
@@ -100,6 +105,8 @@ public:
     // Configure llama_model_params for Hexagon / Vulkan / CPU backend selection.
     // Returns 0 on success or non-zero JNI load error code (e.g. 3 if HTP0 missing).
     int build_backend_load_plan(
+            const std::string & model_path,
+            bool direct_load,
             int64_t file_size,
             bool is_moe,
             RuntimeBackend active_backend,
@@ -157,6 +164,7 @@ private:
     void         reset_long_term_states(bool clear_kv_cache = true);
     void         reset_short_term_states();
     const char * assistant_turn_prefix() const;
+    bool         use_qwen_text_template() const;
     bool         shift_context(int required);
     std::string  chat_add_and_format(
             const std::string & role,
@@ -174,6 +182,8 @@ private:
 
     DenseSessionCallbacks callbacks_;
 
+    std::unique_ptr<portable_moe::Provider> experts_;
+    bool                       hybrid_moe_           = false;
     llama_model              * model_                = nullptr;
     llama_context            * context_              = nullptr;
     mtmd_context             * ctx_vision_           = nullptr;
@@ -203,6 +213,7 @@ private:
     std::string                system_prompt_text_;
 
     std::vector<common_chat_msg> chat_msgs_;
+    QwenTextTail              qwen_text_tail_ = QwenTextTail::fresh;
     llama_pos                  system_prompt_position_    = 0;
     llama_pos                  current_position_          = 0;
     llama_pos                  generation_start_position_ = 0;

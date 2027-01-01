@@ -69,6 +69,7 @@ struct DenseTurnDiagnostics {
     bool    first_tok_seen   = false;
     bool    ctx_shifted      = false;
     bool    has_turn         = false;
+    bool    dense_eog        = false;
 
     void reset() {
         *this = DenseTurnDiagnostics{};

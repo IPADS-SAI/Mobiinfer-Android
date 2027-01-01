@@ -44,6 +44,8 @@ object ModelPrefsStore {
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_CONTEXT_FOLDING_ENABLED = "context_folding_enabled"
+    const val KEY_OMNI_DUPLEX_MEDIA_AUDIO = "omni_duplex_media_audio"
+    const val KEY_OMNI_DUPLEX_BARGE_IN_SENSITIVITY = "omni_duplex_barge_in_sensitivity"
     const val KEY_KV_CACHE_PRECISION = "kv_cache_precision"
     const val KV_PRECISION_AUTO = "auto"
     const val KV_PRECISION_F16 = "f16"
@@ -184,7 +186,9 @@ object ModelPrefsStore {
     internal fun defaultElasticResizeEnabled(
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
-    ): Boolean = !isXiaomiDevice(manufacturer, brand)
+        socModel: String = currentSocModel(),
+    ): Boolean = !isXiaomiDevice(manufacturer, brand) &&
+        HexagonArch.fromSocModel(socModel) != HexagonArch.V79
 
     enum class LegacySnapdragonChip(val socCode: String) {
         SD_8_GEN_1("SM8450"),
@@ -338,7 +342,7 @@ object ModelPrefsStore {
         ) return
         prefs.edit()
             .putInt(KEY_MEMORY_BUDGET_MB, minOf(11200, computeMaxMemoryBudgetMb(totalBytes)))
-            .putBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
+            .putBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand, soc))
             .apply()
     }
 
@@ -460,7 +464,7 @@ object ModelPrefsStore {
                 preferences.getInt(KEY_MEMORY_BUDGET_V2_MB, DEFAULT_MEMORY_BUDGET_MB)
             else -> DEFAULT_MEMORY_BUDGET_MB
         }
-        val bounded = alignMemoryBudgetMb(stored, effectiveMax)
+        val bounded = alignMemoryBudgetMb(stored.takeIf { it > 0 } ?: DEFAULT_MEMORY_BUDGET_MB, effectiveMax)
         if (!preferences.contains(KEY_MEMORY_BUDGET_MB) || stored != bounded) {
             preferences.edit().putInt(KEY_MEMORY_BUDGET_MB, bounded)
                 .putBoolean(KEY_RUNTIME_RELOAD, true).apply()
@@ -487,7 +491,7 @@ object ModelPrefsStore {
      * streaming Flash KV context tier on high-RAM devices (Qwen3.5 stays at 128K).
      */
     fun supportsStreamingMillionContext(model: ModelInfo): Boolean =
-        model.supportsUltraLongContext && model.id.startsWith("qwen4-")
+        model.capabilities.streamingMillionContext
 
     /** Uncapped model-level maximum context size (1M for Qwen4, 128K for Qwen3.5, etc.). */
     fun modelMaxContextSize(model: ModelInfo): Int =
@@ -518,7 +522,7 @@ object ModelPrefsStore {
         if (!lowVmem) return ramBounded
         val lowVmemCap = when {
             model.expertsDirectory == null -> MAX_LOW_VMEM_DENSE_CONTEXT_SIZE
-            model.id.startsWith("qwen4-") || model.id.startsWith("qwen35-") -> MAX_LOW_VMEM_HYBRID_CONTEXT_SIZE
+            model.isHybridGdn && model.supportsUltraLongContext -> MAX_LOW_VMEM_HYBRID_CONTEXT_SIZE
             RamTier.fromDecimalMb(totalRamMb) == RamTier.RAM_LE_6G ||
                 RamTier.fromDecimalMb(totalRamMb) == RamTier.RAM_8G -> MAX_LOW_VMEM_ATTN_LOW_RAM_CONTEXT_SIZE
             else -> MAX_LOW_VMEM_ATTN_CONTEXT_SIZE
@@ -550,13 +554,16 @@ object ModelPrefsStore {
     ): Int =
         getContextSize(prefs(context), getMaxContextSize(context, activeBackend, lowVmem))
 
-    internal fun getContextSize(preferences: SharedPreferences, maxContextSize: Int): Int =
-        PrefillProgress.alignContextSize(
-            rawSize = preferences.getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE),
+    internal fun getContextSize(preferences: SharedPreferences, maxContextSize: Int): Int {
+        val stored = preferences.getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE)
+        if (stored <= 0) preferences.edit().putInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE).apply()
+        return PrefillProgress.alignContextSize(
+            rawSize = stored.takeIf { it > 0 } ?: DEFAULT_CONTEXT_SIZE,
             minSize = MIN_CONTEXT_SIZE,
             maxSize = maxContextSize,
             step = CONTEXT_SIZE_STEP
         )
+    }
 
     @JvmOverloads
     fun setContextSize(
@@ -585,9 +592,12 @@ object ModelPrefsStore {
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
         model: ModelInfo? = null,
+        socModel: String = currentSocModel(),
     ): Boolean =
-        model?.hasFixedExpertWindow != true &&
-            preferences.getBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
+        model?.hasFixedExpertWindow != true && preferences.getBoolean(
+            KEY_ELASTIC_RESIZE,
+            defaultElasticResizeEnabled(manufacturer, brand, socModel),
+        )
 
     fun setElasticResizeEnabled(context: Context, enabled: Boolean) =
         setElasticResizeEnabled(prefs(context), enabled)
@@ -597,8 +607,9 @@ object ModelPrefsStore {
         enabled: Boolean,
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
+        socModel: String = currentSocModel(),
     ) {
-        val current = isElasticResizeEnabled(preferences, manufacturer, brand)
+        val current = isElasticResizeEnabled(preferences, manufacturer, brand, socModel = socModel)
         val editor = preferences.edit().putBoolean(KEY_ELASTIC_RESIZE, enabled)
         if (enabled != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
         editor.apply()
@@ -645,6 +656,50 @@ object ModelPrefsStore {
 
     internal fun setContextFoldingEnabled(preferences: SharedPreferences, enabled: Boolean) {
         preferences.edit().putBoolean(KEY_CONTEXT_FOLDING_ENABLED, enabled).apply()
+    }
+
+    /**
+     * Opt-in full-duplex media audio routing (default OFF).
+     * When OFF, duplex calls use voice communication routing with hardware AEC.
+     * When ON, duplex calls use USAGE_MEDIA + ALLOW_CAPTURE_BY_ALL so system
+     * screen recorders can capture AI voice alongside stricter VAD echo guard.
+     */
+    fun getDuplexMediaAudioEnabled(context: Context): Boolean =
+        getDuplexMediaAudioEnabled(prefs(context))
+
+    internal fun getDuplexMediaAudioEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_OMNI_DUPLEX_MEDIA_AUDIO, false)
+
+    fun setDuplexMediaAudioEnabled(context: Context, enabled: Boolean) =
+        setDuplexMediaAudioEnabled(prefs(context), enabled)
+
+    internal fun setDuplexMediaAudioEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_OMNI_DUPLEX_MEDIA_AUDIO, enabled).apply()
+    }
+
+    /**
+     * Full-duplex barge-in VAD sensitivity during AI playback (default [DuplexBargeInSensitivity.BALANCED]).
+     * Applies on the next call without triggering a model reload.
+     */
+    fun getDuplexBargeInSensitivity(context: Context): DuplexBargeInSensitivity =
+        getDuplexBargeInSensitivity(prefs(context))
+
+    internal fun getDuplexBargeInSensitivity(preferences: SharedPreferences): DuplexBargeInSensitivity =
+        DuplexBargeInSensitivity.fromPrefValue(
+            preferences.getString(
+                KEY_OMNI_DUPLEX_BARGE_IN_SENSITIVITY,
+                DuplexBargeInSensitivity.BALANCED.prefValue,
+            )
+        )
+
+    fun setDuplexBargeInSensitivity(context: Context, value: DuplexBargeInSensitivity) =
+        setDuplexBargeInSensitivity(prefs(context), value)
+
+    internal fun setDuplexBargeInSensitivity(
+        preferences: SharedPreferences,
+        value: DuplexBargeInSensitivity,
+    ) {
+        preferences.edit().putString(KEY_OMNI_DUPLEX_BARGE_IN_SENSITIVITY, value.prefValue).apply()
     }
 
     /**
@@ -707,6 +762,13 @@ object ModelPrefsStore {
             // Non-fatal: runtime falls back to built-in auto KV precision.
         }
     }
+
+    /** Non-consuming peek for whether a load-time setting changed since the last load. */
+    fun isRuntimeReloadPending(context: Context): Boolean =
+        isRuntimeReloadPending(prefs(context))
+
+    internal fun isRuntimeReloadPending(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_RUNTIME_RELOAD, false)
 
     /** Returns true once after a load-time setting changed. */
     fun consumeRuntimeReloadPending(context: Context): Boolean =

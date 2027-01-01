@@ -1,3 +1,9 @@
+#if defined(__ANDROID__) && defined(__clang__) && __clang_major__ == 18 && defined(_OPENMP)
+#line 3 "./ggml/src/ggml-quants.c"
+#endif
+// Keep the three-line preamble at the start of this file so locations match
+// physical lines. Clang 18 bypasses -ffile-prefix-map for OpenMP locations.
+
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
 

@@ -15,6 +15,25 @@ import com.mobiinfer.demo.capability.ModelCategory
 import com.mobiinfer.demo.capability.OemQuirk
 import com.mobiinfer.demo.capability.mergeCatalogAndLocalGgufSpec
 
+internal enum class DuplexCapability {
+    CHECKING, UNSUPPORTED, CROWN_WARNING, ELIGIBLE;
+
+    companion object {
+        fun resolve(probed: Boolean, runtime: RuntimeCapabilities?): DuplexCapability {
+            if (!probed) return CHECKING
+            if (runtime?.admitted(ProbeBackend.HEXAGON) != true) return UNSUPPORTED
+            val device = checkNotNull(runtime.profile)
+            // Use the hardware revision. A device can load a skel from an older HTP generation.
+            val arch = device.backends.getValue(ProbeBackend.HEXAGON).rawArch
+            return if (arch < HexagonArch.V79.version || RamTier.fromBytes(device.ramBytes) < RamTier.RAM_12G) {
+                CROWN_WARNING
+            } else {
+                ELIGIBLE
+            }
+        }
+    }
+}
+
 /**
  * Evaluate the actual weight variant on the backend accepted by this process.
  * The evaluator does not register a second backend or replace the user's model.
@@ -53,15 +72,17 @@ internal object RuntimeModelCompatibility {
         if (!model.isTts && runtime == null) return pending(CompatibilityReasonCode.BACKEND_TEMPORARILY_UNAVAILABLE)
         val backend = if (model.isTts) RuntimeBackend.CPU else checkNotNull(runtime).activeBackend
         val device = runtime?.profile
-        if (!model.isSupportedOn(backend)) {
+        val duplexWithoutHexagon = model.supportsDuplex && !backend.isHexagonNpu
+        if (duplexWithoutHexagon || !model.isSupportedOn(backend)) {
             if (runtime?.temporaryFallback == true) {
                 return if (runtime.retryHtpOnRestart) pending(CompatibilityReasonCode.BACKEND_TEMPORARILY_UNAVAILABLE)
                 else blocked(CompatibilityReasonCode.BACKEND_DISABLED)
             }
-            return blocked(CompatibilityReasonCode.UNSUPPORTED_BACKEND)
+            val reason = if (duplexWithoutHexagon) CompatibilityReasonCode.DUPLEX_REQUIRES_HEXAGON
+                else CompatibilityReasonCode.UNSUPPORTED_BACKEND
+            return blocked(reason)
         }
-        // Resolve from the original catalog. resolvedForBackend(HTP) on a
-        // previously resolved standard copy would return the stale copy itself.
+        // Compare with the authoritative binding even for a previously selected copy.
         if (model.standardVariant != null) {
             val expected = ModelInfo.findModelFor(model.id, backend, includeRetired = true)
             if (expected == null || !sameWeights(expected, model)) {
@@ -126,6 +147,16 @@ internal object RuntimeModelCompatibility {
                 return blocked(CompatibilityReasonCode.UNSUPPORTED_BACKEND)
             }
         }
+        if (result.selectedBackend == CapabilityBackend.HEXAGON && model.supportsDuplex &&
+            ModelStorage.supportsSharedOmniSidecars(model) && model.hasRemoteSources &&
+            DuplexCapability.resolve(probed, runtime) == DuplexCapability.CROWN_WARNING
+        ) {
+            return result.copy(
+                status = CompatibilityStatus.NOT_RECOMMENDED,
+                overrideAllowed = true,
+                reasonCodes = listOf(CompatibilityReasonCode.DUPLEX_CROWN_REQUIREMENTS) + result.reasonCodes,
+            )
+        }
         return result
     }
 
@@ -142,9 +173,10 @@ internal object RuntimeModelCompatibility {
         minSdkInt = if (isImage) ModelCapabilitySpec.IMAGE_GEN_MIN_SDK_INT else ModelCapabilitySpec.DEFAULT_MIN_SDK_INT,
         minVmemTier = if (isImage) CapabilityVmemTier.CONSTRAINED else CapabilityVmemTier.NONE,
         recommendedVmemTier = if (isImage) CapabilityVmemTier.STANDARD else CapabilityVmemTier.NONE,
+        recommendedRamTier = RamTier.RAM_LE_6G,
         maxContextTokens = if (isImage || isTts) null else maxContextSize,
         modelSizeBytes = ggufBytes,
-        quantization = quant,
+        quantization = weights.quant,
     )
 
     private fun BackendCapability.asSnapshot() = BackendProbeSnapshot(

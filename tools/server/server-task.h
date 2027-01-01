@@ -209,6 +209,7 @@ struct server_task {
     struct image_token_limits_action {
         int min_tokens = -1;
         int max_tokens = -1;
+        int max_slice_nums = 0; // >0 overrides, -1 resets to model default, 0 leaves unchanged
     };
     image_token_limits_action image_token_limits;
 

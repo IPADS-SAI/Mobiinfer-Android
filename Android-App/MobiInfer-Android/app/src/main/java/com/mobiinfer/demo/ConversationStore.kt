@@ -28,7 +28,11 @@ import java.util.UUID
 data class ChatHistoryTurn(
     val role: String,
     val text: String,
-    val imageUris: List<String> = emptyList()
+    val imageUris: List<String> = emptyList(),
+    val toolCallId: String? = null,
+    val toolName: String? = null,
+    val reasoningContent: String? = null,
+    val structuredToolCalls: List<LocalServerChatClient.ToolCall>? = null,
 )
 
 /** Provenance of a conversation's stored title. */
@@ -615,7 +619,9 @@ object ConversationStore {
                                 id = o.getLong("id"),
                                 text = o.optString("text", ""),
                                 metrics = metrics,
-                                status = o.optString("status", "").takeIf { it.isNotBlank() }
+                                status = o.optString("status", "").takeIf { it.isNotBlank() },
+                                replyComplete = o.opt("replyComplete") == true,
+                                callRecap = o.optJSONObject("callRecap")?.let(MeetingMinutesExporter::fromJson),
                             )
                         )
                     }
@@ -756,6 +762,8 @@ object ConversationStore {
                                 put("type", "ai")
                                 put("id", m.id)
                                 put("text", m.text)
+                                if (m.hasCompletedReply()) put("replyComplete", true)
+                                m.callRecap?.let { put("callRecap", MeetingMinutesExporter.toJson(it)) }
                                 if (!m.isGenerating && !m.status.isNullOrBlank()) {
                                     put("status", m.status)
                                 }
@@ -832,14 +840,54 @@ object ConversationStore {
         saveIndex(context, index)
     }
 
+    internal fun formatAutoTitle(raw: String): String {
+        val clean = raw.replace('\n', ' ').trim()
+        return if (clean.length <= TITLE_MAX) clean else truncateSurrogateSafe(clean, TITLE_MAX) + "…"
+    }
+
+    internal fun resolveRefreshedAutoTitle(
+        existing: ConversationMeta,
+        messages: List<ChatMessage>,
+        previousPlaceholderText: String,
+    ): String? {
+        if (existing.titleSource != ConversationTitleSource.AUTO) return null
+        val trimmedPlaceholder = previousPlaceholderText.trim()
+        if (trimmedPlaceholder.isEmpty()) return null
+        val expectedOld = formatAutoTitle(trimmedPlaceholder)
+        if (existing.title != expectedOld && existing.title != trimmedPlaceholder) return null
+        val nextTitle = autoTitle(messages) ?: return null
+        return nextTitle.takeIf { it != existing.title }
+    }
+
+    /**
+     * Updates an auto-derived conversation title after a generic call turn placeholder
+     * is replaced in-place by transcribed speech. Never modifies a user-renamed title.
+     */
+    @Synchronized
+    fun refreshAutoTitleIfPlaceholder(
+        context: Context,
+        id: String,
+        messages: List<ChatMessage>,
+        previousPlaceholderText: String,
+    ): Boolean {
+        if (!isValidConversationId(id)) return false
+        val index = editableIndex(context)
+        val i = index.conversations.indexOfFirst { it.id == id }
+        if (i < 0) return false
+        val existing = index.conversations[i]
+        val nextTitle = resolveRefreshedAutoTitle(existing, messages, previousPlaceholderText) ?: return false
+        index.conversations[i] = existing.copy(title = nextTitle)
+        saveIndex(context, index)
+        return true
+    }
+
     /** First user line, trimmed - used as the drawer label. Null if none yet. */
     fun autoTitle(messages: List<ChatMessage>): String? {
         val first = messages.firstOrNull {
             it is ChatMessage.UserMessage && (it.text.isNotBlank() || !it.documentName.isNullOrBlank())
         } as? ChatMessage.UserMessage ?: return null
         val raw = first.text.ifBlank { first.documentName.orEmpty() }
-        val clean = raw.replace('\n', ' ').trim()
-        return if (clean.length <= TITLE_MAX) clean else truncateSurrogateSafe(clean, TITLE_MAX) + "…"
+        return formatAutoTitle(raw)
     }
 
     /** Every generated PNG referenced by any saved conversation. */
@@ -890,12 +938,15 @@ object ConversationStore {
                     // model still needs a non-empty content string there.
                     // Document turns keep their compact question in `text` and
                     // store the full XML-wrapped payload in `promptText`.
-                    val text = m.promptText ?: m.text.ifBlank { if (m.imageUri != null) "" else "" }
+                    val text = m.promptText ?: m.text
+                    // Video prefill uses live frame embeddings. The persisted URI points to
+                    // the source video for display and cannot be fed back as an image.
+                    if (m.isVideo && text.isBlank()) continue
                     turns.add(
                         ChatHistoryTurn(
                             role = "user",
                             text = text,
-                            imageUris = m.imageUri?.let { listOf(it) } ?: emptyList()
+                            imageUris = m.imageUri?.takeUnless { m.isVideo }?.let(::listOf) ?: emptyList()
                         )
                     )
                     // Text-to-image turns: the picture was not drawn by the
@@ -919,6 +970,7 @@ object ConversationStore {
                     }
                 }
                 is ChatMessage.AiMessage -> {
+                    if (m.callRecap != null) continue
                     if (skipFollowingAi) {
                         skipFollowingAi = false
                         continue

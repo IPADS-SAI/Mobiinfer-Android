@@ -427,6 +427,7 @@ extern "C" {
         uint32_t kv_paged_init_pages; // initial resident KV pages (0 = default 1)
         bool     kv_paged;            // enable on-demand paged KV cache allocation
         bool     kv_paged_explicit;   // true when caller explicitly configured kv_paged (overrides LLAMA_KV_PAGED* env)
+        bool     embeddings_only;    // Llama backbone: skip vocabulary projection and return embeddings
     };
 
     struct llama_model_tensor_override {
@@ -1207,6 +1208,8 @@ extern "C" {
         int32_t window_width;
         int32_t window_max_rows;
     };
+    // Advisory sample of independent counters and geometry. May be read during
+    // decode or window resize while the context remains alive.
     LLAMA_API bool llama_moe_get_io_telemetry(
             const struct llama_context * ctx,
             struct llama_moe_io_telemetry * out);
@@ -1708,6 +1711,10 @@ extern "C" {
                             size_t num_trigger_patterns,
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens);
+
+    /// @details Returns true if the sampler is a grammar sampler that is currently constraining generation
+    ///          (i.e. a non-lazy grammar, or a lazy grammar whose trigger has already matched).
+    LLAMA_API bool llama_sampler_grammar_is_triggered(const struct llama_sampler * smpl);
 
 
     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.

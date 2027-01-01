@@ -410,6 +410,8 @@ static void test_moe_full_env_matrix_zero_sticky_residue() {
         "LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS",
         "LLAMA_MOE_PREFILL_DEC_RAM_HIT",
         "LLAMA_MOE_PREFILL_SPLIT",
+        "LLAMA_MOE_PF_DELTA_RETAIN",
+        "LLAMA_GRAPH_CACHE_SIZE",
         "LLAMA_MOE_PREFETCH_MAX_ROWS",
         "LLAMA_MOE_PREFILL_SORT_READS",
         "LLAMA_Q4_HC_FUSED",
@@ -1768,6 +1770,36 @@ static void test_unified_prop_registry_snapshots() {
     }
 }
 
+static void test_decode_split_and_hybrid_stage2_defaults() {
+    // Exact 65% boundary for n_expert=256: 166/256 = 64.84% (<=65% ON) vs 167/256 = 65.23% (>65% hybrid Stage-2)
+    CHECK(mobiinfer::should_default_decode_split_io_overlap(true, 1, 166, 256, 8), "E=256 W=166 (64.8%%) enables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 166, 256, 8), "E=256 W=166 keeps Stage-2 off");
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 167, 256, 8), "E=256 W=167 (65.2%%) disables partial decode split");
+    CHECK(mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 167, 256, 8), "E=256 W=167 enables hybrid Stage-2");
+
+    // Partial-resident (W/E <= 65%, e.g. 16 GB SM8750 W=120..160)
+    CHECK(mobiinfer::should_default_decode_split_io_overlap(true, 1, 120, 256, 8), "W=120 enables decode split");
+    CHECK(mobiinfer::should_default_decode_split_io_overlap(true, 1, 160, 256, 8), "W=160 enables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 120, 256, 8), "W=120 keeps Stage-2 off");
+
+    // High-residency (65% < W/E < 100%, e.g. 24 GB phones W=180..224)
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 180, 256, 8), "W=180 disables partial decode split");
+    CHECK(mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 180, 256, 8), "W=180 enables hybrid Stage-2");
+    CHECK(mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 224, 256, 8), "W=224 enables hybrid Stage-2");
+
+    // All-resident (W + prefetch >= E): neither
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 248, 256, 8), "all-resident disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 248, 256, 8), "all-resident disables hybrid Stage-2");
+
+    // Non-Qwen4 control, dual-HTP (n_htp=2), and prefetch=0: strictly disabled
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(false, 1, 166, 256, 8), "non-Qwen4 disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(false, 1, 167, 256, 8), "non-Qwen4 disables hybrid Stage-2");
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 2, 166, 256, 8), "n_htp=2 disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 2, 167, 256, 8), "n_htp=2 disables hybrid Stage-2");
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 166, 256, 0), "prefetch=0 disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 167, 256, 0), "prefetch=0 disables hybrid Stage-2");
+}
+
 static void test_htp_sessions_property() {
     const auto read = [](const char * value) {
         return mobiinfer::read_android_htp_sessions_prop([value](const char * key) {
@@ -1810,6 +1842,93 @@ static void test_dspine_draft_upper_htp_pin_policy() {
           "oversized draft > 768 MiB stays on default dual-HTP device list");
 }
 
+static void test_hyperos_dmabuf_cap_vision_policy() {
+    using namespace mobiinfer;
+
+    // 1. Property > environment precedence matrix.
+    CHECK(!resolve_hyperos_dmabuf_cap("", -1), "unset prop + unset env -> false");
+    CHECK(!resolve_hyperos_dmabuf_cap("", 0), "unset prop + env=0 -> false");
+    CHECK(resolve_hyperos_dmabuf_cap("", 1), "unset prop + env=1 -> true");
+    CHECK(resolve_hyperos_dmabuf_cap("1", -1), "prop=1 overrides unset env");
+    CHECK(resolve_hyperos_dmabuf_cap("true", 0), "prop=true overrides env=0");
+    CHECK(resolve_hyperos_dmabuf_cap(" ON ", 0), "trimmed/uppercase prop=ON overrides env=0");
+    CHECK(!resolve_hyperos_dmabuf_cap("0", 1), "prop=0 overrides env=1");
+    CHECK(!resolve_hyperos_dmabuf_cap("false", 1), "prop=false overrides env=1");
+    CHECK(!resolve_hyperos_dmabuf_cap(" off ", 1), "prop=off overrides env=1");
+    CHECK(!resolve_hyperos_dmabuf_cap("unset", 1), "prop=unset overrides env=1");
+    CHECK(resolve_hyperos_dmabuf_cap("maybe", 1), "malformed prop falls through to env=1");
+    CHECK(!resolve_hyperos_dmabuf_cap("maybe", 0), "malformed prop falls through to env=0");
+
+    // 2. Live env reader + injectable prop reader.
+    {
+        ScopedEnvGuard env;
+        env.unset(kHyperOsDmaBufCapEnv);
+        const auto no_prop = [](const char *) { return std::string(); };
+        const auto prop_one = [](const char * key) {
+            return std::string(std::strcmp(key, prop_keys::kHyperOsDmaBufCap) == 0 ? "1" : "");
+        };
+        const auto prop_zero = [](const char * key) {
+            return std::string(std::strcmp(key, prop_keys::kHyperOsDmaBufCap) == 0 ? "0" : "");
+        };
+        CHECK(!is_hyperos_dmabuf_capped(no_prop), "default non-HyperOS is false");
+        CHECK(is_hyperos_dmabuf_capped(prop_one), "prop=1 enables HyperOS cap when env unset");
+
+        env.set(kHyperOsDmaBufCapEnv, "1");
+        CHECK(is_hyperos_dmabuf_capped(no_prop), "env=1 enables HyperOS cap");
+        CHECK(!is_hyperos_dmabuf_capped(prop_zero), "prop=0 disables HyperOS cap despite env=1");
+
+        env.set(kHyperOsDmaBufCapEnv, "0");
+        CHECK(!is_hyperos_dmabuf_capped(no_prop), "env=0 disables HyperOS cap");
+    }
+    CHECK(env_equals(kHyperOsDmaBufCapEnv, nullptr), "ScopedEnvGuard restores MOBI_HYPEROS_DMABUF_CAP");
+
+    // 3. Vision HTP default and slice cap resolution.
+    CHECK(resolve_default_vision_htp(/*low_vmem=*/false, /*hyperos_dmabuf_cap=*/false),
+          "non-HyperOS non-low-VMEM keeps HTP0 vision enabled");
+    CHECK(!resolve_default_vision_htp(/*low_vmem=*/false, /*hyperos_dmabuf_cap=*/true),
+          "HyperOS disables HTP0 vision by default even when low_vmem=false");
+    CHECK(!resolve_default_vision_htp(/*low_vmem=*/true, /*hyperos_dmabuf_cap=*/false),
+          "low_vmem keeps HTP0 vision disabled");
+    CHECK(!resolve_default_vision_htp(/*low_vmem=*/true, /*hyperos_dmabuf_cap=*/true),
+          "low_vmem + HyperOS keeps HTP0 vision disabled");
+
+    CHECK(resolve_hyperos_image_max_slice_nums(-1, true) == 2, "HyperOS unset slice cap tightens to 2");
+    CHECK(resolve_hyperos_image_max_slice_nums(0, true) == 2, "HyperOS zero slice cap tightens to 2");
+    CHECK(resolve_hyperos_image_max_slice_nums(-1, false) == -1, "non-HyperOS unset slice cap stays -1");
+    CHECK(resolve_hyperos_image_max_slice_nums(5, true) == 5, "explicit slice override preserved on HyperOS");
+    CHECK(resolve_hyperos_image_max_slice_nums(99, true) == 9, "excessive slice override clamped to 9");
+
+    // 4. ScopedEnvGuard MTMD_BACKEND_DEVICE & MOBI_MMPROJ_UNLOAD_AFTER_ENCODE hygiene.
+    {
+        ScopedEnvGuard outer;
+        outer.unset("MTMD_BACKEND_DEVICE");
+        outer.unset("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE");
+        {
+            ScopedEnvGuard rt;
+            const bool use_htp = resolve_default_vision_htp(/*low_vmem=*/false, /*hyperos_dmabuf_cap=*/true);
+            rt.set_or_unset("MTMD_BACKEND_DEVICE", use_htp, "HTP0");
+            rt.set_if_unset("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", "1");
+            CHECK(env_equals("MTMD_BACKEND_DEVICE", nullptr), "HyperOS leaves MTMD_BACKEND_DEVICE unset");
+            CHECK(env_equals("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", "1"), "HyperOS enables post-encode mmproj unload");
+        }
+        CHECK(env_equals("MTMD_BACKEND_DEVICE", nullptr), "MTMD_BACKEND_DEVICE clean after teardown");
+        CHECK(env_equals("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", nullptr), "unload flag clean after teardown");
+
+        // Explicit opt-out MOBI_MMPROJ_UNLOAD_AFTER_ENCODE=0 is respected.
+        outer.set("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", "0");
+        {
+            ScopedEnvGuard rt;
+            const int unload_env = android_env_tribool("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE");
+            const bool unload_active = (unload_env == 0) ? false : true;
+            if (unload_active) {
+                rt.set_if_unset("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", "1");
+            }
+            CHECK(!unload_active, "explicit MOBI_MMPROJ_UNLOAD_AFTER_ENCODE=0 opts out cleanly");
+            CHECK(env_equals("MOBI_MMPROJ_UNLOAD_AFTER_ENCODE", "0"), "opt-out value preserved");
+        }
+    }
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1840,6 +1959,9 @@ int main() {
     test_unified_prop_registry_snapshots();
     test_htp_sessions_property();
     test_dspine_draft_upper_htp_pin_policy();
+    test_hyperos_dmabuf_cap_vision_policy();
+
+    test_decode_split_and_hybrid_stage2_defaults();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

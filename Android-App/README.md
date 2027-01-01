@@ -62,6 +62,23 @@ Pre-built APKs are published in the [Releases](https://github.com/IPADS-SAI/Mobi
 
 Full step-by-step (including manual sideloading, CLI usage, performance figures, and troubleshooting) is in **[../DEPLOY.md](../DEPLOY.md)**.
 
+### MiniCPM-o 5.5 duplex calls in v0.5.16
+
+On a fresh install, open **Model Management → Duplex**, select **Crown HQ3** or **Crown HQ4**, and tap **Download**. After the download, tap **Call** for a live duplex session or **Hold-to-talk** for turn-based voice. Grant microphone access and allow camera access if you want live video.
+
+See the [duplex runtime settings](../docs/multimodal/minicpmo5.5.md#full-duplex-runtime-settings) for startup, speech, and Vulkan cache controls.
+
+#### Duplex KV cache
+
+A standalone Hexagon duplex session uses the app's KV precision preference, with Q8_0 as the default.
+Set `OMNI_KV_TYPE=f16` or `OMNI_KV_TYPE=q8_0` in the process environment before starting a
+standalone session to override that preference. An unset or empty value uses the existing preference.
+Invalid values log a warning and use the existing preference. A reused language-model context
+keeps the precision it was loaded with.
+
+A standalone Q8_0 duplex target reserves its KV cache up front for contexts up to 4096 tokens by
+default, avoiding page growth during turns.
+
 ### Chat Local API key
 
 Enter an API key in **Local API Server** and tap **Start**. The app saves it on this device using Android Keystore encryption. The saved key is excluded from backups. Leave the field empty to reuse it after a restart. Changing LAN access keeps the same key.
@@ -89,9 +106,20 @@ Tap the tool label above a reply to see each call, its status and duration. If a
 
 **Danger mode · Allow all commands** skips individual approvals for Linux commands in every in-app chat after a separate confirmation. Web pages and files can contain instructions that mislead the model. Use this mode only for trusted tasks. It ends when the app process exits. Turning off either parent switch stops the Agent command and revokes automatic approval. Turning the terminal back on never re-enables Agent access. The local HTTP API does not expose this tool.
 
+## Peer Agent Trust & Bandwidth-Gated Collaboration
+
+MobiInfer includes an opt-in cryptographic trust, identity, and bandwidth-admission layer (`com.mobiinfer.demo.trust`, default **off**) so locally running Android agents can collaborate across paired devices on trusted Wi-Fi LANs, USB tethering, Ethernet, or Tailscale meshes when link quality and local hardware headroom permit:
+
+- **Self-certifying identity & Keystore protection**: Mints distinct P-256 ECDSA signing and ECDH encryption keypairs bound to a `did:mobi:<40-hex>` identifier and a symmetric 30-digit Safety Number, encrypted at rest in `noBackupFilesDir` via Android Keystore AES-256-GCM (failing closed on corruption rather than silently replacing keys).
+- **Signed pairing, key pinning & least-privilege scopes**: Peers pair via signed, TTL-bounded `SignedPairingInvite` payloads with explicit capability scopes (`ping_status`, `chat_query`, `task_delegate`, `profile_exchange`), strict public-key pinning, signed DHCP endpoint refresh (`SignedEndpointAnnouncement`), and immediate revocation.
+- **End-to-end encryption and prompt isolation**. `POST /v1/mobi/a2a` (`PeerA2aLocalServer`, default port `8089`) exchanges `SignedPeerEnvelope` messages encrypted with per-message ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM and Verify-Before-Decrypt nonce replay protection. All peer prompts and `ask_peer_agent` replies are wrapped in `<untrusted_data source="peer:...">` envelopes and require user consent in `ToolOrchestrator`.
+- **Bandwidth & device-health admission (`PeerBandwidthGate`)**: Automatically defers peer queries on cellular, roaming, metered hotspots, congested Wi-Fi links (via live EWMA throughput/RTT tracking), low unplugged battery, thermal throttling, active foreground generation, or high MoE memory pressure.
+
+See **[../docs/peer-trust-and-identity.md](../docs/peer-trust-and-identity.md)** for the full protocol and security specification.
+
 ## Build from source
 
-Requirements: Android Studio (Giraffe+), Android SDK + NDK `27.0.12077973`, CMake `4.1.2` (SDK), Python 3.9+, and the Hexagon SDK (`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`).
+Requirements include Android Studio with AGP `9.1.1` support, the Gradle `9.3.1` wrapper, Android SDK + NDK `27.0.12077973`, CMake `4.1.2` (SDK), Python 3.9+, and the Hexagon SDK (`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`).
 
 The first APK build downloads three pinned Linux Terminal inputs. See [Linux Terminal build and offline cache](MobiInfer-Android/tools/linux-shell/README.md) for versions, notices and offline setup.
 

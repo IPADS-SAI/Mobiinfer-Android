@@ -155,6 +155,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-grammar-parser.cpp)
     llama_build_and_test(test-grammar-integration.cpp)
     llama_build_and_test(test-llama-grammar.cpp)
+    llama_build_and_test(test-grammar-lazy-guard.cpp)
+    target_link_libraries(test-grammar-lazy-guard PRIVATE llama)
     llama_build_and_test(test-chat.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
@@ -451,6 +453,9 @@ llama_build_and_test(test-clip-graph-cache.cpp)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
 
+llama_build_and_test(test-mtmd-bounds.cpp)
+target_link_libraries(test-mtmd-bounds PRIVATE mtmd)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -489,12 +494,25 @@ if (TARGET gguf-model-data)
     target_compile_definitions(export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
 
-# Dense request/slot lifecycle; no model or backend is required.
 find_package(Threads REQUIRED)
+
+add_executable(test-omni-async-pipeline test-omni-async-pipeline.cpp)
+target_compile_features(test-omni-async-pipeline PRIVATE cxx_std_17)
+target_link_libraries(test-omni-async-pipeline PRIVATE Threads::Threads)
+llama_test(test-omni-async-pipeline)
+set_tests_properties(test-omni-async-pipeline PROPERTIES TIMEOUT 30)
+
+# Dense request/slot lifecycle and, when linked on Linux, Vulkan disk cache integration.
 add_executable(test-vulkan-pipeline test-vulkan-pipeline.cpp)
 target_link_libraries(test-vulkan-pipeline PRIVATE Threads::Threads)
 llama_test(test-vulkan-pipeline)
 set_tests_properties(test-vulkan-pipeline PROPERTIES TIMEOUT 30)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET ggml-vulkan AND NOT GGML_BACKEND_DL)
+    target_compile_features(test-vulkan-pipeline PRIVATE cxx_std_17)
+    target_compile_definitions(test-vulkan-pipeline PRIVATE TEST_VULKAN_PIPELINE_CACHE)
+    target_link_libraries(test-vulkan-pipeline PRIVATE ggml-vulkan ggml-base)
+    set_tests_properties(test-vulkan-pipeline PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK vulkan)
+endif()
 
 add_executable(test-vulkan-uma test-vulkan-uma.cpp)
 target_compile_features(test-vulkan-uma PRIVATE cxx_std_17)
@@ -530,6 +548,27 @@ target_link_libraries(test-moe-prefetch-runtime PRIVATE llama Threads::Threads)
 target_compile_features(test-moe-prefetch-runtime PRIVATE cxx_std_17)
 llama_test(test-moe-prefetch-runtime)
 set_tests_properties(test-moe-prefetch-runtime PROPERTIES TIMEOUT 30)
+
+add_executable(test-moe-portable test-moe-portable.cpp)
+target_include_directories(test-moe-portable PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(test-moe-portable PRIVATE ggml-base Threads::Threads)
+target_compile_features(test-moe-portable PRIVATE cxx_std_17)
+option(LLAMA_TEST_MOE_VULKAN "Compare portable MoE kernels with CPU on a local Vulkan GPU" OFF)
+if (LLAMA_TEST_MOE_VULKAN)
+    if (NOT TARGET ggml-cpu OR GGML_BACKEND_DL)
+        message(FATAL_ERROR "LLAMA_TEST_MOE_VULKAN requires a linked ggml-cpu backend")
+    endif()
+    find_package(Vulkan REQUIRED)
+    find_program(Vulkan_GLSLC_EXECUTABLE glslc)
+    if (NOT Vulkan_GLSLC_EXECUTABLE)
+        message(FATAL_ERROR "LLAMA_TEST_MOE_VULKAN requires glslc")
+    endif()
+    include(${PROJECT_SOURCE_DIR}/src/llama-moe-portable/vulkan/portable-vulkan.cmake)
+    target_moe_vulkan(test-moe-portable)
+    target_link_libraries(test-moe-portable PRIVATE ggml-cpu)
+endif()
+llama_test(test-moe-portable)
+set_tests_properties(test-moe-portable PROPERTIES TIMEOUT 30)
 
 # `LLAMA_MOE_LIVE_UNION` 的准入决策（纯函数）：不需要模型、后端或线程。
 add_executable(test-moe-live-union test-moe-live-union.cpp)
@@ -755,6 +794,14 @@ target_link_libraries(test-moe-dsp-slot-fastpath PRIVATE ggml Threads::Threads)
 llama_test(test-moe-dsp-slot-fastpath)
 set_tests_properties(test-moe-dsp-slot-fastpath PROPERTIES TIMEOUT 30)
 
+if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+    add_executable(test-ggml-moe-provider test-ggml-moe-provider.cpp)
+    target_link_libraries(test-ggml-moe-provider PRIVATE ggml-cpu ggml-base Threads::Threads)
+    target_compile_features(test-ggml-moe-provider PRIVATE cxx_std_17)
+    llama_test(test-ggml-moe-provider)
+    set_tests_properties(test-ggml-moe-provider PROPERTIES TIMEOUT 30)
+endif()
+
 add_executable(test-moe-adaptive-prefetch test-moe-adaptive-prefetch.cpp)
 target_include_directories(test-moe-adaptive-prefetch PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(test-moe-adaptive-prefetch PRIVATE Threads::Threads)
@@ -892,6 +939,19 @@ if (Python3_Interpreter_FOUND)
         ENVIRONMENT "LLAMA_TEST_MOE_PROFILE_PLAN_BIN=$<TARGET_FILE:test-moe-profile-plan>")
 endif()
 
+# The Android memory planner is header-only and needs no JNI or platform SDK.
+add_executable(test-jni-moe-plan
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-moe-plan.cpp)
+target_compile_features(test-jni-moe-plan PRIVATE cxx_std_17)
+llama_test(test-jni-moe-plan)
+set_tests_properties(test-jni-moe-plan PROPERTIES TIMEOUT 10)
+
+add_executable(test-jni-qwen-text
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-qwen-text.cpp)
+target_link_libraries(test-jni-qwen-text PRIVATE llama-common)
+target_compile_features(test-jni-qwen-text PRIVATE cxx_std_17)
+llama_test(test-jni-qwen-text WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+
 if (UNIX)
     add_executable(test-android-env-guard test-android-env-guard.cpp)
     target_include_directories(test-android-env-guard PRIVATE
@@ -1022,6 +1082,20 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-perf-timer-mid-decode-sync PROPERTIES TIMEOUT 30)
 endif()
 
+if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+    add_executable(test-omni-tts-cond-cache test-omni-tts-cond-cache.cpp)
+    target_link_libraries(test-omni-tts-cond-cache PRIVATE omni)
+    target_compile_features(test-omni-tts-cond-cache PRIVATE cxx_std_17)
+    llama_test(test-omni-tts-cond-cache)
+    set_tests_properties(test-omni-tts-cond-cache PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
+
+    add_executable(test-omni-audio-precision test-omni-audio-precision.cpp)
+    target_link_libraries(test-omni-audio-precision PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-audio-precision PRIVATE cxx_std_17)
+    llama_test(test-omni-audio-precision)
+    set_tests_properties(test-omni-audio-precision PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
+endif()
+
 if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     add_executable(test-server-e2e-smoke
         test-server-e2e-smoke.cpp
@@ -1117,6 +1191,17 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-server-omni-safety)
     set_tests_properties(test-server-omni-safety PROPERTIES TIMEOUT 60)
 
+    add_executable(test-omni-jni-safety test-omni-jni-safety.cpp)
+    target_compile_features(test-omni-jni-safety PRIVATE cxx_std_17)
+    target_include_directories(test-omni-jni-safety PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni/voxcpm2)
+    target_link_libraries(test-omni-jni-safety PRIVATE voxcpm2_runtime ggml llama-common Threads::Threads)
+    llama_test(test-omni-jni-safety)
+    set_tests_properties(test-omni-jni-safety PROPERTIES TIMEOUT 60)
+
     add_executable(test-moe-kvsnap-progressive-boot
         test-moe-kvsnap-progressive-boot.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/moe_kvsnap.cpp
@@ -1187,6 +1272,45 @@ target_include_directories(test-hexagon-mm-dispatch PRIVATE
 llama_test(test-hexagon-mm-dispatch)
 set_tests_properties(test-hexagon-mm-dispatch PROPERTIES TIMEOUT 30)
 
+# Pure-host Hexagon permanent rpcmem quarantine ledger, teardown dedup, policy,
+# and RTLD_LOCAL dynamic-symbol resolution tests.
+add_executable(test-hexagon-rpcmem-quarantine test-hexagon-rpcmem-quarantine.cpp)
+target_compile_features(test-hexagon-rpcmem-quarantine PRIVATE cxx_std_17)
+target_include_directories(test-hexagon-rpcmem-quarantine PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+target_link_libraries(test-hexagon-rpcmem-quarantine PRIVATE Threads::Threads)
+if (UNIX)
+    add_library(test-hexagon-quarantine-modern-plugin SHARED
+        test-hexagon-rpcmem-quarantine-plugin.cpp)
+    target_compile_features(test-hexagon-quarantine-modern-plugin PRIVATE cxx_std_17)
+    target_compile_definitions(test-hexagon-quarantine-modern-plugin PRIVATE
+        TEST_QUARANTINE_PLUGIN_MODERN_ABI=1)
+    target_include_directories(test-hexagon-quarantine-modern-plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+    set_target_properties(test-hexagon-quarantine-modern-plugin PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture")
+
+    add_library(test-hexagon-quarantine-legacy-plugin SHARED
+        test-hexagon-rpcmem-quarantine-plugin.cpp)
+    target_compile_features(test-hexagon-quarantine-legacy-plugin PRIVATE cxx_std_17)
+    target_include_directories(test-hexagon-quarantine-legacy-plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+    set_target_properties(test-hexagon-quarantine-legacy-plugin PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hexagon-quarantine-fixture")
+
+    add_dependencies(test-hexagon-rpcmem-quarantine
+        test-hexagon-quarantine-modern-plugin
+        test-hexagon-quarantine-legacy-plugin)
+    target_compile_definitions(test-hexagon-rpcmem-quarantine PRIVATE
+        TEST_QUARANTINE_MODERN_PLUGIN_PATH="$<TARGET_FILE:test-hexagon-quarantine-modern-plugin>"
+        TEST_QUARANTINE_LEGACY_PLUGIN_PATH="$<TARGET_FILE:test-hexagon-quarantine-legacy-plugin>")
+    target_link_libraries(test-hexagon-rpcmem-quarantine PRIVATE ${CMAKE_DL_LIBS})
+endif()
+llama_test(test-hexagon-rpcmem-quarantine)
+set_tests_properties(test-hexagon-rpcmem-quarantine PROPERTIES TIMEOUT 30)
+
 # Pure-host Qwen4 PLE hoist split reduction & async madvise pool tests.
 if (UNIX)
     add_executable(test-qwen4-ple-hoist-sync test-qwen4-ple-hoist-sync.cpp)
@@ -1227,6 +1351,14 @@ if (UNIX AND NOT APPLE)
 endif()
 llama_test(test-gdn-ring-fp16snap)
 set_tests_properties(test-gdn-ring-fp16snap PROPERTIES TIMEOUT 60)
+
+add_executable(test-dspark-shortlist-winner test-dspark-shortlist-winner.cpp)
+target_include_directories(test-dspark-shortlist-winner PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+target_link_libraries(test-dspark-shortlist-winner PRIVATE ggml)
+llama_test(test-dspark-shortlist-winner)
+set_tests_properties(test-dspark-shortlist-winner PROPERTIES TIMEOUT 30)
 
 # Pure-host Hexagon contiguous Q8_0 copy solver & safe enqueue_cpy contract tests.
 add_executable(test-hexagon-cpy-q8
@@ -1295,6 +1427,7 @@ set(MOBI_L0_CTESTS
     test-dflash-fused-inject-denoise
     test-dflash-swa-sink
     test-dspark-shortlist
+    test-dspark-shortlist-winner
     test-dspine-attn-rot
     test-dspine-bm-sparse
     test-dspine-clsm-dflash
@@ -1303,10 +1436,13 @@ set(MOBI_L0_CTESTS
     test-dspine-multiseq
     test-gdn-deferred-commit
     test-gdn-ring-fp16snap
+    test-ggml-moe-provider
+    test-grammar-lazy-guard
     test-hexagon-config
     test-hexagon-cpy-q8
     test-hexagon-mm-dispatch
     test-hexagon-peer-dep
+    test-hexagon-rpcmem-quarantine
     test-hexagon-rtt
     test-hexagon-wait
     test-htp-dcache
@@ -1315,6 +1451,8 @@ set(MOBI_L0_CTESTS
     test-htp-repack-partial
     test-htp-slab-table
     test-jni-c-abi-guard
+    test-jni-moe-plan
+    test-jni-qwen-text
     test-jni-utf8
     test-kv-block-index
     test-kv-cells
@@ -1352,6 +1490,7 @@ set(MOBI_L0_CTESTS
     test-moe-model-spec
     test-moe-pool-ledger
     test-moe-pool-plan
+    test-moe-portable
     test-moe-prefetch-merge
     test-moe-prefetch-merge-fuzz
     test-moe-prefetch-rank-order
@@ -1379,11 +1518,16 @@ set(MOBI_L0_CTESTS
     test-moe-unmap-state
     test-moe-wt3-opt
     test-mtmd-image-preproc
+    test-mtmd-bounds
     test-clip-graph-cache
+    test-omni-async-pipeline
+    test-omni-audio-precision
+    test-omni-tts-cond-cache
     test-opbuf-mask
     test-paged-kv-cache
     test-perf-timer-mid-decode-sync
     test-quant-int64-offsets
+    test-quantize-fns
     test-qwen35-q80-paged-kv
     test-qwen4-128k-context
     test-qwen4-1m-qsa-bounds
@@ -1396,6 +1540,7 @@ set(MOBI_L0_CTESTS
     test-residual-proj
     test-sampling
     test-sampling-248k-fast
+    test-turboquant
     test-greedy-argmax-gating
     test-sched-graph-cache
     test-server-android-config
@@ -1409,6 +1554,7 @@ set(MOBI_L0_CTESTS
     test-server-moe-prefill-error
     test-server-mtmd-safety
     test-server-omni-safety
+    test-omni-jni-safety
     test-server-paged-kv
     test-server-runtime-config
     test-server-thermal-guard
@@ -1417,7 +1563,6 @@ set(MOBI_L0_CTESTS
     test-spec-draft-batch-chunking
     test-spec-io-adaptive
     test-spec-runtime-config
-    test-turboquant
     test-vulkan-pipeline
     test-vulkan-uma
     test-vulkan-uma-async

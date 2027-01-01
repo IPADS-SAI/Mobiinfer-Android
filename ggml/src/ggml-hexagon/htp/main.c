@@ -1375,7 +1375,7 @@ AEEResult htp_iface_capabilities(remote_handle64 handle, uint32_t * flags) {
         return AEE_EBADPARM;
     }
 
-    *flags = HTP_CAP_BIT_Q3K_COMPACT | HTP_CAP_ROWNORM | HTP_CAP_Q4_DSP_BOUNDARY | HTP_CAP_Q4_BOUNDARY_STEPS | HTP_CAP_MOE_MAP_SLOTS | HTP_CAP_RESIDUAL_PROJ;
+    *flags = HTP_CAP_BIT_Q3K_COMPACT | HTP_CAP_ROWNORM | HTP_CAP_Q4_DSP_BOUNDARY | HTP_CAP_Q4_BOUNDARY_STEPS | HTP_CAP_MOE_MAP_SLOTS | HTP_CAP_RESIDUAL_PROJ | HTP_CAP_DSPARK_ADD_ARGMAX;
     return AEE_SUCCESS;
 }
 
@@ -2833,6 +2833,7 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
 
 static void htp_main_thread(void * context) {
     struct htp_context * ctx = (struct htp_context *) context;
+    unsigned enomore_retries = 0;
 
     FARF(HIGH, "htp-main-thread: started");
 
@@ -2842,6 +2843,21 @@ static void htp_main_thread(void * context) {
         uint32_t message_length = 0;
 
         int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
+        if (err == AEE_ENOMORE) {
+            if (atomic_load(&ctx->killed)) {
+                break;
+            }
+            if (enomore_retries < 8u) {
+                ++enomore_retries;
+                FARF(ALWAYS, "warning: dspqueue_peek returned AEE_ENOMORE, retry %u/8", enomore_retries);
+                qurt_sleep(1000);
+                continue;
+            }
+            FARF(ERROR, "dspqueue_peek failed: AEE_ENOMORE persisted after %u retries", enomore_retries);
+            break;
+        }
+        enomore_retries = 0;
+
         if (err == 0) {
             process_ops(ctx);
         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {

@@ -7,6 +7,13 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HEX_DIR=$(cd "$HERE/.." && pwd)
 GGML_DIR=$(cd "$HEX_DIR/../.." && pwd)
 
+TEST_FLAGS=()
+SIM_FLAGS=(--timing)
+if [ "${1:-}" = "--dspark-winner" ]; then
+    TEST_FLAGS+=(-DDSPARK_WINNER_ONLY)
+    SIM_FLAGS=()
+    shift
+fi
 ARCHS="${*:-${HVX_ARCH:-v81}}"
 HEXAGON_SDK_ROOT="${HEXAGON_SDK_ROOT:-$HOME/env/hexagon/6.7.0.0}"
 HEXAGON_TOOLS_ROOT="${HEXAGON_TOOLS_ROOT:-$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/21.0.04}"
@@ -97,6 +104,7 @@ static inline void htp_trace_event_stop(struct htp_thread_trace * tr, int evt, u
 #define HTP_DMA_H
 typedef uint64_t dma_addr_t;
 #define DMA_MAX_NROWS 0xFFFFu
+#define DMA_MAX_SIZE_24B 0x00FFFFFFu
 #if __HVX_ARCH__ < 75
 #define DMA_MAX_2D_ROW_SIZE 0xFFFFu
 #define DMA_MAX_2D_STRIDE   0xFFFFu
@@ -229,7 +237,11 @@ EOF
 for ARCH in $ARCHS; do
     echo "=== Building & running prefill repeat/sum_rows sim test on $ARCH ==="
     BIN="$TMP/test-prefill-repeat-sumrows-sim-$ARCH"
-    "$HBIN/hexagon-clang" "-m${ARCH}" "-mhvx=${ARCH}" -mhvx-length=128B -O2 -DNDEBUG \
+    XQF_FLAGS=()
+    if [ "$ARCH" != v73 ] && [ "$ARCH" != v75 ]; then
+        XQF_FLAGS+=(-mllvm -enable-xqf-gen=true)
+    fi
+    "$HBIN/hexagon-clang" "-m${ARCH}" "-mhvx=${ARCH}" -mhvx-length=128B -O2 -DNDEBUG "${XQF_FLAGS[@]}" "${TEST_FLAGS[@]}" \
         -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers \
         -I "$TMP/stubs" \
         -I "$HEX_DIR/htp" \
@@ -238,5 +250,7 @@ for ARCH in $ARCHS; do
         -I "$GGML_DIR/include" \
         "$HERE/test-prefill-repeat-sumrows-sim.c" -lhexagon -lm \
         -o "$BIN"
-    "$HBIN/hexagon-sim" "-m${ARCH}" --timing "$BIN"
+    SIM_OUTPUT=$("$HBIN/hexagon-sim" "-m${ARCH}" "${SIM_FLAGS[@]}" "$BIN")
+    echo "$SIM_OUTPUT"
+    [[ "$SIM_OUTPUT" == *"ALL PASS (0 failures)"* ]]
 done

@@ -949,6 +949,128 @@ static void test_t6_cached_f16_blk_k_fusion() {
     std::printf("PASS: T6 cached F16 blk_k view fuses into 1 HTP_OP_LIGHTNING_INDEXER (HMX & HVX up to 262K blocks / 1M ctx)\n");
 }
 
+static void test_t7_row_size_block_alignment() {
+    // Direct htp_tensor_get_row_size block-alignment checks across all block sizes.
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_F32, 192) == 768u, "F32 ne00=192");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_F16, 192) == 384u, "F16 ne00=192");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_BF16, 192) == 384u, "BF16 ne00=192");
+
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_IQ2_NL_G16, 8) == 0u, "IQ2_NL_G16 ne00=8 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_IQ2_NL_G16, 16) == 5u, "IQ2_NL_G16 ne00=16");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_IQ2_NL_G16, 24) == 0u, "IQ2_NL_G16 ne00=24 must be 0");
+
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q8_0, 16) == 0u, "Q8_0 ne00=16 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q8_0, 32) == 34u, "Q8_0 ne00=32");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q8_0, 48) == 0u, "Q8_0 ne00=48 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q4_0, 16) == 0u, "Q4_0 ne00=16 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q4_0, 32) == 18u, "Q4_0 ne00=32");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q4_0, 48) == 0u, "Q4_0 ne00=48 must be 0");
+
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q2_0, 32) == 0u, "Q2_0 ne00=32 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q2_0, 64) == 18u, "Q2_0 ne00=64");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q2_0, 96) == 0u, "Q2_0 ne00=96 must be 0");
+
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_TQ4_0, 0) == 0u, "TQ4_0 ne00=0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_TQ4_0, 64) == 0u, "TQ4_0 ne00=64 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_TQ4_0, 128) == 66u, "TQ4_0 ne00=128");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_TQ4_0, 192) == 0u, "TQ4_0 ne00=192 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_TQ4_0, 256) == 132u, "TQ4_0 ne00=256");
+
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_TQ3_0, 64) == 0u, "TQ3_0 ne00=64 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_TQ3_0, 128) == 50u, "TQ3_0 ne00=128");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_TQ3_0, 192) == 0u, "TQ3_0 ne00=192 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_TQ3_0, 256) == 100u, "TQ3_0 ne00=256");
+
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q1_0, 64) == 0u, "Q1_0 ne00=64 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q1_0, 128) == 18u, "Q1_0 ne00=128");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q1_0, 192) == 0u, "Q1_0 ne00=192 must be 0");
+
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q4_K, 128) == 0u, "Q4_K ne00=128 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q4_K, 256) == 144u, "Q4_K ne00=256");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q4_K, 384) == 0u, "Q4_K ne00=384 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q6_K, 128) == 0u, "Q6_K ne00=128 must be 0");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q6_K, 256) == 210u, "Q6_K ne00=256");
+    CHECK(htp_tensor_get_row_size(HTP_TYPE_Q6_K, 384) == 0u, "Q6_K ne00=384 must be 0");
+
+    // Host kparams solver guards: positive aligned vs negative unaligned.
+    ggml_hexagon_session sess{};
+    sess.vtcm_size = 4u * 1024u * 1024u;
+    sess.n_hvx     = 4;
+    sess.n_hmx     = 1;
+
+    auto make_synthetic_src0 = [](ggml_type t, int64_t D, int64_t n_rows, size_t row_nb1) {
+        ggml_tensor s{};
+        s.type  = t;
+        s.ne[0] = D;
+        s.ne[1] = n_rows;
+        s.ne[2] = 1;
+        s.ne[3] = 1;
+        s.nb[0] = ggml_type_size(t);
+        s.nb[1] = row_nb1;
+        s.nb[2] = row_nb1 * (size_t) n_rows;
+        s.nb[3] = s.nb[2];
+        return s;
+    };
+
+    test_arena arena;
+    ggml_context * ctx = arena.ctx;
+    ggml_tensor * idx_mp = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 16, 1);
+
+    // Positive MEAN_POOL: TQ4_0 D=128, TQ3_0 D=128, Q4_K D=256
+    for (const auto & tc : std::vector<std::pair<ggml_type, int64_t>>{
+            { GGML_TYPE_TQ4_0, 128 },
+            { GGML_TYPE_TQ3_0, 128 },
+            { GGML_TYPE_Q4_K,  256 },
+        }) {
+        ggml_tensor * src0 = ggml_new_tensor_3d(ctx, tc.first, tc.second, 64, 1);
+        ggml_tensor * dst  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.second, 4, 1);
+        htp_get_rows_kernel_params kp{};
+        const bool ok = htp_kparams_solve_get_rows_mean_pool(&sess, src0, idx_mp, dst, 4, 0.25f, &kp);
+        CHECK(ok && kp.vtcm_size > 0u,
+              "T7 positive mean_pool type=%d D=%lld must succeed", (int) tc.first, (long long) tc.second);
+    }
+
+    // Negative MEAN_POOL: unaligned TQ4_0/TQ3_0 D=192, Q4_K D=128, Q2_0 D=96
+    for (const auto & tc : std::vector<std::pair<ggml_type, int64_t>>{
+            { GGML_TYPE_TQ4_0, 192 },
+            { GGML_TYPE_TQ3_0, 192 },
+            { GGML_TYPE_Q4_K,  128 },
+            { GGML_TYPE_Q2_0,   96 },
+        }) {
+        ggml_tensor src0 = make_synthetic_src0(tc.first, tc.second, 64, 4096);
+        ggml_tensor * dst = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.second, 4, 1);
+        htp_get_rows_kernel_params kp{};
+        const bool ok = htp_kparams_solve_get_rows_mean_pool(&sess, &src0, idx_mp, dst, 4, 0.25f, &kp);
+        CHECK(!ok, "T7 negative mean_pool type=%d D=%lld must be rejected",
+              (int) tc.first, (long long) tc.second);
+    }
+
+    // Negative & positive flat GET_ROWS / GET_ROWS_TRANSPOSE for Q4_K (D=128 vs D=256)
+    {
+        ggml_tensor * idx_gr = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 32);
+        ggml_tensor src0_bad = make_synthetic_src0(GGML_TYPE_Q4_K, 128, 64, 4096);
+        ggml_tensor * dst_bad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 32);
+        htp_get_rows_kernel_params kp{};
+        CHECK(!htp_kparams_solve_repeat_get_rows(&sess, &src0_bad, idx_gr, dst_bad, &kp),
+              "T7 negative flat GET_ROWS Q4_K D=128 must be rejected");
+
+        ggml_tensor * dst_tr_bad = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 128, 1);
+        CHECK(!htp_kparams_solve_get_rows_transpose(&sess, &src0_bad, idx_gr, dst_tr_bad, &kp),
+              "T7 negative GET_ROWS_TRANSPOSE Q4_K D=128 must be rejected");
+
+        ggml_tensor * src0_ok = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 64);
+        ggml_tensor * dst_ok  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 32);
+        CHECK(htp_kparams_solve_repeat_get_rows(&sess, src0_ok, idx_gr, dst_ok, &kp),
+              "T7 positive flat GET_ROWS Q4_K D=256 must succeed");
+
+        ggml_tensor * dst_tr_ok = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 256, 1);
+        CHECK(htp_kparams_solve_get_rows_transpose(&sess, src0_ok, idx_gr, dst_tr_ok, &kp),
+              "T7 positive GET_ROWS_TRANSPOSE Q4_K D=256 must succeed");
+    }
+
+    std::printf("PASS: T7 htp_tensor_get_row_size block-alignment & GET_ROWS kparams guards\n");
+}
+
 int main() {
     test_t0_default_expand_add_and_opt_out();
     test_t1_longctx_positive();
@@ -957,6 +1079,7 @@ int main() {
     test_t4_dense_skip_untouched();
     test_t5_negative_guards();
     test_t6_cached_f16_blk_k_fusion();
+    test_t7_row_size_block_alignment();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d assertions failed\n", g_failures);

@@ -1,10 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Settings & Model Manager page. Calm 4-section inset-grouped layout:
-     Top segmented mode pill ("Language" / "Image"), followed by:
-       1. Models (selectable family cards with inline per-family Uncensored pill)
-       2. Generation & Context (Context length, Sampling temperature, KV snapshot)
-       3. Runtime & Connectivity (Local API, Elastic resize, Memory budget, Image scale)
-       4. Advanced & Diagnostics (collapsed accordion by default) -->
 <com.mobiinfer.demo.AdaptiveColumnLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
@@ -28,6 +22,7 @@
     <ScrollView
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:clipChildren="false"
         android:clipToPadding="false"
         android:paddingHorizontal="16dp"
         android:paddingTop="4dp"
@@ -36,11 +31,12 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:clipChildren="false"
+            android:clipToPadding="false"
             android:orientation="vertical">
 
-            <!-- Mode Segmented Pill (Language / Image) -->
+            <!-- Model category selector -->
             <FrameLayout
-                android:id="@+id/container_config_mode"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
@@ -59,14 +55,49 @@
                         android:id="@+id/btn_mode_llm"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="0dp"
-                        android:layout_height="36dp"
+                        android:layout_height="48dp"
                         android:layout_weight="1"
                         android:fontFamily="sans-serif-medium"
+                        android:insetLeft="0dp"
                         android:insetTop="0dp"
+                        android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:letterSpacing="0"
+                        android:maxLines="1"
+                        android:minWidth="0dp"
+                        android:paddingHorizontal="2dp"
                         android:text="@string/config_tab_llm"
+                        android:textAllCaps="false"
                         android:textSize="13sp"
+                        app:autoSizeMaxTextSize="13sp"
+                        app:autoSizeMinTextSize="10sp"
+                        app:autoSizeStepGranularity="1sp"
+                        app:autoSizeTextType="uniform"
+                        app:cornerRadius="9dp"
+                        app:strokeWidth="0dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btn_mode_omni"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="48dp"
+                        android:layout_weight="1"
+                        android:fontFamily="sans-serif-medium"
+                        android:insetLeft="0dp"
+                        android:insetTop="0dp"
+                        android:insetRight="0dp"
+                        android:insetBottom="0dp"
+                        android:letterSpacing="0"
+                        android:maxLines="1"
+                        android:minWidth="0dp"
+                        android:paddingHorizontal="2dp"
+                        android:text="@string/config_tab_omni"
+                        android:textAllCaps="false"
+                        android:textSize="13sp"
+                        app:autoSizeMaxTextSize="13sp"
+                        app:autoSizeMinTextSize="10sp"
+                        app:autoSizeStepGranularity="1sp"
+                        app:autoSizeTextType="uniform"
                         app:cornerRadius="9dp"
                         app:strokeWidth="0dp" />
 
@@ -74,14 +105,49 @@
                         android:id="@+id/btn_mode_image"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="0dp"
-                        android:layout_height="36dp"
+                        android:layout_height="48dp"
                         android:layout_weight="1"
                         android:fontFamily="sans-serif-medium"
+                        android:insetLeft="0dp"
                         android:insetTop="0dp"
+                        android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:letterSpacing="0"
+                        android:maxLines="1"
+                        android:minWidth="0dp"
+                        android:paddingHorizontal="2dp"
                         android:text="@string/config_tab_image"
+                        android:textAllCaps="false"
                         android:textSize="13sp"
+                        app:autoSizeMaxTextSize="13sp"
+                        app:autoSizeMinTextSize="10sp"
+                        app:autoSizeStepGranularity="1sp"
+                        app:autoSizeTextType="uniform"
+                        app:cornerRadius="9dp"
+                        app:strokeWidth="0dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btn_mode_video"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="48dp"
+                        android:layout_weight="1"
+                        android:fontFamily="sans-serif-medium"
+                        android:insetLeft="0dp"
+                        android:insetTop="0dp"
+                        android:insetRight="0dp"
+                        android:insetBottom="0dp"
+                        android:letterSpacing="0"
+                        android:maxLines="1"
+                        android:minWidth="0dp"
+                        android:paddingHorizontal="2dp"
+                        android:text="@string/config_tab_video"
+                        android:textAllCaps="false"
+                        android:textSize="13sp"
+                        app:autoSizeMaxTextSize="13sp"
+                        app:autoSizeMinTextSize="10sp"
+                        app:autoSizeStepGranularity="1sp"
+                        app:autoSizeTextType="uniform"
                         app:cornerRadius="9dp"
                         app:strokeWidth="0dp" />
                 </com.google.android.material.button.MaterialButtonToggleGroup>
@@ -100,21 +166,42 @@
                 android:textColor="@color/settings_section_header"
                 android:textSize="12sp" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_import_model"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginBottom="8dp"
-                android:minHeight="48dp"
-                android:text="@string/local_import_title" />
-
             <com.mobiinfer.demo.ExpandedRecyclerView
                 android:id="@+id/recycler_models"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:nestedScrollingEnabled="false"
                 android:overScrollMode="never" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_import_model"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:layout_marginBottom="4dp"
+                android:minHeight="48dp"
+                android:text="@string/local_import_title" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_h3_video"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:enabled="false"
+                android:text="@string/h3_video_open"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tv_generation_availability"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:accessibilityLiveRegion="polite"
+                android:paddingHorizontal="4dp"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="14sp"
+                android:visibility="gone" />
 
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/card_orphaned_model_storage"
@@ -170,6 +257,223 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
+            <LinearLayout
+                android:id="@+id/group_omni_settings"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btn_omni_voice_preset"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="start|center_vertical"
+                    android:text="@string/omni_voice_preset_picker_title" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switch_omni_screen_reader"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/a11y_service_label" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btn_omni_screen_reader_setup"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="start|center_vertical"
+                    android:text="@string/a11y_guide_title"
+                    android:visibility="gone" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btn_omni_overlay_permission"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="start|center_vertical"
+                    android:text="@string/omni_pill_allow_overlay" />
+
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/card_omni_duplex_media_audio"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:layout_marginBottom="4dp"
+                    app:cardBackgroundColor="@color/settings_card_surface"
+                    app:cardCornerRadius="16dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="@color/settings_card_stroke"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="16dp"
+                        android:paddingVertical="14dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:fontFamily="sans-serif-medium"
+                                android:text="@string/omni_duplex_media_audio_title"
+                                android:textColor="@color/settings_text_primary"
+                                android:textSize="14.5sp" />
+
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switch_omni_duplex_media_audio"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:minHeight="48dp"
+                                android:minWidth="48dp"
+                                android:contentDescription="@string/omni_duplex_media_audio_title" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/omni_duplex_media_audio_subtitle"
+                            android:textColor="@color/settings_text_secondary"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/card_omni_duplex_barge_in_sensitivity"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:layout_marginBottom="4dp"
+                    app:cardBackgroundColor="@color/settings_card_surface"
+                    app:cardCornerRadius="16dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="@color/settings_card_stroke"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="16dp"
+                        android:paddingVertical="14dp">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif-medium"
+                            android:text="@string/omni_duplex_barge_in_sensitivity_title"
+                            android:textColor="@color/settings_text_primary"
+                            android:textSize="14.5sp" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/omni_duplex_barge_in_sensitivity_subtitle"
+                            android:textColor="@color/settings_text_secondary"
+                            android:textSize="12sp" />
+
+                        <LinearLayout
+                            android:id="@+id/layout_omni_barge_in_sensitivity_options"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_omni_barge_in_high"
+                                style="@style/Widget.Material3.Button.UnelevatedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="48dp"
+                                android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
+                                android:fontFamily="sans-serif-medium"
+                                android:insetTop="6dp"
+                                android:insetBottom="6dp"
+                                android:letterSpacing="0"
+                                android:maxLines="1"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="4dp"
+                                android:text="@string/omni_duplex_barge_in_sensitivity_high"
+                                android:textAllCaps="false"
+                                android:textSize="12sp"
+                                app:autoSizeMaxTextSize="12sp"
+                                app:autoSizeMinTextSize="10sp"
+                                app:autoSizeStepGranularity="1sp"
+                                app:autoSizeTextType="uniform"
+                                app:cornerRadius="8dp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_omni_barge_in_balanced"
+                                style="@style/Widget.Material3.Button.UnelevatedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="48dp"
+                                android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
+                                android:fontFamily="sans-serif-medium"
+                                android:insetTop="6dp"
+                                android:insetBottom="6dp"
+                                android:letterSpacing="0"
+                                android:maxLines="1"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="4dp"
+                                android:text="@string/omni_duplex_barge_in_sensitivity_balanced"
+                                android:textAllCaps="false"
+                                android:textSize="12sp"
+                                app:autoSizeMaxTextSize="12sp"
+                                app:autoSizeMinTextSize="10sp"
+                                app:autoSizeStepGranularity="1sp"
+                                app:autoSizeTextType="uniform"
+                                app:cornerRadius="8dp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_omni_barge_in_low"
+                                style="@style/Widget.Material3.Button.UnelevatedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="48dp"
+                                android:layout_weight="1"
+                                android:fontFamily="sans-serif-medium"
+                                android:insetTop="6dp"
+                                android:insetBottom="6dp"
+                                android:letterSpacing="0"
+                                android:maxLines="1"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="4dp"
+                                android:text="@string/omni_duplex_barge_in_sensitivity_low"
+                                android:textAllCaps="false"
+                                android:textSize="12sp"
+                                app:autoSizeMaxTextSize="12sp"
+                                app:autoSizeMinTextSize="10sp"
+                                app:autoSizeStepGranularity="1sp"
+                                app:autoSizeTextType="uniform"
+                                app:cornerRadius="8dp" />
+                        </LinearLayout>
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tv_duplex_chat_settings_hint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:paddingHorizontal="4dp"
+                android:text="@string/config_duplex_chat_settings_hint"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="14sp"
+                android:visibility="gone" />
+
             <!-- ============================ Language model ============================ -->
             <LinearLayout
                 android:id="@+id/group_llm_settings"
@@ -177,20 +481,19 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
 
-                <!-- ================== SECTION 2: GENERATION & CONTEXT ================== -->
-                <TextView
-                    android:layout_width="wrap_content"
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btn_advanced_inference"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
-                    android:layout_marginBottom="8dp"
-                    android:fontFamily="sans-serif-medium"
-                    android:letterSpacing="0.04"
-                    android:paddingStart="4dp"
-                    android:text="@string/config_section_generation"
-                    android:textColor="@color/settings_section_header"
-                    android:textSize="12sp" />
+                    android:gravity="start|center_vertical"
+                    android:text="@string/advanced_inference_title"
+                    app:icon="@drawable/ic_chevron_right"
+                    app:iconGravity="end" />
 
                 <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/panel_advanced_inference"
+                    android:visibility="gone"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     app:cardBackgroundColor="@color/settings_card_surface"
@@ -802,6 +1105,175 @@
                                 android:textSize="11.5sp"
                                 android:visibility="gone" />
                         </LinearLayout>
+                        <View
+                            android:id="@+id/div_elastic_resize"
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginHorizontal="16dp"
+                            android:background="@color/settings_divider" />
+
+                        <LinearLayout
+                            android:id="@+id/card_elastic_resize"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="16dp"
+                            android:paddingVertical="14dp">
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:text="@string/elastic_resize_title"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="14.5sp" />
+
+                                <com.google.android.material.materialswitch.MaterialSwitch
+                                    android:id="@+id/switch_elastic_resize"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:contentDescription="@string/elastic_resize_toggle" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="2dp"
+                                android:text="@string/elastic_resize_description"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <View
+                            android:id="@+id/div_memory_budget"
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginHorizontal="16dp"
+                            android:background="@color/settings_divider" />
+
+                        <LinearLayout
+                            android:id="@+id/card_memory_budget"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="16dp"
+                            android:paddingTop="14dp"
+                            android:paddingBottom="6dp">
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:text="@string/memory_budget_title"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="14.5sp" />
+
+                                <TextView
+                                    android:id="@+id/tv_memory_budget_value"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:accessibilityLiveRegion="polite"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:fontFeatureSettings="tnum"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="13.5sp"
+                                    tools:text="8.0 GB" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_memory_budget_max"
+                                    style="@style/Widget.Material3.Button.TextButton"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="30dp"
+                                    android:layout_marginStart="6dp"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:minHeight="0dp"
+                                    android:minWidth="0dp"
+                                    android:paddingHorizontal="8dp"
+                                    android:text="@string/memory_budget_use_max"
+                                    android:textSize="12sp" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:id="@+id/tv_memory_budget_description"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="3dp"
+                                android:text="@string/memory_budget_description"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12sp" />
+
+                            <com.google.android.material.slider.Slider
+                                android:id="@+id/slider_memory_budget"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:contentDescription="@string/memory_budget_title"
+                                android:stepSize="0.1"
+                                android:value="3.8"
+                                android:valueFrom="3.8"
+                                android:valueTo="8.0"
+                                app:tickVisible="false" />
+                        </LinearLayout>
+
+                        <View
+                            android:id="@+id/div_dma_pacing"
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginHorizontal="16dp"
+                            android:background="@color/settings_divider" />
+
+                        <LinearLayout
+                            android:id="@+id/card_dma_pacing"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="16dp"
+                            android:paddingVertical="14dp">
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:text="@string/dma_pacing_title"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="14sp" />
+
+                                <com.google.android.material.materialswitch.MaterialSwitch
+                                    android:id="@+id/switch_dma_pacing"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:contentDescription="@string/dma_pacing_toggle" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="2dp"
+                                android:text="@string/dma_pacing_description"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12sp" />
+                        </LinearLayout>
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
@@ -980,132 +1452,8 @@
                             app:iconSize="18dp"
                             app:iconTint="@color/settings_text_secondary" />
 
-                        <View
-                            android:id="@+id/div_elastic_resize"
-                            android:layout_width="match_parent"
-                            android:layout_height="1dp"
-                            android:layout_marginHorizontal="16dp"
-                            android:background="@color/settings_divider" />
-
                         <!-- Row 3.2: Elastic Memory Resize -->
-                        <LinearLayout
-                            android:id="@+id/card_elastic_resize"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:orientation="vertical"
-                            android:paddingHorizontal="16dp"
-                            android:paddingVertical="14dp">
-
-                            <LinearLayout
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:gravity="center_vertical"
-                                android:orientation="horizontal">
-
-                                <TextView
-                                    android:layout_width="0dp"
-                                    android:layout_height="wrap_content"
-                                    android:layout_weight="1"
-                                    android:fontFamily="sans-serif-medium"
-                                    android:text="@string/elastic_resize_title"
-                                    android:textColor="@color/settings_text_primary"
-                                    android:textSize="14.5sp" />
-
-                                <com.google.android.material.materialswitch.MaterialSwitch
-                                    android:id="@+id/switch_elastic_resize"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:contentDescription="@string/elastic_resize_toggle" />
-                            </LinearLayout>
-
-                            <TextView
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="2dp"
-                                android:text="@string/elastic_resize_description"
-                                android:textColor="@color/settings_text_secondary"
-                                android:textSize="12sp" />
-                        </LinearLayout>
-
-                        <View
-                            android:id="@+id/div_memory_budget"
-                            android:layout_width="match_parent"
-                            android:layout_height="1dp"
-                            android:layout_marginHorizontal="16dp"
-                            android:background="@color/settings_divider" />
-
                         <!-- Row 3.3: Manual Memory Budget (collapsed when Elastic is ON) -->
-                        <LinearLayout
-                            android:id="@+id/card_memory_budget"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:orientation="vertical"
-                            android:paddingHorizontal="16dp"
-                            android:paddingTop="14dp"
-                            android:paddingBottom="6dp">
-
-                            <LinearLayout
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:gravity="center_vertical"
-                                android:orientation="horizontal">
-
-                                <TextView
-                                    android:layout_width="0dp"
-                                    android:layout_height="wrap_content"
-                                    android:layout_weight="1"
-                                    android:fontFamily="sans-serif-medium"
-                                    android:text="@string/memory_budget_title"
-                                    android:textColor="@color/settings_text_primary"
-                                    android:textSize="14.5sp" />
-
-                                <TextView
-                                    android:id="@+id/tv_memory_budget_value"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:accessibilityLiveRegion="polite"
-                                    android:fontFamily="sans-serif-medium"
-                                    android:fontFeatureSettings="tnum"
-                                    android:textColor="@color/settings_text_primary"
-                                    android:textSize="13.5sp"
-                                    tools:text="8.0 GB" />
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btn_memory_budget_max"
-                                    style="@style/Widget.Material3.Button.TextButton"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="30dp"
-                                    android:layout_marginStart="6dp"
-                                    android:insetTop="0dp"
-                                    android:insetBottom="0dp"
-                                    android:minHeight="0dp"
-                                    android:minWidth="0dp"
-                                    android:paddingHorizontal="8dp"
-                                    android:text="@string/memory_budget_use_max"
-                                    android:textSize="12sp" />
-                            </LinearLayout>
-
-                            <TextView
-                                android:id="@+id/tv_memory_budget_description"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="3dp"
-                                android:text="@string/memory_budget_description"
-                                android:textColor="@color/settings_text_secondary"
-                                android:textSize="12sp" />
-
-                            <com.google.android.material.slider.Slider
-                                android:id="@+id/slider_memory_budget"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:contentDescription="@string/memory_budget_title"
-                                android:stepSize="0.1"
-                                android:value="3.8"
-                                android:valueFrom="3.8"
-                                android:valueTo="8.0"
-                                app:tickVisible="false" />
-                        </LinearLayout>
-
                         <View
                             android:layout_width="match_parent"
                             android:layout_height="1dp"
@@ -1289,316 +1637,6 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <!-- ================== SECTION 4: ADVANCED & DIAGNOSTICS ================== -->
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="20dp"
-                    android:layout_marginBottom="8dp"
-                    android:fontFamily="sans-serif-medium"
-                    android:letterSpacing="0.04"
-                    android:paddingStart="4dp"
-                    android:text="@string/config_section_advanced"
-                    android:textColor="@color/settings_section_header"
-                    android:textSize="12sp" />
-
-                <com.google.android.material.card.MaterialCardView
-                    android:id="@+id/card_advanced_diagnostics"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    app:cardBackgroundColor="@color/settings_card_surface"
-                    app:cardCornerRadius="16dp"
-                    app:cardElevation="0dp"
-                    app:strokeColor="@color/settings_card_stroke"
-                    app:strokeWidth="1dp">
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical">
-
-                        <!-- Collapsed-by-default accordion header -->
-                        <LinearLayout
-                            android:id="@+id/row_advanced_header"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:background="?attr/selectableItemBackground"
-                            android:clickable="true"
-                            android:focusable="true"
-                            android:gravity="center_vertical"
-                            android:minHeight="58dp"
-                            android:paddingHorizontal="16dp"
-                            android:paddingVertical="12dp"
-                            android:screenReaderFocusable="true">
-
-                            <LinearLayout
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:orientation="vertical"
-                                android:paddingEnd="8dp">
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:fontFamily="sans-serif-medium"
-                                    android:text="@string/config_section_advanced"
-                                    android:textColor="@color/settings_text_primary"
-                                    android:textSize="14.5sp" />
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="2dp"
-                                    android:ellipsize="end"
-                                    android:maxLines="1"
-                                    android:text="@string/config_section_advanced_summary"
-                                    android:textColor="@color/settings_text_secondary"
-                                    android:textSize="12sp" />
-                            </LinearLayout>
-
-                            <ImageView
-                                android:id="@+id/iv_advanced_arrow"
-                                android:layout_width="18dp"
-                                android:layout_height="18dp"
-                                android:importantForAccessibility="no"
-                                android:src="@drawable/ic_expand_more"
-                                app:tint="@color/settings_text_secondary" />
-                        </LinearLayout>
-
-                        <LinearLayout
-                            android:id="@+id/panel_advanced_diagnostics"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:orientation="vertical"
-                            android:visibility="gone">
-
-                            <View
-                                android:layout_width="match_parent"
-                                android:layout_height="1dp"
-                                android:layout_marginHorizontal="16dp"
-                                android:background="@color/settings_divider" />
-
-                            <!-- Foreground DMA Pacing -->
-                            <LinearLayout
-                                android:id="@+id/card_dma_pacing"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:orientation="vertical"
-                                android:paddingHorizontal="16dp"
-                                android:paddingVertical="14dp">
-
-                                <LinearLayout
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:gravity="center_vertical"
-                                    android:orientation="horizontal">
-
-                                    <TextView
-                                        android:layout_width="0dp"
-                                        android:layout_height="wrap_content"
-                                        android:layout_weight="1"
-                                        android:fontFamily="sans-serif-medium"
-                                        android:text="@string/dma_pacing_title"
-                                        android:textColor="@color/settings_text_primary"
-                                        android:textSize="14sp" />
-
-                                    <com.google.android.material.materialswitch.MaterialSwitch
-                                        android:id="@+id/switch_dma_pacing"
-                                        android:layout_width="wrap_content"
-                                        android:layout_height="wrap_content"
-                                        android:contentDescription="@string/dma_pacing_toggle" />
-                                </LinearLayout>
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="2dp"
-                                    android:text="@string/dma_pacing_description"
-                                    android:textColor="@color/settings_text_secondary"
-                                    android:textSize="12sp" />
-                            </LinearLayout>
-
-                            <View
-                                android:id="@+id/div_dma_pacing"
-                                android:layout_width="match_parent"
-                                android:layout_height="1dp"
-                                android:layout_marginHorizontal="16dp"
-                                android:background="@color/settings_divider" />
-
-                            <!-- Runtime Logs / Benchmark / Diagnostics / Cleanup list rows -->
-                            <LinearLayout
-                                android:id="@+id/card_runtime_logs"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:orientation="vertical">
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btn_view_runtime_logs"
-                                    style="@style/Widget.Material3.Button.TextButton"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="48dp"
-                                    android:fontFamily="sans-serif-medium"
-                                    android:gravity="start|center_vertical"
-                                    android:insetTop="0dp"
-                                    android:insetBottom="0dp"
-                                    android:letterSpacing="0"
-                                    android:paddingHorizontal="16dp"
-                                    android:text="@string/runtime_logs_view"
-                                    android:textColor="@color/settings_text_primary"
-                                    android:textSize="14sp"
-                                    app:cornerRadius="0dp"
-                                    app:icon="@drawable/ic_chevron_right"
-                                    app:iconGravity="end"
-                                    app:iconSize="18dp"
-                                    app:iconTint="@color/settings_text_secondary" />
-
-                                <View
-                                    android:layout_width="match_parent"
-                                    android:layout_height="1dp"
-                                    android:layout_marginHorizontal="16dp"
-                                    android:background="@color/settings_divider" />
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btn_run_benchmark"
-                                    style="@style/Widget.Material3.Button.TextButton"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="48dp"
-                                    android:fontFamily="sans-serif-medium"
-                                    android:gravity="start|center_vertical"
-                                    android:insetTop="0dp"
-                                    android:insetBottom="0dp"
-                                    android:letterSpacing="0"
-                                    android:paddingHorizontal="16dp"
-                                    android:text="@string/benchmark_run"
-                                    android:textColor="@color/settings_text_primary"
-                                    android:textSize="14sp"
-                                    app:cornerRadius="0dp"
-                                    app:icon="@drawable/ic_chevron_right"
-                                    app:iconGravity="end"
-                                    app:iconSize="18dp"
-                                    app:iconTint="@color/settings_text_secondary" />
-
-                                <View
-                                    android:layout_width="match_parent"
-                                    android:layout_height="1dp"
-                                    android:layout_marginHorizontal="16dp"
-                                    android:background="@color/settings_divider" />
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btn_export_diagnostics"
-                                    style="@style/Widget.Material3.Button.TextButton"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="48dp"
-                                    android:fontFamily="sans-serif-medium"
-                                    android:gravity="start|center_vertical"
-                                    android:insetTop="0dp"
-                                    android:insetBottom="0dp"
-                                    android:letterSpacing="0"
-                                    android:paddingHorizontal="16dp"
-                                    android:text="@string/diagnostics_export"
-                                    android:textColor="@color/settings_text_primary"
-                                    android:textSize="14sp"
-                                    app:cornerRadius="0dp"
-                                    app:icon="@drawable/ic_chevron_right"
-                                    app:iconGravity="end"
-                                    app:iconSize="18dp"
-                                    app:iconTint="@color/settings_text_secondary" />
-
-                                <View
-                                    android:layout_width="match_parent"
-                                    android:layout_height="1dp"
-                                    android:layout_marginHorizontal="16dp"
-                                    android:background="@color/settings_divider" />
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btn_clean_incomplete_downloads"
-                                    style="@style/Widget.Material3.Button.TextButton"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="48dp"
-                                    android:fontFamily="sans-serif-medium"
-                                    android:gravity="start|center_vertical"
-                                    android:insetTop="0dp"
-                                    android:insetBottom="0dp"
-                                    android:letterSpacing="0"
-                                    android:paddingHorizontal="16dp"
-                                    android:text="@string/clean_incomplete_downloads"
-                                    android:textColor="@color/settings_text_primary"
-                                    android:textSize="14sp"
-                                    app:cornerRadius="0dp"
-                                    app:icon="@drawable/ic_chevron_right"
-                                    app:iconGravity="end"
-                                    app:iconSize="18dp"
-                                    app:iconTint="@color/settings_text_secondary" />
-                            </LinearLayout>
-
-                            <View
-                                android:id="@+id/div_debug_logs"
-                                android:layout_width="match_parent"
-                                android:layout_height="1dp"
-                                android:layout_marginHorizontal="16dp"
-                                android:background="@color/settings_divider"
-                                android:visibility="gone" />
-
-                            <!-- Debug Logs (debug builds only) -->
-                            <LinearLayout
-                                android:id="@+id/card_debug_logs"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:orientation="vertical"
-                                android:paddingHorizontal="16dp"
-                                android:paddingVertical="12dp"
-                                android:visibility="gone"
-                                tools:visibility="visible">
-
-                                <LinearLayout
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:gravity="center_vertical"
-                                    android:orientation="horizontal">
-
-                                    <TextView
-                                        android:layout_width="0dp"
-                                        android:layout_height="wrap_content"
-                                        android:layout_weight="1"
-                                        android:fontFamily="sans-serif-medium"
-                                        android:text="@string/debug_logs_title"
-                                        android:textColor="@color/settings_text_primary"
-                                        android:textSize="14sp" />
-
-                                    <com.google.android.material.materialswitch.MaterialSwitch
-                                        android:id="@+id/switch_debug_logs"
-                                        android:layout_width="wrap_content"
-                                        android:layout_height="wrap_content"
-                                        android:contentDescription="@string/debug_logs_toggle" />
-                                </LinearLayout>
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="2dp"
-                                    android:text="@string/debug_logs_description"
-                                    android:textColor="@color/settings_text_secondary"
-                                    android:textSize="12sp" />
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btn_open_debug_logs"
-                                    style="@style/Widget.Material3.Button.TextButton"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="34dp"
-                                    android:layout_marginTop="4dp"
-                                    android:insetTop="0dp"
-                                    android:insetBottom="0dp"
-                                    android:minHeight="0dp"
-                                    android:minWidth="0dp"
-                                    android:paddingStart="0dp"
-                                    android:paddingEnd="10dp"
-                                    android:text="@string/debug_logs_open"
-                                    android:textSize="12.5sp" />
-                            </LinearLayout>
-                        </LinearLayout>
-                    </LinearLayout>
-                </com.google.android.material.card.MaterialCardView>
             </LinearLayout>
 
             <!-- ============================ Text to image ============================ -->
@@ -2220,6 +2258,270 @@
                 </com.google.android.material.card.MaterialCardView>
             </LinearLayout>
 
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/card_advanced_diagnostics"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    app:cardBackgroundColor="@color/settings_card_surface"
+                    app:cardCornerRadius="16dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="@color/settings_card_stroke"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical">
+
+                        <!-- Collapsed-by-default accordion header -->
+                        <LinearLayout
+                            android:id="@+id/row_advanced_header"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:background="?attr/selectableItemBackground"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center_vertical"
+                            android:minHeight="58dp"
+                            android:paddingHorizontal="16dp"
+                            android:paddingVertical="12dp"
+                            android:screenReaderFocusable="true">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical"
+                                android:paddingEnd="8dp">
+
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:text="@string/config_section_advanced"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="14.5sp" />
+
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="2dp"
+                                    android:ellipsize="end"
+                                    android:maxLines="1"
+                                    android:text="@string/config_section_advanced_summary"
+                                    android:textColor="@color/settings_text_secondary"
+                                    android:textSize="12sp" />
+                            </LinearLayout>
+
+                            <ImageView
+                                android:id="@+id/iv_advanced_arrow"
+                                android:layout_width="18dp"
+                                android:layout_height="18dp"
+                                android:importantForAccessibility="no"
+                                android:src="@drawable/ic_expand_more"
+                                app:tint="@color/settings_text_secondary" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:id="@+id/panel_advanced_diagnostics"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:visibility="gone">
+
+                            <View
+                                android:layout_width="match_parent"
+                                android:layout_height="1dp"
+                                android:layout_marginHorizontal="16dp"
+                                android:background="@color/settings_divider" />
+
+                            <!-- Foreground DMA Pacing -->
+                            <!-- Runtime Logs / Benchmark / Diagnostics / Cleanup list rows -->
+                            <LinearLayout
+                                android:id="@+id/card_runtime_logs"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:orientation="vertical">
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_view_runtime_logs"
+                                    style="@style/Widget.Material3.Button.TextButton"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="48dp"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:gravity="start|center_vertical"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:letterSpacing="0"
+                                    android:paddingHorizontal="16dp"
+                                    android:text="@string/runtime_logs_view"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="14sp"
+                                    app:cornerRadius="0dp"
+                                    app:icon="@drawable/ic_chevron_right"
+                                    app:iconGravity="end"
+                                    app:iconSize="18dp"
+                                    app:iconTint="@color/settings_text_secondary" />
+
+                                <View
+                                    android:layout_width="match_parent"
+                                    android:layout_height="1dp"
+                                    android:layout_marginHorizontal="16dp"
+                                    android:background="@color/settings_divider" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_run_benchmark"
+                                    style="@style/Widget.Material3.Button.TextButton"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="48dp"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:gravity="start|center_vertical"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:letterSpacing="0"
+                                    android:paddingHorizontal="16dp"
+                                    android:text="@string/benchmark_run"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="14sp"
+                                    app:cornerRadius="0dp"
+                                    app:icon="@drawable/ic_chevron_right"
+                                    app:iconGravity="end"
+                                    app:iconSize="18dp"
+                                    app:iconTint="@color/settings_text_secondary" />
+
+                                <View
+                                    android:layout_width="match_parent"
+                                    android:layout_height="1dp"
+                                    android:layout_marginHorizontal="16dp"
+                                    android:background="@color/settings_divider" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_export_diagnostics"
+                                    style="@style/Widget.Material3.Button.TextButton"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="48dp"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:gravity="start|center_vertical"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:letterSpacing="0"
+                                    android:paddingHorizontal="16dp"
+                                    android:text="@string/diagnostics_export"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="14sp"
+                                    app:cornerRadius="0dp"
+                                    app:icon="@drawable/ic_chevron_right"
+                                    app:iconGravity="end"
+                                    app:iconSize="18dp"
+                                    app:iconTint="@color/settings_text_secondary" />
+
+                                <View
+                                    android:layout_width="match_parent"
+                                    android:layout_height="1dp"
+                                    android:layout_marginHorizontal="16dp"
+                                    android:background="@color/settings_divider" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_clean_incomplete_downloads"
+                                    style="@style/Widget.Material3.Button.TextButton"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="48dp"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:gravity="start|center_vertical"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:letterSpacing="0"
+                                    android:paddingHorizontal="16dp"
+                                    android:text="@string/clean_incomplete_downloads"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="14sp"
+                                    app:cornerRadius="0dp"
+                                    app:icon="@drawable/ic_chevron_right"
+                                    app:iconGravity="end"
+                                    app:iconSize="18dp"
+                                    app:iconTint="@color/settings_text_secondary" />
+                            </LinearLayout>
+
+                            <View
+                                android:id="@+id/div_debug_logs"
+                                android:layout_width="match_parent"
+                                android:layout_height="1dp"
+                                android:layout_marginHorizontal="16dp"
+                                android:background="@color/settings_divider"
+                                android:visibility="gone" />
+
+                            <!-- Debug Logs (debug builds only) -->
+                            <LinearLayout
+                                android:id="@+id/card_debug_logs"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:orientation="vertical"
+                                android:paddingHorizontal="16dp"
+                                android:paddingVertical="12dp"
+                                android:visibility="gone"
+                                tools:visibility="visible">
+
+                                <LinearLayout
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:gravity="center_vertical"
+                                    android:orientation="horizontal">
+
+                                    <TextView
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:fontFamily="sans-serif-medium"
+                                        android:text="@string/debug_logs_title"
+                                        android:textColor="@color/settings_text_primary"
+                                        android:textSize="14sp" />
+
+                                    <com.google.android.material.materialswitch.MaterialSwitch
+                                        android:id="@+id/switch_debug_logs"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:contentDescription="@string/debug_logs_toggle" />
+                                </LinearLayout>
+
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="2dp"
+                                    android:text="@string/debug_logs_description"
+                                    android:textColor="@color/settings_text_secondary"
+                                    android:textSize="12sp" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_open_debug_logs"
+                                    style="@style/Widget.Material3.Button.TextButton"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="34dp"
+                                    android:layout_marginTop="4dp"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:minHeight="0dp"
+                                    android:minWidth="0dp"
+                                    android:paddingStart="0dp"
+                                    android:paddingEnd="10dp"
+                                    android:text="@string/debug_logs_open"
+                                    android:textSize="12.5sp" />
+                            </LinearLayout>
+                        </LinearLayout>
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <include
+                    android:id="@+id/card_device_capability"
+                    layout="@layout/view_device_capability_card"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp" />
+            </LinearLayout>
         </LinearLayout>
     </ScrollView>
 </com.mobiinfer.demo.AdaptiveColumnLayout>

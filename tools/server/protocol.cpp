@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 // ============================================================================
 // ProtocolMetrics
@@ -254,6 +255,68 @@ static std::string extract_image_b64(const json & value) {
     return "";
 }
 
+bool parse_session_config(const json & obj, SessionConfig & out, std::string & error) {
+    if (!obj.is_object()) {
+        return true;
+    }
+
+    if (obj.contains("ls_decision_mode") && !obj.at("ls_decision_mode").is_null()) {
+        if (!obj.at("ls_decision_mode").is_string()) {
+            error = "invalid ls_decision_mode (expected string: auto, binary, or logit_bias)";
+            return false;
+        }
+        const std::string mode = obj.at("ls_decision_mode").get<std::string>();
+        if (mode != "auto" && mode != "binary" && mode != "logit_bias") {
+            error = "invalid ls_decision_mode: " + mode + " (expected auto, binary, or logit_bias)";
+            return false;
+        }
+        out.ls_decision_mode = mode;
+        out.has_ls_decision_mode = true;
+    }
+
+    if (obj.contains("ls_speak_threshold") && !obj.at("ls_speak_threshold").is_null()) {
+        if (!obj.at("ls_speak_threshold").is_number()) {
+            error = "invalid ls_speak_threshold (expected number in [0.0, 1.0])";
+            return false;
+        }
+        const float threshold = obj.at("ls_speak_threshold").get<float>();
+        if (!std::isfinite(threshold) || threshold < 0.0f || threshold > 1.0f) {
+            error = "invalid ls_speak_threshold (expected finite number in [0.0, 1.0])";
+            return false;
+        }
+        out.ls_speak_threshold = threshold;
+        out.has_ls_speak_threshold = true;
+    }
+
+    if (obj.contains("duplex_slot_protocol") && !obj.at("duplex_slot_protocol").is_null()) {
+        if (!obj.at("duplex_slot_protocol").is_number_integer()) {
+            error = "invalid duplex_slot_protocol (expected integer: -1, 0, or 1)";
+            return false;
+        }
+        const auto & raw_proto = obj.at("duplex_slot_protocol");
+        int proto = 0;
+        if (raw_proto.is_number_unsigned()) {
+            const auto proto_u = raw_proto.get<uint64_t>();
+            if (proto_u > 1) {
+                error = "invalid duplex_slot_protocol: " + std::to_string(proto_u) + " (expected -1, 0, or 1)";
+                return false;
+            }
+            proto = static_cast<int>(proto_u);
+        } else {
+            const auto proto_s = raw_proto.get<int64_t>();
+            if (proto_s < -1 || proto_s > 1) {
+                error = "invalid duplex_slot_protocol: " + std::to_string(proto_s) + " (expected -1, 0, or 1)";
+                return false;
+            }
+            proto = static_cast<int>(proto_s);
+        }
+        out.duplex_slot_protocol = proto;
+        out.has_duplex_slot_protocol = true;
+    }
+
+    return true;
+}
+
 ParsedSessionInit parse_session_init(const json & msg) {
     ParsedSessionInit out;
 
@@ -294,9 +357,20 @@ ParsedSessionInit parse_session_init(const json & msg) {
     // system_prompt
     out.system_prompt = json_str(p, "system_prompt");
 
-    // config (opaque pass-through)
+    // structured duplex options (accepted at payload level and/or inside payload.config)
+    std::string cfg_err;
+    if (!parse_session_config(p, out.session_config, cfg_err)) {
+        out.error = cfg_err;
+        return out;
+    }
+
+    // config (opaque pass-through + optional duplex overrides)
     if (p.contains("config") && p.at("config").is_object()) {
         out.config = p.at("config");
+        if (!parse_session_config(out.config, out.session_config, cfg_err)) {
+            out.error = cfg_err;
+            return out;
+        }
     }
 
     out.ok = true;

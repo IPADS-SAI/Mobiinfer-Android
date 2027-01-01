@@ -325,9 +325,7 @@ object VideoFrameExtractor {
                         directRgbFrameCount++
                         frames.add(packet)
                     } else {
-                        val bos = ByteArrayOutputStream()
-                        scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, bos)
-                        frames.add(bos.toByteArray())
+                        frames.add(encodeJpeg(scaled))
                     }
                 } finally {
                     if (scaled != null && scaled !== bmp && !scaled.isRecycled) {
@@ -360,6 +358,37 @@ object VideoFrameExtractor {
         } finally {
             try { retriever.release() } catch (_: Throwable) { /* no-op */ }
         }
+    }
+
+    internal fun fromCapturedFrames(bitmaps: List<Bitmap>, scaleFactor: Float): Result {
+        val thumbnail = bitmaps.first()
+        val frames = bitmaps.map { bitmap ->
+            val (width, height) = MediaAttachmentHelper.computeScaledDimensions(
+                bitmap.width, bitmap.height, scaleFactor,
+            )
+            val scaled = Bitmap.createScaledBitmap(bitmap, width, height, true)
+            try {
+                encodeJpeg(scaled)
+            } finally {
+                if (scaled !== bitmap) scaled.recycle()
+            }
+        }
+        return Result(
+            thumbnail = thumbnail,
+            durationMs = bitmaps.size * LIVE_CAPTURE_INTERVAL_MS,
+            fileSizeBytes = -1L,
+            width = thumbnail.width,
+            height = thumbnail.height,
+            frames = frames,
+        )
+    }
+
+    internal const val LIVE_CAPTURE_INTERVAL_MS = 500L
+
+    private fun encodeJpeg(bitmap: Bitmap): ByteArray {
+        val output = ByteArrayOutputStream()
+        check(bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output))
+        return output.toByteArray()
     }
 
     /**

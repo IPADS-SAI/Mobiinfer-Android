@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="duplex_hardware_flashlight_on">Flashlight on</string>
+    <string name="duplex_hardware_flashlight_off">Flashlight off</string>
+    <string name="duplex_hardware_turn_flashlight_on">Turn on flashlight</string>
+    <string name="duplex_hardware_turn_flashlight_off">Turn off flashlight</string>
+    <string name="duplex_hardware_flashlight_front_camera">Switch to the rear camera to turn on the flashlight.</string>
+    <string name="duplex_hardware_flashlight_no_flash">No rear flash is available on this device.</string>
+    <string name="duplex_hardware_flashlight_camera_in_use">The camera is busy. Try again when it is available.</string>
+    <string name="duplex_hardware_flashlight_camera_unavailable">The camera is unavailable.</string>
+    <string name="duplex_hardware_flashlight_permission_denied">Permission to control the flashlight was denied.</string>
+    <string name="duplex_hardware_flashlight_request_failed">Could not change the flashlight state.</string>
+    <string name="duplex_hardware_vibration_sent">Vibration alert sent</string>
+    <string name="duplex_hardware_vibration_unavailable">Vibration is unavailable.</string>
+    <string name="duplex_hardware_call_ended">The call has ended.</string>
+</resources>

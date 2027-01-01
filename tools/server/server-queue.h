@@ -71,6 +71,11 @@ public:
     // (e.g., inside on_sleeping_state callbacks invoked by start_loop)
     void terminate_locked();
 
+    // Reset queue state after start_loop() has terminated and its owner thread
+    // has been joined so a fresh start_loop() worker can be spawned on the same
+    // resident server_context without reloading model weights.
+    void restart_after_park();
+
     // wake an idle start_loop iteration so update_slots() runs on the worker thread
     void wakeup();
 
@@ -103,6 +108,21 @@ public:
     bool has_pending_tasks() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return !queue_tasks.empty() || !queue_tasks_deferred.empty();
+    }
+
+    // Returns true if any non-internal task is queued or deferred (ignoring
+    // internal SERVER_TASK_TYPE_NEXT_RESPONSE wakeups posted by update_slots()).
+    bool has_pending_work_tasks() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (!queue_tasks_deferred.empty()) {
+            return true;
+        }
+        for (const auto & task : queue_tasks) {
+            if (task.type != SERVER_TASK_TYPE_NEXT_RESPONSE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     //
@@ -196,6 +216,9 @@ public:
 
     // terminate the waiting loop
     void terminate();
+
+    // Reset response queue state after start_loop() has been parked and joined.
+    void restart_after_park();
 };
 
 // utility class to make working with server_queue and server_response easier
@@ -234,6 +257,7 @@ struct server_response_reader {
     // Return nullptr if should_stop() is true or a positive wait limit expires.
     // note: if one error is received, it will stop further processing and return error result
     server_task_result_ptr next(const std::function<bool()> & should_stop, int max_wait_seconds = 0);
+    server_task_result_ptr next(const std::function<bool()> & should_stop, std::chrono::steady_clock::time_point deadline);
 
     struct batch_response {
         bool is_terminated = false; // if true, indicates that processing was stopped before all results were received

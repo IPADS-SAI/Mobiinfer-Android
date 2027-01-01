@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_wechat_switch_voice">切換至語音輸入</string>
+    <string name="omni_wechat_switch_keyboard">切換至鍵盤</string>
+    <string name="omni_wechat_hold">按住 說話</string>
+    <string name="omni_wechat_release_send">放開 傳送，向上滑動 取消</string>
+    <string name="omni_wechat_release_cancel">放開 取消</string>
+    <string name="omni_wechat_call">通話</string>
+    <string name="omni_wechat_video_call">視訊通話</string>
+    <string name="omni_wechat_video_subtitle">即時全雙工 · 預設開啟相機</string>
+    <string name="omni_wechat_voice_call">語音通話</string>
+    <string name="omni_wechat_voice_subtitle">即時全雙工 · 純語音更省電，通話中可隨時開啟相機</string>
+    <string name="omni_wechat_cancel">取消</string>
+    <string name="omni_wechat_starting_vision">正在開啟視覺…</string>
+    <string name="omni_wechat_vision_failed">無法開啟視覺，語音通話繼續。</string>
+    <string name="omni_wechat_accessible_hold">輕觸開始錄音或傳送</string>
+</resources>

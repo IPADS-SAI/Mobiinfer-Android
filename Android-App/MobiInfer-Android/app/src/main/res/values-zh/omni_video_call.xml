@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_vc_hint_listening">双向通道已开启 · 边拍边聊，随时吩咐干活</string>
+    <string name="omni_vc_chip_note">边看边记笔记</string>
+    <string name="omni_vc_hint_listening_voice">双向语音已开启 · 随时开口或打断</string>
+    <string name="omni_vc_chip_note_voice">记笔记</string>
+    <string name="omni_vc_label_torch">闪光灯</string>
+</resources>

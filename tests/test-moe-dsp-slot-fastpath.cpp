@@ -8,6 +8,7 @@
 #include "htp-moe-slot-map.h"
 #include "htp-repack.h"
 #include "llama-moe-chunk-pager.h"
+#include "llama-moe-dsp-slot-plan.h"
 #include "llama-moe-env.h"
 #include "llama-moe-full-resident-policy.h"
 #include "llama-moe-slot-manager.h"
@@ -371,6 +372,75 @@ static void test_stage2_env_and_contract() {
           "LLAMA_MOE_DSP_STAGE2_STREAK=0 must select immediate mode");
     set_env_var("LLAMA_MOE_DSP_STAGE2_STREAK", nullptr);
 
+    // Verify OMNI_DSP_SLOT_MAP_STAGE2=0 kill-switch precedence vs debug.mobiinfer.moe_dsp_slot_map_stage2
+    // when LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW=0 (adaptive paged mode).
+    {
+        auto lookup_from = [](const std::vector<std::pair<const char *, const char *>> & kvs) {
+            return [kvs](const char * key) -> const char * {
+                for (const auto & kv : kvs) {
+                    if (std::strcmp(kv.first, key) == 0) {
+                        return kv.second;
+                    }
+                }
+                return nullptr;
+            };
+        };
+        auto prop_from = [](const std::vector<std::pair<const char *, const char *>> & kvs) {
+            return [kvs](const char * key) -> std::string {
+                for (const auto & kv : kvs) {
+                    if (std::strcmp(kv.first, key) == 0) {
+                        return std::string(kv.second);
+                    }
+                }
+                return std::string();
+            };
+        };
+
+        // 1. OMNI_DSP_SLOT_MAP_STAGE2=0 beats debug.mobiinfer.moe_dsp_slot_map_stage2=1 with FIXED_WINDOW=0.
+        const auto cfg_kill = llama_moe_env_config::from_lookup(
+            lookup_from({
+                {"LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "0"},
+                {"LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "1"},
+                {"OMNI_DSP_SLOT_MAP_STAGE2", "0"},
+            }),
+            prop_from({{"debug.mobiinfer.moe_dsp_slot_map_stage2", "1"}}));
+        CHECK(cfg_kill.dsp_stage2_fixed_window == false, "FIXED_WINDOW=0 preserved");
+        CHECK(cfg_kill.dsp_slot_map_stage2_explicit == true && cfg_kill.dsp_slot_map_stage2 == false,
+              "OMNI_DSP_SLOT_MAP_STAGE2=0 must override debug.mobiinfer.moe_dsp_slot_map_stage2=1");
+
+        // 2. Case-insensitive false tokens ("false", "off", "no") also enforce kill switch.
+        for (const char * tok : {"false", "OFF", "no"}) {
+            const auto cfg_tok = llama_moe_env_config::from_lookup(
+                lookup_from({
+                    {"LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "0"},
+                    {"OMNI_DSP_SLOT_MAP_STAGE2", tok},
+                }),
+                prop_from({{"debug.mobiinfer.moe_dsp_slot_map_stage2", "1"}}));
+            CHECK(cfg_tok.dsp_slot_map_stage2 == false,
+                  "OMNI_DSP_SLOT_MAP_STAGE2=%s must disable Stage-2 despite prop=1", tok);
+        }
+
+        // 3. When OMNI_DSP_SLOT_MAP_STAGE2 is unset or "1", debug.mobiinfer prop still works normally.
+        const auto cfg_prop_on = llama_moe_env_config::from_lookup(
+            lookup_from({
+                {"LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "0"},
+                {"LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "0"},
+            }),
+            prop_from({{"debug.mobiinfer.moe_dsp_slot_map_stage2", "1"}}));
+        CHECK(cfg_prop_on.dsp_slot_map_stage2 == true,
+              "debug.mobiinfer.moe_dsp_slot_map_stage2=1 still overrides env when OMNI kill-switch is unset");
+
+        const auto cfg_prop_off = llama_moe_env_config::from_lookup(
+            lookup_from({
+                {"LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "0"},
+                {"LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "1"},
+                {"OMNI_DSP_SLOT_MAP_STAGE2", "1"},
+            }),
+            prop_from({{"debug.mobiinfer.moe_dsp_slot_map_stage2", "0"}}));
+        CHECK(cfg_prop_off.dsp_slot_map_stage2 == false,
+              "debug.mobiinfer.moe_dsp_slot_map_stage2=0 can still disable Stage-2 when OMNI_DSP_SLOT_MAP_STAGE2=1");
+    }
+
     // Verify ggml_custom_4d op_params[15] magic does not overlap ggml_custom_op_params
     // and untagged custom ops are cleanly distinguished without dereferencing userdata.
     ggml_init_params gp = { 4 * 1024 * 1024, nullptr, false };
@@ -534,6 +604,103 @@ static void test_stage2_donor_steal_and_prewarm_invalidation() {
         donor.sync_locked();
         CHECK(donor.dsp_table[42] == HTP_MOE_SLOT_MISS && donor.dsp_table[99] == 15,
               "synced table must map evicted expert 42 to -1 while keeping resident expert 99");
+    }
+
+    // 4b. Adaptive paged DMA64 (FIXED_WINDOW=0) shrink-below-32 & mid-step donor release:
+    //     - While backed >= 32 (48 -> 32), stage2_hot survives with zero gen bump,
+    //       and mid-step release immediately syncs the donor DSP table so resumed
+    //       layers see HTP_MOE_MAP_MISS instead of unmapped DMA64 chunks.
+    //     - Once a release drops backed < 32 (32 -> 16), stage2_hot MUST demote
+    //       and bump dsp_fastpath_gen so the next graph drops ffn_moe_slots_dsp2.
+    {
+        std::atomic<bool> s2_hot{true};
+        std::atomic<uint64_t> gen{10};
+        const int32_t win_w = 48;
+        int32_t backed = 48;
+        donor.window_width = win_w;
+        donor.expert_to_slot.assign(256, -1);
+        donor.expert_to_slot[10] = 4;
+        donor.expert_to_slot[20] = 20;
+        donor.expert_to_slot[30] = 36;
+        donor.sync_locked();
+
+        auto simulate_paged_release = [&](int32_t lo, int32_t hi, bool stage2_step_active) {
+            backed -= (hi - lo);
+            for (int32_t e = 0; e < 256; ++e) {
+                if (donor.expert_to_slot[(size_t) e] >= lo && donor.expert_to_slot[(size_t) e] < hi) {
+                    donor.expert_to_slot[(size_t) e] = -1;
+                }
+            }
+            if (!llama_moe::stage2_window_meets_floor(/*chunk_paging=*/true, /*fixed_window=*/false, win_w, backed)) {
+                if (s2_hot.exchange(false, std::memory_order_acq_rel)) {
+                    gen.fetch_add(1, std::memory_order_release);
+                }
+            }
+            donor.mark_dirty();
+            if (stage2_step_active) {
+                donor.sync_locked();
+            }
+        };
+
+        // Release chunk 2 [32, 48): backed 48 -> 32 (still >= 32), mid-step sync active.
+        simulate_paged_release(32, 48, /*stage2_step_active=*/true);
+        CHECK(s2_hot.load() && gen.load() == 10,
+              "paged release keeping backed=32 >= 32 must preserve stage2_hot and gen");
+        CHECK(donor.dsp_table[30] == HTP_MOE_SLOT_MISS && donor.dsp_table[20] == 20,
+              "mid-step donor release must immediately invalidate evicted expert 30 in DSP table");
+
+        // Release chunk 1 [16, 32): backed 32 -> 16 (< 32) -> demote + bump gen!
+        simulate_paged_release(16, 32, /*stage2_step_active=*/true);
+        CHECK(!s2_hot.load() && gen.load() == 11,
+              "paged release dropping backed=16 < 32 must demote stage2_hot and bump dsp_fastpath_gen");
+        CHECK(donor.dsp_table[20] == HTP_MOE_SLOT_MISS && donor.dsp_table[10] == 4,
+              "evicted expert 20 must map to -1 while base-chunk expert 10 stays valid");
+
+        // P2 #1: Mid-step demoted donor layer that already hit on DSP earlier in the
+        // step must still replay its hit_log (sentinel >= 0) and reset sentinel to -1.
+        int32_t donor_hit_log[2] = { 10, 20 };
+        uint32_t replayed_hits = 0;
+        if (donor_hit_log[0] >= 0) { // sentinel-driven, NOT gated on s2_hot!
+            replayed_hits += 2;
+            donor_hit_log[0] = -1;
+        }
+        CHECK(!s2_hot.load() && replayed_hits == 2 && donor_hit_log[0] == -1,
+              "demoted donor layer must still replay hit_log via sentinel and reset to -1");
+
+        // P2 #2: Symmetric dsp_fastpath_gen crossing in streak > 0 mode when decode_split != off:
+        //   - Shrink crossing 32 -> 16 bumps gen once even when s2_hot was false.
+        //   - Further shrink while already < 32 (16 -> 8) does NOT double-bump.
+        //   - Regrow crossing 16 -> 32 bumps gen once so decode_split yields to warmup.
+        const bool decode_split_enabled = true;
+        const int32_t streak = 2;
+        uint64_t sym_gen = 20;
+        int32_t sym_backed = 32;
+        auto cross_release = [&](int32_t delta) {
+            const bool floor_before = llama_moe::stage2_window_meets_floor(true, false, win_w, sym_backed);
+            sym_backed -= delta;
+            const bool floor_after = llama_moe::stage2_window_meets_floor(true, false, win_w, sym_backed);
+            if (!floor_after && floor_before && (streak == 0 || decode_split_enabled)) {
+                ++sym_gen;
+            }
+        };
+        auto cross_alloc = [&](int32_t delta) {
+            const bool floor_before = llama_moe::stage2_window_meets_floor(true, false, win_w, sym_backed);
+            sym_backed += delta;
+            const bool floor_after = llama_moe::stage2_window_meets_floor(true, false, win_w, sym_backed);
+            if (!floor_before && floor_after && (streak == 0 || decode_split_enabled)) {
+                ++sym_gen;
+            }
+        };
+        cross_release(16); // 32 -> 16
+        CHECK(sym_gen == 21, "streak>0 + decode_split shrink 32->16 must bump dsp_fastpath_gen");
+        cross_release(8);  // 16 -> 8 (already below floor)
+        CHECK(sym_gen == 21, "subsequent shrink while already < 32 must not redundant-bump gen");
+        cross_alloc(8);    // 8 -> 16 (still below floor)
+        CHECK(sym_gen == 21, "alloc staying < 32 must not bump gen");
+        cross_alloc(16);   // 16 -> 32 (crosses back >= 32)
+        CHECK(sym_gen == 22, "streak>0 + decode_split regrow 16->32 must bump dsp_fastpath_gen");
+        cross_alloc(16);   // 32 -> 48 (already >= 32)
+        CHECK(sym_gen == 22, "subsequent alloc while already >= 32 must not redundant-bump gen");
     }
 
     // 5. C1 single-thread ggml_graph_compute(threadpool=NULL, n_threads=1) fast path

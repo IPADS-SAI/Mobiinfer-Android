@@ -3,6 +3,8 @@ package com.mobiinfer.demo
 import com.mobiinfer.demo.capability.CapabilityBackend
 import com.mobiinfer.demo.capability.CompatibilityReasonCode
 import com.mobiinfer.demo.capability.CompatibilityStatus
+import com.mobiinfer.demo.model.PackageFile
+import com.mobiinfer.demo.model.StandardGgufPackage
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -27,17 +29,78 @@ class RuntimeModelCompatibilityTest {
         vk: BackendCapability = gpu,
         gb: Long = 16,
         sdk: Int = 35,
+        socModel: String = "",
     ): RuntimeCapabilities {
         val device = DeviceCapabilityProfile(
-            cacheFingerprint = "active", sdkInt = sdk, abi = "arm64-v8a", socModel = "",
+            cacheFingerprint = "active", sdkInt = sdk, abi = "arm64-v8a", socModel = socModel,
             ramBytes = gb * 1_000_000_000L, shippedSkels = listOf(73, 75, 79, 81, 85),
         ).withBackends(mapOf(ProbeBackend.HEXAGON to hex, ProbeBackend.VULKAN to vk))
         val temporary = CapabilityProbePolicy.temporaryFallback(device, backend)
-        return RuntimeCapabilities(device, CapabilityProbePolicy.ALL, backend, temporary, temporary, setOf(79), false)
+        val retry = temporary && hex.reasonCode != "hexagon_policy_disabled"
+        return RuntimeCapabilities(device, CapabilityProbePolicy.ALL, backend, temporary, retry, setOf(79), false)
     }
 
     private fun verdict(model: ModelInfo, runtime: RuntimeCapabilities?, probed: Boolean = true) =
         RuntimeModelCompatibility.evaluate(model, runtime, probed, 35, "arm64-v8a", quarantine)
+
+    @Test fun crownDownloadsWarnOnOlderHtpAndInsufficientRam() {
+        val devices = listOf(
+            runtime(hex = htp.copy(rawArch = 73, selectedSkel = 73), gb = 16, socModel = "SM8550"),
+            runtime(hex = htp.copy(rawArch = 75, selectedSkel = 75), gb = 16, socModel = "SM8650"),
+            runtime(gb = 8, socModel = "SM8750"),
+            runtime(gb = 10, socModel = "SM8750"),
+            runtime(gb = 0, socModel = "SM8750"),
+        )
+        for (model in crownModels()) {
+            for (device in devices) {
+                assertEquals(DuplexCapability.CROWN_WARNING, DuplexCapability.resolve(true, device))
+                val warning = verdict(model, device)
+                assertEquals(CompatibilityStatus.NOT_RECOMMENDED, warning.status)
+                assertFalse(warning.hardBlocked)
+                assertTrue(warning.overrideAllowed)
+                val gate = CapabilityCardBinder.evaluateActionGate(warning)
+                    as CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm
+                assertEquals(R.string.config_duplex_crown_warning, gate.reasonResIds.first())
+            }
+        }
+    }
+
+    @Test fun crownAcceptsTwelveAndSixteenGbOnV79AndNewer() {
+        val generations = mapOf("SM8750" to 79, "SM8850" to 81, "SM8975" to 85)
+        for (model in crownModels()) {
+            for ((soc, arch) in generations) {
+                for (gb in listOf(12L, 16L)) {
+                    val device = runtime(hex = htp.copy(rawArch = arch), gb = gb, socModel = soc)
+                    assertEquals(DuplexCapability.ELIGIBLE, DuplexCapability.resolve(true, device))
+                    assertEquals(CompatibilityStatus.RECOMMENDED, verdict(model, device).status)
+                }
+            }
+        }
+        // The advertised 12 GB tier includes devices reporting less usable RAM.
+        assertEquals(DuplexCapability.ELIGIBLE, DuplexCapability.resolve(true, runtime(gb = 11)))
+    }
+
+    @Test fun duplexTabDistinguishesProbingFromUnsupportedDevices() {
+        assertEquals(DuplexCapability.CHECKING, DuplexCapability.resolve(false, null))
+        val devices = listOf(
+            runtime(RuntimeBackend.CPU, BackendCapability(
+                status = CapabilityStatus.NOT_PRESENT, reasonCode = "fastrpc_library_missing",
+            ), socModel = "MT6993"),
+            runtime(RuntimeBackend.CPU, BackendCapability(
+                status = CapabilityStatus.UNSUPPORTED, rawArch = 69, reasonCode = "raw_arch_below_supported_floor",
+            ), socModel = "SM8450"),
+        )
+        for (device in devices) {
+            assertEquals(DuplexCapability.UNSUPPORTED, DuplexCapability.resolve(true, device))
+            val blocked = verdict(crownModels().first(), device)
+            assertTrue(blocked.hardBlocked)
+            assertEquals(R.string.config_duplex_requires_npu,
+                CapabilityCardBinder.reasonStringRes(blocked.reasonCodes.single()))
+        }
+    }
+
+    private fun crownModels() = listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-iq4-nl")
+        .map { requireNotNull(ModelInfo.findModelFor(it, RuntimeBackend.NPU_HEXAGON)) }
 
     @Test fun standardWeightsRemainUsableWithPendingAndFailedHtp() {
         val standard = bundled.resolvedForBackend(RuntimeBackend.GPU_VULKAN)
@@ -71,7 +134,9 @@ class RuntimeModelCompatibilityTest {
             selectedSkel = 0, reasonCode = "raw_arch_below_supported_floor"))
         assertTrue(verdict(limited, older).hardBlocked)
         assertTrue(CompatibilityReasonCode.UNSUPPORTED_BACKEND in verdict(limited, older).reasonCodes)
-        assertEquals(CapabilityBackend.CPU, verdict(text.copy(acousticFileName = "voice"), null, probed = false).selectedBackend)
+        val voice = (text.weights as StandardGgufPackage).copy(acoustic = PackageFile("voice"))
+        val tts = text.copy(variant = text.variant.copy(packages = listOf(voice)))
+        assertEquals(CapabilityBackend.CPU, verdict(tts, null, probed = false).selectedBackend)
     }
 
     @Test fun imageSkelsMemoryAndQuarantineDoNotAffectChat() {
@@ -136,7 +201,7 @@ class RuntimeModelCompatibilityTest {
                 assertEquals(raw, wrong)
                 assertNull(verdict(wrong, runtime(backend)).selectedBackend)
                 assertFalse(RuntimeModelCompatibility.sameWeights(raw, file))
-                assertTrue(RuntimeModelCompatibility.sameWeights(file, file.copy(displayName = "old label")))
+                assertTrue(RuntimeModelCompatibility.sameWeights(file, file.copy(variant = file.variant.copy(family = file.family.copy(title = "old label")))))
 
                 // Switching back to HTP must not turn the old standard file
                 // into a direct import or a tiled bundle with the same id.
@@ -223,9 +288,12 @@ class RuntimeModelCompatibilityTest {
     }
 
     @Test fun localGgufWeightSizeOnlyWarnsAndNeverSwitchesBackend() {
+        val localFile = (text.weights as StandardGgufPackage).copy(
+            gguf = text.gguf.copy(bytes = 15_000_000_000L), quant = "Q4_K_M",
+        )
         val direct = text.copy(
-            id = "read-only-local", localRelativePath = "local.gguf", ggufBytes = 15_000_000_000L,
-            quant = "Q4_K_M", architecture = "llama",
+            variant = text.variant.copy(id = "read-only-local", packages = listOf(localFile)),
+            localRelativePath = "local.gguf", architecture = "llama",
         )
         for (backend in listOf(RuntimeBackend.CPU, RuntimeBackend.GPU_VULKAN)) {
             val result = verdict(direct, runtime(backend, gb = 6))
@@ -248,5 +316,73 @@ class RuntimeModelCompatibilityTest {
         assertEquals(R.string.model_activation_memory, verdict(image, runtime(gb = 6)).notice())
         assertEquals(R.string.model_activation_tiling, verdict(image, runtime(gb = 8)).notice())
         assertNull(verdict(text, runtime()).notice())
+    }
+
+    @Test fun nonQualcommAndMediaTekReportUnsupportedBackendWhileTransientArchFailureStaysPending() {
+        val standard = bundled.resolvedForBackend(RuntimeBackend.GPU_VULKAN)
+
+        val nonQualcomm = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.NOT_PRESENT,
+                reasonCode = "fastrpc_library_missing",
+                rawArch = 0,
+            ),
+            socModel = "Tensor G4",
+        )
+        assertFalse(nonQualcomm.temporaryFallback)
+        assertEquals(CapabilityBackend.VULKAN, verdict(standard, nonQualcomm).selectedBackend)
+        val nonQualcommNpu = verdict(limited, nonQualcomm)
+        assertEquals(CompatibilityStatus.UNAVAILABLE, nonQualcommNpu.status)
+        assertTrue(nonQualcommNpu.hardBlocked)
+        assertTrue(CompatibilityReasonCode.UNSUPPORTED_BACKEND in nonQualcommNpu.reasonCodes)
+
+        val mediaTek = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.NOT_PRESENT,
+                reasonCode = "hexagon_policy_disabled",
+                rawArch = 0,
+            ),
+            sdk = 30,
+            socModel = "MT6893",
+        )
+        assertFalse(mediaTek.temporaryFallback)
+        assertEquals(CapabilityBackend.VULKAN, verdict(standard, mediaTek).selectedBackend)
+        val mediaTekNpu = verdict(limited, mediaTek)
+        assertEquals(CompatibilityStatus.UNAVAILABLE, mediaTekNpu.status)
+        assertTrue(mediaTekNpu.hardBlocked)
+        assertTrue(CompatibilityReasonCode.UNSUPPORTED_BACKEND in mediaTekNpu.reasonCodes)
+
+        val transientFastRpc = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.FAILED,
+                reasonCode = "arch_probe_failed",
+                rawArch = 0,
+            ),
+            socModel = "SM8750",
+        )
+        assertTrue(transientFastRpc.temporaryFallback)
+        assertTrue(transientFastRpc.retryHtpOnRestart)
+        val transientNpu = verdict(limited, transientFastRpc)
+        assertEquals(CompatibilityStatus.PENDING, transientNpu.status)
+        assertFalse(transientNpu.hardBlocked)
+        assertTrue(CompatibilityReasonCode.BACKEND_TEMPORARILY_UNAVAILABLE in transientNpu.reasonCodes)
+
+        val runtimePolicyDisabled = runtime(
+            backend = RuntimeBackend.GPU_VULKAN,
+            hex = BackendCapability(
+                status = CapabilityStatus.UNKNOWN,
+                reasonCode = "hexagon_policy_disabled",
+                rawArch = 0,
+            ),
+            socModel = "SM8750",
+        )
+        assertTrue(runtimePolicyDisabled.temporaryFallback)
+        assertFalse(runtimePolicyDisabled.retryHtpOnRestart)
+        val policyDisabledNpu = verdict(limited, runtimePolicyDisabled)
+        assertEquals(CompatibilityStatus.UNAVAILABLE, policyDisabledNpu.status)
+        assertTrue(CompatibilityReasonCode.BACKEND_DISABLED in policyDisabledNpu.reasonCodes)
     }
 }

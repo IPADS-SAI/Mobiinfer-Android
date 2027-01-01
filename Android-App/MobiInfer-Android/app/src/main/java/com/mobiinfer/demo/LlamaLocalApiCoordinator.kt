@@ -45,6 +45,23 @@ internal class LlamaLocalApiCoordinator(
         if (err != null) Log.w(TAG, msg, err) else Log.w(TAG, msg)
     },
     private val logRuntime: (String) -> Unit = { RuntimeLogBuffer.log("local-api", it) },
+    private val runtimeCapabilitiesProvider: () -> RuntimeCapabilities? = { LlamaEngine.runtimeCapabilities },
+    private val isBackendProbed: () -> Boolean = { LlamaEngine.isBackendProbed() || isNativeLoaded() },
+    private val quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
+    private val readMemorySignal: () -> EngineCapabilityArbitrator.LiveMemorySignal = {
+        EngineCapabilityArbitrator.LiveMemorySignal.UNKNOWN
+    },
+    private val readActiveStacks: () -> EngineCapabilityArbitrator.ActiveStacksSnapshot = {
+        EngineCapabilityArbitrator.ActiveStacksSnapshot(
+            imageLoaded = DualStackArbitrator.isProcessImageLoaded(),
+            imageBusy = DualStackArbitrator.isProcessImageBusy(),
+            ttsLoaded = TtsEngine.isLoadedProcessWide(),
+            ttsBusy = TtsEngine.isBusyProcessWide(),
+        )
+    },
+    private val evictIdlePeers: (Set<EngineCapabilityArbitrator.PeerStack>) -> Boolean = { targets ->
+        targets.isEmpty()
+    },
 ) {
     private val _localApiPort = MutableStateFlow(0)
     val localApiPortFlow: StateFlow<Int> = _localApiPort.asStateFlow()
@@ -75,6 +92,10 @@ internal class LlamaLocalApiCoordinator(
     @Volatile
     private var pendingSilentLoopbackDowngrade: Boolean = false
 
+    @Volatile
+    internal var lastArbitrationDecision: EngineCapabilityArbitrator.ArbitrationDecision? = null
+        private set
+
     fun hasActiveLocalApiKey(): Boolean = activeCredential?.requiresKey == true
 
     fun readKeyForExplicitCopy(): String? {
@@ -99,6 +120,83 @@ internal class LlamaLocalApiCoordinator(
         }
     }
 
+    private fun mapArbitrationRejectionCode(
+        decision: EngineCapabilityArbitrator.ArbitrationDecision,
+    ): Int = when {
+        decision.status == EngineCapabilityArbitrator.DecisionStatus.PENDING ->
+            LOCAL_API_ERR_CAPABILITY_PENDING
+        EngineCapabilityArbitrator.ArbitrationReason.BACKEND_QUARANTINED in decision.reasons ->
+            LOCAL_API_ERR_BACKEND_QUARANTINED
+        EngineCapabilityArbitrator.ArbitrationReason.PEER_IMAGE_BUSY in decision.reasons ||
+            EngineCapabilityArbitrator.ArbitrationReason.PEER_TTS_BUSY in decision.reasons ||
+            decision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST ->
+            LOCAL_API_ERR_PEER_STACK_BUSY
+        EngineCapabilityArbitrator.ArbitrationReason.OS_LOW_MEMORY in decision.reasons ||
+            EngineCapabilityArbitrator.ArbitrationReason.AVAILABLE_RAM_BELOW_WINDOW in decision.reasons ||
+            EngineCapabilityArbitrator.ArbitrationReason.VMEM_TIER_NONE in decision.reasons ||
+            EngineCapabilityArbitrator.ArbitrationReason.RAM_TIER_TOO_LOW in decision.reasons ->
+            LOCAL_API_ERR_MEMORY_CONSTRAINED
+        else -> LlamaEngine.LOCAL_API_ERR_UNSUPPORTED
+    }
+
+    private fun evaluateLocalServerCapabilityLocked(
+        exposingExternal: Boolean,
+        lanEnabled: Boolean,
+    ): Int {
+        var decision = EngineCapabilityArbitrator.evaluateLocalServer(
+            runtime = runtimeCapabilitiesProvider(),
+            probed = isBackendProbed(),
+            isLoadedHexagonNpu = isLoadedHexagonNpu(),
+            loadedModelIsMoe = loadedModelIsMoe(),
+            denseUsingEmbeddedServer = isDenseUsingEmbeddedServer(),
+            exposingExternal = exposingExternal,
+            lanEnabled = lanEnabled,
+            memory = readMemorySignal(),
+            stacks = readActiveStacks(),
+            quarantine = quarantine,
+        )
+        lastArbitrationDecision = decision
+
+        if (decision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST) {
+            logRuntime("Local API requires releasing idle peer stack(s): ${decision.formatDiagnosticSummary()}")
+            val evicted = try {
+                evictIdlePeers(decision.evictTargets)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logWarn("Failed to evict idle peer stack before Local API bind", e)
+                false
+            }
+            if (!evicted) {
+                return LOCAL_API_ERR_PEER_STACK_BUSY
+            }
+            decision = EngineCapabilityArbitrator.evaluateLocalServer(
+                runtime = runtimeCapabilitiesProvider(),
+                probed = isBackendProbed(),
+                isLoadedHexagonNpu = isLoadedHexagonNpu(),
+                loadedModelIsMoe = loadedModelIsMoe(),
+                denseUsingEmbeddedServer = isDenseUsingEmbeddedServer(),
+                exposingExternal = exposingExternal,
+                lanEnabled = lanEnabled,
+                memory = readMemorySignal(),
+                stacks = readActiveStacks(),
+                quarantine = quarantine,
+            )
+            lastArbitrationDecision = decision
+        }
+
+        if (!decision.isPermitted ||
+            decision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST
+        ) {
+            logRuntime("Local API bind rejected by capability arbitrator: ${decision.formatDiagnosticSummary()}")
+            return mapArbitrationRejectionCode(decision)
+        }
+        if (decision.status == EngineCapabilityArbitrator.DecisionStatus.ADMIT_DEGRADED) {
+            logRuntime("Local API admitted under constrained window: ${decision.formatDiagnosticSummary()}")
+        }
+        return 0
+    }
+
     fun startLocalApiOnDispatcher(
         port: Int,
         credential: LocalApiKeyStore.Selection,
@@ -110,6 +208,13 @@ internal class LlamaLocalApiCoordinator(
         check(isEngineReady() && !isNativeCallTimedOut())
         if (loadedModelId() != selectedModelId() || !hasEmbeddedServerLocked()) {
             return LlamaEngine.LOCAL_API_ERR_UNSUPPORTED
+        }
+        val gateError = evaluateLocalServerCapabilityLocked(
+            exposingExternal = true,
+            lanEnabled = lanEnabled,
+        )
+        if (gateError != 0) {
+            return gateError
         }
         // Zero-reload listener upgrade from silent internal 127.0.0.1 to user-exposed endpoint.
         return performBindOrRebindLocked(
@@ -144,6 +249,16 @@ internal class LlamaLocalApiCoordinator(
             LocalApiLifecyclePolicy.RebindAction.UNSUPPORTED ->
                 return LlamaEngine.LOCAL_API_ERR_UNSUPPORTED
             LocalApiLifecyclePolicy.RebindAction.ALLOW_REBIND -> Unit
+        }
+        val gateError = evaluateLocalServerCapabilityLocked(
+            exposingExternal = true,
+            lanEnabled = lanEnabled,
+        )
+        if (gateError != 0) {
+            if (gateError == LOCAL_API_ERR_BACKEND_QUARANTINED && isUserExposed) {
+                stopLocalApiOnDispatcher()
+            }
+            return gateError
         }
         return performBindOrRebindLocked(
             lanEnabled = lanEnabled,
@@ -381,6 +496,13 @@ internal class LlamaLocalApiCoordinator(
         if (!isNativeLoaded() || isNativeCallTimedOut() || !hasEmbeddedServerLocked()) {
             return 0
         }
+        val gateError = evaluateLocalServerCapabilityLocked(
+            exposingExternal = false,
+            lanEnabled = false,
+        )
+        if (gateError != 0) {
+            return 0
+        }
         val token = try {
             localApiInternalTokenNative().trim()
         } catch (e: CancellationException) {
@@ -553,5 +675,9 @@ internal class LlamaLocalApiCoordinator(
 
     companion object {
         private const val TAG = "LlamaLocalApiCoord"
+        const val LOCAL_API_ERR_CAPABILITY_PENDING = -5
+        const val LOCAL_API_ERR_BACKEND_QUARANTINED = -6
+        const val LOCAL_API_ERR_MEMORY_CONSTRAINED = -7
+        const val LOCAL_API_ERR_PEER_STACK_BUSY = -8
     }
 }

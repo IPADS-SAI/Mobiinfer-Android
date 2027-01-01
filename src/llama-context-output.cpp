@@ -408,7 +408,7 @@ size_t llama_context::get_sampled_probs_count(int32_t idx) {
 void llama_context::set_embeddings(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
-    cparams.embeddings = value;
+    cparams.embeddings = value || cparams.embeddings_only;
 
     // TODO: not sure yet if we want to reserve here
     //sched_need_reserve = true;
@@ -1140,7 +1140,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits        = model.arch != LLM_ARCH_DSPINE &&
+    bool has_logits        = !cparams.embeddings_only && model.arch != LLM_ARCH_DSPINE &&
                              !(model.arch == LLM_ARCH_DFLASH &&
                                model.dspark_markov_w1 != nullptr &&
                                model.dflash_shortlist_ids != nullptr);

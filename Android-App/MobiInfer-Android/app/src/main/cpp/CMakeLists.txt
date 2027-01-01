@@ -51,6 +51,12 @@ if(NOT EXISTS ${LLAMA_SRC}/CMakeLists.txt)
 endif()
 message(STATUS "Using llama.cpp-omni source at: ${LLAMA_SRC}")
 
+if(ANDROID)
+    set(_app_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../..")
+    include("${_app_repo_root}/cmake/reproducible-paths.cmake")
+    mobiinfer_android_reproducible_build("${_app_repo_root}" "${LLAMA_SRC}")
+endif()
+
 if(DEFINED MOBIINFER_VULKAN_SDK AND NOT "${MOBIINFER_VULKAN_SDK}" STREQUAL "")
     list(APPEND CMAKE_FIND_ROOT_PATH "${MOBIINFER_VULKAN_SDK}")
 endif()
@@ -74,7 +80,11 @@ add_library(moe_server_core STATIC
         ${SERVER_CORE}/server-http.cpp
         ${SERVER_CORE}/q4-rs-probe.cpp)
 target_compile_definitions(moe_server_core PRIVATE LLAMA_HTTP_NO_UI CPPHTTPLIB_TCP_NODELAY=1)
-set_target_properties(moe_server_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(moe_server_core PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(moe_server_core PUBLIC ${SERVER_CORE}
         PRIVATE ${LLAMA_SRC} ${LLAMA_SRC}/vendor ${LLAMA_SRC}/common
         ${LLAMA_SRC}/tools/omni ${LLAMA_SRC}/tools/omni/voxcpm2)
@@ -87,6 +97,17 @@ endif()
 # Probe before loading any library that binds the shared libggml-cpu.so SONAME.
 add_library(mobi_cpu_probe SHARED cpu_features_jni.cpp)
 target_include_directories(mobi_cpu_probe PRIVATE ${LLAMA_SRC})
+set_target_properties(mobi_cpu_probe PROPERTIES
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+if(NOT APPLE AND NOT WIN32)
+    set(_mobi_cpu_probe_map "${CMAKE_CURRENT_LIST_DIR}/mobi_cpu_probe.map")
+    target_link_options(mobi_cpu_probe PRIVATE
+            -Wl,--exclude-libs,ALL
+            "-Wl,--version-script=${_mobi_cpu_probe_map}")
+    set_property(TARGET mobi_cpu_probe APPEND PROPERTY LINK_DEPENDS "${_mobi_cpu_probe_map}")
+endif()
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     target_compile_options(mobi_cpu_probe PRIVATE -march=armv8-a)
 endif()
@@ -95,6 +116,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         jni_dense_chat.cpp
         jni_dense_helpers.cpp
         jni_dense_lifecycle.cpp
+        ${LLAMA_SRC}/src/llama-moe-portable/provider.cpp
         jni_device_probe.cpp
         capability_probe_jni.cpp
         jni_kv_snapshot.cpp
@@ -106,7 +128,8 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         moe_runtime.cpp
         moe_runtime_session.cpp
         moe_sd_provider.cpp
-        omni_jni.cpp)
+        omni_jni.cpp
+        minicpmo_jni.cpp)
 add_dependencies(${CMAKE_PROJECT_NAME} mobi_cpu_probe)
 
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
@@ -125,17 +148,40 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         ${LLAMA_SRC}/tools/mtmd
         ${LLAMA_SRC}/tools/omni
         ${LLAMA_SRC}/tools/omni/voxcpm2
+        ${LLAMA_SRC}/src
         ${LLAMA_SRC}/src/moe
         # llama-common/peg-parser pulls in <nlohmann/json_fwd.hpp> via chat.h.
         # The vendored nlohmann headers live under llama.cpp-omni/vendor.
         ${LLAMA_SRC}/vendor)
 
-target_link_libraries(${CMAKE_PROJECT_NAME}
+target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE
         llama
+        ggml-cpu
         moe_server_core
         mobi_moe_runtime
         llama-common
+        omni
         mtmd
         voxcpm2_runtime
         android
         log)
+
+if (GGML_VULKAN)
+    include(${LLAMA_SRC}/src/llama-moe-portable/vulkan/portable-vulkan.cmake)
+    target_moe_vulkan(${CMAKE_PROJECT_NAME})
+endif()
+
+# Export only explicit JNI (JNIEXPORT) and versioned C ABI (mobi_sd_moe_*_v1)
+# entry points, and prevent statically linked archives from re-exporting
+# internal C++ symbols into libmobiinfer.so's dynamic symbol table.
+set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+if(NOT APPLE AND NOT WIN32)
+    set(_mobiinfer_map "${CMAKE_CURRENT_LIST_DIR}/mobiinfer.map")
+    target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
+            -Wl,--exclude-libs,ALL
+            "-Wl,--version-script=${_mobiinfer_map}")
+    set_property(TARGET ${CMAKE_PROJECT_NAME} APPEND PROPERTY LINK_DEPENDS "${_mobiinfer_map}")
+endif()

@@ -206,34 +206,34 @@ static inline bool htp_tensor_is_tiled(const struct htp_tensor * t) {
 
 static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
     switch (type) {
-        case HTP_TYPE_F32:    return ne00 * 4;
+        case HTP_TYPE_F32:        return ne00 * 4u;
         case HTP_TYPE_F16:
-        case HTP_TYPE_BF16:   return ne00 * 2;
-        case HTP_TYPE_Q8_0:   return (ne00 / 32) * 34;
+        case HTP_TYPE_BF16:       return ne00 * 2u;
+        case HTP_TYPE_Q8_0:       return (ne00 & 31u)  != 0u ? 0u : (ne00 / 32u)  * 34u;
         case HTP_TYPE_Q4_0:
-        case HTP_TYPE_IQ4_NL: return (ne00 / 32) * 18;
-        case HTP_TYPE_TQ4_0:  return (ne00 / 128) * 66;
-        case HTP_TYPE_TQ3_0:  return (ne00 / 128) * 50;
-        case HTP_TYPE_Q4_1:   return (ne00 / 32) * 20;
-        case HTP_TYPE_Q5_0:   return (ne00 / 32) * 22;
-        case HTP_TYPE_Q5_1:   return (ne00 / 32) * 24;
-        case HTP_TYPE_MXFP4:  return (ne00 / 32) * 17;
-        case HTP_TYPE_Q2_K:   return (ne00 / 256) * 84;
-        case HTP_TYPE_Q2_0:   return (ne00 / 64) * 18;
-        case HTP_TYPE_IQ2_NL:     return (ne00 / 32) * 10;
-        case HTP_TYPE_IQ3_NL:     return (ne00 / 32) * 14;
-        case HTP_TYPE_IQ2_NL_G16: return (ne00 / 16) * 5;
-        case HTP_TYPE_IQ3_NL_G16: return (ne00 / 16) * 7;
-        case HTP_TYPE_IQ5_NL_G16: return (ne00 / 16) * 11;
-        case HTP_TYPE_Q3_K:   return (ne00 / 256) * 110;
-        case HTP_TYPE_Q4_K:   return (ne00 / 256) * 144;
-        case HTP_TYPE_Q5_K:   return (ne00 / 256) * 176;
-        case HTP_TYPE_Q6_K:    return (ne00 / 256) * 210;
-        case HTP_TYPE_IQ3_XXS: return (ne00 / 256) * 98;
-        case HTP_TYPE_Q1_0:   return (ne00 / HTP_TENSOR_TILE_K_Q1_0) * 18;
-        case HTP_TYPE_I32:    return ne00 * 4;
-        case HTP_TYPE_I64:    return ne00 * 8;
-        default:              return 0;
+        case HTP_TYPE_IQ4_NL:     return (ne00 & 31u)  != 0u ? 0u : (ne00 / 32u)  * 18u;
+        case HTP_TYPE_TQ4_0:      return (ne00 & 127u) != 0u ? 0u : (ne00 / 128u) * 66u;
+        case HTP_TYPE_TQ3_0:      return (ne00 & 127u) != 0u ? 0u : (ne00 / 128u) * 50u;
+        case HTP_TYPE_Q4_1:       return (ne00 & 31u)  != 0u ? 0u : (ne00 / 32u)  * 20u;
+        case HTP_TYPE_Q5_0:       return (ne00 & 31u)  != 0u ? 0u : (ne00 / 32u)  * 22u;
+        case HTP_TYPE_Q5_1:       return (ne00 & 31u)  != 0u ? 0u : (ne00 / 32u)  * 24u;
+        case HTP_TYPE_MXFP4:      return (ne00 & 31u)  != 0u ? 0u : (ne00 / 32u)  * 17u;
+        case HTP_TYPE_Q2_K:       return (ne00 & 255u) != 0u ? 0u : (ne00 / 256u) * 84u;
+        case HTP_TYPE_Q2_0:       return (ne00 & 63u)  != 0u ? 0u : (ne00 / 64u)  * 18u;
+        case HTP_TYPE_IQ2_NL:     return (ne00 & 31u)  != 0u ? 0u : (ne00 / 32u)  * 10u;
+        case HTP_TYPE_IQ3_NL:     return (ne00 & 31u)  != 0u ? 0u : (ne00 / 32u)  * 14u;
+        case HTP_TYPE_IQ2_NL_G16: return (ne00 & 15u)  != 0u ? 0u : (ne00 / 16u)  * 5u;
+        case HTP_TYPE_IQ3_NL_G16: return (ne00 & 15u)  != 0u ? 0u : (ne00 / 16u)  * 7u;
+        case HTP_TYPE_IQ5_NL_G16: return (ne00 & 15u)  != 0u ? 0u : (ne00 / 16u)  * 11u;
+        case HTP_TYPE_Q3_K:       return (ne00 & 255u) != 0u ? 0u : (ne00 / 256u) * 110u;
+        case HTP_TYPE_Q4_K:       return (ne00 & 255u) != 0u ? 0u : (ne00 / 256u) * 144u;
+        case HTP_TYPE_Q5_K:       return (ne00 & 255u) != 0u ? 0u : (ne00 / 256u) * 176u;
+        case HTP_TYPE_Q6_K:       return (ne00 & 255u) != 0u ? 0u : (ne00 / 256u) * 210u;
+        case HTP_TYPE_IQ3_XXS:    return (ne00 & 255u) != 0u ? 0u : (ne00 / 256u) * 98u;
+        case HTP_TYPE_Q1_0:       return (ne00 % HTP_TENSOR_TILE_K_Q1_0) != 0u ? 0u : (ne00 / HTP_TENSOR_TILE_K_Q1_0) * 18u;
+        case HTP_TYPE_I32:        return ne00 * 4u;
+        case HTP_TYPE_I64:        return ne00 * 8u;
+        default:                  return 0u;
     }
 }
 

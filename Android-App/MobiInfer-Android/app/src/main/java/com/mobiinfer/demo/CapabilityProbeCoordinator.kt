@@ -46,7 +46,7 @@ internal class ProbeExchange<T : Any> {
 
 /** Probes run sequentially on IO to avoid two cold driver initializations competing for memory. */
 class CapabilityProbeCoordinator(
-    private val timeoutMs: Long = 3_000L,
+    internal val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     private val probeStep: suspend (Context, String, String) -> String? = { context, backend, tier0 ->
         bindAndProbe(context, backend, tier0)
     },
@@ -59,14 +59,23 @@ class CapabilityProbeCoordinator(
         force: Boolean = false,
         staticProfile: DeviceCapabilityProfile? = null,
         allowed: Int = CapabilityProbePolicy.ALL,
+        hexagonUnsupportedByPolicy: Boolean = false,
     ): DeviceCapabilityProfile = withContext(Dispatchers.IO) {
         probeLock.withLock {
             val tier0 = staticProfile ?: DeviceCapabilityProfile.staticFor(context)
+            val mediaTekPolicyDisabled =
+                hexagonUnsupportedByPolicy || CapabilityProbePolicy.isMediaTekSoc(tier0.socModel)
             val cached = if (force) null else {
                 currentProfile?.takeIf { it.matchesDevice(tier0) }
                     ?: readCached(context)?.takeIf { it.matchesDevice(tier0) && isCompleteCache(it) }
             }
-            if (allowed == CapabilityProbePolicy.ALL && cached != null && isCompleteCache(cached)) {
+            val allAllowedCached = cached != null && isCompleteCache(cached) &&
+                ProbeBackend.entries.all { backend ->
+                    CapabilityProbePolicy.enabled(allowed, backend) ||
+                        (backend == ProbeBackend.HEXAGON && mediaTekPolicyDisabled &&
+                            CapabilityProbePolicy.unsupportedHtp(cached))
+                }
+            if (allAllowedCached) {
                 currentProfile = cached
                 return@withLock cached
             }
@@ -76,7 +85,11 @@ class CapabilityProbeCoordinator(
             for (backend in ProbeBackend.entries) {
                 results[backend] = when {
                     !CapabilityProbePolicy.enabled(allowed, backend) ->
-                        fallbackCapability(backend, "policy_disabled", CapabilityStatus.UNKNOWN)
+                        if (backend == ProbeBackend.HEXAGON && mediaTekPolicyDisabled) {
+                            fallbackCapability(backend, "policy_disabled", CapabilityStatus.NOT_PRESENT)
+                        } else {
+                            fallbackCapability(backend, "policy_disabled", CapabilityStatus.UNKNOWN)
+                        }
                     cached != null && cacheable(cached, backend) -> cached.backends.getValue(backend)
                     else -> probeOne(context, tier0, backend)
                 }
@@ -112,10 +125,21 @@ class CapabilityProbeCoordinator(
     }
 
     companion object {
+        internal const val DEFAULT_TIMEOUT_MS = 8_000L
         private val default = CapabilityProbeCoordinator()
 
-        suspend fun ensureProfile(context: Context, allowed: Int, force: Boolean = false): DeviceCapabilityProfile =
-            default.ensure(context, force, allowed = allowed)
+        suspend fun ensureProfile(
+            context: Context,
+            allowed: Int,
+            force: Boolean = false,
+            hexagonUnsupportedByPolicy: Boolean = false,
+        ): DeviceCapabilityProfile =
+            default.ensure(
+                context,
+                force,
+                allowed = allowed,
+                hexagonUnsupportedByPolicy = hexagonUnsupportedByPolicy,
+            )
 
         fun cachedProfile(): DeviceCapabilityProfile? = default.currentProfile
 
@@ -174,11 +198,11 @@ class CapabilityProbeCoordinator(
             reasonCode = "${backend.name.lowercase()}_$reason",
         )
 
-        private fun cacheable(profile: DeviceCapabilityProfile, backend: ProbeBackend): Boolean =
+        internal fun cacheable(profile: DeviceCapabilityProfile, backend: ProbeBackend): Boolean =
             CapabilityProbePolicy.ready(profile, backend) ||
                 (backend == ProbeBackend.HEXAGON && CapabilityProbePolicy.unsupportedHtp(profile))
 
-        private fun isCompleteCache(profile: DeviceCapabilityProfile): Boolean =
+        internal fun isCompleteCache(profile: DeviceCapabilityProfile): Boolean =
             profile.status == CapabilityStatus.READY && ProbeBackend.entries.all { cacheable(profile, it) }
 
         private fun cacheFile(context: Context): File? = runCatching {

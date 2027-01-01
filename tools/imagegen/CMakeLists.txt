@@ -99,6 +99,10 @@ set(SD_GGML_SOURCE_DIR "${SDCPP_SOURCE_DIR}/ggml" CACHE PATH "" FORCE)
 # Hexagon backend (HTP/NPU). Requires HEXAGON_SDK_ROOT/HEXAGON_TOOLS_ROOT in
 # the environment; the skels (v73/v75/v79/v81/v85) are built by ExternalProject.
 if(ANDROID)
+    include("${IMAGEGEN_REPO_ROOT}/cmake/reproducible-paths.cmake")
+    mobiinfer_android_reproducible_build("${IMAGEGEN_REPO_ROOT}" "${SDCPP_SOURCE_DIR}")
+    # The DSP skels use a separate toolchain and do not inherit these options.
+    set(MOBIINFER_IMAGEGEN_HTP_PROJECT_INCLUDE "${IMAGEGEN_REPO_ROOT}/cmake/hexagon-reproducible.cmake")
     set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
     set(GGML_HEXAGON_HTP_BUILD_TYPE Release CACHE STRING "" FORCE)
     set(GGML_HEXAGON_HTP_DEBUG OFF CACHE BOOL "" FORCE)

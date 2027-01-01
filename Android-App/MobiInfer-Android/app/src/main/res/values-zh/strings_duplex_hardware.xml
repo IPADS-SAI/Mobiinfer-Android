@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="duplex_hardware_flashlight_on">手电筒已开启</string>
+    <string name="duplex_hardware_flashlight_off">手电筒已关闭</string>
+    <string name="duplex_hardware_turn_flashlight_on">开启手电筒</string>
+    <string name="duplex_hardware_turn_flashlight_off">关闭手电筒</string>
+    <string name="duplex_hardware_flashlight_front_camera">请切换到后置摄像头，再开启手电筒。</string>
+    <string name="duplex_hardware_flashlight_no_flash">此设备没有可用的后置闪光灯。</string>
+    <string name="duplex_hardware_flashlight_camera_in_use">摄像头正忙，请稍后重试。</string>
+    <string name="duplex_hardware_flashlight_camera_unavailable">摄像头不可用。</string>
+    <string name="duplex_hardware_flashlight_permission_denied">没有控制手电筒的权限。</string>
+    <string name="duplex_hardware_flashlight_request_failed">无法更改手电筒状态。</string>
+    <string name="duplex_hardware_vibration_sent">已发送振动提醒</string>
+    <string name="duplex_hardware_vibration_unavailable">振动功能不可用。</string>
+    <string name="duplex_hardware_call_ended">通话已结束。</string>
+</resources>

@@ -8,6 +8,8 @@
 #include <fstream>
 #include <memory>
 #include <thread>
+#include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include <cpp-httplib/httplib.h>
@@ -18,10 +20,12 @@
 #include "protocol.h"
 #include "omni.h"
 #include "common.h"
+#include "sampling.h"
 #include "llama.h"
 #include "log.h"
 #include "audition.h"
 #include "vision.h"
+#include "token2wav/token2wav.h"
 
 namespace fs = std::filesystem;
 
@@ -134,29 +138,476 @@ static std::string parent_dir(const std::string & path) {
     return pos == std::string::npos ? "." : path.substr(0, pos);
 }
 
+static std::string join_model_path(const std::string & dir, const std::string & rel) {
+    if (dir.empty()) {
+        return rel;
+    }
+    if (dir.back() == '/' || dir.back() == '\\') {
+        return dir + rel;
+    }
+    return dir + "/" + rel;
+}
+
+std::string resolve_omni_component_path(const std::string & model_root,
+                                        const std::vector<std::string> & candidates) {
+    if (candidates.empty()) {
+        return "";
+    }
+    std::error_code ec;
+    for (const auto & rel : candidates) {
+        const std::string candidate = join_model_path(model_root, rel);
+        if (fs::exists(candidate, ec) && !ec) {
+            return candidate;
+        }
+        ec.clear();
+    }
+    return join_model_path(model_root, candidates.front());
+}
+
 // Derive vision/audio/TTS sub-model paths from the directory of the main -m
-// model (same convention as omni-cli's resolve_model_paths): the llm is the
-// only quantized file, the F16 sub-models live in fixed sub-dirs next to it,
-// so the -m path is enough to locate them all. Only fills paths left unset.
-static void ensure_omni_model_paths(common_params & params) {
+// model (supports MiniCPM-o 5.5 and MiniCPM-o 4.5 layouts in priority order).
+// Only fills paths left unset so explicit CLI overrides are preserved.
+bool ensure_omni_model_paths(common_params & params) {
     if (params.model.path.empty()) {
-        return;
+        return false;
     }
     const std::string root = parent_dir(params.model.path);
     if (root.empty()) {
-        return;
+        return false;
     }
     if (params.vpm_model.empty()) {
-        params.vpm_model = root + "/vision/MiniCPM-o-4_5-vision-F16.gguf";
+        params.vpm_model = resolve_omni_component_path(root, {
+            "vision/MiniCPM-o-5-vision-F16.gguf",
+            "vision/mmproj-model-f16.gguf",
+            "vision/MiniCPM-o-4_5-vision-F16.gguf",
+        });
     }
     if (params.apm_model.empty()) {
-        params.apm_model = root + "/audio/MiniCPM-o-4_5-audio-F16.gguf";
+        params.apm_model = resolve_omni_component_path(root, {
+            "audio/MiniCPM-o-5-audio-F16.gguf",
+            "audio/minicpmo-apm.gguf",
+            "audio/MiniCPM-o-4_5-audio-F16.gguf",
+        });
     }
     if (params.tts_model.empty()) {
-        params.tts_model = root + "/tts/MiniCPM-o-4_5-tts-F16.gguf";
+        params.tts_model = resolve_omni_component_path(root, {
+            "tts/MiniCPM-o-5-tts-F16.gguf",
+            "tts/MiniCPM-o-4_5-tts-F16.gguf",
+        });
     }
     if (params.tts_bin_dir.empty()) {
-        params.tts_bin_dir = root + "/tts";
+        const std::string default_tts_dir = join_model_path(root, "tts");
+        std::error_code ec;
+        if (fs::exists(default_tts_dir, ec) || params.tts_model.empty()) {
+            params.tts_bin_dir = default_tts_dir;
+        } else {
+            params.tts_bin_dir = parent_dir(params.tts_model);
+        }
+    }
+    LOG_INF("omni model paths: vision=%s audio=%s tts=%s tts_bin_dir=%s\n",
+            params.vpm_model.c_str(), params.apm_model.c_str(),
+            params.tts_model.c_str(), params.tts_bin_dir.c_str());
+    return true;
+}
+
+// ============================================================================
+// Optional MiniCPM-o 5.5 omni_context field wiring (SFINAE-guarded so builds
+// stay green both before and after omni.h adds the 5.5 duplex fields)
+// ============================================================================
+
+namespace {
+
+template <typename T, typename = void>
+struct has_omni_ls_binary_mode : std::false_type {};
+template <typename T>
+struct has_omni_ls_binary_mode<T, std::void_t<decltype(std::declval<T &>().ls_binary_mode)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_omni_ls_speak_threshold : std::false_type {};
+template <typename T>
+struct has_omni_ls_speak_threshold<T, std::void_t<decltype(std::declval<T &>().ls_speak_threshold)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_omni_duplex_slot_protocol : std::false_type {};
+template <typename T>
+struct has_omni_duplex_slot_protocol<T, std::void_t<decltype(std::declval<T &>().duplex_slot_protocol)>> : std::true_type {};
+
+template <typename Ctx>
+int read_omni_ls_binary_mode(const Ctx * octx) {
+    if constexpr (has_omni_ls_binary_mode<Ctx>::value) {
+        return static_cast<int>(octx->ls_binary_mode);
+    } else {
+        (void) octx;
+        return -1;
+    }
+}
+
+template <typename Ctx>
+void write_omni_ls_binary_mode(Ctx * octx, int val) {
+    if constexpr (has_omni_ls_binary_mode<Ctx>::value) {
+        using FieldT = std::decay_t<decltype(octx->ls_binary_mode)>;
+        if constexpr (std::is_same_v<FieldT, bool>) {
+            if (val >= 0) {
+                octx->ls_binary_mode = (val != 0);
+            }
+        } else {
+            octx->ls_binary_mode = static_cast<FieldT>(val);
+        }
+    } else {
+        (void) octx;
+        (void) val;
+    }
+}
+
+template <typename Ctx>
+float read_omni_ls_speak_threshold(const Ctx * octx) {
+    if constexpr (has_omni_ls_speak_threshold<Ctx>::value) {
+        return static_cast<float>(octx->ls_speak_threshold);
+    } else {
+        (void) octx;
+        return 0.3f;
+    }
+}
+
+template <typename Ctx>
+void write_omni_ls_speak_threshold(Ctx * octx, float val) {
+    if constexpr (has_omni_ls_speak_threshold<Ctx>::value) {
+        octx->ls_speak_threshold = val;
+    } else {
+        (void) octx;
+        (void) val;
+    }
+}
+
+template <typename Ctx>
+int read_omni_duplex_slot_protocol(const Ctx * octx) {
+    if constexpr (has_omni_duplex_slot_protocol<Ctx>::value) {
+        return static_cast<int>(octx->duplex_slot_protocol);
+    } else {
+        (void) octx;
+        return -1;
+    }
+}
+
+template <typename Ctx>
+void write_omni_duplex_slot_protocol(Ctx * octx, int val) {
+    if constexpr (has_omni_duplex_slot_protocol<Ctx>::value) {
+        using FieldT = std::decay_t<decltype(octx->duplex_slot_protocol)>;
+        if constexpr (std::is_same_v<FieldT, bool>) {
+            if (val >= 0) {
+                octx->duplex_slot_protocol = (val != 0);
+            }
+        } else {
+            octx->duplex_slot_protocol = static_cast<FieldT>(val);
+        }
+    } else {
+        (void) octx;
+        (void) val;
+    }
+}
+
+struct OmniContextDefaults {
+    std::string omni_voice_clone_prompt;
+    std::string omni_assistant_prompt;
+    std::string audio_voice_clone_prompt;
+    std::string audio_assistant_prompt;
+    std::string ref_audio_path;
+    int   ls_binary_mode = -1;
+    float ls_speak_threshold = 0.3f;
+    int   duplex_slot_protocol = -1;
+    float length_penalty = 1.0f;
+    float listen_prob_scale = 1.0f;
+    int   force_listen_count = 3;
+    int   max_new_speak_tokens_per_chunk = 26;
+    float tts_temperature = 0.8f;
+    bool  has_sampling_defaults = false;
+    float sampling_temp = 0.8f;
+    float sampling_top_p = 0.95f;
+    int32_t sampling_top_k = 40;
+};
+
+std::mutex g_omni_defaults_mtx;
+std::unordered_map<const omni_context *, OmniContextDefaults> g_omni_defaults;
+
+bool lookup_omni_defaults(const omni_context * octx, OmniContextDefaults & out) {
+    std::lock_guard<std::mutex> lk(g_omni_defaults_mtx);
+    auto it = g_omni_defaults.find(octx);
+    if (it == g_omni_defaults.end()) {
+        return false;
+    }
+    out = it->second;
+    return true;
+}
+
+void rebuild_omni_sampler_if_needed(omni_context * octx) {
+    if (!octx || !octx->params || !octx->model || !octx->ctx_sampler) {
+        return;
+    }
+    common_sampler_free(octx->ctx_sampler);
+    octx->ctx_sampler = common_sampler_init(octx->model, octx->params->sampling);
+}
+
+void restore_omni_defaults(omni_context * octx) {
+    if (!octx) {
+        return;
+    }
+    OmniContextDefaults def;
+    if (!lookup_omni_defaults(octx, def)) {
+        return;
+    }
+    octx->omni_voice_clone_prompt  = def.omni_voice_clone_prompt;
+    octx->omni_assistant_prompt    = def.omni_assistant_prompt;
+    octx->audio_voice_clone_prompt = def.audio_voice_clone_prompt;
+    octx->audio_assistant_prompt   = def.audio_assistant_prompt;
+    octx->ref_audio_path           = def.ref_audio_path;
+    octx->length_penalty           = def.length_penalty;
+    octx->listen_prob_scale        = def.listen_prob_scale;
+    octx->force_listen_count       = def.force_listen_count;
+    octx->max_new_speak_tokens_per_chunk = def.max_new_speak_tokens_per_chunk;
+    octx->tts_temperature          = def.tts_temperature;
+    write_omni_ls_binary_mode(octx, def.ls_binary_mode);
+    write_omni_ls_speak_threshold(octx, def.ls_speak_threshold);
+    write_omni_duplex_slot_protocol(octx, def.duplex_slot_protocol);
+    if (def.has_sampling_defaults && octx->params) {
+        const bool sampling_changed =
+            octx->params->sampling.temp  != def.sampling_temp  ||
+            octx->params->sampling.top_p != def.sampling_top_p ||
+            octx->params->sampling.top_k != def.sampling_top_k;
+        octx->params->sampling.temp  = def.sampling_temp;
+        octx->params->sampling.top_p = def.sampling_top_p;
+        octx->params->sampling.top_k = def.sampling_top_k;
+        if (sampling_changed) {
+            rebuild_omni_sampler_if_needed(octx);
+        }
+    }
+}
+
+} // namespace
+
+void snapshot_omni_defaults(omni_context * octx) {
+    if (!octx) {
+        return;
+    }
+    OmniContextDefaults def;
+    def.omni_voice_clone_prompt  = octx->omni_voice_clone_prompt;
+    def.omni_assistant_prompt    = octx->omni_assistant_prompt;
+    def.audio_voice_clone_prompt = octx->audio_voice_clone_prompt;
+    def.audio_assistant_prompt   = octx->audio_assistant_prompt;
+    def.ref_audio_path           = octx->ref_audio_path;
+    def.length_penalty           = octx->length_penalty;
+    def.listen_prob_scale        = octx->listen_prob_scale;
+    def.force_listen_count       = octx->force_listen_count;
+    def.max_new_speak_tokens_per_chunk = octx->max_new_speak_tokens_per_chunk;
+    def.tts_temperature          = octx->tts_temperature;
+    def.ls_binary_mode           = read_omni_ls_binary_mode(octx);
+    def.ls_speak_threshold       = read_omni_ls_speak_threshold(octx);
+    def.duplex_slot_protocol     = read_omni_duplex_slot_protocol(octx);
+    if (octx->params) {
+        def.has_sampling_defaults = true;
+        def.sampling_temp  = octx->params->sampling.temp;
+        def.sampling_top_p = octx->params->sampling.top_p;
+        def.sampling_top_k = octx->params->sampling.top_k;
+    }
+    std::lock_guard<std::mutex> lk(g_omni_defaults_mtx);
+    g_omni_defaults[octx] = std::move(def);
+}
+
+void forget_omni_defaults(const omni_context * octx) {
+    if (!octx) {
+        return;
+    }
+    OmniContextDefaults def;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_omni_defaults_mtx);
+        auto it = g_omni_defaults.find(octx);
+        if (it != g_omni_defaults.end()) {
+            def = it->second;
+            found = true;
+            g_omni_defaults.erase(it);
+        }
+    }
+    if (found && def.has_sampling_defaults && octx->params) {
+        octx->params->sampling.temp  = def.sampling_temp;
+        octx->params->sampling.top_p = def.sampling_top_p;
+        octx->params->sampling.top_k = def.sampling_top_k;
+    }
+}
+
+void apply_omni_duplex_config(omni_context * octx,
+                              const std::string & ls_decision_mode,
+                              bool has_ls_decision_mode,
+                              float ls_speak_threshold,
+                              bool has_ls_speak_threshold,
+                              int duplex_slot_protocol,
+                              bool has_duplex_slot_protocol) {
+    if (!octx) {
+        return;
+    }
+    OmniContextDefaults def;
+    const bool has_def = lookup_omni_defaults(octx, def);
+
+    if (has_ls_decision_mode) {
+        if (ls_decision_mode == "binary") {
+            write_omni_ls_binary_mode(octx, 1);
+        } else if (ls_decision_mode == "logit_bias") {
+            write_omni_ls_binary_mode(octx, 0);
+        } else {
+            // "auto": restore the model-detected default from omni_init
+            write_omni_ls_binary_mode(octx, has_def ? def.ls_binary_mode : -1);
+        }
+    }
+
+    if (has_ls_speak_threshold) {
+        write_omni_ls_speak_threshold(octx, ls_speak_threshold);
+    }
+
+    if (has_duplex_slot_protocol) {
+        if (duplex_slot_protocol == 0 || duplex_slot_protocol == 1) {
+            write_omni_duplex_slot_protocol(octx, duplex_slot_protocol);
+        } else {
+            // -1: auto — restore the model-detected default from omni_init
+            write_omni_duplex_slot_protocol(octx, has_def ? def.duplex_slot_protocol : -1);
+        }
+    }
+
+    if (octx->duplex_mode) {
+        static const std::string kO45DuplexPrefix =
+            "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
+        static const std::string kO45DuplexSuffix = "<|audio_end|><|im_end|>\n";
+        static const std::string kO55DuplexPrefix =
+            "<|im_start|>system\nStreaming Omni Conversation.\n<|audio_start|>";
+        static const std::string kO55DuplexSuffix = "<|audio_end|><|im_end|>";
+
+        const bool slot_proto = (read_omni_duplex_slot_protocol(octx) > 0);
+        const bool is_default_duplex_prompt =
+            (octx->omni_voice_clone_prompt == kO45DuplexPrefix || octx->omni_voice_clone_prompt == kO55DuplexPrefix) &&
+            (octx->omni_assistant_prompt   == kO45DuplexSuffix || octx->omni_assistant_prompt   == kO55DuplexSuffix);
+        if (is_default_duplex_prompt) {
+            const std::string & prefix = slot_proto ? kO55DuplexPrefix : kO45DuplexPrefix;
+            const std::string & suffix = slot_proto ? kO55DuplexSuffix : kO45DuplexSuffix;
+            octx->omni_voice_clone_prompt  = prefix;
+            octx->omni_assistant_prompt    = suffix;
+            octx->audio_voice_clone_prompt = prefix;
+            octx->audio_assistant_prompt   = suffix;
+        }
+    }
+
+    if (has_ls_decision_mode || has_ls_speak_threshold || has_duplex_slot_protocol) {
+        LOG_INF("omni duplex config: ls_decision_mode=%s ls_speak_threshold=%.3f duplex_slot_protocol=%d\n",
+                ls_decision_mode.c_str(), ls_speak_threshold, duplex_slot_protocol);
+    }
+}
+
+void apply_omni_system_prompt(omni_context * octx,
+                              const std::string & system_prompt,
+                              bool duplex_mode,
+                              bool use_ref_audio_slot) {
+    if (!octx || system_prompt.empty()) {
+        return;
+    }
+
+    const std::string kAudioStart = "<|audio_start|>";
+    const std::string kAudioEnd   = "<|audio_end|>";
+    const std::string kImEnd      = "<|im_end|>";
+    const std::string kUserStart  = "<|im_start|>user\n";
+    const bool slot_proto = duplex_mode && (read_omni_duplex_slot_protocol(octx) > 0);
+    const std::string duplex_im_end = slot_proto ? kImEnd : (kImEnd + "\n");
+
+    auto set_both = [&](const std::string & vc_prompt, const std::string & asst_prompt) {
+        octx->omni_voice_clone_prompt  = vc_prompt;
+        octx->omni_assistant_prompt    = asst_prompt;
+        octx->audio_voice_clone_prompt = vc_prompt;
+        octx->audio_assistant_prompt   = asst_prompt;
+    };
+
+    // Legacy raw assistant-suffix override (starts with <|audio_end|>)
+    if (system_prompt.rfind(kAudioEnd, 0) == 0) {
+        octx->omni_assistant_prompt  = system_prompt;
+        octx->audio_assistant_prompt = system_prompt;
+        return;
+    }
+
+    // Pre-formatted ChatML system prompt (starts with "<|")
+    if (system_prompt.rfind("<|", 0) == 0) {
+        const size_t pos_as = system_prompt.find(kAudioStart);
+        const size_t pos_ae = (pos_as != std::string::npos)
+            ? system_prompt.find(kAudioEnd, pos_as + kAudioStart.size())
+            : std::string::npos;
+        if (pos_as != std::string::npos && pos_ae != std::string::npos) {
+            set_both(system_prompt.substr(0, pos_as + kAudioStart.size()),
+                     system_prompt.substr(pos_ae));
+            return;
+        }
+
+        const size_t pos_end = system_prompt.find(kImEnd);
+        if (use_ref_audio_slot) {
+            if (pos_end != std::string::npos) {
+                std::string prefix = system_prompt.substr(0, pos_end);
+                if (!prefix.empty() && prefix.back() != '\n') {
+                    prefix += '\n';
+                }
+                std::string suffix = kAudioEnd + system_prompt.substr(pos_end);
+                if (!duplex_mode && suffix.find("<|im_start|>user") == std::string::npos) {
+                    if (!suffix.empty() && suffix.back() != '\n') {
+                        suffix += '\n';
+                    }
+                    suffix += kUserStart;
+                }
+                set_both(prefix + kAudioStart, suffix);
+            } else {
+                std::string prefix = system_prompt;
+                if (!prefix.empty() && prefix.back() != '\n') {
+                    prefix += '\n';
+                }
+                const std::string suffix = duplex_mode
+                    ? (kAudioEnd + duplex_im_end)
+                    : (kAudioEnd + kImEnd + "\n" + kUserStart);
+                set_both(prefix + kAudioStart, suffix);
+            }
+        } else {
+            if (pos_end != std::string::npos) {
+                std::string suffix = system_prompt.substr(pos_end);
+                if (!duplex_mode && suffix.find("<|im_start|>user") == std::string::npos) {
+                    if (!suffix.empty() && suffix.back() != '\n') {
+                        suffix += '\n';
+                    }
+                    suffix += kUserStart;
+                }
+                set_both(system_prompt.substr(0, pos_end), suffix);
+            } else {
+                const std::string suffix = duplex_mode
+                    ? duplex_im_end
+                    : (kImEnd + "\n" + kUserStart);
+                set_both(system_prompt, suffix);
+            }
+        }
+        return;
+    }
+
+    // Plain-text custom system prompt: preserve ChatML framing and ref_audio slot
+    // so stream_prefill(index=0) injects ref_audio cleanly alongside prompt_cache.gguf.
+    std::string sp = system_prompt;
+    while (!sp.empty() && (sp.back() == '\n' || sp.back() == '\r')) {
+        sp.pop_back();
+    }
+
+    if (duplex_mode) {
+        if (use_ref_audio_slot) {
+            set_both("<|im_start|>system\n" + sp + "\n" + kAudioStart,
+                     kAudioEnd + duplex_im_end);
+        } else {
+            set_both("<|im_start|>system\n" + sp,
+                     duplex_im_end);
+        }
+    } else {
+        if (use_ref_audio_slot) {
+            set_both("<|im_start|>system\n模仿音频样本的音色并生成新的内容。\n" + kAudioStart,
+                     kAudioEnd + sp + kImEnd + "\n" + kUserStart);
+        } else {
+            set_both("<|im_start|>system\n" + sp,
+                     kImEnd + "\n" + kUserStart);
+        }
     }
 }
 
@@ -178,6 +629,7 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
                                    const std::string & output_dir) {
     omni_clear_audio_output_cb(octx);
     stop_reusable_octx_threads(octx);
+    restore_omni_defaults(octx);
 
     const bool duplex_mode = (init.mode == "full_duplex");
     octx->async = true;
@@ -193,6 +645,11 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->n_past = 0;
     octx->begin_decode_metrics();
     octx->n_keep = 0;
+    octx->canvas_pos = {0, 0};
+    octx->system_state_snapshot.clear();
+    octx->system_snapshot_n_past = 0;
+    octx->system_snapshot_canvas_pos = {0, 0};
+    sliding_window_reset(octx);
     octx->system_prompt_initialized = false;
     octx->simplex_round_idx = 0;
     octx->wav_turn_base = 0;
@@ -207,63 +664,79 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->tts_condition_length = 0;
     octx->tts_condition_n_embd = 0;
 
+    if (octx->token2wav_initialized && octx->token2wav_session) {
+        octx->token2wav_session->reset();
+        octx->token2wav_buffer = {4218, 4218, 4218};
+        octx->token2wav_wav_idx = 0;
+    }
+
     clear_text_stream_state(octx);
 
     if (octx->ctx_llama) {
         llama_memory_t mem = llama_get_memory(octx->ctx_llama);
         if (mem) {
-            llama_memory_clear(mem, /*data=*/false);
+            llama_memory_clear(mem, /*data=*/true);
         }
     }
     if (octx->ctx_tts_llama) {
         llama_memory_t mem = llama_get_memory(octx->ctx_tts_llama);
         if (mem) {
-            llama_memory_clear(mem, /*data=*/false);
+            llama_memory_clear(mem, /*data=*/true);
         }
     }
     if (octx->ctx_audio) {
         audition_whisper_clear_kv_cache(octx->ctx_audio);
+        audition_reset_streaming_mel_state(octx->ctx_audio);
     }
     if (octx->ctx_vision) {
         vision_set_max_slice_nums(octx->ctx_vision, -1);
     }
-
-    if (!init.system_prompt.empty()) {
-        octx->omni_assistant_prompt = init.system_prompt;
-    }
 }
 
-// Apply the optional opaque init.config (sampling/decoding knobs, §6) onto the
-// context and params. Unknown/missing keys are left at model defaults.
+// Apply the optional opaque init.config (sampling/decoding knobs, §6) and
+// structured SessionConfig (MiniCPM-o 5.5 duplex options) onto context/params.
+// Unknown/missing keys are left at model defaults.
 static void apply_session_config(common_params & params, omni_context * octx, const ParsedSessionInit & init) {
-    if (!init.config.is_object()) {
-        return;
+    bool sampling_mutated = false;
+    if (init.config.is_object()) {
+        if (init.config.contains("length_penalty") && init.config.at("length_penalty").is_number()) {
+            octx->length_penalty = init.config.at("length_penalty").get<float>();
+        }
+        if (init.config.contains("listen_prob_scale") && init.config.at("listen_prob_scale").is_number()) {
+            octx->listen_prob_scale = init.config.at("listen_prob_scale").get<float>();
+        }
+        if (init.config.contains("force_listen_count") && init.config.at("force_listen_count").is_number_integer()) {
+            octx->force_listen_count = init.config.at("force_listen_count").get<int>();
+            octx->force_listen_used = 0;
+        }
+        if (init.config.contains("max_new_speak_tokens_per_chunk") && init.config.at("max_new_speak_tokens_per_chunk").is_number_integer()) {
+            octx->max_new_speak_tokens_per_chunk = init.config.at("max_new_speak_tokens_per_chunk").get<int>();
+        }
+        if (init.config.contains("tts_temperature") && init.config.at("tts_temperature").is_number()) {
+            octx->tts_temperature = init.config.at("tts_temperature").get<float>();
+        }
+        if (init.config.contains("temperature") && init.config.at("temperature").is_number()) {
+            params.sampling.temp = init.config.at("temperature").get<float>();
+            sampling_mutated = true;
+        }
+        if (init.config.contains("top_p") && init.config.at("top_p").is_number()) {
+            params.sampling.top_p = init.config.at("top_p").get<float>();
+            sampling_mutated = true;
+        }
+        if (init.config.contains("top_k") && init.config.at("top_k").is_number_integer()) {
+            params.sampling.top_k = init.config.at("top_k").get<int>();
+            sampling_mutated = true;
+        }
     }
-    if (init.config.contains("length_penalty") && init.config.at("length_penalty").is_number()) {
-        octx->length_penalty = init.config.at("length_penalty").get<float>();
+    if (sampling_mutated) {
+        rebuild_omni_sampler_if_needed(octx);
     }
-    if (init.config.contains("listen_prob_scale") && init.config.at("listen_prob_scale").is_number()) {
-        octx->listen_prob_scale = init.config.at("listen_prob_scale").get<float>();
-    }
-    if (init.config.contains("force_listen_count") && init.config.at("force_listen_count").is_number_integer()) {
-        octx->force_listen_count = init.config.at("force_listen_count").get<int>();
-        octx->force_listen_used = 0;
-    }
-    if (init.config.contains("max_new_speak_tokens_per_chunk") && init.config.at("max_new_speak_tokens_per_chunk").is_number_integer()) {
-        octx->max_new_speak_tokens_per_chunk = init.config.at("max_new_speak_tokens_per_chunk").get<int>();
-    }
-    if (init.config.contains("tts_temperature") && init.config.at("tts_temperature").is_number()) {
-        octx->tts_temperature = init.config.at("tts_temperature").get<float>();
-    }
-    if (init.config.contains("temperature") && init.config.at("temperature").is_number()) {
-        params.sampling.temp = init.config.at("temperature").get<float>();
-    }
-    if (init.config.contains("top_p") && init.config.at("top_p").is_number()) {
-        params.sampling.top_p = init.config.at("top_p").get<float>();
-    }
-    if (init.config.contains("top_k") && init.config.at("top_k").is_number_integer()) {
-        params.sampling.top_k = init.config.at("top_k").get<int>();
-    }
+
+    const auto & sc = init.session_config;
+    apply_omni_duplex_config(octx,
+                             sc.ls_decision_mode, sc.has_ls_decision_mode,
+                             sc.ls_speak_threshold, sc.has_ls_speak_threshold,
+                             sc.duplex_slot_protocol, sc.has_duplex_slot_protocol);
 }
 
 // ============================================================================
@@ -491,11 +964,17 @@ static std::string build_turn_based_chatml_body(const std::vector<ParsedMessage>
 
 // Pick the system/assistant prompt templates for a turn: TTS path uses the
 // voice-clone (ref-audio) system prompt; text-only path uses a plain system
-// message. Mirrors the Python backend's TTS vs no-TTS chat templates.
+// message. Respects custom system_text in both paths.
 static void configure_turn_based_prompt(omni_context * octx,
                                         bool use_tts_template,
                                         const std::string & system_text) {
     if (!octx) {
+        return;
+    }
+
+    if (!system_text.empty()) {
+        apply_omni_system_prompt(octx, system_text, /*duplex_mode=*/false,
+                                 /*use_ref_audio_slot=*/use_tts_template);
         return;
     }
 
@@ -507,13 +986,11 @@ static void configure_turn_based_prompt(omni_context * octx,
         return;
     }
 
-    const std::string sys = system_text.empty()
-        ? "你是一个有用的助手。请准确、清晰地回答用户问题。"
-        : system_text;
+    const std::string default_sys = "你是一个有用的助手。请准确、清晰地回答用户问题。";
 
     // Text-only turn-based chat follows the Python no-TTS path: a normal
     // system message followed by the first user turn. No voice-clone ref audio.
-    octx->omni_voice_clone_prompt = "<|im_start|>system\n" + sys;
+    octx->omni_voice_clone_prompt = "<|im_start|>system\n" + default_sys;
     octx->omni_assistant_prompt = "<|im_end|>\n<|im_start|>user\n";
     octx->audio_voice_clone_prompt = octx->omni_voice_clone_prompt;
     octx->audio_assistant_prompt = octx->omni_assistant_prompt;
@@ -542,6 +1019,10 @@ static std::shared_ptr<omni_context> create_session_octx(
     if (shared_octx && shared_octx->duplex_mode == duplex_mode && shared_octx->use_tts == use_tts) {
         reset_octx_for_session(shared_octx.get(), init, output_dir);
         apply_session_config(p, shared_octx.get(), init);
+        if (!init.system_prompt.empty()) {
+            apply_omni_system_prompt(shared_octx.get(), init.system_prompt, duplex_mode,
+                                     use_tts || !init.ref_audio_b64.empty());
+        }
         LOG_INF("create_session_octx: reused shared octx, duplex=%d, output_dir=%s\n",
                 duplex_mode, output_dir.c_str());
         return shared_octx;
@@ -549,6 +1030,7 @@ static std::shared_ptr<omni_context> create_session_octx(
 
     if (shared_octx) {
         omni_clear_audio_output_cb(shared_octx.get());
+        forget_omni_defaults(shared_octx.get());
         shared_octx.reset();
     }
 
@@ -563,11 +1045,13 @@ static std::shared_ptr<omni_context> create_session_octx(
     auto octx = wrap_omni_context(raw_octx);
     octx->async = true;
     octx->duplex_mode = duplex_mode;
+    snapshot_omni_defaults(octx.get());
     apply_session_config(p, octx.get(), init);
 
-    // Voice clone / system prompt
+    // Voice clone / custom system prompt (preserves ref_audio & prompt_cache alignment)
     if (!init.system_prompt.empty()) {
-        octx->omni_assistant_prompt = init.system_prompt;
+        apply_omni_system_prompt(octx.get(), init.system_prompt, duplex_mode,
+                                 use_tts || !init.ref_audio_b64.empty());
     }
     shared_octx = octx;
 
@@ -632,7 +1116,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         if (!session_id.empty()) {
             std::lock_guard<std::mutex> lock(octx_mutex);
             if (octx && session_mgr.has_session(session_id)) {
-                octx->break_event.store(true);
+                stop_speek(octx.get());
                 {
                     std::lock_guard<std::mutex> lk(octx->text_mtx);
                     octx->text_queue.clear();
@@ -679,7 +1163,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         ~DecodeThreadGuard() {
             if (thread.joinable()) {
                 if (ctx_ref) {
-                    ctx_ref->break_event.store(true);
+                    stop_speek(ctx_ref.get());
                 }
                 thread.join();
             }
@@ -799,19 +1283,25 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     std::weak_ptr<omni_context> octx_weak = octx;
     omni_set_audio_output_cb(
         octx.get(),
-        [audio_state, octx_weak](const float * samples, int n_samples, int /*sample_rate*/, bool /*is_final*/) {
+        [audio_state, octx_weak](const float * samples, int n_samples, int /*sample_rate*/, bool /*is_final*/, uint64_t generation) {
+            auto octx_locked = octx_weak.lock();
+            if (!octx_locked) {
+                return;
+            }
             audio_state->on_audio_chunk(
-                samples, n_samples,
+                samples, n_samples, generation,
+                [&](uint64_t g) {
+                    return g == octx_locked->audio_generation.load() && !octx_locked->session_stop_event.load();
+                },
                 [&](httplib::ws::WebSocket & active_ws,
                     const std::string & sid,
                     const std::string & rid,
-                    std::chrono::steady_clock::time_point resp_start) {
-                    auto octx_locked = octx_weak.lock();
+                    std::chrono::steady_clock::time_point resp_start, const auto & accept_write) {
                     std::string b64 = float32_pcm_to_b64(samples, static_cast<size_t>(n_samples));
                     ProtocolMetrics metrics = make_runtime_metrics(
                         octx_locked.get(), 0.0, 0.0, elapsed_ms(resp_start));
                     json ev = make_audio_delta(sid, rid, b64, metrics);
-                    active_ws.send(ev.dump());
+                    active_ws.send_if(ev.dump(), accept_write);
                 });
         });
 
@@ -858,12 +1348,9 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         const auto t_request_start = std::chrono::steady_clock::now();
         response_seq++;
         std::string response_id = session_id + "_resp_" + std::to_string(response_seq);
-        {
-            std::lock_guard<std::mutex> lk(audio_state->mtx);
-            audio_state->response_id = response_id; // update for audio callback
-            audio_state->response_start = t_request_start;
-            audio_state->emitted_audio = false;
-        }
+        audio_state->transition_response(ws, response_id, t_request_start, [&] {
+            return omni_advance_audio_generation(octx.get());
+        });
 
         // Branch: full_duplex vs turn_based. The input shape MUST match the
         // session mode (schema §7.4 / network §7): turn_based MUST carry
@@ -943,7 +1430,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             // The page opens a fresh backend session for every turn. Match the
             // Python backend by preserving message roles in ChatML instead of
             // summarizing history into a single natural-language prompt.
-            const std::string system_text = first_system_text(parsed_msgs);
+            std::string system_text = first_system_text(parsed_msgs);
+            if (system_text.empty()) {
+                system_text = parsed_init.system_prompt;
+            }
             std::string prompt = build_turn_based_chatml_body(parsed_msgs, last_user_msg);
 
             turn_vision_slices = (tmp_files.image_path.empty() ? 0 : 1) + (int)extra_image_paths.size();
@@ -1120,7 +1610,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             }
 
             if (ws_disconnected) {
-                octx->break_event.store(true);
+                stop_speek(octx.get());
                 if (decode_thread.joinable()) decode_thread.join();
                 goto cleanup;
             }
@@ -1238,11 +1728,13 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             // force_listen: caller forces this step to LISTEN — skip decoding
             // and immediately report a listen delta, then wait for next input.
             if (parsed_input.force_listen) {
-                send_event(make_listen_delta(
+                if (!send_event(make_listen_delta(
                     session_id, response_id,
                     make_runtime_metrics(octx.get(), prefill_ms, 0.0,
                                          elapsed_ms(t_request_start), 0,
-                                         turn_vision_slices)));
+                                         turn_vision_slices)))) {
+                    goto cleanup;
+                }
                 continue;
             }
 
@@ -1262,14 +1754,15 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             }
 
             const auto t_generate_start = std::chrono::steady_clock::now();
-            std::thread decode_thread([octx, &octx_mutex, &session_mgr, session_id, debug_dir]() {
+            bool decode_ok = false;
+            std::thread decode_thread([octx, &octx_mutex, &session_mgr, session_id, debug_dir, &decode_ok]() {
                 OmniTextDoneGuard done_guard(octx->text_mtx, octx->text_cv, octx->text_done_flag);
                 std::lock_guard<std::mutex> lock(octx_mutex);
                 if (octx->break_event.load() || !session_mgr.is_active(session_id)) {
                     return;
                 }
                 try {
-                    stream_decode(octx.get(), debug_dir, -1);
+                    decode_ok = stream_decode(octx.get(), debug_dir, -1);
                 } catch (const std::exception & e) {
                     LOG_ERR("WS /backend full_duplex stream_decode threw: %s\n", e.what());
                 } catch (...) {
@@ -1331,7 +1824,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             }
 
             if (ws_disconnected) {
-                octx->break_event.store(true);
+                stop_speek(octx.get());
                 if (decode_thread.joinable()) {
                     decode_thread.join();
                 }
@@ -1343,6 +1836,16 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             }
             if (!session_mgr.is_active(session_id) || octx->break_event.load()) {
                 goto cleanup;
+            }
+            if (!decode_ok) {
+                LOG_WRN("WS /backend discarded full_duplex decode for response %s\n", response_id.c_str());
+                if (!send_event(make_response_done(
+                        session_id, response_id, full_text, "", "decode_failed",
+                        make_runtime_metrics(octx.get(), prefill_ms, elapsed_ms(t_generate_start),
+                                             elapsed_ms(t_request_start), 0, turn_vision_slices)))) {
+                    goto cleanup;
+                }
+                continue;
             }
             double generate_ms = elapsed_ms(t_generate_start);
             {

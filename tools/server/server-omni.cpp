@@ -12,6 +12,7 @@
 #include "omni_ws_sync.h"
 #include "ws_handler.h"
 
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -50,35 +51,104 @@ static void res_error(httplib::Response & res, const json & err) {
     res.set_content(err.dump(), "application/json");
 }
 
+static bool parse_request_json_or_400(const httplib::Request & req, httplib::Response & res, json & out) {
+    try {
+        out = json::parse(req.body);
+        if (!out.is_object()) {
+            json err = format_error_response("JSON body must be an object", "invalid_request_error");
+            err["code"] = 400;
+            res_error(res, err);
+            return false;
+        }
+        return true;
+    } catch (const json::parse_error & e) {
+        json err = format_error_response(std::string("Invalid JSON body: ") + e.what(), "invalid_request_error");
+        err["code"] = 400;
+        res_error(res, err);
+        return false;
+    }
+}
+
 static bool server_sent_event(httplib::DataSink & sink, const json & ev) {
     std::string str = "data: " + ev.dump() + "\n\n";
     return sink.write(str.data(), str.size());
 }
 
-static std::string parent_dir(const std::string & path) {
-    const size_t pos = path.find_last_of("/\\");
-    return pos == std::string::npos ? "." : path.substr(0, pos);
+struct HttpDuplexOptions {
+    std::string ls_decision_mode = "auto";  // "auto" | "binary" | "logit_bias"
+    float       ls_speak_threshold = 0.3f;
+    int         duplex_slot_protocol = -1;  // -1: auto, 0: off, 1: on
+    bool        has_ls_decision_mode = false;
+    bool        has_ls_speak_threshold = false;
+    bool        has_duplex_slot_protocol = false;
+};
+
+static bool parse_http_duplex_object(const json & obj, HttpDuplexOptions & out, std::string & error) {
+    if (!obj.is_object()) {
+        return true;
+    }
+    if (obj.contains("ls_decision_mode") && !obj.at("ls_decision_mode").is_null()) {
+        if (!obj.at("ls_decision_mode").is_string()) {
+            error = "invalid ls_decision_mode (expected string: auto, binary, or logit_bias)";
+            return false;
+        }
+        const std::string mode = obj.at("ls_decision_mode").get<std::string>();
+        if (mode != "auto" && mode != "binary" && mode != "logit_bias") {
+            error = "invalid ls_decision_mode: " + mode + " (expected auto, binary, or logit_bias)";
+            return false;
+        }
+        out.ls_decision_mode = mode;
+        out.has_ls_decision_mode = true;
+    }
+    if (obj.contains("ls_speak_threshold") && !obj.at("ls_speak_threshold").is_null()) {
+        if (!obj.at("ls_speak_threshold").is_number()) {
+            error = "invalid ls_speak_threshold (expected number in [0.0, 1.0])";
+            return false;
+        }
+        const float threshold = obj.at("ls_speak_threshold").get<float>();
+        if (!std::isfinite(threshold) || threshold < 0.0f || threshold > 1.0f) {
+            error = "invalid ls_speak_threshold (expected finite number in [0.0, 1.0])";
+            return false;
+        }
+        out.ls_speak_threshold = threshold;
+        out.has_ls_speak_threshold = true;
+    }
+    if (obj.contains("duplex_slot_protocol") && !obj.at("duplex_slot_protocol").is_null()) {
+        if (!obj.at("duplex_slot_protocol").is_number_integer()) {
+            error = "invalid duplex_slot_protocol (expected integer: -1, 0, or 1)";
+            return false;
+        }
+        const auto & raw_proto = obj.at("duplex_slot_protocol");
+        int proto = 0;
+        if (raw_proto.is_number_unsigned()) {
+            const auto proto_u = raw_proto.get<uint64_t>();
+            if (proto_u > 1) {
+                error = "invalid duplex_slot_protocol: " + std::to_string(proto_u) + " (expected -1, 0, or 1)";
+                return false;
+            }
+            proto = static_cast<int>(proto_u);
+        } else {
+            const auto proto_s = raw_proto.get<int64_t>();
+            if (proto_s < -1 || proto_s > 1) {
+                error = "invalid duplex_slot_protocol: " + std::to_string(proto_s) + " (expected -1, 0, or 1)";
+                return false;
+            }
+            proto = static_cast<int>(proto_s);
+        }
+        out.duplex_slot_protocol = proto;
+        out.has_duplex_slot_protocol = true;
+    }
+    return true;
 }
 
-static bool ensure_omni_model_paths_from_llm(common_params & params) {
-    if (params.model.path.empty()) {
+static bool parse_http_duplex_options(const json & data, HttpDuplexOptions & out, std::string & error) {
+    if (!parse_http_duplex_object(data, out, error)) {
         return false;
     }
-    const std::string root = parent_dir(params.model.path);
-    if (root.empty()) {
-        return false;
-    }
-    if (params.vpm_model.empty()) {
-        params.vpm_model = root + "/vision/MiniCPM-o-4_5-vision-F16.gguf";
-    }
-    if (params.apm_model.empty()) {
-        params.apm_model = root + "/audio/MiniCPM-o-4_5-audio-F16.gguf";
-    }
-    if (params.tts_model.empty()) {
-        params.tts_model = root + "/tts/MiniCPM-o-4_5-tts-F16.gguf";
-    }
-    if (params.tts_bin_dir.empty()) {
-        params.tts_bin_dir = root + "/tts";
+    if (data.contains("config") && data.at("config").is_object()) {
+        if (!parse_http_duplex_object(data.at("config"), out, error)) {
+            return false;
+        }
     }
     return true;
 }
@@ -152,7 +222,10 @@ int main(int argc, char ** argv) {
 
     // POST /v1/stream/omni_init
     svr.Post("/v1/stream/omni_init", [&](const httplib::Request & req, httplib::Response & res) {
-        json data = json::parse(req.body);
+        json data;
+        if (!parse_request_json_or_400(req, res, data)) {
+            return;
+        }
 
         if (!data.contains("msg_type") && !data.contains("media_type")) {
             res_error(res, format_error_response("\"msg_type\" or \"media_type\" must be provided"));
@@ -165,7 +238,26 @@ int main(int argc, char ** argv) {
         int tts_gpu_layers = data.value("tts_gpu_layers", 100);
         std::string token2wav_device = data.value("token2wav_device", "gpu:0");
         std::string output_dir = data.value("output_dir", "./tools/omni/output");
-        std::string voice_audio = data.value("voice_audio", "");
+        for (const char * field : {"ref_audio", "voice_audio"}) {
+            const auto value = data.find(field);
+            if (value != data.end() && !value->is_null() && *value != "") {
+                json err = format_error_response(
+                    "Voice reference audio must be uploaded through the /backend WebSocket");
+                err["code"] = 400;
+                res_error(res, err);
+                return;
+            }
+        }
+        std::string system_prompt = json_value<std::string>(data, "system_prompt", "");
+
+        HttpDuplexOptions duplex_opts;
+        std::string duplex_err;
+        if (!parse_http_duplex_options(data, duplex_opts, duplex_err)) {
+            json err = format_error_response(duplex_err);
+            err["code"] = 400;
+            res_error(res, err);
+            return;
+        }
 
         // validate key files
         auto check_file = [&](const std::string & role, const std::string & path) -> bool {
@@ -180,12 +272,12 @@ int main(int argc, char ** argv) {
         };
 
         // Keep legacy HTTP aligned with /backend: the LLM path (-m) anchors the
-        // fixed MiniCPM-o sub-model layout; request model_dir is ignored.
+        // MiniCPM-o (5.5 / 4.5) sub-model layout; request model_dir is ignored.
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
             if (reject_legacy_request(state, res)) return;
 
-            if (!ensure_omni_model_paths_from_llm(params)) {
+            if (!ensure_omni_model_paths(params)) {
                 res_error(res, format_error_response("LLM model path (-m) is required to derive omni model paths"));
                 return;
             }
@@ -199,6 +291,7 @@ int main(int argc, char ** argv) {
 
             if (state.octx) {
                 omni_clear_audio_output_cb(state.octx.get());
+                forget_omni_defaults(state.octx.get());
                 state.octx.reset();
             }
 
@@ -211,13 +304,29 @@ int main(int argc, char ** argv) {
             }
 
             auto octx = wrap_omni_context(raw_octx);
+            snapshot_omni_defaults(octx.get());
 
-            // voice clone / assistant prompt
+            apply_omni_duplex_config(octx.get(),
+                                     duplex_opts.ls_decision_mode, duplex_opts.has_ls_decision_mode,
+                                     duplex_opts.ls_speak_threshold, duplex_opts.has_ls_speak_threshold,
+                                     duplex_opts.duplex_slot_protocol, duplex_opts.has_duplex_slot_protocol);
+
+            // Keep the default reference slot aligned with the TTS prompt cache.
+            if (!system_prompt.empty()) {
+                apply_omni_system_prompt(octx.get(), system_prompt, duplex_mode,
+                                         use_tts);
+            }
+
+            // Explicit low-level voice clone / assistant prompt overrides (backward compatible)
             if (data.contains("voice_clone_prompt") && data["voice_clone_prompt"].is_string()) {
-                octx->omni_voice_clone_prompt = data["voice_clone_prompt"].get<std::string>();
+                const std::string vcp = data["voice_clone_prompt"].get<std::string>();
+                octx->omni_voice_clone_prompt = vcp;
+                octx->audio_voice_clone_prompt = vcp;
             }
             if (data.contains("assistant_prompt") && data["assistant_prompt"].is_string()) {
-                octx->omni_assistant_prompt = data["assistant_prompt"].get<std::string>();
+                const std::string ap = data["assistant_prompt"].get<std::string>();
+                octx->omni_assistant_prompt = ap;
+                octx->audio_assistant_prompt = ap;
             }
 
             state.octx = std::move(octx);
@@ -228,7 +337,10 @@ int main(int argc, char ** argv) {
 
     // POST /v1/stream/prefill
     svr.Post("/v1/stream/prefill", [&](const httplib::Request & req, httplib::Response & res) {
-        json data = json::parse(req.body);
+        json data;
+        if (!parse_request_json_or_400(req, res, data)) {
+            return;
+        }
 
         if (!data.contains("audio_path_prefix") || !data.at("audio_path_prefix").is_string()) {
             res_error(res, format_error_response("\"audio_path_prefix\" must be provided as string"));
@@ -266,7 +378,10 @@ int main(int argc, char ** argv) {
 
     // POST /v1/stream/decode (SSE)
     svr.Post("/v1/stream/decode", [&](const httplib::Request & req, httplib::Response & res) {
-        json data = json::parse(req.body);
+        json data;
+        if (!parse_request_json_or_400(req, res, data)) {
+            return;
+        }
 
         std::string debug_dir = data.value("debug_dir", "./");
         bool stream = data.value("stream", true);
@@ -343,7 +458,7 @@ int main(int argc, char ** argv) {
                     std::shared_ptr<omni_context> ctx_ref;
                     ~WorkerJoiner() {
                         if (t.joinable()) {
-                            ctx_ref->break_event.store(true);
+                            stop_speek(ctx_ref.get());
                             t.join();
                         }
                     }
@@ -389,8 +504,20 @@ int main(int argc, char ** argv) {
 
     // POST /v1/stream/update_session_config
     svr.Post("/v1/stream/update_session_config", [&](const httplib::Request & req, httplib::Response & res) {
-        json data = json::parse(req.body);
+        json data;
+        if (!parse_request_json_or_400(req, res, data)) {
+            return;
+        }
         int media_type = data.value("media_type", -1);
+
+        HttpDuplexOptions duplex_opts;
+        std::string duplex_err;
+        if (!parse_http_duplex_options(data, duplex_opts, duplex_err)) {
+            json err = format_error_response(duplex_err);
+            err["code"] = 400;
+            res_error(res, err);
+            return;
+        }
 
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
@@ -402,6 +529,10 @@ int main(int argc, char ** argv) {
             if (media_type > 0) {
                 state.octx->media_type = media_type;
             }
+            apply_omni_duplex_config(state.octx.get(),
+                                     duplex_opts.ls_decision_mode, duplex_opts.has_ls_decision_mode,
+                                     duplex_opts.ls_speak_threshold, duplex_opts.has_ls_speak_threshold,
+                                     duplex_opts.duplex_slot_protocol, duplex_opts.has_duplex_slot_protocol);
         }
 
         res_ok(res, {{"success", true}});
@@ -453,6 +584,7 @@ int main(int argc, char ** argv) {
         std::lock_guard<std::mutex> lock(state.octx_mutex);
         if (state.octx) {
             omni_clear_audio_output_cb(state.octx.get());
+            forget_omni_defaults(state.octx.get());
             state.octx.reset();
         }
     }

@@ -416,7 +416,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
             ++n_ds_enabled;
             sum_window_slots += layers[(size_t) il].window_width;
             if (sample_exp_bytes == 0) sample_exp_bytes = layer_expert_bytes(layers[(size_t) il]);
-            if (decode_split_layer_enabled(il, probe_rows)) ++n_ds_active;
+            if (decode_split_layer_enabled(il, probe_rows, probe_rows)) ++n_ds_active;
         }
         uint32_t res_num = 0;
         uint32_t res_den = 0;
@@ -454,7 +454,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
         env.dsp_slot_map_stage2              = s2_res.enabled;
         env.dsp_slot_map_stage2_streak       = s2_res.streak;
         env.dsp_slot_map_stage2_warm_promote = s2_res.warm_promote;
-        stage2_auto_max_rows                 = s2_res.max_rows;
+        stage2_auto_max_rows                 = env.dsp_stage2_fixed_window ? 1 : s2_res.max_rows;
         if (s2_res.auto_selected || s2_in.explicit_stage2) {
             moe_log("dsp-slot-stage2: policy=%s enabled=%d phys_avg=%d/%d (%.1f%%) streak=%d max_rows=%d warm_promote=%d decode_split_layers=%d",
                     s2_res.auto_selected ? "auto" : "explicit",
@@ -462,7 +462,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
                     (int) phys_avg_slots, (int) n_expert,
                     n_expert > 0 ? (100.0 * (double) phys_avg_slots / (double) n_expert) : 0.0,
                     (int) s2_res.streak,
-                    (int) s2_res.max_rows,
+                    (int) stage2_effective_max_rows(),
                     s2_res.warm_promote ? 1 : 0,
                     n_ds_active);
         }
@@ -610,7 +610,7 @@ void llama_moe_slot_runtime::impl::resolve_decode_window() {
                 layer_width[il] = 0;
                 continue;
             }
-            const int32_t c_il = moe_idx < per_layer_c.size() ? per_layer_c[moe_idx] : decode_window;
+            const int32_t c_il = moe_idx < per_layer_c.size() ? per_layer_c[moe_idx] : decode_window.load(std::memory_order_relaxed);
             ++moe_idx;
             max_c = std::max(max_c, c_il);
             const int32_t w = c_il + prefetch_slots;
@@ -1717,11 +1717,11 @@ int llama_moe_slot_runtime::lookahead_prefetch_max_rows() const {
 }
 
 int llama_moe_slot_runtime::decode_window() const {
-    return (int) pimpl->decode_window;
+    return pimpl->decode_window.load(std::memory_order_relaxed);
 }
 
 int llama_moe_slot_runtime::window_max_rows() const {
-    return (int) pimpl->window_max_rows;
+    return pimpl->window_max_rows.load(std::memory_order_relaxed);
 }
 
 uint64_t llama_moe_slot_runtime::window_generation() const {
@@ -1999,6 +1999,9 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ub
         // pending reads, unmaps one cold backing and preserves the other slots.
         if (!s.pager || decode_in_flight() || s.paging_quarantined_bytes) return false;
         if (!attn) return false;
+        // Finish asynchronous ledger updates before pricing or recycling banks.
+        s.join_pf_delta_prealloc(/*cancel=*/false);
+        if (s.paging_quarantined_bytes) return false;
         const bool first = !s.engram.charge;
         s.engram.indices = llama_qwen4_ple_indices(s.model.hparams, &ubatch, attn, s.engram.prev);
         s.engram.record(s.engram.indices);

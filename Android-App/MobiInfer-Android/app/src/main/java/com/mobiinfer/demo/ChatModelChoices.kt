@@ -15,7 +15,15 @@ internal data class ChatModelChoice(
     val installed: Boolean,
     @StringRes val modality: Int,
     @StringRes val video: Int? = null,
-)
+    val isOmni: Boolean = false,
+    val supportsDuplex: Boolean = false,
+) {
+    fun omniBadgeLabel(): String? = when {
+        supportsDuplex -> "Omni · Full-Duplex"
+        isOmni -> "Omni"
+        else -> null
+    }
+}
 
 internal fun chatModelChoices(
     models: List<ModelInfo>,
@@ -40,17 +48,20 @@ internal fun chatModelChoices(
         val usable = hasVision && if (isResident) {
             residentVideo
         } else {
-            LlamaPerformanceStatsParser.isVideoUnderstandingVersion(ModelStorage.inferMinicpmvVersion(model))
+            model.isOmni ||
+                LlamaPerformanceStatsParser.isVideoUnderstandingVersion(ModelStorage.inferMinicpmvVersion(model))
         }
         if (usable) R.string.model_option_video else R.string.model_option_video_unavailable
     } else {
         null
     }
     ChatModelChoice(
-        model,
-        installed,
-        if (hasVision) R.string.model_option_vision else R.string.model_option_text,
-        video,
+        model = model,
+        installed = installed,
+        modality = if (hasVision) R.string.model_option_vision else R.string.model_option_text,
+        video = video,
+        isOmni = model.isOmni,
+        supportsDuplex = model.supportsDuplex,
     )
 }.sortedByDescending { it.installed }
 
@@ -75,7 +86,13 @@ internal class ChatModelChoiceAdapter(
             ModelFamilyGroup.localizedDisplayName(context, choice.model)
         } else choice.model.displayName
         val notice = choice.model.currentCompatibility().notice()
-        row.findViewById<TextView>(R.id.tv_option_modality).setText(notice ?: choice.modality)
+        val modalityView = row.findViewById<TextView>(R.id.tv_option_modality)
+        val omniBadge = if (notice == null) choice.omniBadgeLabel() else null
+        if (omniBadge != null) {
+            modalityView.text = "${context.getString(choice.modality)} · $omniBadge"
+        } else {
+            modalityView.setText(notice ?: choice.modality)
+        }
         row.findViewById<TextView>(R.id.tv_option_video).apply {
             val label = choice.video
             visibility = if (label == null) View.GONE else View.VISIBLE

@@ -174,6 +174,19 @@ int main() {
     ggml_hexagon_session v73{ "HTP0-v73", 4u << 20, 4, 1, 1, 0xffffffffu };
     ggml_hexagon_session nohmx{ "HTP0-nohmx", 8u << 20, 6, 0, 1, 0xffffffffu };
 
+    // MiniCPM-o 5.5 duplex prefill, decode and speculative verification shapes.
+    for (const ggml_hexagon_session * sess : {&v79, &v81, &nohmx}) {
+        const auto expected = sess->n_hmx ? HTP_FA_KERNEL_HMX : HTP_FA_KERNEL_HVX;
+        for (const int64_t context : {512, 4096}) {
+            for (const int64_t batch : {1, 4, 512}) {
+                char message[128];
+                std::snprintf(message, sizeof(message), "%s 16/2 D256 Q8 S=%lld M=%lld",
+                    sess->name, (long long) context, (long long) batch);
+                check(solve_fa_kernel(*sess, 16, 2, 256, 256, context, batch, GGML_TYPE_Q8_0) == expected, message);
+            }
+        }
+    }
+
     // 1. Low eff_G <= 4 (16/8 M=1/2, 32/8 M=1, 16/4 M=1): HVX beats HMX across decode S
     check(solve_fa_kernel(v79, 16, 8, 128, 128,  256, 1) == HTP_FA_KERNEL_HVX, "v79 16/8 S=256 M=1 -> HVX");
     check(solve_fa_kernel(v79, 16, 8, 128, 128, 1024, 1) == HTP_FA_KERNEL_HVX, "v79 16/8 S=1024 M=1 -> HVX");

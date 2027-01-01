@@ -603,7 +603,7 @@ bool fuse_rope_set_rows(const ggml_hexagon_session * sess, htp_opnode & prev, co
         return false;
     }
     const size_t dst_row_bytes = htp_tensor_get_row_size((int) sr_dst->type, (uint32_t) sr_dst->ne[0]);
-    if (sr_dst->nb[1] < dst_row_bytes) return false;
+    if (dst_row_bytes == 0u || sr_dst->nb[1] < dst_row_bytes) return false;
 
     for (const auto * in : prev.inputs) {
         if (in && htp_tensors_overlap(sr_dst, in)) return false;

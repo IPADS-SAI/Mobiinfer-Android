@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_wechat_switch_voice">Switch to voice input</string>
+    <string name="omni_wechat_switch_keyboard">Switch to keyboard</string>
+    <string name="omni_wechat_hold">Hold to talk</string>
+    <string name="omni_wechat_release_send">Release to send, swipe up to cancel</string>
+    <string name="omni_wechat_release_cancel">Release to cancel</string>
+    <string name="omni_wechat_call">Call</string>
+    <string name="omni_wechat_video_call">Video call</string>
+    <string name="omni_wechat_video_subtitle">Live full duplex · Camera on by default</string>
+    <string name="omni_wechat_voice_call">Voice call</string>
+    <string name="omni_wechat_voice_subtitle">Live full duplex · Saves battery, with camera available anytime</string>
+    <string name="omni_wechat_cancel">Cancel</string>
+    <string name="omni_wechat_starting_vision">Starting vision…</string>
+    <string name="omni_wechat_vision_failed">Could not start vision. Your voice call continues.</string>
+    <string name="omni_wechat_accessible_hold">Tap to start or send your recording</string>
+</resources>

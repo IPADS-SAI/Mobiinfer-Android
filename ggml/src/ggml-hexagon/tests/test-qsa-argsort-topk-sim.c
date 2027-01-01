@@ -11,6 +11,10 @@
 
 #if defined(TEST_STAGE_A)
 
+#include <stdint.h>
+#define TOPK_TEST_TRACK_K16_STOP
+static uint32_t g_topk_k16_stop_chunks = 0u;
+
 #include "sim-stubs.h"
 #include "argsort-ops.c"
 
@@ -148,12 +152,223 @@ static void fill_pattern(float * buf, uint32_t ne00, int pat) {
     }
 }
 
+static int verify_topk_a(
+        const char * tag, const float * orig, const int32_t * idxs, uint32_t n, uint32_t k, bool allow_nan) {
+    static uint8_t seen[16384];
+    memset(seen, 0, n);
+    float min_sel = INFINITY;
+    for (uint32_t i = 0; i < k; ++i) {
+        const int32_t id = idxs[i];
+        if (id < 0 || (uint32_t) id >= n || seen[id]) {
+            printf("FAIL %s: bad/dup idx[%u]=%d (n=%u k=%u)\n",
+                   tag, (unsigned) i, (int) id, (unsigned) n, (unsigned) k);
+            return 1;
+        }
+        seen[id] = 1;
+        if (!allow_nan && orig[id] < min_sel) {
+            min_sel = orig[id];
+        }
+    }
+    if (allow_nan) {
+        return 0;
+    }
+    float max_unsel = -INFINITY;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!seen[i] && orig[i] > max_unsel) {
+            max_unsel = orig[i];
+        }
+    }
+    if (min_sel < max_unsel) {
+        printf("FAIL %s: min_sel=%g < max_unsel=%g (n=%u k=%u)\n",
+               tag, (double) min_sel, (double) max_unsel, (unsigned) n, (unsigned) k);
+        return 1;
+    }
+    int32_t max_eq_sel = -1;
+    for (uint32_t i = 0; i < k; ++i) {
+        if (orig[idxs[i]] == min_sel && idxs[i] > max_eq_sel) {
+            max_eq_sel = idxs[i];
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!seen[i] && orig[i] == min_sel && (int32_t) i < max_eq_sel) {
+            printf("FAIL %s: tie-break unsel=%u < max_eq_sel=%d (n=%u k=%u)\n",
+                   tag, (unsigned) i, (int) max_eq_sel, (unsigned) n, (unsigned) k);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int test_stage_a_topk_parity(uint8_t * vtcm_base) {
+    float *   vals = (float *) vtcm_base;
+    int32_t * idxs = (int32_t *) (vtcm_base + 16384u * sizeof(float));
+    static float orig[16384];
+
+    // k=0 and k==n edge checks
+    for (uint32_t i = 0; i < 64u; ++i) vals[i] = (float) i;
+    memset(idxs, 0x55, 64u * sizeof(int32_t));
+    top_k_hvx_threshold_desc(vals, idxs, 64u, 0u);
+    if (idxs[0] != 0x55555555) {
+        printf("FAIL top_k k=0 modified output\n");
+        return 1;
+    }
+    top_k_hvx_threshold_desc(vals, idxs, 64u, 64u);
+    for (uint32_t i = 0; i < 64u; ++i) {
+        if (idxs[i] != (int32_t) i) {
+            printf("FAIL top_k k=n mismatch at %u: %d\n", (unsigned) i, (int) idxs[i]);
+            return 1;
+        }
+    }
+
+    // Odd n_vecs (515 -> 17 vecs) and even n_vecs with odd tail (16355 -> 512 vecs, rem=3)
+    const uint32_t ns[] = { 256u, 515u, 1024u, 8448u, 15872u, 16355u, 16384u };
+    for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ++ni) {
+        const uint32_t n = ns[ni];
+        const uint32_t k = (n > 514u) ? 514u : (n / 3u);
+        for (int pat = 0; pat < 7; ++pat) {
+            for (uint32_t i = 0; i < n; ++i) {
+                if (pat == 0)      orig[i] = rand_f32_a(-6.0f, 6.0f);
+                else if (pat == 1) orig[i] = 1.0f + (float) (rng_a() & 0xFFFFu) * 1e-5f;
+                else if (pat == 2) orig[i] = ((i % 37u) == 0u) ? rand_f32_a(8.0f, 14.0f) : rand_f32_a(-5.5f, -4.5f);
+                else if (pat == 3) orig[i] = -1.0f - (float) (rng_a() & 0xFFFFFu) * (1.0f / 1048576.0f);
+                else if (pat == 4) orig[i] = (float) ((i * 7u) % 13u) - 6.0f;
+                else if (pat == 5) orig[i] = 42.0f;
+                else               orig[i] = rand_f32_a(-10.0f, 10.0f);
+            }
+            if (pat == 6) {
+                orig[17] = -0.0f; orig[19] = +0.0f;
+                orig[23] = make_f32_a(0x7fc00001u);
+                orig[29] = +INFINITY; orig[31] = -INFINITY;
+            }
+            memcpy(vals, orig, n * sizeof(float));
+            memset(idxs, 0x33, n * sizeof(int32_t));
+            top_k_hvx_threshold_desc(vals, idxs, n, k);
+            if (pat == 6) {
+                if (verify_topk_a("top_k_nan", orig, idxs, n, k, true)) return 1;
+                int found_inf = 0;
+                for (uint32_t j = 0; j < k; ++j) if (idxs[j] == 29) found_inf = 1;
+                if (!found_inf) { printf("FAIL top_k_nan missing +Inf (n=%u)\n", (unsigned) n); return 1; }
+            } else {
+                if (verify_topk_a("top_k_edge", orig, idxs, n, k, false)) {
+                    printf("  (failed at n=%u pat=%d)\n", (unsigned) n, pat);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    // Unaligned indices (+4B -> forces keys16_scratch == NULL + hvx_vec_store_u)
+    {
+        const uint32_t n = 1024u, k = 514u;
+        for (uint32_t i = 0; i < n; ++i) orig[i] = rand_f32_a(-10.0f, 10.0f);
+        memcpy(vals, orig, n * sizeof(float));
+        top_k_hvx_threshold_desc(vals, idxs + 1, n, k);
+        if (verify_topk_a("top_k_unaligned_dst", orig, idxs + 1, n, k, false)) return 1;
+    }
+
+    // TOP_K_BRACKET_MAX == 32 exact boundaries (span==32 and span==33) + NULL k16vecs path
+    for (uint32_t span = 32u; span <= 33u; ++span) {
+        const uint32_t n = 1024u, k = 514u;
+        uint32_t * keys = (uint32_t *) vtcm_base;
+        const uint32_t above_cnt = 500u;
+        uint32_t min_k = 0u, max_k = 0u;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t ku;
+            if (i < above_cnt)             ku = 0xC0200000u + i;
+            else if (i < above_cnt + span) ku = 0xC0100000u + (i - above_cnt) * 0x00000400u;
+            else                           ku = 0xC0000000u + i;
+            keys[i] = ku;
+            if (i == 0u || ku < min_k) min_k = ku;
+            if (i == 0u || ku > max_k) max_k = ku;
+        }
+        static uint32_t ref_keys[1024];
+        memcpy(ref_keys, keys, n * sizeof(uint32_t));
+        g_topk_k16_stop_chunks = 0u;
+        top_k_hvx_threshold_keys_desc(keys, idxs, NULL, n, k, min_k, max_k);
+        if (g_topk_k16_stop_chunks != 0u) {
+            printf("FAIL top_k_span=%u hit k16_stop with NULL k16vecs\n", (unsigned) span);
+            return 1;
+        }
+        static uint8_t seen[1024];
+        memset(seen, 0, n);
+        uint32_t min_sel = 0xffffffffu, max_unsel = 0u;
+        for (uint32_t j = 0; j < k; ++j) {
+            int32_t id = idxs[j];
+            if (id < 0 || (uint32_t) id >= n || seen[id]) {
+                printf("FAIL top_k_span=%u dup/oob\n", (unsigned) span);
+                return 1;
+            }
+            seen[id] = 1;
+            if (ref_keys[id] < min_sel) min_sel = ref_keys[id];
+        }
+        for (uint32_t i = 0; i < n; ++i) if (!seen[i] && ref_keys[i] > max_unsel) max_unsel = ref_keys[i];
+        if (min_sel < max_unsel) {
+            printf("FAIL top_k_span=%u min_sel=%#x < max_unsel=%#x\n",
+                   (unsigned) span, (unsigned) min_sel, (unsigned) max_unsel);
+            return 1;
+        }
+    }
+
+    // Aliased k16vecs == indices regression checks for k > 1024 (multi-chunk write-cursor overtake):
+    // plus path assertion that use_k16_stop fires on safe chunks (chunk 0) without corrupting later chunks.
+    {
+        static const struct { uint32_t n, k, live; } cases[] = {
+            {  3072u,  2051u,  2560u },
+            {  4096u,  3000u,  4096u },
+            { 16384u, 12000u, 16384u },
+        };
+        uint32_t k16_hits_total = 0u;
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const uint32_t n = cases[ci].n, k = cases[ci].k, live = cases[ci].live;
+            for (uint32_t i = 0; i < n; ++i) {
+                orig[i] = (i < live) ? rand_f32_a(-6.0f, 6.0f) : -INFINITY;
+            }
+            memcpy(vals, orig, n * sizeof(float));
+            memset(idxs, 0xA5, n * sizeof(int32_t));
+            g_topk_k16_stop_chunks = 0u;
+            top_k_hvx_threshold_desc(vals, idxs, n, k);
+            k16_hits_total += g_topk_k16_stop_chunks;
+            if (verify_topk_a("top_k_aliased_gt1024", orig, idxs, n, k, false)) {
+                printf("  (failed at n=%u k=%u live=%u k16_chunks=%u)\n",
+                       (unsigned) n, (unsigned) k, (unsigned) live, (unsigned) g_topk_k16_stop_chunks);
+                return 1;
+            }
+        }
+        // Explicit path check: bracket sits strictly on upper-16-bit boundary ((thr&0xffff)==0, (hi&0xffff)==0xffff)
+        // with n=4096, k=514 (safe chunk_use_k16) so g_topk_k16_stop_chunks MUST be > 0.
+        {
+            const uint32_t n = 4096u, k = 514u;
+            for (uint32_t i = 0; i < n; ++i) {
+                // Positive IEEE-754 floats map to 0xC020/0xC010/0xC000 sortable keys (MSB flipped),
+                // placing 500 elements above and 24 inside [0xC0100000, 0xC010FFFF] (stop_bit=16).
+                if (i < 500u)      orig[i] = make_f32_a(0x40200000u + (i & 0x7fu));
+                else if (i < 524u) orig[i] = make_f32_a(0x40100000u + (i - 500u) * 0x00000100u);
+                else               orig[i] = make_f32_a(0x40000000u + i);
+            }
+            memcpy(vals, orig, n * sizeof(float));
+            memset(idxs, 0xA5, n * sizeof(int32_t));
+            g_topk_k16_stop_chunks = 0u;
+            top_k_hvx_threshold_desc(vals, idxs, n, k);
+            if (g_topk_k16_stop_chunks == 0u) {
+                printf("FAIL top_k_k16_stop_path: expected chunk_use_k16 hit\n");
+                return 1;
+            }
+            if (verify_topk_a("top_k_k16_stop_path", orig, idxs, n, k, false)) return 1;
+            k16_hits_total += g_topk_k16_stop_chunks;
+        }
+        printf("PASS  Stage A top_k_hvx_threshold_desc parity "
+               "(7 sizes incl. 515/16355 x 7 pats + unaligned + span=32/33 + k>1024 alias, k16_chunks=%u)\n",
+               (unsigned) k16_hits_total);
+    }
+    return 0;
+}
+
 int test_stage_a_parity(uint8_t * vtcm_base) {
     float *   v_vtcm = (float *) vtcm_base;
     int32_t * i_vtcm = (int32_t *) (vtcm_base + 1024u * sizeof(float));
     float orig[1024];
 
-    const uint32_t sizes[] = { 1, 2, 17, 31, 33, 63, 65, 129, 255, 257, 511, 513, 514, 700, 1023 };
+    const uint32_t sizes[] = { 1, 2, 17, 31, 33, 63, 65, 129, 255, 257, 511, 513, 514, 530, 544, 700, 1023 };
     const int n_sizes = (int) (sizeof(sizes) / sizeof(sizes[0]));
 
     for (int si = 0; si < n_sizes; ++si) {
@@ -249,8 +464,48 @@ int test_stage_a_parity(uint8_t * vtcm_base) {
         }
     }
 
-    printf("PASS  Stage A argsort_padded_hvx parity (15 non-pow2 sizes x 6 patterns x asc/desc + op_argsort(514) M=1,6)\n");
-    return 0;
+    // Also exercise full op_argsort entry point at upper boundary ne00=544, M=1 (K==32 tail-insert path).
+    {
+        const uint32_t M = 1u, ne00 = 544u;
+        float   src_mem[544] __attribute__((aligned(128)));
+        int32_t dst_mem[544] __attribute__((aligned(128)));
+        fill_pattern(src_mem, ne00, 1);
+        memset(dst_mem, 0x55, sizeof(dst_mem));
+        struct htp_sort_vtcm_layout layout;
+        if (!htp_sort_solve_layout(&layout, ne00, M, ne00, 4u, 4u * 1024u * 1024u, false)) {
+            printf("FAIL op_argsort layout solve (ne00=544)\n");
+            return 1;
+        }
+        struct htp_sort_kernel_params kp;
+        memset(&kp, 0, sizeof(kp));
+        kp.n_hvx = layout.n_hvx; kp.order = GGML_SORT_ORDER_DESC; kp.is_top_k = 0u;
+        kp.chunk_elems = layout.chunk_elems; kp.n_chunks = layout.n_chunks;
+        kp.vtcm_size = (uint32_t) layout.total_bytes; kp.merge_elems = layout.merge_elems;
+        kp.n_slots = layout.n_slots; kp.div_ne01 = init_fastdiv_values(M); kp.div_ne01_ne02 = init_fastdiv_values(M);
+        struct htp_tensor t_src; memset(&t_src, 0, sizeof(t_src));
+        t_src.type = HTP_TYPE_F32; t_src.ne[0] = ne00; t_src.ne[1] = M; t_src.ne[2] = 1; t_src.ne[3] = 1;
+        t_src.nb[0] = 4; t_src.nb[1] = ne00 * 4; t_src.nb[2] = t_src.nb[1]; t_src.nb[3] = t_src.nb[2];
+        t_src.data = (uint64_t) (uintptr_t) src_mem;
+        struct htp_tensor t_dst; memset(&t_dst, 0, sizeof(t_dst));
+        t_dst.type = HTP_TYPE_I32; t_dst.ne[0] = ne00; t_dst.ne[1] = M; t_dst.ne[2] = 1; t_dst.ne[3] = 1;
+        t_dst.nb[0] = 4; t_dst.nb[1] = ne00 * 4; t_dst.nb[2] = t_dst.nb[1]; t_dst.nb[3] = t_dst.nb[2];
+        t_dst.data = (uint64_t) (uintptr_t) dst_mem;
+        struct htp_context hctx; memset(&hctx, 0, sizeof(hctx));
+        hctx.vtcm_base = vtcm_base; hctx.vtcm_size = 4u * 1024u * 1024u;
+        hctx.n_hvx = 4u; hctx.n_hvx_div = init_fastdiv_values(4u); hctx.mdev.count = 1u;
+        struct htp_ops_context octx; memset(&octx, 0, sizeof(octx));
+        octx.ctx = &hctx; octx.src[0] = &t_src; octx.dst = &t_dst;
+        memcpy(octx.kernel_params, &kp, sizeof(kp));
+        if (op_argsort(&octx) != HTP_STATUS_OK ||
+            verify_argsort_result("op_argsort(544)", src_mem, dst_mem, ne00, false, false)) {
+            printf("FAIL op_argsort(544)\n");
+            return 1;
+        }
+    }
+
+    printf("PASS  Stage A argsort_padded_hvx parity "
+           "(17 non-pow2 sizes incl. 530/544 x 6 patterns x asc/desc + op_argsort(514,544))\n");
+    return test_stage_a_topk_parity(vtcm_base);
 }
 
 void test_stage_a_bench(uint8_t * vtcm_base) {

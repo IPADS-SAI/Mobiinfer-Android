@@ -1,7 +1,9 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
+import android.system.Os
 import android.util.Log
 import androidx.annotation.Keep
 import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
@@ -169,11 +171,13 @@ class LlamaEngine private constructor(
         internal val deviceSocModel: String
             get() = ModelPrefsStore.currentSocModel()
 
-        internal fun isMediaTekDevice(): Boolean =
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                (Build.SOC_MANUFACTURER.equals("MediaTek", ignoreCase = true) ||
-                    (deviceSocModel.startsWith("MT", ignoreCase = true) &&
-                        deviceSocModel.getOrNull(2)?.isDigit() == true))
+        internal fun isMediaTekDevice(
+            socModel: String = deviceSocModel,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+            socManufacturer: String = if (sdkInt >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER.orEmpty() else "",
+        ): Boolean =
+            (sdkInt >= Build.VERSION_CODES.S && socManufacturer.equals("MediaTek", ignoreCase = true)) ||
+                CapabilityProbePolicy.isMediaTekSoc(socModel)
 
         fun getActiveBackend(): RuntimeBackend = _activeBackend.value
 
@@ -181,6 +185,37 @@ class LlamaEngine private constructor(
 
         /** True on Hexagon v73/v75 devices constrained by the 32-bit HAP_mmap window. */
         fun isLowVmemDevice(): Boolean = activeLowVmem
+
+        /**
+         * True only when an explicit runtime capability profile opted into the
+         * HyperOS DMA-BUF cap. Xiaomi/HyperOS devices are no longer hard-capped
+         * automatically by brand (keeping only the first-launch notice and
+         * default-off elastic resize).
+         */
+        internal fun isHyperOsDmaBufCapped(): Boolean =
+            runtimeCapabilities?.hyperOsDmaBufCapped == true
+
+        /**
+         * Publishes [VisionResolutionPreset.HYPEROS_DMABUF_CAP_ENV] before native
+         * libraries load so C++ vision runtimes default to CPU encoding and
+         * post-encode `mmproj` unloading without clobbering any explicit override.
+         */
+        internal fun syncHyperOsDmaBufCapEnv(
+            hyperOsDmaBufCapped: Boolean,
+            setEnvIfAbsent: (name: String, value: String) -> Unit = { name, value ->
+                Os.setenv(name, value, /*overwrite=*/ false)
+            },
+        ): Boolean {
+            if (!hyperOsDmaBufCapped) return false
+            return runCatchingNonCancellation {
+                setEnvIfAbsent(VisionResolutionPreset.HYPEROS_DMABUF_CAP_ENV, "1")
+                true
+            }.onFailure { err ->
+                runCatchingNonCancellation {
+                    Log.w(TAG, "Failed to export ${VisionResolutionPreset.HYPEROS_DMABUF_CAP_ENV}", err)
+                }
+            }.getOrDefault(false)
+        }
 
         /** Actual backend executing the currently loaded model (may differ from probed after CPU fallback). */
         fun getLoadedBackend(): RuntimeBackend? = loadedBackend
@@ -468,12 +503,62 @@ class LlamaEngine private constructor(
         )
         fun markModelSwitched(context: Context) = ModelPrefsStore.markModelSwitched(context)
         fun consumeModelSwitched(context: Context): Boolean = ModelPrefsStore.consumeModelSwitched(context)
-        fun getImageMaxSliceNums(context: Context): Int = ModelPrefsStore.getImageMaxSliceNums(context)
+        internal fun getImageMaxSliceNums(
+            preferences: SharedPreferences,
+            hyperOsDmaBufCapped: Boolean,
+        ): Int {
+            val hasStored = preferences.contains(ModelPrefsStore.KEY_IMAGE_MAX_SLICE)
+            val stored = if (hasStored) {
+                try {
+                    preferences.getInt(
+                        ModelPrefsStore.KEY_IMAGE_MAX_SLICE,
+                        ModelPrefsStore.DEFAULT_IMAGE_SLICE,
+                    )
+                } catch (_: ClassCastException) {
+                    null
+                }
+            } else {
+                null
+            }
+            return VisionResolutionPreset.resolveEffectiveImageMaxSliceNums(
+                hasStoredValue = hasStored,
+                storedSliceNums = stored,
+                hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+            )
+        }
+
+        fun getImageMaxSliceNums(context: Context): Int =
+            getImageMaxSliceNums(ModelPrefsStore.prefs(context), isHyperOsDmaBufCapped())
         fun setImageMaxSliceNumsPref(context: Context, n: Int) = ModelPrefsStore.setImageMaxSliceNumsPref(context, n)
         fun getImageScaleFactor(context: Context): Float = ModelPrefsStore.getImageScaleFactor(context, getActiveBackend())
         fun setImageScaleFactorPref(context: Context, factor: Float) = ModelPrefsStore.setImageScaleFactorPref(context, factor)
+
+        internal fun getVisionResolutionPreset(
+            preferences: SharedPreferences,
+            hyperOsDmaBufCapped: Boolean,
+        ): VisionResolutionPreset {
+            val hasStored = preferences.contains(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS)
+            val stored = if (hasStored) {
+                try {
+                    preferences.getInt(
+                        ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS,
+                        ModelPrefsStore.DEFAULT_VISION_RESOLUTION_MAX_TOKENS,
+                    )
+                } catch (_: ClassCastException) {
+                    null
+                }
+            } else {
+                null
+            }
+            return VisionResolutionPreset.resolveEffectivePreset(
+                hasStoredValue = hasStored,
+                storedMaxTokens = stored,
+                hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+            )
+        }
+
         fun getVisionResolutionPreset(context: Context): VisionResolutionPreset =
-            ModelPrefsStore.getVisionResolutionPreset(context)
+            getVisionResolutionPreset(ModelPrefsStore.prefs(context), isHyperOsDmaBufCapped())
 
         /**
          * Persists the user's Vision Resolution preset (`256 / 512 / 1024`) and pushes
@@ -672,11 +757,15 @@ class LlamaEngine private constructor(
             isVisionLoadedOnServer = { visionLoadedOnServer },
             hasDeferredVisionOnServer = { deferredVisionRegisteredOnServer },
             hasPendingNativeVideoPrefill = { pendingNativeVideoPrefill },
-            setPendingNativeVideoPrefill = { pendingNativeVideoPrefill = it },
+            setPendingNativeVideoPrefill = {
+                pendingNativeVideoPrefill = it
+                if (!it) consumeDeferredVideoSliceRestoreLocked()
+            },
             isNativeHistorySyncedWithBridge = { nativeHistorySyncedWithBridge },
             syncBridgeHistoryToNativeLocked = { sessionCoordinator.syncBridgeHistoryToNativeLocked() },
             setImageTokenLimitsNative = ::setImageTokenLimitsNative,
             setImageMaxSliceNumsNative = ::setImageMaxSliceNumsNative,
+            setDeferredVideoSliceRestore = { deferredVideoSliceRestore = it },
             prefillImageNative = ::prefillImage,
             prefillImageRgbNative = ::prefillImageRgb,
             nativeErrorSuffix = ::nativeErrorSuffix,
@@ -697,7 +786,10 @@ class LlamaEngine private constructor(
             isReadyForSystemPrompt = { _readyForSystemPrompt },
             setReadyForSystemPrompt = { _readyForSystemPrompt = it },
             setAppliedSystemPrompt = { appliedSystemPrompt = it },
-            setPendingNativeVideoPrefill = { pendingNativeVideoPrefill = it },
+            setPendingNativeVideoPrefill = {
+                pendingNativeVideoPrefill = it
+                if (!it) consumeDeferredVideoSliceRestoreLocked()
+            },
             setLastServerTurnMetrics = { lastServerTurnMetrics = it },
             setNativeHistorySyncedWithBridge = { nativeHistorySyncedWithBridge = it },
             readUriBytes = { visionPrefillCoordinator.readUriBytes(it) },
@@ -714,6 +806,7 @@ class LlamaEngine private constructor(
             consumePendingPressure = ::consumePendingPressure,
             nativeMoeStats = ::nativeMoeStats,
             setVisionLoadedOnServer = { visionLoadedOnServer = it },
+            eagerReplayContextSize = { if (loadedModelIsMoe) 0 else currentLoadedContextSize },
         )
     }
     private val generationCoordinator: LlamaGenerationCoordinator by lazy {
@@ -759,6 +852,7 @@ class LlamaEngine private constructor(
             syncVisionTokenLimitsIfNeeded = { visionPrefillCoordinator.syncVisionTokenLimitsIfNeeded() },
             syncBridgeHistoryToNativeLocked = { sessionCoordinator.syncBridgeHistoryToNativeLocked() },
             prefillNativeImage = { bytes -> prefillImage(bytes, bytes.size) },
+            consumeDeferredVideoSliceRestore = ::consumeDeferredVideoSliceRestoreLocked,
             processUserPromptNative = ::processUserPrompt,
             generateNextTokenNative = ::generateNextToken,
             cancelGenerationNative = ::nativeCancelGeneration,
@@ -965,7 +1059,18 @@ class LlamaEngine private constructor(
     @Volatile
     private var pendingNativeVideoPrefill: Boolean = false
     @Volatile
+    private var deferredVideoSliceRestore: Int? = null
+    @Volatile
     private var nativeHistorySyncedWithBridge: Boolean = true
+
+    private fun consumeDeferredVideoSliceRestoreLocked() {
+        val sliceToRestore = deferredVideoSliceRestore ?: return
+        deferredVideoSliceRestore = null
+        if (nativeLoaded && !_nativeCallTimedOut) {
+            Log.i(TAG, "Restoring deferred image_max_slice_nums=$sliceToRestore after video turn")
+            runCatchingNonCancellation { setImageMaxSliceNumsNative(sliceToRestore) }
+        }
+    }
     @Volatile
     private var lastServerTurnMetrics: ServerFirstChatBridge.TurnPerformanceMetrics? = null
 
@@ -1170,7 +1275,11 @@ class LlamaEngine private constructor(
                     val allowed = DeviceCapabilityProbeNative.restrictBackends(
                         if (initDecision.allowHtp) CapabilityProbePolicy.ALL else CapabilityProbePolicy.VULKAN,
                     )
-                    capabilityProfile = CapabilityProbeCoordinator.ensureProfile(context, allowed)
+                    capabilityProfile = CapabilityProbeCoordinator.ensureProfile(
+                        context,
+                        allowed,
+                        hexagonUnsupportedByPolicy = mediaTek,
+                    )
                     for ((backend, result) in capabilityProfile.backends) {
                         Log.i(TAG, "Isolated probe $backend: ${result.status} ${result.reasonCode}")
                     }
@@ -1179,9 +1288,28 @@ class LlamaEngine private constructor(
                 } catch (e: Throwable) {
                     Log.w(TAG, "Capability probe unavailable, continuing with safe backend fallback", e)
                 }
-                val enabled = DeviceCapabilityProbeNative.restrictBackends(
-                    CapabilityProbePolicy.readyMask(capabilityProfile),
+                // Do not hard-cap Xiaomi/HyperOS devices by brand (keep only the
+                // first-launch NPU mmap notice and default-off elastic resize).
+                val hyperOsDmaBufCapped = false
+                val attemptInProcessHtpFallback = CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
+                    profile = capabilityProfile,
+                    initAllowHtp = initDecision.allowHtp,
+                    mediaTek = mediaTek,
                 )
+                val requestedMask = CapabilityProbePolicy.readyMask(capabilityProfile) or
+                    if (attemptInProcessHtpFallback) CapabilityProbePolicy.HTP else 0
+                if (attemptInProcessHtpFallback) {
+                    val reason = capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode ?: "probe_unavailable"
+                    Log.w(
+                        TAG,
+                        "Isolated HTP probe did not reach READY ($reason); falling back to crash-guarded in-process HTP init",
+                    )
+                    RuntimeLogBuffer.log(
+                        "backend",
+                        "Isolated HTP probe transient failure ($reason); retrying HTP in-process with crash guard",
+                    )
+                }
+                val enabled = DeviceCapabilityProbeNative.restrictBackends(requestedMask)
                 System.loadLibrary("mobiinfer")
                 runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
@@ -1219,6 +1347,24 @@ class LlamaEngine private constructor(
                 val probedBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
                 val probedDesc = runCatchingNonCancellation { nativeGetBackendDescription() }.getOrDefault("")
+                if (probedBackend.isHexagonNpu && !CapabilityProbePolicy.ready(capabilityProfile, ProbeBackend.HEXAGON)) {
+                    val reconciled = CapabilityProbePolicy.reconcileInProcessHtpProfile(
+                        profile = capabilityProfile,
+                        probedBackend = probedBackend,
+                        probedDesc = probedDesc,
+                        fallbackTier0 = { DeviceCapabilityProfile.staticFor(context) },
+                    )
+                    if (reconciled != null) {
+                        capabilityProfile = reconciled
+                        Log.i(TAG, "Reconciled in-process Hexagon NPU capability after isolated probe fallback ($probedDesc)")
+                        RuntimeLogBuffer.log("backend", "Reconciled in-process Hexagon NPU after isolated probe fallback ($probedDesc)")
+                    }
+                }
+                val effectiveEnabledMask = if (probedBackend.isHexagonNpu) {
+                    enabled or CapabilityProbePolicy.HTP
+                } else {
+                    enabled and CapabilityProbePolicy.HTP.inv()
+                }
                 val probedLowVmem = if (probedBackend.isHexagonNpu) {
                     try {
                         nativeIsLowVmem()
@@ -1243,19 +1389,19 @@ class LlamaEngine private constructor(
                     capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode != "hexagon_policy_disabled"
                 runtimeCapabilities = RuntimeCapabilities(
                     profile = capabilityProfile,
-                    enabledMask = enabled,
+                    enabledMask = effectiveEnabledMask,
                     activeBackend = probedBackend,
                     temporaryFallback = temporaryBackendFallback,
                     retryHtpOnRestart = retryHtpProbeOnRestart,
                     imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
-                    hyperOsDmaBufCapped = ModelPrefsStore.isXiaomiDevice(),
+                    hyperOsDmaBufCapped = hyperOsDmaBufCapped,
                 )
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
-                Log.i(TAG, "Probed runtime backend: $probedBackend ($formattedDesc, low_vmem=$probedLowVmem)")
-                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($formattedDesc, low_vmem=$probedLowVmem)")
-                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$formattedDesc low_vmem=$probedLowVmem")
+                Log.i(TAG, "Probed runtime backend: $probedBackend ($formattedDesc, low_vmem=$probedLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
+                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($formattedDesc, low_vmem=$probedLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
+                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$formattedDesc low_vmem=$probedLowVmem hyperos_dmabuf_cap=$hyperOsDmaBufCapped")
                 synchronized(dmaPaceLock) {
                     nativeLoaded = true
                     setDmaPaceModeNative(pendingDmaPaceMode)
@@ -1700,6 +1846,7 @@ class LlamaEngine private constructor(
     suspend fun setImageMaxSliceNums(n: Int) = withContext(llamaDispatcher) {
         val clamped = n.coerceIn(MIN_IMAGE_SLICE, MAX_IMAGE_SLICE)
         setImageMaxSliceNumsPref(context, clamped)
+        deferredVideoSliceRestore = null
         if (_mmprojLoaded) {
             Log.i(TAG, "Live-updating image_max_slice_nums = $clamped")
             setImageMaxSliceNumsNative(clamped)
@@ -1984,8 +2131,7 @@ class LlamaEngine private constructor(
         lastGenerationTruncationReason() == TruncationReason.CONTEXT_LIMIT
 
     /**
-     * True iff the currently loaded mmproj advertises a MiniCPM-V-4.6
-     * family clip (46 / 460 / 461).
+     * Video prefill is available for MiniCPM-V 4.6 family versions and MiniCPM-o 5.5.
      */
     val isVideoUnderstandingSupported: Boolean
         get() {
@@ -2113,6 +2259,41 @@ class LlamaEngine private constructor(
     fun sendUserPrompt(
         message: String,
         predictLength: Int = AUTO_PREDICT_LENGTH
+    ): Flow<String> = streamChatPrompt(message, predictLength, completion = null)
+
+    internal fun isServerFirstActive(): Boolean =
+        isReady && generationCoordinator.isServerFirstActive()
+
+    internal fun streamToolFollowUp(
+        results: List<com.mobiinfer.demo.tools.ToolExecutionResult>,
+        forceFinalSynthesis: Boolean,
+        legacyFallbackPrompt: String,
+        predictLength: Int = AUTO_PREDICT_LENGTH,
+        completion: ReplyCompletion?,
+    ): Flow<String> = flow {
+        require(results.isNotEmpty()) { "Tool follow-up results must not be empty!" }
+        check(_state.value is LlamaState.ModelReady) {
+            "Tool follow-up discarded due to: ${_state.value.javaClass.simpleName}"
+        }
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiCoordinator.isUserExposed,
+        ) {
+            generationCoordinator.streamToolFollowUpTurn(
+                collector = this@flow,
+                results = results,
+                forceFinalSynthesis = forceFinalSynthesis,
+                legacyFallbackPrompt = legacyFallbackPrompt,
+                predictLength = predictLength,
+                completion = completion,
+            )
+        }
+    }.flowOn(llamaDispatcher)
+
+    internal fun streamChatPrompt(
+        message: String,
+        predictLength: Int = AUTO_PREDICT_LENGTH,
+        completion: ReplyCompletion?,
     ): Flow<String> = flow {
         require(message.isNotEmpty()) { "User prompt must not be empty!" }
         check(_state.value is LlamaState.ModelReady) {
@@ -2122,7 +2303,7 @@ class LlamaEngine private constructor(
             isTargetMoe = loadedModelIsMoe,
             exposingExternalApi = localApiCoordinator.isUserExposed,
         ) {
-            generationCoordinator.streamTurn(this@flow, message, predictLength)
+            generationCoordinator.streamTurn(this@flow, message, predictLength, completion)
         }
     }.flowOn(llamaDispatcher)
 
@@ -2303,6 +2484,110 @@ class LlamaEngine private constructor(
     }
 
     /**
+     * Leases the already-resident [model]'s embedded C++ `MoeRuntime` (`llama_model` +
+     * `llama_context`) to an in-process Omni voice/duplex session with zero model reload
+     * (`45s -> <0.5s`), parking `LlamaEngine`'s loopback HTTP listener, pressure poller,
+     * and idle auto-unload while [block] runs and resuming seamlessly in `finally`.
+     *
+     * Note: callers such as [OmniVoiceSession] already hold an outer exclusive
+     * [DualStackArbitrator.withLlmLease], so this method intentionally does NOT
+     * re-enter [withDualStackLlmLease].
+     */
+    internal suspend fun <T> withBorrowedResidentLlm(
+        model: ModelInfo,
+        block: suspend (canBorrow: Boolean) -> T,
+    ): T {
+        if (destroyed.get() || _nativeCallTimedOut || !nativeLoaded) {
+            return block(false)
+        }
+        check(!isLocalApiUserExposed) { "Stop the Local API before starting Omni" }
+
+        val currentId = loadedModelId
+        if (currentId != null && currentId != model.id) {
+            unloadModel()
+            check(!isLoadedForImageArbitration() && activeLocalServerPorts().isEmpty()) {
+                "The existing chat runtime did not unload"
+            }
+            return block(false)
+        }
+
+        cancelVisionPrewarm()
+        cancelGeneration()
+
+        var borrowed = false
+        return try {
+            val canBorrowOnDispatcher = withContext(llamaDispatcher) {
+                if (destroyed.get() || _nativeCallTimedOut || !nativeLoaded) {
+                    return@withContext false
+                }
+                check(!isLocalApiUserExposed) { "Stop the Local API before starting Omni" }
+                val loadedId = loadedModelId
+                when {
+                    loadedId == null -> {
+                        if (_state.value is LlamaState.Error) {
+                            unloadModelInner()
+                        }
+                        false
+                    }
+                    loadedId != model.id -> {
+                        unloadModelInner()
+                        check(!isLoadedForImageArbitration() && activeLocalServerPorts().isEmpty()) {
+                            "The existing chat runtime did not unload"
+                        }
+                        false
+                    }
+                    _state.value is LlamaState.ModelReady && (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) -> {
+                        cancelVisionPrewarm()
+                        cancelGeneration()
+                        pressureController.detach()
+                        localApiCoordinator.stopLocalApiOnDispatcher()
+                        stopLocalApiNative()
+                        localApiCoordinator.resetState(stopService = false)
+                        borrowed = true
+                        _state.value = LlamaState.Generating
+                        RuntimeLogBuffer.log("omni", "Leasing resident ${model.id} LLM to Omni session")
+                        true
+                    }
+                    else -> {
+                        unloadModelInner()
+                        check(!isLoadedForImageArbitration() && activeLocalServerPorts().isEmpty()) {
+                            "The existing chat runtime did not unload"
+                        }
+                        false
+                    }
+                }
+            }
+            block(canBorrowOnDispatcher)
+        } finally {
+            if (borrowed) withContext(NonCancellable + llamaDispatcher) {
+                if (!destroyed.get() && nativeLoaded && !_nativeCallTimedOut && loadedModelId == model.id) {
+                    // Slot 0 KV cache was cleared for Omni; keep ServerFirstChatBridge's
+                    // conversation messages intact so the next Server-First HTTP turn
+                    // replays the full history into the fresh slot, while marking legacy
+                    // JNI history unsynced so any JNI fallback turn also syncs first.
+                    nativeHistorySyncedWithBridge = false
+                    pendingNativeVideoPrefill = false
+                    consumeDeferredVideoSliceRestoreLocked()
+                    lastServerTurnMetrics = null
+                    val statsJson = runCatchingNonCancellation { nativeMoeStats() }.getOrNull()
+                    MemoryPressureController.parseMmprojLoadedFromStats(statsJson)?.let {
+                        visionLoadedOnServer = it
+                    }
+                    lifecycleTracker.recordContextReset("omni_borrowed_llm")
+                    if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
+                        localApiCoordinator.ensureSilentLoopbackListenerLocked()
+                    }
+                    if (_state.value is LlamaState.Generating) {
+                        _state.value = LlamaState.ModelReady
+                    }
+                    pressureController.attach()
+                    RuntimeLogBuffer.log("omni", "Resumed resident ${model.id} LLM after Omni session")
+                }
+            }
+        }
+    }
+
+    /**
      * Frees the model. Runs on a dispatcher that is NOT tied to the caller's
      * job on purpose: it is routinely called from inside a generation coroutine
      * that is being cancelled (generate_image frees the chat model before the
@@ -2335,6 +2620,7 @@ class LlamaEngine private constructor(
         deferredVisionRegisteredOnServer = false
         hasBenchmarkRuntimeOverride = false
         pendingNativeVideoPrefill = false
+        deferredVideoSliceRestore = null
         visionPrefillCoordinator.resetAppliedTokenLimits()
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
         pendingNativeImages.clear()

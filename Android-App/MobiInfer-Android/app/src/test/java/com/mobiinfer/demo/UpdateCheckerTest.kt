@@ -3,8 +3,10 @@ package com.mobiinfer.demo
 import android.content.SharedPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
@@ -24,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.ContinuationInterceptor
 
 class UpdateCheckerTest {
 
@@ -151,10 +154,10 @@ class UpdateCheckerTest {
     @Test
     fun scopesEtagPerUrlAndNeverLeaksPrimaryEtagToFallback() = runBlocking {
         val prefs = FakeSharedPreferences()
-        // Pre-populate both a scoped primary ETag and a legacy unscoped "etag".
+        seedManifest(prefs, primaryUrl, "valid-manifest", "\"primary-v1\"", sampleInfo)
+        // The legacy unscoped ETag must never be sent.
         prefs.edit()
             .putString("etag", "\"legacy-etag\"")
-            .putString(UpdateChecker.etagPrefKey(primaryUrl), "\"primary-v1\"")
             .apply()
 
         val seenRequests = ConcurrentHashMap<String, String>()
@@ -191,48 +194,96 @@ class UpdateCheckerTest {
     }
 
     @Test
-    fun returnsUpToDateOn304FromFastWinnerAndCancelsSlowerSibling() = runBlocking {
+    fun old304WaitsForSlowerMirrorAndNew304ReoffersCachedUpdate() = runBlocking {
         val prefs = FakeSharedPreferences()
-        prefs.edit()
-            .putString(UpdateChecker.etagPrefKey(globalUrl), "\"gh-etag\"")
-            .putString(UpdateChecker.etagPrefKey(primaryUrl), "\"primary-etag\"")
-            .apply()
-
-        val seenEtags = ConcurrentHashMap<String, String>()
-        val primaryEntered = CompletableDeferred<Unit>()
-        val primaryCancelled = CompletableDeferred<Boolean>()
-        val now = UpdateChecker.CHECK_INTERVAL_MS + 2_000L
-        val result = UpdateChecker.checkWithCandidates(
+        val old = sampleInfo.copy(versionCode = 24L)
+        seedManifest(prefs, globalUrl, "old", "old-etag", old)
+        val now = 2 * UpdateChecker.CHECK_INTERVAL_MS + 1L
+        val parser: (String) -> UpdateInfo? = { body ->
+            when (body) {
+                "old" -> old
+                "new" -> sampleInfo
+                else -> null
+            }
+        }
+        // An immediate old 304 must not cancel the slower mirror.
+        val available = UpdateChecker.checkWithCandidates(
             prefs = prefs,
             nowMs = now,
             force = false,
-            installedVersionCode = 25L,
+            installedVersionCode = old.versionCode,
             candidateUrls = listOf(globalUrl, primaryUrl),
             fetcher = { url, etag ->
-                seenEtags[url] = etag ?: "<null>"
                 if (url == globalUrl) {
-                    primaryEntered.await()
+                    assertEquals("old-etag", etag)
                     UpdateChecker.ManifestFetchResult.NotModified
                 } else {
-                    suspendCancellableCoroutine { cont ->
-                        cont.invokeOnCancellation {
-                            primaryCancelled.complete(true)
-                        }
-                        primaryEntered.complete(Unit)
-                    }
+                    assertNull(etag)
+                    delay(50L)
+                    UpdateChecker.ManifestFetchResult.Ok("new", "new-etag")
                 }
+            },
+            parser = parser,
+            logger = {},
+            raceDispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher,
+        )
+        assertEquals(UpdateCheck.Available(sampleInfo), available)
+        assertEquals(now, prefs.getLong("lastCheck", 0L))
+
+        val cached = UpdateChecker.checkWithCandidates(
+            prefs = prefs,
+            nowMs = now + UpdateChecker.CHECK_INTERVAL_MS,
+            force = false,
+            installedVersionCode = old.versionCode,
+            candidateUrls = listOf(globalUrl, primaryUrl),
+            fetcher = { url, etag ->
+                assertEquals(if (url == globalUrl) "old-etag" else "new-etag", etag)
+                UpdateChecker.ManifestFetchResult.NotModified
+            },
+            parser = parser,
+            logger = {},
+        )
+        assertEquals(UpdateCheck.Available(sampleInfo), cached)
+    }
+
+    @Test
+    fun legacyEtagWithoutManifestRequiresFullFetch() = runBlocking {
+        val prefs = FakeSharedPreferences()
+        prefs.edit().putString(UpdateChecker.etagPrefKey(primaryUrl), "legacy").apply()
+        val result = UpdateChecker.checkWithCandidates(
+            prefs = prefs,
+            nowMs = UpdateChecker.CHECK_INTERVAL_MS,
+            force = false,
+            installedVersionCode = sampleInfo.versionCode,
+            candidateUrls = listOf(primaryUrl),
+            fetcher = { _, etag ->
+                assertNull(etag)
+                UpdateChecker.ManifestFetchResult.NotModified
             },
             parser = { sampleInfo },
             logger = {},
         )
+        assertEquals(UpdateCheck.Failed, result)
+        assertEquals(0L, prefs.getLong("lastCheck", 0L))
+    }
 
-        assertEquals(UpdateCheck.UpToDate, result)
-        assertEquals("\"gh-etag\"", seenEtags[globalUrl])
-        assertEquals("\"primary-etag\"", seenEtags[primaryUrl])
-        assertTrue(withTimeout(2_000L) { primaryCancelled.await() })
-        assertEquals(now, prefs.getLong("lastCheck", 0L))
-        assertEquals("\"gh-etag\"", prefs.getString(UpdateChecker.etagPrefKey(globalUrl), null))
-        assertEquals("\"primary-etag\"", prefs.getString(UpdateChecker.etagPrefKey(primaryUrl), null))
+    private suspend fun seedManifest(
+        prefs: SharedPreferences,
+        url: String,
+        body: String,
+        etag: String,
+        info: UpdateInfo,
+    ) {
+        UpdateChecker.checkWithCandidates(
+            prefs = prefs,
+            nowMs = 1L,
+            force = true,
+            installedVersionCode = info.versionCode,
+            candidateUrls = listOf(url),
+            fetcher = { _, _ -> UpdateChecker.ManifestFetchResult.Ok(body, etag) },
+            parser = { if (it == body) info else null },
+            logger = {},
+        )
     }
 
     @Test

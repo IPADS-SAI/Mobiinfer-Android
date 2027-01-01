@@ -105,7 +105,7 @@ class ScannedModelRegistryTest {
             assertTrue(qwen.isHybridGdn)
             assertTrue(qwen.isTextOnly)
             assertFalse(qwen.hasRemoteSources)
-            assertFalse(qwen.hasDirectUrls)
+            assertNull(qwen.weights.gguf.directUrl)
             assertTrue(qwen.ggufBytes!! > 0L)
 
             val custom = byPath.getValue("custom/a/b/c/model-7b-q4_k_m.gguf")
@@ -113,6 +113,100 @@ class ScannedModelRegistryTest {
             assertFalse(custom.isHybridGdn)
             assertFalse(custom.supportsThinking)
             assertEquals("Q4_K_M", custom.quant)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scanRootRegistersVoxCpm2PairAndRestoresTtsSelection() {
+        val root = Files.createTempDirectory("local-voxcpm2").toFile()
+        try {
+            val base = writeVoxCpmGguf(root, "speech/VoxCPM2-BaseLM-Q8_0.gguf", "minicpm4")
+            val acoustic = writeVoxCpmGguf(root, "speech/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 2f)
+
+            val model = ScannedModelRegistry.scanRoot(root).single()
+            assertEquals("speech/${base.name}", model.localRelativePath)
+            assertEquals(acoustic.name, model.acousticFileName)
+            assertEquals(listOf("speech/${base.name}", "speech/${acoustic.name}"), model.localFiles.map { it.path })
+            assertEquals(base.length() + acoustic.length(), model.totalBytes)
+            assertTrue(model.isTts)
+            assertNull(model.mmprojFileName)
+            assertNull(ScannedModelRegistry.directModel(base))
+            assertNull(ScannedModelRegistry.directModel(acoustic))
+
+            val restored = ScannedModelRegistry.parseSnapshot(ScannedModelRegistry.serializeSnapshot(listOf(model))).single()
+            assertEquals(model, restored)
+            ScannedModelRegistry.replaceModelsForTesting(listOf(restored))
+            val selected = requireNotNull(ModelInfo.findModelFor(model.id, RuntimeBackend.CPU))
+            assertTrue(selected.isTts)
+            assertEquals(acoustic.name, selected.acousticFileName)
+            assertTrue(ModelStorage.localModelsExistInRoot(root, selected))
+            assertTrue(acoustic.delete())
+            assertFalse(ModelStorage.localModelsExistInRoot(root, selected))
+            assertTrue(ScannedModelRegistry.scanRoot(root).isEmpty())
+        } finally {
+            ScannedModelRegistry.replaceModelsForTesting(emptyList())
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scanRootRejectsIncompleteOrAmbiguousVoxCpm2Pairs() {
+        val root = Files.createTempDirectory("local-voxcpm2-ambiguous").toFile()
+        try {
+            for (dir in listOf("base-only", "two-bases", "two-acoustics")) {
+                writeVoxCpmGguf(root, "$dir/VoxCPM2-BaseLM-F16.gguf", "minicpm4")
+            }
+            for (dir in listOf("acoustic-only", "two-bases", "two-acoustics")) {
+                writeVoxCpmGguf(root, "$dir/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 2f)
+            }
+            writeVoxCpmGguf(root, "two-bases/VoxCPM2-BaseLM-Q8_0.gguf", "minicpm4")
+            File(root, "two-acoustics/VoxCPM2-Acoustic-F32.gguf").createNewFile()
+
+            assertTrue(ScannedModelRegistry.scanRoot(root).isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scanRootRejectsInvalidVoxCpm2Headers() {
+        val root = Files.createTempDirectory("local-voxcpm2-invalid").toFile()
+        try {
+            for (dir in listOf("wrong-arch", "wrong-version", "missing-version", "truncated", "wrong-base")) {
+                val arch = if (dir == "wrong-base") "llama" else "minicpm4"
+                writeVoxCpmGguf(root, "$dir/VoxCPM2-BaseLM-F16.gguf", arch)
+            }
+            writeVoxCpmGguf(root, "wrong-arch/VoxCPM2-Acoustic-F16.gguf", "minicpm4", 2f)
+            writeVoxCpmGguf(root, "wrong-version/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 1.5f)
+            writeVoxCpmGguf(root, "missing-version/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic")
+            writeVoxCpmGguf(root, "wrong-base/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 2f)
+            val truncated = writeVoxCpmGguf(root, "truncated/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 2f)
+            truncated.writeBytes(truncated.readBytes().dropLast(1).toByteArray())
+            writeVoxCpmGguf(root, "renamed-companion.gguf", "voxcpm-acoustic", 2f)
+
+            assertTrue(ScannedModelRegistry.scanRoot(root).isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ordinaryMiniCpmAndVisionProjectorRemainSelectableBesideIncompleteVoxCpm2() {
+        val root = Files.createTempDirectory("local-minicpm-vision").toFile()
+        try {
+            writeTestGguf(root, "text/MiniCPM-F16.gguf", "minicpm4", "MiniCPM")
+            writeTestGguf(root, "vision/MiniCPM-V-F16.gguf", "minicpmv", "MiniCPM-V")
+            writeTestGguf(root, "vision/mmproj-F16.gguf", "clip", "Projector")
+            writeVoxCpmGguf(root, "vision/VoxCPM2-BaseLM-F16.gguf", "minicpm4")
+            writeVoxCpmGguf(root, "vision/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 1.5f)
+
+            val models = ScannedModelRegistry.scanRoot(root).associateBy { it.ggufFileName }
+            assertEquals(setOf("MiniCPM-F16.gguf", "MiniCPM-V-F16.gguf"), models.keys)
+            assertTrue(models.getValue("MiniCPM-F16.gguf").isTextOnly)
+            assertEquals("mmproj-F16.gguf", models.getValue("MiniCPM-V-F16.gguf").mmprojFileName)
+            assertTrue(models.values.none { it.isTts })
         } finally {
             root.deleteRecursively()
         }
@@ -184,13 +278,11 @@ class ScannedModelRegistryTest {
 
     @Test
     fun scannedModelIsAvailableAndResolvableForBackend() {
-        val scanned = ModelInfo(
+        val scanned = localModelInfo(
             id = "local-test0001",
             displayName = "Qwen3 8B (Q4_K_M, Local)",
-            descriptionResName = "Local GGUF",
             ggufFileName = "Qwen3-8B-Q4_K_M.gguf",
             ggufBytes = 1234L,
-            storageDirName = "local-test0001",
             quant = "Q4_K_M",
             architecture = "qwen35",
             supportsThinkingFromMetadata = true,
@@ -200,7 +292,7 @@ class ScannedModelRegistryTest {
         try {
             val available = ModelInfo.availableModelsFor(RuntimeBackend.CPU)
             assertTrue(available.any { it.id == scanned.id })
-            assertTrue(available.any { it.id == scanned.id })
+            assertEquals(RuntimeBackend.entries.toSet(), scanned.variant.byBackend.keys)
 
             val resolved = ModelInfo.findModelFor(scanned.id, RuntimeBackend.CPU)
             assertNotNull(resolved)
@@ -217,13 +309,11 @@ class ScannedModelRegistryTest {
 
     @Test
     fun legacyLocalCatalogSelectionResolvesToScannedModelByFileName() {
-        val scanned = ModelInfo(
+        val scanned = localModelInfo(
             id = "local-legacy9b",
             displayName = "Qwen3.5-9B (UD-Q4_K_XL, Local)",
-            descriptionResName = "Local GGUF",
             ggufFileName = "Qwen3.5-9B-UD-Q4_K_XL.gguf",
             ggufBytes = 1234L,
-            storageDirName = "local-legacy9b",
             quant = "UD-Q4_K_XL",
             architecture = "qwen35",
             supportsThinkingFromMetadata = true,
@@ -291,7 +381,11 @@ class ScannedModelRegistryTest {
             val models = ScannedModelRegistry.scanRoot(root)
             assertEquals(2, models.size)
 
+            val snapshot = ScannedModelRegistry.serializeSnapshot(models)
+            assertEquals(models, ScannedModelRegistry.parseSnapshot(snapshot))
             val bundle = models.single { it.localBundleDir != null }
+            assertNull(bundle.bundleManifestFile)
+            assertFalse(bundle.hasRemoteSources)
             assertTrue(bundle.id.startsWith("local-"))
             assertEquals("Qwen3.5-35B-A3B (Q4_K_M, Local)", bundle.displayName)
             assertEquals("Q4_K_M", bundle.quant)
@@ -462,10 +556,9 @@ class ScannedModelRegistryTest {
 
     @Test
     fun scannedLocalBundleResolvesForNpuAndNotForCpu() {
-        val bundle = ModelInfo(
+        val bundle = localModelInfo(
             id = "local-bundle0001",
             displayName = "Qwen3.5-35B-A3B (Q4_K_M, Local)",
-            descriptionResName = "Local NPU bundle",
             ggufFileName = "models/qwen35-les-hexagon.gguf",
             mmprojFileName = "models/mmproj.gguf",
             mmprojOptionalForInference = true,
@@ -475,7 +568,6 @@ class ScannedModelRegistryTest {
             expertsLayerCount = 40,
             draftFileName = "models/dspark.gguf",
             draftOptionalForInference = true,
-            storageDirName = "local-bundle0001",
             quant = "Q4_K_M",
             architecture = "qwen35moe",
             localRelativePath = "custom-b/models/qwen35-les-hexagon.gguf",
@@ -485,6 +577,7 @@ class ScannedModelRegistryTest {
         try {
             val npu = ModelInfo.findModelFor(bundle.id, RuntimeBackend.NPU_HEXAGON)
             assertNotNull(npu)
+            assertEquals(setOf(RuntimeBackend.NPU_HEXAGON), bundle.variant.byBackend.keys)
             assertEquals("experts-htp-tiled", npu!!.expertsDirectory)
             assertEquals("custom-b", npu.localBundleDir)
             assertEquals("models/dspark.gguf", npu.draftFileName)
@@ -499,6 +592,42 @@ class ScannedModelRegistryTest {
             )
         } finally {
             ScannedModelRegistry.replaceModelsForTesting(emptyList())
+        }
+    }
+
+    @Test
+    fun localModelContextLimitFollowsGgufMetadataUpTo128kWhileKeepingLowVmemCap() {
+        val root = Files.createTempDirectory("local-ctx-limit").toFile()
+        try {
+            val file = File(root, "llama-64k-q4_k_m.gguf")
+            file.writeBytes(
+                GgufBuilder()
+                    .addString("general.architecture", "llama")
+                    .addString("general.name", "Llama-64K")
+                    .addUint32("llama.context_length", 65_536u)
+                    .build("w"),
+            )
+            val scanned = ScannedModelRegistry.scanRoot(root).single()
+            assertEquals(65_536, scanned.contextLengthFromMetadata)
+            assertEquals(65_536, scanned.maxContextSize)
+            assertEquals(2_048, ModelPrefsStore.effectiveMaxContextSizeFor(scanned, 16_000L, lowVmem = true))
+
+            val restored = ScannedModelRegistry.parseSnapshot(ScannedModelRegistry.serializeSnapshot(listOf(scanned))).single()
+            assertEquals(65_536, restored.contextLengthFromMetadata)
+            assertEquals(65_536, restored.maxContextSize)
+
+            val unknownCtx = localModelInfo(
+                id = "local-unknown-ctx",
+                displayName = "Unknown Ctx (Local)",
+                ggufFileName = "unknown.gguf",
+                localRelativePath = "unknown.gguf",
+                ggufBytes = 1024L,
+                quant = "Q4_K_M",
+                architecture = "llama",
+            )
+            assertEquals(ModelPrefsStore.MAX_ULTRA_LONG_CONTEXT_SIZE, unknownCtx.maxContextSize)
+        } finally {
+            root.deleteRecursively()
         }
     }
 
@@ -518,6 +647,22 @@ class ScannedModelRegistryTest {
             assertNull(ScannedModelRegistry.scanRoot(root).single { it.expertsDirectory != null }.draftFileName)
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    private fun writeVoxCpmGguf(root: File, path: String, arch: String, version: Float? = null): File {
+        val builder = GgufBuilder()
+        val key = "voxcpm.model_version"
+        if (version != null) builder.addUint32(key, version.toRawBits().toUInt())
+        val bytes = builder.addString("general.architecture", arch).build("weight")
+        if (version != null) {
+            // The first KV follows the 24-byte GGUF header and starts with an 8-byte key length.
+            // Mark the 32-bit value as GGUF FLOAT32 (6), as written by the converter.
+            bytes[24 + 8 + key.length] = 6
+        }
+        return File(root, path).apply {
+            parentFile?.mkdirs()
+            writeBytes(bytes)
         }
     }
 

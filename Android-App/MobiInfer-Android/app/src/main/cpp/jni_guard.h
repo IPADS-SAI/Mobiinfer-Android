@@ -309,6 +309,48 @@ inline void jni_catch_all_void_or_throw(Env * env, Fn && fn, OnErr && on_err) no
 using ScopedJniUtfChars         = BasicScopedJniUtfChars<JNIEnv, jstring>;
 using ScopedJniByteArrayElements = BasicScopedJniByteArrayElements<JNIEnv, jbyteArray, jbyte>;
 using ScopedJniIntArrayElements  = BasicScopedJniIntArrayElements<JNIEnv, jintArray, jint>;
+
+// RAII wrapper for JNI GetFloatArrayElements / ReleaseFloatArrayElements.
+class ScopedJniFloatArrayElements {
+public:
+    explicit ScopedJniFloatArrayElements(JNIEnv * env, jfloatArray arr, jint mode = JNI_ABORT) noexcept
+        : env_(env), arr_(arr), data_(nullptr), length_(0), mode_(mode) {
+        if (env_ != nullptr && arr_ != nullptr) {
+            const jsize len = env_->GetArrayLength(arr_);
+            if (len >= 0 && !env_->ExceptionCheck()) {
+                length_ = static_cast<int32_t>(len);
+                if (length_ > 0) {
+                    data_ = env_->GetFloatArrayElements(arr_, nullptr);
+                }
+            }
+        }
+    }
+
+    ~ScopedJniFloatArrayElements() {
+        release();
+    }
+
+    ScopedJniFloatArrayElements(const ScopedJniFloatArrayElements &) = delete;
+    ScopedJniFloatArrayElements & operator=(const ScopedJniFloatArrayElements &) = delete;
+
+    explicit operator bool() const noexcept { return data_ != nullptr && length_ > 0; }
+    const jfloat * data() const noexcept { return data_; }
+    int32_t length() const noexcept { return length_; }
+
+    void release() noexcept {
+        if (env_ != nullptr && arr_ != nullptr && data_ != nullptr) {
+            env_->ReleaseFloatArrayElements(arr_, data_, mode_);
+            data_ = nullptr;
+        }
+    }
+
+private:
+    JNIEnv *    env_;
+    jfloatArray arr_;
+    jfloat *    data_;
+    int32_t     length_;
+    jint        mode_;
+};
 #endif
 
 } // namespace jni_guard

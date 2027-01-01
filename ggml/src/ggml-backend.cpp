@@ -615,17 +615,19 @@ static ggml_backend_event_synchronize_checked_t ggml_backend_get_event_synchroni
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_event_synchronize_checked"));
 }
 
-enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
-    enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
-    const ggml_backend_synchronize_checked_t sync_checked = ggml_backend_get_synchronize_checked(backend);
-    if (sync_checked != NULL) {
-        if (!sync_checked(backend) && err == GGML_STATUS_SUCCESS) {
-            err = GGML_STATUS_FAILED;
-        }
-    } else {
-        ggml_backend_synchronize(backend);
+bool ggml_backend_synchronize_status(ggml_backend_t backend) {
+    const auto sync_checked = ggml_backend_get_synchronize_checked(backend);
+    if (sync_checked) {
+        return sync_checked(backend);
     }
-    return err;
+    ggml_backend_synchronize(backend);
+    return true;
+}
+
+enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    const enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
+    const bool synchronized = ggml_backend_synchronize_status(backend);
+    return !synchronized && err == GGML_STATUS_SUCCESS ? GGML_STATUS_FAILED : err;
 }
 
 enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -1938,8 +1940,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     };
 
                     int id = 0;
-                    while (!ggml_bitset_get(used_ids.data(), id)) {
+                    while (id < n_expert && !ggml_bitset_get(used_ids.data(), id)) {
                         id++;
+                    }
+                    if (id == n_expert) {
+                        continue;
                     }
                     int32_t first_id = id;
                     int32_t last_id = first_id;
@@ -2187,6 +2192,30 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     ggml_backend_sched_reset(sched);
 
     return true;
+}
+
+bool ggml_backend_sched_workspace_is_shareable(ggml_backend_sched_t workspace) {
+    return ggml_gallocr_workspace_is_shareable(workspace->galloc);
+}
+
+bool ggml_backend_sched_alloc_graph_in_workspace(
+        ggml_backend_sched_t sched, struct ggml_cgraph * graph, ggml_backend_sched_t workspace) {
+    GGML_ASSERT(sched->is_reset && !sched->is_alloc);
+    GGML_ASSERT((int) sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
+    if (sched == workspace || sched->n_copies != 1 || workspace->is_alloc ||
+            sched->n_backends != workspace->n_backends) {
+        return false;
+    }
+    for (int i = 0; i < sched->n_backends; ++i) {
+        if (sched->backends[i] != workspace->backends[i] || sched->bufts[i] != workspace->bufts[i]) {
+            return false;
+        }
+    }
+
+    ggml_backend_sched_split_graph(sched, graph);
+    sched->is_alloc = ggml_gallocr_alloc_graph_in_workspace(workspace->galloc, &sched->graph,
+                                                           sched->node_backend_ids, sched->leaf_backend_ids);
+    return sched->is_alloc;
 }
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {

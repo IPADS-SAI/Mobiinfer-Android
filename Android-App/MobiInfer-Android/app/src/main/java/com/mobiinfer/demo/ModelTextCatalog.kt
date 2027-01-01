@@ -12,6 +12,7 @@ import androidx.annotation.StringRes
  * reflection, safe under resource shrinking).
  */
 enum class ModelDescriptionKey(val resName: String) {
+    LOCAL("local_import_label"),
     QWEN4_IQ2_NL_G16("model_desc_qwen4_iq2_nl_g16"),
     QWEN4_MIX23("model_desc_qwen4_mix23"),
     QWEN4_IQ3_NL_G16("model_desc_qwen4_iq3_nl_g16"),
@@ -29,6 +30,8 @@ enum class ModelDescriptionKey(val resName: String) {
     MINICPM5_Q3K("model_desc_minicpm5_q3k"),
     MINICPM5_Q40("model_desc_minicpm5_q40"),
     MINICPM5_Q4KM_STD("model_desc_minicpm5_q4km_std"),
+    MINICPM_O55_HQ3("model_desc_minicpm_o55_hq3"),
+    MINICPM_O55_HQ4("model_desc_minicpm_o55_hq4"),
     V47_NPU("model_desc_v47_npu"),
     SAGE_A1_5("model_desc_sage_a1_5"),
     QWEN3_30B("model_desc_qwen3_30b"),
@@ -41,6 +44,7 @@ enum class ModelDescriptionKey(val resName: String) {
     QWEN4_Q3K_RETIRED("model_desc_qwen4_q3k_retired"),
     QWEN4_Q40_RETIRED("model_desc_qwen4_q40_retired"),
     QWEN4_GSQ_RCO_Q3K_RETIRED("model_desc_qwen4_gsq_rco_q3k_retired"),
+    MINIMAX_H3_PI15_Q4("model_desc_minimax_h3_pi15_q4"),
     QWEN4_Q4K_RETIRED("model_desc_qwen4_q4k_retired");
 
     companion object {
@@ -86,6 +90,7 @@ enum class ModelTierLabelKey(val resName: String) {
 object ModelTextCatalog {
     @StringRes
     fun descriptionRes(key: ModelDescriptionKey): Int = when (key) {
+        ModelDescriptionKey.LOCAL -> R.string.local_import_label
         ModelDescriptionKey.QWEN4_IQ2_NL_G16 -> R.string.model_desc_qwen4_iq2_nl_g16
         ModelDescriptionKey.QWEN4_MIX23 -> R.string.model_desc_qwen4_mix23
         ModelDescriptionKey.QWEN4_IQ3_NL_G16 -> R.string.model_desc_qwen4_iq3_nl_g16
@@ -103,6 +108,8 @@ object ModelTextCatalog {
         ModelDescriptionKey.MINICPM5_Q3K -> R.string.model_desc_minicpm5_q3k
         ModelDescriptionKey.MINICPM5_Q40 -> R.string.model_desc_minicpm5_q40
         ModelDescriptionKey.MINICPM5_Q4KM_STD -> R.string.model_desc_minicpm5_q4km_std
+        ModelDescriptionKey.MINICPM_O55_HQ3 -> R.string.model_desc_minicpm_o55_hq3
+        ModelDescriptionKey.MINICPM_O55_HQ4 -> R.string.model_desc_minicpm_o55_hq4
         ModelDescriptionKey.V47_NPU -> R.string.model_desc_v47_npu
         ModelDescriptionKey.SAGE_A1_5 -> R.string.model_desc_sage_a1_5
         ModelDescriptionKey.QWEN3_30B -> R.string.model_desc_qwen3_30b
@@ -115,6 +122,7 @@ object ModelTextCatalog {
         ModelDescriptionKey.QWEN4_Q3K_RETIRED -> R.string.model_desc_qwen4_q3k_retired
         ModelDescriptionKey.QWEN4_Q40_RETIRED -> R.string.model_desc_qwen4_q40_retired
         ModelDescriptionKey.QWEN4_GSQ_RCO_Q3K_RETIRED -> R.string.model_desc_qwen4_gsq_rco_q3k_retired
+        ModelDescriptionKey.MINIMAX_H3_PI15_Q4 -> R.string.model_desc_minimax_h3_pi15_q4
         ModelDescriptionKey.QWEN4_Q4K_RETIRED -> R.string.model_desc_qwen4_q4k_retired
     }
 

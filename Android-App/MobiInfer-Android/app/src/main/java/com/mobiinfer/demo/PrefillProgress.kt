@@ -1,5 +1,9 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.model.ModelCatalog
+import com.mobiinfer.demo.model.definitions.miniCpm5Family
+import com.mobiinfer.demo.model.definitions.qwen35Family
+
 /**
  * Snapshot of prompt prefill progress emitted between native prompt batches.
  *
@@ -147,9 +151,9 @@ data class PrefillProgress(
 
         /** Model-aware peak Q8_0 KV footprint estimate in MiB for ultra-long context hints. */
         fun estimatedUltraLongPeakKvMb(contextSize: Int, modelId: String?): Int =
-            when {
-                modelId?.startsWith("qwen35-") == true -> estimatedQwen35PeakKvMb(contextSize)
-                modelId?.startsWith("minicpm5-15b-") == true -> estimatedMiniCpm5PeakKvMb(contextSize)
+            when (modelId?.let { ModelCatalog[it]?.family }) {
+                qwen35Family -> estimatedQwen35PeakKvMb(contextSize)
+                miniCpm5Family -> estimatedMiniCpm5PeakKvMb(contextSize)
                 else -> estimatedQwen4PeakKvMb(contextSize)
             }
     }

@@ -187,6 +187,37 @@ class ImageToolTest {
     }
 
     @Test
+    fun systemMessageUsesSlimConflictFreeHintWhenTemplateKnowsTools() {
+        val legacy = SystemPrompts.systemMessage(
+            isChinese = true,
+            toolEnabled = true,
+            defaultWidth = 512,
+            defaultHeight = 512,
+            defaultSteps = 8,
+            defaultCfg = 3.0f,
+            templateKnowsTools = false,
+        )
+        val nativeTools = SystemPrompts.systemMessage(
+            isChinese = true,
+            toolEnabled = true,
+            defaultWidth = 512,
+            defaultHeight = 512,
+            defaultSteps = 8,
+            defaultCfg = 3.0f,
+            templateKnowsTools = true,
+        )
+        assertTrue(legacy.contains(ImageTool.OPEN))
+        assertTrue(legacy.contains("512x512"))
+
+        assertTrue(nativeTools.contains(ImageTool.NAME))
+        assertFalse("native tool prompt must not inject <tool_call>{JSON}", nativeTools.contains(ImageTool.OPEN))
+        assertFalse("native tool prompt must not inject </tool_call>", nativeTools.contains(ImageTool.CLOSE))
+        assertFalse("native tool prompt must not inject JSON braces", nativeTools.contains("{"))
+        assertFalse("native tool prompt must not inject hardcoded 512x512/steps/CFG", nativeTools.contains("512x512"))
+        assertTrue("native tool hint must stay concise (~100-140 chars)", ImageTool.nativeToolPromptHint().length in 90..160)
+    }
+
+    @Test
     fun basePromptsDifferByLanguageAndMatchUserLanguage() {
         val zh = SystemPrompts.base(isChinese = true)
         val en = SystemPrompts.base(isChinese = false)

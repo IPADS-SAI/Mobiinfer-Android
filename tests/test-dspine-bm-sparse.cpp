@@ -23,6 +23,7 @@
 
 #include "../src/llama-context.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-kv-block-index.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-model-config.h"
 #include "../src/llama-model.h"
@@ -1434,6 +1435,118 @@ void test_bm_hadamard_rotated_kv_fallback() {
     std::printf("[PASS] test_bm_hadamard_rotated_kv_fallback\n");
 }
 
+// ── Test 8: Block-Mean (mode=2) Fragmented Unified-KV Split & Cold-Start Chunking ──
+
+void test_bm_fragmented_kv_and_bounded_dma() {
+    // Use n_head=2, n_head_kv=2, n_hd=256 with F32 KV (row_nb = 2048 B) so:
+    //   split_gap_rows = 64 (128 KiB), chunk_rows = 192 (384 KiB), max_buf = 512 KiB.
+    constexpr int32_t kBigNHd   = 256;
+    constexpr int32_t kBigNHead = 2;
+    constexpr size_t  kRowNb    = (size_t) kNHeadKv * (size_t) kBigNHd * sizeof(float); // 2048 B
+
+    const std::string tgt_path = make_tmp_path("tgt_bm_frag");
+    const std::string dft_path = make_tmp_path("dft_bm_frag");
+    write_minicpm5_target_gguf(tgt_path, GGML_TYPE_F32, 6101, kBigNHead, kBigNHd, kBigNHd);
+    write_0gdn_dspine_gguf(dft_path, /*k_sel=*/ 256, /*w_loc=*/ 64, 6102, kBigNHead, kBigNHd, kBigNHd);
+
+    auto devs = cpu_only_devs();
+    llama_model_params mp = llama_model_default_params();
+    mp.devices = devs.data();
+    llama_model * model_tgt = llama_model_load_from_file(tgt_path.c_str(), mp);
+    llama_model * model_dft = llama_model_load_from_file(dft_path.c_str(), mp);
+    CHECK(model_tgt != nullptr && model_dft != nullptr);
+
+    llama_context_params cp_tgt = llama_context_default_params();
+    cp_tgt.n_ctx           = 1024;
+    cp_tgt.n_batch         = 64;
+    cp_tgt.n_seq_max       = 2;
+    cp_tgt.kv_unified      = true;
+    cp_tgt.n_threads       = 4;
+    cp_tgt.n_threads_batch = 4;
+    cp_tgt.type_k          = GGML_TYPE_F32;
+    cp_tgt.type_v          = GGML_TYPE_F32;
+    llama_context * ctx_tgt = llama_init_from_model(model_tgt, cp_tgt);
+    CHECK(ctx_tgt != nullptr);
+
+    llama_context_params cp_dft = llama_context_default_params();
+    cp_dft.n_ctx           = 1024;
+    cp_dft.n_batch         = 64;
+    cp_dft.n_threads       = 4;
+    cp_dft.n_threads_batch = 4;
+    cp_dft.ctx_other       = ctx_tgt;
+    llama_context * ctx_dft = llama_init_from_model(model_dft, cp_dft);
+    CHECK(ctx_dft != nullptr);
+
+    auto decode_seq = [](llama_context * ctx, llama_seq_id sid, int32_t pos0, int32_t n_tok) {
+        int32_t done = 0;
+        while (done < n_tok) {
+            const int32_t chunk = std::min<int32_t>(64, n_tok - done);
+            llama_batch batch = llama_batch_init(chunk, 0, 1);
+            batch.n_tokens = chunk;
+            for (int32_t i = 0; i < chunk; ++i) {
+                batch.token[i]     = (llama_token) ((pos0 + done + i) % (kNVocab - 4) + 3);
+                batch.pos[i]       = pos0 + done + i;
+                batch.n_seq_id[i]  = 1;
+                batch.seq_id[i][0] = sid;
+                batch.logits[i]    = (done + i + 1 == n_tok) ? 1 : 0;
+            }
+            CHECK(llama_decode(ctx, batch) == 0);
+            llama_batch_free(batch);
+            done += chunk;
+        }
+    };
+
+    // Slot 0 prefills 320 cells [0..319] (> k_sel=256 and > chunk_rows=192),
+    // Slot 1 prefills 640 cells [320..959], then Slot 0 decodes at cell 960.
+    decode_seq(ctx_tgt, 0, 0, 320);
+    decode_seq(ctx_tgt, 1, 0, 640);
+    int32_t s0_pos = 320;
+    decode_seq(ctx_tgt, 0, s0_pos++, 1);
+
+    const std::vector<float> h_prev   = make_rand(kH, 6201, 0.35f);
+    const std::vector<float> aux_prev = make_rand(5 * kH, 6202, 0.35f);
+    auto & st = ctx_dft->dspine_step();
+    st.env_cfg.loaded        = true;
+    st.env_cfg.fallback_mode = 2;
+    st.env_cfg.fallback_wloc = 64;
+    st.env_cfg.k_sel_ovr     = 256;
+
+    auto run_step = [&](int32_t anc_pos) {
+        llama_dspine_step_input inp{};
+        inp.anc_tok    = 5;
+        inp.anc_pos    = anc_pos;
+        inp.seq_id     = 0;
+        inp.h_prev     = h_prev.data();
+        inp.aux_prev   = aux_prev.data();
+        inp.valid_prev = true;
+        inp.qsa_n_kv   = -1;
+        llama_token out_toks[4] = {};
+        CHECK(llama_dspine_draft_step(ctx_dft, &inp, out_toks, 4) == 4);
+    };
+
+    // Cold step: chunked fetch caps bm_proxy.raw_k_buf capacity <= 512 KiB even across 961-cell span!
+    run_step(s0_pos - 1);
+    CHECK(st.qsa_n_kv == 256);
+    CHECK(st.bm_proxy.raw_k_buf.capacity() <= LLAMA_KV_SPAN_MAX_BUF_BYTES);
+    CHECK(st.bm_proxy.last_dma_bytes <= 384u * kRowNb);
+
+    // Warm step across Slot 1's 640-cell gap: loc64 splits into 2 runs instead of transferring 704 rows!
+    decode_seq(ctx_tgt, 0, s0_pos++, 1);
+    run_step(s0_pos - 1);
+    CHECK(st.qsa_n_kv == 256);
+    CHECK(st.bm_proxy.raw_k_buf.capacity() <= LLAMA_KV_SPAN_MAX_BUF_BYTES);
+    CHECK(st.bm_proxy.last_dma_bytes <= 130u * kRowNb);
+    CHECK(st.bm_proxy.last_dma_calls <= 4u);
+
+    llama_free(ctx_dft);
+    llama_free(ctx_tgt);
+    llama_model_free(model_dft);
+    llama_model_free(model_tgt);
+    std::remove(tgt_path.c_str());
+    std::remove(dft_path.c_str());
+    std::printf("[PASS] test_bm_fragmented_kv_and_bounded_dma\n");
+}
+
 } // namespace
 
 int main() {
@@ -1449,6 +1562,7 @@ int main() {
     test_0gdn_speculative_dspine_lifecycle();
     test_bm_seq_edit_invalidation_and_tail_rollback();
     test_bm_hadamard_rotated_kv_fallback();
+    test_bm_fragmented_kv_and_bounded_dma();
 
     llama_backend_free();
     std::printf("ALL test-dspine-bm-sparse PASSED\n");

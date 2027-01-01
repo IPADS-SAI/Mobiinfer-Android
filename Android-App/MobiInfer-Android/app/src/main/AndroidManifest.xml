@@ -3,6 +3,16 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- WifiLock (low-latency / high-perf) and best-effort mDNS advertisement
          when the user enables LAN access on the Local API server. -->
@@ -35,8 +45,17 @@
          apps" for this package; ApkUpdater checks and sends them there. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Check for an external Markdown receiver before opening the share sheet. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="text/markdown" />
+        </intent>
+    </queries>
+
     <application
         android:name=".MiniCPMApplication"
+        android:allowAudioPlaybackCapture="true"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -102,6 +121,15 @@
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />
         <activity
+            android:name=".H3VideoActivity"
+            android:screenOrientation="portrait"
+            android:exported="false"
+            android:resizeableActivity="true"
+            android:configChanges="locale|layoutDirection|orientation|screenSize|screenLayout|smallestScreenSize|density"
+            android:label="@string/h3_video_title"
+            android:parentActivityName=".ModelManagerActivity"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
             android:name=".TtsActivity"
             android:screenOrientation="portrait"
             android:exported="false"
@@ -144,6 +172,24 @@
             android:foregroundServiceType="dataSync" />
 
         <service
+            android:name=".OmniScreenShareService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection|microphone" />
+
+        <service
+            android:name=".OmniAccessibilityService"
+            android:exported="true"
+            android:label="@string/a11y_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/omni_accessibility_service_config" />
+        </service>
+
+        <service
             android:name=".LocalApiForegroundService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
@@ -184,6 +230,12 @@
                 android:name="autoStoreLocales"
                 android:value="true" />
         </service>
+        <activity
+            android:name=".OmniVoiceActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/omni_voice_title"
+            android:parentActivityName=".MainActivity" />
     </application>
 
 </manifest>

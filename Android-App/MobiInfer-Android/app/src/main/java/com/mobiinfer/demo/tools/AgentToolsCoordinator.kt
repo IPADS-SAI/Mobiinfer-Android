@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
@@ -14,6 +15,7 @@ import com.mobiinfer.demo.LocalServerChatClient
 import com.mobiinfer.demo.LocaleManager
 import com.mobiinfer.demo.R
 import com.mobiinfer.demo.runCatchingNonCancellation
+import com.mobiinfer.demo.trust.AskPeerAgentTool
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -96,7 +98,15 @@ class AgentToolsEngine(
     },
     private val linuxShellProvider: () -> LinuxShellTool? = { null },
     private val shellErrorLabel: (Int?) -> String = { code -> code?.let { "Exit code $it" } ?: "Timed out" },
+    private val peerAgentToolProvider: () -> AskPeerAgentTool? = { null },
+    private val trustedPeersProvider: () -> List<Pair<String, String>> = { emptyList() },
 ) {
+
+    data class FollowUpTurnRequest(
+        val results: List<ToolExecutionResult>,
+        val forceFinalSynthesis: Boolean,
+        val legacyFollowUpPrompt: String,
+    )
 
     sealed class LoopOutcome {
         /** All agent tools are disabled; caller must keep exact legacy behavior. */
@@ -119,7 +129,8 @@ class AgentToolsEngine(
 
     fun activeConfig(): AgentToolsConfig = AgentToolsPrefsStore.load(prefsProvider())
 
-    fun isAnyToolEnabled(): Boolean = activeConfig().hasAnyEnabledTool || linuxShellProvider() != null
+    fun isAnyToolEnabled(): Boolean =
+        activeConfig().hasAnyEnabledTool || linuxShellProvider() != null || peerAgentToolProvider() != null
 
     /**
      * Secret-free fingerprint of active agent tools + currently registered MCP
@@ -127,10 +138,17 @@ class AgentToolsEngine(
      */
     fun promptFingerprint(): String {
         val cfg = activeConfig()
-        val fingerprint = if (cfg.hasAnyEnabledTool) {
+        var fingerprint = if (cfg.hasAnyEnabledTool) {
             cfg.capabilityFingerprint(activeMcpTools(cfg).map { it.namespacedName })
         } else ""
-        return if (linuxShellProvider() != null) "$fingerprint;${LinuxShellTool.NAME}" else fingerprint
+        if (linuxShellProvider() != null) {
+            fingerprint = "$fingerprint;${LinuxShellTool.NAME}"
+        }
+        if (peerAgentToolProvider() != null) {
+            val peersTag = AgentToolsProtocol.peerPromptSummary(trustedPeersProvider())
+            fingerprint = "$fingerprint;${AskPeerAgentTool.TOOL_NAME}:$peersTag"
+        }
+        return fingerprint
     }
 
     /**
@@ -149,29 +167,45 @@ class AgentToolsEngine(
             .map { it.descriptor }
     }
 
-    fun composeToolSchemasJson(imageToolEnabled: Boolean): String? {
+    fun composeToolSchemasJson(imageToolEnabled: Boolean): String? =
+        selectToolSchemas(imageToolEnabled, contextLength = 0).json
+
+    internal fun selectToolSchemas(
+        imageToolEnabled: Boolean,
+        contextLength: Int,
+    ): AgentToolsProtocol.ToolSchemaSelection {
         val cfg = activeConfig()
-        return AgentToolsProtocol.composeToolSchemasJson(
+        return AgentToolsProtocol.selectToolSchemas(
             imageToolEnabled = imageToolEnabled,
             webFetchEnabled = cfg.webFetchEnabled,
             webSearchEnabled = cfg.webSearchEnabled,
             mcpTools = activeMcpTools(cfg),
             linuxShellEnabled = linuxShellProvider() != null,
+            peerAgentEnabled = peerAgentToolProvider() != null,
+            contextLength = contextLength,
         )
     }
 
     fun composeSystemPrompt(
         baseSystemPrompt: String,
         language: LocaleManager.AppLanguage,
+    ): String = composeSystemPrompt(baseSystemPrompt, language, selectToolSchemas(false, 0))
+
+    internal fun composeSystemPrompt(
+        baseSystemPrompt: String,
+        language: LocaleManager.AppLanguage,
+        schemas: AgentToolsProtocol.ToolSchemaSelection,
     ): String {
-        val cfg = activeConfig()
+        val peerActive = AskPeerAgentTool.TOOL_NAME in schemas.toolNames
         return AgentToolsProtocol.composeSystemPrompt(
             basePrompt = baseSystemPrompt,
             language = language,
-            webFetchEnabled = cfg.webFetchEnabled,
-            webSearchEnabled = cfg.webSearchEnabled,
-            mcpTools = activeMcpTools(cfg),
-            linuxShellEnabled = linuxShellProvider() != null,
+            webFetchEnabled = WebFetchTool.TOOL_NAME in schemas.toolNames,
+            webSearchEnabled = WebSearchTool.TOOL_NAME in schemas.toolNames,
+            mcpTools = schemas.selectedMcpTools,
+            linuxShellEnabled = LinuxShellTool.NAME in schemas.toolNames,
+            peerAgentEnabled = peerActive,
+            trustedPeers = if (peerActive) trustedPeersProvider() else emptyList(),
         )
     }
 
@@ -217,6 +251,7 @@ class AgentToolsEngine(
         config: AgentToolsConfig = activeConfig(),
         consentPrompter: ToolConsentPrompter? = null,
         linuxShell: LinuxShellTool? = linuxShellProvider(),
+        peerAgentTool: AskPeerAgentTool? = peerAgentToolProvider(),
     ): ToolOrchestrator {
         val handlers = LinkedHashMap<String, ToolHandler>()
         if (config.webFetchEnabled) {
@@ -235,11 +270,14 @@ class AgentToolsEngine(
                 val stored = enabledById[registered.serverId] ?: continue
                 if (registered.descriptor.risk == McpToolClassifier.ToolRisk.READ_ONLY || stored.allowWriteTools) {
                     val name = registered.descriptor.namespacedName
-                    if (name != LinuxShellTool.NAME) handlers[name] = sharedMcpHandler
+                    if (name != LinuxShellTool.NAME && name != AskPeerAgentTool.TOOL_NAME) {
+                        handlers[name] = sharedMcpHandler
+                    }
                 }
             }
         }
         if (linuxShell != null) handlers[LinuxShellTool.NAME] = linuxShell
+        if (peerAgentTool != null) handlers[AskPeerAgentTool.TOOL_NAME] = peerAgentTool
         return ToolOrchestrator(
             handlers = handlers,
             consentPrompter = consentPrompter?.let { linuxShell?.consent(it) ?: it },
@@ -267,11 +305,34 @@ class AgentToolsEngine(
         onStatusUpdate: suspend (toolNames: List<String>) -> Unit = {},
         onTraceUpdated: suspend (List<AgentToolsProtocol.AgentToolTraceEntry>) -> Unit = {},
         runFollowUpModelTurn: suspend (followUpPrompt: String) -> String?,
+    ): LoopOutcome = runStructuredToolLoop(
+        rawUserMessage = rawUserMessage,
+        initialModelOutput = initialModelOutput,
+        consentPrompter = consentPrompter,
+        onStatusUpdate = onStatusUpdate,
+        onTraceUpdated = onTraceUpdated,
+        runFollowUpModelTurn = { req -> runFollowUpModelTurn(req.legacyFollowUpPrompt) },
+    )
+
+    /**
+     * Runs the bounded multi-round agent tool loop delivering structured
+     * [ToolExecutionResult] items, [FollowUpTurnRequest.forceFinalSynthesis]
+     * (`tool_choice = "none"`), and a pre-rendered legacy `<tool_response>`
+     * fallback prompt for non-Server-First JNI backends.
+     */
+    suspend fun runStructuredToolLoop(
+        rawUserMessage: String,
+        initialModelOutput: String,
+        consentPrompter: ToolConsentPrompter?,
+        onStatusUpdate: suspend (toolNames: List<String>) -> Unit = {},
+        onTraceUpdated: suspend (List<AgentToolsProtocol.AgentToolTraceEntry>) -> Unit = {},
+        runFollowUpModelTurn: suspend (FollowUpTurnRequest) -> String?,
     ): LoopOutcome {
         val cfg = activeConfig()
         // Bind both policy and handler to the same grant for all rounds of this turn.
         val linuxShell = linuxShellProvider()
-        if (!cfg.hasAnyEnabledTool && linuxShell == null) {
+        val peerAgentTool = peerAgentToolProvider()
+        if (!cfg.hasAnyEnabledTool && linuxShell == null && peerAgentTool == null) {
             return LoopOutcome.PassThrough
         }
 
@@ -284,7 +345,7 @@ class AgentToolsEngine(
 
         val pastedUrls = AgentToolsProtocol.extractUserPastedUrls(rawUserMessage)
         val pastedHosts = ToolOrchestrator.extractHostsFromUrls(pastedUrls)
-        val orchestrator = buildOrchestrator(cfg, consentPrompter, linuxShell)
+        val orchestrator = buildOrchestrator(cfg, consentPrompter, linuxShell, peerAgentTool)
         val turnState = orchestrator.newTurnState(allowedUserPastedHosts = pastedHosts)
 
         val traces = ArrayList<AgentToolsProtocol.AgentToolTraceEntry>()
@@ -347,12 +408,17 @@ class AgentToolsEngine(
             )
 
             currentCoroutineContext().ensureActive()
+            val followUpRequest = FollowUpTurnRequest(
+                results = outcome.results,
+                forceFinalSynthesis = outcome.forceFinalSynthesis,
+                legacyFollowUpPrompt = followUpPrompt,
+            )
             // Pause the tool execution wall-clock timer during on-device LLM
             // prefill/decode so slow 35B MoE Thinking inference does not burn
             // the 45s tool budget before Round 2 executes.
             turnState.pauseWallClock(clockNanos())
             val nextOutput = try {
-                runFollowUpModelTurn(followUpPrompt)
+                runFollowUpModelTurn(followUpRequest)
             } finally {
                 turnState.resumeWallClock(clockNanos())
             } ?: break
@@ -411,6 +477,14 @@ class AgentToolsEngine(
                 risk = McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE,
             )
         }
+        if (normalizedName.equals(AskPeerAgentTool.TOOL_NAME, ignoreCase = true)) {
+            return ToolCallRequest(
+                callId = parsed.callId,
+                toolName = AskPeerAgentTool.TOOL_NAME,
+                argumentsJson = parsed.argumentsJson,
+                risk = AskPeerAgentTool.DEFAULT_RISK,
+            )
+        }
         val registeredMcp = mcpClientManager.findTool(normalizedName)
         // Strictly fail-closed: any unknown or non-READ_ONLY MCP tool is MUTATING_OR_SENSITIVE.
         val risk = registeredMcp?.descriptor?.risk ?: McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE
@@ -443,6 +517,7 @@ internal class AgentToolsCoordinator(
     private val activity: AppCompatActivity,
     private val engineProvider: () -> LlamaEngine?,
 ) {
+    private var lastMcpBudgetNotice: McpBudgetNotice? = null
     private var activeConsentDialog: AlertDialog? = null
     private val blockedLocalPortsCallback: () -> Set<Int> = ::resolveBlockedLocalPorts
 
@@ -471,13 +546,48 @@ internal class AgentToolsCoordinator(
 
     fun promptFingerprint(): String = engine.promptFingerprint()
 
-    fun composeToolSchemasJson(imageToolEnabled: Boolean): String? =
-        engine.composeToolSchemasJson(imageToolEnabled)
+    fun composeToolSchemasJson(imageToolEnabled: Boolean, showBudgetNotice: Boolean = true): String? {
+        val schemas = selectToolSchemas(imageToolEnabled)
+        if (showBudgetNotice) reportBudget(schemas)
+        return schemas.json
+    }
 
     fun composeSystemPrompt(
         baseSystemPrompt: String,
         language: LocaleManager.AppLanguage,
-    ): String = engine.composeSystemPrompt(baseSystemPrompt, language)
+        imageToolEnabled: Boolean,
+    ): String = engine.composeSystemPrompt(baseSystemPrompt, language, selectToolSchemas(imageToolEnabled))
+
+    private fun selectToolSchemas(imageToolEnabled: Boolean): AgentToolsProtocol.ToolSchemaSelection =
+        engine.selectToolSchemas(imageToolEnabled, engineProvider()?.currentLoadedContextSize ?: 0)
+
+    private data class McpBudgetNotice(val included: Int, val omitted: Int, val budget: Int)
+
+    private fun reportBudget(schemas: AgentToolsProtocol.ToolSchemaSelection) {
+        val notice = if (schemas.omittedMcpTools > 0) {
+            McpBudgetNotice(schemas.includedMcpTools, schemas.omittedMcpTools, schemas.budgetTokens)
+        } else {
+            null
+        }
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed || notice == lastMcpBudgetNotice) {
+                return@runOnUiThread
+            }
+            lastMcpBudgetNotice = notice
+            if (notice != null) {
+                Log.w(
+                    TAG,
+                    "MCP schema budget: includedMcpTools=${notice.included}, omittedMcpTools=${notice.omitted}, " +
+                        "estimatedSchemaTokens=${schemas.estimatedSchemaTokens}, budgetTokens=${notice.budget}",
+                )
+                Toast.makeText(
+                    activity,
+                    activity.getString(R.string.mcp_schema_budget_notice, notice.omitted),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
 
     suspend fun syncAndDiscoverEnabledMcpServers() {
         engine.syncAndDiscoverEnabledMcpServers()
@@ -489,7 +599,21 @@ internal class AgentToolsCoordinator(
         onStatusUpdate: suspend (String) -> Unit,
         onTraceUpdated: suspend (summary: String, details: String) -> Unit,
         runFollowUpModelTurn: suspend (followUpPrompt: String) -> String?,
-    ): AgentToolsEngine.LoopOutcome = engine.runToolLoop(
+    ): AgentToolsEngine.LoopOutcome = runStructuredToolLoop(
+        rawUserMessage = rawUserMessage,
+        initialModelOutput = initialModelOutput,
+        onStatusUpdate = onStatusUpdate,
+        onTraceUpdated = onTraceUpdated,
+        runFollowUpModelTurn = { req -> runFollowUpModelTurn(req.legacyFollowUpPrompt) },
+    )
+
+    suspend fun runStructuredToolLoop(
+        rawUserMessage: String,
+        initialModelOutput: String,
+        onStatusUpdate: suspend (String) -> Unit,
+        onTraceUpdated: suspend (summary: String, details: String) -> Unit,
+        runFollowUpModelTurn: suspend (AgentToolsEngine.FollowUpTurnRequest) -> String?,
+    ): AgentToolsEngine.LoopOutcome = engine.runStructuredToolLoop(
         rawUserMessage = rawUserMessage,
         initialModelOutput = initialModelOutput,
         consentPrompter = ToolConsentPrompter { request, reason ->

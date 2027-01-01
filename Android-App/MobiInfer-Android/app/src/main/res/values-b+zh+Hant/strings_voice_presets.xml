@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_voice_preset_row">音色預設</string>
+    <string name="omni_voice_preset_picker_title">選擇音色預設</string>
+    <string name="omni_voice_preset_unavailable">尚未安裝音色預設。</string>
+    <string name="omni_voice_preset_default">預設自然女聲</string>
+    <string name="omni_voice_preset_zh">中文自然音色</string>
+    <string name="omni_voice_preset_en">英文自然音色</string>
+    <string name="omni_voice_preset_male">沉穩男聲</string>
+    <string name="omni_voice_preset_female">自然女聲</string>
+    <string name="omni_voice_preset_warm">溫和助理</string>
+    <string name="omni_voice_preset_assistant">助理音色</string>
+    <string name="omni_meeting_minutes_title">即時通話紀要</string>
+    <string name="omni_meeting_minutes_organize">整理為會議紀要</string>
+    <string name="omni_meeting_minutes_copy_markdown">複製 Markdown</string>
+</resources>

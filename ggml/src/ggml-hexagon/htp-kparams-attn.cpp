@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string_view>
 
 #ifndef M_LOG2E
 #    define M_LOG2E 1.44269504088896340736
@@ -501,6 +502,28 @@ bool htp_kparams_solve_gated_delta_net(
     return true;
 }
 
+static bool htp_is_qsa_block_pick_name(std::string_view name, std::string_view backend) {
+    constexpr std::string_view pick_name = "qsa_block_pick_idx";
+    if (name == pick_name) {
+        return true;
+    }
+
+    // ggml_backend_sched_split_graph names cross-backend inputs "<backend>#<tensor>#<copy>".
+    // Match the destination backend and keep this hint local to Hexagon: other
+    // backends can use the shared node's op_params for graph-cache matching.
+    const size_t backend_end = name.find('#');
+    if (backend_end == std::string_view::npos || name.substr(0, backend_end) != backend) {
+        return false;
+    }
+    name.remove_prefix(backend_end + 1);
+    const size_t pick_end = name.find('#');
+    if (pick_end != pick_name.size() || name.substr(0, pick_end) != pick_name) {
+        return false;
+    }
+    name.remove_prefix(pick_end + 1);
+    return !name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
 bool htp_kparams_solve_repeat_get_rows(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * src0,
@@ -558,6 +581,9 @@ bool htp_kparams_solve_repeat_get_rows(
         return false;
     }
     const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
+    if (!tiled && htp_tensor_get_row_size(wtype, ne00) == 0u) {
+        return false;
+    }
 
     if (tiled) {
         kparams->kernel_type = HTP_GET_ROWS_KERNEL_TILED;
@@ -584,7 +610,7 @@ bool htp_kparams_solve_repeat_get_rows(
     }
 
     if (kparams->n_hvx == 0 && total_tasks > 0) {
-        const ggml_tensor * pick_root = (src1 && src1->view_src) ? src1->view_src : src1;
+        const ggml_tensor * pick_root = src1->view_src ? src1->view_src : src1;
         const bool is_qsa_block_pick_ddr =
             htp_fusion_enabled(HTP_FUSE_TOP_K_MASK) &&
             kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
@@ -592,8 +618,7 @@ bool htp_kparams_solve_repeat_get_rows(
             src1->type == GGML_TYPE_I32 &&
             ne00 == 1u &&
             (uint64_t) total_tasks * sizeof(int32_t) <= UINT32_MAX &&
-            pick_root != nullptr &&
-            std::strcmp(pick_root->name, "qsa_block_pick_idx") == 0 &&
+            htp_is_qsa_block_pick_name(pick_root->name, htp_session_name(sess)) &&
             !htp_session_tensor_is_extended(sess, src1) &&
             ggml_is_contiguous(src1);
         if (is_qsa_block_pick_ddr) {
@@ -1690,6 +1715,9 @@ bool htp_kparams_solve_get_rows_transpose(
         }
         if ((wtype == GGML_TYPE_TQ4_0 || wtype == GGML_TYPE_TQ3_0) &&
             (src0->ne[0] < 128 || (src0->ne[0] % 128) != 0)) {
+            return false;
+        }
+        if (htp_tensor_get_row_size(wtype, (uint32_t) D) == 0u) {
             return false;
         }
     }

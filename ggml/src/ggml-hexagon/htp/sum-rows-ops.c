@@ -469,10 +469,57 @@ static inline void argmax_slice_f32(
     hvx_argmax_f32(src, n, offset, out_val, out_idx);
 }
 
+// Mirrors the aligned path in hvx_argmax_f32. Use the same HVX ADD as the
+// binary kernel (including the pre-v79 qf32 conversion), and preserve the
+// index even if no lane beats the initial -Inf.
+static inline void argmax_add_slice_f32(
+        const float * base, const float * bias, uint32_t n, uint32_t offset,
+        float * out_val, int32_t * out_idx, float * out_logit) {
+    static const int32_t lanes[32] __attribute__((aligned(128))) = {
+         0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    };
+
+    const HVX_Vector * a = (const HVX_Vector *) base;
+    const HVX_Vector * b = (const HVX_Vector *) bias;
+    const HVX_Vector step = Q6_V_vsplat_R(32);
+    HVX_Vector current = *(const HVX_Vector *) lanes;
+    HVX_Vector max_idx = current;
+    HVX_Vector max_val = hvx_vec_splat_f32(-INFINITY);
+
+    for (uint32_t v = 0; v < n / 32; ++v) {
+        const HVX_Vector sum = hvx_vec_add_f32_f32(a[v], b[v]);
+        const HVX_VectorPred better = Q6_Q_vcmp_gt_VsfVsf(sum, max_val);
+        max_val = Q6_V_vmux_QVV(better, sum, max_val);
+        max_idx = Q6_V_vmux_QVV(better, current, max_idx);
+        current = Q6_Vw_vadd_VwVw(current, step);
+    }
+
+    HVX_VectorAlias vals = { .v = max_val };
+    HVX_VectorAlias idxs = { .v = max_idx };
+    float best_val = vals.fp32[0];
+    uint32_t best_idx = idxs.w[0];
+    for (uint32_t lane = 1; lane < 32; ++lane) {
+        if (vals.fp32[lane] > best_val || (vals.fp32[lane] == best_val && idxs.w[lane] < best_idx)) {
+            best_val = vals.fp32[lane];
+            best_idx = idxs.w[lane];
+        }
+    }
+
+    *out_val = best_val;
+    *out_idx = (int32_t) (offset + best_idx);
+    // The reduction key can be the initial -Inf even when the winning sum
+    // is a NaN. Recompute just the winning vector with the same ADD.
+    const uint32_t v = best_idx / 32;
+    HVX_VectorAlias winner = { .v = hvx_vec_add_f32_f32(a[v], b[v]) };
+    *out_logit = winner.fp32[best_idx % 32];
+}
+
 struct argmax_context {
-    struct htp_ops_context * octx;
     const float            * src_data;
+    const float            * bias_data;
     int32_t                * dst_data;
+    float                  * logit_data;
     uint32_t                 ne00;
     uint32_t                 src_stride;
     uint32_t                 dst_stride;
@@ -482,6 +529,7 @@ struct argmax_context {
     uint32_t                 elems_per_hvx;
 
     float                    partial_max[HTP_MAX_NHVX];
+    float                    partial_logit[HTP_MAX_NHVX];
     int32_t                  partial_idx[HTP_MAX_NHVX];
 };
 
@@ -506,7 +554,13 @@ static void argmax_thread_single_row(const htp_thread_t * th, unsigned int nth, 
 
     float max_val;
     int32_t max_idx;
-    argmax_slice_f32(src, n, start, &max_val, &max_idx);
+    if (actx->bias_data) {
+        const float * bias = actx->bias_data + start;
+        hex_l2fetch_block(bias, n * sizeof(float));
+        argmax_add_slice_f32(src, bias, n, start, &max_val, &max_idx, &actx->partial_logit[ith]);
+    } else {
+        argmax_slice_f32(src, n, start, &max_val, &max_idx);
+    }
 
     actx->partial_max[ith] = max_val;
     actx->partial_idx[ith] = max_idx;
@@ -534,7 +588,13 @@ static void argmax_thread_multi_row(const htp_thread_t * th, unsigned int nth, u
 
         float max_val;
         int32_t max_idx;
-        argmax_slice_f32(src_row, actx->ne00, 0, &max_val, &max_idx);
+        if (actx->bias_data) {
+            const float * bias = actx->bias_data + (size_t) r * actx->ne00;
+            hex_l2fetch_block(bias, actx->ne00 * sizeof(float));
+            argmax_add_slice_f32(src_row, bias, actx->ne00, 0, &max_val, &max_idx, &actx->logit_data[r]);
+        } else {
+            argmax_slice_f32(src_row, actx->ne00, 0, &max_val, &max_idx);
+        }
 
         *dst_val = max_idx;
     }
@@ -563,6 +623,27 @@ int op_argmax(struct htp_ops_context * octx) {
 
     const uint32_t ne00 = src0->ne[0];
     const uint32_t src0_nrows = src0->ne[1] * src0->ne[2] * src0->ne[3];
+    const struct htp_tensor * bias  = NULL;
+    const struct htp_tensor * logit = NULL;
+    if (octx->op_params[15] == HTP_ARGMAX_FLAG_ADD_LOGIT) {
+        bias  = octx->src[1];
+        logit = octx->dsts[1];
+        if (!bias || !logit || octx->ctx->mdev.count > 1 ||
+            bias->type != HTP_TYPE_F32 || logit->type != HTP_TYPE_F32 ||
+            htp_tensor_is_extended(bias) || htp_tensor_is_extended(logit) ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || ne00 < 32 || ne00 % 32 != 0 ||
+            src0->nb[0] != sizeof(float) || src0->nb[1] < ne00 * sizeof(float) || src0->nb[1] % 128 != 0 ||
+            (src0->data | bias->data) % 128 != 0 ||
+            memcmp(src0->ne, bias->ne, sizeof(src0->ne)) != 0 ||
+            !htp_tensor_is_contiguous(bias, sizeof(float)) ||
+            !htp_tensor_is_contiguous(dst, sizeof(int32_t)) ||
+            !htp_tensor_is_contiguous(logit, sizeof(float)) ||
+            dst->ne[0] != src0_nrows || logit->ne[0] != 1 || logit->ne[1] != 1 ||
+            logit->ne[2] != src0_nrows || logit->ne[3] != 1 ||
+            (src0_nrows == 1 && (kparams->elems_per_hvx == 0 || kparams->elems_per_hvx % 32 != 0))) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+    }
 
     if (ne00 == 0 || src0_nrows == 0) {
         return HTP_STATUS_OK;
@@ -582,8 +663,8 @@ int op_argmax(struct htp_ops_context * octx) {
         const uint32_t elems_per_hvx = kparams->elems_per_hvx;
 
         struct argmax_context actx = {
-            .octx             = octx,
             .src_data         = (const float *) src0->data,
+            .bias_data        = bias ? (const float *) bias->data : NULL,
             .dst_data         = (int32_t *) dst->data,
             .ne00             = ne00,
             .src_stride       = src0->nb[1] > 0 ? (uint32_t) src0->nb[1] : (uint32_t) (ne00 * sizeof(float)),
@@ -597,14 +678,17 @@ int op_argmax(struct htp_ops_context * octx) {
         work_queue_run(octx->ctx->hvx_queue, argmax_thread_single_row, &actx, n_hvx);
 
         float best_val = actx.partial_max[0];
-        int32_t best_idx = actx.partial_idx[0];
+        uint32_t best_worker = 0;
         for (uint32_t i = 1; i < n_hvx; i++) {
             if (actx.partial_max[i] > best_val) {
                 best_val = actx.partial_max[i];
-                best_idx = actx.partial_idx[i];
+                best_worker = i;
             }
         }
-        ((int32_t *) dst->data)[0] = best_idx;
+        ((int32_t *) dst->data)[0] = actx.partial_idx[best_worker];
+        if (logit) {
+            ((float *) logit->data)[0] = actx.partial_logit[best_worker];
+        }
         return HTP_STATUS_OK;
     }
 
@@ -629,9 +713,10 @@ int op_argmax(struct htp_ops_context * octx) {
     const uint32_t rows_per_hvx = fastdiv(nrows + n_hvx - 1, &octx->n_hvx_div);
 
     struct argmax_context actx = {
-        .octx             = octx,
         .src_data         = (const float *) src0->data,
+        .bias_data        = bias ? (const float *) bias->data : NULL,
         .dst_data         = (int32_t *) dst->data,
+        .logit_data       = logit ? (float *) logit->data : NULL,
         .ne00             = ne00,
         .src_stride       = src0->nb[1] > 0 ? (uint32_t) src0->nb[1] : (uint32_t) (ne00 * sizeof(float)),
         .dst_stride       = dst->nb[0] > 0 ? (uint32_t) dst->nb[0] : (uint32_t) sizeof(int32_t),

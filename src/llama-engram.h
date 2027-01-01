@@ -35,13 +35,14 @@ struct llama_engram_resource {
 #if defined(__linux__)
         const long ps = sysconf(_SC_PAGESIZE);
         if (!table || !table->data || !table->buffer || !ggml_backend_buffer_is_host(table->buffer) ||
-            ps <= 0 || table->ne[1] <= 0 ||
+            ps <= 0 || table->ne[0] <= 0 || table->ne[1] <= 0 ||
             (table->type != GGML_TYPE_F32 && !ggml_get_type_traits(table->type)->to_float)) {
             return false;
         }
         page = size_t(ps);
         stride = table->nb[1];
         width = ggml_row_size(table->type, table->ne[0]);
+        if (!width) return false;
         rows = table->ne[1];
         prefix = uintptr_t(table->data) % page;
         const size_t pages = (prefix + ggml_nbytes(table) + page - 1) / page;

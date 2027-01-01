@@ -1,11 +1,15 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <filesystem>
 #include <jni.h>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,6 +22,7 @@
 #include "android_env_guard.h"
 #include "android_openmp.h"
 #include "android_prop_bridge.h"
+#include "ggml-hexagon/ggml-hexagon-rpcmem-quarantine.h"
 #include "hexagon_arch.h"
 #include "jni_dense_helpers.h"
 #include "jni_dense_session.h"
@@ -26,6 +31,7 @@
 #include "jni_kv_snapshot.h"
 #include "jni_utf8.h"
 #include "llama.h"
+#include "llama_shared_bridge.h"
 #include "local_api_status.h"
 #include "local_api_telemetry.h"
 #include "log.h"
@@ -186,9 +192,104 @@ static float                       g_residual_proj_scale = 0.0f;
 
 static bool                        g_moe = false;
 static std::mutex                  g_moe_runtime_mtx;
+static std::condition_variable     g_omni_borrow_cv;
+static bool                        g_omni_borrowed_moe = false;
+static bool                        g_omni_deferred_unload = false;
+static std::atomic<bool>           g_omni_borrowed_atomic{false};
 static std::unique_ptr<MoeRuntime> g_moe_runtime;
 static std::string                 g_experts_path;
 static std::atomic<bool>           g_elastic_resize_enabled{false};
+
+static bool model_paths_match_for_borrow(const std::string & loaded_path,
+                                         const std::string & expected_path) {
+    if (loaded_path.empty() || expected_path.empty()) {
+        return false;
+    }
+    if (loaded_path == expected_path) {
+        return true;
+    }
+    std::error_code ec1;
+    std::error_code ec2;
+    if (std::filesystem::equivalent(loaded_path, expected_path, ec1) && !ec1) {
+        return true;
+    }
+    const auto canon_loaded   = std::filesystem::weakly_canonical(loaded_path, ec1);
+    const auto canon_expected = std::filesystem::weakly_canonical(expected_path, ec2);
+    return !ec1 && !ec2 && canon_loaded == canon_expected;
+}
+
+static DenseSession & dense_session();
+
+namespace mobiinfer {
+
+bool try_acquire_shared_llm_for_omni(
+        const std::string & expected_model_path,
+        BorrowedLlmHandles & out,
+        int32_t sidecar_headroom_mb) {
+    out = {};
+    if (expected_model_path.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+    if (!g_moe_runtime || g_omni_borrowed_moe || g_omni_deferred_unload) {
+        return false;
+    }
+    if (!model_paths_match_for_borrow(g_moe_runtime->modelPath(), expected_model_path)) {
+        LOGi("try_acquire_shared_llm_for_omni: path mismatch (loaded='%s', expected='%s')",
+             g_moe_runtime->modelPath().c_str(), expected_model_path.c_str());
+        return false;
+    }
+    if (!g_moe_runtime->acquireBorrowedLlm(out, sidecar_headroom_mb)) {
+        return false;
+    }
+    g_omni_borrowed_moe = true;
+    g_omni_borrowed_atomic.store(true, std::memory_order_release);
+    return true;
+}
+
+void release_shared_llm_from_omni() {
+    std::unique_ptr<MoeRuntime> deferred_destroy;
+    {
+        std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+        if (!g_omni_borrowed_moe) {
+            return;
+        }
+        if (g_moe_runtime) {
+            if (g_omni_deferred_unload) {
+                deferred_destroy = std::move(g_moe_runtime);
+            } else {
+                g_moe_runtime->releaseBorrowedLlm();
+            }
+        }
+        g_omni_deferred_unload = false;
+        if (!deferred_destroy) {
+            g_omni_borrowed_moe = false;
+            g_omni_borrowed_atomic.store(false, std::memory_order_release);
+            g_omni_borrow_cv.notify_all();
+            return;
+        }
+    }
+    // Tear down deferred MoeRuntime outside g_moe_runtime_mtx while keeping
+    // g_omni_borrowed_atomic == true so shutdown() / load() cannot race ~MoeRuntime().
+    deferred_destroy.reset();
+    mobiinfer::pressure_controller().set_kv_paged(false);
+    dense_session().set_is_moe(false);
+    dense_session().set_minicpmv_version(0);
+    {
+        std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+        g_moe = false;
+        g_experts_path.clear();
+        g_omni_borrowed_moe = false;
+        g_omni_borrowed_atomic.store(false, std::memory_order_release);
+        g_omni_borrow_cv.notify_all();
+    }
+}
+
+bool is_shared_llm_borrowed_by_omni() {
+    return g_omni_borrowed_atomic.load(std::memory_order_acquire);
+}
+
+} // namespace mobiinfer
 
 static std::mutex       g_backend_mu;
 static bool             g_allow_htp = true;
@@ -343,7 +444,18 @@ static void unload_native_state() {
     }
     std::unique_ptr<MoeRuntime> runtime_to_destroy;
     {
-        std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+        std::unique_lock<std::mutex> lock(g_moe_runtime_mtx);
+        if (g_omni_borrowed_moe) {
+            LOGw("unload_native_state: waiting for active Omni LLM lease to release");
+            const bool released = g_omni_borrow_cv.wait_for(
+                lock, std::chrono::milliseconds(2500), [] { return !g_omni_borrowed_moe; });
+            if (!released) {
+                LOGw("unload_native_state: Omni lease still active after 2500ms; deferring MoeRuntime teardown until Omni releases");
+                g_omni_deferred_unload = true;
+                return;
+            }
+        }
+        g_omni_deferred_unload = false;
         runtime_to_destroy = std::move(g_moe_runtime);
     }
     if (runtime_to_destroy) {
@@ -774,6 +886,37 @@ Java_com_mobiinfer_demo_LlamaEngine_lastErrorNative(JNIEnv *env, jobject /*unuse
         [](const char * msg) { LOGe("lastErrorNative threw: %s", msg); });
 }
 
+static ggml_hexagon_rpcmem_quarantine_snapshot query_hexagon_rpcmem_quarantine(
+        bool settle_quiescent_fatal) {
+    const void * anchor = nullptr;
+    if (const ggml_backend_reg_t reg = ggml_backend_reg_by_name("HTP")) {
+        anchor = ggml_backend_reg_get_proc_address(reg, "ggml_hexagon_get_dma_pace_mode");
+        if (!anchor) {
+            anchor = reinterpret_cast<const void *>(reg);
+        }
+    }
+    return ggml_hexagon_query_rpcmem_quarantine_dl(anchor, settle_quiescent_fatal);
+}
+
+static std::string format_hexagon_quarantine_reload_error(
+        const ggml_hexagon_rpcmem_quarantine_snapshot & snap) {
+    char buf[256];
+    if (snap.bytes > 0) {
+        const double mib = static_cast<double>(snap.bytes) / (1024.0 * 1024.0);
+        std::snprintf(
+                buf, sizeof(buf),
+                "Hexagon DSP permanently quarantined %.1f MiB (%llu blocks) of shared memory after a fatal DSP error; "
+                "restart the app before reloading a model.",
+                mib, static_cast<unsigned long long>(snap.count));
+    } else {
+        std::snprintf(
+                buf, sizeof(buf),
+                "Hexagon DSP entered an unrecoverable shared-memory quarantine state after a fatal DSP error; "
+                "restart the app before reloading a model.");
+    }
+    return std::string(buf);
+}
+
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_path,
@@ -781,10 +924,28 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
 try {
     g_htp_load_rejected.store(false);
     clear_last_error();
+    const auto pre_unload_quarantine = query_hexagon_rpcmem_quarantine(/*settle_quiescent_fatal=*/true);
+    if (ggml_hexagon_rpcmem_quarantine_should_block_reload(pre_unload_quarantine)) {
+        const std::string msg = format_hexagon_quarantine_reload_error(pre_unload_quarantine);
+        LOGe("%s: %s", __func__, msg.c_str());
+        set_last_error(msg);
+        return 5;
+    }
     auto & dense = dense_session();
     if (g_moe_runtime || dense.has_loaded_state()) {
         LOGw("%s: cleaning up stale native state before loading new model", __func__);
         unload_native_state();
+        if (mobiinfer::is_shared_llm_borrowed_by_omni()) {
+            set_last_error("Resident LLM is currently in use by Omni voice session");
+            return 1;
+        }
+        const auto post_unload_quarantine = query_hexagon_rpcmem_quarantine(/*settle_quiescent_fatal=*/true);
+        if (ggml_hexagon_rpcmem_quarantine_should_block_reload(post_unload_quarantine)) {
+            const std::string msg = format_hexagon_quarantine_reload_error(post_unload_quarantine);
+            LOGe("%s: %s", __func__, msg.c_str());
+            set_last_error(msg);
+            return 5;
+        }
     }
     RuntimeBackend active_backend = refresh_runtime_backend();
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
@@ -866,7 +1027,8 @@ try {
          __func__, (long long) file_size, file_size / (1024.0 * 1024.0 * 1024.0));
 
     mobiinfer::BackendLoadPlan plan{};
-    const int plan_rc = dense.build_backend_load_plan(file_size, g_moe, active_backend, plan);
+    const int plan_rc = dense.build_backend_load_plan(
+        model_path, !g_moe && !dense_server_first, file_size, g_moe, active_backend, plan);
     if (plan_rc != 0) {
         return plan_rc;
     }
@@ -948,7 +1110,9 @@ try {
     path.release();
     if (g_moe_runtime) {
         try {
+            dense_session().set_image_max_slice_nums(static_cast<int>(jimage_max_slice_nums));
             g_moe_runtime->setVisionPath(mmproj_path.c_str());
+            g_moe_runtime->setImageMaxSliceNums(static_cast<int>(jimage_max_slice_nums));
         } catch (const std::exception & e) {
             LOGe("MoE vision configuration failed: %s", e.what());
             set_last_error(std::string("MoE vision configuration failed: ") + e.what());
@@ -993,7 +1157,14 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_setImageMaxSliceNumsNative(JNIEnv * /*env*/, jobject, jint jn) {
     jni_guard::jni_catch_all_void(
-        [jn]() { dense_session().set_image_max_slice_nums(static_cast<int>(jn)); },
+        [jn]() {
+            const int n = static_cast<int>(jn);
+            dense_session().set_image_max_slice_nums(n);
+            std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+            if (g_moe_runtime) {
+                g_moe_runtime->setImageMaxSliceNums(n);
+            }
+        },
         [](const char * msg) { LOGe("setImageMaxSliceNumsNative threw: %s", msg); });
 }
 
@@ -1803,6 +1974,7 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unuse
     return jni_guard::jni_catch_all_with_fallback(
         [&]() -> jstring {
             const bool kv_paged_active = mobiinfer::pressure_controller().is_kv_paged();
+            std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
             if (!g_moe_runtime) {
                 const int effective_ctx = dense_session().effective_context_size();
                 const nlohmann::json j = {
@@ -1858,6 +2030,39 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_shutdown(JNIEnv *, jobject /*unused*/) {
     jni_guard::jni_catch_all_void(
-        []() { llama_backend_free(); },
+        []() {
+            if (mobiinfer::is_shared_llm_borrowed_by_omni()) {
+                LOGw("shutdown: skipping llama_backend_free while Omni lease is still active");
+                return;
+            }
+            llama_backend_free();
+        },
         [](const char * msg) { LOGe("shutdown threw: %s", msg); });
+}
+
+extern "C"
+JNIEXPORT jlongArray JNICALL
+Java_com_mobiinfer_demo_HexagonQuarantineGate_nativeQueryHexagonRpcmemQuarantine(
+        JNIEnv * env, jclass /*clazz*/, jboolean settle_quiescent_fatal) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jlongArray {
+            const auto snap = query_hexagon_rpcmem_quarantine(settle_quiescent_fatal != JNI_FALSE);
+            const uint64_t max_jlong = static_cast<uint64_t>(std::numeric_limits<jlong>::max());
+            const jlong values[3] = {
+                static_cast<jlong>(snap.bytes > max_jlong ? max_jlong : snap.bytes),
+                static_cast<jlong>(snap.count > max_jlong ? max_jlong : snap.count),
+                snap.unrecoverable ? static_cast<jlong>(1) : static_cast<jlong>(0),
+            };
+            if (!env) {
+                return nullptr;
+            }
+            jlongArray out = env->NewLongArray(3);
+            if (!out) {
+                return nullptr;
+            }
+            env->SetLongArrayRegion(out, 0, 3, values);
+            return out;
+        },
+        static_cast<jlongArray>(nullptr),
+        [](const char * msg) { LOGe("nativeQueryHexagonRpcmemQuarantine threw: %s", msg); });
 }

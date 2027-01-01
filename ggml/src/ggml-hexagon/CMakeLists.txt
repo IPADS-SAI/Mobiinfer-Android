@@ -28,7 +28,7 @@ set(GGML_HEXAGON_PREBUILT_LIB_DIR "" CACHE STRING
     "ggml-hexagon: Hexagon SDK fastrpc prebuilt lib subdir (empty = toolv19_<dsp>, e.g. android_aarch64 for SDK 6.7)")
 set(GGML_HEXAGON_HTP_BUILD_TYPE "Release" CACHE STRING "ggml-hexagon: HTP skel build type (Release, RelWithDebInfo, Debug)")
 set(HTP_LTO "full" CACHE STRING "ggml-hexagon: HTP skel LTO mode (full, thin, off)")
-set(HTP_LINK_THREADS "4" CACHE STRING "ggml-hexagon: HTP linker thread count when HTP_LTO is thin or off")
+set(HTP_LINK_THREADS "4" CACHE STRING "ggml-hexagon: HTP ThinLTO backend job count when supported by the linker")
 string(STRIP "${HTP_LTO}" _htp_lto_stripped)
 if ("${_htp_lto_stripped}" STREQUAL "")
     set(_htp_lto_mode "full")

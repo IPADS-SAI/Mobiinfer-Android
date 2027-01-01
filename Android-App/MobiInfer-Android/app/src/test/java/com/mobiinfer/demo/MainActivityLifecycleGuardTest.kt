@@ -1,5 +1,9 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.model.ModelSource
+import com.mobiinfer.demo.model.PackageFile
+import com.mobiinfer.demo.model.StandardGgufPackage
+import com.mobiinfer.demo.model.singleModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -383,10 +387,18 @@ class MainActivityLifecycleGuardTest {
     }
 
     @Test fun resolveModelByDirectoryWithoutGuessingAtMissingOrAmbiguousPaths() {
-        val first = ModelInfo.DEFAULT_MODEL.copy(id = "first", ggufFileName = "model.gguf", storageDirName = "one")
-        val other = first.copy(id = "other", storageDirName = "two")
-        val imported = first.copy(id = "import", localRelativePath = "source.gguf", localSourcePath = "/sdcard/source.gguf")
-        val stale = first.copy(id = "removed")
+        fun fixture(id: String, dir: String) = ModelInfo(
+            singleModel(id, id, StandardGgufPackage(
+                quant = "Q4_K_M", description = ModelDescriptionKey.LOCAL,
+                gguf = PackageFile("model.gguf"), source = ModelSource(), storageDir = dir,
+                backends = RuntimeBackend.entries.toSet(),
+            )),
+            RuntimeBackend.NPU_HEXAGON,
+        )
+        val first = fixture("first", "one")
+        val other = fixture("other", "two")
+        val imported = fixture("import", "one").copy(localRelativePath = "source.gguf", localSourcePath = "/sdcard/source.gguf")
+        val stale = fixture("removed", "one")
         fun lookup(path: String, candidates: List<ModelInfo> = listOf(stale, first, other, imported)) =
             MainActivityLifecycleGuard.resolveModelForPath(path, other, candidates, { model ->
                 require(model !== stale) { "Invalid local model path" }
@@ -397,7 +409,7 @@ class MainActivityLifecycleGuardTest {
         assertEquals(imported, lookup("/sdcard/source.gguf"))
         assertNull(lookup("/models/three/model.gguf"))
         assertNull(lookup(""))
-        assertNull(lookup("/models/two/model.gguf", listOf(other.copy(id = "ambiguous"), other)))
+        assertNull(lookup("/models/two/model.gguf", listOf(fixture("ambiguous", "two"), other)))
     }
 
     @Test
@@ -531,6 +543,109 @@ class MainActivityLifecycleGuardTest {
                 isDefaultModelLoad = false,
                 navigatingInternalActivity = false,
                 settingsChatSetupPending = false,
+            )
+        )
+    }
+
+    @Test
+    fun postCallBackfillNeverDisablesComposerOrShowsThinkingToast() {
+        // Post-call backfill alone leaves coreBusy=false -> composer & call buttons stay enabled!
+        assertFalse(
+            MainActivityLifecycleGuard.isComposerBusy(
+                coreBusy = false,
+                isVideoProcessing = false,
+                inputEnabled = true,
+            )
+        )
+        assertTrue(
+            MainActivityLifecycleGuard.isComposerBusy(
+                coreBusy = true,
+                isVideoProcessing = false,
+                inputEnabled = true,
+            )
+        )
+
+        // If explainBusy is ever evaluated when only backfill is running, it MUST NOT map to THINKING.
+        assertEquals(
+            MainActivityLifecycleGuard.BusyReason.OMNI_BACKFILL_FINISHING,
+            MainActivityLifecycleGuard.resolveBusyReason(
+                imageApiBusy = false,
+                imageStackBusy = false,
+                contextCompacting = false,
+                inlineModelLoading = false,
+                imagePrefilling = false,
+                videoProcessing = false,
+                coreBusy = false,
+                omniPostCallFinishing = true,
+            )
+        )
+        // Genuine active generation / call still maps to THINKING.
+        assertEquals(
+            MainActivityLifecycleGuard.BusyReason.THINKING,
+            MainActivityLifecycleGuard.resolveBusyReason(
+                imageApiBusy = false,
+                imageStackBusy = false,
+                contextCompacting = false,
+                inlineModelLoading = false,
+                imagePrefilling = false,
+                videoProcessing = false,
+                coreBusy = true,
+                omniPostCallFinishing = false,
+            )
+        )
+        // Specific busy causes keep priority over THINKING and backfill.
+        assertEquals(
+            MainActivityLifecycleGuard.BusyReason.IMAGE_STACK,
+            MainActivityLifecycleGuard.resolveBusyReason(
+                imageApiBusy = false,
+                imageStackBusy = true,
+                contextCompacting = false,
+                inlineModelLoading = false,
+                imagePrefilling = false,
+                videoProcessing = false,
+                coreBusy = true,
+                omniPostCallFinishing = true,
+            )
+        )
+    }
+
+    @Test
+    fun interactiveActionDuringBackfillCancelsBackfillAndWaitsCleanly() {
+        // User taps Send / Call / Minutes / Clear Chat during post-call backfill:
+        // cancel backfill + wait for NPU release (never BLOCK_BUSY).
+        assertEquals(
+            MainActivityLifecycleGuard.BackfillYieldDecision.CANCEL_BACKFILL_AND_WAIT,
+            MainActivityLifecycleGuard.resolveBackfillYieldAction(
+                coreBusy = false,
+                omniPostCallFinishing = true,
+                needsNpuRelease = true,
+            )
+        )
+        // Non-NPU immediate UI action can proceed right away after cancelling backfill.
+        assertEquals(
+            MainActivityLifecycleGuard.BackfillYieldDecision.PROCEED_NOW,
+            MainActivityLifecycleGuard.resolveBackfillYieldAction(
+                coreBusy = false,
+                omniPostCallFinishing = true,
+                needsNpuRelease = false,
+            )
+        )
+        // True active call or generation still blocks as busy.
+        assertEquals(
+            MainActivityLifecycleGuard.BackfillYieldDecision.BLOCK_BUSY,
+            MainActivityLifecycleGuard.resolveBackfillYieldAction(
+                coreBusy = true,
+                omniPostCallFinishing = false,
+                needsNpuRelease = true,
+            )
+        )
+        // Fully idle proceeds immediately.
+        assertEquals(
+            MainActivityLifecycleGuard.BackfillYieldDecision.PROCEED_NOW,
+            MainActivityLifecycleGuard.resolveBackfillYieldAction(
+                coreBusy = false,
+                omniPostCallFinishing = false,
+                needsNpuRelease = true,
             )
         )
     }

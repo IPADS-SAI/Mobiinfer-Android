@@ -81,6 +81,7 @@ data class ServerRequestDiagnostics(
     val kvTypeK: String? = null,
     val kvTypeV: String? = null,
     val pressureTier: Int = 0,
+    val denseEog: Boolean = false,
 )
 
 /**

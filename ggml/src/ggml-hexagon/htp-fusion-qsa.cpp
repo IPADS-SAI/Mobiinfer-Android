@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 // Fuse GET_ROWS(src0 [D, V], idx [N]) -> [optional RESHAPE([D, N0, B])] -> TRANSPOSE([N0, D, B]) -> CONT([N0, D, B])
 // into a single HTP_OP_GET_ROWS (HTP_GET_ROWS_KERNEL_TRANSPOSE), eliminating the intermediate [D, N] F32 DDR round-trip.
@@ -1411,8 +1412,8 @@ bool htp_fusion_try_fuse_fa_qsa_stats(
 }
 
 // Fused Direct Indirect QSA KV Gather 3->1:
-//   ops[0]: HTP_OP_GET_ROWS (HEAD_SPLIT_{Q8_0,F16}[+CONCAT], src0->type == dst->type) -> K_cat
-//   ops[1]: HTP_OP_GET_ROWS (HEAD_SPLIT_{Q8_0,F16}[+CONCAT], same cells & tail flag) -> V_cat
+//   ops[0]: HTP_OP_GET_ROWS (HEAD_SPLIT_{F16,Q8_0,Q4_0,TQ4_0,TQ3_0}[+CONCAT], src0->type == dst->type) -> K_cat
+//   ops[1]: HTP_OP_GET_ROWS (HEAD_SPLIT_{F16,Q8_0,Q4_0,TQ4_0,TQ3_0}[+CONCAT], same cells & tail flag) -> V_cat
 //   ops[2]: HTP_OP_FLASH_ATTN_EXT (HMX, optional HTP_FA_FLAG_QSA_STATS) consuming (Q, K_cat, V_cat, mask[, sinks])
 // Collapses into 1 HTP_OP_FLASH_ATTN_EXT (flags |= HTP_FA_FLAG_QSA_GATHER) reading
 // k_raw/v_raw directly via cells (+ optional k_blk/v_blk tail) with zero K_cat/V_cat DDR round-trip.
@@ -1643,6 +1644,179 @@ bool htp_fusion_try_fuse_fa_qsa_gather(
     ops[0] = std::move(op_fa);
     n_ops  = 1u;
     return true;
+}
+
+// Keep transient inputs of FA_QSA_STATS / FA_QSA_GATHER (notably tail k_blk/v_blk freed after
+// CONCAT, cells freed after GET_ROWS, and Dual-FA inputs freed before qsa_stats) alive until the
+// fused consumer's final output node so ggml_gallocr does not alias dst0/dst1 over newly wired
+// inputs and abort fusion via htp_tensors_overlap().
+void htp_fusion_collect_fa_qsa_gather_alloc_deps(
+        const struct ggml_cgraph * gf,
+        void (*add_alloc_dep)(void * user_data, struct ggml_tensor * tensor, struct ggml_tensor * until),
+        void * user_data) {
+    if (!gf || !add_alloc_dep || !opt_opfusion) {
+        return;
+    }
+    const bool want_qsa_stats  = htp_fusion_enabled(HTP_FUSE_FA_QSA_STATS);
+    const bool want_qsa_gather = htp_fusion_enabled(HTP_FUSE_FA_QSA_GATHER);
+    if (!want_qsa_stats && !want_qsa_gather) {
+        return;
+    }
+
+    auto keep_if_transient = [&](ggml_tensor * t, ggml_tensor * until) {
+        if (!t || !until) {
+            return;
+        }
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        if (base->data != nullptr || base->buffer != nullptr) {
+            return;
+        }
+        if ((base->flags & (GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_PARAM)) != 0) {
+            return;
+        }
+        add_alloc_dep(user_data, t, until);
+    };
+
+    auto is_supported_qsa_kv_type = [](ggml_type t) -> bool {
+        return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 ||
+               t == GGML_TYPE_TQ4_0 || t == GGML_TYPE_TQ3_0;
+    };
+
+    auto match_head_split_producer = [&](ggml_tensor * kv_cat,
+                                         ggml_tensor *& kv_raw,
+                                         ggml_tensor *& cells,
+                                         ggml_tensor *& kv_blk) -> bool {
+        kv_raw = nullptr;
+        cells  = nullptr;
+        kv_blk = nullptr;
+        if (!kv_cat || kv_cat->view_src != nullptr) {
+            return false;
+        }
+        ggml_tensor * kv_pre = kv_cat;
+        if (kv_cat->op == GGML_OP_CONCAT) {
+            if (ggml_get_op_params_i32(kv_cat, 0) != 1 || !kv_cat->src[0] || !kv_cat->src[1]) {
+                return false;
+            }
+            kv_pre = kv_cat->src[0];
+            kv_blk = kv_cat->src[1];
+        }
+        if (!kv_pre || kv_pre->op != GGML_OP_CPY || kv_pre->view_src != nullptr || !kv_pre->src[0]) {
+            return false;
+        }
+        ggml_tensor * perm = kv_pre->src[0];
+        if (perm->op != GGML_OP_PERMUTE || !perm->src[0]) {
+            return false;
+        }
+        ggml_tensor * resh = perm->src[0];
+        if (resh->op != GGML_OP_RESHAPE || !resh->src[0]) {
+            return false;
+        }
+        ggml_tensor * gr = resh->src[0];
+        if (gr->op != GGML_OP_GET_ROWS || !gr->src[0] || !gr->src[1]) {
+            return false;
+        }
+        kv_raw = gr->src[0];
+        cells  = gr->src[1];
+        if (!is_supported_qsa_kv_type(kv_raw->type) || kv_pre->type != kv_raw->type) {
+            return false;
+        }
+        if (kv_blk && (kv_cat->type != kv_raw->type || kv_blk->type != kv_raw->type)) {
+            return false;
+        }
+        return true;
+    };
+
+    auto keep_qsa_gather_inputs = [&](ggml_tensor * fa, ggml_tensor * until) {
+        if (!fa || fa->op != GGML_OP_FLASH_ATTN_EXT || !fa->src[1] || !fa->src[2]) {
+            return;
+        }
+        ggml_tensor * k_raw = nullptr, * k_cells = nullptr, * k_blk = nullptr;
+        ggml_tensor * v_raw = nullptr, * v_cells = nullptr, * v_blk = nullptr;
+        if (!match_head_split_producer(fa->src[1], k_raw, k_cells, k_blk) ||
+            !match_head_split_producer(fa->src[2], v_raw, v_cells, v_blk)) {
+            return;
+        }
+        if (k_cells != v_cells || (k_blk != nullptr) != (v_blk != nullptr)) {
+            return;
+        }
+        keep_if_transient(k_raw,   until);
+        keep_if_transient(v_raw,   until);
+        keep_if_transient(k_cells, until);
+        keep_if_transient(k_blk,   until);
+        keep_if_transient(v_blk,   until);
+    };
+
+    std::vector<const ggml_tensor *> dual_fa_nodes;
+
+    // Pass 1: Dual-FA CLSM QSA stats chain -> keep FA_QSA_STATS and FA_QSA_GATHER inputs live
+    // through qsa_stats (the final fused output node of the 18->1 + 3->1 chain).
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        ggml_tensor * qsa_stats = gf->nodes[i];
+        if (!qsa_stats || qsa_stats->op != GGML_OP_CONCAT ||
+            ggml_get_op_params_i32(qsa_stats, 0) != 0 ||
+            qsa_stats->type != GGML_TYPE_F32 ||
+            !qsa_stats->src[0] || !qsa_stats->src[1]) {
+            continue;
+        }
+        ggml_tensor * p_sink_t = qsa_stats->src[0];
+        ggml_tensor * tanh_t   = qsa_stats->src[1];
+        ggml_tensor * sc01_t   = (tanh_t->op == GGML_OP_UNARY && ggml_get_unary_op(tanh_t) == GGML_UNARY_OP_TANH)
+                                     ? tanh_t->src[0]
+                                     : nullptr;
+        ggml_tensor * add_t    = (sc01_t && sc01_t->op == GGML_OP_SCALE) ? sc01_t->src[0] : nullptr;
+        ggml_tensor * sub_t    = (add_t && add_t->op == GGML_OP_ADD) ? add_t->src[0] : nullptr;
+        ggml_tensor * log_w_t  = (sub_t && sub_t->op == GGML_OP_SUB) ? sub_t->src[0] : nullptr;
+        ggml_tensor * log_p_t  = (sub_t && sub_t->op == GGML_OP_SUB) ? sub_t->src[1] : nullptr;
+        ggml_tensor * w_kv_t   = (p_sink_t->op == GGML_OP_SCALE) ? p_sink_t->src[0] : nullptr;
+        if (!log_w_t || !log_p_t || !w_kv_t ||
+            log_w_t->op != GGML_OP_LOG || log_w_t->src[0] != w_kv_t ||
+            log_p_t->op != GGML_OP_LOG || log_p_t->src[0] != p_sink_t ||
+            w_kv_t->op != GGML_OP_RESHAPE || !w_kv_t->src[0]) {
+            continue;
+        }
+        ggml_tensor * cl_w_t   = w_kv_t->src[0];
+        ggml_tensor * sqrt_t   = (cl_w_t->op == GGML_OP_CLAMP) ? cl_w_t->src[0] : nullptr;
+        ggml_tensor * div_t    = (sqrt_t && sqrt_t->op == GGML_OP_SQRT) ? sqrt_t->src[0] : nullptr;
+        ggml_tensor * sum_sk_t = (div_t && div_t->op == GGML_OP_DIV) ? div_t->src[0] : nullptr;
+        ggml_tensor * cl_kv_t  = (div_t && div_t->op == GGML_OP_DIV) ? div_t->src[1] : nullptr;
+        ggml_tensor * sqr_sk_t = (sum_sk_t && sum_sk_t->op == GGML_OP_SUM_ROWS) ? sum_sk_t->src[0] : nullptr;
+        ggml_tensor * sum_kv_t = (cl_kv_t && cl_kv_t->op == GGML_OP_CLAMP) ? cl_kv_t->src[0] : nullptr;
+        ggml_tensor * sqr_kv_t = (sum_kv_t && sum_kv_t->op == GGML_OP_SUM_ROWS) ? sum_kv_t->src[0] : nullptr;
+        ggml_tensor * o_kv_fa  = (sqr_kv_t && sqr_kv_t->op == GGML_OP_SQR) ? sqr_kv_t->src[0] : nullptr;
+        ggml_tensor * o_sk_fa  = (sqr_sk_t && sqr_sk_t->op == GGML_OP_SQR) ? sqr_sk_t->src[0] : nullptr;
+        if (!o_kv_fa || o_kv_fa->op != GGML_OP_FLASH_ATTN_EXT ||
+            !o_sk_fa || o_sk_fa->op != GGML_OP_FLASH_ATTN_EXT ||
+            o_kv_fa->src[1] != o_sk_fa->src[1] || o_kv_fa->src[2] != o_sk_fa->src[2]) {
+            continue;
+        }
+
+        dual_fa_nodes.push_back(o_kv_fa);
+        dual_fa_nodes.push_back(o_sk_fa);
+
+        if (want_qsa_stats) {
+            keep_if_transient(o_sk_fa, qsa_stats);
+            for (int s = 0; s < 5; ++s) {
+                keep_if_transient(o_sk_fa->src[s], qsa_stats);
+            }
+        }
+        if (want_qsa_gather) {
+            keep_qsa_gather_inputs(o_sk_fa, qsa_stats);
+        }
+    }
+
+    // Pass 2: Single-FA QSA gather -> keep newly wired raw/cell/tail inputs live through FA.
+    if (want_qsa_gather) {
+        for (int i = 0; i < gf->n_nodes; ++i) {
+            ggml_tensor * fa = gf->nodes[i];
+            if (!fa || fa->op != GGML_OP_FLASH_ATTN_EXT) {
+                continue;
+            }
+            if (std::find(dual_fa_nodes.begin(), dual_fa_nodes.end(), fa) != dual_fa_nodes.end()) {
+                continue;
+            }
+            keep_qsa_gather_inputs(fa, fa);
+        }
+    }
 }
 
 // Fused CLSM dynamic gate 5->1:

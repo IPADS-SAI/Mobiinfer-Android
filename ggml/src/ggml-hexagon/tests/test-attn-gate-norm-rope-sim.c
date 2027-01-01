@@ -424,8 +424,8 @@ static void test_part_b_rms_norm_mul_rope(void) {
     }
 }
 
-static void test_part_c_rope_set_rows(void) {
-    const uint32_t D = 256, H_kv = 2, T = 6, KV_ROWS = 32;
+static void test_part_c_rope_set_rows(uint32_t T) {
+    const uint32_t D = 256, H_kv = 2, KV_ROWS = 32;
     const uint32_t K_COLS = D * H_kv;
     const int32_t sections[4] = { 11, 11, 10, 0 };
     const float eps = 1e-6f;
@@ -526,10 +526,12 @@ static void test_part_c_rope_set_rows(void) {
             memcpy(octx_sr_ref.kernel_params, &skp_ref, sizeof(skp_ref));
 
             // Fused 1-op: RMS_NORM_MUL + ROPE + SET_ROWS
+            // Exercise both writeback-slot reuse and one token per worker.
+            const uint32_t fused_hvx = use_i64 ? T : 1u;
             struct htp_rope_kernel_params rkp_fused = rkp_ref;
             struct htp_rope_set_rows_vtcm_layout srl;
-            htp_rope_set_rows_vtcm_layout_build(&srl, D, H_kv, (int) dtype, 6, 0, true);
-            rkp_fused.n_hvx           = 6;
+            htp_rope_set_rows_vtcm_layout_build(&srl, D, H_kv, (int) dtype, fused_hvx, 0, true);
+            rkp_fused.n_hvx           = fused_hvx;
             rkp_fused.vtcm_size       = (uint32_t) srl.total_bytes;
             rkp_fused.fuse_flags      = HTP_ROPE_FUSE_RMS_NORM_MUL | HTP_ROPE_FUSE_SET_ROWS;
             rkp_fused.rms_weight_slot = 2;
@@ -572,6 +574,10 @@ static void test_part_c_rope_set_rows(void) {
         }
     }
 
+    if (T != 6u) {
+        return;
+    }
+
     // Negative OOB row_idx bounds test (negative, == KV_ROWS, INT32_MIN, INT64_MAX)
     {
         const uint32_t row_bytes = (uint32_t) htp_tensor_get_row_size(HTP_TYPE_Q8_0, K_COLS);
@@ -601,8 +607,8 @@ static void test_part_c_rope_set_rows(void) {
             struct htp_rope_kernel_params rkp;
             memset(&rkp, 0, sizeof(rkp));
             struct htp_rope_set_rows_vtcm_layout srl;
-            htp_rope_set_rows_vtcm_layout_build(&srl, D, H_kv, HTP_TYPE_Q8_0, 6, 0, true);
-            rkp.n_hvx           = 6;
+            htp_rope_set_rows_vtcm_layout_build(&srl, D, H_kv, HTP_TYPE_Q8_0, 2, 0, true);
+            rkp.n_hvx           = 2;
             rkp.vtcm_size       = (uint32_t) srl.total_bytes;
             rkp.fuse_flags      = HTP_ROPE_FUSE_RMS_NORM_MUL | HTP_ROPE_FUSE_SET_ROWS;
             rkp.rms_weight_slot = 2;
@@ -717,12 +723,18 @@ static void test_part_d_geglu_f16(void) {
            (unsigned) N, (unsigned) R, (unsigned long long) cyc, max_abs, max_rel, (unsigned) max_ulp16);
 }
 
-int main(void) {
+int main(int argc, char ** argv) {
+    const bool set_rows_only = argc == 2 && strcmp(argv[1], "--set-rows") == 0;
     printf("=== Hexagon Attn-Gate / Norm+RoPE / RoPE+SetRows / geglu_f16 Sim Suite (HVX v%d) ===\n", __HVX_ARCH__);
-    test_part_a_strided_attn_gate();
-    test_part_b_rms_norm_mul_rope();
-    test_part_c_rope_set_rows();
-    test_part_d_geglu_f16();
+    if (!set_rows_only) {
+        test_part_a_strided_attn_gate();
+        test_part_b_rms_norm_mul_rope();
+    }
+    test_part_c_rope_set_rows(4);
+    test_part_c_rope_set_rows(6);
+    if (!set_rows_only) {
+        test_part_d_geglu_f16();
+    }
     if (g_failures == 0) {
         printf("ALL SIM TESTS PASSED (HVX v%d)\n", __HVX_ARCH__);
         return 0;

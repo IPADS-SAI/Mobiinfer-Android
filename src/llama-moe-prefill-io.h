@@ -212,6 +212,7 @@ inline coalesce_plan plan_coalesced_runs(std::vector<read_item> items, const coa
 
 struct tail_pf_budget_params {
     int32_t n_rows         = 0;
+    int32_t n_used_row     = 8;
     double  budget_mult    = 1.15;
     double  ema_htp_ns     = 0.0;
     int64_t ema_ns_per_exp = 0;
@@ -245,12 +246,13 @@ inline int compute_tail_prefill_ufs_cap(
     const double raw_cap = (htp_ns / std::max(npe_ns, 10000.0)) * params.budget_mult;
     int pf_cap = (int) std::ceil(std::min((double) n_cands, std::max(16.0, raw_cap)));
 
-    // High-confidence floor:
-    // - n_rows <= 64 (tail chunks like tok=10..34): tight top-8 predictions rarely
-    //   repeat across tokens, so keeping score >= 1 prevents Wave-2 barrier stalls.
-    // - 65..127 rows: score >= 2 (ranks 0..6 of any token or >= 2 tokens) matches
-    //   the 128..191 path seamlessly while filtering single-token rank-7 noise.
-    const uint32_t min_score = (params.n_rows <= 64) ? 1u : 2u;
+    // High-confidence overflow floor:
+    // Require score >= n_used_row (e.g. rank-0 of any token or multi-token
+    // consensus) to overflow past the free HTP-shadow `raw_cap` onto the exposed
+    // critical path, preventing low-confidence single-token rank-5..7 predictions
+    // from stalling tail/duplex prefill with exposed false-positive UFS reads.
+    // Lower-score candidates still prefetch whenever they fit inside `raw_cap`.
+    const uint32_t min_score = (uint32_t) std::max<int32_t>(1, params.n_used_row);
     int high_conf = 0;
     for (int32_t e : ufs_cands) {
         if (e >= 0 && (size_t) e < pf_score.size() && pf_score[(size_t) e] >= min_score) {
@@ -274,10 +276,11 @@ inline int compute_tail_prefill_ufs_cap(
 inline uint32_t compute_prefill_high_conf_min_score(
         int32_t n_rows, int pf_k, int n_used_row) {
     (void) pf_k;
+    const uint32_t base = (uint32_t) std::max(1, n_used_row);
     if (n_rows >= 128) {
-        return 2u * (uint32_t) std::max(1, n_used_row);
+        return 2u * base;
     }
-    return 2u;
+    return base;
 }
 
 // Per-layer-class (recurrent/GDN vs full-attention) + Layer-1 HTP compute shadow
@@ -301,14 +304,14 @@ struct htp_shadow_ema {
         scalar_ema      = 0.0;
     }
 
-    // Smoothly rescale calibrated shadow EMAs when chunk width changes between
-    // medium/wide chunks (e.g. 512 -> 387 -> 256 on the tail of a long prompt)
-    // instead of wiping calibration and falling back to an underestimated
-    // linear heuristic. Transitions involving small chunks (< 128 rows) still
-    // perform a full reset so tiny prefix/tail latencies never contaminate wide
-    // chunks (or vice versa).
+    // Smoothly rescale calibrated shadow EMAs when chunk width changes across
+    // prefill chunks >= 16 rows (including duplex 27-tok audio <-> 66-tok video
+    // transitions and 512 -> 387 -> 256 prompt tails) instead of wiping
+    // calibration to 0.0 on every turn. Transitions involving tiny chunks
+    // (< 16 rows) still perform a full reset so decode-sized probes never
+    // contaminate prefill shadow calibration.
     void rescale_for_rows(int32_t prev_rows, int32_t new_rows) {
-        if (prev_rows < 128 || new_rows < 128) {
+        if (prev_rows < 16 || new_rows < 16) {
             reset();
             return;
         }
