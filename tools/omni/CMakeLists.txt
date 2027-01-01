@@ -185,6 +185,12 @@ target_include_directories(voxcpm2_runtime PRIVATE ../..)
 target_compile_features   (voxcpm2_runtime PRIVATE cxx_std_17)
 
 if (LLAMA_BUILD_TESTS)
+    add_executable(test-omni-t2w-output test/test-omni-t2w-output.cpp)
+    target_link_libraries(test-omni-t2w-output PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-t2w-output PRIVATE cxx_std_17)
+    add_test(NAME test-omni-t2w-output COMMAND test-omni-t2w-output)
+    set_tests_properties(test-omni-t2w-output PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 180)
+
     add_executable(test-voxcpm2-input-bounds test/test-voxcpm2-input-bounds.cpp)
     target_link_libraries(test-voxcpm2-input-bounds PRIVATE voxcpm2_runtime llama-common ggml Threads::Threads)
     target_compile_features(test-voxcpm2-input-bounds PRIVATE cxx_std_17)

@@ -12437,7 +12437,7 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
 //                                              ↓
 //   T2W线程检测到 simplex_round_idx != last_round_idx -> 更新 tts_wav_output_dir
 // ==============================================================================
-void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) {
+void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params, bool callback_audio_only) {
     print_with_timestamp("T2W thread (C++) started\n");
     fflush(stdout);
     
@@ -12487,14 +12487,12 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
     OmniSpeechTiming buffered_timing;
     const int sample_rate = omni::flow::Token2Wav::kSampleRate;
     bool write_wav_files = true;
-#ifdef __ANDROID__
-    if (ctx_omni->duplex_mode && !omni_duplex_debug_dumps_enabled()) {
-        // Live duplex delivers PCM through the callback. Keep file output
+    if (callback_audio_only && !omni_duplex_debug_dumps_enabled()) {
+        // Android simplex and duplex deliver PCM through the callback. Keep file output
         // for callers using the WAV directory as their audio sink.
         std::lock_guard<std::mutex> cb_lock(ctx_omni->audio_output_cb_mtx);
         write_wav_files = !ctx_omni->audio_output_cb;
     }
-#endif
 
     const auto reset_t2w = [&] {
         if (ctx_omni->token2wav_session) {

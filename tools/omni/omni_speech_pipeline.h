@@ -65,6 +65,15 @@ struct OmniDuplexVisionStats {
 
 // Internal speech worker, duplex vision policy & affinity entry points shared by lifecycle tests.
 void omni_start_speech_workers(omni_context * ctx);
+// Android uses callback-only audio delivery. Pass the platform policy explicitly
+// so host tests can run the same production T2W worker without Android libraries.
+#ifdef __ANDROID__
+constexpr bool omni_t2w_default_callback_only = true;
+#else
+constexpr bool omni_t2w_default_callback_only = false;
+#endif
+void t2w_thread_func_cpp(omni_context * ctx, common_params * params,
+                         bool callback_audio_only = omni_t2w_default_callback_only);
 bool omni_wait_for_speech_marker(omni_context * ctx, bool reset_speech, int max_wait_ms,
                                  std::optional<uint64_t> expected_generation = std::nullopt);
 bool omni_reset_speech_for_rollover(omni_context * ctx, std::unique_lock<std::mutex> * llama_lock = nullptr,
