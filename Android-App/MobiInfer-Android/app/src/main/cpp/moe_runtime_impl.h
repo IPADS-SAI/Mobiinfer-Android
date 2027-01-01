@@ -251,6 +251,8 @@ struct MoeRuntime::Impl {
     double                                   last_legacy_ttft_ms          = 0.0;
     uint64_t model_file_size = 0;
     int64_t model_file_mtime_ns = 0;
+    // server_kv_snapshot_experts_identity(params.moe_experts), captured when the experts are configured.
+    std::string experts_file_identity;
     uint64_t draft_file_size = 0;
     int64_t draft_file_mtime_ns = 0;
     bool kvsnap_fresh_conversation = true;
@@ -394,6 +396,13 @@ struct MoeRuntime::Impl {
                     }
                 }
             }
+        }
+
+        if (!params.moe_experts.empty()) {
+            // Expert shards live outside the main GGUF and can be updated in place.
+            spec_sig.append("|experts=");
+            spec_sig.append(params.moe_experts);
+            spec_sig.append(experts_file_identity);
         }
 
         mobiinfer::KvSnapFingerprint fp{};

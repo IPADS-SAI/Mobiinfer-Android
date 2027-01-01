@@ -41,6 +41,9 @@
 #ifdef __ANDROID__
 #include <dlfcn.h>
 #include <pthread.h>
+
+// Defined in tools/server/server-context-kvsnap.cpp (moe_server_core).
+std::string server_kv_snapshot_experts_identity(const std::string & path);
 #endif
 
 static std::atomic<int64_t> last_moe_release_ms{0};
@@ -1475,6 +1478,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
     p.model.path = model;
     p.moe_experts = experts;
+    impl->experts_file_identity = server_kv_snapshot_experts_identity(experts);
     p.moe_slot_bank = benchmark_bank;
     p.n_ctx = probe.context_size;
     p.cache_type_k = resolved_kv_k;
