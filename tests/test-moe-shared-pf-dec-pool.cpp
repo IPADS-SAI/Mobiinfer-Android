@@ -995,6 +995,38 @@ static void test_pf_delta_partial_cancel_and_incremental_topup() {
               0, 0, /*phase_window=*/true, delta_in_use, /*pf_delta_retain=*/true,
               /*avail_kb=*/1200 * 1024, /*soft_floor_kb=*/1500 * 1024),
           "pf_delta_retain=true still releases immediately when MemAvailable < soft_floor_kb");
+    // 3c. The lazy form makes the same decision but samples memory only where a
+    //     release is possible: the first MoE layer of a window phase, with retention.
+    {
+        int reads = 0;
+        int64_t avail = 0;
+        const int64_t floor_kb = 1500 * 1024;
+        const auto read_avail = [&] { ++reads; return avail; };
+        const auto read_floor = [&] { ++reads; return floor_kb; };
+        for (int32_t first : {-1, 0, 3}) {
+            for (int32_t layer : {0, 1, 3, 39}) {
+                for (bool window : {false, true}) {
+                    for (bool in_use : {false, true}) {
+                        for (bool retain : {false, true}) {
+                            for (int64_t a : {int64_t(0), floor_kb - 1, floor_kb, floor_kb + 1}) {
+                                avail = a;
+                                reads = 0;
+                                const bool eager = llama_moe::should_release_pf_delta_on_layer(
+                                        layer, first, window, in_use, retain, a, floor_kb);
+                                const bool lazy = llama_moe::should_release_pf_delta_on_layer_lazy(
+                                        layer, first, window, in_use, retain, read_avail, read_floor);
+                                const bool eligible = in_use && window && first >= 0 && layer == first && retain;
+                                CHECK(lazy == eager, "lazy release decision differs (layer=%d first=%d)", layer, first);
+                                CHECK(reads == (eligible ? 2 : 0),
+                                      "memory sampled %d times on layer=%d first=%d window=%d retain=%d",
+                                      reads, layer, first, (int) window, (int) retain);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     ledgers[0].reset_all();
     ledgers[1].reset_all();
     owned_chunks = 0;
