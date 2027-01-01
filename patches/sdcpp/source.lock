@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "82e4a3865087e6abad7efa0657c988472d42e32b",
+  "source_tree": "d575123be277a1e43cbd896940680dc8143355af",
   "series_file": "series",
-  "series_sha256": "6a403c1c80fa323e83e93af17aeab711b2049d530341c677a0b953dee53a88c2",
+  "series_sha256": "46bcd2371856df496b24e4943ab9bb4fd3897cc88872fac279c3155084a7e49f",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -128,6 +128,10 @@
     {
       "name": "114-hexagon-fa-unmasked-vtcm.patch",
       "sha256": "591c1b6c67b285d06bd03cc13355debe188fcf6f4a98923e1515eb98564e5ad6"
+    },
+    {
+      "name": "117-minimax-h3-htp-mlp-token-chunk.patch",
+      "sha256": "2114e1c29e38d504cfaae67a5c6ae0303ba39af84bb78c99a6fe5fd1e5aae2f3"
     }
   ],
   "features": {
