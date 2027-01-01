@@ -1,5 +1,9 @@
 package com.mobiinfer.demo.ui.home
 
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -20,13 +23,13 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
@@ -36,7 +39,6 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -50,6 +52,7 @@ import com.mobiinfer.demo.R
 import com.mobiinfer.demo.ui.theme.LocalMobiColors
 import com.mobiinfer.demo.ui.theme.MobiColors
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /**
  * Maximum width of the centered homepage content column. Matches the legacy
@@ -125,11 +128,20 @@ internal fun HomeScreen(
             initialValue = if (drawerVisible) DrawerValue.Open else DrawerValue.Closed,
             confirmStateChange = { target -> target == DrawerValue.Closed || latestDrawerVisible.value },
         )
+        val scope = rememberCoroutineScope()
+        val menuController = remember(scope) { HomeDrawerMenuController(scope) }
+        val drawerSelectionIsSelecting = homeUi.drawerState().selection.isSelecting
+        LaunchedEffect(drawerSelectionIsSelecting) {
+            if (drawerSelectionIsSelecting) {
+                menuController.cancelAllForPageTransition()
+            }
+        }
         LaunchedEffect(drawerVisible, renderDrawerOverlay) {
             if (!renderDrawerOverlay) return@LaunchedEffect
             if (drawerVisible) {
                 drawerState.open()
             } else {
+                menuController.cancelAllForPageTransition()
                 drawerState.close()
                 // Material 3's ModalNavigationDrawer calls updateAnchors(newAnchors)
                 // with newTarget = null when drawer pixel width grows across resizes
@@ -226,13 +238,11 @@ internal fun HomeScreen(
                     drawerContent = {
                         val drawerColors = if (isSystemInDarkTheme()) MobiColors.Dark else MobiColors.Light
                         CompositionLocalProvider(LocalMobiColors provides drawerColors) {
-                            ModalDrawerSheet(
+                            Box(
                                 modifier = Modifier
                                     .fillMaxHeight()
-                                    .width(HomeDrawerWidth),
-                                drawerShape = RectangleShape,
-                                drawerContainerColor = drawerColors.backgroundGrouped,
-                                windowInsets = WindowInsets(0, 0, 0, 0),
+                                    .width(HomeDrawerWidth)
+                                    .background(drawerColors.backgroundGrouped),
                             ) {
                                 HomeDrawer(
                                     state = homeUi.drawerState(),
@@ -251,11 +261,16 @@ internal fun HomeScreen(
                                         )
                                         .windowInsetsPadding(WindowInsets.ime),
                                     contentPadding = drawerContentPadding,
+                                    menuController = menuController,
                                 )
                             }
                         }
                     },
                     content = content,
+                )
+                HomeDrawerMenuOverlayHost(
+                    controller = menuController,
+                    drawerCallbacks = callbacks.drawer,
                 )
             } else {
                 content()
@@ -319,4 +334,50 @@ private fun rememberAttachedHomeScrollController(
         }
     }
     return provided
+}
+
+
+@Composable
+private fun HomeDrawerMenuOverlayHost(
+    controller: HomeDrawerMenuController,
+    drawerCallbacks: HomeDrawerCallbacks,
+) {
+    DrawerConversationMenuOverlay(
+        controller = controller,
+        callbacks = drawerCallbacks,
+    )
+    HomeDrawerMenuBackHandlerHost(controller)
+}
+
+@Composable
+private fun HomeDrawerMenuBackHandlerHost(controller: HomeDrawerMenuController) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findComponentActivity() }
+    val scope = rememberCoroutineScope()
+    DisposableEffect(activity, controller) {
+        if (activity == null) {
+            onDispose {}
+        } else {
+            val callback = object : OnBackPressedCallback(false) {
+                override fun handleOnBackPressed() {
+                    controller.dismissMenu()
+                }
+            }
+            activity.onBackPressedDispatcher.addCallback(activity, callback)
+            val job = scope.launch {
+                snapshotFlow { controller.menuInteractiveState.value }
+                    .collect { callback.isEnabled = it }
+            }
+            onDispose {
+                job.cancel()
+                callback.remove()
+            }
+        }
+    }
+}
+
+private tailrec fun Context.findComponentActivity(): ComponentActivity? = when (this) {
+    is ComponentActivity -> this
+    is ContextWrapper -> baseContext.findComponentActivity()
+    else -> null
 }
