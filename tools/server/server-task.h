@@ -528,6 +528,7 @@ struct server_task_result_cmpl_partial : server_task_result {
 
     bool post_sampling_probs;
     bool is_progress = false;
+    bool is_first    = false; // first content chunk of this stream (emits the stream-start events)
     completion_token_output prob_output;
     result_timings timings;
     result_prompt_progress progress;

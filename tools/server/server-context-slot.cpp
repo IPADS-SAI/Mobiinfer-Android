@@ -108,6 +108,7 @@ void server_slot::reset() {
     stop           = STOP_TYPE_NONE;
     stopping_word  = "";
     n_sent_text    = 0;
+    n_sent_first   = false;
 
     if (can_speculate()) {
         spec_draft.clear();
@@ -1023,8 +1024,10 @@ void server_context_impl::send_partial_response(server_slot & slot, const comple
         res->progress.processed = prompt_processed >= 0 ? prompt_processed : (int32_t) slot.prompt.tokens.size();
         res->progress.time_ms   = (ggml_time_us() - slot.t_start_process_prompt) / 1000;
     } else {
-        res->content = tkn.text_to_send;
-        res->tokens  = { tkn.tok };
+        res->content  = tkn.text_to_send;
+        res->tokens   = { tkn.tok };
+        res->is_first = !slot.n_sent_first;
+        slot.n_sent_first = true;
     }
 
     res->n_decoded             = slot.n_decoded;
@@ -1097,6 +1100,38 @@ int32_t server_context_impl::decode_batch_with_prompt_progress(const llama_batch
 
 void server_context_impl::send_final_response(server_slot & slot) {
     q4trace::summary("final_response");
+
+    // Stop matching is skipped while the text ends in an incomplete UTF-8 sequence. If
+    // generation ends there, apply it to the unsent text before anything is delivered.
+    if (slot.n_sent_text < slot.generated_text.size()) {
+        const std::string pending = slot.generated_text.substr(slot.n_sent_text);
+        const size_t stop_pos = slot.find_stopping_strings(pending, pending.size(), /*is_full_stop=*/true);
+        if (stop_pos != std::string::npos) {
+            slot.generated_text.erase(slot.n_sent_text + stop_pos);
+        }
+    }
+
+    // Text held back as a possible stop-string prefix (or an incomplete UTF-8 tail) is
+    // released by the next token. When generation ends on a limit instead, no next token
+    // comes: flush it as a last partial chunk so every stream consumer receives it.
+    if (slot.task->params.stream && slot.n_sent_text < slot.generated_text.size()) {
+        auto flush = std::make_unique<server_task_result_cmpl_partial>();
+        flush->id                    = slot.task->id;
+        flush->index                 = slot.task->index;
+        flush->content               = slot.generated_text.substr(slot.n_sent_text);
+        flush->n_decoded             = slot.n_decoded;
+        flush->n_prompt_tokens       = slot.task->n_tokens();
+        flush->n_prompt_tokens_cache = slot.n_prompt_tokens_cache;
+        flush->post_sampling_probs   = slot.task->params.post_sampling_probs;
+        flush->verbose               = slot.task->params.verbose;
+        flush->res_type              = slot.task->params.res_type;
+        flush->oaicompat_model       = slot.task->params.oaicompat_model;
+        flush->oaicompat_cmpl_id     = slot.task->params.oaicompat_cmpl_id;
+        flush->is_first              = !slot.n_sent_first;
+        slot.n_sent_first            = true;
+        slot.n_sent_text             = slot.generated_text.size();
+        queue_results.send(std::move(flush));
+    }
     auto res = std::make_unique<server_task_result_cmpl_final>();
 
     res->id      = slot.task->id;
