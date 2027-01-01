@@ -2588,6 +2588,85 @@ static int test_canvas_mrope_1d() {
     return 0;
 }
 
+// The post-call transcription reuses the engine with an uncached simplex
+// prompt. The warm duplex prefix must survive it for the next call.
+static int test_duplex_prefix_survives_transcription() {
+    auto model = make_duplex_hybrid_model();
+    CHECK(model && llama_model_is_hybrid(model.get()));
+    auto params = llama_context_default_params();
+    params.n_ctx = 4096;
+    params.n_batch = params.n_ubatch = 32;
+    params.n_threads = params.n_threads_batch = 1;
+    params.no_perf = false;
+    llama_context_ptr llm(llama_init_from_model(model.get(), params));
+    CHECK(llm);
+    common_params config;
+    config.n_ctx = 4096;
+    config.n_batch = 32;
+    config.cpuparams.n_threads = 1;
+    auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+    ctx->owns_model = false;
+    ctx->params = &config;
+    ctx->ctx_llama = llm.get();
+    ctx->model = model.get();
+    ctx->media_type = 1;
+    const auto prefill_count = [&] {
+        llama_synchronize(llm.get());
+        const auto perf = llama_perf_context(llm.get());
+        return perf.n_p_eval + perf.n_eval;
+    };
+    const auto state = [&] {
+        std::vector<uint8_t> bytes(llama_state_seq_get_size(llm.get(), 0));
+        if (llama_state_seq_get_data(llm.get(), bytes.data(), bytes.size(), 0) != bytes.size()) {
+            bytes.clear();
+        }
+        return bytes;
+    };
+    // Mirrors nativeDuplexBegin and nativeTranscribeWav in minicpmo_jni.cpp.
+    const auto duplex_begin = [&](const char * prompt) {
+        omni_reset_session_for_reuse(ctx.get());
+        ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->async = true;
+        ctx->retain_duplex_prefix = true;
+        ctx->audio_voice_clone_prompt = prompt;
+        ctx->audio_assistant_prompt = "<|im_end|>";
+        return omni_duplex_session_begin(ctx.get(), "", "");
+    };
+    const auto transcribe = [&] {
+        omni_reset_session_for_reuse(ctx.get());
+        ctx->duplex_mode = ctx->async = ctx->retain_duplex_prefix = false;
+        ctx->audio_voice_clone_prompt = "<|im_start|>cab cab";
+        ctx->audio_assistant_prompt = "<|im_end|>";
+        const bool ok = stream_prefill(ctx.get(), "", "", 0);
+        omni_reset_session_for_reuse(ctx.get());
+        return ok;
+    };
+
+    CHECK(duplex_begin("<|im_start|>abc abc abc"));
+    const auto prefix = state();
+    const int n_past = ctx->n_past;
+    CHECK(transcribe());
+    int before = prefill_count();
+    CHECK(duplex_begin("<|im_start|>abc abc abc"));
+    CHECK(prefill_count() == before && ctx->n_past == n_past && state() == prefix);
+
+    // The app backfills several utterances in a row before the next call.
+    CHECK(transcribe());
+    CHECK(transcribe());
+    before = prefill_count();
+    CHECK(duplex_begin("<|im_start|>abc abc abc"));
+    CHECK(prefill_count() == before && ctx->n_past == n_past && state() == prefix);
+
+    // A different duplex prompt replaces the set-aside prefix.
+    CHECK(transcribe());
+    before = prefill_count();
+    CHECK(duplex_begin("<|im_start|>abc abc"));
+    CHECK(prefill_count() > before && !ctx->parked_duplex_prefix && ctx->duplex_prefix_key);
+    CHECK(ctx->duplex_prefix_key->prefix == "<|im_start|>abc abc");
+    omni_reset_session_for_reuse(ctx.get());
+    return 0;
+}
+
+
 static int test_canvas_mrope_image_single() {
     OmniCanvasPosState st{10, 12};
     OmniCanvasImageGroupSpec spec;
@@ -7142,6 +7221,7 @@ int main(int argc, char ** argv) {
     if (test_dynamic_tts_token_filter() != 0) return 1;
     if (test_tts_condition_graph_o55_dims() != 0) return 1;
     if (test_tts_embedding_gguf() != 0) return 1;
+    if (test_duplex_prefix_survives_transcription() != 0) return 1;
     if (test_duplex_event_text_and_logit_masks() != 0) return 1;
     std::printf("test-omni-o55: ALL PASSED\n");
     return 0;
