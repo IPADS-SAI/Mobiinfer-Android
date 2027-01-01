@@ -143,14 +143,14 @@ budget detect() {
 #endif
 }
 
-ggml_threadpool_t make_pool(const stage & allocation) {
+ggml_threadpool_t make_pool(const stage & allocation, uint32_t poll) {
     if (allocation.threads <= 0) {
         return nullptr;
     }
     auto params = ggml_threadpool_params_default(allocation.threads);
     std::copy(allocation.cpumask.begin(), allocation.cpumask.end(), params.cpumask);
     params.strict_cpu = true;
-    params.poll = 0;
+    params.poll = poll;
     return ggml_threadpool_new_scoped(&params);
 }
 

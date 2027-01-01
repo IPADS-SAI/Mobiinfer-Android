@@ -926,6 +926,7 @@ struct omni_embed * omni_audio_embed_make_with_filename(struct audition_ctx * ct
 llama_context_params omni_duplex_htp_context_params(llama_context_params params, const char * kv_override,
                                                    bool paging_env_selected = false);
 llama_context_params omni_tts_context_params(llama_context_params params);
+uint32_t omni_tts_threadpool_poll(bool is_android, bool duplex_mode, const char * env_override);
 // -1 when no Vulkan override was supplied.
 int32_t omni_tts_vulkan_layers();
 int omni_tts_sample_nucleus(const float * logits, int count, std::mt19937 & rng,
