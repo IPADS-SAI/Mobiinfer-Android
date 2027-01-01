@@ -163,6 +163,7 @@
 <string name="select_all_conversations">Alle auswählen</string>
 <string name="deselect_all_conversations">Auswahl aufheben</string>
 <string name="drawer_conversation_actions">Chat-Aktionen</string>
+<string name="drawer_export_conversation">Chat exportieren</string>
 <string name="drawer_multi_select">Auswählen</string>
 <string name="delete_conversations_count">Löschen (%1$d)</string>
 <string name="delete_conversations_confirm">%1$d ausgewählte Chats und ihre Nachrichten löschen?</string>
@@ -708,7 +709,6 @@
 <string name="compact_context_too_short_toast">Noch zu wenige Gesprächsrunden zum Komprimieren</string>
 <string name="compact_context_already_compact_toast">Der Kontext ist bereits kompakt</string>
 <string name="compact_context_failed_toast">Kontext konnte nicht komprimiert werden</string>
-<string name="export_chat_markdown">Chat exportieren (Markdown)</string>
 <string name="export_chat_chooser_title">Chat als Markdown exportieren</string>
 <string name="export_chat_empty_toast">Der aktuelle Chat ist leer</string>
 <string name="export_chat_copied_fallback_toast">Chat-Markdown in die Zwischenablage kopiert</string>

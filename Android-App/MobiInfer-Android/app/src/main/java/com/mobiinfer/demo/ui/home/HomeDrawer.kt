@@ -171,7 +171,7 @@ interface HomeDrawerCallbacks {
     fun onMultiSelectConversation(conversationId: String)
     fun onOpenRolePresets()
     fun onCompactContext()
-    fun onExportConversation()
+    fun onExportConversation(conversationId: String)
     fun onLanguageClick() {}
     fun onCheckForUpdates()
 }
@@ -518,6 +518,10 @@ private fun DrawerConversationRow(
                 menuExpanded = false
                 callbacks.onRenameConversation(item.id)
             },
+            onExport = {
+                menuExpanded = false
+                callbacks.onExportConversation(item.id)
+            },
             onMultiSelect = {
                 menuExpanded = false
                 callbacks.onMultiSelectConversation(item.id)
@@ -536,6 +540,7 @@ private fun DrawerConversationActionMenu(
     anchorBounds: Rect,
     onDismissRequest: () -> Unit,
     onRename: () -> Unit,
+    onExport: () -> Unit,
     onMultiSelect: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -565,7 +570,7 @@ private fun DrawerConversationActionMenu(
             anchorGapPx = anchorGapPx,
         )
     }
-    val menuLeftDp = with(density) { anchorBounds.left.toDp() }
+    val menuLeftDp = with(density) { anchorBounds.left.coerceAtLeast(0f).toDp() }
     val rootWidth = menuLeftDp + ConversationMenuWidth + ConversationMenuShadowPadding
     val slideDistancePx = with(density) { ConversationMenuSlideDistance.toPx() }
     Popup(
@@ -625,6 +630,13 @@ private fun DrawerConversationActionMenu(
                     iconTint = colors.textSecondary,
                     textColor = colors.textPrimary,
                     onClick = onRename,
+                )
+                DrawerConversationMenuItem(
+                    iconRes = R.drawable.ic_conversation_export,
+                    text = stringResource(R.string.drawer_export_conversation),
+                    iconTint = colors.textSecondary,
+                    textColor = colors.textPrimary,
+                    onClick = onExport,
                 )
                 DrawerConversationMenuItem(
                     iconRes = R.drawable.ic_conversation_multi_select,
@@ -814,11 +826,6 @@ private fun DrawerFooter(
             title = stringResource(R.string.compact_context_action),
             onClick = callbacks::onCompactContext,
             rowAlpha = if (state.compactContext.canCompactNow) 1f else 0.5f,
-        )
-        DrawerFooterRow(
-            iconRes = R.drawable.ic_share,
-            title = stringResource(R.string.export_chat_markdown),
-            onClick = callbacks::onExportConversation,
         )
         DrawerFooterRow(
             iconRes = R.drawable.ic_web,
