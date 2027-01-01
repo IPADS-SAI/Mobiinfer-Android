@@ -4521,7 +4521,7 @@ static size_t findIncompleteUtf8(const std::string& str) {
                 break;
             } else {
                 // Incomplete: missing continuation byte(s)
-                return len - pos + (3 - expected_continuation_bytes);
+                return len - pos + 1;  // lead byte plus the continuation bytes present
             }
         } else if ((c & 0xF8) == 0xF0) {
             // 4-byte sequence start (11110xxx)
@@ -4531,7 +4531,7 @@ static size_t findIncompleteUtf8(const std::string& str) {
                 break;
             } else {
                 // Incomplete: missing continuation byte(s)
-                return len - pos + (4 - expected_continuation_bytes);
+                return len - pos + 1;  // lead byte plus the continuation bytes present
             }
         } else {
             // Invalid UTF-8 byte pattern (should not happen in valid UTF-8)
@@ -9703,13 +9703,17 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             incomplete_bytes.clear();
         }
         size_t incomplete_len = findIncompleteUtf8(response);
-        if (incomplete_len > 0) {
+        if (incomplete_len > 0 && incomplete_len <= response.size()) {
             incomplete_bytes = response.substr(response.size() - incomplete_len, incomplete_len);
             response = response.substr(0, response.size() - incomplete_len);
         }
-        
+
+        // TTS conditioning consumes the chunk's token ids and hidden states, not the text.
+        // A chunk whose text is only the start of a multi-byte character still carries speech.
+        const bool has_llm_tokens = (!current_chunk_token_ids.empty() && !current_chunk_hidden_states.empty() && current_chunk_n_embd > 0);
+
         // Skip empty responses
-        if (response.empty() && !llm_finish && !accumulated_is_end_of_turn) {
+        if (response.empty() && !has_llm_tokens && !llm_finish && !accumulated_is_end_of_turn) {
             if (ctx_omni->speek_done) {
                 llm_finish = false;
                 if (ctx_omni->duplex_mode && !accumulated_is_end_of_turn) {
@@ -9732,7 +9736,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
         }
             
         // Handle empty final chunk (do NOT common_tokenize on synthetic TTS vocab)
-        if (response.empty() && llm_finish) {
+        if (response.empty() && !has_llm_tokens && llm_finish) {
             ctx_omni->set_speech_done(true);
             ctx_omni->warmup_done = true;
             
@@ -10435,7 +10439,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
         }
         // 检查当前响应是否有不完整的 UTF-8 序列
         size_t incomplete_len = findIncompleteUtf8(response);
-        if (incomplete_len > 0) {
+        if (incomplete_len > 0 && incomplete_len <= response.size()) {
             print_with_timestamp("TTS: detected incomplete UTF-8 sequence at end: incomplete_len=%zu, response_len=%zu\n", 
                                 incomplete_len, response.length());
             // 保存不完整的字节
@@ -10453,8 +10457,12 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
         print_with_timestamp("TTS: before empty check - response.empty=%d, response='%s', llm_finish=%d\n",
                             response.empty(), response.substr(0, 50).c_str(), llm_finish);
         
+        // TTS conditioning consumes the chunk's token ids and hidden states, not the text.
+        // A chunk whose text is only the start of a multi-byte character still carries speech.
+        const bool has_llm_tokens = (!current_chunk_token_ids.empty() && !current_chunk_hidden_states.empty() && current_chunk_n_embd > 0);
+
         // Skip empty responses (but allow processing if llm_finish is true to handle end of generation)
-        if (response.empty() && !llm_finish) {
+        if (response.empty() && !has_llm_tokens && !llm_finish) {
             // If speek_done is true but we're still getting empty responses, just continue waiting
             // Don't reset speek_done here - let stream_prefill reset it after it wakes up
             if (ctx_omni->speek_done) {
@@ -10475,7 +10483,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
             
         // 🔧 [修复] 空 response + llm_finish 的提前检查
         // 必须在 tokenize 之前检查，因为空字符串 tokenize 可能返回非空结果（BOS token）
-        if (response.empty() && llm_finish) {
+        if (response.empty() && !has_llm_tokens && llm_finish) {
             // 🔧 [修复] 当收到 llm_finish=true 但没有新数据时，
             // 需要 flush tts_token_buffer 中剩余的 tokens，并发送 is_final=true 到 T2W
             print_with_timestamp("TTS: received llm_finish=true with no data, finalizing (tts_token_buffer=%zu)\n",

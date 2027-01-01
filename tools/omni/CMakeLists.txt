@@ -195,6 +195,14 @@ if (LLAMA_BUILD_TESTS)
     add_test(NAME test-omni-o55 COMMAND test-omni-o55)
     set_tests_properties(test-omni-o55 PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
 
+    if (NOT WIN32) # runs each case in a fork()ed child
+        add_executable(test-omni-tts-utf8-split test/test-omni-tts-utf8-split.cpp)
+        target_link_libraries(test-omni-tts-utf8-split PRIVATE omni llama llama-common ggml Threads::Threads)
+        target_compile_features(test-omni-tts-utf8-split PRIVATE cxx_std_17)
+        add_test(NAME test-omni-tts-utf8-split COMMAND test-omni-tts-utf8-split)
+        set_tests_properties(test-omni-tts-utf8-split PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 120)
+    endif()
+
     add_executable(test-omni-fc-protocol test/test-omni-fc-protocol.cpp)
     target_link_libraries(test-omni-fc-protocol PRIVATE omni llama llama-common ggml Threads::Threads)
     target_compile_features(test-omni-fc-protocol PRIVATE cxx_std_17)
