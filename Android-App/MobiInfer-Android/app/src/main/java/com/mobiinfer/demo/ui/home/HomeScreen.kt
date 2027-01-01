@@ -32,6 +32,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
@@ -45,6 +47,8 @@ import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mobiinfer.demo.R
+import com.mobiinfer.demo.ui.theme.LocalMobiColors
+import com.mobiinfer.demo.ui.theme.MobiColors
 import kotlinx.coroutines.flow.first
 
 /**
@@ -220,32 +224,35 @@ internal fun HomeScreen(
                     gesturesEnabled = isDrawerOpen,
                     scrimColor = HomeDrawerScrimColor,
                     drawerContent = {
-                        ModalDrawerSheet(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .width(HomeDrawerWidth),
-                            drawerShape = RectangleShape,
-                            drawerContainerColor = colorResource(R.color.settings_card_surface),
-                            windowInsets = WindowInsets(0, 0, 0, 0),
-                        ) {
-                            HomeDrawer(
-                                state = homeUi.drawerState(),
-                                callbacks = callbacks.drawer,
+                        val drawerColors = if (isSystemInDarkTheme()) MobiColors.Dark else MobiColors.Light
+                        CompositionLocalProvider(LocalMobiColors provides drawerColors) {
+                            ModalDrawerSheet(
                                 modifier = Modifier
                                     .fillMaxHeight()
-                                    .windowInsetsPadding(
-                                        WindowInsets.displayCutout.only(
-                                            WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start
+                                    .width(HomeDrawerWidth),
+                                drawerShape = RectangleShape,
+                                drawerContainerColor = drawerColors.backgroundGrouped,
+                                windowInsets = WindowInsets(0, 0, 0, 0),
+                            ) {
+                                HomeDrawer(
+                                    state = homeUi.drawerState(),
+                                    callbacks = callbacks.drawer,
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .windowInsetsPadding(
+                                            WindowInsets.displayCutout.only(
+                                                WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start
+                                            )
                                         )
-                                    )
-                                    .windowInsetsPadding(
-                                        WindowInsets.systemBars.only(
-                                            WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start
+                                        .windowInsetsPadding(
+                                            WindowInsets.systemBars.only(
+                                                WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start
+                                            )
                                         )
-                                    )
-                                    .windowInsetsPadding(WindowInsets.ime),
-                                contentPadding = drawerContentPadding,
-                            )
+                                        .windowInsetsPadding(WindowInsets.ime),
+                                    contentPadding = drawerContentPadding,
+                                )
+                            }
                         }
                     },
                     content = content,

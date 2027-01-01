@@ -165,6 +165,8 @@
     <string name="batch_delete_conversations">Batch delete</string>
     <string name="select_all_conversations">Select all</string>
     <string name="deselect_all_conversations">Deselect all</string>
+    <string name="drawer_conversation_actions">Chat actions</string>
+    <string name="drawer_multi_select">Select</string>
     <string name="delete_conversations_count">Delete (%1$d)</string>
     <string name="delete_conversations_confirm">Delete %1$d selected chats and their messages?</string>
     <string name="reply_stopped">Reply stopped</string>

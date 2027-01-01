@@ -13,9 +13,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * Coordinates the conversation history drawer UI (adapter, multi-select batch
@@ -36,7 +33,6 @@ internal class ConversationDrawerAndPersistenceController(
     private val items = mutableListOf<ConversationMeta>()
     private var selectedId: String? = null
     private val checkedIds = mutableSetOf<String>()
-    private val timeFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
     private var conversationListJob: Job? = null
     private var lastStreamPersistAt: Long = 0L
 
@@ -118,6 +114,17 @@ internal class ConversationDrawerAndPersistenceController(
         renderState()
     }
 
+    fun onConversationMultiSelectClicked(id: String) {
+        val meta = items.firstOrNull { it.id == id } ?: return
+        if (isDeletingConversations) return
+        if (!isSelecting) {
+            isSelecting = true
+            checkedIds.clear()
+        }
+        checkedIds.add(meta.id)
+        renderState()
+    }
+
     fun onDrawerClosed() {
         setSelecting(false)
     }
@@ -133,7 +140,6 @@ internal class ConversationDrawerAndPersistenceController(
             HomeDrawerConversationItem(
                 id = meta.id,
                 title = ConversationStore.displayTitle(meta, defaultTitle),
-                timeLabel = timeFormat.format(Date(meta.updatedAt)),
                 isCurrent = meta.id == selectedId,
                 isChecked = meta.id in checkedIds,
             )

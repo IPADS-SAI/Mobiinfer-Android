@@ -162,6 +162,8 @@
 <string name="batch_delete_conversations">Mehrere löschen</string>
 <string name="select_all_conversations">Alle auswählen</string>
 <string name="deselect_all_conversations">Auswahl aufheben</string>
+<string name="drawer_conversation_actions">Chat-Aktionen</string>
+<string name="drawer_multi_select">Auswählen</string>
 <string name="delete_conversations_count">Löschen (%1$d)</string>
 <string name="delete_conversations_confirm">%1$d ausgewählte Chats und ihre Nachrichten löschen?</string>
 <string name="reply_stopped">Antwort gestoppt</string>
