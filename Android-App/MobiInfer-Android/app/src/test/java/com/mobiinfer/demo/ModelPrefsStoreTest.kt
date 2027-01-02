@@ -257,6 +257,33 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun sm8750DisablesPersistedElasticResizeOnceAndPreservesLaterOptIn() {
+        val prefs = FakeSharedPreferences()
+        prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE] = true
+
+        ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(prefs, HexagonArch.V79)
+        assertEquals(false, prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE])
+        assertEquals(true, prefs.data[ModelPrefsStore.KEY_SM8750_ELASTIC_DEFAULT_MIGRATED])
+
+        ModelPrefsStore.setElasticResizeEnabled(prefs, true, "OnePlus", "OnePlus", socModel = "SM8750")
+        ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(prefs, HexagonArch.V79)
+        assertEquals(true, prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE])
+    }
+
+    @Test
+    fun sm8750MigrationLeavesOtherAndUnknownArchitecturesUntouched() {
+        val prefs = FakeSharedPreferences()
+        prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE] = true
+        for (arch in listOf(HexagonArch.V75, HexagonArch.V81, null)) {
+            ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(prefs, arch)
+            assertEquals(true, prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE])
+            assertFalse(prefs.contains(ModelPrefsStore.KEY_SM8750_ELASTIC_DEFAULT_MIGRATED))
+        }
+        ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(prefs, HexagonArch.V79)
+        assertEquals(false, prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE])
+    }
+
+    @Test
     fun xiaomiFirstLaunchNpuMmapNoticeShowsOnceOnlyOnXiaomiFamily() {
         val xiaomi = FakeSharedPreferences()
         assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Xiaomi"))
@@ -1096,5 +1123,35 @@ class ModelPrefsStoreTest {
         assertEquals(DuplexBargeInSensitivity.HIGH, DuplexBargeInSensitivity.fromPrefValue("  HIGH "))
         assertEquals(DuplexBargeInSensitivity.LOW, DuplexBargeInSensitivity.fromPrefValue("Low"))
         assertEquals(DuplexBargeInSensitivity.BALANCED, DuplexBargeInSensitivity.fromPrefValue(null))
+    }
+
+    @Test
+    fun contextSliderIsDisabledWithValidBoundsWhenOnlyMinimumFits() {
+        for (maxContext in listOf(512, 1024, 2047)) {
+            val spec = ModelPrefsStore.computeContextSliderSpec(maxContext, desiredContext = 4096)
+            assertFalse(spec.enabled)
+            assertTrue(spec.valueFrom < spec.valueTo)
+            assertEquals(1024f, spec.valueFrom, 0f)
+            assertEquals(2048f, spec.valueTo, 0f)
+            assertEquals(1024f, spec.stepSize, 0f)
+            assertEquals(1024f, spec.value, 0f)
+        }
+    }
+
+    @Test
+    fun contextSliderClampsAndSnapsToSupportedSteps() {
+        for (maxContext in listOf(2048, 4096, 8192, 8703)) {
+            val alignedMax = (maxContext / 1024 * 1024).toFloat()
+            val high = ModelPrefsStore.computeContextSliderSpec(maxContext, desiredContext = 16384)
+            assertTrue(high.enabled)
+            assertEquals(alignedMax, high.valueTo, 0f)
+            assertEquals(alignedMax, high.value, 0f)
+            val low = ModelPrefsStore.computeContextSliderSpec(maxContext, desiredContext = 512)
+            assertEquals(1024f, low.value, 0f)
+            val belowMidpoint = ModelPrefsStore.computeContextSliderSpec(maxContext, desiredContext = 1535)
+            val atMidpoint = ModelPrefsStore.computeContextSliderSpec(maxContext, desiredContext = 1536)
+            assertEquals(1024f, belowMidpoint.value, 0f)
+            assertEquals(2048f, atMidpoint.value, 0f)
+        }
     }
 }
