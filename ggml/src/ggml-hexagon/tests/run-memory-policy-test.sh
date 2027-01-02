@@ -18,12 +18,13 @@ if [[ -z "${SDCPP_SOURCE_DIR:-}" ]]; then
 fi
 
 if [[ ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h" || \
-      ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h" ]]; then
-    echo "run-memory-policy-test: missing policy/config headers under SDCPP_SOURCE_DIR=$SDCPP_SOURCE_DIR" >&2
+      ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h" || \
+      ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-wait.h" ]]; then
+    echo "run-memory-policy-test: missing policy/config/wait headers under SDCPP_SOURCE_DIR=$SDCPP_SOURCE_DIR" >&2
     exit 1
 fi
 
-"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
     -I "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon" \
     "$HERE/test-memory-policy.cpp" \
     -o "$TMP/test-memory-policy"
@@ -197,3 +198,8 @@ for ARCH_NUM in 79 81 85; do
         -o "$TMP/test-dma-desc-host-v${ARCH_NUM}"
     "$TMP/test-dma-desc-host-v${ARCH_NUM}"
 done
+
+if [[ -f "$REPO_ROOT/tools/imagegen/test_sd_graph_cache.cpp" &&       -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-sd-graph-cache.h" ]]; then
+    "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror         -I "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon"         "$REPO_ROOT/tools/imagegen/test_sd_graph_cache.cpp"         -o "$TMP/test-sd-graph-cache"
+    "$TMP/test-sd-graph-cache"
+fi

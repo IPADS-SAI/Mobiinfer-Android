@@ -1,0 +1,13 @@
+{
+  "lock_version": 2,
+  "layer_id": "models/wan-video",
+  "layer_toml_sha256": "aa3fc761fb862ff0b3c0ba3ad32818065363297e7693cd77f2b174a326dce1db",
+  "series_sha256": "5b5b19f6a1855169f28a41bdf74c0f2ca6e1314cae2225105f4f3e516491e9fa",
+  "patches": [
+    {
+      "name": "wan-vae-single-frame-2d-conv.patch",
+      "sha256": "5d22e8cb50f5eecb55e1ac60d9eac1041e982994309de8954583e790798842fc"
+    }
+  ],
+  "overlays": []
+}

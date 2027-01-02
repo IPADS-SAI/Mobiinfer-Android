@@ -1,0 +1,108 @@
+{
+  "lock_version": 2,
+  "layer_id": "htp-core",
+  "layer_toml_sha256": "8f4eec510a04e7bf3b97c192b92b15aa12724f1cf2987f3fc0a4d578e5c27127",
+  "series_sha256": "a5044dbdad2e1367ebb24b8786b6016d010ed8d4cdd3f7d39f5cc8b9bf1de7a4",
+  "patches": [
+    {
+      "name": "hexagon-backend-driver.patch",
+      "sha256": "86f328b3f921a78a1fe35d1ee293f1e5bb92396aaa6e190871a8c87ed1929e9e"
+    },
+    {
+      "name": "hexagon-htp-existing-ops.patch",
+      "sha256": "64c066a4d9c1d69abc51ff6fddca10bd74fde777cd2de6a5a38a2bbe65637d70"
+    },
+    {
+      "name": "hexagon-abi-v2-soname-and-xqf.patch",
+      "sha256": "f64c1587a9da1f8e0db71b60c81746d848c5b88bda11b069edcd60c1f4ba5dae"
+    },
+    {
+      "name": "hexagon-rope-apply-vtcm-abi-v3.patch",
+      "sha256": "3fa7a766f851434b1b41efee9930b72cce5d4584931667feb62c11fe79f8ff92"
+    },
+    {
+      "name": "hexagon-dsp-timeout-and-error-propagation.patch",
+      "sha256": "f1c6e2b5f7579b401a6ba6d8f7d60c789fab5f2eb30b14ee2164985f8a4654ff"
+    },
+    {
+      "name": "hexagon-multi-graph-cache-and-mbuf-guard.patch",
+      "sha256": "237521cade4078ff2eb2c28b6c798d6bdff72412903ab3308ad9c71c9d76d670"
+    },
+    {
+      "name": "hexagon-shared-swiglu-and-norm-mod-fusion.patch",
+      "sha256": "c3c8711cf80f0f5846400bb22e33d54a23017d6d91f17c015f4b2573da483a3b"
+    }
+  ],
+  "overlays": [
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-dit-matchers.h",
+      "mode": "100644",
+      "sha256": "b341943cc2cab864181f25f1f0b5bdb30631c7620675315aa5c79c94ec6a4d6d"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-image-skel.h",
+      "mode": "100644",
+      "sha256": "689cf0498ecef2892432f8da0eb4e53b1d38aac540aca91630ac1630334da56c"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h",
+      "mode": "100644",
+      "sha256": "36dcf54bfc8784971facf367cd15a3fb4d4369d98e67bf221162a6a1d0f0f3d1"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h",
+      "mode": "100644",
+      "sha256": "b163a9fc66d863c43f0333fe11f0da171563e54704b4466dca1e5eece5c4d946"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-sd-graph-cache.h",
+      "mode": "100644",
+      "sha256": "194ebd2e8228caca27f7684b61ead875adc4a3f40cb790ac7ec24dd4d24fffff"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-wait.h",
+      "mode": "100644",
+      "sha256": "bfe6f36cb91388f69e06a850f7a0b2fb1d377d11775c8d14c7e6ef76f9c64bed"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/causal-conv1d-ops.c",
+      "mode": "100644",
+      "sha256": "0fd28d5197e8be2ea4adbebc502aeb6d1fb8fb747f608a066988ff42c0454e82"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/causal-conv1d-ops.h",
+      "mode": "100644",
+      "sha256": "1b25d950e45295010f0292580327983615271ce06eb521b9f6ef7999352ca08a"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c",
+      "mode": "100644",
+      "sha256": "622aa9fce45c8d29dbbeb0d95d95d853693192eea29b81f9a762f9b244f402e4"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/conv2dhmx-ops.h",
+      "mode": "100644",
+      "sha256": "05af7bbf645aaa2c3a2705dcbe5b68a2372c343f946ed73517d3926c42e0bab9"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/group-norm-ops.c",
+      "mode": "100644",
+      "sha256": "1a4c4725143a28faa04826f499d48b3ec691b73ac03098e5293cb52503a1f316"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/rope-apply-ops.c",
+      "mode": "100644",
+      "sha256": "aa235ea76f8ed10f9387906f2ef5e24f56feea052df6619c4a6a04eb383b2b62"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/rope-apply-ops.h",
+      "mode": "100644",
+      "sha256": "a02891d8fd2cec1df1f8ce68f7ecf2a4817170a7790fc86c362edd29bf20174d"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/upscale-ops.c",
+      "mode": "100644",
+      "sha256": "d11530529fd3eaf8c8ea529e03828ef48f5cb61710d57abaf3b7ab0ae413a25c"
+    }
+  ]
+}

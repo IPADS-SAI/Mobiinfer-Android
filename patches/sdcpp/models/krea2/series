@@ -1,0 +1,3 @@
+# Reserved for Krea2 model patches
+krea2-prelude-cut.patch
+krea2-swiglu-and-norm-mod-wiring.patch

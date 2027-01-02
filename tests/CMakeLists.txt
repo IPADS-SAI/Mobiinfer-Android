@@ -841,6 +841,12 @@ target_include_directories(test-hexagon-peer-dep PRIVATE ${PROJECT_SOURCE_DIR}/g
 llama_test(test-hexagon-peer-dep)
 set_tests_properties(test-hexagon-peer-dep PROPERTIES TIMEOUT 30)
 
+add_executable(test-image-policy ../tools/imagegen/test_image_policy.cpp)
+target_include_directories(test-image-policy PRIVATE ${PROJECT_SOURCE_DIR}/tools/imagegen)
+target_compile_features(test-image-policy PRIVATE cxx_std_17)
+llama_test(test-image-policy)
+set_tests_properties(test-image-policy PROPERTIES TIMEOUT 30)
+
 # R4a 合并门控真值表（纯函数）：MERGE_READS × MERGE_PREFETCH × io_budget ×
 # read_mode × managed，n>1 的 162 组 + n==1 的 162 组；reason 优先级固定。
 add_executable(test-moe-merge-gate test-moe-merge-gate.cpp)
@@ -1449,6 +1455,7 @@ set(MOBI_L0_CTESTS
     test-htp-prof-contract
     test-htp-repack-partial
     test-htp-slab-table
+    test-image-policy
     test-jni-c-abi-guard
     test-jni-moe-plan
     test-jni-qwen-text

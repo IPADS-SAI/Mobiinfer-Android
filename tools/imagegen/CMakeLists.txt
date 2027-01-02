@@ -17,6 +17,7 @@
 #
 cmake_minimum_required(VERSION 3.16)
 project(imagegen CXX C)
+include(CTest)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,9 +36,9 @@ set(IMAGEGEN_SOURCE_CACHE_DIR "${CMAKE_BINARY_DIR}/imagegen-source"
 # Re-run preparation on incremental builds when the pinned inputs change.
 set(_patch_dir "${IMAGEGEN_REPO_ROOT}/patches/sdcpp")
 set(_prepare "${CMAKE_CURRENT_SOURCE_DIR}/prepare-sdcpp")
-file(GLOB _patches CONFIGURE_DEPENDS "${_patch_dir}/*.patch")
+file(GLOB_RECURSE _patch_inputs CONFIGURE_DEPENDS "${_patch_dir}/*")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${_prepare}" "${_patch_dir}/source.lock" "${_patch_dir}/series" ${_patches})
+    "${_prepare}" "${_patch_dir}/source.lock" ${_patch_inputs})
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 if(SDCPP_SOURCE_DIR)
@@ -187,4 +188,33 @@ if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_image_policy.cpp")
     target_compile_features(test-image-policy PRIVATE cxx_std_17)
     target_compile_definitions(test-image-policy PRIVATE IMAGEGEN_TEST_PUBLIC_ABI=1)
     target_link_libraries(test-image-policy PRIVATE imagegen)
+endif()
+
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_dsp_error_propagation.cpp" AND TARGET ggml)
+    add_executable(test-dsp-error-propagation EXCLUDE_FROM_ALL test_dsp_error_propagation.cpp)
+    target_compile_definitions(test-dsp-error-propagation PRIVATE GGML_MAX_NAME=160)
+    target_include_directories(test-dsp-error-propagation PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${SDCPP_SOURCE_DIR}/include"
+        "${SDCPP_SOURCE_DIR}/src"
+        "${SDCPP_SOURCE_DIR}/thirdparty"
+        "${SDCPP_SOURCE_DIR}/ggml/include"
+        "${SDCPP_SOURCE_DIR}/ggml/src"
+        "${SDCPP_SOURCE_DIR}/ggml/src/ggml-hexagon")
+    target_link_libraries(test-dsp-error-propagation PRIVATE stable-diffusion ggml)
+endif()
+
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_krea2_fusion.cpp" AND TARGET ggml)
+    add_executable(test-krea2-fusion EXCLUDE_FROM_ALL test_krea2_fusion.cpp)
+    target_compile_definitions(test-krea2-fusion PRIVATE GGML_MAX_NAME=160)
+    target_include_directories(test-krea2-fusion PRIVATE
+        "${SDCPP_SOURCE_DIR}/include"
+        "${SDCPP_SOURCE_DIR}/src"
+        "${SDCPP_SOURCE_DIR}/src/core"
+        "${SDCPP_SOURCE_DIR}/ggml/src"
+        "${SDCPP_SOURCE_DIR}/ggml/src/ggml-hexagon"
+        "${SDCPP_SOURCE_DIR}/ggml/src/ggml-hexagon/htp"
+        "${SDCPP_SOURCE_DIR}/thirdparty")
+    target_link_libraries(test-krea2-fusion PRIVATE stable-diffusion ggml)
+    add_test(NAME test-krea2-fusion COMMAND test-krea2-fusion)
 endif()

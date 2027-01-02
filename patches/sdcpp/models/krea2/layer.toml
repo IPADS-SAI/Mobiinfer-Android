@@ -1,0 +1,5 @@
+layer_id = "models/krea2"
+owned_prefixes = [
+  "src/model/diffusion/krea2",
+  "src/model/vae/krea2",
+]

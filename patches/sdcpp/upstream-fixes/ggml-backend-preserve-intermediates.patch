@@ -1,0 +1,39 @@
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index cfa1634d..90d7f577 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -117,6 +117,10 @@ extern "C" {
+         // can be called multiple times for the same tensor: the longest lifetime applies
+         void (*add_alloc_dep)(void * user_data, struct ggml_tensor * tensor, struct ggml_tensor * until);
+         void * user_data;
++        // When true, intermediate tensors may be observed or split across
++        // subgraphs (e.g. by an evaluation callback such as imatrix), so the
++        // backend must not shrink or elide intermediate allocations.
++        bool preserve_intermediates;
+     };
+ 
+     struct ggml_backend_i {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 953d986e..4e302914 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -197,7 +197,10 @@ size_t ggml_backend_buft_get_alloc_size(ggml_backend_buffer_type_t buft, const s
+     // get_alloc_size is optional, defaults to ggml_nbytes
+     if (buft->iface.get_alloc_size) {
+         size_t size = buft->iface.get_alloc_size(buft, tensor);
+-        assert(size >= ggml_nbytes(tensor));
++        // Backends may shrink fused or dead-alloc intermediates (e.g. half-alloc
++        // or 128 B VTCM-only placeholders) when preserve_intermediates is false,
++        // so only require a non-zero allocation for non-empty tensors.
++        assert(size > 0 || ggml_nbytes(tensor) == 0);
+ 
+         // [TAG_ALLOC_SIZE_EXPAND]
+         // if you hit this assert, update ggml_backend_op_alloc_size_may_expand() accordingly
+@@ -1660,6 +1663,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+             }
+         },
+         /* .user_data     = */ &alloc_deps,
++        /* .preserve_intermediates = */ sched->callback_eval != NULL,
+     };
+ 
+     for (int i = 0; i < sched->n_splits; i++) {

@@ -1,0 +1,1514 @@
+diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
+index e3832a1..519acbb 100644
+--- a/src/conditioning/conditioner.hpp
++++ b/src/conditioning/conditioner.hpp
+@@ -2,6 +2,7 @@
+ #define __SD_CONDITIONING_CONDITIONER_HPP__
+ 
+ #include <cinttypes>
++#include <cstdint>
+ #include <cmath>
+ #include <iomanip>
+ #include <limits>
+@@ -16,6 +17,7 @@
+ #include "model/te/clip.hpp"
+ #include "model/te/llada_image_te.hpp"
+ #include "model/te/llm.hpp"
++#include "model/te/clipproj_connector.hpp"
+ #include "model/te/ming_image_te.hpp"
+ #include "model/te/t5.hpp"
+ #include "model_loader.h"
+@@ -149,6 +151,10 @@ public:
+                                               const ConditionerParams& conditioner_params) = 0;
+     virtual void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors)           = 0;
+     virtual void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) {}
++    virtual void set_moe_bindings(std::shared_ptr<sd::moe::BindingTable> /*bindings*/) {}
++    virtual uint32_t get_moe_top_k() const { return 0; }
++    // Runner identity for residency-manager prefetch jobs owned by this conditioner.
++    virtual uintptr_t runner_owner_id() const { return 0; }
+     virtual void set_max_graph_vram_bytes(size_t max_vram_bytes) {}
+     virtual void set_runtime_backends(const std::vector<ggml_backend_t>& backends) {}
+     virtual void set_graph_cut_layer_split_enabled(bool enabled) {}
+@@ -158,8 +164,79 @@ public:
+     virtual void set_scale_overrides(float linear_scale, float attn_scale) {}
+     virtual void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) {}
+     virtual void runner_end() {}
++    // Drop every runtime buffer and every parameter the conditioner still holds,
++    // so a text encoder that is only needed once per prompt does not keep its
++    // weights resident while the diffusion model runs. The next get_learned_condition
++    // reloads them on demand.
++    virtual void release_resources() {}
++    // False while the conditioner is mid-graph (runner_end() asserts on that).
++    virtual bool can_release_now() const { return true; }
++    // Called once the memory is free again. Rebuilds what release_resources()
++    // dropped; overloads that keep their runner only need to restore the
++    // parameter context.
++    virtual void recover_resources(const String2TensorStorage& tensor_storage_map,
++                                   std::shared_ptr<RunnerWeightManager> weight_manager) {}
++
++    // Configuration the pipeline applies after construction. An overload of
++    // recover_resources() that has to build a fresh runner gets none of it from
++    // the constructor, so the setters record what was asked for and
++    // recover_resources() replays it through this. Without that a second draw
++    // would silently run with different math (no flash attention), default
++    // scaling, and no graph memory limit.
++    struct RunnerConfig {
++        bool  has_max_graph_vram = false;
++        size_t max_graph_vram_bytes = 0;
++        bool  has_runtime_backends = false;
++        std::vector<ggml_backend_t> runtime_backends;
++        bool  has_layer_split = false;
++        bool  layer_split_enabled = false;
++        bool  has_layer_split_limits = false;
++        std::vector<size_t> layer_split_limits;
++        bool  has_flash_attention = false;
++        bool  flash_attention_enabled = false;
++        bool  has_scales = false;
++        float linear_scale = 1.0f;
++        float attn_scale   = 1.0f;
++        bool  has_weight_adapter = false;
++        std::shared_ptr<WeightAdapter> weight_adapter;
++    };
++    RunnerConfig runner_config_;
++
++    // Re-applies runner_config_ to a freshly built conditioner. Call at the end
++    // of every recover_resources() overload that reconstructs runners.
++    void replay_runner_config() {
++        if (runner_config_.has_max_graph_vram) {
++            set_max_graph_vram_bytes(runner_config_.max_graph_vram_bytes);
++        }
++        if (runner_config_.has_runtime_backends) {
++            set_runtime_backends(runner_config_.runtime_backends);
++        }
++        if (runner_config_.has_layer_split) {
++            set_graph_cut_layer_split_enabled(runner_config_.layer_split_enabled);
++        }
++        if (runner_config_.has_layer_split_limits) {
++            set_graph_cut_layer_split_backend_vram_limits(runner_config_.layer_split_limits);
++        }
++        if (runner_config_.has_flash_attention) {
++            set_flash_attention_enabled(runner_config_.flash_attention_enabled);
++        }
++        if (runner_config_.has_scales) {
++            set_scale_overrides(runner_config_.linear_scale, runner_config_.attn_scale);
++        }
++        if (runner_config_.has_weight_adapter) {
++            set_weight_adapter(runner_config_.weight_adapter);
++        }
++    }
+ };
+ 
++// Only the parameter context is dropped for a runner that is still alive: its
++// shapes are rebuilt, the weights are loaded by the next compute().
++static inline void restore_runner_params_ctx(GGMLRunner& runner) {
++    if (!runner.params_ctx_alive()) {
++        runner.recover_params_ctx();
++    }
++}
++
+ // ldm.modules.encoders.modules.FrozenCLIPEmbedder
+ // Ref: https://github.com/AUTOMATIC1111/stable-diffusion-webui/blob/cad87bf4e3e0b0a759afa94e933527c3123d59bc/modules/sd_hijack_clip.py#L283
+ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
+@@ -174,6 +251,9 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
+     std::vector<uint8_t> token_embed_custom2;
+     std::map<std::string, std::pair<int, int>> embedding_pos_map;
+ 
++    ggml_backend_t model_backend      = nullptr;
++    bool model_force_f32              = false;
++
+     int resolve_clip_skip(int value) const override {
+         return value > 0 ? value : ((sd_version_is_sd2(version) || sd_version_is_sdxl(version)) ? 2 : 1);
+     }
+@@ -184,7 +264,8 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
+                                       SDVersion version                                   = VERSION_SD1,
+                                       std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
+                                       const TokenizerConfig& tokenizers                   = {})
+-        : version(version) {
++        : version(version),
++          model_backend(backend) {
+         const int pad_id = sd_version_is_sd2(version) ? 0 : 49407;
+         tokenizer        = tokenizers.create(TokenizerConfig::MAIN, 49408, pad_id, false, true);
+         if (!tokenizer) {
+@@ -196,6 +277,7 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
+             tokenizer->add_special_token(name);
+         }
+         bool force_clip_f32 = !embedding_map.empty();
++        model_force_f32     = force_clip_f32;
+         if (sd_version_is_sd1(version)) {
+             text_model = std::make_shared<CLIPTextModelRunner>(backend, tensor_storage_map, "cond_stage_model.transformer.text_model", OPENAI_CLIP_VIT_L_14, true, force_clip_f32, weight_manager);
+         } else if (sd_version_is_sd2(version)) {
+@@ -214,6 +296,8 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
+     }
+ 
+     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
++        runner_config_.has_max_graph_vram   = true;
++        runner_config_.max_graph_vram_bytes = max_vram_bytes;
+         text_model->set_max_graph_vram_bytes(max_vram_bytes);
+         if (sd_version_is_sdxl(version)) {
+             text_model2->set_max_graph_vram_bytes(max_vram_bytes);
+@@ -242,6 +326,8 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
+     }
+ 
+     void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
+         text_model->set_flash_attention_enabled(enabled);
+         if (sd_version_is_sdxl(version)) {
+             text_model2->set_flash_attention_enabled(enabled);
+@@ -249,6 +335,9 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
+     }
+ 
+     void set_scale_overrides(float linear_scale, float attn_scale) override {
++        runner_config_.has_scales   = true;
++        runner_config_.linear_scale = linear_scale;
++        runner_config_.attn_scale   = attn_scale;
+         text_model->set_scale_overrides(linear_scale, attn_scale);
+         if (sd_version_is_sdxl(version)) {
+             text_model2->set_scale_overrides(linear_scale, attn_scale);
+@@ -256,6 +345,8 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
+     }
+ 
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
++        runner_config_.has_weight_adapter = true;
++        runner_config_.weight_adapter     = adapter;
+         text_model->set_weight_adapter(adapter);
+         if (sd_version_is_sdxl(version)) {
+             text_model2->set_weight_adapter(adapter);
+@@ -269,6 +360,30 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
+         }
+     }
+ 
++    void release_resources() override {
++        restore_runner_params_ctx(*text_model);
++        if (sd_version_is_sdxl(version)) {
++            restore_runner_params_ctx(*text_model2);
++        }
++    }
++
++    void recover_resources(const String2TensorStorage& tensor_storage_map,
++                           std::shared_ptr<RunnerWeightManager> weight_manager) override {
++        if (sd_version_is_sd1(version)) {
++            text_model = std::make_shared<CLIPTextModelRunner>(model_backend, tensor_storage_map, "cond_stage_model.transformer.text_model", OPENAI_CLIP_VIT_L_14, true, model_force_f32, weight_manager);
++        } else if (sd_version_is_sd2(version)) {
++            text_model = std::make_shared<CLIPTextModelRunner>(model_backend, tensor_storage_map, "cond_stage_model.transformer.text_model", OPEN_CLIP_VIT_H_14, true, model_force_f32, weight_manager);
++        } else if (sd_version_is_sdxl(version)) {
++            text_model  = std::make_shared<CLIPTextModelRunner>(model_backend, tensor_storage_map, "cond_stage_model.transformer.text_model", OPENAI_CLIP_VIT_L_14, false, model_force_f32, weight_manager);
++            text_model2 = std::make_shared<CLIPTextModelRunner>(model_backend, tensor_storage_map, "cond_stage_model.1.transformer.text_model", OPEN_CLIP_VIT_BIGG_14, false, model_force_f32, weight_manager);
++        }
++        restore_runner_params_ctx(*text_model);
++        if (text_model2) {
++            restore_runner_params_ctx(*text_model2);
++        }
++        replay_runner_config();
++    }
++
+     bool load_embedding(std::string embd_name, std::string embd_path, std::vector<int32_t>& bpe_tokens) {
+         ModelLoader model_loader;
+         if (!model_loader.init_from_file_and_convert_name(embd_path)) {
+@@ -652,12 +767,15 @@ struct SD3CLIPEmbedder : public Conditioner {
+     std::shared_ptr<CLIPTextModelRunner> clip_g;
+     std::shared_ptr<T5Runner> t5;
+ 
++    ggml_backend_t model_backend = nullptr;
++
+     int resolve_clip_skip(int value) const override { return value > 0 ? value : 2; }
+ 
+     SD3CLIPEmbedder(ggml_backend_t backend,
+                     const String2TensorStorage& tensor_storage_map      = {},
+                     std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
+-                    const TokenizerConfig& tokenizers                   = {}) {
++                    const TokenizerConfig& tokenizers                   = {})
++        : model_backend(backend) {
+         bool use_clip_l = false;
+         bool use_clip_g = false;
+         bool use_t5     = false;
+@@ -706,6 +824,8 @@ struct SD3CLIPEmbedder : public Conditioner {
+     }
+ 
+     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
++        runner_config_.has_max_graph_vram   = true;
++        runner_config_.max_graph_vram_bytes = max_vram_bytes;
+         if (clip_l) {
+             clip_l->set_max_graph_vram_bytes(max_vram_bytes);
+         }
+@@ -759,7 +879,35 @@ struct SD3CLIPEmbedder : public Conditioner {
+         }
+     }
+ 
++    void release_resources() override {
++        if (clip_l) {
++            restore_runner_params_ctx(*clip_l);
++        }
++        if (clip_g) {
++            restore_runner_params_ctx(*clip_g);
++        }
++        if (t5) {
++            restore_runner_params_ctx(*t5);
++        }
++    }
++
++    void recover_resources(const String2TensorStorage& tensor_storage_map,
++                           std::shared_ptr<RunnerWeightManager> weight_manager) override {
++        if (clip_l) {
++            clip_l = std::make_shared<CLIPTextModelRunner>(model_backend, tensor_storage_map, "text_encoders.clip_l.transformer.text_model", OPENAI_CLIP_VIT_L_14, false, false, weight_manager);
++        }
++        if (clip_g) {
++            clip_g = std::make_shared<CLIPTextModelRunner>(model_backend, tensor_storage_map, "text_encoders.clip_g.transformer.text_model", OPEN_CLIP_VIT_BIGG_14, false, false, weight_manager);
++        }
++        if (t5) {
++            t5 = std::make_shared<T5Runner>(model_backend, tensor_storage_map, "text_encoders.t5xxl.transformer", false, weight_manager);
++        }
++        replay_runner_config();
++    }
++
+     void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
+         if (clip_l) {
+             clip_l->set_flash_attention_enabled(enabled);
+         }
+@@ -772,6 +920,9 @@ struct SD3CLIPEmbedder : public Conditioner {
+     }
+ 
+     void set_scale_overrides(float linear_scale, float attn_scale) override {
++        runner_config_.has_scales   = true;
++        runner_config_.linear_scale = linear_scale;
++        runner_config_.attn_scale   = attn_scale;
+         if (clip_l) {
+             clip_l->set_scale_overrides(linear_scale, attn_scale);
+         }
+@@ -784,6 +935,8 @@ struct SD3CLIPEmbedder : public Conditioner {
+     }
+ 
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
++        runner_config_.has_weight_adapter = true;
++        runner_config_.weight_adapter     = adapter;
+         if (clip_l) {
+             clip_l->set_weight_adapter(adapter);
+         }
+@@ -1094,14 +1247,16 @@ struct FluxCLIPEmbedder : public Conditioner {
+     T5UniGramTokenizer t5_tokenizer;
+     std::shared_ptr<CLIPTextModelRunner> clip_l;
+     std::shared_ptr<T5Runner> t5;
+-    size_t chunk_len = 256;
++    size_t chunk_len             = 256;
++    ggml_backend_t model_backend = nullptr;
+ 
+     int resolve_clip_skip(int value) const override { return value > 0 ? value : 2; }
+ 
+     FluxCLIPEmbedder(ggml_backend_t backend,
+                      const String2TensorStorage& tensor_storage_map      = {},
+                      std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
+-                     const TokenizerConfig& tokenizers                   = {}) {
++                     const TokenizerConfig& tokenizers                   = {})
++        : model_backend(backend) {
+         bool use_clip_l = false;
+         bool use_t5     = false;
+         for (auto pair : tensor_storage_map) {
+@@ -1144,6 +1299,8 @@ struct FluxCLIPEmbedder : public Conditioner {
+     }
+ 
+     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
++        runner_config_.has_max_graph_vram   = true;
++        runner_config_.max_graph_vram_bytes = max_vram_bytes;
+         if (clip_l) {
+             clip_l->set_max_graph_vram_bytes(max_vram_bytes);
+         }
+@@ -1186,6 +1343,8 @@ struct FluxCLIPEmbedder : public Conditioner {
+     }
+ 
+     void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
+         if (clip_l) {
+             clip_l->set_flash_attention_enabled(enabled);
+         }
+@@ -1195,6 +1354,9 @@ struct FluxCLIPEmbedder : public Conditioner {
+     }
+ 
+     void set_scale_overrides(float linear_scale, float attn_scale) override {
++        runner_config_.has_scales   = true;
++        runner_config_.linear_scale = linear_scale;
++        runner_config_.attn_scale   = attn_scale;
+         if (clip_l) {
+             clip_l->set_scale_overrides(linear_scale, attn_scale);
+         }
+@@ -1204,6 +1366,8 @@ struct FluxCLIPEmbedder : public Conditioner {
+     }
+ 
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
++        runner_config_.has_weight_adapter = true;
++        runner_config_.weight_adapter     = adapter;
+         if (clip_l) {
+             clip_l->set_weight_adapter(adapter);
+         }
+@@ -1221,6 +1385,26 @@ struct FluxCLIPEmbedder : public Conditioner {
+         }
+     }
+ 
++    void release_resources() override {
++        if (clip_l) {
++            restore_runner_params_ctx(*clip_l);
++        }
++        if (t5) {
++            restore_runner_params_ctx(*t5);
++        }
++    }
++
++    void recover_resources(const String2TensorStorage& tensor_storage_map,
++                           std::shared_ptr<RunnerWeightManager> weight_manager) override {
++        if (clip_l) {
++            clip_l = std::make_shared<CLIPTextModelRunner>(model_backend, tensor_storage_map, "text_encoders.clip_l.transformer.text_model", OPENAI_CLIP_VIT_L_14, true, false, weight_manager);
++        }
++        if (t5) {
++            t5 = std::make_shared<T5Runner>(model_backend, tensor_storage_map, "text_encoders.t5xxl.transformer", false, weight_manager);
++        }
++        replay_runner_config();
++    }
++
+     std::vector<std::pair<std::vector<int>, std::vector<float>>> tokenize(std::string text,
+                                                                           size_t min_length = 0,
+                                                                           size_t max_length = 0) {
+@@ -1393,6 +1577,8 @@ struct T5CLIPEmbedder : public Conditioner {
+     int mask_pad     = 0;
+     bool is_umt5     = false;
+ 
++    ggml_backend_t model_backend = nullptr;
++
+     T5CLIPEmbedder(ggml_backend_t backend,
+                    const String2TensorStorage& tensor_storage_map      = {},
+                    bool use_mask                                       = false,
+@@ -1400,7 +1586,9 @@ struct T5CLIPEmbedder : public Conditioner {
+                    bool is_umt5                                        = false,
+                    std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
+                    const char* model_args                              = nullptr)
+-        : use_mask(use_mask), mask_pad(mask_pad), t5_tokenizer(is_umt5) {
++        : t5_tokenizer(is_umt5), is_umt5(is_umt5), model_backend(backend) {
++        this->use_mask = use_mask;
++        this->mask_pad = mask_pad;
+         for (const auto& [key, value] : parse_key_value_args(model_args, "model arg")) {
+             if (key == "chroma_use_t5_mask") {
+                 bool parsed = false;
+@@ -1441,6 +1629,8 @@ struct T5CLIPEmbedder : public Conditioner {
+     }
+ 
+     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
++        runner_config_.has_max_graph_vram   = true;
++        runner_config_.max_graph_vram_bytes = max_vram_bytes;
+         if (t5) {
+             t5->set_max_graph_vram_bytes(max_vram_bytes);
+         }
+@@ -1471,18 +1661,25 @@ struct T5CLIPEmbedder : public Conditioner {
+     }
+ 
+     void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
+         if (t5) {
+             t5->set_flash_attention_enabled(enabled);
+         }
+     }
+ 
+     void set_scale_overrides(float linear_scale, float attn_scale) override {
++        runner_config_.has_scales   = true;
++        runner_config_.linear_scale = linear_scale;
++        runner_config_.attn_scale   = attn_scale;
+         if (t5) {
+             t5->set_scale_overrides(linear_scale, attn_scale);
+         }
+     }
+ 
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
++        runner_config_.has_weight_adapter = true;
++        runner_config_.weight_adapter     = adapter;
+         if (t5) {
+             t5->set_weight_adapter(adapter);
+         }
+@@ -1494,6 +1691,20 @@ struct T5CLIPEmbedder : public Conditioner {
+         }
+     }
+ 
++    void release_resources() override {
++        if (t5) {
++            restore_runner_params_ctx(*t5);
++        }
++    }
++
++    void recover_resources(const String2TensorStorage& tensor_storage_map,
++                           std::shared_ptr<RunnerWeightManager> weight_manager) override {
++        if (t5) {
++            t5 = std::make_shared<T5Runner>(model_backend, tensor_storage_map, "text_encoders.t5xxl.transformer", is_umt5, weight_manager);
++        }
++        replay_runner_config();
++    }
++
+     std::tuple<std::vector<int>, std::vector<float>, std::vector<float>> tokenize(std::string text,
+                                                                                   size_t min_length = 0,
+                                                                                   size_t max_length = 0) {
+@@ -1635,11 +1846,13 @@ struct T5CLIPEmbedder : public Conditioner {
+ struct MiniT2IConditioner : public Conditioner {
+     T5UniGramTokenizer tokenizer;
+     std::shared_ptr<T5Runner> t5;
+-    size_t prompt_length = 256;
++    size_t prompt_length         = 256;
++    ggml_backend_t model_backend = nullptr;
+ 
+     MiniT2IConditioner(ggml_backend_t backend,
+                        const String2TensorStorage& tensor_storage_map      = {},
+-                       std::shared_ptr<RunnerWeightManager> weight_manager = nullptr) {
++                       std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
++        : model_backend(backend) {
+         bool use_t5 = false;
+         for (const auto& pair : tensor_storage_map) {
+             if (pair.first.find("text_encoders.t5xxl") != std::string::npos) {
+@@ -1661,6 +1874,8 @@ struct MiniT2IConditioner : public Conditioner {
+     }
+ 
+     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
++        runner_config_.has_max_graph_vram   = true;
++        runner_config_.max_graph_vram_bytes = max_vram_bytes;
+         if (t5) {
+             t5->set_max_graph_vram_bytes(max_vram_bytes);
+         }
+@@ -1691,18 +1906,25 @@ struct MiniT2IConditioner : public Conditioner {
+     }
+ 
+     void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
+         if (t5) {
+             t5->set_flash_attention_enabled(enabled);
+         }
+     }
+ 
+     void set_scale_overrides(float linear_scale, float attn_scale) override {
++        runner_config_.has_scales   = true;
++        runner_config_.linear_scale = linear_scale;
++        runner_config_.attn_scale   = attn_scale;
+         if (t5) {
+             t5->set_scale_overrides(linear_scale, attn_scale);
+         }
+     }
+ 
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
++        runner_config_.has_weight_adapter = true;
++        runner_config_.weight_adapter     = adapter;
+         if (t5) {
+             t5->set_weight_adapter(adapter);
+         }
+@@ -1714,6 +1936,20 @@ struct MiniT2IConditioner : public Conditioner {
+         }
+     }
+ 
++    void release_resources() override {
++        if (t5) {
++            restore_runner_params_ctx(*t5);
++        }
++    }
++
++    void recover_resources(const String2TensorStorage& tensor_storage_map,
++                           std::shared_ptr<RunnerWeightManager> weight_manager) override {
++        if (t5) {
++            t5 = std::make_shared<T5Runner>(model_backend, tensor_storage_map, "text_encoders.t5xxl.transformer", false, weight_manager);
++        }
++        replay_runner_config();
++    }
++
+     SDCondition get_learned_condition(int n_threads,
+                                       const ConditionerParams& conditioner_params) override {
+         SDCondition result;
+@@ -1761,6 +1997,8 @@ struct SenseNovaU1Conditioner : public Conditioner {
+     }
+ 
+     void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
+         SD_UNUSED(enabled);
+     }
+ 
+@@ -1824,11 +2062,13 @@ struct AnimaConditioner : public Conditioner {
+     std::shared_ptr<Tokenizer> qwen_tokenizer;
+     T5UniGramTokenizer t5_tokenizer;
+     std::shared_ptr<LLM::LLMRunner> llm;
++    ggml_backend_t model_backend = nullptr;
+ 
+     AnimaConditioner(ggml_backend_t backend,
+                      const String2TensorStorage& tensor_storage_map      = {},
+                      std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
+-                     const TokenizerConfig& tokenizers                   = {}) {
++                     const TokenizerConfig& tokenizers                   = {})
++        : model_backend(backend) {
+         llm            = std::make_shared<LLM::LLMRunner>(LLM::LLMArch::QWEN3,
+                                                           backend,
+                                                           tensor_storage_map,
+@@ -1850,6 +2090,8 @@ struct AnimaConditioner : public Conditioner {
+     }
+ 
+     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
++        runner_config_.has_max_graph_vram   = true;
++        runner_config_.max_graph_vram_bytes = max_vram_bytes;
+         llm->set_max_graph_vram_bytes(max_vram_bytes);
+     }
+ 
+@@ -1870,14 +2112,21 @@ struct AnimaConditioner : public Conditioner {
+     }
+ 
+     void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
+         llm->set_flash_attention_enabled(enabled);
+     }
+ 
+     void set_scale_overrides(float linear_scale, float attn_scale) override {
++        runner_config_.has_scales   = true;
++        runner_config_.linear_scale = linear_scale;
++        runner_config_.attn_scale   = attn_scale;
+         llm->set_scale_overrides(linear_scale, attn_scale);
+     }
+ 
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
++        runner_config_.has_weight_adapter = true;
++        runner_config_.weight_adapter     = adapter;
+         llm->set_weight_adapter(adapter);
+     }
+ 
+@@ -1885,6 +2134,21 @@ struct AnimaConditioner : public Conditioner {
+         llm->runner_end();
+     }
+ 
++    void release_resources() override {
++        restore_runner_params_ctx(*llm);
++    }
++
++    void recover_resources(const String2TensorStorage& tensor_storage_map,
++                           std::shared_ptr<RunnerWeightManager> weight_manager) override {
++        llm = std::make_shared<LLM::LLMRunner>(LLM::LLMArch::QWEN3,
++                                               model_backend,
++                                               tensor_storage_map,
++                                               "text_encoders.llm",
++                                               false,
++                                               weight_manager);
++        replay_runner_config();
++    }
++
+     std::tuple<std::vector<int>, std::vector<float>, std::vector<int>, std::vector<float>> tokenize(std::string text) {
+         auto parsed_attention = parse_prompt_attention(text);
+ 
+@@ -1976,6 +2240,7 @@ struct LLMEmbedder : public Conditioner {
+     std::shared_ptr<Tokenizer> tokenizer;
+     std::shared_ptr<LLM::LLMRunner> llm;
+     std::shared_ptr<T5Runner> byt5;
++    std::shared_ptr<ClipProjConnectorRunner> clipproj_connector;
+ 
+     LLMEmbedder(ggml_backend_t backend,
+                 const String2TensorStorage& tensor_storage_map      = {},
+@@ -2059,6 +2324,13 @@ struct LLMEmbedder : public Conditioner {
+                 }
+             }
+         }
++        if (sd_version_is_minimax_h3(version) &&
++            tensor_storage_map.count("text_encoders.connector.W") != 0) {
++            clipproj_connector = std::make_shared<ClipProjConnectorRunner>(backend,
++                                                                           llm->config.hidden_size,
++                                                                           tensor_storage_map,
++                                                                           weight_manager);
++        }
+     }
+ 
+     void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
+@@ -2066,17 +2338,29 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->get_param_tensors(tensors, "text_encoders.t5xxl.transformer");
+         }
++        if (clipproj_connector) {
++            clipproj_connector->get_param_tensors(tensors);
++        }
+     }
+ 
+     void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) override {
+         llm->get_param_tensor_ops(tensor_ops);
+     }
+ 
++    uintptr_t runner_owner_id() const override {
++        return llm ? llm->owner_id() : 0;
++    }
++
+     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
++        runner_config_.has_max_graph_vram   = true;
++        runner_config_.max_graph_vram_bytes = max_vram_bytes;
+         llm->set_max_graph_vram_bytes(max_vram_bytes);
+         if (byt5) {
+             byt5->set_max_graph_vram_bytes(max_vram_bytes);
+         }
++        if (clipproj_connector) {
++            clipproj_connector->set_max_graph_vram_bytes(max_vram_bytes);
++        }
+     }
+ 
+     void set_runtime_backends(const std::vector<ggml_backend_t>& backends) override {
+@@ -2084,6 +2368,9 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->set_runtime_backends(backends);
+         }
++        if (clipproj_connector) {
++            clipproj_connector->set_runtime_backends(backends);
++        }
+     }
+ 
+     void set_graph_cut_layer_split_enabled(bool enabled) override {
+@@ -2112,26 +2399,42 @@ struct LLMEmbedder : public Conditioner {
+     }
+ 
+     void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
+         llm->set_flash_attention_enabled(enabled);
+         if (byt5) {
+             byt5->set_flash_attention_enabled(enabled);
+         }
++        if (clipproj_connector) {
++            clipproj_connector->set_flash_attention_enabled(enabled);
++        }
+     }
+ 
+     void set_scale_overrides(float linear_scale, float attn_scale) override {
++        runner_config_.has_scales   = true;
++        runner_config_.linear_scale = linear_scale;
++        runner_config_.attn_scale   = attn_scale;
+         llm->set_scale_overrides(linear_scale, attn_scale);
+         if (byt5) {
+             byt5->set_scale_overrides(linear_scale, attn_scale);
+         }
++        if (clipproj_connector) {
++            clipproj_connector->set_scale_overrides(linear_scale, attn_scale);
++        }
+     }
+ 
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
++        runner_config_.has_weight_adapter = true;
++        runner_config_.weight_adapter     = adapter;
+         if (llm) {
+             llm->set_weight_adapter(adapter);
+         }
+         if (byt5) {
+             byt5->set_weight_adapter(adapter);
+         }
++        if (clipproj_connector) {
++            clipproj_connector->set_weight_adapter(adapter);
++        }
+     }
+ 
+     void runner_end() override {
+@@ -2141,6 +2444,45 @@ struct LLMEmbedder : public Conditioner {
+         if (byt5) {
+             byt5->runner_end();
+         }
++        if (clipproj_connector) {
++            clipproj_connector->runner_end();
++        }
++    }
++
++    // A text encoder is used once per prompt, so after encoding there is no
++    // reason to keep its weights resident while the diffusion model runs.
++    // Dropping it here frees the whole model (e.g. 4.6 GB for Qwen3.5-9B) and
++    // the next prompt pays the reload again. Opt-in via
++    // sd_ctx_params_t::release_conditioner_after_encode.
++    // runner_end() asserts that no graph is executing, and the low-memory hook
++    // can fire in the middle of this encoder's own segment (a capacity refusal
++    // inside its graph). Releasing there would trip that assertion instead of
++    // failing the load, so the engine asks first.
++    bool can_release_now() const override {
++        return (!llm || !llm->graph_active()) && (!byt5 || !byt5->graph_active());
++    }
++
++    void release_resources() override {
++        if (llm) {
++            llm->runner_end();
++        }
++        if (byt5) {
++            byt5->runner_end();
++        }
++        // byt5 is deliberately NOT reset here: the manager still holds the
++        // ggml_tensor pointers it registered, and release_text_encoder() unregisters
++        // them right after this call. Destroying the runner first would leave those
++        // states dangling. recover_resources() recreates it if it is missing.
++    }
++
++    void recover_resources(const String2TensorStorage& tensor_storage_map,
++                           std::shared_ptr<RunnerWeightManager> weight_manager) override {
++        if (!llm) {
++            return;
++        }
++        if (!llm->params_ctx_alive()) {
++            llm->recover_params_ctx();
++        }
+     }
+ 
+     std::tuple<std::vector<int>, std::vector<float>, std::vector<float>> tokenize(std::string text,
+@@ -2311,6 +2653,12 @@ struct LLMEmbedder : public Conditioner {
+             LOG_ERROR("LLM prompt encoding failed");
+             return {};
+         }
++        if (clipproj_connector) {
++            hidden_states = clipproj_connector->compute(n_threads, hidden_states);
++            if (hidden_states.empty()) {
++                return {};
++            }
++        }
+         hidden_states = apply_token_weights(std::move(hidden_states), weights);
+         GGML_ASSERT(hidden_states.shape()[1] > prompt_template_encode_start_idx);
+ 
+@@ -2457,7 +2805,7 @@ struct LLMEmbedder : public Conditioner {
+ 
+         if (sd_version_is_minimax_h3(version)) {
+             prompt_template_encode_start_idx = 0;
+-            out_layers                       = {50};
++            out_layers                       = {clipproj_connector ? 24 : 50};
+             prompt_attn_range                = {0, 0};
+ 
+             if (llm->enable_vision) {
+@@ -3323,9 +3671,11 @@ struct LLMEmbedder : public Conditioner {
+ struct MingImageEmbedder : public Conditioner {
+     std::shared_ptr<Tokenizer> tokenizer;
+     std::shared_ptr<MingImageTE::MingImageTextRunner> text_model;
+-    const std::string prefix = "text_encoders.llm";
++    const std::string prefix     = "text_encoders.llm";
++    ggml_backend_t model_backend = nullptr;
+ 
+-    MingImageEmbedder(ggml_backend_t backend, const String2TensorStorage& tensors, std::shared_ptr<RunnerWeightManager> weight_manager, const TokenizerConfig& tokenizers) {
++    MingImageEmbedder(ggml_backend_t backend, const String2TensorStorage& tensors, std::shared_ptr<RunnerWeightManager> weight_manager, const TokenizerConfig& tokenizers)
++        : model_backend(backend) {
+         if (!tokenizers.has(TokenizerConfig::MAIN)) {
+             throw std::runtime_error("Ming-Image requires the Ling tokenizer.json; pass --tokenizer FILE");
+         }
+@@ -3342,14 +3692,28 @@ struct MingImageEmbedder : public Conditioner {
+     void get_layer_split_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
+         text_model->get_param_tensors(tensors, prefix);
+     }
+-    void set_flash_attention_enabled(bool enabled) override { text_model->set_flash_attention_enabled(enabled); }
+-    void set_max_graph_vram_bytes(size_t bytes) override { text_model->set_max_graph_vram_bytes(bytes); }
++    void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
++        text_model->set_flash_attention_enabled(enabled);
++    }
++    void set_max_graph_vram_bytes(size_t bytes) override {
++        runner_config_.has_max_graph_vram   = true;
++        runner_config_.max_graph_vram_bytes = bytes;
++        text_model->set_max_graph_vram_bytes(bytes);
++    }
+     void set_runtime_backends(const std::vector<ggml_backend_t>& backends) override { text_model->set_runtime_backends(backends); }
+     void set_graph_cut_layer_split_enabled(bool enabled) override { text_model->set_graph_cut_layer_split_enabled(enabled); }
+     void set_graph_cut_layer_split_backend_vram_limits(const std::vector<size_t>& limits) override { text_model->set_graph_cut_layer_split_backend_vram_limits(limits); }
+     void set_scale_overrides(float linear, float attention) override { text_model->set_scale_overrides(linear, attention); }
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override { text_model->set_weight_adapter(adapter); }
+     void runner_end() override { text_model->runner_end(); }
++    void release_resources() override { restore_runner_params_ctx(*text_model); }
++    void recover_resources(const String2TensorStorage& tensor_storage_map,
++                           std::shared_ptr<RunnerWeightManager> weight_manager) override {
++        text_model = std::make_shared<MingImageTE::MingImageTextRunner>(model_backend, tensor_storage_map, prefix, weight_manager);
++        replay_runner_config();
++    }
+ 
+     SDCondition get_learned_condition(int n_threads, const ConditionerParams& input) override {
+         if (input.ref_images != nullptr && !input.ref_images->empty()) {
+@@ -3465,6 +3829,8 @@ struct LLaDAImageEmbedder : public Conditioner {
+     std::string text_projection_prefix;
+     std::string sigvq_prefix;
+ 
++    ggml_backend_t model_backend = nullptr;
++
+     LLaDAImageEmbedder(ggml_backend_t backend,
+                        const String2TensorStorage& tensor_storage_map      = {},
+                        const std::string& llm_prefix                       = "text_encoders.llm",
+@@ -3476,7 +3842,8 @@ struct LLaDAImageEmbedder : public Conditioner {
+         : llm_prefix(llm_prefix),
+           query_former_prefix(query_former_prefix),
+           text_projection_prefix(text_projection_prefix),
+-          sigvq_prefix(sigvq_prefix) {
++          sigvq_prefix(sigvq_prefix),
++          model_backend(backend) {
+         if (!tokenizers.has(TokenizerConfig::MAIN)) {
+             throw std::runtime_error("LLaDA-Image requires an external LLaDA2 tokenizer.json; pass --tokenizer FILE or set sd_ctx_params_t::tokenizer");
+         }
+@@ -3522,7 +3889,26 @@ struct LLaDAImageEmbedder : public Conditioner {
+         llm->get_param_tensor_ops(tensor_ops);
+     }
+ 
++    void set_moe_bindings(std::shared_ptr<sd::moe::BindingTable> bindings) override {
++        llm->set_moe_bindings(std::move(bindings));
++    }
++
++    uint32_t get_moe_top_k() const override {
++        return llm && llm->config.num_experts_per_tok > 0
++                   ? static_cast<uint32_t>(llm->config.num_experts_per_tok)
++                   : 0u;
++    }
++
++    bool can_release_now() const override {
++        return (!llm || !llm->graph_active()) &&
++               (!query_former || !query_former->graph_active()) &&
++               (!text_projection || !text_projection->graph_active()) &&
++               (!sigvq || !sigvq->graph_active());
++    }
++
+     void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
+         llm->set_flash_attention_enabled(enabled);
+         query_former->set_flash_attention_enabled(enabled);
+         text_projection->set_flash_attention_enabled(enabled);
+@@ -3532,6 +3918,8 @@ struct LLaDAImageEmbedder : public Conditioner {
+     }
+ 
+     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
++        runner_config_.has_max_graph_vram   = true;
++        runner_config_.max_graph_vram_bytes = max_vram_bytes;
+         llm->set_max_graph_vram_bytes(max_vram_bytes);
+         query_former->set_max_graph_vram_bytes(max_vram_bytes);
+         text_projection->set_max_graph_vram_bytes(max_vram_bytes);
+@@ -3557,6 +3945,8 @@ struct LLaDAImageEmbedder : public Conditioner {
+     }
+ 
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
++        runner_config_.has_weight_adapter = true;
++        runner_config_.weight_adapter     = adapter;
+         llm->set_weight_adapter(adapter);
+         query_former->set_weight_adapter(adapter);
+         text_projection->set_weight_adapter(adapter);
+@@ -3565,6 +3955,40 @@ struct LLaDAImageEmbedder : public Conditioner {
+         }
+     }
+ 
++    void release_resources() override {
++        restore_runner_params_ctx(*llm);
++        restore_runner_params_ctx(*query_former);
++        restore_runner_params_ctx(*text_projection);
++        if (sigvq) {
++            restore_runner_params_ctx(*sigvq);
++        }
++    }
++
++    void recover_resources(const String2TensorStorage& tensor_storage_map,
++                           std::shared_ptr<RunnerWeightManager> weight_manager) override {
++        llm = std::make_shared<LLM::LLMRunner>(LLM::LLMArch::LLADA2_MOE,
++                                               model_backend,
++                                               tensor_storage_map,
++                                               llm_prefix,
++                                               false,
++                                               weight_manager);
++        query_former    = std::make_shared<LLaDAImageTE::QueryFormerRunner>(model_backend,
++                                                                            tensor_storage_map,
++                                                                            query_former_prefix,
++                                                                            weight_manager);
++        text_projection = std::make_shared<LLaDAImageTE::TextProjectionRunner>(model_backend,
++                                                                               tensor_storage_map,
++                                                                               text_projection_prefix,
++                                                                               weight_manager);
++        if (sigvq) {
++            sigvq = std::make_shared<LLaDAImageTE::SigVQRunner>(model_backend,
++                                                                tensor_storage_map,
++                                                                sigvq_prefix,
++                                                                weight_manager);
++        }
++        replay_runner_config();
++    }
++
+     void runner_end() override {
+         llm->runner_end();
+         query_former->runner_end();
+@@ -3603,7 +4027,15 @@ struct LLaDAImageEmbedder : public Conditioner {
+ 
+         sd::Tensor<int32_t> text_ids({n_text}, std::vector<int32_t>(tokens.begin(), tokens.end()));
+         auto inputs_embeds = llm->compute_input_embeds(n_threads, text_ids);
++        if (inputs_embeds.empty()) {
++            LOG_ERROR("LLaDA-Image failed to compute input embeddings");
++            return {};
++        }
+         auto query_embeds  = query_former->compute(n_threads, inputs_embeds);
++        if (query_embeds.empty()) {
++            LOG_ERROR("LLaDA-Image failed to compute query embeddings");
++            return {};
++        }
+ 
+         std::vector<int32_t> input_tokens(tokens.begin(), tokens.end());
+         input_tokens.push_back(tokenizer->PAD_TOKEN_ID);
+@@ -3630,9 +4062,22 @@ struct LLaDAImageEmbedder : public Conditioner {
+                                                 attention_mask,
+                                                 image_embeds,
+                                                 out_layers);
++        if (hidden_states.empty()) {
++            const int32_t moe_err = llm->last_moe_error();
++            if (moe_err != SD_MOE_OK) {
++                LOG_ERROR("LLaDA-Image LLM forward failed due to external MoE error (status=%d)", moe_err);
++            } else {
++                LOG_ERROR("LLaDA-Image LLM forward returned empty hidden states");
++            }
++            return {};
++        }
+ 
+         SDCondition result;
+         result.c_crossattn = text_projection->compute(n_threads, hidden_states);
++        if (result.c_crossattn.empty()) {
++            LOG_ERROR("LLaDA-Image text projection returned empty conditioning tensor");
++            return {};
++        }
+ 
+         // Editing: SigVQ sees the reference at half the output resolution, as in
+         // LLaDAImagePipeline._encode_source_image.
+@@ -3664,7 +4109,9 @@ struct LTXAVEmbedder : public Conditioner {
+     std::shared_ptr<LLM::LLMRunner> llm;
+     std::shared_ptr<LTXAVTextProjectionRunner> projector;
+     std::string projector_prefix;
+-    bool dual_projection = false;
++    bool dual_projection         = false;
++    std::string model_llm_prefix = "text_encoders.llm";
++    ggml_backend_t model_backend = nullptr;
+ 
+     // Gemma 4 keeps a per-layer output scalar that no Gemma 3 checkpoint has, and widens its
+     // full-attention heads to 512 so their q_proj is twice a sliding layer's.
+@@ -3689,7 +4136,9 @@ struct LTXAVEmbedder : public Conditioner {
+                   const std::string& projector_prefix                 = "text_embedding_projection",
+                   std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
+                   const TokenizerConfig& tokenizers                   = {})
+-        : projector_prefix(projector_prefix) {
++        : projector_prefix(projector_prefix),
++          model_llm_prefix(llm_prefix),
++          model_backend(backend) {
+         LLM::LLMArch arch = detect_gemma_arch(tensor_storage_map, llm_prefix);
+         LOG_INFO("ltxav text encoder: %s", arch == LLM::LLMArch::GEMMA4_12B ? "gemma 4" : "gemma 3");
+         llm       = std::make_shared<LLM::LLMRunner>(arch,
+@@ -3719,16 +4168,23 @@ struct LTXAVEmbedder : public Conditioner {
+     }
+ 
+     void set_flash_attention_enabled(bool enabled) override {
++        runner_config_.has_flash_attention       = true;
++        runner_config_.flash_attention_enabled = enabled;
+         llm->set_flash_attention_enabled(enabled);
+         projector->set_flash_attention_enabled(enabled);
+     }
+ 
+     void set_scale_overrides(float linear_scale, float attn_scale) override {
++        runner_config_.has_scales   = true;
++        runner_config_.linear_scale = linear_scale;
++        runner_config_.attn_scale   = attn_scale;
+         llm->set_scale_overrides(linear_scale, attn_scale);
+         projector->set_scale_overrides(linear_scale, attn_scale);
+     }
+ 
+     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
++        runner_config_.has_max_graph_vram   = true;
++        runner_config_.max_graph_vram_bytes = max_vram_bytes;
+         llm->set_max_graph_vram_bytes(max_vram_bytes);
+         projector->set_max_graph_vram_bytes(max_vram_bytes);
+     }
+@@ -3750,10 +4206,32 @@ struct LTXAVEmbedder : public Conditioner {
+     }
+ 
+     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
++        runner_config_.has_weight_adapter = true;
++        runner_config_.weight_adapter     = adapter;
+         llm->set_weight_adapter(adapter);
+         projector->set_weight_adapter(adapter);
+     }
+ 
++    void release_resources() override {
++        restore_runner_params_ctx(*llm);
++        restore_runner_params_ctx(*projector);
++    }
++
++    void recover_resources(const String2TensorStorage& tensor_storage_map,
++                           std::shared_ptr<RunnerWeightManager> weight_manager) override {
++        llm = std::make_shared<LLM::LLMRunner>(detect_gemma_arch(tensor_storage_map, model_llm_prefix),
++                                               model_backend,
++                                               tensor_storage_map,
++                                               model_llm_prefix,
++                                               false,
++                                               weight_manager);
++        projector = std::make_shared<LTXAVTextProjectionRunner>(model_backend,
++                                                                tensor_storage_map,
++                                                                projector_prefix,
++                                                                weight_manager);
++        replay_runner_config();
++    }
++
+     void runner_end() override {
+         llm->runner_end();
+         projector->runner_end();
+diff --git a/src/conditioning/conditioning_cache.h b/src/conditioning/conditioning_cache.h
+index 34648c9..8091f40 100644
+--- a/src/conditioning/conditioning_cache.h
++++ b/src/conditioning/conditioning_cache.h
+@@ -82,6 +82,20 @@ public:
+         entries_.clear();
+     }
+ 
++    // Non-mutating lookup so callers can skip work whose result the next
++    // get() would discard.
++    bool contains(const ConditionerParams& params) const {
++        if (capacity_ == 0) {
++            return false;
++        }
++        for (const auto& entry : entries_) {
++            if (same_params(entry.params, params)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     SDCondition get(Conditioner& conditioner, int n_threads, const ConditionerParams& params) {
+         if (capacity_ == 0) {
+             return conditioner.get_learned_condition(n_threads, params);
+diff --git a/src/model/common/rope.hpp b/src/model/common/rope.hpp
+index 63584bc..5bc5568 100644
+--- a/src/model/common/rope.hpp
++++ b/src/model/common/rope.hpp
+@@ -1067,22 +1067,63 @@ namespace Rope {
+         return result;
+     }
+ 
++    // The non-interleaved path needs pe as [d_head/2, L, 2, 2] permuted+contiguous.
++    // pe is constant for the whole forward, so build it once and reuse: doing it
++    // inside apply_rope copied 1.57 MB per call, and apply_rope runs 2x per layer.
++    __STATIC_INLINE__ ggml_tensor* rope_pe_permuted(ggml_context* ctx, ggml_tensor* pe) {
++        return ggml_cont(ctx, ggml_permute(ctx, pe, 2, 3, 0, 1));
++    }
++
+     __STATIC_INLINE__ ggml_tensor* apply_rope(GGMLRunnerContext* runner_ctx,
+                                               ggml_tensor* x,
+                                               ggml_tensor* pe,
+-                                              bool rope_interleaved = true) {
++                                              bool rope_interleaved = true,
++                                              ggml_tensor* pe_2_cached = nullptr,
++                                              ggml_type dst_type = GGML_TYPE_F32,
++                                              ggml_tensor* pe_compact = nullptr) {
+         auto ctx = runner_ctx->ggml_ctx;
+ #ifndef SD_USE_UPSTREAM_GGML
+         auto backend = runner_ctx->backend;
+         if (backend != nullptr && x->type == GGML_TYPE_F32 && pe->type == GGML_TYPE_F32 &&
+             x->ne[0] % 2 == 0 && pe->ne[0] == 2 && pe->ne[1] == 2 &&
+             pe->ne[2] == x->ne[0] / 2 && pe->ne[3] == x->ne[2]) {
+-            auto out = ggml_rope_apply(ctx, x, pe, rope_interleaved);
++            // The extra dst type is only ever the graph's FA-ready K: the HTP kernel
++            // rounds each rotated row exactly like ggml_cast, so the cast node that
++            // used to follow this op is elided bit-for-bit. Other backends keep the
++            // f32 op plus an explicit cast below.
++            auto compact_ok = [&]() {
++                if (rope_interleaved || pe_compact == nullptr || pe_compact->type != GGML_TYPE_F32 ||
++                    x->ne[0] % 64 != 0) {
++                    return false;
++                }
++                return pe_compact->ne[0] == 32 && pe_compact->ne[1] == x->ne[0] / 32 &&
++                       pe_compact->ne[2] == x->ne[2] && pe_compact->ne[3] == 1 &&
++                       pe_compact->nb[0] == sizeof(float) &&
++                       pe_compact->nb[1] == 32 * sizeof(float) &&
++                       pe_compact->nb[2] == (size_t) x->ne[0] * sizeof(float);
++            };
++            if (compact_ok()) {
++                auto packed = ggml_rope_apply_packed(ctx, x, pe, pe_compact, rope_interleaved, dst_type);
++                if (ggml_backend_supports_op(backend, packed)) {
++                    return packed;
++                }
++            }
++            auto out = ggml_rope_apply_ex(ctx, x, pe, rope_interleaved, dst_type);
+             if (ggml_backend_supports_op(backend, out)) {
+                 return out;
+             }
++            if (dst_type != GGML_TYPE_F32) {
++                auto out32 = ggml_rope_apply(ctx, x, pe, rope_interleaved);
++                if (ggml_backend_supports_op(backend, out32)) {
++                    return ggml_cast(ctx, out32, dst_type);
++                }
++            }
+         }
+ #endif
++        if (dst_type != GGML_TYPE_F32) {
++            return ggml_cast(ctx, apply_rope(runner_ctx, x, pe, rope_interleaved, pe_2_cached, GGML_TYPE_F32, pe_compact),
++                             dst_type);
++        }
+         // x: [N, L, n_head, d_head]
+         // pe: [L, d_head/2, 2, 2], [[cos, -sin], [sin, cos]]
+         int64_t d_head = x->ne[0];
+@@ -1097,7 +1138,8 @@ namespace Rope {
+             auto x_0 = ggml_view_3d(ctx, x, d_head / 2, L, n_head * N, x->nb[1], x->nb[2], 0);
+             auto x_1 = ggml_view_3d(ctx, x, d_head / 2, L, n_head * N, x->nb[1], x->nb[2], (d_head / 2) * x->nb[0]);
+ 
+-            auto pe_2 = ggml_cont(ctx, ggml_permute(ctx, pe, 2, 3, 0, 1));
++            auto pe_2 = pe_2_cached != nullptr ? pe_2_cached
++                                               : ggml_cont(ctx, ggml_permute(ctx, pe, 2, 3, 0, 1));
+             auto cos  = ggml_view_2d(ctx, pe_2, d_head / 2, L, pe_2->nb[1], 0);
+             auto sin  = ggml_view_2d(ctx, pe_2, d_head / 2, L, pe_2->nb[1], pe_2->nb[3]);
+ 
+@@ -1132,16 +1174,39 @@ namespace Rope {
+                                              ggml_tensor* pe,
+                                              ggml_tensor* mask,
+                                              float kv_scale        = 1.0f,
+-                                             bool rope_interleaved = true) {
++                                             bool rope_interleaved = true,
++                                             bool k_rope_f16       = false,
++                                             bool expand_v_early   = false,
++                                             ggml_tensor* pe_compact = nullptr) {
+         // q,k,v: [N, L, n_head, d_head]
+         // pe: [L, d_head/2, 2, 2]
+         // return: [N, L, n_head*d_head]
+         int64_t n_head = q->ne[1];
+ 
+-        q = apply_rope(ctx, q, pe, rope_interleaved);  // [N*n_head, L, d_head]
+-        k = apply_rope(ctx, k, pe, rope_interleaved);  // [N*n_head, L, d_head]
+-
+-        auto x = ggml_ext_attention_ext(ctx, q, k, v, n_head, mask, true, ctx->flash_attn_enabled, kv_scale);  // [N, L, n_head*d_head]
++        // pe is constant for the whole forward, so build its permuted copy once per
++        // graph instead of once per layer. Each layer previously re-copied 1.57 MB
++        // (42 layers x 2 cfg passes = 83 redundant CONTs per DiT call).
++        ggml_tensor* pe_2 = nullptr;
++        if (!rope_interleaved) {
++            static thread_local ggml_context* cached_ctx = nullptr;
++            static thread_local ggml_tensor*  cached_pe  = nullptr;
++            static thread_local ggml_tensor*  cached_out = nullptr;
++            if (cached_ctx != ctx->ggml_ctx || cached_pe != pe || cached_out == nullptr) {
++                cached_ctx = ctx->ggml_ctx;
++                cached_pe  = pe;
++                cached_out = rope_pe_permuted(ctx->ggml_ctx, pe);
++            }
++            pe_2 = cached_out;
++        }
++        q = apply_rope(ctx, q, pe, rope_interleaved, pe_2, GGML_TYPE_F32, pe_compact);  // [N*n_head, L, d_head]
++        // f16 K is only taken when nothing else has to touch it first: a kv_scale
++        // rescale would then run in f16 instead of the original f32.
++        const bool k16 = k_rope_f16 && kv_scale == 1.0f;
++        k = apply_rope(ctx, k, pe, rope_interleaved, pe_2,
++                       k16 ? GGML_TYPE_F16 : GGML_TYPE_F32, pe_compact);  // [N*n_head, L, d_head]
++
++        auto x = ggml_ext_attention_ext(ctx, q, k, v, n_head, mask, true, ctx->flash_attn_enabled, kv_scale, nullptr,
++                                        expand_v_early);  // [N, L, n_head*d_head]
+         return x;
+     }
+ };  // namespace Rope
+diff --git a/src/model/diffusion/model.hpp b/src/model/diffusion/model.hpp
+index 4ff91c4..56d0067 100644
+--- a/src/model/diffusion/model.hpp
++++ b/src/model/diffusion/model.hpp
+@@ -76,7 +76,10 @@ struct UNetDiffusionExtra {
+ };
+ 
+ struct SkipLayerDiffusionExtra {
+-    const std::vector<int>* skip_layers = nullptr;
++    const std::vector<int>* skip_layers           = nullptr;
++    // Optional timesteps this sampling run will evaluate, in order; lets a model
++    // batch step-independent conditioning across steps when it opts in.
++    const std::vector<float>* timesteps_schedule = nullptr;
+ };
+ 
+ struct FluxDiffusionExtra {
+diff --git a/src/model/te/llm.hpp b/src/model/te/llm.hpp
+index 85f7511..057de88 100644
+--- a/src/model/te/llm.hpp
++++ b/src/model/te/llm.hpp
+@@ -2,6 +2,7 @@
+ #define __SD_MODEL_TE_LLM_HPP__
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <array>
+ #include <cinttypes>
+ #include <cmath>
+@@ -22,6 +23,9 @@
+ 
+ #include "core/ggml_extend.h"
+ #include "core/ggml_extend_backend.h"
++#ifdef GGML_USE_HEXAGON
++#include "ggml-hexagon.h"
++#endif
+ #include "core/ggml_runner.h"
+ #include "core/ggml_tensor_utils.h"
+ #include "core/util.h"
+@@ -1477,21 +1481,26 @@ namespace LLM {
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
++            return forward(ctx, x, nullptr);
++        }
++
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* shared_state) {
+             auto c          = ctx->ggml_ctx;
+             const int64_t n = x->ne[1];
+             GGML_ASSERT(x->ne[2] == 1);
+             auto linear        = [&](const char* name) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, x); };
+             auto qkv           = linear("in_proj_qkv");
+-            auto padded        = ggml_pad_ext(c, qkv, 0, 0, kernel - 1, 0, 0, 0, 0, 0);
+-            ggml_tensor* mixed = nullptr;
+-            // Causal depthwise convolution, with zero state for every independent prompt.
+-            for (int i = 0; i < kernel; ++i) {
+-                auto w    = ggml_cont(c, ggml_view_2d(c, params["conv1d.weight"], 1, conv_dim, kernel * sizeof(float), i * sizeof(float)));
+-                w         = ggml_reshape_1d(c, w, conv_dim);
+-                auto part = ggml_mul(c, ggml_ext_slice(c, padded, 1, i, i + n), w);
+-                mixed     = mixed ? ggml_add(c, mixed, part) : part;
+-            }
+-            mixed      = ggml_silu(c, mixed);
++
++            ggml_tensor* conv_w = params["conv1d.weight"];
++            if (!ggml_is_contiguous(conv_w)) {
++                conv_w = ggml_cont(c, conv_w);
++            }
++            if (conv_w->ne[2] != 1 || conv_w->ne[3] != 1) {
++                GGML_ASSERT(conv_w->ne[0] == kernel && conv_w->ne[1] == 1 && conv_w->ne[2] == conv_dim);
++                conv_w = ggml_reshape_2d(c, conv_w, kernel, conv_dim);
++            }
++            GGML_ASSERT(conv_w->ne[0] == kernel && conv_w->ne[1] == conv_dim);
++            auto mixed = ggml_causal_conv1d(c, qkv, conv_w, true);
+             auto heads = [&](int start, int count) {
+                 auto h = ggml_ext_slice(c, mixed, 0, start, start + head_dim * count);
+                 return ggml_reshape_4d(c, h, head_dim, count, n, 1);
+@@ -1515,7 +1524,7 @@ namespace LLM {
+             auto a     = gguf_layout ? params["A"] : ggml_neg(c, ggml_exp(c, params["A_log"]));
+             decay      = ggml_mul(c, decay, a);
+             decay      = ggml_reshape_4d(c, decay, 1, value_heads, n, 1);
+-            auto state = ggml_ext_zeros(c, head_dim, head_dim, value_heads, 1);
++            auto state = shared_state ? shared_state : ggml_ext_zeros(c, head_dim, head_dim, value_heads, 1);
+             auto out   = ggml_gated_delta_net(c, q, k, v, decay, beta, state, 1);
+             out        = ggml_view_3d(c, out, head_dim, value_heads, n, head_dim * sizeof(float), head_dim * value_heads * sizeof(float), 0);
+             out        = std::dynamic_pointer_cast<LLMRMSNorm>(blocks["norm"])->forward(ctx, out);
+@@ -1961,7 +1970,8 @@ namespace LLM {
+                              ggml_tensor* sliding_attention_mask = nullptr,
+                              ggml_tensor* image_mask             = nullptr,
+                              ggml_tensor* rope_cos               = nullptr,
+-                             ggml_tensor* rope_sin               = nullptr) {
++                             ggml_tensor* rope_sin               = nullptr,
++                             ggml_tensor* linear_state           = nullptr) {
+             // x: [N, n_token, hidden_size]
+             auto self_attn                                  = blocks.count("self_attn") ? std::dynamic_pointer_cast<Attention>(blocks["self_attn"]) : nullptr;
+             auto input_layernorm                            = std::dynamic_pointer_cast<LLMRMSNorm>(blocks["input_layernorm"]);
+@@ -1984,7 +1994,7 @@ namespace LLM {
+             auto residual = x;
+             x             = input_layernorm->forward(ctx, x);
+             if (blocks.count("linear_attn")) {
+-                x = std::dynamic_pointer_cast<Qwen35DeltaNet>(blocks["linear_attn"])->forward(ctx, x);
++                x = std::dynamic_pointer_cast<Qwen35DeltaNet>(blocks["linear_attn"])->forward(ctx, x, linear_state);
+             } else {
+                 x = self_attn->forward(ctx, x, input_pos, block_attention_mask, rope_index, rope_cos, rope_sin);
+             }
+@@ -2066,18 +2076,43 @@ namespace LLM {
+                 intermediate_outputs.push_back(x);
+             }
+ 
++            int cut_stride = sd_runtime_te_cut_stride();
++#ifdef GGML_USE_HEXAGON
++            // Qwen3.5-9B Q4 needs ~3403 MiB for 24 layers including scratch.
++            // Respect smaller explicit strides and the effective (overridden) budget.
++            if (ggml_backend_is_hexagon(ctx->backend) && cut_stride > 12) {
++                size_t available = 0, total = 0;
++                ggml_backend_dev_memory(ggml_backend_get_device(ctx->backend), &available, &total);
++                if (total && total < 3584ULL * 1024 * 1024) {
++                    LOG_INFO("Hexagon TE cut stride %d -> 12 (budget %zu MiB)", cut_stride, total >> 20);
++                    cut_stride = 12;
++                }
++            }
++#endif
+             sd::ggml_graph_cut::mark_graph_cut(x, graph_cut_prefix + ".prelude", "x");
++            ggml_tensor* linear_state = nullptr;
++            if (config.arch == LLMArch::QWEN3_5 && !config.linear_attention_layers.empty()) {
++                linear_state = ggml_ext_zeros(ctx->ggml_ctx,
++                                              config.linear_head_dim,
++                                              config.linear_head_dim,
++                                              config.linear_value_heads, 1);
++            }
+             for (int i = 0; i < num_layers; i++) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["layers." + std::to_string(i)]);
+ 
+-                x = block->forward(ctx, x, input_pos, attention_mask, sliding_attention_mask, image_mask, rope_cos, rope_sin);
++                x = block->forward(ctx, x, input_pos, attention_mask, sliding_attention_mask, image_mask, rope_cos, rope_sin, linear_state);
+                 if (i < static_cast<int>(deepstack_image_embeds.size())) {
+                     x = add_deepstack_image_embeds(ctx, x, deepstack_image_embeds[static_cast<size_t>(i)]);
+                 }
+                 if (return_all_hidden_states || out_layers.size() > 1) {
+                     x = ggml_cont(ctx->ggml_ctx, x);
+                 }
+-                sd::ggml_graph_cut::mark_graph_cut(x, graph_cut_prefix + ".layers." + std::to_string(i), "x");
++                const bool keep_intermediate = return_all_hidden_states ||
++                                               out_layers.count(i) > 0 ||
++                                               out_layers.count(i + 1) > 0;
++                if (keep_intermediate || ((i + 1) % cut_stride) == 0 || i + 1 == num_layers) {
++                    sd::ggml_graph_cut::mark_graph_cut(x, graph_cut_prefix + ".layers." + std::to_string(i), "x");
++                }
+                 if (return_all_hidden_states) {
+                     if (i + 1 < num_layers) {
+                         intermediate_outputs.push_back(x);
+diff --git a/src/model/vae/auto_encoder_kl.hpp b/src/model/vae/auto_encoder_kl.hpp
+index 3a47338..f974fcb 100644
+--- a/src/model/vae/auto_encoder_kl.hpp
++++ b/src/model/vae/auto_encoder_kl.hpp
+@@ -4,6 +4,24 @@
+ #include <cinttypes>
+ #include "core/ggml_tensor_utils.h"
+ #include "model/vae/vae.hpp"
++#ifdef GGML_USE_HEXAGON
++#include "ggml-hexagon.h"
++#endif
++
++// Route A1 consumes SILU output through the HCW-F16 layout only when the
++// backend mask enables it and the conv width is tile-aligned. Keep the old
++// in-place SILU graph otherwise so flag-off execution retains the baseline
++// allocation/liveness surface. The backend uses the same shared default mask
++// and geometry gate.
++static inline ggml_tensor* ggml_ext_vae_silu(GGMLRunnerContext* ctx, ggml_tensor* h) {
++#ifdef GGML_USE_HEXAGON
++    if (h != nullptr && h->ne[0] > 0 && (h->ne[0] % 32) == 0 &&
++        (ggml_backend_hexagon_vae_hcw_f16_mask() & 1u) != 0u) {
++        return ggml_silu(ctx->ggml_ctx, h);
++    }
++#endif
++    return ggml_silu_inplace(ctx->ggml_ctx, h);
++}
+ 
+ /*================================================== AutoEncoderKL ===================================================*/
+ 
+@@ -41,12 +59,12 @@ public:
+ 
+         auto h = x;
+         h      = norm1->forward(ctx, h);
+-        h      = ggml_silu_inplace(ctx->ggml_ctx, h);  // swish
++        h      = ggml_ext_vae_silu(ctx, h);  // swish
+         h      = conv1->forward(ctx, h);
+         // return h;
+ 
+         h = norm2->forward(ctx, h);
+-        h = ggml_silu_inplace(ctx->ggml_ctx, h);  // swish
++        h = ggml_ext_vae_silu(ctx, h);  // swish
+         // dropout, skip for inference
+         h = conv2->forward(ctx, h);
+ 
+@@ -361,7 +379,7 @@ public:
+ 
+         // end
+         h = norm_out->forward(ctx, h);
+-        h = ggml_silu_inplace(ctx->ggml_ctx, h);  // nonlinearity/swish
++        h = ggml_ext_vae_silu(ctx, h);  // nonlinearity/swish
+         h = conv_out->forward(ctx, h);            // [N, z_channels*2, h, w]
+         return h;
+     }
+@@ -488,7 +506,7 @@ public:
+         }
+ 
+         h = norm_out->forward(ctx, h);
+-        h = ggml_silu_inplace(ctx->ggml_ctx, h);  // nonlinearity/swish
++        h = ggml_ext_vae_silu(ctx, h);  // nonlinearity/swish
+         h = conv_out->forward(ctx, h);            // [N, out_ch, h*8, w*8]
+         return h;
+     }
+@@ -659,6 +677,20 @@ public:
+         }
+         return dd_config.z_channels * factor;
+     }
++
++    // Tensors read by decode(): the decoder and, when present, the post-quant
++    // conv. The encoder (when built) is only used by encode().
++    void get_decode_param_tensors(std::map<std::string, ggml_tensor*>& tensors, std::string prefix = "") {
++        if (prefix.size() > 0) {
++            prefix = prefix + ".";
++        }
++        for (const char* name : {"decoder", "post_quant_conv"}) {
++            auto it = blocks.find(name);
++            if (it != blocks.end() && it->second != nullptr) {
++                it->second->get_param_tensors(tensors, prefix + name);
++            }
++        }
++    }
+ };
+ 
+ struct AutoEncoderKL : public VAE {
+@@ -726,6 +758,12 @@ struct AutoEncoderKL : public VAE {
+         ae.get_param_tensors(tensors, weight_prefix);
+     }
+ 
++    bool get_decode_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
++        const size_t before = tensors.size();
++        ae.get_decode_param_tensors(tensors, weight_prefix);
++        return tensors.size() > before;
++    }
++
+     ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
+         ggml_cgraph* gf = ggml_new_graph(compute_ctx);
+         ggml_tensor* z  = make_input(z_tensor);
+diff --git a/src/model/vae/vae.hpp b/src/model/vae/vae.hpp
+index 3c66965..3439b02 100644
+--- a/src/model/vae/vae.hpp
++++ b/src/model/vae/vae.hpp
+@@ -4,6 +4,10 @@
+ #include <cmath>
+ #include <limits>
+ 
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
+ #include "core/tensor_ggml.hpp"
+ #include "model/common/block.hpp"
+ #include "model/vae/vae_tiling.hpp"
+@@ -102,17 +106,47 @@ protected:
+ 
+     static inline void scale_tensor_to_minus1_1(sd::Tensor<float>* tensor) {
+         GGML_ASSERT(tensor != nullptr);
+-        for (int64_t i = 0; i < tensor->numel(); ++i) {
+-            (*tensor)[i] = (*tensor)[i] * 2.0f - 1.0f;
++        float* data    = tensor->data();
++        const int64_t n = tensor->numel();
++        for (int64_t i = 0; i < n; ++i) {
++            data[i] = data[i] * 2.0f - 1.0f;
+         }
+     }
+ 
+     static inline void scale_tensor_to_0_1(sd::Tensor<float>* tensor) {
+         GGML_ASSERT(tensor != nullptr);
+-        for (int64_t i = 0; i < tensor->numel(); ++i) {
+-            float value  = ((*tensor)[i] + 1.0f) * 0.5f;
+-            (*tensor)[i] = std::max(0.0f, std::min(1.0f, value));
++        float* data     = tensor->data();
++        const int64_t n = tensor->numel();
++        if (n <= 0) {
++            return;
+         }
++        // Per-element math is unchanged: value = (x + 1) * 0.5, then
++        // max(0, min(1, value)). The NEON selects reproduce the std::min /
++        // std::max operand-order semantics (NaN maps to 1, -0 stays +0) so the
++        // output is bit-identical to the scalar loop.
++        auto scale_range = [data](int64_t begin, int64_t end) {
++            int64_t i = begin;
++#if defined(__ARM_NEON)
++            const float32x4_t one  = vdupq_n_f32(1.0f);
++            const float32x4_t half = vdupq_n_f32(0.5f);
++            const float32x4_t zero = vdupq_n_f32(0.0f);
++            for (; i + 8 <= end; i += 8) {
++                float32x4_t lo = vmulq_f32(vaddq_f32(vld1q_f32(data + i), one), half);
++                float32x4_t hi = vmulq_f32(vaddq_f32(vld1q_f32(data + i + 4), one), half);
++                lo = vbslq_f32(vcltq_f32(lo, one), lo, one);
++                hi = vbslq_f32(vcltq_f32(hi, one), hi, one);
++                lo = vbslq_f32(vcgtq_f32(lo, zero), lo, zero);
++                hi = vbslq_f32(vcgtq_f32(hi, zero), hi, zero);
++                vst1q_f32(data + i, lo);
++                vst1q_f32(data + i + 4, hi);
++            }
++#endif
++            for (; i < end; ++i) {
++                const float value = (data[i] + 1.0f) * 0.5f;
++                data[i] = std::max(0.0f, std::min(1.0f, value));
++            }
++        };
++        sd::parallel_for(0, n, 65536, scale_range);
+     }
+ 
+     sd::Tensor<float> tiled_compute(const sd::Tensor<float>& input,
+@@ -389,6 +423,13 @@ public:
+     virtual sd::Tensor<float> diffusion_to_vae_latents(const sd::Tensor<float>& latents)                           = 0;
+     virtual sd::Tensor<float> vae_to_diffusion_latents(const sd::Tensor<float>& latents)                           = 0;
+     virtual void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors)                                   = 0;
++    // Parameter tensors read by decode(). Runners whose decoder uses a strict
++    // subset of get_param_tensors() override this so the rest can stay on disk
++    // until it is used. False means the decode subset is unknown.
++    virtual bool get_decode_param_tensors(std::map<std::string, ggml_tensor*>& tensors) {
++        SD_UNUSED(tensors);
++        return false;
++    }
+     virtual void set_conv2d_scale(float scale) { SD_UNUSED(scale); };
+ };
+ 

@@ -1,0 +1,5 @@
+layer_id = "htp-core"
+owned_prefixes = [
+  "ggml/include/ggml-hexagon.h",
+  "ggml/src/ggml-hexagon/",
+]

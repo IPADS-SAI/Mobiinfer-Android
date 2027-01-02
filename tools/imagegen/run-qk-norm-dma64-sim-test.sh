@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hexagon simulator parity, 40-bit DMA64 descriptor verification, and negative
-# guard test for fused MUL_MAT_QK_NORM (patches/sdcpp/104-hexagon-qk-norm-dma64.patch).
+# guard test for fused MUL_MAT_QK_NORM (patches/sdcpp/htp-core/).
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

@@ -1,0 +1,5 @@
+layer_id = "models/wan-video"
+owned_prefixes = [
+  "src/model/vae/wan_vae",
+  "src/model/diffusion/wan",
+]

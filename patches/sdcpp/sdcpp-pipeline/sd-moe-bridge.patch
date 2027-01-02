@@ -1,0 +1,174 @@
+diff --git a/include/stable-diffusion.h b/include/stable-diffusion.h
+index a0fd1dc..647d014 100644
+--- a/include/stable-diffusion.h
++++ b/include/stable-diffusion.h
+@@ -542,6 +542,9 @@ SD_API void sd_ctx_params_init(sd_ctx_params_t* sd_ctx_params);
+ SD_API char* sd_ctx_params_to_str(const sd_ctx_params_t* sd_ctx_params);
+ 
+ SD_API sd_ctx_t* new_sd_ctx(const sd_ctx_params_t* sd_ctx_params);
++struct sd_moe_config_t;
++SD_API sd_ctx_t* new_sd_ctx_with_moe(const sd_ctx_params_t* sd_ctx_params,
++                                     const struct sd_moe_config_t* moe_cfg);
+ SD_API void free_sd_ctx(sd_ctx_t* sd_ctx);
+ SD_API void free_sd_audio(sd_audio_t* audio);
+ 
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index d4bba72..1b274f8 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -726,6 +726,7 @@ GGMLRunnerContext GGMLRunner::get_context(ggml_cgraph* graph) {
+     runner_ctx.circular_x_enabled    = circular_x_enabled;
+     runner_ctx.circular_y_enabled    = circular_y_enabled;
+     runner_ctx.weight_adapter        = weight_adapter;
++    runner_ctx.moe_bindings          = moe_bindings_;
+     runner_ctx.debug_tensors         = &debug_tensors;
+     runner_ctx.get_cache_tensor      = [this](const std::string& name) {
+         return this->get_cache_tensor_by_name(name);
+@@ -855,6 +856,20 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+             }
+         }
+     } runner_guard{*this, auto_runner_end};
++    struct MoERequestGuard {
++        std::shared_ptr<sd::moe::BindingTable> tbl;
++        uint64_t rid = 0;
++        explicit MoERequestGuard(std::shared_ptr<sd::moe::BindingTable> t) : tbl(std::move(t)) {
++            if (tbl) {
++                rid = tbl->begin_request();
++            }
++        }
++        ~MoERequestGuard() {
++            if (tbl) {
++                tbl->end_request(rid);
++            }
++        }
++    } moe_req_guard{moe_bindings_};
+     graph_active_ = true;
+     bool success  = false;
+     struct GraphEndGuard {
+@@ -1137,6 +1152,11 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
+     workspace_.synchronize();
+     cut_cache_.note_synchronized();
+     g_ws_sync_us += PROFILE_SEGMENTS_NOW() - t_sync_start;
++    if (moe_bindings_ != nullptr && moe_bindings_->last_error() != SD_MOE_OK) {
++        last_compute_status_ = GGML_STATUS_FAILED;
++        LOG_ERROR("%s external MoE execution failed (status=%d)", get_desc().c_str(), moe_bindings_->last_error());
++        return false;
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         last_compute_status_ = status;
+         LOG_ERROR("%s compute failed: %s", get_desc().c_str(), ggml_status_to_string(status));
+@@ -1192,6 +1212,15 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+     const int64_t t_collect0 = PROFILE_SEGMENTS_NOW();
+     const auto params           = collect_used_param_tensors(graph);
+     g_seg_collect_us += PROFILE_SEGMENTS_NOW() - t_collect0;
++    if (moe_bindings_ != nullptr) {
++        for (const ggml_tensor* p : params) {
++            if (moe_bindings_->is_claimed_param(p)) {
++                last_compute_status_ = GGML_STATUS_FAILED;
++                LOG_ERROR("%s graph references externally claimed MoE weight '%s'", get_desc().c_str(), ggml_get_name(p));
++                return std::nullopt;
++            }
++        }
++    }
+     const auto& cached_plan     = resolve_graph_cut_plan(graph);
+     const int64_t t_meas_start = PROFILE_SEGMENTS_NOW();
+     const auto full_measurement = measure(graph, cached_plan.compute_buffer_size);
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index 60fccf4..b41b1b1 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -14,6 +14,7 @@
+ 
+ #include "core/compute_workspace.h"
+ #include "core/ggml_graph_cut.h"
++#include "core/moe_bridge.h"
+ #include "core/runner_cache.h"
+ #include "core/tensor_ggml.hpp"
+ #include "core/util.h"
+@@ -79,6 +80,7 @@ struct GGMLRunnerContext {
+     ggml_tensor* ip_context                                          = nullptr;
+     float ip_scale                                                   = 1.0f;
+     std::shared_ptr<WeightAdapter> weight_adapter                    = nullptr;
++    std::shared_ptr<sd::moe::BindingTable> moe_bindings              = nullptr;
+     std::vector<std::pair<ggml_tensor*, std::string>>* debug_tensors = nullptr;
+     std::function<ggml_tensor*(const std::string&)> get_cache_tensor;
+     std::function<void(const std::string&, ggml_tensor*)> cache_tensor;
+@@ -177,6 +179,7 @@ protected:
+     bool multi_device_eval_callback_warned = false;
+ 
+     std::shared_ptr<WeightAdapter> weight_adapter = nullptr;
++    std::shared_ptr<sd::moe::BindingTable> moe_bindings_;
+     std::weak_ptr<DeviceResidencyManager> residency_manager;
+     bool params_tensor_set_dirty_ = true;
+ 
+@@ -348,6 +351,8 @@ public:
+     bool graph_active() const { return graph_active_; }
+ 
+     void reset_compute_ctx();
++    void set_moe_bindings(std::shared_ptr<sd::moe::BindingTable> bindings) { moe_bindings_ = std::move(bindings); }
++    int32_t last_moe_error() const { return moe_bindings_ ? moe_bindings_->last_error() : SD_MOE_OK; }
+ 
+     // True while the parameter context still exists. A runner whose weights
+     // have been swapped out has lost it; see Conditioner::release_resources.
+diff --git a/src/pipeline/diffusion_engine.h b/src/pipeline/diffusion_engine.h
+index add9680..ac1ef4c 100644
+--- a/src/pipeline/diffusion_engine.h
++++ b/src/pipeline/diffusion_engine.h
+@@ -16,6 +16,7 @@
+ 
+ #include "core/ggml_extend_backend.h"
+ #include "core/ggml_graph_cut.h"
++#include "core/moe_bridge.h"
+ #include "core/tensor.hpp"
+ #include "core/util.h"
+ #include "model/adapter/lora.hpp"
+@@ -118,6 +119,7 @@ public:
+     bool is_using_edm_v_parameterization = false;
+ 
+     std::shared_ptr<ModelManager> model_manager;
++    std::shared_ptr<sd::moe::BindingTable> moe_bindings_;
+ 
+     enum class RunnerGroup { Core,
+                              VAE,
+@@ -348,7 +350,15 @@ public:
+ 
+     bool init_model_loader(ModelLoader& model_loader, ModelConfig& configuration);
+ 
+-    bool init(const sd_ctx_params_t* sd_ctx_params);
++    bool init(const sd_ctx_params_t* sd_ctx_params, const sd_moe_config_t* moe_cfg = nullptr);
++    bool prepare_external_moe_layers(ModelComponent component,
++                                     const std::shared_ptr<Conditioner>& conditioner,
++                                     SDBackendModule module,
++                                     const std::vector<ggml_backend_t>& module_backends,
++                                     std::map<std::string, ggml_tensor*>& group_tensors,
++                                     std::map<ggml_tensor*, enum ggml_op>& tensor_ops,
++                                     std::vector<sd::moe::LayerBinding>& out_prepared,
++                                       sd::moe::PreparedHandlesGuard& prepared_guard);
+     bool set_sage_attention_enabled(bool enabled);
+ 
+     bool uses_tae() const;
+diff --git a/src/stable-diffusion.cpp b/src/stable-diffusion.cpp
+index d725d82..9fdd4f2 100644
+--- a/src/stable-diffusion.cpp
++++ b/src/stable-diffusion.cpp
+@@ -653,6 +653,11 @@ struct sd_ctx_t {
+ };
+ 
+ sd_ctx_t* new_sd_ctx(const sd_ctx_params_t* sd_ctx_params) {
++    return new_sd_ctx_with_moe(sd_ctx_params, nullptr);
++}
++
++sd_ctx_t* new_sd_ctx_with_moe(const sd_ctx_params_t* sd_ctx_params,
++                              const struct sd_moe_config_t* moe_cfg) {
+     sd_ctx_t* sd_ctx = (sd_ctx_t*)malloc(sizeof(sd_ctx_t));
+     if (sd_ctx == nullptr) {
+         return nullptr;
+@@ -664,7 +669,7 @@ sd_ctx_t* new_sd_ctx(const sd_ctx_params_t* sd_ctx_params) {
+         return nullptr;
+     }
+ 
+-    if (!sd_ctx->sd->init(sd_ctx_params)) {
++    if (!sd_ctx->sd->init(sd_ctx_params, moe_cfg)) {
+         delete sd_ctx->sd;
+         sd_ctx->sd = nullptr;
+         free(sd_ctx);

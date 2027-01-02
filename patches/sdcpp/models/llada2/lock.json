@@ -1,0 +1,13 @@
+{
+  "lock_version": 2,
+  "layer_id": "models/llada2",
+  "layer_toml_sha256": "ba5cf0944ffa3cf7c9f84ae6897d0340a8c34a076da6bf17f9d10c2fca317bc5",
+  "series_sha256": "8b116376454035445cd33bdf9856288db7cf7a7c67ad2b2c43251db061aabab3",
+  "patches": [
+    {
+      "name": "llada2-moe-te.patch",
+      "sha256": "ce6cbb4843107e1aa1806ca9e43314a734fb0ee175b361e130fab6757218c2a9"
+    }
+  ],
+  "overlays": []
+}
