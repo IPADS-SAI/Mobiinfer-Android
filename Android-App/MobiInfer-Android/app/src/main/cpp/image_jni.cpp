@@ -40,6 +40,7 @@
 #include "android_image_policy.h"
 #include "android_prop_registry.h"
 #include "image_policy.h"
+#include "image_video_guard.h"
 #include "imagegen.h"
 #include "jni_guard.h"
 #include "jni_utf8.h"
@@ -119,6 +120,7 @@ using mobi_sd_moe_destroy_fn = void (*)(void *);
 // Serializes all lifecycle operations on g_ctx (init, generate, version, free).
 static std::mutex           g_ctx_mutex;
 static imagegen_ctx *       g_ctx = nullptr;
+static std::string          g_video_adapter_path;
 
 static std::mutex           g_error_mutex;
 static std::string          g_last_error;
@@ -210,6 +212,7 @@ static bool release_context_and_moe_locked() {
         g_ctx = nullptr;
         released = true;
     }
+    g_video_adapter_path.clear();
     std::lock_guard<std::mutex> lock(g_moe_mutex);
     if (g_moe_session != nullptr) {
         void * sess = g_moe_session;
@@ -581,7 +584,6 @@ static jboolean init_imagegen_locked(
 
 
 // ---- MiniMax-H3 video session (init + generate) ----
-static std::string g_video_adapter_path;
 
 static jboolean init_video_locked(
         const std::string & model,
@@ -596,12 +598,53 @@ static jboolean init_video_locked(
         const std::string & paramsBackend,
         jint nThreads,
         const std::string & be,
-        const std::string & arch) {
+        jint hexagon_arch,
+        jint hexagon_status,
+        jint ram_tier,
+        jint vmem_tier,
+        jint policy_flags) {
     release_context_and_moe_locked();
-    if (model.empty()) {
-        set_last_error("diffusion model path is empty");
+
+    char cpu_err[256] = {0};
+    if (!imagegen_check_cpu_support(cpu_err, sizeof(cpu_err))) {
+        const std::string err = cpu_err[0] != '\0'
+            ? std::string(cpu_err)
+            : "ImageGen CPU backend requires unsupported ARM64 CPU features";
+        set_last_error(err);
+        crit("video init blocked: %s", err.c_str());
+        LOG_E("%s", err.c_str());
         return JNI_FALSE;
     }
+
+    if (model.empty()) {
+        set_last_error("diffusion model path is empty");
+        LOG_E("diffusion model path is empty");
+        return JNI_FALSE;
+    }
+
+    const auto props = mobiinfer::read_android_imagegen_init_props();
+    const std::string mbuf_override = props.mbuf.empty()
+        ? mobiinfer::android_env_get_string("SD_HEXAGON_MBUF") : props.mbuf;
+    const bool has_oppoll_override = !props.oppoll_raw.empty();
+    const int32_t oppoll_override = has_oppoll_override ? parse_oppoll_override(props.oppoll_raw) : 0;
+    const bool has_profile_override = !props.profile_raw.empty();
+    const int32_t profile_override = has_profile_override ? parse_profile_override(props.profile_raw) : 0;
+
+    imagegen_runtime_config_v1 rt_cfg;
+    imagegen_policy_resolution_v1 policy;
+    std::string arch;
+    if (!mobiinfer::image_video::configure_video_runtime(
+            hexagon_arch, hexagon_status, ram_tier, vmem_tier, policy_flags,
+            be, mbuf_override,
+            has_oppoll_override, oppoll_override,
+            has_profile_override, profile_override,
+            rt_cfg, policy, arch)) {
+        set_last_error("Image generation requires a ready HTP image backend");
+        return JNI_FALSE;
+    }
+    const std::string effective_mbuf = rt_cfg.hexagon_mbuf ? rt_cfg.hexagon_mbuf : "";
+    const bool first_backend_init = !g_backend_env_latched.load(std::memory_order_acquire);
+
     imagegen_params params{};
     params.diffusion_model_path = model.c_str();
     params.llm_path = llm.empty() ? nullptr : llm.c_str();
@@ -616,7 +659,7 @@ static jboolean init_video_locked(
     params.disable_prefetch = disablePrefetch;
     params.hexagon_arch = arch.empty() ? nullptr : arch.c_str();
     // H3 video needs mmap for weight I/O on the app build and the Hexagon
-    // direct-conv path (conv2d=1) for its 3D VAE; the other runtime overrides
+    // direct-conv path (conv2d=1) for its 3D VAE; non-policy runtime overrides
     // stay at their sd-cli defaults.
     params.enable_mmap = true;
     params.release_te_after_encode = true;
@@ -624,26 +667,35 @@ static jboolean init_video_locked(
     imagegen_moe_params moe{};
     moe.embeddings_connectors_path = conn.empty() ? nullptr : conn.c_str();
 
-    imagegen_runtime_config_v1 rt_cfg;
-    imagegen_runtime_config_v1_init(&rt_cfg);
-    rt_cfg.hexagon_conv2d = 1;
-    const auto props = mobiinfer::read_android_imagegen_init_props();
-    if (!props.profile_raw.empty()) {
-        rt_cfg.hexagon_profile = parse_profile_override(props.profile_raw);
-        rt_cfg.hexagon_batch_stats = rt_cfg.hexagon_profile > 0 ? 1 : 0;
+    if (first_backend_init) {
+        crit("video config: arch=%s tier=%u sessions=%u MBUF=%s margin=%d oppoll=%d profile=%d batch_stats=%d",
+             arch.c_str(), policy.effective_vmem_tier, policy.recommended_htp_sessions,
+             effective_mbuf.empty() ? "arch-default" : effective_mbuf.c_str(), rt_cfg.capacity_margin_mb,
+             rt_cfg.hexagon_oppoll, rt_cfg.hexagon_profile, rt_cfg.hexagon_batch_stats);
     }
 
-    LOG_I("video init: dit=%s te=%s vae=%s audioVae=%s llmVision=%s conn=%s adapter=%s backend=%s paramsBackend=%s maxVram=%s disablePrefetch=%d",
+    LOG_I("video init: dit=%s te=%s vae=%s audioVae=%s llmVision=%s conn=%s adapter=%s backend=%s paramsBackend=%s maxVram=%s disablePrefetch=%d arch=%s mbuf=%s",
           model.c_str(), llm.c_str(), vae.c_str(), audioVae.c_str(), llmVision.c_str(), conn.c_str(),
-          weightsOverride.c_str(), be.c_str(), paramsBackend.c_str(), maxVram.c_str(), disablePrefetch ? 1 : 0);
+          weightsOverride.c_str(), be.c_str(), paramsBackend.c_str(), maxVram.c_str(),
+          disablePrefetch ? 1 : 0, arch.c_str(),
+          effective_mbuf.empty() ? "default" : effective_mbuf.c_str());
+
+    std::string adapter_copy = weightsOverride;
+    t_htp_init_failed = false;
     g_ctx = imagegen_init_v2(&params, &moe, &rt_cfg);
     if (g_ctx == nullptr) {
         release_context_and_moe_locked();
-        set_last_error("imagegen_init_v2 (video) failed");
+        set_last_error(t_htp_init_failed ? "image_htp_init_failed" : "imagegen_init_v2 (video) failed");
         LOG_E("imagegen_init_v2 (video) returned null");
         return JNI_FALSE;
     }
-    g_video_adapter_path = weightsOverride;
+
+    if (first_backend_init) {
+        g_latched_dyn_bytes = policy.mbuf_dyn_bytes;
+        g_backend_env_latched.store(true, std::memory_order_release);
+    }
+    g_context_tile_ceiling = android_image_policy::tile_ceiling(g_latched_dyn_bytes, policy);
+    g_video_adapter_path = std::move(adapter_copy);
     LOG_I("video model version: %s", imagegen_model_version(g_ctx));
     return JNI_TRUE;
 }
@@ -1028,24 +1080,28 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitVideo(
         jstring model, jstring llm, jstring vae, jstring conn,
         jstring llmVision, jstring audioVae, jstring weightsOverride,
         jstring maxVram, jboolean disablePrefetch, jstring paramsBackend,
-        jint nThreads, jstring backend, jstring arch) {
-    try {
+        jint nThreads, jstring backend, jint hexagonArch,
+        jint hexagonStatus, jint ramTier, jint vmemTier, jint policyFlags) {
+    return jni_guard::jni_catch_all([&]() -> jboolean {
+        const std::string model_str = jstringToStdString(env, model);
+        const std::string llm_str = jstringToStdString(env, llm);
+        const std::string vae_str = jstringToStdString(env, vae);
+        const std::string conn_str = jstringToStdString(env, conn);
+        const std::string llm_vision_str = jstringToStdString(env, llmVision);
+        const std::string audio_vae_str = jstringToStdString(env, audioVae);
+        const std::string weights_override_str = jstringToStdString(env, weightsOverride);
+        const std::string max_vram_str = jstringToStdString(env, maxVram);
+        const std::string params_backend_str = jstringToStdString(env, paramsBackend);
+        const std::string backend_str = jstringToStdString(env, backend);
+
         std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
         return init_video_locked(
-            jstringToStdString(env, model), jstringToStdString(env, llm),
-            jstringToStdString(env, vae), jstringToStdString(env, conn),
-            jstringToStdString(env, llmVision), jstringToStdString(env, audioVae),
-            jstringToStdString(env, weightsOverride), jstringToStdString(env, maxVram),
-            disablePrefetch != JNI_FALSE, jstringToStdString(env, paramsBackend),
-            nThreads, jstringToStdString(env, backend), jstringToStdString(env, arch));
-    } catch (const std::exception & e) {
-        set_last_error(e.what());
-        LOG_E("nativeInitVideo threw: %s", e.what());
-        return JNI_FALSE;
-    } catch (...) {
-        set_last_error("unknown error in nativeInitVideo");
-        return JNI_FALSE;
-    }
+            model_str, llm_str, vae_str, conn_str,
+            llm_vision_str, audio_vae_str, weights_override_str, max_vram_str,
+            disablePrefetch != JNI_FALSE, params_backend_str,
+            nThreads, backend_str,
+            hexagonArch, hexagonStatus, ramTier, vmemTier, policyFlags);
+    }, static_cast<jboolean>(JNI_FALSE), on_image_init_error);
 }
 
 JNIEXPORT jobjectArray JNICALL
@@ -1054,22 +1110,50 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerateVideo(
         jstring prompt, jint width, jint height, jint frames, jint fps,
         jint steps, jfloat cfg, jlong seed, jfloatArray sigmasObj,
         jint vaeTileSize, jint vaeTileHeight, jboolean temporalTiling) {
-    try {
+    return jni_guard::jni_catch_all([&]() -> jobjectArray {
+        std::vector<float> sigmas;
+        if (sigmasObj != nullptr) {
+            const jsize n = env->GetArrayLength(sigmasObj);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                set_last_error("failed to read video sigmas length");
+                return nullptr;
+            }
+            if (n < 0 || n > 4096) {
+                set_last_error("video sigmas count out of range");
+                return nullptr;
+            }
+            if (n > 0) {
+                sigmas.resize(static_cast<size_t>(n));
+                env->GetFloatArrayRegion(sigmasObj, 0, n, sigmas.data());
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    set_last_error("failed to copy video sigmas");
+                    return nullptr;
+                }
+            }
+        }
+
+        std::string validation_err;
+        if (!mobiinfer::image_video::validate_video_gen_request(
+                width, height, frames, fps, steps, cfg,
+                sigmas.empty() ? nullptr : sigmas.data(), sigmas.size(),
+                vaeTileSize, vaeTileHeight, &validation_err)) {
+            set_last_error(validation_err);
+            LOG_E("nativeGenerateVideo rejected invalid parameters: %s (%dx%d frames=%d fps=%d steps=%d)",
+                  validation_err.c_str(), width, height, frames, fps, steps);
+            return nullptr;
+        }
+
+        const std::string prompt_str = jstringToStdString(env, prompt);
+
         std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
         if (g_ctx == nullptr) {
             set_last_error("video engine not initialized");
             return nullptr;
         }
-        std::vector<float> sigmas;
-        if (sigmasObj != nullptr) {
-            const jsize n = env->GetArrayLength(sigmasObj);
-            if (n > 0) {
-                sigmas.resize(static_cast<size_t>(n));
-                env->GetFloatArrayRegion(sigmasObj, 0, n, sigmas.data());
-            }
-        }
+
         imagegen_video_gen_params vg{};
-        const std::string prompt_str = jstringToStdString(env, prompt);
         vg.prompt = prompt_str.c_str();
         vg.width = width; vg.height = height; vg.frames = frames; vg.fps = fps;
         vg.steps = steps; vg.cfg_scale = cfg; vg.seed = seed;
@@ -1088,59 +1172,89 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerateVideo(
             vg.loras = &lora;
             vg.lora_count = 1;
         }
+
         imagegen_video_result out{};
+        struct ScopedVideoResult {
+            imagegen_video_result & ref;
+            ~ScopedVideoResult() { imagegen_free_video_result(&ref); }
+        } out_guard{out};
+
         const char * err = nullptr;
         if (!imagegen_generate_video(g_ctx, &vg, &out, &err)) {
             set_last_error(err != nullptr ? err : "imagegen_generate_video failed");
-            imagegen_free_video_result(&out);
             return nullptr;
         }
+
+        if (out.rgb == nullptr) {
+            set_last_error("video generator returned empty RGB buffer");
+            return nullptr;
+        }
+        int32_t total_rgb_bytes = 0;
+        if (!mobiinfer::image_video::validate_video_rgb_buffer_bytes(
+                out.width, out.height, out.frames, &total_rgb_bytes, &validation_err)) {
+            set_last_error(validation_err);
+            LOG_E("nativeGenerateVideo output dimensions invalid: %s (%dx%d frames=%d)",
+                  validation_err.c_str(), out.width, out.height, out.frames);
+            return nullptr;
+        }
+        if (!mobiinfer::image_video::validate_video_audio_metadata(
+                out.sample_rate, out.channels, &validation_err)) {
+            set_last_error(validation_err);
+            LOG_E("nativeGenerateVideo audio metadata exceeds int limit (rate=%u ch=%u)",
+                  out.sample_rate, out.channels);
+            return nullptr;
+        }
+
         jbyteArray framesArr = nullptr;
         jfloatArray pcmArr = nullptr;
         jlongArray metaArr = nullptr;
         jclass objCls = nullptr;
         jobjectArray result = nullptr;
         auto release_refs = [&]() {
-            if (framesArr != nullptr) env->DeleteLocalRef(framesArr);
-            if (pcmArr != nullptr) env->DeleteLocalRef(pcmArr);
-            if (metaArr != nullptr) env->DeleteLocalRef(metaArr);
-            if (objCls != nullptr) env->DeleteLocalRef(objCls);
+            if (objCls != nullptr) { env->DeleteLocalRef(objCls); objCls = nullptr; }
+            if (metaArr != nullptr) { env->DeleteLocalRef(metaArr); metaArr = nullptr; }
+            if (pcmArr != nullptr) { env->DeleteLocalRef(pcmArr); pcmArr = nullptr; }
+            if (framesArr != nullptr) { env->DeleteLocalRef(framesArr); framesArr = nullptr; }
         };
         auto fail = [&](const char * message) -> jobjectArray {
-            env->ExceptionClear();
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+            if (result != nullptr) {
+                env->DeleteLocalRef(result);
+                result = nullptr;
+            }
             release_refs();
-            if (result != nullptr) env->DeleteLocalRef(result);
-            imagegen_free_video_result(&out);
             set_last_error(message);
             return nullptr;
         };
 
-        constexpr auto max_array_size = static_cast<size_t>(std::numeric_limits<jsize>::max());
-        const size_t frame_bytes = static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 3u;
-        if (out.frames <= 0 || frame_bytes == 0 || frame_bytes > max_array_size / out.frames) {
-            return fail("video frames exceed JNI array size");
-        }
-        const auto total_bytes = static_cast<jsize>(frame_bytes * static_cast<size_t>(out.frames));
-        framesArr = env->NewByteArray(total_bytes);
+        framesArr = env->NewByteArray(static_cast<jsize>(total_rgb_bytes));
         if (!framesArr || env->ExceptionCheck()) return fail("out of memory creating frames array");
-        env->SetByteArrayRegion(framesArr, 0, total_bytes, reinterpret_cast<const jbyte *>(out.rgb));
+        env->SetByteArrayRegion(framesArr, 0, static_cast<jsize>(total_rgb_bytes),
+                                reinterpret_cast<const jbyte *>(out.rgb));
         if (env->ExceptionCheck()) return fail("failed to copy video frames");
 
         if (out.pcm != nullptr && out.sample_count > 0 && out.channels > 0) {
-            if (static_cast<uint64_t>(out.sample_count) > max_array_size / out.channels) {
-                return fail("video audio exceeds JNI array size");
+            int32_t total_pcm_samples = 0;
+            if (!mobiinfer::image_video::validate_video_pcm_samples(
+                    out.sample_count, out.channels, &total_pcm_samples, &validation_err)) {
+                LOG_E("nativeGenerateVideo PCM output exceeds limit: %s", validation_err.c_str());
+                return fail(validation_err.c_str());
             }
-            const auto samples = static_cast<jsize>(out.sample_count * out.channels);
-            pcmArr = env->NewFloatArray(samples);
+            pcmArr = env->NewFloatArray(static_cast<jsize>(total_pcm_samples));
             if (!pcmArr || env->ExceptionCheck()) return fail("out of memory creating audio array");
-            env->SetFloatArrayRegion(pcmArr, 0, samples, out.pcm);
+            env->SetFloatArrayRegion(pcmArr, 0, static_cast<jsize>(total_pcm_samples), out.pcm);
             if (env->ExceptionCheck()) return fail("failed to copy video audio");
         }
 
         metaArr = env->NewLongArray(8);
         if (!metaArr || env->ExceptionCheck()) return fail("out of memory creating video metadata array");
-        const jlong meta[8] = {out.width, out.height, out.frames, fps, out.sample_rate, out.channels,
-                              static_cast<jlong>(out.sample_count), static_cast<jlong>(out.seed)};
+        const jlong meta[8] = {
+            out.width, out.height, out.frames, fps,
+            static_cast<jlong>(out.sample_rate), static_cast<jlong>(out.channels),
+            static_cast<jlong>(out.sample_count), static_cast<jlong>(out.seed)
+        };
         env->SetLongArrayRegion(metaArr, 0, 8, meta);
         if (env->ExceptionCheck()) return fail("failed to copy video metadata");
 
@@ -1159,16 +1273,11 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerateVideo(
         if (env->ExceptionCheck()) return fail("failed to set video metadata in result");
 
         release_refs();
-        imagegen_free_video_result(&out);
         return result;
-    } catch (const std::exception & e) {
-        set_last_error(e.what());
-        LOG_E("nativeGenerateVideo threw: %s", e.what());
-        return nullptr;
-    } catch (...) {
-        set_last_error("unknown error in nativeGenerateVideo");
-        return nullptr;
-    }
+    }, static_cast<jobjectArray>(nullptr), [](const char * msg) {
+        set_last_error(msg);
+        LOG_E("nativeGenerateVideo threw: %s", msg);
+    });
 }
 
 } // extern "C"

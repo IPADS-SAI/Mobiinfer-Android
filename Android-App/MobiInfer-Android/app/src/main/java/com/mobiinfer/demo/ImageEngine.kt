@@ -217,6 +217,8 @@ class ImageEngine private constructor(
         }
 
         private const val INIT_TIMEOUT_MS = 30_000L
+        private const val MAX_VIDEO_DIMENSION = 4096L
+        private const val MAX_VIDEO_FPS = 240L
 
         // One bridge for the whole process; rebuilt engines re-point it.
         private val sharedBridge = Bridge(null)
@@ -442,7 +444,8 @@ class ImageEngine private constructor(
         diffusionModelPath: String, llmPath: String, vaePath: String, connectorsPath: String,
         llmVisionPath: String, audioVaePath: String, weightsOverridePath: String,
         maxVram: String, disablePrefetch: Boolean, paramsBackend: String,
-        nThreads: Int, backend: String, hexagonArch: String
+        nThreads: Int, backend: String,
+        hexagonArch: Int, hexagonStatus: Int, ramTier: Int, vmemTier: Int, policyFlags: Int,
     ): Boolean
     private external fun nativeGenerateVideo(
         prompt: String, width: Int, height: Int, frames: Int, fps: Int, steps: Int,
@@ -743,7 +746,9 @@ class ImageEngine private constructor(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "", connectorsPath ?: "",
                     llmVisionPath ?: "", audioVaePath ?: "", weightsOverridePath ?: "",
                     maxVram ?: "", disablePrefetch, paramsBackend ?: "",
-                    nThreads, backend, policy.arch.toString()
+                    nThreads, backend,
+                    policy.arch, policy.status.nativeCode, policy.ramTier.nativeCode,
+                    policy.vmemTier.nativeCode, policy.flags,
                 )
             } else if (useExtInit) {
                 // The MoE provider can dlopen libmobiinfer.so before either chat or TTS starts.
@@ -871,20 +876,49 @@ class ImageEngine private constructor(
                 lastError = outcome
                 return@withContext null
             }
-            val rgb = result[0] as? ByteArray
-            val pcm = result[1] as? FloatArray ?: FloatArray(0)
-            val meta = result[2] as? LongArray
+            val rgb = result.getOrNull(0) as? ByteArray
+            val pcm = result.getOrNull(1) as? FloatArray ?: FloatArray(0)
+            val meta = result.getOrNull(2) as? LongArray
             if (rgb == null || meta == null || meta.size < 8) {
                 outcome = "video native result malformed"
                 _state.value = ImageState.Error(RuntimeException(outcome))
                 lastError = outcome
                 return@withContext null
             }
+            val outWidth = meta[0]
+            val outHeight = meta[1]
+            val outFrames = meta[2]
+            val outFps = meta[3]
+            val outSampleRate = meta[4]
+            val outChannels = meta[5]
+            val outSampleCount = meta[6]
+            val expectedRgbBytes = if (outWidth in 1L..MAX_VIDEO_DIMENSION &&
+                outHeight in 1L..MAX_VIDEO_DIMENSION &&
+                outFrames in 1L..Int.MAX_VALUE.toLong() &&
+                outFps in 1L..MAX_VIDEO_FPS
+            ) {
+                val frameBytes = outWidth * outHeight * 3L
+                if (outFrames <= Int.MAX_VALUE.toLong() / frameBytes) frameBytes * outFrames else -1L
+            } else {
+                -1L
+            }
+            val sampleRateOutOfRange = outSampleRate < 0L || outSampleRate > Int.MAX_VALUE.toLong()
+            val channelsOutOfRange = outChannels < 0L || outChannels > Int.MAX_VALUE.toLong()
+            val audioInvalid = outSampleCount < 0L || sampleRateOutOfRange || channelsOutOfRange ||
+                (outSampleCount > 0L && (outChannels == 0L || outSampleRate == 0L ||
+                    outSampleCount > Int.MAX_VALUE.toLong() / outChannels ||
+                    pcm.size.toLong() < outSampleCount * outChannels))
+            if (expectedRgbBytes <= 0L || rgb.size.toLong() != expectedRgbBytes || audioInvalid) {
+                outcome = "video native result dimensions or payload length invalid"
+                _state.value = ImageState.Error(RuntimeException(outcome))
+                lastError = outcome
+                return@withContext null
+            }
             val out = VideoGenResult(
-                width = meta[0].toInt(), height = meta[1].toInt(), frames = meta[2].toInt(),
-                fps = meta[3].toInt(), rgb = rgb, pcm = pcm,
-                sampleRate = meta[4].toInt(), channels = meta[5].toInt(),
-                sampleCount = meta[6], seed = meta[7],
+                width = outWidth.toInt(), height = outHeight.toInt(), frames = outFrames.toInt(),
+                fps = outFps.toInt(), rgb = rgb, pcm = pcm,
+                sampleRate = outSampleRate.toInt(), channels = outChannels.toInt(),
+                sampleCount = outSampleCount, seed = meta[7],
             )
             outcome = "ok seed=${out.seed}"
             _state.value = ImageState.Ready
