@@ -25,9 +25,12 @@ class DenseCancelledHistoryTest {
     }
 
     @Test fun reasoningOnlyDenseStopRequiresReplayOnUiExclusion() = runBlocking {
-        val h = CancelledHistoryHarness(reply = "<think>unfinished reasoning")
+        val reply = "<think>unfinished reasoning"
+        val h = CancelledHistoryHarness(reply = reply)
         h.cancelTurn()
-        assertFalse(h.bridge.hasCommittedTurns())
+        // The bridge may keep reasoning-only turns (dev 197b27d5); the UI still
+        // excludes this unanswered user turn, so dense KV must be replayed.
+        assertTrue(ChatPromptExecutionCoordinator.shouldExcludeUserOnCancel(reply))
         assertTrue(h.coordinator.needsDenseHistoryRestore)
     }
 
