@@ -1395,6 +1395,11 @@ class SafeHttpClient(
         val canonical = when (cleaned.lowercase(Locale.ROOT)) {
             "gb2312", "gbk", "x-gbk", "gb_2312", "gb_2312-80", "csgb2312", "chinese" -> "GB18030"
             "utf8" -> "UTF-8"
+            // WHATWG Encoding: Latin-1/ASCII labels decode as windows-1252 so
+            // 0x80-0x9F bytes become curly quotes, dashes, euro instead of C1 controls.
+            "iso-8859-1", "iso8859-1", "iso88591", "iso_8859-1", "iso_8859-1:1987",
+            "latin1", "l1", "cp819", "ibm819", "csisolatin1", "iso-ir-100",
+            "us-ascii", "ascii", "ansi_x3.4-1968", "x-cp1252" -> "windows-1252"
             else -> cleaned
         }
         return try {
