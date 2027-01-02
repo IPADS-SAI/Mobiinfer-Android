@@ -476,6 +476,13 @@ llama_build_and_test(test-mtmd-image-preproc.cpp)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
 
+# Reads the in-tree Qwen vocabulary, so run from the project root.
+set(LLAMA_TEST_NAME test-mtmd-qwen-vl-resize)
+llama_build_and_test(test-mtmd-qwen-vl-resize.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+target_include_directories(${LLAMA_TEST_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/tools/mtmd)
+target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
+unset(LLAMA_TEST_NAME)
+
 set(LLAMA_TEST_NAME test-clip-graph-cache)
 llama_build_and_test(test-clip-graph-cache.cpp)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
@@ -1789,6 +1796,7 @@ set(MOBI_L0_CTESTS
     test-moe-unmap-state
     test-moe-wt3-opt
     test-mtmd-image-preproc
+    test-mtmd-qwen-vl-resize
     test-mtmd-bounds
     test-clip-graph-cache
     test-omni-async-pipeline

@@ -174,7 +174,9 @@ struct img_tool {
         const int width  = inp_size.width;
         const int height = inp_size.height;
 
-        auto round_by_factor = [f = align_size](float x) { return static_cast<int>(std::round(x / static_cast<float>(f))) * f; };
+        // The reference uses Python round(), which sends halves to the even neighbour
+        // (720 / 32 = 22.5 -> 22); std::nearbyint does the same in the default rounding mode.
+        auto round_by_factor = [f = align_size](double x) { return static_cast<int>(std::nearbyint(x / f)) * f; };
         auto ceil_by_factor  = [f = align_size](float x) { return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f; };
         auto floor_by_factor = [f = align_size](float x) { return static_cast<int>(std::floor(x / static_cast<float>(f))) * f; };
 
