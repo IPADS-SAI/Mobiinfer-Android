@@ -1967,7 +1967,7 @@ class LlamaEngine private constructor(
             setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
             return
         }
-        val verifiedPath = ResidualAdapterManager.verifiedPathOrNull(context.filesDir, spec!!)
+        val verifiedPath = ResidualAdapterManager.verifiedPathOrNull(context, spec!!)
         if (verifiedPath != null) {
             val rc = setResidualProjectionNative(verifiedPath, spec.defaultScale)
             Log.i(TAG, "residual_adapter armed for ${modelInfo.id} (scale=${spec.defaultScale}, rc=$rc)")

@@ -1157,4 +1157,26 @@
     <string name="config_duplex_crown_warning">Für Crown werden Hexagon v79 oder neuer und mindestens 12 GB Arbeitsspeicher empfohlen. Das 25–29 GB große Modell kann auf diesem Gerät langsam laufen oder beim Start scheitern.</string>
     <string name="config_duplex_chat_settings_hint">Kontextgröße und Temperatur gelten für den Textchat. Live-Duplex-Anrufe verwenden ein festes Kontextfenster mit 4K Token.</string>
     <string name="omni_voice_preset_default_zh">Chinesisch (Standard)</string>
+
+    <string name="model_storage_title">Modellspeicherort</string>
+    <string name="model_storage_default">Standardspeicherort</string>
+    <string name="model_storage_reset">Auf Standard zurücksetzen</string>
+    <string name="model_storage_external">App-spezifischer externer Speicher</string>
+    <string name="model_storage_custom">Benutzerdefinierter Speicherort</string>
+    <string name="model_storage_browse">Benutzerdefinierten Speicherort auswählen …</string>
+    <string name="model_storage_free">%1$s frei</string>
+    <string name="model_storage_space_unknown">Freier Speicherplatz nicht verfügbar</string>
+    <string name="model_storage_path_space">%1$s\n%2$s</string>
+    <string name="model_storage_option">%1$s\n%2$s</string>
+    <string name="model_storage_new_only">Änderungen gelten nur für neue Downloads. Bereits heruntergeladene Modelle bleiben verfügbar.</string>
+    <string name="model_storage_permission_message">Erlaube in den Android-Einstellungen den Zugriff auf alle Dateien, um Modellgewichte in diesem freigegebenen Ordner zu speichern. Der app-spezifische Speicher benötigt diese Berechtigung nicht.</string>
+    <string name="model_storage_open_settings">Android-Einstellungen öffnen</string>
+    <string name="model_storage_permission_denied">Der Zugriff auf alle Dateien ist deaktiviert. Aktiviere ihn oder wähle einen app-spezifischen Speicherort.</string>
+    <string name="model_storage_picker_unavailable">Android konnte die angeforderte Ansicht nicht öffnen.</string>
+    <string name="model_storage_unsupported_provider">Wähle einen Ordner im Gerätespeicher oder auf einer eingebundenen SD-Karte.</string>
+    <string name="model_storage_invalid_path">Dieser Ordner hat keinen gültigen lokalen Dateisystempfad.</string>
+    <string name="model_storage_volume_unavailable">Dieser Speicher ist nicht verfügbar. Binde ihn ein und versuche es erneut.</string>
+    <string name="model_storage_not_directory">Der ausgewählte Pfad ist eine Datei. Wähle einen Ordner.</string>
+    <string name="model_storage_not_writable">Die App konnte nicht in diesen Ordner schreiben. Wähle einen anderen Speicherort.</string>
+    <string name="model_storage_save_failed">Der Speicherort konnte nicht gespeichert werden. Versuche es erneut.</string>
 </resources>

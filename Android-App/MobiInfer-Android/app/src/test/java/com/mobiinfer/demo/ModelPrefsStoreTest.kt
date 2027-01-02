@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.File
 import java.lang.reflect.Modifier
 import java.math.BigDecimal
 import java.math.MathContext
@@ -13,6 +14,26 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 class ModelPrefsStoreTest {
+
+    @Test
+    fun storageConfirmationPersistsAndResetKeepsDeduplicatedHistory() {
+        val prefs = FakeSharedPreferences()
+        val legacy = File("/legacy/models")
+        val custom = File("/storage/custom")
+        val external = File("/storage/external")
+        assertFalse(ModelPrefsStore.isModelStorageConfirmed(prefs))
+        assertEquals(listOf(legacy), ModelPrefsStore.modelStorageRoots(prefs, legacy))
+
+        assertTrue(ModelPrefsStore.confirmModelStorage(prefs, custom, legacy))
+        assertTrue(ModelPrefsStore.isModelStorageConfirmed(prefs))
+        assertEquals(listOf(custom, legacy), ModelPrefsStore.modelStorageRoots(prefs, legacy))
+        assertTrue(ModelPrefsStore.confirmModelStorage(prefs, external, legacy))
+        assertEquals(listOf(external, legacy, custom), ModelPrefsStore.modelStorageRoots(prefs, legacy))
+        assertTrue(ModelPrefsStore.confirmModelStorage(prefs, custom, legacy))
+        assertTrue(ModelPrefsStore.confirmModelStorage(prefs, legacy, legacy))
+        assertEquals(listOf(legacy, custom, external), ModelPrefsStore.modelStorageRoots(prefs, legacy))
+        assertTrue(ModelPrefsStore.isModelStorageConfirmed(prefs))
+    }
 
     private class FakeSharedPreferences : SharedPreferences {
         val data = LinkedHashMap<String, Any?>()

@@ -132,8 +132,17 @@ object ModelStorage {
     // updated by off-main scans/deletes so Main-thread getSelectedModel() never does disk I/O.
     private val localFilesPresenceCache = ConcurrentHashMap<String, Boolean>()
 
-    fun modelDir(context: Context): String =
-        File(context.filesDir, MODEL_SUBDIR).absolutePath
+    internal fun defaultRoot(context: Context): File = File(context.filesDir, MODEL_SUBDIR)
+
+    internal fun roots(context: Context): List<File> =
+        ModelPrefsStore.modelStorageRoots(ModelPrefsStore.prefs(context), defaultRoot(context))
+
+    fun modelDir(context: Context): String = roots(context).first().absolutePath
+
+    internal fun activeRoot(context: Context): File = roots(context).first()
+
+    internal fun extraInRoot(root: File, name: String): File? =
+        resolveLocalScannedFile(root, "shared/$name")
 
     /** Private imports are separate from catalog downloads, migrations and orphan cleanup. */
     internal fun importRoot(context: Context) = File(context.filesDir, "imported-models")
@@ -968,15 +977,15 @@ object ModelStorage {
 
     /** MiniMax-H3 audio VAE (explicit name; not part of positional image slots). */
     fun imageAudioVaePath(context: Context, model: ModelInfo): String? =
-        model.audioVaeFileName?.let { extraFilePath(context, it).absolutePath }
+        model.audioVaeFileName?.let { extraFilePath(context, it, model.extraFileBytes[it]).absolutePath }
 
     /** MiniMax-H3 Qwen3-VL vision projector. */
     fun imageLlmVisionPath(context: Context, model: ModelInfo): String? =
-        model.llmVisionFileName?.let { extraFilePath(context, it).absolutePath }
+        model.llmVisionFileName?.let { extraFilePath(context, it, model.extraFileBytes[it]).absolutePath }
 
     /** MiniMax-H3 pi-H3 adapter full-weight override file. */
     fun imageWeightsOverridePath(context: Context, model: ModelInfo): String? =
-        model.weightsOverrideFileName?.let { extraFilePath(context, it).absolutePath }
+        model.weightsOverrideFileName?.let { extraFilePath(context, it, model.extraFileBytes[it]).absolutePath }
 
     /** Optional LLaDA-Image connectors bundle (extraFiles index 3). */
     fun imageConnectorsPath(context: Context, model: ModelInfo): String? =
@@ -988,15 +997,21 @@ object ModelStorage {
 
     private fun imageExtraPath(context: Context, model: ModelInfo, index: Int): String? {
         val name = model.extraFiles.getOrNull(index) ?: return null
-        return extraFilePath(context, name).absolutePath
+        return extraFilePath(context, name, model.extraFileBytes[name]).absolutePath
     }
 
-    internal fun sharedExtraDir(context: Context): File =
-        File(modelDir(context), "shared").apply { mkdirs() }
+    internal fun sharedExtraFiles(context: Context, name: String): List<File> =
+        roots(context).mapNotNull { extraInRoot(it, name) }
 
-    /** On-disk location of a shared accessory file, regardless of the model. */
-    fun extraFilePath(context: Context, name: String): File =
-        File(sharedExtraDir(context), name)
+    /** Resolve a complete accessory across roots before constructing a path for a new file. */
+    fun extraFilePath(context: Context, name: String, expectedBytes: Long? = null): File =
+        findExtraFile(context, name, expectedBytes)
+            ?: File(activeRoot(context), "shared/$name")
+
+    internal fun findExtraFile(context: Context, name: String, expectedBytes: Long?): File? =
+        sharedExtraFiles(context, name).firstOrNull {
+            isCompleteExtraFile(it, expectedBytes ?: expectedExtraFileBytes(name))
+        }
 
     /** True when [name] is present on disk, not still being written, and matches pinned size when known. */
     fun hasExtraFile(context: Context, name: String): Boolean =
@@ -1004,7 +1019,7 @@ object ModelStorage {
 
     /** True when [name] is present on disk, complete, and matches [expectedBytes] when positive. */
     fun hasExtraFile(context: Context, name: String, expectedBytes: Long?): Boolean =
-        isCompleteExtraFile(extraFilePath(context, name), expectedBytes)
+        findExtraFile(context, name, expectedBytes) != null
 
     /** True when [model] has claimed [name] (downloaded it, or it was adopted) and matches pinned size when known. */
     fun hasExtraFile(context: Context, model: ModelInfo, name: String): Boolean =
@@ -1040,9 +1055,7 @@ object ModelStorage {
      */
     fun sharedExtraBytes(context: Context, model: ModelInfo): Long =
         model.extraFiles.sumOf { name ->
-            val f = extraFilePath(context, name)
-            val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
-            if (hasExtraFile(context, name, expected)) f.length() else 0L
+            findExtraFile(context, name, model.extraFileBytes[name])?.length() ?: 0L
         }
 
     /** Bytes [model] still has to fetch; drives the download progress bar. */
@@ -1065,21 +1078,22 @@ object ModelStorage {
                     ModelPrefsStore.dropExtraOwnership(context, model, name)
                     return@withSharedLock
                 }
-                val file = extraFilePath(context, name)
                 val tmpOwner = ModelPrefsStore.getSharedExtraTmpOwner(context, name)
-                if (tmpOwner == null || tmpOwner == model.id) {
-                    val stagingFiles = listOf(File(file.path + ".part"), File(file.path + ".tmp"))
-                    for (staged in stagingFiles) {
-                        if (!staged.exists()) continue
-                        if (!staged.delete() && staged.exists()) throw IOException("Could not delete ${staged.name}")
+                for (file in sharedExtraFiles(context, name)) {
+                    if (tmpOwner == null || tmpOwner == model.id) {
+                        for (staged in listOf(File(file.path + ".part"), File(file.path + ".tmp"))) {
+                            if (!entryExists(staged)) continue
+                            if (!staged.delete()) throw IOException("Could not delete ${staged.name}")
+                            removed = true
+                        }
+                    }
+                    if (file.exists()) {
+                        if (!file.delete() && file.exists()) throw IOException("Could not delete shared $name")
                         removed = true
                     }
-                    ModelPrefsStore.clearSharedExtraTmpOwner(context, name, expectedModelId = model.id)
                 }
-                if (file.exists()) {
-                    if (!file.delete() && file.exists()) throw IOException("Could not delete shared $name")
-                    removed = true
-                    Log.i(TAG, "Released shared $name (last owner ${model.id} deleted)")
+                if (tmpOwner == null || tmpOwner == model.id) {
+                    ModelPrefsStore.clearSharedExtraTmpOwner(context, name, expectedModelId = model.id)
                 }
                 ModelPrefsStore.dropExtraOwnership(context, model, name)
             }
@@ -1091,13 +1105,18 @@ object ModelStorage {
     fun modelsExist(context: Context, model: ModelInfo, checkCancelled: () -> Unit = {}): Boolean {
         if (model.isLocal) return localModelsExistInRoot(localRoot(context, model), model)
         val dir = File(modelDirFor(context, model))
+        if (!catalogFilesExist(context, dir, model, checkCancelled)) return false
+        model.extraFiles.forEach { adoptIfAlreadyInstalled(context, model, it) }
+        return model.extraFiles.all { hasExtraFile(context, model, it) }
+    }
+
+    internal fun catalogFilesExist(
+        context: Context, dir: File, model: ModelInfo, checkCancelled: () -> Unit = {},
+    ): Boolean {
         if (model.extraFiles.isNotEmpty()) {
             if (missingExpertFile(dir, model) != null) return false
             if (!isCompleteModelFile(File(dir, model.ggufFileName))) return false
-            return model.extraFiles.all { name ->
-                adoptIfAlreadyInstalled(context, model, name)
-                hasExtraFile(context, model, name)
-            }
+            return model.extraFiles.all { findExtraFile(context, it, model.extraFileBytes[it]) != null }
         }
         return modelsExistInDir(dir, model, checkCancelled)
     }
@@ -1200,18 +1219,19 @@ object ModelStorage {
     /** Bytes this model owns on its own under its per-model directory. */
     fun ownDownloadedBytes(context: Context, model: ModelInfo): Long {
         if (model.isLocal) return model.localFiles.sumOf { it.size }
-        val dir = File(modelDirFor(context, model))
-        if (!dir.exists()) return 0L
-        var total = 0L
-        dir.walkTopDown().forEach { if (it.isFile) total += it.length() }
-        return total
+        return ModelDownloader.catalogDirectories(context, model).sumOf { dir ->
+            modelFiles(dir).sumOf(File::length)
+        }
     }
 
     /** Only reusable weight files and their partial downloads count as model download progress. */
     internal fun resumablePayloadBytes(directory: File): Long =
+        modelFiles(directory).filter(::isResumableModelPayload).sumOf(File::length)
+
+    private fun modelFiles(directory: File): Sequence<File> =
         directory.walkTopDown()
-            .filter { isResumableModelPayload(it) && it.isFile }
-            .sumOf(File::length)
+            .onEnter { !isSymbolicLink(it) }
+            .filter { it.isFile && !isSymbolicLink(it) }
 
     internal fun isResumableModelPayload(file: File): Boolean {
         val name = file.name.lowercase(Locale.ROOT).removeSuffix(".tmp").removeSuffix(".part")
@@ -1271,7 +1291,7 @@ object ModelStorage {
     }
 
     fun hasAnyLocalFiles(context: Context, model: ModelInfo): Boolean {
-        val present = if (model.isLocal) modelsExist(context, model) else hasAnyLocalFiles(File(modelDirFor(context, model)))
+        val present = if (model.isLocal) modelsExist(context, model) else ModelDownloader.catalogDirectories(context, model).any { hasAnyLocalFiles(it) }
         localFilesPresenceCache[model.id] = present
         return present
     }
@@ -1358,7 +1378,7 @@ object ModelStorage {
         activeBackend: RuntimeBackend? = null
     ): List<OrphanedModelDir> =
         findOrphanedModelDirs(
-            modelsRoot = File(modelDir(context)),
+            modelsRoot = defaultRoot(context),
             knownDirNames = ModelInfo.knownStorageDirNames(activeBackend)
         )
 
@@ -1418,7 +1438,7 @@ object ModelStorage {
     ): Long {
         ensureDigestCacheLoaded(context)
         return deleteOrphanedModelDir(
-            modelsRoot = File(modelDir(context)),
+            modelsRoot = defaultRoot(context),
             dirName = dirName,
             knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
             isDownloadActive = isDownloadActive
@@ -1477,7 +1497,7 @@ object ModelStorage {
     ): Pair<Int, Long> {
         ensureDigestCacheLoaded(context)
         return deleteAllOrphanedModelDirs(
-            modelsRoot = File(modelDir(context)),
+            modelsRoot = defaultRoot(context),
             knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
             isDownloadActiveProvider = isDownloadActiveProvider
         )
@@ -1611,10 +1631,10 @@ object ModelStorage {
         ModelDownloadController.isRunning || hasLiveSharedDownloads() || ApkUpdater.isDownloading
 
     fun scanIncompleteDownloads(context: Context): DownloadCleanupHelper.IncompleteDownloadStats {
-        val modelsRoot = File(modelDir(context))
         val apk = DownloadCleanupHelper.scanIncompleteFiles(incompleteApkDownloadRoots(context))
+        val root = defaultRoot(context)
         val modelResidue = ModelInfo.knownStorageDirNames().mapNotNull { name ->
-            DownloadCleanupHelper.findLegacyModelResidue(modelsRoot, name)?.stats
+            DownloadCleanupHelper.findLegacyModelResidue(root, name)?.stats
         }
         return DownloadCleanupHelper.IncompleteDownloadStats(
             fileCount = apk.fileCount + modelResidue.sumOf { it.fileCount },
@@ -1629,14 +1649,16 @@ object ModelStorage {
             isDownloadActive = isAnyDownloadActive(),
         )
         if (apk !is DownloadCleanupHelper.CleanupResult.Cleaned) return apk
-        val modelsRoot = File(modelDir(context))
         var files = apk.deletedFiles
         var bytes = apk.reclaimedBytes
         var directories = 0
+        // Legacy residue predates configurable roots. Arbitrary chosen folders may contain
+        // unrelated documentation or empty directories that match the legacy cleanup heuristic.
+        val root = defaultRoot(context)
         for (name in ModelInfo.knownStorageDirNames()) {
             if (isAnyDownloadActive()) break
-            if (DownloadCleanupHelper.findLegacyModelResidue(modelsRoot, name) == null) continue
-            val cleaned = ModelDownloader.cleanLegacyDownloadResidue(modelsRoot, name) ?: continue
+            if (DownloadCleanupHelper.findLegacyModelResidue(root, name) == null) continue
+            val cleaned = ModelDownloader.cleanLegacyDownloadResidue(root, name) ?: continue
             files += cleaned.deletedFiles
             bytes += cleaned.reclaimedBytes
             directories += cleaned.deletedDirectories
@@ -1748,12 +1770,13 @@ object ModelStorage {
         model: ModelInfo,
     ): LlamaEngine.Companion.DownloadProgress? {
         if (model.isLocal) return null
-        val own = resumablePayloadBytes(File(modelDirFor(context, model)))
+        val downloadRoot = ModelDownloader.downloadRoot(context, model)
+        val own = resumablePayloadBytes(File(downloadRoot, model.effectiveDirName))
         val pausedId = (ModelDownloadController.statusFor(model.id) as? ModelDownloadController.Status.Paused)?.modelId
         val bytes = computePartialDisplayBytes(
             model = model,
             ownBytes = own,
-            sharedDir = sharedExtraDir(context),
+            sharedDir = File(downloadRoot, "shared"),
             isExtraOwnedByModel = { name -> ModelPrefsStore.isExtraFileOwned(context, model.id, name) },
             persistedTmpOwner = { name -> ModelPrefsStore.getSharedExtraTmpOwner(context, name) },
             liveTmpOwner = ::liveSharedDownloadOwner,
@@ -2191,7 +2214,7 @@ object ModelStorage {
     )
 
     fun migrateLegacyLayoutIfNeeded(context: Context) {
-        val rootDir = File(modelDir(context))
+        val rootDir = defaultRoot(context)
         if (!rootDir.exists()) return
 
         for (model in ModelInfo.AVAILABLE_MODELS) {

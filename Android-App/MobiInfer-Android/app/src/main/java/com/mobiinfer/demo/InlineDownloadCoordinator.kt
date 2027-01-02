@@ -29,6 +29,7 @@ internal class InlineDownloadCoordinator(
     private val currentConversationToken: () -> Long = { 0L },
     private val onFocusInput: () -> Unit,
     private val selectedModelId: () -> String,
+    private val confirmModelStorage: suspend () -> Boolean = { true },
 ) {
     private class InlineDownload(val id: Long, val model: ModelInfo) {
         val modelId: String get() = model.id
@@ -178,6 +179,7 @@ internal class InlineDownloadCoordinator(
                     onDownloadCompleted(card.model)
                     return@launch
                 }
+                if (!confirmModelStorage() || !ownsCard()) return@launch
                 val spaceDecision = withContext(Dispatchers.IO) {
                     StoragePreflight.checkModelDownloadSpace(appCtx, resolved)
                 }

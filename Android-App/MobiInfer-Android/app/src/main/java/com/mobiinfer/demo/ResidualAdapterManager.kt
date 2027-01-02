@@ -203,7 +203,16 @@ object ResidualAdapterManager {
         prefEnabled: Boolean,
     ): Boolean = prefEnabled && isVerifiedOnDisk(file, expectedSizeBytes, expectedSha256)
 
-    /** Shared adapter path under the app's private files directory. */
+    private fun adapterInRoot(root: File, spec: AdapterSpec): File? =
+        ModelStorage.resolveLocalScannedFile(root, "${spec.relativeDir.removePrefix("models/")}/$ADAPTER_FILE_NAME")
+
+    fun verifiedPathOrNull(context: Context, spec: AdapterSpec): String? =
+        ModelStoragePathResolver.find(
+            ModelStorage.roots(context), { adapterInRoot(it, spec) },
+            { it != null && isVerifiedOnDisk(it, spec.expectedSizeBytes, spec.expectedSha256) },
+        )?.absolutePath
+
+    /** Shared adapter path under the original model directory. */
     fun adapterFile(filesDir: File, spec: AdapterSpec = QWEN4): File =
         File(File(filesDir, spec.relativeDir), ADAPTER_FILE_NAME)
 
@@ -271,13 +280,17 @@ object ResidualAdapterManager {
     suspend fun ensureDownloaded(context: Context, modelId: String? = null): File {
         val spec = adapterForModelId(modelId)
             ?: throw IOException("Residual adapter is not configured for model: ${modelId ?: "<none>"}")
+        val dest = withContext(Dispatchers.IO) {
+            verifiedPathOrNull(context, spec)?.let(::File)
+                ?: requireNotNull(adapterInRoot(ModelStorage.activeRoot(context), spec))
+        }
         return ensureDownloaded(
             filesDir = context.filesDir,
             sources = buildOrderedSources(shouldPreferGlobal(context), spec),
             expectedSizeBytes = spec.expectedSizeBytes,
             maxDownloadBytes = MAX_DOWNLOAD_BYTES,
             expectedSha256 = spec.expectedSha256,
-            destFile = adapterFile(context.filesDir, spec),
+            destFile = dest,
         )
     }
 

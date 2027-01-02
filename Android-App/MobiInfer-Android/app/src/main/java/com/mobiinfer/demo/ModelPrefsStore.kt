@@ -19,6 +19,34 @@ import kotlin.math.roundToInt
 object ModelPrefsStore {
     const val PREFS_NAME = "model_prefs"
 
+    private const val KEY_MODEL_STORAGE_ROOT = "model_storage_root"
+    private const val KEY_MODEL_STORAGE_CONFIRMED = "model_storage_confirmed"
+    private const val KEY_MODEL_STORAGE_ROOT_HISTORY = "model_storage_root_history"
+
+    internal fun isModelStorageConfirmed(context: Context) = isModelStorageConfirmed(prefs(context))
+
+    internal fun isModelStorageConfirmed(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_MODEL_STORAGE_CONFIRMED, false)
+
+    @Synchronized
+    internal fun modelStorageRoots(prefs: SharedPreferences, legacy: File): List<File> {
+        val active = prefs.getString(KEY_MODEL_STORAGE_ROOT, null)?.let(::File) ?: legacy
+        val history = prefs.getStringSet(KEY_MODEL_STORAGE_ROOT_HISTORY, emptySet()).orEmpty().sorted().map(::File)
+        return ModelStoragePathResolver.roots(active, legacy, history)
+    }
+
+    @Synchronized
+    internal fun confirmModelStorage(prefs: SharedPreferences, directory: File, legacy: File): Boolean {
+        val history = ModelStoragePathResolver.roots(directory, legacy, modelStorageRoots(prefs, legacy))
+            .filter { it.canonicalFile != directory.canonicalFile && it.canonicalFile != legacy.canonicalFile }
+            .mapTo(mutableSetOf()) { it.canonicalPath }
+        return prefs.edit()
+            .putString(KEY_MODEL_STORAGE_ROOT, directory.canonicalPath.takeUnless { it == legacy.canonicalPath })
+            .putStringSet(KEY_MODEL_STORAGE_ROOT_HISTORY, history)
+            .putBoolean(KEY_MODEL_STORAGE_CONFIRMED, true)
+            .commit()
+    }
+
     const val KEY_SELECTED_MODEL = "selected_model_id"
     // Tracks the built-in default that has already been force-applied so a
     // changed DEFAULT_MODEL rolls the stored selection forward exactly once,

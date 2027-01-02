@@ -118,6 +118,8 @@ class ModelManagerActivity : AppCompatActivity() {
         updateWindowOrientation(newConfig)
     }
 
+    private val modelStoragePicker = ModelStoragePicker(this)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         localeSync.onCreate(this)
@@ -127,6 +129,14 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
         setContentView(R.layout.activity_model_manager)
+        modelStoragePicker.restore {
+            refreshModelStorageDescription()
+            refreshStates()
+        }
+        findViewById<View>(R.id.btn_model_storage_path).setOnClickListener {
+            modelStoragePicker.openSettings()
+        }
+        refreshModelStorageDescription()
         updateWindowOrientation(resources.configuration)
         findViewById<AdaptiveColumnLayout>(R.id.model_manager_column).maxWidthDp = 720
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -1102,6 +1112,12 @@ class ModelManagerActivity : AppCompatActivity() {
             val currentJob = coroutineContext[Job]
             try {
                 if (enable) {
+                    if (!ModelPrefsStore.isModelStorageConfirmed(this@ModelManagerActivity)) {
+                        val installed = withContext(Dispatchers.IO) {
+                            ResidualAdapterManager.verifiedPathOrNull(applicationContext, spec) != null
+                        }
+                        if (!installed && !modelStoragePicker.ensureConfirmed()) return@launch
+                    }
                     val file = ResidualAdapterManager.ensureDownloaded(applicationContext, model.id)
                     val applied = withContext(NonCancellable) {
                         val ok = engine.applyResidualAdapterLive(
@@ -2161,18 +2177,14 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
                 val verifiedResidual = LinkedHashMap<String, Boolean>()
                 if (probed && activeBackend.isHexagonNpu && tab.showsLanguageSettings) {
-                    val filesDir = applicationContext.filesDir
                     val seenFamilies = HashSet<String>()
                     for (model in fast.models) {
                         coroutineContext.ensureActive()
                         val spec = ResidualAdapterManager.adapterForModelId(model.id) ?: continue
                         if (!seenFamilies.add(spec.key)) continue
                         val prefEnabled = LlamaEngine.isResidualAdapterEnabled(applicationContext, model.id)
-                        verifiedResidual[spec.key] = ResidualAdapterManager.isEffectiveUiSwitchChecked(
-                            filesDir = filesDir,
-                            modelId = model.id,
-                            prefEnabled = prefEnabled,
-                        )
+                        verifiedResidual[spec.key] = prefEnabled &&
+                            ResidualAdapterManager.verifiedPathOrNull(applicationContext, spec) != null
                     }
                 }
                 coroutineContext.ensureActive()
@@ -2424,6 +2436,7 @@ class ModelManagerActivity : AppCompatActivity() {
             return
         }
 
+        if (!modelStoragePicker.ensureConfirmed()) return
         val spaceDecision = withContext(Dispatchers.IO) {
             StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
         }
@@ -2527,21 +2540,27 @@ class ModelManagerActivity : AppCompatActivity() {
                 Log.w(TAG, "Image API pre-delete cleanup failed: ${e.message}")
             }
         }
-        val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
+        val legacy = ModelStorage.defaultRoot(applicationContext).canonicalFile
+        val packageFiles = listOfNotNull(
+            model.ggufFileName, model.mmprojFileName, model.draftFileName, model.acousticFileName,
+            model.audioFileName, model.ttsFileName, model.projectorFileName,
+            model.expertsDirectory?.let { "$it/manifest.json" },
+        )
+        val directories = ModelDownloader.catalogDirectories(applicationContext, model).filter { dir ->
+            dir.parentFile == legacy || packageFiles.any { ModelStorage.resolveLocalScannedFile(dir, it)?.isFile == true }
+        }
         // Two independent steps, never short-circuited: the ownership
         // records in shared/ must be released even when the model's own
         // directory still exists (or was deleted partially). With `||`,
         // deleting a fully downloaded model left its shared-file claims
         // behind, and the last 6 GB claim could then never be released.
-        val hadDirectory = ModelStorage.entryExists(dir)
         if (model.isOmni) OmniWarmSessions.evictAndAwait()
-        val removedDirectory = if (hadDirectory || ModelStorage.supportsSharedOmniSidecars(model)) {
-            ModelStorage.deleteCatalogDirectory(dir, model)
-        } else {
-            true
-        }
-        val deletedDir = hadDirectory && removedDirectory
-        ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
+        val removedDirectory = directories.map { dir ->
+            val removed = ModelStorage.deleteCatalogDirectory(dir, model)
+            ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
+            removed
+        }.all { it }
+        val deletedDir = directories.isNotEmpty() && removedDirectory
         val releasedExtras = releaseOwnedExtras(model)
         val deleted = deletedDir || releasedExtras
         check(removedDirectory) { getString(R.string.model_delete_residual_files) }
@@ -2636,8 +2655,16 @@ class ModelManagerActivity : AppCompatActivity() {
     private suspend fun releaseOwnedExtras(model: ModelInfo): Boolean =
         LlamaEngine.releaseExtraFiles(applicationContext, model)
 
+    private fun refreshModelStorageDescription() {
+        lifecycleScope.launch {
+            val description = withContext(Dispatchers.IO) { modelStoragePicker.activeDescription() }
+            findViewById<TextView>(R.id.tv_model_storage_path).text = description
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        refreshModelStorageDescription()
         if (localeSync.syncOnResume(this)) return
         // Keep the loaded model on standalone thresholds while Model Manager is
         // foregrounded in full-screen, or co-resident when in split/multi-window.
