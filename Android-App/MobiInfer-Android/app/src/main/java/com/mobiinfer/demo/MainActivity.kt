@@ -1751,8 +1751,17 @@ class MainActivity : AppCompatActivity() {
     private fun openDrawer() {
         refreshConversationList()
         rolePresetSheetController.refreshDrawerBadge()
-        homeUi.drawerCompactContext =
-            HomeDrawerCompactContextState(contextCompactionCoordinator.canCompactNow())
+        // The exact eligibility plan needs a full deterministic fold; run it
+        // off the main thread so opening the drawer never blocks on long history.
+        // Keep the previous state while pending: resetting to false here made a
+        // ready conversation blink 1.0 -> 0.5 -> 1.0. Obvious negatives are
+        // reported synchronously by requestCanCompactNow; only its callback
+        // writes the state for the deferred path.
+        contextCompactionCoordinator.requestCanCompactNow { canCompact ->
+            if (!isDestroyed && !isFinishing && ::homeUi.isInitialized) {
+                homeUi.drawerCompactContext = HomeDrawerCompactContextState(canCompact)
+            }
+        }
         homeUi.drawerVisible = true
         drawerBackCallback.isEnabled = homeUi.drawerVisible
     }
