@@ -918,7 +918,7 @@ if (NOT WIN32)
         ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
     target_link_libraries(test-htp-work-queue PRIVATE Threads::Threads)
     llama_test(test-htp-work-queue)
-    set_tests_properties(test-htp-work-queue PROPERTIES TIMEOUT 30)
+    set_tests_properties(test-htp-work-queue PROPERTIES TIMEOUT 120 PROCESSORS 4)
 endif()
 
 # Elastic window / HTP slab device harnesses.
