@@ -796,9 +796,16 @@ struct omni_context {
     
     // head_code: Linear layer (hidden_size=768 -> num_audio_tokens=6562)
     // Note: num_vq=1, so we only need one head_code layer
-    float * head_code_weight = nullptr;  // (768, 6562) - stored as (hidden_size, num_audio_tokens)
+    // Row-major [num_audio_tokens, hidden_size]; load_tts_weights stores FP16 to halve
+    // RSS and 25 Hz GEMV bandwidth, while head_code_weight remains supported as FP32 fallback.
+    float * head_code_weight = nullptr;
+    ggml_fp16_t * head_code_weight_f16 = nullptr;
     int head_code_hidden_size = 0;  // 768
     int head_code_num_audio_tokens = 0;  // 6562
+
+    bool has_tts_head_code() const {
+        return head_code_weight_f16 != nullptr || head_code_weight != nullptr;
+    }
     
     // TTS condition embeddings (for first audio token re-forward)
     // Used to store the condition embeddings so we can re-forward them for the first audio token
@@ -990,6 +997,13 @@ int omni_tts_sample_nucleus(const float * logits, int count, std::mt19937 & rng,
                             std::vector<std::pair<float, int>> & candidates);
 void omni_tts_apply_repetition_penalty(float * logits, int count, llama_token audio_bos,
                                       const std::vector<llama_token> * history, bool simplex);
+bool omni_tts_use_argmax(float llm_temperature, float tts_temperature);
+float omni_tts_effective_temperature(float tts_temperature);
+int omni_tts_select_argmax(const float * logits, int count, int eos_idx, bool force_no_eos);
+void omni_tts_head_code_logits_f32(const float * hidden_state, const float * head_code_w,
+                                   int num_audio_tokens, int hidden_size, float * audio_logits);
+void omni_tts_head_code_logits_f16(const float * hidden_state, const ggml_fp16_t * head_code_w,
+                                   int num_audio_tokens, int hidden_size, float * audio_logits);
 
 // Under the target lock, trim the rejected suffix before publishing the accepted cursor.
 bool omni_commit_verified_prefix(
