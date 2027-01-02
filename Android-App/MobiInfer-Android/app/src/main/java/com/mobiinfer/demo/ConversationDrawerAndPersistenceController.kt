@@ -127,6 +127,7 @@ internal class ConversationDrawerAndPersistenceController(
     }
 
     private fun renderState() {
+        val port = uiPort ?: return
         val defaultTitle = activity.getString(R.string.default_conversation_title)
         val conversations = items.map { meta ->
             HomeDrawerConversationItem(
@@ -144,7 +145,7 @@ internal class ConversationDrawerAndPersistenceController(
             selectModeEnabled = items.isNotEmpty() && !isDeletingConversations,
             bulkDeleteEnabled = checkedIds.isNotEmpty() && !isDeletingConversations,
         )
-        uiPort?.render(ConversationDrawerContentState(conversations, selection))
+        port.render(ConversationDrawerContentState(conversations, selection))
     }
 
     fun refreshList() {
