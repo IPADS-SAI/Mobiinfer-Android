@@ -155,6 +155,12 @@ static void check_think_helpers() {
 
 int main(int argc, char ** argv) {
     assert(qwen_text_arch("qwen4exp") && qwen_text_arch("qwen35moe") && qwen_text_arch("qwen35"));
+    assert(qwen_text_arch("minicpm5_moe"));
+    assert(qwen_text_replay_drops_images("minicpm5_moe"));
+    assert(!qwen_text_replay_drops_images("qwen4exp"));
+    assert(!qwen_text_replay_drops_images("qwen35moe"));
+    assert(!qwen_text_replay_drops_images("qwen35"));
+    assert(!qwen_text_replay_drops_images("qwen3vl"));
     assert(!qwen_text_arch("minicpm5") && !qwen_text_arch("qwen3vl"));
     assert(qwen_prompt_fits(99, 100));
     assert(!qwen_prompt_fits(100, 100));
