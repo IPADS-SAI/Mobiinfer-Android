@@ -25,14 +25,14 @@ enum class InferenceBackendPreference(val prefValue: String) {
 }
 
 /**
- * Pure-Kotlin policy for:
- * 1. Distinguishing verified adapted NPU SoCs (`HexagonArch.SOC_SPECS` with `arch != null`)
- *    from unverified NPU hardware (e.g. `SM8735` where isolated HTP probe detects
- *    `HTP0 >= v73` but the SoC is not in the verified allowlist).
- * 2. Resolving the effective runtime backend for `AUTO / NPU / VULKAN` preferences
- *    (with `debug.mobiinfer.force_backend` taking precedence when non-blank).
- * 3. Selecting the Home welcome chipset banner status without falsely showing
- *    "✓ NPU supported" on unverified SoCs.
+ * Pure-Kotlin policy separating three independent gates:
+ * 1. Silicon architecture identification (`HexagonArch.fromSocModel`).
+ * 2. Runtime hardware probing (`CapabilityProbePolicy.ready`, HTP/VTCM/HMX).
+ * 3. Verified NPU admission (`HexagonArch.isVerifiedNpuSoc`), failing closed to
+ *    Vulkan/CPU under `AUTO` for unverified mid-range v73 chips, unlisted SoCs,
+ *    and blank SoC identifiers while still permitting manual `NPU` opt-in.
+ * 4. Selecting the Home welcome chipset banner status without falsely showing
+ *    "✓ NPU supported" on unverified or unidentified SoCs.
  */
 internal object InferenceBackendPolicy {
 
@@ -58,16 +58,16 @@ internal object InferenceBackendPolicy {
 
     /**
      * True when isolated probing detected ready Hexagon HTP hardware (`>= v73`)
-     * on an unlisted SoC that is not in [HexagonArch]'s verified allowlist and
-     * not permanently unsupported (e.g. `SM8735` / Snapdragon 8s Gen 4).
+     * on an unverified SoC (including mid-range v73 chips, unlisted SoCs, or
+     * blank SoC identifiers) that is not in [HexagonArch]'s verified allowlist
+     * and not permanently unsupported.
      */
     fun hasUnverifiedNpuHardware(
         profile: DeviceCapabilityProfile?,
         socModel: String = profile?.socModel.orEmpty(),
     ): Boolean {
         val effectiveSoc = socModel.ifBlank { profile?.socModel.orEmpty() }.trim()
-        if (effectiveSoc.isEmpty()) return false
-        if (HexagonArch.isVerifiedNpuSoc(effectiveSoc)) return false
+        if (effectiveSoc.isNotEmpty() && HexagonArch.isVerifiedNpuSoc(effectiveSoc)) return false
         if (isHtpPermanentlyUnsupported(profile, effectiveSoc)) return false
         return CapabilityProbePolicy.ready(profile, ProbeBackend.HEXAGON)
     }
@@ -127,7 +127,7 @@ internal object InferenceBackendPolicy {
 
         return when (preference) {
             InferenceBackendPreference.AUTO -> when {
-                htpReady && (effectiveSoc.isBlank() || HexagonArch.isVerifiedNpuSoc(effectiveSoc)) ->
+                htpReady && HexagonArch.isVerifiedNpuSoc(effectiveSoc) ->
                     RuntimeBackend.NPU_HEXAGON
                 vulkanReady -> RuntimeBackend.GPU_VULKAN
                 else -> RuntimeBackend.CPU
@@ -145,9 +145,9 @@ internal object InferenceBackendPolicy {
     /**
      * Token written to `<cache_dir>/inference_backend.pref` for native
      * `resolve_runtime_backend()` when `debug.mobiinfer.force_backend` is unset:
-     * - `""` (delete file): default auto path (verified NPU SoC or unknown empty SoC -> HTP0 -> Vulkan -> CPU)
-     * - `"vulkan"`: user selected Vulkan OR `AUTO` on an unverified non-empty SoC (defaults to Vulkan,
-     *   falling back to CPU rather than forcing unverified NPU)
+     * - `""` (delete file): verified NPU SoC under `AUTO` (HTP0 -> Vulkan -> CPU)
+     * - `"vulkan"`: user selected Vulkan OR `AUTO` on any unverified/unlisted/blank SoC
+     *   (fails closed to Vulkan, falling back to CPU rather than auto-enabling unverified NPU)
      * - `"npu"`: user explicitly selected NPU (allows manual NPU opt-in on unverified SoCs)
      */
     fun resolveNativeBackendPrefToken(
@@ -157,7 +157,7 @@ internal object InferenceBackendPolicy {
         InferenceBackendPreference.VULKAN -> "vulkan"
         InferenceBackendPreference.NPU -> "npu"
         InferenceBackendPreference.AUTO ->
-            if (socModel.isBlank() || HexagonArch.isVerifiedNpuSoc(socModel)) "" else "vulkan"
+            if (HexagonArch.isVerifiedNpuSoc(socModel)) "" else "vulkan"
     }
 
     /**

@@ -219,6 +219,19 @@ if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_krea2_fusion.cpp" AN
     add_test(NAME test-krea2-fusion COMMAND test-krea2-fusion)
 endif()
 
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_v73_vtcm_hmx_resilience.cpp" AND TARGET ggml)
+    add_executable(test-v73-vtcm-hmx-resilience EXCLUDE_FROM_ALL test_v73_vtcm_hmx_resilience.cpp)
+    target_compile_definitions(test-v73-vtcm-hmx-resilience PRIVATE GGML_MAX_NAME=160)
+    target_compile_features(test-v73-vtcm-hmx-resilience PRIVATE cxx_std_17)
+    target_include_directories(test-v73-vtcm-hmx-resilience PRIVATE
+        "${SDCPP_SOURCE_DIR}/ggml/include"
+        "${SDCPP_SOURCE_DIR}/ggml/src"
+        "${SDCPP_SOURCE_DIR}/ggml/src/ggml-hexagon"
+        "${SDCPP_SOURCE_DIR}/ggml/src/ggml-hexagon/htp")
+    target_link_libraries(test-v73-vtcm-hmx-resilience PRIVATE ggml)
+    add_test(NAME test-v73-vtcm-hmx-resilience COMMAND test-v73-vtcm-hmx-resilience)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_minimax_h3_regression.cpp" AND TARGET ggml)
     add_executable(test-minimax-h3-regression EXCLUDE_FROM_ALL test_minimax_h3_regression.cpp)
     target_compile_definitions(test-minimax-h3-regression PRIVATE GGML_MAX_NAME=160)

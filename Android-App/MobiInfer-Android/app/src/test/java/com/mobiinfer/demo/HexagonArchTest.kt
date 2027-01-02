@@ -2,9 +2,11 @@ package com.mobiinfer.demo
 
 import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class HexagonArchTest {
 
@@ -102,9 +104,16 @@ class HexagonArchTest {
         assertEquals(HexagonArch.V79, HexagonArch.fromSocModel("SM8750-AB"))
         assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM8650"))
         assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM8650-AB"))
-        assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM8635"))
-        assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM7675"))
-        assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM7550"))
+        // Mid-range Qualcomm "s" / 7-series / 6-series SoCs use Hexagon v73 (not v75).
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8735"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8735P"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("QTI SM8735P"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8635"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM7675"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM7550"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM7750"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM7635"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM6650"))
         assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8550"))
         assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8550-AC"))
         assertNull(HexagonArch.fromSocModel("SM8475"))
@@ -252,5 +261,80 @@ class HexagonArchTest {
         assertEquals("MediaTek", resolveChipsetLabel("", isMediaTek = true))
         assertNull(resolveChipsetLabel("Exynos 2400"))
         assertNull(resolveChipsetLabel(""))
+    }
+
+    @Test
+    fun kotlinAndCppSocTablesMatchSiliconGroundTruthAndVerifiedAllowlist() {
+        val candidates = listOf(
+            File("src/main/cpp/hexagon_arch.h"),
+            File("app/src/main/cpp/hexagon_arch.h"),
+        )
+        val headerFile = candidates.firstOrNull { it.isFile }
+            ?: error("Unable to locate app/src/main/cpp/hexagon_arch.h")
+        val headerText = headerFile.readText()
+
+        // Explicit Qualcomm silicon ground truth (guards against both Kotlin and C++
+        // agreeing on a wrong generation, e.g. both previously mislabeling SM8635 as V75).
+        val expectedSiliconArch = linkedMapOf(
+            "SM8975" to HexagonArch.V85,
+            "SM8850" to HexagonArch.V81,
+            "SM8845" to HexagonArch.V81,
+            "SM8750" to HexagonArch.V79,
+            "SM8650" to HexagonArch.V75,
+            "SM8550" to HexagonArch.V73,
+            "SM8735" to HexagonArch.V73,
+            "SM8635" to HexagonArch.V73,
+            "SM7675" to HexagonArch.V73,
+            "SM7550" to HexagonArch.V73,
+            "SM7750" to HexagonArch.V73,
+            "SM7635" to HexagonArch.V73,
+            "SM6650" to HexagonArch.V73,
+        )
+        val expectedVerified = setOf("SM8975", "SM8850", "SM8845", "SM8750", "SM8650", "SM8550")
+
+        // Parse C++ hexagon_htp_arch_from_soc(...) block into token -> HexagonArch.
+        val archFnStart = headerText.indexOf("hexagon_htp_arch_from_soc(")
+        val verifiedFnStart = headerText.indexOf("hexagon_is_verified_npu_soc(")
+        assertTrue("Missing hexagon_htp_arch_from_soc in hexagon_arch.h", archFnStart >= 0)
+        assertTrue("Missing hexagon_is_verified_npu_soc in hexagon_arch.h", verifiedFnStart > archFnStart)
+
+        val archFnBody = headerText.substring(archFnStart, verifiedFnStart)
+        val branchRegex = Regex(
+            """if\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)\s*\{\s*return\s+HexagonHtpArch::(V[0-9]+);""",
+            setOf(RegexOption.DOT_MATCHES_ALL),
+        )
+        val tokenRegex = Regex("""contains_soc_token\(soc_model,\s*"([A-Z0-9]+)"\)""")
+        val cppArchMap = LinkedHashMap<String, HexagonArch>()
+        for (branch in branchRegex.findAll(archFnBody)) {
+            val arch = HexagonArch.valueOf(branch.groupValues[2])
+            for (tok in tokenRegex.findAll(branch.groupValues[1])) {
+                cppArchMap[tok.groupValues[1]] = arch
+            }
+        }
+        assertEquals("C++ hexagon_htp_arch_from_soc must match silicon ground truth", expectedSiliconArch, cppArchMap)
+
+        // Parse C++ hexagon_is_verified_npu_soc(...) allowlist tokens.
+        val verifiedFnEnd = headerText.indexOf("\n}", verifiedFnStart)
+        assertTrue(verifiedFnEnd > verifiedFnStart)
+        val verifiedFnBody = headerText.substring(verifiedFnStart, verifiedFnEnd)
+        val cppVerified = tokenRegex.findAll(verifiedFnBody).mapTo(LinkedHashSet()) { it.groupValues[1] }
+        assertEquals("C++ hexagon_is_verified_npu_soc must match verified flagship allowlist", expectedVerified, cppVerified)
+
+        // Verify Kotlin HexagonArch agrees with BOTH C++ and silicon ground truth,
+        // and keeps Layer 1 (arch recognition) decoupled from Layer 3 (verified allowlist).
+        for ((soc, arch) in expectedSiliconArch) {
+            assertEquals("Kotlin fromSocModel mismatch for $soc", arch, HexagonArch.fromSocModel(soc))
+            assertEquals("Kotlin fromSocModel variant mismatch for ${soc}P", arch, HexagonArch.fromSocModel("${soc}P"))
+            assertEquals(
+                "Kotlin isVerifiedNpuSoc mismatch for $soc",
+                soc in expectedVerified,
+                HexagonArch.isVerifiedNpuSoc(soc),
+            )
+        }
+        // Negative boundary tokens must stay unverified and unmapped in Kotlin.
+        for (negative in listOf("", "   ", "SM9999", "SM8450", "SM8475", "SM8350")) {
+            assertNull("Expected null arch for '$negative'", HexagonArch.fromSocModel(negative))
+            assertFalse("Expected unverified for '$negative'", HexagonArch.isVerifiedNpuSoc(negative))
+        }
     }
 }

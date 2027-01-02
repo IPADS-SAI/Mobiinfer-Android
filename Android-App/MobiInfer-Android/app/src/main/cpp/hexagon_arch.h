@@ -108,19 +108,38 @@ inline HexagonHtpArch hexagon_htp_arch_from_soc(std::string_view soc_model) noex
     if (detail::contains_soc_token(soc_model, "SM8750")) {
         return HexagonHtpArch::V79;
     }
-    if (detail::contains_soc_token(soc_model, "SM8650") ||
-        detail::contains_soc_token(soc_model, "SM8635") ||
-        detail::contains_soc_token(soc_model, "SM7675") ||
-        detail::contains_soc_token(soc_model, "SM7550")) {
+    if (detail::contains_soc_token(soc_model, "SM8650")) {
         return HexagonHtpArch::V75;
     }
-    if (detail::contains_soc_token(soc_model, "SM8550")) {
+    if (detail::contains_soc_token(soc_model, "SM8550") ||
+        detail::contains_soc_token(soc_model, "SM8735") ||
+        detail::contains_soc_token(soc_model, "SM8635") ||
+        detail::contains_soc_token(soc_model, "SM7675") ||
+        detail::contains_soc_token(soc_model, "SM7550") ||
+        detail::contains_soc_token(soc_model, "SM7750") ||
+        detail::contains_soc_token(soc_model, "SM7635") ||
+        detail::contains_soc_token(soc_model, "SM6650")) {
         return HexagonHtpArch::V73;
     }
     if (detail::contains_soc_token(soc_model, "SM8845")) {
         return HexagonHtpArch::V81;
     }
     return HexagonHtpArch::UNKNOWN;
+}
+
+// Explicit verified NPU SoC allowlist, decoupled from silicon architecture
+// identification (hexagon_htp_arch_from_soc). Mid-range v73 platforms, unlisted
+// SoCs, and empty identifiers return false so AUTO defaults safely to Vulkan/CPU.
+inline bool hexagon_is_verified_npu_soc(std::string_view soc_model) noexcept {
+    if (soc_model.empty()) {
+        return false;
+    }
+    return detail::contains_soc_token(soc_model, "SM8975") ||
+           detail::contains_soc_token(soc_model, "SM8850") ||
+           detail::contains_soc_token(soc_model, "SM8845") ||
+           detail::contains_soc_token(soc_model, "SM8750") ||
+           detail::contains_soc_token(soc_model, "SM8650") ||
+           detail::contains_soc_token(soc_model, "SM8550");
 }
 
 // Resolve numeric Hexagon HTP architecture version (e.g. 73, 75, 79, 81, 85, or 0).

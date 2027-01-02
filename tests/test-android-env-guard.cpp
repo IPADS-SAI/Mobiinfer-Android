@@ -105,13 +105,27 @@ static void test_hexagon_htp_arch_detection() {
     CHECK(detect_hexagon_htp_arch(0, "SM8750") == HexagonHtpArch::V79, "SM8750 -> v79");
     CHECK(detect_hexagon_htp_arch(0, "SM8750-AB") == HexagonHtpArch::V79, "SM8750-AB -> v79");
     CHECK(detect_hexagon_htp_arch(0, "SM8650-QRD") == HexagonHtpArch::V75, "SM8650-QRD -> v75");
-    CHECK(detect_hexagon_htp_arch(0, "SM8635") == HexagonHtpArch::V75, "SM8635 -> v75");
-    CHECK(detect_hexagon_htp_arch(0, "SM7675") == HexagonHtpArch::V75, "SM7675 -> v75");
-    CHECK(detect_hexagon_htp_arch(0, "SM7550") == HexagonHtpArch::V75, "SM7550 -> v75");
+    CHECK(detect_hexagon_htp_arch(0, "SM8735") == HexagonHtpArch::V73, "SM8735 -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM8735P") == HexagonHtpArch::V73, "SM8735P -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM8635") == HexagonHtpArch::V73, "SM8635 -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM7675") == HexagonHtpArch::V73, "SM7675 -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM7550") == HexagonHtpArch::V73, "SM7550 -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM7750") == HexagonHtpArch::V73, "SM7750 -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM7635") == HexagonHtpArch::V73, "SM7635 -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM6650") == HexagonHtpArch::V73, "SM6650 -> v73");
     CHECK(detect_hexagon_htp_arch(0, "QTI SM8550-AC") == HexagonHtpArch::V73, "SM8550-AC -> v73");
     CHECK(detect_hexagon_htp_arch(0, "SM8475P") == HexagonHtpArch::UNKNOWN, "SM8475P -> unknown v69");
     CHECK(detect_hexagon_htp_arch(0, "sm8450-ab") == HexagonHtpArch::UNKNOWN, "sm8450-ab -> unknown v69");
     CHECK(detect_hexagon_htp_arch(0, "SM8845") == HexagonHtpArch::V81, "SM8845 -> v81");
+
+    // 2b. Verified NPU SoC allowlist is decoupled from silicon arch recognition.
+    for (const char * verified : { "SM8975", "SM8975P", "SM8850", "SM8850-AC", "SM8845", "SM8750", "SM8650", "SM8550" }) {
+        CHECK(mobiinfer::hexagon_is_verified_npu_soc(verified), "verified flagship NPU SoC %s", verified);
+    }
+    for (const char * unverified : { "SM8735", "SM8735P", "SM8635", "SM7675", "SM7550", "SM7750", "SM7635", "SM6650",
+                                     "SM9999", "", "   ", "SM8450", "SM8475", "SM8350", "MT6991" }) {
+        CHECK(!mobiinfer::hexagon_is_verified_npu_soc(unverified), "unverified/blank/unlisted SoC '%s' excluded", unverified);
+    }
 
     // 3. Non-Qualcomm and boundary-invalid tokens resolve cleanly to UNKNOWN (0).
     CHECK(detect_hexagon_htp_arch_version(0, "") == 0, "empty SoC -> 0");

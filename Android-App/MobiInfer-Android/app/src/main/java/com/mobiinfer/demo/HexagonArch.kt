@@ -24,6 +24,7 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
             val baseToken: String,
             val arch: HexagonArch?,
             val marketingName: String?,
+            val verifiedNpu: Boolean = false,
             val unsupportedArch: Int? = null,
         ) {
             // Matches exact SMxxxx tokens and suffixed variants (e.g. "SM8850",
@@ -36,15 +37,26 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
         }
 
         private val SOC_SPECS: List<SocSpec> = listOf(
-            SocSpec("SM8975", V85, null),
-            SocSpec("SM8850", V81, "Snapdragon 8 Elite Gen 5"),
-            SocSpec("SM8750", V79, "Snapdragon 8 Elite"),
-            SocSpec("SM8650", V75, "Snapdragon 8 Gen 3"),
-            SocSpec("SM8635", V75, "Snapdragon 8s Gen 3"),
-            SocSpec("SM7675", V75, null),
-            SocSpec("SM7550", V75, null),
-            SocSpec("SM8550", V73, "Snapdragon 8 Gen 2"),
-            SocSpec("SM8845", V81, null),
+            // Layer 1 (real silicon Hexagon generation) is tracked independently from
+            // Layer 3 (verifiedNpu allowlist). Verified flagship SoCs default to NPU
+            // under AUTO when Layer 2 runtime probing passes.
+            SocSpec("SM8975", V85, null, verifiedNpu = true),
+            SocSpec("SM8850", V81, "Snapdragon 8 Elite Gen 5", verifiedNpu = true),
+            SocSpec("SM8845", V81, null, verifiedNpu = true),
+            SocSpec("SM8750", V79, "Snapdragon 8 Elite", verifiedNpu = true),
+            SocSpec("SM8650", V75, "Snapdragon 8 Gen 3", verifiedNpu = true),
+            SocSpec("SM8550", V73, "Snapdragon 8 Gen 2", verifiedNpu = true),
+            // Mid-range "s" / 7-series / 6-series Qualcomm SoCs ship Hexagon v73
+            // (often with smaller VTCM and/or missing FP16 HMX). Record their true
+            // silicon arch as V73 while keeping verifiedNpu = false so AUTO defaults
+            // safely to Vulkan/CPU until explicitly verified.
+            SocSpec("SM8735", V73, null, verifiedNpu = false),
+            SocSpec("SM8635", V73, "Snapdragon 8s Gen 3", verifiedNpu = false),
+            SocSpec("SM7675", V73, null, verifiedNpu = false),
+            SocSpec("SM7550", V73, null, verifiedNpu = false),
+            SocSpec("SM7750", V73, null, verifiedNpu = false),
+            SocSpec("SM7635", V73, null, verifiedNpu = false),
+            SocSpec("SM6650", V73, null, verifiedNpu = false),
             // Snapdragon 8 Gen 1 and 8+ Gen 1 use Hexagon v69. They remain
             // known SoCs for compatibility notices and marketing names, while
             // fromSocModel deliberately refuses to promote them to v73.
@@ -87,13 +99,15 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
             findSocMatch(soc)?.first?.arch
 
         /**
-         * True when [soc] matches a verified, adapted NPU SoC in [SOC_SPECS]
-         * (`arch != null`). Unlisted SoCs (such as `SM8735` / Snapdragon 8s Gen 4)
-         * return `false` even when hardware probing detects `HTP0 >= v73`, so
-         * `AUTO` mode defaults safely to Vulkan until explicitly verified.
+         * True only when [soc] matches an explicitly verified NPU SoC
+         * (`verifiedNpu == true`), independent of whether [fromSocModel] recognizes
+         * its silicon architecture. Mid-range v73 chips (such as `SM8735`, `SM8635`,
+         * `SM7675`, `SM7550`, `SM7750`, `SM7635`, `SM6650`), unlisted SoCs, and
+         * blank identifiers all return `false`, so `AUTO` mode defaults safely to
+         * Vulkan/CPU even when hardware probing detects `HTP0 >= v73`.
          */
         fun isVerifiedNpuSoc(soc: String): Boolean =
-            fromSocModel(soc) != null
+            findSocMatch(soc)?.first?.verifiedNpu == true
 
         /**
          * Resolves the active Hexagon HTP arch, preferring the hardware-probed
