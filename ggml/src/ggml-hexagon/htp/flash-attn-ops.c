@@ -3563,26 +3563,29 @@ static void fa_k_interleave_thread(const htp_thread_t * th, unsigned int n, unsi
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, (uint16_t) (args->kv_start + start));
 }
 
-// The fused Q8_0 packers write disjoint row pairs. Use the available HVX
-// workers even on short tails and omit workers that would receive no rows.
-// Keep the same pair boundaries for full blocks and the same padding for odd tails.
-static inline uint32_t fa_q8_interleave_workers(uint32_t kv_rows, uint32_t * rows_per_t) {
+// The fused quantized K/V packers (Q8_0, Q4_0, TQ4_0, TQ3_0) all write disjoint
+// row pairs. At DK/DV == 256, use the available HVX workers even on short tails
+// and omit workers that would receive no rows, keeping the same pair boundaries
+// for full blocks and the same padding for odd tails.
+static inline bool fa_fused_quant_interleave_type(uint32_t type) {
+    return type == HTP_TYPE_Q8_0 || type == HTP_TYPE_Q4_0 || type == HTP_TYPE_TQ4_0 || type == HTP_TYPE_TQ3_0;
+}
+
+static inline uint32_t fa_quant_interleave_workers(uint32_t kv_rows, uint32_t * rows_per_t) {
     *rows_per_t = hex_smax(*rows_per_t, 2u);
     return hex_smax(hmx_ceil_div(kv_rows, *rows_per_t), 1u);
 }
 
 static void fa_phase_k_interleave(struct hmx_fa_context * factx, uint32_t kv_rows, size_t src_stride, void * curr_k, uint32_t kv_start, size_t buf_idx) {
     work_queue_t wp = factx->octx->ctx->hvx_queue;
+    const bool use_quant_workers = fa_fused_quant_interleave_type(factx->k->type) && factx->DK == 256;
     uint32_t n = 1;
-    if (factx->n_hvx > 1 && kv_rows >= factx->n_hvx * 2) {
-        n = factx->n_hvx;
-    }
-    if (factx->k->type == HTP_TYPE_Q8_0 && factx->DK == 256 && factx->n_hvx > 1) {
+    if (factx->n_hvx > 1 && (kv_rows >= factx->n_hvx * 2 || use_quant_workers)) {
         n = factx->n_hvx;
     }
     uint32_t rows_per_t = hex_align_up(hmx_ceil_div(kv_rows, n), 2);
-    if (factx->k->type == HTP_TYPE_Q8_0 && factx->DK == 256) {
-        n = fa_q8_interleave_workers(kv_rows, &rows_per_t);
+    if (use_quant_workers) {
+        n = fa_quant_interleave_workers(kv_rows, &rows_per_t);
     }
     fa_k_int_args_t args = { factx, kv_rows, src_stride, curr_k, kv_start, rows_per_t, buf_idx };
     work_queue_run(wp, fa_k_interleave_thread, &args, n);
@@ -3670,16 +3673,14 @@ static void fa_phase_v_interleave(struct hmx_fa_context * factx,
                                   size_t                  n_col_tiles,
                                   uint32_t                kv_start) {
     work_queue_t wp = factx->octx->ctx->hvx_queue;
+    const bool use_quant_workers = fa_fused_quant_interleave_type(factx->v->type) && factx->DV == 256;
     uint32_t n = 1;
-    if (factx->n_hvx > 1 && kv_rows >= factx->n_hvx * 2) {
-        n = factx->n_hvx;
-    }
-    if (factx->v->type == HTP_TYPE_Q8_0 && factx->DV == 256 && factx->n_hvx > 1) {
+    if (factx->n_hvx > 1 && (kv_rows >= factx->n_hvx * 2 || use_quant_workers)) {
         n = factx->n_hvx;
     }
     uint32_t rows_per_t = hex_align_up(hmx_ceil_div(kv_rows, n), 2);
-    if (factx->v->type == HTP_TYPE_Q8_0 && factx->DV == 256) {
-        n = fa_q8_interleave_workers(kv_rows, &rows_per_t);
+    if (use_quant_workers) {
+        n = fa_quant_interleave_workers(kv_rows, &rows_per_t);
     }
     fa_v_int_args_t args = { factx, kv_rows, src_stride, v_src, v_tiles_dst, n_col_tiles, kv_start, rows_per_t };
     work_queue_run(wp, fa_v_interleave_thread, &args, n);

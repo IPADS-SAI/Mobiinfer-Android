@@ -33,11 +33,14 @@ static int g_failures = 0;
         }                                                                            \
     } while (0)
 
+static unsigned int g_last_wq_workers = 0;
+
 // Synchronous 1-worker execution for sim harness (matches production worker contract)
 void work_queue_run(work_queue_t q, work_queue_func_t fn, void * data, unsigned int n_workers) {
     (void) q;
     static dma_queue               th_dma[8];
     static struct htp_thread_trace th_tr[8];
+    g_last_wq_workers = n_workers;
     for (unsigned int i = 0; i < n_workers; ++i) {
         th_dma[i].h = 0;
         th_dma[i].t = 0;
@@ -683,6 +686,86 @@ static void run_benchmarks(void) {
            (unsigned long long) cyc_k8v4, (unsigned long long) cyc_k4v4);
 }
 
+static void test_q4_0_phase_interleave_workers(void) {
+    printf("[test] fa_phase_{k,v}_interleave Q4_0 DK/DV=256 multi-HVX worker dispatch & bit-exact parity\n");
+
+    uint8_t * src_k       = g_vtcm + 0x000000;
+    uint8_t * src_v       = g_vtcm + 0x020000;
+    __fp16  * k_tiles_ref = (__fp16 *) (g_vtcm + 0x040000);
+    __fp16  * k_tiles_out = (__fp16 *) (g_vtcm + 0x060000);
+    __fp16  * v_tiles_ref = (__fp16 *) (g_vtcm + 0x080000);
+    __fp16  * v_tiles_out = (__fp16 *) (g_vtcm + 0x0A0000);
+
+    for (size_t i = 0; i < 64u * 512u; ++i) {
+        src_k[i] = (uint8_t) ((i * 37u + 13u) & 0x7Fu);
+        src_v[i] = (uint8_t) ((i * 53u + 7u) & 0x7Fu);
+    }
+
+    struct htp_context     ctx   = { 0 };
+    struct htp_ops_context octx  = { 0 };
+    struct htp_tensor      kt    = { 0 };
+    struct htp_tensor      vt    = { 0 };
+    struct hmx_fa_context  factx = { 0 };
+    octx.ctx       = &ctx;
+    kt.type        = HTP_TYPE_Q4_0;
+    vt.type        = HTP_TYPE_Q4_0;
+    factx.octx     = &octx;
+    factx.k        = &kt;
+    factx.v        = &vt;
+    factx.DK       = 256u;
+    factx.DK_pad   = 256u;
+    factx.DV       = 256u;
+    factx.DV_pad   = 256u;
+
+    const size_t src_stride_fp16 = 256u;
+    const struct {
+        uint32_t n_hvx;
+        uint32_t kv_rows;
+        uint32_t exp_workers;
+    } cases[] = {
+        { 4u,  1u, 1u }, { 4u,  2u, 1u }, { 4u,  4u, 2u }, { 4u,  5u, 3u },
+        { 4u,  6u, 3u }, { 4u,  7u, 4u }, { 4u, 10u, 3u }, { 4u, 31u, 4u },
+        { 4u, 64u, 4u },
+        { 6u,  4u, 2u }, { 6u,  7u, 4u }, { 6u,  8u, 4u }, { 6u, 10u, 5u },
+        { 6u, 11u, 6u }, { 6u, 14u, 4u }, { 6u, 16u, 4u }, { 6u, 20u, 5u },
+        { 6u, 64u, 6u },
+    };
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const uint32_t n_hvx       = cases[ci].n_hvx;
+        const uint32_t kv_rows     = cases[ci].kv_rows;
+        const uint32_t exp_workers = cases[ci].exp_workers;
+        const size_t   n_col_tiles = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
+        const size_t   tile_bytes  = n_col_tiles * (256u / 32u) * HMX_FP16_TILE_SIZE;
+
+        memset(k_tiles_ref, 0xA5, tile_bytes);
+        memset(v_tiles_ref, 0xA5, tile_bytes);
+        factx.n_hvx           = 1u;
+        factx.vtcm_k_tiles[0] = k_tiles_ref;
+        fa_phase_k_interleave(&factx, kv_rows, src_stride_fp16, src_k, 0u, 0u);
+        fa_phase_v_interleave(&factx, kv_rows, src_stride_fp16, src_v, v_tiles_ref, n_col_tiles, 0u);
+
+        memset(k_tiles_out, 0xA5, tile_bytes);
+        memset(v_tiles_out, 0xA5, tile_bytes);
+        factx.n_hvx           = n_hvx;
+        factx.vtcm_k_tiles[0] = k_tiles_out;
+        fa_phase_k_interleave(&factx, kv_rows, src_stride_fp16, src_k, 0u, 0u);
+        CHECK(g_last_wq_workers == exp_workers,
+              "Q4_0 K n_hvx=%u kv_rows=%u: got %u workers, want %u",
+              (unsigned) n_hvx, (unsigned) kv_rows, g_last_wq_workers, (unsigned) exp_workers);
+
+        fa_phase_v_interleave(&factx, kv_rows, src_stride_fp16, src_v, v_tiles_out, n_col_tiles, 0u);
+        CHECK(g_last_wq_workers == exp_workers,
+              "Q4_0 V n_hvx=%u kv_rows=%u: got %u workers, want %u",
+              (unsigned) n_hvx, (unsigned) kv_rows, g_last_wq_workers, (unsigned) exp_workers);
+
+        CHECK(memcmp(k_tiles_ref, k_tiles_out, tile_bytes) == 0,
+              "Q4_0 K tile parity mismatch (n_hvx=%u kv_rows=%u)", (unsigned) n_hvx, (unsigned) kv_rows);
+        CHECK(memcmp(v_tiles_ref, v_tiles_out, tile_bytes) == 0,
+              "Q4_0 V tile parity mismatch (n_hvx=%u kv_rows=%u)", (unsigned) n_hvx, (unsigned) kv_rows);
+    }
+}
+
 int main(int argc, char ** argv) {
     bool bench_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -707,6 +790,7 @@ int main(int argc, char ** argv) {
     test_q4_0_quantize();
     test_q4_0_dequant_exhaustive();
     test_q4_0_hmx_interleave();
+    test_q4_0_phase_interleave_workers();
     test_fa_e2e_accuracy();
 
     if (g_failures == 0) {
