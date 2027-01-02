@@ -1561,7 +1561,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     io_adapt_cfg, dp.deterministic);
 
             if (use_io_adapt) {
-                io.settle_zero_step(io_adapt_cfg, io_snap, (size_t) seq_id, dp.deterministic);
+                io.settle_zero_step(io_adapt_cfg, io_snap, (size_t) seq_id, dp.deterministic,
+                        std::max<int32_t>(0, n));
             } else {
                 io.step_active[seq_id]        = 0;
                 io.zero_step_active[seq_id]   = 0;
