@@ -249,6 +249,29 @@ inline bool should_release_pf_delta_on_layer(
     return true;
 }
 
+// Same decision as should_release_pf_delta_on_layer(), but reads MemAvailable
+// and the soft floor only when this layer can release the pool: only the first
+// MoE layer of a window phase can, so other layers must not pay for a
+// /proc/meminfo read.
+template <typename AvailFn, typename FloorFn>
+inline bool should_release_pf_delta_on_layer_lazy(
+        int32_t layer,
+        int32_t first_moe_layer,
+        bool phase_window,
+        bool pf_delta_in_use,
+        bool pf_delta_retain,
+        AvailFn && read_avail_kb,
+        FloorFn && soft_floor_kb) {
+    if (!(pf_delta_in_use && phase_window && first_moe_layer >= 0 && layer == first_moe_layer)) {
+        return false;
+    }
+    if (!pf_delta_retain) {
+        return true;
+    }
+    return should_release_pf_delta_on_layer(
+            layer, first_moe_layer, phase_window, true, true, read_avail_kb(), soft_floor_kb());
+}
+
 // Reclaimable delta-chunk pool ledger (backend-agnostic state machine).
 // Tracks chunks borrowed from Decode's free chunk_pool list vs chunks allocated
 // dynamically for Prefill, isolated per (bank_id, quant_group) and guaranteeing
