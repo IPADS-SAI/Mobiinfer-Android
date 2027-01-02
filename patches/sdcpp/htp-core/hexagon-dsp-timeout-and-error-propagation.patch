@@ -90,7 +90,7 @@ index 1f0a78a..3b00006 100644
      std::unordered_set<ggml_hexagon_session *>                           virt_peers;
      std::unordered_set<ggml_hexagon_session *>                           phys_peers;
  
-@@ -728,7 +764,97 @@ struct ggml_hexagon_session {
+@@ -728,7 +764,100 @@ struct ggml_hexagon_session {
      uint64_t bs_sum_ops  = 0;
      uint64_t bs_sum_bufs = 0;
      uint64_t bs_buf_hits = 0;
@@ -102,6 +102,9 @@ index 1f0a78a..3b00006 100644
 +    mutable std::mutex                            quarantine_mtx;
 +    std::unique_ptr<std::vector<std::shared_ptr<ggml_hexagon_rpcmem_block>>> quarantined_rpcmem;
 +
++    // Serializes queue reads, response sequence updates, and response slot retirement.
++    std::mutex response_mtx;
++    void drain_pending(bool all, bool nonblocking);
 +    void quarantine_rpcmem(std::shared_ptr<ggml_hexagon_rpcmem_block> blk) {
 +        if (!blk) {
 +            return;
@@ -189,7 +192,7 @@ index 1f0a78a..3b00006 100644
  
      uint64_t                cached_uid = 0;
      std::vector<htp_opnode> cached_nodes;
-@@ -802,6 +928,10 @@ struct ggml_hexagon_session {
+@@ -802,6 +931,10 @@ struct ggml_hexagon_session {
      void unclone_buffer(const ggml_hexagon_shared_buffer*);
  
      void add_peer(ggml_hexagon_session * peer) {
@@ -200,7 +203,7 @@ index 1f0a78a..3b00006 100644
          if (this->phys_idx == peer->phys_idx) {
              virt_peers.insert(peer);
          } else {
-@@ -949,6 +1079,9 @@ static size_t ggml_hexagon_half_alloc_nbytes(const struct ggml_hexagon_session *
+@@ -949,6 +1082,9 @@ static size_t ggml_hexagon_half_alloc_nbytes(const struct ggml_hexagon_session *
  
  // ** backend buffers
  
@@ -210,7 +213,7 @@ index 1f0a78a..3b00006 100644
  struct ggml_backend_hexagon_device_context {
      int                        dev_id;
      ggml_hexagon_device_config config;
-@@ -959,18 +1092,175 @@ struct ggml_backend_hexagon_device_context {
+@@ -959,18 +1095,175 @@ struct ggml_backend_hexagon_device_context {
      ggml_backend_buffer_type fence_buffer_type = {};
  
      std::unique_ptr<ggml_hexagon_session> sess;
@@ -387,7 +390,7 @@ index 1f0a78a..3b00006 100644
  };
  
  struct ggml_backend_hexagon_buffer_type_context {
-@@ -1411,8 +1701,14 @@ struct ggml_hexagon_shared_buffer {
+@@ -1411,8 +1704,14 @@ struct ggml_hexagon_shared_buffer {
      bool     pinned;
      std::atomic<bool> extended;
      bool     is_fence;
@@ -404,7 +407,7 @@ index 1f0a78a..3b00006 100644
  
      const char * c_name() const { return sess->c_name(); }
      uint8_t *    base()   const { return mem ? mem->base : nullptr; }
-@@ -1446,6 +1742,9 @@ struct ggml_hexagon_shared_buffer {
+@@ -1446,6 +1745,9 @@ struct ggml_hexagon_shared_buffer {
          if (err != 0) {
              GGML_LOG_ERROR("ggml-hex: %s buffer mapping failed : domain_id %d size %zu fd %d error 0x%08x\n", sess->c_name(),
                      sess->domain_id, size(), fd(), (unsigned) err);
@@ -414,7 +417,7 @@ index 1f0a78a..3b00006 100644
              throw std::runtime_error("ggml-hex: fastrpc_mmap failed (see log for details)");
          }
  
-@@ -1460,10 +1759,30 @@ struct ggml_hexagon_shared_buffer {
+@@ -1460,10 +1762,30 @@ struct ggml_hexagon_shared_buffer {
  
          std::lock_guard<std::mutex> mmap_lock(map_mutex());
          if (!this->mapped.load(std::memory_order_relaxed)) return;
@@ -447,7 +450,7 @@ index 1f0a78a..3b00006 100644
          }
  
          if (mem) {
-@@ -1499,6 +1818,17 @@ struct ggml_hexagon_shared_buffer {
+@@ -1499,6 +1821,17 @@ struct ggml_hexagon_shared_buffer {
              ggml_hexagon_mmap_preload_cancel(this);
          }
          unmap();
@@ -465,7 +468,7 @@ index 1f0a78a..3b00006 100644
          bool pooled = false;
          if (this->mem && pool_eligible && !pinned && !is_fence && this->mem->mapped_clones.empty()) {
              pooled = rpcmem_pool_deposit(this->mem);
-@@ -1599,9 +1929,13 @@ inline void ggml_hexagon_session::free_fence(void * ptr, uint32_t n_slots) {
+@@ -1599,9 +1932,13 @@ inline void ggml_hexagon_session::free_fence(void * ptr, uint32_t n_slots) {
  }
  
  static void ggml_backend_hexagon_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -480,7 +483,7 @@ index 1f0a78a..3b00006 100644
  }
  
  static void * ggml_backend_hexagon_buffer_get_base(ggml_backend_buffer_t buffer) {
-@@ -4380,7 +4714,22 @@ static const char * ggml_backend_hexagon_buffer_type_name(ggml_backend_buffer_ty
+@@ -4380,7 +4717,22 @@ static const char * ggml_backend_hexagon_buffer_type_name(ggml_backend_buffer_ty
  static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(
              ggml_backend_buffer_type_t buffer_type, size_t size) {
      auto dev_ctx = static_cast<ggml_backend_hexagon_buffer_type_context *>(buffer_type->context)->dev_ctx;
@@ -504,7 +507,7 @@ index 1f0a78a..3b00006 100644
      if (sess && sess->max_vmem && size > sess->max_vmem) {
          GGML_LOG_ERROR("ggml-hex: %s buffer size %zu exceeds max_vmem %zu\n",
                         dev_ctx->c_name(), size, sess->max_vmem);
-@@ -4388,7 +4737,13 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(
+@@ -4388,7 +4740,13 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(
      }
      try {
          ggml_hexagon_shared_buffer * sbuf = new ggml_hexagon_shared_buffer(sess, size, false, true);
@@ -519,7 +522,7 @@ index 1f0a78a..3b00006 100644
      } catch (const std::exception & exc) {
          GGML_LOG_ERROR("ggml-hex: %s failed to allocate device buffer context: %s\n", dev_ctx->c_name(), exc.what());
          return nullptr;
-@@ -4398,7 +4753,22 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(
+@@ -4398,7 +4756,22 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(
  static ggml_backend_buffer_t ggml_backend_hexagon_host_buffer_type_alloc_buffer(
              ggml_backend_buffer_type_t buffer_type, size_t size) {
      auto dev_ctx = static_cast<ggml_backend_hexagon_buffer_type_context *>(buffer_type->context)->dev_ctx;
@@ -543,7 +546,7 @@ index 1f0a78a..3b00006 100644
      if (sess && sess->max_vmem && size > sess->max_vmem) {
          GGML_LOG_ERROR("ggml-hex: %s host buffer size %zu exceeds max_vmem %zu\n",
                         dev_ctx->c_name(), size, sess->max_vmem);
-@@ -4406,7 +4776,13 @@ static ggml_backend_buffer_t ggml_backend_hexagon_host_buffer_type_alloc_buffer(
+@@ -4406,7 +4779,13 @@ static ggml_backend_buffer_t ggml_backend_hexagon_host_buffer_type_alloc_buffer(
      }
      try {
          ggml_hexagon_shared_buffer * sbuf = new ggml_hexagon_shared_buffer(sess, size, false);
@@ -558,7 +561,7 @@ index 1f0a78a..3b00006 100644
      } catch (const std::exception & exc) {
          GGML_LOG_ERROR("ggml-hex: %s failed to allocate host buffer context: %s\n", dev_ctx->c_name(), exc.what());
          return nullptr;
-@@ -4689,9 +5065,20 @@ ggml_backend_hexagon_device_context::ggml_backend_hexagon_device_context(int dev
+@@ -4689,9 +5068,20 @@ ggml_backend_hexagon_device_context::ggml_backend_hexagon_device_context(int dev
      fence_buffer_type.device  = dev;
      fence_buffer_type.iface   = ggml_backend_hexagon_buffer_type_interface;
      fence_buffer_type.context = new ggml_backend_hexagon_buffer_type_context(config.name + "-FENCE", this);
@@ -579,7 +582,7 @@ index 1f0a78a..3b00006 100644
      delete static_cast<ggml_backend_hexagon_buffer_type_context *>(buffer_type.context);
      delete static_cast<ggml_backend_hexagon_buffer_type_context *>(host_buffer_type.context);
      delete static_cast<ggml_backend_hexagon_buffer_type_context *>(fence_buffer_type.context);
-@@ -6458,17 +6845,26 @@ struct ggml_hexagon_opqueue {
+@@ -6458,17 +6848,26 @@ struct ggml_hexagon_opqueue {
              }
          }
      }
@@ -610,13 +613,35 @@ index 1f0a78a..3b00006 100644
      for (auto * peer : ppeers) {
          peer->flush_async();
      }
-@@ -6526,53 +6922,162 @@ void ggml_hexagon_session::flush_pending(bool all) {
+@@ -6523,56 +6922,184 @@ void ggml_hexagon_session::flush_pending(bool all) {
+     } fp_timer{t_fp_start};
++    drain_pending(all, /*nonblocking=*/false);
++}
++
++void ggml_hexagon_session::drain_pending(bool all, bool nonblocking) {
+     for (auto & sub : this->mdev.sessions) {
+-        sub->flush_pending(all);
++        if (nonblocking) {
++            sub->drain_pending(all, nonblocking);
++        } else {
++            sub->flush_pending(all);
++        }
          if (sub->last_error > HTP_STATUS_OK) {
              this->last_error = sub->last_error.load();
          }
 +        if (sub->is_dsp_fatal()) {
 +            this->mark_dsp_fatal(sub->get_dsp_fatal_err(), "sub-session fatal");
 +        }
++    }
++
++    // Recurse into sub-sessions above without the parent response lock.
++    std::unique_lock<std::mutex> lock(response_mtx, std::defer_lock);
++    if (nonblocking) {
++        if (!lock.try_lock()) {
++            return;
++        }
++    } else {
++        lock.lock();
 +    }
 +
 +    ggml_hexagon_wait_policy wait_policy{};
@@ -628,7 +653,7 @@ index 1f0a78a..3b00006 100644
 +        spin_poll,
 +        wait_policy,
 +        [&]() { return this->batch_rsp_seq.load(std::memory_order_acquire) < this->batch_req_seq.load(std::memory_order_acquire); },
-+        [&]() { return this->has_error(); },
++        [&]() { return this->is_dsp_fatal(); },
 +        [&](bool blocking, uint32_t * flags, uint32_t * n_dbufs, struct dspqueue_buffer * dbuf,
 +            uint32_t max_rsp_size, uint32_t * rsp_size, struct htp_opbatch_rsp * rsp) -> int {
 +            const uint32_t timeo = blocking ? DSPQUEUE_TIMEOUT : 0;
@@ -647,7 +672,7 @@ index 1f0a78a..3b00006 100644
 +            op_queue->pop(rsp, dbuf);
 +            this->batch_rsp_seq.store(rsp.seq, std::memory_order_release);
 +        },
-+        ggml_hexagon_now_ms);
++        ggml_hexagon_now_ms, nonblocking);
 +
 +    switch (drain_res.status) {
 +        case ggml_hexagon_drain_status::OK:
@@ -709,6 +734,7 @@ index 1f0a78a..3b00006 100644
 -        // Basic sanity checks
 -        if (rsp_size != sizeof(rsp) || n_dbufs != 1) {
 -            GGML_ABORT("ggml-hex: %s dspcall : bad response : size %u dspbufs %u\n", this->c_name(), rsp_size, n_dbufs);
++    std::lock_guard<std::mutex> lock(response_mtx);
 +    {
 +        std::lock_guard<std::mutex> plk(peers_mtx);
 +        this->virt_peers.clear();
@@ -810,7 +836,7 @@ index 1f0a78a..3b00006 100644
  }
  
  void ggml_hexagon_session::start_batch() {
-@@ -6583,6 +7088,10 @@ void ggml_hexagon_session::start_batch() {
+@@ -6583,6 +7110,10 @@ void ggml_hexagon_session::start_batch() {
  
  void ggml_hexagon_session::flush_batch(size_t min_ops) {
      if (op_batch->n_ops < min_ops) { return; }
@@ -821,7 +847,7 @@ index 1f0a78a..3b00006 100644
  
      // Batch fill diagnostics: 11244 ops end up split into 586 batches (~19 ops
      // each) even though opt_opbatch is 1280. If n_bufs is pinned at n_bufs_max
-@@ -6622,46 +7131,86 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
+@@ -6622,46 +7153,86 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
      htp_opbatch_req req {};
      dspqueue_buffer dbuf{};
  
@@ -921,7 +947,7 @@ index 1f0a78a..3b00006 100644
      auto clone_tensor_buffer = [this](const ggml_tensor * t) {
          auto sbuf = this->mmap_tensor(t);
          if (!sbuf) return;
-@@ -6686,6 +7235,9 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
+@@ -6686,6 +7257,9 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
  
      if (!op_batch->fit_op(node)) {
          flush_async();
@@ -931,7 +957,7 @@ index 1f0a78a..3b00006 100644
      }
  
      if (op_batch->empty()) {
-@@ -7089,9 +7641,16 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
+@@ -7089,9 +7663,16 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
      this->virt_idx      = virt_idx;
      this->domain_id     = config.domain_id;
      this->session_id    = 0;
@@ -951,7 +977,7 @@ index 1f0a78a..3b00006 100644
  
      GGML_LOG_DEBUG("ggml-hex: %s allocating new session : domain %u phys-idx %u virt-idx %u\n", this->name.c_str(), this->domain_id, phys_idx, virt_idx);
  
-@@ -7246,12 +7805,12 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
+@@ -7246,12 +7827,12 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
  
      // Now let's setup the DSP queue
      err = dspqueue_create(this->domain_id,
@@ -970,7 +996,7 @@ index 1f0a78a..3b00006 100644
                            &queue);
      if (err != 0) {
          GGML_LOG_ERROR("ggml-hex: %s dspqueue_create failed: 0x%08x\n", this->name.c_str(), (unsigned) err);
-@@ -7316,18 +7875,76 @@ void ggml_hexagon_session::release() noexcept(true) {
+@@ -7316,18 +7897,76 @@ void ggml_hexagon_session::release() noexcept(true) {
  
      this->mdev.sessions.clear();
  
@@ -1052,7 +1078,7 @@ index 1f0a78a..3b00006 100644
      for (auto & it : this->cpy_fence_slots) {
          free_fence((void *) it.second, 1);
      }
-@@ -7342,34 +7959,42 @@ void ggml_hexagon_session::release() noexcept(true) {
+@@ -7342,34 +7981,42 @@ void ggml_hexagon_session::release() noexcept(true) {
          release_buffer(this->cloned_buffers.begin()->second.get());
      }
  
@@ -1112,7 +1138,7 @@ index 1f0a78a..3b00006 100644
      this->dev        = dev;
      this->dev_ctx    = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
      this->mdev.idx   = mdev_idx;
-@@ -11668,9 +12293,12 @@ static const char * ggml_backend_hexagon_name(ggml_backend_t backend) {
+@@ -11668,9 +12315,12 @@ static const char * ggml_backend_hexagon_name(ggml_backend_t backend) {
  }
  
  static void ggml_backend_hexagon_free(ggml_backend_t backend) {
@@ -1127,7 +1153,7 @@ index 1f0a78a..3b00006 100644
  }
  
  static htp_op_code op_remap_to_htp(const ggml_tensor * t) {
-@@ -14254,7 +14882,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+@@ -14254,7 +14904,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
          }
      } hcw_half_clear_guard{sess};
  
@@ -1136,7 +1162,7 @@ index 1f0a78a..3b00006 100644
          return GGML_STATUS_FAILED;
      }
  
-@@ -14700,15 +15328,43 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+@@ -14700,15 +15350,43 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
      // Queue and execute
      for (const auto & node : *nodes_ptr) {
          sess->enqueue_op(node);
@@ -1181,7 +1207,7 @@ index 1f0a78a..3b00006 100644
  static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
      auto sess = static_cast<ggml_hexagon_session *>(backend->context);
  
-@@ -14716,8 +15372,14 @@ static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
+@@ -14716,8 +15394,14 @@ static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
  
      // Wait until all pending ops complete
      sess->flush_sync();
@@ -1197,7 +1223,7 @@ index 1f0a78a..3b00006 100644
      }
  }
  
-@@ -15124,6 +15786,9 @@ static uint64_t ggml_hexagon_session_key(const ggml_hexagon_session * sess) {
+@@ -15124,6 +15808,9 @@ static uint64_t ggml_hexagon_session_key(const ggml_hexagon_session * sess) {
  static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
      auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
      auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
@@ -1207,7 +1233,7 @@ index 1f0a78a..3b00006 100644
  
      sess_src->mmap_tensor(src);
      auto sbuf_dst = sess_dst->mmap_tensor(dst);
-@@ -15137,6 +15802,7 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
+@@ -15137,6 +15824,7 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
      }
  
      if (!sess_src->clone_buffer(sess_dst->fence_buf)) { return false; }
@@ -1215,7 +1241,7 @@ index 1f0a78a..3b00006 100644
  
      if (++sess_dst->fence_seq == 0) sess_dst->fence_seq = 1;
      uint32_t fence_seq = sess_dst->fence_seq;
-@@ -15163,7 +15829,13 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
+@@ -15163,7 +15851,13 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
      fence_tensor.op     = GGML_OP_NONE;
  
      sess_src->enqueue_cpy(src, dst, &fence_tensor, fence_seq);
@@ -1229,7 +1255,7 @@ index 1f0a78a..3b00006 100644
  
      sess_dst->add_peer(sess_src);
  
-@@ -15173,16 +15845,23 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
+@@ -15173,16 +15867,23 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
  static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
      auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
      auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
@@ -1253,7 +1279,7 @@ index 1f0a78a..3b00006 100644
      sess_dst->add_peer(sess_src);
  
      return true;
-@@ -15193,6 +15872,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+@@ -15193,6 +15894,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
          return false;
      }
  
@@ -1266,7 +1292,7 @@ index 1f0a78a..3b00006 100644
      // FIXME: ggml-meta needs to call init_tensor on auxiliary tensors
      if (!dst->extra) {
          ggml_backend_buffer_init_tensor(dst->buffer, dst);
-@@ -15204,13 +15889,10 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+@@ -15204,13 +15911,10 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
          ~(GGML_HEXAGON_TENSOR_FUSEABLE | GGML_HEXAGON_TENSOR_ADD_BIAS_RESIDUAL |
            GGML_HEXAGON_TENSOR_BIAS_GROUP_NORM_READY | GGML_HEXAGON_TENSOR_HALF_ALLOC);
  
@@ -1281,7 +1307,7 @@ index 1f0a78a..3b00006 100644
      }
  
      if (sess_src->phys_idx != sess_dst->phys_idx)
-@@ -15221,12 +15903,30 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+@@ -15221,12 +15925,30 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
  
  static ggml_backend_event_t ggml_backend_hexagon_device_event_new(ggml_backend_dev_t dev) {
      auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
@@ -1316,7 +1342,7 @@ index 1f0a78a..3b00006 100644
  
      static ggml_hexagon_tensor_extra fence_extra { {}, 0, GGML_HEXAGON_TENSOR_FENCE };
      hex_event->fence_tensor.buffer = &sess->fence_buf->backend_buffer;
-@@ -15245,15 +15945,36 @@ static ggml_backend_event_t ggml_backend_hexagon_device_event_new(ggml_backend_d
+@@ -15245,15 +15967,36 @@ static ggml_backend_event_t ggml_backend_hexagon_device_event_new(ggml_backend_d
  
      HEX_VERBOSE("ggml-hex: %s event-new : event %p fence %p\n", ggml_backend_dev_name(dev), (void *)hex_event, (void *)hex_event->fence_slot);
  
@@ -1356,7 +1382,7 @@ index 1f0a78a..3b00006 100644
      }
  
      HEX_VERBOSE("ggml-hex: %s event-synchronize : event %p seq 0x%x fence %p\n",
-@@ -15262,43 +15983,98 @@ static void ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_
+@@ -15262,43 +16005,116 @@ static void ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_
      auto * fence = reinterpret_cast<const volatile std::atomic<uint32_t> *>(hex_event->fence_slot);
  
      if ((int32_t)(fence[0].load(std::memory_order_relaxed) - hex_event->seq) < 0) {
@@ -1366,41 +1392,57 @@ index 1f0a78a..3b00006 100644
  
 +    ggml_hexagon_wait_policy wait_policy{};
 +    wait_policy.wait_timeout_ms = opt_wait_timeout_ms;
-+    ggml_hexagon_wait_state wait_state(wait_policy);
-+
-     while (true) {
-+        if (sess->recovery_gen.load(std::memory_order_acquire) != hex_event->recovery_gen ||
-+            sess->has_error() ||
-+            (hex_event->fence_sess && hex_event->fence_sess->has_error())) {
-+            return false;
-+        }
-         if ((int32_t)(fence[0].load(std::memory_order_acquire) - hex_event->seq) >= 0) {
-             uint32_t status = fence[1].load(std::memory_order_acquire);
-             if (status > HTP_STATUS_OK) {
++    const auto result = ggml_hexagon_wait_for_fence(
++        wait_policy,
++        [&]() {
++            return sess->recovery_gen.load(std::memory_order_acquire) != hex_event->recovery_gen ||
++                   sess->has_error() || (hex_event->fence_sess && hex_event->fence_sess->has_error());
++        },
++        [&]() { return (int32_t)(fence[0].load(std::memory_order_acquire) - hex_event->seq) >= 0; },
++        [&]() {
++            // Poll only submitted work. The response lock serializes this
++            // read and retirement with flush_pending() and recovery. A busy
++            // reader or empty queue returns control to the fence watchdog.
++            sess->drain_pending(/*all=*/false, /*nonblocking=*/true);
++        },
++        [](bool sleep) {
++            if (sleep) {
++                std::this_thread::sleep_for(std::chrono::milliseconds(1));
++            } else {
++                std::this_thread::yield();
++            }
++        },
++        ggml_hexagon_now_ms);
+-    while (true) {
+-        if ((int32_t)(fence[0].load(std::memory_order_acquire) - hex_event->seq) >= 0) {
+-            uint32_t status = fence[1].load(std::memory_order_acquire);
+-            if (status > HTP_STATUS_OK) {
 -                GGML_ABORT("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
 -                           hex_event->sess->c_name(), status_to_str(status));
-+                sess->last_error.store(status, std::memory_order_release);
-+                if (!sess->sync_error_reported.exchange(true, std::memory_order_acq_rel)) {
-+                    GGML_LOG_ERROR("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
-+                                   sess->c_name(), status_to_str(status));
-+                }
-+                return false;
-             }
+-            }
 -            break;
-+            return true;
-+        }
-+        const auto dec = wait_state.on_empty(/*want_spin=*/true, /*was_blocking=*/wait_state.escalated, ggml_hexagon_now_ms);
-+        if (dec.timed_out) {
-+            sess->mark_dsp_fatal(GGML_HEXAGON_AEE_EEXPIRED, "event_synchronize watchdog timeout");
-+            return false;
-+        }
-+        if (dec.use_blocking_read) {
-+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-+        } else {
-+            std::this_thread::yield();
-         }
+-        }
 -        std::this_thread::yield();
++
++    if (result == ggml_hexagon_fence_wait_status::TIMEOUT) {
++        sess->mark_dsp_fatal(GGML_HEXAGON_AEE_EEXPIRED, "event_synchronize watchdog timeout");
++        return false;
++    }
++    // The sticky response error is visible immediately. Synchronization or
++    // recovery still drains subsequent submitted batches before buffer reuse.
++    if (result == ggml_hexagon_fence_wait_status::SESSION_ERROR) {
++        return false;
++    }
++    const uint32_t status = fence[1].load(std::memory_order_acquire);
++    if (status > HTP_STATUS_OK) {
++        sess->last_error.store(status, std::memory_order_release);
++        if (!sess->sync_error_reported.exchange(true, std::memory_order_acq_rel)) {
++            GGML_LOG_ERROR("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
++                           sess->c_name(), status_to_str(status));
++        }
++        return false;
      }
++    return true;
  }
  
  static void ggml_backend_hexagon_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
@@ -1409,9 +1451,18 @@ index 1f0a78a..3b00006 100644
 +    auto * hex_event        = static_cast<ggml_hexagon_event *>(event->context);
 +    auto * owner_dev_ctx    = hex_event->owner_dev_ctx;
 +    auto * recorded_dev_ctx = hex_event->recorded_dev_ctx;
-+    (void) ggml_hexagon_event_synchronize(dev, hex_event);
++    const bool complete = ggml_hexagon_event_synchronize(dev, hex_event);
      HEX_VERBOSE("ggml-hex: %s event-free : event %p\n", ggml_backend_dev_name(dev), (void *)hex_event);
-     hex_event->fence_sess->free_fence((void *) hex_event->fence_slot, 1);
+-    hex_event->fence_sess->free_fence((void *) hex_event->fence_slot, 1);
++    auto * sess = hex_event->sess;
++    if (!complete && sess && hex_event->seq != 0 && !sess->is_dsp_fatal() &&
++        sess->recovery_gen.load(std::memory_order_acquire) == hex_event->recovery_gen) {
++        // Failed waits can return before the producer is done with the slot.
++        sess->flush_sync();
++    }
++    if (!sess || !sess->is_dsp_fatal()) {
++        hex_event->fence_sess->free_fence((void *) hex_event->fence_slot, 1);
++    }
      delete hex_event;
      delete event;
 +    if (recorded_dev_ctx && recorded_dev_ctx != owner_dev_ctx) {
@@ -1466,7 +1517,7 @@ index 1f0a78a..3b00006 100644
  
      sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ false);
  
-@@ -15306,28 +16082,80 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
+@@ -15306,28 +16121,80 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
                  sess->c_name(), (void *)hex_event, hex_event->seq, (void *)hex_event->fence_slot);
  }
  
@@ -1557,7 +1608,7 @@ index 1f0a78a..3b00006 100644
  }
  
  static void ggml_backend_hexagon_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-@@ -15342,8 +16170,12 @@ static void ggml_backend_hexagon_get_tensor_async(ggml_backend_t backend, const
+@@ -15342,8 +16209,12 @@ static void ggml_backend_hexagon_get_tensor_async(ggml_backend_t backend, const
      HEX_VERBOSE("ggml-hex: %s get-tensor-async %s : data %p offset %zu size %zu usage %d\n",
                  sess->c_name(), tensor->name, data, offset, size, tensor->buffer ? (int) tensor->buffer->usage : -1);
      sess->flush_sync();
@@ -1572,7 +1623,7 @@ index 1f0a78a..3b00006 100644
      }
      ggml_backend_tensor_get(tensor, data, offset, size);
  }
-@@ -15374,8 +16206,12 @@ static void ggml_backend_hexagon_get_tensor_2d_async(ggml_backend_t backend,
+@@ -15374,8 +16245,12 @@ static void ggml_backend_hexagon_get_tensor_2d_async(ggml_backend_t backend,
      HEX_VERBOSE("ggml-hex: %s get-tensor-2d-async %s : data %p offset %zu size %zu n_copies %zu stride_tensor %zu stride_data %zu usage %d\n",
                  sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, tensor->buffer ? (int) tensor->buffer->usage : -1);
      sess->flush_sync();
@@ -1587,7 +1638,7 @@ index 1f0a78a..3b00006 100644
      }
      ggml_backend_tensor_get_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
  }
-@@ -15414,14 +16250,25 @@ bool ggml_backend_is_hexagon(ggml_backend_t backend) {
+@@ -15414,14 +16289,25 @@ bool ggml_backend_is_hexagon(ggml_backend_t backend) {
  
  static ggml_backend_t ggml_backend_hexagon_device_init(ggml_backend_dev_t dev, const char * params) {
      auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
@@ -1620,7 +1671,7 @@ index 1f0a78a..3b00006 100644
  
      GGML_UNUSED(params);
  }
-@@ -15696,7 +16543,9 @@ static bool ggml_hexagon_op_supports_extended(const struct ggml_hexagon_session
+@@ -15696,7 +16582,9 @@ static bool ggml_hexagon_op_supports_extended(const struct ggml_hexagon_session
  
  static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
      auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
@@ -1631,7 +1682,7 @@ index 1f0a78a..3b00006 100644
      struct UnsupRecorder {
          const struct ggml_tensor * o;
          ~UnsupRecorder() { }
-@@ -15944,6 +16793,12 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -15944,6 +16832,12 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
  
      ggml_hexagon_dump_op_supp(sess->name, op, supp);
      return supp;
@@ -1644,7 +1695,7 @@ index 1f0a78a..3b00006 100644
  }
  
  static bool ggml_backend_hexagon_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-@@ -16187,6 +17042,15 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
+@@ -16187,6 +17081,15 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
  
  static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      GGML_UNUSED(reg);
@@ -1660,7 +1711,7 @@ index 1f0a78a..3b00006 100644
      if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
          return (void *) ggml_backend_hexagon_split_buffer_type;
      }
-@@ -16509,6 +17373,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -16509,6 +17412,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
      g_batch_stats         = sd_cfg.batch_stats;
      opt_optrace           = sd_cfg.optrace ? sd_cfg.optrace : (opt_opbatch * 256);
      opt_oppoll            = sd_cfg.oppoll;
@@ -1668,7 +1719,7 @@ index 1f0a78a..3b00006 100644
      opt_opfusion          = sd_cfg.opfusion;
      opt_etm               = sd_cfg.etm;
      if (!sd_cfg.power_mode.empty()) {
-@@ -16545,7 +17410,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -16545,7 +17449,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
          opt_mbuf_default_total = mem_policy.default_reported_total;
          GGML_LOG_INFO("ggml-hex: mem-policy arch=v%d dma64=%d vmem=%zuM mbuf_dyn=%zuM mbuf_static=%zuM "
                        "mbuf_total=%zuM reported_total=%zuM hostbuf=%d conv2d=%d parallel_load=%d "
@@ -1677,7 +1728,7 @@ index 1f0a78a..3b00006 100644
                        opt_arch,
                        opt_dma64 ? 1 : 0,
                        opt_vmem / MiB,
-@@ -16557,6 +17422,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -16557,6 +17461,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                        opt_conv2d ? 1 : 0,
                        opt_parallel_load ? 1 : 0,
                        opt_oppoll,

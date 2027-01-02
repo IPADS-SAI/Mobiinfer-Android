@@ -67,7 +67,9 @@ static inline bool ggml_hexagon_is_inplace_on(const ggml_tensor * op,
 // Explicitly rejects compute ops (e.g. mul_inplace/add_inplace), transpose,
 // permute, reshape to a different shape, and non-zero-offset slices.
 static inline bool ggml_hexagon_is_identity_alias(const ggml_tensor * src,
-                                                  const ggml_tensor * want) {
+                                                  const ggml_tensor * want,
+                                                  const ggml_cgraph * graph = nullptr,
+                                                  int first_uses = 1) {
     if (!src || !want) {
         return false;
     }
@@ -91,6 +93,16 @@ static inline bool ggml_hexagon_is_identity_alias(const ggml_tensor * src,
             !ggml_is_contiguous(cur) ||
             !ggml_is_contiguous(want)) {
             return false;
+        }
+        if (graph) {
+            // Every skipped view must be private to the fused computation.
+            const auto & visited = graph->visited_hash_set;
+            const size_t pos = ggml_hash_find(&visited, cur);
+            if ((cur->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                pos == GGML_HASHSET_FULL || !ggml_bitset_get(visited.used, pos) ||
+                graph->use_counts[pos] != (cur == src ? first_uses : 1)) {
+                return false;
+            }
         }
         if (cur->src[0] != nullptr) {
             cur = cur->src[0];
@@ -338,11 +350,8 @@ static inline bool ggml_hexagon_match_rms_norm_mul_modulate(
         if (t != dst_node && (t->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
     }
 
-    // rms_out feeds only the weight MUL; that MUL's result n is consumed by
-    // both the modulate MUL and the first ADD (2 uses); the modulate MUL and
-    // the first ADD each have a single consumer.
+    // These intermediates each feed a single path within the fusion.
     if (ggml_node_get_use_count(graph, i) != 1) return false;
-    if (ggml_node_get_use_count(graph, j_nw) != 2) return false;
     if (ggml_node_get_use_count(graph, j_mul) != 1) return false;
     if (ggml_node_get_use_count(graph, j_sum) != 1) return false;
 
@@ -351,8 +360,8 @@ static inline bool ggml_hexagon_match_rms_norm_mul_modulate(
 
     // n = rms_out * w.
     if (!norm_mul->src[0] || !norm_mul->src[1] || norm_mul->src[0] == norm_mul->src[1]) return false;
-    const bool nw0_is_rms = ggml_hexagon_is_identity_alias(norm_mul->src[0], rms);
-    const bool nw1_is_rms = ggml_hexagon_is_identity_alias(norm_mul->src[1], rms);
+    const bool nw0_is_rms = ggml_hexagon_is_identity_alias(norm_mul->src[0], rms, graph);
+    const bool nw1_is_rms = ggml_hexagon_is_identity_alias(norm_mul->src[1], rms, graph);
     if (nw0_is_rms == nw1_is_rms) return false;
     const ggml_tensor * n = norm_mul;
     const ggml_tensor * w = nw0_is_rms ? norm_mul->src[1] : norm_mul->src[0];
@@ -368,15 +377,25 @@ static inline bool ggml_hexagon_match_rms_norm_mul_modulate(
     // a = n + m: require strictly distinct, mutually exclusive operand slots.
     if (!sum_node->src[0] || !sum_node->src[1] || sum_node->src[0] == sum_node->src[1]) return false;
     const bool sum_nm = ggml_hexagon_is_identity_alias(sum_node->src[0], n) &&
-                        ggml_hexagon_is_identity_alias(sum_node->src[1], mul_node);
-    const bool sum_mn = ggml_hexagon_is_identity_alias(sum_node->src[0], mul_node) &&
+                        ggml_hexagon_is_identity_alias(sum_node->src[1], mul_node, graph);
+    const bool sum_mn = ggml_hexagon_is_identity_alias(sum_node->src[0], mul_node, graph) &&
                         ggml_hexagon_is_identity_alias(sum_node->src[1], n);
-    if (!sum_nm && !sum_mn) return false;
+    if (sum_nm == sum_mn) return false;
+
+    const ggml_tensor * mul_n = mul_node->src[m0_is_n ? 0 : 1];
+    const ggml_tensor * sum_n = sum_node->src[sum_nm ? 0 : 1];
+    // A shared operand view accounts for both uses at its head and only
+    // one use of n. All deeper views still have exactly one use.
+    const bool shared_view = mul_n == sum_n && mul_n != n;
+    if (ggml_node_get_use_count(graph, j_nw) != (shared_view ? 1 : 2)) return false;
+    const int view_uses = shared_view ? 2 : 1;
+    if (!ggml_hexagon_is_identity_alias(mul_n, n, graph, view_uses) ||
+        !ggml_hexagon_is_identity_alias(sum_n, n, graph, view_uses)) return false;
 
     // out = a + shift
     if (!dst_node->src[0] || !dst_node->src[1] || dst_node->src[0] == dst_node->src[1]) return false;
-    const bool d0_is_sum = ggml_hexagon_is_identity_alias(dst_node->src[0], sum_node);
-    const bool d1_is_sum = ggml_hexagon_is_identity_alias(dst_node->src[1], sum_node);
+    const bool d0_is_sum = ggml_hexagon_is_identity_alias(dst_node->src[0], sum_node, graph);
+    const bool d1_is_sum = ggml_hexagon_is_identity_alias(dst_node->src[1], sum_node, graph);
     if (d0_is_sum == d1_is_sum) return false;
     const ggml_tensor * shift = d0_is_sum ? dst_node->src[1] : dst_node->src[0];
 
@@ -460,13 +479,13 @@ static inline bool ggml_hexagon_match_rms_norm_mul_hoisted(const ggml_cgraph * g
     }
 
     if (!norm_mul->src[0] || !norm_mul->src[1] || norm_mul->src[0] == norm_mul->src[1]) return false;
-    const bool nw0_is_rms = ggml_hexagon_is_identity_alias(norm_mul->src[0], rms);
-    const bool nw1_is_rms = ggml_hexagon_is_identity_alias(norm_mul->src[1], rms);
+    const bool nw0_is_rms = ggml_hexagon_is_identity_alias(norm_mul->src[0], rms, graph);
+    const bool nw1_is_rms = ggml_hexagon_is_identity_alias(norm_mul->src[1], rms, graph);
     if (nw0_is_rms == nw1_is_rms) return false;
     const ggml_tensor * x = rms->src[0];
     const ggml_tensor * w = nw0_is_rms ? norm_mul->src[1] : norm_mul->src[0];
     if (!x || !w) return false;
-    if (!ggml_hexagon_is_identity_alias(w, scale_op)) return false;
+    if (!ggml_hexagon_is_identity_alias(w, scale_op, graph)) return false;
     if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || norm_mul->type != GGML_TYPE_F32) return false;
     if (x->nb[0] != sizeof(float) || norm_mul->nb[0] != sizeof(float) || !ggml_is_contiguous(w)) return false;
     if (x->ne[0] != w->ne[0] || !ggml_are_same_shape(x, norm_mul)) return false;

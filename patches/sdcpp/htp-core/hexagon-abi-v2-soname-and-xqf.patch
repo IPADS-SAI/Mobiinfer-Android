@@ -58,13 +58,13 @@ index 3eff2a3..da6c27b 100644
  )
  
  # QURT Related includes and linker flags
-@@ -97,14 +99,67 @@ endif()
+@@ -97,14 +99,76 @@ endif()
  
  set(ARCH_FLAGS "-mcpu=${V_ARCH} -m${V_ARCH} -mhvx=${V_ARCH} -mhmx")
  
 +# Optional HTP LTO / linker threading toggle (ported from main repo PR #122):
 +#   -DHTP_LTO=full (default): Release Full-LTO + -Wl,--no-threads
-+#   -DHTP_LTO=thin          : ThinLTO + multi-threaded eld linking
++#   -DHTP_LTO=thin          : ThinLTO with optional parallel backend jobs
 +#   -DHTP_LTO=off           : Disable LTO for rapid dev iteration
 +if (NOT DEFINED HTP_LTO)
 +    set(HTP_LTO_MODE "full")
@@ -92,15 +92,24 @@ index 3eff2a3..da6c27b 100644
 +    message(FATAL_ERROR "Invalid HTP_LINK_THREADS='${HTP_LINK_THREADS}': expected a positive integer")
 +endif()
 +
++# Keep ELD's relocation scan serial so it allocates GOT and PLT slots in a
++# stable order. ThinLTO backend jobs can be requested separately where supported.
++set(_HTP_LD_THREAD_FLAGS -Wl,--no-threads)
 +if (HTP_LTO_MODE STREQUAL "full")
 +    set(_HTP_LTO_CFLAG "-flto")
-+    set(_HTP_LD_THREAD_FLAGS -Wl,--no-threads)
 +elseif (HTP_LTO_MODE STREQUAL "thin")
 +    set(_HTP_LTO_CFLAG "-flto=thin")
-+    set(_HTP_LD_THREAD_FLAGS -Wl,--enable-threads=all -Wl,--thread-count=${HTP_LINK_THREADS_EFFECTIVE})
++    execute_process(
++        COMMAND "${HEXAGON_TOOLCHAIN}/Tools/bin/hexagon-link${HEXAGON_TOOLCHAIN_SUFFIX}" --help-hidden
++        RESULT_VARIABLE _htp_link_help_result
++        OUTPUT_VARIABLE _htp_link_help
++        ERROR_QUIET
++    )
++    if (_htp_link_help_result STREQUAL "0" AND _htp_link_help MATCHES "--thinlto-jobs[= \t]")
++        list(APPEND _HTP_LD_THREAD_FLAGS -Wl,--thinlto-jobs=${HTP_LINK_THREADS_EFFECTIVE})
++    endif()
 +elseif (HTP_LTO_MODE STREQUAL "off")
 +    set(_HTP_LTO_CFLAG "")
-+    set(_HTP_LD_THREAD_FLAGS -Wl,--enable-threads=all -Wl,--thread-count=${HTP_LINK_THREADS_EFFECTIVE})
 +else()
 +    message(FATAL_ERROR "Invalid HTP_LTO='${HTP_LTO}': expected one of full, thin, off")
 +endif()
@@ -127,7 +136,7 @@ index 3eff2a3..da6c27b 100644
      -shared
      "-o <TARGET> <SONAME_FLAG><TARGET_SONAME>"
      "<LINK_FLAGS>"
-@@ -136,7 +191,11 @@ set(CMAKE_SHARED_LIBRARY_SONAME_C_FLAG   "-Wl,-soname,")
+@@ -136,7 +200,11 @@ set(CMAKE_SHARED_LIBRARY_SONAME_C_FLAG   "-Wl,-soname,")
  set(CMAKE_SHARED_LIBRARY_SONAME_CXX_FLAG "-Wl,-soname,")
  
  # Compiler Options

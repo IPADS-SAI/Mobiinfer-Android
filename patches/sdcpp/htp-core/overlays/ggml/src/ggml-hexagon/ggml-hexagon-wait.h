@@ -299,9 +299,10 @@ struct ggml_hexagon_drain_result {
 // Zero-initializes the response buffer and metadata on every iteration and
 // validates byte count + buffer count BEFORE reading `rsp.seq` or invoking
 // `on_valid_rsp_fn` (preventing uninitialized reads on short responses and
-// out-of-bounds op_cache indexing on sequence mismatch).
+// out-of-bounds op_cache indexing on sequence mismatch). A nonblocking poll
+// returns on an empty queue and leaves timeout handling to the caller.
 template <typename RspT, typename DbufT,
-          typename HasPendingFn, typename IsErrorFn,
+          typename HasPendingFn, typename IsFatalFn,
           typename ReadFn, typename ExpectedSeqFn,
           typename OnValidRspFn, typename NowMsFn>
 inline ggml_hexagon_drain_result ggml_hexagon_drain_opbatch_responses(
@@ -309,16 +310,17 @@ inline ggml_hexagon_drain_result ggml_hexagon_drain_opbatch_responses(
         bool                             want_spin,
         const ggml_hexagon_wait_policy & policy,
         HasPendingFn &&                  has_pending_fn,
-        IsErrorFn &&                     is_error_fn,
+        IsFatalFn &&                     is_fatal_fn,
         ReadFn &&                        read_fn,
         ExpectedSeqFn &&                 expected_seq_fn,
         OnValidRspFn &&                  on_valid_rsp_fn,
-        NowMsFn &&                       now_ms_fn) {
+        NowMsFn &&                       now_ms_fn,
+        bool                             nonblocking = false) {
     ggml_hexagon_drain_result res{};
     ggml_hexagon_wait_state   wait_state(policy);
 
     while (has_pending_fn()) {
-        if (is_error_fn()) {
+        if (is_fatal_fn()) {
             res.status = ggml_hexagon_drain_status::FATAL_SESSION;
             return res;
         }
@@ -329,12 +331,15 @@ inline ggml_hexagon_drain_result ggml_hexagon_drain_opbatch_responses(
         DbufT    dbuf{};
         uint32_t n_dbufs  = 0;
 
-        const bool blocking = wait_state.should_block(want_spin);
+        const bool blocking = !nonblocking && wait_state.should_block(want_spin);
         const int  err      = read_fn(blocking, &flags, &n_dbufs, &dbuf,
                                       static_cast<uint32_t>(sizeof(rsp)), &rsp_size, &rsp);
         if (ggml_hexagon_is_retryable_read_err(err)) {
-            if (is_error_fn()) {
+            if (is_fatal_fn()) {
                 res.status = ggml_hexagon_drain_status::FATAL_SESSION;
+                return res;
+            }
+            if (nonblocking) {
                 return res;
             }
             const auto dec = wait_state.on_empty(want_spin, blocking, now_ms_fn);
@@ -380,6 +385,47 @@ inline ggml_hexagon_drain_result ggml_hexagon_drain_opbatch_responses(
     }
 
     return res;
+}
+
+enum class ggml_hexagon_fence_wait_status {
+    READY,
+    SESSION_ERROR,
+    TIMEOUT,
+};
+
+template <typename StopFn, typename FenceReadyFn, typename PollFn, typename PauseFn, typename NowMsFn>
+inline ggml_hexagon_fence_wait_status ggml_hexagon_wait_for_fence(
+        const ggml_hexagon_wait_policy & policy,
+        StopFn && stop,
+        FenceReadyFn && fence_ready,
+        PollFn && poll,
+        PauseFn && pause,
+        NowMsFn && now_ms) {
+    ggml_hexagon_wait_state wait(policy);
+    while (true) {
+        if (stop()) {
+            return ggml_hexagon_fence_wait_status::SESSION_ERROR;
+        }
+        if (fence_ready()) {
+            return ggml_hexagon_fence_wait_status::READY;
+        }
+
+        poll();
+        // A failed batch may skip the fence signal. Check the response
+        // before applying the fence watchdog on this iteration.
+        if (stop()) {
+            return ggml_hexagon_fence_wait_status::SESSION_ERROR;
+        }
+        if (fence_ready()) {
+            return ggml_hexagon_fence_wait_status::READY;
+        }
+
+        const auto decision = wait.on_empty(/*want_spin=*/true, wait.escalated, now_ms);
+        if (decision.timed_out) {
+            return ggml_hexagon_fence_wait_status::TIMEOUT;
+        }
+        pause(decision.use_blocking_read);
+    }
 }
 
 enum class ggml_hexagon_event_wait_status {

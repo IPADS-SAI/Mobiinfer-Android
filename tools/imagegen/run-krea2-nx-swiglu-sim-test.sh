@@ -141,7 +141,11 @@ for line in out.splitlines():
 if cur is not None:
     funcs[cur] = (pkts, spills, bad_5082, bad_cur_qf32)
 
-for target in ("hvx_hmx_tiles_swiglu_to_f32_col_chunk", "hvx_hmx_tiles_swiglu_to_f32_odd_row"):
+for target in (
+    "hvx_hmx_tiles_swiglu_to_f32_col_chunk",
+    "hvx_hmx_tiles_swiglu_to_f32_odd_row",
+    "hvx_hmx_tiles_swiglu_to_f32_even_rows",
+):
     if target not in funcs:
         print(f"FAIL [{arch}] missing symbol: {target}")
         sys.exit(1)

@@ -67,6 +67,91 @@ int g_fail = 0;
     }                                                                           \
 } while (0)
 
+// Batches k through k+3 have already been submitted when k fails.
+struct MockDspResponses {
+    struct Response {
+        uint64_t seq;
+    };
+
+    uint64_t retired = 6;
+    uint64_t now_ms = 0;
+    int reads = 0;
+    bool empty_once = false;
+    bool nonfatal_error = false;
+    bool fatal_error = false;
+    bool inject_fatal = false;
+
+    ggml_hexagon_drain_result drain(bool all, bool nonblocking = false) {
+        return ggml_hexagon_drain_opbatch_responses<Response, int>(
+            all, /*want_spin=*/false, {},
+            [&]() { return retired < 10; },
+            [&]() { return fatal_error; },
+            [&](bool blocking, uint32_t *, uint32_t * buffers, int *,
+                uint32_t size, uint32_t * response_size, Response * rsp) {
+                ++reads;
+                CHECK(blocking != nonblocking, "DSP response read uses the requested blocking mode");
+                if (empty_once) {
+                    empty_once = false;
+                    return static_cast<int>(GGML_HEXAGON_AEE_EWOULDBLOCK);
+                }
+                *buffers = 1;
+                *response_size = size;
+                rsp->seq = retired + 1;
+                return 0;
+            },
+            [&]() { return retired + 1; },
+            [&](const Response & rsp, int) {
+                retired = rsp.seq;
+                if (rsp.seq == 7) {
+                    nonfatal_error = !inject_fatal;
+                    fatal_error = inject_fatal;
+                }
+            },
+            [&]() { return now_ms; },
+            nonblocking);
+    }
+};
+
+static void test_dsp_response_drain_and_fence_wait() {
+    MockDspResponses queue;
+    const auto drained = queue.drain(/*all=*/true);
+    CHECK(queue.nonfatal_error && !queue.fatal_error, "batch k publishes a recoverable error");
+    CHECK(drained.status == ggml_hexagon_drain_status::OK && drained.packets_drained == 4 &&
+          queue.retired == 10 && queue.reads == 4, "full drain retires batches k through k+3 after the error");
+
+    queue = {};
+    queue.inject_fatal = true;
+    const auto fatal_drain = queue.drain(/*all=*/true);
+    CHECK(fatal_drain.status == ggml_hexagon_drain_status::FATAL_SESSION &&
+          fatal_drain.packets_drained == 1 && queue.retired == 7 && queue.reads == 1,
+          "fatal state stops the drain before reading batch k+1");
+
+    queue = {};
+    queue.empty_once = true;
+    ggml_hexagon_wait_policy policy{};
+    policy.spin_check_stride = 1;
+    int pauses = 0;
+    const auto wait = ggml_hexagon_wait_for_fence(
+        policy,
+        [&]() { return queue.nonfatal_error || queue.fatal_error; },
+        []() { return false; }, // The failed DSP batch never signals its fence.
+        [&]() { queue.drain(/*all=*/false, /*nonblocking=*/true); },
+        [&](bool) {
+            ++pauses;
+            // Model a deschedule up to the deadline. A response on the
+            // next poll must surface before the watchdog can report 0xc.
+            queue.now_ms = policy.wait_timeout_ms;
+        },
+        [&]() { return queue.now_ms; });
+    CHECK(wait == ggml_hexagon_fence_wait_status::SESSION_ERROR &&
+          queue.nonfatal_error && !queue.fatal_error, "fence wait surfaces the op error instead of timing out");
+    CHECK(pauses == 1 && queue.reads == 2 && queue.retired == 7,
+          "the first available error exits the fence wait without waiting for later batches");
+    const auto remaining = queue.drain(/*all=*/true);
+    CHECK(remaining.status == ggml_hexagon_drain_status::OK && remaining.packets_drained == 3 &&
+          queue.retired == 10, "full drain retires outstanding batches after the fence wait returns");
+}
+
 struct MockAsyncState;
 
 struct MockAsyncEvent {
@@ -967,6 +1052,8 @@ static void test_pre_clamp_raw_vae_guard(ggml_backend_t cpu_be) {
 }  // namespace
 
 int main() {
+    test_dsp_response_drain_and_fence_wait();
+
     MockAsyncState state{};
     ggml_backend_device mock_dev{ g_mock_dev_i, nullptr, &state };
     ggml_backend_reg mock_reg{ GGML_BACKEND_API_VERSION, g_mock_reg_i, &mock_dev };

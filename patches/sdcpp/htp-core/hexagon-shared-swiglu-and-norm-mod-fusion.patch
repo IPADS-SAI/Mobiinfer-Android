@@ -1358,7 +1358,7 @@ index f0a0d9de..e93daca3 100644
  
  // MXFP4 dequantization LUT: maps 4-bit index to fp16 mantissa value
  // kvalues: 0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6
-@@ -1584,3 +1585,205 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
+@@ -1584,3 +1585,226 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
          }
      }
  }
@@ -1469,34 +1469,23 @@ index f0a0d9de..e93daca3 100644
 +    }
 +}
 +
-+// Compute SwiGLU directly from HMX FP16 output tiles (gate, up) over a column sub-range
-+// [0 .. c_len) of a total_n_cols-wide tile grid and store FP32 rows to dst.
-+// Marked noinline to guarantee 0 HVX register spills across v73/v75/v79/v81.
-+static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_col_chunk(
++// Keep the vector constants for the even-start loop out of the caller
++// that can call the leading odd-row helper. LLVM 21 otherwise hoists
++// constants across that call and spills them to the stack.
++static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_even_rows(
 +        float * restrict dst,
 +        const __fp16 * restrict vtcm_gate,
 +        const __fp16 * restrict vtcm_up,
++        size_t r,
 +        uint32_t start_row,
 +        uint32_t n_rows,
-+        uint32_t c_len,
-+        uint32_t total_n_cols,
 +        uint32_t dst_stride,
-+        uint32_t dst_cols) {
-+    const size_t n_c_tiles       = hmx_ceil_div(total_n_cols, HTP_MM_HMX_TILE_N_COLS);
-+    const size_t tile_row_stride = n_c_tiles * HTP_MM_HMX_TILE_N_ELMS;
-+    const size_t tile_vstride    = HTP_MM_HMX_TILE_N_ELMS / 64;
-+    const size_t limit_c         = hex_smin((size_t) c_len, (size_t) dst_cols);
-+    const size_t n_full_tiles    = limit_c / HTP_MM_HMX_TILE_N_COLS;
-+    const size_t limit_c_aligned = n_full_tiles * HTP_MM_HMX_TILE_N_COLS;
-+    const HVX_Vector v_zero      = Q6_V_vzero();
-+
-+    size_t r = 0;
-+    if ((start_row & 1u) != 0u && n_rows > 0u) {
-+        hvx_hmx_tiles_swiglu_to_f32_odd_row(
-+            dst, vtcm_gate, vtcm_up, start_row,
-+            tile_row_stride, tile_vstride, n_full_tiles, limit_c_aligned, limit_c);
-+        r = 1;
-+    }
++        size_t tile_row_stride,
++        size_t tile_vstride,
++        size_t n_full_tiles,
++        size_t limit_c_aligned,
++        size_t limit_c) {
++    const HVX_Vector v_zero = Q6_V_vzero();
 +
 +    for (; r < n_rows; r += 2) {
 +        const size_t row_idx = start_row + r;
@@ -1550,6 +1539,38 @@ index f0a0d9de..e93daca3 100644
 +            }
 +        }
 +    }
++}
++
++// Compute SwiGLU directly from HMX FP16 output tiles (gate, up) over a column sub-range
++// [0 .. c_len) of a total_n_cols-wide tile grid and store FP32 rows to dst.
++static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_col_chunk(
++        float * restrict dst,
++        const __fp16 * restrict vtcm_gate,
++        const __fp16 * restrict vtcm_up,
++        uint32_t start_row,
++        uint32_t n_rows,
++        uint32_t c_len,
++        uint32_t total_n_cols,
++        uint32_t dst_stride,
++        uint32_t dst_cols) {
++    const size_t n_c_tiles       = hmx_ceil_div(total_n_cols, HTP_MM_HMX_TILE_N_COLS);
++    const size_t tile_row_stride = n_c_tiles * HTP_MM_HMX_TILE_N_ELMS;
++    const size_t tile_vstride    = HTP_MM_HMX_TILE_N_ELMS / 64;
++    const size_t limit_c         = hex_smin((size_t) c_len, (size_t) dst_cols);
++    const size_t n_full_tiles    = limit_c / HTP_MM_HMX_TILE_N_COLS;
++    const size_t limit_c_aligned = n_full_tiles * HTP_MM_HMX_TILE_N_COLS;
++
++    size_t r = 0;
++    if ((start_row & 1u) != 0u && n_rows > 0u) {
++        hvx_hmx_tiles_swiglu_to_f32_odd_row(
++            dst, vtcm_gate, vtcm_up, start_row,
++            tile_row_stride, tile_vstride, n_full_tiles, limit_c_aligned, limit_c);
++        r = 1;
++    }
++
++    hvx_hmx_tiles_swiglu_to_f32_even_rows(
++        dst, vtcm_gate, vtcm_up, r, start_row, n_rows, dst_stride,
++        tile_row_stride, tile_vstride, n_full_tiles, limit_c_aligned, limit_c);
 +}
 +
 +static inline void hvx_hmx_tiles_swiglu_to_f32_chunk(

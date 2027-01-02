@@ -232,7 +232,7 @@ for ARCH in "${ARCHS[@]}"; do
             echo "ERROR: $sym contains #0x5082 on $ARCH" >&2
             exit 1
         fi
-        if [ "$ARCH" != "v81" ] && [ "$cur_qf" -ne 0 ]; then
+        if [ "${ARCH#v}" -lt 81 ] && [ "$cur_qf" -ne 0 ]; then
             echo "ERROR: $sym has $cur_qf .cur qf32 packets on $ARCH (<v81)" >&2
             exit 1
         fi

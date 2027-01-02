@@ -211,7 +211,7 @@ static int test_vtcm_layouts(void) {
     const uint32_t q4k_tile = htp_mm_get_weight_aligned_tile_size(HTP_TYPE_Q4_K);
     struct htp_mm_hmx_nx_swiglu_layout S;
 
-    // 1. Krea 2 512^2 on 12 MiB VTCM (PYB110): mc=544, nc=160 -> 4 slots!
+    // 1. Krea 2 512^2 on v85 12 MiB VTCM: mc=544, nc=160 -> 4 slots!
     htp_mm_hmx_nx_swiglu_layout_build(&S, HTP_TYPE_Q4_K, 6144u, 544u, 160u, 16384u, 4u, q4k_tile, 12u * 1024u * 1024u);
     printf("  [layout 12M 512^2 mc=544 nc=160] slots=%u base=%zu pipe4=%zu\n",
            (unsigned) S.n_out_slots, S.base.total_bytes, S.pipe4_total_bytes);
@@ -223,7 +223,7 @@ static int test_vtcm_layouts(void) {
            (unsigned) S.n_out_slots, S.base.total_bytes, S.pipe4_total_bytes);
     if (S.n_out_slots != 4u || S.pipe4_total_bytes > 12u * 1024u * 1024u) fail++;
 
-    // 3. Krea 2 on 8 MiB VTCM (V2546A/P0110): mc=576, nc=32 -> 4 slots!
+    // 3. Krea 2 on v79/v81 8 MiB VTCM: mc=576, nc=32 -> 4 slots!
     htp_mm_hmx_nx_swiglu_layout_build(&S, HTP_TYPE_Q4_K, 6144u, 576u, 32u, 16384u, 4u, q4k_tile, 8u * 1024u * 1024u);
     printf("  [layout 8M mc=576 nc=32] slots=%u base=%zu pipe4=%zu\n",
            (unsigned) S.n_out_slots, S.base.total_bytes, S.pipe4_total_bytes);

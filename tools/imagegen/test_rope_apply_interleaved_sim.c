@@ -583,7 +583,7 @@ static void run_full_op_sim_case(const struct full_op_case * tc) {
     float max_abs = 0.0f;
     uint32_t bad_f32 = 0;
     uint32_t bad_f16 = 0;
-    uint32_t nan_cnt = 0;
+    uint32_t nonfinite_cnt = 0;
     for (size_t row = 0; row < total_rows; ++row) {
         for (uint32_t col = 0; col < ne0; ++col) {
             if (tc->dst_f16) {
@@ -602,8 +602,8 @@ static void run_full_op_sim_case(const struct full_op_case * tc) {
                 const size_t off = (row * ne0 + col) * sizeof(float);
                 memcpy(&g, dst_base + off, sizeof(float));
                 memcpy(&e, ref_buf + off, sizeof(float));
-                if (isnan(g) || isnan(e)) {
-                    nan_cnt++;
+                if (!isfinite(g) || !isfinite(e)) {
+                    nonfinite_cnt++;
                     continue;
                 }
                 const uint32_t u = f32_ulp_diff(g, e);
@@ -623,14 +623,14 @@ static void run_full_op_sim_case(const struct full_op_case * tc) {
         }
     }
 
-    const bool num_ok = (nan_cnt == 0u) && (bad_f32 == 0u) && (bad_f16 == 0u);
+    const bool num_ok = (nonfinite_cnt == 0u) && (bad_f32 == 0u) && (bad_f16 == 0u);
     const bool ok = (status == HTP_STATUS_OK) && (dma_oob == 0u) && (dma_imb == 0u) &&
                     (guard_bad == 0u) && num_ok;
 
     printf("%s %-38s: tile=%2" PRIu32 " st=%d oob=%" PRIu32 " grd=%" PRIu32
-           " ulp=%" PRIu32 " abs=%.2e f16bad=%" PRIu32 " nan=%" PRIu32 "\n",
+           " ulp=%" PRIu32 " abs=%.2e f16bad=%" PRIu32 " nonfinite=%" PRIu32 "\n",
            ok ? "PASS" : "FAIL", tc->name, kp.tok_tile, status, dma_oob, guard_bad,
-           max_ulp, (double) max_abs, bad_f16, nan_cnt);
+           max_ulp, (double) max_abs, bad_f16, nonfinite_cnt);
     if (!ok) {
         g_failures++;
     }

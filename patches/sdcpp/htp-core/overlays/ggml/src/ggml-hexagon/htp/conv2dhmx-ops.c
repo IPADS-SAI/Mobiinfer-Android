@@ -1431,7 +1431,7 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
 // pack workers build two adjacent 32-pixel B tiles per Q6_W_vshuff_VVR(-2).
 // ---------------------------------------------------------------------------
 
-// Static halfword masks clearing lane 0 (left pad), 31 (single-tile right
+// Static halfword masks clearing halfword index 0 (left pad), 31 (single-tile right
 // pad) or 63 (double-tile right pad). Kept as aligned constants so the packer
 // does not rebuild them per tile.
 static const uint16_t cv_hcw_mask_lane0_h16[64] __attribute__((aligned(128))) = {

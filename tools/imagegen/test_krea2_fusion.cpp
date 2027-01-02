@@ -1349,6 +1349,76 @@ static int test_krea_swiglu_sched_eval_callback_dead_alloc(CpuExec& exec) {
     return fail;
 }
 
+static int test_dit_identity_view_liveness() {
+    enum class Alteration { NONE, RMS_CONSUMER, RMS_OUTPUT, NORM_CONSUMER, NORM_OUTPUT, INNER_OUTPUT };
+    const struct {
+        const char * name;
+        bool hoisted;
+        Alteration alteration;
+    } cases[] = {
+        { "modulate private views and shared norm operand", false, Alteration::NONE },
+        { "modulate RMS reshape with external consumer", false, Alteration::RMS_CONSUMER },
+        { "modulate RMS reshape marked output", false, Alteration::RMS_OUTPUT },
+        { "modulate shared norm view with external consumer", false, Alteration::NORM_CONSUMER },
+        { "modulate shared norm view marked output", false, Alteration::NORM_OUTPUT },
+        { "modulate inner norm reshape marked output", false, Alteration::INNER_OUTPUT },
+        { "hoisted private RMS views", true, Alteration::NONE },
+        { "hoisted RMS reshape with external consumer", true, Alteration::RMS_CONSUMER },
+        { "hoisted RMS reshape marked output", true, Alteration::RMS_OUTPUT },
+        { "hoisted inner RMS view marked output", true, Alteration::INNER_OUTPUT },
+    };
+    int fail = 0;
+    for (const auto & test : cases) {
+        ggml_context * ctx = ggml_init({8 * 1024 * 1024, nullptr, true});
+        constexpr int64_t dim = 32;
+        constexpr int64_t rows = 4;
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dim, rows);
+        ggml_tensor * rms = ggml_rms_norm(ctx, x, 1e-5f);
+        ggml_tensor * inner_rms = ggml_view_2d(ctx, rms, dim, rows, rms->nb[1], 0);
+        ggml_tensor * v_rms = ggml_reshape_2d(ctx, inner_rms, dim, rows);
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dim);
+        if (test.hoisted) {
+            w = ggml_scale_bias(ctx, w, 1.0f, 1.0f);
+        }
+        ggml_tensor * n = ggml_mul(ctx, v_rms, w);
+        ggml_tensor * dst = n;
+        ggml_tensor * inner_n = nullptr;
+        ggml_tensor * v_n = nullptr;
+        if (!test.hoisted) {
+            inner_n = ggml_reshape_2d(ctx, n, dim, rows);
+            v_n = ggml_view_2d(ctx, inner_n, dim, rows, n->nb[1], 0);
+            ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dim);
+            ggml_tensor * shift = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dim);
+            ggml_tensor * m = ggml_mul(ctx, v_n, scale);
+            dst = ggml_add(ctx, ggml_add(ctx, v_n, m), shift);
+        }
+
+        switch (test.alteration) {
+            case Alteration::RMS_CONSUMER: dst = ggml_add(ctx, dst, v_rms); break;
+            case Alteration::RMS_OUTPUT: ggml_set_output(v_rms); break;
+            case Alteration::NORM_CONSUMER: dst = ggml_add(ctx, dst, v_n); break;
+            case Alteration::NORM_OUTPUT: ggml_set_output(v_n); break;
+            case Alteration::INNER_OUTPUT: ggml_set_output(test.hoisted ? inner_rms : inner_n); break;
+            case Alteration::NONE: break;
+        }
+
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, dst);
+        htp_rms_modulate_chain modulate;
+        htp_rms_norm_mul_hoisted_chain hoisted;
+        const bool matched = test.hoisted
+            ? ggml_hexagon_match_rms_norm_mul_hoisted(graph, 0, hoisted)
+            : ggml_hexagon_match_rms_norm_mul_modulate(graph, 0, modulate);
+        if (matched != (test.alteration == Alteration::NONE)) {
+            printf("  [DiT Identity Views] unexpected match=%d for %s\n", (int) matched, test.name);
+            ++fail;
+        }
+        ggml_free(ctx);
+    }
+    printf("  [DiT Identity Views] %zu passed, %d failed\n", sizeof(cases) / sizeof(cases[0]) - fail, fail);
+    return fail;
+}
+
 // Regression test directly exercising production DiT structural matchers from
 // ggml-hexagon-dit-matchers.h (model-agnostic positive paths + adversarial
 // negative cases: in-place mul/add aliasing, square transpose views, non-zero
@@ -1607,6 +1677,7 @@ int main() {
     fail += test_krea_swiglu_eval_callback_dead_alloc(exec);
     fail += test_krea_swiglu_sched_eval_callback_dead_alloc(exec);
     fail += test_dit_structural_matchers_hardening();
+    fail += test_dit_identity_view_liveness();
     if (fail != 0) {
         printf("test_krea2_fusion: FAIL (fail=%d)\n", fail);
         return 1;
