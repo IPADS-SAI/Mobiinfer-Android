@@ -19,6 +19,9 @@ class MainActivityCallDeletionTest {
         // All methods invoked below are the real compiled Activity methods.
         activity = allocateWithoutConstructor()
         drawer = allocateWithoutConstructor()
+        // The drawer may render (and read string resources) while confirming.
+        ConversationDrawerAndPersistenceController::class.java.getDeclaredField("activity")
+            .apply { isAccessible = true }.set(drawer, activity)
         setField("conversationDrawerController\$delegate", lazyOf(drawer))
         setField("currentConversationId", "B")
         setField("trackedCallRecaps", linkedMapOf<Long, Any>())
@@ -103,13 +106,16 @@ class MainActivityCallDeletionTest {
 
     private fun confirmDeletion(ids: Set<String>) {
         // Execute the dialog's actual confirmation callback, including its detach
-        // hook, up to the first Android context read. This is before lifecycleScope
-        // can enqueue deletion: detachment must already be synchronous here.
+        // hook, up to the first Android framework call (drawer rendering or the
+        // application-context read). This is before lifecycleScope can enqueue
+        // deletion: detachment must already be synchronous here.
+        // Kotlin orders the captured (activity, ids) by first use; match either order.
         val confirmation = MainActivity::class.java.declaredMethods.single {
             it.name.startsWith("confirmDeleteConversations\$lambda\$") &&
-                it.parameterTypes.contentEquals(arrayOf(MainActivity::class.java, Set::class.java))
+                it.parameterTypes.toSet() == setOf(MainActivity::class.java, Set::class.java)
         }.apply { isAccessible = true }
-        assertApplicationContextBoundary { confirmation.invoke(null, activity, ids) }
+        val args = confirmation.parameterTypes.map { if (it == Set::class.java) ids else activity }
+        assertAndroidBoundary { confirmation.invoke(null, *args.toTypedArray()) }
         assertTrue(drawer.isDeletingConversations)
     }
 
@@ -124,6 +130,18 @@ class MainActivityCallDeletionTest {
             "appendCallRecap", String::class.java, MeetingMinutesExporter.Session::class.java,
             Long::class.javaPrimitiveType,
         ).apply { isAccessible = true }.invoke(activity, "late recap", recap, 1L)
+    }
+
+    private fun assertAndroidBoundary(action: () -> Unit) {
+        try {
+            action()
+            fail("Expected an unmocked Android framework boundary")
+        } catch (e: InvocationTargetException) {
+            val cause = e.targetException
+            assertEquals(RuntimeException::class.java, cause.javaClass)
+            assertTrue(cause.stackTrace.first().className.startsWith("android."))
+            assertTrue(cause.message.orEmpty().contains("not mocked"))
+        }
     }
 
     private fun assertApplicationContextBoundary(action: () -> Unit) {
