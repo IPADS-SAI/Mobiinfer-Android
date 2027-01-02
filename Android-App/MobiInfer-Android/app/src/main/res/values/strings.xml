@@ -166,6 +166,7 @@
     <string name="select_all_conversations">Select all</string>
     <string name="deselect_all_conversations">Deselect all</string>
     <string name="drawer_conversation_actions">Chat actions</string>
+    <string name="drawer_export_conversation">Export chat</string>
     <string name="drawer_multi_select">Select</string>
     <string name="delete_conversations_count">Delete (%1$d)</string>
     <string name="delete_conversations_confirm">Delete %1$d selected chats and their messages?</string>
@@ -769,7 +770,6 @@
     <string name="compact_context_failed_toast">Failed to compact context</string>
 
     <!-- Conversation Markdown export -->
-    <string name="export_chat_markdown">Export Chat (Markdown)</string>
     <string name="export_chat_chooser_title">Export Chat as Markdown</string>
     <string name="export_chat_empty_toast">Current conversation is empty</string>
     <string name="export_chat_copied_fallback_toast">Copied chat Markdown to clipboard</string>

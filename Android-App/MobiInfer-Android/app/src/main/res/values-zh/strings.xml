@@ -165,6 +165,7 @@
     <string name="select_all_conversations">全选</string>
     <string name="deselect_all_conversations">取消全选</string>
     <string name="drawer_conversation_actions">会话操作</string>
+    <string name="drawer_export_conversation">导出对话</string>
     <string name="drawer_multi_select">多选</string>
     <string name="delete_conversations_count">删除（%1$d）</string>
     <string name="delete_conversations_confirm">确定要删除选中的 %1$d 个会话及其记录吗？</string>
@@ -768,7 +769,6 @@
     <string name="compact_context_failed_toast">压缩上下文失败</string>
 
     <!-- Conversation Markdown export -->
-    <string name="export_chat_markdown">导出对话 (Markdown)</string>
     <string name="export_chat_chooser_title">导出对话为 Markdown</string>
     <string name="export_chat_empty_toast">当前对话为空，暂无可导出内容</string>
     <string name="export_chat_copied_fallback_toast">已将 Markdown 对话复制到剪贴板</string>

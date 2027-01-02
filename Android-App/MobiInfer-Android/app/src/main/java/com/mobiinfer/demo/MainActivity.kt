@@ -1746,9 +1746,9 @@ class MainActivity : AppCompatActivity() {
                     cancelBackfillAndRun { contextCompactionCoordinator.compactActiveConversation() }
                 }
 
-                override fun onExportConversation() {
+                override fun onExportConversation(conversationId: String) {
                     closeDrawer()
-                    exportCurrentConversation()
+                    exportConversation(conversationId)
                 }
 
                 override fun onLanguageClick() {
@@ -1820,10 +1820,14 @@ class MainActivity : AppCompatActivity() {
         conversationDrawerController.onDrawerClosed()
     }
 
-    private fun exportCurrentConversation() {
+    private fun exportConversation(conversationId: String) {
         if (exportConversationJob?.isActive == true) return
-        val conversationId = currentConversationId
-        val messagesSnapshot = messages.toList()
+        val isActiveConversation = currentConversationId == conversationId
+        val activeMessagesSnapshot = if (isActiveConversation) {
+            conversationDrawerController.currentConversationMessages()
+        } else {
+            emptyList()
+        }
         val model = LlamaEngine.getSelectedModel(applicationContext)
         val modelName = if (model.isLocal) {
             ModelFamilyGroup.localizedDisplayName(this, model)
@@ -1836,10 +1840,18 @@ class MainActivity : AppCompatActivity() {
                 ConversationStore.findMeta(appCtx, conversationId)
             }
             if (isDestroyed || isFinishing) return@launch
-            if (currentConversationId != conversationId) return@launch
+            val messagesToExport = if (isActiveConversation) {
+                if (currentConversationId != conversationId) return@launch
+                activeMessagesSnapshot
+            } else {
+                withContext(ConversationStore.ioDispatcher) {
+                    ConversationStore.loadForReplay(appCtx, conversationId, loaded = null).orEmpty()
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
             val exportTitle = storedMeta?.takeUnless { ConversationStore.isUntitled(it) }?.title
             chatExportCoordinator.exportConversationMarkdown(
-                messages = messagesSnapshot,
+                messages = messagesToExport,
                 modelName = modelName,
                 conversationTitle = exportTitle,
             )
