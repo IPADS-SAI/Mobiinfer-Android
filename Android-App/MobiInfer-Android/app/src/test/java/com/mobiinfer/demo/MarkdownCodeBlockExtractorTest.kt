@@ -162,4 +162,20 @@ class MarkdownCodeBlockExtractorTest {
         assertEquals(listOf("pip install foo", "import foo"), blocks.map { it.code })
         assertTrue(blocks.all { it.isClosed })
     }
+
+    @Test
+    fun unclosedFenceInsideListItemOrQuoteIsReportedUnclosed() {
+        val inList = "1. step\n   ```py\n   print(1)"
+        assertEquals(listOf(false), MarkdownCodeBlockExtractor.extract(inList).map { it.isClosed })
+        assertTrue(MarkdownCodeBlockExtractor.extract(inList, includeUnclosed = false).isEmpty())
+
+        val inQuote = "> ```py\n> print(1)"
+        assertEquals(listOf(false), MarkdownCodeBlockExtractor.extract(inQuote).map { it.isClosed })
+        assertTrue(MarkdownCodeBlockExtractor.extract(inQuote, includeUnclosed = false).isEmpty())
+
+        val closedInQuote = "> ```py\n> print(1)\n> ```\n  \n"
+        assertEquals(listOf(true), MarkdownCodeBlockExtractor.extract(closedInQuote).map { it.isClosed })
+        val closedThenText = "```py\nx\n```\nafter"
+        assertEquals(listOf(true), MarkdownCodeBlockExtractor.extract(closedThenText).map { it.isClosed })
+    }
 }

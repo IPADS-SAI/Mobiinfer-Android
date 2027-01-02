@@ -1,7 +1,11 @@
 package com.mobiinfer.demo
 
 import org.commonmark.node.AbstractVisitor
+import org.commonmark.node.BlockQuote
 import org.commonmark.node.FencedCodeBlock
+import org.commonmark.node.ListBlock
+import org.commonmark.node.ListItem
+import org.commonmark.node.Node
 import org.commonmark.parser.Parser
 
 /**
@@ -16,7 +20,6 @@ import org.commonmark.parser.Parser
  */
 object MarkdownCodeBlockExtractor {
 
-    private const val UNCLOSED_SENTINEL = "\uE0FFmobiinfer-eof"
     private val parser by lazy { Parser.builder().build() }
 
     data class CodeBlock(
@@ -43,16 +46,21 @@ object MarkdownCodeBlockExtractor {
 
         // Parse with the same CommonMark engine Markwon renders with, so fences
         // nested in list items or block quotes (indented past column 3) are found.
-        // An unindented sentinel line is swallowed only by a fence still open at EOF.
         val normalized = markdown.replace("\r\n", "\n").replace('\r', '\n')
-        val source = normalized + (if (normalized.endsWith('\n')) "" else "\n") + UNCLOSED_SENTINEL
+        val document = parser.parse(normalized)
+        // Only the document's last block can still be open at EOF, including when it
+        // sits inside a list item or block quote; it is open unless the input ends
+        // with its closing fence.
+        var last: Node? = document.lastChild
+        while ((last is ListBlock || last is ListItem || last is BlockQuote) && last.lastChild != null) {
+            last = last.lastChild
+        }
         val result = mutableListOf<CodeBlock>()
-        parser.parse(source).accept(object : AbstractVisitor() {
+        document.accept(object : AbstractVisitor() {
             override fun visit(fencedCodeBlock: FencedCodeBlock) {
-                var literal = fencedCodeBlock.literal.orEmpty()
-                val isClosed = !literal.endsWith(UNCLOSED_SENTINEL + "\n") && !literal.endsWith(UNCLOSED_SENTINEL)
-                if (!isClosed) literal = literal.substringBeforeLast(UNCLOSED_SENTINEL)
-                val code = literal.removeSuffix("\n")
+                val isClosed = fencedCodeBlock !== last ||
+                    endsWithClosingFence(normalized, fencedCodeBlock.fenceChar, fencedCodeBlock.fenceLength)
+                val code = fencedCodeBlock.literal.orEmpty().removeSuffix("\n")
                 if (code.isBlank() || (!isClosed && !includeUnclosed)) return
                 result += CodeBlock(
                     index = result.size + 1,
@@ -63,6 +71,17 @@ object MarkdownCodeBlockExtractor {
             }
         })
         return result
+    }
+
+    private fun endsWithClosingFence(text: String, fenceChar: Char, fenceLength: Int): Boolean {
+        var line = text.trimEnd().substringAfterLast('\n')
+        // Drop block-quote markers and list/container indentation.
+        while (true) {
+            val stripped = line.trimStart(' ', '\t')
+            line = if (stripped.startsWith('>')) stripped.substring(1) else stripped
+            if (!stripped.startsWith('>')) break
+        }
+        return isClosingFence(line, fenceChar, fenceLength)
     }
 
     /** Formats a concise label such as `"python (#1)"` or `"Code (#2)"`. */
