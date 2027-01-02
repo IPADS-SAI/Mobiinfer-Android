@@ -10267,6 +10267,8 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
 
     print_with_timestamp("TTS thread started\n");
 
+    // Per-chunk LLM/TTS debug artifacts are opt-in, as in tts_thread_func_duplex.
+    const bool dump_debug = omni_duplex_debug_dumps_enabled();
     // 🔧 [单工模式] 标志位：当前 break_event 是否已经递增过 round_idx
     // 防止在等待 T2W 线程清除 break_event 期间重复递增
     bool break_round_incremented = false;
@@ -10705,7 +10707,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
             }
             
             // Save LLM debug data: text, token_ids, hidden_states, and merged embeddings
-            {
+            if (dump_debug) {
                 // Create chunk-specific directory
                 std::string chunk_dir = llm_debug_output_dir + "/chunk_" + std::to_string(current_chunk_idx);
                 create_dir(chunk_dir);
@@ -10809,7 +10811,8 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                 // 🔧 [与 Python 对齐] 传递 is_final_text_chunk，用于 flush buffer
                 tts_gen_success = generate_audio_tokens_local_simplex(ctx_omni, params, merged_embeddings,
                                                 n_tokens_filtered, tts_n_embd, current_chunk_idx,
-                                                audio_tokens, audio_generation, tts_wav_output_dir, is_final_text_chunk);
+                                                audio_tokens, audio_generation, dump_debug ? tts_wav_output_dir : std::string(),
+                                                is_final_text_chunk);
                 if (tts_gen_success) {
                     tts_success = true;
                     
@@ -10817,7 +10820,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                     // token2wav expects relative token IDs (0-6561)
                     std::string tokens_txt_file = tts_wav_output_dir + "/audio_tokens_chunk_" + 
                                                   std::to_string(current_chunk_idx) + ".txt";
-                    FILE* f_tokens = fopen(tokens_txt_file.c_str(), "w");
+                    FILE* f_tokens = dump_debug ? fopen(tokens_txt_file.c_str(), "w") : nullptr;
                     if (f_tokens) {
                         for (size_t i = 0; i < audio_tokens.size(); ++i) {
                             fprintf(f_tokens, "%d", audio_tokens[i]);
