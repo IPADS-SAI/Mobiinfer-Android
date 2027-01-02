@@ -419,6 +419,43 @@ static int run_parity(void) {
                 }
             }
         }
+
+        // 3f. Long-context RoPE range-reduction parity (4K..200K + negative pos)
+        {
+            const float long_pos[] = { 4096.0f, 32768.0f, 65536.0f, 131071.0f, 131072.0f, -131072.0f, 200000.0f };
+            for (uint32_t pi = 0; pi < sizeof(long_pos) / sizeof(long_pos[0]); ++pi) {
+                const float pos = long_pos[pi];
+#if __HVX_ARCH__ >= 79
+                const double tol = 5e-6;
+#else
+                // v73/v75 Vqf32 has 23-bit magnitude (1 bit less than IEEE f32), giving a
+                // hardware subtraction floor of ~2^-23 * |pos| (~1.56e-2 at 128K).
+                const double tol = 2.5e-7 * fabs((double) pos) + 5e-6;
+#endif
+                sim_rope_cache_init(pos, 1.0f, NULL, corr_dims, 128u, 0.0f, 1.0f,
+                                    cache, theta_scale, theta_powers, theta_scale_32);
+                double max_err = 0.0;
+                int pos_fail = 0;
+                for (uint32_t k = 0; k < 64u; ++k) {
+                    const uint32_t blk = k / 32u, lane = k % 32u;
+                    const float th_blk = (blk == 0u) ? pos : (pos * theta_scale_32);
+                    const double th = (double) (th_blk * theta_powers[lane]);
+                    const double c_got = cache[blk * 64u + lane];
+                    const double s_got = cache[blk * 64u + 32u + lane];
+                    const double ec = fabs(c_got - cos(th));
+                    const double es = fabs(s_got - sin(th));
+                    if (ec > max_err) max_err = ec;
+                    if (es > max_err) max_err = es;
+                    if (!pos_fail && (isnan(c_got) || isnan(s_got) || ec > tol || es > tol)) {
+                        printf("FAIL [rope_long_ctx] pos=%.0f k=%u cos=(%.7g,%.7g) sin=(%.7g,%.7g) err=%.3e tol=%.3e\n",
+                               (double) pos, (unsigned) k, c_got, cos(th), s_got, sin(th), ec > es ? ec : es, tol);
+                        fails++;
+                        pos_fail = 1;
+                    }
+                }
+                printf("INFO [rope_long_ctx] pos=%8.0f max_abs_err=%.3e\n", (double) pos, max_err);
+            }
+        }
     }
 
     // 4. sum_rows_ne4_block_hvx parity (clamp=0/1, tails)
@@ -505,6 +542,23 @@ static void run_bench(void) {
     for (int r = 0; r < REPS; ++r) p_opt_div16((uint8_t *) g_hdst, (const uint8_t *) g_hsrc0, (const uint8_t *) g_hsrc1, n1024);
     uint64_t c_opt_div16 = (hexagon_sim_read_pcycles() - t0) / REPS;
 
+    // rope_cache_init d=128 at pos=131072
+    static float bench_tp[32]    __attribute__((aligned(128)));
+    static float bench_cache[256] __attribute__((aligned(128)));
+    const float bench_ts = powf(10000.0f, -2.0f / 128.0f);
+    float bp = 1.0f;
+    for (uint32_t k = 0; k < 32u; ++k) { bench_tp[k] = bp; bp *= bench_ts; }
+    const float bench_ts32 = bp;
+    float bench_cd[2] = { 0.0f, 0.0f };
+    sim_rope_cache_init(131072.0f, 1.0f, NULL, bench_cd, 128u, 0.0f, 1.0f,
+                        bench_cache, bench_ts, bench_tp, bench_ts32);
+    t0 = hexagon_sim_read_pcycles();
+    for (int r = 0; r < REPS; ++r) {
+        sim_rope_cache_init(131072.0f, 1.0f, NULL, bench_cd, 128u, 0.0f, 1.0f,
+                            bench_cache, bench_ts, bench_tp, bench_ts32);
+    }
+    uint64_t c_rope128 = (hexagon_sim_read_pcycles() - t0) / REPS;
+
     printf("BENCH softmax_f32(256):  leg=%llu opt=%llu speedup=%.2fx\n",
            (unsigned long long) c_leg_sm256, (unsigned long long) c_opt_sm256,
            (double) c_leg_sm256 / (double) (c_opt_sm256 ? c_opt_sm256 : 1));
@@ -514,6 +568,7 @@ static void run_bench(void) {
     printf("BENCH div_f16(1024):     leg=%llu opt=%llu speedup=%.2fx\n",
            (unsigned long long) c_leg_div16, (unsigned long long) c_opt_div16,
            (double) c_leg_div16 / (double) (c_opt_div16 ? c_opt_div16 : 1));
+    printf("BENCH rope_cache(128):   pcycles=%llu\n", (unsigned long long) c_rope128);
 }
 
 int main(int argc, char ** argv) {
