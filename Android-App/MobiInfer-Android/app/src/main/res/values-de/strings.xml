@@ -181,7 +181,6 @@
 <string name="reload_model">Neu laden</string>
 <string name="no_model_file">Keine Modell-Datei</string>
 <string name="select_model">Modell auswählen</string>
-<string name="model_label">Modell · %1$s</string>
 <string name="select_model_named">Aktuelles Modell: %1$s. Tippe auf den Modellnamen oder den Pfeil rechts, um zu wechseln.</string>
 <string name="delete_model_files">Modell-Dateien löschen</string>
 <string name="toast_load_model_first">Bitte zuerst ein Modell laden</string>

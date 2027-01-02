@@ -187,7 +187,6 @@
     <string name="reload_model">重新載入</string>
     <string name="no_model_file">無模型檔案</string>
     <string name="select_model">選擇模型</string>
-    <string name="model_label">模型 · %1$s</string>
     <string name="select_model_named">目前模型：%1$s。點按模型名或右側箭頭切換</string>
     <string name="delete_model_files">刪除模型檔案</string>
 

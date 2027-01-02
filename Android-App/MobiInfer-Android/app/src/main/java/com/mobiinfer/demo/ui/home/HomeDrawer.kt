@@ -120,6 +120,7 @@ interface HomeDrawerCallbacks {
     fun onOpenRolePresets()
     fun onCompactContext()
     fun onExportConversation()
+    fun onLanguageClick() {}
     fun onCheckForUpdates()
 }
 
@@ -523,6 +524,12 @@ private fun DrawerFooter(
             iconRes = R.drawable.ic_share,
             title = stringResource(R.string.export_chat_markdown),
             onClick = callbacks::onExportConversation,
+        )
+        DrawerFooterRow(
+            iconRes = R.drawable.ic_web,
+            title = stringResource(R.string.settings_language),
+            onClick = callbacks::onLanguageClick,
+            trailing = { DrawerVersionPill(label = stringResource(R.string.language_toggle_label)) },
         )
         DrawerFooterRow(
             iconRes = R.drawable.ic_update,

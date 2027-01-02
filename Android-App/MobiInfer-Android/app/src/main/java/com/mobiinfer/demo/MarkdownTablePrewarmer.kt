@@ -2,6 +2,9 @@ package com.mobiinfer.demo
 
 import android.graphics.Picture
 import android.text.Spanned
+import android.text.TextPaint
+import android.text.style.MetricAffectingSpan
+import android.text.style.ReplacementSpan
 import android.view.View
 import android.widget.TextView
 import com.mobiinfer.demo.math.LatexMathSpan
@@ -57,6 +60,31 @@ object MarkdownTablePrewarmer {
     /** Returns true when `[start, end]` is a valid span range within `[0, textLength]`. */
     internal fun shouldPrewarmSpan(start: Int, end: Int, textLength: Int): Boolean =
         textLength >= 0 && start >= 0 && end >= start && end <= textLength
+
+    /**
+     * Returns true when [metricSpan] should propagate its paint metrics onto the
+     * pre-warm [TextPaint] for [targetSpan]. Excludes [targetSpan] itself and any
+     * [ReplacementSpan] (such as sibling table rows or inline math/image spans).
+     */
+    internal fun shouldApplyMetricSpan(metricSpan: Any, targetSpan: Any): Boolean =
+        metricSpan !== targetSpan && metricSpan !is ReplacementSpan
+
+    internal fun <T : Any, P> applyMetricSpansToPaint(
+        spans: Array<out T>?,
+        targetSpan: Any,
+        paint: P,
+        isAllowed: (T, Any) -> Boolean = { metricSpan, target ->
+            shouldApplyMetricSpan(metricSpan, target)
+        },
+        updateDrawState: (T, P) -> Unit,
+    ) {
+        if (spans.isNullOrEmpty()) return
+        for (metricSpan in spans) {
+            if (isAllowed(metricSpan, targetSpan)) {
+                updateDrawState(metricSpan, paint)
+            }
+        }
+    }
 
     /**
      * Renders [markdown] into [textView], pre-warming any `TableRowSpan`s
@@ -144,14 +172,23 @@ object MarkdownTablePrewarmer {
         val picture = Picture()
         val canvas = picture.beginRecording(targetWidth, 1)
         try {
-            val paint = textView.paint
+            val basePaint = textView.paint
+            val spanPaint = TextPaint(basePaint)
             val length = spanned.length
             for (span in spans) {
                 val start = spanned.getSpanStart(span)
                 val end = spanned.getSpanEnd(span)
                 if (!shouldPrewarmSpan(start, end, length)) continue
+                spanPaint.set(basePaint)
+                applyMetricSpansToPaint(
+                    spans = spanned.getSpans(start, end, MetricAffectingSpan::class.java),
+                    targetSpan = span,
+                    paint = spanPaint,
+                ) { metricSpan, paint ->
+                    metricSpan.updateDrawState(paint)
+                }
                 try {
-                    span.draw(canvas, spanned, start, end, 0f, 0, 0, 0, paint)
+                    span.draw(canvas, spanned, start, end, 0f, 0, 0, 0, spanPaint)
                 } catch (_: IllegalArgumentException) {
                     // Pathological high-column-count table whose cell width minus
                     // 2 * tableCellPadding is <= 0: skip prewarm and let Markwon

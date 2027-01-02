@@ -188,7 +188,6 @@
     <string name="reload_model">Reload</string>
     <string name="no_model_file">No model file</string>
     <string name="select_model">Select Model</string>
-    <string name="model_label">Model · %1$s</string>
     <string name="select_model_named">Current model: %1$s. Tap the model name or the arrow on the right to switch.</string>
     <string name="delete_model_files">Delete Model Files</string>
 

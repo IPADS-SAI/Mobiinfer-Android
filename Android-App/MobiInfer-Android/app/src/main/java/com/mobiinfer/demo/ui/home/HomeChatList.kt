@@ -28,6 +28,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -698,6 +699,17 @@ private data class ChatColors(
     val monitorBadgeOkBg: Color,
     val welcomeChipsetStandard: Color,
     val welcomeChipsetSupported: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val textTertiary: Color,
+    val hairline: Color,
+    val userBubble: Color,
+    val onUserBubble: Color,
+    val composerBg: Color,
+    val composerStroke: Color,
+    val sendBg: Color,
+    val sendIcon: Color,
+    val link: Color,
 )
 
 @Composable
@@ -718,6 +730,17 @@ private fun chatColors(): ChatColors = ChatColors(
     monitorBadgeOkBg = colorResource(R.color.monitor_badge_ok_bg),
     welcomeChipsetStandard = colorResource(R.color.welcome_chipset_standard),
     welcomeChipsetSupported = colorResource(R.color.welcome_chipset_supported),
+    textPrimary = colorResource(R.color.chat_text_primary),
+    textSecondary = colorResource(R.color.chat_text_secondary),
+    textTertiary = colorResource(R.color.chat_text_tertiary),
+    hairline = colorResource(R.color.chat_hairline),
+    userBubble = colorResource(R.color.chat_user_bubble),
+    onUserBubble = colorResource(R.color.chat_on_user_bubble),
+    composerBg = colorResource(R.color.chat_composer_bg),
+    composerStroke = colorResource(R.color.chat_composer_stroke),
+    sendBg = colorResource(R.color.chat_send_bg),
+    sendIcon = colorResource(R.color.chat_send_icon),
+    link = colorResource(R.color.chat_link),
 )
 
 @Composable
@@ -807,7 +830,7 @@ private fun WelcomeCardItem(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(24.dp),
+            .padding(horizontal = 24.dp, vertical = 32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         if (item.isImageMode || item.isH3Video) {
@@ -816,8 +839,8 @@ private fun WelcomeCardItem(
                     if (item.isH3Video) R.drawable.ic_play_arrow else R.drawable.ic_image,
                 ),
                 contentDescription = null,
-                tint = colors.primary,
-                modifier = Modifier.size(48.dp),
+                tint = colors.textPrimary,
+                modifier = Modifier.size(44.dp),
             )
         }
         if (chipset != null) {
@@ -827,7 +850,7 @@ private fun WelcomeCardItem(
                 val statusStart = chipset.summary.lastIndexOf(chipset.status)
                 if (chipStart >= 0) {
                     addStyle(
-                        SpanStyle(color = colors.primary),
+                        SpanStyle(color = colors.textPrimary, fontWeight = FontWeight.Medium),
                         chipStart,
                         chipStart + chipset.chip.length,
                     )
@@ -839,24 +862,31 @@ private fun WelcomeCardItem(
                         colors.welcomeChipsetSupported
                     }
                     addStyle(
-                        SpanStyle(color = statusColor),
+                        SpanStyle(color = statusColor, fontWeight = FontWeight.Medium),
                         statusStart,
                         statusStart + chipset.status.length,
                     )
                 }
             }
-            Text(
-                text = annotated,
-                modifier = Modifier.fillMaxWidth(),
-                color = colors.onSurfaceVariant,
-                fontSize = 14.sp,
-                lineHeight = 19.sp,
-                textAlign = TextAlign.Center,
-            )
+            val pillShape = RoundedCornerShape(999.dp)
+            Box(
+                modifier = Modifier
+                    .clip(pillShape)
+                    .background(colors.composerBg, pillShape)
+                    .border(1.dp, colors.composerStroke, pillShape)
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = annotated,
+                    color = colors.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
 
-        // Legacy tv_welcome_title always has layout_marginTop="16dp".
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(18.dp))
 
         when {
             item.isH3Video -> {
@@ -909,6 +939,7 @@ private fun WelcomeCardItem(
                         text = stringResource(R.string.welcome_duplex_video_cta),
                         iconRes = R.drawable.ic_videocam,
                         colors = colors,
+                        isPrimary = true,
                         modifier = Modifier.weight(1f).padding(end = 6.dp).homeResourceId("btn_welcome_video_call"),
                         onClick = { callbacks.onWelcomeVideoCallClick?.invoke() },
                     )
@@ -916,6 +947,7 @@ private fun WelcomeCardItem(
                         text = stringResource(R.string.welcome_duplex_voice_cta),
                         iconRes = R.drawable.ic_mic,
                         colors = colors,
+                        isPrimary = false,
                         modifier = Modifier.weight(1f).padding(start = 6.dp).homeResourceId("btn_welcome_voice_call"),
                         onClick = { callbacks.onWelcomeVoiceCallClick?.invoke() },
                     )
@@ -968,9 +1000,9 @@ private fun WelcomeHeader(
 ) {
     Text(
         text = title,
-        color = colors.onSurface,
-        fontSize = 20.sp,
-        lineHeight = 24.sp,
+        color = colors.textPrimary,
+        fontSize = 24.sp,
+        lineHeight = 30.sp,
         fontWeight = FontWeight.Bold,
         textAlign = TextAlign.Center,
     )
@@ -978,10 +1010,10 @@ private fun WelcomeHeader(
         text = description,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 9.dp, start = 16.dp, end = 16.dp, bottom = 0.33f.dp),
-        color = colors.onSurfaceVariant,
+            .padding(top = 10.dp, start = 8.dp, end = 8.dp),
+        color = colors.textSecondary,
         fontSize = 14.sp,
-        lineHeight = 18.33.sp,
+        lineHeight = 20.sp,
         textAlign = TextAlign.Center,
     )
 }
@@ -1004,14 +1036,14 @@ private fun WelcomeSuggestionRow(
             text = firstText,
             iconRes = firstIcon,
             colors = colors,
-            modifier = Modifier.weight(1f).padding(end = 8.dp).homeResourceId("btn_suggestion_1"),
+            modifier = Modifier.weight(1f).padding(end = 6.dp).homeResourceId("btn_suggestion_1"),
             onClick = onFirst,
         )
         SuggestionButton(
             text = secondText,
             iconRes = secondIcon,
             colors = colors,
-            modifier = Modifier.weight(1f).padding(start = 8.dp).homeResourceId("btn_suggestion_2"),
+            modifier = Modifier.weight(1f).padding(start = 6.dp).homeResourceId("btn_suggestion_2"),
             onClick = onSecond,
         )
     }
@@ -1027,30 +1059,30 @@ private fun SuggestionButton(
 ) {
     OutlinedButton(
         onClick = onClick,
-        modifier = modifier,
-        shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, colors.outline),
+        modifier = modifier.defaultMinSize(minHeight = 64.dp),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, colors.composerStroke),
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = Color.Transparent,
-            contentColor = colors.primary,
+            containerColor = colors.composerBg,
+            contentColor = colors.textPrimary,
         ),
-        contentPadding = PaddingValues(horizontal = 24.dp, vertical = 6.dp),
+        contentPadding = PaddingValues(start = 14.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
     ) {
         Icon(
             painter = painterResource(iconRes),
             contentDescription = null,
-            tint = colors.primary,
+            tint = colors.textSecondary,
             modifier = Modifier.size(18.dp),
         )
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(10.dp))
         Text(
             text = text,
-            color = colors.primary,
+            modifier = Modifier.weight(1f),
+            color = colors.textPrimary,
             fontSize = 13.sp,
-            lineHeight = 17.2.sp,
+            lineHeight = 18.sp,
             fontWeight = FontWeight.Medium,
-            letterSpacing = 0.00714286.em,
-            textAlign = TextAlign.Center,
+            textAlign = TextAlign.Start,
         )
     }
 }
@@ -1060,34 +1092,37 @@ private fun DuplexCtaButton(
     text: String,
     iconRes: Int,
     colors: ChatColors,
+    isPrimary: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val container = if (isPrimary) colors.sendBg else colors.composerBg
+    val border = if (isPrimary) colors.sendBg else colors.composerStroke
+    val content = if (isPrimary) colors.sendIcon else colors.textPrimary
     OutlinedButton(
         onClick = onClick,
-        modifier = modifier,
-        shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, colors.outline),
+        modifier = modifier.defaultMinSize(minHeight = 52.dp),
+        shape = RoundedCornerShape(26.dp),
+        border = BorderStroke(1.dp, border),
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = Color.Transparent,
-            contentColor = colors.primary,
+            containerColor = container,
+            contentColor = content,
         ),
-        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Icon(
             painter = painterResource(iconRes),
             contentDescription = null,
-            tint = colors.primary,
-            modifier = Modifier.size(16.dp),
+            tint = content,
+            modifier = Modifier.size(18.dp),
         )
-        Spacer(Modifier.width(4.dp))
+        Spacer(Modifier.width(6.dp))
         Text(
             text = text,
-            color = colors.primary,
-            fontSize = 12.sp,
-            lineHeight = 14.sp,
+            color = content,
+            fontSize = 14.sp,
+            lineHeight = 18.sp,
             fontWeight = FontWeight.Medium,
-            letterSpacing = 0.00714286.em,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
@@ -1107,20 +1142,20 @@ private fun UserMessageItem(item: ChatMessage.UserMessage) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 6.dp),
         contentAlignment = Alignment.TopEnd,
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 48.dp),
+                .padding(start = 64.dp),
             contentAlignment = Alignment.TopEnd,
         ) {
             Column(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(colors.primaryContainer)
-                    .padding(12.dp),
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(colors.userBubble)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
             ) {
                 if (imageBitmap != null) {
                     val image = remember(imageBitmap) { imageBitmap.asImageBitmap() }
@@ -1160,8 +1195,8 @@ private fun UserMessageItem(item: ChatMessage.UserMessage) {
                             .fillMaxWidth()
                             .padding(bottom = 8.dp)
                             .height(4.dp),
-                        color = colors.primary,
-                        trackColor = colors.surfaceVariant,
+                        color = colors.textSecondary,
+                        trackColor = colors.hairline,
                     )
                 }
 
@@ -1169,7 +1204,7 @@ private fun UserMessageItem(item: ChatMessage.UserMessage) {
                     Text(
                         text = item.imageInfo ?: "",
                         modifier = Modifier.padding(bottom = 4.dp),
-                        color = colors.onPrimaryContainer.copy(alpha = 0.7f),
+                        color = colors.textSecondary,
                         fontSize = 11.sp,
                         lineHeight = 13.sp,
                     )
@@ -1177,18 +1212,20 @@ private fun UserMessageItem(item: ChatMessage.UserMessage) {
 
                 val documentName = item.documentName
                 if (!documentName.isNullOrBlank()) {
+                    val docShape = RoundedCornerShape(12.dp)
                     Row(
                         modifier = Modifier
                             .padding(bottom = 6.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.secondaryContainer)
+                            .clip(docShape)
+                            .background(colors.composerBg, docShape)
+                            .border(1.dp, colors.composerStroke, docShape)
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             painter = painterResource(R.drawable.ic_document),
                             contentDescription = null,
-                            tint = colors.primary,
+                            tint = colors.textSecondary,
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.width(8.dp))
@@ -1196,7 +1233,7 @@ private fun UserMessageItem(item: ChatMessage.UserMessage) {
                             Text(
                                 text = documentName,
                                 modifier = Modifier.widthIn(max = 220.dp),
-                                color = colors.onSecondaryContainer,
+                                color = colors.textPrimary,
                                 fontSize = 13.sp,
                                 lineHeight = 15.sp,
                                 fontWeight = FontWeight.Bold,
@@ -1207,10 +1244,8 @@ private fun UserMessageItem(item: ChatMessage.UserMessage) {
                             if (!documentMeta.isNullOrBlank()) {
                                 Text(
                                     text = documentMeta,
-                                    modifier = Modifier
-                                        .widthIn(max = 220.dp)
-                                        .alpha(0.78f),
-                                    color = colors.onSecondaryContainer,
+                                    modifier = Modifier.widthIn(max = 220.dp),
+                                    color = colors.textSecondary,
                                     fontSize = 11.sp,
                                     lineHeight = 13.sp,
                                     maxLines = 2,
@@ -1226,9 +1261,9 @@ private fun UserMessageItem(item: ChatMessage.UserMessage) {
                         SelectionContainer {
                             Text(
                                 text = item.text,
-                                color = colors.onPrimaryContainer,
-                                fontSize = 15.sp,
-                                lineHeight = 21.sp,
+                                color = colors.onUserBubble,
+                                fontSize = 15.5.sp,
+                                lineHeight = 22.sp,
                             )
                         }
                     }
@@ -1256,20 +1291,22 @@ private fun DownloadPromptItem(
     val fraction = liveProgress?.first ?: item.fraction
     val status = if (liveProgress != null) liveProgress.second else item.status
 
+    val cardShape = RoundedCornerShape(16.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(colors.primaryContainer)
+            .clip(cardShape)
+            .background(colors.composerBg, cardShape)
+            .border(1.dp, colors.composerStroke, cardShape)
             .padding(16.dp),
     ) {
         Text(
             text = stringResource(R.string.model_download_prompt, item.modelName),
             modifier = Modifier.fillMaxWidth(),
-            color = colors.onSurface,
+            color = colors.textPrimary,
             fontSize = 14.sp,
-            lineHeight = 17.sp,
+            lineHeight = 19.sp,
         )
         if (item.downloading && status != null) {
             Text(
@@ -1277,9 +1314,9 @@ private fun DownloadPromptItem(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 6.dp),
-                color = colors.onSurfaceVariant,
+                color = colors.textSecondary,
                 fontSize = 12.sp,
-                lineHeight = 14.sp,
+                lineHeight = 16.sp,
             )
         }
         if (item.downloading) {
@@ -1291,8 +1328,8 @@ private fun DownloadPromptItem(
                     .padding(top = 10.dp)
                     .height(4.dp)
                     .homeResourceId("progress_download"),
-                color = colors.primary,
-                trackColor = colors.surfaceVariant,
+                color = colors.textPrimary,
+                trackColor = colors.hairline,
             )
         }
         Row(
@@ -1349,8 +1386,8 @@ private fun DownloadPromptItem(
                         },
                     shape = RoundedCornerShape(20.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.primary,
-                        contentColor = colors.onPrimary,
+                        containerColor = colors.sendBg,
+                        contentColor = colors.sendIcon,
                     ),
                 ) {
                     Text(confirmLabel, modifier = Modifier.clearAndSetSemantics {})
@@ -1375,7 +1412,7 @@ private fun DownloadTextButton(
         shape = RoundedCornerShape(20.dp),
         colors = ButtonDefaults.textButtonColors(
             containerColor = Color.Transparent,
-            contentColor = colors.primary,
+            contentColor = colors.textSecondary,
         ),
     ) {
         Text(text, modifier = Modifier.clearAndSetSemantics {})
@@ -1443,11 +1480,6 @@ private fun AiMessageItem(
     var thinkingExpanded by remember(item.id) { mutableStateOf(false) }
     var toolActivityExpanded by remember(item.id) { mutableStateOf(false) }
 
-    val modelName = remember(item.id, revision) {
-        val appContext = context.applicationContext
-        appContext?.let { LlamaEngine.getSelectedModel(it).displayName }.orEmpty()
-    }
-
     // Legacy bind receives item.copy(text = latestStreamText) for the active
     // generating row; remember that bind-snapshot emptiness so in-place token
     // updates do not flip hideWholeBubble / status-row visibility mid-stream.
@@ -1464,58 +1496,41 @@ private fun AiMessageItem(
     if (hideWholeBubble && pending == null) return
 
     if (pending != null) {
-        // Mirrors AiMessageViewHolder.showPending(): the bubble becomes
+        // Mirrors AiMessageViewHolder.showPending(): the assistant row becomes
         // visible with the spinner row and an empty text line, no metrics /
         // actions / tables. The status line and stop action stay reachable.
         val pendingTextHeight = with(LocalDensity.current) { 21.sp.toDp() }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(start = 20.dp, top = 10.dp, end = 20.dp, bottom = 10.dp),
         ) {
-            AiModelLabel(text = modelName, colors = colors)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(end = 48.dp),
-            ) {
-                Column(
+            PrefillStatusRow(
+                text = stringResource(
+                    if (pending) R.string.tool_generating_image_short
+                    else R.string.thinking_in_progress,
+                ),
+                liveUpdate = false,
+                colors = colors,
+            )
+            val pendingStatus = item.status
+            if (!pendingStatus.isNullOrBlank()) {
+                Text(
+                    text = pendingStatus,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(colors.surfaceVariant)
-                        .padding(12.dp),
-                ) {
-                    PrefillStatusRow(
-                        text = stringResource(
-                            if (pending) R.string.tool_generating_image_short
-                            else R.string.thinking_in_progress,
-                        ),
-                        liveUpdate = false,
-                        colors = colors,
-                    )
-                    val pendingStatus = item.status
-                    if (!pendingStatus.isNullOrBlank()) {
-                        Text(
-                            text = pendingStatus,
-                            modifier = Modifier
-                                .padding(bottom = 6.dp)
-                                .semantics { liveRegion = LiveRegionMode.Polite },
-                            color = colors.onSurfaceVariant.copy(alpha = 0.8f),
-                            fontSize = 13.sp,
-                            lineHeight = 15.sp,
-                        )
-                    }
-                    // showPending sets tvText.text="" + VISIBLE; reserve the
-                    // same one-line height for the growing bubble.
-                    Spacer(Modifier.height(pendingTextHeight))
-                }
+                        .padding(top = 4.dp, bottom = 6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    color = colors.textSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 16.sp,
+                )
             }
+            Spacer(Modifier.height(pendingTextHeight))
             if (item.isGenerating && !item.isLoadingPlaceholder) {
                 StopGeneratingAction(
                     callbacks = callbacks,
                     colors = colors,
-                    modifier = Modifier.padding(top = 4.dp),
+                    modifier = Modifier.padding(top = 8.dp),
                 )
             }
         }
@@ -1602,200 +1617,190 @@ private fun AiMessageItem(
         if (canExport) ReplyMarkdown.extract(item, answerText) else null
     }
 
+    // Assistant replies render directly on the canvas (no bubble); the top bar already shows the model.
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(start = 20.dp, top = 10.dp, end = 20.dp, bottom = 10.dp),
     ) {
-        AiModelLabel(text = modelName, colors = colors)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(end = 48.dp),
-        ) {
+        if (prefillVisible) {
+            PrefillStatusRow(
+                text = prefillText,
+                liveUpdate = livePrefill,
+                colors = colors,
+            )
+        }
+
+        if (hasThinking && normalizedThinking != null) {
+            Row(
+                modifier = Modifier
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {
+                            if (liveThinking) thinkingAutoExpanded = true
+                            thinkingExpanded = !thinkingExpandedVisual
+                            if (item.isGenerating) state.onStreamingRender()
+                        },
+                    )
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (thinkingExpandedVisual) "▾" else "▸",
+                    color = colors.textTertiary,
+                    fontSize = 13.sp,
+                    lineHeight = 13.sp,
+                )
+                Text(
+                    text = stringResource(
+                        if (parsed.isThinking) R.string.thinking_in_progress
+                        else R.string.thinking_process,
+                    ),
+                    modifier = Modifier.padding(start = 4.dp),
+                    color = colors.textTertiary,
+                    fontSize = 13.sp,
+                    lineHeight = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            if (thinkingExpandedVisual) {
+                MarkdownTextView(
+                    markdown = normalizedThinking,
+                    viewId = R.id.tv_thinking_text,
+                    renderer = thinkingRenderer,
+                    useTables = thinkingWithTables,
+                    tablePlugin = markdownRenderers.tablePlugin,
+                    onContentLayoutChanged = onContentLayoutChanged,
+                    isGenerating = item.isGenerating,
+                    color = colors.textSecondary,
+                    linkColor = colors.link,
+                    fontSizeSp = 14f,
+                    lineSpacingExtraDp = 3.5f,
+                    lineSpacingMultiplier = 1f,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 4.dp, top = 4.dp, bottom = 8.dp),
+                )
+            }
+            if (!parsed.answer.isBlank()) {
+                Box(
+                    modifier = Modifier
+                        .padding(bottom = 10.dp)
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(colors.hairline),
+                )
+            }
+        }
+
+        val toolSummary = item.toolSummary
+        if (!toolSummary.isNullOrBlank()) {
+            val detailsText = item.toolDetails.orEmpty()
+            val hasDetails = detailsText.isNotBlank()
+            val toolExpandedVisual = hasDetails && toolActivityExpanded
+            val toolShape = RoundedCornerShape(8.dp)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(colors.surfaceVariant)
-                    .padding(12.dp),
+                    .padding(bottom = 6.dp),
             ) {
-                if (prefillVisible) {
-                    PrefillStatusRow(
-                        text = prefillText,
-                        liveUpdate = livePrefill,
-                        colors = colors,
-                    )
-                }
-
-                if (hasThinking && normalizedThinking != null) {
-                    Row(
-                        modifier = Modifier
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {
-                                    if (liveThinking) thinkingAutoExpanded = true
-                                    thinkingExpanded = !thinkingExpandedVisual
-                                    if (item.isGenerating) state.onStreamingRender()
-                                },
-                            )
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = if (thinkingExpandedVisual) "▾" else "▸",
-                            color = colors.onSurfaceVariant.copy(alpha = 0.6f),
-                            fontSize = 13.sp,
-                            lineHeight = 13.sp,
-                        )
-                        Text(
-                            text = stringResource(
-                                if (parsed.isThinking) R.string.thinking_in_progress
-                                else R.string.thinking_process,
-                            ),
-                            modifier = Modifier.padding(start = 4.dp),
-                            color = colors.onSurfaceVariant.copy(alpha = 0.6f),
-                            fontSize = 13.sp,
-                            lineHeight = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                    if (thinkingExpandedVisual) {
-                        MarkdownTextView(
-                            markdown = normalizedThinking,
-                            viewId = R.id.tv_thinking_text,
-                            renderer = thinkingRenderer,
-                            useTables = thinkingWithTables,
-                            tablePlugin = markdownRenderers.tablePlugin,
-                            onContentLayoutChanged = onContentLayoutChanged,
-                            isGenerating = item.isGenerating,
-                            color = colors.onSurfaceVariant,
-                            fontSizeSp = 13f,
-                            lineSpacingMultiplier = 1.15f,
-                            viewAlpha = 0.7f,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 4.dp, top = 4.dp, bottom = 8.dp),
-                        )
-                    }
-                    if (!parsed.answer.isBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .padding(bottom = 8.dp)
-                                .fillMaxWidth()
-                                .height(0.5.dp)
-                                .background(colors.onSurfaceVariant.copy(alpha = 0.15f)),
-                        )
-                    }
-                }
-
-                val toolSummary = item.toolSummary
-                if (!toolSummary.isNullOrBlank()) {
-                    val detailsText = item.toolDetails.orEmpty()
-                    val hasDetails = detailsText.isNotBlank()
-                    val toolExpandedVisual = hasDetails && toolActivityExpanded
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(colors.monitorBadgeOkBg)
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    onClick = {
-                                        if (hasDetails) {
-                                            toolActivityExpanded = !toolActivityExpanded
-                                        }
-                                    },
-                                )
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = if (toolExpandedVisual) "▾" else "▸",
-                                color = colors.onSurfaceVariant,
-                                fontSize = 11.5.sp,
-                                lineHeight = 12.sp,
-                            )
-                            Text(
-                                text = toolSummary,
-                                modifier = Modifier.padding(start = 4.dp),
-                                color = colors.onSurfaceVariant,
-                                fontSize = 11.5.sp,
-                                lineHeight = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                        if (toolExpandedVisual) {
-                            val selectionColors = rememberChatSelectionColors(colors.primary)
-                            CompositionLocalProvider(
-                                LocalTextSelectionColors provides selectionColors,
-                            ) {
-                                SelectionContainer {
-                                    Text(
-                                        text = detailsText,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(start = 4.dp, top = 4.dp)
-                                            .alpha(0.82f),
-                                        color = colors.onSurfaceVariant,
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 16.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
+                Row(
+                    modifier = Modifier
+                        .clip(toolShape)
+                        .background(colors.composerBg, toolShape)
+                        .border(1.dp, colors.composerStroke, toolShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {
+                                if (hasDetails) {
+                                    toolActivityExpanded = !toolActivityExpanded
                                 }
-                            }
+                            },
+                        )
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (toolExpandedVisual) "▾" else "▸",
+                        color = colors.textSecondary,
+                        fontSize = 11.5.sp,
+                        lineHeight = 12.sp,
+                    )
+                    Text(
+                        text = toolSummary,
+                        modifier = Modifier.padding(start = 4.dp),
+                        color = colors.textSecondary,
+                        fontSize = 11.5.sp,
+                        lineHeight = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                if (toolExpandedVisual) {
+                    val selectionColors = rememberChatSelectionColors(colors.primary)
+                    CompositionLocalProvider(
+                        LocalTextSelectionColors provides selectionColors,
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = detailsText,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 4.dp, top = 4.dp),
+                                color = colors.textSecondary,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
                         }
                     }
-                }
-
-                if (statusLineVisible) {
-                    Text(
-                        text = statusLineText.orEmpty(),
-                        modifier = Modifier
-                            .padding(bottom = 6.dp)
-                            .semantics { liveRegion = LiveRegionMode.Polite },
-                        color = colors.onSurfaceVariant.copy(alpha = 0.8f),
-                        fontSize = 13.sp,
-                        lineHeight = 15.sp,
-                    )
-                }
-
-                if (answerPlan != null) {
-                    MarkdownTextView(
-                        markdown = answerPlan.committedText,
-                        viewId = R.id.tv_ai_text,
-                        renderer = if (answerPlan.useTablePlugin) markdownRenderers.markwon
-                            else markdownRenderers.streamingMarkwon,
-                        useTables = answerPlan.useTablePlugin,
-                        tablePlugin = markdownRenderers.tablePlugin,
-                        onContentLayoutChanged = onContentLayoutChanged,
-                        isGenerating = item.isGenerating,
-                        color = colors.onSurfaceVariant,
-                        fontSizeSp = 15f,
-                        lineSpacingMultiplier = 1.2f,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                val pendingTail = answerPlan?.pendingTailText
-                if (pendingTail != null) {
-                    Text(
-                        text = pendingTail,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 2.dp),
-                        color = colors.onSurfaceVariant,
-                        fontSize = 15.sp,
-                        lineHeight = 21.sp,
-                    )
                 }
             }
+        }
+
+        if (statusLineVisible) {
+            Text(
+                text = statusLineText.orEmpty(),
+                modifier = Modifier
+                    .padding(bottom = 6.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                color = colors.textSecondary,
+                fontSize = 13.sp,
+                lineHeight = 16.sp,
+            )
+        }
+
+        if (answerPlan != null) {
+            MarkdownTextView(
+                markdown = answerPlan.committedText,
+                viewId = R.id.tv_ai_text,
+                renderer = if (answerPlan.useTablePlugin) markdownRenderers.markwon
+                    else markdownRenderers.streamingMarkwon,
+                useTables = answerPlan.useTablePlugin,
+                tablePlugin = markdownRenderers.tablePlugin,
+                onContentLayoutChanged = onContentLayoutChanged,
+                isGenerating = item.isGenerating,
+                color = colors.textPrimary,
+                linkColor = colors.link,
+                fontSizeSp = 15.5f,
+                lineSpacingExtraDp = 4.5f,
+                lineSpacingMultiplier = 1f,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        val pendingTail = answerPlan?.pendingTailText
+        if (pendingTail != null) {
+            Text(
+                text = pendingTail,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
+                color = colors.textPrimary,
+                fontSize = 15.5.sp,
+                lineHeight = 22.sp,
+            )
         }
 
         if (metricsText != null) {
@@ -1803,8 +1808,8 @@ private fun AiMessageItem(
                 text = metricsText,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, top = 5.dp, end = 48.dp),
-                color = colors.onSurfaceVariant.copy(alpha = 0.72f),
+                    .padding(top = 8.dp),
+                color = colors.textTertiary,
                 fontSize = 11.sp,
                 lineHeight = 15.sp,
             )
@@ -1814,8 +1819,8 @@ private fun AiMessageItem(
                 text = compactionBadgeText,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, top = 3.dp, end = 48.dp),
-                color = colors.onSurfaceVariant.copy(alpha = 0.72f),
+                    .padding(top = 3.dp),
+                color = colors.textTertiary,
                 fontSize = 11.sp,
                 lineHeight = 15.sp,
             )
@@ -1823,7 +1828,7 @@ private fun AiMessageItem(
 
         if (actionsVisible) {
             FlowRow(
-                modifier = Modifier.padding(start = 4.dp, top = 2.dp),
+                modifier = Modifier.padding(top = 2.dp),
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 ChatTextAction(
@@ -1834,14 +1839,14 @@ private fun AiMessageItem(
                     modifier = Modifier.homeResourceId("btn_copy_response"),
                     iconRes = R.drawable.ic_copy,
                     iconSize = 15.dp,
-                    iconSpacing = 4.dp,
+                    iconSpacing = 5.dp,
                     fontSize = 12.sp,
                     lineHeight = 14.sp,
-                    minHeight = 48.dp,
+                    minHeight = 40.dp,
                     contentPadding = PaddingValues(
-                        start = 8.dp,
+                        start = 0.dp,
                         top = 4.dp,
-                        end = 10.dp,
+                        end = 12.dp,
                         bottom = 4.dp,
                     ),
                     colors = colors,
@@ -1858,8 +1863,8 @@ private fun AiMessageItem(
                         text = stringResource(R.string.omni_meeting_minutes_organize),
                         fontSize = 12.sp,
                         lineHeight = 15.sp,
-                        minHeight = 48.dp,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        minHeight = 40.dp,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         colors = colors,
                         onClick = { callbacks.onCallRecapAction(recap, true) },
                     )
@@ -1875,10 +1880,10 @@ private fun AiMessageItem(
                         modifier = Modifier.homeResourceId("btn_copy_code"),
                         iconRes = R.drawable.ic_copy,
                         iconSize = 15.dp,
-                        iconSpacing = 4.dp,
+                        iconSpacing = 5.dp,
                         fontSize = 12.sp,
                         lineHeight = 14.sp,
-                        minHeight = 48.dp,
+                        minHeight = 40.dp,
                         contentPadding = PaddingValues(
                             start = 8.dp,
                             top = 4.dp,
@@ -1921,7 +1926,7 @@ private fun AiMessageItem(
             StopGeneratingAction(
                 callbacks = callbacks,
                 colors = colors,
-                modifier = Modifier.padding(top = 4.dp),
+                modifier = Modifier.padding(top = 8.dp),
             )
         }
     }
@@ -1947,7 +1952,7 @@ private fun SpeakResponseButton(
             .clip(CircleShape)
             .clickable(
                 interactionSource = interactionSource,
-                indication = ripple(bounded = false, color = colors.primary.copy(alpha = 0.12f)),
+                indication = ripple(bounded = false, color = colors.textSecondary.copy(alpha = 0.16f)),
                 role = Role.Button,
                 onClick = {
                     if (state.isCurrentInstance(item)) {
@@ -1966,8 +1971,8 @@ private fun SpeakResponseButton(
                 if (speaking) R.drawable.ic_stop_circle else R.drawable.ic_volume_up,
             ),
             contentDescription = null,
-            tint = colors.primary,
-            modifier = Modifier.size(24.dp),
+            tint = if (speaking) colors.textPrimary else colors.textSecondary,
+            modifier = Modifier.size(18.dp),
         )
     }
 }
@@ -1978,31 +1983,39 @@ private fun StopGeneratingAction(
     colors: ChatColors,
     modifier: Modifier = Modifier,
 ) {
-    ChatTextAction(
-        text = stringResource(R.string.stop_generating),
-        iconRes = R.drawable.ic_pause,
-        iconSize = 16.dp,
-        iconSpacing = 8.dp,
-        fontSize = 13.sp,
-        lineHeight = 15.sp,
-        minHeight = 40.dp,
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-        colors = colors,
-        modifier = modifier.homeResourceId("btn_stop_generating"),
+    val label = stringResource(R.string.stop_generating)
+    OutlinedButton(
         onClick = { callbacks.onStopClick?.invoke() },
-    )
-}
-
-@Composable
-private fun AiModelLabel(text: String, colors: ChatColors) {
-    Text(
-        text = text,
-        modifier = Modifier.padding(start = 6.dp, bottom = 4.dp),
-        color = colors.onSurfaceVariant.copy(alpha = 0.62f),
-        fontSize = 12.sp,
-        lineHeight = 14.sp,
-        fontWeight = FontWeight.Bold,
-    )
+        modifier = modifier
+            .defaultMinSize(minHeight = 36.dp)
+            .homeResourceId("btn_stop_generating")
+            .semantics(mergeDescendants = true) {
+                this.text = AnnotatedString(label)
+            },
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, colors.composerStroke),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = Color.Transparent,
+            contentColor = colors.textPrimary,
+        ),
+        contentPadding = PaddingValues(start = 12.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_pause),
+            contentDescription = null,
+            tint = colors.textPrimary,
+            modifier = Modifier.size(16.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            color = colors.textPrimary,
+            fontSize = 13.sp,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.clearAndSetSemantics {},
+        )
+    }
 }
 
 @Composable
@@ -2036,7 +2049,7 @@ private fun PrefillStatusRow(
         ) {
             CircularProgressIndicator(
                 modifier = Modifier.size(16.dp),
-                color = colors.primary,
+                color = colors.textSecondary,
                 trackColor = Color.Transparent,
                 strokeWidth = 2.dp,
             )
@@ -2047,7 +2060,7 @@ private fun PrefillStatusRow(
                 .padding(start = 8.dp)
                 .alpha(prefillAlpha.value)
                 .semantics { liveRegion = LiveRegionMode.Polite },
-            color = colors.onSurfaceVariant,
+            color = colors.textSecondary,
             fontSize = 13.sp,
             lineHeight = 15.sp,
         )
@@ -2076,7 +2089,7 @@ private fun ChatTextAction(
             .clip(RoundedCornerShape(20.dp))
             .clickable(
                 interactionSource = interactionSource,
-                indication = ripple(color = colors.primary.copy(alpha = 0.12f)),
+                indication = ripple(color = colors.textSecondary.copy(alpha = 0.14f)),
                 role = Role.Button,
                 onClick = onClick,
             )
@@ -2091,14 +2104,14 @@ private fun ChatTextAction(
             Icon(
                 painter = painterResource(iconRes),
                 contentDescription = null,
-                tint = colors.primary,
+                tint = colors.textSecondary,
                 modifier = Modifier.size(iconSize),
             )
             Spacer(Modifier.width(iconSpacing))
         }
         Text(
             text = text,
-            color = colors.primary,
+            color = colors.textSecondary,
             fontSize = fontSize,
             lineHeight = lineHeight,
             fontWeight = fontWeight,
@@ -2155,31 +2168,28 @@ private fun ImageResultItem(
     val showParams = params.isNotEmpty() && !displayed.isGenerating && displayed.error == null
     val modelLabel = displayed.imageModelName ?: imageDesc
 
+    val imageCardShape = RoundedCornerShape(16.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(start = 20.dp, top = 10.dp, end = 20.dp, bottom = 10.dp),
     ) {
         Text(
             text = modelLabel,
-            modifier = Modifier.padding(start = 6.dp, bottom = 4.dp),
-            color = colors.onSurfaceVariant.copy(alpha = 0.62f),
+            modifier = Modifier.padding(bottom = 6.dp),
+            color = colors.textTertiary,
             fontSize = 12.sp,
             lineHeight = 14.sp,
-            fontWeight = FontWeight.Bold,
+            fontWeight = FontWeight.Medium,
         )
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(end = 48.dp),
+                .clip(imageCardShape)
+                .background(colors.composerBg, imageCardShape)
+                .border(1.dp, colors.composerStroke, imageCardShape)
+                .padding(8.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(colors.surfaceVariant)
-                    .padding(8.dp),
-            ) {
                 if (displayed.isGenerating) {
                     Column(
                         modifier = Modifier
@@ -2194,7 +2204,7 @@ private fun ImageResultItem(
                                     .fillMaxWidth()
                                     .height(4.dp),
                                 color = colors.primary,
-                                trackColor = colors.surfaceVariant,
+                                trackColor = colors.composerStroke,
                             )
                         } else {
                             val percent = (fraction * 100f).toInt().coerceIn(0, 100)
@@ -2204,7 +2214,7 @@ private fun ImageResultItem(
                                     .fillMaxWidth()
                                     .height(4.dp),
                                 color = colors.primary,
-                                trackColor = colors.surfaceVariant,
+                                trackColor = colors.composerStroke,
                             )
                         }
                         Text(
@@ -2277,7 +2287,7 @@ private fun ImageResultItem(
                                 onClick = { callbacks.onImageClick?.invoke(availablePath) },
                             )
                             .padding(horizontal = 6.dp, vertical = 4.dp),
-                        color = colors.primary,
+                        color = colors.textSecondary,
                         fontSize = 11.sp,
                         lineHeight = 13.sp,
                     )
@@ -2291,7 +2301,7 @@ private fun ImageResultItem(
                                 .clickable(
                                     interactionSource = interactionSource,
                                     indication = ripple(
-                                        color = colors.primary.copy(alpha = 0.12f),
+                                        color = colors.textSecondary.copy(alpha = 0.14f),
                                     ),
                                     onClick = {
                                         if (state.isCurrentInstance(displayed)) {
@@ -2300,7 +2310,7 @@ private fun ImageResultItem(
                                     },
                                 )
                                 .padding(horizontal = 6.dp, vertical = 8.dp),
-                            color = colors.primary,
+                            color = colors.textPrimary,
                             fontSize = 12.sp,
                             lineHeight = 14.sp,
                         )
@@ -2325,15 +2335,14 @@ private fun ImageResultItem(
                         lineHeight = 15.sp,
                     )
                 }
-            }
         }
         if (showParams) {
             Text(
                 text = paramsText,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, top = 5.dp, end = 48.dp),
-                color = colors.onSurfaceVariant.copy(alpha = 0.72f),
+                    .padding(top = 6.dp),
+                color = colors.textTertiary,
                 fontSize = 11.sp,
                 lineHeight = 13.sp,
             )
@@ -2425,8 +2434,10 @@ private fun MarkdownTextView(
     tablePlugin: TablePlugin?,
     isGenerating: Boolean,
     color: Color,
+    linkColor: Color,
     fontSizeSp: Float,
-    lineSpacingMultiplier: Float,
+    lineSpacingExtraDp: Float = 0f,
+    lineSpacingMultiplier: Float = 1f,
     viewAlpha: Float = 1f,
     modifier: Modifier = Modifier,
     onContentLayoutChanged: () -> Unit,
@@ -2453,8 +2464,14 @@ private fun MarkdownTextView(
                 }
                 breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
-                setLineSpacing(0f, lineSpacingMultiplier)
+                val extraPx = TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP,
+                    lineSpacingExtraDp,
+                    context.resources.displayMetrics,
+                )
+                setLineSpacing(extraPx, lineSpacingMultiplier)
                 setTextColor(color.toArgb())
+                setLinkTextColor(linkColor.toArgb())
                 alpha = viewAlpha
                 setTextIsSelectable(true)
                 text = ""
@@ -2462,10 +2479,19 @@ private fun MarkdownTextView(
         },
         update = { view ->
             val colorArgb = color.toArgb()
+            val linkArgb = linkColor.toArgb()
             view.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
-            view.setLineSpacing(0f, lineSpacingMultiplier)
+            val extraPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP,
+                lineSpacingExtraDp,
+                view.resources.displayMetrics,
+            )
+            view.setLineSpacing(extraPx, lineSpacingMultiplier)
             if (view.currentTextColor != colorArgb) {
                 view.setTextColor(colorArgb)
+            }
+            if (view.linkTextColors?.defaultColor != linkArgb) {
+                view.setLinkTextColor(linkArgb)
             }
             if (view.alpha != viewAlpha) {
                 view.alpha = viewAlpha
@@ -2509,7 +2535,7 @@ private fun ReplyFileButton(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 )
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                val pad = (14f * context.resources.displayMetrics.density).toInt()
+                val pad = (16f * context.resources.displayMetrics.density).toInt()
                 setPadding(pad, pad, pad, pad)
                 this.contentDescription = replyFileDescription
                 val tv = TypedValue()
@@ -2526,7 +2552,7 @@ private fun ReplyFileButton(
         update = { view ->
             view.tag = item
             view.setImageResource(R.drawable.ic_share)
-            view.imageTintList = ColorStateList.valueOf(colors.primary.toArgb())
+            view.imageTintList = ColorStateList.valueOf(colors.textSecondary.toArgb())
             view.contentDescription = replyFileDescription
             view.setOnClickListener { anchor ->
                 if (anchor.tag === item && state.isCurrentInstance(item)) {
