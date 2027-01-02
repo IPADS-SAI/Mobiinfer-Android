@@ -206,6 +206,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupModelList()
         ModelImportController(this, ::refreshStates)
         setupOrphanedModelStorage()
+        setupHfMirrorSetting()
         setupVisionResolution()
         setupImageScale()
         setupMemoryBudget()
@@ -1585,6 +1586,98 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btn_clean_orphaned_models).setOnClickListener {
             confirmCleanOrphanedModelStorage()
         }
+    }
+
+    private fun setupHfMirrorSetting() {
+        findViewById<View>(R.id.card_hf_mirror).setOnClickListener {
+            showHfMirrorDialog()
+        }
+        updateHfMirrorUi()
+    }
+
+    private fun updateHfMirrorUi() {
+        val mirror = ModelPrefsStore.getHfMirrorUrl(this)
+        val endpoint = mirror.ifEmpty { ModelDownloadMirrors.OFFICIAL_HF_BASE_URL }
+        findViewById<TextView>(R.id.tv_hf_mirror_current).text =
+            getString(R.string.hf_mirror_current_format, endpoint)
+    }
+
+    private fun showHfMirrorDialog() {
+        val current = ModelPrefsStore.getHfMirrorUrl(this)
+        val options = arrayOf(
+            getString(R.string.hf_mirror_option_official),
+            ModelDownloadMirrors.HF_MIRROR_PRESET_URL,
+            getString(R.string.hf_mirror_option_custom),
+        )
+        val checkedIndex = when {
+            current.isEmpty() -> 0
+            current == ModelDownloadMirrors.HF_MIRROR_PRESET_URL -> 1
+            else -> 2
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.hf_mirror_title)
+            .setSingleChoiceItems(options, checkedIndex) { dialog, which ->
+                when (which) {
+                    0 -> {
+                        applyHfMirrorSelection("")
+                        dialog.dismiss()
+                    }
+                    1 -> {
+                        applyHfMirrorSelection(ModelDownloadMirrors.HF_MIRROR_PRESET_URL)
+                        dialog.dismiss()
+                    }
+                    2 -> {
+                        dialog.dismiss()
+                        showCustomHfMirrorDialog(current)
+                    }
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showCustomHfMirrorDialog(currentMirror: String) {
+        val editText = EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_URI
+            hint = ModelDownloadMirrors.HF_MIRROR_PRESET_URL
+            setText(currentMirror)
+            setSelection(text.length)
+            maxLines = 1
+        }
+        val horizontalPadding = (24 * resources.displayMetrics.density).toInt()
+        val verticalPadding = (8 * resources.displayMetrics.density).toInt()
+        val container = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(horizontalPadding, verticalPadding, horizontalPadding, 0)
+            addView(editText)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.hf_mirror_custom_dialog_title)
+            .setView(container)
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok, null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val normalized = ModelDownloadMirrors.normalizeCustomHfBaseUrl(editText.text?.toString())
+            if (normalized == null) {
+                editText.error = getString(R.string.hf_mirror_invalid_url)
+                Toast.makeText(this, R.string.hf_mirror_invalid_url, Toast.LENGTH_SHORT).show()
+            } else {
+                applyHfMirrorSelection(normalized)
+                dialog.dismiss()
+            }
+        }
+    }
+
+    private fun applyHfMirrorSelection(mirrorUrl: String) {
+        ModelPrefsStore.setHfMirrorUrl(this, mirrorUrl)
+        updateHfMirrorUi()
+        val effective = ModelPrefsStore.getHfMirrorUrl(this)
+            .ifEmpty { ModelDownloadMirrors.OFFICIAL_HF_BASE_URL }
+        RuntimeLogBuffer.log("hf-mirror", "Endpoint=$effective")
+        Toast.makeText(this, R.string.hf_mirror_updated_toast, Toast.LENGTH_SHORT).show()
     }
 
     private fun renderOrphanedModelStorage(orphans: List<ModelStorage.OrphanedModelDir>) {
