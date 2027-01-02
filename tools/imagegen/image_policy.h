@@ -785,7 +785,7 @@ static_assert(static_cast<uint32_t>(mobiinfer::RamTier::RAM_24G_PLUS) == IMAGEGE
 inline constexpr int32_t kMinSupportedHexagonArch = 73;
 inline constexpr int32_t kMaxSupportedHexagonArch = 1000;
 inline constexpr int32_t kHyperOsCapacityMarginMb = 768;
-inline constexpr int32_t kLowMemCapacityMarginMb  = 768;
+inline constexpr int32_t kLowMemCapacityMarginMb  = 128;
 
 inline imagegen_ram_tier ram_tier_to_imagegen_c(mobiinfer::RamTier tier) {
     return static_cast<imagegen_ram_tier>(static_cast<uint32_t>(tier));

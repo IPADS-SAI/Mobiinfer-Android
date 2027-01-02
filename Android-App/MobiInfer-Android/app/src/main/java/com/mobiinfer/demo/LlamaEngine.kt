@@ -1737,6 +1737,8 @@ class LlamaEngine private constructor(
     /** True when the currently loaded model runs Hexagon NPU MoE (shared prefill delta pool). */
     val isLoadedModelHexagonMoe: Boolean get() = loadedModelIsMoe
 
+    internal val isLoadedModelImported: Boolean get() = loadedModelInfo?.isLocal == true
+
     /** True when the user-facing Local API (`:8080`) is currently exposed to external clients. */
     val isLocalApiUserExposed: Boolean get() = localApiCoordinator.isUserExposed
 

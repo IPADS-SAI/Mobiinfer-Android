@@ -524,6 +524,43 @@ class EngineCapabilityArbitratorTest {
     }
 
     @Test
+    fun imageApiRequiresDenseHexagonAndImportedGgufReleaseWithAmpleMemory() {
+        val runtime = runtime(ramBytes = 24_000_000_000L)
+        val quarantine = RuntimeBackendQuarantine()
+        for ((backend, imported) in listOf(RuntimeBackend.NPU_HEXAGON to false, RuntimeBackend.GPU_VULKAN to true)) {
+            assertEquals(
+                DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST,
+                ImageLocalApiController.resolveCoexistenceAction(
+                    runtime = runtime,
+                    memory = healthyMemory(8L),
+                    llamaLoaded = true,
+                    llamaBusy = false,
+                    llamaIsMoe = false,
+                    llmExternalApiExposed = false,
+                    requiredBytes = 4L * gib,
+                    quarantine = quarantine,
+                    loadedBackend = backend,
+                    llamaIsImported = imported,
+                ),
+            )
+            val decision = EngineCapabilityArbitrator.evaluateImageGen(
+                runtime = runtime,
+                probed = true,
+                memory = healthyMemory(8L),
+                stacks = EngineCapabilityArbitrator.ActiveStacksSnapshot(
+                    llmLoaded = true,
+                    llmBackend = backend,
+                    llmIsImported = imported,
+                ),
+                requiredBytes = 4L * gib,
+                quarantine = quarantine,
+            )
+            assertEquals(EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST, decision.status)
+            assertEquals(setOf(EngineCapabilityArbitrator.PeerStack.LLM), decision.evictTargets)
+        }
+    }
+
+    @Test
     fun unsupportedPathsAndAbiSchemaMismatchesAreRejectedBeforeNativeLoad() {
         val q = RuntimeBackendQuarantine()
         // Unsupported ABI / SDK for TTS and ImageGen.

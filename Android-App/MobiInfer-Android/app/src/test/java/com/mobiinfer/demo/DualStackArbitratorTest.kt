@@ -123,6 +123,29 @@ class DualStackArbitratorTest {
     }
 
     @Test
+    fun imageMemoryBudgetRequiresDenseHexagonAndImportedGgufReleaseEvenWhenWarm() {
+        val residentModels = listOf(
+            RuntimeBackend.NPU_HEXAGON to false,
+            RuntimeBackend.GPU_VULKAN to true,
+            RuntimeBackend.CPU to true,
+        )
+        for ((backend, imported) in residentModels) {
+            for (warm in listOf(false, true)) {
+                assertFalse(
+                    "backend=$backend imported=$imported warm=$warm",
+                    MemoryBudget.fitsAlongsideLanguageModel(
+                        availableBytes = 24L * gib,
+                        imageFootprintBytes = 9L * gib,
+                        imageAlreadyWarm = warm,
+                        loadedBackend = backend,
+                        isLoadedLanguageModelImported = imported,
+                    ),
+                )
+            }
+        }
+    }
+
+    @Test
     fun llmAdmissionEnforcesImageMutualExclusionMoeReleaseAndAsyncTeardownDrain() {
         // Active image draw always rejects LLM regardless of model type or RAM.
         assertEquals(

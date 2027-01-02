@@ -1694,10 +1694,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         etInput.setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) {
-                collapseAppBar()
-                scrollToBottom()
-            }
+            if (hasFocus) collapseAppBar()
         }
     }
 

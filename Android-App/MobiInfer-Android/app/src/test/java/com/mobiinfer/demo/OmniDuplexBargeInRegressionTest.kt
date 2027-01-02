@@ -66,7 +66,7 @@ class OmniDuplexBargeInRegressionTest {
                     balancedMin < lowMin,
                 )
 
-                // Verify onset frame counts at loud clear speech (0.12 RMS): HIGH <= BALANCED <= LOW.
+                // Check onset on clear speech above every RMS floor.
                 val highOnset = measureOnsetFrames(
                     rms = 0.12,
                     aecEnabled = aecEnabled,
@@ -86,26 +86,14 @@ class OmniDuplexBargeInRegressionTest {
                     sensitivity = DuplexBargeInSensitivity.LOW,
                 )
 
-                assertTrue(
-                    "Expected onset HIGH ($highOnset) <= BALANCED ($balancedOnset) <= LOW ($lowOnset)",
-                    highOnset in 1..balancedOnset && balancedOnset <= lowOnset,
-                )
-                // Promptness guarantee: <= 40 ms (2 frames) for HIGH/BALANCED AEC, <= 60 ms LOW AEC, <= 80 ms non-AEC.
-                val maxAllowedFrames = when {
-                    aecEnabled && level <= 1.0f -> if (lowOnset == 3) 3 else 3
-                    else -> 4
-                }
-                assertTrue("Onset frames exceeded promptness bound: $lowOnset", lowOnset <= maxAllowedFrames)
+                val expected = if (aecEnabled) listOf(3, 5, 7) else listOf(4, 6, 8)
+                assertEquals(expected, listOf(highOnset, balancedOnset, lowOnset))
             }
         }
     }
 
     @Test
     fun aecEchoBleedBelowThresholdNeverFalseTriggersWhileGenuineUserSpeechTriggersPromptly() {
-        // AEC playback at playbackLevel = 0.5f:
-        //   HIGH floor     = max(0.0035, (0.0055 + 0.005) * 0.70) = 0.00735 (2 frames = 40 ms)
-        //   BALANCED floor = 0.0055 + 0.005                       = 0.01050 (2 frames = 40 ms)
-        //   LOW floor      = 0.0105 * 1.45                        = 0.015225 (3 frames = 60 ms)
         data class Case(
             val sensitivity: DuplexBargeInSensitivity,
             val echoBleedRms: Double,
@@ -114,9 +102,9 @@ class OmniDuplexBargeInRegressionTest {
         )
 
         val cases = listOf(
-            Case(DuplexBargeInSensitivity.HIGH, echoBleedRms = 0.0055, genuineSpeechRms = 0.0095, expectedOnsetFrames = 2),
-            Case(DuplexBargeInSensitivity.BALANCED, echoBleedRms = 0.0085, genuineSpeechRms = 0.0135, expectedOnsetFrames = 2),
-            Case(DuplexBargeInSensitivity.LOW, echoBleedRms = 0.0130, genuineSpeechRms = 0.0200, expectedOnsetFrames = 3),
+            Case(DuplexBargeInSensitivity.HIGH, echoBleedRms = 0.011, genuineSpeechRms = 0.016, expectedOnsetFrames = 3),
+            Case(DuplexBargeInSensitivity.BALANCED, echoBleedRms = 0.016, genuineSpeechRms = 0.024, expectedOnsetFrames = 5),
+            Case(DuplexBargeInSensitivity.LOW, echoBleedRms = 0.024, genuineSpeechRms = 0.034, expectedOnsetFrames = 7),
         )
 
         for (c in cases) {
@@ -160,6 +148,45 @@ class OmniDuplexBargeInRegressionTest {
     }
 
     @Test
+    fun balancedPlaybackIgnoresShortBurstsEvenWhenTheyContainVoicing() {
+        for (aecEnabled in listOf(true, false)) {
+            for (burstFrames in 2..3) {
+                // A cough-like voiced burst can pass the spectral gate but is too short.
+                val burst = voice(burstFrames, 0.15).copyOf(12 * FRAME_SIZE)
+                assertFalse(triggersBargeIn(OmniAudioVad(), burst, aecEnabled, sensitivity = DuplexBargeInSensitivity.BALANCED))
+            }
+        }
+    }
+
+    @Test
+    fun balancedPlaybackRejectsSustainedAperiodicRustleAndAcceptsVoicedSpeech() {
+        val broadband = noise(21, 0.16)
+        // Smooth white noise to put its ZCR and difference energy in the speech band.
+        val rustle = ShortArray(20 * FRAME_SIZE) { sample ->
+            var sum = 0
+            for (tap in 0 until 8) sum += broadband[sample + tap]
+            (sum / 4).toShort()
+        }
+        val idleVad = OmniAudioVad()
+        assertTrue(OmniAudioVad.hasAudibleSpeech(rustle))
+        assertFalse(idleVad.processFrame(rustle))
+        assertTrue(idleVad.processFrame(rustle, FRAME_SIZE))
+
+        for (aecEnabled in listOf(true, false)) {
+            val vad = OmniAudioVad()
+            repeat(20) { frame ->
+                assertFalse(vad.processFrame(rustle, frame * FRAME_SIZE, playing = true, aecEnabled = aecEnabled))
+                assertTrue(vad.frameRms > 0.07)
+                assertFalse(vad.bargeIn)
+            }
+            assertEquals(
+                if (aecEnabled) 5 else 6,
+                measureOnsetFrames(0.10, aecEnabled, 0.5f, DuplexBargeInSensitivity.BALANCED),
+            )
+        }
+    }
+
+    @Test
     fun noisyRoomSnrGateMaintainsMonotonicOrderingAcrossSensitivities() {
         val roomNoise = noise(150, 0.015, seed = 42)
         val highVad = OmniAudioVad()
@@ -172,19 +199,19 @@ class OmniDuplexBargeInRegressionTest {
         }
 
         // With roomFloor ~ 0.015 and AEC playbackLevel = 0f:
-        //   HIGH     SNR gate ~ 0.015 * 2.3 * 0.88 = 0.0304
-        //   BALANCED SNR gate ~ 0.015 * 2.3        = 0.0345
-        //   LOW      SNR gate ~ 0.015 * 2.3 * 1.15 = 0.0397
-        val softVoice = tone(6, 0.032, 240)
+        //   HIGH     SNR gate ~ 0.015 * 2.8 * 0.88 = 0.0370
+        //   BALANCED SNR gate ~ 0.015 * 2.8        = 0.0420
+        //   LOW      SNR gate ~ 0.015 * 2.8 * 1.15 = 0.0483
+        val softVoice = tone(9, 0.039, 240)
         assertTrue(triggersBargeIn(highVad, softVoice, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.HIGH))
         assertFalse(triggersBargeIn(balancedVad, softVoice, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.BALANCED))
         assertFalse(triggersBargeIn(lowVad, softVoice, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.LOW))
 
-        val midVoice = tone(6, 0.037, 240)
+        val midVoice = tone(9, 0.045, 240)
         assertTrue(triggersBargeIn(balancedVad, midVoice, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.BALANCED))
         assertFalse(triggersBargeIn(lowVad, midVoice, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.LOW))
 
-        val strongVoice = tone(6, 0.045, 240)
+        val strongVoice = tone(9, 0.054, 240)
         assertTrue(triggersBargeIn(lowVad, strongVoice, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.LOW))
     }
 
@@ -217,9 +244,10 @@ class OmniDuplexBargeInRegressionTest {
         assertTrue(buffer.playing)
 
         // User barges in mid-turn via AEC-enabled VAD.
-        val userSpeech = voice(4, 0.025)
+        val userSpeech = voice(5, 0.030)
         var detectedBargeIn = false
-        repeat(4) { frame ->
+        var previousSpeech = false
+        repeat(5) { frame ->
             val speech = vad.processFrame(
                 userSpeech,
                 offset = frame * FRAME_SIZE,
@@ -231,12 +259,14 @@ class OmniDuplexBargeInRegressionTest {
             val decision = OmniVoiceSession.evaluateCaptureSpeechFrame(
                 vadBargeIn = vad.bargeIn,
                 frameHasSpeech = speech,
-                prevFrameHasSpeech = frame > 0,
+                prevFrameHasSpeech = previousSpeech,
                 modelSpeakingTurnActive = true,
                 bargeInPendingCommit = false,
                 quietSpeechFrames = OmniVoiceSession.SPEECH_ONSET_QUIET_FRAMES,
                 cameraEnabled = true,
             )
+            previousSpeech = speech
+            assertEquals(frame == 4, decision.triggerBargeIn)
             if (decision.triggerBargeIn) {
                 detectedBargeIn = true
                 assertFalse(decision.triggerSpeechOnsetCamera)
@@ -400,7 +430,7 @@ class OmniDuplexBargeInRegressionTest {
         var rms = 0.0020
         while (rms <= 0.1200) {
             val vad = OmniAudioVad()
-            if (triggersBargeIn(vad, voice(6, rms), aecEnabled, playbackLevel, sensitivity)) {
+            if (triggersBargeIn(vad, voice(8, rms), aecEnabled, playbackLevel, sensitivity)) {
                 return rms
             }
             rms += 0.0005
@@ -458,8 +488,8 @@ class OmniDuplexBargeInRegressionTest {
     private fun voice(frames: Int, rms: Double): ShortArray = ShortArray(frames * FRAME_SIZE) { sample ->
         val t = sample / 16_000.0
         val envelope = 1 + 0.12 * sin(2 * PI * 5 * t)
-        val harmonics = 0.7 * sin(2 * PI * 180 * t) +
-            0.48 * sin(2 * PI * 540 * t) + 0.32 * sin(2 * PI * 1260 * t)
+        val harmonics = 0.7 * sin(2 * PI * 160 * t) +
+            0.48 * sin(2 * PI * 480 * t) + 0.32 * sin(2 * PI * 1120 * t)
         pcm16(rms * sqrt(2.0 / (0.7 * 0.7 + 0.48 * 0.48 + 0.32 * 0.32)) * envelope * harmonics)
     }
 
