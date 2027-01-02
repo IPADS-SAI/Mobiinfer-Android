@@ -9,6 +9,8 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-model.h"
 #include "llama-moe-prefill-error.h"
@@ -49,6 +51,10 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
     runtime_cfg = llama_context_runtime_config::from_env();
+    // Draft contexts share the process environment but own no target expert pool.
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_DSPINE) {
+        runtime_cfg.unified_window_mib = 0;
+    }
     if (const std::string overrides = runtime_cfg.format_overrides(); !overrides.empty()) {
         LLAMA_LOG_INFO("[ctx-cfg] %s\n", overrides.c_str());
     }
@@ -457,7 +463,9 @@ llama_context::llama_context(
         memory.reset(model.create_memory(params_mem, cparams));
         if (memory) {
             memory->set_sync_cb([this]() {
-                if (sched) {
+                if (unified_window_enabled()) {
+                    sync_backends_no_perf();
+                } else if (sched) {
                     ggml_backend_sched_synchronize(sched.get());
                 }
             });
@@ -547,9 +555,26 @@ llama_context::llama_context(
         }
     }
 
+    // The process setting can also reach unrelated models and auxiliary
+    // contexts. Publish it only after both caches and the Ready pager opt in.
+    if (runtime_cfg.unified_window_mib) {
+        auto * hybrid = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+        if (moe_slots && hybrid && cparams.n_seq_max == 1 && model.arch == LLM_ARCH_QWEN4EXP &&
+            uint64_t(runtime_cfg.unified_window_mib) <= (SIZE_MAX >> 20) &&
+            uint64_t(runtime_cfg.unified_headroom_mib) <= (SIZE_MAX >> 20) &&
+            moe_slots->unified_window_init(*hybrid,
+                    size_t(runtime_cfg.unified_window_mib) << 20, runtime_cfg.physical_verify)) {
+            hybrid->unified_window = true;
+        } else {
+            runtime_cfg.unified_window_mib = 0;
+            LLAMA_LOG_WARN("%s: unified window unavailable for this context, keeping the native memory policy\n", __func__);
+        }
+    }
     // Overlap Cold Chunk 0 ION delta-bank allocation + FastRPC mapping with post-load
     // startup / tokenization (safe after sched_reserve(); released on Decode Step 1).
-    if (moe_slots) {
+    // The unified window first needs to price KV and the resident experts.
+    // Its first-layer prefetch still starts async preallocation after that.
+    if (moe_slots && !runtime_cfg.unified_window_mib) {
         moe_slots->prealloc_pf_delta_pool_async();
     }
 }
@@ -830,6 +855,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         return false;
     }
 
+    if (sampler && model.arch == LLM_ARCH_QWEN3 && model.output == nullptr) {
+        LLAMA_LOG_WARN("%s: backend sampling not supported when qwen3 model has no output.weight\n", __func__);
+        return false;
+    }
+
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         static bool warned = false;
         if (!warned) {
@@ -1030,6 +1060,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             sync_backends_no_perf();
         }
     }
+    ubatch_graph_submitted = false;
     if (memory) {
         if (memory->is_evicted() && !memory->ensure_buffers()) {
             LLAMA_LOG_ERROR("%s: failed to reallocate evicted memory buffers\n", __func__);
@@ -1046,7 +1077,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const uint32_t stream_n_live_before = kv_streaming_now ? stream_kv->get_used_cells_max_p1() : 0;
 
     if (mctx) {
-        if (cparams.pipeline_parallel) {
+        // A multi-ubatch prompt can change KV backing at every apply().
+        // Settle the preceding graph without flushing the decode perf counters.
+        if (runtime_cfg.unified_window_mib) {
+            if (!sync_backends_no_perf()) {
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+        } else if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(sched.get());
             if (moe_slots) {
                 settle_moe_steps(true);
@@ -1098,6 +1136,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             shrink_elastic_compute("decode/short", /*restore_chunks=*/true);
         }
     }
+
+    // Price each microbatch after KV apply and elastic compute transfers.
+    // A short tail may have just returned several chunks to the Ready pager.
+    // Do this before testing the graph layout or priming the first layer.
+    const auto admit_window = [&]() {
+        if (!mctx || !runtime_cfg.unified_window_mib) return true;
+        const auto * hybrid = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
+        const auto stage = kv_streaming_now ? stream_kv->unified_staging_tokens(
+                stream_n_live_before, runtime_cfg.kv_offload_qsa_min_tokens, hybrid->get_idx()->get_n_kv()) : 0;
+        if (moe_slots->unified_window_step(size_t(runtime_cfg.unified_headroom_mib) << 20,
+                                           ubatch, hybrid->get_attn(), stage, last_unified_window_shortfall)) return true;
+        ret = GGML_STATUS_FAILED;
+        return false;
+    };
+    if (!admit_window()) return nullptr;
 
     // Single unified layout-epoch guard: catches any scheduler reallocation, KV/RS
     // buffer resize/eviction, MoE window change, Flash KV mode switch, or elastic
@@ -1292,6 +1345,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // Dropped chunk mappings can invalidate views captured during
             // build_graph. Retain the scheduler arena and rebuild the views.
             graph_cache_invalidate();
+            // Reclaim may also have changed the required prefill bank size.
+            // Reprice the same rows without reapplying the memory context.
+            if (!admit_window()) return nullptr;
         }
 
         const llama_graph_layout_epoch post_epoch = current_layout_epoch();
@@ -1312,6 +1368,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
+        if (mctx && runtime_cfg.unified_window_mib) {
+            // The adaptive cache-miss path may already have primed the
+            // first layer. From here on use the normal decode failure path.
+            mctx->commit_apply();
+            moe_slots->engram_finish_admission(true);
+        }
         // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention
         // (covers graph-cache hits; cache misses already kicked before sched_alloc_graph when adaptive).
         // At >=192 tokens (192*8 = 1536 activations across 256 experts -> >99% coverage),
@@ -1565,6 +1627,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const bool moe_stage2_step = step && moe_slots->begin_graph_step(step->epoch, (int) ubatch.n_tokens);
     step_unwind.stage2 = moe_stage2_step;
+    // from here on the graph may write the recurrent state rows in place
+    ubatch_graph_submitted = true;
     auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     bool drained = status != GGML_STATUS_SUCCESS;
     if (moe_stage2_step && !drained) {
@@ -1665,6 +1729,12 @@ int llama_context::encode(const llama_batch & batch_inp) {
 
     if (batch_inp.n_tokens == 0) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
+        return -1;
+    }
+
+    if (model.arch == LLM_ARCH_QWEN3 && model.output == nullptr &&
+        !(cparams.embeddings || (cparams.embeddings_masked && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE))) {
+        LLAMA_LOG_ERROR("%s: qwen3 model has no output.weight; enable embeddings/hidden-state extraction\n", __func__);
         return -1;
     }
 
@@ -1854,12 +1924,21 @@ int llama_context::encode(const llama_batch & batch_inp) {
     return 0;
 }
 
+void llama_context::unified_begin_prompt() {
+    if (runtime_cfg.unified_window_mib) {
+        last_unified_window_shortfall = 0;
+        moe_slots->engram_begin_turn();
+    }
+}
+
 int llama_context::decode(const llama_batch & batch_inp) {
     return decode(batch_inp, nullptr, nullptr);
 }
 
-int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data) {
+int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data, int prompt_phase) {
+    const bool prompt = runtime_cfg.unified_window_mib && (prompt_phase < 0 ? batch_inp.n_tokens > 1 : prompt_phase != 0);
     last_moe_prefill_error = {};
+    if (runtime_cfg.unified_window_mib) last_unified_window_shortfall = 0;
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -1897,9 +1976,16 @@ int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_c
         }
     } aux_guard{this};
 
+    if (runtime_cfg.unified_window_mib) {
+        synchronize();
+        moe_slots->engram_barrier(prompt, false);
+    }
     const int ret = decode_run(batch_inp, armed_tree, callback, data);
     if (ret == 0) {
         aux_guard.ok = true;
+        if (runtime_cfg.unified_window_mib && !prompt) {
+            moe_slots->engram_barrier(false, true);
+        }
         decode_tick_paging();
     }
     return ret;
@@ -1970,6 +2056,12 @@ int llama_context::decode_apply_tree_verify(const decode_tree_verify & armed, co
 }
 
 int llama_context::decode_prepare_input(const llama_batch & batch_inp, const decode_tree_verify & armed, decode_batch_info & info) {
+    if (model.arch == LLM_ARCH_QWEN3 && model.output == nullptr &&
+        !(cparams.embeddings || (cparams.embeddings_masked && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE))) {
+        LLAMA_LOG_ERROR("decode: qwen3 model has no output.weight; enable embeddings/hidden-state extraction\n");
+        return -1;
+    }
+
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
 
@@ -2188,6 +2280,16 @@ int llama_context::decode_run(const llama_batch & batch_inp, const decode_tree_v
     return 0;
 }
 
+static llama_memory_recurrent * get_memory_recurrent_any(llama_memory_i * memory) {
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory)) {
+        return hyb->get_mem_recr();
+    }
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) {
+        return hyb->get_mem_recr();
+    }
+    return dynamic_cast<llama_memory_recurrent *>(memory);
+}
+
 int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const decode_batch_info & info,
                                       llama_decode_progress_callback callback, void * data) {
     const uint32_t n_tokens_all  = info.n_tokens_all;
@@ -2198,6 +2300,18 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
 
     do {
         if (!flush_pending_gdn_commit()) {
+            // The replay updates the live recurrent row layer by layer; after a failure it
+            // may be partially applied, and replaying it again would apply it twice.
+            // Remove the sequences that own recurrent state instead of keeping them stale.
+            if (auto * mem_recr = get_memory_recurrent_any(memory.get())) {
+                mem_recr->clear_pending_gdn_commit();
+                for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (mem_recr->seq_pos_max(s) >= 0) {
+                        LLAMA_LOG_WARN("decode: deferred GDN commit failed, removing seq_id = %d\n", s);
+                        memory->seq_rm(s, -1, -1);
+                    }
+                }
+            }
             return -3;
         }
         const auto & ubatch = mctx->get_ubatch();
@@ -2236,10 +2350,47 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
                 moe_slots->set_prefill_warm_enabled(want_warm);
             }
         }
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx, status);
-
+        auto * mem_recr = get_memory_recurrent_any(memory.get());
+        if (mem_recr) {
+            // only a transaction opened by this ubatch's apply() may be rolled back
+            mem_recr->ubatch_tx_discard();
+        }
+        const llm_graph_result * res;
+        if (!runtime_cfg.unified_window_mib) {
+            res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx, status);
+        } else {
+            const auto revert_unsubmitted = [&]() {
+                if (!mctx->revert_apply()) return false;
+                if (mem_recr) {
+                    mem_recr->ubatch_tx_discard();
+                }
+                if (moe_slots) {
+                    moe_slots->reset_prefill_turn_tokens();
+                    moe_slots->engram_finish_admission(false);
+                }
+                // Keep earlier committed microbatches in the performance counters.
+                n_queued_tokens -= std::min<int64_t>(n_queued_tokens, n_tokens_all - n_tokens_prev);
+                if (!n_queued_tokens) t_compute_start_us = 0;
+                return true;
+            };
+            try {
+                res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx, status);
+            } catch (const std::bad_alloc &) {
+                if (!revert_unsubmitted()) throw;
+                return -2;
+            } catch (...) {
+                if (!revert_unsubmitted()) throw;
+                return -3;
+            }
+            if (!res && revert_unsubmitted()) {
+                return status == GGML_STATUS_ALLOC_FAILED ? -2 : status == GGML_STATUS_ABORTED ? 2 : -3;
+            }
+        }
         if (!res) {
             return decode_rollback_ubatch(ubatch, status);
+        }
+        if (mem_recr) {
+            mem_recr->ubatch_tx_discard();
         }
 
         const int extract_ret = decode_extract_outputs(res, ubatch, n_outputs_prev, n_tokens_prev,
@@ -2262,8 +2413,23 @@ int llama_context::decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_stat
     if (moe_slots) {
         moe_slots->reset_prefill_turn_tokens();
     }
-    if (auto * mem_recr = get_memory_recurrent()) {
-        mem_recr->clear_pending_gdn_commit();
+    // Recurrent states are updated in place and cannot be truncated back to the
+    // pre-ubatch position by seq_rm(), so restore the metadata captured in apply().
+    // Sequences whose pre-ubatch state rows the graph may already have overwritten
+    // are removed entirely: an empty sequence is consistent; a stale one is not.
+    std::vector<llama_seq_id> lost;
+    bool recr_restored = false;
+    if (auto * mem_recr = get_memory_recurrent_any(memory.get())) {
+        recr_restored = mem_recr->ubatch_tx_rollback(ubatch_graph_submitted, lost);
+        if (!recr_restored) {
+            mem_recr->clear_pending_gdn_commit();
+        }
+    }
+    bool seq_lost[LLAMA_MAX_SEQ] = {};
+    for (const llama_seq_id s : lost) {
+        if (s >= 0 && s < LLAMA_MAX_SEQ) {
+            seq_lost[s] = true;
+        }
     }
     // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
     llama_pos pos_min[LLAMA_MAX_SEQ];
@@ -2283,9 +2449,29 @@ int llama_context::decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_stat
             continue;
         }
 
+        if (recr_restored && !seq_lost[s]) {
+            // a restored recurrent tail at or past pos_min means the ubatch overlapped
+            // existing positions; truncating the other parts would desync them
+            const llama_pos recr_max = get_memory_recurrent_any(memory.get())->seq_pos_max(s);
+            if (recr_max >= pos_min[s]) {
+                seq_lost[s] = true;
+            }
+        }
+        if (seq_lost[s]) {
+            continue;
+        }
+
         LLAMA_LOG_WARN("decode: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", s, pos_min[s]);
 
         memory->seq_rm(s, pos_min[s], -1);
+    }
+
+    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (!seq_lost[s]) {
+            continue;
+        }
+        LLAMA_LOG_WARN("decode: recurrent state of seq_id = %d cannot be restored, removing the sequence\n", s);
+        memory->seq_rm(s, -1, -1);
     }
 
     switch (status) {

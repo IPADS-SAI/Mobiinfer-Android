@@ -265,9 +265,89 @@ static void test_overlap() {
     CHECK(final.wait_us == 0);
 }
 
+static void test_two_stage_mid_chunk_barge_in_zero_stale_bleed() {
+    constexpr uint64_t turns = 200;
+    queue_type tts_stage(2);
+    queue_type t2w_stage(2);
+    std::atomic<uint64_t> active_gen{0};
+    std::atomic<uint64_t> delivered_chunk0{0};
+    std::atomic<bool> stale_delivered{false};
+
+    // Stage-1 -> Stage-2 bridge (mirrors TTS -> T2W forwarding).
+    std::thread bridge([&] {
+        while (auto item_in = tts_stage.pop()) {
+            const uint64_t g = item_in->generation;
+            if (g < active_gen.load(std::memory_order_acquire)) {
+                continue;
+            }
+            // Forwarding drops automatically if generation was bumped mid-flight.
+            t2w_stage.push({g, item_in->is_final, std::move(item_in->payload)});
+        }
+    });
+
+    // Consumer (mirrors playback sink enforcing monotonic generation & clean turn recovery).
+    std::atomic<uint64_t> last_playback_gen{0};
+    std::atomic<bool> final_turn_complete{false};
+    std::thread playback([&] {
+        int expected_chunk_in_final = 0;
+        while (auto pkt = t2w_stage.pop()) {
+            const uint64_t cur = active_gen.load(std::memory_order_acquire);
+            if (pkt->generation < last_playback_gen.load(std::memory_order_relaxed)) {
+                stale_delivered.store(true, std::memory_order_release);
+            }
+            if (pkt->generation < cur) {
+                continue;
+            }
+            last_playback_gen.store(pkt->generation, std::memory_order_relaxed);
+            if (*pkt->payload == 0) {
+                delivered_chunk0.store(pkt->generation + 1, std::memory_order_release);
+            }
+            if (pkt->generation == turns) {
+                CHECK(*pkt->payload == expected_chunk_in_final++);
+                if (pkt->is_final) {
+                    CHECK(expected_chunk_in_final == 4);
+                    final_turn_complete.store(true, std::memory_order_release);
+                }
+            }
+        }
+    });
+
+    for (uint64_t gen = 0; gen < turns; ++gen) {
+        // Feed chunk 0 and wait until playback receives chunk 0 of this turn.
+        CHECK(tts_stage.push(item(gen, 0, false)));
+        await([&] { return delivered_chunk0.load(std::memory_order_acquire) == gen + 1; });
+
+        // Queue chunks 1..3 (including final marker) mid-turn, then interrupt immediately.
+        tts_stage.try_push(item(gen, 1, false));
+        tts_stage.try_push(item(gen, 2, false));
+        tts_stage.try_push(item(gen, 3, true));
+
+        active_gen.store(gen + 1, std::memory_order_release);
+        CHECK(tts_stage.bump_generation() == gen + 1);
+        CHECK(t2w_stage.bump_generation() == gen + 1);
+
+        // Zero stale pushes accepted after generation bump.
+        CHECK(!tts_stage.try_push(item(gen, 99, true)));
+        CHECK(!t2w_stage.try_push(item(gen, 99, true)));
+    }
+
+    // Recovery turn (gen == turns): must deliver chunks 0, 1, 2, 3 (final) cleanly in order.
+    for (int k = 0; k < 4; ++k) {
+        CHECK(tts_stage.push(item(turns, k, k == 3)));
+    }
+    await([&] { return final_turn_complete.load(std::memory_order_acquire); });
+
+    tts_stage.close();
+    bridge.join();
+    t2w_stage.close();
+    playback.join();
+    CHECK(!stale_delivered.load(std::memory_order_acquire));
+}
+
 int main() {
     test_backpressure_and_waits();
     test_rapid_barge_in();
+    test_two_stage_mid_chunk_barge_in_zero_stale_bleed();
     test_mpsc_eos();
     test_close_and_destruction();
     test_overlap();

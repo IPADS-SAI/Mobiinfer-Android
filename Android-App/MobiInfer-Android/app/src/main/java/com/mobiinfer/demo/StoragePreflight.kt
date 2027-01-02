@@ -41,6 +41,7 @@ object StoragePreflight {
         private val owner: Reservations,
         internal val volume: String,
         internal var remaining: Long,
+        internal val root: File?,
     ) : Closeable {
         /** Positive for bytes written, negative for discarded prefixes. */
         fun onDiskDelta(bytes: Long) = owner.onDiskDelta(this, bytes)
@@ -52,9 +53,9 @@ object StoragePreflight {
         private val active = mutableSetOf<Reservation>()
 
         @Synchronized
-        fun reserve(volume: String, required: Long, available: () -> Long): Reservation? {
+        fun reserve(volume: String, required: Long, root: File? = null, available: () -> Long): Reservation? {
             if (!decideDownloadSpace(required, availableFor(volume, available)).hasEnoughSpace) return null
-            return Reservation(this, volume, required).also { active.add(it) }
+            return Reservation(this, volume, required, root).also { active.add(it) }
         }
 
         @Synchronized
@@ -117,10 +118,10 @@ object StoragePreflight {
 
     internal suspend fun reserveModelDownload(context: Context, model: ModelInfo): Reservation {
         val jobContext = coroutineContext
-        val root = File(ModelStorage.modelDir(context))
-        val required = remainingForModel(context, model, assumeCopy = false, checkCancelled = jobContext::ensureActive)
+        val root = ModelDownloader.downloadRoot(context, model)
+        val required = remainingForModel(context, model, root, assumeCopy = false, checkCancelled = jobContext::ensureActive)
         jobContext.ensureActive()
-        return modelReservations.reserve(volumeKey(root), required) { readAvailableBytes(root) }
+        return modelReservations.reserve(volumeKey(root), required, root) { readAvailableBytes(root) }
             ?: throw AppErrorException(AppError.DownloadOutOfSpace)
     }
 
@@ -237,33 +238,36 @@ object StoragePreflight {
         safetyMarginBytes: Long = DEFAULT_SAFETY_MARGIN_BYTES,
         assumeCopy: Boolean = false,
         checkCancelled: () -> Unit = {},
+        root: File = ModelDownloader.downloadRoot(context, model),
     ): SpaceDecision {
-        val remaining = remainingForModel(context, model, assumeCopy, checkCancelled)
+        val remaining = remainingForModel(context, model, root, assumeCopy, checkCancelled)
         return decideDownloadSpace(
             requiredBytes = remaining,
-            availableBytes = availableForModelDownload(File(ModelStorage.modelDir(context))),
+            availableBytes = availableForModelDownload(root),
             safetyMarginBytes = safetyMarginBytes,
         )
     }
 
     private fun remainingForModel(
-        context: Context, model: ModelInfo, assumeCopy: Boolean, checkCancelled: () -> Unit = {},
+        context: Context, model: ModelInfo, root: File, assumeCopy: Boolean, checkCancelled: () -> Unit = {},
     ): Long {
         checkCancelled()
-        val installed = ModelStorage.modelsExist(context, model, checkCancelled)
+        val directory = ModelDownloader.installedDirectory(context, model, root)
+        val installed = ModelStorage.catalogFilesExist(context, directory, model, checkCancelled)
         val fullDownload = ModelStorage.downloadBytes(context, model)
         val update = if (installed && model.bundleManifestFile != null) {
-            ModelStorage.inspectBundleUpdate(context, model, checkCancelled)
+            ModelStorage.ensureDigestCacheLoaded(context)
+            ModelStorage.inspectBundleUpdateInDir(directory, model, checkCancelled)
         } else null
         val reusable = if (!installed && !assumeCopy) {
-            ModelDownloader.reusableOmniDownloadBytes(context, model, checkCancelled)
+            ModelDownloader.reusableOmniDownloadBytes(context, model, root, checkCancelled)
         } else 0L
         val totalToFetch = update?.estimatedDownloadBytes ?: (fullDownload - reusable).coerceAtLeast(0L)
-        val legacyPartial = if (installed) 0L else ModelStorage.ownDownloadedBytes(context, model) +
-            partialUninstalledExtraBytes(context, model)
+        val legacyPartial = if (installed) 0L else ModelStorage.resumablePayloadBytes(directory) +
+            partialUninstalledExtraBytes(context, model, root)
         return remainingModelDownloadBytes(
             totalToFetch = totalToFetch,
-            stagedBytes = ModelDownloader.stagedBytes(context, model) { file ->
+            stagedBytes = ModelDownloader.stagedBytes(context, model, root) { file ->
                 if (update?.estimatedDownloadBytes == null) {
                     ModelStorage.isResumableModelPayload(file)
                 } else {
@@ -274,7 +278,7 @@ object StoragePreflight {
             },
             legacyPartialBytes = legacyPartial,
             hasInstalledModel = installed,
-            pendingCopyBytes = ModelDownloader.pendingCopyBytes(context, model, assumeCopy),
+            pendingCopyBytes = ModelDownloader.pendingCopyBytes(context, model, assumeCopy, root),
         )
     }
 
@@ -310,14 +314,14 @@ object StoragePreflight {
         }
     }
 
-    private fun partialUninstalledExtraBytes(context: Context, model: ModelInfo): Long {
+    private fun partialUninstalledExtraBytes(context: Context, model: ModelInfo, root: File): Long {
         if (model.extraFiles.isEmpty()) return 0L
         var sum = 0L
         for (name in model.extraFiles) {
-            if (ModelStorage.hasExtraFile(context, name) ||
+            if (ModelStorage.hasExtraFile(context, name, model.extraFileBytes[name]) ||
                 ModelPrefsStore.getSharedExtraTmpOwner(context, name) != model.id
             ) continue
-            val base = ModelStorage.extraFilePath(context, name)
+            val base = ModelStorage.extraInRoot(root, name) ?: continue
             val part = File(base.path + ".part")
             val tmp = File(base.path + ".tmp")
             val partLen = if (part.isFile) part.length() else 0L

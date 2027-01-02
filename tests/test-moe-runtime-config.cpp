@@ -122,6 +122,8 @@ void test_defaults_via_lookup() {
     CHECK(cfg.ownership_group == 0);
     CHECK(cfg.park_window == true);
     CHECK(cfg.prewarm_pin == true);
+    CHECK(cfg.prewarm_fill_empty == false);
+    CHECK(cfg.hot_cache_path.empty());
     CHECK(cfg.shrunk_pf_cap == 8);
     CHECK(cfg.merge_reads == 0);
     CHECK(cfg.merge_prefetch == 0);
@@ -276,6 +278,15 @@ void test_overrides_and_clamping() {
         const auto cfg_four = parse_from_maps({{"LLAMA_MOE_OWNERSHIP_GROUP", "4"}});
         CHECK(cfg_four.ownership_group_present && cfg_four.ownership_group == 4);
     }
+
+    // LLAMA_MOE_OWNERSHIP_MAX_MIB parsing & clamping [0, 16384]
+    {
+        CHECK(parse_from_maps({}).ownership_max_mib == 0);
+        CHECK(parse_from_maps({{"LLAMA_MOE_OWNERSHIP_MAX_MIB", "-5"}}).ownership_max_mib == 0);
+        CHECK(parse_from_maps({{"LLAMA_MOE_OWNERSHIP_MAX_MIB", "abc"}}).ownership_max_mib == 0);
+        CHECK(parse_from_maps({{"LLAMA_MOE_OWNERSHIP_MAX_MIB", "450"}}).ownership_max_mib == 450);
+        CHECK(parse_from_maps({{"LLAMA_MOE_OWNERSHIP_MAX_MIB", "20000"}}).ownership_max_mib == 16384);
+    }
 }
 
 void test_prop_precedence() {
@@ -371,6 +382,14 @@ void test_lookahead_momentum_from_lookup() {
     CHECK(prop_only.enabled == false);
     CHECK(prop_only.max_horizons == 1);
     CHECK(prop_only.max_rows == 1);
+
+    // Standalone boolean parser helper semantics
+    CHECK(llama_moe::detail::parse_bool_str("true", false));
+    CHECK(llama_moe::detail::parse_bool_str("YES", false));
+    CHECK(!llama_moe::detail::parse_bool_str("0", true));
+    CHECK(!llama_moe::detail::parse_bool_str("off", true));
+    CHECK(llama_moe::detail::parse_bool_str("garbage", true));
+    CHECK(!llama_moe::detail::parse_bool_str(nullptr, false));
 }
 
 void test_dynamic_reread_isolation() {
@@ -440,6 +459,8 @@ void test_format_summary() {
         {"LLAMA_MOE_DECODE_SPLIT_OVERLAP", "0"},
         {"LLAMA_MOE_CHUNK_PAGING", "1"},
         {"LLAMA_MOE_CHUNK_ONLINE_REBALANCE", "0"},
+        {"LLAMA_MOE_OWNERSHIP_GROUP", "4"},
+        {"LLAMA_MOE_OWNERSHIP_MAX_MIB", "450"},
     };
     const std::string s1 = parse_from_maps(env).format_summary();
     const std::string s2 = parse_from_maps(env).format_summary();
@@ -453,6 +474,8 @@ void test_format_summary() {
     CHECK(s1.find("decode_split=0") != std::string::npos);
     CHECK(s1.find("chunk_paging=1") != std::string::npos);
     CHECK(s1.find("chunk_online_rebalance=0") != std::string::npos);
+    CHECK(s1.find("ownership_group=4") != std::string::npos);
+    CHECK(s1.find("ownership_max_mib=450") != std::string::npos);
 }
 
 } // namespace

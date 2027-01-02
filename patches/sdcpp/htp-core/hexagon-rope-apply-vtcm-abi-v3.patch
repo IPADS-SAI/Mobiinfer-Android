@@ -1,0 +1,12 @@
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index 148f5c0..6c92a41 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -297,6 +297,6 @@ struct htp_opbatch_rsp {
+ 
+ // Wire ABI version for host/skel pairing of the vendored imagegen HTP skeleton.
+ // Bump whenever IDL methods, custom opcodes, or descriptor layouts change.
+-#define HTP_IMG_IFACE_ABI_VERSION 2u
++#define HTP_IMG_IFACE_ABI_VERSION 3u
+ 
+ #endif /* HTP_OPS_H */

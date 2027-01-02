@@ -527,9 +527,11 @@ struct llama_context {
     int32_t get_moe_lookahead_prefetch_depth() const;
     void park_moe_expert_memory();
     void prewarm_moe_experts();
+    bool save_moe_hot_cache(bool force = false);
     int32_t moe_prefill_warm_rows() const;
     void set_moe_prefill_final(bool value);
     llama_moe_prefill_error last_moe_prefill_error{};
+    size_t last_unified_window_shortfall = 0;
     int32_t moe_window_width() const;
     uint64_t moe_window_generation() const;
     size_t moe_window_bytes() const;
@@ -596,8 +598,10 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch & batch_inp);
+    bool unified_window_enabled() const { return runtime_cfg.unified_window_mib > 0; }
+    void unified_begin_prompt();
     int decode(const llama_batch & batch_inp);
-    int decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data);
+    int decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data, int prompt_phase = -1);
     bool set_tree_verify(const int8_t * parent_idx, int32_t n_nodes);
 
     //
@@ -818,6 +822,7 @@ private:
     // sets llm_graph_result::t_h_pre_norm
     buffer_view<float> embd_pre_norm = {nullptr, 0};
     bool embd_pre_norm_valid = false; // this decode actually wrote the pre-norm channel
+    bool ubatch_graph_submitted = false; // process_ubatch() reached graph_compute() for the current ubatch
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
@@ -874,6 +879,7 @@ private:
         llama_kv_offload_mode mode                           = LLAMA_KV_OFFLOAD_MODE_NONE;
         bool                  pressure_idle                  = false;
         bool                  prioritize_kv_restore_over_moe = false;
+        size_t                idle_window_kv_bytes     = 0;
         size_t                offloaded_bytes          = 0;
         uint64_t              offload_clear_gen        = 0;
         int32_t               last_tier                = LLAMA_PRESSURE_TIER_NONE;

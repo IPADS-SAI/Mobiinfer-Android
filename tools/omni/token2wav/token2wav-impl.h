@@ -1860,11 +1860,14 @@ struct hg2_gguf_model_loader {
     ggml_context *        ctx_meta       = nullptr;
     ggml_context *        ctx_data       = nullptr;
     ggml_context *        ctx_inv_alpha  = nullptr;
+    ggml_context *        ctx_folded_ups = nullptr;
     ggml_backend_t        backend        = nullptr;
     ggml_backend_buffer_t buf_weights    = nullptr;
     ggml_backend_buffer_t buf_inv_alpha  = nullptr;
+    ggml_backend_buffer_t buf_folded_ups = nullptr;
     std::unordered_map<std::string, ggml_tensor *> tensors;
     std::unordered_map<std::string, ggml_tensor *> inv_alpha_tensors;
+    std::unordered_map<std::string, ggml_tensor *> folded_up_tensors;
     std::string                                    path;
     bool                                           is_causal           = false;
     bool                                           has_causal_kv       = false;
@@ -1875,6 +1878,7 @@ struct hg2_gguf_model_loader {
     bool          hg_gguf_model_loader_load_from_file(const std::string & gguf_path, ggml_backend_t backend_in);
     ggml_tensor * hg_gguf_model_loader_get_tensor(const std::string & name) const;
     ggml_tensor * hg_gguf_model_loader_get_inv_alpha(const std::string & name) const;
+    ggml_tensor * hg_gguf_model_loader_get_folded_up(const std::string & name) const;
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -2024,7 +2028,8 @@ struct hg2_istft16 {
                                         const hg2_stft16_params & params,
                                         ggml_tensor *             real_ftb,
                                         ggml_tensor *             imag_ftb,
-                                        ggml_tensor **            out_y_tb);
+                                        ggml_tensor **            out_y_tb,
+                                        bool                      use_cpu_custom_ops = false);
 };
 }  // namespace hifigan2
 }  // namespace vocoder
@@ -2071,12 +2076,15 @@ struct hg2_hift_generator {
     hg2_source_nsf2   source_nsf;
     ggml_tensor * conv_pre_weight = nullptr;
     ggml_tensor * conv_pre_bias   = nullptr;
-    ggml_tensor * up0_weight = nullptr;
-    ggml_tensor * up0_bias   = nullptr;
-    ggml_tensor * up1_weight = nullptr;
-    ggml_tensor * up1_bias   = nullptr;
-    ggml_tensor * up2_weight = nullptr;
-    ggml_tensor * up2_bias   = nullptr;
+    ggml_tensor * up0_weight        = nullptr;
+    ggml_tensor * up0_bias          = nullptr;
+    ggml_tensor * up0_folded_weight = nullptr;
+    ggml_tensor * up1_weight        = nullptr;
+    ggml_tensor * up1_bias          = nullptr;
+    ggml_tensor * up1_folded_weight = nullptr;
+    ggml_tensor * up2_weight        = nullptr;
+    ggml_tensor * up2_bias          = nullptr;
+    ggml_tensor * up2_folded_weight = nullptr;
     ggml_tensor * source_down0_weight = nullptr;
     ggml_tensor * source_down0_bias   = nullptr;
     ggml_tensor * source_down1_weight = nullptr;
@@ -2089,6 +2097,20 @@ struct hg2_hift_generator {
     std::vector<hg2_resblock> resblocks;
     ggml_tensor * conv_post_weight = nullptr;
     ggml_tensor * conv_post_bias   = nullptr;
+    static int64_t fold_causal_upsample_weight_f32(const float *        src_kic_oc,
+                                                   int64_t              K,
+                                                   int64_t              Cin,
+                                                   int64_t              Cout,
+                                                   int                  scale_factor,
+                                                   std::vector<float> & dst_keff_ic_soc);
+    static ggml_tensor * build_causal_upsample1d_graph(ggml_context * ctx,
+                                                       ggml_tensor *  x_tcb,
+                                                       ggml_tensor *  w_kic_oc,
+                                                       ggml_tensor *  b_oc,
+                                                       int            scale_factor,
+                                                       bool           use_cpu_custom_ops = false,
+                                                       bool           promote_f32        = false,
+                                                       ggml_tensor *  w_folded_keff_ic_soc = nullptr);
     bool build_graph_forward(ggml_context * ctx,
                              ggml_tensor *  speech_feat_c80_t_b,
                              ggml_tensor *  cache_source_t1_b,

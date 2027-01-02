@@ -13,6 +13,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -553,6 +554,12 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
                  grmr = llama_sampler_init_grammar(vocab, grammar_str.c_str(), "root");
              }
         }
+    }
+    // A grammar that fails to parse must not silently fall back to unconstrained
+    // sampling (the server reports this as an invalid request).
+    if (!grmr && !grammar_str.empty()) {
+        llama_sampler_free(chain);
+        throw std::runtime_error("failed to parse grammar");
     }
 
     // Compute prefill tokens from the generation prompt

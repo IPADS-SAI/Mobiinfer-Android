@@ -2,6 +2,7 @@
 // execution, and split-layer abort/discard lifecycle.
 
 #include "llama-moe-slot-impl.h"
+#include "llama-moe-yield-internal.h"
 
 using namespace llama_moe_detail;
 
@@ -260,6 +261,9 @@ void llama_moe_slot_runtime::process_decode_phase_a(
     }
     if (layer == pimpl->first_moe_layer) {
         observe_l0_experts(experts.data(), n_rows, (int32_t) expert_ids->ne[0]);
+        if (pimpl->hot_cache_active && n_rows > 0) {
+            pimpl->hot_cache_tokens.fetch_add((uint64_t) n_rows, std::memory_order_relaxed);
+        }
     }
     const size_t count = experts.size();
     auto & slots = state.scratch_slots;
@@ -673,6 +677,10 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
     // Wait ONLY for the remaining tail max(0, t_io - t_phaseA) of the overlapped UFS read.
     const int64_t tw0 = now_ns();
     if (ds.async_launched) {
+        const bool yield_ok = !ds.pending.empty() &&
+            can_yield_during_install(*pimpl, state, layer, /*window_mode=*/true);
+        llama_moe_detail::moe_bubble_yield_guard bubble_guard(
+            layer, (int32_t) ds.pending.size(), /*is_prefill=*/false, yield_ok);
         pimpl->decode_split_driver.wait();
         ds.async_launched = false;
     }

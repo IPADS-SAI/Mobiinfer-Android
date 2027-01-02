@@ -23,7 +23,9 @@
 //   - src/llama-moe-slot-dsp.cpp          (DSP Stage-1/Stage-2 slot tables, full-resident identity preload/re-entry)
 
 #include "llama-moe-slot-detail.h"
+#include "llama-engram.h"
 #include "llama-moe-dsp-slot-plan.h"
+#include "llama-moe-hot-cache.h"
 
 struct llama_moe_slot_runtime::impl {
     using moe_io_pool = llama_moe_detail::moe_io_pool;
@@ -89,7 +91,7 @@ struct llama_moe_slot_runtime::impl {
     bool chunk_paging_grow_high_explicit = false;
     /// 连续 alloc 失败次数；达到阈值后暂停增长（frees 仍可做），避免每 token 重试。
     int32_t chunk_paging_alloc_failures = 0;
-    bool chunk_paging_alloc_blocked = false;
+    std::atomic<bool> chunk_paging_alloc_blocked{false};
     /// 压力恢复的轮转游标（pager layer index）。
     size_t chunk_paging_restore_cursor = 0;
     /// 每个边界最多做几个 chunk 事务 / 最多花多少毫秒（env，见 moe_chunk_paging_*）。
@@ -178,7 +180,7 @@ struct llama_moe_slot_runtime::impl {
     int32_t suspended_prefetch = 0;
     int32_t suspended_rows = 0;
     size_t suspended_base_bytes = 0;
-    size_t paging_quarantined_bytes = 0;
+    std::atomic<size_t> paging_quarantined_bytes{0};
     int pressure_restore_chunks = 0;
     bool audit_spare = false;
     bool in_shared_tick = false;
@@ -221,6 +223,25 @@ struct llama_moe_slot_runtime::impl {
     int32_t                          chunk_paging_map_reserve = 8;   // MAX_MAPS 之外的 scoped 余量
     /// 当前实际映射的 chunk 字节和（账本口径：window_bytes 保持"配置全窗"不变，
     /// 这里是 paging 的独立统计；llama_moe_decode_window_bytes 仍是配置全窗）。
+    llama_engram_resource engram;
+    bool physical_mode = false;
+    bool physical_verify = false;
+    std::vector<std::shared_ptr<llama_physical::frame>> frames;
+    void clamp_pager_budget();
+    std::shared_ptr<llama_physical::frame> borrow_frame(ggml_backend_buffer_type_t bt);
+    size_t drop_frame(llama_physical::frame & frame);
+    llama_physical::frame * capture_frame = nullptr;
+    llama_physical::frame * return_frame = nullptr;
+    size_t window_budget = 0;
+    size_t window_backing_bytes(size_t kv) const;
+    size_t window_excess(size_t kv) const;
+    bool can_grow_window(size_t bytes) const;
+    // Published at a synchronized graph boundary under pf_delta_alloc_mtx.
+    llama_unified::bank_window window_banks;
+    size_t window_unit = 0;
+    int window_ceiling = 0;
+    const llama_memory_hybrid_idx * unified_cache = nullptr;
+    size_t window_index_bytes() const;
     size_t chunk_paging_mapped_bytes = 0;
     /// 一个 chunk 的 backend buffer 字节（= base_bytes / 层数；payload 口径，
     /// 不含 HAP size-class 放大/guard 对齐部分）。用于固定预算下的 pressure 口径。
@@ -286,6 +307,13 @@ struct llama_moe_slot_runtime::impl {
 
     std::atomic<bool> stage2_step_active{false};
     int32_t stage2_step_n_rows = 0;
+    bool stage2_prev_step_active = false;
+    // Atomics permit reporting from the CPU custom-op worker as well as teardown.
+    std::atomic<uint64_t> stage2_graph_reasons[(size_t) llama_moe::stage2_reason::count]{};
+    std::atomic<uint64_t> stage2_step_checks{0}, stage2_steps_completed{0};
+    std::atomic<uint64_t> stage2_cpu_fallbacks{0}, stage2_miss_callbacks{0};
+    void report_stage2_attribution() const;
+    uint64_t stage2_attrib_flushes = 0; // flush_ubatch runs on the decode thread only
     uint64_t stage2_steps_run = 0;
     uint64_t stage2_decode_steps = 0;
     uint64_t stage2_last_grad_step = 0;
@@ -366,6 +394,8 @@ struct llama_moe_slot_runtime::impl {
         std::array<llama_moe::pf_delta_bank_ledger, 2> ledgers;
     };
     struct pf_delta_chunk {
+        int32_t               home_layer = -1;
+        int32_t               home_chunk = -1;
         ggml_backend_buffer_t buf = nullptr;
         int                   fd  = -1;
         size_t                bytes = 0;
@@ -593,6 +623,9 @@ struct llama_moe_slot_runtime::impl {
         /// `LLAMA_MOE_PREWARM_PIN=0`). Unlike `protected_experts` (cleared every
         /// step), these are never evicted, so the resident hot set stays put.
         std::vector<uint8_t> pinned_experts;
+        /// Per-expert session usage counts for persistent hot-expert history
+        /// (`LLAMA_MOE_HOT_CACHE_PATH`). Populated only when `hot_cache_active`.
+        std::vector<uint32_t> hot_expert_hits;
         std::atomic<bool> dec_warmed_once{false};
         /// True once a wide prefill chunk (>= 256 rows) has frequency-warmed
         /// this layer's decode RAM cache in the current prefill phase. Reset
@@ -934,8 +967,10 @@ struct llama_moe_slot_runtime::impl {
     void log_resize_profile(const char * ev, const char * tag, resize_phase_acc & p) const;
     bool has_k8_split() const;
     int32_t resolve_ownership_group() const;
+    int32_t layer_to_group(size_t il) const;
     size_t group_begin(int32_t g) const;
     size_t group_end(int32_t g) const;
+    void plan_arena_groups();
     bool group_has_width(int32_t g) const;
     bool fixedva_apply_group(moe_window_arena & arena, int32_t g, const char * phase);
     bool fixedva_unmap_group(int32_t g);
@@ -952,6 +987,8 @@ struct llama_moe_slot_runtime::impl {
     void drop_layer_state_locked(size_t il);
     void clear_layer_dec_pointers(size_t il);
     void drop_decode_window_locked(resize_phase_acc * prof = nullptr);
+    int32_t collect_resize_rebuild_groups(std::vector<char> & affected,
+                                          std::set<int32_t> & rebuild_groups) const;
     bool resize_decode_window_layers(const std::vector<int32_t> & widths);
     void recompute_window_bytes();
 
@@ -1196,7 +1233,8 @@ struct llama_moe_slot_runtime::impl {
     void invalidate_all_dsp_fastpath();
     bool try_activate_dsp_fastpath_locked(layer_state & st, int layer);
     void init_shared_pf_routes();
-    size_t release_pf_delta_pool();
+    size_t release_pf_delta_pool(bool recycle = false);
+    bool lend_prefill_banks(int32_t target);
     void release_or_quiesce_pf_delta_for_paging_op();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
@@ -1240,8 +1278,11 @@ struct llama_moe_slot_runtime::impl {
     lookahead_expert_prefetch::read_result install_prefetch_into_window(int layer, int32_t expert);
     void prewarm_managed(int cur_layer);
     void prewarm_windows(int cur_layer);
+    void prewarm_fill_empty_slots(int cur_layer = -1);
     void publish_prewarm_placed(int cur_layer);
     void prewarm_experts();
+    void record_hot_expert_hits_locked(layer_state & st, const int32_t * ids, size_t count, uint32_t weight);
+    bool maybe_save_hot_cache(bool force) noexcept;
     void resolve_decode_window();
     int32_t demand_capacity(const layer_state & st) const;
     void resolve_live_union_rows();
@@ -1683,6 +1724,7 @@ struct llama_moe_slot_runtime::impl {
     size_t window_bytes = 0;
     int32_t ownership_group = 1;
     int32_t n_arena_groups = 0;
+    std::vector<std::pair<size_t, size_t>> arena_group_ranges;
 
     // B fixed-VA（task-23，env-gated；默认空 = off）：
     //   fixedva_layers：启用的层（layer id）；group=layer 时 group 的 arena 固定 VA。
@@ -1806,7 +1848,13 @@ struct llama_moe_slot_runtime::impl {
     // 行内是逗号/空白分隔的专家 id（`#` 起注释，空行/注释行不占层号）。
     // 第一行 = 层 0，第二行 = 层 1……
     std::vector<std::vector<int32_t>> prewarm_table;
+    std::vector<std::vector<int32_t>> hot_cache_loaded;
     bool prewarm_enabled = false;
+    bool hot_cache_active = false;
+    std::atomic<uint64_t> hot_cache_tokens{0};
+    int64_t hot_cache_last_save_ns = 0;
+    uint64_t hot_cache_last_saved_tokens = 0;
+    std::mutex hot_cache_save_mtx;
     std::atomic<bool> prefill_warm_enabled{false};
     // Cumulative prefill tokens processed since the last Decode phase (reset on Decode entry).
     // Used to distinguish short Turn-2+ follow-ups (<= warm_rows, zero-evict) from long

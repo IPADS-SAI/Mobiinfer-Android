@@ -603,7 +603,7 @@ bool fuse_rope_set_rows(const ggml_hexagon_session * sess, htp_opnode & prev, co
         return false;
     }
     const size_t dst_row_bytes = htp_tensor_get_row_size((int) sr_dst->type, (uint32_t) sr_dst->ne[0]);
-    if (sr_dst->nb[1] < dst_row_bytes) return false;
+    if (dst_row_bytes == 0u || sr_dst->nb[1] < dst_row_bytes) return false;
 
     for (const auto * in : prev.inputs) {
         if (in && htp_tensors_overlap(sr_dst, in)) return false;
@@ -624,7 +624,7 @@ bool fuse_rope_set_rows(const ggml_hexagon_session * sess, htp_opnode & prev, co
     htp_rope_set_rows_vtcm_layout_build(
         &sr_layout, (uint32_t) rope_out->ne[0], (uint32_t) rope_out->ne[1],
         (int) sr_dst->type, n_hvx, n_ff, has_rms);
-    if (sr_layout.total_bytes > htp_session_vtcm_size(sess)) {
+    if (sr_layout.total_bytes == 0u || sr_layout.total_bytes > htp_session_vtcm_size(sess)) {
         return false;
     }
 

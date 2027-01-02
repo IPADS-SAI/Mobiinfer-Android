@@ -7,7 +7,7 @@ import org.junit.Test
 class ChatDownloadPromptDiffTest {
     @Test
     fun identicalReplacementNeedsFreshButtonHandlers() {
-        val diff = ChatAdapter.DiffCallback()
+        val diff = ChatMessageDiffCallback()
         val original = ChatMessage.ModelDownloadPrompt(id = 5L, modelName = "Model")
         val replacement = original.copy()
 

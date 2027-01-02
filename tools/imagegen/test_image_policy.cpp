@@ -528,6 +528,128 @@ static void test_runtime_config_init_defaults() {
     CHECK(cfg.hexagon_batch_stats == -1);
 }
 
+static void test_generated_image_validation() {
+    // 1. Null / zero-dimension / zero-channel buffers must be rejected.
+    {
+        auto v = validate_generated_image(nullptr, 256, 256, 3);
+        CHECK(!v.valid);
+        uint8_t dummy[12] = {0};
+        CHECK(!validate_generated_image(dummy, 0, 256, 3).valid);
+        CHECK(!validate_generated_image(dummy, 256, 0, 3).valid);
+        CHECK(!validate_generated_image(dummy, 256, 256, 0).valid);
+    }
+
+    // 2. Solid mid-grey 256x256x3 (128, 128, 128) — exact GitHub #436 symptom
+    //    when zeroed VAE float output is mapped via (0 + 1) * 0.5 -> 128.
+    {
+        std::string grey(256u * 256u * 3u, static_cast<char>(128));
+        auto v = validate_generated_image(reinterpret_cast<const uint8_t *>(grey.data()), 256, 256, 3);
+        CHECK(!v.valid);
+        CHECK(v.sample_rgb[0] == 128 && v.sample_rgb[1] == 128 && v.sample_rgb[2] == 128);
+        CHECK(std::strstr(v.reason, "degenerate") != nullptr);
+    }
+
+    // 3. Solid black 256x256x3 (0, 0, 0) from unwritten or NaN-clamped buffer -> rejected.
+    {
+        std::string black(256u * 256u * 3u, static_cast<char>(0));
+        auto v = validate_generated_image(reinterpret_cast<const uint8_t *>(black.data()), 256, 256, 3);
+        CHECK(!v.valid);
+        CHECK(v.sample_rgb[0] == 0 && v.sample_rgb[1] == 0 && v.sample_rgb[2] == 0);
+    }
+
+    // 4. RGBA constant RGB with varying alpha -> still rejected as degenerate RGB.
+    {
+        std::string rgba(64u * 64u * 4u, static_cast<char>(127));
+        for (size_t p = 0; p < 64u * 64u; ++p) {
+            rgba[p * 4u + 3u] = static_cast<char>(p & 0xFFu);
+        }
+        auto v = validate_generated_image(reinterpret_cast<const uint8_t *>(rgba.data()), 64, 64, 4);
+        CHECK(!v.valid);
+        CHECK(v.sample_rgb[0] == 127 && v.sample_rgb[1] == 127 && v.sample_rgb[2] == 127);
+    }
+
+    // 5. Real image differing by even 1 LSB on the very last pixel -> accepted.
+    {
+        std::string img(256u * 256u * 3u, static_cast<char>(128));
+        img.back() = static_cast<char>(129);
+        auto v = validate_generated_image(reinterpret_cast<const uint8_t *>(img.data()), 256, 256, 3);
+        CHECK(v.valid);
+    }
+
+    // 6. Legitimate near-uniform 512x512 scene (261,633 pixels at (240,240,240)
+    //    and 511 pixels at (240,240,239)) stays accepted by the exact-constant guard.
+    //    Mixed NaN + finite corruption (e.g. #547 white+yellow) is caught upstream
+    //    in VAE::decode() before scaling/clamping rather than loosening this guard.
+    {
+        std::vector<uint8_t> near_uniform(512u * 512u * 3u, 240u);
+        const size_t last_row = 511u * 512u * 3u;
+        for (size_t x = 0; x < 511u; ++x) {
+            near_uniform[last_row + x * 3u + 2u] = 239u;
+        }
+        auto v = validate_generated_image(near_uniform.data(), 512, 512, 3);
+        CHECK(v.valid);
+
+        // Pure solid white (all 255) is still rejected as degenerate.
+        std::vector<uint8_t> solid_white(512u * 512u * 3u, 255u);
+        auto vw = validate_generated_image(solid_white.data(), 512, 512, 3);
+        CHECK(!vw.valid);
+        CHECK(vw.sample_rgb[0] == 255 && vw.sample_rgb[1] == 255 && vw.sample_rgb[2] == 255);
+    }
+
+    // 7. Grayscale 1-channel constant rejected, non-constant accepted.
+    {
+        std::string g_const(16u * 16u, static_cast<char>(128));
+        CHECK(!validate_generated_image(reinterpret_cast<const uint8_t *>(g_const.data()), 16, 16, 1).valid);
+        g_const[10] = static_cast<char>(127);
+        CHECK(validate_generated_image(reinterpret_cast<const uint8_t *>(g_const.data()), 16, 16, 1).valid);
+    }
+
+    // 8. Tiny synthetic buffer (< 64 pixels) is allowed for unit fixtures.
+    {
+        std::string tiny(4u * 4u * 3u, static_cast<char>(128));
+        CHECK(validate_generated_image(reinterpret_cast<const uint8_t *>(tiny.data()), 4, 4, 3).valid);
+    }
+
+    // 9. Error line sanitizer folds newlines, trims, bounds length, and avoids mid-UTF-8 cuts.
+    {
+        CHECK(sanitize_single_line_error(nullptr).empty());
+        CHECK(sanitize_single_line_error("  \n ggml-hex:\tHTP0  timeout \r\n 0xc \n ", 64) ==
+              "ggml-hex: HTP0 timeout 0xc");
+        const std::string utf8_trunc = sanitize_single_line_error("abc\xE4\xB8\xAD\xE6\x96\x87", 5);
+        CHECK(utf8_trunc == "abc");
+        const std::string utf8_space_trunc = sanitize_single_line_error("abc \xE4\xB8\xAD", 5);
+        CHECK(utf8_space_trunc == "abc");
+        const std::string utf8_fit = sanitize_single_line_error("abc\xE4\xB8\xAD", 6);
+        CHECK(utf8_fit == "abc\xE4\xB8\xAD");
+    }
+
+    // 10. Root-cause SD_LOG_ERROR capture priority: latch first error, allow
+    //     fatal DSP timeout/error to override earlier recoverable error, and
+    //     preserve the first fatal DSP error once latched.
+    {
+        std::string cur;
+        CHECK(!should_capture_sd_error(cur, nullptr));
+        CHECK(!should_capture_sd_error(cur, "   \n\t "));
+        const char * rec1 = "vae untiled ALLOC_FAILED; retrying tiled";
+        CHECK(should_capture_sd_error(cur, rec1));
+        cur = sanitize_single_line_error(rec1);
+        CHECK(!should_capture_sd_error(cur, "secondary non-fatal warning/error"));
+
+        const char * fatal1 = "ggml-hex: HTP0 fatal DSP error 0x0000000c at flush_pending dspqueue_read timeout";
+        CHECK(should_capture_sd_error(cur, fatal1));
+        cur = sanitize_single_line_error(fatal1);
+        CHECK(!should_capture_sd_error(cur, "ggml-hex: HTP0 fatal DSP error 0x8000040d at cascading op"));
+        CHECK(!should_capture_sd_error(cur, "compute failed: failed"));
+
+        // Async dspqueue error callback also supersedes earlier recoverable error.
+        std::string cur_async = sanitize_single_line_error(rec1);
+        const char * async_cb = "ggml-hex: HTP0 async dspqueue error callback: err=0x8000040d";
+        CHECK(should_capture_sd_error(cur_async, async_cb));
+        cur_async = sanitize_single_line_error(async_cb);
+        CHECK(!should_capture_sd_error(cur_async, fatal1));
+    }
+}
+
 static void test_arm64_cpu_capability_gate() {
     const uint64_t hwcap_v82_dotprod_fp16 =
         kArm64HwcapCrc32 | kArm64HwcapAtomics | kArm64HwcapAsimdrdm |
@@ -974,7 +1096,7 @@ static void test_capability_v68_v69_rejection_and_vmem_tiers() {
         CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
         CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_STANDARD);
         CHECK(res.force_vae_tiling == 1u);
-        CHECK(res.capacity_margin_mb == kLowMemCapacityMarginMb);
+        CHECK(res.capacity_margin_mb == 128);
         CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_LOW_MEMORY_CLAMPED) != 0u);
     }
 
@@ -1151,14 +1273,31 @@ static void test_android_image_runtime() {
     CHECK(configure(cfg, one, large, rt, policy));
     CHECK(policy.recommended_htp_sessions == 1 && rt.capacity_margin_mb == 768);
     CHECK(std::string(rt.hexagon_mbuf) == "256M,512M,1280M");
-    CHECK(tile_ceiling(high, policy) == 256 && tile_ceiling(policy, high) == 256);
+    CHECK(tile_ceiling(high.mbuf_dyn_bytes, policy) == 256);
+    CHECK(tile_ceiling(policy.mbuf_dyn_bytes, high) == 256);
     CHECK(configure(cfg, one, small, rt, policy));
     CHECK(std::string(rt.hexagon_mbuf) == small && policy.mbuf_dyn_bytes == 128 * kMiB);
     cfg.flags = IMAGEGEN_CAP_FLAG_LOW_MEMORY_PRESSURE;
     CHECK(configure(cfg, one, large, rt, policy));
-    CHECK(rt.capacity_margin_mb == 768 && policy.recommended_tile_size == 576);
+    CHECK(rt.capacity_margin_mb == 128 && policy.recommended_tile_size == 576);
     CHECK(std::string(rt.hexagon_mbuf) == "1536M,1536M,5120M");
+    CHECK(tile_ceiling(policy.mbuf_dyn_bytes, policy) == 576);
+    const auto first_low_memory_pool = policy.mbuf_dyn_bytes;
     cfg.flags = IMAGEGEN_CAP_FLAG_NONE;
+    CHECK(configure(cfg, one, "", rt, policy));
+    CHECK(rt.capacity_margin_mb == 64 && tile_ceiling(first_low_memory_pool, policy) == 0);
+
+    // A pressure-limited first load on v79 latches a genuinely smaller pool.
+    cfg.flags = IMAGEGEN_CAP_FLAG_LOW_MEMORY_PRESSURE;
+    cfg.hexagon_arch = 79;
+    CHECK(configure(cfg, one, "", rt, policy));
+    CHECK(rt.capacity_margin_mb == 128 && policy.recommended_tile_size == 256);
+    const auto first_constrained_pool = policy.mbuf_dyn_bytes;
+    cfg.flags = IMAGEGEN_CAP_FLAG_NONE;
+    CHECK(configure(cfg, one, "", rt, policy));
+    CHECK(policy.recommended_tile_size == 384);
+    CHECK(tile_ceiling(first_constrained_pool, policy) == 256);
+
     cfg.hexagon_arch = 75;
     CHECK(configure(cfg, one, "", rt, policy));
     CHECK(policy.recommended_tile_size == 384 && rt.capacity_margin_mb == 64);
@@ -1174,6 +1313,63 @@ static void test_android_image_runtime() {
 }
 #endif
 
+static void test_h3_prefetch_policy() {
+    using namespace imagegen_policy;
+    // Non-H3 models always preserve params->disable_prefetch regardless of env.
+    {
+        const auto d = resolve_h3_prefetch_policy(false, true, "0");
+        CHECK(d.disable_prefetch == true);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && !d.invalid_env);
+    }
+    {
+        const auto d = resolve_h3_prefetch_policy(false, false, "1");
+        CHECK(d.disable_prefetch == false);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && !d.invalid_env);
+    }
+    // H3 video preserves caller's explicit disable_prefetch when env is unset/empty.
+    {
+        const auto d = resolve_h3_prefetch_policy(true, true, nullptr);
+        CHECK(d.disable_prefetch == true);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && !d.invalid_env);
+    }
+    {
+        const auto d = resolve_h3_prefetch_policy(true, false, "");
+        CHECK(d.disable_prefetch == false);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && !d.invalid_env);
+    }
+    // Explicit env opt-out values override param=false.
+    for (const char * v : {"1", "true", "TRUE", " on ", "Yes"}) {
+        const auto d = resolve_h3_prefetch_policy(true, false, v);
+        CHECK(d.disable_prefetch == true);
+        CHECK(std::strcmp(d.source, "env") == 0);
+        CHECK(d.overrode_param && !d.invalid_env);
+    }
+    // Explicit env opt-in values override param=true.
+    for (const char * v : {"0", "false", "OFF", " no "}) {
+        const auto d = resolve_h3_prefetch_policy(true, true, v);
+        CHECK(d.disable_prefetch == false);
+        CHECK(std::strcmp(d.source, "env") == 0);
+        CHECK(d.overrode_param && !d.invalid_env);
+    }
+    // Invalid env value falls back to caller's param and flags invalid_env.
+    {
+        const auto d = resolve_h3_prefetch_policy(true, true, "maybe");
+        CHECK(d.disable_prefetch == true);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && d.invalid_env);
+    }
+    {
+        const auto d = resolve_h3_prefetch_policy(true, false, "maybe");
+        CHECK(d.disable_prefetch == false);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && d.invalid_env);
+    }
+}
+
 int main() {
     test_arch_parsing();
     test_size_token_parsing();
@@ -1181,6 +1377,7 @@ int main() {
     test_vae_tiling_policy();
     test_scoped_env_restoration();
     test_runtime_config_init_defaults();
+    test_generated_image_validation();
     test_arm64_cpu_capability_gate();
     test_android_image_limits();
 #ifdef IMAGEGEN_TEST_PUBLIC_ABI
@@ -1189,6 +1386,7 @@ int main() {
     test_capability_config_validation_and_version_evolution();
     test_capability_v68_v69_rejection_and_vmem_tiers();
     test_apply_capability_config_transaction_and_overrides();
+    test_h3_prefetch_policy();
     std::printf("test_image_policy: ALL PASS\n");
     return 0;
 }

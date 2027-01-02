@@ -97,6 +97,50 @@ class DuplexUtteranceRecapTest {
     }
 
     @Test
+    fun nextSpeechUnitPreservesTheTurnAwaitingPublication() {
+        val recorder = DuplexUtteranceRecorder(temp.root)
+        val transcript = OmniVoiceSession.DuplexTranscript()
+        recorder.appendPcm(1, FloatArray(16_000) { 0.25f }, 1_000)
+
+        // Barge-in advances the transcript before launching asynchronous publication.
+        val interrupted = requireNotNull(transcript.finish(1, "First reply", interrupted = true))
+        // The producer may append the next unit before that publisher calls finishTurn.
+        recorder.appendPcm(transcript.turnId.toInt(), FloatArray(8_000) { -0.5f }, 500)
+
+        assertEquals(1_000L, recorder.currentDurationMs(interrupted.id.toInt()))
+        val first = requireNotNull(recorder.finishTurn(interrupted.id.toInt()))
+        val second = requireNotNull(recorder.finishTurn(transcript.turnId.toInt()))
+        assertEquals(1_000L, first.durationMs)
+        assertEquals(500L, second.durationMs)
+        assertEquals(first, recorder.finishTurn(1))
+        for ((capture, expected) in listOf(first to 8_192, second to -16_384)) {
+            val wav = ByteBuffer.wrap(capture.wavFile.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(capture.durationMs * 16L * 2L, wav.getInt(40).toLong())
+            wav.position(44)
+            while (wav.hasRemaining()) assertEquals(expected, wav.short.toInt())
+        }
+        recorder.clearAll()
+    }
+
+    @Test
+    fun delayedPublicationKeepsRetentionBoundAndIgnoresLateOldFrames() {
+        val recorder = DuplexUtteranceRecorder(temp.root)
+        // Each newer turn seals its predecessor even when no publisher has run yet.
+        for (id in 1..27) recorder.appendPcm(id, FloatArray(4_000), 250)
+        assertNull(recorder.finishTurn(1))
+        assertNull(recorder.finishTurn(2))
+        val third = requireNotNull(recorder.finishTurn(3))
+        recorder.appendPcm(3, FloatArray(4_000), 250)
+        assertEquals(third, recorder.finishTurn(3))
+        assertEquals(250L, third.durationMs)
+        assertEquals(24, third.wavFile.parentFile?.listFiles()?.size)
+        recorder.finishTurn(27)
+        assertFalse(third.wavFile.exists())
+        recorder.clearAll()
+        assertTrue(requireNotNull(third.wavFile.parentFile?.listFiles()).isEmpty())
+    }
+
+    @Test
     fun evictsOldestFilesAndDeletesDiscardedAndClearedTurns() {
         val recorder = DuplexUtteranceRecorder(temp.root)
         val captures = (1..26).map { captureTurn(recorder, it) }

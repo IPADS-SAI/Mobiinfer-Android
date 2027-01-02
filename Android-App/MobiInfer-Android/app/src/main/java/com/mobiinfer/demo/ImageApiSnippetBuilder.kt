@@ -15,11 +15,13 @@ object ImageApiSnippetBuilder {
 
     data class Spec(
         val baseUrl: String,
-        val modelId: String,
+        val modelId: String?,
         val size: String = DEFAULT_SIZE,
         val authEnabled: Boolean = false,
         val apiKey: String? = null,
         val includeRealApiKey: Boolean = false,
+        val videoModelId: String? = null,
+        val includeImage: Boolean = true,
     )
 
     fun formatGenerationsUrl(baseUrl: String): String {
@@ -31,20 +33,36 @@ object ImageApiSnippetBuilder {
         }
     }
 
-    fun buildCurlCommand(spec: Spec): String {
-        val endpoint = formatGenerationsUrl(spec.baseUrl)
-        val modelId = spec.modelId.trim().ifEmpty { ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+    fun buildCurlCommand(spec: Spec): String = listOfNotNull(
+        if (spec.includeImage) buildCurlCommand(spec, video = false) else null,
+        spec.videoModelId?.let { buildCurlCommand(spec, video = true) },
+    ).joinToString("\n\n")
+
+    private fun buildCurlCommand(spec: Spec, video: Boolean): String {
+        val endpoint = if (video) {
+            formatGenerationsUrl(spec.baseUrl).removeSuffix("/images/generations") + "/videos/generations"
+        } else formatGenerationsUrl(spec.baseUrl)
+        val modelId = (if (video) spec.videoModelId else spec.modelId)?.trim().orEmpty()
         val size = ImageLocalApiServer.parseValidSize(spec.size)
             ?.let { (w, h) -> "${w}x$h" }
             ?: DEFAULT_SIZE
         val payload = buildString {
-            append("{\"model\":")
-            append(LocalApiSnippetBuilder.jsonString(modelId))
-            append(",\"prompt\":")
-            append(LocalApiSnippetBuilder.jsonString(DEFAULT_PROMPT))
-            append(",\"size\":")
-            append(LocalApiSnippetBuilder.jsonString(size))
-            append(",\"n\":1,\"response_format\":\"b64_json\"}")
+            append('{')
+            if (modelId.isNotEmpty()) {
+                append("\"model\":")
+                append(LocalApiSnippetBuilder.jsonString(modelId))
+                append(',')
+            }
+            append("\"prompt\":")
+            append(LocalApiSnippetBuilder.jsonString(if (video) "A slow pan across a sunlit garden" else DEFAULT_PROMPT))
+            if (video) {
+                append(",\"width\":512,\"height\":288,\"frames\":56,\"fps\":24")
+            } else {
+                append(",\"size\":")
+                append(LocalApiSnippetBuilder.jsonString(size))
+                append(",\"n\":1")
+            }
+            append(",\"response_format\":\"b64_json\"}")
         }
         return buildString {
             append("curl -sS -X POST ")

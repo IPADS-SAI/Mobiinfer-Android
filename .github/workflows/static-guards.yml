@@ -25,7 +25,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Run static guard and APK packaging unit tests
+      - name: Run CI guard and APK packaging unit tests
         run: python3 -B -m unittest discover -s scripts/ci -p 'test_*.py' -v
 
       - name: Run repo invariants and diff-ratchet guards
@@ -49,4 +49,64 @@ jobs:
           else
             echo "Running repo-wide static guards (no parent base commit)"
             python3 -B scripts/ci/check-static-guards.py
+          fi
+
+      - name: Run Android strings, backup-closure, PRoot 16 KB, and Kotlin hygiene guards
+        run: python3 -B scripts/ci/check-android-hygiene-guards.py
+
+      - name: Run libmobiinfer and mobi_cpu_probe export contract guards
+        run: python3 -B scripts/ci/check-mobiinfer-exports.py --check-config
+
+      - name: Run Android UI resource diff-ratchet guards
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          BASE_SHA=""
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_SHA="HEAD~1"
+          fi
+          if [[ -n "$BASE_SHA" ]]; then
+            echo "Running UI static guards with --base $BASE_SHA"
+            python3 -B scripts/ci/check-ui-static-guards.py --base "$BASE_SHA"
+          else
+            echo "Skipping UI diff-ratchet guard (no parent base commit)"
+          fi
+
+      - name: Run delivery and commit hygiene guards
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            HEAD_SHA="HEAD"
+            if [[ -n "$PR_HEAD_SHA" ]] && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              HEAD_SHA="$PR_HEAD_SHA"
+            fi
+            if [[ "$PR_BASE_REF" == "main" && "$PR_HEAD_REF" == "dev" && "$PR_HEAD_REPO" == "$REPO_FULL_NAME" ]]; then
+              echo "Running delivery hygiene guard on same-repo dev -> main PR (skipping DCO for historical squash merges): ${PR_BASE_SHA}..${HEAD_SHA}"
+              python3 -B scripts/ci/check-delivery-hygiene.py --base "$PR_BASE_SHA" --head "$HEAD_SHA" --skip-dco
+            else
+              echo "Running delivery hygiene guard on PR commits: ${PR_BASE_SHA}..${HEAD_SHA}"
+              python3 -B scripts/ci/check-delivery-hygiene.py --base "$PR_BASE_SHA" --head "$HEAD_SHA"
+            fi
+          elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            echo "Running delivery hygiene guard on push commits (skipping DCO for automated PR squash merges): ${PUSH_BEFORE_SHA}..HEAD"
+            python3 -B scripts/ci/check-delivery-hygiene.py --base "$PUSH_BEFORE_SHA" --head HEAD --skip-dco
+          else
+            echo "Running working-tree delivery hygiene check (no PR/push delta)"
+            python3 -B scripts/ci/check-delivery-hygiene.py --base HEAD --head HEAD
           fi

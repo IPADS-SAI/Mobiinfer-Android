@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include <functional>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 // Unified MoE runtime memory planning defaults (decimal MB/GB; these are
@@ -47,6 +49,7 @@ enum class MoeKvType : uint8_t {
     Q8_0    = 2, // 136 B / 128 elems (1.0625 B/elem, 4 * sizeof(block_q8_0))
     TQ4_0   = 3, //  66 B / 128 elems (0.515625 B/elem, sizeof(block_tq4_0))
     TQ3_0   = 4, //  50 B / 128 elems (0.390625 B/elem, sizeof(block_tq3_0))
+    Q4_0    = 5, //  72 B / 128 elems (0.5625 B/elem, 4 * sizeof(block_q4_0))
 };
 
 /// Resolve an explicit MoeKvType, falling back to legacy F16/Q8_0 flag when DEFAULT.
@@ -57,11 +60,239 @@ inline MoeKvType moe_resolve_kv_type(MoeKvType explicit_type, bool legacy_q8_0) 
     return legacy_q8_0 ? MoeKvType::Q8_0 : MoeKvType::F16;
 }
 
+/// True iff the KV cache quantization format requires 128-element TurboQuant alignment
+/// (head_dim >= 128, head_dim % 128 == 0, non-Vulkan backend).
+inline bool moe_kv_type_requires_head_dim_128(MoeKvType type) {
+    return type == MoeKvType::TQ4_0 || type == MoeKvType::TQ3_0;
+}
+
+/// True iff the KV cache quantization format uses sub-F16 quantized storage.
+inline bool moe_kv_type_is_quantized(MoeKvType type) {
+    return type == MoeKvType::Q8_0  ||
+           type == MoeKvType::Q4_0  ||
+           type == MoeKvType::TQ4_0 ||
+           type == MoeKvType::TQ3_0;
+}
+
+/// True iff the resolved V cache format is quantized and requires Flash Attention enabled.
+inline bool moe_kv_requires_flash_attn(MoeKvType type_v) {
+    return moe_kv_type_is_quantized(type_v);
+}
+
+inline const char * moe_kv_type_canonical_name(MoeKvType type) {
+    switch (type) {
+        case MoeKvType::F16:     return "f16";
+        case MoeKvType::Q8_0:    return "q8_0";
+        case MoeKvType::Q4_0:    return "q4_0";
+        case MoeKvType::TQ4_0:   return "tq4_0";
+        case MoeKvType::TQ3_0:   return "tq3_0";
+        case MoeKvType::DEFAULT:
+        default:                 return "default";
+    }
+}
+
+/// Parse a single KV cache type token (case-insensitive, ASCII-trimmed).
+/// Transactional: leaves `out` untouched on failure.
+inline bool moe_parse_kv_type_token(const std::string & raw, MoeKvType & out) {
+    size_t b = 0;
+    size_t e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    if (b >= e) {
+        return false;
+    }
+    std::string low;
+    low.reserve(e - b);
+    for (size_t i = b; i < e; ++i) {
+        low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(raw[i]))));
+    }
+    if (low == "f16" || low == "fp16") {
+        out = MoeKvType::F16;
+        return true;
+    }
+    if (low == "q8_0" || low == "q8") {
+        out = MoeKvType::Q8_0;
+        return true;
+    }
+    if (low == "q4_0" || low == "q4") {
+        out = MoeKvType::Q4_0;
+        return true;
+    }
+    if (low == "tq4_0" || low == "tq4") {
+        out = MoeKvType::TQ4_0;
+        return true;
+    }
+    if (low == "tq3_0" || low == "tq3") {
+        out = MoeKvType::TQ3_0;
+        return true;
+    }
+    return false;
+}
+
+/// Parse either a single KV type (applied to both K and V) or a mixed K/V pair
+/// (`tq4_0/tq3_0`, `tq4+tq3`, `q8_0,q4_0`, `q8_0:q4_0`, or compact aliases `k8v4`,
+/// `k4v4`, `tq4_tq3`, `tq4tq3`). Transactional: never mutates `out_k`/`out_v` on failure.
+inline bool moe_parse_kv_type_pair(const std::string & raw, MoeKvType & out_k, MoeKvType & out_v) {
+    size_t b = 0;
+    size_t e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    if (b >= e) {
+        return false;
+    }
+    const std::string trimmed = raw.substr(b, e - b);
+    MoeKvType single = MoeKvType::DEFAULT;
+    if (moe_parse_kv_type_token(trimmed, single)) {
+        out_k = single;
+        out_v = single;
+        return true;
+    }
+    std::string low;
+    low.reserve(trimmed.size());
+    for (unsigned char c : trimmed) {
+        low.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (low == "k8v4") {
+        out_k = MoeKvType::Q8_0;
+        out_v = MoeKvType::Q4_0;
+        return true;
+    }
+    if (low == "k4v4") {
+        out_k = MoeKvType::Q4_0;
+        out_v = MoeKvType::Q4_0;
+        return true;
+    }
+    if (low == "tq4_tq3" || low == "tq4tq3" || low == "tq4_0_tq3_0") {
+        out_k = MoeKvType::TQ4_0;
+        out_v = MoeKvType::TQ3_0;
+        return true;
+    }
+    const size_t sep = trimmed.find_first_of("/,+:");
+    if (sep == std::string::npos || sep == 0 || sep + 1 >= trimmed.size()) {
+        return false;
+    }
+    // Reject extra delimiters to avoid silently ignoring trailing garbage.
+    if (trimmed.find_first_of("/,+:", sep + 1) != std::string::npos) {
+        return false;
+    }
+    MoeKvType parsed_k = MoeKvType::DEFAULT;
+    MoeKvType parsed_v = MoeKvType::DEFAULT;
+    if (!moe_parse_kv_type_token(trimmed.substr(0, sep), parsed_k) ||
+        !moe_parse_kv_type_token(trimmed.substr(sep + 1), parsed_v)) {
+        return false;
+    }
+    out_k = parsed_k;
+    out_v = parsed_v;
+    return true;
+}
+
+struct MoeKvTypeResolution {
+    MoeKvType type_k = MoeKvType::F16;
+    MoeKvType type_v = MoeKvType::F16;
+    bool      invalid_k = false;
+    bool      invalid_v = false;
+    bool      tq_fallback = false;
+    bool      ultralong_upgraded_f16 = false;
+};
+
+/// Unified KV cache type resolution + safety gates shared by MoE target, Dense Server-First,
+/// and MoE draft paths:
+///   - Parses explicit K/V strings (falling back per-component to `default_type` on invalid input).
+///   - Gates both TQ4_0 and TQ3_0 on non-Vulkan backend AND GGUF head_dim % 128 == 0
+///     (`probe_supports_tq_fn`, invoked lazily only when TQ is requested on a non-Vulkan backend);
+///     falls back only unsupported TQ component(s) to F16 (`low_vmem`) or Q8_0 (normal).
+///   - On >32K non-low-VMEM contexts (when `allow_ultralong_f16_upgrade` is true), upgrades F16
+///     component(s) to Q8_0 while preserving validated Q4_0 / TQ4_0 / TQ3_0 / mixed types.
+inline MoeKvTypeResolution moe_resolve_kv_types(
+        const std::string &           cfg_k,
+        const std::string &           cfg_v,
+        MoeKvType                     default_type,
+        int                           context_size,
+        bool                          low_vmem,
+        bool                          is_vulkan,
+        bool                          allow_ultralong_f16_upgrade,
+        const std::function<bool()> & probe_supports_tq_fn) {
+    MoeKvTypeResolution res{};
+    const MoeKvType safe_default = (default_type == MoeKvType::DEFAULT) ? MoeKvType::F16 : default_type;
+    res.type_k = safe_default;
+    res.type_v = safe_default;
+
+    if (!cfg_k.empty()) {
+        if (!moe_parse_kv_type_token(cfg_k, res.type_k)) {
+            res.invalid_k = true;
+            res.type_k = safe_default;
+        }
+    }
+    if (!cfg_v.empty()) {
+        if (!moe_parse_kv_type_token(cfg_v, res.type_v)) {
+            res.invalid_v = true;
+            res.type_v = safe_default;
+        }
+    }
+
+    const bool need_tq_k = moe_kv_type_requires_head_dim_128(res.type_k);
+    const bool need_tq_v = moe_kv_type_requires_head_dim_128(res.type_v);
+    if (need_tq_k || need_tq_v) {
+        const bool tq_ok = !is_vulkan && probe_supports_tq_fn && probe_supports_tq_fn();
+        if (!tq_ok) {
+            const MoeKvType fb = low_vmem ? MoeKvType::F16 : MoeKvType::Q8_0;
+            if (need_tq_k) res.type_k = fb;
+            if (need_tq_v) res.type_v = fb;
+            res.tq_fallback = true;
+        }
+    }
+
+    if (allow_ultralong_f16_upgrade && context_size > 32768 && !low_vmem) {
+        if (res.type_k == MoeKvType::F16 || res.type_v == MoeKvType::F16) {
+            if (res.type_k == MoeKvType::F16) res.type_k = MoeKvType::Q8_0;
+            if (res.type_v == MoeKvType::F16) res.type_v = MoeKvType::Q8_0;
+            res.ultralong_upgraded_f16 = true;
+        }
+    }
+    return res;
+}
+
+/// Convenience wrapper over `moe_parse_kv_type_pair` + `moe_resolve_kv_types` for single-string
+/// KV preference sources (e.g., `debug.mobiinfer.kv_type` or `kv_cache_type.pref`, which may hold
+/// either a single type like `"q4_0"` / `"tq3_0"` or a mixed K/V pair like `"tq4_0/tq3_0"` / `"k8v4"`).
+/// When `kv_pref` is empty, resolves from `default_type`; when non-empty and unparseable, marks
+/// both `invalid_k` and `invalid_v` and falls back to `default_type`.
+inline MoeKvTypeResolution moe_resolve_kv_type_pair_pref(
+        const std::string &           kv_pref,
+        MoeKvType                     default_type,
+        int                           context_size,
+        bool                          low_vmem,
+        bool                          is_vulkan,
+        bool                          allow_ultralong_f16_upgrade,
+        const std::function<bool()> & probe_supports_tq_fn) {
+    if (kv_pref.empty()) {
+        return moe_resolve_kv_types(
+            "", "", default_type, context_size, low_vmem, is_vulkan,
+            allow_ultralong_f16_upgrade, probe_supports_tq_fn);
+    }
+    MoeKvType parsed_k = MoeKvType::DEFAULT;
+    MoeKvType parsed_v = MoeKvType::DEFAULT;
+    if (moe_parse_kv_type_pair(kv_pref, parsed_k, parsed_v)) {
+        return moe_resolve_kv_types(
+            moe_kv_type_canonical_name(parsed_k),
+            moe_kv_type_canonical_name(parsed_v),
+            default_type, context_size, low_vmem, is_vulkan,
+            allow_ultralong_f16_upgrade, probe_supports_tq_fn);
+    }
+    MoeKvTypeResolution res = moe_resolve_kv_types(
+        "", "", default_type, context_size, low_vmem, is_vulkan,
+        allow_ultralong_f16_upgrade, probe_supports_tq_fn);
+    res.invalid_k = true;
+    res.invalid_v = true;
+    return res;
+}
+
 /// Exact storage bytes per 128 elements for a KV cache quantization type.
 inline int64_t moe_kv_bytes_per_128_elems(MoeKvType type) {
     switch (type) {
         case MoeKvType::TQ3_0: return 50LL;
         case MoeKvType::TQ4_0: return 66LL;
+        case MoeKvType::Q4_0:  return 72LL;
         case MoeKvType::Q8_0:  return 136LL;
         case MoeKvType::F16:
         case MoeKvType::DEFAULT:

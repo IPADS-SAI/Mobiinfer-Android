@@ -109,8 +109,7 @@ object ShareIntentParser {
         val needsProviderMetadataLookup: Boolean
             get() {
                 if (streamUris.isEmpty()) return false
-                val norm = normalizeMime(mimeType)
-                return norm.isEmpty() || norm == "*/*" || norm == "application/octet-stream"
+                return isGenericMime(normalizeMime(mimeType))
             }
     }
 
@@ -267,7 +266,7 @@ object ShareIntentParser {
                     normalizedBatchMime
                 }
                 val itemName = if (snapshot.needsProviderMetadataLookup &&
-                    (itemMime.isEmpty() || itemMime == "*/*" || itemMime == "application/octet-stream")
+                    isGenericMime(itemMime)
                 ) {
                     try {
                         resolveDisplayName?.invoke(uri)
@@ -533,10 +532,7 @@ object ShareIntentParser {
                 companionTextTruncated = companionTextTruncated
             )
         }
-        if (normalizedMime.isEmpty() ||
-            normalizedMime == "*/*" ||
-            normalizedMime == "application/octet-stream"
-        ) {
+        if (isGenericMime(normalizedMime)) {
             val ext = extractExtension(streamDisplayName) ?: extractExtensionFromUriPath(streamUri)
             if (ext != null) {
                 if (ext in SUPPORTED_IMAGE_EXTENSIONS) {
@@ -549,7 +545,7 @@ object ShareIntentParser {
                     )
                 }
                 if (DocumentTextExtractor.isSupportedExtension(ext)) {
-                    val concreteMime = normalizedMime.takeIf { it.isNotEmpty() && it != "*/*" }
+                    val concreteMime = normalizedMime.takeIf { it.isNotEmpty() && !it.endsWith("/*") }
                     return ShareResult.Document(
                         uriString = streamUri,
                         mimeType = concreteMime,
@@ -697,6 +693,17 @@ object ShareIntentParser {
             ?.trim()
             ?.lowercase(Locale.ROOT)
             .orEmpty()
+
+    // MIME values that do not identify a concrete format: empty, the full wildcard,
+    // application/octet-stream, and partial wildcards such as "application/" + "*" that
+    // Files apps send for a multi-file share of e.g. a PDF + a DOCX. Image and text
+    // partial wildcards are already routable by their top-level type.
+    internal fun isGenericMime(normalizedMime: String): Boolean =
+        normalizedMime.isEmpty() ||
+            normalizedMime == "application/octet-stream" ||
+            (normalizedMime.endsWith("/*") &&
+                !normalizedMime.startsWith("image/") &&
+                !normalizedMime.startsWith("text/"))
 
     private fun isSupportedDocumentMime(normalizedMime: String): Boolean {
         if (normalizedMime.isEmpty()) return false

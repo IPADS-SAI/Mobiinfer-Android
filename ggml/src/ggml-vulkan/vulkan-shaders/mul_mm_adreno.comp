@@ -2,15 +2,14 @@
 
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
 
 #include "types.glsl"
 
-// Zero-shared-memory, zero-barrier 4x8 FP16 register-tiled GEMM for Adreno GPUs.
-// Each thread computes 4 rows (M) x 8 columns (N) in pure SSA f16vec4 accumulators,
+// Zero-shared-memory, zero-barrier 4x8 register-tiled GEMM for Adreno GPUs.
+// Each thread computes 4 rows (M) x 8 columns (N) in pure SSA accumulators
+// (f16vec4 by default for peak throughput, or vec4 FP32 when ACCUM_F32 is defined),
 // reading native unshuffled GGUF weights A (16-way L1 broadcast across local_x) and
 // transposed FP16 activations B_T [N_pad, K, batch] (coalesced 64-bit f16vec4 loads,
 // 8-way L1 broadcast across local_y).
@@ -51,19 +50,44 @@ layout(push_constant) uniform parameter {
     uint num_blocks_row; // K / QUANT_K (or K / 4 for F16)
 } p;
 
+#if defined(ACCUM_F32)
+#define ACCUM_VEC4 vec4
+#define ACCUM_K(K_IDX, W0, W1, W2, W3) { \
+    const uint b_idx = b_base + (K_IDX) * n_pad4; \
+    const vec4 b0 = vec4(data_b[b_idx]); \
+    const vec4 b1 = vec4(data_b[b_idx + 1u]); \
+    const float _w0 = float(W0); \
+    const float _w1 = float(W1); \
+    const float _w2 = float(W2); \
+    const float _w3 = float(W3); \
+    c0_0 = fma(b0, vec4(_w0), c0_0); c0_1 = fma(b1, vec4(_w0), c0_1); \
+    c1_0 = fma(b0, vec4(_w1), c1_0); c1_1 = fma(b1, vec4(_w1), c1_1); \
+    c2_0 = fma(b0, vec4(_w2), c2_0); c2_1 = fma(b1, vec4(_w2), c2_1); \
+    c3_0 = fma(b0, vec4(_w3), c3_0); c3_1 = fma(b1, vec4(_w3), c3_1); \
+}
+#define ACCUM_K_COLD(K_IDX, W0, W1, W2, W3) ACCUM_K(K_IDX, W0, W1, W2, W3)
+#else
+#define ACCUM_VEC4 f16vec4
 #define ACCUM_K(K_IDX, W0, W1, W2, W3) { \
     const uint b_idx = b_base + (K_IDX) * n_pad4; \
     const f16vec4 b0 = data_b[b_idx]; \
     const f16vec4 b1 = data_b[b_idx + 1u]; \
-    const float16_t _w0 = (W0); \
-    const float16_t _w1 = (W1); \
-    const float16_t _w2 = (W2); \
-    const float16_t _w3 = (W3); \
+    const float16_t _w0 = float16_t(W0); \
+    const float16_t _w1 = float16_t(W1); \
+    const float16_t _w2 = float16_t(W2); \
+    const float16_t _w3 = float16_t(W3); \
     c0_0 = fma(b0, f16vec4(_w0), c0_0); c0_1 = fma(b1, f16vec4(_w0), c0_1); \
     c1_0 = fma(b0, f16vec4(_w1), c1_0); c1_1 = fma(b1, f16vec4(_w1), c1_1); \
     c2_0 = fma(b0, f16vec4(_w2), c2_0); c2_1 = fma(b1, f16vec4(_w2), c2_1); \
     c3_0 = fma(b0, f16vec4(_w3), c3_0); c3_1 = fma(b1, f16vec4(_w3), c3_1); \
 }
+// Cold extreme-scale path for FP16-acc: clamp finite |w| > 65504 before narrowing to float16_t
+// (preserving NaN) so zero activations never trigger 0.0 * (+/-Inf) = NaN, while keeping
+// the accumulator loop 100% pure f16vec4 with zero extra 32-bit GPR pressure in QGLC.
+#define CLAMP_F16_W(W) (isnan(float(W)) ? float16_t(W) : float16_t(clamp(float(W), -65504.0, 65504.0)))
+#define ACCUM_K_COLD(K_IDX, W0, W1, W2, W3) \
+    ACCUM_K(K_IDX, CLAMP_F16_W(W0), CLAMP_F16_W(W1), CLAMP_F16_W(W2), CLAMP_F16_W(W3))
+#endif
 
 void main() {
     const uint gx = gl_GlobalInvocationID.x;
@@ -94,10 +118,10 @@ void main() {
     const uint n_pad4 = p.N_pad4;
     const uint b_base = batch_idx * p.K * n_pad4 + (gx << 1u);
 
-    f16vec4 c0_0 = f16vec4(0.0), c0_1 = f16vec4(0.0);
-    f16vec4 c1_0 = f16vec4(0.0), c1_1 = f16vec4(0.0);
-    f16vec4 c2_0 = f16vec4(0.0), c2_1 = f16vec4(0.0);
-    f16vec4 c3_0 = f16vec4(0.0), c3_1 = f16vec4(0.0);
+    ACCUM_VEC4 c0_0 = ACCUM_VEC4(0.0), c0_1 = ACCUM_VEC4(0.0);
+    ACCUM_VEC4 c1_0 = ACCUM_VEC4(0.0), c1_1 = ACCUM_VEC4(0.0);
+    ACCUM_VEC4 c2_0 = ACCUM_VEC4(0.0), c2_1 = ACCUM_VEC4(0.0);
+    ACCUM_VEC4 c3_0 = ACCUM_VEC4(0.0), c3_1 = ACCUM_VEC4(0.0);
 
 #if defined(DATA_A_F16)
     for (uint ib = 0u; ib < num_blocks; ++ib) {
@@ -125,8 +149,9 @@ void main() {
         const float16_t d3 = data_a[ib3].d;
 
         const uint k_blk = ib << 5u;
-        // Fast FP16 FMA path is exact and overflow-free whenever |d| < 8188 (8*8188 = 65504).
-        if (max(max(abs(d0), abs(d1)), max(abs(d2), abs(d3))) < float16_t(8188.0)) {
+        // Fast FP16 FMA path requires max(q) * |d| <= 65504 even when FP16 fma is lowered
+        // unfused as round_fp16(q * d) + m: 15 * 4364 = 65460 <= 65504 (next FP16 is 4368, 15 * 4368 = 65520).
+        if (max(max(abs(d0), abs(d1)), max(abs(d2), abs(d3))) <= float16_t(4364.0)) {
             const float16_t m0 = float16_t(-8.0) * d0;
             const float16_t m1 = float16_t(-8.0) * d1;
             const float16_t m2 = float16_t(-8.0) * d2;
@@ -172,26 +197,26 @@ void main() {
                 const uint k_lo = k_blk + (l << 1u);
                 const uint k_hi = k_lo + 16u;
 
-                ACCUM_K(k_lo + 0u,
-                    float16_t(int(q0 & 0xFu) - 8) * d0,
-                    float16_t(int(q1 & 0xFu) - 8) * d1,
-                    float16_t(int(q2 & 0xFu) - 8) * d2,
-                    float16_t(int(q3 & 0xFu) - 8) * d3);
-                ACCUM_K(k_lo + 1u,
-                    float16_t(int((q0 >> 8u) & 0xFu) - 8) * d0,
-                    float16_t(int((q1 >> 8u) & 0xFu) - 8) * d1,
-                    float16_t(int((q2 >> 8u) & 0xFu) - 8) * d2,
-                    float16_t(int((q3 >> 8u) & 0xFu) - 8) * d3);
-                ACCUM_K(k_hi + 0u,
-                    float16_t(int((q0 >> 4u) & 0xFu) - 8) * d0,
-                    float16_t(int((q1 >> 4u) & 0xFu) - 8) * d1,
-                    float16_t(int((q2 >> 4u) & 0xFu) - 8) * d2,
-                    float16_t(int((q3 >> 4u) & 0xFu) - 8) * d3);
-                ACCUM_K(k_hi + 1u,
-                    float16_t(int(q0 >> 12u) - 8) * d0,
-                    float16_t(int(q1 >> 12u) - 8) * d1,
-                    float16_t(int(q2 >> 12u) - 8) * d2,
-                    float16_t(int(q3 >> 12u) - 8) * d3);
+                ACCUM_K_COLD(k_lo + 0u,
+                    float(int(q0 & 0xFu) - 8) * float(d0),
+                    float(int(q1 & 0xFu) - 8) * float(d1),
+                    float(int(q2 & 0xFu) - 8) * float(d2),
+                    float(int(q3 & 0xFu) - 8) * float(d3));
+                ACCUM_K_COLD(k_lo + 1u,
+                    float(int((q0 >> 8u) & 0xFu) - 8) * float(d0),
+                    float(int((q1 >> 8u) & 0xFu) - 8) * float(d1),
+                    float(int((q2 >> 8u) & 0xFu) - 8) * float(d2),
+                    float(int((q3 >> 8u) & 0xFu) - 8) * float(d3));
+                ACCUM_K_COLD(k_hi + 0u,
+                    float(int((q0 >> 4u) & 0xFu) - 8) * float(d0),
+                    float(int((q1 >> 4u) & 0xFu) - 8) * float(d1),
+                    float(int((q2 >> 4u) & 0xFu) - 8) * float(d2),
+                    float(int((q3 >> 4u) & 0xFu) - 8) * float(d3));
+                ACCUM_K_COLD(k_hi + 1u,
+                    float(int(q0 >> 12u) - 8) * float(d0),
+                    float(int(q1 >> 12u) - 8) * float(d1),
+                    float(int(q2 >> 12u) - 8) * float(d2),
+                    float(int(q3 >> 12u) - 8) * float(d3));
             }
         }
     }
@@ -203,10 +228,19 @@ void main() {
         const uint ib2 = a_row2 + ib;
         const uint ib3 = a_row3 + ib;
 
+#if defined(ACCUM_F32)
+        const float d0 = float(data_a[ib0].d);
+        const float d1 = float(data_a[ib1].d);
+        const float d2 = float(data_a[ib2].d);
+        const float d3 = float(data_a[ib3].d);
+#define Q8_DEQ(Q, SH, D) (float(bitfieldExtract((Q), (SH), 8)) * (D))
+#else
         const float16_t d0 = data_a[ib0].d;
         const float16_t d1 = data_a[ib1].d;
         const float16_t d2 = data_a[ib2].d;
         const float16_t d3 = data_a[ib3].d;
+#define Q8_DEQ(Q, SH, D) (float16_t(bitfieldExtract((Q), (SH), 8)) * (D))
+#endif
 
         const uint k_blk = ib << 5u;
         [[dont_unroll]] for (uint l = 0u; l < 16u; l += 2u) {
@@ -217,15 +251,15 @@ void main() {
             const uint k0 = k_blk + (l << 1u);
 
             ACCUM_K(k0 + 0u,
-                float16_t(bitfieldExtract(q0a, 0, 8)) * d0,
-                float16_t(bitfieldExtract(q1a, 0, 8)) * d1,
-                float16_t(bitfieldExtract(q2a, 0, 8)) * d2,
-                float16_t(bitfieldExtract(q3a, 0, 8)) * d3);
+                Q8_DEQ(q0a, 0, d0),
+                Q8_DEQ(q1a, 0, d1),
+                Q8_DEQ(q2a, 0, d2),
+                Q8_DEQ(q3a, 0, d3));
             ACCUM_K(k0 + 1u,
-                float16_t(bitfieldExtract(q0a, 8, 8)) * d0,
-                float16_t(bitfieldExtract(q1a, 8, 8)) * d1,
-                float16_t(bitfieldExtract(q2a, 8, 8)) * d2,
-                float16_t(bitfieldExtract(q3a, 8, 8)) * d3);
+                Q8_DEQ(q0a, 8, d0),
+                Q8_DEQ(q1a, 8, d1),
+                Q8_DEQ(q2a, 8, d2),
+                Q8_DEQ(q3a, 8, d3));
 
             const int q0b = int(data_a[ib0].qs[l + 1u]);
             const int q1b = int(data_a[ib1].qs[l + 1u]);
@@ -233,16 +267,17 @@ void main() {
             const int q3b = int(data_a[ib3].qs[l + 1u]);
 
             ACCUM_K(k0 + 2u,
-                float16_t(bitfieldExtract(q0b, 0, 8)) * d0,
-                float16_t(bitfieldExtract(q1b, 0, 8)) * d1,
-                float16_t(bitfieldExtract(q2b, 0, 8)) * d2,
-                float16_t(bitfieldExtract(q3b, 0, 8)) * d3);
+                Q8_DEQ(q0b, 0, d0),
+                Q8_DEQ(q1b, 0, d1),
+                Q8_DEQ(q2b, 0, d2),
+                Q8_DEQ(q3b, 0, d3));
             ACCUM_K(k0 + 3u,
-                float16_t(bitfieldExtract(q0b, 8, 8)) * d0,
-                float16_t(bitfieldExtract(q1b, 8, 8)) * d1,
-                float16_t(bitfieldExtract(q2b, 8, 8)) * d2,
-                float16_t(bitfieldExtract(q3b, 8, 8)) * d3);
+                Q8_DEQ(q0b, 8, d0),
+                Q8_DEQ(q1b, 8, d1),
+                Q8_DEQ(q2b, 8, d2),
+                Q8_DEQ(q3b, 8, d3));
         }
+#undef Q8_DEQ
     }
 
 #elif defined(DATA_A_Q4_K)
@@ -262,9 +297,11 @@ void main() {
             max(max(abs(dm0.x), abs(dm0.y)), max(abs(dm1.x), abs(dm1.y))),
             max(max(abs(dm2.x), abs(dm2.y)), max(abs(dm3.x), abs(dm3.y))));
 
-        // Fast FP16 sub-block scale path when max(|dm|) <= 1024 (1024 * 63 = 64512 < 65504);
-        // rare extreme-scale blocks use FP32 dequantization without inflating fast-path registers.
-        if (max_dm <= 1024.0) {
+        // Fast FP16 sub-block scale path requires (max(q) + 1) * max(sc) * |dm| <= 65504 so both
+        // intermediate q * D (unfused FP16 fma) and opposite-sign q * D + M stay finite:
+        // 16 * float16_t(63 * 64) = 16 * 4032 = 64512 <= 65504.
+        // Rare large-scale blocks use FP32 dequantization without inflating fast-path registers.
+        if (max_dm <= 64.0) {
             [[dont_unroll]] for (uint n = 0u; n < 4u; ++n) {
                 const bool lo_half = (n < 2u);
                 const uint sh = (n & 1u) << 4u;
@@ -395,26 +432,26 @@ void main() {
                     const uint q3 = data_a[ib3].qs[qs_base + l] >> nib_sh;
                     const uint k0 = k_base + (l << 2u);
 
-                    ACCUM_K(k0 + 0u,
-                        float16_t(fma(float(q0 & 0xFu), d0_s, m0_s)),
-                        float16_t(fma(float(q1 & 0xFu), d1_s, m1_s)),
-                        float16_t(fma(float(q2 & 0xFu), d2_s, m2_s)),
-                        float16_t(fma(float(q3 & 0xFu), d3_s, m3_s)));
-                    ACCUM_K(k0 + 1u,
-                        float16_t(fma(float((q0 >> 8u) & 0xFu), d0_s, m0_s)),
-                        float16_t(fma(float((q1 >> 8u) & 0xFu), d1_s, m1_s)),
-                        float16_t(fma(float((q2 >> 8u) & 0xFu), d2_s, m2_s)),
-                        float16_t(fma(float((q3 >> 8u) & 0xFu), d3_s, m3_s)));
-                    ACCUM_K(k0 + 2u,
-                        float16_t(fma(float((q0 >> 16u) & 0xFu), d0_s, m0_s)),
-                        float16_t(fma(float((q1 >> 16u) & 0xFu), d1_s, m1_s)),
-                        float16_t(fma(float((q2 >> 16u) & 0xFu), d2_s, m2_s)),
-                        float16_t(fma(float((q3 >> 16u) & 0xFu), d3_s, m3_s)));
-                    ACCUM_K(k0 + 3u,
-                        float16_t(fma(float((q0 >> 24u) & 0xFu), d0_s, m0_s)),
-                        float16_t(fma(float((q1 >> 24u) & 0xFu), d1_s, m1_s)),
-                        float16_t(fma(float((q2 >> 24u) & 0xFu), d2_s, m2_s)),
-                        float16_t(fma(float((q3 >> 24u) & 0xFu), d3_s, m3_s)));
+                    ACCUM_K_COLD(k0 + 0u,
+                        fma(float(q0 & 0xFu), d0_s, m0_s),
+                        fma(float(q1 & 0xFu), d1_s, m1_s),
+                        fma(float(q2 & 0xFu), d2_s, m2_s),
+                        fma(float(q3 & 0xFu), d3_s, m3_s));
+                    ACCUM_K_COLD(k0 + 1u,
+                        fma(float((q0 >> 8u) & 0xFu), d0_s, m0_s),
+                        fma(float((q1 >> 8u) & 0xFu), d1_s, m1_s),
+                        fma(float((q2 >> 8u) & 0xFu), d2_s, m2_s),
+                        fma(float((q3 >> 8u) & 0xFu), d3_s, m3_s));
+                    ACCUM_K_COLD(k0 + 2u,
+                        fma(float((q0 >> 16u) & 0xFu), d0_s, m0_s),
+                        fma(float((q1 >> 16u) & 0xFu), d1_s, m1_s),
+                        fma(float((q2 >> 16u) & 0xFu), d2_s, m2_s),
+                        fma(float((q3 >> 16u) & 0xFu), d3_s, m3_s));
+                    ACCUM_K_COLD(k0 + 3u,
+                        fma(float((q0 >> 24u) & 0xFu), d0_s, m0_s),
+                        fma(float((q1 >> 24u) & 0xFu), d1_s, m1_s),
+                        fma(float((q2 >> 24u) & 0xFu), d2_s, m2_s),
+                        fma(float((q3 >> 24u) & 0xFu), d3_s, m3_s));
                 }
             }
         }
@@ -437,7 +474,10 @@ void main() {
             max(max(abs(dm0.x), abs(dm0.y)), max(abs(dm1.x), abs(dm1.y))),
             max(max(abs(dm2.x), abs(dm2.y)), max(abs(dm3.x), abs(dm3.y))));
 
-        if (max_dm <= 1024.0) {
+        // Fast FP16 sub-block scale path requires (max(q) + 1) * max(sc) * |dm| <= 65504 so both
+        // intermediate q * D (unfused FP16 fma) and opposite-sign q * D + M stay finite:
+        // 32 * float16_t(63 * 32) = 32 * 2016 = 64512 <= 65504.
+        if (max_dm <= 32.0) {
             [[dont_unroll]] for (uint n = 0u; n < 4u; ++n) {
                 const bool lo_half = (n < 2u);
                 const uint sh = (n & 1u) << 4u;
@@ -588,26 +628,26 @@ void main() {
                     const uint h3 = (data_a[ib3].qh[l] >> is) & 0x01010101u;
                     const uint k0 = k_base + (l << 2u);
 
-                    ACCUM_K(k0 + 0u,
-                        float16_t(fma(float((q0 & 0xFu) | ((h0 & 1u) << 4u)), d0_s, m0_s)),
-                        float16_t(fma(float((q1 & 0xFu) | ((h1 & 1u) << 4u)), d1_s, m1_s)),
-                        float16_t(fma(float((q2 & 0xFu) | ((h2 & 1u) << 4u)), d2_s, m2_s)),
-                        float16_t(fma(float((q3 & 0xFu) | ((h3 & 1u) << 4u)), d3_s, m3_s)));
-                    ACCUM_K(k0 + 1u,
-                        float16_t(fma(float(((q0 >> 8u) & 0xFu) | (((h0 >> 8u) & 1u) << 4u)), d0_s, m0_s)),
-                        float16_t(fma(float(((q1 >> 8u) & 0xFu) | (((h1 >> 8u) & 1u) << 4u)), d1_s, m1_s)),
-                        float16_t(fma(float(((q2 >> 8u) & 0xFu) | (((h2 >> 8u) & 1u) << 4u)), d2_s, m2_s)),
-                        float16_t(fma(float(((q3 >> 8u) & 0xFu) | (((h3 >> 8u) & 1u) << 4u)), d3_s, m3_s)));
-                    ACCUM_K(k0 + 2u,
-                        float16_t(fma(float(((q0 >> 16u) & 0xFu) | (((h0 >> 16u) & 1u) << 4u)), d0_s, m0_s)),
-                        float16_t(fma(float(((q1 >> 16u) & 0xFu) | (((h1 >> 16u) & 1u) << 4u)), d1_s, m1_s)),
-                        float16_t(fma(float(((q2 >> 16u) & 0xFu) | (((h2 >> 16u) & 1u) << 4u)), d2_s, m2_s)),
-                        float16_t(fma(float(((q3 >> 16u) & 0xFu) | (((h3 >> 16u) & 1u) << 4u)), d3_s, m3_s)));
-                    ACCUM_K(k0 + 3u,
-                        float16_t(fma(float(((q0 >> 24u) & 0xFu) | (((h0 >> 24u) & 1u) << 4u)), d0_s, m0_s)),
-                        float16_t(fma(float(((q1 >> 24u) & 0xFu) | (((h1 >> 24u) & 1u) << 4u)), d1_s, m1_s)),
-                        float16_t(fma(float(((q2 >> 24u) & 0xFu) | (((h2 >> 24u) & 1u) << 4u)), d2_s, m2_s)),
-                        float16_t(fma(float(((q3 >> 24u) & 0xFu) | (((h3 >> 24u) & 1u) << 4u)), d3_s, m3_s)));
+                    ACCUM_K_COLD(k0 + 0u,
+                        fma(float((q0 & 0xFu) | ((h0 & 1u) << 4u)), d0_s, m0_s),
+                        fma(float((q1 & 0xFu) | ((h1 & 1u) << 4u)), d1_s, m1_s),
+                        fma(float((q2 & 0xFu) | ((h2 & 1u) << 4u)), d2_s, m2_s),
+                        fma(float((q3 & 0xFu) | ((h3 & 1u) << 4u)), d3_s, m3_s));
+                    ACCUM_K_COLD(k0 + 1u,
+                        fma(float(((q0 >> 8u) & 0xFu) | (((h0 >> 8u) & 1u) << 4u)), d0_s, m0_s),
+                        fma(float(((q1 >> 8u) & 0xFu) | (((h1 >> 8u) & 1u) << 4u)), d1_s, m1_s),
+                        fma(float(((q2 >> 8u) & 0xFu) | (((h2 >> 8u) & 1u) << 4u)), d2_s, m2_s),
+                        fma(float(((q3 >> 8u) & 0xFu) | (((h3 >> 8u) & 1u) << 4u)), d3_s, m3_s));
+                    ACCUM_K_COLD(k0 + 2u,
+                        fma(float(((q0 >> 16u) & 0xFu) | (((h0 >> 16u) & 1u) << 4u)), d0_s, m0_s),
+                        fma(float(((q1 >> 16u) & 0xFu) | (((h1 >> 16u) & 1u) << 4u)), d1_s, m1_s),
+                        fma(float(((q2 >> 16u) & 0xFu) | (((h2 >> 16u) & 1u) << 4u)), d2_s, m2_s),
+                        fma(float(((q3 >> 16u) & 0xFu) | (((h3 >> 16u) & 1u) << 4u)), d3_s, m3_s));
+                    ACCUM_K_COLD(k0 + 3u,
+                        fma(float(((q0 >> 24u) & 0xFu) | (((h0 >> 24u) & 1u) << 4u)), d0_s, m0_s),
+                        fma(float(((q1 >> 24u) & 0xFu) | (((h1 >> 24u) & 1u) << 4u)), d1_s, m1_s),
+                        fma(float(((q2 >> 24u) & 0xFu) | (((h2 >> 24u) & 1u) << 4u)), d2_s, m2_s),
+                        fma(float(((q3 >> 24u) & 0xFu) | (((h3 >> 24u) & 1u) << 4u)), d3_s, m3_s));
                 }
             }
         }
@@ -628,8 +668,9 @@ void main() {
         const uint k_sb = ib << 8u;
         const float max_d = max(max(abs(d0_f), abs(d1_f)), max(abs(d2_f), abs(d3_f)));
 
-        // Fast FP16 sub-block scale path when max(|d|) <= 511 (511 * 128 = 65408 < 65504).
-        if (max_d <= 511.0) {
+        // Fast FP16 sub-block scale path requires max(|q - 32|) * max(|sc|) * |d| <= 65504:
+        // 32 * 128 * 15 = 61440 <= 65504 (next integer 16 gives 32 * 128 * 16 = 65536 -> Inf).
+        if (max_d <= 15.0) {
             [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
                 const uint k_h = k_sb + (h << 7u);
                 const uint ql_h = h << 5u;
@@ -763,16 +804,16 @@ void main() {
                             const uint qh2 = uint(data_a[ib2].qh[qh_h + l]);
                             const uint qh3 = uint(data_a[ib3].qh[qh_h + l]);
 
-                            ACCUM_K(k0 + 0u,
-                                float16_t(float(int(((ql0 >> ql_nib) & 0xFu) | (((qh0 >> qh_sh) & 0x3u) << 4u)) - 32) * ds.x),
-                                float16_t(float(int(((ql1 >> ql_nib) & 0xFu) | (((qh1 >> qh_sh) & 0x3u) << 4u)) - 32) * ds.y),
-                                float16_t(float(int(((ql2 >> ql_nib) & 0xFu) | (((qh2 >> qh_sh) & 0x3u) << 4u)) - 32) * ds.z),
-                                float16_t(float(int(((ql3 >> ql_nib) & 0xFu) | (((qh3 >> qh_sh) & 0x3u) << 4u)) - 32) * ds.w));
-                            ACCUM_K(k0 + 1u,
-                                float16_t(float(int(((ql0 >> (ql_nib + 8u)) & 0xFu) | (((qh0 >> (qh_sh + 8u)) & 0x3u) << 4u)) - 32) * ds.x),
-                                float16_t(float(int(((ql1 >> (ql_nib + 8u)) & 0xFu) | (((qh1 >> (qh_sh + 8u)) & 0x3u) << 4u)) - 32) * ds.y),
-                                float16_t(float(int(((ql2 >> (ql_nib + 8u)) & 0xFu) | (((qh2 >> (qh_sh + 8u)) & 0x3u) << 4u)) - 32) * ds.z),
-                                float16_t(float(int(((ql3 >> (ql_nib + 8u)) & 0xFu) | (((qh3 >> (qh_sh + 8u)) & 0x3u) << 4u)) - 32) * ds.w));
+                            ACCUM_K_COLD(k0 + 0u,
+                                float(int(((ql0 >> ql_nib) & 0xFu) | (((qh0 >> qh_sh) & 0x3u) << 4u)) - 32) * ds.x,
+                                float(int(((ql1 >> ql_nib) & 0xFu) | (((qh1 >> qh_sh) & 0x3u) << 4u)) - 32) * ds.y,
+                                float(int(((ql2 >> ql_nib) & 0xFu) | (((qh2 >> qh_sh) & 0x3u) << 4u)) - 32) * ds.z,
+                                float(int(((ql3 >> ql_nib) & 0xFu) | (((qh3 >> qh_sh) & 0x3u) << 4u)) - 32) * ds.w);
+                            ACCUM_K_COLD(k0 + 1u,
+                                float(int(((ql0 >> (ql_nib + 8u)) & 0xFu) | (((qh0 >> (qh_sh + 8u)) & 0x3u) << 4u)) - 32) * ds.x,
+                                float(int(((ql1 >> (ql_nib + 8u)) & 0xFu) | (((qh1 >> (qh_sh + 8u)) & 0x3u) << 4u)) - 32) * ds.y,
+                                float(int(((ql2 >> (ql_nib + 8u)) & 0xFu) | (((qh2 >> (qh_sh + 8u)) & 0x3u) << 4u)) - 32) * ds.z,
+                                float(int(((ql3 >> (ql_nib + 8u)) & 0xFu) | (((qh3 >> (qh_sh + 8u)) & 0x3u) << 4u)) - 32) * ds.w);
                         }
                     }
                 }
@@ -781,6 +822,12 @@ void main() {
     }
 #endif
 
+#if defined(ACCUM_F32)
+    const vec4 o0_0 = c0_0, o0_1 = c0_1;
+    const vec4 o1_0 = c1_0, o1_1 = c1_1;
+    const vec4 o2_0 = c2_0, o2_1 = c2_1;
+    const vec4 o3_0 = c3_0, o3_1 = c3_1;
+#else
     // Clamp +/-Inf FP16 accumulator overflow to +/-65504.0 while preserving NaN.
 #define CLAMP_F16_PRESERVE_NAN(V) mix(clamp(vec4(V), vec4(-65504.0), vec4(65504.0)), vec4(V), isnan(vec4(V)))
     const vec4 o0_0 = CLAMP_F16_PRESERVE_NAN(c0_0), o0_1 = CLAMP_F16_PRESERVE_NAN(c0_1);
@@ -788,6 +835,7 @@ void main() {
     const vec4 o2_0 = CLAMP_F16_PRESERVE_NAN(c2_0), o2_1 = CLAMP_F16_PRESERVE_NAN(c2_1);
     const vec4 o3_0 = CLAMP_F16_PRESERVE_NAN(c3_0), o3_1 = CLAMP_F16_PRESERVE_NAN(c3_1);
 #undef CLAMP_F16_PRESERVE_NAN
+#endif
 
     const uint d_base = batch_idx * p.batch_stride_d + col0 * p.stride_d + row0;
 

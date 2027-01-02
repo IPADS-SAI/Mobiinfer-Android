@@ -431,6 +431,7 @@ class ResidualAdapterManagerTest {
                 loadedModelId = "qwen4-35b-a3b-q2k",
                 loadedBackend = RuntimeBackend.NPU_HEXAGON,
                 loadedIsMoe = true,
+                allowLiveApply = true,
             )
         )
         assertTrue(
@@ -501,6 +502,47 @@ class ResidualAdapterManagerTest {
                 loadedIsMoe = true,
             )
         )
+    }
+
+    @Test
+    fun xiaomiDefersBothEnableAndDisableForTheLoadedFamily() {
+        val prefs = InMemorySharedPreferences()
+        val target = "qwen4-35b-a3b-q40"
+        val loaded = "qwen4-35b-a3b-q2k"
+
+        for (enabled in listOf(true, false)) {
+            ModelPrefsStore.setResidualAdapterEnabled(prefs, target, enabled)
+            assertEquals(enabled, ModelPrefsStore.isResidualAdapterEnabled(prefs, loaded))
+            assertEquals(
+                ResidualAdapterManager.LoadedModelAction.DEFERRED_RELOAD,
+                ResidualAdapterManager.loadedModelAction(
+                    target, loaded, RuntimeBackend.NPU_HEXAGON, loadedIsMoe = true, allowLiveApply = false,
+                ),
+            )
+            assertFalse(
+                ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                    target, loaded, RuntimeBackend.NPU_HEXAGON, loadedIsMoe = true, allowLiveApply = false,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun xiaomiSavesOtherOrUnloadedFamilyWithoutRequestingReload() {
+        val prefs = InMemorySharedPreferences()
+        val target = "qwen4-35b-a3b-q40"
+        ModelPrefsStore.setResidualAdapterEnabled(prefs, target, true)
+
+        for (loaded in listOf(null, "minicpm-v-4_7")) {
+            assertEquals(
+                ResidualAdapterManager.LoadedModelAction.SAVE_ONLY,
+                ResidualAdapterManager.loadedModelAction(
+                    target, loaded, RuntimeBackend.NPU_HEXAGON, loadedIsMoe = loaded != null, allowLiveApply = false,
+                ),
+            )
+        }
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, target))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm-v-4_7"))
     }
 
     @Test

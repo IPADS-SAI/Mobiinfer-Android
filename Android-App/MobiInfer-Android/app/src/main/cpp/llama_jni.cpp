@@ -317,7 +317,9 @@ static void set_active_backend(RuntimeBackend backend, const std::string & desc)
 static RuntimeBackend refresh_runtime_backend() {
     std::lock_guard<std::mutex> lk(g_backend_mu);
     std::string desc;
-    g_active_backend = mobiinfer::resolve_runtime_backend(g_allow_htp, desc);
+    const std::string app_pref =
+        mobiinfer::read_app_inference_backend_pref(mobiinfer::pressure_controller().get_cache_dir());
+    g_active_backend = mobiinfer::resolve_runtime_backend(g_allow_htp, desc, app_pref);
     g_backend_description = desc;
     return g_active_backend;
 }
@@ -1175,6 +1177,7 @@ Java_com_mobiinfer_demo_LlamaEngine_setEnableThinkingNative(JNIEnv * /*env*/, jo
         [jenable]() {
             const bool enable = (jenable != JNI_FALSE);
             dense_session().set_enable_thinking(enable);
+            std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
             if (g_moe_runtime) g_moe_runtime->setThinking(enable);
             LOGi("setEnableThinkingNative: enable_thinking=%d", enable ? 1 : 0);
         },

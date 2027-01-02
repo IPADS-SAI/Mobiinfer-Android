@@ -1,0 +1,129 @@
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+index e93c70f..ae3dae2 100644
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -147,9 +147,20 @@ namespace MiniMaxH3 {
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+-            auto fc1 = std::dynamic_pointer_cast<Linear>(blocks["fc1"]);
+-            auto fc2 = std::dynamic_pointer_cast<Linear>(blocks["fc2"]);
+-            auto uv  = ggml_ext_chunk(ctx->ggml_ctx, fc1->forward(ctx, x), 2, 0);
++            auto fc1     = std::dynamic_pointer_cast<Linear>(blocks["fc1"]);
++            auto fc2     = std::dynamic_pointer_cast<Linear>(blocks["fc2"]);
++            auto fc1_out = fc1->forward(ctx, x);
++            // The H3 MLP is SwiGLU(gate = first half, up = second half).
++            // A fused GLU keeps only one f32 activation instead of separate
++            // silu and mul tensors; on HTP this cuts the per-block peak
++            // compute buffer enough to fit longer clips into 4 GB.
++            if (fc1_out->type == GGML_TYPE_F32 && ggml_is_contiguous_1(fc1_out)) {
++                auto fused = ggml_swiglu(ctx->ggml_ctx, fc1_out);
++                if (ggml_backend_supports_op(ctx->backend, fused)) {
++                    return fc2->forward(ctx, fused);
++                }
++            }
++            auto uv = ggml_ext_chunk(ctx->ggml_ctx, fc1_out, 2, 0);
+             return fc2->forward(ctx, ggml_mul(ctx->ggml_ctx,
+                                               ggml_silu(ctx->ggml_ctx, uv[0]),
+                                               uv[1]));
+@@ -226,7 +237,21 @@ namespace MiniMaxH3 {
+                                               true,
+                                               ctx->flash_attn_enabled,
+                                               1.f / 128.f);
+-            return out_proj->forward(ctx, out);
++            // HTP HMX matmul stores its fp16 output tile before converting to F32.
++            // H3 attention out_proj outputs reach ~5.6e4 on the reference run,
++            // close to the 65504 fp16 limit, and can overflow to inf/NaN on HTP.
++            // Scale the input down by a power of two and undo it on the F32 output;
++            // this is mathematically exact and also scales the LoRA path.
++            constexpr float h3_htp_out_proj_rescale = 32.0f;
++            const bool rescale_out_proj = sd_backend_is(ctx->backend, "HTP");
++            if (rescale_out_proj) {
++                out = ggml_ext_scale(ctx->ggml_ctx, out, 1.0f / h3_htp_out_proj_rescale);
++            }
++            auto proj = out_proj->forward(ctx, out);
++            if (rescale_out_proj) {
++                proj = ggml_ext_scale(ctx->ggml_ctx, proj, h3_htp_out_proj_rescale);
++            }
++            return proj;
+         }
+     };
+ 
+@@ -386,6 +411,7 @@ namespace MiniMaxH3 {
+ 
+     struct TransformerBlock : public GGMLBlock {
+         Config config;
++        int64_t block_index = -1;
+ 
+         explicit TransformerBlock(const Config& config)
+             : config(config) {
+@@ -433,6 +459,16 @@ namespace MiniMaxH3 {
+                                              segments,
+                                              config.hidden_size,
+                                              2);
++            // The long-clip activation peak sits inside a block (SwiGLU +
++            // residual modulation + LoRA projections). Splitting every block
++            // after attention on HTP cuts the peak compute buffer from ~3.0 GB
++            // at 141f to ~1.9 GB at 158f, which lets 512x288 158f fit into the
++            // 4 GB HTP budget with only a small (~2%) sampling overhead.
++            if (sd_backend_is(ctx->backend, "HTP") && block_index >= 0) {
++                sd::ggml_graph_cut::mark_graph_cut(x,
++                                                   "minimax_h3.blocks." + std::to_string(block_index) + ".mid",
++                                                   "hidden_states");
++            }
+             h      = modulate_segments(ctx->ggml_ctx,
+                                        norm2->forward(ctx, x),
+                                        mods,
+@@ -690,8 +726,12 @@ namespace MiniMaxH3 {
+                                         curve_upper_indices,
+                                         curve_fractions);
+             auto pe    = build_rope(ctx, position_ids);
++            // Short sequences can keep attention and the MLP within one HTP segment.
++            // Keep the mid-block cuts for longer sequences and batched inputs.
++            const bool split_mid_block = h->ne[1] > 5120 || h->ne[2] > 1;
+             for (int64_t i = 0; i < config.num_layers; ++i) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
++                block->block_index = split_mid_block ? i : -1;
+                 h          = block->forward(ctx, h, t_emb, segments, pe);
+                 sd::ggml_graph_cut::mark_graph_cut(h,
+                                                    "minimax_h3.blocks." + std::to_string(i),
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+index d397a40..a46036d 100644
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -701,6 +701,11 @@ namespace MiniMaxH3VAE {
+             auto result = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& chunk, const VAETemporalTile& tile) {
+                 // keep the runner alive across chunks; ending it here would
+                 // evict and reload the decoder weights every chunk
++                // On HTP, the persistent decoder graph/workspace state becomes
++                // corrupted after ~18 spatial tile decodes (141f chunk 6), which
++                // turns one tile into noise. Release the runner after each chunk
++                // on HTP so every chunk starts from a clean state.
++                const bool end_after_chunk = sd_backend_is(runtime_backend, "HTP");
+                 auto decoded = VAE::decode(n_threads,
+                                            chunk,
+                                            tiling,
+@@ -708,7 +713,7 @@ namespace MiniMaxH3VAE {
+                                            circular_x,
+                                            circular_y,
+                                            silent,
+-                                           false);
++                                           end_after_chunk);
+                 if (decoded.empty()) {
+                     return sd::Tensor<float>();
+                 }
+diff --git a/src/name_conversion.cpp b/src/name_conversion.cpp
+index 57a41c5..15f6435 100644
+--- a/src/name_conversion.cpp
++++ b/src/name_conversion.cpp
+@@ -1072,6 +1072,10 @@ std::string convert_diffusers_dit_to_original_minimax_h3(std::string name) {
+     static const std::vector<std::pair<std::string, std::string>> prefix_map = {
+         {"transformer_blocks.", "blocks."},
+         {"token_refiner.refiner_blocks.", "token_refiner.blocks."},
++        {"norm_out.norm.", "final_layer.norm."},
++        {"norm_out.linear.", "final_layer.adaln_proj.linear."},
++        {"proj_out.", "final_layer.video_out."},
++        {"audio_proj_out.", "final_layer.audio_out."},
+     };
+     static const std::vector<std::pair<std::string, std::string>> name_map = {
+         {".attn.to_q.weight", ".attn.qkv_proj.weight"},

@@ -64,9 +64,23 @@ inline bool duplex_t2w_ready_to_enqueue(size_t total, int first_window) {
     return total <= ramp ? total % first_hop == 0 : (total - ramp) % Token2Mel::kChunkMain == 0;
 }
 
+// A full 25-token chunk already travels with its end marker. Only a short
+// startup window can need audio sooner, including across chunk boundaries.
+inline bool duplex_t2w_enqueue_mid_chunk(size_t total, int first_window, bool last_step) {
+    return !last_step && first_window < Token2Mel::kDt && duplex_t2w_ready_to_enqueue(total, first_window);
+}
+
 inline bool t2w_requests_nt2(const std::string & cache_override, const std::string & nt) {
     return cache_override == "nt2" || cache_override == "2" ||
            (cache_override.empty() && (nt == "2" || nt == "nt2"));
+}
+
+// Prefer an explicit caller-supplied prompt cache path/token over the process
+// environment override so runtime callers (e.g. Android JNI) never mutate environ.
+inline std::string resolve_t2w_prompt_cache_override(
+        const std::string & explicit_override,
+        const std::string & env_override) {
+    return !explicit_override.empty() ? explicit_override : env_override;
 }
 
 std::vector<std::string> t2w_prompt_cache_candidates(

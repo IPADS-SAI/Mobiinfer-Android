@@ -23,6 +23,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 using json = nlohmann::ordered_json;
 
@@ -6199,6 +6200,75 @@ static void test_agent_tool_choice_and_thinking_history() {
     }
 }
 
+static void test_template_analysis_reuse() {
+    for (const auto * path : { "models/templates/Qwen4-35B-A3B.jinja", "models/templates/MiniCPM-o-5_5.jinja" }) {
+        auto shared = read_templates(path);
+        std::vector<common_chat_templates_inputs> requests(4);
+        for (size_t i = 0; i < requests.size(); ++i) {
+            auto & in = requests[i];
+            in.messages = { message_user };
+            in.enable_thinking = i % 2 == 0;
+            in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+            if (i >= 2) {
+                in.tools = { python_tool };
+                in.tool_choice = i == 3 ? COMMON_CHAT_TOOL_CHOICE_NONE : COMMON_CHAT_TOOL_CHOICE_AUTO;
+            }
+        }
+        std::vector<common_chat_params> expected;
+        for (const auto & in : requests) {
+            auto fresh = read_templates(path);
+            expected.push_back(common_chat_templates_apply(fresh.get(), in));
+        }
+        // Exercise concurrent first use, then warm reuse with changing request options.
+        std::vector<common_chat_params> actual(requests.size());
+        const size_t analyses_before = autoparser::autoparser::analysis_count();
+        std::vector<std::thread> threads;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            threads.emplace_back([&, i] { actual[i] = common_chat_templates_apply(shared.get(), requests[i]); });
+        }
+        for (auto & thread : threads) {
+            thread.join();
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t i = 0; i < requests.size(); ++i) {
+                if (pass) {
+                    actual[i] = common_chat_templates_apply(shared.get(), requests[i]);
+                }
+                assert_equals(expected[i].prompt, actual[i].prompt);
+                assert_equals(expected[i].generation_prompt, actual[i].generation_prompt);
+                assert_equals(expected[i].parser, actual[i].parser);
+                assert_equals(expected[i].grammar, actual[i].grammar);
+                assert_equals(expected[i].grammar_lazy, actual[i].grammar_lazy);
+                assert_equals(true, expected[i].preserved_tokens == actual[i].preserved_tokens);
+                assert_equals(expected[i].format, actual[i].format);
+                assert_equals(true, expected[i].additional_stops == actual[i].additional_stops);
+                assert_equals(expected[i].supports_thinking, actual[i].supports_thinking);
+                assert_equals(expected[i].thinking_stripped_in_history, actual[i].thinking_stripped_in_history);
+                assert_equals(expected[i].thinking_start_tag, actual[i].thinking_start_tag);
+                assert_equals(expected[i].thinking_end_tag, actual[i].thinking_end_tag);
+                assert_equals(expected[i].grammar_triggers.size(), actual[i].grammar_triggers.size());
+                for (size_t t = 0; t < expected[i].grammar_triggers.size(); ++t) {
+                    assert_equals((int) expected[i].grammar_triggers[t].type, (int) actual[i].grammar_triggers[t].type);
+                    assert_equals(expected[i].grammar_triggers[t].value, actual[i].grammar_triggers[t].value);
+                    assert_equals(expected[i].grammar_triggers[t].token, actual[i].grammar_triggers[t].token);
+                }
+                assert_equals(expected[i].message_spans.size(), actual[i].message_spans.size());
+                for (size_t m = 0; m < expected[i].message_spans.size(); ++m) {
+                    assert_equals(expected[i].message_spans[m].role, actual[i].message_spans[m].role);
+                    assert_equals(expected[i].message_spans[m].pos, actual[i].message_spans[m].pos);
+                    assert_equals(expected[i].message_spans[m].len, actual[i].message_spans[m].len);
+                }
+            }
+        }
+        // read_templates() only sets the default template, so the 8 requests share one analysis
+        const size_t analyses = autoparser::autoparser::analysis_count() - analyses_before;
+        if (analyses != 1) {
+            throw std::runtime_error(std::string(path) + ": template analysed " + std::to_string(analyses) +
+                                     " times for 8 requests, expected 1");
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -6280,6 +6350,7 @@ int main(int argc, char ** argv) {
         test_agent_tool_choice_and_thinking_history();
         test_peg_utf8_after_tool_result();
         test_template_generation_prompt();
+        test_template_analysis_reuse();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
     }

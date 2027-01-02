@@ -299,6 +299,7 @@ void llama_memory_recurrent::clear(bool data) {
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
     clear_pending_gdn_commit();
+    ubatch_tx_discard();
     ++clear_gen;
 }
 
@@ -355,6 +356,13 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             // partial rollback via per-token snapshot index (bounded by n_rs_seq
             // and by the snapshots the last graph actually wrote)
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
+                if (cell.seq_id.size() > 1) {
+                    // The tail cell is shared with other sequences (e.g. after seq_cp).
+                    // Rolling it back would also truncate those sequences' position while
+                    // only rs_idx[seq_id] moves, so they would disagree on the state plane.
+                    // Refuse without mutating, like any other unsupported partial removal.
+                    return false;
+                }
                 const bool no_recr_layers =
                     std::all_of(s_l.begin(), s_l.end(), [](const ggml_tensor * t) { return t == nullptr; }) &&
                     std::all_of(r_l.begin(), r_l.end(), [](const ggml_tensor * t) { return t == nullptr; });
@@ -459,6 +467,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             // invalidate tails which will be cleared
             if (p0 <= cell.pos && cell.pos < p1) {
                 tail_id = -1;
+                // A sequence without a tail has no rollback plane to read; a stale index would
+                // make the next fresh decode of this sequence start from an old snapshot plane.
+                set_rs_idx(seq_id, 0);
             }
         }
     } else {
@@ -472,6 +483,13 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     for (uint32_t i = 0; i < size; ++i) {
         if (cells[i].pos >= p0 && cells[i].pos < p1) {
             if (seq_id < 0) {
+                // Drop the tails that point at this cell; otherwise the next find_slot()
+                // follows a tail into a cell that no longer holds the sequence and asserts.
+                for (const llama_seq_id s : cells[i].seq_id) {
+                    if (s >= 0 && (uint32_t) s < size && cells[s].tail == (int32_t) i) {
+                        cells[s].tail = -1;
+                    }
+                }
                 cells[i].seq_id.clear();
             } else if (cells[i].has_seq_id(seq_id)) {
                 cells[i].seq_id.erase(seq_id);
@@ -526,6 +544,10 @@ bool llama_memory_recurrent::can_commit_tree(
     if (no_recr_layers && cell.seq_id.size() == 1) {
         return true;
     }
+    if (cell.seq_id.size() != 1) {
+        // selecting a snapshot of a shared tail would move the other sequences too
+        return false;
+    }
     const uint32_t node_idx = (uint32_t) win_node;
     return cell.tree_snapshots && node_idx < cell.n_snapshots && node_idx <= n_rs_seq;
 }
@@ -549,9 +571,10 @@ bool llama_memory_recurrent::seq_select_snapshot(llama_seq_id seq_id, uint32_t n
         cell.tree_snapshots = false;
         return true;
     }
-    if (!cell.tree_snapshots || node_idx >= cell.n_snapshots || node_idx > n_rs_seq) {
-        LLAMA_LOG_ERROR("%s: invalid tree snapshot selection seq=%d node=%u n_snapshots=%u n_rs_seq=%u tree=%d\n",
-                __func__, (int) seq_id, node_idx, cell.n_snapshots, n_rs_seq, cell.tree_snapshots ? 1 : 0);
+    if (cell.seq_id.size() != 1 || !cell.tree_snapshots || node_idx >= cell.n_snapshots || node_idx > n_rs_seq) {
+        LLAMA_LOG_ERROR("%s: invalid tree snapshot selection seq=%d node=%u n_snapshots=%u n_rs_seq=%u tree=%d shared=%d\n",
+                __func__, (int) seq_id, node_idx, cell.n_snapshots, n_rs_seq, cell.tree_snapshots ? 1 : 0,
+                cell.seq_id.size() != 1 ? 1 : 0);
         return false;
     }
     set_rs_idx(seq_id, node_idx);
@@ -610,6 +633,15 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
             cell_src.seq_id.insert(seq_id_dst);
             tail_dst.tail = tail_src.tail;
         }
+
+        // The destination now shares the source's tail cell, so it must also read that
+        // cell's state from the same rollback plane. After a partial seq_rm, the source's
+        // current state is in plane rs_idx[src] rather than plane 0. If rs_idx[dst] were
+        // left unchanged, dst's next decode would start from a different plane (e.g. the
+        // pre-rollback state that still includes the rejected draft tokens), and
+        // state_write(-1) would abort on the shared cell's mismatched indices.
+        const uint32_t src_rs_idx = (tail_src.tail >= 0 && (size_t) seq_id_src < rs_idx.size()) ? rs_idx[seq_id_src] : 0;
+        set_rs_idx(seq_id_dst, src_rs_idx);
     }
 }
 
@@ -619,6 +651,7 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     for (uint32_t i = 0; i < size; ++i) {
         if ((llama_seq_id) i != seq_id) {
             cells[i].tail = -1;
+            set_rs_idx((llama_seq_id) i, 0);
         }
 
         if (!cells[i].has_seq_id(seq_id)) {
@@ -874,6 +907,23 @@ llama_memory_context_ptr llama_memory_recurrent::init_update(llama_context * lct
     return std::make_unique<llama_memory_recurrent_context>(LLAMA_MEMORY_STATUS_NO_UPDATE);
 }
 
+llama_memory_recurrent::slot_state llama_memory_recurrent::save_slot_state() const {
+    return {cells, rs_idx, used, head, n, rs_z, pending_gdn_commit, pending_gdn_total_tokens, pending_gdn_commit_tokens};
+}
+
+void llama_memory_recurrent::restore_slot_state(slot_state && state) {
+    cells  = std::move(state.cells);
+    rs_idx = std::move(state.rs_idx);
+    used   = state.used;
+    head   = state.head;
+    n      = state.n;
+    rs_z   = state.rs_z;
+    pending_gdn_commit        = state.pending;
+    pending_gdn_total_tokens  = state.total_tokens;
+    pending_gdn_commit_tokens = state.commit_tokens;
+    ubatch_tx_discard();
+}
+
 bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches) {
     // simply remember the full state because it is very small for this type of cache
     // TODO: optimize
@@ -1082,6 +1132,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             // Verify-sized graphs write slots 0..min(T,K)-1.
             cell.n_snapshots = std::min<uint32_t>(n_seq_tokens, n_rs_seq + 1);
         }
+        // All sequences of this token continue from the state of the first one, whose tail is the
+        // source of this cell, so the cell reads that sequence's rollback plane.
+        const llama_seq_id base_seq = ubatch.seq_id[i][0];
+        cell.rs0 = (base_seq >= 0 && (size_t) base_seq < rs_idx.size()) ? rs_idx[base_seq] : 0;
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
@@ -1113,10 +1167,19 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             if (cells[i].src < 0) {
                 GGML_ASSERT(rs_z >= 0);
                 cells[i].src0 = rs_z;
+                cells[i].rs0  = 0; // the zeroed state is only written to plane 0
             } else {
                 // Stage the source ids for all used cells to allow correct seq_* behavior
                 // and still make these values available when setting the inputs
                 cells[i].src0 = cells[i].src;
+                if (i >= min + (int) n_seqs) {
+                    // a cell in the copy range that this ubatch does not decode into is copied from
+                    // the plane of its own sequences (with n_rs_seq > 0 ubatches are split per
+                    // sequence set, so this range is normally just the ubatch's own cells)
+                    const auto & sids = cells[i].seq_id;
+                    const llama_seq_id s0 = sids.empty() ? -1 : *sids.begin();
+                    cells[i].rs0 = (s0 >= 0 && (size_t) s0 < rs_idx.size()) ? rs_idx[s0] : 0;
+                }
             }
             cells[i].src = i; // avoid moving or clearing twice
         }
@@ -1141,6 +1204,53 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
 
     // sanity check
     return n >= n_seqs;
+}
+
+void llama_memory_recurrent::ubatch_tx_begin() {
+    ubatch_tx.active = true;
+    ubatch_tx.cells  = cells;
+    ubatch_tx.rs_idx = rs_idx;
+    ubatch_tx.head   = head;
+    ubatch_tx.used   = used;
+    ubatch_tx.n      = n;
+    ubatch_tx.rs_z   = rs_z;
+    ubatch_tx.pending_gdn_commit        = pending_gdn_commit;
+    ubatch_tx.pending_gdn_total_tokens  = pending_gdn_total_tokens;
+    ubatch_tx.pending_gdn_commit_tokens = pending_gdn_commit_tokens;
+}
+
+bool llama_memory_recurrent::ubatch_tx_rollback(bool data_written, std::vector<llama_seq_id> & lost) {
+    if (!ubatch_tx.active) {
+        return false;
+    }
+    ubatch_tx.active = false;
+
+    // the graph of this ubatch writes only rows [head, head + n) (in every plane)
+    const uint32_t w0 = head;
+    const uint32_t w1 = head + n;
+
+    cells  = std::move(ubatch_tx.cells);
+    rs_idx = std::move(ubatch_tx.rs_idx);
+    head   = ubatch_tx.head;
+    used   = ubatch_tx.used;
+    n      = ubatch_tx.n;
+    rs_z   = ubatch_tx.rs_z;
+    pending_gdn_commit        = ubatch_tx.pending_gdn_commit;
+    pending_gdn_total_tokens  = ubatch_tx.pending_gdn_total_tokens;
+    pending_gdn_commit_tokens = ubatch_tx.pending_gdn_commit_tokens;
+
+    if (data_written) {
+        // States are updated in place, so a pre-ubatch state row inside the written range
+        // may be partially overwritten. Its sequences cannot be restored.
+        for (uint32_t s = 0; s < size; ++s) {
+            const int32_t tail = cells[s].tail;
+            if (tail >= 0 && (uint32_t) tail >= w0 && (uint32_t) tail < w1) {
+                lost.push_back((llama_seq_id) s);
+            }
+        }
+    }
+
+    return true;
 }
 
 bool llama_memory_recurrent::get_can_shift() const {
@@ -1833,6 +1943,7 @@ bool llama_memory_recurrent_context::apply() {
         return true;
     }
 
+    mem->ubatch_tx_begin();
     mem->find_slot(ubatches[i_next]);
 
     return true;
@@ -1912,14 +2023,20 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
     if (!mem->cells[cell_idx].seq_id.empty()) {
         const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
         if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
-            idx = mem->rs_idx[seq];
+            // plane staged by find_slot() together with src0
+            idx = mem->cells[cell_idx].rs0;
             if (mem->a4_gdn_dbg_enabled) {
                 LLAMA_LOG_INFO("%s: GDNSC cell=%u seq=%d src0=%d gen=%u n_rs_seq=%u size=%u src_row=%d head=%d rs_z=%d\n",
                         __func__, i, (int) seq, src0, idx, mem->n_rs_seq, mem->size,
                         (int) ((int32_t)(idx * mem->size) + src0), (int) mem->head, (int) mem->rs_z);
             }
-            // reset rollback idx
-            mem->rs_idx[seq] = 0;
+            // reset rollback idx of every sequence in this cell: the graph copies the
+            // selected plane into plane 0, which is where they all continue from
+            for (const llama_seq_id s : mem->cells[cell_idx].seq_id) {
+                if (s >= 0 && (size_t) s < mem->rs_idx.size()) {
+                    mem->rs_idx[s] = 0;
+                }
+            }
         }
     }
     return (int32_t)(idx * mem->size) + src0;

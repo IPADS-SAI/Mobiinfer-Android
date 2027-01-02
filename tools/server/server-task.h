@@ -177,6 +177,7 @@ struct server_task {
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;
     std::string             cli_prompt;
+    int32_t                 cli_thinking_gen_prefix_byte_pos = -1;
     std::vector<raw_buffer> cli_files;
 
     server_task_type type;
@@ -528,6 +529,7 @@ struct server_task_result_cmpl_partial : server_task_result {
 
     bool post_sampling_probs;
     bool is_progress = false;
+    bool is_first    = false; // first content chunk of this stream (emits the stream-start events)
     completion_token_output prob_output;
     result_timings timings;
     result_prompt_progress progress;

@@ -1,13 +1,21 @@
 #pragma once
 
+#include "llama-unified-reclaim.h"
+#include "llama-physical-frame.h"
+
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "llama-moe-config.h"
 #include "llama-moe-step.h"
+#include "llama-moe-stage2-attribution.h"
 
 #include <memory>
 #include <vector>
 
+class llama_kv_cache;
+class llama_kv_cache_context;
+class llama_memory_hybrid_idx;
+struct llama_ubatch;
 struct llama_model;
 struct llama_moe_routed_views;
 
@@ -61,6 +69,21 @@ public:
     bool chunk_paging_enabled() const;
     bool chunk_paging_needs_tick() const;
     int64_t chunk_paging_tick(int64_t sync_us = -1);
+    bool unified_window_init(llama_memory_hybrid_idx & cache, size_t cap, bool verify);
+    bool unified_window_step(size_t headroom, const llama_ubatch & ubatch, const llama_kv_cache_context * attn,
+                             uint32_t staging_tokens, size_t & shortfall);
+    size_t release_unused_frames(size_t target = SIZE_MAX);
+    size_t shared_kv_bytes() const;
+    size_t window_backing_bytes() const;
+    size_t resident_window_kv_bytes() const;
+    bool admit_window_restore(size_t resident_kv);
+    std::shared_ptr<llama_physical::slice> physical_kv(ggml_backend_buffer_type_t bt, size_t bytes);
+    bool physical_engram() const;
+    void physical_gather(const ggml_tensor * src, const std::vector<int32_t> & idx, float * out);
+    void engram_begin_turn();
+    void engram_finish_admission(bool accepted);
+    const std::vector<int32_t> * engram_indices() const;
+    void engram_barrier(bool prefill, bool after);
     size_t chunk_paging_mapped_bytes() const;
     int32_t chunk_paging_resident_chunks() const;
     int32_t layer_cached_experts(int32_t layer) const;
@@ -86,6 +109,9 @@ public:
     /// Stage-2: true when `layer` can run HTP_OP_MOE_MAP_SLOTS on DSP with
     /// early-break/resume on miss (partial-resident decode window, e.g. W < n_expert).
     bool layer_dsp_stage2_eligible(int layer, int n_rows) const;
+    llama_moe::stage2_reason layer_dsp_stage2_reason(int layer, int n_rows) const;
+    void record_stage2_graph_reason(llama_moe::stage2_reason reason);
+    void record_stage2_callback(bool dsp_miss);
     ggml_tensor * build_stage2_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
@@ -211,6 +237,7 @@ public:
     /// decode 段与 prefill 段物理分离，所以这笔读能活过 prefill，阶段切换只重挂映射。
     /// 调用期间不得有 decode 在飞（App：mmproj 卸载后、prefill 前）。
     void prewarm_experts();
+    bool save_hot_cache(bool force = false) noexcept;
     int32_t prefill_warm_rows() const;
     bool prefill_warm_enabled() const;
     void set_prefill_warm_enabled(bool enabled);
@@ -298,6 +325,8 @@ private:
     void observe_l0_experts(const int32_t * expert_ids, int32_t n_rows, int32_t stride);
     bool arm_l0_lut(const int32_t * tokens, int32_t n_tokens, int32_t max_reads_cap);
     bool arm_l0_lookahead(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int32_t rows);
+
+    friend struct llama_moe_slot_test_access;
 
     struct impl;
     // Destroy pimpl (and its worker threads) before momentum_state.

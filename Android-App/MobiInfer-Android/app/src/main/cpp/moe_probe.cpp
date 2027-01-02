@@ -255,25 +255,6 @@ std::string probe_experts_bundle(const std::string & experts_dir,
     return arch;
 }
 
-bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out) {
-    std::string low = raw;
-    std::transform(low.begin(), low.end(), low.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (low == "f16" || low == "fp16") {
-        out = GGML_TYPE_F16;
-        return true;
-    }
-    if (low == "q8_0" || low == "q8") {
-        out = GGML_TYPE_Q8_0;
-        return true;
-    }
-    if (low == "tq4_0" || low == "tq4") {
-        out = GGML_TYPE_TQ4_0;
-        return true;
-    }
-    return false;
-}
-
 bool probe_gguf_supports_tq4_kv(const std::string & model_path) {
     if (model_path.empty()) {
         return false;
@@ -366,8 +347,12 @@ bool probe_gguf_supports_tq4_kv(const std::string & model_path) {
         return false;
     };
 
+    const std::string idx_key = arch + ".attention.indexer.key_length";
+    const bool idx_ok = (gguf_find_key(gctx.get(), idx_key.c_str()) < 0) || check_dim_key(idx_key);
+
     return check_dim_key(arch + ".attention.key_length") &&
-           check_dim_key(arch + ".attention.value_length");
+           check_dim_key(arch + ".attention.value_length") &&
+           idx_ok;
 }
 
 bool split_thinking_content(const std::string & raw, std::string & reasoning, std::string & content) {

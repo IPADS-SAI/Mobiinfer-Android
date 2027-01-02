@@ -581,6 +581,9 @@ bool htp_kparams_solve_repeat_get_rows(
         return false;
     }
     const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
+    if (!tiled && htp_tensor_get_row_size(wtype, ne00) == 0u) {
+        return false;
+    }
 
     if (tiled) {
         kparams->kernel_type = HTP_GET_ROWS_KERNEL_TILED;
@@ -665,12 +668,7 @@ bool htp_kparams_solve_set_rows(
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op->src[2] ? op->src[2] : op;
 
-    if ((dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_Q4_0) &&
-        (src0->ne[0] < 32 || (src0->ne[0] % 32) != 0)) {
-        return false;
-    }
-    if ((dst->type == GGML_TYPE_TQ4_0 || dst->type == GGML_TYPE_TQ3_0) &&
-        (src0->ne[0] < 128 || (src0->ne[0] % 128) != 0)) {
+    if (!src0 || !src1 || !dst) {
         return false;
     }
     if (src0->type != GGML_TYPE_F32) {
@@ -679,22 +677,49 @@ bool htp_kparams_solve_set_rows(
     if (src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64) {
         return false;
     }
+    if (htp_session_tensor_is_extended(sess, src1)) {
+        return false;
+    }
     if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 &&
         dst->type != GGML_TYPE_Q8_0 && dst->type != GGML_TYPE_Q4_0 &&
         dst->type != GGML_TYPE_TQ4_0 && dst->type != GGML_TYPE_TQ3_0) {
         return false;
     }
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || dst->ne[0] != src0->ne[0]) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(src0)) {
+        return false;
+    }
+    if ((dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_Q4_0) &&
+        (src0->ne[0] < 32 || (src0->ne[0] % 32) != 0)) {
+        return false;
+    }
+    if ((dst->type == GGML_TYPE_TQ4_0 || dst->type == GGML_TYPE_TQ3_0) &&
+        (src0->ne[0] < 128 || (src0->ne[0] % 128) != 0)) {
+        return false;
+    }
+    const size_t dst_row_size = htp_tensor_get_row_size((int) dst->type, (uint32_t) src0->ne[0]);
+    if (dst_row_size == 0u || dst->nb[1] < dst_row_size) {
+        return false;
+    }
 
-    const uint32_t nr = src0->ne[1];
+    const uint32_t nr = (uint32_t) src0->ne[1];
 
     kparams->n_hvx       = (std::min)(htp_session_n_hvx(sess), nr);
     kparams->total_tasks = nr;
+    if (kparams->n_hvx == 0u) {
+        return false;
+    }
 
     struct htp_set_rows_vtcm_layout vtcm_layout;
-    htp_set_rows_vtcm_layout_build(&vtcm_layout, dst->type, src0->ne[0], kparams->n_hvx);
-    kparams->vtcm_size = vtcm_layout.total_bytes;
+    htp_set_rows_vtcm_layout_build(&vtcm_layout, (int) dst->type, (uint32_t) src0->ne[0], kparams->n_hvx);
+    if (vtcm_layout.total_bytes == 0u || vtcm_layout.total_bytes > htp_session_vtcm_size(sess)) {
+        return false;
+    }
+    kparams->vtcm_size = (uint32_t) vtcm_layout.total_bytes;
 
-    return vtcm_layout.total_bytes <= htp_session_vtcm_size(sess);
+    return true;
 }
 
 bool htp_kparams_solve_softmax(
@@ -802,10 +827,16 @@ bool htp_kparams_solve_rope(
     // NOTE: our core has no `truncate` rope option; it always uses the
     // truncating behaviour, so there is nothing to reject here.
 
+    if (!src0 || !src1 || !dst) {
+        return false;
+    }
     if (!ggml_are_same_shape(src0, dst)) {
         return false;
     }
     if (src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (htp_session_tensor_is_extended(sess, src1)) {
         return false;
     }
     if (src0->ne[0] <= 0) {
@@ -1712,6 +1743,9 @@ bool htp_kparams_solve_get_rows_transpose(
         }
         if ((wtype == GGML_TYPE_TQ4_0 || wtype == GGML_TYPE_TQ3_0) &&
             (src0->ne[0] < 128 || (src0->ne[0] % 128) != 0)) {
+            return false;
+        }
+        if (htp_tensor_get_row_size(wtype, (uint32_t) D) == 0u) {
             return false;
         }
     }

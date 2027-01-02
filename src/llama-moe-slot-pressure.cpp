@@ -136,7 +136,7 @@ int64_t execute_global_pressure_low(Impl & self,
         self.was_window = false;
         self.chunk_paging_mapped_bytes = 0;
         moe_log("chunk-paging: switched to shared bank, prior mapped=%zu", mapped);
-        return (int64_t) (mapped - std::min(mapped, self.paging_quarantined_bytes));
+        return (int64_t) (mapped - std::min(mapped, self.paging_quarantined_bytes.load()));
     }
     self.chunk_pool_target = self.chunk_pool_alive;
     self.sync_pool_group_targets_to_alive();
@@ -241,16 +241,19 @@ int64_t execute_paging_release(Impl & self,
                                llama_moe::pressure_gate_state & gate_state) {
     self.pressure_high_since_us = 0;
     size_t freed = 0;
+    size_t delta_freed = 0;
+    bool avail_refreshed = false;
     if (self.pf_delta_in_use.load(std::memory_order_acquire) ||
         self.pf_delta_prealloc_active.load(std::memory_order_acquire)) {
         self.lookahead.drain();
         self.drain_prefill_workers(true);
-        const size_t delta_freed = self.release_pf_delta_pool();
+        delta_freed = self.release_pf_delta_pool();
         if (delta_freed > 0) {
             freed += delta_freed;
             const long refreshed_kb = pressure_read_avail_kb();
             if (refreshed_kb >= 0) {
                 avail_kb = refreshed_kb;
+                avail_refreshed = true;
             }
             if (llama_moe::pf_delta_pressure_resolved_after_release(
                     delta_freed, avail_kb, plan.low_eff_kb)) {
@@ -271,21 +274,16 @@ int64_t execute_paging_release(Impl & self,
         }
     } else {
         const int64_t t_rel = now_ns();
-        const size_t deficit_bytes = plan.low_eff_kb > avail_kb
-                ? (size_t) (plan.low_eff_kb - avail_kb) * 1024 : 0;
-        int32_t n_freed = 0;
-        for (;;) {
-            const size_t one = self.chunk_paging_free_next();
-            if (one == 0) break;
-            freed += one;
-            ++n_freed;
-            if (deficit_bytes == 0 || freed >= deficit_bytes) break;
-        }
-        if (n_freed > 0) {
+        const size_t deficit_bytes = llama_moe::paging_release_chunk_deficit_bytes(
+                plan.low_eff_kb, avail_kb, delta_freed, avail_refreshed);
+        const auto reclaimed = llama_moe::reclaim_paging_chunks_to_deficit(
+                deficit_bytes, delta_freed, [&]() { return self.chunk_paging_free_next(); });
+        freed += reclaimed.chunk_freed;
+        if (reclaimed.n_freed > 0) {
             hold_paging_shrink(self);
             const double rel_ms = (now_ns() - t_rel) / 1e6;
             moe_log("chunk-paging: pressure-shrink %d chunk(s), %.2f MiB freed in %.1f ms (%.2f ms/chunk), resident=%d/%d",
-                    (int) n_freed, freed / 1024.0 / 1024.0, rel_ms, rel_ms / n_freed,
+                    (int) reclaimed.n_freed, reclaimed.chunk_freed / 1024.0 / 1024.0, rel_ms, rel_ms / reclaimed.n_freed,
                     (int) self.pager->resident_chunks(), (int) plan.full_budget);
         }
     }
@@ -646,7 +644,7 @@ int32_t llama_moe_slot_runtime::impl::fallback_width_env() const {
 
 
 bool llama_moe_slot_runtime::impl::pool_enabled() const {
-    return ownership_group == 1 && env.slab_pool && fallback_width_env() > 0;
+    return ownership_group == 1 && arena_group_ranges.empty() && env.slab_pool && fallback_width_env() > 0;
 }
 
 
@@ -657,7 +655,6 @@ void llama_moe_slot_runtime::impl::publish_pressure_layers(
         staged_layers & staged, arena_set & arenas,
         const std::vector<int32_t> & widths, bool to_pool) {
     invalidate_all_dsp_fastpath();
-    const size_t grp_div = (size_t) std::max(1, (int) ownership_group);
     for (auto & kv : staged) {
         const size_t il = kv.first;
         auto & sc = kv.second;
@@ -666,19 +663,27 @@ void llama_moe_slot_runtime::impl::publish_pressure_layers(
         sc.publish(layers[il]);
         layers[il].window_width = layer_width[il] = widths[il];
         layers[il].window_start = 0;
-        layer_arena[il] = to_pool ? -2 : (int32_t) (il / grp_div);
+        layer_arena[il] = to_pool ? -2 : layer_to_group(il);
         if (il < layer_generation.size()) {
             ++layer_generation[il];
         }
     }
     for (auto & kv : arenas) {
         const int32_t g = kv.first;
+        if (g < 0) {
+            continue;
+        }
         if (to_pool) {
-            window_arenas[(size_t) g].reset();
-            fallback_active[(size_t) g] = std::move(kv.second);
+            if ((size_t) g < window_arenas.size()) {
+                window_arenas[(size_t) g].reset();
+            }
+            if ((size_t) g < fallback_active.size()) {
+                fallback_active[(size_t) g] = std::move(kv.second);
+            }
         } else {
             if ((size_t) g >= window_arenas.size()) {
-                window_arenas.resize((size_t) n_arena_groups);
+                const size_t need = std::max<size_t>((size_t) std::max<int32_t>(0, n_arena_groups), (size_t) g + 1);
+                window_arenas.resize(need);
             }
             window_arenas[(size_t) g] = std::move(kv.second);
         }
@@ -759,6 +764,9 @@ void llama_moe_slot_runtime::impl::sort_cold_windows(std::vector<int32_t> & cand
 
 
 size_t llama_moe_slot_runtime::impl::release_pool(size_t target_bytes) {
+    if (!pool_enabled()) {
+        return 0;
+    }
     const int32_t fbw = fallback_width_env();
     if (fbw <= 0 || !dynamic_window || decode_window <= 0) {
         return 0;
@@ -840,7 +848,7 @@ size_t llama_moe_slot_runtime::impl::release_pool(size_t target_bytes) {
 
 
 size_t llama_moe_slot_runtime::impl::restore_pool(size_t target_bytes) {
-    if (slab_widths.empty()) {
+    if (!pool_enabled() || slab_widths.empty()) {
         return 0;
     }
     arena_set created;

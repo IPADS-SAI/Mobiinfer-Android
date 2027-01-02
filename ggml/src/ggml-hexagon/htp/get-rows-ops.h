@@ -87,7 +87,6 @@ static inline void htp_get_rows_vtcm_layout_build(
     const size_t src1_raw_bytes = total_tasks * elem_size;
     const size_t src1_bytes = ((src1_raw_bytes + 127) & ~127) + 128;
 
-    L->src1_bytes = src1_bytes;
     const size_t src1_alloc_bytes = (src1_bytes + 255) & ~255;
 
     if (kernel_type != HTP_GET_ROWS_KERNEL_SAMETYPE) {
@@ -101,6 +100,9 @@ static inline void htp_get_rows_vtcm_layout_build(
             dst_row_elems = (size_t) n_k_tiles * tile_k;
         } else {
             src0_row_size = htp_tensor_get_row_size(type, ne00);
+            if (src0_row_size == 0u) {
+                return;
+            }
         }
 
         L->src0_spad_half_size   = (src0_row_size + 255) & ~255;
@@ -108,6 +110,8 @@ static inline void htp_get_rows_vtcm_layout_build(
         L->src0_bytes_per_hvx    = 2 * L->src0_spad_half_size;
         L->dst_bytes_per_hvx     = 2 * L->dst_spad_half_size;
     }
+
+    L->src1_bytes = src1_bytes;
 
     size_t off = 0;
     VTCM_LAYOUT_ALLOC(off, off_src1, src1_alloc_bytes);
@@ -142,6 +146,9 @@ static inline void htp_get_rows_mean_pool_vtcm_layout_build(
 
     const size_t idx_elem     = (idx_type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t);
     const size_t src0_row     = htp_tensor_get_row_size(src0_type, ne00);
+    if (src0_row == 0u) {
+        return;
+    }
     const size_t dst_row      = (size_t) ne00 * sizeof(float);
     const bool   need_dequant = (src0_type != HTP_TYPE_F32);
 
@@ -281,6 +288,9 @@ static inline void htp_get_rows_transpose_vtcm_layout_build(
         tmp_row_elems  = (size_t) n_k_tiles * tile_k;
     } else {
         src0_row_bytes = htp_tensor_get_row_size(src0_type, D);
+        if (src0_row_bytes == 0u) {
+            return;
+        }
     }
 
     const uint32_t d_chunk = D < HTP_GET_ROWS_TRANSPOSE_DCHUNK ? D : HTP_GET_ROWS_TRANSPOSE_DCHUNK;
@@ -340,6 +350,9 @@ static inline void htp_get_rows_head_split_vtcm_layout_build_ex(
 
     const size_t src0_row_bytes = htp_tensor_get_row_size(src0_type, D * H);
     const size_t head_bytes     = htp_tensor_get_row_size(dst_type, D);
+    if (src0_row_bytes == 0u || head_bytes == 0u) {
+        return;
+    }
     const bool   need_dequant   = ((src0_type == HTP_TYPE_Q8_0 || src0_type == HTP_TYPE_Q4_0 ||
                                     src0_type == HTP_TYPE_TQ4_0 || src0_type == HTP_TYPE_TQ3_0) && dst_type != src0_type);
     const bool   raw_quant_out  = (dst_type == HTP_TYPE_Q8_0 || dst_type == HTP_TYPE_Q4_0 ||

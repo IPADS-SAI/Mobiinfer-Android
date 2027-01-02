@@ -19,6 +19,38 @@ import kotlin.math.roundToInt
 object ModelPrefsStore {
     const val PREFS_NAME = "model_prefs"
 
+    private const val KEY_MODEL_STORAGE_ROOT = "model_storage_root"
+    private const val KEY_MODEL_STORAGE_CONFIRMED = "model_storage_confirmed"
+    private const val KEY_MODEL_STORAGE_ROOT_HISTORY = "model_storage_root_history"
+
+    const val KEY_READ_ALOUD_ENGINE = "read_aloud_engine"
+    const val KEY_READ_ALOUD_AUTO_SPEAK = "read_aloud_auto_speak"
+    const val KEY_READ_ALOUD_SPEECH_RATE = "read_aloud_speech_rate"
+
+    internal fun isModelStorageConfirmed(context: Context) = isModelStorageConfirmed(prefs(context))
+
+    internal fun isModelStorageConfirmed(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_MODEL_STORAGE_CONFIRMED, false)
+
+    @Synchronized
+    internal fun modelStorageRoots(prefs: SharedPreferences, legacy: File): List<File> {
+        val active = prefs.getString(KEY_MODEL_STORAGE_ROOT, null)?.let(::File) ?: legacy
+        val history = prefs.getStringSet(KEY_MODEL_STORAGE_ROOT_HISTORY, emptySet()).orEmpty().sorted().map(::File)
+        return ModelStoragePathResolver.roots(active, legacy, history)
+    }
+
+    @Synchronized
+    internal fun confirmModelStorage(prefs: SharedPreferences, directory: File, legacy: File): Boolean {
+        val history = ModelStoragePathResolver.roots(directory, legacy, modelStorageRoots(prefs, legacy))
+            .filter { it.canonicalFile != directory.canonicalFile && it.canonicalFile != legacy.canonicalFile }
+            .mapTo(mutableSetOf()) { it.canonicalPath }
+        return prefs.edit()
+            .putString(KEY_MODEL_STORAGE_ROOT, directory.canonicalPath.takeUnless { it == legacy.canonicalPath })
+            .putStringSet(KEY_MODEL_STORAGE_ROOT_HISTORY, history)
+            .putBoolean(KEY_MODEL_STORAGE_CONFIRMED, true)
+            .commit()
+    }
+
     const val KEY_SELECTED_MODEL = "selected_model_id"
     // Tracks the built-in default that has already been force-applied so a
     // changed DEFAULT_MODEL rolls the stored selection forward exactly once,
@@ -38,6 +70,7 @@ object ModelPrefsStore {
     // releases where elastic resize defaulted to true are switched off once without
     // clobbering a later manual opt-in.
     const val KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED = "xiaomi_elastic_default_v1_migrated"
+    internal const val KEY_SM8750_ELASTIC_DEFAULT_MIGRATED = "sm8750_elastic_default_v1_migrated"
     const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_v2_shown"
     const val KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN = "legacy_snapdragon_compat_notice_shown"
     const val KEY_NON_NPU_NOTICE_SHOWN = "non_npu_compat_notice_shown"
@@ -46,12 +79,15 @@ object ModelPrefsStore {
     const val KEY_CONTEXT_FOLDING_ENABLED = "context_folding_enabled"
     const val KEY_OMNI_DUPLEX_MEDIA_AUDIO = "omni_duplex_media_audio"
     const val KEY_OMNI_DUPLEX_BARGE_IN_SENSITIVITY = "omni_duplex_barge_in_sensitivity"
+    const val KEY_OMNI_DUPLEX_DEBUG_HUD = "omni_duplex_debug_hud"
     const val KEY_KV_CACHE_PRECISION = "kv_cache_precision"
     const val KV_PRECISION_AUTO = "auto"
     const val KV_PRECISION_F16 = "f16"
     const val KV_PRECISION_Q8_0 = "q8_0"
     const val KV_PRECISION_TQ4_0 = "tq4_0"
     const val KV_CACHE_PREF_FILE = "kv_cache_type.pref"
+    const val KEY_INFERENCE_BACKEND_PREFERENCE = "inference_backend_preference"
+    const val INFERENCE_BACKEND_PREF_FILE = "inference_backend.pref"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
     const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
@@ -61,6 +97,9 @@ object ModelPrefsStore {
     const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
     const val KEY_IMAGE_API_PORT = "image_api_port"
     const val KEY_IMAGE_API_LAN_ENABLED = "image_api_lan_enabled"
+    // Optional custom HTTPS Hugging Face mirror base URL. Empty string means
+    // official https://huggingface.co (default).
+    const val KEY_HF_MIRROR_URL = "hf_mirror_url"
 
     // Text-to-image generation defaults. Kept in prefs (not per-model) so a
     // MOSS fp16 <-> q4 switch keeps the user's size/step choices; the step
@@ -173,6 +212,37 @@ object ModelPrefsStore {
     internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    fun getReadAloudEngine(context: Context): ChatReadAloudEngine = getReadAloudEngine(prefs(context))
+
+    internal fun getReadAloudEngine(preferences: SharedPreferences): ChatReadAloudEngine {
+        val value = preferences.getString(KEY_READ_ALOUD_ENGINE, null)
+        return ChatReadAloudEngine.entries.firstOrNull { it.wireValue == value } ?: ChatReadAloudEngine.SYSTEM
+    }
+
+    internal fun setReadAloudEngine(preferences: SharedPreferences, engine: ChatReadAloudEngine) {
+        preferences.edit().putString(KEY_READ_ALOUD_ENGINE, engine.wireValue).apply()
+    }
+
+    fun getReadAloudAutoSpeak(context: Context): Boolean = getReadAloudAutoSpeak(prefs(context))
+
+    internal fun getReadAloudAutoSpeak(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_READ_ALOUD_AUTO_SPEAK, false)
+
+    internal fun setReadAloudAutoSpeak(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_READ_ALOUD_AUTO_SPEAK, enabled).apply()
+    }
+
+    fun getReadAloudSpeechRate(context: Context): Float = getReadAloudSpeechRate(prefs(context))
+
+    internal fun getReadAloudSpeechRate(preferences: SharedPreferences): Float =
+        clampReadAloudRate(preferences.getFloat(KEY_READ_ALOUD_SPEECH_RATE, 1f))
+
+    internal fun setReadAloudSpeechRate(preferences: SharedPreferences, rate: Float) {
+        preferences.edit().putFloat(KEY_READ_ALOUD_SPEECH_RATE, clampReadAloudRate(rate)).apply()
+    }
+
+    private fun clampReadAloudRate(rate: Float): Float = if (rate.isNaN()) 1f else rate.coerceIn(0.6f, 2f)
+
     internal fun isXiaomiDevice(
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
@@ -253,6 +323,7 @@ object ModelPrefsStore {
             backendProbed = LlamaEngine.isBackendProbed(),
             activeBackend = LlamaEngine.getActiveBackend(),
             temporaryFallback = LlamaEngine.isTemporaryBackendFallback(),
+            unverifiedNpuHardware = LlamaEngine.isUnverifiedNpuHardware(),
         )
 
     internal fun shouldShowNonNpuDeviceNotice(
@@ -261,9 +332,13 @@ object ModelPrefsStore {
         activeBackend: RuntimeBackend,
         socModel: String = currentSocModel(),
         temporaryFallback: Boolean = false,
+        userPreference: InferenceBackendPreference = getInferenceBackendPreference(preferences),
+        unverifiedNpuHardware: Boolean = false,
     ): Boolean =
         backendProbed && !temporaryFallback &&
             !activeBackend.isHexagonNpu &&
+            userPreference != InferenceBackendPreference.VULKAN &&
+            !unverifiedNpuHardware &&
             detectLegacySnapdragonChip(socModel) == null &&
             !preferences.getBoolean(KEY_NON_NPU_NOTICE_SHOWN, false)
 
@@ -307,24 +382,41 @@ object ModelPrefsStore {
         editor.apply()
     }
 
+    internal fun migrateSm8750ElasticDefaultIfNeeded(
+        preferences: SharedPreferences,
+        arch: HexagonArch?,
+    ) {
+        if (arch != HexagonArch.V79) return
+        if (preferences.getBoolean(KEY_SM8750_ELASTIC_DEFAULT_MIGRATED, false)) return
+        val editor = preferences.edit()
+            .putBoolean(KEY_SM8750_ELASTIC_DEFAULT_MIGRATED, true)
+        if (preferences.getBoolean(KEY_ELASTIC_RESIZE, false)) {
+            editor.putBoolean(KEY_ELASTIC_RESIZE, false)
+        }
+        editor.apply()
+    }
+
     internal fun seedDeviceDefaults(context: Context) {
         val prefs = prefs(context)
         val manufacturer = Build.MANUFACTURER.orEmpty()
         val brand = Build.BRAND.orEmpty()
+        val soc = currentSocModel()
+        val backendDescription = LlamaEngine.getActiveBackendDescription()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && prefs.all.isEmpty()) {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             val info = ActivityManager.MemoryInfo()
             am.getMemoryInfo(info)
             seedDeviceDefaults(
                 prefs = prefs,
-                soc = currentSocModel(),
+                soc = soc,
                 totalBytes = info.totalMem,
                 manufacturer = manufacturer,
                 brand = brand,
-                backendDescription = LlamaEngine.getActiveBackendDescription(),
+                backendDescription = backendDescription,
             )
         }
         migrateXiaomiElasticDefaultIfNeeded(prefs, manufacturer, brand)
+        migrateSm8750ElasticDefaultIfNeeded(prefs, HexagonArch.resolve(backendDescription, soc))
     }
 
     // Match the native 16 GB Hexagon v81 tier. Android reports usable RAM after hardware reservations.
@@ -406,6 +498,31 @@ object ModelPrefsStore {
                 enabled = false,
             )
         }
+    }
+
+    internal data class ContextSliderSpec(
+        val valueFrom: Float,
+        val valueTo: Float,
+        val stepSize: Float,
+        val value: Float,
+        val enabled: Boolean,
+    )
+
+    internal fun computeContextSliderSpec(maxContext: Int, desiredContext: Int): ContextSliderSpec {
+        val alignedMax = PrefillProgress.alignContextSize(
+            maxContext, MIN_CONTEXT_SIZE, maxContext, CONTEXT_SIZE_STEP,
+        )
+        val alignedValue = PrefillProgress.alignContextSize(
+            desiredContext, MIN_CONTEXT_SIZE, alignedMax, CONTEXT_SIZE_STEP,
+        )
+        val enabled = alignedMax > MIN_CONTEXT_SIZE
+        return ContextSliderSpec(
+            valueFrom = MIN_CONTEXT_SIZE.toFloat(),
+            valueTo = (if (enabled) alignedMax else MIN_CONTEXT_SIZE + CONTEXT_SIZE_STEP).toFloat(),
+            stepSize = CONTEXT_SIZE_STEP.toFloat(),
+            value = alignedValue.toFloat(),
+            enabled = enabled,
+        )
     }
 
     fun computeMaxMemoryBudgetMb(totalMemBytes: Long): Int {
@@ -703,6 +820,23 @@ object ModelPrefsStore {
     }
 
     /**
+     * Opt-in engineering debug HUD during live calls (dual-channel meter + vision timing).
+     * Default OFF for a clean call stage; also toggleable via long-pressing the call top bar.
+     */
+    fun getDuplexDebugHudEnabled(context: Context): Boolean =
+        getDuplexDebugHudEnabled(prefs(context))
+
+    internal fun getDuplexDebugHudEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_OMNI_DUPLEX_DEBUG_HUD, false)
+
+    fun setDuplexDebugHudEnabled(context: Context, enabled: Boolean) =
+        setDuplexDebugHudEnabled(prefs(context), enabled)
+
+    internal fun setDuplexDebugHudEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_OMNI_DUPLEX_DEBUG_HUD, enabled).apply()
+    }
+
+    /**
      * Target KV cache quantization mode ("auto", "f16", "q8_0", or experimental "tq4_0").
      * Changing this setting marks [KEY_RUNTIME_RELOAD] so the next chat turn reloads
      * the model with the new KV cache precision.
@@ -712,6 +846,24 @@ object ModelPrefsStore {
         KV_PRECISION_Q8_0 -> KV_PRECISION_Q8_0
         KV_PRECISION_TQ4_0 -> KV_PRECISION_TQ4_0
         else -> KV_PRECISION_AUTO
+    }
+
+    internal fun getHfMirrorUrl(preferences: SharedPreferences): String =
+        ModelDownloadMirrors.sanitizeHfMirrorUrl(
+            preferences.getString(KEY_HF_MIRROR_URL, "")
+        )
+
+    fun getHfMirrorUrl(context: Context): String =
+        getHfMirrorUrl(prefs(context))
+
+    internal fun setHfMirrorUrl(preferences: SharedPreferences, mirrorUrl: String?) {
+        preferences.edit()
+            .putString(KEY_HF_MIRROR_URL, ModelDownloadMirrors.sanitizeHfMirrorUrl(mirrorUrl))
+            .apply()
+    }
+
+    fun setHfMirrorUrl(context: Context, mirrorUrl: String?) {
+        setHfMirrorUrl(prefs(context), mirrorUrl)
     }
 
     fun getKvCachePrecision(context: Context): String =
@@ -741,6 +893,66 @@ object ModelPrefsStore {
 
     fun syncKvCachePrecisionPrefFile(context: Context) {
         syncKvCachePrecisionPrefFile(context.cacheDir, getKvCachePrecision(context))
+    }
+
+    fun getInferenceBackendPreference(context: Context): InferenceBackendPreference =
+        getInferenceBackendPreference(prefs(context))
+
+    internal fun getInferenceBackendPreference(preferences: SharedPreferences): InferenceBackendPreference =
+        InferenceBackendPreference.fromPrefValue(
+            preferences.getString(KEY_INFERENCE_BACKEND_PREFERENCE, InferenceBackendPreference.AUTO.prefValue)
+        )
+
+    fun setInferenceBackendPreference(context: Context, preference: InferenceBackendPreference) {
+        setInferenceBackendPreference(prefs(context), preference)
+        syncInferenceBackendPrefFile(context, currentSocModel())
+    }
+
+    internal fun setInferenceBackendPreference(
+        preferences: SharedPreferences,
+        preference: InferenceBackendPreference,
+    ) {
+        val previous = getInferenceBackendPreference(preferences)
+        preferences.edit()
+            .putString(KEY_INFERENCE_BACKEND_PREFERENCE, preference.prefValue)
+            .apply {
+                if (preference != previous) {
+                    putBoolean(KEY_RUNTIME_RELOAD, true)
+                }
+            }
+            .apply()
+    }
+
+    fun syncInferenceBackendPrefFile(
+        context: Context,
+        socModel: String = currentSocModel(),
+        preference: InferenceBackendPreference = getInferenceBackendPreference(context),
+    ) {
+        syncInferenceBackendPrefFile(context.cacheDir, preference, socModel)
+    }
+
+    internal fun syncInferenceBackendPrefFile(
+        cacheDir: File,
+        preference: InferenceBackendPreference,
+        socModel: String,
+    ) {
+        val token = InferenceBackendPolicy.resolveNativeBackendPrefToken(preference, socModel)
+        val target = File(cacheDir, INFERENCE_BACKEND_PREF_FILE)
+        try {
+            if (token.isEmpty()) {
+                if (target.exists()) target.delete()
+                return
+            }
+            cacheDir.mkdirs()
+            val tmp = File(cacheDir, "$INFERENCE_BACKEND_PREF_FILE.tmp")
+            tmp.writeText(token, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(token, Charsets.UTF_8)
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+            // Non-fatal: native backend resolver falls back to built-in default resolution.
+        }
     }
 
     internal fun syncKvCachePrecisionPrefFile(cacheDir: File, mode: String) {
@@ -1209,36 +1421,73 @@ object ModelPrefsStore {
     fun getImageTiming(context: Context): LlamaEngine.Companion.ImageTiming =
         getImageTiming(prefs(context))
 
-    internal fun getImageTiming(preferences: SharedPreferences): LlamaEngine.Companion.ImageTiming =
-        LlamaEngine.Companion.ImageTiming(
-            encodeMs = preferences.getLong(KEY_IMAGE_ENCODE_MS, 0L),
-            perStepMs = preferences.getLong(KEY_IMAGE_PER_STEP_MS, 0L),
-            decodeMs = preferences.getLong(KEY_IMAGE_DECODE_MS, 0L),
-            steps = preferences.getInt(KEY_IMAGE_TIMING_STEPS, 0),
-            width = preferences.getInt(KEY_IMAGE_TIMING_WIDTH, 0),
-            height = preferences.getInt(KEY_IMAGE_TIMING_HEIGHT, 0),
-            cfg = preferences.getFloat(KEY_IMAGE_TIMING_CFG, 0f),
-            promptChars = preferences.getInt(KEY_IMAGE_TIMING_PROMPT_CHARS, 0),
-            modelId = preferences.getString(KEY_IMAGE_TIMING_MODEL, "").orEmpty()
-        )
+    fun getImageTiming(context: Context, modelId: String): LlamaEngine.Companion.ImageTiming =
+        getImageTiming(prefs(context), modelId)
+
+    @Synchronized
+    internal fun getImageTiming(
+        preferences: SharedPreferences,
+        modelId: String = "",
+    ): LlamaEngine.Companion.ImageTiming {
+        val legacy = readImageTiming(preferences)
+        if (modelId.isEmpty()) return legacy
+        if (preferences.contains("$KEY_IMAGE_ENCODE_MS.$modelId")) {
+            return readImageTiming(preferences, suffix = ".$modelId").copy(modelId = modelId)
+        }
+        return if (legacy.modelId == modelId) legacy else LlamaEngine.Companion.ImageTiming(0L, 0L, 0L)
+    }
+
+    private fun readImageTiming(
+        preferences: SharedPreferences,
+        suffix: String = "",
+    ): LlamaEngine.Companion.ImageTiming = LlamaEngine.Companion.ImageTiming(
+        encodeMs = preferences.getLong(KEY_IMAGE_ENCODE_MS + suffix, 0L),
+        perStepMs = preferences.getLong(KEY_IMAGE_PER_STEP_MS + suffix, 0L),
+        decodeMs = preferences.getLong(KEY_IMAGE_DECODE_MS + suffix, 0L),
+        steps = preferences.getInt(KEY_IMAGE_TIMING_STEPS + suffix, 0),
+        width = preferences.getInt(KEY_IMAGE_TIMING_WIDTH + suffix, 0),
+        height = preferences.getInt(KEY_IMAGE_TIMING_HEIGHT + suffix, 0),
+        cfg = preferences.getFloat(KEY_IMAGE_TIMING_CFG + suffix, 0f),
+        promptChars = preferences.getInt(KEY_IMAGE_TIMING_PROMPT_CHARS + suffix, 0),
+        modelId = if (suffix.isEmpty()) preferences.getString(KEY_IMAGE_TIMING_MODEL, "").orEmpty() else "",
+    )
 
     fun setImageTiming(context: Context, timing: LlamaEngine.Companion.ImageTiming) =
         setImageTiming(prefs(context), timing)
 
+    @Synchronized
     internal fun setImageTiming(preferences: SharedPreferences, timing: LlamaEngine.Companion.ImageTiming) {
         if (timing.encodeMs <= 0 || timing.perStepMs <= 0 || timing.decodeMs <= 0) return
-        preferences.edit()
-            .putLong(KEY_IMAGE_ENCODE_MS, timing.encodeMs)
-            .putLong(KEY_IMAGE_PER_STEP_MS, timing.perStepMs)
-            .putLong(KEY_IMAGE_DECODE_MS, timing.decodeMs)
-            .putInt(KEY_IMAGE_TIMING_STEPS, timing.steps)
-            .putInt(KEY_IMAGE_TIMING_WIDTH, timing.width)
-            .putInt(KEY_IMAGE_TIMING_HEIGHT, timing.height)
-            .putFloat(KEY_IMAGE_TIMING_CFG, timing.cfg)
-            .putInt(KEY_IMAGE_TIMING_PROMPT_CHARS, timing.promptChars)
+        val legacy = readImageTiming(preferences)
+        val editor = preferences.edit()
+        // Keep the previous checkpoint's measurement when replacing the legacy slot.
+        if (legacy.modelId.isNotEmpty() &&
+            legacy.modelId != timing.modelId &&
+            legacy.encodeMs > 0L &&
+            legacy.perStepMs > 0L &&
+            legacy.decodeMs > 0L &&
+            !preferences.contains("$KEY_IMAGE_ENCODE_MS.${legacy.modelId}")
+        ) {
+            editor.putImageTiming(legacy, suffix = ".${legacy.modelId}")
+        }
+        if (timing.modelId.isNotEmpty()) editor.putImageTiming(timing, suffix = ".${timing.modelId}")
+        editor.putImageTiming(timing, suffix = "")
             .putString(KEY_IMAGE_TIMING_MODEL, timing.modelId)
             .apply()
     }
+
+    private fun SharedPreferences.Editor.putImageTiming(
+        timing: LlamaEngine.Companion.ImageTiming,
+        suffix: String,
+    ): SharedPreferences.Editor =
+        putLong(KEY_IMAGE_ENCODE_MS + suffix, timing.encodeMs)
+            .putLong(KEY_IMAGE_PER_STEP_MS + suffix, timing.perStepMs)
+            .putLong(KEY_IMAGE_DECODE_MS + suffix, timing.decodeMs)
+            .putInt(KEY_IMAGE_TIMING_STEPS + suffix, timing.steps)
+            .putInt(KEY_IMAGE_TIMING_WIDTH + suffix, timing.width)
+            .putInt(KEY_IMAGE_TIMING_HEIGHT + suffix, timing.height)
+            .putFloat(KEY_IMAGE_TIMING_CFG + suffix, timing.cfg)
+            .putInt(KEY_IMAGE_TIMING_PROMPT_CHARS + suffix, timing.promptChars)
 
     fun getImageGenSeed(context: Context): Long =
         getImageGenSeed(prefs(context))

@@ -894,23 +894,35 @@ object LocalServerChatClient {
 
     private fun appendJsonString(sb: StringBuilder, raw: String) {
         sb.append('"')
+        // Scan for characters that need escaping, then bulk-append the unchanged
+        // runs. Image data URIs are multi-megabyte base64 strings with no escapes,
+        // and are re-serialized in full on every turn; appending them one char at
+        // a time dominated full-history JSON serialization. The emitted bytes are
+        // identical to the previous per-character implementation.
+        var runStart = 0
         for (i in raw.indices) {
             val ch = raw[i]
-            when (ch) {
-                '"' -> sb.append("\\\"")
-                '\\' -> sb.append("\\\\")
-                '\b' -> sb.append("\\b")
-                '\u000C' -> sb.append("\\f")
-                '\n' -> sb.append("\\n")
-                '\r' -> sb.append("\\r")
-                '\t' -> sb.append("\\t")
+            val escaped: String? = when (ch) {
+                '"' -> "\\\""
+                '\\' -> "\\\\"
+                '\b' -> "\\b"
+                '\u000C' -> "\\f"
+                '\n' -> "\\n"
+                '\r' -> "\\r"
+                '\t' -> "\\t"
                 else -> if (ch.code < 0x20) {
-                    sb.append(String.format(Locale.ROOT, "\\u%04x", ch.code))
+                    String.format(Locale.ROOT, "\\u%04x", ch.code)
                 } else {
-                    sb.append(ch)
+                    null
                 }
             }
+            if (escaped != null) {
+                if (i > runStart) sb.append(raw, runStart, i)
+                sb.append(escaped)
+                runStart = i + 1
+            }
         }
+        if (runStart < raw.length) sb.append(raw, runStart, raw.length)
         sb.append('"')
     }
 

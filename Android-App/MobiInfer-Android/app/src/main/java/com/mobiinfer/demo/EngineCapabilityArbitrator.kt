@@ -130,6 +130,8 @@ internal object EngineCapabilityArbitrator {
         val imageBusy: Boolean = false,
         val ttsLoaded: Boolean = false,
         val ttsBusy: Boolean = false,
+        val llmBackend: RuntimeBackend? = null,
+        val llmIsImported: Boolean = false,
     )
 
     /** Explicit memory and HyperOS DMA-BUF budget computed from [RamTier] and [VmemTier]. */
@@ -821,6 +823,8 @@ internal object EngineCapabilityArbitrator {
             llamaLoaded = stacks.llmLoaded,
             llamaBusy = stacks.llmBusy,
             llamaIsMoe = stacks.llmIsMoe,
+            loadedBackend = stacks.llmBackend,
+            llamaIsImported = stacks.llmIsImported,
             llmExternalApiExposed = stacks.llmLocalApiExposed,
             requiredBytes = requiredBytes,
             quarantine = quarantine,
@@ -1064,10 +1068,12 @@ internal object EngineCapabilityArbitrator {
         llmExternalApiExposed: Boolean,
         requiredBytes: Long,
         quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
+        loadedBackend: RuntimeBackend? = null,
+        llamaIsImported: Boolean = false,
     ): DualStackArbitrator.ImageAdmissionAction {
         if (llamaBusy) return DualStackArbitrator.ImageAdmissionAction.REJECT_LLM_BUSY
         if (!llamaLoaded) return DualStackArbitrator.ImageAdmissionAction.PROCEED
-        if (llamaIsMoe || llmExternalApiExposed) {
+        if (MemoryBudget.requiresLanguageModelUnload(llamaIsMoe, loadedBackend, llamaIsImported, llmExternalApiExposed)) {
             return DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST
         }
 
@@ -1142,6 +1148,8 @@ internal object EngineCapabilityArbitrator {
             llmLoaded = llamaLoaded,
             llmBusy = llamaBusy,
             llmIsMoe = llama?.isLoadedModelHexagonMoe == true,
+            llmBackend = LlamaEngine.getLoadedBackend(),
+            llmIsImported = llama?.isLoadedModelImported == true,
             llmLocalApiExposed = llama?.isLocalApiUserExposed == true,
             imageLoaded = DualStackArbitrator.isProcessImageLoaded(),
             imageBusy = DualStackArbitrator.isProcessImageBusy(),

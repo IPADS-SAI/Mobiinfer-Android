@@ -598,7 +598,8 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                     : -1.0f;
 
             if (use_io_adapt) {
-                io.settle_zero_step(io_adapt_cfg, io_snap, sid, dp.deterministic);
+                io.settle_zero_step(io_adapt_cfg, io_snap, sid, dp.deterministic,
+                        std::max<int32_t>(0, (int32_t) dp.n_past));
                 if (det_spec) {
                     conf_gate_state[sid].set_deterministic_residency(conf_cfg, window_ratio);
                 } else if (io.state[sid].has_io_sample) {

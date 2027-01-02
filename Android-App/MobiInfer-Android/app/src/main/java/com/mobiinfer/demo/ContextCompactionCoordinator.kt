@@ -37,33 +37,54 @@ internal class ContextCompactionCoordinator(
     private val currentConversationMessages: () -> List<ChatMessage>,
     private val expectedChatSystemPrompt: () -> String,
     private val chatSystemPrompt: () -> String,
-    private val onClearPendingRestore: () -> Unit,
+    private val captureReplayTarget: () -> ConversationReplay.Target?,
+    private val capturePendingRestoreGeneration: () -> Long,
+    private val onCompactionRestored: (ConversationReplay.Target?, List<ChatHistoryTurn>, Long) -> Boolean,
     private val onEnableInput: (Boolean) -> Unit,
 ) {
     private var compactJob: Job? = null
     private val sessionTracker = SessionCompactionTracker()
+    private val compactPreview = ManualCompactPreview(activity.lifecycleScope)
 
     val isCompacting: Boolean
         get() = compactJob?.isActive == true
 
-    fun cancel() {
-        compactJob?.cancel()
+    fun cancel(): Job? {
+        val job = compactJob
         compactJob = null
+        compactPreview.cancel()
+        job?.cancel()
+        return job
     }
 
     fun resetSessionState() {
+        compactPreview.cancel()
         sessionTracker.reset()
     }
 
-    private fun evaluateCurrentPlan(
-        conversationId: String?,
-        loadToken: Long,
-    ): ManualCompactPlan {
+    /**
+     * Immutable snapshot of everything [planManualCompaction] needs. Captured on
+     * the caller/main thread; [toPlan] is pure and may run on a worker thread.
+     */
+    private data class PlanCapture(
+        val isBusy: Boolean,
+        val isChatModelReady: Boolean,
+        val rawMessages: List<ChatMessage>,
+        val systemPrompt: String?,
+        val contextSize: Int,
+        val toolSchemasJson: String?,
+        val existingCompactedTurns: List<ChatHistoryTurn>?,
+        val existingCoveredRawTurnCount: Int,
+    )
+
+    private fun captureCurrentPlan(conversationId: String?, loadToken: Long): PlanCapture {
         val busyNow = isBusy() || isCompacting
         val modelReadyNow = isChatModelReady()
         val existing = sessionTracker.snapshotFor(conversationId, loadToken)
-        val rawTurns = if (!busyNow && modelReadyNow) {
-            ConversationStore.toHistoryTurns(currentConversationMessages())
+        val rawMessages = if (!busyNow && modelReadyNow) {
+            // Copy the UI list so a background computation never reads a list
+            // that the main thread may append to while folding a long history.
+            currentConversationMessages().toList()
         } else {
             emptyList()
         }
@@ -76,11 +97,10 @@ internal class ContextCompactionCoordinator(
         }
         val systemPrompt = if (!busyNow && modelReadyNow) expectedChatSystemPrompt() else null
         val contextSize = if (!busyNow && modelReadyNow) resolveEffectiveContextSize() else 0
-
-        return planManualCompaction(
+        return PlanCapture(
             isBusy = busyNow,
             isChatModelReady = modelReadyNow,
-            rawTurns = rawTurns,
+            rawMessages = rawMessages,
             systemPrompt = systemPrompt,
             contextSize = contextSize,
             toolSchemasJson = toolSchemasPreview,
@@ -89,13 +109,68 @@ internal class ContextCompactionCoordinator(
         )
     }
 
+    private fun PlanCapture.toPlan(): ManualCompactPlan = planManualCompaction(
+        isBusy = isBusy,
+        isChatModelReady = isChatModelReady,
+        rawTurns = if (!isBusy && isChatModelReady) {
+            ConversationStore.toHistoryTurns(rawMessages)
+        } else {
+            emptyList()
+        },
+        systemPrompt = systemPrompt,
+        contextSize = contextSize,
+        toolSchemasJson = toolSchemasJson,
+        existingCompactedTurns = existingCompactedTurns,
+        existingCoveredRawTurnCount = existingCoveredRawTurnCount,
+    )
+
+    private fun evaluateCurrentPlan(
+        conversationId: String?,
+        loadToken: Long,
+    ): ManualCompactPlan = captureCurrentPlan(conversationId, loadToken).toPlan()
+
     fun canCompactNow(): Boolean =
         evaluateCurrentPlan(
             conversationId = currentConversationId(),
             loadToken = currentConversationLoadToken(),
         ) is ManualCompactPlan.Ready
 
+    /**
+     * Drawer-menu eligibility preview: captures on the main thread and runs the
+     * exact same planner off-main. A newer preview supersedes this request and
+     * stale conversation/loadToken results are dropped. The caller keeps the
+     * compact button neutral while the result is pending; the authoritative
+     * plan for an actual click is still computed in [compactActiveConversation].
+     */
+    fun requestCanCompactNow(onResult: (Boolean) -> Unit) {
+        val conversationId = currentConversationId()
+        val loadToken = currentConversationLoadToken()
+        val capture = captureCurrentPlan(conversationId, loadToken)
+        // These captured fields make planManualCompaction return Blocked
+        // immediately (BUSY / NO_MODEL_LOADED / TOO_SHORT). Report the exact
+        // negative synchronously so busy/short chats settle without a pending
+        // interval instead of waiting for a worker round-trip.
+        if (capture.isBusy || !capture.isChatModelReady || capture.rawMessages.isEmpty()) {
+            compactPreview.cancel()
+            onResult(false)
+            return
+        }
+        compactPreview.request(
+            compute = { capture.toPlan() is ManualCompactPlan.Ready },
+            onResult = { ready ->
+                if (!activity.isDestroyed && !activity.isFinishing &&
+                    conversationId == currentConversationId() &&
+                    loadToken == currentConversationLoadToken()
+                ) {
+                    onResult(ready)
+                }
+            },
+        )
+    }
+
     fun compactActiveConversation() {
+        // A preview computed for the pre-compaction state becomes stale.
+        compactPreview.cancel()
         val convId = currentConversationId()
         val loadToken = currentConversationLoadToken()
         val plan = evaluateCurrentPlan(
@@ -129,10 +204,13 @@ internal class ContextCompactionCoordinator(
     ) {
         val appCtx = activity.applicationContext
         val engine = engineProvider()
+        val replayTarget = captureReplayTarget()
+        val capturedRestoreGen = capturePendingRestoreGeneration()
         onEnableInput(false)
         compactJob = activity.lifecycleScope.launch(Dispatchers.Main) {
             val selfJob = coroutineContext[Job]
             try {
+                val prompt = chatSystemPrompt()
                 withContext(Dispatchers.IO) {
                     val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
                     if (agentToolsCoordinator.isAnyToolEnabled()) {
@@ -141,7 +219,7 @@ internal class ContextCompactionCoordinator(
                     val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
                     engine.resetAndRestoreConversation(
                         turns = plan.compactedTurns,
-                        systemPrompt = chatSystemPrompt(),
+                        systemPrompt = prompt,
                         toolEnabled = toolEnabled,
                         toolSchemasOverride = toolSchemas,
                     )
@@ -150,7 +228,7 @@ internal class ContextCompactionCoordinator(
                 if (loadToken != currentConversationLoadToken() || conversationId != currentConversationId()) {
                     return@launch
                 }
-                onClearPendingRestore()
+                if (!onCompactionRestored(replayTarget, plan.compactedTurns, capturedRestoreGen)) return@launch
                 sessionTracker.record(
                     conversationId = conversationId,
                     loadToken = loadToken,
@@ -286,6 +364,26 @@ internal class ContextCompactionCoordinator(
 
         internal fun toHistoryTurns(messages: List<LocalServerChatClient.ChatMessage>): List<ChatHistoryTurn> =
             ServerFirstChatBridge.messagesToHistoryTurns(messages)
+
+        internal fun fitHistoryForEagerReplay(
+            turns: List<ChatHistoryTurn>,
+            contextSize: Int,
+            toolSchemasJson: String?,
+        ): List<ChatHistoryTurn> {
+            if (contextSize <= 0 || turns.isEmpty()) return turns
+            val systemTurns = turns.filter { it.role == "system" }
+            val result = ContextFolder.fold(
+                systemPrompt = systemTurns.joinToString("\n") { it.text },
+                history = toBridgeMessages(turns),
+                currentMessages = emptyList(),
+                contextSize = contextSize,
+                toolSchemasJson = toolSchemasJson,
+            )
+            check(result.stats.foldedEstTokens < contextSize) {
+                "Conversation history exceeds the available context size for replay"
+            }
+            return if (result.stats.didFold) systemTurns + toHistoryTurns(result.messages) else turns
+        }
 
         /**
          * Pure, deterministic planner for manual context compaction.

@@ -102,6 +102,56 @@ void ggml_cpu_moe_unregister(const ggml_tensor * weight) {
     enabled.store(!r.weights.empty(), std::memory_order_release);
 }
 
+bool ggml_cpu_moe_run_exclusive(void * opaque, void (*fn)(void *), void * user_data) {
+    if (!opaque || !fn) {
+        return false;
+    }
+    std::shared_ptr<ggml_cpu_moe_lease> lease;
+    {
+        registry & r = providers();
+        std::unique_lock<std::mutex> lock(r.mutex);
+        while (true) {
+            std::shared_ptr<ggml_cpu_moe_lease> active_lease;
+            std::shared_ptr<ggml_cpu_moe_lease> live_lease;
+            for (const auto & entry : r.weights) {
+                const auto & b = entry.second;
+                if (b.lease->provider.opaque != opaque) {
+                    continue;
+                }
+                if (b.lease->active) {
+                    active_lease = b.lease;
+                    break;
+                }
+                if (!b.retiring && !live_lease) {
+                    live_lease = b.lease;
+                }
+            }
+            if (active_lease) {
+                r.idle.wait(lock, [&] { return !active_lease->active; });
+                // Always re-scan after waking up: weights may have been
+                // unregistered and re-registered with a new lease.
+                continue;
+            }
+            if (!live_lease) {
+                return false;
+            }
+            live_lease->active = true;
+            lease = std::move(live_lease);
+            break;
+        }
+    }
+    struct LeaseGuard {
+        std::shared_ptr<ggml_cpu_moe_lease> active_lease;
+        ~LeaseGuard() { release(active_lease.get()); }
+    } guard{std::move(lease)};
+    try {
+        fn(user_data);
+    } catch (...) {
+        // Contain exceptions at the C boundary; LeaseGuard still releases the lease.
+    }
+    return true;
+}
+
 ggml_cpu_moe_lease * ggml_cpu_moe_begin(const ggml_tensor * weight, const ggml_tensor * x,
         const ggml_tensor * ids, const int64_t * usage, int nth) {
     if (!enabled.load(std::memory_order_acquire)) {

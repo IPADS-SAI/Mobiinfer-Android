@@ -241,16 +241,16 @@ class HexagonArchTest {
 
     @Test
     fun chatAdapterChipsetLabelFormatsVariantsAndHandlesNonQualcommDevices() {
-        assertEquals("Snapdragon 8 Elite Gen 5", ChatAdapter.resolveChipsetLabel("SM8850"))
-        assertEquals("Snapdragon 8 Elite Gen 5 (SM8850P)", ChatAdapter.resolveChipsetLabel("SM8850P"))
-        assertEquals("Snapdragon 8 Elite Gen 5 (SM8850-AC)", ChatAdapter.resolveChipsetLabel("SM8850-AC"))
-        assertEquals("Snapdragon 8 Elite (SM8750-AB)", ChatAdapter.resolveChipsetLabel("SM8750-AB"))
-        assertEquals("SM8975P", ChatAdapter.resolveChipsetLabel("SM8975P"))
-        assertEquals("UNKNOWN_QCOM", ChatAdapter.resolveChipsetLabel("UNKNOWN_QCOM", backendDescription = "Hexagon NPU (v81)"))
-        assertEquals("Hexagon v81", ChatAdapter.resolveChipsetLabel("", backendDescription = "Hexagon NPU (v81)"))
-        assertEquals("MT6991", ChatAdapter.resolveChipsetLabel("MT6991", isMediaTek = true))
-        assertEquals("MediaTek", ChatAdapter.resolveChipsetLabel("", isMediaTek = true))
-        assertNull(ChatAdapter.resolveChipsetLabel("Exynos 2400"))
-        assertNull(ChatAdapter.resolveChipsetLabel(""))
+        assertEquals("Snapdragon 8 Elite Gen 5", resolveChipsetLabel("SM8850"))
+        assertEquals("Snapdragon 8 Elite Gen 5 (SM8850P)", resolveChipsetLabel("SM8850P"))
+        assertEquals("Snapdragon 8 Elite Gen 5 (SM8850-AC)", resolveChipsetLabel("SM8850-AC"))
+        assertEquals("Snapdragon 8 Elite (SM8750-AB)", resolveChipsetLabel("SM8750-AB"))
+        assertEquals("SM8975P", resolveChipsetLabel("SM8975P"))
+        assertEquals("UNKNOWN_QCOM", resolveChipsetLabel("UNKNOWN_QCOM", backendDescription = "Hexagon NPU (v81)"))
+        assertEquals("Hexagon v81", resolveChipsetLabel("", backendDescription = "Hexagon NPU (v81)"))
+        assertEquals("MT6991", resolveChipsetLabel("MT6991", isMediaTek = true))
+        assertEquals("MediaTek", resolveChipsetLabel("", isMediaTek = true))
+        assertNull(resolveChipsetLabel("Exynos 2400"))
+        assertNull(resolveChipsetLabel(""))
     }
 }

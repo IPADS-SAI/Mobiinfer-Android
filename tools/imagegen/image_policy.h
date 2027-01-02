@@ -344,6 +344,149 @@ inline VaeTilingDecision resolve_vae_tiling_policy(
     return dec;
 }
 
+inline constexpr uint64_t kDegenerateCheckMinPixels = 64ULL;
+
+struct GeneratedImageValidation {
+    bool         valid         = false;
+    const char * reason        = "";
+    uint8_t      sample_rgb[3] = {0, 0, 0};
+};
+
+// Reject null/empty buffers and completely uniform (zero-variance) images across
+// all RGB channels (e.g. solid mid-grey 128,128,128 from zeroed VAE output or
+// solid black 0,0,0 from unwritten/NaN-clamped output). Exits on the first
+// differing pixel, so valid images incur O(1) cost.
+inline GeneratedImageValidation validate_generated_image(
+        const uint8_t * data,
+        uint32_t        width,
+        uint32_t        height,
+        uint32_t        channels) {
+    GeneratedImageValidation out;
+    if (data == nullptr || width == 0 || height == 0 || channels == 0) {
+        out.reason = "empty image buffer";
+        return out;
+    }
+    const uint64_t pixel_count = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    if (pixel_count == 0 ||
+        pixel_count > (std::numeric_limits<size_t>::max() / static_cast<size_t>(channels))) {
+        out.reason = "invalid image dimensions";
+        return out;
+    }
+
+    const uint32_t check_ch = std::min<uint32_t>(channels, 3u);
+    const uint8_t  r0       = data[0];
+    const uint8_t  g0       = (channels > 1u) ? data[1] : r0;
+    const uint8_t  b0       = (channels > 2u) ? data[2] : r0;
+    out.sample_rgb[0]       = r0;
+    out.sample_rgb[1]       = g0;
+    out.sample_rgb[2]       = b0;
+
+    if (pixel_count < kDegenerateCheckMinPixels) {
+        out.valid = true;
+        return out;
+    }
+
+    const uint8_t ref[3] = {r0, g0, b0};
+    for (uint64_t p = 1; p < pixel_count; ++p) {
+        const uint8_t * px = data + static_cast<size_t>(p) * static_cast<size_t>(channels);
+        for (uint32_t c = 0; c < check_ch; ++c) {
+            if (px[c] != ref[c]) {
+                out.valid = true;
+                return out;
+            }
+        }
+    }
+
+    out.valid  = false;
+    out.reason = "degenerate constant image output";
+    return out;
+}
+
+inline std::string sanitize_single_line_error(const char * raw, size_t max_len = 180) {
+    if (raw == nullptr || max_len == 0) {
+        return {};
+    }
+    std::string out;
+    out.reserve(std::min<size_t>(max_len, 180));
+    bool prev_space = true;
+    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(raw); *p != '\0'; ++p) {
+        const bool is_ws = (*p == '\n' || *p == '\r' || *p == '\t' || *p == ' ');
+        if (is_ws) {
+            if (!prev_space) {
+                if (out.size() >= max_len) {
+                    break;
+                }
+                out.push_back(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if (out.size() >= max_len) {
+            break;
+        }
+        out.push_back(static_cast<char>(*p));
+        prev_space = false;
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    // Trim any incomplete trailing UTF-8 multi-byte sequence if truncation cut mid-codepoint.
+    if (!out.empty()) {
+        size_t tail = out.size();
+        while (tail > 0 && (static_cast<unsigned char>(out[tail - 1]) & 0xC0u) == 0x80u) {
+            --tail;
+        }
+        if (tail > 0) {
+            const unsigned char lead = static_cast<unsigned char>(out[tail - 1]);
+            size_t expected_len = 1;
+            if ((lead & 0xE0u) == 0xC0u) {
+                expected_len = 2;
+            } else if ((lead & 0xF0u) == 0xE0u) {
+                expected_len = 3;
+            } else if ((lead & 0xF8u) == 0xF0u) {
+                expected_len = 4;
+            }
+            if (expected_len > 1 && (out.size() - (tail - 1)) < expected_len) {
+                out.resize(tail - 1);
+            }
+        }
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+inline bool is_fatal_dsp_error_text(const char * text) {
+    if (text == nullptr) {
+        return false;
+    }
+    return std::strstr(text, "fatal DSP error") != nullptr ||
+           std::strstr(text, "dspqueue_read timeout") != nullptr ||
+           std::strstr(text, "event_synchronize watchdog timeout") != nullptr ||
+           std::strstr(text, "async dspqueue error callback") != nullptr;
+}
+
+// Latch the first root-cause SD_LOG_ERROR for the active generation, while
+// allowing a subsequent fatal DSP error (e.g. 0xc watchdog timeout) to
+// supersede an earlier recoverable error (such as an initial untiled
+// ALLOC_FAILED that was retried with tiling). Once a fatal DSP error is
+// latched, keep that first fatal root cause.
+inline bool should_capture_sd_error(const std::string & current, const char * candidate) {
+    if (candidate == nullptr) {
+        return false;
+    }
+    const std::string sanitized = sanitize_single_line_error(candidate, 180);
+    if (sanitized.empty()) {
+        return false;
+    }
+    if (current.empty()) {
+        return true;
+    }
+    return is_fatal_dsp_error_text(sanitized.c_str()) &&
+           !is_fatal_dsp_error_text(current.c_str());
+}
+
 // Canonical Linux/Android AArch64 ELF AT_HWCAP / AT_HWCAP2 bit definitions
 // (arch/arm64/include/uapi/asm/hwcap.h). Verified via static_assert against
 // <asm/hwcap.h> when compiling for Linux/Android AArch64.
@@ -642,7 +785,7 @@ static_assert(static_cast<uint32_t>(mobiinfer::RamTier::RAM_24G_PLUS) == IMAGEGE
 inline constexpr int32_t kMinSupportedHexagonArch = 73;
 inline constexpr int32_t kMaxSupportedHexagonArch = 1000;
 inline constexpr int32_t kHyperOsCapacityMarginMb = 768;
-inline constexpr int32_t kLowMemCapacityMarginMb  = 768;
+inline constexpr int32_t kLowMemCapacityMarginMb  = 128;
 
 inline imagegen_ram_tier ram_tier_to_imagegen_c(mobiinfer::RamTier tier) {
     return static_cast<imagegen_ram_tier>(static_cast<uint32_t>(tier));
@@ -1017,6 +1160,61 @@ inline uint32_t apply_capability_config_v1(
         *resolution_out = local;
     }
     return IMAGEGEN_POLICY_OK;
+}
+
+struct H3PrefetchPolicyDecision {
+    bool         disable_prefetch = false;
+    const char * source           = "param";
+    bool         overrode_param   = false;
+    bool         invalid_env      = false;
+};
+
+// Resolve next-segment async prefetch policy while preserving the C API
+// contract of imagegen_params.disable_prefetch:
+//   - Non-video models always use params->disable_prefetch directly.
+//   - Video models (non-empty audio_vae_path) also respect params->disable_prefetch
+//     when SD_H3_DISABLE_PREFETCH is unset, empty, or invalid (callers such as
+//     ImageEngine.kt choose their own default, and programmatic disable_prefetch=true
+//     remains functional without mutating process env).
+//   - SD_H3_DISABLE_PREFETCH=1/true/on/yes explicitly disables prefetch.
+//   - SD_H3_DISABLE_PREFETCH=0/false/off/no explicitly enables prefetch.
+//   - Any other non-empty env value is flagged invalid_env=true and falls back
+//     to params->disable_prefetch.
+inline H3PrefetchPolicyDecision resolve_h3_prefetch_policy(
+        bool is_h3_video,
+        bool param_disable_prefetch,
+        const char * env_disable_prefetch) {
+    H3PrefetchPolicyDecision dec;
+    dec.disable_prefetch = param_disable_prefetch;
+    dec.source           = "param";
+    if (!is_h3_video) {
+        return dec;
+    }
+
+    if (env_disable_prefetch != nullptr && env_disable_prefetch[0] != '\0') {
+        size_t b = 0;
+        size_t e = std::strlen(env_disable_prefetch);
+        while (b < e && std::isspace(static_cast<unsigned char>(env_disable_prefetch[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(env_disable_prefetch[e - 1]))) --e;
+        if (b < e) {
+            std::string value;
+            value.reserve(e - b);
+            for (size_t i = b; i < e; ++i) {
+                value.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(env_disable_prefetch[i]))));
+            }
+            if (value == "1" || value == "true" || value == "on" || value == "yes") {
+                dec.disable_prefetch = true;
+                dec.source           = "env";
+            } else if (value == "0" || value == "false" || value == "off" || value == "no") {
+                dec.disable_prefetch = false;
+                dec.source           = "env";
+            } else {
+                dec.invalid_env = true;
+            }
+        }
+    }
+    dec.overrode_param = (dec.disable_prefetch != param_disable_prefetch);
+    return dec;
 }
 
 } // namespace imagegen_policy

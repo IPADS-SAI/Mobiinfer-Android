@@ -1,6 +1,9 @@
 package com.mobiinfer.demo
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -82,6 +85,56 @@ class TtsCapabilityArbitrationTest {
             assertTrue(engine.generate(text = "hello", outputPath = "/virtual/out.wav"))
             assertEquals(1, generateCalls)
             assertEquals(TtsState.Ready, engine.state.value)
+        } finally {
+            engine.destroy()
+        }
+    }
+
+    @Test
+    fun generationFailureLeavesLoadedModelAvailableForRetry() = runBlocking {
+        var calls = 0
+        val engine = TtsEngine.createForTest(
+            runtimeCapabilities = { readyRuntime() },
+            generate = { _, _, _, _, _ -> ++calls > 1 },
+        )
+        try {
+            assertTrue(engine.loadModel())
+            assertFalse(engine.generate(text = "hello", outputPath = "out.wav"))
+            assertTrue(engine.isLoaded)
+            assertTrue(engine.state.value is TtsState.Error)
+            assertTrue(engine.generate(text = "hello", outputPath = "out.wav"))
+            assertEquals(2, calls)
+            assertEquals(TtsState.Ready, engine.state.value)
+        } finally {
+            engine.destroy()
+        }
+    }
+
+    @Test
+    fun generationCancellationSignalsNativeAndRestoresReady() = runBlocking {
+        var cancelCalls = 0
+        lateinit var engine: TtsEngine
+        lateinit var generation: Job
+        engine = TtsEngine.createForTest(
+            runtimeCapabilities = { readyRuntime() },
+            generate = { _, _, _, _, _ ->
+                assertEquals(TtsState.Generating, engine.state.value)
+                generation.cancel()
+                engine.cancel()
+                false
+            },
+            cancel = { cancelCalls++ },
+        )
+        try {
+            assertTrue(engine.loadModel())
+            generation = launch(start = CoroutineStart.LAZY) {
+                engine.generate(text = "hello", outputPath = "out.wav")
+            }
+            generation.join()
+            assertTrue(generation.isCancelled)
+            assertEquals(TtsState.Ready, engine.state.value)
+            engine.cancel()
+            assertEquals(1, cancelCalls)
         } finally {
             engine.destroy()
         }
@@ -374,5 +427,82 @@ class TtsCapabilityArbitrationTest {
             stacks = EngineCapabilityArbitrator.ActiveStacksSnapshot(llmLoaded = true, llmBusy = true),
         )
         assertEquals(R.string.model_activation_temporary, TtsActivity.resolveArbitrationFeedbackRes(llmBusy))
+    }
+
+    private fun testTtsModel(): ModelInfo = localModelInfo(
+        id = "voxcpm2",
+        displayName = "VoxCPM2 (Q8_0, Local)",
+        ggufFileName = "VoxCPM2-BaseLM-Q8_0.gguf",
+        localRelativePath = "speech/VoxCPM2-BaseLM-Q8_0.gguf",
+        ggufBytes = 512L * 1024L * 1024L,
+        totalBytes = 1024L * 1024L * 1024L,
+        quant = "Q8_0",
+        architecture = "minicpm4",
+        acousticFileName = "VoxCPM2-Acoustic-F16.gguf",
+    )
+
+    @Test
+    fun readAloudSkipsPeerEvictionWithoutRecordingSessionFault() = runBlocking {
+        val ttsModel = testTtsModel()
+        val faults = EngineCapabilityArbitrator.SessionFaultTracker()
+        var evictCalls = 0
+        var initCalls = 0
+        val engine = TtsEngine.createForTest(
+            runtimeCapabilities = { readyRuntime(ramBytes = 12_000_000_000L) },
+            sessionFaults = faults,
+            activeStacks = { EngineCapabilityArbitrator.ActiveStacksSnapshot(llmLoaded = true) },
+            evictIdlePeers = { evictCalls++; true },
+            initOmni = { _, _ -> initCalls++; true },
+        )
+        try {
+            assertFalse(engine.loadReadAloudModel(ttsModel))
+            assertEquals(0, evictCalls)
+            assertEquals(0, initCalls)
+            assertFalse(engine.isLoaded)
+            assertEquals(
+                EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST,
+                engine.lastArbitrationDecision?.status,
+            )
+            assertTrue("Declining peer eviction for read-aloud must not record a TTS fault", faults.isEmpty())
+            assertFalse("Declining peer eviction should not enter Error state", engine.state.value is TtsState.Error)
+        } finally {
+            engine.destroy()
+        }
+    }
+
+    @Test
+    fun readAloudLoadsAndUnloadsWithoutDisplacingDedicatedTtsSession() = runBlocking {
+        val ttsModel = testTtsModel()
+        var initCalls = 0
+        var freeCalls = 0
+        val engine = TtsEngine.createForTest(
+            runtimeCapabilities = { readyRuntime() },
+            modelPaths = {
+                TtsEngine.ModelPaths(
+                    modelId = ttsModel.id,
+                    baseLmPath = "/virtual/baselm.gguf",
+                    acousticPath = "/virtual/acoustic.gguf",
+                )
+            },
+            initOmni = { _, _ -> initCalls++; true },
+            freeOmni = { freeCalls++ },
+        )
+        try {
+            assertTrue(engine.loadReadAloudModel(ttsModel))
+            assertEquals(1, initCalls)
+            assertTrue(engine.isLoaded)
+            engine.unloadReadAloudModel(ttsModel.id)
+            assertEquals(1, freeCalls)
+            assertFalse(engine.isLoaded)
+
+            // Dedicated screen owns the loaded model; unloadReadAloudModel must not release it.
+            assertTrue(engine.loadModel())
+            assertEquals(2, initCalls)
+            engine.unloadReadAloudModel(ttsModel.id)
+            assertEquals(1, freeCalls)
+            assertTrue(engine.isLoaded)
+        } finally {
+            engine.destroy()
+        }
     }
 }

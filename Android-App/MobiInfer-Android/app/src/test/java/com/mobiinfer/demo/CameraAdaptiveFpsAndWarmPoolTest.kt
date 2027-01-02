@@ -544,6 +544,13 @@ class CameraAdaptiveFpsAndWarmPoolTest {
         }
     }
 
+    @Test
+    fun cameraRecoveryBackoffIsMonotonicAndBounded() {
+        val schedule = (0..6).map(OmniVideoCallController::computeCameraRecoveryBackoffMs)
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 6_000L, 10_000L, 10_000L, 10_000L), schedule)
+        assertEquals(1_000L, OmniVideoCallController.computeCameraRecoveryBackoffMs(-3))
+    }
+
     private class PoolHarness(onEvict: () -> Unit = {}) {
         val scheduler = FakeScheduler()
         val evicted = CopyOnWriteArrayList<Any>()

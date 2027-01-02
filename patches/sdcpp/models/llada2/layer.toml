@@ -1,0 +1,5 @@
+layer_id = "models/llada2"
+owned_prefixes = [
+  "src/model/te/llada_image_te.hpp",
+  "src/model/te/llm.hpp",
+]

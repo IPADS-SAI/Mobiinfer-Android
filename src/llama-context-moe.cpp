@@ -68,6 +68,13 @@ void llama_context::prewarm_moe_experts() {
     moe_slots->prewarm_experts();
 }
 
+bool llama_context::save_moe_hot_cache(bool force) {
+    if (!moe_slots) {
+        return false;
+    }
+    return moe_slots->save_hot_cache(force);
+}
+
 void llama_context::set_n_expert_used(int32_t n) {
     const int32_t n_max = (int32_t) model.hparams.n_expert_used;
     if (n < 0) {
@@ -479,6 +486,14 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
         cur_mode = kv_pressure.mode;
     }
 
+    const size_t shared_before = moe_slots && runtime_cfg.unified_window_mib ? moe_slots->shared_kv_bytes() : 0;
+    auto physical_saved = [&](size_t logical) {
+        if (!shared_before) return logical;
+        const size_t remaining = moe_slots->shared_kv_bytes();
+        const size_t detached = shared_before - std::min(shared_before, remaining);
+        const size_t released = moe_slots->release_unused_frames();
+        return logical + released - std::min(logical + released, detached);
+    };
     if (idle_full_evict) {
         if (cur_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT || memory->is_evicted()) {
             return 0;
@@ -490,6 +505,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
         // state excludes temporary host buffers, even when net savings hit zero.
         const size_t live_before = backend_before + usage.host;
         const size_t total_offloaded = backend_before + usage.backend_saved;
+        const size_t window_kv = runtime_cfg.unified_window_mib && moe_slots ? moe_slots->resident_window_kv_bytes() : 0;
         if (live_before == 0) {
             return 0;
         }
@@ -522,6 +538,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
             kv_pressure.idle_file_path    = path;
             kv_pressure.mode              = LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT;
             kv_pressure.offloaded_bytes   = total_offloaded;
+            kv_pressure.idle_window_kv_bytes = window_kv;
             kv_pressure.offload_clear_gen = memory->clear_generation();
         }
         if (!old_idle_path.empty()) {
@@ -534,7 +551,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
                        __func__, live_before / (1024.0 * 1024.0),
                        total_offloaded / (1024.0 * 1024.0),
                        written / (1024.0 * 1024.0), compact_recr ? 1 : 0, path.c_str());
-        return live_before;
+        return physical_saved(live_before);
     }
 
     // Active inference mode: activate 2-slot double-buffered Flash KV streamer on Full-Attn KV cache
@@ -558,17 +575,19 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
     }
     graph_cache_invalidate();
     last_layout_epoch = current_layout_epoch();
-    return saved;
+    return physical_saved(saved);
 }
 
 bool llama_context::kv_flash_restore(bool already_synced) {
     (void) sync_live_kv_offload_state();
     llama_kv_offload_mode cur_mode = LLAMA_KV_OFFLOAD_MODE_NONE;
     std::string idle_path;
+    size_t idle_window_kv = 0;
     {
         std::lock_guard<std::mutex> lk(pressure_stats_mu);
         cur_mode  = kv_pressure.mode;
         idle_path = kv_pressure.idle_file_path;
+        idle_window_kv = kv_pressure.idle_window_kv_bytes;
     }
     if (cur_mode == LLAMA_KV_OFFLOAD_MODE_NONE) {
         return true;
@@ -585,6 +604,9 @@ bool llama_context::kv_flash_restore(bool already_synced) {
         if (!attn_kv) {
             return false;
         }
+        if (runtime_cfg.unified_window_mib &&
+            (!attn_kv->full_kv_fits_unified_window() ||
+             (moe_slots && !moe_slots->admit_window_restore(moe_slots->resident_window_kv_bytes())))) return false;
         if (!attn_kv->disable_flash_streaming()) {
             return false;
         }
@@ -605,6 +627,8 @@ bool llama_context::kv_flash_restore(bool already_synced) {
         if (idle_path.empty()) {
             return false;
         }
+        // A denied restore must leave the on-disk snapshot available to retry.
+        if (runtime_cfg.unified_window_mib && moe_slots && !moe_slots->admit_window_restore(idle_window_kv)) return false;
         const auto t0 = std::chrono::steady_clock::now();
         size_t n_tok_dummy = 0;
         size_t n_read = 0;
@@ -844,6 +868,9 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         size_t tier1_kv_freed = 0;
         if (memory && !memory->is_evicted()) {
             tier1_kv_freed = memory->trim();
+            if (moe_slots && runtime_cfg.unified_window_mib) {
+                tier1_kv_freed += moe_slots->release_unused_frames();
+            }
         }
         const size_t tier1_freed = tier1_compute_freed + tier1_kv_freed;
         if (tier1_freed > 0) {
@@ -1028,6 +1055,10 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                 return kv_restore_attempt::not_applicable;
             }
             const auto * attn_kv = mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING ? get_attn_kv_cache() : nullptr;
+            if (runtime_cfg.unified_window_mib && attn_kv && !attn_kv->full_kv_fits_unified_window()) {
+                reset_kv_restore_timer();
+                return kv_restore_attempt::insufficient_headroom;
+            }
             const size_t peak_bytes = attn_kv ? attn_kv->flash_streaming_restore_peak_bytes() : live_offloaded;
             const int64_t need_kv_kb = (int64_t) ((peak_bytes + 1023) / 1024);
             if (avail_kb < reserve_kb + need_kv_kb) {
@@ -1101,8 +1132,13 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                 return finish(moe_rc);
             }
             if (moe_shrunk_before || is_tier3_moe_shrunk()) {
-                // MoE is still below full capacity (e.g., waiting for cooldown): do NOT restore KV ahead of MoE!
+                // A shared pager may stay below its nominal maximum while KV
+                // owns borrowed frames. Permit only the LRU space left after
+                // pricing experts at the last synchronized graph boundary.
                 reset_kv_restore_timer();
+                if (runtime_cfg.unified_window_mib && can_restore_qsa_cache(avail_kb - reserve_kb)) {
+                    get_attn_kv_cache()->restore_flash_qsa_cache(/*require_window=*/true);
+                }
                 return finish(0);
             }
         }

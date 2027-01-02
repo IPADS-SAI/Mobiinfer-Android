@@ -159,22 +159,32 @@ object ResidualAdapterManager {
         return isApplicableModelId(modelId)
     }
 
-    /**
-     * Returns `true` only when a live native residual-projection update for [targetModelId]
-     * should be pushed to the currently loaded model [loadedModelId]: both must resolve to
-     * the same adapter family and the loaded model must be an applicable Hexagon NPU MoE model.
-     */
+    internal enum class LoadedModelAction { SAVE_ONLY, APPLY_LIVE, DEFERRED_RELOAD }
+
+    internal fun loadedModelAction(
+        targetModelId: String?,
+        loadedModelId: String?,
+        loadedBackend: RuntimeBackend?,
+        loadedIsMoe: Boolean,
+        allowLiveApply: Boolean,
+    ): LoadedModelAction {
+        val targetSpec = adapterForModelId(targetModelId) ?: return LoadedModelAction.SAVE_ONLY
+        if (adapterForModelId(loadedModelId)?.key != targetSpec.key ||
+            !isApplicableLoadedModel(loadedModelId, loadedBackend, loadedIsMoe)
+        ) return LoadedModelAction.SAVE_ONLY
+
+        return if (allowLiveApply) LoadedModelAction.APPLY_LIVE else LoadedModelAction.DEFERRED_RELOAD
+    }
+
     fun shouldApplyLiveToLoadedModel(
         targetModelId: String?,
         loadedModelId: String?,
         loadedBackend: RuntimeBackend?,
         loadedIsMoe: Boolean,
-    ): Boolean {
-        val targetSpec = adapterForModelId(targetModelId) ?: return false
-        val loadedSpec = adapterForModelId(loadedModelId) ?: return false
-        if (loadedSpec.key != targetSpec.key) return false
-        return isApplicableLoadedModel(loadedModelId, loadedBackend, loadedIsMoe)
-    }
+        allowLiveApply: Boolean = true,
+    ): Boolean = loadedModelAction(
+        targetModelId, loadedModelId, loadedBackend, loadedIsMoe, allowLiveApply,
+    ) == LoadedModelAction.APPLY_LIVE
 
     /**
      * Returns `true` iff [modelId] belongs to a supported residual adapter family,
@@ -203,23 +213,37 @@ object ResidualAdapterManager {
         prefEnabled: Boolean,
     ): Boolean = prefEnabled && isVerifiedOnDisk(file, expectedSizeBytes, expectedSha256)
 
-    /** Shared adapter path under the app's private files directory. */
+    private fun adapterInRoot(root: File, spec: AdapterSpec): File? =
+        ModelStorage.resolveLocalScannedFile(root, "${spec.relativeDir.removePrefix("models/")}/$ADAPTER_FILE_NAME")
+
+    fun verifiedPathOrNull(context: Context, spec: AdapterSpec): String? =
+        ModelStoragePathResolver.find(
+            ModelStorage.roots(context), { adapterInRoot(it, spec) },
+            { it != null && isVerifiedOnDisk(it, spec.expectedSizeBytes, spec.expectedSha256) },
+        )?.absolutePath
+
+    /** Shared adapter path under the original model directory. */
     fun adapterFile(filesDir: File, spec: AdapterSpec = QWEN4): File =
         File(File(filesDir, spec.relativeDir), ADAPTER_FILE_NAME)
 
     /**
      * Builds ordered, validated HTTPS mirror candidates for [spec]:
+     * - [hfMirrorUrl] set to a custom HTTPS mirror: HuggingFace (via mirror) first, ModelScope fallback
      * - [preferGlobal] == `true`: HuggingFace first (if present), ModelScope fallback
      * - [preferGlobal] == `false`: ModelScope first, HuggingFace fallback (if present)
      */
     fun buildOrderedSources(
         preferGlobal: Boolean,
         spec: AdapterSpec = QWEN4,
+        hfMirrorUrl: String? = null,
     ): List<RemoteMirrorSource> {
         val raw = mutableListOf<RemoteMirrorSource>()
+        val customMirror = ModelDownloadMirrors.sanitizeHfMirrorUrl(hfMirrorUrl)
         val ms = RemoteMirrorSource(ModelDownloadMirrors.LABEL_MODELSCOPE, spec.modelscopeUrl)
-        val hf = spec.huggingFaceUrl?.let { RemoteMirrorSource(ModelDownloadMirrors.LABEL_HUGGINGFACE, it) }
-        if (preferGlobal) {
+        val hf = spec.huggingFaceUrl
+            ?.let { ModelDownloadMirrors.rewriteHfUrlOrigin(it, customMirror) }
+            ?.let { RemoteMirrorSource(ModelDownloadMirrors.LABEL_HUGGINGFACE, it) }
+        if (preferGlobal || customMirror.isNotEmpty()) {
             if (hf != null) raw.add(hf)
             raw.add(ms)
         } else {
@@ -271,13 +295,21 @@ object ResidualAdapterManager {
     suspend fun ensureDownloaded(context: Context, modelId: String? = null): File {
         val spec = adapterForModelId(modelId)
             ?: throw IOException("Residual adapter is not configured for model: ${modelId ?: "<none>"}")
+        val dest = withContext(Dispatchers.IO) {
+            verifiedPathOrNull(context, spec)?.let(::File)
+                ?: requireNotNull(adapterInRoot(ModelStorage.activeRoot(context), spec))
+        }
         return ensureDownloaded(
             filesDir = context.filesDir,
-            sources = buildOrderedSources(shouldPreferGlobal(context), spec),
+            sources = buildOrderedSources(
+                shouldPreferGlobal(context),
+                spec,
+                ModelPrefsStore.getHfMirrorUrl(context),
+            ),
             expectedSizeBytes = spec.expectedSizeBytes,
             maxDownloadBytes = MAX_DOWNLOAD_BYTES,
             expectedSha256 = spec.expectedSha256,
-            destFile = adapterFile(context.filesDir, spec),
+            destFile = dest,
         )
     }
 

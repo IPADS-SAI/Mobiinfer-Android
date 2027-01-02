@@ -83,7 +83,7 @@ struct imagegen_params {
     const char * llm_vision_path;       // optional vision projector (e.g. mmproj-Qwen3VL-4B-Instruct-F16.gguf)
     const char * weights_override_path; // optional full-weight override / adapter file (pi-H3 adapter)
     const char * max_vram;              // optional per-device GiB budget for managed weights/buffers (H3 on 12GB phones)
-    bool disable_prefetch;              // disable async next-segment prefetch (required by MIUI DMA-BUF limits for H3)
+    bool disable_prefetch;              // disable async next-segment prefetch (Android H3 defaults false; SD_H3_DISABLE_PREFETCH overrides when set)
 };
 
 // sample_pass counts sampling batches inside one generate_image() call (a
@@ -116,9 +116,10 @@ struct imagegen_gen_params {
 
     bool vae_tiling;                   // enable tiled VAE decode to bound peak memory
 
-    // Called once per denoising step (after the preview projection exists):
-    // step/steps describe the current sampling pass, elapsed_ms is the time of
-    // the step that just finished. Return false to cancel the generation.
+    // Phase announcements use pass=0, step=0, steps=0 and elapsed_ms=0.
+    // Sampling begins with step=0, steps=pass length; completed steps and
+    // decode tiles are 1-based. elapsed_ms is the clock delta from the sampler
+    // start or the previous counted progress event. Return false to cancel.
     imagegen_step_cb on_step;
     void * on_step_user_data;
 

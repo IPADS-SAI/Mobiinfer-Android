@@ -481,6 +481,87 @@ static void test_dcache_sorted_differential_fuzz() {
     }
 }
 
+static void test_l2flush_chunk_high_va_no_wraparound() {
+    auto verify_partition = [](const std::initializer_list<struct htp_dirty_range> & input_ranges, uint32_t n_hvx) {
+        struct htp_l2flush_multi_task task;
+        std::memset(&task, 0, sizeof(task));
+
+        std::unordered_set<uint32_t> expected_lines;
+        uint32_t block_acc = 0;
+        for (const auto & r : input_ranges) {
+            struct htp_l2flush_range * rg = &task.ranges[task.n_ranges++];
+            rg->start       = (uint32_t) hex_align_down((size_t) r.start, HEX_DCACHE_LINE_SIZE);
+            rg->end         = (uint32_t) hex_align_up((size_t) r.end, HEX_DCACHE_LINE_SIZE);
+            rg->block_first = block_acc;
+            rg->n_blocks    = (rg->end - rg->start + HTP_DCACHE_BLOCK_SIZE - 1u) / HTP_DCACHE_BLOCK_SIZE;
+            block_acc      += rg->n_blocks;
+
+            for (uint64_t addr = rg->start; addr < rg->end; addr += HEX_DCACHE_LINE_SIZE) {
+                expected_lines.insert((uint32_t) addr);
+            }
+        }
+        task.total_blocks   = block_acc;
+        task.blocks_per_hvx = (block_acc + n_hvx - 1u) / n_hvx;
+
+        std::unordered_set<uint32_t> flushed_lines;
+        for (uint32_t i = 0; i < n_hvx; ++i) {
+            const uint32_t gb_first = i * task.blocks_per_hvx;
+            uint32_t       gb_last  = gb_first + task.blocks_per_hvx;
+            if (gb_last > task.total_blocks) {
+                gb_last = task.total_blocks;
+            }
+            if (gb_first >= gb_last) {
+                continue;
+            }
+            for (uint32_t r = 0; r < task.n_ranges; ++r) {
+                const struct htp_l2flush_range * rg = &task.ranges[r];
+                const uint32_t rb_first = rg->block_first;
+                const uint32_t rb_last  = rg->block_first + rg->n_blocks;
+                const uint32_t lo       = gb_first > rb_first ? gb_first : rb_first;
+                const uint32_t hi       = gb_last  < rb_last  ? gb_last  : rb_last;
+                if (lo >= hi) {
+                    continue;
+                }
+
+                uint32_t s    = 0;
+                uint32_t size = 0;
+                htp_dcache_l2flush_chunk(rg, lo, hi, &s, &size);
+
+                CHECK(size > 0u);
+                CHECK(s >= rg->start);
+                CHECK((uint64_t) s + (uint64_t) size <= (uint64_t) rg->end);
+
+                uint32_t line_start = 0;
+                uint32_t n_lines    = 0;
+                hex_dcache_line_range(s, size, &line_start, &n_lines);
+                CHECK(line_start == s);
+                CHECK((uint64_t) n_lines * HEX_DCACHE_LINE_SIZE == (uint64_t) size);
+                for (uint32_t k = 0; k < n_lines; ++k) {
+                    const uint32_t line = line_start + k * HEX_DCACHE_LINE_SIZE;
+                    CHECK(flushed_lines.insert(line).second);
+                }
+            }
+        }
+        CHECK(flushed_lines == expected_lines);
+    };
+
+    // Exact high-VA regression case from PR #1039 (896B range reaching 0xffffffc0
+    // where rg->start + 2 * 512 wraps uint32_t to 0x40 and previously bypassed clamp).
+    verify_partition({
+        { 0x20000000u, 0x20002000u },
+        { 0xfffffc40u, 0xffffffc0u },
+    }, 4u);
+
+    // Exhaustive sweep of high-VA tails ending at 0xffffffc0 across thread counts.
+    for (uint32_t n_hvx : { 1u, 2u, 4u, 8u }) {
+        for (uint32_t len = HEX_DCACHE_LINE_SIZE; len <= HTP_DCACHE_BLOCK_SIZE * 3u; len += HEX_DCACHE_LINE_SIZE) {
+            const uint32_t end   = 0xffffffc0u;
+            const uint32_t start = end - len;
+            verify_partition({ { start, end } }, n_hvx);
+        }
+    }
+}
+
 int main() {
     test_dcache_constants();
     test_dcache_line_range_regression();
@@ -490,6 +571,7 @@ int main() {
     test_dcache_scope_set_rows_dst();
     test_dcache_sorted_multi_output_overflow();
     test_dcache_sorted_differential_fuzz();
+    test_l2flush_chunk_high_va_no_wraparound();
 
     std::fprintf(stderr, "HTP-DCACHE %s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;

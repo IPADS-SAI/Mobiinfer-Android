@@ -96,6 +96,7 @@ void server_slot::reset() {
     SLT_DBG(*this, "%s", "\n");
 
     n_prompt_tokens_cache = 0;
+    n_spec_pending = 0;
     kv_snapshot_prefix_pending = false;
     skip_ram_checkpoints = false;
     t_vision_encode = 0.0;
@@ -108,6 +109,7 @@ void server_slot::reset() {
     stop           = STOP_TYPE_NONE;
     stopping_word  = "";
     n_sent_text    = 0;
+    n_sent_first   = false;
 
     if (can_speculate()) {
         spec_draft.clear();
@@ -149,7 +151,22 @@ void server_slot::init_sampler() const {
 
     int n_text = 0;
 
-    for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+    // Only penalties and the recent-token buffer need prompt history after
+    // reset. Keep full replay for DRY or a context-sized (-1) penalty window;
+    // the server normally resolves -1 to n_ctx before this point.
+    const auto & sampling = task->params.sampling;
+    size_t first = 0;
+    if (sampling.dry_multiplier == 0.0f && sampling.penalty_last_n >= 0) {
+        int remaining = std::max({32, sampling.n_prev, sampling.penalty_last_n});
+        first = prompt.tokens.size();
+        while (first > 0 && remaining > 0) {
+            if (prompt.tokens[--first] != LLAMA_TOKEN_NULL) {
+                --remaining;
+            }
+        }
+    }
+
+    for (size_t i = first; i < prompt.tokens.size(); i++) {
         const llama_token id = prompt.tokens[i];
 
         if (id != LLAMA_TOKEN_NULL) {
@@ -833,7 +850,7 @@ bool server_context_impl::process_token(completion_token_output & result, server
     }
 
     // if context shifting is disabled, make sure that we don't run out of context
-    if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+    if (!params_base.ctx_shift && slot.prompt.n_tokens() - slot.n_spec_pending + 1 >= slot.n_ctx) {
         slot.truncated      = true;
         slot.stop           = STOP_TYPE_LIMIT;
         slot.has_next_token = false;
@@ -1023,8 +1040,10 @@ void server_context_impl::send_partial_response(server_slot & slot, const comple
         res->progress.processed = prompt_processed >= 0 ? prompt_processed : (int32_t) slot.prompt.tokens.size();
         res->progress.time_ms   = (ggml_time_us() - slot.t_start_process_prompt) / 1000;
     } else {
-        res->content = tkn.text_to_send;
-        res->tokens  = { tkn.tok };
+        res->content  = tkn.text_to_send;
+        res->tokens   = { tkn.tok };
+        res->is_first = !slot.n_sent_first;
+        slot.n_sent_first = true;
     }
 
     res->n_decoded             = slot.n_decoded;
@@ -1050,12 +1069,18 @@ void server_context_impl::send_partial_response(server_slot & slot, const comple
     queue_results.send(std::move(res));
 }
 
-int32_t server_context_impl::decode_batch_with_prompt_progress(const llama_batch & batch_view) {
+int32_t server_context_impl::decode_batch_with_prompt_progress(const llama_batch & batch_view, bool prompt) {
+    const bool phased = slots.size() == 1 && llama_unified_window_enabled(ctx_tgt);
+    const auto decode_without_progress = [&]() {
+        return phased
+            ? llama_decode_with_phase(ctx_tgt, batch_view, prompt)
+            : llama_decode(ctx_tgt, batch_view);
+    };
     // Long contexts can lower the actual microbatch size below the
     // configured llama_n_ubatch(). Let decode report its real boundaries.
-    if (batch_view.n_tokens != batch.n_tokens || batch_view.n_tokens <= 1 ||
+    if ((phased && !prompt) || batch_view.n_tokens != batch.n_tokens || batch_view.n_tokens <= 1 ||
             batch_view.n_seq_id[0] != 1) {
-        return llama_decode(ctx_tgt, batch_view);
+        return decode_without_progress();
     }
 
     const llama_seq_id id = batch_view.seq_id[0][0];
@@ -1064,20 +1089,20 @@ int32_t server_context_impl::decode_batch_with_prompt_progress(const llama_batch
             (slot->state != SLOT_STATE_PROCESSING_PROMPT && slot->state != SLOT_STATE_DONE_PROMPT) ||
             slot->task->type != SERVER_TASK_TYPE_COMPLETION ||
             !slot->task->params.stream || !slot->task->params.return_progress) {
-        return llama_decode(ctx_tgt, batch_view);
+        return decode_without_progress();
     }
 
     // Only translate microbatch row counts when this whole batch belongs
     // to one prompt. Mixed batches keep their normal per-slot updates.
     for (int32_t i = 1; i < batch_view.n_tokens; ++i) {
         if (batch_view.n_seq_id[i] != 1 || batch_view.seq_id[i][0] != id) {
-            return llama_decode(ctx_tgt, batch_view);
+            return decode_without_progress();
         }
     }
 
     const int32_t before = (int32_t) slot->prompt.tokens.size() - batch_view.n_tokens;
     if (before < slot->n_prompt_tokens_cache) {
-        return llama_decode(ctx_tgt, batch_view);
+        return decode_without_progress();
     }
 
     struct progress_data {
@@ -1097,6 +1122,38 @@ int32_t server_context_impl::decode_batch_with_prompt_progress(const llama_batch
 
 void server_context_impl::send_final_response(server_slot & slot) {
     q4trace::summary("final_response");
+
+    // Stop matching is skipped while the text ends in an incomplete UTF-8 sequence. If
+    // generation ends there, apply it to the unsent text before anything is delivered.
+    if (slot.n_sent_text < slot.generated_text.size()) {
+        const std::string pending = slot.generated_text.substr(slot.n_sent_text);
+        const size_t stop_pos = slot.find_stopping_strings(pending, pending.size(), /*is_full_stop=*/true);
+        if (stop_pos != std::string::npos) {
+            slot.generated_text.erase(slot.n_sent_text + stop_pos);
+        }
+    }
+
+    // Text held back as a possible stop-string prefix (or an incomplete UTF-8 tail) is
+    // released by the next token. When generation ends on a limit instead, no next token
+    // comes: flush it as a last partial chunk so every stream consumer receives it.
+    if (slot.task->params.stream && slot.n_sent_text < slot.generated_text.size()) {
+        auto flush = std::make_unique<server_task_result_cmpl_partial>();
+        flush->id                    = slot.task->id;
+        flush->index                 = slot.task->index;
+        flush->content               = slot.generated_text.substr(slot.n_sent_text);
+        flush->n_decoded             = slot.n_decoded;
+        flush->n_prompt_tokens       = slot.task->n_tokens();
+        flush->n_prompt_tokens_cache = slot.n_prompt_tokens_cache;
+        flush->post_sampling_probs   = slot.task->params.post_sampling_probs;
+        flush->verbose               = slot.task->params.verbose;
+        flush->res_type              = slot.task->params.res_type;
+        flush->oaicompat_model       = slot.task->params.oaicompat_model;
+        flush->oaicompat_cmpl_id     = slot.task->params.oaicompat_cmpl_id;
+        flush->is_first              = !slot.n_sent_first;
+        slot.n_sent_first            = true;
+        slot.n_sent_text             = slot.generated_text.size();
+        queue_results.send(std::move(flush));
+    }
     auto res = std::make_unique<server_task_result_cmpl_final>();
 
     res->id      = slot.task->id;
@@ -1260,6 +1317,10 @@ bool server_context_impl::tokenize_cli_input(server_task & task) {
             task.tokens = process_mtmd_prompt(mctx, prompt, task.cli_files);
         } else {
             task.tokens = std::move(tokenize_input_prompts(vocab, mctx, prompt, true, true)[0]);
+        }
+        if (task.cli_thinking_gen_prefix_byte_pos > 0 && task.cli_files.empty() && !task.tokens.has_media()) {
+            task.params.n_before_gen_think = prompt_prefix_token_count(
+                task.cli_thinking_gen_prefix_byte_pos, prompt, task.cli_files, vocab, mctx, &task.tokens);
         }
         task.cli_prompt.clear();
         task.cli_files.clear();

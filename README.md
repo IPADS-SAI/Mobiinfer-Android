@@ -200,6 +200,7 @@ adb install -r MobiInfer-Android-<version>.apk
 
 - **骁龙 Hexagon** 可选择 Qwen4-35B-A3B 的 NPU 整包。应用从 ModelScope 下载主模型、草稿模型和分层专家权重，并按 `SHA256SUMS` 校验。不同版本提供的量化档位可能不同。
 - **天玑** 建议先用默认的 **Qwen3-VL-4B (Q4_K_M)** 测试短对话。选择 Qwen4-35B-A3B 时，应用会下载 [Q2_K 标准单文件](https://modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k/files)（约 23.8 GB，仅文本）。在 16 GB 手机上，该文件超过 Vulkan 的内存预算，通常由 CPU 通过文件映射（`mmap`）读取，推理可能很慢。
+- **Hugging Face 镜像** 若直连 `huggingface.co` 较慢或不可用，可在模型管理页顶部的 **Hugging Face 镜像** 设置中选择 `hf-mirror.com` 或填写自定义 HTTPS 镜像端点（默认使用官方源 `huggingface.co`）。开启镜像后，所有含 Hugging Face 下载源的模型（含主权重、`mmproj`/草稿、bundle 分片与清单、`extraFiles`、HF 直链及残差适配器）会优先通过该镜像下载，仅在镜像失败时才回退 ModelScope 等备选源；无 Hugging Face 下载源的模型不受影响。
 
 ### 3. 开跑
 

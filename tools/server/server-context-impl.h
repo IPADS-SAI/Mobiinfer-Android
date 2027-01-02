@@ -104,6 +104,10 @@ struct server_slot {
     int32_t n_remaining = -1;
     int32_t i_batch     = -1;
 
+    // accepted speculative tokens already appended to prompt.tokens but not yet passed
+    // through process_token(); excluded from the context-capacity check
+    int32_t n_spec_pending = 0;
+
     int32_t n_prompt_tokens_cache     = 0;
     int32_t n_prompt_tokens_processed = 0;
 
@@ -149,6 +153,7 @@ struct server_slot {
 
     // stats
     size_t n_sent_text = 0; // number of sent text character
+    bool   n_sent_first = false; // a content partial (stream start) has been sent
 
     int64_t t_print_last = 0;
     int64_t t_start_process_prompt;
@@ -401,6 +406,14 @@ private:
     // shared_ptr reads on the server worker loop.
     mutable std::mutex                       kv_snapshot_mtx;
     std::shared_ptr<llama_kv_snapshot_store> kv_snapshot_store;
+    // Weight-file identities captured in load_model (see server_kv_snapshot_file_identity).
+    std::string                              kv_snapshot_model_fid;
+    std::string                              kv_snapshot_experts_fid;
+    std::string                              kv_snapshot_draft_fid;
+    // Set once expert files are seen to differ from the loaded identity; persisted snapshots are
+    // then disabled until the model is loaded again (the string is used by the inference worker only).
+    mutable std::string                      kv_snapshot_experts_drift;
+    mutable std::atomic<bool>                kv_snapshot_weights_drifted{false};
     std::shared_ptr<std::atomic<bool>>       kv_snapshot_enabled_flag = std::make_shared<std::atomic<bool>>(false);
     uint32_t                                 kv_snapshot_min_tokens   = k_llama_kv_snapshot_default_min_tokens;
     static constexpr int32_t                 k_kv_snapshot_min_new_tokens_resave = 2048;
@@ -541,7 +554,7 @@ private:
     bool check_no_mtmd(const int id_task);
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress,
             int32_t prompt_processed = -1);
-    int32_t decode_batch_with_prompt_progress(const llama_batch & batch_view);
+    int32_t decode_batch_with_prompt_progress(const llama_batch & batch_view, bool prompt);
     void send_final_response(server_slot & slot);
     void send_embedding(const server_slot & slot, const llama_batch & batch);
     void send_rerank(const server_slot & slot, const llama_batch & batch);
@@ -578,14 +591,24 @@ private:
 // may have bypass_sleep = true if the task does not use ctx_server
 struct server_res_generator : server_http_res {
     server_response_reader rd;
+    server_queue * sleep_hold = nullptr;
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
         // fast path in case sleeping is disabled
         bypass_sleep |= sleep_idle_seconds < 0;
         if (!bypass_sleep) {
-            queue_tasks.wait_until_no_sleep();
+            // keep the server awake while this handler may touch ctx_server
+            queue_tasks.wait_until_no_sleep(/*hold=*/true);
+            sleep_hold = &queue_tasks;
         }
     }
+    ~server_res_generator() {
+        if (sleep_hold) {
+            sleep_hold->release_sleep_hold();
+        }
+    }
+    server_res_generator(const server_res_generator &) = delete;
+    server_res_generator & operator=(const server_res_generator &) = delete;
     void ok(const json & response_data) {
         status = 200;
         data = safe_json_to_str(response_data);

@@ -40,7 +40,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -82,6 +81,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private var orphanedCleanupInProgress = false
     private val reprobeController = CapabilityCardBinder.ReprobeController()
     private var reprobeJob: Job? = null
+    private var backendSwitchJob: Job? = null
     private var staticCapabilityFallback: DeviceCapabilityProfile? = null
     private var capabilityDetailsExpanded = false
 
@@ -118,6 +118,9 @@ class ModelManagerActivity : AppCompatActivity() {
         updateWindowOrientation(newConfig)
     }
 
+    private val modelStoragePicker = ModelStoragePicker(this)
+    private lateinit var readAloudSettings: ReadAloudSettingsController
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         localeSync.onCreate(this)
@@ -127,6 +130,19 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
         setContentView(R.layout.activity_model_manager)
+        modelStoragePicker.restore {
+            refreshModelStorageDescription()
+            refreshStates()
+        }
+        findViewById<View>(R.id.btn_model_storage_path).setOnClickListener {
+            modelStoragePicker.openSettings()
+        }
+        refreshModelStorageDescription()
+        findViewById<View>(R.id.settings_battery_optimization).setOnClickListener {
+            BatteryOptimizationHelper.openBatteryOptimizationSettings(this)
+        }
+        refreshBatteryOptimizationStatus()
+        readAloudSettings = ReadAloudSettingsController(this)
         updateWindowOrientation(resources.configuration)
         findViewById<AdaptiveColumnLayout>(R.id.model_manager_column).maxWidthDp = 720
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -192,9 +208,11 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
         setupDeviceCapabilityCard()
+        setupInferenceBackend()
         setupModelList()
         ModelImportController(this, ::refreshStates)
         setupOrphanedModelStorage()
+        setupHfMirrorSetting()
         setupVisionResolution()
         setupImageScale()
         setupMemoryBudget()
@@ -290,7 +308,9 @@ class ModelManagerActivity : AppCompatActivity() {
                         renderTabContent()
                         refreshImageToolSwitch()
                         renderDeviceCapabilityCard()
+                        refreshInferenceBackendUi()
                         updateMemoryBudgetVisibility()
+                        refreshContextPresets()
                         if (selectedTab == ModelManagerTab.IMAGE) {
                             refreshImageParameters()
                             imageApiController.refresh()
@@ -405,6 +425,16 @@ class ModelManagerActivity : AppCompatActivity() {
         badge.setTextColor(getColor(badgeTextRes))
 
         findViewById<View>(R.id.banner_capability_hyperos).isVisible = ui.hyperOsDmaBufCapped
+        val unverifiedNpuBanner = findViewById<View?>(R.id.banner_capability_unverified_npu)
+        unverifiedNpuBanner?.isVisible = ui.unverifiedNpuHardware
+        if (ui.unverifiedNpuHardware) {
+            val noticeRes = if (LlamaEngine.getActiveBackend().isHexagonNpu) {
+                R.string.home_chipset_unverified_npu_manual
+            } else {
+                R.string.home_chipset_unverified_npu_vulkan
+            }
+            findViewById<TextView?>(R.id.tv_capability_unverified_npu_notice)?.setText(noticeRes)
+        }
 
         val quarantineBanner = findViewById<View>(R.id.banner_capability_quarantine)
         quarantineBanner.isVisible = ui.hasSessionQuarantine
@@ -549,9 +579,13 @@ class ModelManagerActivity : AppCompatActivity() {
                         hexagonUnsupportedByPolicy = isMediaTek,
                     )
                 },
+                preferenceProvider = {
+                    LlamaEngine.getInferenceBackendPreference(this@ModelManagerActivity)
+                },
                 onStateUpdated = { state, _ ->
                     if (!isDestroyed && !isFinishing) {
                         renderDeviceCapabilityCard()
+                        refreshInferenceBackendUi()
                         if (state !is CapabilityCardBinder.ReprobeState.Probing) {
                             if (selectedTab == ModelManagerTab.OMNI) renderTabContent()
                             refreshImageToolSwitch()
@@ -563,6 +597,162 @@ class ModelManagerActivity : AppCompatActivity() {
                     }
                 },
             )
+        }
+    }
+
+    private fun setupInferenceBackend() {
+        val options: List<Pair<InferenceBackendPreference, MaterialButton>> = listOf(
+            InferenceBackendPreference.AUTO to findViewById(R.id.btn_backend_auto),
+            InferenceBackendPreference.NPU to findViewById(R.id.btn_backend_npu),
+            InferenceBackendPreference.VULKAN to findViewById(R.id.btn_backend_vulkan),
+        )
+        for ((pref, btn) in options) {
+            btn.setOnClickListener { onInferenceBackendSelected(pref) }
+        }
+        refreshInferenceBackendUi()
+    }
+
+    private fun inferenceBackendOptionLabelRes(preference: InferenceBackendPreference): Int = when (preference) {
+        InferenceBackendPreference.AUTO -> R.string.inference_backend_option_auto
+        InferenceBackendPreference.NPU -> R.string.inference_backend_option_npu
+        InferenceBackendPreference.VULKAN -> R.string.inference_backend_option_vulkan
+    }
+
+    private fun refreshInferenceBackendUi() {
+        if (isDestroyed || isFinishing) return
+        val valueView = findViewById<TextView?>(R.id.tv_inference_backend_value) ?: return
+        val statusView = findViewById<TextView?>(R.id.tv_inference_backend_status) ?: return
+        val btnAuto = findViewById<MaterialButton?>(R.id.btn_backend_auto) ?: return
+        val btnNpu = findViewById<MaterialButton?>(R.id.btn_backend_npu) ?: return
+        val btnVulkan = findViewById<MaterialButton?>(R.id.btn_backend_vulkan) ?: return
+
+        val probed = LlamaEngine.isBackendProbed()
+        val activeBackend = LlamaEngine.getActiveBackend()
+        val selectedPref = LlamaEngine.getInferenceBackendPreference(this)
+        val profile = reprobeController.latestProfile
+            ?: effectiveRuntimeCapabilities()?.profile
+            ?: CapabilityProbeCoordinator.cachedProfile()
+        val socModel = LlamaEngine.deviceSocModel
+        val mediaTek = LlamaEngine.isMediaTekDevice()
+        val npuAvailable = !probed || InferenceBackendPolicy.canSelectNpu(
+            profile = profile,
+            socModel = socModel,
+            mediaTek = mediaTek,
+            activeBackend = activeBackend,
+        )
+        val vulkanAvailable = !probed || InferenceBackendPolicy.canSelectVulkan(
+            profile = profile,
+            activeBackend = activeBackend,
+        )
+        val switching = backendSwitchJob?.isActive == true
+
+        styleContextPresetButton(btnAuto, selectedPref == InferenceBackendPreference.AUTO)
+        styleContextPresetButton(btnNpu, selectedPref == InferenceBackendPreference.NPU)
+        styleContextPresetButton(btnVulkan, selectedPref == InferenceBackendPreference.VULKAN)
+
+        btnAuto.isEnabled = !switching
+        btnNpu.isEnabled = !switching
+        btnVulkan.isEnabled = !switching
+        btnNpu.alpha = if (npuAvailable) 1f else 0.45f
+        btnVulkan.alpha = if (vulkanAvailable) 1f else 0.45f
+
+        val activeShortLabel = when {
+            !probed -> getString(R.string.home_chipset_checking)
+            activeBackend.isHexagonNpu -> getString(R.string.inference_backend_option_npu)
+            activeBackend == RuntimeBackend.GPU_VULKAN -> getString(R.string.inference_backend_option_vulkan)
+            else -> activeBackend.badge
+        }
+        valueView.text = activeShortLabel
+
+        val unverifiedNpu = probed && InferenceBackendPolicy.hasUnverifiedNpuHardware(profile, socModel)
+        when {
+            switching -> {
+                statusView.setTextColor(getColor(R.color.primary))
+                statusView.setText(R.string.inference_backend_status_switching)
+            }
+            !probed -> {
+                statusView.setTextColor(getColor(R.color.settings_text_secondary))
+                statusView.setText(R.string.home_chipset_checking)
+            }
+            unverifiedNpu && activeBackend == RuntimeBackend.GPU_VULKAN &&
+                selectedPref == InferenceBackendPreference.AUTO -> {
+                statusView.setTextColor(getColor(R.color.welcome_chipset_standard))
+                statusView.setText(R.string.home_chipset_unverified_npu_vulkan)
+            }
+            unverifiedNpu && activeBackend.isHexagonNpu -> {
+                statusView.setTextColor(getColor(R.color.welcome_chipset_standard))
+                statusView.setText(R.string.home_chipset_unverified_npu_manual)
+            }
+            else -> {
+                val activeDesc = LlamaEngine.getActiveBackendDescription().ifBlank { activeShortLabel }
+                statusView.setTextColor(getColor(R.color.settings_text_secondary))
+                statusView.text = getString(R.string.inference_backend_status_active, activeDesc)
+            }
+        }
+    }
+
+    private fun onInferenceBackendSelected(preference: InferenceBackendPreference) {
+        if (isDestroyed || isFinishing) return
+        if (backendSwitchJob?.isActive == true) return
+        val current = LlamaEngine.getInferenceBackendPreference(this)
+        if (current == preference) return
+
+        val probed = LlamaEngine.isBackendProbed()
+        val profile = reprobeController.latestProfile
+            ?: effectiveRuntimeCapabilities()?.profile
+            ?: CapabilityProbeCoordinator.cachedProfile()
+        val socModel = LlamaEngine.deviceSocModel
+        val mediaTek = LlamaEngine.isMediaTekDevice()
+        val activeBackend = LlamaEngine.getActiveBackend()
+
+        if (probed && preference == InferenceBackendPreference.NPU &&
+            !InferenceBackendPolicy.canSelectNpu(profile, socModel, mediaTek, activeBackend)
+        ) {
+            Toast.makeText(this, R.string.inference_backend_npu_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (probed && preference == InferenceBackendPreference.VULKAN &&
+            !InferenceBackendPolicy.canSelectVulkan(profile, activeBackend)
+        ) {
+            Toast.makeText(this, R.string.inference_backend_vulkan_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        backendSwitchJob = lifecycleScope.launch {
+            refreshInferenceBackendUi()
+            val result = try {
+                engine.switchInferenceBackend(preference)
+            } finally {
+                backendSwitchJob = null
+                if (!isDestroyed && !isFinishing) {
+                    refreshInferenceBackendUi()
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            if (result.busyRejected) {
+                Toast.makeText(
+                    this@ModelManagerActivity,
+                    R.string.inference_backend_busy_toast,
+                    Toast.LENGTH_SHORT,
+                ).show()
+                return@launch
+            }
+            findViewById<Toolbar?>(R.id.toolbar)?.let(::updateBackendSubtitle)
+            renderTabContent()
+            refreshImageToolSwitch()
+            renderDeviceCapabilityCard()
+            refreshInferenceBackendUi()
+            updateMemoryBudgetVisibility()
+            refreshContextPresets()
+            refreshStates()
+            val label = getString(inferenceBackendOptionLabelRes(preference))
+            val message = if (result.restartRequired) {
+                getString(R.string.inference_backend_restart_required_toast, label)
+            } else {
+                val activeLabel = result.description.ifBlank { label }
+                getString(R.string.inference_backend_switched_toast, activeLabel)
+            }
+            Toast.makeText(this@ModelManagerActivity, message, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -869,6 +1059,7 @@ class ModelManagerActivity : AppCompatActivity() {
         syncContextSlider(slider, maxSize, size)
         showValue(size)
         slider.addOnChangeListener { _, value, fromUser ->
+            if (!slider.isEnabled || !fromUser) return@addOnChangeListener
             val tokens = PrefillProgress.alignContextSize(
                 value.roundToInt(),
                 LlamaEngine.MIN_CONTEXT_SIZE,
@@ -876,7 +1067,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 LlamaEngine.CONTEXT_SIZE_STEP
             )
             showValue(tokens)
-            if (fromUser) LlamaEngine.setContextSize(this, tokens)
+            LlamaEngine.setContextSize(this, tokens)
         }
         for ((preset, button) in presetButtons) {
             button.setOnClickListener {
@@ -892,19 +1083,16 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun syncContextSlider(slider: Slider, maxSize: Int, currentSize: Int) {
-        val alignedMax = PrefillProgress.alignContextSize(
-            maxSize, LlamaEngine.MIN_CONTEXT_SIZE, maxSize, LlamaEngine.CONTEXT_SIZE_STEP
-        )
-        val alignedValue = PrefillProgress.alignContextSize(
-            currentSize, LlamaEngine.MIN_CONTEXT_SIZE, alignedMax, LlamaEngine.CONTEXT_SIZE_STEP
-        )
-        slider.valueFrom = LlamaEngine.MIN_CONTEXT_SIZE.toFloat()
-        slider.stepSize = LlamaEngine.CONTEXT_SIZE_STEP.toFloat()
-        if (slider.value > alignedMax.toFloat()) {
-            slider.value = alignedMax.toFloat()
+        val spec = ModelPrefsStore.computeContextSliderSpec(maxSize, currentSize)
+        slider.isEnabled = spec.enabled
+        slider.valueFrom = spec.valueFrom
+        slider.stepSize = spec.stepSize
+        // Move the thumb inside the new range before shrinking it.
+        if (slider.value > spec.valueTo) {
+            slider.value = spec.value
         }
-        slider.valueTo = alignedMax.toFloat()
-        slider.value = alignedValue.toFloat()
+        slider.valueTo = spec.valueTo
+        slider.value = spec.value
     }
 
     private fun refreshContextPresets() {
@@ -1073,6 +1261,11 @@ class ModelManagerActivity : AppCompatActivity() {
                 renderBargeInSensitivity(level)
             }
         }
+        val debugHudSwitch = findViewById<MaterialSwitch>(R.id.switch_omni_duplex_debug_hud)
+        debugHudSwitch.isChecked = ModelPrefsStore.getDuplexDebugHudEnabled(this)
+        debugHudSwitch.setOnCheckedChangeListener { _, enabled ->
+            ModelPrefsStore.setDuplexDebugHudEnabled(this, enabled)
+        }
     }
 
     private fun setupAdvancedAccordion() {
@@ -1101,71 +1294,49 @@ class ModelManagerActivity : AppCompatActivity() {
         val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             val currentJob = coroutineContext[Job]
             try {
-                if (enable) {
-                    val file = ResidualAdapterManager.ensureDownloaded(applicationContext, model.id)
-                    val applied = withContext(NonCancellable) {
-                        val ok = engine.applyResidualAdapterLive(
-                            targetModelId = model.id,
-                            enabled = true,
-                            verifiedPath = file.absolutePath,
-                        )
-                        if (ok) {
-                            LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, true)
+                val path = if (enable) {
+                    if (!ModelPrefsStore.isModelStorageConfirmed(this@ModelManagerActivity)) {
+                        val installed = withContext(Dispatchers.IO) {
+                            ResidualAdapterManager.verifiedPathOrNull(applicationContext, spec) != null
                         }
-                        ok
+                        if (!installed && !modelStoragePicker.ensureConfirmed()) return@launch
                     }
-                    if (applied) {
-                        val onUi = ResidualAdapterFamilyUi(enabled = true, busy = false)
-                        residualAdapterStates[familyKey] = onUi
-                        if (!isDestroyed && !isFinishing) {
-                            modelAdapter.updateResidualAdapterFamilyState(familyKey, onUi)
-                            Toast.makeText(
-                                this@ModelManagerActivity,
-                                R.string.model_uncensored_enabled_toast,
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    } else {
-                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
-                        val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
-                        residualAdapterStates[familyKey] = offUi
-                        if (!isDestroyed && !isFinishing) {
-                            modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
-                            Toast.makeText(
-                                this@ModelManagerActivity,
-                                R.string.model_uncensored_failed_toast,
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
+                    ResidualAdapterManager.ensureDownloaded(applicationContext, model.id).absolutePath
+                } else {
+                    null
+                }
+                val toastRes = if (ModelPrefsStore.isXiaomiDevice()) {
+                    ModelPrefsStore.setResidualAdapterEnabled(applicationContext, model.id, enable)
+                    val deferred = engine.residualAdapterAction(model.id) ==
+                        ResidualAdapterManager.LoadedModelAction.DEFERRED_RELOAD
+                    when {
+                        deferred && enable -> R.string.model_uncensored_enabled_reload_toast
+                        deferred -> R.string.model_uncensored_disabled_reload_toast
+                        enable -> R.string.model_uncensored_enabled_toast
+                        else -> R.string.model_uncensored_disabled_toast
                     }
                 } else {
-                    withContext(NonCancellable) {
-                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
-                        engine.applyResidualAdapterLive(
-                            targetModelId = model.id,
-                            enabled = false,
-                            verifiedPath = null,
-                        )
+                    val applied = engine.applyResidualAdapterLive(model.id, enable, path)
+                    when {
+                        enable && applied -> R.string.model_uncensored_enabled_toast
+                        applied -> R.string.model_uncensored_disabled_toast
+                        else -> R.string.model_uncensored_failed_toast
                     }
-                    val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
-                    residualAdapterStates[familyKey] = offUi
-                    if (!isDestroyed && !isFinishing) {
-                        modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
-                        Toast.makeText(
-                            this@ModelManagerActivity,
-                            R.string.model_uncensored_disabled_toast,
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+                }
+                val enabled = ModelPrefsStore.isResidualAdapterEnabled(applicationContext, model.id)
+                val ui = ResidualAdapterFamilyUi(enabled = enabled, busy = false)
+                residualAdapterStates[familyKey] = ui
+                if (!isDestroyed && !isFinishing) {
+                    modelAdapter.updateResidualAdapterFamilyState(familyKey, ui)
+                    Toast.makeText(this@ModelManagerActivity, toastRes, Toast.LENGTH_SHORT).show()
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
-                val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
-                residualAdapterStates[familyKey] = offUi
+                val ui = ResidualAdapterFamilyUi(enabled = previousEnabled, busy = false)
+                residualAdapterStates[familyKey] = ui
                 if (!isDestroyed && !isFinishing) {
-                    modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
+                    modelAdapter.updateResidualAdapterFamilyState(familyKey, ui)
                     Toast.makeText(
                         this@ModelManagerActivity,
                         R.string.model_uncensored_failed_toast,
@@ -1484,9 +1655,7 @@ class ModelManagerActivity : AppCompatActivity() {
                         else -> Unit
                     }
                     val currentPrevious = LlamaEngine.getSelectedModel(this)
-                    if (commitModelSelection(model, currentPrevious)) {
-                        modelAdapter.updateSelection(model.id)
-                    }
+                    commitModelSelection(model, currentPrevious)
                 }
                 return
             }
@@ -1528,7 +1697,9 @@ class ModelManagerActivity : AppCompatActivity() {
             startActivity(Intent(this, MainActivity::class.java))
             finish()
         } else {
-            refreshStates()
+            // Only update selection state here so the clicked row stays in
+            // place; selected-first ordering is applied on the next refresh.
+            modelAdapter.updateSelection(model.id)
         }
         return true
     }
@@ -1593,6 +1764,98 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btn_clean_orphaned_models).setOnClickListener {
             confirmCleanOrphanedModelStorage()
         }
+    }
+
+    private fun setupHfMirrorSetting() {
+        findViewById<View>(R.id.card_hf_mirror).setOnClickListener {
+            showHfMirrorDialog()
+        }
+        updateHfMirrorUi()
+    }
+
+    private fun updateHfMirrorUi() {
+        val mirror = ModelPrefsStore.getHfMirrorUrl(this)
+        val endpoint = mirror.ifEmpty { ModelDownloadMirrors.OFFICIAL_HF_BASE_URL }
+        findViewById<TextView>(R.id.tv_hf_mirror_current).text =
+            getString(R.string.hf_mirror_current_format, endpoint)
+    }
+
+    private fun showHfMirrorDialog() {
+        val current = ModelPrefsStore.getHfMirrorUrl(this)
+        val options = arrayOf(
+            getString(R.string.hf_mirror_option_official),
+            ModelDownloadMirrors.HF_MIRROR_PRESET_URL,
+            getString(R.string.hf_mirror_option_custom),
+        )
+        val checkedIndex = when {
+            current.isEmpty() -> 0
+            current == ModelDownloadMirrors.HF_MIRROR_PRESET_URL -> 1
+            else -> 2
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.hf_mirror_title)
+            .setSingleChoiceItems(options, checkedIndex) { dialog, which ->
+                when (which) {
+                    0 -> {
+                        applyHfMirrorSelection("")
+                        dialog.dismiss()
+                    }
+                    1 -> {
+                        applyHfMirrorSelection(ModelDownloadMirrors.HF_MIRROR_PRESET_URL)
+                        dialog.dismiss()
+                    }
+                    2 -> {
+                        dialog.dismiss()
+                        showCustomHfMirrorDialog(current)
+                    }
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showCustomHfMirrorDialog(currentMirror: String) {
+        val editText = EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_URI
+            hint = ModelDownloadMirrors.HF_MIRROR_PRESET_URL
+            setText(currentMirror)
+            setSelection(text.length)
+            maxLines = 1
+        }
+        val horizontalPadding = (24 * resources.displayMetrics.density).toInt()
+        val verticalPadding = (8 * resources.displayMetrics.density).toInt()
+        val container = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(horizontalPadding, verticalPadding, horizontalPadding, 0)
+            addView(editText)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.hf_mirror_custom_dialog_title)
+            .setView(container)
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok, null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val normalized = ModelDownloadMirrors.normalizeCustomHfBaseUrl(editText.text?.toString())
+            if (normalized == null) {
+                editText.error = getString(R.string.hf_mirror_invalid_url)
+                Toast.makeText(this, R.string.hf_mirror_invalid_url, Toast.LENGTH_SHORT).show()
+            } else {
+                applyHfMirrorSelection(normalized)
+                dialog.dismiss()
+            }
+        }
+    }
+
+    private fun applyHfMirrorSelection(mirrorUrl: String) {
+        ModelPrefsStore.setHfMirrorUrl(this, mirrorUrl)
+        updateHfMirrorUi()
+        val effective = ModelPrefsStore.getHfMirrorUrl(this)
+            .ifEmpty { ModelDownloadMirrors.OFFICIAL_HF_BASE_URL }
+        RuntimeLogBuffer.log("hf-mirror", "Endpoint=$effective")
+        Toast.makeText(this, R.string.hf_mirror_updated_toast, Toast.LENGTH_SHORT).show()
     }
 
     private fun renderOrphanedModelStorage(orphans: List<ModelStorage.OrphanedModelDir>) {
@@ -2113,8 +2376,8 @@ class ModelManagerActivity : AppCompatActivity() {
                         family.minOf { model ->
                             val ui = initialStates.getValue(model.id)
                             when {
-                                ui.running -> 0
-                                model.id == selectedId -> 1
+                                model.id == selectedId -> 0
+                                ui.running -> 1
                                 ui.state == ModelRowState.READY -> 2
                                 ui.state == ModelRowState.DOWNLOADING -> 3
                                 ui.state == ModelRowState.PAUSED -> 4
@@ -2161,18 +2424,14 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
                 val verifiedResidual = LinkedHashMap<String, Boolean>()
                 if (probed && activeBackend.isHexagonNpu && tab.showsLanguageSettings) {
-                    val filesDir = applicationContext.filesDir
                     val seenFamilies = HashSet<String>()
                     for (model in fast.models) {
                         coroutineContext.ensureActive()
                         val spec = ResidualAdapterManager.adapterForModelId(model.id) ?: continue
                         if (!seenFamilies.add(spec.key)) continue
                         val prefEnabled = LlamaEngine.isResidualAdapterEnabled(applicationContext, model.id)
-                        verifiedResidual[spec.key] = ResidualAdapterManager.isEffectiveUiSwitchChecked(
-                            filesDir = filesDir,
-                            modelId = model.id,
-                            prefEnabled = prefEnabled,
-                        )
+                        verifiedResidual[spec.key] = prefEnabled &&
+                            ResidualAdapterManager.verifiedPathOrNull(applicationContext, spec) != null
                     }
                 }
                 coroutineContext.ensureActive()
@@ -2424,6 +2683,7 @@ class ModelManagerActivity : AppCompatActivity() {
             return
         }
 
+        if (!modelStoragePicker.ensureConfirmed()) return
         val spaceDecision = withContext(Dispatchers.IO) {
             StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
         }
@@ -2527,21 +2787,27 @@ class ModelManagerActivity : AppCompatActivity() {
                 Log.w(TAG, "Image API pre-delete cleanup failed: ${e.message}")
             }
         }
-        val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
+        val legacy = ModelStorage.defaultRoot(applicationContext).canonicalFile
+        val packageFiles = listOfNotNull(
+            model.ggufFileName, model.mmprojFileName, model.draftFileName, model.acousticFileName,
+            model.audioFileName, model.ttsFileName, model.projectorFileName,
+            model.expertsDirectory?.let { "$it/manifest.json" },
+        )
+        val directories = ModelDownloader.catalogDirectories(applicationContext, model).filter { dir ->
+            dir.parentFile == legacy || packageFiles.any { ModelStorage.resolveLocalScannedFile(dir, it)?.isFile == true }
+        }
         // Two independent steps, never short-circuited: the ownership
         // records in shared/ must be released even when the model's own
         // directory still exists (or was deleted partially). With `||`,
         // deleting a fully downloaded model left its shared-file claims
         // behind, and the last 6 GB claim could then never be released.
-        val hadDirectory = ModelStorage.entryExists(dir)
         if (model.isOmni) OmniWarmSessions.evictAndAwait()
-        val removedDirectory = if (hadDirectory || ModelStorage.supportsSharedOmniSidecars(model)) {
-            ModelStorage.deleteCatalogDirectory(dir, model)
-        } else {
-            true
-        }
-        val deletedDir = hadDirectory && removedDirectory
-        ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
+        val removedDirectory = directories.map { dir ->
+            val removed = ModelStorage.deleteCatalogDirectory(dir, model)
+            ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
+            removed
+        }.all { it }
+        val deletedDir = directories.isNotEmpty() && removedDirectory
         val releasedExtras = releaseOwnedExtras(model)
         val deleted = deletedDir || releasedExtras
         check(removedDirectory) { getString(R.string.model_delete_residual_files) }
@@ -2636,9 +2902,39 @@ class ModelManagerActivity : AppCompatActivity() {
     private suspend fun releaseOwnedExtras(model: ModelInfo): Boolean =
         LlamaEngine.releaseExtraFiles(applicationContext, model)
 
+    private fun refreshModelStorageDescription() {
+        lifecycleScope.launch {
+            val description = withContext(Dispatchers.IO) { modelStoragePicker.activeDescription() }
+            findViewById<TextView>(R.id.tv_model_storage_path).text = description
+        }
+    }
+
+    private fun refreshBatteryOptimizationStatus() {
+        val unrestricted = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(this)
+        findViewById<TextView?>(R.id.tv_battery_optimization_status)?.apply {
+            setText(BatteryOptimizationHelper.statusTextRes(unrestricted))
+            setTextColor(
+                getColor(
+                    if (unrestricted) R.color.welcome_chipset_supported
+                    else R.color.settings_text_secondary
+                )
+            )
+        }
+        findViewById<View?>(R.id.settings_battery_optimization_dot)?.let { dot ->
+            val dotColor = getColor(
+                if (unrestricted) R.color.welcome_chipset_supported
+                else R.color.settings_dot_inactive
+            )
+            ViewCompat.setBackgroundTintList(dot, ColorStateList.valueOf(dotColor))
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        refreshModelStorageDescription()
+        refreshBatteryOptimizationStatus()
         if (localeSync.syncOnResume(this)) return
+        readAloudSettings.refreshAvailability()
         // Keep the loaded model on standalone thresholds while Model Manager is
         // foregrounded in full-screen, or co-resident when in split/multi-window.
         val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
@@ -2648,6 +2944,7 @@ class ModelManagerActivity : AppCompatActivity() {
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForTab()?.id ?: "")
         renderDeviceCapabilityCard()
+        refreshInferenceBackendUi()
         updateMemoryBudgetVisibility()
         refreshImageScale()
         refreshImageParameters()

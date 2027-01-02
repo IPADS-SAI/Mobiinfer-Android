@@ -3,6 +3,7 @@
 #include "ggml.h"
 
 #include <array>
+#include <cstdint>
 #include <vector>
 
 namespace omni::duplex_cpu {
@@ -32,6 +33,7 @@ struct budget {
 options parse_options(const char * affinity, const char * tts_threads, const char * vocoder_threads);
 budget plan(const std::vector<core> & allowed, bool android, const options & config = {});
 budget detect();
-ggml_threadpool_t make_pool(const stage & allocation);
+budget detect(const options & config);
+ggml_threadpool_t make_pool(const stage & allocation, uint32_t poll = 0);
 
 } // namespace omni::duplex_cpu

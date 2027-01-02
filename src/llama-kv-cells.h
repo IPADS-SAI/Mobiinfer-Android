@@ -716,7 +716,7 @@ public:
 
         pos[i] /= d;
         ensure_shift(i);
-        shift[i] += p_old - pos[i];
+        shift[i] += pos[i] - p_old;
 
         seq_pos_add(i);
 

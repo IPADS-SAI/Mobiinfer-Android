@@ -102,6 +102,15 @@ jobs:
       - name: Run Hexagon image memory policy test against patched image ggml
         run: bash ggml/src/ggml-hexagon/tests/run-memory-policy-test.sh
 
+      - name: Run Hexagon ROPE_APPLY full-op test against patched image ggml
+        run: bash ggml/src/ggml-hexagon/tests/run-rope-apply-host-test.sh
+
+      - name: Run Hexagon image unmasked FlashAttention AliasSP layout test
+        run: bash ggml/src/ggml-hexagon/tests/run-sdcpp-fa-unmasked-layout-test.sh
+
+      - name: Run Hexagon image 64B dcache range & dirty-overlap test
+        run: bash ggml/src/ggml-hexagon/tests/run-sdcpp-htp-dcache-test.sh
+
       - name: Run physical core detection test against patched sdcpp
         run: bash tools/imagegen/run-physical-cores-test.sh
 
@@ -118,9 +127,18 @@ jobs:
             -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build/imagegen-host --parallel 4 --target imagegen
+          cmake --build build/imagegen-host --parallel 4 --target imagegen test-dsp-error-propagation
           ldd -r build/imagegen-host/libimagegen.so
           python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' build/imagegen-host/libimagegen.so
+          LD_LIBRARY_PATH="build/imagegen-host/bin:build/imagegen-host:${LD_LIBRARY_PATH:-}" \
+            ./build/imagegen-host/test-dsp-error-propagation
+
+      - name: Build and run Krea 2 fusion & MiniMax-H3 CPU regressions
+        run: |
+          set -euo pipefail
+          cmake --build build/imagegen-host --parallel 4 --target test-krea2-fusion test-minimax-h3-regression
+          ctest --test-dir build/imagegen-host -R '^(test-krea2-fusion|test-minimax-h3-regression)$' \
+            --output-on-failure --no-tests=error
 
       - name: Show ccache statistics
         if: always()

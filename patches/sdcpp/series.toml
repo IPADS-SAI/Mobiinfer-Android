@@ -1,0 +1,20 @@
+schema_version = 2
+
+[[layers]]
+id = "upstream-fixes"
+path = "upstream-fixes"
+mode = "explicit"
+
+[[layers]]
+id = "htp-core"
+path = "htp-core"
+mode = "explicit"
+
+[[layers]]
+id = "sdcpp-pipeline"
+path = "sdcpp-pipeline"
+mode = "explicit"
+
+[models]
+root = "models"
+discovery = "lexicographic_disjoint"

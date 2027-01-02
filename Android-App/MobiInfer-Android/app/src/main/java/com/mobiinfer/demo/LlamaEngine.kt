@@ -225,6 +225,20 @@ class LlamaEngine private constructor(
 
         fun isBackendProbed(): Boolean = _backendProbed.value
 
+        fun getInferenceBackendPreference(context: Context): InferenceBackendPreference =
+            ModelPrefsStore.getInferenceBackendPreference(context)
+
+        internal fun isUnverifiedNpuHardware(): Boolean {
+            val profile = runtimeCapabilities?.profile ?: CapabilityProbeCoordinator.cachedProfile()
+            return InferenceBackendPolicy.hasUnverifiedNpuHardware(profile, deviceSocModel)
+        }
+
+        internal fun readForceBackendPropSafe(): String = runCatchingNonCancellation {
+            val type = Class.forName("android.os.SystemProperties")
+            (type.getMethod("get", String::class.java)
+                .invoke(null, "debug.mobiinfer.force_backend") as? String).orEmpty().trim()
+        }.getOrDefault("")
+
         internal fun isTemporaryBackendFallback(): Boolean = isBackendProbed() && temporaryBackendFallback
 
         internal fun willRetryHtpProbeOnRestart(): Boolean = isBackendProbed() && retryHtpProbeOnRestart
@@ -428,6 +442,7 @@ class LlamaEngine private constructor(
         fun getLastImageSeed(context: Context): Long = ModelPrefsStore.getLastImageSeed(context)
         fun setLastImageSeed(context: Context, seed: Long) = ModelPrefsStore.setLastImageSeed(context, seed)
         fun getImageTiming(context: Context): ImageTiming = ModelPrefsStore.getImageTiming(context)
+        fun getImageTiming(context: Context, modelId: String): ImageTiming = ModelPrefsStore.getImageTiming(context, modelId)
         fun setImageTiming(context: Context, timing: ImageTiming) = ModelPrefsStore.setImageTiming(context, timing)
         fun getImageGenSeed(context: Context): Long = ModelPrefsStore.getImageGenSeed(context)
         fun setImageGenSeed(context: Context, seed: Long) = ModelPrefsStore.setImageGenSeed(context, seed)
@@ -745,7 +760,7 @@ class LlamaEngine private constructor(
             isVideoSupported = { isVideoUnderstandingSupported },
             minicpmvVersion = ::getMinicpmvVersionNative,
             currentState = { _state.value },
-            setState = { _state.value = it },
+            setState = ::updateLoadedCoordinatorState,
             isLoadedModelMoe = { loadedModelIsMoe },
             isLoadedDenseUsingEmbeddedServer = { loadedDenseUsingEmbeddedServer },
             isLoadedHexagonNpu = { getLoadedBackend()?.isHexagonNpu == true },
@@ -782,7 +797,7 @@ class LlamaEngine private constructor(
             isNativeLoaded = { nativeLoaded },
             isReady = { isReady },
             currentState = { _state.value },
-            setState = { _state.value = it },
+            setState = ::updateLoadedCoordinatorState,
             isReadyForSystemPrompt = { _readyForSystemPrompt },
             setReadyForSystemPrompt = { _readyForSystemPrompt = it },
             setAppliedSystemPrompt = { appliedSystemPrompt = it },
@@ -806,6 +821,7 @@ class LlamaEngine private constructor(
             consumePendingPressure = ::consumePendingPressure,
             nativeMoeStats = ::nativeMoeStats,
             setVisionLoadedOnServer = { visionLoadedOnServer = it },
+            eagerReplayContextSize = { if (loadedModelIsMoe) 0 else currentLoadedContextSize },
         )
     }
     private val generationCoordinator: LlamaGenerationCoordinator by lazy {
@@ -842,7 +858,7 @@ class LlamaEngine private constructor(
             isCancelRequested = { _cancelGeneration },
             clearCancelRequested = { _cancelGeneration = false },
             clearReadyForSystemPrompt = { _readyForSystemPrompt = false },
-            setState = { _state.value = it },
+            setState = ::updateLoadedCoordinatorState,
             setPrefillProgress = { _prefillProgress.value = it },
             hasPrefillProgress = { _prefillProgress.value != null },
             setContextFoldStats = { _contextFoldStats.value = it },
@@ -862,6 +878,17 @@ class LlamaEngine private constructor(
     }
     private val destroyed = AtomicBoolean(false)
     private val destroyCompleted = CountDownLatch(1)
+
+    private fun updateLoadedCoordinatorState(next: LlamaState) {
+        if (LlamaEngineRuntimeHelpers.shouldApplyLoadedCoordinatorState(
+                destroyed = destroyed.get(),
+                nativeLoaded = nativeLoaded,
+                currentState = _state.value,
+            )
+        ) {
+            _state.value = next
+        }
+    }
 
     @Volatile
     private var loadedElasticResize = false
@@ -1047,6 +1074,8 @@ class LlamaEngine private constructor(
     private val pendingNativeImages = mutableListOf<ByteArray>()
     @Volatile
     private var loadedModelIsMoe: Boolean = false
+    @Volatile
+    private var residualAdapterEnabledAtLoad = false
     @Volatile
     private var loadedDenseUsingEmbeddedServer: Boolean = false
     @Volatile
@@ -1245,6 +1274,27 @@ class LlamaEngine private constructor(
         return LlamaEngineRuntimeHelpers.formatNativeErrorSuffix(detail)
     }
 
+    data class BackendSwitchResult(
+        val preference: InferenceBackendPreference,
+        val activeBackend: RuntimeBackend,
+        val description: String,
+        val restartRequired: Boolean,
+        val busyRejected: Boolean = false,
+    )
+
+    @Volatile
+    private var processRegisteredBackendMask: Int = 0
+    @Volatile
+    private var initCapabilityProfile: DeviceCapabilityProfile? = null
+    @Volatile
+    private var initAllowHtpDecision: Boolean = false
+    @Volatile
+    private var initCrashedFallback: Boolean = false
+    @Volatile
+    private var initHyperOsDmaBufCapped: Boolean = false
+    @Volatile
+    private var initMediaTek: Boolean = false
+
     private val probeLog by lazy { HtpProbeLog(context.noBackupFilesDir) }
 
     private fun formatBackendDescription(probedDesc: String, probeCrashedFallback: Boolean): String =
@@ -1253,6 +1303,154 @@ class LlamaEngine private constructor(
             probeCrashedFallback = probeCrashedFallback,
             fallbackNote = if (probeCrashedFallback) context.getString(R.string.htp_probe_crashed_fallback) else "",
         )
+
+    private fun publishActiveBackendLocked(
+        probedBackend: RuntimeBackend,
+        probedDesc: String,
+        capabilityProfile: DeviceCapabilityProfile?,
+        userPref: InferenceBackendPreference,
+        socModel: String,
+    ) {
+        val effectiveEnabledMask = if (probedBackend.isHexagonNpu) {
+            processRegisteredBackendMask or CapabilityProbePolicy.HTP
+        } else {
+            processRegisteredBackendMask and CapabilityProbePolicy.HTP.inv()
+        }
+        val probedLowVmem = if (probedBackend.isHexagonNpu) {
+            try {
+                nativeIsLowVmem()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            false
+        }
+        val fallbackActive = initCrashedFallback && !probedBackend.isHexagonNpu
+        val formattedDesc = formatBackendDescription(probedDesc, fallbackActive)
+        val forceProp = readForceBackendPropSafe()
+        backendInitError = null
+        _htpProbeCrashedFallback.value = fallbackActive
+        activeBackendDescription = formattedDesc
+        activeLowVmem = probedLowVmem
+        _htpLoadRejected.value = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
+        temporaryBackendFallback = !initMediaTek &&
+            CapabilityProbePolicy.temporaryFallback(
+                profile = capabilityProfile,
+                active = probedBackend,
+                preference = userPref,
+                socModel = socModel,
+                forceBackendProp = forceProp,
+            )
+        retryHtpProbeOnRestart = temporaryBackendFallback && initAllowHtpDecision &&
+            capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode != "hexagon_policy_disabled"
+        runtimeCapabilities = RuntimeCapabilities(
+            profile = capabilityProfile,
+            enabledMask = effectiveEnabledMask,
+            activeBackend = probedBackend,
+            temporaryFallback = temporaryBackendFallback,
+            retryHtpOnRestart = retryHtpProbeOnRestart,
+            imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
+            hyperOsDmaBufCapped = initHyperOsDmaBufCapped,
+        )
+        if (probedBackend.isHexagonNpu) {
+            ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(
+                ModelPrefsStore.prefs(context),
+                HexagonArch.fromBackendDescription(probedDesc),
+            )
+        }
+        _activeBackend.value = probedBackend
+    }
+
+    /**
+     * Switches the persisted inference backend preference (`AUTO / NPU / VULKAN`),
+     * unloads any active model cleanly, refreshes native backend resolution, and
+     * updates [activeBackendFlow] and [runtimeCapabilities].
+     */
+    suspend fun switchInferenceBackend(
+        preference: InferenceBackendPreference,
+    ): BackendSwitchResult = withContext(NonCancellable + llamaDispatcher) {
+        val socModel = deviceSocModel
+        val latestProfile = CapabilityProbeCoordinator.cachedProfile() ?: initCapabilityProfile
+        if (destroyed.get() || _nativeCallTimedOut || !nativeLoaded) {
+            ModelPrefsStore.setInferenceBackendPreference(context, preference)
+            ModelPrefsStore.markModelSwitched(context)
+            return@withContext BackendSwitchResult(
+                preference = preference,
+                activeBackend = getActiveBackend(),
+                description = activeBackendDescription,
+                restartRequired = true,
+            )
+        }
+        val imageBusy = DualStackArbitrator.isImageActive ||
+            ImageEngine.getInstanceOrNull()?.isGenerating == true ||
+            DualStackArbitrator.isProcessImageBusy()
+        if (isActivelyBusyForImageArbitration() || imageBusy) {
+            return@withContext BackendSwitchResult(
+                preference = preference,
+                activeBackend = getActiveBackend(),
+                description = activeBackendDescription,
+                restartRequired = false,
+                busyRejected = true,
+            )
+        }
+
+        val wasNpu = getActiveBackend().isHexagonNpu
+        unloadModelInner()
+        ModelPrefsStore.setInferenceBackendPreference(context, preference)
+        ModelPrefsStore.markModelSwitched(context)
+
+        val nextBackend = runCatchingNonCancellation {
+            RuntimeBackend.fromNativeCode(nativeGetActiveBackend())
+        }.getOrDefault(RuntimeBackend.CPU)
+        if (wasNpu && !nextBackend.isHexagonNpu) {
+            runCatchingNonCancellation { ImageEngine.getInstanceOrNull()?.destroyIfLoaded() }
+        }
+        val nextDesc = runCatchingNonCancellation { nativeGetBackendDescription() }.getOrDefault("")
+        var effectiveProfile = latestProfile
+        if (nextBackend.isHexagonNpu && !CapabilityProbePolicy.ready(effectiveProfile, ProbeBackend.HEXAGON)) {
+            CapabilityProbePolicy.reconcileInProcessHtpProfile(
+                profile = effectiveProfile,
+                probedBackend = nextBackend,
+                probedDesc = nextDesc,
+                fallbackTier0 = { DeviceCapabilityProfile.staticFor(context) },
+            )?.let { effectiveProfile = it }
+        }
+        initCapabilityProfile = effectiveProfile
+        publishActiveBackendLocked(
+            probedBackend = nextBackend,
+            probedDesc = nextDesc,
+            capabilityProfile = effectiveProfile,
+            userPref = preference,
+            socModel = socModel,
+        )
+        val forceActive = readForceBackendPropSafe().isNotEmpty()
+        val restartRequired = !forceActive && when (preference) {
+            InferenceBackendPreference.NPU ->
+                !nextBackend.isHexagonNpu && CapabilityProbePolicy.ready(effectiveProfile, ProbeBackend.HEXAGON)
+            InferenceBackendPreference.VULKAN ->
+                nextBackend != RuntimeBackend.GPU_VULKAN && CapabilityProbePolicy.ready(effectiveProfile, ProbeBackend.VULKAN)
+            InferenceBackendPreference.AUTO ->
+                HexagonArch.isVerifiedNpuSoc(socModel) &&
+                    !nextBackend.isHexagonNpu &&
+                    CapabilityProbePolicy.ready(effectiveProfile, ProbeBackend.HEXAGON)
+        }
+        Log.i(
+            TAG,
+            "Switched inference backend preference=$preference -> active=$nextBackend ($activeBackendDescription, restartRequired=$restartRequired)",
+        )
+        RuntimeLogBuffer.log(
+            "backend",
+            "Switched preference=$preference -> $nextBackend ($activeBackendDescription, restartRequired=$restartRequired)",
+        )
+        BackendSwitchResult(
+            preference = preference,
+            activeBackend = nextBackend,
+            description = activeBackendDescription,
+            restartRequired = restartRequired,
+        )
+    }
 
     init {
         llamaScope.launch {
@@ -1290,10 +1488,14 @@ class LlamaEngine private constructor(
                 // Do not hard-cap Xiaomi/HyperOS devices by brand (keep only the
                 // first-launch NPU mmap notice and default-off elastic resize).
                 val hyperOsDmaBufCapped = false
+                val socModel = deviceSocModel
+                val userPref = ModelPrefsStore.getInferenceBackendPreference(context)
                 val attemptInProcessHtpFallback = CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
                     profile = capabilityProfile,
                     initAllowHtp = initDecision.allowHtp,
                     mediaTek = mediaTek,
+                    preference = userPref,
+                    socModel = socModel,
                 )
                 val requestedMask = CapabilityProbePolicy.readyMask(capabilityProfile) or
                     if (attemptInProcessHtpFallback) CapabilityProbePolicy.HTP else 0
@@ -1309,6 +1511,7 @@ class LlamaEngine private constructor(
                     )
                 }
                 val enabled = DeviceCapabilityProbeNative.restrictBackends(requestedMask)
+                ModelPrefsStore.syncInferenceBackendPrefFile(context, socModel, userPref)
                 System.loadLibrary("mobiinfer")
                 runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
@@ -1359,48 +1562,24 @@ class LlamaEngine private constructor(
                         RuntimeLogBuffer.log("backend", "Reconciled in-process Hexagon NPU after isolated probe fallback ($probedDesc)")
                     }
                 }
-                val effectiveEnabledMask = if (probedBackend.isHexagonNpu) {
-                    enabled or CapabilityProbePolicy.HTP
-                } else {
-                    enabled and CapabilityProbePolicy.HTP.inv()
-                }
-                val probedLowVmem = if (probedBackend.isHexagonNpu) {
-                    try {
-                        nativeIsLowVmem()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Throwable) {
-                        false
-                    }
-                } else {
-                    false
-                }
-                val fallbackActive = initDecision.crashedFallback && !probedBackend.isHexagonNpu
-                val formattedDesc = formatBackendDescription(probedDesc, fallbackActive)
-                backendInitError = null
-                _htpProbeCrashedFallback.value = fallbackActive
-                activeBackendDescription = formattedDesc
-                activeLowVmem = probedLowVmem
-                _htpLoadRejected.value = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
-                temporaryBackendFallback = !mediaTek &&
-                    CapabilityProbePolicy.temporaryFallback(capabilityProfile, probedBackend)
-                retryHtpProbeOnRestart = temporaryBackendFallback && initDecision.allowHtp &&
-                    capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode != "hexagon_policy_disabled"
-                runtimeCapabilities = RuntimeCapabilities(
-                    profile = capabilityProfile,
-                    enabledMask = effectiveEnabledMask,
-                    activeBackend = probedBackend,
-                    temporaryFallback = temporaryBackendFallback,
-                    retryHtpOnRestart = retryHtpProbeOnRestart,
-                    imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
-                    hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+                processRegisteredBackendMask = enabled
+                initCapabilityProfile = capabilityProfile
+                initAllowHtpDecision = initDecision.allowHtp
+                initCrashedFallback = initDecision.crashedFallback
+                initHyperOsDmaBufCapped = hyperOsDmaBufCapped
+                initMediaTek = mediaTek
+                publishActiveBackendLocked(
+                    probedBackend = probedBackend,
+                    probedDesc = probedDesc,
+                    capabilityProfile = capabilityProfile,
+                    userPref = userPref,
+                    socModel = socModel,
                 )
-                _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
-                Log.i(TAG, "Probed runtime backend: $probedBackend ($formattedDesc, low_vmem=$probedLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
-                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($formattedDesc, low_vmem=$probedLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
-                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$formattedDesc low_vmem=$probedLowVmem hyperos_dmabuf_cap=$hyperOsDmaBufCapped")
+                Log.i(TAG, "Probed runtime backend: $probedBackend ($activeBackendDescription, pref=$userPref, low_vmem=$activeLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
+                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($activeBackendDescription, pref=$userPref, low_vmem=$activeLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
+                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$activeBackendDescription pref=$userPref low_vmem=$activeLowVmem hyperos_dmabuf_cap=$hyperOsDmaBufCapped")
                 synchronized(dmaPaceLock) {
                     nativeLoaded = true
                     setDmaPaceModeNative(pendingDmaPaceMode)
@@ -1555,7 +1734,8 @@ class LlamaEngine private constructor(
                 setElasticResizeEnabledNative(elasticEnabled)
                 setEnableThinkingNative(getEnableThinking(context))
                 setSamplingTemperatureNative(getSamplingTemperature(context))
-                syncResidualProjectionForModelLocked(modelInfo)
+                val residualEnabled = isResidualAdapterEnabled(context, modelInfo.id)
+                syncResidualProjectionForModelLocked(modelInfo, residualEnabled)
                 ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
                 lastPressureTier = 0
                 preLoadMemAvailableMb = MessageDiagnosticsSnapshot.readProcMemAvailableMb()
@@ -1661,6 +1841,7 @@ class LlamaEngine private constructor(
                     "backend",
                     "loaded: model=${modelInfo.id} probed=${getActiveBackend()} actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
                 )
+                residualAdapterEnabledAtLoad = residualEnabled
                 loadedBinding.publish(modelInfo)
                 loadedModelIsMoe = (modelInfo.expertsDirectory != null && actualBackend.isHexagonNpu)
                 val nativeHasEmbeddedServer = runCatchingNonCancellation {
@@ -1730,11 +1911,16 @@ class LlamaEngine private constructor(
     /** True when the currently loaded model runs Hexagon NPU MoE (shared prefill delta pool). */
     val isLoadedModelHexagonMoe: Boolean get() = loadedModelIsMoe
 
+    internal val isLoadedModelImported: Boolean get() = loadedModelInfo?.isLocal == true
+
     /** True when the user-facing Local API (`:8080`) is currently exposed to external clients. */
     val isLocalApiUserExposed: Boolean get() = localApiCoordinator.isUserExposed
 
     /** True when the currently loaded dense model is hosted on the embedded `MoeRuntime` server. */
     val isDenseUsingEmbeddedServer: Boolean get() = loadedDenseUsingEmbeddedServer
+
+    internal val needsDenseHistoryRestore: Boolean
+        get() = generationCoordinator.needsDenseHistoryRestore
 
     /** True when a native LLM context is resident or actively transitioning (for dual-stack arbitration). */
     internal fun isLoadedForImageArbitration(): Boolean {
@@ -1902,71 +2088,84 @@ class LlamaEngine private constructor(
         visionPrewarmCoordinator.cancel()
     }
 
-    /**
-     * Applies or disables the optional residual projection adapter for [targetModelId]
-     * live on [llamaDispatcher] with zero model reload when the currently loaded model
-     * belongs to the same adapter family. When no model is loaded or a different model
-     * family is loaded, leaves the loaded runtime untouched and returns `true` so the
-     * caller can persist [targetModelId]'s per-family preference for its next load.
-     */
+    internal fun residualAdapterAction(targetModelId: String): ResidualAdapterManager.LoadedModelAction =
+        ResidualAdapterManager.loadedModelAction(
+            targetModelId = targetModelId,
+            loadedModelId = loadedModelId,
+            loadedBackend = getLoadedBackend(),
+            loadedIsMoe = loadedModelIsMoe,
+            allowLiveApply = !ModelPrefsStore.isXiaomiDevice(),
+        )
+
+    internal fun needsResidualAdapterReload(): Boolean {
+        val modelId = loadedModelId ?: return false
+        return residualAdapterAction(modelId) == ResidualAdapterManager.LoadedModelAction.DEFERRED_RELOAD &&
+            residualAdapterEnabledAtLoad != isResidualAdapterEnabled(context, modelId)
+    }
+
+    private fun isGeneratingOrProcessingUserPrompt(state: LlamaState): Boolean =
+        state is LlamaState.Generating || state is LlamaState.ProcessingUserPrompt
+
+    /** Applies the adapter on supported resident sessions. Other families use their saved setting on load. */
     suspend fun applyResidualAdapterLive(
         targetModelId: String,
         enabled: Boolean,
         verifiedPath: String?,
-    ): Boolean =
-        withContext(llamaDispatcher) {
-            val targetSpec = ResidualAdapterManager.adapterForModelId(targetModelId)
-                ?: return@withContext !enabled
-            if (enabled && verifiedPath.isNullOrEmpty()) {
-                return@withContext false
-            }
-            if (!nativeLoaded || _nativeCallTimedOut) {
-                return@withContext true
-            }
-            val currentId = loadedModelId
-            if (ResidualAdapterManager.shouldApplyLiveToLoadedModel(
-                    targetModelId = targetModelId,
-                    loadedModelId = currentId,
-                    loadedBackend = getLoadedBackend(),
-                    loadedIsMoe = loadedModelIsMoe,
-                )
-            ) {
-                if (enabled) {
-                    val path = verifiedPath!!
-                    val rc = setResidualProjectionNative(path, targetSpec.defaultScale)
-                    Log.i(
-                        TAG,
-                        "residual_adapter live enable (target=$targetModelId, loaded=$currentId, family=${targetSpec.key}, scale=${targetSpec.defaultScale}, rc=$rc)"
-                    )
-                    return@withContext rc == 0
-                } else {
-                    val rc = setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
-                    Log.i(
-                        TAG,
-                        "residual_adapter live disable (target=$targetModelId, loaded=$currentId, family=${targetSpec.key}, rc=$rc)"
-                    )
-                    return@withContext rc == 0
-                }
-            }
-            if (currentId != null) {
-                Log.i(
-                    TAG,
-                    "residual_adapter deferred (target=$targetModelId, family=${targetSpec.key}, loaded=$currentId, enabled=$enabled)"
-                )
-            }
-            true
+    ): Boolean {
+        val targetSpec = ResidualAdapterManager.adapterForModelId(targetModelId) ?: return !enabled
+        if (enabled && verifiedPath.isNullOrEmpty()) return false
+        if (ModelPrefsStore.isXiaomiDevice()) return true
+
+        // Signal cancellation before queuing work on the same dispatcher that
+        // generation needs to release its native slot.
+        if (residualAdapterAction(targetModelId) == ResidualAdapterManager.LoadedModelAction.APPLY_LIVE &&
+            isGeneratingOrProcessingUserPrompt(state.value)
+        ) {
+            cancelGeneration()
+            state.first { !isGeneratingOrProcessingUserPrompt(it) }
         }
 
-    private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo) {
+        return withContext(llamaDispatcher) {
+            if (!nativeLoaded || _nativeCallTimedOut ||
+                residualAdapterAction(targetModelId) != ResidualAdapterManager.LoadedModelAction.APPLY_LIVE
+            ) {
+                ModelPrefsStore.setResidualAdapterEnabled(context, targetModelId, enabled)
+                return@withContext true
+            }
+
+            // A new turn may have started while the dispatcher was being acquired.
+            if (!isReady) return@withContext false
+
+            val path = if (enabled) checkNotNull(verifiedPath) else ""
+            val scale = if (enabled) targetSpec.defaultScale else ResidualAdapterManager.DISABLED_SCALE
+            try {
+                val rc = setResidualProjectionNative(path, scale)
+                // Keep the preference and native mutation together even if the UI
+                // is cancelled while the synchronous native update is in flight.
+                if (rc == 0 || !enabled) {
+                    ModelPrefsStore.setResidualAdapterEnabled(context, targetModelId, enabled)
+                }
+                Log.i(TAG, "residual_adapter live update (target=$targetModelId, enabled=$enabled, rc=$rc)")
+                rc == 0
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Residual adapter live update failed", e)
+                false
+            }
+        }
+    }
+
+    private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo, enabled: Boolean) {
         if (!nativeLoaded || _nativeCallTimedOut) return
         val spec = ResidualAdapterManager.adapterForModelId(modelInfo.id)
         val applicable = spec != null &&
             ResidualAdapterManager.isApplicableModel(modelInfo, getActiveBackend())
-        if (!applicable || !isResidualAdapterEnabled(context, modelInfo.id)) {
+        if (!applicable || !enabled) {
             setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
             return
         }
-        val verifiedPath = ResidualAdapterManager.verifiedPathOrNull(context.filesDir, spec!!)
+        val verifiedPath = ResidualAdapterManager.verifiedPathOrNull(context, spec!!)
         if (verifiedPath != null) {
             val rc = setResidualProjectionNative(verifiedPath, spec.defaultScale)
             Log.i(TAG, "residual_adapter armed for ${modelInfo.id} (scale=${spec.defaultScale}, rc=$rc)")
@@ -2573,13 +2772,13 @@ class LlamaEngine private constructor(
                         visionLoadedOnServer = it
                     }
                     lifecycleTracker.recordContextReset("omni_borrowed_llm")
+                    if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
+                        localApiCoordinator.ensureSilentLoopbackListenerLocked()
+                    }
                     if (_state.value is LlamaState.Generating) {
                         _state.value = LlamaState.ModelReady
                     }
                     pressureController.attach()
-                    if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
-                        localApiCoordinator.ensureSilentLoopbackListenerLocked()
-                    }
                     RuntimeLogBuffer.log("omni", "Resumed resident ${model.id} LLM after Omni session")
                 }
             }

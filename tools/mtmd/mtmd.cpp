@@ -430,7 +430,7 @@ struct mtmd_context {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
                     img_beg = "<|vision_start|>";
                     img_end = "<|vision_end|>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v, /*round_half_to_even=*/true);
                 } break;
             case PROJECTOR_TYPE_YOUTUVL:
                 {

@@ -11,8 +11,11 @@ endif()
 
 add_library(omni
             omni.cpp
+            omni-prefix-snapshot.cpp
+            omni-prefix-snapshot.h
             omni.h
             omni_async_pipeline.h
+            omni_htp_arbiter.h
             omni_speech_pipeline.h
             duplex-cpu-budget.cpp
             duplex-cpu-budget.h
@@ -181,12 +184,56 @@ target_include_directories(voxcpm2_runtime PUBLIC  . voxcpm2)
 target_include_directories(voxcpm2_runtime PRIVATE ../..)
 target_compile_features   (voxcpm2_runtime PRIVATE cxx_std_17)
 
+# MOSS-Audio-Tokenizer (v2 / Nano) streaming 48 kHz stereo audio codec
+add_library(moss-audio-codec STATIC
+    moss_tts/moss_audio_codec.cpp
+    moss_tts/moss_audio_codec.h
+)
+set_target_properties     (moss-audio-codec PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries     (moss-audio-codec PUBLIC ggml)
+target_include_directories(moss-audio-codec PUBLIC moss_tts)
+target_compile_features   (moss-audio-codec PRIVATE cxx_std_17)
+
+# MOSS-TTS Local Depth Transformer + unified end-to-end runtime
+add_library(moss-tts-runtime STATIC
+    moss_tts/moss_local_depth.cpp
+    moss_tts/moss_local_depth.h
+    moss_tts/moss_tts_runtime.cpp
+    moss_tts/moss_tts_runtime.h
+)
+set_target_properties     (moss-tts-runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries     (moss-tts-runtime PUBLIC moss-audio-codec llama ggml)
+target_include_directories(moss-tts-runtime PUBLIC moss_tts)
+target_include_directories(moss-tts-runtime PRIVATE ../..)
+target_compile_features   (moss-tts-runtime PRIVATE cxx_std_17)
+
+set(TARGET_MOSS_TTS_CLI llama-moss-tts-cli)
+add_executable            (${TARGET_MOSS_TTS_CLI} moss_tts/moss_tts_cli.cpp)
+set_target_properties     (${TARGET_MOSS_TTS_CLI} PROPERTIES OUTPUT_NAME llama-moss-tts-cli)
+target_link_libraries     (${TARGET_MOSS_TTS_CLI} PRIVATE moss-tts-runtime Threads::Threads)
+target_compile_features   (${TARGET_MOSS_TTS_CLI} PRIVATE cxx_std_17)
+if(LLAMA_TOOLS_INSTALL)
+    install(TARGETS ${TARGET_MOSS_TTS_CLI} RUNTIME)
+endif()
+
 if (LLAMA_BUILD_TESTS)
+    add_executable(test-omni-t2w-output test/test-omni-t2w-output.cpp)
+    target_link_libraries(test-omni-t2w-output PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-t2w-output PRIVATE cxx_std_17)
+    add_test(NAME test-omni-t2w-output COMMAND test-omni-t2w-output)
+    set_tests_properties(test-omni-t2w-output PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 180)
+
     add_executable(test-voxcpm2-input-bounds test/test-voxcpm2-input-bounds.cpp)
     target_link_libraries(test-voxcpm2-input-bounds PRIVATE voxcpm2_runtime llama-common ggml Threads::Threads)
     target_compile_features(test-voxcpm2-input-bounds PRIVATE cxx_std_17)
     add_test(NAME test-voxcpm2-input-bounds COMMAND test-voxcpm2-input-bounds)
     set_tests_properties(test-voxcpm2-input-bounds PROPERTIES LABELS "main;voxcpm2;mobi-l0;mobi-asan" TIMEOUT 30)
+
+    add_executable(test-omni-simplex-tts-dumps test/test-omni-simplex-tts-dumps.cpp)
+    target_link_libraries(test-omni-simplex-tts-dumps PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-simplex-tts-dumps PRIVATE cxx_std_17)
+    add_test(NAME test-omni-simplex-tts-dumps COMMAND test-omni-simplex-tts-dumps)
+    set_tests_properties(test-omni-simplex-tts-dumps PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
 
     add_executable(test-omni-o55 test/test-omni-o55.cpp test/test-omni-o55-vpm.cpp)
     target_link_libraries(test-omni-o55 PRIVATE omni llama llama-common ggml Threads::Threads)
@@ -194,11 +241,38 @@ if (LLAMA_BUILD_TESTS)
     add_test(NAME test-omni-o55 COMMAND test-omni-o55)
     set_tests_properties(test-omni-o55 PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
 
+    if (NOT WIN32) # runs each case in a fork()ed child
+        add_executable(test-omni-tts-utf8-split test/test-omni-tts-utf8-split.cpp)
+        target_link_libraries(test-omni-tts-utf8-split PRIVATE omni llama llama-common ggml Threads::Threads)
+        target_compile_features(test-omni-tts-utf8-split PRIVATE cxx_std_17)
+        add_test(NAME test-omni-tts-utf8-split COMMAND test-omni-tts-utf8-split)
+        set_tests_properties(test-omni-tts-utf8-split PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 120)
+    endif()
+
     add_executable(test-omni-fc-protocol test/test-omni-fc-protocol.cpp)
     target_link_libraries(test-omni-fc-protocol PRIVATE omni llama llama-common ggml Threads::Threads)
     target_compile_features(test-omni-fc-protocol PRIVATE cxx_std_17)
     add_test(NAME test-omni-fc-protocol COMMAND test-omni-fc-protocol)
     set_tests_properties(test-omni-fc-protocol PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
+
+    add_executable(test-omni-simplex-tts-condition test/test-omni-simplex-tts-condition.cpp)
+    target_link_libraries(test-omni-simplex-tts-condition PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-simplex-tts-condition PRIVATE cxx_std_17)
+    add_test(NAME test-omni-simplex-tts-condition COMMAND test-omni-simplex-tts-condition)
+    set_tests_properties(test-omni-simplex-tts-condition PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 120)
+
+    add_executable(test-omni-simplex-turn-close test/test-omni-simplex-turn-close.cpp)
+    target_link_libraries(test-omni-simplex-turn-close PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-simplex-turn-close PRIVATE cxx_std_17)
+    add_test(NAME test-omni-simplex-turn-close COMMAND test-omni-simplex-turn-close)
+    set_tests_properties(test-omni-simplex-turn-close PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
+
+    add_executable(test-omni-htp-arbiter test/test-omni-htp-arbiter.cpp)
+    target_link_libraries(test-omni-htp-arbiter PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_include_directories(test-omni-htp-arbiter PRIVATE ../../src)
+    target_compile_features(test-omni-htp-arbiter PRIVATE cxx_std_17)
+    add_test(NAME test-omni-htp-arbiter COMMAND test-omni-htp-arbiter)
+    set_tests_properties(test-omni-htp-arbiter PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
 endif()
 
 # 双工模式测试

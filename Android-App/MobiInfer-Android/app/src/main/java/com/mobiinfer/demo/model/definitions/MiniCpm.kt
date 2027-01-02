@@ -129,6 +129,39 @@ internal val miniCpmO55SharedSidecarSha256 = mapOf(
     "vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf" to "28689a7736562b1936bf0056432f89f1bb66a469aaac78a5a4361ca3a904e0e2",
 )
 
+internal const val MINICPM_O55_OFFICIAL_HF_REPO = "IPADS-SAI/MiniCPM-o-5.5-MobiInfer"
+
+// Slim phone-runtime sidecar set for HQ3/HQ4 downloads (both HF and ModelScope).
+// Keeps both Chinese default (prompt_cache-nt4 + prompt_bundle_zh) and Natural English
+// (prompt_bundle_en/prompt_cache.gguf) voice presets while excluding redundant F32/F16
+// backups, 4x/legacy vision variants, hifigan2.gguf, and unused prompt_cache variants
+// (~6.9 GB saved per download). miniCpmO55SharedSidecarSha256 above retains all 40
+// hashes for legacy sidecar sharing.
+internal val miniCpmO55SlimBundleSidecars: List<PackageFile> = listOf(
+    "models/dspark-MiniCPM-o-5_5-IQ4_NL.gguf" to "shared/dspark-MiniCPM-o-5_5-IQ4_NL.gguf",
+    "vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf" to "shared/vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf",
+    "vision/MiniCPM-o-5-vision-F16-pad4320.gguf" to "shared/vision/MiniCPM-o-5-vision-F16-pad4320.gguf",
+    "audio/MiniCPM-o-5-audio-Q8_0.gguf" to "shared/audio/MiniCPM-o-5-audio-Q8_0.gguf",
+    "tts/MiniCPM-o-5-tts-Q8_0.gguf" to "shared/tts/MiniCPM-o-5-tts-Q8_0.gguf",
+    "tts/projector.gguf" to "shared/tts/projector.gguf",
+    "token2wav-gguf/encoder-Q8_0.gguf" to "shared/token2wav-gguf/encoder-Q8_0.gguf",
+    "token2wav-gguf/flow_matching-Q8_0.gguf" to "shared/token2wav-gguf/flow_matching-Q8_0.gguf",
+    "token2wav-gguf/flow_extra-Q8_0.gguf" to "shared/token2wav-gguf/flow_extra-Q8_0.gguf",
+    "token2wav-gguf/causal_hift-F16.gguf" to "shared/token2wav-gguf/causal_hift-F16.gguf",
+    "token2wav-gguf/prompt_cache-nt4.gguf" to "shared/token2wav-gguf/prompt_cache-nt4.gguf",
+    "token2wav-gguf/prompt_bundle_en/prompt_cache.gguf" to "shared/token2wav-gguf/prompt_bundle_en/prompt_cache.gguf",
+    "token2wav-gguf/prompt_bundle_zh/prompt_mel_btc_f32.bin" to "shared/token2wav-gguf/prompt_bundle_zh/prompt_mel_btc_f32.bin",
+    "token2wav-gguf/prompt_bundle_zh/prompt_meta.json" to "shared/token2wav-gguf/prompt_bundle_zh/prompt_meta.json",
+    "token2wav-gguf/prompt_bundle_zh/prompt_tokens_i32.bin" to "shared/token2wav-gguf/prompt_bundle_zh/prompt_tokens_i32.bin",
+    "token2wav-gguf/prompt_bundle_zh/spk_f32.bin" to "shared/token2wav-gguf/prompt_bundle_zh/spk_f32.bin",
+).map { (localPath, hfPath) ->
+    PackageFile(
+        path = localPath,
+        sha256 = miniCpmO55SharedSidecarSha256.getValue(localPath),
+        hfPath = hfPath,
+    )
+}
+
 private val miniCpmO55DuplexVision = DuplexVisionFiles(
     fastQ8 = "vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf",
     paddedF16 = "vision/MiniCPM-o-5-vision-F16-pad4320.gguf",
@@ -153,8 +186,13 @@ private fun miniCpmO55Bundle(
         "models/minicpm-o55-les-hexagon.gguf",
         crownRepoTier?.let { "cdd2dc4725005cbd057756e4bcccc3501966e4f022e6eae1cd10da2d5a37c686" },
         bytes = crownRepoTier?.let { 1_639_538_688L },
+        hfPath = crownRepoTier?.let { "$it/minicpm-o-5.5-trunk.gguf" },
     ),
-    source = ModelSource(crownRepoTier?.let { "fengerhu1/MiniCPM-o-5_5-35B-A3B-gguf-$it" }),
+    source = ModelSource(
+        msRepo = crownRepoTier?.let { "fengerhu1/MiniCPM-o-5_5-35B-A3B-gguf-$it" },
+        hfRepo = crownRepoTier?.let { MINICPM_O55_OFFICIAL_HF_REPO },
+        hfSubdir = crownRepoTier,
+    ),
     totalBytes = bytes,
     layers = 40,
     tier = tier,
@@ -162,6 +200,7 @@ private fun miniCpmO55Bundle(
     projector = PackageFile(
         visionFile, crownRepoTier?.let { miniCpmO55SharedSidecarSha256.getValue(visionFile) },
         bytes = crownRepoTier?.let { 1_121_189_888L },
+        hfPath = crownRepoTier?.let { "shared/$visionFile" },
     ),
     draft = PackageFile(
         "models/dspark-MiniCPM-o-5_5-IQ4_NL.gguf",
@@ -169,9 +208,11 @@ private fun miniCpmO55Bundle(
         else miniCpmO55SharedSidecarSha256.getValue("models/dspark-MiniCPM-o-5_5-IQ4_NL.gguf"),
         optional = true,
         bytes = crownRepoTier?.let { 230_027_264L },
+        hfPath = crownRepoTier?.let { "shared/dspark-MiniCPM-o-5_5-IQ4_NL.gguf" },
     ),
     expertsDir = "experts",
     expertsSha256 = expertsSha,
+    bundleSidecars = if (crownRepoTier != null) miniCpmO55SlimBundleSidecars else emptyList(),
     audioFileName = audioFile,
     ttsFileName = ttsFile,
     projectorFileName = "tts/projector.gguf",
@@ -186,7 +227,7 @@ internal val miniCpmO55 = listOf(
             quant = "IQ3_NL_G16",
             label = "HQ3",
             tier = Tier.IQ3_PURE_NPU,
-            bytes = 26_777_201_653L,
+            bytes = 19_896_700_823L,
             visionFile = "vision/MiniCPM-o-5-vision-F16-pad4320.gguf",
             audioFile = "audio/MiniCPM-o-5-audio-Q8_0.gguf",
             ttsFile = "tts/MiniCPM-o-5-tts-Q8_0.gguf",
@@ -201,7 +242,7 @@ internal val miniCpmO55 = listOf(
             quant = "IQ4_NL",
             label = "HQ4",
             tier = Tier.IQ4_PURE_NPU,
-            bytes = 30_803_732_944L,
+            bytes = 23_923_232_251L,
             visionFile = "vision/MiniCPM-o-5-vision-F16-pad4320.gguf",
             audioFile = "audio/MiniCPM-o-5-audio-Q8_0.gguf",
             ttsFile = "tts/MiniCPM-o-5-tts-Q8_0.gguf",

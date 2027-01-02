@@ -1,0 +1,19 @@
+{
+  "lock_version": 2,
+  "layer_id": "models/moss",
+  "layer_toml_sha256": "336898513eabdabf7ed63c8cb78deb657132acfee1727f8f1f27b265c96d0321",
+  "series_sha256": "1f76e9d7a8d0084fee7a7f477d2fbf95f9e74d51887cedfe3861153933531e36",
+  "patches": [
+    {
+      "name": "moss-image-dit.patch",
+      "sha256": "a0074f07ffcddc97051f651325311bc9fb437a2466228ff76338347594f0b7cf"
+    }
+  ],
+  "overlays": [
+    {
+      "path": "src/model/diffusion/moss_qkv_probe.hpp",
+      "mode": "100644",
+      "sha256": "7bebc26fc851a6715d9f0a752033d0d0267da46f41ffbdf228061d080b7ea403"
+    }
+  ]
+}

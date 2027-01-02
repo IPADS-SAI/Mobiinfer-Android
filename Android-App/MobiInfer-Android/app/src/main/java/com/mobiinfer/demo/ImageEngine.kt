@@ -137,7 +137,10 @@ internal data class ImageModelSession(
             weightsOverridePath = ModelStorage.imageWeightsOverridePath(context, model),
             paramsBackend = if (model.isH3Video) "diffusion=disk,te=cpu,vae=disk" else null,
             maxVram = maxVramOverride ?: if (model.isH3Video) "2" else null,
-            disablePrefetch = model.isH3Video,
+            // Streamed segments overlap the next segment's weight staging with
+            // compute inside the capacity-checked HTP budget instead of
+            // blocking wstart.
+            disablePrefetch = false,
             h3Video = model.isH3Video,
             backend = if (model.isH3Video) "diffusion=HTP0,te=cpu,vae=HTP0" else ImageEngine.DEFAULT_BACKEND,
         )
@@ -170,6 +173,9 @@ class ImageEngine private constructor(
     private constructor(context: Context) : this(context, autoInit = true, onNativeFree = null)
     companion object {
         private val TAG = ImageEngine::class.java.simpleName
+
+        @Volatile var serverFirstImageEnabled: Boolean = true
+        @Volatile var serverFirstVideoEnabled: Boolean = true
 
         // Stages reported by the native step callback (see imagegen_stage_t).
         // The step/steps pair only makes sense inside one stage.
@@ -214,10 +220,8 @@ class ImageEngine private constructor(
         }
 
         private const val INIT_TIMEOUT_MS = 30_000L
-
-        // A text encode never finishes this fast on a phone; anything shorter is
-        // a phase announcement mistaken for the end of the encode.
-        private const val MIN_ENCODE_MS = 100L
+        private const val MAX_VIDEO_DIMENSION = 4096L
+        private const val MAX_VIDEO_FPS = 240L
 
         // One bridge for the whole process; rebuilt engines re-point it.
         private val sharedBridge = Bridge(null)
@@ -377,45 +381,46 @@ class ImageEngine private constructor(
     @Volatile private var lastEncodeMs = 0L
     @Volatile private var lastDecodeMs = 0L
     @Volatile private var lastStepMs = 0L
+    private var samplingSteps = ImageTimingEstimator.StepProgress()
 
-    /** Wall time from the draw's start to its first denoising step. */
+    /** Wall time from the start of encoding to the start of denoising. */
     val encodeMs: Long get() = lastEncodeMs
 
-    /** Wall time of the last denoising step; 0 before the first one. */
+    /** Mean wall time of completed denoising steps in the first pass. */
     val stepMs: Long get() = lastStepMs
 
     /** Wall time of the VAE decode; 0 until it has run. */
     val decodeMs: Long get() = lastDecodeMs
 
-    /**
-     * Called by the progress bridge; [elapsed] is the step's own duration.
-     *
-     * [step] matters: the wrapper announces every phase change as a step-less
-     * event, so the first SAMPLING event is "denoising is starting", not "the
-     * first step is done". Measuring the encode phase on that event produced a
-     * ~1 ms encode time (the announcement lands as the encoder exits), which
-     * was then saved and made every later estimate jump straight to the end of
-     * the encoding band.
-     */
-    internal fun onNativeStep(stage: Int, step: Int, elapsedMs: Double) {
-        val now = SystemClock.elapsedRealtime()
+    internal fun onNativeStep(
+        pass: Int,
+        stage: Int,
+        step: Int,
+        steps: Int,
+        uploading: Boolean = false,
+        nowMs: Long = SystemClock.elapsedRealtime(),
+    ) {
+        if (uploading && (stage == STAGE_SAMPLING || stage == STAGE_DECODING)) return
         when (stage) {
+            STAGE_ENCODING -> if (step == 0 && steps == 0) encodeStartedAt = nowMs
             STAGE_SAMPLING -> {
-                if (samplingStartedAt == 0L) samplingStartedAt = now
-                // Only a real step finishes the encode phase.
-                if (step > 0 && lastEncodeMs == 0L && encodeStartedAt > 0L) {
-                    val measured = now - encodeStartedAt
-                    // A sub-100 ms reading cannot be a real text encode on this
-                    // hardware; keep the previous value instead of poisoning the
-                    // stored one.
-                    if (measured >= MIN_ENCODE_MS) lastEncodeMs = measured
+                if (samplingStartedAt == 0L) {
+                    samplingStartedAt = nowMs
+                    if (encodeStartedAt > 0L) lastEncodeMs = nowMs - encodeStartedAt
                 }
-                if (elapsedMs > 0.0) lastStepMs = elapsedMs.toLong()
+                if (pass <= 1) {
+                    samplingSteps = samplingSteps.record(
+                        step = step,
+                        steps = steps,
+                        nowMs = nowMs,
+                        startedAtMs = samplingStartedAt,
+                        minStepMs = ImageTimingEstimator.MIN_PLAUSIBLE_STEP_MS,
+                    )
+                    lastStepMs = samplingSteps.measuredPerStepMs(samplingStartedAt)?.toLong() ?: 0L
+                }
             }
-            STAGE_DECODING -> {
-                if (decodeStartedAt == 0L) decodeStartedAt = now
-            }
-            STAGE_RELOADING -> Unit
+            STAGE_DECODING -> if (decodeStartedAt == 0L) decodeStartedAt = nowMs
+            STAGE_DONE -> if (decodeStartedAt > 0L) lastDecodeMs = nowMs - decodeStartedAt
         }
     }
 
@@ -442,7 +447,8 @@ class ImageEngine private constructor(
         diffusionModelPath: String, llmPath: String, vaePath: String, connectorsPath: String,
         llmVisionPath: String, audioVaePath: String, weightsOverridePath: String,
         maxVram: String, disablePrefetch: Boolean, paramsBackend: String,
-        nThreads: Int, backend: String, hexagonArch: String
+        nThreads: Int, backend: String,
+        hexagonArch: Int, hexagonStatus: Int, ramTier: Int, vmemTier: Int, policyFlags: Int,
     ): Boolean
     private external fun nativeGenerateVideo(
         prompt: String, width: Int, height: Int, frames: Int, fps: Int, steps: Int,
@@ -598,7 +604,7 @@ class ImageEngine private constructor(
             // Timings are recorded even when no UI is listening: they belong
             // to the engine, and the listener is installed late (after a model
             // load) or removed right after a draw.
-            current.onNativeStep(stage, step, elapsedMs)
+            current.onNativeStep(pass, stage, step, steps)
             return current.progressListener?.onStep(pass, stage, step, steps, elapsedMs) ?: true
         }
 
@@ -691,6 +697,7 @@ class ImageEngine private constructor(
             return@withContext false
         }
         val appCtx = requireNotNull(context)
+        // Still-image callers reach this point inside the image lease, after any required chat release.
         val policy = LlamaEngine.runtimeCapabilities?.imagePolicy(RuntimeCapabilities.lowMemory(appCtx))
         if (policy == null) {
             lastError = appCtx.getString(R.string.imagegen_backend_unavailable)
@@ -742,7 +749,9 @@ class ImageEngine private constructor(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "", connectorsPath ?: "",
                     llmVisionPath ?: "", audioVaePath ?: "", weightsOverridePath ?: "",
                     maxVram ?: "", disablePrefetch, paramsBackend ?: "",
-                    nThreads, backend, policy.arch.toString()
+                    nThreads, backend,
+                    policy.arch, policy.status.nativeCode, policy.ramTier.nativeCode,
+                    policy.vmemTier.nativeCode, policy.flags,
                 )
             } else if (useExtInit) {
                 // The MoE provider can dlopen libmobiinfer.so before either chat or TTS starts.
@@ -870,20 +879,49 @@ class ImageEngine private constructor(
                 lastError = outcome
                 return@withContext null
             }
-            val rgb = result[0] as? ByteArray
-            val pcm = result[1] as? FloatArray ?: FloatArray(0)
-            val meta = result[2] as? LongArray
+            val rgb = result.getOrNull(0) as? ByteArray
+            val pcm = result.getOrNull(1) as? FloatArray ?: FloatArray(0)
+            val meta = result.getOrNull(2) as? LongArray
             if (rgb == null || meta == null || meta.size < 8) {
                 outcome = "video native result malformed"
                 _state.value = ImageState.Error(RuntimeException(outcome))
                 lastError = outcome
                 return@withContext null
             }
+            val outWidth = meta[0]
+            val outHeight = meta[1]
+            val outFrames = meta[2]
+            val outFps = meta[3]
+            val outSampleRate = meta[4]
+            val outChannels = meta[5]
+            val outSampleCount = meta[6]
+            val expectedRgbBytes = if (outWidth in 1L..MAX_VIDEO_DIMENSION &&
+                outHeight in 1L..MAX_VIDEO_DIMENSION &&
+                outFrames in 1L..Int.MAX_VALUE.toLong() &&
+                outFps in 1L..MAX_VIDEO_FPS
+            ) {
+                val frameBytes = outWidth * outHeight * 3L
+                if (outFrames <= Int.MAX_VALUE.toLong() / frameBytes) frameBytes * outFrames else -1L
+            } else {
+                -1L
+            }
+            val sampleRateOutOfRange = outSampleRate < 0L || outSampleRate > Int.MAX_VALUE.toLong()
+            val channelsOutOfRange = outChannels < 0L || outChannels > Int.MAX_VALUE.toLong()
+            val audioInvalid = outSampleCount < 0L || sampleRateOutOfRange || channelsOutOfRange ||
+                (outSampleCount > 0L && (outChannels == 0L || outSampleRate == 0L ||
+                    outSampleCount > Int.MAX_VALUE.toLong() / outChannels ||
+                    pcm.size.toLong() < outSampleCount * outChannels))
+            if (expectedRgbBytes <= 0L || rgb.size.toLong() != expectedRgbBytes || audioInvalid) {
+                outcome = "video native result dimensions or payload length invalid"
+                _state.value = ImageState.Error(RuntimeException(outcome))
+                lastError = outcome
+                return@withContext null
+            }
             val out = VideoGenResult(
-                width = meta[0].toInt(), height = meta[1].toInt(), frames = meta[2].toInt(),
-                fps = meta[3].toInt(), rgb = rgb, pcm = pcm,
-                sampleRate = meta[4].toInt(), channels = meta[5].toInt(),
-                sampleCount = meta[6], seed = meta[7],
+                width = outWidth.toInt(), height = outHeight.toInt(), frames = outFrames.toInt(),
+                fps = outFps.toInt(), rgb = rgb, pcm = pcm,
+                sampleRate = outSampleRate.toInt(), channels = outChannels.toInt(),
+                sampleCount = outSampleCount, seed = meta[7],
             )
             outcome = "ok seed=${out.seed}"
             _state.value = ImageState.Ready
@@ -977,6 +1015,7 @@ class ImageEngine private constructor(
             lastEncodeMs = 0L
             lastDecodeMs = 0L
             lastStepMs = 0L
+            samplingSteps = ImageTimingEstimator.StepProgress()
             samplingStartedAt = 0L
             decodeStartedAt = 0L
             encodeStartedAt = SystemClock.elapsedRealtime()
@@ -996,12 +1035,8 @@ class ImageEngine private constructor(
                 return null
             }
             outcome = "ok seed=$usedSeed"
-            // Settle the decode timer: the draw ends inside it and is never
-            // "left" the way the other phases are. Guarded, because the native
-            // side only announces the decode through the listener: if that
-            // listener was replaced mid-draw the start is still 0 and the
-            // subtraction would report the whole run as decode time.
-            if (decodeStartedAt > 0L) {
+            // Older native libraries finish the draw without a DONE event.
+            if (lastDecodeMs == 0L && decodeStartedAt > 0L) {
                 lastDecodeMs = SystemClock.elapsedRealtime() - decodeStartedAt
             }
             _state.value = ImageState.Ready
@@ -1050,6 +1085,7 @@ class ImageEngine private constructor(
                 instance = null
             }
         }
+        ImageLocalApiController.stopSilentLoopbackListener()
     }
 
     /** True once destroy() ran; such an engine can no longer be used. */

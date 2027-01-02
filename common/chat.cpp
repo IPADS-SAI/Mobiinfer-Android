@@ -20,6 +20,7 @@
 #include <ctime>
 #include <exception>
 #include <functional>
+#include <mutex>
 
 #include <optional>
 #include <sstream>
@@ -285,6 +286,25 @@ struct common_chat_templates {
     bool has_explicit_template;  // Model had builtin template or template overridden was specified.
     std::unique_ptr<common_chat_template> template_default;  // always set (defaults to chatml)
     std::unique_ptr<common_chat_template> template_tool_use;
+
+    // Differential analysis depends only on the immutable template. Parser and
+    // grammar generation below still use the inputs of each individual request.
+    mutable std::once_flag analysis_once_default;
+    mutable std::once_flag analysis_once_tool_use;
+    mutable std::unique_ptr<autoparser::autoparser> analysis_default;
+    mutable std::unique_ptr<autoparser::autoparser> analysis_tool_use;
+
+    const autoparser::autoparser & get_analysis(const common_chat_template & tmpl) const {
+        const bool is_default = &tmpl == template_default.get();
+        auto & once = is_default ? analysis_once_default : analysis_once_tool_use;
+        auto & analysis = is_default ? analysis_default : analysis_tool_use;
+        std::call_once(once, [&] {
+            auto result = std::make_unique<autoparser::autoparser>();
+            result->analyze_template(tmpl);
+            analysis = std::move(result);
+        });
+        return *analysis;
+    }
 };
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
@@ -2744,8 +2764,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
 
     try {
         LOG_DBG("%s: using differential autoparser\n", __func__);
-        struct autoparser::autoparser autoparser;
-        autoparser.analyze_template(tmpl);
+        // A template can use the clock builtin to change its structure. Keep
+        // probing those templates per request rather than caching stale markers.
+        const bool cache_analysis = src.find("strftime_now") == std::string::npos;
+        struct autoparser::autoparser dynamic_analysis;
+        if (!cache_analysis) {
+            dynamic_analysis.analyze_template(tmpl);
+        }
+        const auto & autoparser = cache_analysis ? tmpls->get_analysis(tmpl) : dynamic_analysis;
         auto auto_params = autoparser::peg_generator::generate_parser(tmpl, params, autoparser);
 
         std::vector<common_chat_msg_delimiter> delimiters;

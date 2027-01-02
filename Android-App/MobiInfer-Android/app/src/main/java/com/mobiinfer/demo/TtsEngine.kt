@@ -9,13 +9,18 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,26 +63,11 @@ class TtsEngine private constructor(
         evictIdlePeersProcessWide(targets)
     },
     private val modelPathsProvider: () -> ModelPaths? = {
-        context?.let { ctx ->
-            val model = LlamaEngine.getSelectedModel(ctx)
-            val baseLmPath = LlamaEngine.modelPath(ctx)
-            val acousticPath = LlamaEngine.acousticPath(ctx)
-            val baseFile = File(baseLmPath)
-            val acousticFile = acousticPath?.let { File(it) }
-            val footprintBytes = (if (baseFile.isFile) baseFile.length() else 0L) +
-                (if (acousticFile?.isFile == true) acousticFile.length() else 0L)
-            ModelPaths(
-                modelId = model.id,
-                baseLmPath = baseLmPath,
-                acousticPath = acousticPath,
-                baseExists = baseFile.exists(),
-                acousticExists = acousticFile?.exists() == true,
-                footprintBytes = footprintBytes,
-            )
-        }
+        context?.let { modelPaths(it, LlamaEngine.getSelectedModel(it)) }
     },
     private val initOmniOverride: ((baseLmPath: String, acousticPath: String) -> Boolean)? = null,
     private val generateOverride: ((text: String, cfgValue: Float, timesteps: Int, refWavPath: String, outputPath: String) -> Boolean)? = null,
+    private val cancelOverride: (() -> Unit)? = null,
     private val freeOmniOverride: (() -> Unit)? = null,
     private val logInfo: (String) -> Unit = { Log.i(TAG, it) },
     private val logWarn: (String, Throwable?) -> Unit = { msg, err ->
@@ -99,6 +89,19 @@ class TtsEngine private constructor(
 
     companion object {
         private val TAG = TtsEngine::class.java.simpleName
+
+        private fun modelPaths(context: Context, model: ModelInfo): ModelPaths {
+            val base = File(ModelStorage.modelPath(context, model))
+            val acoustic = ModelStorage.acousticPath(context, model)?.let(::File)
+            return ModelPaths(
+                modelId = model.id,
+                baseLmPath = base.path,
+                acousticPath = acoustic?.path,
+                baseExists = base.isFile,
+                acousticExists = acoustic?.isFile == true,
+                footprintBytes = base.length() + (acoustic?.length() ?: 0L),
+            )
+        }
 
         // Shared single-thread dispatcher across instances so a quick re-open
         // serializes init/load strictly after the previous instance's nativeOmniFree().
@@ -132,7 +135,6 @@ class TtsEngine private constructor(
          */
         internal suspend fun releaseIdleIfUnowned(): Boolean {
             val engine = getInstanceOrNull() ?: return true
-            if (!engine.isLoaded) return true
             if (isBusyProcessWide()) return false
             return engine.unloadIfIdle()
         }
@@ -205,6 +207,7 @@ class TtsEngine private constructor(
             },
             initOmni: (String, String) -> Boolean = { _, _ -> true },
             generate: (String, Float, Int, String, String) -> Boolean = { _, _, _, _, _ -> true },
+            cancel: () -> Unit = {},
             freeOmni: () -> Unit = {},
             nativeReady: Boolean = true,
             nativeInitFailure: Exception? = null,
@@ -226,6 +229,7 @@ class TtsEngine private constructor(
             modelPathsProvider = modelPaths,
             initOmniOverride = initOmni,
             generateOverride = generate,
+            cancelOverride = cancel,
             freeOmniOverride = freeOmni,
             logInfo = {},
             logWarn = { _, _ -> },
@@ -245,6 +249,9 @@ class TtsEngine private constructor(
     private val ttsDispatcher = dispatcher
     private val ttsScope = CoroutineScope(ttsDispatcher + SupervisorJob())
     private val destroyed = AtomicBoolean(false)
+    private val loadMutex = Mutex()
+    private var loadedPaths: ModelPaths? = null
+    private var loadedForReadAloud = false
     private val nativeLibLoaded = AtomicBoolean(false)
 
     @Volatile
@@ -270,10 +277,19 @@ class TtsEngine private constructor(
         text: String, cfgValue: Float, timesteps: Int,
         refWavPath: String, outputPath: String
     ): Boolean
+    private external fun nativeTtsPrepareGeneration()
+    private external fun nativeTtsCancel()
     private external fun nativeOmniFree()
 
+    fun cancel() {
+        if (_state.value !is TtsState.Generating) return
+        cancelOverride?.invoke() ?: nativeTtsCancel()
+    }
+
+    private val nativeInitJob: Job?
+
     init {
-        if (autoLoadNative) {
+        nativeInitJob = if (autoLoadNative) {
             ttsScope.launch {
                 if (destroyed.get()) return@launch
                 try {
@@ -321,7 +337,7 @@ class TtsEngine private constructor(
                     _state.value = TtsState.Error(e)
                 }
             }
-        }
+        } else null
     }
 
     private suspend fun evaluateTtsCapability(footprintBytes: Long): EngineCapabilityArbitrator.ArbitrationDecision =
@@ -337,9 +353,26 @@ class TtsEngine private constructor(
             quarantine = quarantine,
         )
 
-    suspend fun loadModel(): Boolean = withContext(ttsDispatcher) {
+    suspend fun loadModel(): Boolean = loadModel(allowPeerEviction = true, modelPathsProvider)
+
+    internal suspend fun loadReadAloudModel(model: ModelInfo): Boolean =
+        loadModel(allowPeerEviction = false) {
+            context?.let { modelPaths(it, model) } ?: modelPathsProvider()
+        }
+
+    private suspend fun loadModel(
+        allowPeerEviction: Boolean,
+        resolvePaths: () -> ModelPaths?,
+    ): Boolean = loadMutex.withLock {
+        nativeInitJob?.join()
+        loadModelOnDispatcher(allowPeerEviction, resolvePaths)
+    }
+
+    private suspend fun loadModelOnDispatcher(
+        allowPeerEviction: Boolean,
+        resolvePaths: () -> ModelPaths?,
+    ): Boolean = withContext(ttsDispatcher) {
         if (destroyed.get()) return@withContext false
-        if (isLoaded && _state.value is TtsState.Ready) return@withContext true
         val initErr = nativeInitError
         if (initErr != null || !nativeLibLoaded.get()) {
             val failure = initErr ?: IllegalStateException("TTS native library is not loaded")
@@ -348,10 +381,18 @@ class TtsEngine private constructor(
             return@withContext false
         }
 
-        val paths = modelPathsProvider() ?: run {
+        val paths = resolvePaths() ?: run {
             val e = RuntimeException("TTS model configuration unavailable")
             isLoaded = false
             _state.value = TtsState.Error(e)
+            return@withContext false
+        }
+        if (isLoaded && loadedPaths == paths && _state.value is TtsState.Ready) {
+            if (allowPeerEviction) loadedForReadAloud = false
+            return@withContext true
+        }
+        // A chat read must not displace a model owned by the dedicated TTS screen.
+        if (isLoaded && ((!allowPeerEviction && !loadedForReadAloud) || !unloadIfIdle())) {
             return@withContext false
         }
         val baseLmPath = paths.baseLmPath
@@ -377,7 +418,7 @@ class TtsEngine private constructor(
         var decision = evaluateTtsCapability(paths.footprintBytes)
         lastArbitrationDecision = decision
 
-        if (decision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST) {
+        if (allowPeerEviction && decision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST) {
             logRuntime("Releasing idle peer stack(s) before TTS load: ${decision.formatDiagnosticSummary()}")
             val evicted = try {
                 evictIdlePeers(decision.evictTargets)
@@ -404,6 +445,13 @@ class TtsEngine private constructor(
             lastArbitrationDecision = decision
         }
 
+        if (!allowPeerEviction &&
+            decision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST
+        ) {
+            logRuntime("Read-aloud TTS skipped to preserve resident peer stack: ${decision.formatDiagnosticSummary()}")
+            return@withContext false
+        }
+
         if (!decision.isPermitted ||
             decision.status == EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST
         ) {
@@ -423,9 +471,10 @@ class TtsEngine private constructor(
             logRuntime("TTS admitted under constrained window: ${decision.formatDiagnosticSummary()}")
         }
 
+        if (destroyed.get()) return@withContext false
         try {
             _state.value = TtsState.LoadingModel
-            logInfo("Initializing VoxCPM2 runtime: baseLm=$baseLmPath acoustic=$acousticPath")
+            logInfo("Initializing VoxCPM runtime")
             val ok = initOmniOverride?.invoke(baseLmPath, acousticPath)
                 ?: nativeInitOmni(baseLmPath, acousticPath)
             if (!ok) {
@@ -436,6 +485,8 @@ class TtsEngine private constructor(
                 return@withContext false
             }
             sessionFaults.clear(EngineCapabilityArbitrator.EngineKind.TTS)
+            loadedPaths = paths
+            loadedForReadAloud = !allowPeerEviction
             isLoaded = true
             sampleRate = 48000 // VoxCPM2 native output
             _state.value = TtsState.Ready
@@ -475,15 +526,21 @@ class TtsEngine private constructor(
         cfgValue: Float = 2.0f,
         timesteps: Int = 5,
         referenceWavPath: String? = null,
-        outputPath: String
+        outputPath: String,
+        expectedModelId: String? = null,
     ): Boolean = withContext(ttsDispatcher) {
         if (destroyed.get()) return@withContext false
         check(isLoaded) { "TTS engine not loaded" }
+        check(expectedModelId == null || loadedPaths?.modelId == expectedModelId) { "TTS model changed" }
         check(text.isNotBlank()) { "Text must not be empty" }
-        check(_state.value is TtsState.Ready) { "Engine not ready: ${_state.value}" }
+        check(_state.value is TtsState.Ready || _state.value is TtsState.Error) {
+            "Engine not ready: ${_state.value}"
+        }
 
         try {
+            if (generateOverride == null) nativeTtsPrepareGeneration()
             _state.value = TtsState.Generating
+            currentCoroutineContext().ensureActive()
             logInfo("Generating speech: len=${text.length} cfg=$cfgValue steps=$timesteps refAudio=${referenceWavPath != null}")
 
             val ok = generateOverride?.invoke(
@@ -500,13 +557,14 @@ class TtsEngine private constructor(
                 outputPath
             )
 
+            currentCoroutineContext().ensureActive()
             if (!ok) {
                 val e = RuntimeException("TTS generation failed")
                 _state.value = TtsState.Error(e)
                 return@withContext false
             }
 
-            logInfo("Speech generated: $outputPath (${File(outputPath).length() / 1024} KB)")
+            logInfo("Speech generated: ${File(outputPath).length() / 1024} KB")
             _state.value = TtsState.Ready
             return@withContext true
         } catch (e: CancellationException) {
@@ -521,6 +579,12 @@ class TtsEngine private constructor(
         }
     }
 
+    internal suspend fun unloadReadAloudModel(modelId: String) {
+        withContext(NonCancellable + ttsDispatcher) {
+            if (loadedForReadAloud && loadedPaths?.modelId == modelId) unloadIfIdle()
+        }
+    }
+
     internal suspend fun unloadIfIdle(): Boolean = withContext(NonCancellable + ttsDispatcher) {
         if (destroyed.get() || !isLoaded) return@withContext true
         val current = _state.value
@@ -531,7 +595,9 @@ class TtsEngine private constructor(
             freeOmniOverride?.invoke() ?: nativeOmniFree()
             isLoaded = false
             _state.value = if (nativeLibLoaded.get()) TtsState.Initializing else TtsState.Uninitialized
-            logRuntime("Released idle TTS model for peer engine headroom")
+            loadedPaths = null
+            loadedForReadAloud = false
+            logRuntime("Released idle TTS model")
             true
         } catch (e: CancellationException) {
             throw e

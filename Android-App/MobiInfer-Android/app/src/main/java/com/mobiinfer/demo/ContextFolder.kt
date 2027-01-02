@@ -538,7 +538,22 @@ object ContextFolder {
     ): FoldResult {
         val cleanSystem = systemPrompt?.takeIf { it.isNotBlank() }
         val toolOverheadTokens = estimateToolOverheadTokens(toolSchemasJson)
-        val rawMessages = assembleMessages(cleanSystem, history, currentMessages)
+        val validCheckpoint = existingCheckpoint?.takeIf {
+            policy.enabled && it.coveredHistoryCount in 1..history.size
+        }
+        val baseOffset = validCheckpoint?.coveredHistoryCount ?: 0
+        val activeHistory = if (validCheckpoint != null) {
+            history.subList(baseOffset, history.size)
+        } else {
+            history
+        }
+        // A frozen checkpoint already replaces the covered transcript. Estimate
+        // only the prompt we can send, without rescanning that growing prefix.
+        val rawMessages = if (validCheckpoint != null) {
+            assembleWithCheckpoint(cleanSystem, validCheckpoint, activeHistory, currentMessages)
+        } else {
+            assembleMessages(cleanSystem, history, currentMessages)
+        }
         val rawUnscaledTokens = estimateMessagesTokens(rawMessages) + toolOverheadTokens
         val originalEstTokens = scaleTokens(rawUnscaledTokens, tokenScaleFactor)
         val triggerTokens = policy.foldTriggerTokens(contextSize)
@@ -630,14 +645,6 @@ object ContextFolder {
                 ),
                 checkpoint = null,
             )
-        }
-
-        val validCheckpoint = existingCheckpoint?.takeIf { it.coveredHistoryCount in 1..history.size }
-        val baseOffset = validCheckpoint?.coveredHistoryCount ?: 0
-        val activeHistory = if (validCheckpoint != null) {
-            history.subList(baseOffset, history.size)
-        } else {
-            history
         }
 
         // Stage 1 (Micro-Compact): Compact older tool / web-search observation messages
@@ -1375,12 +1382,13 @@ object ContextFolder {
         val markerTokens = DocumentTextExtractor.estimateTokens(CURRENT_TOOL_TRUNCATION_MARKER)
         val bodyBudget = (maxTokens - markerTokens).coerceAtLeast(12)
 
-        var cost = 0.0
+        // Use the estimator's exact weights (one token per ASCII digit) so the cut respects the budget.
+        val budgetHundredths = bodyBudget.toLong() * 100
+        var cost = 0L
         var hardCut = 0
         while (hardCut < inner.length) {
-            val ch = inner[hardCut]
-            val charCost = if (ch.code >= 0x2E80) 0.85 else 0.28
-            if (kotlin.math.ceil(cost + charCost) > bodyBudget) {
+            val charCost = DocumentTextExtractor.tokenWeightHundredths(inner[hardCut])
+            if (cost + charCost > budgetHundredths) {
                 break
             }
             cost += charCost

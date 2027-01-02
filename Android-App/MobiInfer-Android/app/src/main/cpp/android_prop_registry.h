@@ -32,6 +32,8 @@ inline constexpr const char * kHtpPoll              = "debug.mobiinfer.htp_poll"
 inline constexpr const char * kHtpProfile           = "debug.mobiinfer.htp_profile";
 inline constexpr const char * kHtpSessions          = "debug.mobiinfer.htp_sessions";
 inline constexpr const char * kHexagonMbuf          = "debug.mobiinfer.hexagon_mbuf";
+inline constexpr const char * kOmniTtsGpuLayers     = "debug.mobiinfer.omni_tts_gpu_layers";
+inline constexpr const char * kOmniVideoSpeechBudget = "debug.mobiinfer.omni_video_speech_budget";
 inline constexpr const char * kDmaPaceMode          = "debug.mobiinfer.dma_pace_mode";
 inline constexpr const char * kHyperOsDmaBufCap     = "debug.mobiinfer.hyperos_dmabuf_cap";
 
@@ -60,12 +62,15 @@ inline constexpr const char * kKvsnap               = "debug.mobiinfer.kvsnap";
 inline constexpr const char * kKvsnapMaxEntries     = "debug.mobiinfer.kvsnap_max_entries";
 inline constexpr const char * kKvsnapMaxMb          = "debug.mobiinfer.kvsnap_max_mb";
 inline constexpr const char * kKvsnapDir            = "debug.mobiinfer.kvsnap_dir";
+inline constexpr const char * kOmniPrefixSnapshot   = "debug.mobiinfer.omni_prefix_snapshot";
 inline constexpr const char * kCacheRamMib          = "debug.mobiinfer.cache_ram_mib";
 inline constexpr const char * kDynamicWindow        = "debug.mobiinfer.dynamic_window";
 inline constexpr const char * kSharedPfDecPool      = "debug.mobiinfer.shared_pf_dec_pool";
 inline constexpr const char * kChunkPaging          = "debug.mobiinfer.chunk_paging";
 inline constexpr const char * kGdnDeferredCommit    = "debug.mobiinfer.gdn_deferred_commit";
 inline constexpr const char * kPrewarmPin           = "debug.mobiinfer.prewarm_pin";
+inline constexpr const char * kPrewarmFillEmpty     = "debug.mobiinfer.prewarm_fill_empty";
+inline constexpr const char * kHotCachePath         = "debug.mobiinfer.hot_cache_path";
 
 // Pressure watermarks
 inline constexpr const char * kPressureLowMb        = "debug.mobiinfer.pressure_low_mb";

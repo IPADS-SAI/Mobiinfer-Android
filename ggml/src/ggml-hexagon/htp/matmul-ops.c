@@ -10772,7 +10772,7 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
         return map_status;
     }
 
-    const bool all_skipped = (n_skipped == (uint32_t) n_ids * act_nrows);
+    const bool all_skipped = (n_skipped == (uint32_t) n_ids * ids->ne[1]);
     const bool use_hmx = !all_skipped && htp_mmid_use_hmx(octx, mmctx, matrix_row_counts, act_nrows);
     if (n_skipped > 0 && octx->op_params[0] == 0) {
         if (!all_skipped && !use_hmx && act_up != NULL && octx->ctx->mdev.count <= 1) {
@@ -11044,7 +11044,7 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
             }
         }
     }
-    if (n_skipped == (uint32_t) n_ids * act_nrows) {
+    if (n_skipped == (uint32_t) n_ids * ids->ne[1]) {
         htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
         if (mapping_buf && mapping_buf != octx->ctx->ddr_spad_base) {
             free(mapping_buf);

@@ -49,6 +49,7 @@ HEXAGON_HOST_TEST_SCRIPTS=(
     ggml/src/ggml-hexagon/tests/run-repack-unaligned-k-test.sh
     ggml/src/ggml-hexagon/tests/run-shexp-vtcm-pin-test.sh
     ggml/src/ggml-hexagon/tests/run-slab-nx-colocated-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-solve-tri-kparams-test.sh
     ggml/src/ggml-hexagon/tests/run-swiglu-mmid-fusion-test.sh
     ggml/src/ggml-hexagon/tests/run-top-k-mask-fusion-test.sh
     ggml/src/ggml-hexagon/tests/run-wide-chunk-routes-test.sh
@@ -77,6 +78,8 @@ SKIP_ANDROID=0
 SKIP_PYTHON=0
 
 HTP_LIB_DIR="$REPO_ROOT/Android-App/MobiInfer-Android/app/src/main/jniLibs/arm64-v8a"
+HTP_IMG_LIB_DIR=""
+REQUIRE_HTP_IMG=0
 HTP_ARCHS="v73,v75,v79,v81,v85"
 OBJDUMP_BIN=""
 L1_SIM=0
@@ -135,6 +138,9 @@ L0 (Offline Fast Gate) options:
 L1 (HTP ABI / ELF Gate) options:
   --htp-lib-dir <dir>      Directory with libggml-htp-v*.so skels
                            (default: Android-App/MobiInfer-Android/app/src/main/jniLibs/arm64-v8a)
+  --htp-img-lib-dir <dir>  Directory with libggml-htp-img-v*.so imagegen skels
+                           (default: same as --htp-lib-dir; audited whenever present)
+  --require-htp-img        Fail L1 if any libggml-htp-img-v*.so for --htp-archs is missing
   --htp-archs <csv>        Architectures to audit (default: v73,v75,v79,v81,v85)
   --objdump <path>         Path to hexagon-llvm-objdump (auto-detected via HEXAGON_TOOLS_ROOT/PATH)
   --sim                    Discover & run ggml/src/ggml-hexagon/tests/run-*-sim-test.sh in parallel
@@ -186,6 +192,8 @@ while [[ $# -gt 0 ]]; do
         --skip-android)    SKIP_ANDROID=1; shift ;;
         --skip-python)     SKIP_PYTHON=1; shift ;;
         --htp-lib-dir)     HTP_LIB_DIR="${2:-}"; shift 2 ;;
+        --htp-img-lib-dir) HTP_IMG_LIB_DIR="${2:-}"; shift 2 ;;
+        --require-htp-img) REQUIRE_HTP_IMG=1; shift ;;
         --htp-archs)       HTP_ARCHS="${2:-}"; shift 2 ;;
         --objdump)         OBJDUMP_BIN="${2:-}"; shift 2 ;;
         --sim)             L1_SIM=1; shift ;;
@@ -425,12 +433,24 @@ run_tier_l0() {
             "python3 -B bench/t2i/run_t2i_bench.py --self-test && python3 -B -m unittest -v bench/t2i/test_t2i_bench.py"
         run_check L0 "bench_device_regress_unittest" \
             "python3 -B -m unittest -v bench/device_regress/test_device_regress.py"
+        run_check L0 "bench_omni_duplex_ab_unittest" \
+            "python3 -B -m unittest discover -s bench/omni_duplex_ab -p 'test_*.py' -v"
         run_check L0 "bench_qwen4_multiturn_unittest" \
             "cd bench/qwen4-multiturn && python3 -B -m unittest -v test_run.py"
         run_check L0 "tools_imagegen_prepare_sdcpp" \
             "python3 -B -m unittest -v tools/imagegen/test_prepare_sdcpp.py"
+        run_check L0 "tools_imagegen_minimax_h3_regression" \
+            "python3 -B -m unittest -v tools/imagegen/test_minimax_h3_device_regression.py"
         run_check L0 "tools_linux_shell_prepare" \
             "python3 -B -m unittest -v Android-App/MobiInfer-Android/tools/linux-shell/test_prepare.py"
+        run_check L0 "omni_minicpmo55_converter" \
+            "python3 -B tests/test-minicpmo55-converter.py"
+        run_check L0 "omni_minicpmo55_chat_template" \
+            "python3 -B tests/test-minicpmo55-chat-template.py"
+        run_check L0 "omni_duplex_regression_selftest" \
+            "python3 -B tools/omni/test/test_duplex_regression_selftest.py"
+        run_check L0 "omni_draft_adapter_selftest" \
+            "python3 -B tools/omni/convert/adapt_v47_draft_to_o55.py --self-test"
         # tools/moe/test_solve_k.py is excluded (stale import format_vs_base/plan_scenario absent from solve_k.py).
         run_check L0 "tools_moe_unittests" \
             "python3 -B -m unittest -v tools/moe/test_analyze_host_bubbles.py tools/moe/test_analyze_rtt.py tools/moe/test_fw_probe.py tools/moe/test_gate_diff.py tools/moe/test_pack_hexagon.py tools/moe/test_reorder_experts_hotcold.py tools/moe/test_rounding_audit.py tools/moe/test_sdcpp_experts.py tools/moe/test_strip_experts.py tools/moe/test_verify_io.py"
@@ -440,6 +460,8 @@ run_tier_l0() {
             "python3 -B -m unittest -v tools/moe/ptq/test_nl_packers.py"
         run_check L0 "tools_residual_proj_unittest" \
             "python3 -B -m unittest -v tools/residual_proj/test_extract_residual_proj.py"
+        run_check L0 "tools_omni_moss_tts_unittest" \
+            "python3 -B -m unittest discover -s tools/omni/moss_tts -p 'test_*.py' -v"
     else
         record_result L0 "offline_python_and_shell" "skipped" "0" "" "--skip-python"
     fi
@@ -504,9 +526,26 @@ cur_re = re.compile(r"\b(v(\d+))\.cur\s*=\s*vmem")
 lit_vand_cur = re.compile(r"\bvand\(v\d+\.cur\b")
 qf16_const_re = re.compile(r"##?0x5082\b")
 arch_re = re.compile(r"v(\d+)\.so$")
+# Pre-refactor upstream ggml-hexagon functions in libggml-htp-img-v*.so that
+# still carry legacy >0xf80 stack frames or v73/v75 cur_qf32 reloads
+# (main libggml-htp-v*.so enforces 0 across all arches; v79 imagegen enforces 0 cur_qf32).
+img_pred_spill_baseline = {
+    "compute_row_sort",
+    "fa_softmax_impl",
+    "flash_attn_ext_f16_thread",
+    "mrope_cache_init",
+    "geglu_f16",
+    "swiglu_oai_f16",
+}
+img_cur_qf32_lt_v79_baseline = {
+    "geglu_f16",
+    "hmx_mm_2d_rope_epi_worker_fn",
+}
 bad = []
 for so in sos:
-    m_arch = arch_re.search(os.path.basename(so))
+    base = os.path.basename(so)
+    is_img_skel = base.startswith("libggml-htp-img-")
+    m_arch = arch_re.search(base)
     arch_num = int(m_arch.group(1)) if m_arch else 0
     check_cur_qf32 = (arch_num > 0 and arch_num < 81)
     out = subprocess.check_output([objdump, "-d", so], text=True)
@@ -531,7 +570,8 @@ for so in sos:
                 for mc in cur_re.finditer(txt):
                     vreg, num = mc.group(1), mc.group(2)
                     if re.search(rf"(?:\b{vreg}|\bv\d+:{num}|\bv{num}:\d+)\.qf32\b", txt):
-                        bad.append((so, fn, "cur_qf32_lt_v81", txt[:120]))
+                        if not (is_img_skel and arch_num < 79 and fn in img_cur_qf32_lt_v79_baseline):
+                            bad.append((so, fn, "cur_qf32_lt_v81", txt[:120]))
                         break
             hit_pred = bool(lit_vand_cur.search(txt))
             if not hit_pred:
@@ -539,7 +579,7 @@ for so in sos:
                     if re.search(rf"\bq\d+\s*=\s*vand\({mc.group(1)}\b", txt):
                         hit_pred = True
                         break
-            if hit_pred and max_alloc >= 0xF80:
+            if hit_pred and max_alloc >= 0xF80 and not (is_img_skel and fn in img_pred_spill_baseline):
                 bad.append((so, fn, f"hvx_pred_spill(frame=0x{max_alloc:x})", txt[:120]))
             pkt = []
 if bad:
@@ -550,14 +590,76 @@ print(f"ELF_CUR_PRED_QF16_AUDIT_PASS ({len(sos)} skels)")
 PY
 }
 
+run_htp_img_soname_audit() {
+    python3 - "$@" <<'PY'
+import os, struct, sys
+
+def read_elf32_soname(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        return None
+    shoff = struct.unpack_from("<I", data, 32)[0]
+    shentsize, shnum = struct.unpack_from("<HH", data, 46)
+    if shoff == 0 or shentsize < 40 or shnum == 0 or shoff + shentsize * shnum > len(data):
+        return None
+    dyn_off = dyn_sz = dyn_link = None
+    for i in range(shnum):
+        off = shoff + i * shentsize
+        sh_type, _, _, sh_offset, sh_size, sh_link = struct.unpack_from("<IIIIII", data, off + 4)
+        if sh_type == 6:  # SHT_DYNAMIC
+            dyn_off, dyn_sz, dyn_link = sh_offset, sh_size, sh_link
+            break
+    if dyn_off is None or dyn_link >= shnum or dyn_off + dyn_sz > len(data):
+        return None
+    str_hdr = shoff + dyn_link * shentsize
+    str_type = struct.unpack_from("<I", data, str_hdr + 4)[0]
+    if str_type != 3:  # SHT_STRTAB
+        return None
+    str_off, str_sz = struct.unpack_from("<II", data, str_hdr + 16)
+    if str_off + str_sz > len(data):
+        return None
+    for pos in range(dyn_off, dyn_off + dyn_sz - 7, 8):
+        tag, val = struct.unpack_from("<II", data, pos)
+        if tag == 0:
+            break
+        if tag == 14:  # DT_SONAME
+            if val >= str_sz:
+                return None
+            end = data.find(b"\x00", str_off + val, str_off + str_sz)
+            if end < 0:
+                return None
+            return data[str_off + val:end].decode("utf-8", errors="replace")
+    return None
+
+bad = []
+for so in sys.argv[1:]:
+    expected = os.path.basename(so)
+    if not os.path.isfile(so):
+        bad.append((so, "missing"))
+        continue
+    soname = read_elf32_soname(so)
+    if soname != expected:
+        bad.append((so, f"DT_SONAME={soname!r} != {expected!r}"))
+
+if bad:
+    for item in bad:
+        print("HTP_IMG_SONAME_FAIL:", item, file=sys.stderr)
+    sys.exit(1)
+print(f"HTP_IMG_SONAME_AUDIT_PASS ({len(sys.argv) - 1} skels)")
+PY
+}
+
 run_tier_l1() {
     run_check L1 "htp_wire_contract" \
         "bash ggml/src/ggml-hexagon/tests/run-wire-contract-test.sh"
 
     local objdump
     objdump=$(resolve_objdump)
+    local img_dir="${HTP_IMG_LIB_DIR:-$HTP_LIB_DIR}"
     IFS=',' read -r -a arch_arr <<< "$HTP_ARCHS"
     local so_list=()
+    local img_so_list=()
     local xqf_so_list=()
     for a in "${arch_arr[@]}"; do
         local so="$HTP_LIB_DIR/libggml-htp-${a}.so"
@@ -565,6 +667,15 @@ run_tier_l1() {
         local arch_num="${a#v}"
         if [[ "$arch_num" =~ ^[0-9]+$ ]] && (( arch_num >= 79 )); then
             xqf_so_list+=("$so")
+        fi
+
+        local img_so="$img_dir/libggml-htp-img-${a}.so"
+        if [[ -f "$img_so" || "$REQUIRE_HTP_IMG" -eq 1 ]]; then
+            img_so_list+=("$img_so")
+            so_list+=("$img_so")
+            if [[ "$arch_num" =~ ^[0-9]+$ ]] && (( arch_num >= 79 )); then
+                xqf_so_list+=("$img_so")
+            fi
         fi
     done
 
@@ -577,6 +688,44 @@ run_tier_l1() {
         run_check L1 "htp_elf_xqf_audit_v79plus" "$audit_cmd"
     else
         record_result L1 "htp_elf_xqf_audit_v79plus" "skipped" "0" "" "no >=v79 arches in --htp-archs"
+    fi
+
+    local safety_cmd
+    safety_cmd=$(printf 'python3 -B ggml/src/ggml-hexagon/tests/audit-htp-safety.py --elf')
+    for so in "${so_list[@]}"; do
+        safety_cmd+=" $(printf '%q' "$so")"
+    done
+    if [[ -n "$objdump" ]]; then
+        safety_cmd+=$(printf ' --objdump %q' "$objdump")
+    fi
+    run_check L1 "htp_elf_safety_audit" "$safety_cmd"
+
+    if [[ "${#img_so_list[@]}" -gt 0 ]]; then
+        local soname_display="htp-img-soname-audit"
+        for so in "${img_so_list[@]}"; do
+            soname_display+=" $(printf '%q' "$so")"
+        done
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            printf '[DRY-RUN][%s] %-36s : %s\n' "L1" "htp_img_soname_audit" "$soname_display"
+            record_result "L1" "htp_img_soname_audit" "dry_run" "0" "$soname_display"
+        else
+            printf '[RUN][L1] htp_img_soname_audit\n'
+            local t0 t1 elapsed rc=0
+            t0=$(date +%s%N)
+            run_htp_img_soname_audit "${img_so_list[@]}" || rc=$?
+            t1=$(date +%s%N)
+            elapsed=$(python3 -c "print(($t1 - $t0) / 1e9)")
+            if [[ "$rc" -eq 0 ]]; then
+                printf '[PASS][L1] %-36s (%.2fs)\n' "htp_img_soname_audit" "$elapsed"
+                record_result "L1" "htp_img_soname_audit" "pass" "$elapsed" "$soname_display"
+            else
+                printf '[FAIL][L1] %-36s (rc=%d, %.2fs)\n' "htp_img_soname_audit" "$rc" "$elapsed" >&2
+                record_result "L1" "htp_img_soname_audit" "fail" "$elapsed" "$soname_display" "rc=$rc"
+                OVERALL_FAIL=1
+            fi
+        fi
+    else
+        record_result L1 "htp_img_soname_audit" "skipped" "0" "" "no libggml-htp-img-v*.so found in $img_dir"
     fi
 
     local pred_display

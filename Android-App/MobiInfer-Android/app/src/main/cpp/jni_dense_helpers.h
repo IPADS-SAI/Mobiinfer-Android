@@ -87,4 +87,8 @@ std::string format_dense_diagnostics_json(
         bool kv_snapshot_enabled,
         uint32_t kv_snapshot_min_tokens);
 
+// Per-process random image marker (like, but distinct from, the server's), so
+// chat text containing mtmd's default "<__media__>" is not taken as an image slot.
+const char * dense_media_marker();
+
 } // namespace mobiinfer

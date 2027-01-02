@@ -99,10 +99,14 @@ static void clear_test_envs() {
         "LLAMA_MOE_TEST_FAIL_ARENA_RESIZE",
         "LLAMA_MOE_TEST_FAIL_DEFER_ALLOC",
         "LLAMA_MOE_DROP_CACHED_EXPERT_PAGES",
+        "LLAMA_MOE_OWNERSHIP_GROUP",
+        "LLAMA_MOE_OWNERSHIP_MAX_MIB",
         "LLAMA_MOE_MERGE_READS",
         "LLAMA_MOE_MERGE_PREFETCH",
         "LLAMA_MOE_MERGE_SCRATCH_MB",
         "LLAMA_MOE_PREWARM_PIN",
+        "LLAMA_MOE_PREWARM_FILL_EMPTY",
+        "LLAMA_MOE_HOT_CACHE_PATH",
         "LLAMA_MOE_VERIFY_CRC_ONCE",
         "LLAMA_MOE_PREFETCH_READ",
         "LLAMA_MOE_PREFETCH_QUEUE",
@@ -380,6 +384,7 @@ static void test_checked_int_parsing() {
     set_env("LLAMA_MOE_PREFETCH_MAX_ROWS", "abc");
     set_env("LLAMA_MOE_MATMUL_SPLIT", "bad");
     set_env("LLAMA_MOE_OWNERSHIP_GROUP", "abc");
+    set_env("LLAMA_MOE_OWNERSHIP_MAX_MIB", "abc");
     set_env("LLAMA_MOE_MERGE_SCRATCH_MB", "abc");
     set_env("LLAMA_MOE_PREFILL_WARM_ROWS", "abc");
     set_env("LLAMA_MOE_PREFILL_WARM_THREADS", "3000000000");
@@ -407,6 +412,7 @@ static void test_checked_int_parsing() {
     EXPECT_EQ(bad_cfg.matmul_split, 0);
     EXPECT_TRUE(!bad_cfg.ownership_group_present);
     EXPECT_EQ(bad_cfg.ownership_group, 0);
+    EXPECT_EQ(bad_cfg.ownership_max_mib, 0);
     EXPECT_EQ(bad_cfg.merge_scratch_bytes, 16u * 1024u * 1024u);
     EXPECT_TRUE(!bad_cfg.prefill_warm_rows_present);
     EXPECT_EQ(bad_cfg.prefill_warm_rows_val, 0);
@@ -485,6 +491,34 @@ static void test_pf_delta_retain_env() {
     clear_test_envs();
 }
 
+static void test_ownership_max_mib_env() {
+    clear_test_envs();
+    {
+        const llama_moe_env_config def_cfg = llama_moe_env_config::from_env();
+        EXPECT_EQ(def_cfg.ownership_max_mib, 0);
+        EXPECT_TRUE(def_cfg.format_summary().find("ownership_max_mib=") == std::string::npos);
+    }
+    set_env("LLAMA_MOE_OWNERSHIP_MAX_MIB", "-10");
+    {
+        const llama_moe_env_config neg_cfg = llama_moe_env_config::from_env();
+        EXPECT_EQ(neg_cfg.ownership_max_mib, 0);
+        EXPECT_TRUE(neg_cfg.format_summary().find("ownership_max_mib=") == std::string::npos);
+    }
+    set_env("LLAMA_MOE_OWNERSHIP_MAX_MIB", "450");
+    {
+        const llama_moe_env_config mid_cfg = llama_moe_env_config::from_env();
+        EXPECT_EQ(mid_cfg.ownership_max_mib, 450);
+        EXPECT_TRUE(mid_cfg.format_summary().find("ownership_max_mib=450") != std::string::npos);
+    }
+    set_env("LLAMA_MOE_OWNERSHIP_MAX_MIB", "99999");
+    {
+        const llama_moe_env_config max_cfg = llama_moe_env_config::from_env();
+        EXPECT_EQ(max_cfg.ownership_max_mib, 16384);
+        EXPECT_TRUE(max_cfg.format_summary().find("ownership_max_mib=16384") != std::string::npos);
+    }
+    clear_test_envs();
+}
+
 int main() {
     test_primitives();
     test_per_instance_isolation();
@@ -493,6 +527,7 @@ int main() {
     test_case_insensitive_false_tokens();
     test_checked_int_parsing();
     test_pf_delta_retain_env();
+    test_ownership_max_mib_env();
 
     if (g_failures == 0) {
         std::printf("test-moe-env: ALL PASSED\n");

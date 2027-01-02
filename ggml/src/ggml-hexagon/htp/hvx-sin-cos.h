@@ -5,11 +5,17 @@
 #include "hvx-floor.h"
 
 // Range-reduce x to y in [-pi/2, pi/2] and the quadrant sign (-1)^n.
+// Uses 3-part Cody-Waite reduction (pi = PI_1 + PI_2 + PI_3) where PI_1 and PI_2
+// each have 5 significant mantissa bits (19 trailing zero bits), so n * PI_1 and
+// n * PI_2 are exact in f32 for |n| < 2^17 (|x| < ~411K), keeping < 1e-6 phase
+// accuracy across 128K-200K RoPE contexts on v79+ (XQF IEEE f32).
 // Floor/truncate need IEEE bits, so convert qf32 back to sf before them.
 static inline void hvx_vec_sincos_reduce_f32(HVX_Vector x, HVX_Vector * y, HVX_Vector * sign) {
     HVX_Vector const_inv_pi  = hvx_vec_splat_f32(0.3183098861837907f);
     HVX_Vector const_half    = hvx_vec_splat_f32(0.5f);
-    HVX_Vector const_pi      = hvx_vec_splat_f32(3.141592653589793f);
+    HVX_Vector const_pi_1    = hvx_vec_splat_f32(0x1.9p+1f);         // 3.125
+    HVX_Vector const_pi_2    = hvx_vec_splat_f32(0x1.1p-6f);         // 0.0166015625
+    HVX_Vector const_pi_3    = hvx_vec_splat_f32(-0x1.2aeef4p-17f);  // -8.90890987648163e-6
     HVX_Vector const_one     = hvx_vec_splat_f32(1.0f);
     HVX_Vector const_neg_one = hvx_vec_splat_f32(-1.0f);
     HVX_Vector const_one_i   = Q6_V_vsplat_R(1);
@@ -20,8 +26,12 @@ static inline void hvx_vec_sincos_reduce_f32(HVX_Vector x, HVX_Vector * y, HVX_V
     HVX_Vector n_float = hvx_vec_floor_f32(x_over_pi);
     HVX_Vector n_int   = hvx_vec_truncate_f32(n_float);
 
-    HVX_Vector n_pi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(n_float, const_pi));
-    *y = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(x, n_pi));
+    HVX_Vector n_pi_1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(n_float, const_pi_1));
+    HVX_Vector r      = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(x, n_pi_1));
+    HVX_Vector n_pi_2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(n_float, const_pi_2));
+    r                 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(r, n_pi_2));
+    HVX_Vector n_pi_3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(n_float, const_pi_3));
+    *y                = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(r, n_pi_3));
 
     HVX_VectorPred is_odd = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(n_int, const_one_i), const_one_i);
     *sign = Q6_V_vmux_QVV(is_odd, const_neg_one, const_one);

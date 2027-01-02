@@ -23,6 +23,13 @@ std::string format_decode_failure(int ret, int32_t n_tokens, bool embeddings, bo
            ", any_slot_spec_verify=" + (any_slot_spec_verify ? "1" : "0") + ").";
 }
 
+std::string format_unified_window_failure(size_t shortfall) {
+    constexpr size_t mib = 1024 * 1024;
+    const size_t missing = shortfall / mib + (shortfall % mib != 0);
+    return "Unified memory window could not reclaim enough space for this batch. Shortfall was " +
+           std::to_string(missing) + " MiB (rounded up). Free memory or shorten the prompt, then retry.";
+}
+
 json format_error_response(const std::string & message, const enum error_type type) {
     std::string type_str;
     int code = 500;
@@ -825,6 +832,47 @@ std::vector<server_tokens> tokenize_input_prompts(const llama_vocab * vocab, mtm
     return result;
 }
 
+// compute the token count of prompt[0..byte_pos)
+int32_t prompt_prefix_token_count(
+        int32_t byte_pos,
+        const std::string & prompt,
+        const std::vector<raw_buffer> & files,
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const server_tokens * verify_against) {
+    if (byte_pos < 0 || (size_t) byte_pos > prompt.size()) {
+        return -1;
+    }
+
+    const std::string prefix = prompt.substr(0, (size_t) byte_pos);
+
+    const std::string marker = get_media_marker();
+    size_t n_prefix_media = 0;
+    for (size_t pos = 0; (pos = prefix.find(marker, pos)) != std::string::npos; pos += marker.size()) {
+        n_prefix_media++;
+    }
+
+    if (n_prefix_media > files.size()) {
+        return -1;
+    }
+
+    if (mctx != nullptr && n_prefix_media > 0) {
+        std::vector<raw_buffer> prefix_files(files.begin(), files.begin() + n_prefix_media);
+
+        return (int32_t) process_mtmd_prompt(mctx, prefix, prefix_files).size();
+    }
+
+    auto prefix_list = tokenize_input_prompts(vocab, nullptr, prefix, true, true);
+    const auto & prefix_toks = prefix_list[0];
+    if (verify_against != nullptr) {
+        if (prefix_toks.empty() || prefix_toks.size() >= verify_against->size() ||
+            prefix_toks.get_common_prefix(*verify_against) != prefix_toks.size()) {
+            return -1;
+        }
+    }
+    return (int32_t) prefix_toks.size();
+}
+
 //
 // OAI utils
 //
@@ -924,6 +972,20 @@ static void handle_media(
             out_files.push_back(decoded_data);
         }
     }
+}
+
+int32_t prompt_get_thinking_gen_prefix_byte_pos(const common_chat_params & chat) {
+    if (!chat.thinking_stripped_in_history || chat.thinking_start_tag.empty() ||
+        chat.generation_prompt.empty() || !string_ends_with(chat.prompt, chat.generation_prompt)) {
+        return -1;
+    }
+    const size_t think_pos = chat.generation_prompt.find(chat.thinking_start_tag);
+    if (think_pos == std::string::npos) {
+        return -1;
+    }
+    const size_t prefix_bytes = chat.prompt.size() - chat.generation_prompt.size() + think_pos;
+    return prefix_bytes > 0 && prefix_bytes < chat.prompt.size() && prefix_bytes <= INT32_MAX
+        ? static_cast<int32_t>(prefix_bytes) : -1;
 }
 
 // used by /chat/completions endpoint
@@ -1178,18 +1240,9 @@ json oaicompat_chat_params_parse(
             llama_params["reasoning_budget_end_tag"] = chat_params.thinking_end_tag;
             llama_params["reasoning_budget_message"] = opt.reasoning_budget_message;
         }
-        if (chat_params.thinking_stripped_in_history &&
-            !chat_params.thinking_start_tag.empty() &&
-            !chat_params.generation_prompt.empty() &&
-            string_ends_with(chat_params.prompt, chat_params.generation_prompt)) {
-            const size_t think_pos = chat_params.generation_prompt.find(chat_params.thinking_start_tag);
-            if (think_pos != std::string::npos) {
-                const size_t prefix_bytes =
-                    chat_params.prompt.size() - (chat_params.generation_prompt.size() - think_pos);
-                if (prefix_bytes > 0 && prefix_bytes < chat_params.prompt.size()) {
-                    llama_params["thinking_gen_prefix_byte_pos"] = prefix_bytes;
-                }
-            }
+        const int32_t prefix_bytes = prompt_get_thinking_gen_prefix_byte_pos(chat_params);
+        if (prefix_bytes > 0) {
+            llama_params["thinking_gen_prefix_byte_pos"] = prefix_bytes;
         }
     }
 

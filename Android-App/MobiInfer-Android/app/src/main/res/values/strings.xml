@@ -137,6 +137,7 @@
     <string name="image_attachment_hint">Type a question to send, or leave empty for default description</string>
     <string name="image_attachment_meta_with_dims">%1$s · %2$s</string>
     <string name="think_toggle">Deep Thinking</string>
+    <string name="web_search_toggle">Web Search</string>
     <string name="send">Send</string>
     <string name="stop_generating">Stop</string>
     <string name="metric_image_time">Image processing %1$s</string>
@@ -164,6 +165,9 @@
     <string name="batch_delete_conversations">Batch delete</string>
     <string name="select_all_conversations">Select all</string>
     <string name="deselect_all_conversations">Deselect all</string>
+    <string name="drawer_conversation_actions">Chat actions</string>
+    <string name="drawer_export_conversation">Export chat</string>
+    <string name="drawer_multi_select">Select</string>
     <string name="delete_conversations_count">Delete (%1$d)</string>
     <string name="delete_conversations_confirm">Delete %1$d selected chats and their messages?</string>
     <string name="reply_stopped">Reply stopped</string>
@@ -187,7 +191,6 @@
     <string name="reload_model">Reload</string>
     <string name="no_model_file">No model file</string>
     <string name="select_model">Select Model</string>
-    <string name="model_label">Model · %1$s</string>
     <string name="select_model_named">Current model: %1$s. Tap the model name or the arrow on the right to switch.</string>
     <string name="delete_model_files">Delete Model Files</string>
 
@@ -204,6 +207,21 @@
     <string name="home_chipset_htp_rejected">NPU unavailable · CPU / GPU available (may be slower)</string>
     <string name="home_chipset_checking">Checking NPU</string>
     <string name="home_chipset_htp">✓ NPU supported</string>
+    <string name="home_chipset_unverified_npu_vulkan">NPU hardware detected (not yet verified), defaulting to Vulkan</string>
+    <string name="home_chipset_unverified_npu_manual">NPU manually enabled (unverified chip)</string>
+    <string name="home_chipset_vulkan_manual">Vulkan GPU (manual)</string>
+    <string name="inference_backend_title">Inference Backend</string>
+    <string name="inference_backend_description">Choose which accelerator runs local models. Switching unloads the current model and refreshes the catalog.</string>
+    <string name="inference_backend_option_auto">Auto (Recommended)</string>
+    <string name="inference_backend_option_npu">NPU</string>
+    <string name="inference_backend_option_vulkan">Vulkan</string>
+    <string name="inference_backend_status_active">Active backend: %1$s</string>
+    <string name="inference_backend_status_switching">Switching inference backend…</string>
+    <string name="inference_backend_switched_toast">Switched inference backend to %1$s</string>
+    <string name="inference_backend_restart_required_toast">Saved %1$s preference. Restart the app to apply.</string>
+    <string name="inference_backend_npu_unavailable">Hexagon NPU is unavailable on this device</string>
+    <string name="inference_backend_vulkan_unavailable">Vulkan GPU is unavailable on this device</string>
+    <string name="inference_backend_busy_toast">Please wait for the current generation or load to finish before switching backends</string>
     <string name="toast_model_load_failed">Failed to load model: %1$s</string>
     <string name="toast_image_failed">Failed to process image: %1$s</string>
     <string name="toast_video_failed">Failed to process video: %1$s</string>
@@ -262,7 +280,7 @@
     <string name="toast_no_files_to_delete">No files to delete</string>
     <string name="toast_delete_failed">Delete failed: %1$s</string>
 
-    <!-- ChatAdapter -->
+    <!-- Chat list -->
     <string name="thinking_in_progress">Thinking…</string>
     <string name="model_loading_in_progress">Loading model…</string>
     <string name="thinking_process">Thinking</string>
@@ -391,6 +409,8 @@
     <string name="model_uncensored_download_first_toast">Download the model first to enable</string>
     <string name="model_uncensored_enabled_toast">Uncensored mode enabled; takes effect on the next reply</string>
     <string name="model_uncensored_disabled_toast">Uncensored mode disabled; stock model restored</string>
+    <string name="model_uncensored_enabled_reload_toast">Uncensored mode enabled. The model will reload when you return to chat.</string>
+    <string name="model_uncensored_disabled_reload_toast">Uncensored mode disabled. The original model will reload when you return to chat.</string>
     <string name="model_uncensored_failed_toast">Adapter download or verification failed; check network and retry</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
@@ -583,11 +603,16 @@
     <string name="tool_generating_image">Generating an image: %1$s</string>
     <string name="tool_image_done">Image generated</string>
     <string name="tool_download_image_model">Downloading the image model (%1$s). The picture is generated as soon as it is ready…</string>
+    <string name="tool_image_download_title">Download image model?</string>
+    <string name="tool_image_download_message">Generating this image requires downloading %1$s. Download size: %2$s (%3$,d bytes).</string>
+    <string name="tool_image_download_confirm">Download &amp; generate</string>
+    <string name="tool_image_download_required">Image generation requires a downloaded image model. Download one in Model Management.</string>
+    <string name="tool_image_download_running">The image model is already downloading. Try again when the download finishes.</string>
     <string name="tool_image_failed">Image generation failed: %1$s</string>
     <string name="tool_unloading_model">Low memory: unloading the language model so the image model can load…</string>
     <string name="tool_image_done_no_reply">The image is ready, but the language model has to be reloaded to keep chatting.</string>
     <string name="config_image_tool_title">Let chat models generate images</string>
-    <string name="config_image_tool_description">Adds the generate_image tool to the system prompt so a chat model can call text-to-image directly. The Q4 image model is downloaded automatically if needed; when RAM is tight, the chat model temporarily unloads and reloads afterward.</string>
+    <string name="config_image_tool_description">Adds the generate_image tool to the system prompt so a chat model can generate images. If an image model needs to be downloaded, the app asks for confirmation. When RAM is tight, the chat model temporarily unloads and reloads afterward.</string>
     <string name="image_param_seed_random"></string>
     <string name="image_param_seed_fixed">Fixed seed - reproduces the same picture</string>
     <string name="image_param_seed_use_last">Use the last seed (%1$d)</string>
@@ -595,8 +620,9 @@
     <string name="config_reload_for_prompt">The image tool setting changed; the language model reloads on your next message.</string>
     <string name="config_reload_for_tools">Tool settings changed; the language model reloads on your next message.</string>
     <string name="tool_download_image_model_short">Downloading image model %1$s</string>
+    <string name="tool_load_image_model">Loading image model %1$s…</string>
     <string name="image_model_download_failed">The image model download did not finish</string>
-    <string name="image_model_paused_hint">Image model download is paused; tap Resume to continue</string>
+    <string name="image_model_paused_hint">The image model download is paused. Resume it in Model Management, then try again.</string>
     <string name="image_load_failed">Could not load the image model</string>
     <string name="image_copy_error">Copy error message</string>
     <string name="image_error_copied">Copied</string>
@@ -744,7 +770,6 @@
     <string name="compact_context_failed_toast">Failed to compact context</string>
 
     <!-- Conversation Markdown export -->
-    <string name="export_chat_markdown">Export Chat (Markdown)</string>
     <string name="export_chat_chooser_title">Export Chat as Markdown</string>
     <string name="export_chat_empty_toast">Current conversation is empty</string>
     <string name="export_chat_copied_fallback_toast">Copied chat Markdown to clipboard</string>
@@ -783,6 +808,14 @@
     <string name="orphaned_models_title">Legacy unused model files found (%1$s)</string>
     <string name="orphaned_models_subtitle">Found %1$d retired or unrecognized model directory/directories (%2$s). Clean up to reclaim storage.</string>
     <string name="orphaned_models_clean_action">Clean Up</string>
+    <string name="hf_mirror_title">Hugging Face Mirror</string>
+    <string name="hf_mirror_description">Use a mirror endpoint for all models with Hugging Face download sources (for example hf-mirror.com). Custom endpoints must use HTTPS. ModelScope is used only as a fallback when the mirror fails; models without a Hugging Face source keep their existing sources.</string>
+    <string name="hf_mirror_current_format">Current: %1$s</string>
+    <string name="hf_mirror_option_official">Official (huggingface.co)</string>
+    <string name="hf_mirror_option_custom">Custom mirror URL…</string>
+    <string name="hf_mirror_custom_dialog_title">Custom Hugging Face Mirror</string>
+    <string name="hf_mirror_invalid_url">Invalid URL. Use an HTTPS base URL without credentials, query, or fragment.</string>
+    <string name="hf_mirror_updated_toast">Hugging Face mirror updated</string>
     <string name="orphaned_models_confirm_title">Clean Legacy Model Files</string>
     <string name="orphaned_models_confirm_message">Permanently delete %1$d legacy/unrecognized directory/directories (~%2$s total):\n%3$s\n\nActive installed models will not be affected. Proceed?</string>
     <string name="orphaned_models_clean_done">Cleaned %1$d legacy directory/directories, freed %2$s</string>
@@ -944,10 +977,9 @@
     <string name="h3_video_prompt_hint">Prompt</string>
     <string name="h3_video_prompt_default">A red sports car drifts around a smoking corner at night, headlights sweeping across wet asphalt, cinematic lighting, motion blur</string>
     <string name="h3_video_generate">Generate video</string>
-    <string name="h3_video_generating">Generating video + audio on Hexagon HTP. Keep the screen on...</string>
+    <string name="h3_video_regenerate">Regenerate</string>
     <string name="h3_video_generating_for">Generating %1$.1fs video + audio on Hexagon HTP (~%2$d min). Keep the screen on...</string>
     <string name="h3_video_generating_short">Generating...</string>
-    <string name="h3_video_loading_prepare">Ready to generate. The chat model and any loaded image model will be unloaded first to make room for the ~21 GB H3 stack.</string>
     <string name="h3_video_ready">%1$s is ready: %2$dx%3$d, %4$.1fs, 2-step video + stereo audio.</string>
     <string name="h3_video_length_label">Clip length</string>
     <string name="h3_video_length_45s">4.5s</string>
@@ -965,6 +997,13 @@
     <string name="h3_video_still_generating">Generation is still running. Keep the screen on.</string>
     <string name="h3_video_prompt_empty">Enter a prompt first.</string>
     <string name="h3_video_save">Save to gallery</string>
+    <string name="h3_video_preview">Video preview</string>
+    <string name="h3_video_play">Play</string>
+    <string name="h3_video_pause">Pause</string>
+    <string name="h3_video_seek">Playback progress</string>
+    <string name="h3_video_mute">Mute</string>
+    <string name="h3_video_unmute">Unmute</string>
+    <string name="h3_video_toggle_controls">Show or hide playback controls</string>
     <string name="h3_video_saved">Video saved to Movies/MobiInfer</string>
     <string name="h3_video_save_failed">Could not save the video</string>
     <string name="h3_video_license_note">Weights are not bundled. MiniMax-H3 is used under the MiniMax H3 Community License for personal, non-commercial testing; you must review and accept the license before downloading.</string>
@@ -1145,6 +1184,24 @@
     <string name="omni_duplex_tool_chat_tag">[Background Task · %1$s]</string>
     <string name="omni_vc_title_video">Full-Duplex Video</string>
     <string name="omni_vc_title_voice">Full-Duplex Voice</string>
+    <string name="omni_call_title_video">Video Call</string>
+    <string name="omni_call_title_voice">Voice Call</string>
+    <string name="omni_call_phase_connecting">Connecting…</string>
+    <string name="omni_call_phase_starting_vision">Starting camera…</string>
+    <string name="omni_call_phase_listening">Listening</string>
+    <string name="omni_call_phase_speaking">Speaking</string>
+    <string name="omni_call_phase_interrupted">Listening</string>
+    <string name="omni_call_phase_muted">Muted</string>
+    <string name="omni_call_tools_open">Quick tools</string>
+    <string name="omni_call_tools_close">Close tools</string>
+    <string name="omni_call_subtitles_label">Captions</string>
+    <string name="omni_call_debug_hud_label">Debug HUD</string>
+    <string name="omni_call_debug_hud_enabled">Debug HUD on</string>
+    <string name="omni_call_debug_hud_disabled">Debug HUD off</string>
+    <string name="omni_call_link_placeholder">https://example.com</string>
+    <string name="omni_call_link_send">Read</string>
+    <string name="omni_duplex_debug_hud_title">Call debug HUD</string>
+    <string name="omni_duplex_debug_hud_subtitle">Show dual-channel waveform and frame timing during calls. You can also long-press the top status bar to toggle.</string>
     <string name="omni_vc_timer_init">00:00</string>
     <string name="omni_vc_vision_ready">Live view · 1 Hz</string>
     <string name="omni_vc_vision_synced_ms">Live view · #%1$d · %2$dms</string>
@@ -1207,7 +1264,61 @@
     <string name="model_desc_minicpm_o55_hq3">Crown HQ3 full-duplex voice and video with IQ3_NL_G16 on the NPU.</string>
     <string name="model_desc_minicpm_o55_hq4">Crown HQ4 full-duplex voice and video with higher-precision IQ4_NL on the NPU.</string>
     <string name="config_duplex_requires_npu">Duplex calls require a Snapdragon Hexagon NPU.</string>
-    <string name="config_duplex_crown_warning">Crown recommends Hexagon v79 or newer and at least 12 GB of total RAM. This model may run slowly or fail to start on this device after a 25–29 GB download.</string>
+    <string name="config_duplex_crown_warning">Crown recommends Hexagon v79 or newer and at least 12 GB of total RAM. This model may run slowly or fail to start on this device after a 20–24 GB download.</string>
     <string name="config_duplex_chat_settings_hint">Context size and temperature apply to text chat. Live Duplex calls use a fixed 4K-token context window.</string>
     <string name="omni_voice_preset_default_zh">Chinese (Default)</string>
+
+    <string name="model_storage_title">Model Storage Path</string>
+    <string name="model_storage_default">Default location</string>
+    <string name="model_storage_reset">Reset to default</string>
+    <string name="model_storage_external">App-private external storage</string>
+    <string name="model_storage_custom">Custom storage path</string>
+    <string name="model_storage_browse">Custom storage path…</string>
+    <string name="model_storage_free">%1$s free</string>
+    <string name="model_storage_space_unknown">Free space unavailable</string>
+    <string name="model_storage_path_space">%1$s\n%2$s</string>
+    <string name="model_storage_option">%1$s\n%2$s</string>
+    <string name="model_storage_new_only">Changes apply only to new downloads. Already downloaded models remain available.</string>
+    <string name="model_storage_permission_message">To save model weights in this shared folder, allow all-files access in Android Settings. App-private storage works without this permission.</string>
+    <string name="model_storage_open_settings">Open Android Settings</string>
+    <string name="model_storage_permission_denied">All-files access is off. Enable it or choose an app-private location.</string>
+    <string name="model_storage_picker_unavailable">Android could not open the requested screen.</string>
+    <string name="model_storage_unsupported_provider">Choose a folder on device storage or on a mounted SD card.</string>
+    <string name="model_storage_invalid_path">This folder does not have a valid local filesystem path.</string>
+    <string name="model_storage_volume_unavailable">This storage volume is unavailable. Mount it and try again.</string>
+    <string name="model_storage_not_directory">The selected path is a file. Choose a folder.</string>
+    <string name="model_storage_not_writable">The app could not write to this folder. Choose another location.</string>
+    <string name="model_storage_save_failed">The storage choice could not be saved. Try again.</string>
+    <string name="generation_notification_channel">Background generation</string>
+    <string name="generation_notification_title">MobiInfer generation</string>
+    <string name="generation_notification_text">Generating in background…</string>
+    <string name="generation_notification_stop">Stop</string>
+
+    <string name="read_aloud_title">Read Aloud</string>
+    <string name="read_aloud_engine_title">Speech engine</string>
+    <string name="read_aloud_engine_value">Speech engine (%1$s)</string>
+    <string name="read_aloud_system">System TTS</string>
+    <string name="read_aloud_system_detail">Starts quickly without reloading the chat model.</string>
+    <string name="read_aloud_voxcpm">VoxCPM Neural TTS</string>
+    <string name="read_aloud_voxcpm_detail">High-quality local speech with sentence-by-sentence playback.</string>
+    <string name="read_aloud_missing_hint">Install VoxCPM weights in Model Management to use neural speech.</string>
+    <string name="read_aloud_auto_speak">Auto-read AI replies</string>
+    <string name="read_aloud_rate_title">Speech rate</string>
+    <string name="read_aloud_rate_value">Speech rate (%1$s×)</string>
+    <string name="read_aloud_rate_option">%1$s×</string>
+    <string name="read_aloud_action">Read reply aloud</string>
+    <string name="read_aloud_stop">Stop reading aloud</string>
+    <string name="read_aloud_code_cue">Code block.</string>
+    <string name="read_aloud_table_cue">Table.</string>
+    <string name="read_aloud_fallback_missing">VoxCPM weights are missing. Using System TTS.</string>
+    <string name="read_aloud_fallback_busy">The chat model is busy. Using System TTS.</string>
+    <string name="read_aloud_fallback_unavailable">VoxCPM could not load. Using System TTS.</string>
+    <string name="read_aloud_system_error">System TTS could not read this reply.</string>
+    <string name="read_aloud_playback_error">Could not play the reply aloud.</string>
+
+    <!-- Background keep-alive & battery optimization -->
+    <string name="battery_optimization_title">Background Keep-Alive &amp; Battery Optimization</string>
+    <string name="battery_optimization_status_unrestricted">Unrestricted — keeps running while the screen is locked</string>
+    <string name="battery_optimization_status_restricted">Recommended: set to Unrestricted so inference and local services are not paused when locked</string>
+    <string name="battery_optimization_open_failed">Unable to open system battery settings</string>
 </resources>

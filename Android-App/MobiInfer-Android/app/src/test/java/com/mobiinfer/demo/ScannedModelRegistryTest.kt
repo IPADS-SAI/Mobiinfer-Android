@@ -152,6 +152,27 @@ class ScannedModelRegistryTest {
     }
 
     @Test
+    fun scanRootPairsEachVoxCpmVersionWithItsOwnAcousticModel() {
+        val root = Files.createTempDirectory("local-voxcpm-versions").toFile()
+        try {
+            for ((family, version) in listOf("VoxCPM2" to 2f, "VoxCPM-1.5" to 1.5f, "VoxCPM-0.5" to 0.5f)) {
+                writeVoxCpmGguf(root, "speech/$family-BaseLM-Q8_0.gguf", "minicpm4")
+                writeVoxCpmGguf(root, "speech/$family-Acoustic-F16.gguf", "voxcpm-acoustic", version)
+            }
+            writeVoxCpmGguf(root, "unpaired/VoxCPM-1.5-BaseLM-F16.gguf", "minicpm4")
+            writeVoxCpmGguf(root, "unpaired/VoxCPM2-Acoustic-F16.gguf", "voxcpm-acoustic", 2f)
+            val models = ScannedModelRegistry.scanRoot(root)
+            assertTrue(models.all { it.isTts })
+            assertEquals(listOf(2f, 1.5f, 0.5f), models.map {
+                ScannedModelRegistry.voxCpmVersion(it.ggufFileName)
+            }.sortedDescending())
+            assertEquals(models, ScannedModelRegistry.parseSnapshot(ScannedModelRegistry.serializeSnapshot(models)))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun scanRootRejectsIncompleteOrAmbiguousVoxCpm2Pairs() {
         val root = Files.createTempDirectory("local-voxcpm2-ambiguous").toFile()
         try {

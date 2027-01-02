@@ -8,6 +8,7 @@
 #include "htp-common.h"
 #include "htp-fusion.h"
 #include "htp-kparams.h"
+#include "htp/get-rows-ops.h"
 #include "htp/glu-ops.h"
 #include "htp/htp-dcache.h"
 #include "htp/htp-vtcm-pin.h"
@@ -611,9 +612,14 @@ static void test_part_bc_fusions() {
         a.assign_graph(gf);
 
         sess.extended_tensor = k_idxs;
+        htp_opnode set_op(HTP_OP_SET_ROWS, k_set);
+        CHECK(!htp_kparams_solve(&sess, set_op),
+              "C5: extended row_idx must reject standalone SET_ROWS kparams for clean CPU fallback");
         auto ops = run_batch(&sess, gf);
         sess.extended_tensor = nullptr;
-        CHECK(ops.size() == 2, "C5: extended row_idx must NOT fuse SET_ROWS (got %zu)", ops.size());
+        CHECK(ops.size() == 1 && ops[0].opcode == HTP_OP_ROPE &&
+              ops[0].kparams<htp_rope_kernel_params>()->fuse_flags == 0u,
+              "C5: extended row_idx must NOT fuse SET_ROWS and must fall back SET_ROWS cleanly (got %zu ops)", ops.size());
     }
 
     // C6: Negative — tight VTCM budget rejects fusion cleanly without crash
@@ -1188,10 +1194,244 @@ static void test_part_d_hadamard_fusions() {
     std::printf("Part D Hadamard/post-scale host tests: OK\n");
 }
 
+// ---------------------------------------------------------------------------
+// Part E tests: VTCM layout builder row_size==0 all-zero symmetry &
+//               SET_ROWS / ROPE Host kparams contract guards
+// ---------------------------------------------------------------------------
+template <typename T>
+static bool is_all_zero(const T & v) {
+    const auto * p = reinterpret_cast<const uint8_t *>(&v);
+    for (size_t i = 0; i < sizeof(T); ++i) {
+        if (p[i] != 0u) return false;
+    }
+    return true;
+}
+
+static void test_part_e_layout_and_kparams_guards() {
+    ggml_hexagon_session sess;
+
+    // E1: htp_set_rows_vtcm_layout_build — unaligned / zero / unknown inputs yield all-zero layout
+    {
+        const struct { int type; uint32_t ne00; uint32_t n_hvx; const char * label; } bad_cases[] = {
+            { HTP_TYPE_Q8_0,  48,  4, "Q8_0 ne00=48" },
+            { HTP_TYPE_Q4_0,  16,  4, "Q4_0 ne00=16" },
+            { HTP_TYPE_TQ4_0, 32,  4, "TQ4_0 ne00=32" },
+            { HTP_TYPE_TQ3_0, 32,  4, "TQ3_0 ne00=32" },
+            { HTP_TYPE_F16,    0,  4, "F16 ne00=0" },
+            { HTP_TYPE_F16,  128,  0, "F16 n_hvx=0" },
+            { 9999,          128,  4, "unknown type" },
+        };
+        for (const auto & tc : bad_cases) {
+            htp_set_rows_vtcm_layout L;
+            std::memset(&L, 0xAA, sizeof(L));
+            htp_set_rows_vtcm_layout_build(&L, tc.type, tc.ne00, tc.n_hvx);
+            CHECK(is_all_zero(L), "E1: set_rows layout must be all-zero for %s", tc.label);
+        }
+
+        htp_set_rows_vtcm_layout L_ok;
+        std::memset(&L_ok, 0xAA, sizeof(L_ok));
+        htp_set_rows_vtcm_layout_build(&L_ok, HTP_TYPE_Q8_0, 256, 4);
+        CHECK(L_ok.total_bytes > 0u && L_ok.src0_bytes_per_hvx > 0u && L_ok.dst_bytes_per_hvx > 0u,
+              "E1: valid Q8_0 set_rows layout must succeed");
+    }
+
+    // E2: htp_rope_set_rows_vtcm_layout_build — unaligned / zero inputs yield all-zero layout
+    {
+        const struct { uint32_t ne00; uint32_t ne01; int type; uint32_t n_hvx; const char * label; } bad_cases[] = {
+            { 48,  2, HTP_TYPE_Q8_0,  4, "Q8_0 ne00=48" },
+            { 32,  2, HTP_TYPE_TQ4_0, 4, "TQ4_0 ne00=32" },
+            { 32,  2, HTP_TYPE_TQ3_0, 4, "TQ3_0 ne00=32" },
+            { 0,   2, HTP_TYPE_F16,   4, "F16 ne00=0" },
+            { 128, 0, HTP_TYPE_F16,   4, "F16 ne01=0" },
+            { 128, 2, HTP_TYPE_F16,   0, "F16 n_hvx=0" },
+        };
+        for (const auto & tc : bad_cases) {
+            htp_rope_set_rows_vtcm_layout L;
+            std::memset(&L, 0xAA, sizeof(L));
+            htp_rope_set_rows_vtcm_layout_build(&L, tc.ne00, tc.ne01, tc.type, tc.n_hvx, 64, true);
+            CHECK(is_all_zero(L), "E2: rope_set_rows layout must be all-zero for %s", tc.label);
+        }
+
+        htp_rope_set_rows_vtcm_layout L_ok;
+        std::memset(&L_ok, 0xAA, sizeof(L_ok));
+        htp_rope_set_rows_vtcm_layout_build(&L_ok, 128, 2, HTP_TYPE_F16, 4, 64, true);
+        CHECK(L_ok.total_bytes > 0u && L_ok.head_dst_bytes == 256u && L_ok.dst_row_bytes == 512u,
+              "E2: valid F16 rope_set_rows layout must succeed");
+    }
+
+    // E3: htp_get_rows_vtcm_layout_build — early return leaves src1_bytes and all fields zero
+    {
+        const struct { int type; uint32_t ne00; const char * label; } bad_cases[] = {
+            { HTP_TYPE_Q4_K,  128, "Q4_K ne00=128" },
+            { HTP_TYPE_TQ4_0,  32, "TQ4_0 ne00=32" },
+            { HTP_TYPE_Q8_0,   48, "Q8_0 ne00=48" },
+        };
+        for (const auto & tc : bad_cases) {
+            htp_get_rows_vtcm_layout L;
+            std::memset(&L, 0xAA, sizeof(L));
+            htp_get_rows_vtcm_layout_build(&L, HTP_GET_ROWS_KERNEL_FLAT, tc.type, tc.ne00, 16, HTP_TYPE_I64, 4);
+            CHECK(is_all_zero(L), "E3: get_rows layout must be all-zero (incl. src1_bytes) for %s", tc.label);
+        }
+
+        htp_get_rows_vtcm_layout L_ok;
+        std::memset(&L_ok, 0xAA, sizeof(L_ok));
+        htp_get_rows_vtcm_layout_build(&L_ok, HTP_GET_ROWS_KERNEL_FLAT, HTP_TYPE_Q8_0, 256, 16, HTP_TYPE_I64, 4);
+        CHECK(L_ok.total_bytes > 0u && L_ok.src1_bytes > 0u,
+              "E3: valid Q8_0 get_rows layout must populate src1_bytes and total_bytes");
+    }
+
+    // E4: htp_kparams_solve(HTP_OP_SET_ROWS) — positive + invalid/unaligned/extended guards
+    {
+        for (ggml_type dst_t : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_TQ4_0, GGML_TYPE_TQ3_0 }) {
+            test_arena a;
+            const int64_t ne00 = 256, nr = 4, kv_rows = 32;
+            ggml_tensor * src0  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, ne00, nr);
+            ggml_tensor * idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, nr);
+            ggml_tensor * cache = ggml_new_tensor_2d(a.ctx, dst_t, ne00, kv_rows);
+            ggml_tensor * node  = ggml_set_rows(a.ctx, cache, src0, idxs);
+            a.assign_data(src0); a.assign_data(idxs); a.assign_data(cache); a.assign_data(node);
+
+            htp_opnode op(HTP_OP_SET_ROWS, node);
+            CHECK(htp_kparams_solve(&sess, op), "E4: valid SET_ROWS(%s) must solve", ggml_type_name(dst_t));
+        }
+
+        // E4a: src0->ne[0] <= 0
+        {
+            test_arena a;
+            ggml_tensor * src0  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 128, 4);
+            ggml_tensor * idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, 4);
+            ggml_tensor * cache = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F16, 128, 32);
+            ggml_tensor * node  = ggml_set_rows(a.ctx, cache, src0, idxs);
+            a.assign_data(src0); a.assign_data(idxs); a.assign_data(cache); a.assign_data(node);
+            src0->ne[0] = 0;
+            htp_opnode op(HTP_OP_SET_ROWS, node);
+            CHECK(!htp_kparams_solve(&sess, op), "E4a: src0->ne[0] == 0 must fail");
+        }
+
+        // E4b: nr == 0 (src0->ne[1] == 0)
+        {
+            test_arena a;
+            ggml_tensor * src0  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 128, 4);
+            ggml_tensor * idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, 4);
+            ggml_tensor * cache = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F16, 128, 32);
+            ggml_tensor * node  = ggml_set_rows(a.ctx, cache, src0, idxs);
+            a.assign_data(src0); a.assign_data(idxs); a.assign_data(cache); a.assign_data(node);
+            src0->ne[1] = 0;
+            htp_opnode op(HTP_OP_SET_ROWS, node);
+            CHECK(!htp_kparams_solve(&sess, op), "E4b: nr == 0 must fail");
+        }
+
+        // E4c: dst->ne[0] != src0->ne[0]
+        {
+            test_arena a;
+            ggml_tensor * src0  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 128, 4);
+            ggml_tensor * idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, 4);
+            ggml_tensor * cache = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F16, 128, 32);
+            ggml_tensor * node  = ggml_set_rows(a.ctx, cache, src0, idxs);
+            a.assign_data(src0); a.assign_data(idxs); a.assign_data(cache); a.assign_data(node);
+            cache->ne[0] = 64;
+            node->ne[0]  = 64;
+            htp_opnode op(HTP_OP_SET_ROWS, node);
+            CHECK(!htp_kparams_solve(&sess, op), "E4c: dst->ne[0] != src0->ne[0] must fail");
+        }
+
+        // E4d: dst->nb[1] < dst_row_size
+        {
+            test_arena a;
+            ggml_tensor * src0  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 128, 4);
+            ggml_tensor * idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, 4);
+            ggml_tensor * cache = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F16, 128, 32);
+            ggml_tensor * node  = ggml_set_rows(a.ctx, cache, src0, idxs);
+            a.assign_data(src0); a.assign_data(idxs); a.assign_data(cache); a.assign_data(node);
+            cache->nb[1] = 128; // < 128 * 2 = 256
+            node->nb[1]  = 128;
+            htp_opnode op(HTP_OP_SET_ROWS, node);
+            CHECK(!htp_kparams_solve(&sess, op), "E4d: dst->nb[1] < dst_row_size must fail");
+        }
+
+        // E4e: non-contiguous src0 rows (nb[0] != sizeof(float))
+        {
+            test_arena a;
+            ggml_tensor * src0  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 128, 4);
+            ggml_tensor * idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, 4);
+            ggml_tensor * cache = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F16, 128, 32);
+            ggml_tensor * node  = ggml_set_rows(a.ctx, cache, src0, idxs);
+            a.assign_data(src0); a.assign_data(idxs); a.assign_data(cache); a.assign_data(node);
+            src0->nb[0] = sizeof(float) * 2;
+            htp_opnode op(HTP_OP_SET_ROWS, node);
+            CHECK(!htp_kparams_solve(&sess, op), "E4e: non-contiguous src0 rows must fail");
+        }
+
+        // E4f: unaligned Q8_0 row (ne00 = 48, not multiple of 32)
+        {
+            test_arena a;
+            ggml_tensor * src0  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 4);
+            ggml_tensor * idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, 4);
+            ggml_tensor * cache = ggml_new_tensor_2d(a.ctx, GGML_TYPE_Q8_0, 64, 32);
+            ggml_tensor * node  = ggml_set_rows(a.ctx, cache, src0, idxs);
+            a.assign_data(src0); a.assign_data(idxs); a.assign_data(cache); a.assign_data(node);
+            src0->ne[0]  = 48;
+            cache->ne[0] = 48;
+            node->ne[0]  = 48;
+            htp_opnode op(HTP_OP_SET_ROWS, node);
+            CHECK(!htp_kparams_solve(&sess, op), "E4f: unaligned Q8_0 ne00=48 must fail");
+        }
+
+        // E4g: extended (DMA64) src1 row_idx rejected
+        {
+            test_arena a;
+            ggml_tensor * src0  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 128, 4);
+            ggml_tensor * idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, 4);
+            ggml_tensor * cache = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F16, 128, 32);
+            ggml_tensor * node  = ggml_set_rows(a.ctx, cache, src0, idxs);
+            a.assign_data(src0); a.assign_data(idxs); a.assign_data(cache); a.assign_data(node);
+            sess.extended_tensor = idxs;
+            htp_opnode op(HTP_OP_SET_ROWS, node);
+            CHECK(!htp_kparams_solve(&sess, op), "E4g: extended src1 must fail SET_ROWS kparams");
+            sess.extended_tensor = nullptr;
+        }
+
+        // E4h: session with n_hvx == 0 rejected
+        {
+            ggml_hexagon_session zero_hvx_sess = sess;
+            zero_hvx_sess.n_hvx = 0;
+            test_arena a;
+            ggml_tensor * src0  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 128, 4);
+            ggml_tensor * idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, 4);
+            ggml_tensor * cache = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F16, 128, 32);
+            ggml_tensor * node  = ggml_set_rows(a.ctx, cache, src0, idxs);
+            a.assign_data(src0); a.assign_data(idxs); a.assign_data(cache); a.assign_data(node);
+            htp_opnode op(HTP_OP_SET_ROWS, node);
+            CHECK(!htp_kparams_solve(&zero_hvx_sess, op), "E4h: n_hvx == 0 must fail SET_ROWS kparams");
+        }
+    }
+
+    // E5: htp_kparams_solve(HTP_OP_ROPE) — extended (DMA64) src1 pos tensor rejected for clean CPU fallback
+    {
+        test_arena a;
+        ggml_tensor * x   = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, 128, 4, 6);
+        ggml_tensor * pos = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, 6);
+        ggml_tensor * y   = ggml_rope_ext(a.ctx, x, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                                          1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        a.assign_data(x); a.assign_data(pos); a.assign_data(y);
+
+        htp_opnode op_ok(HTP_OP_ROPE, y);
+        CHECK(htp_kparams_solve(&sess, op_ok), "E5: normal ROPE must solve");
+
+        sess.extended_tensor = pos;
+        htp_opnode op_ext(HTP_OP_ROPE, y);
+        CHECK(!htp_kparams_solve(&sess, op_ext), "E5: extended src1 pos must fail ROPE kparams");
+        sess.extended_tensor = nullptr;
+    }
+
+    std::printf("Part E layout & kparams guard host tests: OK\n");
+}
+
 int main() {
     test_part_a_fusions();
     test_part_bc_fusions();
     test_part_d_hadamard_fusions();
+    test_part_e_layout_and_kparams_guards();
     if (g_failures == 0) {
         std::printf("PASS: test-attn-gate-norm-rope-fusion (all positive & negative guards verified)\n");
         return 0;

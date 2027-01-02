@@ -1,5 +1,11 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.ChatScrollUiPort
+
+import com.mobiinfer.demo.ui.home.ChatListUiPort
+
+import com.mobiinfer.demo.ui.home.ChatInputPort
+
 import android.content.Context.INPUT_METHOD_SERVICE
 import android.util.Log
 import android.view.View
@@ -8,7 +14,6 @@ import android.widget.ListPopupWindow
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.imagegen.SystemPrompts
 import com.mobiinfer.demo.tools.AgentToolsCoordinator
@@ -34,10 +39,10 @@ internal class ChatModelSessionCoordinator(
     private val activity: AppCompatActivity,
     private val historyReplay: ConversationReplay,
     private val hasNewDraft: () -> Boolean,
-    private val etInput: TextInputEditText,
+    private val inputPort: ChatInputPort,
     private val messages: MutableList<ChatMessage>,
-    private val chatAdapter: ChatAdapter,
-    private val scrollAnchorController: ChatScrollAnchorController,
+    private val chatAdapter: ChatListUiPort,
+    private val chatScroll: ChatScrollUiPort,
     private val documentAttachmentCoordinator: DocumentAttachmentCoordinator,
     private val agentToolsCoordinator: AgentToolsCoordinator,
     private val inlineDownloadCoordinatorIfReady: () -> InlineDownloadCoordinator?,
@@ -48,8 +53,8 @@ internal class ChatModelSessionCoordinator(
     private val engineProvider: () -> LlamaEngine,
     private val isModelReady: () -> Boolean,
     private val setModelReady: (Boolean) -> Unit,
-    private val isPendingRestore: () -> Boolean,
-    private val setPendingRestore: (Boolean) -> Unit,
+    private val pendingRestore: PendingRestoreState,
+    private val awaitPostCallRelease: suspend () -> Unit,
     private val isActivityResumed: () -> Boolean,
     private val isNavigatingInternalActivity: () -> Boolean,
     private val isInlineDownloading: () -> Boolean,
@@ -70,7 +75,8 @@ internal class ChatModelSessionCoordinator(
     private val onUpdateUIForModelType: () -> Unit,
     private val onShowDownloadPrompt: (ModelInfo) -> Unit,
     private val onRemoveMessage: (Long) -> Unit,
-    private val onRestoreCurrentConversationHistory: () -> Unit,
+    private val onPersistConversation: () -> Unit,
+    private val onRestoreCurrentConversationHistory: () -> Boolean,
     private val onSendPrompt: (
         userMsg: String,
         userMessageAlreadyAdded: Boolean,
@@ -393,8 +399,8 @@ internal class ChatModelSessionCoordinator(
             CriticalLog.log(
                 "chat",
                 "canReuseLoadedChatModel: isModelReady=${isModelReady()} liveReady=$liveEngineReady reacquired=$reacquired " +
-                    "loaded=${LlamaEngine.loadedModelId} selected=${selected.id} budgetReload=$budgetReload " +
-                    "configStale=$configStale expectedTool=$lastSystemPromptHadImageTool"
+                    "loaded=${LlamaEngine.loadedModelId} selected=${selected.id} pendingRestore=${pendingRestore.isPending} " +
+                    "budgetReload=$budgetReload configStale=$configStale expectedTool=$lastSystemPromptHadImageTool"
             )
         }
         if (promptStaleForTool) {
@@ -403,10 +409,10 @@ internal class ChatModelSessionCoordinator(
                 "system prompt out of date (applied=$lastSystemPromptHadImageTool): reloading"
             )
         }
-        // A lazy model switch can leave the previous conversation resident
-        // until the selected model matches again. This also gates media sends.
+        // Pending conversation restore is handled in-place by sendPrompt() and
+        // prepareFirstTurnContextBeforeImagePrefill() without unloading resident weights.
         if (!LlamaEngine.canReuseLoadedWeights(appCtx, selected)) return false
-        return !isPendingRestore() && MainActivityLifecycleGuard.shouldReuseLoadedModel(
+        return MainActivityLifecycleGuard.shouldReuseLoadedModel(
             activityModelReady = isModelReady(),
             engineInitialized = engineInitialized,
             engineIsReady = engine != null && engine.isReady,
@@ -420,7 +426,7 @@ internal class ChatModelSessionCoordinator(
         )
     }
 
-    fun loadDefaultModel() {
+    fun loadDefaultModel(reloadResident: Boolean = false) {
         val ctx = activity.applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
         if (!model.checkActivation(activity)) return
@@ -448,36 +454,44 @@ internal class ChatModelSessionCoordinator(
         }
 
         if (isDefaultModelLoad) return
-        val shouldRestore = isPendingRestore()
-        setPendingRestore(false)
+        if (historyReplay.hasPersistableHistory()) pendingRestore.markPending()
         isDefaultModelLoad = true
         onShowLoading(true)
         activity.lifecycleScope.launch(Dispatchers.IO) {
             val engine = engineProvider()
             try {
-                contextRefreshJobProvider()?.join()
+                val refresh = withContext(Dispatchers.Main) {
+                    awaitPostCallRelease()
+                    contextRefreshJobProvider()
+                }
+                refresh?.join()
                 model.requireCurrentSelection(ctx)
                 checkHexagonQuarantine(true)
-                if (engine.state.value is LlamaState.Error) {
+                if (reloadResident && engine.needsResidualAdapterReload()) {
+                    engine.unloadModel()
+                    checkHexagonQuarantine(true)
+                } else if (reloadResident && engine.isReady) {
+                    withContext(Dispatchers.Main) {
+                        isDefaultModelLoad = false
+                        onShowLoading(false)
+                        onEnableInput(true)
+                    }
+                    return@launch
+                } else if (engine.state.value is LlamaState.Error) {
                     runCatchingNonCancellation { engine.unloadModel() }
                     checkHexagonQuarantine(true)
                 }
                 val mmprojArg = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 applyChatSystemPrompt()
-                if (shouldRestore) {
-                    restoreHistoryForCurrentConversation()
-                }
                 withContext(Dispatchers.Main) {
                     isDefaultModelLoad = false
-                    if (isPendingRestore() && engine.isReady) {
-                        onRestoreCurrentConversationHistory()
-                    } else if (!isBusy() && engine.isReady) {
+                    if (engine.isReady && !onRestoreCurrentConversationHistory() && !isBusy()) {
                         onEnableInput(true)
                     }
                 }
             } catch (e: CancellationException) {
-                isDefaultModelLoad = false
+                withContext(NonCancellable + Dispatchers.Main) { isDefaultModelLoad = false }
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading model", e)
@@ -488,11 +502,8 @@ internal class ChatModelSessionCoordinator(
                 hasAutoLoaded = false
                 withContext(NonCancellable + Dispatchers.Main) {
                     isDefaultModelLoad = false
-                    if (shouldRestore) setPendingRestore(true)
                     ChatStreamErrorFormatter.showChatModelLoadError(activity, e)
                 }
-            } finally {
-                isDefaultModelLoad = false
             }
         }
     }
@@ -522,10 +533,9 @@ internal class ChatModelSessionCoordinator(
         pendingDocument = attachedDoc
         pendingImageRequest = imageRequest
         chatMediaCoordinatorIfReady()?.clearPendingMedia()
-        etInput.text = null
-        etInput.clearFocus()
-        (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        inputPort.clearText()
+        inputPort.clearFocus()
+        inputPort.hideKeyboard()
         onCollapseAppBar()
 
         if (!installed) {
@@ -567,13 +577,10 @@ internal class ChatModelSessionCoordinator(
             imageToolCoordinatorProvider().beginImageGeneration(pendingText, request, selectedForLoad)
             return null
         }
-        val hadPendingRestore = isPendingRestore()
-        setPendingRestore(false)
-        scrollAnchorController.resetForNewOutgoingTurn()
+        chatScroll.resetForNewOutgoingTurn()
         isInlineModelLoad = true
         onEnableInput(false)
-        (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        inputPort.hideKeyboard()
 
         val ggufFile = File(LlamaEngine.modelPath(appCtx, selectedForLoad))
         val mmprojFile = LlamaEngine.resolveEffectiveMmprojPath(appCtx, selectedForLoad)?.let { File(it) }
@@ -607,6 +614,7 @@ internal class ChatModelSessionCoordinator(
         val token = currentConversationLoadToken()
         val sourceId = currentConversationId()
         val replayTarget = historyReplay.capture()
+        if (replayTarget?.expectsHistory == true) pendingRestore.markPending()
         val refresh = contextRefreshJobProvider()
         val job = activity.lifecycleScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val self = coroutineContext[Job]
@@ -622,6 +630,7 @@ internal class ChatModelSessionCoordinator(
                 }
 
                 withContext(Dispatchers.Main) {
+                    awaitPostCallRelease()
                     if (!ownsSend()) throw CancellationException("Conversation changed")
                     when {
                         pendingImage != null && preparedImage != null -> {
@@ -661,7 +670,7 @@ internal class ChatModelSessionCoordinator(
                     )
                     chatAdapter.setActiveAiMessage(placeholderId)
                     chatAdapter.submitList(messages.toList()) {
-                        scrollAnchorController.scrollToBottom()
+                        chatScroll.scrollToBottom()
                     }
                 }
 
@@ -739,6 +748,18 @@ internal class ChatModelSessionCoordinator(
                     }
                 }
             } catch (e: CancellationException) {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (ownsSend()) {
+                        chatAdapter.clearActiveAiMessage()
+                        if (placeholderId >= 0) onRemoveMessage(placeholderId)
+                        imageMessageId?.let { onRemoveMessage(it) }
+                        textMessageId?.let { onRemoveMessage(it) }
+                        restorePendingDraft(clearImageRequest = true)
+                        onPersistConversation()
+                        isInlineModelLoad = false
+                        onEnableInput(true)
+                    }
+                }
                 throw e
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
@@ -749,7 +770,6 @@ internal class ChatModelSessionCoordinator(
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (!ownsSend()) return@withContext
                     isInlineModelLoad = false
-                    if (hadPendingRestore || replayTarget?.expectsHistory == true) setPendingRestore(true)
                     chatAdapter.clearActiveAiMessage()
                     if (placeholderId >= 0) onRemoveMessage(placeholderId)
                     imageMessageId?.let { onRemoveMessage(it) }
@@ -772,6 +792,9 @@ internal class ChatModelSessionCoordinator(
             }
         }
         inlineSendJob = job
+        val task = if (pendingVideo != null) GenerationForegroundServicePolicy.Task.VIDEO
+            else GenerationForegroundServicePolicy.Task.CHAT
+        GenerationForegroundService.track(activity, task, job)
         job.start()
         return job
     }
@@ -787,10 +810,16 @@ internal class ChatModelSessionCoordinator(
         pendingUserId: Long? = null,
         replayHistory: suspend (List<ChatHistoryTurn>) -> Unit = ::restoreHistoryTurns,
     ) {
-        // Let the load owner recover the draft on read or replay failure. Continuing
-        // would send the follow-up as a fresh question with no preceding context.
-        historyReplay.restore(target, pendingUserId) { turns ->
+        // Replay from the authoritative in-memory timeline so newly appended Omni
+        // turns cannot race with asynchronous ConversationStore.writeScope saves,
+        // while keeping the pending outgoing prompt excluded by message ID.
+        val excludeIds = pendingUserId?.let(::setOf) ?: emptySet()
+        val generation = pendingRestore.generation
+        historyReplay.restoreFromMemory(target, excludeIds) { turns ->
             if (turns.isNotEmpty()) replayHistory(turns)
+        }
+        check(pendingRestore.clearIfGenerationMatches(generation)) {
+            "Conversation history changed during model-load replay"
         }
     }
 
@@ -809,7 +838,7 @@ internal class ChatModelSessionCoordinator(
         ) return false
 
         val target = historyReplay.capture()
-        setPendingRestore(false)
+        if (target != null) pendingRestore.markPending()
         isInlineModelLoad = true
         activity.lifecycleScope.launch {
             var setupFailed = false
@@ -825,16 +854,13 @@ internal class ChatModelSessionCoordinator(
                     // Settings may have replaced a working engine with an empty one.
                     // Even a previously synchronized chat now needs a replay before reuse.
                     setupFailed = true
-                    setPendingRestore(true)
                 }
                 ChatStreamErrorFormatter.showChatModelLoadError(activity, e)
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
                     isInlineModelLoad = false
                     val ready = isEngineInitialized() && engineProvider().isReady
-                    if (!setupFailed && isPendingRestore() && ready) {
-                        onRestoreCurrentConversationHistory()
-                    } else if (!isBusy() && ready) {
+                    if (ready && (setupFailed || !onRestoreCurrentConversationHistory()) && !isBusy()) {
                         onEnableInput(true)
                     }
                 }

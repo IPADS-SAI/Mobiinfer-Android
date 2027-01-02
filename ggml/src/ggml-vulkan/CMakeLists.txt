@@ -215,23 +215,42 @@ if (Vulkan_FOUND)
     )
     target_sources(ggml-vulkan PRIVATE ${_ggml_vk_header})
 
+    if (ANDROID AND GGML_VULKAN_SHADER_DEBUG_INFO)
+        # glslc -g records source filenames in SPIR-V. Compile from the shader
+        # directory so those names are relative. Track the shared includes
+        # explicitly, since CMake interprets relative depfile paths from the
+        # binary directory.
+        file(GLOB _ggml_vk_shader_includes CONFIGURE_DEPENDS "${_ggml_vk_input_dir}/*.glsl")
+    endif()
+
     foreach (file_full ${_ggml_vk_shader_files})
         get_filename_component(file ${file_full} NAME)
         set (_ggml_vk_target_cpp "${CMAKE_CURRENT_BINARY_DIR}/${file}.cpp")
+        set(_ggml_vk_shader_input "${file_full}")
+        set(_ggml_vk_shader_workdir "${CMAKE_CURRENT_BINARY_DIR}")
+        set(_ggml_vk_shader_depfile DEPFILE "${_ggml_vk_target_cpp}.d")
+        if (ANDROID AND GGML_VULKAN_SHADER_DEBUG_INFO)
+            set(_ggml_vk_shader_input "${file}")
+            set(_ggml_vk_shader_workdir "${_ggml_vk_input_dir}")
+            unset(_ggml_vk_shader_depfile)
+        endif()
 
         add_custom_command(
             OUTPUT  ${_ggml_vk_target_cpp}
-            DEPFILE ${_ggml_vk_target_cpp}.d
+            ${_ggml_vk_shader_depfile}
             COMMAND ${_ggml_vk_genshaders_cmd}
                 --glslc      ${Vulkan_GLSLC_EXECUTABLE}
-                --source     ${file_full}
+                --source     ${_ggml_vk_shader_input}
                 --output-dir ${_ggml_vk_output_dir}
                 --target-hpp ${_ggml_vk_header}
                 --target-cpp ${_ggml_vk_target_cpp}
+            WORKING_DIRECTORY "${_ggml_vk_shader_workdir}"
             DEPENDS ${file_full}
+                    ${_ggml_vk_shader_includes}
                     ${_ggml_vk_shaders_gen_sources}
                     vulkan-shaders-gen
             COMMENT "Generate vulkan shaders for ${file}"
+            VERBATIM
         )
         target_sources(ggml-vulkan PRIVATE ${_ggml_vk_target_cpp})
     endforeach()

@@ -209,7 +209,7 @@ object ModelDownloader {
         beforeInstall: suspend () -> Unit,
         reservation: StoragePreflight.Reservation,
         onProgress: (LlamaEngine.Companion.DownloadProgress) -> Unit,
-    ) = withModelLock(context, model, reservation) { transaction ->
+    ) = withModelLock(context, model, requireNotNull(reservation.root), reservation) { transaction ->
         ModelStorage.ensureDigestCacheLoaded(context)
         recoverSharedPublication(context, model, transaction)
         val sink = ProgressSink(
@@ -223,6 +223,7 @@ object ModelDownloader {
             languageTag = LocaleManager.currentLanguage(context).tag,
             timeZoneId = TimeZone.getDefault().id,
         )
+        val hfMirrorUrl = ModelPrefsStore.getHfMirrorUrl(context)
 
         // Bundle models (e.g. the 4.7 / Qwen4 Hexagon packages) are more than
         // a single gguf/mmproj pair: a hosted checksum manifest enumerates
@@ -248,19 +249,45 @@ object ModelDownloader {
             val sha256: String? = null,
             /** Save into `<models>/shared/` instead of the per-model directory. */
             val shared: Boolean = false,
+            val orderedFailover: Boolean = false,
         )
 
         fun fileSpec(file: PackageFile, kind: String): FileSpec {
             val sources = ModelDownloadMirrors.buildModelFileSources(
-                model, file.remotePath, preferGlobalMirrors,
+                model, file.remotePath, preferGlobalMirrors, hfMirrorUrl,
             ).mapTo(mutableListOf()) { FileSource(it.label, URL(it.url)) }
             if (!file.directUrl.isNullOrBlank()) {
-                sources.add(FileSource(context.getString(R.string.source_direct), URL(file.directUrl)))
+                val directUrl = ModelDownloadMirrors.rewriteHfUrlOrigin(file.directUrl, hfMirrorUrl)
+                    ?: file.directUrl
+                if (sources.none { it.url.toExternalForm() == directUrl }) {
+                    val directSource = FileSource(context.getString(R.string.source_direct), URL(directUrl))
+                    val directUsesMirror = ModelDownloadMirrors.shouldPrioritizeMirrorSources(
+                        hfMirrorUrl, listOf(directUrl),
+                    )
+                    val hasMirrorPrimary = ModelDownloadMirrors.shouldPrioritizeMirrorSources(
+                        hfMirrorUrl, sources.map { it.url.toExternalForm() },
+                    )
+                    if (directUsesMirror && !hasMirrorPrimary) {
+                        sources.add(0, directSource)
+                    } else {
+                        sources.add(directSource)
+                    }
+                }
             }
             if (sources.isEmpty()) {
                 throw RuntimeException("Model ${model.id} has no $kind download source configured")
             }
-            return FileSpec(file.path, sources, file.md5, file.bytes, sha256 = file.sha256)
+            val orderedFailover = ModelDownloadMirrors.shouldPrioritizeMirrorSources(
+                hfMirrorUrl, sources.map { it.url.toExternalForm() },
+            )
+            return FileSpec(
+                file.path,
+                sources,
+                file.md5,
+                file.bytes,
+                sha256 = file.sha256,
+                orderedFailover = orderedFailover,
+            )
         }
 
         val files = mutableListOf(fileSpec(model.gguf, "GGUF"))
@@ -292,12 +319,14 @@ object ModelDownloader {
                         hfBranch = srcOverride.hfBranch,
                         relativePath = srcOverride.remotePath,
                         preferGlobal = preferGlobalMirrors,
+                        hfMirrorUrl = hfMirrorUrl,
                     )
                 } else {
                     ModelDownloadMirrors.buildModelFileSources(
                         model = model,
                         relativePath = name,
                         preferGlobal = preferGlobalMirrors,
+                        hfMirrorUrl = hfMirrorUrl,
                     )
                 }.map { FileSource(it.label, URL(it.url)) }
                 files.add(
@@ -307,6 +336,9 @@ object ModelDownloader {
                         null,
                         model.extraFileBytes[name],
                         shared = true,
+                        orderedFailover = ModelDownloadMirrors.shouldPrioritizeMirrorSources(
+                            hfMirrorUrl, extraSources.map { it.url.toExternalForm() },
+                        ),
                     )
                 )
             }
@@ -323,10 +355,14 @@ object ModelDownloader {
                 downloadFileMultiSource(
                     context, dir, file.name, file.sources, file.md5, sink,
                     expectedSha256 = file.sha256, expectedBytes = file.bytes,
+                    orderedFailover = file.orderedFailover,
                 )
                 continue
             }
-            stageSharedFile(context, model, transaction, file.name, file.sources, file.bytes, sink)
+            stageSharedFile(
+                context, model, transaction, file.name, file.sources, file.bytes, sink,
+                orderedFailover = file.orderedFailover,
+            )
         }
         commitDownload(context, model, transaction, sink, beforeInstall)
     }
@@ -339,14 +375,15 @@ object ModelDownloader {
         sources: List<FileSource>,
         expectedBytes: Long?,
         sink: ProgressSink,
+        orderedFailover: Boolean = false,
     ) {
         val size = expectedBytes ?: ModelStorage.expectedExtraFileBytes(name)
         val stage = File(transaction.shared, name)
         mkdirs(stage.parentFile!!)
         val readyBytes = withSharedLock(context, name) {
-            val installed = ModelStorage.extraFilePath(context, name)
+            val installed = ModelStorage.findExtraFile(context, name, size)
             val legacy = File(transaction.payload, name)
-            if (ModelStorage.isCompleteExtraFile(installed, size)) {
+            if (installed != null) {
                 if (ModelStorage.isCompleteExtraFile(legacy, size)) removeFile(legacy)
                 // Recheck under the shared lock at commit in case another model removes it.
                 return@withSharedLock installed.length()
@@ -362,7 +399,8 @@ object ModelDownloader {
             } else {
                 val temp = File(transaction.shared, "$name.tmp")
                 if (ModelPrefsStore.getSharedExtraTmpOwner(context, name) == model.id) {
-                    val oldTemps = listOf(File(installed.path + ".tmp"), File(installed.path + ".part"))
+                    val target = sharedTarget(transaction.installed.parentFile!!, name)
+                    val oldTemps = listOf(File(target.path + ".tmp"), File(target.path + ".part"))
                         .filter(File::isFile)
                     val oldTemp = oldTemps.firstOrNull()
                     if (!temp.exists() && oldTemp != null) moveFile(oldTemp, temp)
@@ -377,29 +415,35 @@ object ModelDownloader {
             sink.message(context.getString(R.string.download_file_ready, name))
         } else {
             check(sources.isNotEmpty()) { "Model ${model.id} has extraFile $name but no valid remote repo" }
-            downloadFileMultiSource(context, transaction.shared, name, sources, null, sink, expectedBytes = size)
+            downloadFileMultiSource(
+                context, transaction.shared, name, sources, null, sink,
+                expectedBytes = size, orderedFailover = orderedFailover,
+            )
         }
     }
 
     private fun transaction(
         context: Context,
         model: ModelInfo,
+        modelRoot: File,
         reservation: StoragePreflight.Reservation? = null,
     ): ModelDownloadTransaction {
         require(!model.isLocal) { "Local models have no download transaction" }
-        val modelRoot = File(ModelStorage.modelDir(context))
-        val installed = File(modelRoot, model.effectiveDirName)
+        val installed = requireNotNull(ModelStorage.resolveLocalScannedFile(modelRoot, model.effectiveDirName))
+        val staging = requireNotNull(
+            ModelStorage.resolveLocalScannedFile(modelRoot, "downloads/${model.effectiveDirName}/previous"),
+        ).parentFile!!
         var remainingCopyBudget: Long? = null
         return ModelDownloadTransaction(
             installed = installed,
-            root = File(modelRoot, "downloads/${model.effectiveDirName}"),
+            root = staging,
             move = ::moveFile,
             retain = { from, to, checkCancelled ->
                 if (!tryLink(from, to)) {
                     // The filesystem may reject links for an individual file even if the
                     // preflight probe worked. Recheck under the lock before writing data.
                     val needed = remainingCopyBudget ?: StoragePreflight.checkModelDownloadSpace(
-                        context, model, assumeCopy = true, checkCancelled = checkCancelled,
+                        context, model, assumeCopy = true, checkCancelled = checkCancelled, root = modelRoot,
                     ).remainingDownloadBytes
                     val required = maxOf(needed, from.length())
                     val space = requireNotNull(reservation)
@@ -413,13 +457,55 @@ object ModelDownloader {
         )
     }
 
+    private fun candidateRoots(context: Context, model: ModelInfo): List<File> =
+        ModelStorage.roots(context).filter { root ->
+            ModelStorage.resolveLocalScannedFile(root, model.effectiveDirName) != null &&
+                ModelStorage.resolveLocalScannedFile(root, "downloads/${model.effectiveDirName}/previous") != null
+        }
+
+    private fun sharedTarget(root: File, name: String): File =
+        requireNotNull(ModelStorage.extraInRoot(root, name)) { "Invalid shared accessory path" }
+
+    internal fun catalogDirectories(context: Context, model: ModelInfo): List<File> =
+        candidateRoots(context, model).map { installedDirectory(context, model, it) }.filter(File::isDirectory)
+
     internal fun installedDirectory(context: Context, model: ModelInfo): File {
-        val transaction = transaction(context, model)
+        val dirs = catalogDirectories(context, model)
+        if (dirs.size == 1) return dirs.single()
+        return dirs.firstOrNull { ModelStorage.catalogFilesExist(context, it, model) }
+            ?: dirs.firstOrNull { ModelStorage.isCompleteModelFile(File(it, model.ggufFileName)) }
+            ?: dirs.firstOrNull()
+            ?: File(candidateRoots(context, model).firstOrNull() ?: ModelStorage.defaultRoot(context), model.effectiveDirName)
+    }
+
+    internal fun downloadRoot(context: Context, model: ModelInfo): File {
+        val roots = candidateRoots(context, model)
+        return ModelStoragePathResolver.downloadRoot(
+            (listOf(ModelStorage.activeRoot(context)) + roots).distinct(),
+            hasPending = pending@ { root ->
+                if (root !in roots) return@pending false
+                val transaction = transaction(context, model, root)
+                transaction.hasPendingFiles || transaction.hasSharedPublication ||
+                    (transaction.installed.isDirectory && !ModelStorage.catalogFilesExist(context, transaction.installed, model) &&
+                        ModelStorage.resumablePayloadBytes(transaction.installed) > 0L) ||
+                    model.extraFiles.any { name ->
+                        val file = ModelStorage.extraInRoot(root, name)
+                        file != null && ModelPrefsStore.getSharedExtraTmpOwner(context, name) == model.id &&
+                            listOf(".tmp", ".part").any { File(file.path + it).isFile }
+                    }
+            },
+            hasInstalled = { root -> root in roots && transaction(context, model, root).visibleInstall.isDirectory },
+        )
+    }
+
+    internal fun installedDirectory(context: Context, model: ModelInfo, root: File): File {
+        val transaction = transaction(context, model, root)
         if (transaction.visibleInstall == transaction.installed) return transaction.installed
 
         // Restore the canonical path before new inference handles can retain a backup
         // path. A reader that overlaps the live swap must not interfere with its writer.
-        val lockFile = modelLockFile(context, model)
+        val lockFile = ModelStorage.resolveLocalScannedFile(root, "downloads/.${model.effectiveDirName}.lock")
+            ?: return transaction.visibleInstall
         val mutex = sessionLock(lockFile)
         if (!mutex.tryLock()) return transaction.visibleInstall
         try {
@@ -436,19 +522,18 @@ object ModelDownloader {
         return transaction.visibleInstall
     }
 
-    internal fun pendingCopyBytes(context: Context, model: ModelInfo, assumeCopy: Boolean): Long {
-        val bytes = transaction(context, model).pendingCopyBytes()
+    internal fun pendingCopyBytes(context: Context, model: ModelInfo, assumeCopy: Boolean, root: File): Long {
+        val bytes = transaction(context, model, root).pendingCopyBytes()
         if (bytes == 0L || assumeCopy) return bytes
-        return if (supportsHardLinks(File(ModelStorage.modelDir(context)))) 0L else bytes
+        return if (supportsHardLinks(root)) 0L else bytes
     }
 
     internal fun reusableOmniDownloadBytes(
-        context: Context, model: ModelInfo, checkCancelled: () -> Unit,
+        context: Context, model: ModelInfo, root: File, checkCancelled: () -> Unit,
     ): Long {
         if (!ModelStorage.supportsSharedOmniSidecars(model)) return 0L
-        val root = File(ModelStorage.modelDir(context))
         if (!supportsHardLinks(root)) return 0L
-        val transaction = transaction(context, model)
+        val transaction = transaction(context, model, root)
         ModelStorage.ensureDigestCacheLoaded(context)
         return ModelStorage.reusableOmniDownloadBytes(root, model, transaction.visibleInstall, transaction.payload, checkCancelled)
     }
@@ -471,35 +556,55 @@ object ModelDownloader {
     }
 
     internal fun hasStagedDownload(context: Context, model: ModelInfo): Boolean =
-        transaction(context, model).hasPendingFiles
+        candidateRoots(context, model).any { transaction(context, model, it).hasPendingFiles }
 
     internal fun hasRetainedCopies(context: Context, model: ModelInfo): Boolean =
-        transaction(context, model).retainedCopyBytes() > 0L
+        transaction(context, model, downloadRoot(context, model)).retainedCopyBytes() > 0L
 
     internal fun stagedBytes(
         context: Context,
         model: ModelInfo,
+        root: File = downloadRoot(context, model),
         includePayload: (File) -> Boolean = { true },
-    ): Long = transaction(context, model).stagedBytes(ModelStorage.sharedExtraDir(context), includePayload)
+    ): Long = transaction(context, model, root).stagedBytes(File(root, "shared"), includePayload)
 
-    internal suspend fun discardDownload(context: Context, model: ModelInfo): Boolean =
-        withModelLock(context, model) { transaction ->
-            recoverSharedPublication(context, model, transaction)
-            withSharedFilesLocked(context, model) {
-                var reclaimedBytes = transaction.stagedBytes(ModelStorage.sharedExtraDir(context)) +
-                    transaction.retainedCopyBytes()
-                for (name in model.extraFiles) {
-                    if (ModelPrefsStore.getSharedExtraTmpOwner(context, name) != model.id) continue
-                    val target = ModelStorage.extraFilePath(context, name)
-                    reclaimedBytes += removeFile(File(target.path + ".tmp"))
-                    reclaimedBytes += removeFile(File(target.path + ".part"))
-                    ModelPrefsStore.clearSharedExtraTmpOwner(context, name, expectedModelId = model.id)
+    internal suspend fun discardDownload(context: Context, model: ModelInfo): Boolean {
+        var removed = false
+        for (root in candidateRoots(context, model)) {
+            val staged = transaction(context, model, root)
+            val ownsLegacyExtra = model.extraFiles.any { name ->
+                ModelPrefsStore.getSharedExtraTmpOwner(context, name) == model.id &&
+                    ModelStorage.extraInRoot(root, name)?.let { file ->
+                        listOf(".tmp", ".part").any { File(file.path + it).isFile }
+                    } == true
+            }
+            if (!staged.stagingExists && !staged.visibleInstall.isDirectory && !ownsLegacyExtra) continue
+            withModelLock(context, model, root) { transaction ->
+                recoverSharedPublication(context, model, transaction)
+                withSharedFilesLocked(context, model) {
+                    var reclaimed = transaction.stagedBytes(File(root, "shared")) + transaction.retainedCopyBytes()
+                    for (name in model.extraFiles) {
+                        if (ModelPrefsStore.getSharedExtraTmpOwner(context, name) != model.id) continue
+                        val target = sharedTarget(root, name)
+                        reclaimed += removeFile(File(target.path + ".tmp"))
+                        reclaimed += removeFile(File(target.path + ".part"))
+                    }
+                    reclaimed += transaction.discard()
+                    ModelStorage.invalidateDigestCacheUnder(context, transaction.payload)
+                    removed = removed || reclaimed > 0L
                 }
-                reclaimedBytes += transaction.discard()
-                ModelStorage.invalidateDigestCacheUnder(context, transaction.payload)
-                reclaimedBytes > 0L
             }
         }
+        for (name in model.extraFiles) {
+            withSharedLock(context, name) {
+                if (ModelStorage.sharedExtraFiles(context, name).none { file ->
+                        listOf(".tmp", ".part").any { File(file.path + it).isFile }
+                    }
+                ) ModelPrefsStore.clearSharedExtraTmpOwner(context, name, expectedModelId = model.id)
+            }
+        }
+        return removed
+    }
 
     internal fun cleanLegacyDownloadResidue(
         modelsRoot: File,
@@ -522,26 +627,29 @@ object ModelDownloader {
     private suspend fun <T> withModelLock(
         context: Context,
         model: ModelInfo,
+        root: File,
         reservation: StoragePreflight.Reservation? = null,
         block: suspend (ModelDownloadTransaction) -> T,
     ): T = withContext(Dispatchers.IO) {
-        val lockFile = modelLockFile(context, model)
+        val transaction = transaction(context, model, root, reservation)
+        val lockFile = requireNotNull(ModelStorage.resolveLocalScannedFile(root, "downloads/.${model.effectiveDirName}.lock"))
         mkdirs(lockFile.parentFile!!)
         sessionLock(lockFile).withLock {
             val lock = acquireDownloadLock(lockFile)
                 ?: throw AppErrorException(AppError.DownloadLockedByOtherProcess)
-            lock.use { block(transaction(context, model, reservation)) }
+            lock.use {
+                transaction.checkStagingPaths()
+                block(transaction)
+            }
         }
     }
-
-    private fun modelLockFile(context: Context, model: ModelInfo): File =
-        modelLockFile(File(ModelStorage.modelDir(context)), model.effectiveDirName)
 
     private fun modelLockFile(modelsRoot: File, dirName: String): File =
         File(modelsRoot, "downloads/.$dirName.lock")
 
     internal suspend fun <T> withSharedLock(context: Context, name: String, block: suspend () -> T): T {
-        val lockFile = File(ModelStorage.sharedExtraDir(context), ".$name.download.lock")
+        val lockFile = File(ModelStorage.defaultRoot(context), "shared/.$name.download.lock")
+        mkdirs(lockFile.parentFile!!)
         sessionLock(lockFile).withLock {
             val lock = acquireDownloadLock(lockFile)
                 ?: throw AppErrorException(AppError.DownloadLockedByOtherProcess)
@@ -611,8 +719,9 @@ object ModelDownloader {
     private fun publishSharedFiles(context: Context, model: ModelInfo, transaction: ModelDownloadTransaction) {
         for (name in model.extraFiles) {
             val size = model.extraFileBytes[name] ?: ModelStorage.expectedExtraFileBytes(name)
-            val target = ModelStorage.extraFilePath(context, name)
-            if (ModelStorage.isCompleteExtraFile(target, size)) continue
+            if (ModelStorage.findExtraFile(context, name, size) != null) continue
+            val target = sharedTarget(transaction.installed.parentFile!!, name)
+            mkdirs(target.parentFile!!)
             val stage = File(transaction.shared, name)
             if (!ModelStorage.isCompleteExtraFile(stage, size)) throw IOException("Missing staged accessory: $name")
             val legacyPart = File(target.path + ".part")
@@ -650,7 +759,7 @@ object ModelDownloader {
 
     private fun rollbackSharedPublication(context: Context, model: ModelInfo, transaction: ModelDownloadTransaction) {
         for (name in model.extraFiles) {
-            val target = ModelStorage.extraFilePath(context, name)
+            val target = sharedTarget(transaction.installed.parentFile!!, name)
             val claimedByAnotherModel = ModelPrefsStore.extraOwners(context, name).any { it != model.id }
             transaction.rollbackSharedFile(name, target, keepPublished = claimedByAnotherModel)
         }
@@ -746,8 +855,42 @@ object ModelDownloader {
         expectedSha256: String? = null,
         expectedBytes: Long? = null,
         beforeWrite: (Long) -> Unit = {},
+        orderedFailover: Boolean = false,
     ) {
         sink.checkCancelled()
+        if (orderedFailover && sources.size > 1) {
+            // Explicit HF mirror enabled: try sources sequentially in priority
+            // order (HuggingFace mirror first) instead of racing them, so parallel
+            // mirrors do not bypass the configured endpoint. ModelScope/direct
+            // sources serve only as failover when earlier sources fail. Pause and
+            // cancellation always abort immediately.
+            var lastError: Exception? = null
+            val priorErrors = mutableListOf<Exception>()
+            for (source in sources) {
+                sink.checkCancelled()
+                try {
+                    downloadFileMultiSource(
+                        context, dir, fileName, listOf(source), expectedMd5, sink,
+                        expectedSha256, expectedBytes, beforeWrite = beforeWrite, orderedFailover = false,
+                    )
+                    return
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    sink.checkCancelled()
+                    sink.setSource(null)
+                    Log.w(TAG, "$fileName: source [${source.label}] failed (${e.message}); failing over")
+                    lastError?.let { priorErrors += it }
+                    lastError = e
+                }
+            }
+            val finalError = lastError ?: RuntimeException("$fileName: all download mirrors failed")
+            for (prior in priorErrors) {
+                if (prior !== finalError) finalError.addSuppressed(prior)
+            }
+            throw finalError
+        }
+
         val targetFile = File(dir, fileName)
         val tmpFile = File(dir, "$fileName.tmp")
         val legacyPart = File(dir, "$fileName.part")
@@ -900,33 +1043,36 @@ object ModelDownloader {
         reservation: StoragePreflight.Reservation,
         deferManifestPath: String? = null,
     ) {
+        val hfMirrorUrl = ModelPrefsStore.getHfMirrorUrl(context)
         val manifestSources = ModelDownloadMirrors.buildModelFileSources(
             model = model,
             relativePath = manifestName,
             preferGlobal = preferGlobalMirrors,
+            hfMirrorUrl = hfMirrorUrl,
         )
         if (manifestSources.isEmpty()) {
             throw RuntimeException("Model ${model.id} has no remote repo for bundle manifest $manifestName")
         }
-        val (winningSource, rawEntries) = ModelDownloadMirrors.fetchWithFailover(
+        val (winningSource, orderedEntries) = ModelDownloadMirrors.fetchWithFailover(
             sources = manifestSources,
             fetcher = { source ->
                 sink.checkCancelled()
                 Log.i(TAG, "Fetching bundle manifest [${source.label}]: ${source.url}")
-                http.fetchManifest(sink.httpSession, URL(source.url))
+                val rawEntries = http.fetchManifest(sink.httpSession, URL(source.url))
+                // Validate and normalize inside failover so a structurally invalid or
+                // drifted primary manifest automatically falls back to secondary mirrors.
+                ModelDownloadMirrors.resolveBundleEntries(
+                    model = model,
+                    rawEntries = rawEntries,
+                    winningSourceLabel = source.label,
+                    deferManifestPath = deferManifestPath,
+                )
             },
             onMirrorFailure = { source, err ->
                 Log.w(TAG, "Bundle manifest mirror ${source.label} failed (${err.javaClass.simpleName}): ${err.message}")
             },
         )
-        Log.i(TAG, "Loaded bundle manifest (${rawEntries.size} entries) from ${winningSource.label}")
-        // Stage the expert manifest after its payload files. The live package is untouched.
-        val supplementalDraft = model.supplementalDraftSha256?.let {
-            it to requireNotNull(model.draftFileName)
-        }
-        val hostedEntries = rawEntries.filterNot { it.second == supplementalDraft?.second }
-        val orderedEntries = hostedEntries.filterNot { it.second == deferManifestPath } +
-            hostedEntries.filter { it.second == deferManifestPath } + listOfNotNull(supplementalDraft)
+        Log.i(TAG, "Loaded bundle manifest (${orderedEntries.size} entries) from ${winningSource.label}")
         val root = dir.canonicalFile
         val entries = orderedEntries.map { (sha256, relativePath) ->
             val target = MoePackageVerify.resolveContainedChild(root, relativePath)
@@ -941,9 +1087,9 @@ object ModelDownloader {
         var reusedBytes = 0L
         val remaining = entries.filterNot { (sha256, path, target) ->
             sink.checkCancelled()
-            if (!ModelStorage.entryExists(target) && ModelStorage.reuseOmniDownloadSidecar(
-                    File(ModelStorage.modelDir(context)), model, path, sha256, target, sink::checkCancelled,
-                )
+            if (!ModelStorage.entryExists(target) && ModelStorage.roots(context).any { sourceRoot ->
+                    ModelStorage.reuseOmniDownloadSidecar(sourceRoot, model, path, sha256, target, sink::checkCancelled)
+                }
             ) {
                 reusedBytes += target.length()
                 removeDownloadPrefixes(target, sink)
@@ -991,6 +1137,7 @@ object ModelDownloader {
                 model = model,
                 relativePath = relativePath,
                 preferGlobal = preferGlobalMirrors,
+                hfMirrorUrl = hfMirrorUrl,
             ).map { FileSource(it.label, URL(it.url)) }
             if (entrySources.isEmpty()) {
                 throw RuntimeException("Invalid or unresolvable bundle entry path: $relativePath")
@@ -1004,6 +1151,9 @@ object ModelDownloader {
                 null,
                 sink,
                 sha256,
+                orderedFailover = ModelDownloadMirrors.shouldPrioritizeMirrorSources(
+                    hfMirrorUrl, entrySources.map { it.url.toExternalForm() },
+                ),
                 beforeWrite = { bytes -> StoragePreflight.coverBundleWrite(dir, reservation, bytes) },
             )
         }

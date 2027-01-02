@@ -1,10 +1,12 @@
 package com.mobiinfer.demo.tools
 
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -92,6 +94,75 @@ class WebFetchToolTest {
             assertEquals(1, destinationRequests.get())
         }
     }
+
+    @Test
+    fun nonPastedPublicUrlCanBeFetchedAfterAutoApprovalOrConsent() = runBlocking {
+        val contactedHosts = mutableListOf<String>()
+        val tool = publicFetchTool(contactedHosts)
+        for (autoAllow in listOf(true, false)) {
+            var consentRequests = 0
+            val orchestrator = ToolOrchestrator(
+                handlers = mapOf(WebFetchTool.TOOL_NAME to tool),
+                consentPrompter = ToolConsentPrompter { _, _ ->
+                    consentRequests++
+                    ConsentDecision.ALLOW_ONCE
+                },
+                config = ToolOrchestrator.Config(
+                    autoAllowReadOnlyTools = if (autoAllow) setOf(WebFetchTool.TOOL_NAME) else emptySet(),
+                ),
+            )
+            val state = orchestrator.newTurnState(allowedUserPastedHosts = emptySet())
+            val result = orchestrator.executeRound(state, listOf(publicFetchRequest())).results.single()
+            assertFalse(result.content, result.isError)
+            assertEquals("example.com", result.citations.single().host)
+            assertEquals(if (autoAllow) 0 else 1, consentRequests)
+        }
+        assertEquals(listOf("example.com", "example.com"), contactedHosts)
+    }
+
+    @Test
+    fun nonPastedPublicUrlCannotRedirectToAnotherHost() = runBlocking {
+        val contactedHosts = mutableListOf<String>()
+        val tool = publicFetchTool(contactedHosts, redirectTo = "https://example.org/destination")
+        for (pastedHosts in listOf(emptySet(), setOf("example.org"))) {
+            val result = tool.execute(publicFetchRequest(), defaultContext().copy(allowedUserPastedHosts = pastedHosts))
+            assertTrue(result.isError)
+            assertEquals("URL fetch blocked: the target host is not permitted.", result.content)
+        }
+        assertEquals(listOf("example.com", "example.com"), contactedHosts)
+    }
+
+    private fun publicFetchRequest(): ToolCallRequest = ToolCallRequest(
+        callId = "public_fetch",
+        toolName = WebFetchTool.TOOL_NAME,
+        argumentsJson = """{"url":"https://example.com/article"}""",
+        risk = McpToolClassifier.ToolRisk.READ_ONLY,
+    )
+
+    private fun publicFetchTool(
+        contactedHosts: MutableList<String>,
+        redirectTo: String? = null,
+    ): WebFetchTool = WebFetchTool(
+        httpClient = SafeHttpClient(
+            dnsResolver = SsrfGuard.DnsResolver { listOf(ipv4(93, 184, 216, 34)) },
+            connectionOpener = SafeHttpClient.ConnectionOpener { url, target ->
+                contactedHosts.add(target.host)
+                object : HttpURLConnection(url) {
+                    override fun connect() = Unit
+                    override fun disconnect() = Unit
+                    override fun usingProxy(): Boolean = false
+                    override fun getResponseCode(): Int = if (redirectTo == null) 200 else 302
+                    override fun getHeaderFields(): Map<String, List<String>> = if (redirectTo == null) {
+                        mapOf("Content-Type" to listOf("text/plain"))
+                    } else {
+                        mapOf("Location" to listOf(redirectTo))
+                    }
+
+                    override fun getInputStream(): InputStream = ByteArrayInputStream("Page contents".toByteArray())
+                }
+            },
+        ),
+    )
 
     @Test
     fun fullPipelineStripsScriptsNeutralizesPromptInjectionSetsTaintAndEmitsCitation() = runBlocking {

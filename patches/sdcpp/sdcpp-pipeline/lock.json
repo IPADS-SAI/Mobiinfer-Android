@@ -1,0 +1,97 @@
+{
+  "lock_version": 2,
+  "layer_id": "sdcpp-pipeline",
+  "layer_toml_sha256": "96058ce6e177bdacff02a1c0a43a9ecd49b6ee557da5f620a6798004b0479054",
+  "series_sha256": "18d6f047c6de7f6089abb732a6374e0016562aa3d4616a60bbda96f86faeeb51",
+  "patches": [
+    {
+      "name": "sd-runtime-and-memory.patch",
+      "sha256": "6806eb0d49ce3e068e96ffed074962d40ce2d60d5610859996e1280122b24664"
+    },
+    {
+      "name": "sd-api-and-pipeline.patch",
+      "sha256": "4383598db513154db64688e6ae325582e90ae0ab58588ec378ca3e17cc969285"
+    },
+    {
+      "name": "sd-moe-bridge.patch",
+      "sha256": "1c86c61b0b35b8740757c46317e88fb830c8ad287a2b97363c503eab7798cdcc"
+    },
+    {
+      "name": "sd-conditioner-vae-common.patch",
+      "sha256": "f80bd9900dd0bcbd7d9360904b3cfb1697f13e20e76da40df6f4144289c39189"
+    },
+    {
+      "name": "sd-pipeline-dsp-error-and-vae-guard.patch",
+      "sha256": "0febcb192e01808587e466c35532ad2161aa91277f325fe0c1bce9bdf79d0eb9"
+    },
+    {
+      "name": "sd-runner-multi-graph-cache.patch",
+      "sha256": "3fe5a5acc9793959158dad6987455d8cacb2bc3f8280a987f430cfa82a021bf8"
+    },
+    {
+      "name": "sd-pipeline-preserve-intermediates-and-use-counts.patch",
+      "sha256": "fef9b2a35fff10abd17390857463eb65bdf5873f77daef154b5c39bbdf51a397"
+    },
+    {
+      "name": "sd-pipeline-video-progress-stages.patch",
+      "sha256": "468d47a420e744a5dc6cc1c9502ef278ab5e45a8bc2d43bc94e0a49425a479e9"
+    }
+  ],
+  "overlays": [
+    {
+      "path": "include/sd_moe_provider.h",
+      "mode": "100644",
+      "sha256": "af958ec2f42f48fe3f56941488910e847a557332434585d33450a8e2cc101e4d"
+    },
+    {
+      "path": "src/core/early_weight_prefetch.cpp",
+      "mode": "100644",
+      "sha256": "d3552e7d23223cc1b0e143583e316d64b41ce3bba0e976179ea07e02b1e27db6"
+    },
+    {
+      "path": "src/core/early_weight_prefetch.h",
+      "mode": "100644",
+      "sha256": "557d28df7a116224912f2e1dee5975af79742d40c4e3440cce3ccf9e15aa1cea"
+    },
+    {
+      "path": "src/core/moe_bridge.h",
+      "mode": "100644",
+      "sha256": "4bad0f1d7718cb5d3c1b6817959ff2800754b8fb2c64aa89a446383ceb89cb25"
+    },
+    {
+      "path": "src/core/page_cache_reclaim.cpp",
+      "mode": "100644",
+      "sha256": "02639e0e78debcc4af64eeedcce9eefa81feb05c7f99a681f6e96a33f879fcd5"
+    },
+    {
+      "path": "src/core/page_cache_reclaim.h",
+      "mode": "100644",
+      "sha256": "f9c986cabf4f411e5095925ef7990d77aaf7572ffe6d19417b6814c7efc61718"
+    },
+    {
+      "path": "src/core/te_weight_prefetch.cpp",
+      "mode": "100644",
+      "sha256": "9c70c7db7aa1c8bdef4528aee2fe0f053223edb88827dbc9f9afc0ede40688b4"
+    },
+    {
+      "path": "src/core/te_weight_prefetch.h",
+      "mode": "100644",
+      "sha256": "1dc6852530310ab3cbe276e902b6e8169419d98816f3354bbefbcd764e9efd32"
+    },
+    {
+      "path": "src/core/vae_weight_prefetch.cpp",
+      "mode": "100644",
+      "sha256": "33505dfcb02f14f334ab3cb3455e859dc35df3873b39fb9b5252179b3cbf7c4a"
+    },
+    {
+      "path": "src/core/vae_weight_prefetch.h",
+      "mode": "100644",
+      "sha256": "48fef0f9a0f34d2c87e7948ab42a6e2d386b95598786dc5fd6b465c0689e977c"
+    },
+    {
+      "path": "src/core/weight_prefetch_common.h",
+      "mode": "100644",
+      "sha256": "27f601f5dd49cb924dd7c20f87eb63e4ce0d66548408f65f01d48deb9213481a"
+    }
+  ]
+}

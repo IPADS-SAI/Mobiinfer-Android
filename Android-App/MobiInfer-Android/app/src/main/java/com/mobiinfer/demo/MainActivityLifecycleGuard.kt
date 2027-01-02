@@ -30,6 +30,25 @@ object MainActivityLifecycleGuard {
      * never destroy the shared `LlamaEngine` singleton out from under a newly
      * created replacement instance.
      */
+    data class DestroyStopPlan(
+        val stopChatGeneration: Boolean,
+        val stopImageGeneration: Boolean,
+    )
+
+    /**
+     * Chat generation runs on `activity.lifecycleScope` and is cancelled by
+     * `super.onDestroy()`, so native chat cancellation must run unconditionally
+     * on every `onDestroy()` (including non-finishing recreations) to avoid
+     * racing the recreated Activity on `llamaDispatcher`.
+     *
+     * Image generation runs on `imageWorkScope` and survives non-finishing
+     * Activity recreation, so it is stopped only when `isFinishing == true`.
+     */
+    fun planDestroyStops(isFinishing: Boolean): DestroyStopPlan = DestroyStopPlan(
+        stopChatGeneration = true,
+        stopImageGeneration = isFinishing,
+    )
+
     fun shouldDestroySharedEngineOnMainDestroy(
         activeInstancesAfterDecrement: Int,
         isFinishing: Boolean,

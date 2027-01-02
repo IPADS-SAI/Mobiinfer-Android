@@ -4,6 +4,16 @@
 #include <cstdio>
 
 int main() {
+    // A 512-token prefill on a 5100 MiB window fell short by 14,409,728 bytes.
+    const auto denied = format_error_response(format_unified_window_failure(14409728), ERROR_TYPE_UNAVAILABLE);
+    if (llama_get_unified_window_shortfall(nullptr) != 0 ||
+            denied.at("code") != 503 || denied.at("type") != "unavailable_error" ||
+            denied.at("message").get<std::string>().find("14 MiB") == std::string::npos ||
+            format_unified_window_failure(1).find("1 MiB") == std::string::npos ||
+            format_unified_window_failure(2 * 1024 * 1024).find("2 MiB") == std::string::npos) {
+        std::fprintf(stderr, "unified window shortfall diagnostic failed\n");
+        return 1;
+    }
     const auto prepare = format_decode_failure(-2, 128, true, false);
     const auto execute = format_decode_failure(-3, 4, false, true);
     if (prepare != "Decode preparation failed (memory or backend synchronization) (llama_decode=-2, batch_tokens=128, embeddings=1, any_slot_spec_verify=0)." ||

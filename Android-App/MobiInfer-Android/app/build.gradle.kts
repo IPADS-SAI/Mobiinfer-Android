@@ -1,9 +1,11 @@
+import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 
 plugins {
     alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
 }
 
 private val MOBI_NDK_VERSION = "27.0.12077973"
@@ -337,6 +339,7 @@ android {
     }
     buildFeatures {
         viewBinding = true
+        compose = true
     }
 
     sourceSets {
@@ -389,6 +392,11 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.ktx)
     implementation(libs.androidx.activity.ktx)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.graphics.shapes)
     implementation("androidx.coordinatorlayout:coordinatorlayout:1.2.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
 
@@ -483,6 +491,7 @@ tasks.register("buildGgmlCpu_v86") {
     inputs.property("ndkVersion", android.ndkVersion)
     inputs.property("kleidiaiSrc", System.getenv("KLEIDIAI_SRC") ?: "")
     inputs.file(File(repoRootDir, "CMakeLists.txt"))
+    inputs.file(File(repoRootDir, "cmake/reproducible-paths.cmake"))
     inputs.file(file("src/main/cpp/CMakeLists.txt"))
     inputs.files(fileTree(File(repoRootDir, "ggml")) {
         include("CMakeLists.txt", "cmake/**", "include/**", "src/**")
@@ -587,6 +596,11 @@ tasks.register("buildHtpSkels") {
     val outputsList = htpSkels.map { destDir.resolve("libggml-htp-$it.so") }
 
     inputs.dir(htpSrc)
+    inputs.files(
+        file("../../../cmake/reproducible-paths.cmake"),
+        file("../../../cmake/hexagon-reproducible.cmake"),
+        file("../../../cmake/hexagon-relative-source.py"),
+    )
     inputs.property("htpSkels", htpSkels)
     inputs.property("htpLto", htpLto)
     inputs.property("htpLinkThreads", htpLinkThreads)
@@ -673,7 +687,13 @@ val imageGenJniFile = file("src/main/cpp/image_jni.cpp")
 val imageGenEnvGuardFile = file("src/main/cpp/android_env_guard.h")
 val imageGenPropRegistryFile = file("src/main/cpp/android_prop_registry.h")
 val imageGenJniUtf8File = file("src/main/cpp/jni_utf8.h")
+val imageGenVideoGuardFile = file("src/main/cpp/image_video_guard.h")
 val imageGenRamTierFile = File(imageGenRepoRoot, "common/ram_tier.h")
+val imageGenReproducibleInputs = listOf(
+    "reproducible-paths.cmake",
+    "hexagon-reproducible.cmake",
+    "hexagon-relative-source.py",
+).map { File(imageGenRepoRoot, "cmake/$it") }
 val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
 val imageGenSourceCacheRoot = File(project.layout.buildDirectory.asFile.get(), "imagegen-source")
@@ -707,9 +727,14 @@ val imageGenBuildKey: String = run {
     feed("hexagonTools", hexagonToolsRoot?.let { runCatching { File(it).canonicalPath }.getOrNull() ?: it } ?: "UNSET")
     feedFile("source.lock", imageGenLockFile)
     if (imageGenPatchesDir.isDirectory) {
-        imageGenPatchesDir.listFiles { f -> f.isFile && (f.name == "series" || f.name.endsWith(".patch")) }
-            ?.sortedBy { it.name }
-            ?.forEach { feedFile("patch:${it.name}", it) }
+        imageGenPatchesDir.walkTopDown()
+            .onEnter { dir -> dir == imageGenPatchesDir || !dir.name.startsWith(".") }
+            .filter { f -> f.isFile && !f.name.startsWith(".") }
+            .sortedBy { it.relativeTo(imageGenPatchesDir).invariantSeparatorsPath }
+            .forEach { f ->
+                val rel = f.relativeTo(imageGenPatchesDir).invariantSeparatorsPath
+                feedFile("sdcpp:$rel", f)
+            }
     }
     if (imageGenSrcDir.isDirectory) {
         imageGenSrcDir.listFiles { f -> f.isFile && (f.name.endsWith(".h") || f.name.endsWith(".cpp") || f.name == "CMakeLists.txt" || f.name == "prepare-sdcpp") }
@@ -720,7 +745,9 @@ val imageGenBuildKey: String = run {
     feedFile("android_env_guard.h", imageGenEnvGuardFile)
     feedFile("android_prop_registry.h", imageGenPropRegistryFile)
     feedFile("jni_utf8.h", imageGenJniUtf8File)
+    feedFile("image_video_guard.h", imageGenVideoGuardFile)
     feedFile("common/ram_tier.h", imageGenRamTierFile)
+    imageGenReproducibleInputs.forEach { feedFile("cmake:${it.name}", it) }
     digest.digest().joinToString("") { b -> "%02x".format(b) }.take(16)
 }
 
@@ -779,6 +806,83 @@ fun parseReadyManifest(readyFile: File): Map<String, String>? {
     return result
 }
 
+fun readElf32Soname(file: File): String? {
+    if (!file.isFile || file.length() < 52L) return null
+    return RandomAccessFile(file, "r").use { raf ->
+        val fileLen = raf.length()
+        val ehdr = ByteArray(52)
+        if (raf.read(ehdr) != 52) return@use null
+        if (ehdr[0] != 0x7f.toByte() || ehdr[1] != 'E'.code.toByte() || ehdr[2] != 'L'.code.toByte() || ehdr[3] != 'F'.code.toByte()) {
+            return@use null
+        }
+        // Require ELF32 (EI_CLASS = 1) little-endian (EI_DATA = 1)
+        if (ehdr[4].toInt() != 1 || ehdr[5].toInt() != 1) return@use null
+
+        fun u16(buf: ByteArray, off: Int): Int =
+            (buf[off].toInt() and 0xff) or ((buf[off + 1].toInt() and 0xff) shl 8)
+        fun u32(buf: ByteArray, off: Int): Long =
+            (buf[off].toLong() and 0xffL) or
+                ((buf[off + 1].toLong() and 0xffL) shl 8) or
+                ((buf[off + 2].toLong() and 0xffL) shl 16) or
+                ((buf[off + 3].toLong() and 0xffL) shl 24)
+
+        val shoff = u32(ehdr, 32)
+        val shentsize = u16(ehdr, 46)
+        val shnum = u16(ehdr, 48)
+        if (shoff <= 0L || shentsize < 40 || shnum <= 0) return@use null
+        if (shoff + shentsize.toLong() * shnum.toLong() > fileLen) return@use null
+
+        val shdr = ByteArray(shentsize)
+        var dynOff = -1L
+        var dynSize = -1L
+        var dynLink = -1
+        for (i in 0 until shnum) {
+            raf.seek(shoff + i.toLong() * shentsize.toLong())
+            if (raf.read(shdr) != shentsize) return@use null
+            if (u32(shdr, 4) == 6L /* SHT_DYNAMIC */) {
+                dynOff = u32(shdr, 16)
+                dynSize = u32(shdr, 20)
+                dynLink = u32(shdr, 24).toInt()
+                break
+            }
+        }
+        if (dynOff < 0L || dynSize < 8L || dynSize > 16L * 1024L * 1024L || dynOff + dynSize > fileLen) return@use null
+        if (dynLink < 0 || dynLink >= shnum) return@use null
+
+        raf.seek(shoff + dynLink.toLong() * shentsize.toLong())
+        if (raf.read(shdr) != shentsize) return@use null
+        if (u32(shdr, 4) != 3L /* SHT_STRTAB */) return@use null
+        val strOff = u32(shdr, 16)
+        val strSize = u32(shdr, 20)
+        if (strOff < 0L || strSize <= 0L || strOff + strSize > fileLen) return@use null
+
+        val dynBytes = ByteArray(dynSize.toInt())
+        raf.seek(dynOff)
+        raf.readFully(dynBytes)
+        var sonameOffset = -1L
+        var pos = 0
+        while (pos + 8 <= dynBytes.size) {
+            val tag = u32(dynBytes, pos)
+            val value = u32(dynBytes, pos + 4)
+            if (tag == 0L /* DT_NULL */) break
+            if (tag == 14L /* DT_SONAME */) {
+                sonameOffset = value
+                break
+            }
+            pos += 8
+        }
+        if (sonameOffset < 0L || sonameOffset >= strSize) return@use null
+
+        val maxLen = minOf(256L, strSize - sonameOffset).toInt()
+        val strBuf = ByteArray(maxLen)
+        raf.seek(strOff + sonameOffset)
+        raf.readFully(strBuf)
+        val nulIdx = strBuf.indexOf(0.toByte())
+        if (nulIdx <= 0) return@use null
+        String(strBuf, 0, nulIdx, Charsets.UTF_8)
+    }
+}
+
 fun isValidImageGenBundle(dir: File, expectedBuildKey: String = imageGenBuildKey): Boolean {
     if (!dir.isDirectory) return false
     val ready = parseReadyManifest(dir.resolve("READY")) ?: return false
@@ -814,6 +918,9 @@ fun isValidImageGenBundle(dir: File, expectedBuildKey: String = imageGenBuildKey
         }
         val expectedMachine = if (name.startsWith("libggml-htp-img-")) 164 /* EM_QDSP6 */ else 183 /* EM_AARCH64 */
         if (machine != expectedMachine) return@all false
+        if (name.startsWith("libggml-htp-img-") && readElf32Soname(f) != name) {
+            return@all false
+        }
 
         sha256Hex(f) == expectedSha
     }
@@ -880,7 +987,9 @@ val buildImageGen = tasks.register("buildImageGen") {
     if (imageGenJniFile.isFile) inputs.file(imageGenJniFile)
     if (imageGenEnvGuardFile.isFile) inputs.file(imageGenEnvGuardFile)
     if (imageGenJniUtf8File.isFile) inputs.file(imageGenJniUtf8File)
+    if (imageGenVideoGuardFile.isFile) inputs.file(imageGenVideoGuardFile)
     inputs.file(imageGenRamTierFile)
+    inputs.files(imageGenReproducibleInputs)
     inputs.file(imageGenLockFile)
     if (imageGenPatchesDir.isDirectory) inputs.dir(imageGenPatchesDir)
     outputs.file(imageGenStagedReady)
@@ -974,12 +1083,16 @@ val buildImageGen = tasks.register("buildImageGen") {
                         manifestLines += "$name=${sha256Hex(dst)}"
                     }
                     for (ver in imageGenSkels) {
-                        val matches = fileTree(bd).matching { include("**/ggml-hexagon/libggml-htp-$ver.so") }.files
-                        val f = matches.singleOrNull()
-                            ?: error("buildImageGen: expected single libggml-htp-$ver.so under ${bd.absolutePath}, found ${matches.size}")
                         val outName = "libggml-htp-img-$ver.so"
+                        val matches = fileTree(bd).matching { include("**/ggml-hexagon/$outName") }.files
+                        val f = matches.singleOrNull()
+                            ?: error("buildImageGen: expected single $outName under ${bd.absolutePath}, found ${matches.size}")
                         val dst = File(tmpDir, outName)
                         f.copyTo(dst, overwrite = true)
+                        val actualSoname = readElf32Soname(dst)
+                        check(actualSoname == outName) {
+                            "buildImageGen: $outName has mismatched DT_SONAME=$actualSoname (expected $outName)"
+                        }
                         manifestLines += "$outName=${sha256Hex(dst)}"
                     }
                     File(tmpDir, "READY").writeText(manifestLines.joinToString("\n") + "\n", Charsets.UTF_8)

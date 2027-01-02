@@ -551,11 +551,17 @@ static inline bool dma_queue_push(dma_queue * q, dma_data ddata, size_t dst_stri
 
     // 1. Hot path: Contiguous or single-row (80-90% of calls)
     if (nrows == 1 || !((row_size ^ src_stride) | (row_size ^ dst_stride))) {
-        const size_t total = row_size * nrows;
+        const uint64_t total = (uint64_t) row_size * (uint64_t) nrows;
         if (__builtin_expect(total <= DMA_MAX_SIZE_24B, 1)) {
-            return dma_ring_push_single_contig(q->ring0, ddata, total);
+            return dma_ring_push_single_contig(q->ring0, ddata, (size_t) total);
         }
-        return dma_queue_push_fallback_1d(q, ddata, 0, 0, total, 1);
+        if (total <= UINT32_MAX) {
+            return dma_queue_push_fallback_1d(q, ddata, 0, 0, (size_t) total, 1);
+        }
+        if (row_size <= DMA_MAX_2D_ROW_SIZE) {
+            return dma_queue_push_fallback_2d(q, ddata, dst_stride, src_stride, row_size, nrows);
+        }
+        return dma_queue_push_fallback_1d(q, ddata, dst_stride, src_stride, row_size, nrows);
     }
 
     // 2. Hot path: Standard strided 2D (10-20% of calls)

@@ -876,6 +876,284 @@ static void test_qwen35_dense_spec_prefill_conv_and_rollback() {
     unsetenv("LLAMA_Q4_GDN_FP16_SNAP");
 }
 
+// Speculative rollback leaves a recurrent sequence reading snapshot plane rs_idx[seq] instead of
+// plane 0. A sequence that shares that tail cell through seq_cp must read the same plane, a
+// partial rollback must not truncate a tail cell that other sequences still share, a sequence
+// that loses its tail must not keep a rollback index, and removing every sequence must not
+// leave tails pointing at emptied cells.
+static void test_qwen35_rollback_then_seq_cp() {
+    std::printf("[Test 6] Qwen3.5 dense recurrent tail/rollback-index invariants under seq_cp, seq_rm and seq_keep...\n");
+
+    auto gguf = build_qwen35_gguf(LLM_ARCH_QWEN35, /*n_layer=*/4, /*n_ctx_train=*/4096);
+    auto devs = cpu_only_devs();
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_progress;
+    mp.devices = devs.data();
+    size_t seed = 3507;
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+    CHECK(model != nullptr, "create synthetic Qwen3.5 dense model for rollback + seq_cp test");
+    if (!model) return;
+
+    setenv("LLAMA_Q4_GDN_FP16_SNAP", "0", 1);
+
+    auto make_ctx = [&](uint32_t n_seq_max, uint32_t n_rs_seq = 6) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 256;
+        cp.n_batch         = 32;
+        cp.n_ubatch        = 32;
+        cp.n_seq_max       = n_seq_max;
+        cp.kv_unified      = n_seq_max > 1;
+        cp.n_rs_seq        = n_rs_seq;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+        return llama_context_ptr(llama_init_from_model(model.get(), cp));
+    };
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    auto decode = [&](llama_context * ctx, const std::vector<llama_token> & toks, llama_pos pos0, llama_seq_id seq) {
+        llama_batch batch = llama_batch_init((int32_t) toks.size(), 0, 1);
+        for (size_t i = 0; i < toks.size(); ++i) {
+            batch.token[batch.n_tokens]     = toks[i];
+            batch.pos[batch.n_tokens]       = pos0 + (llama_pos) i;
+            batch.n_seq_id[batch.n_tokens]  = 1;
+            batch.seq_id[batch.n_tokens][0] = seq;
+            batch.logits[batch.n_tokens]    = i + 1 == toks.size();
+            batch.n_tokens++;
+        }
+        const bool ok = llama_decode(ctx, batch) == 0;
+        llama_batch_free(batch);
+        std::vector<float> out;
+        const float * logits = ok ? llama_get_logits_ith(ctx, -1) : nullptr;
+        if (logits) {
+            out.assign(logits, logits + n_vocab);
+        }
+        return out;
+    };
+    auto max_diff = [](const std::vector<float> & a, const std::vector<float> & b) {
+        if (a.empty() || a.size() != b.size()) return INFINITY;
+        float m = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return INFINITY;
+            m = std::max(m, std::fabs(a[i] - b[i]));
+        }
+        return m;
+    };
+    // the compared decodes use different batch splits, so allow for reduction-order rounding;
+    // reading a wrong rollback plane moves the logits by orders of magnitude more
+    const float tol = 1e-4f;
+
+    // rollback plane each sequence will read on its next decode (rs_idx of the recurrent part)
+    auto rs_idx = [](llama_context * ctx, llama_seq_id seq) -> int64_t {
+        auto * hyb = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx));
+        if (hyb == nullptr || (size_t) seq >= hyb->get_mem_recr()->rs_idx.size()) {
+            return -1;
+        }
+        return hyb->get_mem_recr()->rs_idx[seq];
+    };
+
+    const std::vector<llama_token> prompt = { 5, 24, 43 };
+    const std::vector<llama_token> draft  = { 62, 81, 100, 9 }; // verify batch at positions 3..6
+    const llama_token next = 28;
+
+    // Reference: plain decode of the accepted prefix (prompt + 2 accepted draft tokens).
+    auto ref = make_ctx(1);
+    CHECK(ref != nullptr, "init reference context");
+    if (!ref) { unsetenv("LLAMA_Q4_GDN_FP16_SNAP"); return; }
+    decode(ref.get(), { 5, 24, 43, 62, 81 }, 0, 0);
+    const auto logits_ref = decode(ref.get(), { next }, 5, 0);
+    CHECK(!logits_ref.empty(), "reference decode");
+
+    // 6A. verify -> partial rollback -> seq_cp: both sequences must continue from the accepted state.
+    for (int dst_first = 0; dst_first < 2; ++dst_first) {
+        auto ctx = make_ctx(2);
+        CHECK(ctx != nullptr, "init 2-seq context");
+        if (!ctx) break;
+        auto * mem = llama_get_memory(ctx.get());
+        decode(ctx.get(), prompt, 0, 0);
+        decode(ctx.get(), draft, 3, 0);
+        CHECK(llama_memory_seq_rm(mem, 0, 5, -1), "partial rollback of an unshared tail succeeds");
+        CHECK(rs_idx(ctx.get(), 0) == 2, "rollback selects plane 2 (got %lld)", (long long) rs_idx(ctx.get(), 0));
+        llama_memory_seq_cp(mem, 0, 1, -1, -1);
+        CHECK(rs_idx(ctx.get(), 1) == rs_idx(ctx.get(), 0), "copy inherits the rollback plane");
+        CHECK(llama_memory_seq_pos_max(mem, 1) == 4, "copied sequence ends at the accepted position");
+        CHECK(llama_state_get_size(ctx.get()) > 0, "full state save of the shared rolled-back tail");
+        std::vector<float> l0, l1;
+        if (dst_first) {
+            l1 = decode(ctx.get(), { next }, 5, 1);
+            l0 = decode(ctx.get(), { next }, 5, 0);
+        } else {
+            l0 = decode(ctx.get(), { next }, 5, 0);
+            l1 = decode(ctx.get(), { next }, 5, 1);
+        }
+        CHECK(max_diff(logits_ref, l0) <= tol, "source matches plain decode (dst_first=%d, diff=%g)", dst_first, max_diff(logits_ref, l0));
+        CHECK(max_diff(logits_ref, l1) <= tol, "copied sequence matches plain decode (dst_first=%d, diff=%g)", dst_first, max_diff(logits_ref, l1));
+    }
+
+    // 6B. seq_cp before rollback: the tail is shared, so a partial rollback of one sequence must be
+    //     refused without mutation, and the other sequence must keep its full history.
+    {
+        auto ctx = make_ctx(2);
+        CHECK(ctx != nullptr, "init 2-seq context");
+        if (ctx) {
+            auto * mem = llama_get_memory(ctx.get());
+            decode(ctx.get(), prompt, 0, 0);
+            decode(ctx.get(), draft, 3, 0);
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            CHECK(!llama_memory_seq_rm(mem, 0, 5, -1), "partial rollback of a shared tail is refused");
+            CHECK(llama_memory_seq_pos_max(mem, 0) == 6 && llama_memory_seq_pos_max(mem, 1) == 6,
+                  "refused rollback leaves both sequences unchanged");
+            CHECK(llama_state_get_size(ctx.get()) > 0, "full state save after refused rollback");
+            auto ref_full = make_ctx(1);
+            decode(ref_full.get(), { 5, 24, 43, 62, 81, 100, 9 }, 0, 0);
+            const auto logits_full = decode(ref_full.get(), { next }, 7, 0);
+            const auto l1 = decode(ctx.get(), { next }, 7, 1);
+            CHECK(max_diff(logits_full, l1) <= tol, "sharing sequence keeps its full state (diff=%g)", max_diff(logits_full, l1));
+        }
+    }
+
+    // 6E. verify -> rollback -> seq_cp -> one token decoded for both sequences: the graph consumes
+    //     the shared rollback plane, so both sequences continue from plane 0 afterwards.
+    {
+        auto ctx = make_ctx(2);
+        CHECK(ctx != nullptr, "init 2-seq context");
+        if (ctx) {
+            auto * mem = llama_get_memory(ctx.get());
+            decode(ctx.get(), prompt, 0, 0);
+            decode(ctx.get(), draft, 3, 0);
+            CHECK(llama_memory_seq_rm(mem, 0, 5, -1), "rollback before shared decode");
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+
+            llama_batch both = llama_batch_init(1, 0, 2);
+            both.token[0]     = next;
+            both.pos[0]       = 5;
+            both.n_seq_id[0]  = 2;
+            both.seq_id[0][0] = 0;
+            both.seq_id[0][1] = 1;
+            both.logits[0]    = 1;
+            both.n_tokens     = 1;
+            CHECK(llama_decode(ctx.get(), both) == 0, "decode one token for both sequences");
+            llama_batch_free(both);
+            CHECK(rs_idx(ctx.get(), 0) == 0 && rs_idx(ctx.get(), 1) == 0, "shared decode consumes the plane for both sequences");
+            CHECK(llama_state_get_size(ctx.get()) > 0, "full state save after shared decode");
+
+            const llama_token next2 = 33;
+            auto ref2 = make_ctx(1);
+            decode(ref2.get(), { 5, 24, 43, 62, 81, next }, 0, 0);
+            const auto logits_ref2 = decode(ref2.get(), { next2 }, 6, 0);
+            const auto l1 = decode(ctx.get(), { next2 }, 6, 1);
+            const auto l0 = decode(ctx.get(), { next2 }, 6, 0);
+            CHECK(max_diff(logits_ref2, l1) <= tol, "seq 1 continues after shared decode (diff=%g)", max_diff(logits_ref2, l1));
+            CHECK(max_diff(logits_ref2, l0) <= tol, "seq 0 continues after shared decode (diff=%g)", max_diff(logits_ref2, l0));
+        }
+    }
+
+    // 6F. tree verify -> seq_cp -> tree commit: selecting a tree snapshot of a shared tail would
+    //     move the other sequence too, so the commit is refused before any sub-memory changes.
+    {
+        auto ctx = make_ctx(2);
+        CHECK(ctx != nullptr, "init 2-seq context");
+        if (ctx) {
+            auto * mem = llama_get_memory(ctx.get());
+            decode(ctx.get(), prompt, 0, 0);
+            const int8_t parents[3] = { -1, 0, 0 };
+            CHECK(llama_set_tree_verify(ctx.get(), parents, 3), "arm 3-node tree verify");
+            llama_batch tree = llama_batch_init(3, 0, 1);
+            const llama_token tree_tok[3] = { 62, 81, 100 };
+            const llama_pos   tree_pos[3] = { 3, 4, 4 };
+            for (int k = 0; k < 3; ++k) {
+                tree.token[k] = tree_tok[k]; tree.pos[k] = tree_pos[k];
+                tree.n_seq_id[k] = 1; tree.seq_id[k][0] = 0; tree.logits[k] = 1;
+            }
+            tree.n_tokens = 3;
+            CHECK(llama_decode(ctx.get(), tree) == 0, "tree verify decode");
+            llama_batch_free(tree);
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            const llama_pos max0 = llama_memory_seq_pos_max(mem, 0);
+            const llama_pos max1 = llama_memory_seq_pos_max(mem, 1);
+            const int32_t path[2] = { 0, 2 };
+            CHECK(!llama_memory_seq_commit_tree(mem, 0, 3, path, 2), "tree commit of a shared tail is refused");
+            CHECK(rs_idx(ctx.get(), 0) == 0 && rs_idx(ctx.get(), 1) == 0, "refused tree commit selects no plane");
+            CHECK(llama_memory_seq_pos_max(mem, 0) == max0 && llama_memory_seq_pos_max(mem, 1) == max1,
+                  "refused tree commit leaves both sequences unchanged");
+            CHECK(llama_state_get_size(ctx.get()) > 0, "full state save after refused tree commit");
+        }
+    }
+
+    // 6G. seq 1 reaches position 4 through verify + rollback (plane 2), seq 0 reaches the same
+    //     tokens by plain decode (plane 0). One token decoded for { 1, 0 } continues from seq 1's
+    //     cell, so it must read seq 1's plane, not the plane of the smaller id.
+    {
+        auto ctx = make_ctx(2);
+        CHECK(ctx != nullptr, "init 2-seq context");
+        if (ctx) {
+            auto * mem = llama_get_memory(ctx.get());
+            decode(ctx.get(), prompt, 0, 1);
+            decode(ctx.get(), draft, 3, 1);
+            CHECK(llama_memory_seq_rm(mem, 1, 5, -1), "rollback of seq 1");
+            decode(ctx.get(), { 5, 24, 43, 62, 81 }, 0, 0);
+            CHECK(rs_idx(ctx.get(), 1) == 2 && rs_idx(ctx.get(), 0) == 0, "same tokens, different planes");
+            llama_batch both = llama_batch_init(1, 0, 2);
+            both.token[0]     = next;
+            both.pos[0]       = 5;
+            both.n_seq_id[0]  = 2;
+            both.seq_id[0][0] = 1;
+            both.seq_id[0][1] = 0;
+            both.logits[0]    = 1;
+            both.n_tokens     = 1;
+            CHECK(llama_decode(ctx.get(), both) == 0, "decode one token for { 1, 0 }");
+            const float * lg = llama_get_logits_ith(ctx.get(), -1);
+            const std::vector<float> l = lg ? std::vector<float>(lg, lg + n_vocab) : std::vector<float>();
+            llama_batch_free(both);
+            CHECK(max_diff(logits_ref, l) <= tol, "shared token continues seq 1's accepted state (diff=%g)", max_diff(logits_ref, l));
+            CHECK(rs_idx(ctx.get(), 0) == 0 && rs_idx(ctx.get(), 1) == 0, "shared token consumes the plane for both sequences");
+            CHECK(llama_state_get_size(ctx.get()) > 0, "full state save after shared token");
+        }
+    }
+
+    // A fresh sequence must start from the zero state, whatever happened to an earlier
+    // sequence with the same id.
+    const std::vector<llama_token> fresh = { 7, 3, 8 };
+    auto fresh_ref = make_ctx(1);
+    const auto logits_fresh = decode(fresh_ref.get(), fresh, 0, 0);
+    CHECK(!logits_fresh.empty(), "fresh reference decode");
+
+    // 6C. rollback, then the sequence loses its tail through a finite full-range removal or
+    //     seq_keep of another sequence: its rollback index must not leak into the next sequence.
+    for (int via_keep = 0; via_keep < 2; ++via_keep) {
+        auto ctx = make_ctx(2);
+        if (!ctx) break;
+        auto * mem = llama_get_memory(ctx.get());
+        const llama_seq_id victim = via_keep ? 1 : 0;
+        decode(ctx.get(), prompt, 0, victim);
+        decode(ctx.get(), draft, 3, victim);
+        CHECK(llama_memory_seq_rm(mem, victim, 5, -1), "rollback before removal");
+        CHECK(rs_idx(ctx.get(), victim) == 2, "rollback selects plane 2 (via_keep=%d)", via_keep);
+        if (via_keep) {
+            llama_memory_seq_keep(mem, 0);
+        } else {
+            CHECK(llama_memory_seq_rm(mem, victim, 0, 1000), "finite range covering the whole sequence");
+        }
+        CHECK(llama_memory_seq_pos_max(mem, victim) == -1, "sequence removed (via_keep=%d)", via_keep);
+        CHECK(rs_idx(ctx.get(), victim) == 0, "removed sequence has no rollback plane (via_keep=%d, got %lld)", via_keep, (long long) rs_idx(ctx.get(), victim));
+        const auto l = decode(ctx.get(), fresh, 0, victim);
+        CHECK(max_diff(logits_fresh, l) <= tol, "reused sequence id starts from zero state (via_keep=%d, diff=%g)", via_keep, max_diff(logits_fresh, l));
+    }
+
+    // 6D. Wildcard full removal (seq_id = -1, as llama-cli does for a non-matching prompt cache)
+    //     must leave no tail behind, with and without the rollback ring.
+    for (uint32_t n_rs_seq : { 0u, 6u }) {
+        auto ctx = make_ctx(1, n_rs_seq);
+        if (!ctx) break;
+        auto * mem = llama_get_memory(ctx.get());
+        decode(ctx.get(), prompt, 0, 0);
+        CHECK(llama_memory_seq_rm(mem, -1, 0, -1), "wildcard full removal (n_rs_seq=%u)", n_rs_seq);
+        CHECK(llama_memory_seq_pos_max(mem, 0) == -1, "wildcard removal empties the sequence (n_rs_seq=%u)", n_rs_seq);
+        const auto l = decode(ctx.get(), fresh, 0, 0);
+        CHECK(max_diff(logits_fresh, l) <= tol, "decode after wildcard removal starts fresh (n_rs_seq=%u, diff=%g)", n_rs_seq, max_diff(logits_fresh, l));
+    }
+
+    unsetenv("LLAMA_Q4_GDN_FP16_SNAP");
+}
+
 int main() {
     llama_backend_init();
 
@@ -888,6 +1166,7 @@ int main() {
     test_qwen35moe_head256_q80_paged();
     test_qwen35_native_tier2_idle_evict_and_streaming(tmp_dir);
     test_qwen35_dense_spec_prefill_conv_and_rollback();
+    test_qwen35_rollback_then_seq_cp();
 
     std::filesystem::remove_all(tmp_dir, ec);
     llama_backend_free();

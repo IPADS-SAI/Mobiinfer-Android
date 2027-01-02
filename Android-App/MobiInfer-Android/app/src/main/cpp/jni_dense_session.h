@@ -136,6 +136,8 @@ public:
     void        read_performance_stats(double out_values[5]) const;
     std::string read_last_request_diagnostics(bool snap_enabled, uint32_t snap_min_tokens) const;
     size_t      pressure_trim(int64_t requested_at_ms);
+    size_t      pressure_trim(int64_t requested_at_ms, portable_moe::TrimLevel level);
+    portable_moe::TrimStats last_expert_trim_stats() const noexcept { return last_expert_trim_stats_; }
 
     // Tool schemas & chat template introspection.
     void        set_tool_schemas(const std::string & schemas_json);
@@ -170,6 +172,8 @@ private:
             const std::string & role,
             const std::string & content,
             bool exclude_from_template = false);
+    void         record_assistant_reply();
+    const std::string & close_vision_reply();
     int          decode_tokens_in_batches(
             const llama_tokens & tokens,
             llama_pos start_pos,
@@ -183,10 +187,13 @@ private:
     DenseSessionCallbacks callbacks_;
 
     std::unique_ptr<portable_moe::Provider> experts_;
+    portable_moe::TrimStats    last_expert_trim_stats_{};
     bool                       hybrid_moe_           = false;
     llama_model              * model_                = nullptr;
     llama_context            * context_              = nullptr;
     mtmd_context             * ctx_vision_           = nullptr;
+    // The marker ctx_vision_ was created with; image prompts must insert the same one.
+    const char               * media_marker_         = mtmd_default_marker();
     common_sampler           * sampler_              = nullptr;
     llama_batch                batch_                = {};
     common_chat_templates_ptr  chat_templates_;
@@ -223,6 +230,10 @@ private:
     bool                       vision_mode_               = false;
     std::string                cached_token_chars_;
     std::ostringstream         assistant_ss_;
+    // Hand-built vision ChatML: a reply left open in KV (token limit or
+    // cancellation), and the text the next turn must decode first to end it.
+    bool                       vision_reply_open_         = false;
+    std::string                vision_turn_close_;
 
     DenseTurnDiagnostics       dense_diag_{};
 };

@@ -119,17 +119,17 @@ object HtmlReadabilityExtractor {
         var boilerplateSkipDepth = 0
         var mainDepth = 0
         var articleDepth = 0
+        var preDepth = 0
 
         fun appendVisibleChar(ch: Char) {
-            fullOut.appendChar(ch)
-            if (mainDepth > 0) mainOut.appendChar(ch)
-            if (articleDepth > 0) articleOut.appendChar(ch)
+            val pre = preDepth > 0
+            fullOut.appendChar(ch, pre)
+            if (mainDepth > 0) mainOut.appendChar(ch, pre)
+            if (articleDepth > 0) articleOut.appendChar(ch, pre)
         }
 
         fun appendVisibleText(text: String) {
-            fullOut.appendText(text)
-            if (mainDepth > 0) mainOut.appendText(text)
-            if (articleDepth > 0) articleOut.appendText(text)
+            for (ch in text) appendVisibleChar(ch)
         }
 
         fun appendVisibleNewlineBoundary() {
@@ -299,6 +299,14 @@ object HtmlReadabilityExtractor {
                     }
                     i = nextIndex
                     continue
+                }
+
+                if (tagName == "pre") {
+                    if (tag.isClosing) {
+                        if (preDepth > 0) preDepth--
+                    } else if (!tag.isSelfClosing) {
+                        preDepth++
+                    }
                 }
 
                 if (!inTitle) {
@@ -633,9 +641,28 @@ object HtmlReadabilityExtractor {
             }
         }
 
-        fun appendChar(ch: Char) {
+        fun appendChar(ch: Char, preserveWhitespace: Boolean = false) {
             if (isTruncated) return
             if (UntrustedContentEnvelope.isDangerousControlOrBidi(ch)) return
+
+            if (preserveWhitespace) {
+                // <pre>: keep source line breaks and indentation.
+                if (ch == '\r') return
+                if (ch == '\n') {
+                    appendNewlineBoundary()
+                    return
+                }
+                if (ch == ' ' || ch == '\t' || ch == '\u00A0') {
+                    if (sb.isEmpty()) return
+                    if (!flushPendingSeparator()) return
+                    if (sb.length + 2 > maxChars) {
+                        isTruncated = true
+                        return
+                    }
+                    sb.append(if (ch == '\t') '\t' else ' ')
+                    return
+                }
+            }
 
             if (ch == '\r' || ch == '\n') {
                 // Inline source newlines act as whitespace in HTML.
@@ -657,23 +684,7 @@ object HtmlReadabilityExtractor {
             }
 
             // Flush pending separator before emitting the next visible character.
-            if (pendingNewlines > 0) {
-                val nlToWrite = pendingNewlines.coerceAtMost(2)
-                if (sb.length + nlToWrite + 1 > maxChars) {
-                    isTruncated = true
-                    return
-                }
-                repeat(nlToWrite) { sb.append('\n') }
-                pendingNewlines = 0
-                pendingSpace = false
-            } else if (pendingSpace) {
-                if (sb.length + 2 > maxChars) {
-                    isTruncated = true
-                    return
-                }
-                sb.append(' ')
-                pendingSpace = false
-            }
+            if (!flushPendingSeparator()) return
 
             if (sb.length >= maxChars) {
                 isTruncated = true
@@ -685,6 +696,27 @@ object HtmlReadabilityExtractor {
                 return
             }
             sb.append(ch)
+        }
+
+        private fun flushPendingSeparator(): Boolean {
+            if (pendingNewlines > 0) {
+                val nlToWrite = pendingNewlines.coerceAtMost(2)
+                if (sb.length + nlToWrite + 1 > maxChars) {
+                    isTruncated = true
+                    return false
+                }
+                repeat(nlToWrite) { sb.append('\n') }
+                pendingNewlines = 0
+                pendingSpace = false
+            } else if (pendingSpace) {
+                if (sb.length + 2 > maxChars) {
+                    isTruncated = true
+                    return false
+                }
+                sb.append(' ')
+                pendingSpace = false
+            }
+            return true
         }
 
         fun build(): String {

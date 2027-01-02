@@ -1,15 +1,11 @@
 package com.mobiinfer.demo
 
-import android.content.Intent
 import android.os.SystemClock
-import android.view.View
-import android.widget.Button
 import androidx.lifecycle.Lifecycle
-import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.mobiinfer.demo.ui.home.HomeChatListState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -25,6 +21,7 @@ class ChatDownloadScopeTest {
     @Test
     fun openingModelManagerKeepsChatJobUntilAppLeavesForeground() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as MiniCPMApplication
         val generation = Job()
         val managerMonitor = instrumentation.addMonitor(ModelManagerActivity::class.java.name, null, false)
         var manager: ModelManagerActivity? = null
@@ -36,15 +33,17 @@ class ChatDownloadScopeTest {
                         .get(activity) as Lazy<*>
                     val coordinator = delegate.value as ChatPromptExecutionCoordinator
                     coordinator.generationJob = generation
-                    activity.startActivity(Intent(activity, ModelManagerActivity::class.java))
                 }
+                HomeAccessibility().click("btn_model_manager")
                 manager = managerMonitor.waitForActivityWithTimeout(10_000) as ModelManagerActivity
                 await("chat to be covered by Model Manager") { scenario.state == Lifecycle.State.CREATED }
                 assertTrue(generation.isActive)
 
                 instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_HOME").close()
-                await("chat job to stop when app backgrounds") { generation.isCancelled }
+                await("app to enter background") { app.isInBackground.value }
+                assertTrue("chat job must continue in background", generation.isActive)
             }
+            await("chat job to stop when MainActivity finishes") { generation.isCancelled }
         } finally {
             instrumentation.removeMonitor(managerMonitor)
             instrumentation.runOnMainSync { manager?.finish() }
@@ -72,13 +71,9 @@ class ChatDownloadScopeTest {
                 }
                 scenario.awaitCard { !it.downloading }
 
-                scenario.onActivity {
-                    val coordinator = it.inlineDownloadCoordinator
-                    val prompt = downloadCard(it)
-                    assertFalse(coordinator.isDownloading)
-                    assertFalse(prompt.downloading)
-                    coordinator.onAction(prompt, ChatAdapter.DownloadAction.START)
-                }
+                scenario.onActivity { assertFalse(it.inlineDownloadCoordinator.isDownloading) }
+                val ui = HomeAccessibility()
+                ui.click("btn_download_confirm")
                 scenario.awaitCard { it.downloading }
 
                 scenario.onActivity {
@@ -86,29 +81,25 @@ class ChatDownloadScopeTest {
                     assertTrue(it.inlineDownloadCoordinator.isDownloading)
                     assertTrue(prompt.downloading)
                     assertEquals(0.3f, prompt.fraction, 0f)
+                    assertTrue(prompt.canStop)
+                    assertFalse(prompt.paused)
                     ModelDownloadController.publishProgress(model.id, "Matching model", 0.4f)
                     ModelDownloadController.publishProgress(otherModelId, "Other model", 0.8f)
                 }
-                instrumentation.waitForIdleSync()
-
-                scenario.onActivity {
-                    val list = it.findViewById<RecyclerView>(R.id.recycler_chat)
-                    val adapter = list.adapter as ChatAdapter
-                    val position = adapter.currentList.indexOfFirst { item ->
-                        item is ChatMessage.ModelDownloadPrompt
-                    }
-                    val holder = adapter.createViewHolder(list, adapter.getItemViewType(position))
-                    adapter.bindViewHolder(holder, position)
-                    assertEquals(40, holder.itemView.findViewById<LinearProgressIndicator>(R.id.progress_download).progress)
-                    val pause = holder.itemView.findViewById<Button>(R.id.btn_download_pause)
-                    val cancel = holder.itemView.findViewById<Button>(R.id.btn_download_cancel)
-                    assertEquals(View.VISIBLE, pause.visibility)
-                    assertEquals(View.VISIBLE, cancel.visibility)
-                    assertEquals(it.getString(R.string.model_pause), pause.text.toString())
-                    assertEquals(it.getString(R.string.download_cancel_task), cancel.text.toString())
-                    assertTrue(cancel.performClick())
-                    assertTrue(ModelDownloadController.isRunning(model.id))
+                ui.node("progress_download") { it.rangeInfo?.current == 0.4f }
+                ui.node("btn_download_pause") {
+                    it.isEnabled && it.text?.toString() == app.getString(R.string.model_pause)
                 }
+                ui.node("btn_download_cancel") {
+                    it.isEnabled && it.text?.toString() == app.getString(R.string.download_cancel_task)
+                }
+                ui.click("btn_download_cancel")
+                await("discard confirmation") {
+                    instrumentation.uiAutomation.rootInActiveWindow
+                        ?.findAccessibilityNodeInfosByViewId("android:id/button1")
+                        ?.any { it.isVisibleToUser } == true
+                }
+                assertTrue(ModelDownloadController.isRunning(model.id))
             }
         } finally {
             for (id in listOf(model.id, otherModelId)) {
@@ -118,18 +109,20 @@ class ChatDownloadScopeTest {
         }
     }
 
-    private fun downloadCard(activity: MainActivity): ChatMessage.ModelDownloadPrompt {
-        val list = activity.findViewById<RecyclerView>(R.id.recycler_chat)
-        return (list.adapter as ChatAdapter).currentList.filterIsInstance<ChatMessage.ModelDownloadPrompt>().single()
-    }
+    private fun MainActivity.chatListState(): HomeChatListState =
+        javaClass.getDeclaredField("homeChatListState").apply { isAccessible = true }.get(this)
+            as HomeChatListState
+
+    private fun downloadCard(activity: MainActivity): ChatMessage.ModelDownloadPrompt =
+        activity.chatListState().currentList.filterIsInstance<ChatMessage.ModelDownloadPrompt>().single()
 
     private fun ActivityScenario<MainActivity>.awaitCard(ready: (ChatMessage.ModelDownloadPrompt) -> Boolean) {
         await("download card") {
             var done = false
             onActivity { activity ->
-                val list = activity.findViewById<RecyclerView>(R.id.recycler_chat)
-                val adapter = list.adapter as ChatAdapter
-                val card = adapter.currentList.filterIsInstance<ChatMessage.ModelDownloadPrompt>().singleOrNull()
+                val card = activity.chatListState().currentList
+                    .filterIsInstance<ChatMessage.ModelDownloadPrompt>()
+                    .singleOrNull()
                 done = card != null && ready(card)
             }
             done

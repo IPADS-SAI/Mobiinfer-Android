@@ -135,6 +135,7 @@
     <string name="image_attachment_hint">輸入問題後點選傳送，或留空直接傳送預設描述</string>
     <string name="image_attachment_meta_with_dims">%1$s · %2$s</string>
     <string name="think_toggle">深度思考</string>
+    <string name="web_search_toggle">網頁搜尋</string>
     <string name="send">傳送</string>
     <string name="stop_generating">終止生成</string>
     <string name="metric_image_time">圖片處理 %1$s</string>
@@ -163,6 +164,9 @@
     <string name="batch_delete_conversations">批次刪除</string>
     <string name="select_all_conversations">全選</string>
     <string name="deselect_all_conversations">取消全選</string>
+    <string name="drawer_conversation_actions">會話操作</string>
+    <string name="drawer_export_conversation">匯出對話</string>
+    <string name="drawer_multi_select">多選</string>
     <string name="delete_conversations_count">刪除（%1$d）</string>
     <string name="delete_conversations_confirm">確定要刪除選取的 %1$d 個會話及其記錄嗎？</string>
     <string name="reply_stopped">已停止回覆</string>
@@ -186,7 +190,6 @@
     <string name="reload_model">重新載入</string>
     <string name="no_model_file">無模型檔案</string>
     <string name="select_model">選擇模型</string>
-    <string name="model_label">模型 · %1$s</string>
     <string name="select_model_named">目前模型：%1$s。點按模型名或右側箭頭切換</string>
     <string name="delete_model_files">刪除模型檔案</string>
 
@@ -203,6 +206,21 @@
     <string name="home_chipset_htp_rejected">NPU 暫不可用，可選 CPU / GPU（速度可能較慢）</string>
     <string name="home_chipset_checking">正在檢測 NPU</string>
     <string name="home_chipset_htp">✓ 支援 NPU</string>
+    <string name="home_chipset_unverified_npu_vulkan">偵測到 NPU 硬體（暫未適配），已預設使用 Vulkan</string>
+    <string name="home_chipset_unverified_npu_manual">已手動啟用 NPU（暫未適配晶片）</string>
+    <string name="home_chipset_vulkan_manual">已切換至 Vulkan GPU</string>
+    <string name="inference_backend_title">推論後端</string>
+    <string name="inference_backend_description">選擇執行本機模型的運算後端。切換後會卸載目前載入的模型並重新整理模型清單。</string>
+    <string name="inference_backend_option_auto">自動（推薦）</string>
+    <string name="inference_backend_option_npu">NPU</string>
+    <string name="inference_backend_option_vulkan">Vulkan</string>
+    <string name="inference_backend_status_active">目前生效：%1$s</string>
+    <string name="inference_backend_status_switching">正在切換推論後端…</string>
+    <string name="inference_backend_switched_toast">推論後端已切換至 %1$s</string>
+    <string name="inference_backend_restart_required_toast">已儲存 %1$s 偏好，重新啟動應用程式後生效</string>
+    <string name="inference_backend_npu_unavailable">目前裝置不支援或未偵測到可用的 Hexagon NPU</string>
+    <string name="inference_backend_vulkan_unavailable">目前裝置不支援或未偵測到可用的 Vulkan GPU</string>
+    <string name="inference_backend_busy_toast">請等待目前推論或載入完成後再切換後端</string>
     <string name="toast_model_load_failed">模型載入失敗: %1$s</string>
     <string name="toast_image_failed">處理圖片失敗: %1$s</string>
     <string name="toast_video_failed">處理影片失敗: %1$s</string>
@@ -261,7 +279,7 @@
     <string name="toast_no_files_to_delete">沒有可刪除的檔案</string>
     <string name="toast_delete_failed">刪除失敗: %1$s</string>
 
-    <!-- ChatAdapter -->
+    <!-- Chat list -->
     <string name="thinking_in_progress">思考中…</string>
     <string name="model_loading_in_progress">載入模型中…</string>
     <string name="thinking_process">思考過程</string>
@@ -390,6 +408,8 @@
     <string name="model_uncensored_download_first_toast">下載模型後即可開啟</string>
     <string name="model_uncensored_enabled_toast">無限制模式已開啟，下一輪回覆立即生效</string>
     <string name="model_uncensored_disabled_toast">無限制模式已關閉，已恢復原版</string>
+    <string name="model_uncensored_enabled_reload_toast">無限制模式已開啟，返回對話後將自動重新載入並生效</string>
+    <string name="model_uncensored_disabled_reload_toast">無限制模式已關閉，返回對話後將自動恢復原版</string>
     <string name="model_uncensored_failed_toast">無限制適配下載或驗證失敗，請檢查網路後重試</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
@@ -582,11 +602,16 @@
     <string name="tool_generating_image">正在生成圖片：%1$s</string>
     <string name="tool_image_done">圖片已生成</string>
     <string name="tool_download_image_model">正在下載文生圖模型（%1$s），完成後會自動生成…</string>
+    <string name="tool_image_download_title">下載生圖模型？</string>
+    <string name="tool_image_download_message">生成此圖需要下載 %1$s。下載大小：%2$s（%3$,d 位元組）。</string>
+    <string name="tool_image_download_confirm">下載並生成</string>
+    <string name="tool_image_download_required">生成圖片需要已下載的生圖模型。請在「模型管理」中下載。</string>
+    <string name="tool_image_download_running">生圖模型正在下載，請在下載完成後再試。</string>
     <string name="tool_image_failed">圖片生成失敗：%1$s</string>
     <string name="tool_unloading_model">記憶體不足，正在從記憶體卸載語言模型，以便載入文生圖模型…</string>
     <string name="tool_image_done_no_reply">圖片已生成，但繼續對話需要重新載入語言模型。</string>
     <string name="config_image_tool_title">允許聊天模型生成圖片</string>
-    <string name="config_image_tool_description">在系統提示中加入 generate_image 工具：聊天時模型可以直接呼叫文生圖；若模型未下載會自動下載（預設 Q4）。記憶體緊張時會自動暫退對話模型，出圖後重新載入。</string>
+    <string name="config_image_tool_description">在系統提示中加入 generate_image 工具，讓聊天模型可以生成圖片。需要下載生圖模型時，應用程式會請你確認。記憶體不足時會暫時卸載對話模型，出圖後重新載入。</string>
     <string name="image_param_seed_random"></string>
     <string name="image_param_seed_fixed">固定種子，可復現同一張圖</string>
     <string name="image_param_seed_use_last">用上一張的種子（%1$d）</string>
@@ -594,8 +619,9 @@
     <string name="config_reload_for_prompt">已切換生成圖片工具，語言模型將在下次對話時重新載入。</string>
     <string name="config_reload_for_tools">工具設定已更新，語言模型將在下次對話時重新載入。</string>
     <string name="tool_download_image_model_short">正在下載文生圖模型 %1$s</string>
+    <string name="tool_load_image_model">正在載入文生圖模型 %1$s…</string>
     <string name="image_model_download_failed">文生圖模型下載沒有完成</string>
-    <string name="image_model_paused_hint">文生圖模型下載已暫停，點「繼續」後再試</string>
+    <string name="image_model_paused_hint">生圖模型下載已暫停。請在「模型管理」中繼續下載，完成後再試。</string>
     <string name="image_load_failed">文生圖模型載入失敗</string>
     <string name="image_copy_error">複製錯誤資訊</string>
     <string name="image_error_copied">已複製</string>
@@ -743,7 +769,6 @@
     <string name="compact_context_failed_toast">壓縮上下文失敗</string>
 
     <!-- Conversation Markdown export -->
-    <string name="export_chat_markdown">匯出對話 (Markdown)</string>
     <string name="export_chat_chooser_title">匯出對話為 Markdown</string>
     <string name="export_chat_empty_toast">目前對話為空，暫無可匯出內容</string>
     <string name="export_chat_copied_fallback_toast">已將 Markdown 對話複製到剪貼簿</string>
@@ -782,6 +807,14 @@
     <string name="orphaned_models_title">發現舊版殘留模型檔案（%1$s）</string>
     <string name="orphaned_models_subtitle">檢測到 %1$d 個已棄用或未收錄的模型目錄（%2$s），可安全清理以釋放儲存空間。</string>
     <string name="orphaned_models_clean_action">清理釋放空間</string>
+    <string name="hf_mirror_title">Hugging Face 鏡像</string>
+    <string name="hf_mirror_description">對所有含 Hugging Face 下載來源的模型透過鏡像端點下載（如 hf-mirror.com）。自訂端點須使用 HTTPS。僅在鏡像下載失敗時才回退 ModelScope；無 Hugging Face 來源的模型維持原有下載方式不變。</string>
+    <string name="hf_mirror_current_format">目前：%1$s</string>
+    <string name="hf_mirror_option_official">官方源（huggingface.co）</string>
+    <string name="hf_mirror_option_custom">自訂鏡像地址…</string>
+    <string name="hf_mirror_custom_dialog_title">自訂 Hugging Face 鏡像</string>
+    <string name="hf_mirror_invalid_url">地址無效。請填寫不含帳號密碼、查詢參數或錨點的 HTTPS 基礎地址。</string>
+    <string name="hf_mirror_updated_toast">Hugging Face 鏡像已更新</string>
     <string name="orphaned_models_confirm_title">清理舊版殘留模型檔案</string>
     <string name="orphaned_models_confirm_message">將永久刪除以下 %1$d 個舊版/未收錄目錄（共約 %2$s）：\n%3$s\n\n目前目錄中已安裝的模型不受影響，確認清理嗎？</string>
     <string name="orphaned_models_clean_done">已清理 %1$d 個殘留目錄，釋放 %2$s</string>
@@ -942,10 +975,9 @@
     <string name="h3_video_prompt_hint">提示詞</string>
     <string name="h3_video_prompt_default">A red sports car drifts around a smoking corner at night, headlights sweeping across wet asphalt, cinematic lighting, motion blur</string>
     <string name="h3_video_generate">生成影片</string>
-    <string name="h3_video_generating">正在 Hexagon HTP 上生成影片 + 音訊，請保持亮屏...</string>
+    <string name="h3_video_regenerate">重新生成</string>
     <string name="h3_video_generating_for">正在 Hexagon HTP 上生成 %1$.1f 秒影片 + 音訊（約 %2$d 分鐘），請保持亮屏...</string>
     <string name="h3_video_generating_short">生成中...</string>
-    <string name="h3_video_loading_prepare">可以開始生成。載入約 21GB 的 H3 模型前會自動卸載對話模型和已載入的圖像模型以釋放記憶體。</string>
     <string name="h3_video_ready">%1$s 已就緒：%2$dx%3$d，%4$.1f 秒，2 步影片 + 立體聲音訊。</string>
     <string name="h3_video_length_label">影片時長</string>
     <string name="h3_video_length_45s">4.5 秒</string>
@@ -963,6 +995,13 @@
     <string name="h3_video_still_generating">仍在生成中，請保持亮屏並等待完成。</string>
     <string name="h3_video_prompt_empty">請先輸入提示詞。</string>
     <string name="h3_video_save">儲存到相簿</string>
+    <string name="h3_video_preview">影片預覽</string>
+    <string name="h3_video_play">播放</string>
+    <string name="h3_video_pause">暫停</string>
+    <string name="h3_video_seek">影片進度</string>
+    <string name="h3_video_mute">靜音</string>
+    <string name="h3_video_unmute">取消靜音</string>
+    <string name="h3_video_toggle_controls">顯示或隱藏播放控制</string>
     <string name="h3_video_saved">影片已儲存到 Movies/MobiInfer</string>
     <string name="h3_video_save_failed">儲存影片失敗</string>
     <string name="h3_video_license_note">安裝包不包含模型權重。MiniMax-H3 按 MiniMax H3 社群授權僅用於個人非商業測試；下載前請閱讀並接受授權條款。</string>
@@ -1143,6 +1182,24 @@
     <string name="omni_duplex_tool_chat_tag">[通話背景任務 · %1$s]</string>
     <string name="omni_vc_title_video">全雙工視訊通話</string>
     <string name="omni_vc_title_voice">全雙工語音通話</string>
+    <string name="omni_call_title_video">視訊通話</string>
+    <string name="omni_call_title_voice">語音通話</string>
+    <string name="omni_call_phase_connecting">正在連線…</string>
+    <string name="omni_call_phase_starting_vision">正在開啟畫面…</string>
+    <string name="omni_call_phase_listening">傾聽中</string>
+    <string name="omni_call_phase_speaking">回覆中</string>
+    <string name="omni_call_phase_interrupted">已打斷 · 傾聽中</string>
+    <string name="omni_call_phase_muted">已靜音</string>
+    <string name="omni_call_tools_open">快速工具</string>
+    <string name="omni_call_tools_close">收合工具</string>
+    <string name="omni_call_subtitles_label">即時字幕</string>
+    <string name="omni_call_debug_hud_label">除錯面板</string>
+    <string name="omni_call_debug_hud_enabled">已開啟除錯面板</string>
+    <string name="omni_call_debug_hud_disabled">已隱藏除錯面板</string>
+    <string name="omni_call_link_placeholder">https://example.com</string>
+    <string name="omni_call_link_send">讀取</string>
+    <string name="omni_duplex_debug_hud_title">通話除錯面板</string>
+    <string name="omni_duplex_debug_hud_subtitle">通話時顯示雙通道聲波與畫面幀耗時；也可在通話中長按頂部狀態列快速切換。</string>
     <string name="omni_vc_timer_init">00:00</string>
     <string name="omni_vc_vision_ready">即時看畫面 · 1Hz</string>
     <string name="omni_vc_vision_synced_ms">即時看畫面 · #%1$d · %2$dms</string>
@@ -1205,7 +1262,61 @@
     <string name="model_desc_minicpm_o55_hq3">Crown HQ3 採用 NPU IQ3_NL_G16 量化，支援全雙工語音和視訊。</string>
     <string name="model_desc_minicpm_o55_hq4">Crown HQ4 採用更高精度的 NPU IQ4_NL 量化，支援全雙工語音和視訊。</string>
     <string name="config_duplex_requires_npu">即時雙工通話需要 Snapdragon Hexagon NPU。</string>
-    <string name="config_duplex_crown_warning">Crown 建議使用 Hexagon v79 或更新版本，並配備至少 12 GB 的總記憶體。下載 25–29 GB 的模型後，可能在此裝置上執行緩慢或無法啟動。</string>
+    <string name="config_duplex_crown_warning">Crown 建議使用 Hexagon v79 或更新版本，並配備至少 12 GB 的總記憶體。下載 20–24 GB 的模型後，可能在此裝置上執行緩慢或無法啟動。</string>
     <string name="config_duplex_chat_settings_hint">上下文大小和溫度僅適用於文字聊天。即時雙工通話使用固定的 4K token 上下文視窗。</string>
     <string name="omni_voice_preset_default_zh">中文（預設）</string>
+
+    <string name="model_storage_title">模型存放路徑</string>
+    <string name="model_storage_default">預設位置</string>
+    <string name="model_storage_reset">還原預設位置</string>
+    <string name="model_storage_external">應用程式專屬外部儲存空間</string>
+    <string name="model_storage_custom">自訂存放路徑</string>
+    <string name="model_storage_browse">自訂存放路徑…</string>
+    <string name="model_storage_free">可用空間：%1$s</string>
+    <string name="model_storage_space_unknown">無法取得可用空間</string>
+    <string name="model_storage_path_space">%1$s\n%2$s</string>
+    <string name="model_storage_option">%1$s\n%2$s</string>
+    <string name="model_storage_new_only">變更後僅對新下載的模型生效，已下載模型仍可正常使用。</string>
+    <string name="model_storage_permission_message">若要將模型權重儲存至此共用資料夾，請在 Android 設定中允許存取所有檔案。應用程式專屬儲存空間無須此權限。</string>
+    <string name="model_storage_open_settings">開啟 Android 設定</string>
+    <string name="model_storage_permission_denied">尚未允許存取所有檔案。請開啟權限，或選擇應用程式專屬儲存位置。</string>
+    <string name="model_storage_picker_unavailable">Android 無法開啟所需畫面。</string>
+    <string name="model_storage_unsupported_provider">請選擇裝置儲存空間或已掛載 SD 卡中的資料夾。</string>
+    <string name="model_storage_invalid_path">此資料夾沒有有效的本機檔案系統路徑。</string>
+    <string name="model_storage_volume_unavailable">此儲存磁碟區無法使用。請掛載後再試一次。</string>
+    <string name="model_storage_not_directory">所選路徑是檔案，請選擇資料夾。</string>
+    <string name="model_storage_not_writable">應用程式無法寫入此資料夾，請選擇其他位置。</string>
+    <string name="model_storage_save_failed">無法儲存存放位置，請再試一次。</string>
+    <string name="generation_notification_channel">背景生成</string>
+    <string name="generation_notification_title">MobiInfer 生成工作</string>
+    <string name="generation_notification_text">MobiInfer 正在背景生成…</string>
+    <string name="generation_notification_stop">停止</string>
+
+    <string name="read_aloud_title">語音播報</string>
+    <string name="read_aloud_engine_title">播報引擎</string>
+    <string name="read_aloud_engine_value">播報引擎（%1$s）</string>
+    <string name="read_aloud_system">系統語音</string>
+    <string name="read_aloud_system_detail">快速開始播報，無須重新載入聊天模型。</string>
+    <string name="read_aloud_voxcpm">VoxCPM 神經語音</string>
+    <string name="read_aloud_voxcpm_detail">在本機產生高品質語音，逐句播放。</string>
+    <string name="read_aloud_missing_hint">請在模型管理中安裝 VoxCPM 權重以使用神經語音。</string>
+    <string name="read_aloud_auto_speak">自動播報回覆</string>
+    <string name="read_aloud_rate_title">播報語速</string>
+    <string name="read_aloud_rate_value">播報語速（%1$s 倍）</string>
+    <string name="read_aloud_rate_option">%1$s 倍</string>
+    <string name="read_aloud_action">播報回覆</string>
+    <string name="read_aloud_stop">停止播報</string>
+    <string name="read_aloud_code_cue">程式碼區塊。</string>
+    <string name="read_aloud_table_cue">表格。</string>
+    <string name="read_aloud_fallback_missing">尚未安裝 VoxCPM 權重，已切換至系統語音。</string>
+    <string name="read_aloud_fallback_busy">聊天模型忙碌中，已切換至系統語音。</string>
+    <string name="read_aloud_fallback_unavailable">無法載入 VoxCPM，已切換至系統語音。</string>
+    <string name="read_aloud_system_error">系統語音無法播報此回覆。</string>
+    <string name="read_aloud_playback_error">無法播放回覆語音。</string>
+
+    <!-- 背景保活與電池最佳化 -->
+    <string name="battery_optimization_title">背景保活與電池最佳化</string>
+    <string name="battery_optimization_status_unrestricted">已設為無限制，支援鎖定螢幕後持續執行</string>
+    <string name="battery_optimization_status_restricted">建議設為「無限制」，避免鎖定螢幕後推論或本機服務遭系統暫停</string>
+    <string name="battery_optimization_open_failed">無法開啟系統電池最佳化設定</string>
 </resources>

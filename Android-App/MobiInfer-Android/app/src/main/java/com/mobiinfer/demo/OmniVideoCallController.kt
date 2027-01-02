@@ -1,24 +1,19 @@
 package com.mobiinfer.demo
 
 import android.Manifest
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
-import android.app.Dialog
 import android.content.Intent
-import android.view.HapticFeedbackConstants
-import android.hardware.camera2.CaptureRequest
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
-import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
 import android.media.Image
 import android.media.ImageReader
@@ -29,27 +24,37 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
+import android.view.HapticFeedbackConstants
 import android.view.PixelCopy
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
-import android.widget.ImageButton
-import android.widget.TextView
 import android.widget.Toast
-import androidx.annotation.DrawableRes
-import androidx.appcompat.app.AlertDialog
+import androidx.activity.ComponentDialog
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.widget.TooltipCompat
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.content.ContextCompat
-import androidx.core.graphics.drawable.DrawableCompat
-import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.isVisible
-import androidx.core.widget.ImageViewCompat
-import androidx.core.widget.TextViewCompat
 import androidx.lifecycle.lifecycleScope
-import com.mobiinfer.demo.databinding.DialogOmniVideoCallBinding
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.mobiinfer.demo.ui.call.OmniCallActions
+import com.mobiinfer.demo.ui.call.OmniCallAudioTelemetry
+import com.mobiinfer.demo.ui.call.OmniCallMode
+import com.mobiinfer.demo.ui.call.OmniCallScreen
+import com.mobiinfer.demo.ui.call.OmniCallUiState
+import com.mobiinfer.demo.ui.call.OmniToolNotice
+import com.mobiinfer.demo.ui.call.OmniToolNoticeKind
+import com.mobiinfer.demo.ui.call.formatCallElapsed
+import com.mobiinfer.demo.ui.call.resolveCallBackPress
+import com.mobiinfer.demo.ui.call.resolveOmniCallPhase
+import com.mobiinfer.demo.ui.call.trimCallSubtitleWindow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,11 +65,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /**
  * Full-screen edge-to-edge voice and video calls inside [MainActivity].
@@ -174,8 +178,9 @@ internal class OmniVideoCallController(
         private val startWithCameraOn: Boolean,
         private val screenShareConsent: Intent?,
     ) {
-        private val binding = DialogOmniVideoCallBinding.inflate(activity.layoutInflater)
-        private val dialog = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        private val previewTextureView = TextureView(activity)
+        private val composeView = ComposeView(activity)
+        private val dialog = ComponentDialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         private val session = OmniVoiceSession()
         private val hardware: DuplexHardwareActionController = DuplexHardwareActionController(
             activity.applicationContext,
@@ -185,9 +190,17 @@ internal class OmniVideoCallController(
         )
         init {
             hardware.onTorchStateChanged = {
-                activity.runOnUiThread { if (!closed) refreshDockControls() }
+                activity.runOnUiThread { if (!closed) refreshUiState() }
             }
         }
+
+        private val audioTelemetry = AtomicReference(OmniCallAudioTelemetry())
+        private val bargeInCounter = AtomicLong(0L)
+        private var uiState by mutableStateOf(
+            OmniCallUiState(
+                debugHudEnabled = ModelPrefsStore.getDuplexDebugHudEnabled(activity.applicationContext),
+            ),
+        )
 
         private val toolBridge = OmniDuplexToolBridge(appContext = activity.applicationContext, hardware = hardware)
         private val callSessionId = nextCallSessionId.incrementAndGet()
@@ -215,8 +228,7 @@ internal class OmniVideoCallController(
             activity, object : OmniFloatingOverlayController.Callbacks {
                 override fun onSetMuted(sessionGeneration: Long, muted: Boolean) {
                     duplexCall?.setMicMuted(muted)
-                    refreshDockControls()
-                    refreshDuplexHint()
+                    refreshUiState()
                     updateFloating()
                 }
 
@@ -292,13 +304,12 @@ internal class OmniVideoCallController(
         private var nextTurnId = 1L
         private var visionLoaded = false
         private var visionUpgradeJob: Job? = null
-        private var fatalDialog: AlertDialog? = null
         private val cameraEngine: FullscreenDuplexCamera = FullscreenDuplexCamera(
-            preview = binding.videoCallPreview,
+            preview = previewTextureView,
             preferFront = preferFrontCamera,
             onFlipAvailabilityChanged = { canFlip ->
                 canFlipCamera = canFlip
-                refreshDockControls()
+                refreshUiState()
             },
             onPreviewClosed = hardware::onCameraPreviewClosed,
         )
@@ -309,7 +320,7 @@ internal class OmniVideoCallController(
         private var subtitleResetJob: Job? = null
 
         private var callConnectedElapsedMs = 0L
-        private val bargeInHint = BargeInHint(Handler(Looper.getMainLooper()), ::refreshDuplexHint)
+        private val bargeInHint = BargeInHint(Handler(Looper.getMainLooper()), ::refreshUiState)
         private var aiCurrentlySpeaking = false
         private var canFlipCamera = false
         @Volatile private var cameraActive = false
@@ -317,9 +328,6 @@ internal class OmniVideoCallController(
         private var quickToolPromptGen = 0L
         @Volatile private var pendingQuickTool = PendingQuickTool.NONE
         @Volatile private var pendingQuickToolGen = 0L
-
-        private val density = activity.resources.displayMetrics.density
-        private fun dpInt(v: Int): Int = (v * density).roundToInt()
 
         private fun resolveVisionPath(): String = runCatchingNonCancellation {
             ModelStorage.ensureDigestCacheLoaded(activity.applicationContext)
@@ -337,55 +345,144 @@ internal class OmniVideoCallController(
             } else {
                 model.displayName
             }
-            binding.videoCallVoiceModelTitle.text = modelTitle
-
-            binding.videoCallTopScrim.background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xBF06090F.toInt(), 0x5906090F, Color.TRANSPARENT),
+            uiState = uiState.copy(
+                modelTitle = modelTitle,
+                subtitleText = activity.getString(R.string.omni_vc_connect_loading),
+                subtitleIsSpeaking = false,
+                subtitleIsError = false,
             )
-            binding.videoCallBottomScrim.background = GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(0xE006090F.toInt(), 0x7306090F, Color.TRANSPARENT),
-            )
-            setLiveDotColor(COLOR_DOT_CONNECTING)
+            refreshUiState()
 
-            val basePadH = dpInt(16)
-            val basePadTop = dpInt(12)
-            val basePadBottom = dpInt(16)
-            ViewCompat.setOnApplyWindowInsetsListener(binding.videoCallRoot) { _, insets ->
-                val bars = insets.getInsets(
-                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            val actions = OmniCallActions(
+                onToggleMute = {
+                    val call = duplexCall ?: return@OmniCallActions
+                    val nextMuted = !call.micMuted.get()
+                    call.setMicMuted(nextMuted)
+                    audioTelemetry.set(
+                        audioTelemetry.get().copy(
+                            micLevel = 0f,
+                            userSpeaking = false,
+                        ),
+                    )
+                    refreshUiState()
+                    updateFloating()
+                },
+                onToggleCamera = { toggleCameraLive() },
+                onFlipCamera = {
+                    if (cameraActive && canFlipCamera) {
+                        hardware.turnOffFlashlightSafely()
+                        duplexCall?.bumpCameraGeneration()
+                        cameraEngine.flip()
+                        refreshUiState()
+                    }
+                },
+                onToggleTorch = {
+                    val result = hardware.setFlashlight(!hardware.isTorchEnabled)
+                    result.errorMessageResId?.let { Toast.makeText(activity, it, Toast.LENGTH_SHORT).show() }
+                    refreshUiState()
+                },
+                onHangup = { close() },
+                onQuickNote = {
+                    val labelRes = if (cameraActive || isSharing) R.string.omni_vc_chip_note
+                    else R.string.omni_vc_chip_note_voice
+                    dispatchQuickTask(
+                        PendingQuickTool.SAVE_NOTE,
+                        R.string.omni_vc_prompt_note,
+                        activity.getString(labelRes),
+                    )
+                },
+                onQuickOcr = {
+                    dispatchQuickTask(
+                        PendingQuickTool.COPY_OCR,
+                        R.string.omni_vc_prompt_ocr,
+                        activity.getString(R.string.omni_vc_chip_ocr),
+                    )
+                },
+                onQuickStatus = { dispatchQuickStatusTask() },
+                onSubmitLink = { url ->
+                    val call = duplexCall ?: return@OmniCallActions
+                    if (url.isNotEmpty() && !closed) {
+                        val label = activity.getString(R.string.omni_vc_fetch_link)
+                        call.sendQuickPrompt(
+                            "Fetch this URL and summarize it for me: $url",
+                            label,
+                            explicitUserText = url,
+                        )
+                    }
+                },
+                onToggleSubtitles = {
+                    uiState = uiState.copy(subtitlesEnabled = !uiState.subtitlesEnabled)
+                },
+                onToggleDebugHud = {
+                    val next = !uiState.debugHudEnabled
+                    ModelPrefsStore.setDuplexDebugHudEnabled(activity.applicationContext, next)
+                    uiState = uiState.copy(debugHudEnabled = next)
+                    showToolNotice(
+                        text = activity.getString(
+                            if (next) R.string.omni_call_debug_hud_enabled
+                            else R.string.omni_call_debug_hud_disabled,
+                        ),
+                        kind = OmniToolNoticeKind.INFO,
+                        autoHideDelayMs = 1_800L,
+                    )
+                },
+                onSetToolsMenuOpen = { open ->
+                    uiState = uiState.copy(toolsMenuOpen = open)
+                },
+                onSetLinkPromptOpen = { open ->
+                    uiState = uiState.copy(linkPromptOpen = open)
+                },
+                onRetryFatalError = {
+                    close()
+                    onReleased {
+                        if (screenShareConsent != null) onRetryScreenShare()
+                        else this@OmniVideoCallController.show(
+                            model, preferFrontCamera = preferFrontCamera, startWithCameraOn = startWithCameraOn,
+                        )
+                    }
+                },
+            )
+
+            composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+            composeView.setViewTreeLifecycleOwner(activity)
+            composeView.setViewTreeViewModelStoreOwner(activity)
+            composeView.setViewTreeSavedStateRegistryOwner(activity)
+            composeView.setContent {
+                OmniCallScreen(
+                    state = uiState,
+                    audioProvider = audioTelemetry::get,
+                    previewView = previewTextureView,
+                    actions = actions,
                 )
-                binding.videoCallTopHud.setPadding(
-                    basePadH + bars.left,
-                    basePadTop + bars.top,
-                    basePadH + bars.right,
-                    0,
-                )
-                binding.videoCallBottomContainer.setPadding(
-                    basePadH + bars.left,
-                    0,
-                    basePadH + bars.right,
-                    basePadBottom + bars.bottom,
-                )
-                insets
             }
 
-            wireControls()
-            bindChipAndInitialIcons()
-            refreshStageAndHudForCameraState()
-            refreshDockControls()
-            refreshDuplexHint()
-
-            dialog.setContentView(binding.root)
-            dialog.setCancelable(true)
+            dialog.setContentView(composeView)
+            dialog.setCancelable(false)
             dialog.setCanceledOnTouchOutside(false)
             dialog.setOnDismissListener { teardown() }
+            dialog.onBackPressedDispatcher.addCallback(
+                dialog,
+                object : OnBackPressedCallback(true) {
+                    override fun handleOnBackPressed() {
+                        val resolution = resolveCallBackPress(uiState)
+                        if (resolution.shouldHangup) {
+                            close()
+                        } else {
+                            uiState = resolution.state
+                        }
+                    }
+                },
+            )
 
             dialog.window?.let { win ->
+                win.decorView.setViewTreeLifecycleOwner(activity)
+                win.decorView.setViewTreeViewModelStoreOwner(activity)
+                win.decorView.setViewTreeSavedStateRegistryOwner(activity)
                 WindowCompat.setDecorFitsSystemWindows(win, false)
                 win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 win.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                @Suppress("DEPRECATION")
+                win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
                 @Suppress("DEPRECATION")
                 run {
                     win.statusBarColor = Color.TRANSPARENT
@@ -397,122 +494,14 @@ internal class OmniVideoCallController(
                             WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                     }
                 }
-                WindowCompat.getInsetsController(win, binding.root).apply {
+                WindowCompat.getInsetsController(win, composeView).apply {
                     isAppearanceLightStatusBars = false
                     isAppearanceLightNavigationBars = false
                 }
             }
 
             dialog.show()
-            binding.videoCallSubtitleText.setText(R.string.omni_vc_connect_loading)
             if (startWithCameraOn && hasCameraPermission()) setCameraActive(true)
-            ViewCompat.requestApplyInsets(binding.videoCallRoot)
-        }
-
-        private fun wireControls() {
-            binding.btnVcMute.setOnClickListener {
-                val call = duplexCall ?: return@setOnClickListener
-                val nextMuted = !call.micMuted.get()
-                call.setMicMuted(nextMuted)
-                binding.videoCallDuplexWaveform.updateLevels(
-                    micLevel = 0f,
-                    aiLevel = 0f,
-                    userSpeaking = false,
-                    aiSpeaking = aiCurrentlySpeaking,
-                    micMuted = nextMuted,
-                )
-                refreshDockControls()
-                refreshDuplexHint()
-            }
-
-            binding.btnVcTorch.setOnClickListener {
-                val result = hardware.setFlashlight(!hardware.isTorchEnabled)
-                result.errorMessageResId?.let { Toast.makeText(activity, it, Toast.LENGTH_SHORT).show() }
-                refreshDockControls()
-            }
-            binding.btnVcCamera.setOnClickListener {
-                toggleCameraLive()
-            }
-
-            binding.btnVcFlip.setOnClickListener {
-                if (cameraActive && canFlipCamera) {
-                    hardware.turnOffFlashlightSafely()
-                    duplexCall?.bumpCameraGeneration()
-                    cameraEngine.flip()
-                    refreshDockControls()
-                }
-            }
-
-            binding.btnVcHangup.setOnClickListener {
-                close()
-            }
-
-            binding.chipVcNote.setOnClickListener {
-                dispatchQuickTask(
-                    PendingQuickTool.SAVE_NOTE, R.string.omni_vc_prompt_note, binding.chipVcNote.text.toString(),
-                )
-            }
-            binding.chipVcOcr.setOnClickListener {
-                dispatchQuickTask(
-                    PendingQuickTool.COPY_OCR, R.string.omni_vc_prompt_ocr, binding.chipVcOcr.text.toString(),
-                )
-            }
-            binding.chipVcStatus.setOnClickListener {
-                dispatchQuickStatusTask()
-            }
-            binding.chipVcLink.setOnClickListener {
-                val call = duplexCall ?: return@setOnClickListener
-                val field = android.widget.EditText(activity).apply {
-                    inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
-                    filters = arrayOf(android.text.InputFilter.LengthFilter(2_048))
-                    setSingleLine(true)
-                }
-                AlertDialog.Builder(activity)
-                    .setTitle(R.string.omni_vc_fetch_link)
-                    .setView(field)
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .setPositiveButton(android.R.string.ok) { _, _ ->
-                        val url = field.text.toString().trim()
-                        if (url.isNotEmpty() && !closed && duplexCall === call) {
-                            val label = activity.getString(R.string.omni_vc_fetch_link)
-                            call.sendQuickPrompt("Fetch this URL and summarize it for me: $url", label,
-                                explicitUserText = url)
-                        }
-                    }.show()
-            }
-        }
-
-        private fun bindChipAndInitialIcons() {
-            bindStartIcon(binding.chipVcNote, R.drawable.ic_vc_note, COLOR_CHIP_ICON, sizeDp = 15, paddingDp = 5)
-            bindStartIcon(binding.chipVcOcr, R.drawable.ic_vc_copy, COLOR_CHIP_ICON, sizeDp = 15, paddingDp = 5)
-            bindStartIcon(binding.chipVcStatus, R.drawable.ic_vc_status, COLOR_CHIP_ICON, sizeDp = 15, paddingDp = 5)
-            bindStartIcon(binding.chipVcLink, R.drawable.ic_vc_link, COLOR_CHIP_ICON, sizeDp = 15, paddingDp = 5)
-            bindStartIcon(
-                binding.videoCallSubtitleText,
-                R.drawable.ic_vc_duplex_arrows,
-                COLOR_SUBTITLE_LISTENING,
-            )
-        }
-
-        private fun bindStartIcon(
-            view: TextView,
-            @DrawableRes iconRes: Int,
-            tintColor: Int,
-            sizeDp: Int = 16,
-            paddingDp: Int = 6,
-        ) {
-            val raw = ContextCompat.getDrawable(activity, iconRes)?.mutate()
-            if (raw == null) {
-                view.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, null, null)
-                return
-            }
-            val wrapped = DrawableCompat.wrap(raw)
-            val px = dpInt(sizeDp).coerceAtLeast(1)
-            wrapped.setBounds(0, 0, px, px)
-            DrawableCompat.setTint(wrapped, tintColor)
-            view.compoundDrawablePadding = dpInt(paddingDp)
-            view.setCompoundDrawablesRelative(wrapped, null, null, null)
-            TextViewCompat.setCompoundDrawableTintList(view, ColorStateList.valueOf(tintColor))
         }
 
         private fun clearPendingQuickTool() {
@@ -531,10 +520,9 @@ internal class OmniVideoCallController(
             ) {
                 pendingQuickTool = tool
                 pendingQuickToolGen = requestId
-                showToolCard(
+                showToolNotice(
                     text = activity.getString(R.string.omni_vc_tool_running, chipLabel),
-                    textColor = COLOR_TOOL_RUNNING_TEXT,
-                    iconRes = R.drawable.ic_vc_running,
+                    kind = OmniToolNoticeKind.RUNNING,
                     autoHideDelayMs = null,
                 )
             } else {
@@ -544,13 +532,12 @@ internal class OmniVideoCallController(
 
         private fun dispatchQuickStatusTask() {
             val call = duplexCall ?: return
-            val chipLabel = binding.chipVcStatus.text.toString()
+            val chipLabel = activity.getString(R.string.omni_vc_chip_status)
             clearPendingQuickTool()
             val statusGen = ++quickToolPromptGen
-            showToolCard(
+            showToolNotice(
                 text = activity.getString(R.string.omni_vc_tool_running, chipLabel),
-                textColor = COLOR_TOOL_RUNNING_TEXT,
-                iconRes = R.drawable.ic_vc_running,
+                kind = OmniToolNoticeKind.RUNNING,
                 autoHideDelayMs = null,
             )
             activity.lifecycleScope.launch {
@@ -581,29 +568,21 @@ internal class OmniVideoCallController(
             clearPendingQuickTool()
             if (turn.interrupted || committedReply.isBlank()) return
 
-            val (toolName, chipLabel, argsJson) = when (pending) {
+            val (toolName, argsJson) = when (pending) {
                 PendingQuickTool.SAVE_NOTE -> {
                     val label = activity.getString(R.string.omni_vc_chip_note)
-                    Triple(
-                        OmniDuplexToolBridge.TOOL_SAVE_NOTE,
-                        label,
-                        JSONObject()
-                            .put("title", label)
-                            .put("content", committedReply.trim())
-                            .toString(),
-                    )
+                    OmniDuplexToolBridge.TOOL_SAVE_NOTE to JSONObject()
+                        .put("title", label)
+                        .put("content", committedReply.trim())
+                        .toString()
                 }
 
                 PendingQuickTool.COPY_OCR -> {
                     val label = activity.getString(R.string.omni_vc_chip_ocr)
-                    Triple(
-                        OmniDuplexToolBridge.TOOL_COPY_CLIPBOARD,
-                        label,
-                        JSONObject()
-                            .put("text", committedReply.trim())
-                            .put("label", label)
-                            .toString(),
-                    )
+                    OmniDuplexToolBridge.TOOL_COPY_CLIPBOARD to JSONObject()
+                        .put("text", committedReply.trim())
+                        .put("label", label)
+                        .toString()
                 }
 
                 PendingQuickTool.NONE -> return
@@ -629,26 +608,23 @@ internal class OmniVideoCallController(
 
         private fun showQuickPromptError(cameraMissing: Boolean) {
             if (closed) return
-            showToolCard(
+            showToolNotice(
                 text = activity.getString(
                     if (cameraMissing) R.string.omni_vc_quick_frame_unavailable else R.string.omni_vc_quick_busy,
                 ),
-                textColor = COLOR_HINT_AMBER,
-                iconRes = R.drawable.ic_vc_running,
+                kind = OmniToolNoticeKind.WARNING,
                 autoHideDelayMs = 4_000L,
             )
         }
 
         private fun showToolConfirmation(outcome: OmniDuplexToolBridge.ExecutionOutcome) {
-            binding.videoCallToolCard.maxLines = 4
             val failed = outcome.errorCode != null
-            showToolCard(
+            showToolNotice(
                 text = if (failed) outcome.displayLabel else activity.getString(
                     R.string.omni_vc_tool_completed, outcome.preview.ifBlank { outcome.toolName },
                 ),
-                textColor = if (failed) COLOR_HINT_AMBER else COLOR_TOOL_DONE_TEXT,
-                iconRes = if (failed) R.drawable.ic_vc_bolt else R.drawable.ic_vc_check,
-                autoHideDelayMs = 6_500L,
+                kind = if (failed) OmniToolNoticeKind.WARNING else OmniToolNoticeKind.SUCCESS,
+                autoHideDelayMs = 5_500L,
             )
         }
 
@@ -702,14 +678,10 @@ internal class OmniVideoCallController(
                     }
                 } finally {
                     visionUpgradeJob = null
-                    if (!closed) {
-                        refreshDockControls()
-                        refreshDuplexHint()
-                    }
+                    if (!closed) refreshUiState()
                 }
             }
-            refreshDockControls()
-            refreshDuplexHint()
+            refreshUiState()
         }
 
         private fun showCameraPermissionHint() {
@@ -728,225 +700,87 @@ internal class OmniVideoCallController(
             } else {
                 cameraEngine.stop()
             }
-            refreshStageAndHudForCameraState()
-            refreshDockControls()
-            refreshDuplexHint()
-            if (!aiCurrentlySpeaking && callConnectedElapsedMs > 0L) showListeningSubtitle()
+            refreshUiState()
+            if (!aiCurrentlySpeaking && callConnectedElapsedMs > 0L) clearIdleSubtitle()
         }
 
-        private fun refreshStageAndHudForCameraState() {
-            binding.videoCallPreview.isVisible = cameraActive
-            binding.videoCallVoiceStage.isVisible = !cameraActive
-            binding.videoCallModeTitle.setText(when {
-                isSharing -> R.string.omni_screen_share_active
-                cameraActive -> R.string.omni_vc_title_video
-                else -> R.string.omni_vc_title_voice
-            })
-            binding.videoCallVisionBadge.setText(
-                if (cameraActive) R.string.omni_vc_vision_ready else R.string.omni_vc_vision_voice_only,
-            )
-            bindStartIcon(
-                binding.videoCallVisionBadge,
-                if (cameraActive) R.drawable.ic_vc_eye else R.drawable.ic_videocam_off,
-                COLOR_HINT_DEFAULT,
-                sizeDp = 15,
-                paddingDp = 4,
-            )
-        }
-
-        private fun refreshDockControls() {
-            binding.vcCameraCol.isVisible = screenShareConsent == null
+        private fun refreshUiState() {
+            if (closed) return
+            val call = duplexCall
+            val connected = call?.active?.get() == true && callConnectedElapsedMs > 0L
+            val muted = call?.micMuted?.get() == true
+            val upgrading = visionUpgradeJob?.isActive == true
             val torchEnabled = hardware.isTorchEnabled
             val hasFlash = if (cameraActive) cameraEngine.hasRearFlash() else hardware.hasRearFlash()
-            binding.vcTorchCol.isVisible = torchEnabled || (screenShareConsent == null && hasFlash)
-            setButtonIconTint(binding.btnVcTorch, Color.WHITE)
-            binding.btnVcTorch.isActivated = torchEnabled
-            binding.btnVcTorch.setImageResource(if (torchEnabled) R.drawable.ic_flashlight_off
-                else R.drawable.ic_flashlight_on)
-            binding.btnVcTorch.contentDescription = activity.getString(
-                if (torchEnabled) R.string.duplex_hardware_turn_flashlight_off
-                else R.string.duplex_hardware_turn_flashlight_on,
-            )
-            val connected = duplexCall?.active?.get() == true
-            binding.btnVcMute.isEnabled = connected
-            binding.btnVcCamera.isEnabled = connected && visionUpgradeJob?.isActive != true
-            binding.chipVcNote.isEnabled = connected
-            binding.chipVcNote.setText(
-                if (cameraActive || isSharing) R.string.omni_vc_chip_note else R.string.omni_vc_chip_note_voice,
-            )
-            binding.chipVcOcr.isVisible = cameraActive && visionLoaded
-            binding.chipVcOcr.isEnabled = connected && cameraActive && visionLoaded
-            binding.chipVcStatus.isEnabled = connected
-            binding.chipVcLink.isEnabled = connected
-            val controlsAlpha = if (connected) 1f else 0.45f
-            binding.btnVcMute.alpha = controlsAlpha
-            binding.btnVcCamera.alpha = controlsAlpha
-            binding.chipVcNote.alpha = controlsAlpha
-            binding.chipVcOcr.alpha = controlsAlpha
-            binding.chipVcStatus.alpha = controlsAlpha
-            binding.chipVcLink.alpha = controlsAlpha
-            val muted = duplexCall?.micMuted?.get() == true
-            binding.btnVcMute.isSelected = muted
-            binding.btnVcMute.setImageResource(if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic)
-            setButtonIconTint(binding.btnVcMute, if (muted) COLOR_ICON_MUTED else Color.WHITE)
-            val muteDesc = activity.getString(
-                if (muted) R.string.omni_vc_btn_unmute else R.string.omni_vc_btn_mute,
-            )
-            binding.btnVcMute.contentDescription = muteDesc
-            TooltipCompat.setTooltipText(binding.btnVcMute, muteDesc)
-            binding.tvVcMuteLabel.setText(
-                if (muted) R.string.omni_vc_label_mic_off else R.string.omni_vc_label_mic_on,
-            )
-
-            val camOff = !cameraActive
-            binding.btnVcCamera.isSelected = camOff
-            binding.btnVcCamera.setImageResource(
-                if (camOff) R.drawable.ic_videocam_off else R.drawable.ic_videocam,
-            )
-            setButtonIconTint(binding.btnVcCamera, if (camOff) COLOR_ICON_MUTED else Color.WHITE)
-            val camDesc = activity.getString(
-                if (camOff) R.string.omni_vc_btn_camera_on else R.string.omni_vc_btn_camera_off,
-            )
-            binding.btnVcCamera.contentDescription = camDesc
-            TooltipCompat.setTooltipText(binding.btnVcCamera, camDesc)
-            binding.tvVcCameraLabel.setText(
-                if (camOff) R.string.omni_vc_label_cam_off else R.string.omni_vc_label_cam_on,
-            )
-
-            val flipEnabled = connected && cameraActive && canFlipCamera
-            binding.btnVcFlip.isEnabled = flipEnabled
-            binding.btnVcFlip.alpha = if (flipEnabled) 1f else 0.38f
-            binding.tvVcFlipLabel.alpha = if (flipEnabled) 1f else 0.38f
-            setButtonIconTint(binding.btnVcFlip, Color.WHITE)
-            val flipDesc = activity.getString(R.string.omni_vc_btn_flip)
-            TooltipCompat.setTooltipText(binding.btnVcFlip, flipDesc)
-
-            setButtonIconTint(binding.btnVcHangup, Color.WHITE)
-            TooltipCompat.setTooltipText(
-                binding.btnVcHangup,
-                activity.getString(R.string.omni_vc_btn_hangup),
-            )
-        }
-
-        private fun setButtonIconTint(button: ImageButton, color: Int) {
-            ImageViewCompat.setImageTintList(button, ColorStateList.valueOf(color))
-        }
-
-        private fun setLiveDotColor(color: Int) {
-            val dot = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(color)
+            val mode = when {
+                isSharing -> OmniCallMode.SCREEN_SHARE
+                cameraActive -> OmniCallMode.VIDEO
+                else -> OmniCallMode.VOICE
             }
-            binding.videoCallLiveDot.background = dot
+            val phase = resolveOmniCallPhase(
+                fatalError = uiState.fatalErrorMessage != null,
+                connected = connected,
+                visionUpgrading = upgrading,
+                micMuted = muted,
+                bargeInVisible = bargeInHint.isVisible(),
+                aiSpeaking = aiCurrentlySpeaking,
+            )
+            uiState = uiState.copy(
+                mode = mode,
+                phase = phase,
+                connected = call?.active?.get() == true,
+                micMuted = muted,
+                cameraActive = cameraActive,
+                cameraToggleVisible = screenShareConsent == null,
+                cameraToggleEnabled = call?.active?.get() == true && !upgrading,
+                visionUpgrading = upgrading,
+                canFlipCamera = canFlipCamera,
+                torchVisible = torchEnabled || (screenShareConsent == null && hasFlash),
+                torchEnabled = torchEnabled,
+                visionLoaded = visionLoaded,
+            )
         }
 
         private fun ensureCallTimerStarted() {
             if (callConnectedElapsedMs != 0L || closed) return
             callConnectedElapsedMs = SystemClock.elapsedRealtime()
-            setLiveDotColor(COLOR_DOT_LIVE)
             val confirmed = Build.VERSION.SDK_INT >= 30 &&
-                binding.root.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                composeView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
             if (!confirmed) hardware.vibrate(DuplexHardwareActionController.VibrationPattern.GENTLE)
             timerJob?.cancel()
             timerJob = activity.lifecycleScope.launch {
                 while (isActive && !closed) {
                     val elapsedSec = ((SystemClock.elapsedRealtime() - callConnectedElapsedMs) / 1_000L)
                         .coerceAtLeast(0L)
-                    val hours = elapsedSec / 3_600L
-                    val mins = (elapsedSec % 3_600L) / 60L
-                    val secs = elapsedSec % 60L
-                    binding.videoCallTimer.text = if (hours > 0L) {
-                        String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs)
-                    } else {
-                        String.format(Locale.US, "%02d:%02d", mins, secs)
-                    }
+                    uiState = uiState.copy(elapsedText = formatCallElapsed(elapsedSec))
                     delay(1_000L)
                 }
             }
         }
 
-        private fun refreshDuplexHint() {
-            if (closed) return
-            val call = duplexCall
-            if (call == null || callConnectedElapsedMs == 0L || visionUpgradeJob?.isActive == true) {
-                binding.videoCallDuplexHint.setText(
-                    if (visionUpgradeJob?.isActive == true) R.string.omni_wechat_starting_vision else R.string.omni_vc_hint_connecting,
-                )
-                binding.videoCallDuplexHint.setTextColor(COLOR_HINT_DEFAULT)
-                bindStartIcon(binding.videoCallDuplexHint, R.drawable.ic_vc_duplex_arrows, COLOR_HINT_DEFAULT)
-                return
-            }
-            if (call.micMuted.get()) {
-                binding.videoCallDuplexHint.setText(R.string.omni_vc_hint_mic_muted)
-                binding.videoCallDuplexHint.setTextColor(COLOR_HINT_AMBER)
-                bindStartIcon(binding.videoCallDuplexHint, R.drawable.ic_mic_off, COLOR_HINT_AMBER)
-                return
-            }
-            if (bargeInHint.isVisible()) {
-                binding.videoCallDuplexHint.setText(R.string.omni_vc_hint_barge_in)
-                binding.videoCallDuplexHint.setTextColor(COLOR_HINT_AMBER)
-                bindStartIcon(binding.videoCallDuplexHint, R.drawable.ic_vc_bolt, COLOR_HINT_AMBER)
-                return
-            }
-            if (aiCurrentlySpeaking) {
-                binding.videoCallDuplexHint.setText(R.string.omni_vc_hint_ai_speaking)
-                binding.videoCallDuplexHint.setTextColor(COLOR_HINT_EMERALD)
-                bindStartIcon(binding.videoCallDuplexHint, R.drawable.ic_vc_duplex_arrows, COLOR_HINT_EMERALD)
-            } else {
-                binding.videoCallDuplexHint.setText(
-                    if (cameraActive) R.string.omni_vc_hint_listening else R.string.omni_vc_hint_listening_voice,
-                )
-                binding.videoCallDuplexHint.setTextColor(COLOR_HINT_DEFAULT)
-                bindStartIcon(binding.videoCallDuplexHint, R.drawable.ic_vc_duplex_arrows, COLOR_HINT_DEFAULT)
-            }
-        }
-
-        private fun showListeningSubtitle() {
-            binding.videoCallSubtitleText.setText(
-                if (cameraActive) {
-                    R.string.omni_vc_subtitle_listening_video
-                } else {
-                    R.string.omni_vc_subtitle_listening_voice
-                },
+        private fun clearIdleSubtitle() {
+            uiState = uiState.copy(
+                subtitleText = null,
+                subtitleIsSpeaking = false,
+                subtitleIsError = false,
             )
-            binding.videoCallSubtitleText.setTextColor(COLOR_SUBTITLE_LISTENING)
-            bindStartIcon(binding.videoCallSubtitleText, R.drawable.ic_mic, COLOR_SUBTITLE_LISTENING)
         }
 
-        private fun showToolCard(
+        private fun showToolNotice(
             text: String,
-            textColor: Int,
-            @DrawableRes iconRes: Int,
+            kind: OmniToolNoticeKind,
             autoHideDelayMs: Long?,
         ) {
             toolCardHideJob?.cancel()
-            binding.videoCallToolCard.text = text
-            binding.videoCallToolCard.setTextColor(textColor)
-            bindStartIcon(binding.videoCallToolCard, iconRes, textColor)
-            binding.videoCallToolCard.alpha = 1f
-            binding.videoCallToolCard.isVisible = true
+            uiState = uiState.copy(toolNotice = OmniToolNotice(text = text, kind = kind))
             if (autoHideDelayMs != null) {
                 toolCardHideJob = activity.lifecycleScope.launch {
                     delay(autoHideDelayMs)
                     if (!closed) {
-                        binding.videoCallToolCard.isVisible = false
+                        uiState = uiState.copy(toolNotice = null)
                     }
                 }
             }
-        }
-
-        private fun pulseVisionBadge() {
-            if (!animationsEnabled()) return
-            binding.videoCallVisionBadge.animate().cancel()
-            binding.videoCallVisionBadge.alpha = 0.80f
-            binding.videoCallVisionBadge.scaleX = 1.035f
-            binding.videoCallVisionBadge.scaleY = 1.035f
-            binding.videoCallVisionBadge.animate()
-                .alpha(1f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(180L)
-                .start()
         }
 
         suspend fun runSession() {
@@ -1020,10 +854,15 @@ internal class OmniVideoCallController(
                 },
                 onInitStage = { stage ->
                     if (!closed) {
-                        refreshDuplexHint()
-                        binding.videoCallSubtitleText.setText(
+                        refreshUiState()
+                        val stageText = activity.getString(
                             if (stage == R.string.omni_vc_connect_audio) R.string.omni_vc_hint_connecting
                             else R.string.omni_vc_connect_loading,
+                        )
+                        uiState = uiState.copy(
+                            subtitleText = stageText,
+                            subtitleIsSpeaking = false,
+                            subtitleIsError = false,
                         )
                     }
                 },
@@ -1045,24 +884,26 @@ internal class OmniVideoCallController(
                         ensureCallTimerStarted()
                         val wasSpeaking = aiCurrentlySpeaking
                         aiCurrentlySpeaking = false
-                        refreshDuplexHint()
+                        refreshUiState()
                         updateFloating()
                         if (newlyConnected) {
-                            binding.videoCallSubtitleText.setText(R.string.omni_vc_connected)
+                            uiState = uiState.copy(
+                                subtitleText = activity.getString(R.string.omni_vc_connected),
+                                subtitleIsSpeaking = false,
+                                subtitleIsError = false,
+                            )
                             subtitleResetJob = activity.lifecycleScope.launch {
-                                delay(2_400L)
-                                if (!closed && !aiCurrentlySpeaking) showListeningSubtitle()
+                                delay(2_200L)
+                                if (!closed && !aiCurrentlySpeaking) clearIdleSubtitle()
                             }
                         } else if (wasSpeaking) {
                             subtitleResetJob?.cancel()
                             subtitleResetJob = activity.lifecycleScope.launch {
                                 delay(2_400L)
-                                if (!closed && !aiCurrentlySpeaking) {
-                                    showListeningSubtitle()
-                                }
+                                if (!closed && !aiCurrentlySpeaking) clearIdleSubtitle()
                             }
                         } else if (subtitleResetJob?.isActive != true) {
-                            showListeningSubtitle()
+                            clearIdleSubtitle()
                         }
                     }
                 },
@@ -1072,20 +913,12 @@ internal class OmniVideoCallController(
                         ensureCallTimerStarted()
                         subtitleResetJob?.cancel()
                         aiCurrentlySpeaking = true
-                        refreshDuplexHint()
-                        val trimmed = turn.reply.trim()
-                        val visibleWindow = if (trimmed.length > MAX_SUBTITLE_CHARS) {
-                            "…" + trimmed.takeLast(MAX_SUBTITLE_CHARS - 1)
-                        } else {
-                            trimmed.ifEmpty { "…" }
-                        }
-                        binding.videoCallSubtitleText.text =
-                            activity.getString(R.string.omni_vc_subtitle_speaking, visibleWindow)
-                        binding.videoCallSubtitleText.setTextColor(COLOR_SUBTITLE_SPEAKING)
-                        bindStartIcon(
-                            binding.videoCallSubtitleText,
-                            R.drawable.ic_vc_speaker,
-                            COLOR_SUBTITLE_SPEAKING,
+                        refreshUiState()
+                        val visibleWindow = trimCallSubtitleWindow(turn.reply, MAX_SUBTITLE_CHARS).ifEmpty { "…" }
+                        uiState = uiState.copy(
+                            subtitleText = visibleWindow,
+                            subtitleIsSpeaking = true,
+                            subtitleIsError = false,
                         )
                         subtitle = visibleWindow
                         updateFloating()
@@ -1096,20 +929,26 @@ internal class OmniVideoCallController(
                         subtitleResetJob?.cancel()
                         aiCurrentlySpeaking = false
                         bargeInHint.show()
-                        binding.videoCallDuplexWaveform.triggerBargeInFlash()
-                        refreshDuplexHint()
+                        val nonce = bargeInCounter.incrementAndGet()
+                        audioTelemetry.set(
+                            audioTelemetry.get().copy(
+                                aiSpeaking = false,
+                                aiLevel = 0f,
+                                bargeInNonce = nonce,
+                            ),
+                        )
+                        refreshUiState()
                         subtitle = null
                         updateFloating()
-                        showListeningSubtitle()
+                        clearIdleSubtitle()
                     }
                 },
                 onTranscriptTurn = ::commitTurn,
                 onToolRunning = { toolName ->
                     if (!closed) {
-                        showToolCard(
+                        showToolNotice(
                             text = activity.getString(R.string.omni_vc_tool_running, toolName),
-                            textColor = COLOR_TOOL_RUNNING_TEXT,
-                            iconRes = R.drawable.ic_vc_running,
+                            kind = OmniToolNoticeKind.RUNNING,
                             autoHideDelayMs = null,
                         )
                     }
@@ -1117,7 +956,7 @@ internal class OmniVideoCallController(
                 onTranscriptTool = { turnId, outcome ->
                     recordToolOutcome(turnId, outcome)
                     if (!closed) {
-                        refreshDockControls()
+                        refreshUiState()
                         showToolConfirmation(outcome)
                     }
                 },
@@ -1125,22 +964,15 @@ internal class OmniVideoCallController(
                     if (!closed) {
                         cameraEngine.setIdleListening(!userSpeaking && !aiSpeaking)
                         val muted = duplexCall?.micMuted?.get() == true
-                        binding.videoCallDuplexWaveform.updateLevels(
-                            micLevel = micLevel,
-                            aiLevel = aiLevel,
-                            userSpeaking = userSpeaking,
-                            aiSpeaking = aiSpeaking,
-                            micMuted = muted,
+                        audioTelemetry.set(
+                            OmniCallAudioTelemetry(
+                                micLevel = if (muted) 0f else micLevel.coerceIn(0f, 1f),
+                                aiLevel = aiLevel.coerceIn(0f, 1f),
+                                userSpeaking = !muted && userSpeaking,
+                                aiSpeaking = aiSpeaking,
+                                bargeInNonce = bargeInCounter.get(),
+                            ),
                         )
-                        if (!cameraActive && animationsEnabled()) {
-                            val energy = maxOf(if (muted) 0f else micLevel, aiLevel).coerceIn(0f, 1f)
-                            val outerScale = 1f + 0.30f * energy
-                            val innerScale = 1f + 0.17f * energy
-                            binding.videoCallVoiceOuterRing.scaleX = outerScale
-                            binding.videoCallVoiceOuterRing.scaleY = outerScale
-                            binding.videoCallVoiceInnerRing.scaleX = innerScale
-                            binding.videoCallVoiceInnerRing.scaleY = innerScale
-                        }
                     }
                 },
                 onVisionCostMs = { costMs ->
@@ -1149,13 +981,11 @@ internal class OmniVideoCallController(
                     }
                 },
                 onVisionFrameSynced = { frameSeq, encodeMs, _ ->
-                    if (!closed && cameraActive && frameSeq > 0L) {
-                        binding.videoCallVisionBadge.text = if (encodeMs > 0) {
-                            activity.getString(R.string.omni_vc_vision_synced_ms, frameSeq, encodeMs)
-                        } else {
-                            activity.getString(R.string.omni_vc_vision_synced_seq, frameSeq)
-                        }
-                        pulseVisionBadge()
+                    if (!closed && (cameraActive || isSharing) && frameSeq > 0L) {
+                        uiState = uiState.copy(
+                            visionFrameSeq = frameSeq,
+                            visionEncodeMs = encodeMs,
+                        )
                     }
                 },
                 onCallEnded = {
@@ -1222,27 +1052,15 @@ internal class OmniVideoCallController(
             setCameraActive(false)
             canUseBackgroundAudio = false
             updateFloating()
-            binding.videoCallDuplexHint.isVisible = false
-            setLiveDotColor(COLOR_ICON_MUTED)
             val reason = ChatStreamErrorFormatter.formatFailureDetail(activity, error, R.string.omni_voice_error)
-            binding.videoCallSubtitleText.text = reason
-            binding.videoCallSubtitleText.setTextColor(COLOR_HINT_AMBER)
-            bindStartIcon(binding.videoCallSubtitleText, R.drawable.ic_mic_off, COLOR_HINT_AMBER)
-            fatalDialog = AlertDialog.Builder(activity)
-                .setTitle(R.string.omni_vc_connect_failed)
-                .setMessage(reason)
-                .setPositiveButton(R.string.omni_vc_retry) { _, _ ->
-                    close()
-                    onReleased {
-                        if (screenShareConsent != null) onRetryScreenShare()
-                        else this@OmniVideoCallController.show(
-                            model, preferFrontCamera = preferFrontCamera, startWithCameraOn = startWithCameraOn,
-                        )
-                    }
-                }
-                .setNegativeButton(R.string.omni_vc_btn_hangup) { _, _ -> close() }
-                .setOnCancelListener { close() }
-                .show()
+            uiState = uiState.copy(
+                fatalErrorMessage = reason,
+                toolsMenuOpen = false,
+                linkPromptOpen = false,
+                subtitleText = null,
+                subtitleIsError = true,
+            )
+            refreshUiState()
         }
 
         fun close(finishedRunning: Boolean = false) {
@@ -1251,9 +1069,6 @@ internal class OmniVideoCallController(
                 if (dialog.isShowing) dialog.dismiss()
             }
         }
-
-        private fun animationsEnabled(): Boolean =
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled()
 
         private fun teardown(finishedRunning: Boolean = false) {
             if (closed) return
@@ -1264,8 +1079,6 @@ internal class OmniVideoCallController(
             screenShare?.release()
             if (foregroundServiceRequested) OmniScreenShareService.stop(activity)
             hardware.release()
-            fatalDialog?.dismiss()
-            fatalDialog = null
             if (activeCallUi === this) {
                 activeCallUi = null
             }
@@ -1330,6 +1143,32 @@ internal class OmniVideoCallController(
         private var frontId: String? = null
         private var backId: String? = null
         private var cameraId: String? = null
+        private var availabilityRegistered = false
+        private val reopenRunnable = Runnable { attemptCameraReopen() }
+        private val cameraRecovery = CameraRecoveryState(
+            schedule = { delayMs -> mainHandler.postDelayed(reopenRunnable, delayMs) },
+            cancel = { mainHandler.removeCallbacks(reopenRunnable) },
+        )
+        private val cameraAvailabilityCallback = object : CameraManager.AvailabilityCallback() {
+            override fun onCameraUnavailable(unavailableId: String) {
+                if (released || !started) return
+                cameraRecovery.onCameraUnavailable(
+                    isActiveCamera = cameraId != null && cameraId == unavailableId,
+                    hasOpenCamera = camera != null,
+                )
+            }
+
+            override fun onCameraAvailable(availableId: String) {
+                if (released || !started) return
+                val delayMs = cameraRecovery.onCameraAvailable(
+                    isActiveCamera = cameraId != null && cameraId == availableId,
+                    hasOpenCamera = camera != null,
+                )
+                if (delayMs != null) {
+                    Log.i(TAG, "Camera $availableId became available again; scheduling preview reopen in ${delayMs}ms")
+                }
+            }
+        }
         private val fpsGate = CameraAdaptiveFpsGate.forLiveVideo()
         private val submissionSlot = CameraCaptureSlot()
         private var readyFrame: CapturedRgb? = null
@@ -1390,6 +1229,13 @@ internal class OmniVideoCallController(
                 }
             }
             onFlipAvailabilityChanged(frontId != null && backId != null)
+            cameraRecovery.reset()
+            if (!availabilityRegistered) {
+                runCatchingNonCancellation {
+                    cameraManager?.registerAvailabilityCallback(cameraAvailabilityCallback, mainHandler)
+                    availabilityRegistered = true
+                }
+            }
             displayManager?.registerDisplayListener(this, mainHandler)
             preview.surfaceTexture?.let(::openCamera)
         }
@@ -1399,6 +1245,7 @@ internal class OmniVideoCallController(
             val next = if (cameraId == frontId) backId else frontId
             if (next != null && next != cameraId) {
                 cameraId = next
+                cameraRecovery.reset()
                 camGen.incrementAndGet()
                 lastCapture = null
                 preview.surfaceTexture?.let(::openCamera)
@@ -1408,6 +1255,13 @@ internal class OmniVideoCallController(
         fun stop() {
             if (!started) return
             started = false
+            cameraRecovery.reset()
+            if (availabilityRegistered) {
+                availabilityRegistered = false
+                runCatchingNonCancellation {
+                    cameraManager?.unregisterAvailabilityCallback(cameraAvailabilityCallback)
+                }
+            }
             camGen.incrementAndGet()
             lastCapture = null
             closePreview()
@@ -1418,6 +1272,13 @@ internal class OmniVideoCallController(
             if (released) return
             released = true
             camGen.incrementAndGet()
+            cameraRecovery.reset()
+            if (availabilityRegistered) {
+                availabilityRegistered = false
+                runCatchingNonCancellation {
+                    cameraManager?.unregisterAvailabilityCallback(cameraAvailabilityCallback)
+                }
+            }
             stop()
             preview.surfaceTextureListener = null
             workerThread?.quitSafely()
@@ -1490,6 +1351,7 @@ internal class OmniVideoCallController(
             val hadCaptureSession = captureSession != null
             runCatchingNonCancellation { captureSession?.close() }
             captureSession = null
+            cameraRecovery.onOwnDeviceClosed()
             runCatchingNonCancellation { camera?.close() }
             camera = null
             closeAnalysisStream()
@@ -1542,7 +1404,10 @@ internal class OmniVideoCallController(
             private fun isCurrent(): Boolean = analysisStream === this && camGen.get() == captureGen
 
             fun onImageAvailable(source: ImageReader) {
-                if (!isCurrent()) return
+                if (!isCurrent()) {
+                    runCatchingNonCancellation { source.acquireLatestImage()?.close() }
+                    return
+                }
                 val now = SystemClock.elapsedRealtime()
                 val request = synchronized(fpsGate) {
                     frameRequest.takeIf { fpsGate.isSampleDue(now - lastSampleMs, SAMPLE_INTERVAL_MS) }
@@ -1643,6 +1508,28 @@ internal class OmniVideoCallController(
             }
         }
 
+        private fun scheduleCameraReopen(reason: String) {
+            if (released || !started) return
+            val delayMs = cameraRecovery.scheduleReopen()
+            if (delayMs == null) {
+                Log.w(TAG, "Camera recovery exhausted ($reason after ${cameraRecovery.reopenAttempts} attempts)")
+                return
+            }
+            val nextAttempt = cameraRecovery.reopenAttempts + 1
+            Log.w(TAG, "Camera interrupted ($reason); scheduling reopen attempt #$nextAttempt in ${delayMs}ms")
+        }
+
+        private fun attemptCameraReopen() {
+            if (released || !started || camera != null) return
+            if (cameraRecovery.isExhausted) {
+                cameraRecovery.onExhausted()
+                return
+            }
+            val texture = preview.surfaceTexture ?: return
+            if (cameraRecovery.beginAttempt(hasOpenCamera = false) == null) return
+            openCamera(texture)
+        }
+
         @SuppressLint("MissingPermission")
         private fun openCamera(texture: SurfaceTexture) {
             val id = cameraId ?: return
@@ -1653,6 +1540,7 @@ internal class OmniVideoCallController(
             ) {
                 return
             }
+            cameraRecovery.onOpenStarting()
             closePreview()
             val opening = generation
             try {
@@ -1671,26 +1559,37 @@ internal class OmniVideoCallController(
                 manager.openCamera(id, object : CameraDevice.StateCallback() {
                     override fun onOpened(device: CameraDevice) {
                         if (opening != generation || released || !started) {
+                            cameraRecovery.onOwnDeviceClosed()
                             device.close()
                             return
                         }
+                        cameraRecovery.onOpened()
                         camera = device
                         startPreview(device, target, opening, analysisSize)
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
+                        cameraRecovery.onOwnDeviceClosed()
                         device.close()
-                        if (opening == generation) closePreview()
+                        if (opening == generation) {
+                            closePreview()
+                            scheduleCameraReopen("disconnected")
+                        }
                     }
 
                     override fun onError(device: CameraDevice, error: Int) {
+                        cameraRecovery.onOwnDeviceClosed()
                         device.close()
-                        if (opening == generation) closePreview()
+                        if (opening == generation) {
+                            closePreview()
+                            scheduleCameraReopen("error=$error")
+                        }
                     }
                 }, mainHandler)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to open full-screen video call camera", e)
                 closePreview()
+                scheduleCameraReopen("open_exception")
             }
         }
 
@@ -1731,7 +1630,7 @@ internal class OmniVideoCallController(
             val handler = cameraHandler ?: return
             val reader = analysisSize?.let { size ->
                 runCatchingNonCancellation {
-                    ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
+                    ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, ANALYSIS_READER_MAX_IMAGES)
                 }.getOrNull()
             }
             val stream = AnalysisStream(handler, reader, camGen.get())
@@ -1829,7 +1728,7 @@ internal class OmniVideoCallController(
             CameraFrameCrop(0, 0, width, height, displayRotation, mirror = false, aspect = aspect)
     }
 
-    private companion object {
+    internal companion object {
         const val TAG = "OmniVideoCall"
         const val FORCED_CAPTURE_TIMEOUT_MS = 500L
         const val SAMPLE_INTERVAL_MS = 200L
@@ -1838,23 +1737,132 @@ internal class OmniVideoCallController(
         const val RECENT_FRAME_REUSE_MS = 800L
         const val MIN_HD_PREVIEW_PIXELS = 960L * 540L
         const val MAX_PREVIEW_PIXELS = 1280L * 960L
-        const val MAX_SUBTITLE_CHARS = 152
+        const val MAX_SUBTITLE_CHARS = 140
+        const val ANALYSIS_READER_MAX_IMAGES = 3
+        const val CAMERA_REOPEN_AVAILABLE_DELAY_MS = 250L
+        const val CAMERA_REOPEN_MAX_ATTEMPTS = 6
 
-        const val COLOR_DOT_CONNECTING = 0xFFF59E0B.toInt()
-        const val COLOR_DOT_LIVE = 0xFF34D399.toInt()
-        const val COLOR_ICON_MUTED = 0xFFFCA5A5.toInt()
-
-        const val COLOR_HINT_DEFAULT = 0xFFE2E8F0.toInt()
-        const val COLOR_HINT_EMERALD = 0xFF6EE7B7.toInt()
-        const val COLOR_HINT_AMBER = 0xFFFCD34D.toInt()
-
-        const val COLOR_SUBTITLE_SPEAKING = 0xFFF8FAFC.toInt()
-        const val COLOR_SUBTITLE_LISTENING = 0xFFCBD5E1.toInt()
-        const val COLOR_CHIP_ICON = 0xFFF1F5F9.toInt()
-        const val COLOR_TOOL_RUNNING_TEXT = 0xFFFDE68A.toInt()
-        const val COLOR_TOOL_DONE_TEXT = 0xFF6EE7B7.toInt()
+        internal fun computeCameraRecoveryBackoffMs(attempt: Int): Long = when (attempt.coerceAtLeast(0)) {
+            0 -> 1_000L
+            1 -> 2_000L
+            2 -> 4_000L
+            3 -> 6_000L
+            else -> 10_000L
+        }
 
         val nextCallSessionId = AtomicLong(0L)
+    }
+}
+
+/**
+ * Bounded exponential-backoff state machine for Camera2 preview recovery after HAL disconnect/error.
+ * Main-thread confined inside [OmniVideoCallController].
+ */
+internal class CameraRecoveryState(
+    private val maxAttempts: Int = OmniVideoCallController.CAMERA_REOPEN_MAX_ATTEMPTS,
+    private val availableDelayMs: Long = OmniVideoCallController.CAMERA_REOPEN_AVAILABLE_DELAY_MS,
+    private val backoffMs: (Int) -> Long = OmniVideoCallController::computeCameraRecoveryBackoffMs,
+    private val schedule: (delayMs: Long) -> Unit = {},
+    private val cancel: () -> Unit = {},
+) {
+    var reopenPending: Boolean = false
+        private set
+    var reopenAttempts: Int = 0
+        private set
+    var cameraUnavailableSeen: Boolean = false
+        private set
+
+    val isExhausted: Boolean
+        get() = reopenAttempts >= maxAttempts
+
+    fun reset() {
+        reopenPending = false
+        reopenAttempts = 0
+        cameraUnavailableSeen = false
+        cancel()
+    }
+
+    fun onOpened() {
+        reset()
+    }
+
+    fun onOpenStarting() {
+        reopenPending = false
+        cameraUnavailableSeen = false
+        cancel()
+    }
+
+    fun onOwnDeviceClosed() {
+        cameraUnavailableSeen = false
+    }
+
+    fun scheduleReopen(): Long? {
+        cameraUnavailableSeen = false
+        if (reopenAttempts >= maxAttempts) {
+            exhaust()
+            return null
+        }
+        reopenPending = true
+        val delayMs = backoffMs(reopenAttempts)
+        cancel()
+        schedule(delayMs)
+        return delayMs
+    }
+
+    fun onCameraUnavailable(isActiveCamera: Boolean, hasOpenCamera: Boolean) {
+        if (!isActiveCamera || hasOpenCamera) return
+        if (reopenAttempts >= maxAttempts) {
+            exhaust()
+            return
+        }
+        if (reopenPending) {
+            cameraUnavailableSeen = true
+        }
+    }
+
+    fun onCameraAvailable(isActiveCamera: Boolean, hasOpenCamera: Boolean): Long? {
+        if (!isActiveCamera || hasOpenCamera) return null
+        if (reopenAttempts >= maxAttempts) {
+            exhaust()
+            return null
+        }
+        if (!reopenPending || !cameraUnavailableSeen) return null
+        return scheduleReopenNow()
+    }
+
+    fun scheduleReopenNow(): Long? {
+        if (reopenAttempts >= maxAttempts) {
+            exhaust()
+            return null
+        }
+        if (!reopenPending) return null
+        cameraUnavailableSeen = false
+        cancel()
+        schedule(availableDelayMs)
+        return availableDelayMs
+    }
+
+    fun beginAttempt(hasOpenCamera: Boolean): Int? {
+        if (hasOpenCamera) return null
+        if (reopenAttempts >= maxAttempts) {
+            exhaust()
+            return null
+        }
+        if (!reopenPending) return null
+        reopenPending = false
+        cameraUnavailableSeen = false
+        reopenAttempts++
+        return reopenAttempts
+    }
+
+    fun onExhausted() {
+        exhaust()
+    }
+
+    private fun exhaust() {
+        reopenPending = false
+        cameraUnavailableSeen = false
+        cancel()
     }
 }
 

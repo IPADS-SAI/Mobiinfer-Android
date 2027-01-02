@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.File
 import java.lang.reflect.Modifier
 import java.math.BigDecimal
 import java.math.MathContext
@@ -13,6 +14,26 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 class ModelPrefsStoreTest {
+
+    @Test
+    fun storageConfirmationPersistsAndResetKeepsDeduplicatedHistory() {
+        val prefs = FakeSharedPreferences()
+        val legacy = File("/legacy/models")
+        val custom = File("/storage/custom")
+        val external = File("/storage/external")
+        assertFalse(ModelPrefsStore.isModelStorageConfirmed(prefs))
+        assertEquals(listOf(legacy), ModelPrefsStore.modelStorageRoots(prefs, legacy))
+
+        assertTrue(ModelPrefsStore.confirmModelStorage(prefs, custom, legacy))
+        assertTrue(ModelPrefsStore.isModelStorageConfirmed(prefs))
+        assertEquals(listOf(custom, legacy), ModelPrefsStore.modelStorageRoots(prefs, legacy))
+        assertTrue(ModelPrefsStore.confirmModelStorage(prefs, external, legacy))
+        assertEquals(listOf(external, legacy, custom), ModelPrefsStore.modelStorageRoots(prefs, legacy))
+        assertTrue(ModelPrefsStore.confirmModelStorage(prefs, custom, legacy))
+        assertTrue(ModelPrefsStore.confirmModelStorage(prefs, legacy, legacy))
+        assertEquals(listOf(legacy, custom, external), ModelPrefsStore.modelStorageRoots(prefs, legacy))
+        assertTrue(ModelPrefsStore.isModelStorageConfirmed(prefs))
+    }
 
     private class FakeSharedPreferences : SharedPreferences {
         val data = LinkedHashMap<String, Any?>()
@@ -84,6 +105,29 @@ class ModelPrefsStoreTest {
                 data.putAll(updates)
             }
         }
+    }
+
+    @Test
+    fun readAloudPreferencesDefaultPersistAndClamp() {
+        val prefs = FakeSharedPreferences()
+        assertEquals(ChatReadAloudEngine.SYSTEM, ModelPrefsStore.getReadAloudEngine(prefs))
+        assertFalse(ModelPrefsStore.getReadAloudAutoSpeak(prefs))
+        assertEquals(1f, ModelPrefsStore.getReadAloudSpeechRate(prefs))
+        ModelPrefsStore.setReadAloudEngine(prefs, ChatReadAloudEngine.VOXCPM)
+        ModelPrefsStore.setReadAloudAutoSpeak(prefs, true)
+        ModelPrefsStore.setReadAloudSpeechRate(prefs, 1.25f)
+        assertEquals("voxcpm", prefs.data[ModelPrefsStore.KEY_READ_ALOUD_ENGINE])
+        assertEquals(ChatReadAloudEngine.VOXCPM, ModelPrefsStore.getReadAloudEngine(prefs))
+        assertTrue(ModelPrefsStore.getReadAloudAutoSpeak(prefs))
+        assertEquals(1.25f, ModelPrefsStore.getReadAloudSpeechRate(prefs))
+        ModelPrefsStore.setReadAloudSpeechRate(prefs, -1f)
+        assertEquals(0.6f, prefs.data[ModelPrefsStore.KEY_READ_ALOUD_SPEECH_RATE])
+        prefs.data[ModelPrefsStore.KEY_READ_ALOUD_SPEECH_RATE] = 3f
+        assertEquals(2f, ModelPrefsStore.getReadAloudSpeechRate(prefs))
+        prefs.data[ModelPrefsStore.KEY_READ_ALOUD_SPEECH_RATE] = Float.NaN
+        assertEquals(1f, ModelPrefsStore.getReadAloudSpeechRate(prefs))
+        prefs.data[ModelPrefsStore.KEY_READ_ALOUD_ENGINE] = "unknown"
+        assertEquals(ChatReadAloudEngine.SYSTEM, ModelPrefsStore.getReadAloudEngine(prefs))
     }
 
     @Test
@@ -254,6 +298,33 @@ class ModelPrefsStoreTest {
         ModelPrefsStore.migrateXiaomiElasticDefaultIfNeeded(nonXiaomi, "OnePlus", "OnePlus")
         assertTrue(ModelPrefsStore.isElasticResizeEnabled(nonXiaomi, "OnePlus", "OnePlus"))
         assertFalse(nonXiaomi.data.containsKey(ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED))
+    }
+
+    @Test
+    fun sm8750DisablesPersistedElasticResizeOnceAndPreservesLaterOptIn() {
+        val prefs = FakeSharedPreferences()
+        prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE] = true
+
+        ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(prefs, HexagonArch.V79)
+        assertEquals(false, prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE])
+        assertEquals(true, prefs.data[ModelPrefsStore.KEY_SM8750_ELASTIC_DEFAULT_MIGRATED])
+
+        ModelPrefsStore.setElasticResizeEnabled(prefs, true, "OnePlus", "OnePlus", socModel = "SM8750")
+        ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(prefs, HexagonArch.V79)
+        assertEquals(true, prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE])
+    }
+
+    @Test
+    fun sm8750MigrationLeavesOtherAndUnknownArchitecturesUntouched() {
+        val prefs = FakeSharedPreferences()
+        prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE] = true
+        for (arch in listOf(HexagonArch.V75, HexagonArch.V81, null)) {
+            ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(prefs, arch)
+            assertEquals(true, prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE])
+            assertFalse(prefs.contains(ModelPrefsStore.KEY_SM8750_ELASTIC_DEFAULT_MIGRATED))
+        }
+        ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(prefs, HexagonArch.V79)
+        assertEquals(false, prefs.data[ModelPrefsStore.KEY_ELASTIC_RESIZE])
     }
 
     @Test
@@ -734,6 +805,41 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun imageTimingIsIsolatedByModelAndPreservesTheLegacyMeasurement() {
+        val prefs = FakeSharedPreferences()
+        val q4 = LlamaEngine.Companion.ImageTiming(3_500, 480, 350, 8, 256, 256, 1f, 13, "sd-moss-image-q4")
+        val fp16 = q4.copy(perStepMs = 1_800, steps = 4, modelId = "sd-moss-image-fp16")
+        val turbo = q4.copy(encodeMs = 2_500, perStepMs = 900, decodeMs = 400, modelId = "sd-krea2-turbo-q4")
+        prefs.edit()
+            .putLong(ModelPrefsStore.KEY_IMAGE_ENCODE_MS, q4.encodeMs)
+            .putLong(ModelPrefsStore.KEY_IMAGE_PER_STEP_MS, q4.perStepMs)
+            .putLong(ModelPrefsStore.KEY_IMAGE_DECODE_MS, q4.decodeMs)
+            .putInt(ModelPrefsStore.KEY_IMAGE_TIMING_STEPS, q4.steps)
+            .putInt(ModelPrefsStore.KEY_IMAGE_TIMING_WIDTH, q4.width)
+            .putInt(ModelPrefsStore.KEY_IMAGE_TIMING_HEIGHT, q4.height)
+            .putFloat(ModelPrefsStore.KEY_IMAGE_TIMING_CFG, q4.cfg)
+            .putInt(ModelPrefsStore.KEY_IMAGE_TIMING_PROMPT_CHARS, q4.promptChars)
+            .putString(ModelPrefsStore.KEY_IMAGE_TIMING_MODEL, q4.modelId)
+            .apply()
+
+        assertEquals(q4, ModelPrefsStore.getImageTiming(prefs, q4.modelId))
+        assertEquals(0L, ModelPrefsStore.getImageTiming(prefs, fp16.modelId).perStepMs)
+        ModelPrefsStore.setImageTiming(prefs, fp16)
+        ModelPrefsStore.setImageTiming(prefs, turbo)
+        assertEquals(q4, ModelPrefsStore.getImageTiming(prefs, q4.modelId))
+        assertEquals(fp16, ModelPrefsStore.getImageTiming(prefs, fp16.modelId))
+        assertEquals(turbo, ModelPrefsStore.getImageTiming(prefs, turbo.modelId))
+        assertEquals(turbo, ModelPrefsStore.getImageTiming(prefs))
+
+        val updated = q4.copy(width = 1024, height = 1024, perStepMs = 5_600)
+        ModelPrefsStore.setImageTiming(prefs, updated)
+        ModelPrefsStore.setImageTiming(prefs, updated.copy(decodeMs = 0))
+        assertEquals(updated, ModelPrefsStore.getImageTiming(prefs))
+        assertEquals(updated, ModelPrefsStore.getImageTiming(prefs, q4.modelId))
+        assertEquals(fp16, ModelPrefsStore.getImageTiming(prefs, fp16.modelId))
+    }
+
+    @Test
     fun localApiPortValidationAndPersistence() {
         val prefs = FakeSharedPreferences()
         assertEquals(ModelPrefsStore.DEFAULT_LOCAL_API_PORT, ModelPrefsStore.getLocalApiPort(prefs))
@@ -1096,5 +1202,35 @@ class ModelPrefsStoreTest {
         assertEquals(DuplexBargeInSensitivity.HIGH, DuplexBargeInSensitivity.fromPrefValue("  HIGH "))
         assertEquals(DuplexBargeInSensitivity.LOW, DuplexBargeInSensitivity.fromPrefValue("Low"))
         assertEquals(DuplexBargeInSensitivity.BALANCED, DuplexBargeInSensitivity.fromPrefValue(null))
+    }
+
+    @Test
+    fun contextSliderIsDisabledWithValidBoundsWhenOnlyMinimumFits() {
+        for (maxContext in listOf(512, 1024, 2047)) {
+            val spec = ModelPrefsStore.computeContextSliderSpec(maxContext, desiredContext = 4096)
+            assertFalse(spec.enabled)
+            assertTrue(spec.valueFrom < spec.valueTo)
+            assertEquals(1024f, spec.valueFrom, 0f)
+            assertEquals(2048f, spec.valueTo, 0f)
+            assertEquals(1024f, spec.stepSize, 0f)
+            assertEquals(1024f, spec.value, 0f)
+        }
+    }
+
+    @Test
+    fun contextSliderClampsAndSnapsToSupportedSteps() {
+        for (maxContext in listOf(2048, 4096, 8192, 8703)) {
+            val alignedMax = (maxContext / 1024 * 1024).toFloat()
+            val high = ModelPrefsStore.computeContextSliderSpec(maxContext, desiredContext = 16384)
+            assertTrue(high.enabled)
+            assertEquals(alignedMax, high.valueTo, 0f)
+            assertEquals(alignedMax, high.value, 0f)
+            val low = ModelPrefsStore.computeContextSliderSpec(maxContext, desiredContext = 512)
+            assertEquals(1024f, low.value, 0f)
+            val belowMidpoint = ModelPrefsStore.computeContextSliderSpec(maxContext, desiredContext = 1535)
+            val atMidpoint = ModelPrefsStore.computeContextSliderSpec(maxContext, desiredContext = 1536)
+            assertEquals(1024f, belowMidpoint.value, 0f)
+            assertEquals(2048f, atMidpoint.value, 0f)
+        }
     }
 }

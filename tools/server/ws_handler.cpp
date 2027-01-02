@@ -638,7 +638,7 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
 
     octx->session_stop_event.store(false);
     octx->break_event.store(false);
-    octx->current_turn_ended = false;
+    octx->current_turn_ended = true; // a reused session starts between turns
     octx->llm_generation_done = false;
     octx->speek_done = true;
 
@@ -1310,6 +1310,9 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     // ================================================================
     std::string raw;
     int response_seq = 0;
+    // A forced-listen tick skips decode and leaves its prefill unconsumed;
+    // the next tick advances the generation again to retire it.
+    bool retire_previous_tick = false;
 
     while (true) {
         read_result = ws.read(raw);
@@ -1349,8 +1352,15 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         response_seq++;
         std::string response_id = session_id + "_resp_" + std::to_string(response_seq);
         audio_state->transition_response(ws, response_id, t_request_start, [&] {
+            // An ordinary full-duplex tick continues the current speech. Advancing
+            // the generation would drop queued TTS/Token2Wav work and reset their
+            // streaming state. Replacement turns and forced listens still cancel.
+            if (parsed_init.mode == "full_duplex" && !parsed_input.force_listen && !retire_previous_tick) {
+                return octx->audio_generation.load();
+            }
             return omni_advance_audio_generation(octx.get());
         });
+        retire_previous_tick = parsed_input.force_listen;
 
         // Branch: full_duplex vs turn_based. The input shape MUST match the
         // session mode (schema §7.4 / network §7): turn_based MUST carry
@@ -1775,6 +1785,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             std::string full_text;
             std::string utf8_pending;
             bool ws_disconnected = false;
+            bool listened = false;
 
             // Poll text_queue
             while (true) {
@@ -1787,6 +1798,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 if (!frag.empty()) {
                     if (frag == "__IS_LISTEN__") {
                         // Model switched to listen
+                        listened = true;
                         if (!send_event(make_listen_delta(
                             session_id, response_id,
                             make_runtime_metrics(octx.get(), prefill_ms,
@@ -1839,6 +1851,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             }
             if (!decode_ok) {
                 LOG_WRN("WS /backend discarded full_duplex decode for response %s\n", response_id.c_str());
+                // Cancel partial speech and any prefill this decode left unconsumed.
+                ws.with_write_lock([&] { omni_advance_audio_generation(octx.get()); });
                 if (!send_event(make_response_done(
                         session_id, response_id, full_text, "", "decode_failed",
                         make_runtime_metrics(octx.get(), prefill_ms, elapsed_ms(t_generate_start),
@@ -1865,7 +1879,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 std::lock_guard<std::mutex> lk(audio_state->mtx);
                 emitted_audio = audio_state->emitted_audio;
             }
-            if (!full_text.empty() || emitted_audio) {
+            // Trailing PCM of the previous speech can arrive during a listen step.
+            if (!full_text.empty() || (emitted_audio && !listened)) {
                 // Full-duplex speak responses also need an explicit completion
                 // boundary; pure listen steps are represented by listen delta only.
                 send_event(make_response_done(

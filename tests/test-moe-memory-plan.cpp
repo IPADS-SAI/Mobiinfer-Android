@@ -2051,6 +2051,322 @@ static void test_minicpm_o55_prefill_budget() {
           tight.total_slots, tight.estimated_bytes / 1e9);
 }
 
+static void test_lowbit_kv_q4_pair_parsing_and_resolution() {
+    // 1. Exact Q4_0 storage math (72 B / 128 elems = 4 * sizeof(block_q4_0)) and
+    //    4 KiB UFS single-page sweet spot (8-tok TQ4_0+TQ3_0 = 3712 B <= 4096 B).
+    CHECK(moe_kv_bytes_per_128_elems(MoeKvType::F16)   == 256LL, "F16 = 256 B/128");
+    CHECK(moe_kv_bytes_per_128_elems(MoeKvType::Q8_0)  == 136LL, "Q8_0 = 136 B/128");
+    CHECK(moe_kv_bytes_per_128_elems(MoeKvType::Q4_0)  == 72LL,  "Q4_0 = 72 B/128");
+    CHECK(moe_kv_bytes_per_128_elems(MoeKvType::TQ4_0) == 66LL,  "TQ4_0 = 66 B/128");
+    CHECK(moe_kv_bytes_per_128_elems(MoeKvType::TQ3_0) == 50LL,  "TQ3_0 = 50 B/128");
+
+    const int64_t q4_layer_bpt      = moe_kv_attn_layer_bpt(false, MoeKvType::Q4_0,  MoeKvType::Q4_0);
+    const int64_t tq4_tq3_layer_bpt = moe_kv_attn_layer_bpt(false, MoeKvType::TQ4_0, MoeKvType::TQ3_0);
+    const int64_t tq4_layer_bpt     = moe_kv_attn_layer_bpt(false, MoeKvType::TQ4_0, MoeKvType::TQ4_0);
+    CHECK(q4_layer_bpt == 576LL, "512-dim Q4_0 K+V = 576 B/tok/layer");
+    CHECK(tq4_tq3_layer_bpt == 464LL && 8LL * tq4_tq3_layer_bpt == 3712LL && 8LL * tq4_tq3_layer_bpt <= 4096LL,
+          "8-tok TQ4_0+TQ3_0 fits in single 4 KiB UFS page (3712 B <= 4096 B)");
+    CHECK(8LL * tq4_layer_bpt == 4224LL && 8LL * q4_layer_bpt == 4608LL,
+          "8-tok TQ4_0+TQ4_0 (4224 B) and Q4_0+Q4_0 (4608 B) span 2 UFS pages");
+    CHECK(moe_kv_qwen4_idx_layer_bpt(MoeKvType::Q4_0) == 72LL, "Qwen4 K-only indexer Q4_0 = 72 B/tok/layer");
+
+    // 2. Token & mixed K/V pair parsing + transactional rollback on invalid input.
+    {
+        MoeKvType t = MoeKvType::F16;
+        CHECK(moe_parse_kv_type_token(" q4_0 ", t) && t == MoeKvType::Q4_0, "parse trimmed q4_0");
+        CHECK(moe_parse_kv_type_token("Q4", t) && t == MoeKvType::Q4_0, "parse Q4 alias");
+        CHECK(moe_parse_kv_type_token("TQ3_0", t) && t == MoeKvType::TQ3_0, "parse TQ3_0");
+        CHECK(moe_parse_kv_type_token("tq3", t) && t == MoeKvType::TQ3_0, "parse tq3 alias");
+        t = MoeKvType::Q8_0;
+        CHECK(!moe_parse_kv_type_token("q2_k", t) && t == MoeKvType::Q8_0, "invalid token leaves out untouched");
+        CHECK(!moe_parse_kv_type_token("   ", t) && t == MoeKvType::Q8_0, "whitespace-only rejected");
+
+        MoeKvType pk = MoeKvType::F16, pv = MoeKvType::F16;
+        CHECK(moe_parse_kv_type_pair("tq4_0/tq3_0", pk, pv) && pk == MoeKvType::TQ4_0 && pv == MoeKvType::TQ3_0,
+              "parse slash pair tq4_0/tq3_0");
+        CHECK(moe_parse_kv_type_pair("TQ4+TQ3", pk, pv) && pk == MoeKvType::TQ4_0 && pv == MoeKvType::TQ3_0,
+              "parse plus pair TQ4+TQ3");
+        CHECK(moe_parse_kv_type_pair("q8_0, q4_0", pk, pv) && pk == MoeKvType::Q8_0 && pv == MoeKvType::Q4_0,
+              "parse comma pair q8_0, q4_0");
+        CHECK(moe_parse_kv_type_pair("k8v4", pk, pv) && pk == MoeKvType::Q8_0 && pv == MoeKvType::Q4_0,
+              "parse compact alias k8v4");
+        CHECK(moe_parse_kv_type_pair("tq4_tq3", pk, pv) && pk == MoeKvType::TQ4_0 && pv == MoeKvType::TQ3_0,
+              "parse compact alias tq4_tq3");
+        pk = MoeKvType::Q8_0; pv = MoeKvType::Q4_0;
+        CHECK(!moe_parse_kv_type_pair("tq4_0/bogus", pk, pv) && pk == MoeKvType::Q8_0 && pv == MoeKvType::Q4_0,
+              "partial invalid pair rolls back transactionally");
+        CHECK(!moe_parse_kv_type_pair("tq4_0/tq3_0/q8_0", pk, pv) && pk == MoeKvType::Q8_0 && pv == MoeKvType::Q4_0,
+              "extra delimiter rejected transactionally");
+    }
+
+    // 3. Unified moe_resolve_kv_types safety gates:
+    //    - Lazy probe skipped when not requesting TQ or on Vulkan.
+    //    - Both TQ4_0 and TQ3_0 gated on Vulkan and head_dim%128; mixed Q4_0/TQ3_0 falls back only V.
+    //    - >32K upgrades F16 -> Q8_0 while preserving validated Q4_0 / TQ4_0 / TQ3_0 / mixed pairs.
+    {
+        int probe_calls = 0;
+        auto probe_ok = [&]() { ++probe_calls; return true; };
+        auto probe_no = [&]() { ++probe_calls; return false; };
+
+        const auto r_default = moe_resolve_kv_types("", "", MoeKvType::Q8_0, 65536, false, false, true, probe_ok);
+        CHECK(r_default.type_k == MoeKvType::Q8_0 && r_default.type_v == MoeKvType::Q8_0 &&
+              !r_default.tq_fallback && !r_default.ultralong_upgraded_f16 && probe_calls == 0,
+              "default Q8_0 remains unchanged without a TQ probe");
+
+        const auto r_q4 = moe_resolve_kv_types("q4_0", "q4_0", MoeKvType::Q8_0, 131072, false, false, true, probe_ok);
+        CHECK(r_q4.type_k == MoeKvType::Q4_0 && r_q4.type_v == MoeKvType::Q4_0 &&
+              !r_q4.tq_fallback && !r_q4.ultralong_upgraded_f16 && probe_calls == 0,
+              "Q4_0 preserved on >32K without invoking TQ probe");
+
+        const auto r_mix = moe_resolve_kv_types("tq4_0", "tq3_0", MoeKvType::Q8_0, 262144, false, false, true, probe_ok);
+        CHECK(r_mix.type_k == MoeKvType::TQ4_0 && r_mix.type_v == MoeKvType::TQ3_0 &&
+              !r_mix.tq_fallback && !r_mix.ultralong_upgraded_f16 && probe_calls == 1,
+              "TQ4_0/TQ3_0 preserved on 256K when head_dim%%128==0");
+
+        probe_calls = 0;
+        const auto r_vk = moe_resolve_kv_types("q4_0", "tq3_0", MoeKvType::F16, 16384, false, /*is_vulkan=*/true, true, probe_ok);
+        CHECK(r_vk.type_k == MoeKvType::Q4_0 && r_vk.type_v == MoeKvType::Q8_0 &&
+              r_vk.tq_fallback && probe_calls == 0,
+              "Vulkan gates TQ3_0 -> Q8_0 lazily (0 probe calls) while preserving Q4_0 K");
+
+        const auto r_hd = moe_resolve_kv_types("tq3_0", "tq3_0", MoeKvType::F16, 4096, /*low_vmem=*/true, false, true, probe_no);
+        CHECK(r_hd.type_k == MoeKvType::F16 && r_hd.type_v == MoeKvType::F16 && r_hd.tq_fallback,
+              "low_vmem unsupported TQ3_0 falls back cleanly to F16");
+
+        const auto r_f16_long = moe_resolve_kv_types("f16", "q4_0", MoeKvType::Q8_0, 65536, false, false, true, probe_ok);
+        CHECK(r_f16_long.type_k == MoeKvType::Q8_0 && r_f16_long.type_v == MoeKvType::Q4_0 &&
+              r_f16_long.ultralong_upgraded_f16,
+              ">32K upgrades only F16 K -> Q8_0 while preserving Q4_0 V");
+
+        const auto r_inv = moe_resolve_kv_types("bad_k", "tq4_0", MoeKvType::Q8_0, 65536, false, false, true, probe_ok);
+        CHECK(r_inv.invalid_k && !r_inv.invalid_v && r_inv.type_k == MoeKvType::Q8_0 && r_inv.type_v == MoeKvType::TQ4_0,
+              "invalid K falls back to default while valid V is preserved");
+    }
+
+    // 4. Q4_0 memory planner accounting: strictly between Q8_0 and TQ4_0, never over-billed as F16.
+    {
+        auto p_f16 = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+        p_f16.context_size = 131072; p_f16.kv_paged = true; p_f16.draft_zero_kv = true;
+        p_f16.kv_q8_0 = false; p_f16.kv_type_k = MoeKvType::F16; p_f16.kv_type_v = MoeKvType::F16;
+
+        auto p_q8 = p_f16; p_q8.kv_q8_0 = true; p_q8.kv_type_k = MoeKvType::Q8_0; p_q8.kv_type_v = MoeKvType::Q8_0;
+        auto p_q4 = p_q8;  p_q4.kv_type_k = MoeKvType::Q4_0;  p_q4.kv_type_v = MoeKvType::Q4_0;
+        auto p_tq4 = p_q8; p_tq4.kv_type_k = MoeKvType::TQ4_0; p_tq4.kv_type_v = MoeKvType::TQ4_0;
+        auto p_mix = p_q8; p_mix.kv_type_k = MoeKvType::TQ4_0; p_mix.kv_type_v = MoeKvType::TQ3_0;
+
+        const auto pl_q8  = moe_plan_memory(p_q8);
+        const auto pl_q4  = moe_plan_memory(p_q4);
+        const auto pl_tq4 = moe_plan_memory(p_tq4);
+        const auto pl_mix = moe_plan_memory(p_mix);
+        // Qwen4 128K paged (elastic reserves 32K upfront): 10 * (1224 - 648) * 32K = 180 MiB!
+        CHECK(pl_q8.extra_ctx_bytes - pl_q4.extra_ctx_bytes == 180LL * kMiB,
+              "Qwen4 128K paged Q4_0 saves exact 180 MiB upfront vs Q8_0 (got %.1f MiB)",
+              (pl_q8.extra_ctx_bytes - pl_q4.extra_ctx_bytes) / (double) kMiB);
+        // Non-paged full 128K: 10 * (1224 - 648) * 128K = 720 MiB!
+        auto np_q8 = p_q8; np_q8.kv_paged = false;
+        auto np_q4 = p_q4; np_q4.kv_paged = false;
+        const auto pl_np_q8 = moe_plan_memory(np_q8);
+        const auto pl_np_q4 = moe_plan_memory(np_q4);
+        CHECK(pl_np_q8.extra_ctx_bytes - pl_np_q4.extra_ctx_bytes == 720LL * kMiB,
+              "Qwen4 128K non-paged Q4_0 saves exact 720 MiB vs Q8_0 (got %.1f MiB)",
+              (pl_np_q8.extra_ctx_bytes - pl_np_q4.extra_ctx_bytes) / (double) kMiB);
+        CHECK(pl_mix.extra_ctx_bytes < pl_tq4.extra_ctx_bytes &&
+              pl_tq4.extra_ctx_bytes < pl_q4.extra_ctx_bytes &&
+              pl_q4.extra_ctx_bytes < pl_q8.extra_ctx_bytes,
+              "strict ordering at 128K: TQ4/TQ3 < TQ4 < Q4 < Q8");
+        CHECK(pl_q4.total_slots > pl_q8.total_slots,
+              "Qwen4 128K Q4_0 unlocks extra resident slots vs Q8_0 (%d > %d)",
+              pl_q4.total_slots, pl_q8.total_slots);
+    }
+}
+
+static void test_nonuniform_chunk_budget_and_128_expert_bank() {
+    // Nonuniform chunk budget must charge the hottest possible assignment.
+    MoeMemoryProbe mixed{};
+    for (int il = 0; il < 40; ++il) {
+        const size_t bytes = (size_t) (il < 2 ? 4 : 1) * 1024 * 1024;
+        mixed.layout.add(il, {1, nullptr, GGML_TYPE_F32, 1, 1, false, bytes, bytes, 1});
+    }
+    mixed.layout.finish();
+    int chunks = 0;
+    const auto geom = mobiinfer::plan_moe_chunks(mixed, 160, 12, 4, true, chunks);
+    CHECK(chunks >= 3 * 40 + 6 && chunks < 133, "nonuniform chunks bounded for mixed layers (got %d)", chunks);
+    CHECK(moe_nonuniform_pool_bytes(mixed, geom, chunks) <= 160 * mixed.layout.slot_bytes,
+          "nonuniform pool bytes fit within budget");
+    CHECK(moe_nonuniform_pool_bytes(mixed, geom, chunks + 1) > 160 * mixed.layout.slot_bytes,
+          "nonuniform pool bytes at chunks+1 exceed budget");
+
+    // Strongly heterogeneous groups have no safe nonuniform count under minimum policy.
+    for (auto & il : mixed.layout.layer_bytes) {
+        il.second = il.first < 20 ? 1024 * 1024 : 4 * 1024 * 1024;
+    }
+    mixed.layout.slot_bytes = 100LL * 1024 * 1024;
+    CHECK(mobiinfer::plan_moe_chunks(mixed, 160, 12, 4, true, chunks).k > 0 && chunks == 0,
+          "strongly heterogeneous groups fall back to uniform (chunks=0)");
+
+    // Uniform layers retain the full 133-chunk nonuniform budget.
+    mixed.layout.layer_bytes.clear();
+    mixed.layout.slot_bytes = 40LL * 1024 * 1024;
+    for (int il = 0; il < 40; ++il) {
+        mixed.layout.layer_bytes[il] = 1024 * 1024;
+    }
+    const auto uniform_geom = mobiinfer::plan_moe_chunks(mixed, 160, 12, 4, true, chunks);
+    CHECK(uniform_geom.k == 4 && chunks == 133, "uniform 40-layer bundle gets k=4 chunks=133");
+
+    // plan_moe_chunks uses layout.layer_bytes.size() (32 & 48 layers) even when
+    // probe.n_active_layers stays at its default 40.
+    for (int n_layers : {32, 48}) {
+        MoeMemoryProbe non40{};
+        CHECK(non40.n_active_layers == 40, "default n_active_layers is 40");
+        for (int il = 0; il < n_layers; ++il) {
+            const size_t bytes = (size_t) (il == 0 ? 2 : 1) * 1024 * 1024;
+            non40.layout.add(il, {1, nullptr, GGML_TYPE_F32, 1, 1, false, bytes, bytes, 1});
+        }
+        non40.layout.finish();
+        int non40_chunks = 0;
+        const auto non40_geom = mobiinfer::plan_moe_chunks(non40, 160, 12, 4, true, non40_chunks);
+        CHECK(non40_geom.k == 4, "non-40 layer count uses k=4");
+        CHECK(non40_chunks >= 3 * n_layers + 6 && non40_chunks < 4 * n_layers,
+              "non-%d layer chunks within bounds (got %d)", n_layers, non40_chunks);
+        CHECK(moe_nonuniform_pool_bytes(non40, non40_geom, non40_chunks) <= 160 * non40.layout.slot_bytes,
+              "non-%d layer nonuniform pool fits budget", n_layers);
+    }
+
+    // 128-expert models default bank to n_expert (128), not hardcoded 256.
+    {
+        MoeMemoryProbe e128{};
+        e128.n_expert = 128;
+        e128.n_expert_used = 8;
+        e128.budget_mb = 10200;
+        e128.phase_reuse = false;
+        set_test_layout(e128, {{48, 128LL * kMiB}});
+        const auto p128 = moe_plan_memory(e128);
+        CHECK(p128.bank == 128, "128-expert model defaults bank to 128 (got %d)", p128.bank);
+        CHECK(p128.bank_bytes == e128.layout.bank_bytes(128LL * p128.prefill_banks),
+              "128-expert bank_bytes matches layout");
+    }
+}
+
+static void test_pair_pref_resolution_for_dense_and_omni() {
+    int probe_calls = 0;
+    auto probe_ok = [&]() { ++probe_calls; return true; };
+    auto probe_no = [&]() { ++probe_calls; return false; };
+
+    // 1. Empty preference uses default_type and lazily skips GGUF probe.
+    {
+        probe_calls = 0;
+        const auto r_def = moe_resolve_kv_type_pair_pref(
+            "", MoeKvType::F16, 4096, /*low_vmem=*/false, /*is_vulkan=*/false, true, probe_ok);
+        CHECK(!r_def.invalid_k && !r_def.invalid_v && !r_def.tq_fallback && !r_def.ultralong_upgraded_f16 &&
+              r_def.type_k == MoeKvType::F16 && r_def.type_v == MoeKvType::F16 && probe_calls == 0,
+              "empty pref keeps F16 default at 4K with 0 probe calls");
+
+        const auto r_long = moe_resolve_kv_type_pair_pref(
+            "", MoeKvType::F16, 65536, /*low_vmem=*/false, /*is_vulkan=*/false, true, probe_ok);
+        CHECK(r_long.type_k == MoeKvType::Q8_0 && r_long.type_v == MoeKvType::Q8_0 &&
+              r_long.ultralong_upgraded_f16 && probe_calls == 0,
+              "empty pref upgrades F16 -> Q8_0 at >32K");
+    }
+
+    // 2. Single low-bit and mixed K/V preferences (Dense & Omni unified path).
+    {
+        probe_calls = 0;
+        const auto r_q4 = moe_resolve_kv_type_pair_pref(
+            "q4_0", MoeKvType::Q8_0, 65536, false, true, true, probe_ok);
+        CHECK(!r_q4.invalid_k && !r_q4.invalid_v && !r_q4.tq_fallback &&
+              r_q4.type_k == MoeKvType::Q4_0 && r_q4.type_v == MoeKvType::Q4_0 && probe_calls == 0,
+              "Q4_0 works on Vulkan at 64K with 0 TQ probe calls");
+
+        const auto r_k8v4 = moe_resolve_kv_type_pair_pref(
+            "k8v4", MoeKvType::F16, 16384, false, false, true, probe_ok);
+        CHECK(r_k8v4.type_k == MoeKvType::Q8_0 && r_k8v4.type_v == MoeKvType::Q4_0 && probe_calls == 0,
+              "k8v4 alias resolves to Q8_0/Q4_0 with 0 TQ probe calls");
+
+        const auto r_tq_mix = moe_resolve_kv_type_pair_pref(
+            "tq4_0/tq3_0", MoeKvType::Q8_0, 16384, false, false, true, probe_ok);
+        CHECK(r_tq_mix.type_k == MoeKvType::TQ4_0 && r_tq_mix.type_v == MoeKvType::TQ3_0 &&
+              !r_tq_mix.tq_fallback && probe_calls == 1,
+              "tq4_0/tq3_0 resolves cleanly when GGUF head_dim %% 128 == 0");
+
+        probe_calls = 0;
+        const auto r_vk_mix = moe_resolve_kv_type_pair_pref(
+            "q4_0/tq3_0", MoeKvType::Q8_0, 16384, false, /*is_vulkan=*/true, true, probe_ok);
+        CHECK(r_vk_mix.type_k == MoeKvType::Q4_0 && r_vk_mix.type_v == MoeKvType::Q8_0 &&
+              r_vk_mix.tq_fallback && probe_calls == 0,
+              "Vulkan falls back only TQ3_0 V -> Q8_0 while preserving Q4_0 K (0 probe calls)");
+    }
+
+    // 3. low_vmem safety gate: unsupported TQ4_0 / TQ3_0 falls back to F16, never Q8_0.
+    {
+        probe_calls = 0;
+        const auto r_lv_tq4 = moe_resolve_kv_type_pair_pref(
+            "tq4_0", MoeKvType::F16, 4096, /*low_vmem=*/true, false, true, probe_no);
+        CHECK(r_lv_tq4.type_k == MoeKvType::F16 && r_lv_tq4.type_v == MoeKvType::F16 &&
+              r_lv_tq4.tq_fallback && probe_calls == 1,
+              "low_vmem unsupported TQ4_0 falls back to F16 (not Q8_0)");
+
+        probe_calls = 0;
+        const auto r_lv_mix = moe_resolve_kv_type_pair_pref(
+            "tq4_0/tq3_0", MoeKvType::F16, 4096, /*low_vmem=*/true, false, true, probe_no);
+        CHECK(r_lv_mix.type_k == MoeKvType::F16 && r_lv_mix.type_v == MoeKvType::F16 &&
+              r_lv_mix.tq_fallback && probe_calls == 1,
+              "low_vmem unsupported TQ4_0/TQ3_0 falls back to F16/F16");
+    }
+
+    // 4. Invalid preferences mark invalid_k && invalid_v and preserve default + >32K safety.
+    {
+        probe_calls = 0;
+        const auto r_bad = moe_resolve_kv_type_pair_pref(
+            "bogus_kv", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(r_bad.invalid_k && r_bad.invalid_v && !r_bad.tq_fallback &&
+              r_bad.type_k == MoeKvType::Q8_0 && r_bad.type_v == MoeKvType::Q8_0 && probe_calls == 0,
+              "invalid pair pref flags invalid_k/v and falls back to default Q8_0");
+
+        const auto r_auto_long = moe_resolve_kv_type_pair_pref(
+            "auto", MoeKvType::F16, 65536, false, false, true, probe_ok);
+        CHECK(r_auto_long.invalid_k && r_auto_long.invalid_v && r_auto_long.ultralong_upgraded_f16 &&
+              r_auto_long.type_k == MoeKvType::Q8_0 && r_auto_long.type_v == MoeKvType::Q8_0,
+              "unparseable pref still respects >32K F16 -> Q8_0 upgrade");
+    }
+
+    // 5. Standalone Omni HTP behavior (default Q8_0, allow_ultralong_f16_upgrade=false).
+    {
+        probe_calls = 0;
+        const auto r_omni_f16 = moe_resolve_kv_type_pair_pref(
+            "f16", MoeKvType::Q8_0, 65536, false, false, /*allow_ultralong_f16_upgrade=*/false, probe_ok);
+        CHECK(!r_omni_f16.ultralong_upgraded_f16 &&
+              r_omni_f16.type_k == MoeKvType::F16 && r_omni_f16.type_v == MoeKvType::F16 && probe_calls == 0,
+              "Omni explicit f16 stays F16 when allow_ultralong_f16_upgrade=false");
+
+        const auto r_omni_no = moe_resolve_kv_type_pair_pref(
+            "q4_0/tq3_0", MoeKvType::Q8_0, 8192, false, false, false, probe_no);
+        CHECK(r_omni_no.type_k == MoeKvType::Q4_0 && r_omni_no.type_v == MoeKvType::Q8_0 &&
+              r_omni_no.tq_fallback && probe_calls == 1,
+              "Omni unsupported TQ3_0 V falls back to Q8_0 while preserving Q4_0 K");
+
+        CHECK(!moe_kv_requires_flash_attn(r_omni_f16.type_v),
+              "Omni F16 V does not force Flash Attention");
+        CHECK(moe_kv_requires_flash_attn(r_omni_no.type_v),
+              "Omni Q8_0 fallback V requires Flash Attention");
+        const auto r_omni_q4 = moe_resolve_kv_type_pair_pref(
+            "q4_0", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(moe_kv_requires_flash_attn(r_omni_q4.type_v),
+              "Omni Q4_0 V requires Flash Attention");
+        const auto r_omni_tq3 = moe_resolve_kv_type_pair_pref(
+            "tq4_0/tq3_0", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(moe_kv_requires_flash_attn(r_omni_tq3.type_v),
+              "Omni TQ3_0 V requires Flash Attention");
+        const auto r_omni_k8vf16 = moe_resolve_kv_type_pair_pref(
+            "q8_0/f16", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(!moe_kv_requires_flash_attn(r_omni_k8vf16.type_v),
+              "Omni mixed Q8_0 K / F16 V does not force Flash Attention");
+        const auto r_omni_kf16v4 = moe_resolve_kv_type_pair_pref(
+            "f16/q4_0", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(moe_kv_requires_flash_attn(r_omni_kf16v4.type_v),
+              "Omni mixed F16 K / Q4_0 V requires Flash Attention");
+    }
+}
+
 int main() {
     test_minicpm_o55_prefill_budget();
     test_low_vmem_static_window_estimate();
@@ -2072,6 +2388,9 @@ int main() {
     test_heavy_dense_mixed_quant_accounting();
     test_draft_zero_kv_and_mix23_alignment();
     test_tq4_tq3_kv_accounting_and_slots();
+    test_lowbit_kv_q4_pair_parsing_and_resolution();
+    test_nonuniform_chunk_budget_and_128_expert_bank();
+    test_pair_pref_resolution_for_dense_and_omni();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

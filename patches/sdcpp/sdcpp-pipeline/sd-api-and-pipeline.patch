@@ -1,0 +1,1657 @@
+diff --git a/examples/common/common.cpp b/examples/common/common.cpp
+index 637bbb6..7f02bac 100644
+--- a/examples/common/common.cpp
++++ b/examples/common/common.cpp
+@@ -613,6 +613,10 @@ ArgOptions SDContextParams::get_options() {
+          "--eager-load",
+          "load all params into the params backend at model-load time instead of lazily on first use (defaults to false)",
+          true, &eager_load},
++        {"",
++         "--release-te",
++         "free the text encoder's weights right after the prompt is encoded, so the diffusion model gets the memory (defaults to false)",
++         true, &release_conditioner_after_encode},
+         {"",
+          "--force-sdxl-vae-conv-scale",
+          "force use of conv scale on sdxl vae",
+@@ -1002,6 +1006,7 @@ std::string SDContextParams::to_string() const {
+         << "  disable_segmented_compute: " << (disable_segmented_compute ? "true" : "false") << ",\n"
+         << "  batched_cfg: " << (batched_cfg ? "true" : "false") << ",\n"
+         << "  eager_load: " << (eager_load ? "true" : "false") << ",\n"
++        << "  release_conditioner_after_encode: " << (release_conditioner_after_encode ? "true" : "false") << ",\n"
+         << "  backend: \"" << backend << "\",\n"
+         << "  params_backend: \"" << params_backend << "\",\n"
+         << "  split_mode: \"" << split_mode << "\",\n"
+@@ -1086,6 +1091,7 @@ sd_ctx_params_t SDContextParams::to_sd_ctx_params_t() {
+     sd_ctx_params.disable_segmented_compute       = disable_segmented_compute;
+     sd_ctx_params.batched_cfg                     = batched_cfg;
+     sd_ctx_params.eager_load                      = eager_load;
++    sd_ctx_params.release_conditioner_after_encode = release_conditioner_after_encode;
+     sd_ctx_params.backend                         = effective_backend.c_str();
+     sd_ctx_params.params_backend                  = effective_params_backend.c_str();
+     sd_ctx_params.split_mode                      = split_mode.c_str();
+diff --git a/examples/common/common.h b/examples/common/common.h
+index 39d6011..f47ccb5 100644
+--- a/examples/common/common.h
++++ b/examples/common/common.h
+@@ -163,6 +163,7 @@ struct SDContextParams {
+     bool disable_prefetch          = false;
+     bool disable_segmented_compute = false;
+     bool eager_load                = false;
++    bool release_conditioner_after_encode = false;
+     bool batched_cfg               = true;
+     std::string backend;
+     std::string params_backend;
+diff --git a/include/stable-diffusion.h b/include/stable-diffusion.h
+index f4ea0ea..a0fd1dc 100644
+--- a/include/stable-diffusion.h
++++ b/include/stable-diffusion.h
+@@ -256,6 +256,9 @@ typedef struct {
+     int conditioning_cache_size;  // Maximum cached conditioning entries per context; 0 disables caching (default: 4)
+     const char* flash_attn_mode;  // on/off/auto or module assignments (e.g. "auto,te=off"); NULL/empty honors legacy flags.
+     const char* conv_direct_mode;  // on/off/auto or diffusion/vae/controlnet assignments; NULL/empty honors legacy flags.
++    bool release_conditioner_after_encode;  // Free the text encoder's params and runtime buffers once the prompt is encoded; the TE is reloaded on the next prompt
++    bool keep_conditioner_after_encode;     // Keep the text encoder's weights resident after the prompt is encoded (default false: a draw releases them so the VAE and the diffusion model get the memory, and the next prompt loads them again)
++    const char* weights_override_path;      // Optional MiniMax-H3 adapter file with full-weight overrides (applied on top of the diffusion model)
+ } sd_ctx_params_t;
+ 
+ typedef struct {
+@@ -664,6 +667,38 @@ SD_API size_t sd_list_devices(char* buffer, size_t buffer_size);
+ // Returns false if RPC is unavailable or an endpoint has no usable devices.
+ SD_API bool sd_add_rpc_servers(const char* servers);
+ 
++// Scope an explicit Hexagon arch (e.g. "v85") to sdcpp's vendored ggml-hexagon
++// backend without mutating process-global GGML_HEXAGON_ARCH. Pass NULL or ""
++// to defer to DSP runtime auto-detection. Must be called before new_sd_ctx().
++SD_API void sd_set_hexagon_arch(const char* arch);
++
++// Scope an explicit Hexagon mbuf spec ("dyn,static,total", e.g. "256M,128M,2560M")
++// to sdcpp's vendored ggml-hexagon backend without mutating process-global
++// GGML_HEXAGON_MBUF. Pass NULL or "" to defer to SD_HEXAGON_MBUF or arch defaults.
++// Must be called before new_sd_ctx().
++SD_API void sd_set_hexagon_mbuf(const char* mbuf);
++
++// Versioned, append-only runtime option bundle scoped to sdcpp without
++// mutating process-global environment variables. All tri-state fields use
++// -1 = unset (defer to SD_* env or default), 0 = off, 1 = on; integer fields
++// use <= 0 = unset (defer to SD_* env or default).
++#define SD_RUNTIME_OPTIONS_ABI_VERSION 1u
++typedef struct {
++    uint32_t abi_version;           // must be SD_RUNTIME_OPTIONS_ABI_VERSION
++    uint32_t struct_bytes;          // must be sizeof(sd_runtime_options_v1)
++    int32_t  hexagon_hostbuf;       // -1 unset, 0 off, 1 on
++    int32_t  hexagon_conv2d;        // -1 unset, 0 off, 1 on
++    int32_t  hexagon_parallel_load; // -1 unset, 0 off, 1 on
++    int32_t  capacity_margin_mb;    // <=0 unset, 1..65536 MiB
++    int32_t  te_cut_stride;         // <=0 unset, 1..256 layers
++    int32_t  profile_segments;      // -1 unset, 0 off, 1 on
++    int32_t  hexagon_oppoll;        // -1 unset, 0 off, 1..10000000 polling value
++    int32_t  hexagon_profile;       // -1 unset, 0 off, 1=basic, 2=pmu, 3=trace
++    int32_t  hexagon_batch_stats;   // -1 unset, 0 off, 1 on
++} sd_runtime_options_v1;
++
++SD_API void sd_set_runtime_options(const sd_runtime_options_v1* opts);
++
+ // for C API, caller needs to call free_sd_images to free the memory after use
+ // This helps avoid CRT problems on Windows when memory is allocated in the library but freed in the caller, which may use a different CRT.
+ SD_API void free_sd_images(sd_image_t* result_images, int num_images);
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index d161d9e..13b66e9 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -7,6 +7,7 @@
+ #include <list>
+ #include <mutex>
+ #include <set>
++#include <thread>
+ #include <tuple>
+ #include <type_traits>
+ #include <unordered_set>
+@@ -18,6 +19,9 @@
+ #include "core/ggml_runner.h"
+ #include "core/ggml_tensor_utils.h"
+ #include "core/layer_split_partition.h"
++#include "core/te_weight_prefetch.h"
++#include "core/vae_weight_prefetch.h"
++#include "core/page_cache_reclaim.h"
+ #include "core/probe/conv_direct.h"
+ #include "core/probe/flash_attn.h"
+ #include "model.h"
+@@ -55,6 +59,10 @@
+ #include "name_conversion.h"
+ #include "runtime/latent-preview.h"
+ 
++#ifdef GGML_USE_HEXAGON
++#include "ggml-hexagon.h"
++#endif
++
+ #include <atomic>
+ 
+ void calculate_alphas_cumprod(float* alphas_cumprod,
+@@ -99,7 +107,18 @@ StableDiffusionGGML::StableDiffusionGGML()
+       conditioning_cache_(std::make_unique<ConditioningCache>()),
+       denoiser(std::make_shared<CompVisDenoiser>()) {}
+ 
+-StableDiffusionGGML::~StableDiffusionGGML() = default;
++StableDiffusionGGML::~StableDiffusionGGML() {
++    if (moe_bindings_ != nullptr && !moe_bindings_->release_all()) {
++        LOG_ERROR("external MoE release_all failed during destructor (status=%d); handles kept unreleased to avoid UAF",
++                  moe_bindings_->last_error());
++    }
++    sd::stop_page_cache_reclaim();
++#ifdef GGML_USE_HEXAGON
++    // Disarm before members release device buffers so a draw that ended without
++    // its own pool guard cannot leave recycled blocks in the process-lifetime pool.
++    ggml_backend_hexagon_rpcmem_pool_end();
++#endif
++}
+ 
+ const std::map<StableDiffusionGGML::RunnerGroup, std::set<ModelComponent>>& StableDiffusionGGML::runner_components() {
+     static const std::map<RunnerGroup, std::set<ModelComponent>> components{
+@@ -140,6 +159,13 @@ void StableDiffusionGGML::capture_runner_sources() {
+ }
+ 
+ void StableDiffusionGGML::end_runners() {
++    sd::stop_page_cache_reclaim();
++#ifdef GGML_USE_HEXAGON
++    ggml_backend_hexagon_rpcmem_pool_end();
++#endif
++    // Dropping the conditioners below does not call runner_end() on them, and a
++    // released encoder must not stay unregistered past the end of the scope.
++    recover_text_encoder();
+     if (cond_stage_model)
+         cond_stage_model->runner_end();
+     if (diffusion_model)
+@@ -165,6 +191,153 @@ void StableDiffusionGGML::end_runners() {
+             lora.model->runner_end();
+ }
+ 
++void StableDiffusionGGML::release_text_encoder() {
++    if (cond_stage_model == nullptr || conditioner_released || model_manager == nullptr) {
++        return;
++    }
++    // The low-memory hook fires from inside a capacity refusal, which can happen
++    // during this encoder's own segment; runner_end() asserts on that.
++    if (!cond_stage_model->can_release_now()) {
++        LOG_VERBOSE("text encoder is mid-graph; not releasing it now");
++        return;
++    }
++    // Finish any page-cache warm-up first so it cannot repopulate the pages
++    // reclaimed right after the encoder is unregistered.
++    sd::stop_te_weight_prefetch();
++    const int64_t t0 = ggml_time_ms();
++    if (moe_bindings_ != nullptr && !moe_bindings_->drain_component("conditioner")) {
++        LOG_WARN("external MoE drain failed (status=%d); not releasing text encoder",
++                 moe_bindings_->last_error());
++        return;
++    }
++    cond_stage_model->release_resources();
++    const size_t released = model_manager->release_component_params(ModelComponent::Conditioner);
++    if (released == 0) {
++        // Nothing registered (unlikely) or in use; leave the flag clear and keep
++        // existing external MoE bindings usable so the next attempt can retry.
++        LOG_WARN("text encoder weights could not be released now");
++        return;
++    }
++    if (moe_bindings_ != nullptr && !moe_bindings_->release_component("conditioner", true)) {
++        LOG_WARN("external MoE bindings could not be cleanly released after text encoder unload (status=%d)",
++                 moe_bindings_->last_error());
++    }
++    conditioner_released = true;
++    LOG_INFO("released text encoder, %.2f MB in %.2fs",
++             released / (1024.0 * 1024.0),
++             (ggml_time_ms() - t0) / 1000.0);
++}
++
++void StableDiffusionGGML::recover_text_encoder() {
++    if (cond_stage_model == nullptr || !conditioner_released) {
++        return;
++    }
++    // A background reclaim of the released encoder's pages must finish before
++    // the encoder's tensors are mapped/loaded again, otherwise it could drop
++    // pages that the recovery just brought back into the page cache.
++    sd::stop_page_cache_reclaim();
++    const int64_t t0 = ggml_time_ms();
++    // Required for the contract Conditioner::recover_resources relies on: the
++    // reload reports under the encoding phase, not as fresh weight loading.
++    // Restored on every path, including a throw from recover_resources.
++    struct StageRestore {
++        sd_progress_stage_t previous;
++        explicit StageRestore(sd_progress_stage_t prev) : previous(prev) {}
++        ~StageRestore() { sd_progress_set_stage(previous); }
++    } stage_restore(sd_progress_get_stage());
++    sd_progress_set_stage(SD_PROGRESS_STAGE_ENCODING);
++    try {
++        cond_stage_model->recover_resources(model_manager->loader().get_tensor_storage_map(), model_manager);
++    } catch (const std::exception& error) {
++        LOG_ERROR("text encoder could not be rebuilt: %s", error.what());
++        return;
++    }
++    // Registration is the commit point: only after it succeeds does the encoder
++    // count as resident again. On failure the flag stays set, so the next encode
++    // retries instead of using a half-registered conditioner.
++    if (!register_runner_params(ModelComponent::Conditioner, cond_stage_model, SDBackendModule::TE)) {
++        LOG_ERROR("failed to register the text encoder again");
++        return;
++    }
++    conditioner_released = false;
++    LOG_INFO("text encoder back in memory, taking %.2fs", (ggml_time_ms() - t0) / 1000.0);
++}
++
++void StableDiffusionGGML::prefetch_conditioner_initial_params(bool allocate_on_caller) {
++    if (cond_stage_model == nullptr || model_manager == nullptr || !model_manager->prefetch_enabled()) {
++        return;
++    }
++    // With eager loading the main thread loads every registered tensor right
++    // after this point, which would race with a background load of the same
++    // tensors. Multi-device split encoders can also assign the embedding
++    // tensors to a different backend than the one they were prefetched on, and
++    // moving an already-loaded tensor between params backends is refused.
++    if (eager_load || backend_manager.runtime_backends(SDBackendModule::TE).size() > 1) {
++        return;
++    }
++    static const bool enabled = [] {
++        const char* env = std::getenv("SD_PREFETCH_INITIAL_PARAMS");
++        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
++    }();
++    if (!enabled) {
++        return;
++    }
++    const uintptr_t owner = cond_stage_model->runner_owner_id();
++    // Init may already have allocated the embedding buffer. Do not probe
++    // its placement again while the background loader owns the tensor.
++    if (owner == 0 || model_manager->has_background_prefetch(owner)) {
++        return;
++    }
++    std::map<std::string, ggml_tensor*> tensors;
++    std::map<ggml_tensor*, enum ggml_op> tensor_ops;
++    cond_stage_model->get_param_tensors(tensors);
++    cond_stage_model->get_param_tensor_ops(tensor_ops);
++    std::vector<ggml_tensor*> initial;
++    size_t initial_bytes = 0;
++    for (const auto& entry : tensors) {
++        ggml_tensor* tensor = entry.second;
++        auto op             = tensor_ops.find(tensor);
++        if (tensor == nullptr || op == tensor_ops.end() || op->second != GGML_OP_GET_ROWS) {
++            continue;
++        }
++        initial.push_back(tensor);
++        initial_bytes += ggml_nbytes(tensor);
++    }
++    if (initial.empty()) {
++        return;
++    }
++    // This path runs before the graph exists, so keep the same device-capacity
++    // gate the segment pipeline applies before it queues a prefetch.
++    DeviceMemoryRequest request;
++    request.compute_backend = backend_for(SDBackendModule::TE);
++    if (request.compute_backend == nullptr ||
++        !model_manager->fits_compute_backend_capacity(request, initial)) {
++        return;
++    }
++    const WeightPrefetchResult result =
++        model_manager->prefetch_params_in_background(owner, initial, nullptr, allocate_on_caller);
++    if (result == WeightPrefetchResult::Scheduled) {
++        LOG_INFO("prefetching %zu conditioner embedding tensor(s), %.2f MB, in background",
++                 initial.size(), initial_bytes / (1024.0 * 1024.0));
++    }
++}
++
++void StableDiffusionGGML::setup_conditioner_low_memory_hooks() {
++    sd_low_memory_hooks_t hooks;
++    hooks.on_edge = [](void* user_data) -> size_t {
++        auto* sd = static_cast<StableDiffusionGGML*>(user_data);
++        sd->release_text_encoder();
++        return 0;
++    };
++    hooks.on_recover = [](void* user_data) {
++        static_cast<StableDiffusionGGML*>(user_data)->recover_text_encoder();
++    };
++    hooks.user_data = this;
++    // Ownership-aware: a second context must not take over the first one's
++    // hook, because the callback re-enters whichever context installed it.
++    LowMemoryHooksGuard::install(hooks);
++}
++
+ bool StableDiffusionGGML::reset_runners(const RunnerGroups& groups) {
+     conditioning_cache_->clear();
+     conditioning_loras_.clear();
+@@ -172,6 +345,13 @@ bool StableDiffusionGGML::reset_runners(const RunnerGroups& groups) {
+     clear_lora_adapters();
+     runtime_lora_models.clear();
+     for (auto group : groups) {
++        if (group == RunnerGroup::Core && moe_bindings_ != nullptr) {
++            if (!moe_bindings_->drain_component("conditioner")) {
++                LOG_ERROR("failed to drain external MoE bindings before Core reset (status=%d)",
++                          moe_bindings_->last_error());
++                return false;
++            }
++        }
+         for (auto component : runner_components().at(group)) {
+             if (!model_manager->unregister_param_tensors(component)) {
+                 return false;
+@@ -181,6 +361,10 @@ bool StableDiffusionGGML::reset_runners(const RunnerGroups& groups) {
+     for (auto group : groups) {
+         switch (group) {
+             case RunnerGroup::Core:
++                if (moe_bindings_ != nullptr && !moe_bindings_->release_component("conditioner", true)) {
++                    LOG_WARN("external MoE bindings could not be cleanly released during Core reset (status=%d)",
++                             moe_bindings_->last_error());
++                }
+                 cond_stage_model.reset();
+                 diffusion_model.reset();
+                 high_noise_diffusion_model.reset();
+@@ -282,6 +466,12 @@ ggml_backend_t StableDiffusionGGML::params_backend_for(SDBackendModule module) {
+ 
+ void StableDiffusionGGML::set_cancel_flag(enum sd_cancel_mode_t flag) {
+     cancellation_flag.store(flag, std::memory_order_release);
++    if (flag == SD_CANCEL_ALL) {
++        std::shared_ptr<sd::moe::BindingTable> bindings = moe_bindings_;
++        if (bindings != nullptr) {
++            bindings->cancel_active_request();
++        }
++    }
+ }
+ 
+ void StableDiffusionGGML::reset_cancel_flag() {
+@@ -333,6 +523,13 @@ bool StableDiffusionGGML::register_runner_params(ModelComponent component,
+         backend_manager.params_backend_is_disk(module) ? ModelManager::ResidencyMode::Disk : ModelManager::ResidencyMode::ParamBackend;
+ 
+     std::vector<ggml_backend_t> module_backends = backend_manager.runtime_backends(module);
++    std::vector<sd::moe::LayerBinding> prepared_moe;
++    sd::moe::PreparedHandlesGuard prepared_guard(moe_bindings_.get());
++    if constexpr (std::is_base_of_v<Conditioner, T>) {
++        if (!prepare_external_moe_layers(component, model, module, module_backends, group_tensors, tensor_ops, prepared_moe, prepared_guard)) {
++            return false;
++        }
++    }
+     if (module_backends.size() > 1) {
+         if constexpr (has_set_runtime_backends<T>::value) {
+             if (module == SDBackendModule::DIFFUSION || module == SDBackendModule::TE) {
+@@ -360,15 +557,53 @@ bool StableDiffusionGGML::register_runner_params(ModelComponent component,
+                  sd_backend_module_name(module),
+                  sd::layer_split_backend_device_display_name(module_backends[0]).c_str());
+     }
+-    return model_manager->register_param_tensors(component,
+-                                                 std::move(group_tensors),
+-                                                 residency_mode,
+-                                                 backend_for(module),
+-                                                 params_backend_for(module),
+-                                                 params_mem_size,
+-                                                 false,
+-                                                 false,
+-                                                 &tensor_ops);
++    const bool ok = model_manager->register_param_tensors(component,
++                                                          std::move(group_tensors),
++                                                          residency_mode,
++                                                          backend_for(module),
++                                                          params_backend_for(module),
++                                                          params_mem_size,
++                                                          false,
++                                                          false,
++                                                          &tensor_ops);
++    if (!prepared_moe.empty()) {
++        if (!ok) {
++            // prepared_guard releases all prepared handles on return.
++            return false;
++        }
++        std::vector<const ggml_tensor*> inserted_down;
++        std::vector<const ggml_tensor*> inserted_claimed;
++        try {
++            std::lock_guard<std::mutex> lock(moe_bindings_->mutex);
++            inserted_down.reserve(prepared_moe.size());
++            inserted_claimed.reserve(prepared_moe.size() * 3);
++            for (auto& b : prepared_moe) {
++                if (moe_bindings_->claimed_params.insert(b.gate_param).second) {
++                    inserted_claimed.push_back(b.gate_param);
++                }
++                if (moe_bindings_->claimed_params.insert(b.up_param).second) {
++                    inserted_claimed.push_back(b.up_param);
++                }
++                if (moe_bindings_->claimed_params.insert(b.down_param).second) {
++                    inserted_claimed.push_back(b.down_param);
++                }
++                const ggml_tensor* down_key = b.down_param;
++                moe_bindings_->by_down_param[down_key] = std::move(b);
++                inserted_down.push_back(down_key);
++            }
++            prepared_guard.commit();
++        } catch (...) {
++            std::lock_guard<std::mutex> lock(moe_bindings_->mutex);
++            for (const ggml_tensor* d : inserted_down) {
++                moe_bindings_->by_down_param.erase(d);
++            }
++            for (const ggml_tensor* p : inserted_claimed) {
++                moe_bindings_->claimed_params.erase(p);
++            }
++            throw;
++        }
++    }
++    return ok;
+ }
+ 
+ template <typename T>
+@@ -778,7 +1013,9 @@ bool StableDiffusionGGML::init_model_loader(ModelLoader& model_loader, ModelConf
+ 
+     if (strlen(SAFE_STR(sd_ctx_params->embeddings_connectors_path)) > 0) {
+         LOG_INFO("loading embeddings connectors from '%s'", sd_ctx_params->embeddings_connectors_path);
+-        if (!load_model("embeddings_connectors", sd_ctx_params->embeddings_connectors_path)) {
++        const std::string connectors_prefix =
++            sd_version_is_minimax_h3(model_loader.get_sd_version()) ? "text_encoders.connector." : "";
++        if (!load_model("embeddings_connectors", sd_ctx_params->embeddings_connectors_path, connectors_prefix)) {
+             LOG_WARN("loading embeddings connectors from '%s' failed", sd_ctx_params->embeddings_connectors_path);
+         }
+     }
+@@ -835,6 +1072,21 @@ bool StableDiffusionGGML::init_model_loader(ModelLoader& model_loader, ModelConf
+         }
+     }
+ 
++    {
++        const char* h3_adapter_path = sd_ctx_params->weights_override_path;
++        if (h3_adapter_path == nullptr || *h3_adapter_path == '\0') {
++            h3_adapter_path = getenv("SD_H3_ADAPTER");
++        }
++        if (h3_adapter_path != nullptr && *h3_adapter_path != '\0' &&
++            sd_version_is_minimax_h3(model_loader.get_sd_version())) {
++            LOG_INFO("loading MiniMax-H3 weight override from '%s'", h3_adapter_path);
++            if (!model_loader.add_file(h3_adapter_path, "model.diffusion_model.", nullptr, false, ModelLoader::FileScope::Overlay)) {
++                LOG_ERROR("failed to register MiniMax-H3 weight override '%s'", h3_adapter_path);
++                return false;
++            }
++        }
++    }
++
+     model_loader.convert_tensors_name();
+ 
+     ggml_type wtype               = sd_type_to_ggml_type(sd_ctx_params->wtype);
+@@ -887,7 +1139,282 @@ bool StableDiffusionGGML::set_sage_attention_enabled(bool enabled) {
+     return true;
+ }
+ 
+-bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
++bool StableDiffusionGGML::prepare_external_moe_layers(ModelComponent component,
++                                                      const std::shared_ptr<Conditioner>& conditioner,
++                                                      SDBackendModule /*module*/,
++                                                      const std::vector<ggml_backend_t>& module_backends,
++                                                      std::map<std::string, ggml_tensor*>& group_tensors,
++                                                      std::map<ggml_tensor*, enum ggml_op>& tensor_ops,
++                                                      std::vector<sd::moe::LayerBinding>& out_prepared,
++                                                  sd::moe::PreparedHandlesGuard& prepared_guard) {
++    out_prepared.clear();
++    if (moe_bindings_ == nullptr || !moe_bindings_->enabled() || component != ModelComponent::Conditioner) {
++        return true;
++    }
++
++    const std::string down_suffix = ".experts.down_proj.weight";
++    struct Candidate {
++        std::string layer_path;
++        std::string gate_name;
++        std::string up_name;
++        std::string down_name;
++        std::string gate_key;
++        std::string up_key;
++        std::string down_key;
++        ggml_tensor* gate_t = nullptr;
++        ggml_tensor* up_t   = nullptr;
++        ggml_tensor* down_t = nullptr;
++    };
++    std::vector<Candidate> candidates;
++    std::unordered_set<std::string> seen_layer_paths;
++    for (const auto& kv : group_tensors) {
++        const std::string& name = kv.first;
++        if (name.size() <= down_suffix.size() ||
++            name.compare(name.size() - down_suffix.size(), down_suffix.size(), down_suffix) != 0) {
++            continue;
++        }
++        const std::string prefix = name.substr(0, name.size() - down_suffix.size());
++        if (group_tensors.count(prefix + ".experts.gate_up_proj.weight") != 0 ||
++            group_tensors.count(prefix + ".image_gate.weight") != 0 ||
++            group_tensors.count(prefix + ".experts.gate_proj.bias") != 0 ||
++            group_tensors.count(prefix + ".experts.up_proj.bias") != 0 ||
++            group_tensors.count(prefix + ".experts.down_proj.bias") != 0) {
++            if (moe_bindings_->required()) {
++                LOG_ERROR("external MoE required mode does not support fused/bias/image-router layer '%s'", prefix.c_str());
++                return false;
++            }
++            LOG_WARN("external MoE auto mode skipped unsupported fused/bias/image-router layer '%s'", prefix.c_str());
++            continue;
++        }
++        const std::string gate_key = prefix + ".experts.gate_proj.weight";
++        const std::string up_key   = prefix + ".experts.up_proj.weight";
++        auto gate_it = group_tensors.find(gate_key);
++        auto up_it   = group_tensors.find(up_key);
++        if (gate_it == group_tensors.end() || up_it == group_tensors.end() ||
++            gate_it->second == nullptr || up_it->second == nullptr || kv.second == nullptr) {
++            if (moe_bindings_->required()) {
++                LOG_ERROR("external MoE required mode found incomplete expert layer '%s'", prefix.c_str());
++                return false;
++            }
++            continue;
++        }
++        const std::string canon_path = sd::moe::canonicalize_layer_path(prefix);
++        if (!seen_layer_paths.insert(canon_path).second) {
++            LOG_ERROR("external MoE duplicate canonical layer path '%s'", canon_path.c_str());
++            return false;
++        }
++        Candidate c;
++        c.layer_path = canon_path;
++        c.gate_name  = canon_path + ".experts.gate_proj.weight";
++        c.up_name    = canon_path + ".experts.up_proj.weight";
++        c.down_name  = canon_path + ".experts.down_proj.weight";
++        c.gate_key   = gate_key;
++        c.up_key     = up_key;
++        c.down_key   = name;
++        c.gate_t     = gate_it->second;
++        c.up_t       = up_it->second;
++        c.down_t     = kv.second;
++        candidates.push_back(std::move(c));
++    }
++    if (candidates.empty()) {
++        if (moe_bindings_->required()) {
++            LOG_ERROR("external MoE required mode found 0 candidate expert layers in conditioner");
++            return false;
++        }
++        LOG_INFO("external MoE auto mode: no candidate expert layers found");
++        return true;
++    }
++    if (module_backends.size() > 1) {
++        if (moe_bindings_->required()) {
++            LOG_ERROR("external MoE v1 does not support multi-backend split");
++            return false;
++        }
++        LOG_WARN("external MoE auto mode skipped due to multi-backend split");
++        return true;
++    }
++
++    const uint32_t model_top_k = conditioner != nullptr ? conditioner->get_moe_top_k() : 0u;
++    if (model_top_k == 0) {
++        if (moe_bindings_->required()) {
++            LOG_ERROR("external MoE required mode could not determine model top_k from conditioner config");
++            return false;
++        }
++        LOG_WARN("external MoE auto mode skipped: model top_k unavailable");
++        return true;
++    }
++
++    uint64_t gen = 0;
++    {
++        std::lock_guard<std::mutex> lock(moe_bindings_->mutex);
++        gen = moe_bindings_->generation;
++    }
++    const std::string comp_name = "conditioner";
++    std::vector<sd::moe::LayerBinding> temp;
++    temp.reserve(candidates.size());
++    struct EraseKeys {
++        std::string gate;
++        std::string up;
++        std::string down;
++    };
++    std::vector<EraseKeys> erase_keys;
++    erase_keys.reserve(candidates.size());
++    prepared_guard.reserve(candidates.size());
++
++    for (const auto& c : candidates) {
++        uint32_t g_dt = 0, u_dt = 0, d_dt = 0;
++        if (!sd::moe::BindingTable::sd_ggml_to_abi_dtype(c.gate_t->type, &g_dt) ||
++            !sd::moe::BindingTable::sd_ggml_to_abi_dtype(c.up_t->type, &u_dt) ||
++            !sd::moe::BindingTable::sd_ggml_to_abi_dtype(c.down_t->type, &d_dt)) {
++            if (moe_bindings_->required()) {
++                LOG_ERROR("external MoE unsupported tensor dtype at '%s'", c.layer_path.c_str());
++                return false;
++            }
++            LOG_WARN("external MoE auto mode falling back to native weights: unsupported dtype at '%s'",
++                     c.layer_path.c_str());
++            return true;
++        }
++        if (c.gate_t->ne[2] <= 1 || c.up_t->ne[2] <= 1 || c.down_t->ne[2] <= 1 ||
++            c.gate_t->ne[3] != 1 || c.up_t->ne[3] != 1 || c.down_t->ne[3] != 1) {
++            LOG_ERROR("external MoE does not support 2D-flattened or non-3D expert tensors at '%s' "
++                      "(gate=[%lld,%lld,%lld,%lld], up=[%lld,%lld,%lld,%lld], down=[%lld,%lld,%lld,%lld]); "
++                      "expected 3D [in,out,E] with E>1",
++                      c.layer_path.c_str(),
++                      (long long)c.gate_t->ne[0], (long long)c.gate_t->ne[1], (long long)c.gate_t->ne[2], (long long)c.gate_t->ne[3],
++                      (long long)c.up_t->ne[0], (long long)c.up_t->ne[1], (long long)c.up_t->ne[2], (long long)c.up_t->ne[3],
++                      (long long)c.down_t->ne[0], (long long)c.down_t->ne[1], (long long)c.down_t->ne[2], (long long)c.down_t->ne[3]);
++            if (moe_bindings_->required()) {
++                return false;
++            }
++            LOG_WARN("external MoE auto mode falling back to native weights (unsupported 2D-flattened layout)");
++            return true;
++        }
++        if (c.gate_t->ne[0] <= 0 || c.gate_t->ne[1] <= 0 ||
++            c.gate_t->ne[0] != c.up_t->ne[0] || c.gate_t->ne[1] != c.up_t->ne[1] ||
++            c.down_t->ne[0] != c.gate_t->ne[1] || c.down_t->ne[1] != c.gate_t->ne[0] ||
++            c.up_t->ne[2] != c.gate_t->ne[2] || c.down_t->ne[2] != c.gate_t->ne[2] ||
++            static_cast<uint64_t>(c.gate_t->ne[0]) > std::numeric_limits<uint32_t>::max() ||
++            static_cast<uint64_t>(c.gate_t->ne[1]) > std::numeric_limits<uint32_t>::max() ||
++            static_cast<uint64_t>(c.gate_t->ne[2]) > std::numeric_limits<uint32_t>::max() ||
++            model_top_k > static_cast<uint64_t>(c.gate_t->ne[2])) {
++            LOG_ERROR("external MoE incompatible expert tensor shapes at '%s' (top_k=%u)",
++                      c.layer_path.c_str(), model_top_k);
++            return false;
++        }
++
++        // sd_moe_config_t v1 carries no pack_id field (ABI preserved), so pack_id remains unset;
++        // component, canonical layer_path, and all three tensor names are populated strictly.
++        sd_moe_layer_v1 spec{};
++        spec.abi_version          = SD_MOE_ABI_VERSION;
++        spec.struct_bytes         = sizeof(sd_moe_layer_v1);
++        spec.generation           = gen;
++        spec.component            = comp_name.c_str();
++        spec.component_len        = static_cast<uint32_t>(comp_name.size());
++        spec.layer_path           = c.layer_path.c_str();
++        spec.layer_path_len       = static_cast<uint32_t>(c.layer_path.size());
++        spec.pack_id              = nullptr;
++        spec.pack_id_len          = 0;
++        spec.gate_tensor_name     = c.gate_name.c_str();
++        spec.gate_tensor_name_len = static_cast<uint32_t>(c.gate_name.size());
++        spec.up_tensor_name       = c.up_name.c_str();
++        spec.up_tensor_name_len   = static_cast<uint32_t>(c.up_name.size());
++        spec.down_tensor_name     = c.down_name.c_str();
++        spec.down_tensor_name_len = static_cast<uint32_t>(c.down_name.size());
++        spec.hidden               = static_cast<uint32_t>(c.gate_t->ne[0]);
++        spec.intermediate         = static_cast<uint32_t>(c.gate_t->ne[1]);
++        spec.num_experts          = static_cast<uint32_t>(c.gate_t->ne[2]);
++        spec.top_k                = model_top_k;
++        spec.layout               = SD_MOE_LAYOUT_SEPARATE_GATE_UP_DOWN;
++        spec.activation           = SD_MOE_ACT_SWIGLU;
++        spec.weight_apply         = SD_MOE_WEIGHT_APPLY_AFTER_DOWN;
++        spec.gate_dtype           = g_dt;
++        spec.up_dtype             = u_dt;
++        spec.down_dtype           = d_dt;
++        spec.flags                = 0;
++
++        uint64_t handle = 0;
++        const int32_t st = moe_bindings_->config.provider->prepare(moe_bindings_->config.session, &spec, &handle);
++        const int32_t eff_st = (st == SD_MOE_OK && handle == 0) ? SD_MOE_DEVICE_ERROR : st;
++        if (eff_st != SD_MOE_OK || handle == 0) {
++            if (handle != 0) {
++                prepared_guard.add(handle);
++            }
++            if (moe_bindings_->required()) {
++                LOG_ERROR("external MoE prepare failed for '%s' (status=%d)", c.layer_path.c_str(), eff_st);
++                return false;
++            }
++            if (eff_st == SD_MOE_UNSUPPORTED) {
++                LOG_WARN("external MoE auto mode falling back to native weights at '%s' (status=SD_MOE_UNSUPPORTED)",
++                         c.layer_path.c_str());
++                return true;
++            }
++            LOG_ERROR("external MoE auto mode failed for '%s' (status=%d); not falling back on non-UNSUPPORTED error",
++                      c.layer_path.c_str(), eff_st);
++            return false;
++        }
++        prepared_guard.add(handle);
++
++        sd::moe::LayerBinding b;
++        b.component    = comp_name;
++        b.layer_path   = c.layer_path;
++        b.gate_name    = c.gate_name;
++        b.up_name      = c.up_name;
++        b.down_name    = c.down_name;
++        b.gate_param   = c.gate_t;
++        b.up_param     = c.up_t;
++        b.down_param   = c.down_t;
++        b.handle       = handle;
++        b.generation   = gen;
++        b.hidden       = spec.hidden;
++        b.intermediate = spec.intermediate;
++        b.num_experts  = spec.num_experts;
++        b.top_k        = spec.top_k;
++        temp.push_back(std::move(b));
++        erase_keys.push_back({c.gate_key, c.up_key, c.down_key});
++    }
++
++    for (size_t i = 0; i < temp.size(); ++i) {
++        const auto& b = temp[i];
++        const auto& k = erase_keys[i];
++        group_tensors.erase(k.gate);
++        group_tensors.erase(k.up);
++        group_tensors.erase(k.down);
++        tensor_ops.erase(const_cast<ggml_tensor*>(b.gate_param));
++        tensor_ops.erase(const_cast<ggml_tensor*>(b.up_param));
++        tensor_ops.erase(const_cast<ggml_tensor*>(b.down_param));
++    }
++    if (conditioner != nullptr) {
++        conditioner->set_moe_bindings(moe_bindings_);
++    }
++    out_prepared = std::move(temp);
++    return true;
++}
++
++bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params, const sd_moe_config_t* moe_cfg) {
++    moe_bindings_.reset();
++    if (moe_cfg != nullptr && moe_cfg->mode != SD_MOE_MODE_OFF) {
++        if (moe_cfg->mode != SD_MOE_MODE_AUTO && moe_cfg->mode != SD_MOE_MODE_REQUIRED) {
++            LOG_ERROR("external MoE invalid mode %u", moe_cfg->mode);
++            return false;
++        }
++        if (moe_cfg->provider == nullptr) {
++            if (moe_cfg->mode == SD_MOE_MODE_REQUIRED) {
++                LOG_ERROR("external MoE required mode missing provider");
++                return false;
++            }
++            LOG_WARN("external MoE auto mode disabled: provider is null");
++        } else if (!sd::moe::BindingTable::validate_config(moe_cfg)) {
++            LOG_ERROR("external MoE invalid provider ABI (mode=%u); provider not stored and zero callbacks will be invoked",
++                      moe_cfg->mode);
++            return false;
++        } else {
++            auto tbl = std::make_shared<sd::moe::BindingTable>();
++            if (!tbl->init(*moe_cfg)) {
++                LOG_ERROR("external MoE BindingTable init rejected provider config");
++                return false;
++            }
++            moe_bindings_ = std::move(tbl);
++        }
++    }
+ #ifdef SD_USE_UPSTREAM_GGML
+     LOG_WARN(
+         "Using upstream GGML: INT8 tensorwise/convrot is disabled and FP8 weights are "
+@@ -931,6 +1458,8 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
+     disable_prefetch          = sd_ctx_params->disable_prefetch;
+     disable_segmented_compute = sd_ctx_params->disable_segmented_compute;
+     eager_load                = sd_ctx_params->eager_load;
++    release_conditioner_after_encode = sd_ctx_params->release_conditioner_after_encode;
++    keep_conditioner_after_encode    = sd_ctx_params->keep_conditioner_after_encode;
+     backend_spec              = SAFE_STR(sd_ctx_params->backend);
+     params_backend_spec       = SAFE_STR(sd_ctx_params->params_backend);
+     split_mode_spec           = SAFE_STR(sd_ctx_params->split_mode);
+@@ -962,6 +1491,10 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
+     model_manager->set_segmented_compute_disabled(disable_segmented_compute);
+     model_manager->set_prefetch_disabled(disable_prefetch);
+     ModelLoader model_loader;
++    // The external tokenizer is data-independent of model loading, backend
++    // setup and weight preparation. Build it on a helper thread and adopt it
++    // when build_core_runners reaches its first create() call.
++    tokenizer_prefetch_.start(configuration->params.tokenizer);
+ 
+     if (!init_model_loader(model_loader, *configuration)) {
+         return false;
+@@ -975,6 +1508,8 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
+         LOG_INFO("Version: %s ", sd_version_name(version));
+     }
+ 
++    sd::start_te_weight_prefetch(model_loader);
++
+     if (auto_fit_enabled) {
+         if (!sd::backend_fit::derive_backend_specs(model_loader,
+                                                    sd_type_to_ggml_type(sd_ctx_params->wtype),
+@@ -1076,7 +1611,7 @@ void StableDiffusionGGML::configure_weight_loading() {
+ }
+ 
+ sd::model_builders::Context StableDiffusionGGML::model_build_context() {
+-    return {config_->params, version, model_manager->loader().get_tensor_storage_map(), backend_manager, model_manager};
++    return {config_->params, version, model_manager->loader().get_tensor_storage_map(), backend_manager, model_manager, &tokenizer_prefetch_};
+ }
+ 
+ bool StableDiffusionGGML::build_core_runners() {
+@@ -1558,6 +2093,9 @@ bool StableDiffusionGGML::build_runners(const RunnerGroups& groups) {
+         switch (group) {
+             case RunnerGroup::Core:
+                 success = build_core_runners();
++                if (success) {
++                    prefetch_conditioner_initial_params(true);
++                }
+                 break;
+             case RunnerGroup::VAE:
+                 success = build_vae_runners();
+@@ -2043,6 +2581,12 @@ void StableDiffusionGGML::preview_image(int step,
+                                         std::function<void(int, int, sd_image_t*, bool, void*)> step_callback,
+                                         void* step_callback_data,
+                                         bool is_noisy) {
++    if (!sd_preview_pixels_needed()) {
++        if (step_callback) {
++            step_callback(step, 0, nullptr, is_noisy, step_callback_data);
++        }
++        return;
++    }
+     bool is_video = preview_latent_tensor_is_video(latents);
+     uint32_t dim  = is_video ? static_cast<uint32_t>(latents.shape()[3]) : static_cast<uint32_t>(latents.shape()[2]);
+     int channels  = get_latent_channel();
+@@ -2131,7 +2675,15 @@ void StableDiffusionGGML::preview_image(int step,
+         uint32_t img_channels = latent_alpha_proj != nullptr ? 4 : 3;
+         uint8_t* data         = (uint8_t*)malloc(frames * img_width * img_height * img_channels * sizeof(uint8_t));
+         GGML_ASSERT(data != nullptr);
+-        preview_latent_video(data, _latents, latent_rgb_proj, latent_rgb_bias, patch_sz, latent_alpha_proj, latent_alpha_bias);
++        // The projection is a per-pixel reduction over the latent channels; give
++        // its rows the tensor executor the rest of the host math already uses.
++        {
++            std::optional<sd::ParallelScope> preview_scope;
++            if (tensor_executor) {
++                preview_scope.emplace(tensor_executor.get());
++            }
++            preview_latent_video(data, _latents, latent_rgb_proj, latent_rgb_bias, patch_sz, latent_alpha_proj, latent_alpha_bias);
++        }
+         sd_image_t* images = (sd_image_t*)malloc(frames * sizeof(sd_image_t));
+         GGML_ASSERT(images != nullptr);
+         for (uint32_t i = 0; i < frames; i++) {
+@@ -2242,6 +2794,11 @@ void StableDiffusionGGML::report_sample_progress(int step,
+         float step_seconds = last_progress_us != nullptr && *last_progress_us > 0
+                                  ? (now - *last_progress_us) / 1000000.f
+                                  : 0.f;
++        // pretty_progress() already forwards to sd_progress_cb when one is
++        // installed (see util.cpp); calling the callback again here made every
++        // denoising step arrive twice. The embedder saw each step twice, and any
++        // UI that reacts to an event (re-labelling the phase, advancing a
++        // counter) did everything twice.
+         pretty_progress(showstep, (int)total_steps, step_seconds);
+         if (last_progress_us != nullptr) {
+             *last_progress_us = now;
+@@ -2295,6 +2852,14 @@ void StableDiffusionGGML::compute_sample_controls(const sd::Tensor<float>& contr
+     *controls = std::move(*control_result);
+ }
+ 
++static bool vae_prefetch_dedup_enabled() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("SD_VAE_PREFETCH_DEDUP");
++        return env == nullptr || env[0] == '\0' || std::atoi(env) != 0;
++    }();
++    return enabled;
++}
++
+ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionModelRunner>& work_diffusion_model,
+                                               bool inverse_noise_scaling,
+                                               const sd::Tensor<float>& init_latent,
+@@ -2342,6 +2907,208 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+ 
+     RunnerEndOnExit sample_control_runner_end{!control_image.empty() && control_net != nullptr ? control_net.get() : nullptr};
+ 
++    // The VAE decoder weights are untouched until decode. Prepare them while the
++    // diffusion model keeps the accelerator busy. When the VAE computes on the
++    // same device, the residency manager stages the decode tensors straight into
++    // their final buffer in the background; host-resident VAE parameters keep the
++    // helper-thread preload fallback. Otherwise (or when direct staging does not
++    // take ownership) the same tensor file ranges can be warmed into the page
++    // cache at the tail of the final denoising step. Both paths are kernel/cache
++    // hints only: the graph and its numerics are unchanged.
++    //
++    // Both paths cover the same decode tensors, so when direct staging owns the
++    // load the page-cache warm-up is skipped by default. SD_VAE_PREFETCH_DEDUP=0
++    // keeps both for A/B; the single-path SD_VAE_PARAM_PREFETCH=0 and
++    // SD_VAE_PREFETCH=0 switches still select either path alone.
++    sd::VaeDecodePrefetch vae_decode_prefetch;
++    bool vae_final_step_eligible                 = false;
++    bool vae_page_prefetch_eligible              = false;
++    bool vae_page_prefetch_deferred              = false;
++    bool vae_page_prefetch_decided               = false;
++    const ModelLoader* vae_page_prefetch_loader  = nullptr;
++    std::map<std::string, ggml_tensor*> vae_page_prefetch_tensors;
++    size_t vae_prefetch_last_index               = 0;
++    size_t vae_prefetch_last_count               = 0;
++    bool final_denoise_step                      = false;
++    struct VaeHostParamPreload {
++        std::shared_ptr<ModelManager> manager;
++        ggml_backend_t vae_backend = nullptr;
++        uintptr_t owner_id         = 0;
++        std::vector<ggml_tensor*> params;
++        std::thread worker;
++        bool started           = false;
++        bool background_active = false;
++
++        static bool background_enabled() {
++            static const bool enabled = [] {
++                const char* env = std::getenv("SD_VAE_PARAM_PREFETCH");
++                return env == nullptr || env[0] == '\0' || std::atoi(env) != 0;
++            }();
++            return enabled;
++        }
++
++        bool background_candidate() const {
++            return background_enabled() && owner_id != 0 && vae_backend != nullptr &&
++                   !sd_backend_is_cpu(vae_backend);
++        }
++
++        bool arm_background() {
++            if (!background_candidate()) {
++                return false;
++            }
++            DeviceMemoryRequest request;
++            request.compute_backend = vae_backend;
++            request.owner_id        = owner_id;
++            if (!manager->fits_compute_backend_capacity(request, params)) {
++                return false;
++            }
++            const WeightPrefetchResult result =
++                manager->prefetch_params_in_background(owner_id, params, nullptr, false);
++            if (result == WeightPrefetchResult::AlreadyResident) {
++                return true;
++            }
++            if (result != WeightPrefetchResult::Scheduled) {
++                return false;
++            }
++            size_t bytes = 0;
++            for (const ggml_tensor* tensor : params) {
++                if (tensor != nullptr) {
++                    bytes += ggml_nbytes(tensor);
++                }
++            }
++            LOG_INFO("prefetching VAE decode params (%zu tensors, %.2f MB) in background",
++                     params.size(), bytes / (1024.0 * 1024.0));
++            return true;
++        }
++
++        // Returns true once the background residency job owns the decode
++        // staging (scheduled or already resident), so decode will not read the
++        // weights from storage.
++        bool start(bool final_step) {
++            if (started) {
++                return background_active;
++            }
++            if (manager == nullptr || params.empty()) {
++                return false;
++            }
++            if (background_candidate()) {
++                if (!final_step) {
++                    return false;
++                }
++                started = true;
++                background_active = arm_background();
++                if (background_active) {
++                    return true;
++                }
++            } else {
++                started = true;
++            }
++            auto preload_manager = manager;
++            auto preload_params  = params;
++            worker = std::thread([preload_manager, preload_params]() {
++                if (!preload_manager->preload_params_to_host(preload_params)) {
++                    LOG_DEBUG("vae host param preload skipped or failed; decode loads them normally");
++                }
++            });
++            return false;
++        }
++        void join() {
++            if (worker.joinable()) {
++                worker.join();
++            }
++        }
++        ~VaeHostParamPreload() {
++            join();
++        }
++    } vae_host_param_preload;
++    struct VaeHostParamOverlapGuard {
++        GGMLRunner* runner               = nullptr;
++        VaeHostParamPreload* preload     = nullptr;
++        sd::VaeDecodePrefetch* prefetch  = nullptr;
++        ~VaeHostParamOverlapGuard() {
++            if (runner != nullptr) {
++                runner->clear_segment_overlap_hooks();
++            }
++            if (preload != nullptr) {
++                preload->join();
++            }
++            if (prefetch != nullptr) {
++                prefetch->stop_and_join();
++            }
++        }
++    } vae_host_param_overlap;
++    if (work_diffusion_model != nullptr && first_stage_model != nullptr && model_manager != nullptr) {
++        std::map<std::string, ggml_tensor*> vae_decode_tensors;
++        if (first_stage_model->get_decode_param_tensors(vae_decode_tensors) && !vae_decode_tensors.empty()) {
++            vae_host_param_preload.manager     = model_manager;
++            vae_host_param_preload.vae_backend = backend_for(SDBackendModule::VAE);
++            vae_host_param_preload.owner_id    = first_stage_model->owner_id();
++            vae_host_param_preload.params.reserve(vae_decode_tensors.size());
++            for (const auto& entry : vae_decode_tensors) {
++                vae_host_param_preload.params.push_back(entry.second);
++            }
++            vae_host_param_overlap.runner   = work_diffusion_model.get();
++            vae_host_param_overlap.preload  = &vae_host_param_preload;
++            vae_host_param_overlap.prefetch = &vae_decode_prefetch;
++            if (!eager_load && !backend_manager.params_backend_is_cpu(SDBackendModule::VAE) &&
++                sd::VaeDecodePrefetch::configured()) {
++                vae_page_prefetch_eligible = true;
++                if (vae_prefetch_dedup_enabled() && vae_host_param_preload.background_candidate()) {
++                    // Direct staging into the compute backend is expected to own
++                    // the decode load; defer arming the page-cache plan until the
++                    // final-step hook knows whether it actually did.
++                    vae_page_prefetch_deferred = true;
++                    vae_page_prefetch_loader   = &model_manager->loader();
++                    vae_page_prefetch_tensors  = vae_decode_tensors;
++                } else {
++                    vae_decode_prefetch.arm(model_manager->loader(), vae_decode_tensors);
++                }
++            }
++            work_diffusion_model->set_segment_overlap_hooks(
++                [&vae_host_param_preload, &vae_decode_prefetch, &vae_final_step_eligible,
++                 &vae_page_prefetch_eligible, &vae_page_prefetch_deferred,
++                 &vae_page_prefetch_decided, &vae_page_prefetch_loader,
++                 &vae_page_prefetch_tensors, &vae_prefetch_last_index,
++                 &vae_prefetch_last_count, &final_denoise_step](size_t index, size_t count) {
++                    vae_prefetch_last_index = index;
++                    vae_prefetch_last_count = count;
++                    if (!final_denoise_step || index + 2 < count) {
++                        return;
++                    }
++                    // Start during the tail of the final denoising step so the
++                    // load is hidden without displacing steady-step page cache.
++                    const bool params_staged = vae_host_param_preload.start(true);
++                    if (vae_page_prefetch_decided || !vae_final_step_eligible ||
++                        !vae_page_prefetch_eligible) {
++                        return;
++                    }
++                    vae_page_prefetch_decided = true;
++                    if (vae_prefetch_dedup_enabled() && params_staged) {
++                        LOG_INFO("skipping VAE decode weight page-cache prefetch: decode params are staged into the compute backend");
++                        return;
++                    }
++                    if (vae_page_prefetch_deferred && !vae_decode_prefetch.armed() &&
++                        vae_page_prefetch_loader != nullptr) {
++                        vae_decode_prefetch.arm(*vae_page_prefetch_loader, vae_page_prefetch_tensors);
++                    }
++                    // The penultimate segment has no heavy next-segment weight
++                    // load queued, so its tail is otherwise idle storage time
++                    // and the warmed pages are consumed by decode moments later.
++                    if (vae_decode_prefetch.armed()) {
++                        vae_decode_prefetch.start();
++                    }
++                },
++                [&vae_host_param_preload, &vae_decode_prefetch,
++                 &vae_prefetch_last_index, &vae_prefetch_last_count]() {
++                    vae_host_param_preload.join();
++                    if (vae_decode_prefetch.started() && vae_prefetch_last_count > 0 &&
++                        vae_prefetch_last_index + 1 >= vae_prefetch_last_count) {
++                        vae_decode_prefetch.stop_and_join();
++                    }
++                });
++        }
++    }
++
+     const bool apply_denoise_mask = !denoise_mask.empty() &&
+                                     std::any_of(denoise_mask.values().begin(), denoise_mask.values().end(),
+                                                 [](float value) { return value != 1.f; });
+@@ -2430,12 +3197,39 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                                                         ? denoiser->noise_scaling(sigmas[0], noise, sampling_init_latent)
+                                                         : sampling_init_latent;
+     sd::Tensor<float> denoised                    = x_t;
++    sd::Tensor<float> noised_input;
++    sd::Tensor<float> scaled_x;
++
++    // Euler evaluates every non-repeated sigma once with a fixed step index; building
++    // the timestep list up front lets the model batch its step-independent
++    // conditioning across steps instead of re-reading the same weights per step.
++    std::vector<float> moss_timesteps_schedule;
++    if (version == VERSION_MOSS_IMAGE && method == EULER_SAMPLE_METHOD && denoiser != nullptr &&
++        std::dynamic_pointer_cast<SefiFlowDenoiser>(denoiser) == nullptr && sigmas.size() >= 2) {
++        for (size_t i = 0; i + 1 < sigmas.size(); ++i) {
++            if (sigmas[i] == sigmas[i + 1]) {
++                continue;
++            }
++            std::vector<float> timesteps = prepare_sample_timesteps(sigmas[i], shifted_timestep);
++            timesteps = process_timesteps(timesteps, sampling_init_latent, denoise_mask, static_cast<int>(i + 1));
++            if (timesteps.size() != 1) {
++                moss_timesteps_schedule.clear();
++                break;
++            }
++            moss_timesteps_schedule.push_back(timesteps[0]);
++        }
++        if (moss_timesteps_schedule.size() < 2) {
++            moss_timesteps_schedule.clear();
++        }
++    }
+ 
+     auto denoise = [&](const sd::Tensor<float>& x, float sigma, int step) -> sd::guidance::GuiderOutput {
++        vae_final_step_eligible = false;
+         if (get_cancel_flag() == SD_CANCEL_ALL) {
+             LOG_VERBOSE("cancelling generation");
+             return {};
+         }
++        final_denoise_step = step == static_cast<int>(steps) || step == -static_cast<int>(steps);
+ 
+         if (step == 1 || step == -1) {
+             pretty_progress(0, (int)steps, 0);
+@@ -2482,7 +3276,8 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+             GGML_ASSERT(target_index > 0 && target_index < sigmas.size());
+             flux3_target_timestep = sd::Tensor<float>::from_vector({sigmas[target_index]});
+         }
+-        sd::Tensor<float> noised_input = x * c_in;
++        noised_input = x;
++        noised_input *= c_in;
+         if (apply_denoise_mask && (version == VERSION_WAN2_2_TI2V || sd_version_is_ltxav(version) || sd_version_is_lingbot_video(version))) {
+             noised_input = noised_input * denoise_mask + sampling_init_latent * (1.0f - denoise_mask);
+         }
+@@ -2554,7 +3349,12 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                 }
+                 diffusion_params.extra = unet_extra;
+             } else if (sd_version_is_sd3(version) || version == VERSION_MOSS_IMAGE) {
+-                diffusion_params.extra = SkipLayerDiffusionExtra{local_skip_layers};
++                SkipLayerDiffusionExtra skip_extra;
++                skip_extra.skip_layers = local_skip_layers;
++                if (version == VERSION_MOSS_IMAGE && !moss_timesteps_schedule.empty()) {
++                    skip_extra.timesteps_schedule = &moss_timesteps_schedule;
++                }
++                diffusion_params.extra = skip_extra;
+             } else if (sd_version_is_flux(version) || sd_version_is_flux2(version) || sd_version_is_longcat(version) || sd_version_is_sefi_image(version)) {
+                 diffusion_params.extra = FluxDiffusionExtra{&guidance_tensor,
+                                                             local_skip_layers};
+@@ -2767,6 +3567,18 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                                                    return extension->is_enabled();
+                                                });
+ 
++        const bool final_sample_step = steps > 0 && static_cast<size_t>(std::abs(step)) == steps;
++        const int final_step_computes = batch_cfg_ok
++                                            ? 1
++                                            : 1 +
++                                                  ((!uncond.empty() && !skip_uncond) ? 1 : 0) +
++                                                  ((!img_uncond.empty() && !skip_img_uncond) ? 1 : 0);
++        // Arm the page-cache warm-up only when the final denoising step's last
++        // work is a single diffusion forward pass, so the hinted bytes cannot
++        // be churned by a trailing CFG/skip-layer pass.
++        vae_final_step_eligible = final_sample_step && final_step_computes == 1 &&
++                                  !(is_skiplayer_step && slg_scale != 0.0f);
++
+         if (batch_cfg_ok) {
+             sd::Tensor<float> batched_out = run_batched_condition(*positive_condition, c_concat_override);
+             if (!batched_out.empty() && batched_out.dim() >= 4 && batched_out.shape()[3] == 2) {
+@@ -2827,7 +3639,15 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+         guidance_input.pred_uncond     = uncond_out.empty() ? nullptr : &uncond_out;
+         guidance_input.pred_img_uncond = img_uncond_out.empty() ? nullptr : &img_uncond_out;
+ 
+-        sd::guidance::GuiderOutput guided = primary_guidance.forward(guidance_input, {}, effective_guidance_scale);
++        sd::guidance::GuiderOutput guided;
++        const bool plain_condition_output = uncond_out.empty() && img_uncond_out.empty() &&
++                                            !needs_uncond_denoised &&
++                                            !(is_skiplayer_step && slg_scale != 0.0f);
++        if (plain_condition_output) {
++            guided.pred = std::move(cond_out);
++        } else {
++            guided = primary_guidance.forward(guidance_input, {}, effective_guidance_scale);
++        }
+         if (guided.pred.empty()) {
+             return {};
+         }
+@@ -2848,9 +3668,16 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+             return {};
+         }
+ 
+-        denoised = guided.pred * c_out + x * c_skip;
++        if (x.shape() == guided.pred.shape()) {
++            denoised = std::move(guided.pred);
++            denoised *= c_out;
++            scaled_x = x;
++            scaled_x *= c_skip;
++            denoised += scaled_x;
++        } else {
++            denoised = guided.pred * c_out + x * c_skip;
++        }
+         sd::guidance::GuiderOutput output;
+-        output.pred = denoised;
+         if (needs_uncond_denoised) {
+             const sd::Tensor<float>& base_uncond = !img_uncond_out.empty()
+                                                        ? img_uncond_out
+@@ -2867,7 +3694,11 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+             preview_image(step, denoised, version, preview.mode, preview.callback, preview.data, false);
+         }
+         report_sample_progress(step, steps, terminal_sigma_is_zero, &last_progress_us);
+-        output.pred = denoised;
++        if (cache_runtime.spectrum_enabled) {
++            output.pred = denoised;
++        } else {
++            output.pred = std::move(denoised);
++        }
+         return output;
+     };
+ 
+@@ -2902,6 +3733,17 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+     if (control_net) {
+         control_net->free_control_ctx();
+     }
++#ifdef GGML_USE_HEXAGON
++    // The diffusion runner releases its workspace and resident weights as this
++    // function returns; keep those rpcmem blocks for the decode graph that
++    // usually follows instead of freeing and re-allocating them.
++    if (first_stage_model != nullptr) {
++        ggml_backend_t vae_backend = backend_manager.runtime_backend(SDBackendModule::VAE);
++        if (vae_backend != nullptr && ggml_backend_is_hexagon(vae_backend)) {
++            ggml_backend_hexagon_rpcmem_pool_begin(4ULL * 1024 * 1024 * 1024);
++        }
++    }
++#endif
+     return x0;
+ }
+ 
+diff --git a/src/pipeline/diffusion_engine.h b/src/pipeline/diffusion_engine.h
+index c7295d8..add9680 100644
+--- a/src/pipeline/diffusion_engine.h
++++ b/src/pipeline/diffusion_engine.h
+@@ -22,6 +22,7 @@
+ #include "model_builders.h"
+ #include "model_manager.h"
+ #include "stable-diffusion.h"
++#include "tokenizers/tokenizer_config.h"
+ 
+ class RNG;
+ struct Denoiser;
+@@ -101,6 +102,11 @@ public:
+     bool disable_prefetch          = false;
+     bool disable_segmented_compute = false;
+     bool eager_load                = false;
++    bool release_conditioner_after_encode = false;
++    bool keep_conditioner_after_encode    = false;
++    // Set between release_text_encoder() and recover_text_encoder(): the
++    // conditioner's weights are not registered with the model manager.
++    bool conditioner_released = false;
+     std::string backend_spec;
+     std::string params_backend_spec;
+     std::string split_mode_spec;
+@@ -194,6 +200,7 @@ public:
+ 
+     std::recursive_mutex execution_mutex;
+     std::unique_ptr<ModelConfig> config_;
++    TokenizerPrefetch tokenizer_prefetch_;
+     RunnerState runner_state_;
+     std::unique_ptr<ConditioningCache> conditioning_cache_;
+     std::vector<ModelManager::LoraSpec> conditioning_loras_;
+@@ -215,6 +222,17 @@ public:
+ 
+     void end_runners();
+ 
++    // Drop the text encoder's weights and buffers (keep its runner and shapes)
++    // so the rest of the draw fits; setup_conditioner_low_memory_hooks() puts
++    // them back when memory runs short and after the loads that needed it.
++    void release_text_encoder();
++    void recover_text_encoder();
++    // Warm the conditioner's initial embedding-table weight(s) in the background.
++    // allocate_on_caller keeps device buffer allocation on the calling thread when
++    // it can overlap other initialization work without concurrent allocations.
++    void prefetch_conditioner_initial_params(bool allocate_on_caller = false);
++    void setup_conditioner_low_memory_hooks();
++
+     bool reset_runners(const RunnerGroups& groups);
+ 
+     bool refresh_model_sources();
+diff --git a/src/pipeline/generation.h b/src/pipeline/generation.h
+index 0bc3913..babe50e 100644
+--- a/src/pipeline/generation.h
++++ b/src/pipeline/generation.h
+@@ -44,11 +44,16 @@ namespace sd::pipeline {
+ 
+     struct ConditionerRunnerEndOnExit {
+         Conditioner* conditioner = nullptr;
+-        ~ConditionerRunnerEndOnExit() {
+-            if (conditioner != nullptr) {
++        bool done                = false;
++        void release_now() {
++            if (conditioner != nullptr && !done) {
+                 conditioner->runner_end();
++                done = true;
+             }
+         }
++        ~ConditionerRunnerEndOnExit() {
++            release_now();
++        }
+     };
+ 
+     // Callers hold ExecutionScope; AnimateDiff reuses the image path within the same scope.
+diff --git a/src/pipeline/image.cpp b/src/pipeline/image.cpp
+index 607ec18..62935b1 100644
+--- a/src/pipeline/image.cpp
++++ b/src/pipeline/image.cpp
+@@ -4,16 +4,27 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
++#include <deque>
+ #include <optional>
++#include <string>
+ 
++#include "core/early_weight_prefetch.h"
++#include "core/te_weight_prefetch.h"
+ #include "core/rng.hpp"
++#include "core/util.h"
++#include "conditioning/conditioning_cache.h"
+ #include "diffusion_engine.h"
+ #include "model/vae/vae.hpp"
++#include "name_conversion.h"
+ #include "request.h"
+ #include "runtime/denoiser.hpp"
+ #include "runtime/image_preprocess.h"
+ #include "upscaler.h"
+ 
++#ifdef GGML_USE_HEXAGON
++#include "ggml-hexagon.h"
++#endif
++
+ namespace sd::pipeline {
+ 
+     struct CircularAxesState {
+@@ -151,6 +162,29 @@ namespace sd::pipeline {
+                                                                                   const RefImageParams& ref_image_params) {
+         int64_t prepare_start_ms = ggml_time_ms();
+ 
++        // The encoder is only needed while a prompt is encoded; this draw decodes
++        // images with the VAE before it encodes, so whatever freed it last gets
++        // it back first.
++        sd->recover_text_encoder();
++        // A conditioning-cache hit skips the encoder entirely; arming the
++        // embedding prefetch would only allocate and load weights that are
++        // joined and dropped by release_text_encoder() (or compete with the
++        // DiT when the encoder is kept). Only arm it when the encode will run.
++        if (!ref_image_params.pass_to_vlm) {
++            ConditionerParams prefetch_params;
++            prefetch_params.text             = request->prompt;
++            prefetch_params.clip_skip        = request->clip_skip;
++            prefetch_params.width            = request->width;
++            prefetch_params.height           = request->height;
++            prefetch_params.ref_image_params = ref_image_params;
++            if (sd->conditioning_cache_ == nullptr ||
++                !sd->conditioning_cache_->contains(prefetch_params)) {
++                sd->prefetch_conditioner_initial_params(false);
++            }
++        } else {
++            sd->prefetch_conditioner_initial_params(false);
++        }
++
+         sd::Tensor<float> init_image_tensor;
+         sd::Tensor<float> control_image_tensor;
+         sd::Tensor<float> mask_image_tensor;
+@@ -492,6 +526,26 @@ namespace sd::pipeline {
+                                           condition_params,
+                                           plan->total_steps);
+         sd->compute_ip_adapter_tokens(sd_img_gen_params->ip_adapter_image, sd_img_gen_params->ip_adapter_strength);
++        // While the encoder loads and runs, the next stage's mapped weights are
++        // cold; warm their first file ranges into the page cache in the
++        // background and stop once conditioning is done. With
++        // SD_PREFETCH_DIT_AFTER_DROP set, launch the diffusion warm-up only
++        // after conditioning (and the optional encoder release) instead.
++        const bool dit_prefetch_eligible = sd->enable_mmap && sd->model_manager != nullptr &&
++                                           sd->backend_manager.params_backend_is_disk(SDBackendModule::DIFFUSION);
++        const bool dit_after_drop = sd::early_weight_prefetch_after_drop();
++        struct EarlyWeightPrefetchStop {
++            bool stop_dit;
++            ~EarlyWeightPrefetchStop() {
++                if (stop_dit) {
++                    sd::stop_early_weight_prefetch();
++                }
++                sd::stop_te_weight_prefetch();
++            }
++        } early_weight_prefetch_stop{!dit_after_drop};
++        if (dit_prefetch_eligible && !dit_after_drop) {
++            sd::start_early_weight_prefetch(sd->model_manager->loader(), is_diffusion_model_name);
++        }
+         int64_t prepare_start_ms         = ggml_time_ms();
+         condition_params.zero_out_masked = false;
+         auto cond                        = sd->get_learned_condition(condition_params);
+@@ -579,6 +633,23 @@ namespace sd::pipeline {
+         int64_t t1 = ggml_time_ms();
+         LOG_INFO("get_learned_condition completed, taking %.2fs", (t1 - prepare_start_ms) * 1.0f / 1000);
+ 
++        // Encoded, so the prompt is in hand and the encoder is dead weight until
++        // the next request: it is released before the VAE and the DiT ask for
++        // memory, and loaded again by the next prompt. Two opt-ins reach here:
++        //   keep_conditioner_after_encode   - never release (this draw only)
++        //   release_conditioner_after_encode - the pre-existing public switch,
++        //     whose documented meaning is "free the encoder once the prompt is
++        //     encoded"; it now goes through the same recoverable path instead of
++        //     tearing the conditioner down, so a second prompt still works.
++        // Neither set: keep the previous behaviour of leaving the encoder alone.
++        (void) conditioner_runner_end;
++        if (sd->release_conditioner_after_encode && !sd->keep_conditioner_after_encode) {
++            sd->release_text_encoder();
++        }
++        if (dit_prefetch_eligible && dit_after_drop) {
++            sd::start_early_weight_prefetch(sd->model_manager->loader(), is_diffusion_model_name);
++        }
++
+         ImageGenerationEmbeds embeds;
+         embeds.img_uncond = std::move(img_uncond);
+         embeds.cond       = std::move(cond);
+@@ -856,6 +927,14 @@ namespace sd::pipeline {
+ 
+         sd->reset_cancel_flag();
+ 
++#ifdef GGML_USE_HEXAGON
++        struct RpcmemPoolEndGuard {
++            ~RpcmemPoolEndGuard() {
++                ggml_backend_hexagon_rpcmem_pool_end();
++            }
++        } rpcmem_pool_end_guard;
++#endif
++
+         int64_t t0            = ggml_time_ms();
+         sd->vae_tiling_params = sd_img_gen_params->vae_tiling_params;
+         GenerationRequest request(sd, sd_img_gen_params);
+@@ -868,6 +947,16 @@ namespace sd::pipeline {
+         request.pm_params = processed_params.pm_params;
+         LOG_INFO("generate_image %dx%d", request.width, request.height);
+ 
++        // Pass numbering restarts here so a second draw in the same process
++        // still reports sampling pass 1 and keeps its previews.
++        sd_reset_preview_passes();
++        // The encoder is reloaded lazily since it was released after the previous
++        // prompt; that load reports through the progress channel and belongs to
++        // the encoding phase, not to weight loading. The stage moves to SAMPLING
++        // just before the denoiser runs; there is no idle value, and within one
++        // draw the phase only ever moves forward.
++        sd_progress_set_stage(SD_PROGRESS_STAGE_ENCODING);
++
+         sd->rng->manual_seed(request.seed);
+         sd->sampler_rng->manual_seed(request.seed);
+         sd->set_flow_shift(sd_img_gen_params->sample_params.flow_shift);
+@@ -901,8 +990,26 @@ namespace sd::pipeline {
+         }
+         ImageGenerationEmbeds embeds = std::move(*embeds_opt);
+         std::vector<sd::Tensor<float>> final_latents;
++        struct PostSamplingPrefetchStop {
++            bool active = false;
++            ~PostSamplingPrefetchStop() {
++                if (active) {
++                    sd::stop_early_weight_prefetch();
++                }
++            }
++            void stop() {
++                if (active) {
++                    sd::stop_early_weight_prefetch();
++                    active = false;
++                }
++            }
++        } post_sampling_prefetch_stop;
++        post_sampling_prefetch_stop.active = sd::early_weight_prefetch_after_drop();
+         int64_t denoise_start = ggml_time_ms();
+         for (int b = 0; b < request.batch_count; b++) {
++#ifdef GGML_USE_HEXAGON
++            ggml_backend_hexagon_rpcmem_pool_end();
++#endif
+             sd_cancel_mode_t cancel = sd->get_cancel_flag();
+             if (cancel == SD_CANCEL_ALL) {
+                 LOG_ERROR("cancelling generation");
+@@ -923,6 +1030,11 @@ namespace sd::pipeline {
+             sd->sampler_rng->manual_seed(cur_seed);
+             sd::Tensor<float> noise = sd::randn_like<float>(latents.init_latent, sd->rng);
+ 
++            // Every phase before this point (reloading the encoder, encoding,
++            // loading the DiT) is reported as encoding; the denoiser is where
++            // the progress channel starts counting steps.
++            sd_progress_set_stage(SD_PROGRESS_STAGE_SAMPLING);
++
+             sd::Tensor<float> x_0 = sd->sample(sd->diffusion_model,
+                                                true,
+                                                latents.init_latent,
+@@ -962,6 +1074,7 @@ namespace sd::pipeline {
+             return false;
+         }
+         int64_t denoise_end = ggml_time_ms();
++        post_sampling_prefetch_stop.stop();
+         LOG_INFO("generating %zu latent images completed, taking %.2fs",
+                  final_latents.size(),
+                  (denoise_end - denoise_start) * 1.0f / 1000);
+@@ -1115,8 +1228,14 @@ namespace sd::pipeline {
+             final_latents = std::move(hires_final_latents);
+         }
+ 
++        // Denoising is over; everything that reports progress from here on is
++        // the VAE decode. Without this the embedder cannot tell "tile 40 of
++        // 140 decoded" from "denoising step 40", because both arrive through
++        // the same progress channel.
++        sd_progress_set_stage(SD_PROGRESS_STAGE_DECODING);
+         int num_images = 0;
+         auto result    = decode_image_outputs(sd, request, final_latents, &num_images);
++        sd_progress_set_stage(SD_PROGRESS_STAGE_SAMPLING);
+         if (result == nullptr) {
+             return false;
+         }
+@@ -1138,6 +1257,9 @@ namespace sd::pipeline {
+ 
+         int64_t t1 = ggml_time_ms();
+         LOG_INFO("generate_image completed in %.2fs", (t1 - t0) * 1.0f / 1000);
++        // Back to the default so a context that outlives this draw (the CLI's
++        // next call, a model switch) does not report under "encoding".
++        sd_progress_set_stage(SD_PROGRESS_STAGE_SAMPLING);
+         if (num_images_out != nullptr) {
+             *num_images_out = num_images;
+         }
+diff --git a/src/pipeline/model_builders.cpp b/src/pipeline/model_builders.cpp
+index 8b85f9b..698e7b1 100644
+--- a/src/pipeline/model_builders.cpp
++++ b/src/pipeline/model_builders.cpp
+@@ -23,6 +23,7 @@
+ #include "model/vae/vae.hpp"
+ #include "model/vae/wan_vae.hpp"
+ #include "model_definition.h"
++#include "tokenizers/tokenizer_config.h"
+ 
+ namespace sd::model_builders {
+ 
+@@ -55,12 +56,23 @@ namespace sd::model_builders {
+     }
+ 
+     bool build_core_runners(const Context& ctx, CoreRunners& runners) try {
++        struct TokenizerPrefetchGuard {
++            TokenizerPrefetch* prefetch = nullptr;
++            ~TokenizerPrefetchGuard() {
++                if (prefetch != nullptr) {
++                    prefetch->reset();
++                }
++            }
++        } prefetch_guard{ctx.tokenizer_prefetch};
+         const auto* sd_ctx_params      = &ctx.params;
+         const auto& tensor_storage_map = ctx.tensor_storage_map;
+         const auto version             = ctx.version;
+         const auto& weight_manager     = ctx.weight_manager;
+         CoreRunners result;
+         TokenizerConfig tokenizers(sd_ctx_params->tokenizer);
++        if (ctx.tokenizer_prefetch != nullptr) {
++            tokenizers.set_prefetch(ctx.tokenizer_prefetch);
++        }
+         if (!ensure_backend_pair(ctx.backends, SDBackendModule::TE) ||
+             !ensure_backend_pair(ctx.backends, SDBackendModule::DIFFUSION)) {
+             return false;
+diff --git a/src/pipeline/model_builders.h b/src/pipeline/model_builders.h
+index bb51ccc..150c9ee 100644
+--- a/src/pipeline/model_builders.h
++++ b/src/pipeline/model_builders.h
+@@ -9,6 +9,7 @@
+ #include "stable-diffusion.h"
+ 
+ class SDBackendManager;
++class TokenizerPrefetch;
+ struct DeviceResidencyManager;
+ struct Conditioner;
+ struct FrozenCLIPVisionEmbedder;
+@@ -33,6 +34,7 @@ namespace sd::model_builders {
+         const String2TensorStorage& tensor_storage_map;
+         SDBackendManager& backends;
+         std::shared_ptr<DeviceResidencyManager> weight_manager;
++        TokenizerPrefetch* tokenizer_prefetch = nullptr;
+     };
+ 
+     struct CoreRunners {
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+index a07b931..5d69fa0 100644
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -19,6 +19,10 @@
+ #include "runtime/denoiser.hpp"
+ #include "runtime/image_preprocess.h"
+ 
++#ifdef GGML_USE_HEXAGON
++#include "ggml-hexagon.h"
++#endif
++
+ namespace sd::pipeline {
+ 
+     static sd_audio_t* waveform_to_sd_audio(const StableDiffusionGGML* sd,
+@@ -1258,6 +1262,11 @@ namespace sd::pipeline {
+         int64_t t1 = ggml_time_ms();
+         LOG_INFO("get_learned_condition completed, taking %.2fs", (t1 - prepare_start_ms) * 1.0f / 1000);
+ 
++        (void) conditioner_runner_end;
++        if (sd->release_conditioner_after_encode && !sd->keep_conditioner_after_encode) {
++            sd->release_text_encoder();
++        }
++
+         return embeds;
+     }
+ 
+@@ -1614,6 +1623,14 @@ namespace sd::pipeline {
+ 
+         sd->reset_cancel_flag();
+ 
++#ifdef GGML_USE_HEXAGON
++        struct RpcmemPoolEndGuard {
++            ~RpcmemPoolEndGuard() {
++                ggml_backend_hexagon_rpcmem_pool_end();
++            }
++        } rpcmem_pool_end_guard;
++#endif
++
+         const RefImageParams ref_image_params = sd->resolve_ref_image_params(sd_vid_gen_params->ref_image_args);
+ 
+         int64_t t0            = ggml_time_ms();
+diff --git a/src/stable-diffusion.cpp b/src/stable-diffusion.cpp
+index bca4b79..d725d82 100644
+--- a/src/stable-diffusion.cpp
++++ b/src/stable-diffusion.cpp
+@@ -341,6 +341,8 @@ void sd_ctx_params_init(sd_ctx_params_t* sd_ctx_params) {
+     sd_ctx_params->disable_segmented_compute = false;
+     sd_ctx_params->batched_cfg               = true;
+     sd_ctx_params->eager_load                = false;
++    sd_ctx_params->release_conditioner_after_encode = false;
++    sd_ctx_params->keep_conditioner_after_encode     = false;
+     sd_ctx_params->enable_mmap               = false;
+     sd_ctx_params->flash_attn_mode           = nullptr;
+     sd_ctx_params->conv_direct_mode          = nullptr;
+@@ -356,6 +358,7 @@ void sd_ctx_params_init(sd_ctx_params_t* sd_ctx_params) {
+     sd_ctx_params->rpc_servers               = nullptr;
+     sd_ctx_params->model_args                = nullptr;
+     sd_ctx_params->pulid_weights_path        = nullptr;
++    sd_ctx_params->weights_override_path     = nullptr;
+ }
+ 
+ char* sd_ctx_params_to_str(const sd_ctx_params_t* sd_ctx_params) {
+@@ -402,6 +405,8 @@ char* sd_ctx_params_to_str(const sd_ctx_params_t* sd_ctx_params) {
+              "auto_fit: %s\n"
+              "flash_attn: %s\n"
+              "flash_attn_mode: %s\n"
++             "release_conditioner_after_encode: %s\n"
++             "keep_conditioner_after_encode: %s\n"
+              "conv_direct_mode: %s\n"
+              "diffusion_flash_attn: %s\n"
+              "sage_attn: %s\n"
+@@ -445,6 +450,8 @@ char* sd_ctx_params_to_str(const sd_ctx_params_t* sd_ctx_params) {
+              BOOL_STR(sd_ctx_params->auto_fit),
+              BOOL_STR(sd_ctx_params->flash_attn),
+              sd_ctx_params->flash_attn_mode && sd_ctx_params->flash_attn_mode[0] ? sd_ctx_params->flash_attn_mode : "auto (legacy flags honored)",
++             sd_ctx_params->release_conditioner_after_encode ? "true" : "false",
++             sd_ctx_params->keep_conditioner_after_encode ? "true" : "false",
+              sd_ctx_params->conv_direct_mode && sd_ctx_params->conv_direct_mode[0] ? sd_ctx_params->conv_direct_mode : "auto (legacy flags honored)",
+              BOOL_STR(sd_ctx_params->diffusion_flash_attn),
+              BOOL_STR(sd_ctx_params->sage_attn),
+@@ -663,11 +670,16 @@ sd_ctx_t* new_sd_ctx(const sd_ctx_params_t* sd_ctx_params) {
+         free(sd_ctx);
+         return nullptr;
+     }
++    // The context that survives a load that does not fit receives the low
++    // memory edge and reloads what it released (see sd_set_low_memory_hooks).
++    sd_ctx->sd->setup_conditioner_low_memory_hooks();
+     return sd_ctx;
+ }
+ 
+ void free_sd_ctx(sd_ctx_t* sd_ctx) {
+     if (sd_ctx->sd != nullptr) {
++        // Only drop the hook if this context owns it.
++        LowMemoryHooksGuard::clear_for(sd_ctx->sd);
+         delete sd_ctx->sd;
+         sd_ctx->sd = nullptr;
+     }

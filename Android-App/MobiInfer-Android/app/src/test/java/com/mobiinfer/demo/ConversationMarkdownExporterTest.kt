@@ -171,4 +171,18 @@ class ConversationMarkdownExporterTest {
         assertEquals("mobiinfer-chat-202612171100.md", ConversationMarkdownExporter.buildSafeExportFileName("2026-12-17 11:00"))
         assertEquals("mobiinfer-chat-export.md", ConversationMarkdownExporter.buildSafeExportFileName("../evil/../../"))
     }
+
+    @Test
+    fun repairsLiteralEscapedNewlinesLikeTheChatBubble() {
+        val turns = listOf(
+            ConversationMarkdownExporter.ExportTurn(ConversationMarkdownExporter.Role.USER, "hi"),
+            ConversationMarkdownExporter.ExportTurn(
+                ConversationMarkdownExporter.Role.ASSISTANT,
+                "## Steps\\n\\n- one\\n- two",
+            ),
+        )
+        val md = ConversationMarkdownExporter.export(turns, "m", "t")!!.markdown
+        assertTrue(md, md.contains("## Steps\n\n- one\n- two"))
+        assertFalse(md, md.contains("\\n"))
+    }
 }

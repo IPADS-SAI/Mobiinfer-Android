@@ -7,9 +7,9 @@ This document is the canonical, mechanically audited inventory of runtime enviro
 | Tier | Description | Variable Count |
 | --- | --- | ---: |
 | **Tier A** | Canonical Public / Supported Parameters | **20** |
-| **Tier B** | Internal Debug, Tuning & Test Switches (default OFF/auto) | **337** |
+| **Tier B** | Internal Debug, Tuning & Test Switches (default OFF/auto) | **331** |
 | **Tier C** | Deprecated Aliases, Superseded Legacy Backends & Bring-Up Probes (removal candidates) | **70** |
-| **Total** | Unique runtime env vars audited across 5 runtime trees (583 read sites) | **427** |
+| **Total** | Unique runtime env vars audited across 5 runtime trees (583 read sites) | **421** |
 
 > **Single-Point Config Architecture**: All 5 runtime trees now parse MobiInfer-owned environment variables through authoritative typed config modules with injectable lookup callbacks and deterministic effective-config summaries (`[hexagon-cfg]`, `[ctx-cfg]`, `[kv-cfg]`, `[moe-cfg]`, `[model-cfg]`, `[android-cfg]`, `[server-cfg]`, `[spec-cfg]`), eliminating scattered `getenv()` / `__system_property_get()` calls from hot paths while preserving untouched upstream `llama.cpp` core lookups.
 
@@ -142,19 +142,13 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `GGML_HEXAGON_VTCM_PIN` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:488` |
 | `GGML_HEXAGON_VTCM_SIZE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:596` |
 
-### MoE Runtime, Prefetch & Chunk-Paging Internal Switches (136)
+### MoE Runtime, Prefetch & Chunk-Paging Internal Switches (130)
 
 | Variable | Read Sites (Owner) |
 | --- | --- |
 | `LLAMA_MOE_ADVANCE_SPARE` | `src/llama-moe-env.cpp:602` |
 | `LLAMA_MOE_AUDIT_SPARE` | `src/llama-moe-env.cpp:603` |
-| `LLAMA_MOE_AUTO_CHECK_MS` | `tools/server/server-runtime-config.h:147` |
-| `LLAMA_MOE_AUTO_COOLDOWN_MS` | `tools/server/server-runtime-config.h:145` |
-| `LLAMA_MOE_AUTO_HIGH_MB` | `tools/server/server-runtime-config.h:142` |
-| `LLAMA_MOE_AUTO_LOW_MB` | `tools/server/server-runtime-config.h:141` |
-| `LLAMA_MOE_AUTO_NEED_MB` | `tools/server/server-runtime-config.h:143` |
-| `LLAMA_MOE_AUTO_TARGET` | `tools/server/server-runtime-config.h:148` |
-| `LLAMA_MOE_AUTO_WINDOW` | `tools/server/server-runtime-config.h:139` |
+| `LLAMA_MOE_AUTO_LOW_MB` | `tools/server/server-context-kvsnap.cpp:291` |
 | `LLAMA_MOE_BOOT_STEP_CHUNKS` | `src/llama-moe-env.cpp:573`, `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1628` |
 | `LLAMA_MOE_BOOT_WINDOW` | `src/llama-moe-env.cpp:572`, `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1623` |
 | `LLAMA_MOE_CHUNK_BUDGET_CHUNKS` | `src/llama-moe-env.cpp:565`, `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1667` |
@@ -196,7 +190,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_DSP_STAGE2_STREAK` | `src/llama-moe-env.cpp:489` |
 | `LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE` | `src/llama-moe-env.cpp:491` |
 | `LLAMA_MOE_DUMMY_READ` | `src/llama-moe-env.cpp:686` |
-| `LLAMA_MOE_DYNAMIC_WINDOW` | `src/llama-model.cpp:2489`, `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1819`, `tools/server/server-runtime-config.h:140` |
+| `LLAMA_MOE_DYNAMIC_WINDOW` | `src/llama-model.cpp:2489`, `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1819` |
 | `LLAMA_MOE_EXPERT_ORDER` | `src/llama-moe-env.cpp` (`llama_moe_env_config::expert_order` / `expert_order_enabled()`) |
 | `LLAMA_MOE_FADVISE_RANDOM` | `src/llama-moe-env.cpp:483` |
 | `LLAMA_MOE_GLOBAL_FLOOR` | `src/llama-moe-env.cpp:593` |

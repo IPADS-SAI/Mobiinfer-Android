@@ -245,6 +245,10 @@ protected:
 using value_int = std::shared_ptr<value_int_t>;
 
 
+// format a finite double the way Python's float.__repr__ (and json.dumps) does: shortest round-trip digits,
+// fixed notation for 1e-4 <= |v| < 1e16 (always with a fractional part), scientific otherwise
+std::string float_to_repr(double v);
+
 struct value_float_t : public value_t {
     value val;
     value_float_t(double v) {
@@ -256,10 +260,7 @@ struct value_float_t : public value_t {
     virtual double as_float() const override { return val_flt; }
     virtual int64_t as_int() const override { return val_int; }
     virtual string as_string() const override {
-        std::string out = std::to_string(val_flt);
-        out.erase(out.find_last_not_of('0') + 1, std::string::npos); // remove trailing zeros
-        if (out.back() == '.') out.push_back('0'); // leave one zero if no decimals
-        return out;
+        return float_to_repr(val_flt);
     }
     virtual bool as_bool() const override {
         return val_flt != 0.0;

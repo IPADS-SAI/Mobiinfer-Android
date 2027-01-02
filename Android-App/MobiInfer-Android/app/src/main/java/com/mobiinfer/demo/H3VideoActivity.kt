@@ -1,31 +1,37 @@
 package com.mobiinfer.demo
 
 import android.content.ContentValues
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
-import android.view.View
-import android.widget.MediaController
-import android.widget.TextView
 import android.widget.Toast
-import android.widget.VideoView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.ViewCompat
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
-import com.google.android.material.button.MaterialButton
-import com.google.android.material.button.MaterialButtonToggleGroup
-import com.google.android.material.progressindicator.LinearProgressIndicator
-import com.google.android.material.textfield.TextInputEditText
+import com.mobiinfer.demo.ui.theme.MobiColors
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
@@ -41,11 +47,15 @@ class H3VideoActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_MODEL_ID = "h3_model_id"
         const val EXTRA_PROMPT = "h3_prompt"
+        internal const val VIDEO_FRAMES_45S = 107
+        internal const val VIDEO_FRAMES_66S = 158
         private const val TAG = "H3VideoActivity"
+        private const val STATE_PROMPT = "h3_state_prompt"
+        private const val STATE_FRAMES = "h3_state_frames"
+        private const val STATE_OUTPUT = "h3_state_output"
+        private const val STATE_STATUS = "h3_state_status"
         private const val VIDEO_WIDTH = 512
         private const val VIDEO_HEIGHT = 288
-        private const val VIDEO_FRAMES_45S = 107
-        private const val VIDEO_FRAMES_66S = 158
         private const val VIDEO_FRAMES_DEFAULT = VIDEO_FRAMES_66S
         private const val VIDEO_FPS = 24
         // Two 320 px tiles cover the 512 px frame with 128 px of overlap.
@@ -54,57 +64,42 @@ class H3VideoActivity : AppCompatActivity() {
     }
 
     private var model: ModelInfo? = null
-    private var engine: ImageEngine? = null
     private var generationJob: Job? = null
     private var isGenerating = false
     private var lastOutput: File? = null
 
-    private lateinit var etPrompt: TextInputEditText
-    private lateinit var btnGenerate: MaterialButton
-    private lateinit var framesToggle: MaterialButtonToggleGroup
-    private var selectedFrames = VIDEO_FRAMES_DEFAULT
-    private lateinit var btnSave: MaterialButton
-    private lateinit var progress: LinearProgressIndicator
-    private lateinit var tvStatus: TextView
-    private lateinit var tvOutput: TextView
-    private lateinit var videoView: VideoView
+    private var prompt by mutableStateOf("")
+    private var selectedFrames by mutableIntStateOf(VIDEO_FRAMES_DEFAULT)
+    private var isBusy by mutableStateOf(false)
+    private var generateEnabled by mutableStateOf(false)
+    private var sharedImageBusy by mutableStateOf(false)
+    private var statusText by mutableStateOf("")
+    private var videoPath by mutableStateOf<String?>(null)
+    private var outputPath by mutableStateOf<String?>(null)
+    private var saveVisible by mutableStateOf(false)
+    private var saveEnabled by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_h3_video)
         // An HTP run can take ~10 minutes and must not hit the display timeout.
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { v, insets ->
-            val bars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
-        }
+        configureSystemBars()
 
-        etPrompt = findViewById(R.id.et_h3_prompt)
-        val prefillPrompt = intent.getStringExtra(EXTRA_PROMPT)?.trim().orEmpty()
-        if (prefillPrompt.isNotEmpty()) {
-            etPrompt.setText(prefillPrompt)
-            etPrompt.setSelection(etPrompt.text?.length ?: 0)
-        }
-        btnGenerate = findViewById(R.id.btn_h3_generate)
-        btnSave = findViewById(R.id.btn_h3_save)
-        progress = findViewById(R.id.progress_h3)
-        tvStatus = findViewById(R.id.tv_h3_status)
-        tvOutput = findViewById(R.id.tv_h3_output)
-        videoView = findViewById(R.id.vv_h3_preview)
-        framesToggle = findViewById(R.id.toggle_h3_frames)
-        framesToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            selectedFrames = when (checkedId) {
-                R.id.btn_h3_frames_45s -> VIDEO_FRAMES_45S
-                else -> VIDEO_FRAMES_66S
+        val restoredPrompt = savedInstanceState?.getString(STATE_PROMPT)
+        if (restoredPrompt != null) {
+            prompt = restoredPrompt
+        } else {
+            prompt = getString(R.string.h3_video_prompt_default)
+            val prefillPrompt = intent.getStringExtra(EXTRA_PROMPT)?.trim().orEmpty()
+            if (prefillPrompt.isNotEmpty()) {
+                prompt = prefillPrompt
             }
-            if (!isGenerating) updateReadyStatus()
         }
-        framesToggle.check(R.id.btn_h3_frames_66s)
-
-        findViewById<MaterialButton>(R.id.btn_h3_back).setOnClickListener { finishOrWarn() }
+        val restoredFrames = savedInstanceState?.getInt(STATE_FRAMES, 0) ?: 0
+        if (restoredFrames == VIDEO_FRAMES_45S || restoredFrames == VIDEO_FRAMES_66S) {
+            selectedFrames = restoredFrames
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 finishOrWarn()
@@ -118,25 +113,84 @@ class H3VideoActivity : AppCompatActivity() {
             ?: ModelInfo.AVAILABLE_MODELS.firstOrNull { it.isH3Video }
         model = resolved
         if (resolved == null) {
-            tvStatus.setText(R.string.h3_video_model_missing)
-            btnGenerate.isEnabled = false
-            return
-        }
-        if (!LlamaEngine.modelsExist(this, resolved)) {
-            tvStatus.text = getString(R.string.h3_video_model_missing_named, resolved.displayName)
-            btnGenerate.isEnabled = false
-            return
+            statusText = getString(R.string.h3_video_model_missing)
+        } else if (!LlamaEngine.modelsExist(this, resolved)) {
+            statusText = getString(R.string.h3_video_model_missing_named, resolved.displayName)
+        } else {
+            generateEnabled = true
+            updateReadyStatus()
+            val eng = ImageEngine.getInstance(applicationContext)
+            sharedImageBusy = DualStackArbitrator.isImageActive || eng.isGenerating ||
+                eng.state.value is ImageState.LoadingModel
+            lifecycleScope.launch {
+                combine(DualStackArbitrator.activeStackFlow, eng.state) { _, state ->
+                    DualStackArbitrator.isImageActive || eng.isGenerating ||
+                        state is ImageState.Generating || state is ImageState.LoadingModel
+                }.collect { sharedImageBusy = it }
+            }
         }
 
-        updateReadyStatus()
-        engine = ImageEngine.getInstance(applicationContext)
-        btnGenerate.setOnClickListener { startGeneration() }
-        btnSave.setOnClickListener { saveToGallery() }
+        val restoredOutput = savedInstanceState?.getString(STATE_OUTPUT)?.let(::File)
+        if (restoredOutput != null && restoredOutput.exists() && restoredOutput.length() > 0L) {
+            lastOutput = restoredOutput
+            outputPath = restoredOutput.absolutePath
+            videoPath = restoredOutput.absolutePath
+            saveVisible = true
+            saveEnabled = true
+            val restoredStatus = savedInstanceState.getString(STATE_STATUS)
+            if (!restoredStatus.isNullOrBlank()) {
+                statusText = restoredStatus
+            }
+        }
+
+        setContentView(ComposeView(this).apply {
+            setContent {
+                H3VideoScreen(
+                    prompt = prompt,
+                    selectedFrames = selectedFrames,
+                    busy = isBusy,
+                    generateEnabled = generateEnabled && !sharedImageBusy,
+                    statusText = statusText,
+                    videoPath = videoPath,
+                    outputPath = outputPath,
+                    saveVisible = saveVisible,
+                    saveEnabled = saveEnabled,
+                    onPromptChange = { prompt = it },
+                    onFramesSelected = { frames ->
+                        if (!isBusy && frames != selectedFrames) {
+                            selectedFrames = frames
+                            updateReadyStatus()
+                        }
+                    },
+                    onGenerate = { startGeneration() },
+                    onBack = { finishOrWarn() },
+                    onSave = { saveToGallery() },
+                )
+            }
+        })
+    }
+
+    @Suppress("DEPRECATION")
+    private fun configureSystemBars() {
+        val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        val background = if (dark) MobiColors.Dark.background else MobiColors.Light.background
+        window.setBackgroundDrawable(ColorDrawable(background.toArgb()))
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
     }
 
     private fun updateReadyStatus() {
+        if (!generateEnabled) return
         val m = model ?: return
-        tvStatus.text = getString(
+        statusText = getString(
             R.string.h3_video_ready,
             m.displayName,
             VIDEO_WIDTH,
@@ -157,140 +211,127 @@ class H3VideoActivity : AppCompatActivity() {
     }
 
     private fun startGeneration() {
+        if (!generateEnabled || isGenerating) return
         val m = model ?: return
-        val eng = engine ?: return
-        if (isGenerating) return
-        val prompt = etPrompt.text?.toString()?.trim().orEmpty()
-        if (prompt.isEmpty()) {
+        if (DualStackArbitrator.isImageActive || ImageEngine.getInstanceOrNull()?.isGenerating == true) {
+            return
+        }
+        val promptText = prompt.trim()
+        if (promptText.isEmpty()) {
             Toast.makeText(this, R.string.h3_video_prompt_empty, Toast.LENGTH_SHORT).show()
             return
         }
         val frames = selectedFrames
         isGenerating = true
-        setBusy(true)
-        tvStatus.setText(R.string.h3_video_unloading_chat)
-        generationJob = lifecycleScope.launch {
+        updateBusy(true)
+        statusText = getString(R.string.h3_video_unloading_chat)
+        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
-                // H3 needs the whole phone: release the chat LLM before the ~21 GB stack loads.
-                if (LlamaEngine.loadedModelId != null) {
-                    val llama = LlamaEngine.getInstance(applicationContext)
-                    ChatModelRelease.forImage(llama, cancelGenerationFirst = true)
-                    System.gc()
-                }
-                tvStatus.setText(R.string.h3_video_loading)
-                if (eng.isLoaded) eng.destroyIfLoaded()
-                val session = ImageModelSession.forModel(
-                    applicationContext,
-                    m,
-                    // Both 4.5s and 6.6s exceed the 56-frame budget and need 4 GB.
-                    maxVramOverride = "4",
-                )
-                val loaded = withContext(Dispatchers.IO) { eng.loadModel(session) }
-                if (!loaded) {
-                    fail(getString(R.string.h3_video_load_failed, eng.lastError ?: "unknown"))
-                    return@launch
-                }
-                tvStatus.text = getString(
-                    R.string.h3_video_generating_for,
-                    frames / VIDEO_FPS.toFloat(),
-                    estimatedMinutes(frames),
-                )
                 val started = System.currentTimeMillis()
-                val seed = LlamaEngine.getImageGenSeed(applicationContext)
-                val result = eng.generateVideo(
-                    prompt = prompt,
-                    width = VIDEO_WIDTH,
-                    height = VIDEO_HEIGHT,
-                    frames = frames,
-                    fps = VIDEO_FPS,
-                    steps = 2,
-                    cfg = 1.0f,
-                    seed = seed,
-                    vaeTileSize = VAE_TILE_W,
-                    vaeTileHeight = VAE_TILE_H,
-                    temporalTiling = true,
+                val request = ImageLocalApiServer.VideoRequest(
+                    modelId = m.id, prompt = promptText, width = VIDEO_WIDTH, height = VIDEO_HEIGHT,
+                    frames = frames, fps = VIDEO_FPS, seed = LlamaEngine.getImageGenSeed(applicationContext),
+                    vaeTileSize = VAE_TILE_W, vaeTileHeight = VAE_TILE_H,
                 )
-                if (result == null) {
-                    fail(getString(R.string.h3_video_generate_failed, eng.lastError ?: "unknown"))
-                    return@launch
+                val requestedPath = File(File(filesDir, "h3_videos"), "h3_${UUID.randomUUID()}.mp4").absolutePath
+                val enabled = ImageEngine.serverFirstVideoEnabled
+                val endpoint = if (enabled) ImageLocalApiController.ensureSilentLoopbackListener(applicationContext) else null
+                var lastProgressStage: Int? = null
+                var lastProgressLabel: String? = null
+                val progress: (Int, String?) -> Unit = { stage, label ->
+                    if (stage != lastProgressStage || label != lastProgressLabel) {
+                        lastProgressStage = stage
+                        lastProgressLabel = label
+                        runOnUiThread {
+                            if (isGenerating && !isDestroyed) updateGenerationStatus(stage, label, frames)
+                        }
+                    }
                 }
-                tvStatus.setText(R.string.h3_video_muxing)
-                val outDir = File(filesDir, "h3_videos").apply { mkdirs() }
-                val outFile = File(outDir, "h3_${started}_seed${result.seed}.mp4")
-                val muxed = withContext(Dispatchers.IO) {
-                    H3VideoMuxer.mux(
-                        rgb = result.rgb,
-                        width = result.width,
-                        height = result.height,
-                        frames = result.frames,
-                        fps = result.fps,
-                        pcm = result.pcm,
-                        sampleRate = result.sampleRate,
-                        channels = result.channels,
-                        sampleCount = result.sampleCount,
-                        outFile = outFile,
-                    )
-                }
-                if (!muxed || !outFile.exists() || outFile.length() == 0L) {
-                    fail(getString(R.string.h3_video_mux_failed))
-                    return@launch
-                }
+                val completed = if (ServerFirstMediaBridge.shouldUseServerFirst(enabled, endpoint)) {
+                    try {
+                        LocalImageVideoServerClient.streamVideoGeneration(requireNotNull(endpoint), request, requestedPath) { event ->
+                            if (event is LocalImageVideoServerClient.Event.Progress) progress(event.stage, event.label)
+                        }
+                    } catch (_: LocalImageVideoServerClient.ListenerUnavailable) {
+                        null
+                    }
+                } else null
+                val result = if (completed == null) {
+                    ImageLocalApiController.generateVideoDirect(applicationContext, request, requestedPath, progress)
+                } else null
+                val outFile = File(completed?.filePath ?: requireNotNull(result?.filePath))
+                val seed = completed?.seed ?: requireNotNull(result).seedUsed
+                val sampleRate = completed?.sampleRate ?: result?.sampleRate
+                val channels = completed?.channels ?: result?.channels
                 lastOutput = outFile
                 val elapsedSec = TimeUnit.MILLISECONDS.toSeconds(System.currentTimeMillis() - started)
-                val audioNote = if (result.sampleCount > 0L) {
-                    getString(R.string.h3_video_audio_info, result.sampleRate, result.channels)
+                val audioNote = if (sampleRate != null && channels != null) {
+                    getString(R.string.h3_video_audio_info, sampleRate, channels)
                 } else {
                     ""
                 }
-                tvStatus.text = getString(
+                statusText = getString(
                     R.string.h3_video_done,
                     elapsedSec,
                     outFile.length() / (1024f * 1024f),
-                    result.seed,
+                    seed,
                     audioNote,
                 )
-                tvOutput.text = outFile.absolutePath
-                tvOutput.visibility = View.VISIBLE
-                btnSave.isEnabled = true
-                btnSave.visibility = View.VISIBLE
-                videoView.setVideoPath(outFile.absolutePath)
-                val controller = MediaController(this@H3VideoActivity)
-                controller.setAnchorView(videoView)
-                videoView.setMediaController(controller)
-                videoView.setOnPreparedListener { mp ->
-                    mp.isLooping = true
-                    videoView.start()
-                }
-                videoView.visibility = View.VISIBLE
+                outputPath = outFile.absolutePath
+                saveEnabled = true
+                saveVisible = true
+                videoPath = outFile.absolutePath
             } catch (e: CancellationException) {
+                statusText = getString(R.string.reply_stopped)
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "H3 video generation failed", e)
-                fail(getString(R.string.h3_video_generate_failed, e.message ?: e.javaClass.simpleName))
+                val code = when (e) {
+                    is LocalImageVideoServerClient.MediaException -> e.error.code
+                    is ImageLocalApiServer.HttpError -> e.errorCode
+                    else -> null
+                }
+                val detail = when (code) {
+                    "llm_busy" -> getString(R.string.image_llm_busy_conflict)
+                    "engine_busy" -> getString(R.string.image_api_busy_interactive_conflict)
+                    "tts_busy" -> getString(R.string.tts_generating)
+                    else -> e.message ?: e.javaClass.simpleName
+                }
+                val message = if (code == "model_load_failed") getString(R.string.h3_video_load_failed, detail)
+                    else getString(R.string.h3_video_generate_failed, detail)
+                fail(message)
             } finally {
                 isGenerating = false
-                setBusy(false)
+                updateBusy(false)
+                if (isDestroyed) releaseH3EngineIfFinished()
             }
         }
+        generationJob = job
+        GenerationForegroundService.track(this, GenerationForegroundServicePolicy.Task.VIDEO, job)
+        job.start()
+    }
+
+    private fun updateGenerationStatus(stage: Int, label: String?, frames: Int) {
+        val next = when {
+            label == "muxing" -> getString(R.string.h3_video_muxing)
+            stage == ImageEngine.STAGE_LOADING -> getString(R.string.h3_video_loading)
+            stage in ImageEngine.STAGE_ENCODING..ImageEngine.STAGE_DECODING -> getString(
+                R.string.h3_video_generating_for, frames / VIDEO_FPS.toFloat(), estimatedMinutes(frames),
+            )
+            else -> return
+        }
+        if (statusText != next) statusText = next
     }
 
     private fun fail(message: String) {
-        tvStatus.text = message
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        statusText = message
+        if (!isDestroyed && !isFinishing && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
     }
 
-    private fun setBusy(busy: Boolean) {
-        progress.visibility = if (busy) View.VISIBLE else View.GONE
-        btnGenerate.isEnabled = !busy
-        btnGenerate.text = if (busy) {
-            getString(R.string.h3_video_generating_short)
-        } else {
-            getString(R.string.h3_video_generate)
-        }
-        etPrompt.isEnabled = !busy
-        for (i in 0 until framesToggle.childCount) {
-            framesToggle.getChildAt(i).isEnabled = !busy
-        }
+    private fun updateBusy(busy: Boolean) {
+        isBusy = busy
     }
 
     private fun saveToGallery() {
@@ -341,11 +382,29 @@ class H3VideoActivity : AppCompatActivity() {
         return true
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_PROMPT, prompt)
+        outState.putInt(STATE_FRAMES, selectedFrames)
+        outState.putString(STATE_OUTPUT, lastOutput?.absolutePath)
+        if (!isGenerating) {
+            outState.putString(STATE_STATUS, statusText)
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         generationJob?.cancel()
-        if (!isGenerating) {
-            runCatching { engine?.destroy() }
+        releaseH3EngineIfFinished()
+    }
+
+    private fun releaseH3EngineIfFinished() {
+        if (isFinishing && !isChangingConfigurations && !ImageLocalApiController.isRunning &&
+            !isGenerating && !DualStackArbitrator.isProcessImageBusy()
+        ) {
+            val eng = ImageEngine.getInstanceOrNull() ?: return
+            val loadedModelId = eng.loadedSession?.modelId ?: return
+            if (loadedModelId == model?.id) DualStackArbitrator.destroyImageEngineAsync(eng)
         }
     }
 }

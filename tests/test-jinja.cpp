@@ -948,6 +948,22 @@ static void test_literals(testing & t) {
         "3.14"
     );
 
+    test_template(t, "float formatting matches python repr",
+        "{{ x }}|{{ x | tojson }}|{{ x | string }}|{{ [y, z, w] | tojson }}|{{ y }}|{{ z }}",
+        {{"x", 37.7749295}, {"y", 1234567.89}, {"z", 1e-7}, {"w", 100.0}},
+        "37.7749295|37.7749295|37.7749295|[1234567.89, 1e-07, 100.0]|1234567.89|1e-07"
+    );
+    test_template(t, "float formatting: shortest repr at powers of two",
+        "{{ a }}|{{ b | tojson }}|{{ c | string }}",
+        {{"a", 5.9604644775390625e-08}, {"b", 618970019642690137449562112.0}, {"c", -0.0}},
+        "5.960464477539063e-08|6.189700196426902e+26|-0.0"
+    );
+    test_template(t, "non-finite floats: repr for string, json.dumps for tojson",
+        "{% set x = s | float %}{{ x }}|{{ x | string }}|{{ x | safe }}|{{ x | tojson }}",
+        {{"s", "-inf"}},
+        "-inf|-inf|-inf|-Infinity"
+    );
+
     test_template(t, "string|tojson",
         "{{ 'hello' | tojson }}",
         json::object(),

@@ -19,6 +19,7 @@
 #include <functional>
 
 #include "omni_async_pipeline.h"
+#include "omni_htp_arbiter.h"
 #include <atomic>
 #include <map>
 #include <random>
@@ -32,6 +33,7 @@ struct vision_ctx;
 struct vision_image_u8;
 struct audition_ctx;
 struct audition_audio_f32;
+struct audition_audio_u8;
 struct audition_prefix_state;
 struct common_speculative;
 
@@ -297,14 +299,67 @@ struct projector_model {
 // A final callback with zero samples marks the end of audio for the turn.
 using audio_output_cb_t = std::function<void(const float * samples, int n_samples, int sample_rate, bool is_final, uint64_t generation)>;
 
+// Optional internal encoder hooks (nullptr in production; used by host concurrency tests).
+// The audio hook receives only the path; it is empty for in-memory (aud_wav) audio.
+using omni_duplex_vision_encode_hook_t = std::function<bool(
+    const std::string & img_fname,
+    const vision_image_u8 * raw_rgb,
+    int max_slice_nums,
+    std::vector<std::vector<float>> & vision_embed_out,
+    OmniVisionGridInfo * grid_out,
+    double * encode_ms_out)>;
+using omni_duplex_audio_encode_hook_t = std::function<bool(
+    const std::string & aud_fname,
+    int hidden_size,
+    std::vector<float> & audio_embed_out)>;
+
+// Per-invocation B=1 accounting; only the decode worker writes this state.
+// End-token/unit-close evaluations are excluded, matching the existing b1_calls.
+struct OmniDuplexB1Stats {
+    enum Reason { step0, no_rows, empty_draft, suspended, unavailable, reason_count };
+    struct Bucket { int64_t calls = 0; double ms = 0; };
+    int64_t b1_calls = 0;
+    double b1_ms = 0;
+    std::array<Bucket, reason_count> reasons{};
+    Bucket empty_confidence; // subset of empty_draft, not an additional reason
+
+    static Reason target_only_reason(int decode_step, bool has_spec, bool is_suspended) {
+        if (decode_step == 0) { return step0; }
+        if (is_suspended) { return suspended; }
+        return has_spec ? empty_draft : unavailable;
+    }
+
+    void record(Reason reason, double ms = 0, bool confidence = false) {
+        ++b1_calls;
+        b1_ms += ms;
+        ++reasons[reason].calls;
+        reasons[reason].ms += ms;
+        if (reason == empty_draft && confidence) {
+            ++empty_confidence.calls;
+            empty_confidence.ms += ms;
+        }
+    }
+
+    void add(const OmniDuplexB1Stats & other) {
+        b1_calls += other.b1_calls;
+        b1_ms += other.b1_ms;
+        for (size_t i = 0; i < reasons.size(); ++i) {
+            reasons[i].calls += other.reasons[i].calls;
+            reasons[i].ms += other.reasons[i].ms;
+        }
+        empty_confidence.calls += other.empty_confidence.calls;
+        empty_confidence.ms += other.empty_confidence.ms;
+    }
+};
+
 #ifdef __ANDROID__
 struct OmniDuplexPerf {
-    struct Turn {
+    struct Turn : OmniDuplexB1Stats {
         uint64_t id = 0;
         const char * outcome = nullptr;
         double vpm_ms = 0, apm_ms = 0, prefill_ms = 0, decode_ms = 0;
-        double draft_ms = 0, verify_ms = 0, b1_ms = 0, tts_wait_ms = 0;
-        int64_t b1_calls = 0, verify_calls = 0;
+        double draft_ms = 0, verify_ms = 0, tts_wait_ms = 0;
+        int64_t verify_calls = 0;
         double tts_ms = 0, tts_audio_ms = 0, t2w_ms = 0, audio_ms = 0;
         int64_t silent_elided = 0, prefill_tok = 0, decode_tok = 0;
         int64_t dspark_drafted = 0, dspark_accepted = 0, vpm_frames = 0;
@@ -395,6 +450,7 @@ struct OmniDuplexPrefixKey {
 };
 
 struct omni_context {
+    OmniDuplexB1Stats last_decode_b1; // Read only after duplex_do_decode returns; ms is Android-only.
 #ifdef __ANDROID__
     OmniDuplexPerf duplex_perf;
 #endif
@@ -428,6 +484,8 @@ struct omni_context {
     struct llama_context * ctx_tts_llama = NULL;
     struct llama_model * model_tts = NULL;
     struct common_sampler * ctx_tts_sampler = NULL;
+    ggml_threadpool_t tts_threadpool = nullptr; // Non-owning; managed by omni_attach/free_tts_context.
+    int tts_threadpool_n_threads = 0;           // Worker count of tts_threadpool (>0 when attached).
     std::vector<float> tts_logits;
     std::vector<float> tts_code_embedding;
     std::vector<std::pair<float, int>> tts_candidates;
@@ -457,7 +515,20 @@ struct omni_context {
     // A key marks the existing rollover snapshot as reusable across calls on this engine.
     bool retain_duplex_prefix = false;
     std::optional<OmniDuplexPrefixKey> duplex_prefix_key;
+    std::shared_ptr<struct OmniPrefixSnapshot> prefix_snapshot;
     std::shared_ptr<const audition_prefix_state> duplex_audio_prefix;
+    // A retained duplex prefix set aside while an uncached system prompt
+    // (the post-call transcription) owns the rollover snapshot.
+    struct ParkedDuplexPrefix {
+        OmniDuplexPrefixKey key;
+        std::shared_ptr<const audition_prefix_state> audio;
+        std::vector<uint8_t> llm;
+        std::vector<uint8_t> draft;
+        std::vector<llama_token> spec_tokens;
+        int n_past = 0;
+        OmniCanvasPosState canvas_pos;
+    };
+    std::optional<ParkedDuplexPrefix> parked_duplex_prefix;
 
     // Dynamic LLM hidden size (replaces hardcoded 4096)
     int llm_n_embd = 0;
@@ -609,6 +680,17 @@ struct omni_context {
     // 通过 /v1/stream/update_session_config 的 "tts_temperature" 字段透传
     float tts_temperature = 0.8f;
 
+    // Audio-first duplex vision Drop-stale budget (ms).
+    // > 0: non-blocking audio + latest-frame-wins vision slot with stale cutoff (default 400 ms).
+    //   0: pure zero-wait async vision attachment without pre-encode stale timeout.
+    // < 0: legacy strict synchronous VPM/APM rendezvous fallback.
+    int duplex_vision_budget_ms = 400;
+
+    // Optional internal encoder hooks (nullptr in production; used by host concurrency tests).
+    std::atomic<bool> duplex_vision_hook_active{false};
+    omni_duplex_vision_encode_hook_t duplex_vision_encode_hook;
+    omni_duplex_audio_encode_hook_t  duplex_audio_encode_hook;
+
     // 是否启用双工模式
     // simplex: 单工模式，用户说完后模型回复，回复完用户再说
     // duplex: 双工模式，模型可以在任意时刻决定听/说切换
@@ -668,6 +750,10 @@ struct omni_context {
     // llama inference mutex - 保护 ctx_llama 的推理操作
     std::mutex llama_mtx;
 
+    // Fine-grained shared-HTP0 baton enabling MoE UFS-bubble interleaving with Vision
+    OmniHtpArbiter htp_arbiter;
+    bool htp_bubble_yield_enabled = true;
+
     // Serializes APM GPU encode and Token2Wav Vulkan DiT inference on shared mobile GPU (Vulkan0)
     bool token2wav_use_vulkan = false;
     std::mutex vulkan_mtx;
@@ -710,9 +796,16 @@ struct omni_context {
     
     // head_code: Linear layer (hidden_size=768 -> num_audio_tokens=6562)
     // Note: num_vq=1, so we only need one head_code layer
-    float * head_code_weight = nullptr;  // (768, 6562) - stored as (hidden_size, num_audio_tokens)
+    // Row-major [num_audio_tokens, hidden_size]; load_tts_weights stores FP16 to halve
+    // RSS and 25 Hz GEMV bandwidth, while head_code_weight remains supported as FP32 fallback.
+    float * head_code_weight = nullptr;
+    ggml_fp16_t * head_code_weight_f16 = nullptr;
     int head_code_hidden_size = 0;  // 768
     int head_code_num_audio_tokens = 0;  // 6562
+
+    bool has_tts_head_code() const {
+        return head_code_weight_f16 != nullptr || head_code_weight != nullptr;
+    }
     
     // TTS condition embeddings (for first audio token re-forward)
     // Used to store the condition embeddings so we can re-forward them for the first audio token
@@ -897,12 +990,20 @@ struct omni_embed * omni_audio_embed_make_with_filename(struct audition_ctx * ct
 llama_context_params omni_duplex_htp_context_params(llama_context_params params, const char * kv_override,
                                                    bool paging_env_selected = false);
 llama_context_params omni_tts_context_params(llama_context_params params);
+uint32_t omni_tts_threadpool_poll(bool is_android, bool duplex_mode, const char * env_override);
 // -1 when no Vulkan override was supplied.
 int32_t omni_tts_vulkan_layers();
 int omni_tts_sample_nucleus(const float * logits, int count, std::mt19937 & rng,
                             std::vector<std::pair<float, int>> & candidates);
 void omni_tts_apply_repetition_penalty(float * logits, int count, llama_token audio_bos,
                                       const std::vector<llama_token> * history, bool simplex);
+bool omni_tts_use_argmax(float llm_temperature, float tts_temperature);
+float omni_tts_effective_temperature(float tts_temperature);
+int omni_tts_select_argmax(const float * logits, int count, int eos_idx, bool force_no_eos);
+void omni_tts_head_code_logits_f32(const float * hidden_state, const float * head_code_w,
+                                   int num_audio_tokens, int hidden_size, float * audio_logits);
+void omni_tts_head_code_logits_f16(const float * hidden_state, const ggml_fp16_t * head_code_w,
+                                   int num_audio_tokens, int hidden_size, float * audio_logits);
 
 // Under the target lock, trim the rejected suffix before publishing the accepted cursor.
 bool omni_commit_verified_prefix(
@@ -920,7 +1021,8 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                                 bool duplex_mode = false,
                                 llama_model * existing_model = nullptr, llama_context * existing_ctx = nullptr,
                                 const std::string & base_output_dir = "./tools/omni/output",
-                                bool audio_use_gpu = true);
+                                bool audio_use_gpu = true,
+                                const std::string & prompt_cache_override = "");
 
 // Stage and publish an encoder without resetting the live session. Idempotent
 // once loaded. The caller must keep the context alive through the operation.
@@ -967,7 +1069,9 @@ bool stream_prefill(struct omni_context * ctx_omni,
                             int max_slice_nums = -1,  // -1 表示使用全局设置，>=1 表示本次 prefill 的 slice 数量
                             std::string text = "",
                             const OmniDuplexFrameTag * frame = nullptr,
-                            std::shared_ptr<const vision_image_u8> raw_rgb = nullptr);
+                            std::shared_ptr<const vision_image_u8> raw_rgb = nullptr,
+                            // In-memory WAV bytes for a user unit (exclusive with aud_fname; not for system prompt init).
+                            std::shared_ptr<const audition_audio_u8> aud_wav = nullptr);
 
 bool stream_decode(struct omni_context * ctx_omni,
                         std::string debug_dir,
@@ -1001,6 +1105,7 @@ struct OmniDuplexFrame {
     int max_slice_nums = -1;        // 与 stream_prefill 同义；-1 表示用全局
     int64_t user_seq = 0;           // 调用方自定义序号，原样回传到 result
     std::shared_ptr<const vision_image_u8> raw_rgb; // Owned live snapshot, exclusive with img_fname.
+    std::shared_ptr<const audition_audio_u8> aud_wav; // Owned in-memory WAV bytes, exclusive with aud_fname.
 };
 
 struct OmniDuplexFrameResult {

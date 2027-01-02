@@ -1,0 +1,18 @@
+layer_id = "sdcpp-pipeline"
+owned_prefixes = [
+  "examples/",
+  "include/",
+  "src/conditioning/",
+  "src/core/",
+  "src/device_residency_manager.h",
+  "src/model/common/",
+  "src/model/diffusion/model.hpp",
+  "src/model/te/llm.hpp",
+  "src/model/vae/auto_encoder_kl.hpp",
+  "src/model/vae/vae.hpp",
+  "src/model_loader",
+  "src/model_manager",
+  "src/pipeline/",
+  "src/runtime/",
+  "src/stable-diffusion.cpp",
+]

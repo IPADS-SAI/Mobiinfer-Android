@@ -4,6 +4,9 @@
 #include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-io.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
 
 #include <algorithm>
 #include <array>
@@ -183,8 +186,8 @@ constexpr char     k_index_magic[8]       = { 'M', 'K', 'V', 'S', 'I', 'D', 'X',
 constexpr uint32_t k_index_version_v1     = 1u;
 constexpr uint32_t k_index_version        = 2u;
 constexpr uint32_t k_max_index_entries    = 4096u;
-constexpr uint32_t k_state_seq_magic      = 0x67677371u; // matches LLAMA_STATE_SEQ_MAGIC
-constexpr uint32_t k_state_seq_version    = 2u;          // matches LLAMA_STATE_SEQ_VERSION
+constexpr uint32_t k_state_seq_magic      = LLAMA_STATE_SEQ_MAGIC;
+constexpr uint32_t k_state_seq_version    = LLAMA_STATE_SEQ_VERSION;
 
 uint64_t wall_epoch_ms() {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -346,6 +349,36 @@ llama_kv_snapshot_context_spec llama_kv_snapshot_store::make_spec(
         h.update_u32((uint32_t) rot_v);
     }
 
+    spec.model_fingerprint = h.finish_hex();
+    return spec;
+}
+
+llama_kv_snapshot_context_spec llama_kv_snapshot_store::make_runtime_spec(
+        const llama_context * ctx, const std::string & model_id, ggml_type type_k, ggml_type type_v) {
+    auto spec = make_spec(ctx, model_id, type_k, type_v);
+    if (!ctx) return spec;
+    const auto & cparams = ctx->get_cparams();
+    const auto & hparams = ctx->get_model().hparams;
+    sha256_ctx h;
+    h.update_str(spec.model_fingerprint);
+    // Use effective types, including backend/context overrides.
+    auto * kv = dynamic_cast<llama_kv_cache *>(ctx->get_memory());
+    auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory());
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory())) kv = hybrid->get_mem_attn();
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(ctx->get_memory())) iswa = hybrid->get_mem_attn();
+    if (iswa) kv = iswa->get_base() ? iswa->get_base() : iswa->get_swa();
+    if (kv) { spec.type_k = kv->type_k(); spec.type_v = kv->type_v(); h.update_u32(kv->get_size()); }
+    if (iswa && iswa->get_swa()) h.update_u32(iswa->get_swa()->get_size());
+    h.update_u32(cparams.n_seq_max);
+    h.update_u32(cparams.n_rs_seq);
+    h.update_u32(cparams.offload_kqv);
+    h.update_u32(cparams.n_batch);
+    h.update_u32(cparams.n_ubatch);
+    h.update_u32(cparams.n_expert_used);
+    h.update_u32(hparams.n_swa);
+    h.update_u32(hparams.n_swa_sink);
+    h.update_u32(cparams.fused_gdn_ar);
+    h.update_u32(cparams.fused_gdn_ch);
     spec.model_fingerprint = h.finish_hex();
     return spec;
 }
@@ -1002,20 +1035,38 @@ bool llama_kv_snapshot_store::save_session_snapshot(
         llama_context                        * ctx_dft,
         const llama_kv_snapshot_context_spec * dft_spec,
         uint64_t                             * out_dft_bytes) {
+    return save_snapshot_impl(ctx, seq_id, tokens, n_tokens, spec, out_key, out_bytes,
+                              ctx_dft, dft_spec, out_dft_bytes);
+}
+
+bool llama_kv_snapshot_store::save_captured_snapshot(
+        const std::vector<uint8_t> & state, const std::vector<llama_token> & tokens,
+        const llama_kv_snapshot_context_spec & spec, const std::vector<uint8_t> & draft,
+        const llama_kv_snapshot_context_spec * dft_spec) {
+    if (state.empty() || (!draft.empty() && !dft_spec)) return false;
+    return save_snapshot_impl(nullptr, 0, tokens.data(), tokens.size(), spec, nullptr, nullptr,
+                              nullptr, dft_spec, nullptr, &state, draft.empty() ? nullptr : &draft);
+}
+
+bool llama_kv_snapshot_store::save_snapshot_impl(
+        llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens,
+        const llama_kv_snapshot_context_spec & spec, std::string * out_key, uint64_t * out_bytes,
+        llama_context * ctx_dft, const llama_kv_snapshot_context_spec * dft_spec, uint64_t * out_dft_bytes,
+        const std::vector<uint8_t> * state, const std::vector<uint8_t> * draft) {
     if (out_dft_bytes != nullptr) {
         *out_dft_bytes = 0;
     }
-    if (ctx == nullptr || (n_tokens > 0 && tokens == nullptr) || spec.model_fingerprint.empty() || spec.n_ctx == 0) {
+    if ((ctx == nullptr && state == nullptr) || (n_tokens > 0 && tokens == nullptr) || spec.model_fingerprint.empty() || spec.n_ctx == 0) {
         return false;
     }
     if (n_tokens > (size_t) (std::numeric_limits<uint32_t>::max)()) {
         return false;
     }
-    if (ctx->n_ctx() != spec.n_ctx) {
+    if (ctx && ctx->n_ctx() != spec.n_ctx) {
         LLAMA_LOG_WARN("%s: spec n_ctx (%u) != context n_ctx (%u)\n", __func__, spec.n_ctx, ctx->n_ctx());
         return false;
     }
-    if (!llama_context_kv_ensure_resident(ctx)) {
+    if (ctx && !llama_context_kv_ensure_resident(ctx)) {
         LLAMA_LOG_WARN("%s: failed to ensure resident KV before snapshot save\n", __func__);
         return false;
     }
@@ -1042,6 +1093,30 @@ bool llama_kv_snapshot_store::save_session_snapshot(
             dft_spec_hash = compute_spec_hash(*dft_spec);
         }
     }
+
+    if (draft) {
+        if (!dft_spec || dft_spec->model_fingerprint.empty() || dft_spec->n_ctx == 0) return false;
+        save_dft = true;
+        dft_spec_hash = compute_spec_hash(*dft_spec);
+    }
+    // Same header and payload layout as llama_context::state_seq_save_file().
+    const auto write_capture = [&](const std::string & path, const std::vector<uint8_t> & bytes) -> size_t {
+        // get_data includes an in-memory header; state_seq_save_file does not.
+        constexpr size_t capture_header = sizeof(uint32_t) + sizeof(llama_seq_id);
+        if (bytes.size() <= capture_header) return 0;
+        uint32_t magic;
+        llama_seq_id captured_seq;
+        std::memcpy(&magic, bytes.data(), sizeof(magic));
+        std::memcpy(&captured_seq, bytes.data() + sizeof(magic), sizeof(captured_seq));
+        if (magic != LLAMA_STATE_SEQ_MEMORY_MAGIC || captured_seq != seq_id) return 0;
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        const uint32_t header[] = {LLAMA_STATE_SEQ_MAGIC, LLAMA_STATE_SEQ_VERSION, (uint32_t) n_tokens};
+        file.write(reinterpret_cast<const char *>(header), sizeof(header));
+        if (n_tokens) file.write(reinterpret_cast<const char *>(tokens), n_tokens * sizeof(llama_token));
+        file.write(reinterpret_cast<const char *>(bytes.data() + capture_header), bytes.size() - capture_header);
+        file.flush();
+        return file.good() ? sizeof(header) + n_tokens * sizeof(llama_token) + bytes.size() - capture_header : 0;
+    };
 
     const std::string spec_hash = compute_spec_hash(spec);
     const std::string key       = compute_key(spec, tokens, n_tokens);
@@ -1075,7 +1150,7 @@ bool llama_kv_snapshot_store::save_session_snapshot(
     }
 
     // Estimate serialized file size before writing.
-    const size_t state_bytes = llama_state_seq_get_size(ctx, seq_id);
+    const size_t state_bytes = state ? state->size() : llama_state_seq_get_size(ctx, seq_id);
     if (state_bytes == 0) {
         LLAMA_LOG_WARN("%s: llama_state_seq_get_size returned 0 for seq %d\n", __func__, seq_id);
         return false;
@@ -1085,7 +1160,7 @@ bool llama_kv_snapshot_store::save_session_snapshot(
 
     uint64_t dft_est_bytes = 0;
     if (save_dft) {
-        const size_t dft_state_bytes = llama_state_seq_get_size(ctx_dft, seq_id);
+        const size_t dft_state_bytes = draft ? draft->size() : llama_state_seq_get_size(ctx_dft, seq_id);
         if (dft_state_bytes == 0) {
             save_dft = false;
             dft_spec_hash.clear();
@@ -1121,7 +1196,7 @@ bool llama_kv_snapshot_store::save_session_snapshot(
     // stage_path -> snap_path after validation & LRU eviction).
     size_t written = 0;
     try {
-        written = ctx->state_seq_save_file(
+        written = state ? write_capture(stage_path, *state) : ctx->state_seq_save_file(
                 seq_id, stage_path.c_str(), tokens, n_tokens, /*flags=*/ 0,
                 (size_t) std::min<uint64_t>(est_bytes, (uint64_t) (std::numeric_limits<size_t>::max)()),
                 /*atomic_rename=*/ false);
@@ -1146,7 +1221,7 @@ bool llama_kv_snapshot_store::save_session_snapshot(
     if (save_dft) {
         size_t dft_written = 0;
         try {
-            dft_written = ctx_dft->state_seq_save_file(
+            dft_written = draft ? write_capture(dft_stage_path, *draft) : ctx_dft->state_seq_save_file(
                     seq_id, dft_stage_path.c_str(), tokens, n_tokens, /*flags=*/ 0,
                     (size_t) std::min<uint64_t>(dft_est_bytes, (uint64_t) (std::numeric_limits<size_t>::max)()),
                     /*atomic_rename=*/ false);
@@ -1294,7 +1369,10 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         llama_context                        * ctx_dft,
         const llama_kv_snapshot_context_spec * dft_spec,
         bool                                   require_draft,
-        bool                                 * out_dft_restored) {
+        bool                                 * out_dft_restored,
+        llama_kv_snapshot_capture            * out_capture) {
+    if (out_capture) *out_capture = {};
+    llama_kv_snapshot_capture capture;
     if (out_dft_restored != nullptr) {
         *out_dft_restored = false;
     }
@@ -1391,7 +1469,8 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         return false;
     }
 
-    auto validate_header = [&](const std::string & path, uint64_t file_size, std::vector<llama_token> & tok_buf) -> bool {
+    auto validate_header = [&](const std::string & path, uint64_t file_size, std::vector<llama_token> & tok_buf,
+                               std::vector<uint8_t> & state) -> bool {
         const uint64_t hdr_bytes = 12ULL + (uint64_t) rec.n_tokens * sizeof(llama_token);
         if (file_size < hdr_bytes) {
             return false;
@@ -1409,18 +1488,31 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         if (magic != k_state_seq_magic || ver != k_state_seq_version || tok_cnt != rec.n_tokens) {
             return false;
         }
-        if (expected_tokens != nullptr && tok_cnt > 0) {
+        if ((expected_tokens != nullptr || out_capture) && tok_cnt > 0) {
             if (!hf.read(reinterpret_cast<char *>(tok_buf.data()),
                          (std::streamsize) ((size_t) tok_cnt * sizeof(llama_token))) ||
-                std::memcmp(tok_buf.data(), expected_tokens, (size_t) tok_cnt * sizeof(llama_token)) != 0) {
+                (expected_tokens && std::memcmp(tok_buf.data(), expected_tokens, (size_t) tok_cnt * sizeof(llama_token)) != 0)) {
                 return false;
             }
+        }
+        if (out_capture) {
+            const size_t memory_header = sizeof(uint32_t) + sizeof(seq_id);
+            const uint64_t payload = file_size - hdr_bytes;
+            if (payload == 0 || payload > max_bytes_ ||
+                payload > (std::numeric_limits<size_t>::max)() - memory_header ||
+                payload > (uint64_t) (std::numeric_limits<std::streamsize>::max)()) return false;
+            state.resize(memory_header + (size_t) payload);
+            const uint32_t magic = LLAMA_STATE_SEQ_MEMORY_MAGIC;
+            std::memcpy(state.data(), &magic, sizeof(magic));
+            std::memcpy(state.data() + sizeof(magic), &seq_id, sizeof(seq_id));
+            if (!hf.read(reinterpret_cast<char *>(state.data() + memory_header), (std::streamsize) payload) ||
+                hf.peek() != std::char_traits<char>::eof()) return false;
         }
         return true;
     };
 
     std::vector<llama_token> loaded_tokens((size_t) rec.n_tokens);
-    if (!validate_header(snap_path, disk_size, loaded_tokens)) {
+    if (!validate_header(snap_path, disk_size, loaded_tokens, capture.target)) {
         LLAMA_LOG_WARN("%s: snapshot %s failed header integrity check, removing\n", __func__, key.c_str());
         remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
         persist_index_locked();
@@ -1436,7 +1528,7 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         if (!resolve_safe_child_locked(draft_snapshot_filename_for_key(key), dft_path) ||
             !verify_regular_contained_file_locked(dft_path, &dft_disk_size) ||
             dft_disk_size != rec.dft_size_bytes ||
-            !validate_header(dft_path, dft_disk_size, dft_loaded_tokens)) {
+            !validate_header(dft_path, dft_disk_size, dft_loaded_tokens, capture.draft)) {
             LLAMA_LOG_WARN("%s: draft snapshot %s missing/truncated/corrupt, removing entry\n", __func__, key.c_str());
             remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
             persist_index_locked();
@@ -1445,12 +1537,18 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         }
     }
 
+    auto load = [&](llama_context * context, const std::string & path, std::vector<llama_token> & toks,
+                    const std::vector<uint8_t> & state, size_t & count) {
+        if (out_capture) {
+            const size_t read = llama_state_seq_set_data(context, state.data(), state.size(), seq_id);
+            count = toks.size();
+            return read == state.size() ? read : size_t(0);
+        }
+        return llama_state_seq_load_file(context, path.c_str(), seq_id,
+            toks.empty() ? nullptr : toks.data(), toks.size(), &count);
+    };
     size_t loaded_n_tokens = 0;
-    const size_t nread = llama_state_seq_load_file(
-            ctx, snap_path.c_str(), seq_id,
-            loaded_tokens.empty() ? nullptr : loaded_tokens.data(),
-            loaded_tokens.size(),
-            &loaded_n_tokens);
+    const size_t nread = load(ctx, snap_path, loaded_tokens, capture.target, loaded_n_tokens);
 
     if (nread == 0 || loaded_n_tokens != (size_t) rec.n_tokens) {
         LLAMA_LOG_WARN("%s: snapshot %s transient load failure (nread=%zu, loaded=%zu, expected=%u); keeping file intact\n",
@@ -1473,11 +1571,7 @@ bool llama_kv_snapshot_store::load_session_snapshot(
     bool dft_restored = false;
     if (dft_spec_matches) {
         size_t dft_loaded_n_tokens = 0;
-        const size_t dft_nread = llama_state_seq_load_file(
-                ctx_dft, dft_path.c_str(), seq_id,
-                dft_loaded_tokens.empty() ? nullptr : dft_loaded_tokens.data(),
-                dft_loaded_tokens.size(),
-                &dft_loaded_n_tokens);
+        const size_t dft_nread = load(ctx_dft, dft_path, dft_loaded_tokens, capture.draft, dft_loaded_n_tokens);
         const bool dft_tokens_ok = (dft_nread > 0 && dft_loaded_n_tokens == (size_t) rec.n_tokens) &&
             (loaded_n_tokens == 0 ||
              std::memcmp(dft_loaded_tokens.data(), loaded_tokens.data(), loaded_n_tokens * sizeof(llama_token)) == 0);
@@ -1515,6 +1609,10 @@ bool llama_kv_snapshot_store::load_session_snapshot(
     }
     if (out_dft_restored != nullptr) {
         *out_dft_restored = dft_restored;
+    }
+    if (out_capture) {
+        if (!dft_restored) capture.draft.clear();
+        *out_capture = std::move(capture);
     }
     return true;
 }

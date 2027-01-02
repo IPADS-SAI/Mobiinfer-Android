@@ -419,8 +419,18 @@ static void run_lid_case(const char * label, uint32_t D, uint32_t n_head, uint32
 }
 
 // ===========================================================================
-// Part B: HTP_GET_ROWS_KERNEL_MEAN_POOL (F32 / F16 / Q8_0 + OOB guard + timing)
+// Part B: HTP_GET_ROWS_KERNEL_MEAN_POOL (F32 / F16 / Q8_0 / TQ4_0 / TQ3_0 + OOB & alignment guards)
 // ===========================================================================
+static const uint16_t k_tq4_lut[16] = {
+    0x301du, 0x3638u, 0x3943u, 0x3b8cu, 0x3d08u, 0x3e7au, 0x4024u, 0x4178u,
+    0xb01du, 0xb638u, 0xb943u, 0xbb8cu, 0xbd08u, 0xbe7au, 0xc024u, 0xc178u,
+};
+
+static const uint16_t k_tq3_lut[8] = {
+    0x33d8u, 0x3a0du, 0x3d60u, 0x404eu,
+    0xb3d8u, 0xba0du, 0xbd60u, 0xc04eu,
+};
+
 static void run_mean_pool_case(const char * label, uint32_t k_type, uint32_t D, uint32_t n_kv,
                                uint32_t r, uint32_t n_blocks, uint32_t n_stream) {
     const uint32_t total_blocks = n_blocks * n_stream;
@@ -462,6 +472,52 @@ static void run_mean_pool_case(const char * label, uint32_t k_type, uint32_t D, 
                         rf[b * QK8_0 + q] = (float) sc * (float) v;
                     }
                 }
+            } else if (k_type == HTP_TYPE_TQ4_0) {
+                block_tq4_0 * blks = (block_tq4_0 *) (k_raw + row_idx * row_bytes);
+                const uint32_t nb = D / QK_TQ4_0;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    __fp16 sc = (__fp16) rand_f32(0.05f, 0.5f);
+                    memcpy(&blks[b].d, &sc, sizeof(sc));
+                    for (uint32_t j = 0; j < 64u; ++j) {
+                        g_rng = g_rng * 1664525u + 1013904223u;
+                        const uint8_t q = (uint8_t) (g_rng >> 24);
+                        blks[b].qs[j] = q;
+                        union { __fp16 h; uint16_t u; } c0 = { .u = k_tq4_lut[q & 0x0Fu] };
+                        union { __fp16 h; uint16_t u; } c1 = { .u = k_tq4_lut[q >> 4] };
+                        rf[b * 128u + j]       = (float) c0.h * (float) sc;
+                        rf[b * 128u + j + 64u] = (float) c1.h * (float) sc;
+                    }
+                }
+            } else if (k_type == HTP_TYPE_TQ3_0) {
+                block_tq3_0 * blks = (block_tq3_0 *) (k_raw + row_idx * row_bytes);
+                const uint32_t nb = D / QK_TQ3_0;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    __fp16 sc = (__fp16) rand_f32(0.05f, 0.5f);
+                    memcpy(&blks[b].d, &sc, sizeof(sc));
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        g_rng = g_rng * 1664525u + 1013904223u;
+                        blks[b].hi1[j] = (uint8_t) (g_rng >> 24);
+                    }
+                    for (uint32_t j = 0; j < 32u; ++j) {
+                        g_rng = g_rng * 1664525u + 1013904223u;
+                        const uint8_t q = (uint8_t) (g_rng >> 24);
+                        blks[b].lo2[j] = q;
+                        const uint32_t b0 = 2u * j, b1 = 2u * j + 1u;
+                        const uint32_t b2 = 2u * (j + 32u), b3 = 2u * (j + 32u) + 1u;
+                        const uint8_t s0 = (blks[b].hi1[b0 >> 3] >> (b0 & 7u)) & 1u;
+                        const uint8_t s1 = (blks[b].hi1[b1 >> 3] >> (b1 & 7u)) & 1u;
+                        const uint8_t s2 = (blks[b].hi1[b2 >> 3] >> (b2 & 7u)) & 1u;
+                        const uint8_t s3 = (blks[b].hi1[b3 >> 3] >> (b3 & 7u)) & 1u;
+                        union { __fp16 h; uint16_t u; } c0 = { .u = k_tq3_lut[(q & 3u) | (s0 << 2)] };
+                        union { __fp16 h; uint16_t u; } c1 = { .u = k_tq3_lut[((q >> 2) & 3u) | (s1 << 2)] };
+                        union { __fp16 h; uint16_t u; } c2 = { .u = k_tq3_lut[((q >> 4) & 3u) | (s2 << 2)] };
+                        union { __fp16 h; uint16_t u; } c3 = { .u = k_tq3_lut[((q >> 6) & 3u) | (s3 << 2)] };
+                        rf[b * 128u + j]       = (float) c0.h * (float) sc;
+                        rf[b * 128u + j + 64u] = (float) c1.h * (float) sc;
+                        rf[b * 128u + j + 32u] = (float) c2.h * (float) sc;
+                        rf[b * 128u + j + 96u] = (float) c3.h * (float) sc;
+                    }
+                }
             }
         }
     }
@@ -473,8 +529,11 @@ static void run_mean_pool_case(const char * label, uint32_t k_type, uint32_t D, 
     memset(out, 0, (size_t) D * total_blocks * sizeof(float));
 
     const float scale = 1.0f / (float) r;
-    struct htp_tensor ts0 = make_tensor(k_raw, k_type, D, n_kv, n_stream, 1,
-                                        (uint32_t) (k_type == HTP_TYPE_Q8_0 ? sizeof(block_q8_0) : (k_type == HTP_TYPE_F16 ? 2u : 4u)),
+    const uint32_t k_nb0 = (k_type == HTP_TYPE_Q8_0)  ? (uint32_t) sizeof(block_q8_0) :
+                           (k_type == HTP_TYPE_TQ4_0) ? (uint32_t) sizeof(block_tq4_0) :
+                           (k_type == HTP_TYPE_TQ3_0) ? (uint32_t) sizeof(block_tq3_0) :
+                           (k_type == HTP_TYPE_F16)   ? 2u : 4u;
+    struct htp_tensor ts0 = make_tensor(k_raw, k_type, D, n_kv, n_stream, 1, k_nb0,
                                         (uint32_t) row_bytes, (uint32_t) (row_bytes * n_kv), (uint32_t) k_bytes);
     struct htp_tensor ts1 = make_tensor(idxs, HTP_TYPE_I32, r * n_blocks, n_stream, 1, 1,
                                         4, r * n_blocks * 4, total_idx * 4, total_idx * 4);
@@ -550,7 +609,8 @@ static void run_mean_pool_case(const char * label, uint32_t k_type, uint32_t D, 
            label, (unsigned long long) cyc_fused, (unsigned long long) cyc_unfused,
            (double) cyc_unfused / (double) (cyc_fused ? cyc_fused : 1),
            max_abs, (unsigned) max_ulp, (unsigned) kp.vtcm_size);
-    CHECK(max_abs <= 1e-5f, "%s: max_abs=%.6g > 1e-5", label, max_abs);
+    const float tol = (k_type == HTP_TYPE_TQ4_0 || k_type == HTP_TYPE_TQ3_0) ? 1e-3f : 1e-5f;
+    CHECK(max_abs <= tol, "%s: max_abs=%.6g > %.6g", label, max_abs, tol);
 
     // Negative OOB guard test
     idxs[total_idx / 2] = (int32_t) n_kv;
@@ -558,6 +618,53 @@ static void run_mean_pool_case(const char * label, uint32_t k_type, uint32_t D, 
     CHECK(rc_oob == HTP_STATUS_INVAL_PARAMS, "%s: OOB guard expected INVAL_PARAMS, got %d", label, rc_oob);
 
     free(k_raw); free(k_f32); free(idxs); free(out); free(ref);
+}
+
+static void run_mean_pool_unaligned_guard_case(const char * label, uint32_t k_type, uint32_t D) {
+    const uint32_t n_kv     = 16u;
+    const uint32_t r        = 4u;
+    const uint32_t n_blocks = 4u;
+    const uint32_t row_nb1  = 4096u;
+
+    uint8_t * k_raw = (uint8_t *) aligned_alloc(128, (size_t) row_nb1 * n_kv);
+    int32_t * idxs  = (int32_t *) aligned_alloc(128, 256u);
+    float *   out   = (float *)   aligned_alloc(128, (((size_t) D * n_blocks * 4u + 127u) & ~127u));
+    memset(k_raw, 0, (size_t) row_nb1 * n_kv);
+    memset(idxs, 0, 256u);
+    memset(out, 0, (size_t) D * n_blocks * sizeof(float));
+
+    struct htp_tensor ts0 = make_tensor(k_raw, k_type, D, n_kv, 1, 1,
+                                        4u, row_nb1, row_nb1 * n_kv, row_nb1 * n_kv);
+    struct htp_tensor ts1 = make_tensor(idxs, HTP_TYPE_I32, r * n_blocks, 1, 1, 1,
+                                        4u, r * n_blocks * 4u, r * n_blocks * 4u, r * n_blocks * 4u);
+    struct htp_tensor td  = make_tensor(out, HTP_TYPE_F32, D, n_blocks, 1, 1,
+                                        4u, D * 4u, D * n_blocks * 4u, D * n_blocks * 4u);
+
+    struct htp_get_rows_kernel_params kp;
+    memset(&kp, 0, sizeof(kp));
+    kp.kernel_type = HTP_GET_ROWS_KERNEL_MEAN_POOL;
+    kp.n_hvx       = 2u;
+    kp.total_tasks = n_blocks;
+    kp.vtcm_size   = 65536u;
+    kp.div_ne10    = init_fastdiv_values(n_blocks);
+    kp.div_ne02    = init_fastdiv_values(1u);
+    kp.pool_ratio  = r;
+    kp.pool_scale  = 1.0f / (float) r;
+
+    struct htp_ops_context octx;
+    memset(&octx, 0, sizeof(octx));
+    octx.ctx    = &g_ctx;
+    octx.src[0] = &ts0;
+    octx.src[1] = &ts1;
+    octx.dst    = &td;
+    memcpy(octx.kernel_params, &kp, sizeof(kp));
+
+    dma_reset_all();
+    const int rc = op_get_rows(&octx);
+    CHECK(rc == HTP_STATUS_NO_SUPPORT, "%s: expected NO_SUPPORT, got %d", label, rc);
+    dma_check_balanced(label);
+
+    free(k_raw); free(idxs); free(out);
 }
 
 // ===========================================================================
@@ -897,11 +1004,17 @@ int main(int argc, char ** argv) {
         run_lid_case("HMX_QSA_treeDirty_d3_s6",     128, 8,   3, 1, 6, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HMX);
         run_lid_case("HMX_Legacy_weighted_F16mask", 128, 4,  64, 2, 1, 0,                                                 HTP_LID_KERNEL_HMX);
 
-        // Part B: HTP_GET_ROWS_KERNEL_MEAN_POOL + OOB guards
-        run_mean_pool_case("MeanPool_F32_D128_r4_b64",    HTP_TYPE_F32,  128, 256,  4, 64, 1);
-        run_mean_pool_case("MeanPool_F16_D128_r8_b32",    HTP_TYPE_F16,  128, 256,  8, 32, 1);
-        run_mean_pool_case("MeanPool_Q8_0_D128_r4_b32",   HTP_TYPE_Q8_0, 128, 128,  4, 32, 1);
-        run_mean_pool_case("MeanPool_F16_D96_r16_b16_s2", HTP_TYPE_F16,   96, 256, 16, 16, 2);
+        // Part B: HTP_GET_ROWS_KERNEL_MEAN_POOL + OOB & block-alignment guards
+        run_mean_pool_case("MeanPool_F32_D128_r4_b64",    HTP_TYPE_F32,   128, 256,  4, 64, 1);
+        run_mean_pool_case("MeanPool_F16_D128_r8_b32",    HTP_TYPE_F16,   128, 256,  8, 32, 1);
+        run_mean_pool_case("MeanPool_Q8_0_D128_r4_b32",   HTP_TYPE_Q8_0,  128, 128,  4, 32, 1);
+        run_mean_pool_case("MeanPool_F16_D96_r16_b16_s2", HTP_TYPE_F16,    96, 256, 16, 16, 2);
+        run_mean_pool_case("MeanPool_TQ4_0_D128_r4_b16",  HTP_TYPE_TQ4_0, 128,  64,  4, 16, 1);
+        run_mean_pool_case("MeanPool_TQ3_0_D128_r4_b16",  HTP_TYPE_TQ3_0, 128,  64,  4, 16, 1);
+        run_mean_pool_unaligned_guard_case("MeanPool_TQ4_0_D192_unaligned", HTP_TYPE_TQ4_0, 192);
+        run_mean_pool_unaligned_guard_case("MeanPool_TQ3_0_D192_unaligned", HTP_TYPE_TQ3_0, 192);
+        run_mean_pool_unaligned_guard_case("MeanPool_TQ4_0_D64_unaligned",  HTP_TYPE_TQ4_0,  64);
+        run_mean_pool_unaligned_guard_case("MeanPool_Q4_K_D128_unaligned",  HTP_TYPE_Q4_K,  128);
 
         // Part C: HTP_GET_ROWS_KERNEL_EXPAND_ADD + OOB guards
         run_expand_add_case("ExpandAdd_F16mask_shared_4096_t1",    HTP_TYPE_F16, 1024, 4096, 1, 1, 0);

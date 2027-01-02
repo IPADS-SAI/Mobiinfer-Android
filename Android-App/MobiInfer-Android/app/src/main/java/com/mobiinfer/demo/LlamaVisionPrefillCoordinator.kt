@@ -221,25 +221,34 @@ internal class LlamaVisionPrefillCoordinator(
                 Log.i(TAG, "Temporarily forcing image_max_slice_nums=1 for video frames")
                 setImageMaxSliceNumsNative(1)
             }
-            for ((idx, frame) in frames.withIndex()) {
-                val rawRgb = VideoFrameExtractor.decodeRawRgbFrame(frame)
-                val rc = if (rawRgb != null) {
-                    if (directRgbAllowed) {
-                        prefillImageRgbNative(rawRgb.rgbBytes, rawRgb.width, rawRgb.height)
+            VideoFrameHistory.prefillAndPublish(
+                frames = frames,
+                retainForHistory = usesDeferredServerSubmit,
+                prepareFrame = VideoFrameHistory::prepareJpeg,
+                onProgress = onProgress,
+                publishFrame = { serverFirstBridge.addPendingImage(it) },
+                prefillFrame = { idx, frame ->
+                    val rawRgb = VideoFrameExtractor.decodeRawRgbFrame(frame)
+                    var encodedFrame = frame
+                    val rc = if (rawRgb != null) {
+                        if (directRgbAllowed) {
+                            prefillImageRgbNative(rawRgb.rgbBytes, rawRgb.width, rawRgb.height)
+                        } else {
+                            val jpegBytes = VideoFrameExtractor.encodeRawRgbToJpeg(rawRgb)
+                            encodedFrame = jpegBytes
+                            prefillImageNative(jpegBytes, jpegBytes.size)
+                        }
                     } else {
-                        val jpegBytes = VideoFrameExtractor.encodeRawRgbToJpeg(rawRgb)
-                        prefillImageNative(jpegBytes, jpegBytes.size)
+                        prefillImageNative(frame, frame.size)
                     }
-                } else {
-                    prefillImageNative(frame, frame.size)
-                }
-                if (rc != 0) {
-                    throw RuntimeException(
-                        "Failed to prefill video frame ${idx + 1}/${frames.size} (code: $rc)"
-                    )
-                }
-                onProgress(idx + 1, frames.size)
-            }
+                    if (rc != 0) {
+                        throw RuntimeException(
+                            "Failed to prefill video frame ${idx + 1}/${frames.size} (code: $rc)"
+                        )
+                    }
+                    encodedFrame
+                },
+            )
             setPendingNativeVideoPrefill(true)
             videoPrefillSucceeded = true
             if (needSliceOverride && usesDeferredServerSubmit) {
@@ -274,6 +283,8 @@ internal class LlamaVisionPrefillCoordinator(
                 }
             }
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Log.w(TAG, "Failed to read image URI: $uriString", e)
         null

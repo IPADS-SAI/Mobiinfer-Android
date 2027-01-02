@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <string_view>
 
 namespace mobiinfer {
 
@@ -32,6 +33,8 @@ void DenseSession::reset_long_term_states(bool clear_kv_cache) {
     context_truncated_ = false;
     image_prefilled_ = false;
     vision_mode_ = false;
+    vision_reply_open_ = false;
+    vision_turn_close_.clear();
 
     if (clear_kv_cache && context_) {
         llama_memory_clear(llama_get_memory(context_), false);
@@ -167,6 +170,22 @@ std::string DenseSession::chat_add_and_format(
     return formatted;
 }
 
+void DenseSession::record_assistant_reply() {
+    chat_add_and_format(kRoleAssistant, strip_think_for_generic_history(assistant_ss_.str()));
+}
+
+// Hand-built vision ChatML renders "<|im_end|>\n" after each reply. The model
+// generates only <|im_end|>; a reply cut by the token limit or cancellation has
+// neither. Returns what the next turn must decode first, recording a cut reply.
+const std::string & DenseSession::close_vision_reply() {
+    if (vision_reply_open_) {
+        vision_reply_open_ = false;
+        record_assistant_reply();
+        vision_turn_close_ = "<|im_end|>\n";
+    }
+    return vision_turn_close_;
+}
+
 int DenseSession::decode_tokens_in_batches(
         const llama_tokens & tokens,
         llama_pos start_pos,
@@ -224,6 +243,8 @@ int DenseSession::apply_system_prompt(const std::string & prompt, bool keep_stat
     if (!keep_state) {
         reset_short_term_states();
     }
+    vision_reply_open_ = false;
+    vision_turn_close_.clear();
 
     if (current_position_ == 0 && use_qwen_text_template()) {
         // Qwen3.5 requires a user message. Render both together on the first
@@ -370,7 +391,7 @@ int DenseSession::prefill_image_bitmap(mtmd_bitmap * bitmap, const char * caller
 
     mtmd_input_text text;
     const std::string image_prompt =
-        std::string(is_moe_ && !image_prefilled_ ? "<|im_start|>user\n" : "") + mtmd_default_marker();
+        std::string(is_moe_ && !image_prefilled_ ? "<|im_start|>user\n" : "") + media_marker_;
     text.text = image_prompt.c_str();
     text.add_special = current_position_ == 0;
     text.parse_special = true;
@@ -394,9 +415,18 @@ int DenseSession::prefill_image_bitmap(mtmd_bitmap * bitmap, const char * caller
         llama_memory_seq_rm(llama_get_memory(context_), 0, system_prompt_position_, -1);
         current_position_ = system_prompt_position_;
     };
+    const bool tools = !tool_schemas_json_.empty() || !tool_schemas_pending_json_.empty();
+    const std::string close = tools ? std::string() : close_vision_reply();
     if (tight_vmem && current_position_ > system_prompt_position_ + 1) {
+        // Drops the previous reply too, so it needs no end of turn.
         reclaim_vision_context();
+    } else if (!close.empty() && generic_restore_eval_text(close) != 0) {
+        LOGe("%s: failed to end the previous reply", caller);
+        mtmd_input_chunks_free(chunks);
+        return 5;
     }
+    vision_reply_open_ = false;
+    vision_turn_close_.clear();
 
     llama_pos new_n_past;
     bool eval_failed = mtmd_helper_eval_chunks(ctx_vision_, context_, chunks,
@@ -489,6 +519,9 @@ int DenseSession::process_user_prompt(
             LOGi("%s: live-updated dense sampler temperature to %.1f", __func__, static_cast<double>(desired_temp));
         }
     }
+    const bool vision_chatml = ctx_vision_ && tool_schemas_json_.empty() && tool_schemas_pending_json_.empty();
+    // Before reset_short_term_states(), which drops the text of a cut reply.
+    const std::string turn_close = vision_chatml ? close_vision_reply() : std::string();
     reset_short_term_states();
 
     LOGd("%s: User prompt received: \n%s", __func__, prompt.c_str());
@@ -529,6 +562,7 @@ int DenseSession::process_user_prompt(
              __func__, formatted_user_prompt.size());
         image_prefilled_ = false;
     } else if (ctx_vision_) {
+        formatted_user_prompt = turn_close;
         if (!(is_moe_ && image_prefilled_)) formatted_user_prompt += "<|im_start|>user\n";
         formatted_user_prompt += content_for_format + "<|im_end|>\n";
         formatted_user_prompt += assistant_turn_prefix();
@@ -639,6 +673,8 @@ int DenseSession::process_user_prompt(
         }
         qwen_text_tail_ = QwenTextTail::open;
     }
+    vision_turn_close_.clear();
+    vision_reply_open_ = vision_chatml;
     stop_generation_position_ = current_position_ + n_predict;
     return 0;
 }
@@ -691,27 +727,31 @@ DenseTokenStep DenseSession::generate_next_token() {
             qwen_text_tail_ = QwenTextTail::eog;
             return { true, {} };
         }
-        std::string assistant_content = assistant_ss_.str();
-        const auto think_end = assistant_content.find("</think>");
-        if (think_end != std::string::npos) {
-            assistant_content = assistant_content.substr(think_end + 8);
-            while (!assistant_content.empty() && assistant_content[0] == '\n') {
-                assistant_content.erase(0, 1);
-            }
+        record_assistant_reply();
+        if (vision_reply_open_) {
+            vision_reply_open_ = false;
+            vision_turn_close_ = "\n";
         }
-        chat_add_and_format(kRoleAssistant, assistant_content);
         return { true, {} };
     }
 
     auto new_token_chars = common_token_to_piece(context_, new_token_id);
     cached_token_chars_ += new_token_chars;
 
-    if (jni_utf8::is_valid_utf8(cached_token_chars_) ||
-        !jni_utf8::has_incomplete_utf8_tail(cached_token_chars_)) {
-        std::string emitted = cached_token_chars_;
+    size_t emit_bytes = cached_token_chars_.size();
+    if (jni_utf8::has_incomplete_utf8_tail(cached_token_chars_)) {
+        // Keep only the unfinished character. A limit or cancellation may
+        // prevent another token from arriving to complete it.
+        --emit_bytes;
+        while ((static_cast<unsigned char>(cached_token_chars_[emit_bytes]) & 0xC0) == 0x80) {
+            --emit_bytes;
+        }
+    }
+    if (emit_bytes > 0) {
+        std::string emitted = cached_token_chars_.substr(0, emit_bytes);
         LOGv("id: %d,\tcached: `%s`,\tnew: `%s`", new_token_id, cached_token_chars_.c_str(), new_token_chars.c_str());
-        assistant_ss_ << cached_token_chars_;
-        cached_token_chars_.clear();
+        assistant_ss_ << emitted;
+        cached_token_chars_.erase(0, emit_bytes);
         return { false, std::move(emitted) };
     }
 
@@ -733,7 +773,7 @@ int DenseSession::generic_restore_prefill_image(const std::vector<uint8_t> & ima
 
     mtmd_input_text text;
     const std::string image_prompt =
-        std::string(!image_prefilled_ ? "<|im_start|>user\n" : "") + mtmd_default_marker();
+        std::string(!image_prefilled_ ? "<|im_start|>user\n" : "") + media_marker_;
     text.text          = image_prompt.c_str();
     text.add_special   = current_position_ == 0;
     text.parse_special = true;
@@ -787,9 +827,11 @@ int DenseSession::generic_restore_eval_text(const std::string & formatted) {
         mtmd_input_chunks_free(chunks);
     } else {
         auto tokens = common_tokenize(context_, formatted, current_position_ == 0, true);
-        const int max_batch_size = n_ctx_ - kOverflowHeadroom;
-        if (static_cast<int>(tokens.size()) > max_batch_size) {
-            tokens.resize(max_batch_size);
+        const int remaining = std::max(0, n_ctx_ - kOverflowHeadroom - current_position_);
+        if (tokens.size() > static_cast<size_t>(remaining)) {
+            LOGe("%s: history exceeds the remaining context (%zu tokens, %d available)",
+                 __func__, tokens.size(), remaining);
+            return 2;
         }
         if (decode_tokens_in_batches(tokens, current_position_, false)) {
             return 2;
@@ -811,10 +853,14 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
     if (use_qwen_text_template()) {
         // A replay already contains the assistant turns, including their
         // boundaries. Rendering a generation prompt per user would duplicate them.
+        char arch[32] = {};
+        const auto n = llama_model_meta_val_str(model_, "general.architecture", arch, sizeof(arch));
+        const bool drop_images = n > 0 && size_t(n) < sizeof(arch) &&
+            qwen_text_replay_drops_images(std::string_view(arch, n));
         std::vector<common_chat_msg> messages;
         bool has_user = false;
         for (const auto & turn : turns) {
-            if (!turn.images.empty() ||
+            if ((!turn.images.empty() && !drop_images) ||
                 (turn.role != kRoleSystem && turn.role != kRoleUser && turn.role != kRoleAssistant)) {
                 LOGe("%s: cannot replay non-text history with a text-only Qwen model", __func__);
                 return 2;
@@ -822,11 +868,10 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
             if (turn.role == kRoleAssistant && turn.text.empty()) {
                 continue;
             }
-            common_chat_msg msg;
-            msg.role = turn.role;
-            msg.content = turn.text;
             has_user |= turn.role == kRoleUser;
-            messages.push_back(std::move(msg));
+            // Generic replay gives empty user turns (e.g. image-only) a space.
+            const bool blank_user = drop_images && turn.role == kRoleUser && turn.text.empty();
+            messages.push_back(make_qwen_replay_message(turn.role, blank_user ? " " : turn.text));
         }
         llama_tokens tokens;
         llama_pos system = 0;
@@ -898,16 +943,18 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
             if (turn.text.empty()) {
                 continue;
             }
+            // Replay the assistant boundary even when the turn only had thinking.
+            const std::string content = strip_think_for_generic_history(turn.text);
             std::string formatted;
             if (ctx_vision_) {
-                formatted = turn.text + "<|im_end|>\n";
+                formatted = content + "<|im_end|>\n";
                 common_chat_msg msg;
                 msg.role = kRoleAssistant;
-                msg.content = turn.text;
+                msg.content = content;
                 chat_msgs_.push_back(msg);
             } else {
                 const bool has_tmpl = common_chat_templates_was_explicit(chat_templates_.get());
-                formatted = has_tmpl ? chat_add_and_format(kRoleAssistant, turn.text, true) : turn.text;
+                formatted = has_tmpl ? chat_add_and_format(kRoleAssistant, content, true) : content;
             }
             if (generic_restore_eval_text(formatted) != 0) {
                 return 2;

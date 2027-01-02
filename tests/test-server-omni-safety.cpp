@@ -33,6 +33,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -170,7 +171,7 @@ void test_vocoder_stft_roundtrip() {
         ggml_tensor * imag = nullptr;
         ggml_tensor * wave = nullptr;
         if (!hg2_stft16::hg_stft16_build_graph(ctx.get(), params, input, &real, &imag, fused) ||
-            !hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real, imag, &wave)) {
+            !hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real, imag, &wave, fused)) {
             return nullptr;
         }
         wave = ggml_cont(ctx.get(), wave);
@@ -186,8 +187,138 @@ void test_vocoder_stft_roundtrip() {
     }
     CHECK(ggml_graph_compute_with_ctx(ctx.get(), graph, 1) == GGML_STATUS_SUCCESS);
     CHECK(reference->ne[0] == length && ggml_are_same_shape(reference, fused));
-    CHECK(ggml_nbytes(reference) == ggml_nbytes(fused) &&
-          std::memcmp(reference->data, fused->data, ggml_nbytes(reference)) == 0);
+    CHECK(ggml_nbytes(reference) == ggml_nbytes(fused));
+    const auto * ref_p = static_cast<const float *>(reference->data);
+    const auto * fus_p = static_cast<const float *>(fused->data);
+    float max_diff = 0.0f;
+    for (int64_t i = 0; i < length; ++i) {
+        max_diff = std::max(max_diff, std::fabs(ref_p[i] - fus_p[i]));
+    }
+    CHECK_MSG(max_diff < 1e-5f, std::to_string(max_diff));
+}
+
+void test_vocoder_istft16_fused() {
+    using namespace omni::vocoder::hifigan2;
+    constexpr int64_t F   = hg2_stft16_params::HG2_F;
+    constexpr int64_t HOP = hg2_stft16_params::HG2_HOP;
+
+    for (const int64_t TT : { int64_t(1), int64_t(2), int64_t(3), int64_t(10), int64_t(50), int64_t(1000), int64_t(6000) }) {
+        const size_t ctx_bytes = (TT >= 1000) ? (32ull * 1024ull * 1024ull) : (4ull * 1024ull * 1024ull);
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+            ggml_init({ ctx_bytes, nullptr, false }), ggml_free);
+        CHECK(ctx != nullptr);
+        if (!ctx) {
+            return;
+        }
+        hg2_stft16_params params;
+        CHECK(params.hg_stft16_params_init(ctx.get()));
+
+        auto * real_ftb = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, F, TT, 1);
+        auto * imag_ftb = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, F, TT, 1);
+        auto * real_p   = static_cast<float *>(real_ftb->data);
+        auto * imag_p   = static_cast<float *>(imag_ftb->data);
+        for (int64_t t = 0; t < TT; ++t) {
+            for (int64_t f = 0; f < F; ++f) {
+                const int64_t idx = t * F + f;
+                real_p[idx] = std::sin(static_cast<float>(idx) * 0.137f + 0.3f) * (1.0f + 0.25f * static_cast<float>(f));
+                imag_p[idx] = std::cos(static_cast<float>(idx) * 0.089f - 0.5f) * (1.0f + 0.15f * static_cast<float>(f));
+            }
+        }
+
+        ggml_tensor * wave_ref   = nullptr;
+        ggml_tensor * wave_fused = nullptr;
+        const bool ok_ref   = hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real_ftb, imag_ftb, &wave_ref, false);
+        const bool ok_fused = hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real_ftb, imag_ftb, &wave_fused, true);
+        if (TT <= 1) {
+            CHECK(!ok_ref && !ok_fused);
+            continue;
+        }
+        CHECK(ok_ref && ok_fused && wave_ref && wave_fused);
+        if (!ok_ref || !ok_fused || !wave_ref || !wave_fused) {
+            return;
+        }
+        CHECK(ggml_are_same_shape(wave_ref, wave_fused));
+        CHECK(wave_fused->ne[0] == (TT - 1) * HOP);
+
+        auto * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, wave_ref);
+        ggml_build_forward_expand(graph, wave_fused);
+
+        std::vector<float> fused_t1;
+        for (const int n_threads : { 1, 4 }) {
+            CHECK(ggml_graph_compute_with_ctx(ctx.get(), graph, n_threads) == GGML_STATUS_SUCCESS);
+            const auto * ref_out = static_cast<const float *>(wave_ref->data);
+            const auto * fus_out = static_cast<const float *>(wave_fused->data);
+            float max_diff = 0.0f;
+            for (int64_t i = 0; i < wave_fused->ne[0]; ++i) {
+                CHECK(std::isfinite(fus_out[i]));
+                max_diff = std::max(max_diff, std::fabs(ref_out[i] - fus_out[i]));
+            }
+            CHECK_MSG(max_diff < 1e-5f, "TT=" + std::to_string(TT) + " max_diff=" + std::to_string(max_diff));
+            if (n_threads == 1) {
+                fused_t1.assign(fus_out, fus_out + wave_fused->ne[0]);
+            } else {
+                CHECK_MSG(std::memcmp(fused_t1.data(), fus_out, ggml_nbytes(wave_fused)) == 0,
+                          "TT=" + std::to_string(TT) + " non-deterministic across threads");
+            }
+        }
+    }
+
+    // Regression: when ggml_gallocr allocates a fused-only CPU iSTFT16 graph,
+    // params.istft_ola_kernel is unreferenced and has buffer == nullptr;
+    // hg_stft16_params_upload_consts() must still succeed and produce finite output.
+    {
+        std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(
+            ggml_backend_cpu_init(), ggml_backend_free);
+        CHECK(backend != nullptr);
+        if (!backend) {
+            return;
+        }
+        ggml_backend_cpu_set_n_threads(backend.get(), 2);
+        std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> arena(
+            ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())), ggml_gallocr_free);
+        CHECK(arena != nullptr);
+        if (!arena) {
+            return;
+        }
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+            ggml_init({ 1024ull * 1024ull, nullptr, true }), ggml_free);
+        CHECK(ctx != nullptr);
+        if (!ctx) {
+            return;
+        }
+        hg2_stft16_params params;
+        CHECK(params.hg_stft16_params_init(ctx.get()));
+        constexpr int64_t TT = 16;
+        auto * real_ftb = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, F, TT, 1);
+        auto * imag_ftb = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, F, TT, 1);
+        ggml_set_input(real_ftb);
+        ggml_set_input(imag_ftb);
+        ggml_tensor * wave_fused = nullptr;
+        CHECK(hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real_ftb, imag_ftb, &wave_fused, true));
+        CHECK(wave_fused != nullptr);
+        if (!wave_fused) {
+            return;
+        }
+        ggml_set_output(wave_fused);
+        auto * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, wave_fused);
+        CHECK(ggml_gallocr_alloc_graph(arena.get(), graph));
+        CHECK(params.istft_ola_kernel != nullptr && params.istft_ola_kernel->buffer == nullptr);
+        CHECK(params.hg_stft16_params_upload_consts(backend.get()));
+
+        std::vector<float> real_in(static_cast<size_t>(F * TT), 0.1f);
+        std::vector<float> imag_in(static_cast<size_t>(F * TT), -0.05f);
+        ggml_backend_tensor_set(real_ftb, real_in.data(), 0, real_in.size() * sizeof(float));
+        ggml_backend_tensor_set(imag_ftb, imag_in.data(), 0, imag_in.size() * sizeof(float));
+        CHECK(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS);
+
+        std::vector<float> out(static_cast<size_t>(wave_fused->ne[0]), 0.0f);
+        ggml_backend_tensor_get(wave_fused, out.data(), 0, out.size() * sizeof(float));
+        for (float v : out) {
+            CHECK(std::isfinite(v));
+        }
+    }
 }
 
 void test_vocoder_graph_cache_keys() {
@@ -493,6 +624,39 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
         ws_lease->detach_and_wait();
         fake_ws.reset();
     }
+}
+
+void test_ws_duplex_tick_keeps_inflight_audio() {
+    FakeWebSocket ws;
+    omni_context ctx;
+    WsAudioCallbackState<FakeWebSocket> audio;
+    audio.ws_lease = std::make_shared<WsTransportLease<FakeWebSocket>>(&ws);
+    const auto generation = ctx.audio_generation.load();
+    const auto current = [&](uint64_t g) { return g == ctx.audio_generation.load(); };
+    const float pcm = 0.25f;
+    audio.begin_response("tick1", generation, std::chrono::steady_clock::now());
+    audio.on_audio_chunk(&pcm, 1, generation, current,
+        [&](auto & transport, const auto &, const auto & id, auto, const auto & accept) {
+            // The next full-duplex tick starts while this PCM is being prepared;
+            // the speech continues in the same generation.
+            audio.begin_response("tick2", generation, std::chrono::steady_clock::now());
+            const bool allowed = accept();
+            CHECK(allowed);
+            if (allowed) transport.send(id);
+        });
+    CHECK(ws.sent == std::vector<std::string>{"tick1"});
+    // PCM of the earlier response does not make tick2 a speaking response.
+    CHECK(!audio.emitted_audio);
+
+    audio.on_audio_chunk(&pcm, 1, generation, current,
+        [&](auto &, const auto &, const auto &, auto, const auto & accept) {
+            // A replacement turn or barge-in still fences pending PCM.
+            audio.begin_response("replacement", omni_advance_audio_generation(&ctx),
+                                 std::chrono::steady_clock::now());
+            CHECK(!accept());
+        });
+    CHECK(ws.sent.size() == 1);
+    CHECK(!audio.emitted_audio);
 }
 
 // ----------------------------------------------------------------------------
@@ -1383,6 +1547,108 @@ void test_stream_metrics() {
     CHECK(ctx.published_tts_length.load() == 0);
 }
 
+// ----------------------------------------------------------------------------
+// Case 8: session.init duplex options are validated at both payload levels
+// ----------------------------------------------------------------------------
+void test_session_init_duplex_config_parsing() {
+    auto make_init = [](const json & payload) {
+        json msg = json::object();
+        msg["type"] = "session.init";
+        msg["payload"] = payload;
+        return parse_session_init(msg);
+    };
+    auto one = [](const char * key, const json & value) {
+        json o = json::object();
+        o[key] = value;
+        return o;
+    };
+
+    // Omitted or null fields keep defaults and do not claim an explicit override.
+    {
+        ParsedSessionInit init = make_init(json::object());
+        CHECK(init.ok);
+        CHECK(init.session_config.ls_decision_mode == "auto");
+        CHECK(std::fabs(init.session_config.ls_speak_threshold - 0.3f) < 1e-6f);
+        CHECK(init.session_config.duplex_slot_protocol == -1);
+        CHECK(!init.session_config.has_ls_decision_mode);
+        CHECK(!init.session_config.has_ls_speak_threshold);
+        CHECK(!init.session_config.has_duplex_slot_protocol);
+
+        json nulls = json::object();
+        nulls["ls_decision_mode"] = nullptr;
+        nulls["ls_speak_threshold"] = nullptr;
+        nulls["duplex_slot_protocol"] = nullptr;
+        SessionConfig cfg;
+        std::string err;
+        CHECK(parse_session_config(nulls, cfg, err));
+        CHECK(!cfg.has_ls_decision_mode && !cfg.has_ls_speak_threshold && !cfg.has_duplex_slot_protocol);
+    }
+
+    // Payload-level values are accepted; payload.config overrides them.
+    {
+        json payload = json::object();
+        payload["ls_decision_mode"] = "binary";
+        payload["ls_speak_threshold"] = 0.25;
+        payload["duplex_slot_protocol"] = 1;
+        ParsedSessionInit init = make_init(payload);
+        CHECK(init.ok);
+        CHECK(init.session_config.ls_decision_mode == "binary");
+        CHECK(std::fabs(init.session_config.ls_speak_threshold - 0.25f) < 1e-6f);
+        CHECK(init.session_config.duplex_slot_protocol == 1);
+        CHECK(init.session_config.has_ls_decision_mode);
+        CHECK(init.session_config.has_ls_speak_threshold);
+        CHECK(init.session_config.has_duplex_slot_protocol);
+
+        json cfg = json::object();
+        cfg["ls_decision_mode"] = "logit_bias";
+        cfg["ls_speak_threshold"] = 1.0;
+        cfg["duplex_slot_protocol"] = 0;
+        payload["config"] = cfg;
+        ParsedSessionInit overridden = make_init(payload);
+        CHECK(overridden.ok);
+        CHECK(overridden.session_config.ls_decision_mode == "logit_bias");
+        CHECK(std::fabs(overridden.session_config.ls_speak_threshold - 1.0f) < 1e-6f);
+        CHECK(overridden.session_config.duplex_slot_protocol == 0);
+    }
+
+    // Invalid types, enum values, bounds, and integers must be rejected.
+    const std::vector<json> invalid = {
+        one("ls_decision_mode", "AUTO"),
+        one("ls_decision_mode", 1),
+        one("ls_speak_threshold", -0.01),
+        one("ls_speak_threshold", 1.01),
+        one("ls_speak_threshold", "0.25"),
+        one("duplex_slot_protocol", 2),
+        one("duplex_slot_protocol", -2),
+        one("duplex_slot_protocol", 1.0),
+        one("duplex_slot_protocol", true),
+        one("duplex_slot_protocol", json(std::numeric_limits<uint64_t>::max())),
+        one("duplex_slot_protocol", json(std::numeric_limits<int64_t>::min())),
+        one("duplex_slot_protocol", json(std::numeric_limits<int64_t>::max())),
+    };
+    for (const json & obj : invalid) {
+        SessionConfig cfg;
+        std::string err;
+        CHECK_MSG(!parse_session_config(obj, cfg, err), obj.dump());
+        CHECK(!err.empty());
+    }
+
+    // Out-of-range integers must never narrow into an allowed -1/0/1 value.
+    {
+        json payload = json::object();
+        payload["duplex_slot_protocol"] = json(std::numeric_limits<uint64_t>::max());
+        ParsedSessionInit init = make_init(payload);
+        CHECK(!init.ok);
+        CHECK(!init.error.empty());
+
+        json nested = json::object();
+        nested["config"] = payload;
+        ParsedSessionInit nested_init = make_init(nested);
+        CHECK(!nested_init.ok);
+        CHECK(!nested_init.error.empty());
+    }
+}
+
 static void test_short_t2w_vocoder_seam() {
     using omni::flow::Token2Wav;
     using namespace omni::flow::token2wav_utils;
@@ -1578,12 +1844,14 @@ static void test_causal_hift_pcm() {
 int main() {
     test_vocoder_windowed_frames();
     test_vocoder_stft_roundtrip();
+    test_vocoder_istft16_fused();
     test_vocoder_graph_cache_keys();
     test_vocoder_graph_arena_growth();
     test_short_t2w_vocoder_seam();
     test_stream_metrics();
     test_simplex_prefill_barrier();
     test_ws_audio_cb_and_reuse_uaf_stress();
+    test_ws_duplex_tick_keeps_inflight_audio();
     test_ws_response_transition_waits_for_committed_pcm();
     test_force_listen_then_next_append_decodes();
     test_completed_queue_delivers_last_fragment();
@@ -1593,6 +1861,7 @@ int main() {
     test_http_server_exception_handler();
     test_stream_early_exit_and_disconnect_no_deadlock();
     test_session_uninitialized_window_blocks_omni_init();
+    test_session_init_duplex_config_parsing();
     test_hift_snake_cast();
     test_causal_hift_pcm();
 

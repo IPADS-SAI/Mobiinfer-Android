@@ -1,0 +1,253 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 102bae4..0046ebf 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -75,6 +75,7 @@
+ #include "ggml-quants.h"
+ #include "htp-opnode.h"
+ #include "htp-ops.h"
++#include "ggml-hexagon-sd-graph-cache.h"
+ #include "htp/matmul-ops.h"
+ #include "htp/binary-ops.h"
+ #include "htp/flash-attn-ops.h"
+@@ -224,6 +225,8 @@ static int opt_opbufs   = 0;   // max distinct shared buffers per batch (0 = HTP
+ static int opt_optrace  = 0;    // trace buffer size per thread (0 means default)
+ static int opt_oppoll   = 0;    // polling for batch completions
+ static uint64_t opt_wait_timeout_ms = GGML_HEXAGON_WAIT_TIMEOUT_MS; // per-sequence watchdog timeout
++static size_t opt_graph_cache_entries = GGML_HEXAGON_SD_GRAPH_CACHE_DEFAULT_ENTRIES;
++static bool opt_mbuf_dynamic_guard = true;
+ static int opt_opfusion = 1;    // enable/disable op fusion
+ 
+ static inline uint64_t ggml_hexagon_now_ms() {
+@@ -856,11 +859,8 @@ struct ggml_hexagon_session {
+ 
+     bool drain_and_clear_nonfatal_error();
+ 
+-    uint64_t                cached_uid = 0;
+-    std::vector<htp_opnode> cached_nodes;
+-    std::vector<uint8_t>    cached_signature;
+-    uint64_t                cache_hits   = 0;
+-    uint64_t                cache_misses = 0;
++    ggml_hexagon_sd_graph_cache<std::vector<htp_opnode>> graph_cache{opt_graph_cache_entries};
++    std::vector<uint8_t>                                 cache_sig_scratch;
+ 
+     // A4: out-of-place SILU tensors that the structural HCW planner paired
+     // with a CONV_2D consumer are physically allocated at half size (only the
+@@ -1273,6 +1273,8 @@ struct ggml_backend_hexagon_buffer_type_context {
+     std::string                           name;
+ };
+ 
++static std::atomic<size_t> g_rpcmem_live_bytes{0};
++
+ struct ggml_hexagon_rpcmem_block {
+     uint8_t * base = nullptr;
+     int       fd   = -1;
+@@ -1291,10 +1293,12 @@ struct ggml_hexagon_rpcmem_block {
+             throw std::runtime_error("ggml-hex: rpcmem_to_fd failed");
+         }
+         this->size = size;
++        g_rpcmem_live_bytes.fetch_add(size, std::memory_order_relaxed);
+     }
+ 
+     ~ggml_hexagon_rpcmem_block() {
+         if (base) {
++            g_rpcmem_live_bytes.fetch_sub(size, std::memory_order_relaxed);
+             rpcmem_free(base);
+         }
+     }
+@@ -1338,6 +1342,12 @@ static ggml_hexagon_rpcmem_pool_state & rpcmem_pool() {
+     return *pool;
+ }
+ 
++static size_t rpcmem_pool_current_bytes() {
++    auto & pool = rpcmem_pool();
++    std::lock_guard<std::mutex> lock(pool.mutex);
++    return pool.bytes;
++}
++
+ static constexpr size_t RPCMEM_POOL_HEADROOM_BYTES  = 512ULL * 1024 * 1024;
+ static constexpr size_t RPCMEM_POOL_MIN_SLACK_BYTES = 64ULL * 1024 * 1024;
+ static constexpr size_t RPCMEM_POOL_GUARD_BYTES     = 4096;
+@@ -4141,7 +4151,7 @@ static void ggml_hexagon_f16_require_row_major(const struct ggml_hexagon_session
+         ggml_hexagon_unrepack_f16_tiled_range(p, strip.data(), k, HTP_MM_HMX_TILE_N_ROWS);
+     }
+     __atomic_fetch_and(&extra->flags, ~((uint32_t) GGML_HEXAGON_TENSOR_REPACK), __ATOMIC_RELAXED);
+-    msess->cached_uid = 0;
++    msess->graph_cache.clear();
+ }
+ 
+ // A view of an F16 weight cannot be pre-tiled (the candidate predicate
+@@ -7010,8 +7020,7 @@ bool ggml_hexagon_session::drain_and_clear_nonfatal_error() {
+         // opt_profile != 0, op_cache holds raw ggml_tensor* from freed graphs.
+         this->op_queue->clear_op_cache();
+     }
+-    this->cached_uid = 0;
+-    this->cached_nodes.clear();
++    this->graph_cache.clear();
+ 
+     if (this->is_dsp_fatal() || !all_ok) {
+         return false;
+@@ -14856,11 +14865,22 @@ static void ggml_hexagon_cache_append_tensor(std::vector<uint8_t> & out, const g
+     ggml_hexagon_cache_append(out, t->name, GGML_MAX_NAME);
+ }
+ 
+-static std::vector<uint8_t> ggml_hexagon_graph_cache_signature(
++static bool ggml_hexagon_graph_cache_signature_into(
+         const ggml_cgraph * graph,
+-        const ggml_hexagon_hcw_config & cfg) {
+-    std::vector<uint8_t> sig;
+-    sig.reserve(((size_t) graph->n_nodes + (size_t) graph->n_leafs) * 336 + 128);
++        const ggml_hexagon_hcw_config & cfg,
++        std::vector<uint8_t> & sig) {
++    if (graph == nullptr || graph->n_nodes < 0 || graph->n_leafs < 0 ||
++        !ggml_hexagon_sd_graph_cache_signature_eligible(
++            (size_t) graph->n_nodes, (size_t) graph->n_leafs)) {
++        ggml_hexagon_sd_graph_cache_trim_signature_scratch(sig);
++        return false;
++    }
++    ggml_hexagon_sd_graph_cache_trim_signature_scratch(sig);
++    const size_t entries = (size_t) graph->n_nodes + (size_t) graph->n_leafs;
++    const size_t est = entries * 336 + 128;
++    if (sig.capacity() < est) {
++        sig.reserve(est);
++    }
+     ggml_hexagon_cache_append_value<int32_t>(sig, (int32_t) graph->n_nodes);
+     ggml_hexagon_cache_append_value<int32_t>(sig, (int32_t) graph->n_leafs);
+     ggml_hexagon_cache_append_value<int32_t>(sig, (int32_t) graph->order);
+@@ -14884,7 +14904,11 @@ static std::vector<uint8_t> ggml_hexagon_graph_cache_signature(
+     ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.n_hmx);
+     ggml_hexagon_cache_append_value<int32_t>(sig, cfg.mm_select);
+     ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.conv_act_dma);
+-    return sig;
++    if (sig.size() > GGML_HEXAGON_SD_GRAPH_CACHE_MAX_SIG_BYTES) {
++        ggml_hexagon_sd_graph_cache_trim_signature_scratch(sig);
++        return false;
++    }
++    return true;
+ }
+ 
+ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+@@ -14960,36 +14984,39 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+         }
+     };
+ 
+-    // Check for cache hit. The uid is a cheap first-level key; a full signature
+-    // check below guarantees we never reuse opnodes with stale pointers or
+-    // descriptors after a graph/layout/weight-buffer change.
+-    bool cache_hit = false;
+-    std::vector<uint8_t> cache_signature;
+-    if (graph->uid != 0) {
+-        cache_signature = ggml_hexagon_graph_cache_signature(graph, hcw_cfg);
+-        cache_hit = (sess->cached_uid == graph->uid && sess->cached_signature == cache_signature);
+-    }
+-    // A4 half-allocated SILU outputs require the planner to validate their HCW
+-    // contract on this run; do not replay a cached node list blindly.
+-    if (cache_hit && (ggml_hexagon_hcw_half_alloc_count(sess) > 0 ||
+-                      ggml_hexagon_graph_has_half_alloc(graph))) {
+-        cache_hit = false;
++    // Check for cache hit in the bounded per-session LRU. The uid is a cheap
++    // first-level key; a full signature check inside lookup() guarantees we
++    // never reuse opnodes with stale pointers or descriptors after a
++    // graph/layout/weight-buffer change.
++    const std::vector<htp_opnode> * cached_hit_nodes = nullptr;
++    const bool half_alloc_active =
++        ggml_hexagon_hcw_half_alloc_count(sess) > 0 ||
++        ggml_hexagon_graph_has_half_alloc(graph);
++    bool cache_eligible = graph->uid != 0 && graph->n_nodes >= 0 && graph->n_leafs >= 0 &&
++        !half_alloc_active && ggml_hexagon_sd_graph_cache_signature_eligible(
++            (size_t) graph->n_nodes, (size_t) graph->n_leafs);
++    if (cache_eligible) {
++        cache_eligible = ggml_hexagon_graph_cache_signature_into(
++            graph, hcw_cfg, sess->cache_sig_scratch);
++        if (cache_eligible) {
++            cached_hit_nodes = sess->graph_cache.lookup(graph->uid, sess->cache_sig_scratch);
++        }
++    } else {
++        ggml_hexagon_sd_graph_cache_trim_signature_scratch(sess->cache_sig_scratch);
+     }
++    const bool cache_hit = cached_hit_nodes != nullptr;
+     static const bool cache_stats = getenv("SD_HEXAGON_GRAPH_CACHE_STATS") != nullptr;
+     if (cache_stats) {
+-        if (cache_hit) {
+-            sess->cache_hits++;
+-        } else {
+-            sess->cache_misses++;
+-        }
+-        GGML_LOG_INFO("ggml-hex: %s graph-cache uid=%llu hit=%d sig=%zu nodes=%zu hits=%llu misses=%llu\n",
++        GGML_LOG_INFO("ggml-hex: %s graph-cache uid=%llu hit=%d sig=%zu nodes=%zu entries=%zu/%zu hits=%llu misses=%llu evictions=%llu\n",
+                       sess->c_name(), (unsigned long long) graph->uid, (int) cache_hit,
+-                      cache_signature.size(), (size_t) graph->n_nodes,
+-                      (unsigned long long) sess->cache_hits,
+-                      (unsigned long long) sess->cache_misses);
++                      sess->cache_sig_scratch.size(), (size_t) graph->n_nodes,
++                      sess->graph_cache.size(), sess->graph_cache.capacity(),
++                      (unsigned long long) sess->graph_cache.hits(),
++                      (unsigned long long) sess->graph_cache.misses(),
++                      (unsigned long long) sess->graph_cache.evictions());
+     }
+     if (cache_hit) {
+-        nodes_ptr = &sess->cached_nodes;
++        nodes_ptr = cached_hit_nodes;
+         // Runtime opbatch fusions read the FUSEABLE tag at enqueue time. The
+         // tag lives on freshly allocated tensor extras each step, so replay the
+         // tagging pass on a cache hit.
+@@ -15330,10 +15357,10 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+         }
+ 
+         if (graph->uid != 0) {
+-            sess->cached_uid       = graph->uid;
+-            sess->cached_nodes     = std::move(computed_nodes);
+-            sess->cached_signature = std::move(cache_signature);
+-            nodes_ptr = &sess->cached_nodes;
++            const auto * stored = cache_eligible
++                ? sess->graph_cache.store(graph->uid, sess->cache_sig_scratch, computed_nodes)
++                : nullptr;
++            nodes_ptr = stored != nullptr ? stored : &computed_nodes;
+         } else {
+             nodes_ptr = &computed_nodes;
+         }
+@@ -16323,8 +16350,29 @@ static void ggml_backend_hexagon_device_get_memory(ggml_backend_dev_t dev, size_
+     // 1024 with bit-identical output and the VAE decode intact -- so report the
+     // device-addressable figure instead of the old 4 GiB approximation. The
+     // per-buffer caps above still reject a genuinely oversized allocation.
+-    *free  = opt_mbuf_total ? opt_mbuf_total : opt_mbuf_default_total;
+-    *total = *free;
++    size_t reported = opt_mbuf_total ? opt_mbuf_total : opt_mbuf_default_total;
++    // Dynamic OS-headroom backstop when high-RAM (>= 16 GB) devices raise
++    // opt_mbuf_total above the 6144 MiB policy floor (e.g. up to 8192 MiB): if
++    // live MemAvailable drops below the 2560 MiB expansion reserve target, pull
++    // the reported residency cap back down toward the 6144 MiB policy floor.
++    // Unused slabs parked in rpcmem_pool are excluded from active residency so
++    // they cannot inflate the reported ceiling. Note: 6144 MiB is a policy
++    // floor (preserving baseline 16 GB v81+ behavior), not a guaranteed OS
++    // reserve below 6144 MiB.
++    if (opt_mbuf_dynamic_guard && reported > kGgmlHexagonDynamicGuardPolicyFloorBytes) {
++        size_t avail = 0;
++        if (rpcmem_pool_mem_available(avail)) {
++            const size_t live   = g_rpcmem_live_bytes.load(std::memory_order_relaxed);
++            const size_t pooled = rpcmem_pool_current_bytes();
++            reported = ggml_hexagon_apply_dynamic_mbuf_guard(
++                reported, live, pooled, avail,
++                kGgmlHexagonDynamicGuardPolicyFloorBytes,
++                kGgmlHexagonDynamicGuardReserveBytes,
++                kGgmlHexagonDynamicGuardStepBytes);
++        }
++    }
++    *free  = reported;
++    *total = reported;
+ 
+     GGML_UNUSED(dev);
+ }
+@@ -17387,8 +17435,10 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     g_batch_stats         = sd_cfg.batch_stats;
+     opt_optrace           = sd_cfg.optrace ? sd_cfg.optrace : (opt_opbatch * 256);
+     opt_oppoll            = sd_cfg.oppoll;
+-    opt_wait_timeout_ms   = sd_cfg.wait_timeout_ms;
+-    opt_opfusion          = sd_cfg.opfusion;
++    opt_wait_timeout_ms     = sd_cfg.wait_timeout_ms;
++    opt_graph_cache_entries = sd_cfg.graph_cache_entries;
++    opt_mbuf_dynamic_guard  = sd_cfg.mbuf_dynamic_guard;
++    opt_opfusion            = sd_cfg.opfusion;
+     opt_etm               = sd_cfg.etm;
+     if (!sd_cfg.power_mode.empty()) {
+         int m = htp_power_mode_from_str(sd_cfg.power_mode.c_str());

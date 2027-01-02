@@ -97,6 +97,7 @@ struct MoeRuntime::Impl {
     std::vector<common_chat_msg> messages;
     std::vector<raw_buffer> files;
     std::string pending_media;
+    size_t pending_file_count = 0; // Uncommitted trailing entries in files.
     std::optional<common_chat_msg> pending_user_turn;
     std::string response;
     std::string reasoning;
@@ -115,7 +116,9 @@ struct MoeRuntime::Impl {
         if (out_state_changed) {
             *out_state_changed = false;
         }
-        if (!server || !worker.joinable() || llm_borrowed.load(std::memory_order_acquire) || is_cancelled_or_failed()) {
+        // The preceding generation may have been cancelled to free its slot.
+        // Its cancellation flag does not govern this separate control task.
+        if (!server || !worker.joinable() || llm_borrowed.load(std::memory_order_acquire) || failed()) {
             return false;
         }
         auto rd = server->get_response_reader();
@@ -124,7 +127,7 @@ struct MoeRuntime::Impl {
         task.residual_proj.path = path;
         task.residual_proj.scale = scale;
         rd.post_task(std::move(task));
-        auto res = rd.next([this] { return is_cancelled_or_failed(); });
+        auto res = rd.next([this] { return failed(); });
         if (!res || res->is_error()) {
             return false;
         }
@@ -251,6 +254,8 @@ struct MoeRuntime::Impl {
     double                                   last_legacy_ttft_ms          = 0.0;
     uint64_t model_file_size = 0;
     int64_t model_file_mtime_ns = 0;
+    // server_kv_snapshot_experts_identity(params.moe_experts), captured when the experts are configured.
+    std::string experts_file_identity;
     uint64_t draft_file_size = 0;
     int64_t draft_file_mtime_ns = 0;
     bool kvsnap_fresh_conversation = true;
@@ -394,6 +399,13 @@ struct MoeRuntime::Impl {
                     }
                 }
             }
+        }
+
+        if (!params.moe_experts.empty()) {
+            // Expert shards live outside the main GGUF and can be updated in place.
+            spec_sig.append("|experts=");
+            spec_sig.append(params.moe_experts);
+            spec_sig.append(experts_file_identity);
         }
 
         mobiinfer::KvSnapFingerprint fp{};
@@ -597,8 +609,20 @@ struct MoeRuntime::Impl {
         });
     }
 
+    // Drop the media staged for a user turn that will not be committed, so it
+    // cannot attach to the next prompt. Committed history keeps its files.
+    void discard_pending_media() {
+        files.resize(files.size() - std::min(pending_file_count, files.size()));
+        pending_file_count = 0;
+        pending_media.clear();
+    }
+
     void finish() {
         request_active.store(false, std::memory_order_release);
+        if (pending_user_turn) {
+            // The submitted turn never produced output and is not committed.
+            discard_pending_media();
+        }
         pending_user_turn.reset();
         if (!response.empty() || !reasoning.empty()) {
             common_chat_msg msg;

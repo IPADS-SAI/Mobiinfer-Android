@@ -4,6 +4,7 @@ import android.os.Debug
 import android.os.SystemClock
 import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.mobiinfer.demo.imagegen.MemoryBudget
 import kotlinx.coroutines.CancellationException
@@ -32,6 +33,19 @@ internal data class ImageRequest(
     val model: ModelInfo,
 )
 
+internal enum class ImageWeightsPreparation { Ready, Missing, DownloadFailed }
+
+internal suspend fun ensureImageWeights(
+    modelsExist: Boolean,
+    allowDownload: Boolean,
+    download: suspend () -> Boolean,
+): ImageWeightsPreparation = when {
+    modelsExist -> ImageWeightsPreparation.Ready
+    !allowDownload -> ImageWeightsPreparation.Missing
+    download() -> ImageWeightsPreparation.Ready
+    else -> ImageWeightsPreparation.DownloadFailed
+}
+
 /**
  * Manages the on-device image generation stack lifecycle: model preparation,
  * inline checkpoint download, RAM-budget chat-model coexistence/unloading,
@@ -44,7 +58,6 @@ internal data class ImageRequest(
 internal class ImageStackLifecycleCoordinator(
     private val activity: AppCompatActivity,
     private val isImageJobActive: () -> Boolean,
-    private val createLoadProgressUi: (statusMessageId: Long, isCurrent: () -> Boolean) -> ImageProgressUi,
     private val updateAiStatus: (messageId: Long, status: String?) -> Unit,
     private val showInsufficientStorageDialog: (modelName: String, decision: StoragePreflight.SpaceDecision) -> Unit,
     private val isDownloadNotificationBusy: () -> Boolean,
@@ -52,6 +65,7 @@ internal class ImageStackLifecycleCoordinator(
     private val isChatModelReady: () -> Boolean,
     private val onChatModelUnloadedForImage: () -> Unit,
     private val llamaEngineProvider: () -> LlamaEngine,
+    private val confirmModelStorage: suspend () -> Boolean,
 ) {
     var imageEngine: ImageEngine? = null
         private set
@@ -97,12 +111,14 @@ internal class ImageStackLifecycleCoordinator(
         )
     }
 
-    /** Image checkpoint the tool uses: the selected one if image, else the default Q4 model. */
-    fun imageModelForTool(): ModelInfo {
-        val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
-        if (selected.isImage && !selected.isH3Video) return selected
-        return ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
-            ?: ModelInfo.AVAILABLE_MODELS.first { it.isImage && !it.isH3Video }
+    /** Uses the selected image model or an installed checkpoint before downloading. */
+    suspend fun imageModelForTool(): ModelInfo = withContext(Dispatchers.IO) {
+        val context = activity.applicationContext
+        resolveImageModelForTool(
+            selected = LlamaEngine.getSelectedModel(context),
+            installed = { ImageLocalApiController.installedImageModels(context) },
+            isCompatible = { it.currentCompatibility().selectedBackend != null },
+        )
     }
 
     /**
@@ -179,8 +195,8 @@ internal class ImageStackLifecycleCoordinator(
     private class PreparationAbortedException(val userMessage: String) : RuntimeException(userMessage)
 
     /**
-     * Ensures `libimagegen` has [imageModel] loaded (downloading it first if
-     * missing and unloading the chat model when coexistence/MoE rules require
+     * Ensures `libimagegen` has [imageModel] loaded (downloading it first only
+     * with [allowDownload] and unloading the chat model when coexistence/MoE rules require
      * it) and runs [block] under an exclusive process-wide
      * [DualStackArbitrator] IMAGE lease so no LLM load/turn can race on HTP0
      * between model preparation and `generate()`.
@@ -191,36 +207,16 @@ internal class ImageStackLifecycleCoordinator(
         height: Int,
         statusMessageId: Long,
         loadToken: Long,
+        progressListener: ImageEngine.ProgressListener,
         isReseed: Boolean = false,
+        allowDownload: Boolean = false,
         isCurrent: () -> Boolean,
+        onPreparationStatus: (String) -> Unit = { updateAiStatus(statusMessageId, it) },
         block: suspend (ImageEngine) -> T,
     ): PreparedExecutionResult<T> {
-        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
-        lastImagePreparationError = null
         val ctx = activity.applicationContext
-        if (RuntimeCapabilities.awaitImagePolicy(ctx) == null) {
-            lastImagePreparationError = activity.getString(R.string.imagegen_backend_unavailable)
+        if (!prepareImageWeights(imageModel, isReseed, allowDownload, isCurrent, onPreparationStatus)) {
             return PreparedExecutionResult.PreparationFailed
-        }
-        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
-
-        if (!LlamaEngine.modelsExist(ctx, imageModel) || (isReseed && !hasRedrawWeights(imageModel))) {
-            if (isReseed) {
-                lastImagePreparationError = activity.getString(R.string.local_api_model_missing)
-                return PreparedExecutionResult.PreparationFailed
-            }
-            updateAiStatus(
-                statusMessageId,
-                activity.getString(R.string.tool_download_image_model, imageModel.displayName),
-            )
-            if (!downloadImageModelInline(imageModel, statusMessageId, isCurrent) || !isCurrent()) {
-                lastImagePreparationError = activity.getString(R.string.image_model_download_failed)
-                return PreparedExecutionResult.PreparationFailed
-            }
-            if (!LlamaEngine.modelsExist(ctx, imageModel)) {
-                lastImagePreparationError = activity.getString(R.string.image_model_download_failed)
-                return PreparedExecutionResult.PreparationFailed
-            }
         }
 
         val engine = imageEngine?.takeUnless { it.isDestroyed } ?: ImageEngine.getInstance(ctx)
@@ -319,10 +315,11 @@ internal class ImageStackLifecycleCoordinator(
                 },
             ) {
                 if (!isCurrent()) throw CancellationException("Image request detached")
-                val prepared = loadImageModelUnderLease(engine, imageModel, session, statusMessageId, loadToken, isCurrent)
-                    ?: throw PreparationAbortedException(
-                        lastImagePreparationError ?: activity.getString(R.string.image_load_failed),
-                    )
+                val prepared = loadImageModelUnderLease(
+                    engine, imageModel, session, loadToken, progressListener, isCurrent, onPreparationStatus,
+                ) ?: throw PreparationAbortedException(
+                    lastImagePreparationError ?: activity.getString(R.string.image_load_failed),
+                )
                 if (!isCurrent()) throw CancellationException("Image request detached")
                 block(prepared)
             }
@@ -333,19 +330,66 @@ internal class ImageStackLifecycleCoordinator(
         }
     }
 
+    internal fun onServerImageDrawReturned() {
+        if (isChatModelReady() && LlamaEngine.getInstanceOrNull()?.isLoadedForImageArbitration() != true) {
+            onChatModelUnloadedForImage()
+        }
+    }
+
+    internal suspend fun prepareImageWeights(
+        imageModel: ModelInfo,
+        isReseed: Boolean,
+        allowDownload: Boolean,
+        isCurrent: () -> Boolean,
+        onPreparationStatus: (String) -> Unit,
+    ): Boolean {
+        if (!isCurrent()) return false
+        lastImagePreparationError = null
+        val ctx = activity.applicationContext
+        if (RuntimeCapabilities.awaitImagePolicy(ctx) == null) {
+            lastImagePreparationError = activity.getString(R.string.imagegen_backend_unavailable)
+            return false
+        }
+        if (!isCurrent()) return false
+
+        val modelsExist = withContext(Dispatchers.IO) {
+            LlamaEngine.modelsExist(ctx, imageModel) && (!isReseed || hasRedrawWeights(imageModel))
+        }
+        if (!isCurrent()) return false
+        val weights = ensureImageWeights(modelsExist, allowDownload && !isReseed) {
+            onPreparationStatus(activity.getString(R.string.tool_download_image_model, imageModel.displayName))
+            downloadImageModelInline(imageModel, isCurrent, onPreparationStatus) && isCurrent() &&
+                withContext(Dispatchers.IO) { LlamaEngine.modelsExist(ctx, imageModel) }
+        }
+        if (!isCurrent()) return false
+        val weightsError = when (weights) {
+            ImageWeightsPreparation.Ready -> null
+            ImageWeightsPreparation.Missing -> R.string.tool_image_download_required
+            ImageWeightsPreparation.DownloadFailed -> R.string.image_model_download_failed
+        }
+        if (weightsError != null) {
+            lastImagePreparationError = activity.getString(weightsError)
+            return false
+        }
+
+        return true
+    }
+
     private suspend fun loadImageModelUnderLease(
         engine: ImageEngine,
         imageModel: ModelInfo,
         session: ImageModelSession,
-        statusMessageId: Long,
         loadToken: Long,
+        progressListener: ImageEngine.ProgressListener,
         isCurrent: () -> Boolean,
+        onPreparationStatus: (String) -> Unit,
     ): ImageEngine? {
         val ctx = activity.applicationContext
         val inError = engine.state.value is ImageState.Error
         if (isImageModelLoaded && engine.canReuse(session)) return engine
         if (isImageModelLoaded && engine.isLoaded && loadedImageModelId == imageModel.id && inError) {
             CriticalLog.log("image", "previous draw left the context in an error state: reloading")
+            progressListener.onStep(0, ImageEngine.STAGE_RELOADING, 0, 0, 0.0)
         }
 
         if (engine.isLoaded) {
@@ -360,8 +404,8 @@ internal class ImageStackLifecycleCoordinator(
                 "free ${MemoryBudget.availableBytes(ctx) / (1024 * 1024)} MB",
         )
         if (!isCurrent()) return null
-        val loadUi = createLoadProgressUi(statusMessageId, isCurrent).also { it.onStart() }
-        engine.setProgressListener(loadToken, loadUi)
+        onPreparationStatus(activity.getString(R.string.tool_load_image_model, imageModel.displayName))
+        engine.setProgressListener(loadToken, progressListener)
 
         val loadStart = SystemClock.elapsedRealtime()
         ImageLocalApiController.beginInteractiveEngineSession()
@@ -372,7 +416,6 @@ internal class ImageStackLifecycleCoordinator(
         } finally {
             ImageLocalApiController.endInteractiveEngineSession()
             engine.setProgressListener(loadToken, null)
-            loadUi.stop()
         }
         CriticalLog.log(
             "image",
@@ -391,28 +434,40 @@ internal class ImageStackLifecycleCoordinator(
 
     private suspend fun downloadImageModelInline(
         imageModel: ModelInfo,
-        statusMessageId: Long,
         isCurrent: () -> Boolean,
+        onPreparationStatus: (String) -> Unit,
     ): Boolean {
-        val paused = ModelDownloadController.statusFor(imageModel.id) as? ModelDownloadController.Status.Paused
-        if (paused?.modelId == imageModel.id) {
-            updateAiStatus(statusMessageId, activity.getString(R.string.image_model_paused_hint))
+        fun canStartDownload(): Boolean {
+            val blocked = when (ModelDownloadController.statusFor(imageModel.id)) {
+                is ModelDownloadController.Status.Paused -> R.string.image_model_paused_hint
+                is ModelDownloadController.Status.Running -> R.string.tool_image_download_running
+                else -> return true
+            }
+            onPreparationStatus(activity.getString(blocked))
             return false
         }
+        if (!canStartDownload()) return false
+        val storageConfirmed = withContext(Dispatchers.Main.immediate) {
+            isCurrent() && confirmModelStorage()
+        }
+        if (!storageConfirmed || !isCurrent()) return false
         val appCtx = activity.applicationContext
         val spaceDecision = withContext(Dispatchers.IO) {
             StoragePreflight.checkModelDownloadSpace(appCtx, imageModel)
         }
         if (!isCurrent()) return false
         if (!spaceDecision.hasEnoughSpace) {
-            updateAiStatus(statusMessageId, activity.getString(R.string.storage_preflight_title))
+            onPreparationStatus(activity.getString(R.string.storage_preflight_title))
             withContext(Dispatchers.Main) {
                 showInsufficientStorageDialog(imageModel.displayName, spaceDecision)
             }
             return false
         }
         val ready = withContext(Dispatchers.Main.immediate) {
-            if (activity.isFinishing || activity.isDestroyed || isDownloadNotificationBusy()) {
+            if (!isCurrent() || activity.isFinishing || activity.isDestroyed ||
+                !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                isDownloadNotificationBusy()
+            ) {
                 false
             } else {
                 val decision = CompletableDeferred<Boolean>(activity.lifecycleScope.coroutineContext[Job])
@@ -420,8 +475,15 @@ internal class ImageStackLifecycleCoordinator(
                 decision.await() && !activity.isFinishing && !activity.isDestroyed
             }
         }
-        if (!ready || !isCurrent()) return false
-        ModelDownloadService.start(appCtx, imageModel.id)
+        val started = withContext(Dispatchers.Main.immediate) {
+            if (!ready || !isCurrent() || !canStartDownload()) {
+                false
+            } else {
+                ModelDownloadService.start(appCtx, imageModel.id)
+                true
+            }
+        }
+        if (!started) return false
         val outcome = try {
             var terminal = DownloadOutcome.Progress
             ModelDownloadController.statuses
@@ -430,8 +492,7 @@ internal class ImageStackLifecycleCoordinator(
                 .takeWhile { status ->
                     if (isCurrent() && status is ModelDownloadController.Status.Running) {
                         val pct = (status.fraction * 100f).toInt().coerceIn(0, 100)
-                        updateAiStatus(
-                            statusMessageId,
+                        onPreparationStatus(
                             "${activity.getString(R.string.tool_download_image_model_short, imageModel.displayName)} $pct%",
                         )
                     }
@@ -466,6 +527,8 @@ internal class ImageStackLifecycleCoordinator(
         val footprint = imageStackBytes(imageModel)
         val freeBytes = MemoryBudget.availableBytes(ctx)
         val isMoe = liveLlama?.isLoadedModelHexagonMoe == true
+        val loadedBackend = LlamaEngine.getLoadedBackend()
+        val isImported = liveLlama?.isLoadedModelImported == true
         val llmApiExposed = liveLlama?.isLocalApiUserExposed == true
         val requiredBytes = if (imageAlreadyWarm) {
             MemoryBudget.requiredBytesForWarmImageDraw(width, height)
@@ -480,17 +543,19 @@ internal class ImageStackLifecycleCoordinator(
             isLoadedLanguageModelMoe = isMoe,
             isLlmExternalApiExposed = llmApiExposed,
             imageAlreadyWarm = imageAlreadyWarm,
+            loadedBackend = loadedBackend,
+            isLoadedLanguageModelImported = isImported,
         )
         Log.i(
             TAG,
             "image stack need=${requiredBytes / (1024 * 1024)} MB (weights=${footprint / (1024 * 1024)} MB, " +
-                "warm=$imageAlreadyWarm, moe=$isMoe, llmApi=$llmApiExposed) vs free " +
+                "warm=$imageAlreadyWarm, moe=$isMoe, backend=$loadedBackend, imported=$isImported, llmApi=$llmApiExposed) vs free " +
                 "${freeBytes / (1024 * 1024)} MB -> " + if (fits) "fits, keep chat model" else "unload chat model",
         )
         CriticalLog.log(
             "image",
             "stack decision: footprint=$footprint need=$requiredBytes free=$freeBytes " +
-                "size=${width}x$height warm=$imageAlreadyWarm moe=$isMoe llmApi=$llmApiExposed -> " +
+                "size=${width}x$height warm=$imageAlreadyWarm moe=$isMoe backend=$loadedBackend imported=$isImported llmApi=$llmApiExposed -> " +
                 if (fits) "KEEP" else "UNLOAD",
         )
         return !fits
@@ -499,7 +564,7 @@ internal class ImageStackLifecycleCoordinator(
     private fun imageStackBytes(imageModel: ModelInfo): Long {
         val ctx = activity.applicationContext
         val onDisk = File(LlamaEngine.modelDirFor(ctx, imageModel), imageModel.ggufFileName).length() +
-            imageModel.extraFiles.sumOf { LlamaEngine.extraFilePath(ctx, it).length() }
+            ModelStorage.sharedExtraBytes(ctx, imageModel)
         return computeImageStackBytes(onDisk, imageModel.installedBytes)
     }
 
@@ -539,6 +604,21 @@ internal class ImageStackLifecycleCoordinator(
         private const val TAG = "ImageStackLifecycle"
         internal const val PRUNE_GRACE_MS = 5 * 60_000L
         private const val CHAT_DRAIN_TIMEOUT_MS = 5_000L
+
+        /** The installed models are supplied in catalog order. */
+        internal fun resolveImageModelForTool(
+            selected: ModelInfo?,
+            installed: () -> List<ModelInfo>,
+            isCompatible: (ModelInfo) -> Boolean,
+        ): ModelInfo {
+            if (selected != null && selected.isImage && !selected.isH3Video) return selected
+
+            val stillImages = installed().filter { it.isImage && !it.isH3Video }
+            return stillImages.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+                ?: stillImages.firstOrNull(isCompatible)
+                ?: stillImages.firstOrNull()
+                ?: ModelInfo.AVAILABLE_MODELS.first { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+        }
 
         internal fun nativeHeapMb(): Long = Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
 

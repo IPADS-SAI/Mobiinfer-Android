@@ -2,25 +2,32 @@
 """Prepare a verified, patched stable-diffusion.cpp source tree for imagegen.
 
 Reads only committed Git objects from the locked submodules (never modifies
-the submodule working trees) and applies patches/sdcpp/series inside a private
-scratch index before atomically publishing <out-dir>/<source-key>/{src,READY}.
+the submodule working trees) and applies patches/sdcpp (either legacy v1 flat
+series or v2 layered series.toml + overlays + per-layer lock.json) inside a
+private scratch index before atomically publishing <out-dir>/<source-key>/{src,READY}.
 """
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import io
 import json
 import os
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
-from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib as _stdlib_tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+    _stdlib_tomllib = None
 
 INIT_HELP = (
     "Initialize the pinned submodules with:\n"
@@ -30,9 +37,19 @@ INIT_HELP = (
     "  git -C third_party/stable-diffusion.cpp submodule update --init --checkout -- ggml"
 )
 
-PATCH_NAME_RE = re.compile(r"^[0-9]+-[a-z0-9-]+\.patch$")
+V1_PATCH_NAME_RE = re.compile(r"^[0-9]+-[a-z0-9-]+\.patch$")
+V2_PATCH_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\.patch$")
+V2_DIR_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+NUMERIC_PREFIX_RE = re.compile(r"^[0-9]+-")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+VALID_OVERLAY_MODES = frozenset({"100644", "100755"})
+ALLOWED_ROOT_META_FILES = frozenset({".gitattributes"})
+MODEL_FORBIDDEN_TARGET_RE = re.compile(
+    r"^(?:ggml/|include/|examples/|src/core/|src/pipeline/|src/conditioning/|"
+    r"src/model_loader|src/model_manager|src/device_residency_manager|"
+    r"src/model_io/|src/runtime/|src/tokenizers/|src/stable-diffusion\.cpp$)"
+)
 DROPPED_GITLINKS = (
     "ggml",
     "examples/server/frontend",
@@ -54,6 +71,43 @@ class PrepareError(RuntimeError):
     pass
 
 
+class OverlayShadowError(PrepareError):
+    pass
+
+
+class CrossModelOverlapError(PrepareError):
+    pass
+
+
+@dataclass(frozen=True)
+class OverlaySpec:
+    rel_path: str
+    mode: str
+    sha256: str
+    disk_path: Path
+
+
+@dataclass(frozen=True)
+class PatchSpec:
+    name: str
+    sha256: str
+    disk_path: Path
+    static_targets: frozenset[str]
+
+
+@dataclass(frozen=True)
+class LayerSpec:
+    layer_id: str
+    layer_dir: Path
+    is_model: bool
+    owned_prefixes: tuple[str, ...]
+    layer_toml_sha256: str
+    series_sha256: str
+    lock_sha256: str
+    patches: tuple[PatchSpec, ...]
+    overlays: tuple[OverlaySpec, ...]
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -62,10 +116,15 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in STRIP_GIT_ENV}
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
     env["LC_ALL"] = "C"
     if extra:
         env.update(extra)
@@ -80,15 +139,17 @@ def run_git(
     text: bool = True,
     capture_stdout: bool = True,
     check: bool = True,
+    input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     cmd = ["git", *args]
     res = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
         env=env if env is not None else clean_git_env(),
+        input=input_bytes,
         stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        text=text,
+        text=text if input_bytes is None else False,
         check=False,
     )
     if check and res.returncode != 0:
@@ -103,21 +164,702 @@ def validate_hex(value: Any, pattern: re.Pattern[str], label: str) -> str:
     return value
 
 
-def load_and_verify_lock(lock_path: Path) -> tuple[dict[str, Any], list[Path]]:
-    if not lock_path.is_file():
-        raise PrepareError(f"lock file not found: {lock_path}")
+def _strip_toml_comment(line: str) -> str:
+    in_str = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "#":
+                return line[:idx]
+    return line
+
+
+def _parse_toml_scalar(raw: str, lineno: int) -> Any:
+    s = raw.strip()
+    if not s:
+        raise PrepareError(f"TOML parse error at line {lineno}: empty value")
+    if s == "true":
+        return True
+    if s == "false":
+        return False
+    if s.startswith('"'):
+        try:
+            val = json.loads(s)
+        except json.JSONDecodeError as exc:
+            raise PrepareError(f"TOML parse error at line {lineno}: invalid string {s!r}") from exc
+        if not isinstance(val, str):
+            raise PrepareError(f"TOML parse error at line {lineno}: expected string")
+        return val
+    if re.fullmatch(r"[+-]?[0-9]+", s):
+        return int(s)
+    raise PrepareError(f"TOML parse error at line {lineno}: unsupported value {s!r}")
+
+
+def _split_toml_array_items(inner: str, lineno: int) -> list[str]:
+    items: list[str] = []
+    cur: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in inner:
+        if in_str:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+                cur.append(ch)
+            elif ch == ",":
+                token = "".join(cur).strip()
+                if token:
+                    items.append(token)
+                elif items:
+                    raise PrepareError(f"TOML parse error at line {lineno}: empty array element")
+                else:
+                    raise PrepareError(f"TOML parse error at line {lineno}: leading comma in array")
+                cur = []
+            elif ch in "[]":
+                raise PrepareError(f"TOML parse error at line {lineno}: nested arrays unsupported")
+            else:
+                cur.append(ch)
+    if in_str:
+        raise PrepareError(f"TOML parse error at line {lineno}: unterminated string in array")
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_toml_minimal(text: str) -> dict[str, Any]:
+    """Zero-dependency fallback TOML parser covering series.toml and layer.toml."""
+    root: dict[str, Any] = {}
+    current: dict[str, Any] = root
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        lineno = i + 1
+        stripped = _strip_toml_comment(lines[i]).strip()
+        i += 1
+        if not stripped:
+            continue
+        if stripped.startswith("[["):
+            if not stripped.endswith("]]"):
+                raise PrepareError(f"TOML parse error at line {lineno}: malformed array table header")
+            name = stripped[2:-2].strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise PrepareError(f"TOML parse error at line {lineno}: invalid table name {name!r}")
+            existing = root.get(name)
+            if existing is None:
+                arr: list[dict[str, Any]] = []
+                root[name] = arr
+            elif isinstance(existing, list):
+                arr = existing
+            else:
+                raise PrepareError(f"TOML parse error at line {lineno}: {name!r} is not an array table")
+            entry: dict[str, Any] = {}
+            arr.append(entry)
+            current = entry
+            continue
+        if stripped.startswith("["):
+            if not stripped.endswith("]"):
+                raise PrepareError(f"TOML parse error at line {lineno}: malformed table header")
+            name = stripped[1:-1].strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise PrepareError(f"TOML parse error at line {lineno}: invalid table name {name!r}")
+            if name in root:
+                raise PrepareError(f"TOML parse error at line {lineno}: duplicate table {name!r}")
+            tbl: dict[str, Any] = {}
+            root[name] = tbl
+            current = tbl
+            continue
+        if "=" not in stripped:
+            raise PrepareError(f"TOML parse error at line {lineno}: expected key = value")
+        key_raw, val_raw = stripped.split("=", 1)
+        key = key_raw.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+            raise PrepareError(f"TOML parse error at line {lineno}: invalid key {key!r}")
+        if key in current:
+            raise PrepareError(f"TOML parse error at line {lineno}: duplicate key {key!r}")
+        val_s = val_raw.strip()
+        if val_s.startswith("["):
+            buf = val_s
+            start_line = lineno
+            while True:
+                # Check if closing bracket exists outside string literals.
+                in_str = False
+                escaped = False
+                close_idx = -1
+                for idx, ch in enumerate(buf):
+                    if in_str:
+                        if escaped:
+                            escaped = False
+                        elif ch == "\\":
+                            escaped = True
+                        elif ch == '"':
+                            in_str = False
+                    else:
+                        if ch == '"':
+                            in_str = True
+                        elif ch == "]":
+                            close_idx = idx
+                            break
+                if close_idx != -1:
+                    trailing = buf[close_idx + 1 :].strip()
+                    if trailing:
+                        raise PrepareError(
+                            f"TOML parse error at line {start_line}: unexpected trailing text {trailing!r}"
+                        )
+                    inner = buf[1:close_idx]
+                    tokens = _split_toml_array_items(inner, start_line)
+                    current[key] = [_parse_toml_scalar(tok, start_line) for tok in tokens]
+                    break
+                if i >= len(lines):
+                    raise PrepareError(f"TOML parse error at line {start_line}: unterminated array")
+                next_part = _strip_toml_comment(lines[i]).strip()
+                i += 1
+                if next_part:
+                    buf += " " + next_part
+        else:
+            current[key] = _parse_toml_scalar(val_s, lineno)
+    return root
+
+
+def parse_toml(text: str, label: str) -> dict[str, Any]:
+    if _stdlib_tomllib is not None:
+        try:
+            data = _stdlib_tomllib.loads(text)
+        except Exception as exc:
+            raise PrepareError(f"invalid TOML in {label}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise PrepareError(f"TOML root must be a table in {label}")
+        return data
+    return _parse_toml_minimal(text)
+
+
+def _validate_rel_posix_path(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise PrepareError(f"invalid {label}: expected non-empty string, got {value!r}")
+    if "\\" in value or "\0" in value or value.startswith("/") or value.endswith("/"):
+        raise PrepareError(f"invalid {label}: must be a clean relative POSIX path: {value!r}")
+    parts = value.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise PrepareError(f"invalid {label}: path traversal or empty component in {value!r}")
+    return value
+
+
+def _validate_owned_prefix(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise PrepareError(f"invalid {label}: expected non-empty string, got {value!r}")
+    if "\\" in value or "\0" in value or value.startswith("/"):
+        raise PrepareError(f"invalid {label}: must be a relative POSIX prefix: {value!r}")
+    trimmed = value[:-1] if value.endswith("/") else value
+    if not trimmed:
+        raise PrepareError(f"invalid {label}: bare '/' prefix is forbidden")
+    for part in trimmed.split("/"):
+        if part in ("", ".", ".."):
+            raise PrepareError(f"invalid {label}: path traversal or empty component in {value!r}")
+    return value
+
+
+def _validate_v2_dir_name(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not V2_DIR_NAME_RE.match(value):
+        raise PrepareError(f"invalid {label}: {value!r} (expected lowercase kebab-case)")
+    if NUMERIC_PREFIX_RE.match(value):
+        raise PrepareError(f"invalid {label}: numeric prefix forbidden in {value!r}")
+    return value
+
+
+def _validate_v2_patch_name(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not V2_PATCH_NAME_RE.match(value):
+        raise PrepareError(f"invalid {label}: {value!r} (expected lowercase kebab-case *.patch)")
+    if NUMERIC_PREFIX_RE.match(value):
+        raise PrepareError(f"invalid {label}: numeric prefix forbidden in {value!r}")
+    return value
+
+
+def _path_matches_owned_prefix(target: str, prefix: str) -> bool:
+    if prefix.endswith("/"):
+        return target.startswith(prefix)
+    if prefix.endswith(("_", "-")):
+        return target.startswith(prefix)
+    if PurePosixPath(prefix).suffix:
+        return target == prefix
+    return target == prefix or target.startswith(
+        (prefix + ".", prefix + "_", prefix + "-", prefix + "/")
+    )
+
+
+def _check_target_allowed_in_layer(
+    target: str,
+    *,
+    layer_id: str,
+    is_model: bool,
+    owned_prefixes: tuple[str, ...],
+    source_label: str,
+) -> None:
+    _validate_rel_posix_path(target, f"target path in {source_label}")
+    if is_model and MODEL_FORBIDDEN_TARGET_RE.match(target):
+        raise PrepareError(
+            f"layer '{layer_id}' ({source_label}) touches forbidden shared target '{target}'"
+        )
+    if not any(_path_matches_owned_prefix(target, pref) for pref in owned_prefixes):
+        raise PrepareError(
+            f"layer '{layer_id}' ({source_label}) touches '{target}' outside owned_prefixes {list(owned_prefixes)}"
+        )
+
+
+def _unquote_git_path(raw: str) -> str:
+    raw = raw.strip()
+    if raw.startswith('"') and raw.endswith('"'):
+        try:
+            decoded = json.loads(raw)
+            if isinstance(decoded, str):
+                return decoded
+        except json.JSONDecodeError:
+            pass
+    return raw
+
+
+def _strip_ab_prefix(raw: str, expected_prefix: str, label: str) -> str:
+    head = raw.strip()
+    # Strip optional timestamp suffix after tab in unified diff headers before unquoting.
+    if "\t" in head:
+        head = head.split("\t", 1)[0].strip()
+    p = _unquote_git_path(head)
+    if p == "/dev/null":
+        return ""
+    if not p.startswith(expected_prefix):
+        raise PrepareError(
+            f"non-standard patch path prefix in {label}: expected {expected_prefix!r} or '/dev/null', got {p!r}"
+        )
+    return p[len(expected_prefix) :]
+
+
+def _parse_diff_git_header(rest: str, label: str) -> tuple[str, str]:
+    """Parse `diff --git <a/path> <b/path>` supporting both quoted paths and unquoted paths with spaces."""
+    s = rest.strip()
+    if s.startswith('"'):
+        i = 1
+        escaped = False
+        while i < len(s):
+            ch = s[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                break
+            i += 1
+        if i >= len(s) or s[i] != '"':
+            raise PrepareError(f"malformed quoted diff --git header in {label}: {rest!r}")
+        a_tok = s[: i + 1]
+        b_tok = s[i + 1 :].strip()
+        if not b_tok:
+            raise PrepareError(f"malformed diff --git header in {label}: {rest!r}")
+        return _strip_ab_prefix(a_tok, "a/", label), _strip_ab_prefix(b_tok, "b/", label)
+
+    if s.endswith('"'):
+        m = re.match(r'^(\S+)\s+(".*")$', s)
+        if not m:
+            raise PrepareError(f"malformed diff --git header in {label}: {rest!r}")
+        return _strip_ab_prefix(m.group(1), "a/", label), _strip_ab_prefix(m.group(2), "b/", label)
+
+    if not s.startswith("a/"):
+        raise PrepareError(f"non-standard diff --git header in {label}: expected 'a/' prefix, got {rest!r}")
+    if (len(s) - 1) % 2 == 0:
+        half = (len(s) - 1) // 2
+        if s[half : half + 3] == " b/" and s[2:half] == s[half + 3 :]:
+            return s[2:half], s[half + 3 :]
+    sep_positions: list[int] = []
+    start = 2
+    while True:
+        pos = s.find(" b/", start)
+        if pos == -1:
+            break
+        sep_positions.append(pos)
+        start = pos + 1
+    if len(sep_positions) != 1:
+        raise PrepareError(f"ambiguous or non-standard diff --git header in {label}: {rest!r}")
+    pos = sep_positions[0]
+    return s[2:pos], s[pos + 3 :]
+
+
+HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def extract_patch_targets_static(patch_path: Path) -> frozenset[str]:
+    """Extract all file paths referenced by a unified/git patch file (hunk-state aware)."""
+    targets: set[str] = set()
     try:
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise PrepareError(f"invalid JSON in lock file {lock_path}: {exc}") from exc
+        text = patch_path.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError as exc:
+        raise PrepareError(f"cannot read patch {patch_path}: {exc}") from exc
 
-    if not isinstance(lock, dict):
-        raise PrepareError(f"lock file root must be a JSON object: {lock_path}")
+    in_hunk = False
+    in_binary = False
+    old_rem = 0
+    new_rem = 0
 
-    prepare_version = lock.get("prepare_version")
-    if not isinstance(prepare_version, int) or prepare_version < 1:
-        raise PrepareError(f"invalid prepare_version: {prepare_version!r}")
+    for line in text.splitlines():
+        if in_hunk:
+            consumed = False
+            if line.startswith(" ") or (line == "" and old_rem > 0 and new_rem > 0):
+                old_rem -= 1
+                new_rem -= 1
+                consumed = True
+            elif line.startswith("-"):
+                old_rem -= 1
+                consumed = True
+            elif line.startswith("+"):
+                new_rem -= 1
+                consumed = True
+            elif line.startswith("\\"):
+                consumed = True
+            else:
+                in_hunk = False
+            if in_hunk and old_rem <= 0 and new_rem <= 0:
+                in_hunk = False
+            if consumed:
+                continue
 
+        if in_binary:
+            if line.startswith("diff --git "):
+                in_binary = False
+            else:
+                continue
+
+        if line.startswith("@@ "):
+            m = HUNK_HEADER_RE.match(line)
+            if m:
+                old_rem = int(m.group(2)) if m.group(2) is not None else 1
+                new_rem = int(m.group(4)) if m.group(4) is not None else 1
+                in_hunk = (old_rem > 0 or new_rem > 0)
+            continue
+        if line == "GIT binary patch":
+            in_binary = True
+            continue
+        if line.startswith("diff --git "):
+            a_p, b_p = _parse_diff_git_header(line[len("diff --git ") :], f"{patch_path.name} diff header")
+            if a_p:
+                targets.add(_validate_rel_posix_path(a_p, f"{patch_path.name} diff header"))
+            if b_p:
+                targets.add(_validate_rel_posix_path(b_p, f"{patch_path.name} diff header"))
+        elif line.startswith("--- "):
+            a_p = _strip_ab_prefix(line[4:], "a/", f"{patch_path.name} --- header")
+            if a_p:
+                targets.add(_validate_rel_posix_path(a_p, f"{patch_path.name} --- header"))
+        elif line.startswith("+++ "):
+            b_p = _strip_ab_prefix(line[4:], "b/", f"{patch_path.name} +++ header")
+            if b_p:
+                targets.add(_validate_rel_posix_path(b_p, f"{patch_path.name} +++ header"))
+        elif line.startswith("rename from "):
+            p = _unquote_git_path(line[len("rename from ") :])
+            if p:
+                targets.add(_validate_rel_posix_path(p, f"{patch_path.name} rename from"))
+        elif line.startswith("rename to "):
+            p = _unquote_git_path(line[len("rename to ") :])
+            if p:
+                targets.add(_validate_rel_posix_path(p, f"{patch_path.name} rename to"))
+        elif line.startswith("copy from "):
+            p = _unquote_git_path(line[len("copy from ") :])
+            if p:
+                targets.add(_validate_rel_posix_path(p, f"{patch_path.name} copy from"))
+        elif line.startswith("copy to "):
+            p = _unquote_git_path(line[len("copy to ") :])
+            if p:
+                targets.add(_validate_rel_posix_path(p, f"{patch_path.name} copy to"))
+
+    if not targets:
+        raise PrepareError(f"patch {patch_path.name} does not reference any target files")
+    return frozenset(sorted(targets))
+
+
+def _register_overlay_or_raise(
+    seen_overlays: dict[str, tuple[str, bool]], rel: str, layer_id: str, is_model: bool
+) -> None:
+    prev = seen_overlays.get(rel)
+    if prev is not None:
+        prev_id, prev_is_model = prev
+        if is_model and prev_is_model:
+            raise CrossModelOverlapError(
+                f"model layers '{prev_id}' and '{layer_id}' both touch '{rel}'"
+            )
+        raise OverlayShadowError(
+            f"overlay '{rel}' in layer '{layer_id}' duplicates overlay already declared by layer '{prev_id}'"
+        )
+    for existing, (owner_id, owner_is_model) in seen_overlays.items():
+        if existing.startswith(rel + "/") or rel.startswith(existing + "/"):
+            raise OverlayShadowError(
+                f"overlay '{rel}' in layer '{layer_id}' collides with overlay '{existing}' in layer '{owner_id}'"
+            )
+    seen_overlays[rel] = (layer_id, is_model)
+
+
+def _parse_numstat_z(stdout: bytes, label: str) -> set[str]:
+    """Parse `git apply --numstat -z` output into the set of paths reported by git apply."""
+    if not stdout:
+        raise PrepareError(f"git apply --numstat produced empty output for {label}")
+    tokens = stdout.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    paths: set[str] = set()
+    i = 0
+    while i < len(tokens):
+        rec = tokens[i].decode("utf-8", "surrogateescape")
+        parts = rec.split("\t", 2)
+        if len(parts) != 3:
+            raise PrepareError(f"unexpected git apply --numstat record in {label}: {rec!r}")
+        path_part = parts[2]
+        if path_part:
+            paths.add(_validate_rel_posix_path(path_part, f"{label} --numstat"))
+            i += 1
+        else:
+            if i + 2 >= len(tokens):
+                raise PrepareError(f"truncated rename record in git apply --numstat for {label}")
+            old_p = tokens[i + 1].decode("utf-8", "surrogateescape")
+            new_p = tokens[i + 2].decode("utf-8", "surrogateescape")
+            if old_p:
+                paths.add(_validate_rel_posix_path(old_p, f"{label} --numstat old"))
+            if new_p:
+                paths.add(_validate_rel_posix_path(new_p, f"{label} --numstat new"))
+            i += 3
+    if not paths:
+        raise PrepareError(f"git apply --numstat reported no paths for {label}")
+    return paths
+
+
+def _assert_no_symlinks_under(root: Path) -> None:
+    if root.is_symlink():
+        raise PrepareError(f"symlink forbidden at {root}")
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError as exc:
+            raise PrepareError(f"cannot scan directory {cur}: {exc}") from exc
+        for entry in entries:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise PrepareError(f"cannot stat {entry.path}: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise PrepareError(f"symlink forbidden under patches/sdcpp: {entry.path}")
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(Path(entry.path))
+            elif not stat.S_ISREG(st.st_mode):
+                raise PrepareError(f"non-regular filesystem entry forbidden under patches/sdcpp: {entry.path}")
+
+
+def _scan_overlays_on_disk(overlays_dir: Path) -> list[tuple[str, str, Path]]:
+    """Return sorted (rel_posix_path, git_mode, disk_path) under overlays_dir; reject empty dirs."""
+    if not overlays_dir.exists():
+        return []
+    if overlays_dir.is_symlink() or not overlays_dir.is_dir():
+        raise PrepareError(f"overlays path must be a regular directory: {overlays_dir}")
+
+    results: list[tuple[str, str, Path]] = []
+
+    def walk(cur: Path, prefix: str) -> int:
+        with os.scandir(cur) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        count = 0
+        for entry in entries:
+            st = entry.stat(follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise PrepareError(f"symlink forbidden in overlays: {entry.path}")
+            rel = f"{prefix}/{entry.name}" if prefix else entry.name
+            if stat.S_ISDIR(st.st_mode):
+                sub_count = walk(Path(entry.path), rel)
+                if sub_count == 0:
+                    raise PrepareError(f"empty undeclared directory in overlays: {entry.path}")
+                count += sub_count
+            elif stat.S_ISREG(st.st_mode):
+                _validate_rel_posix_path(rel, "overlay path")
+                mode = "100755" if (st.st_mode & stat.S_IXUSR) else "100644"
+                results.append((rel, mode, Path(entry.path)))
+                count += 1
+            else:
+                raise PrepareError(f"non-regular entry forbidden in overlays: {entry.path}")
+        return count
+
+    total = walk(overlays_dir, "")
+    if total == 0:
+        raise PrepareError(f"empty overlays directory is forbidden: {overlays_dir}")
+    results.sort(key=lambda item: item[0])
+    return results
+
+
+def _parse_series_toml(patch_dir: Path, series_toml_name: str) -> tuple[Path, list[tuple[str, Path, bool]]]:
+    if "/" in series_toml_name or "\\" in series_toml_name or series_toml_name in ("", ".", ".."):
+        raise PrepareError(f"invalid series_toml_file in lock file: {series_toml_name!r}")
+    series_toml_path = patch_dir / series_toml_name
+    if series_toml_path.is_symlink() or not series_toml_path.is_file():
+        raise PrepareError(f"series.toml missing or symlink: {series_toml_path}")
+    cfg = parse_toml(series_toml_path.read_text(encoding="utf-8"), str(series_toml_path))
+    if cfg.get("schema_version") != 2:
+        raise PrepareError(f"unsupported series.toml schema_version: {cfg.get('schema_version')!r}")
+
+    raw_layers = cfg.get("layers")
+    if not isinstance(raw_layers, list) or not raw_layers:
+        raise PrepareError("series.toml must declare a non-empty [[layers]] array")
+
+    explicit_dirs: set[str] = set()
+    seen_ids: set[str] = set()
+    discovered: list[tuple[str, Path, bool]] = []
+    for idx, entry in enumerate(raw_layers):
+        if not isinstance(entry, dict):
+            raise PrepareError(f"series.toml layers[{idx}] must be a table")
+        layer_id = _validate_v2_dir_name(entry.get("id"), f"layers[{idx}].id")
+        layer_rel = _validate_v2_dir_name(entry.get("path"), f"layers[{idx}].path")
+        mode = entry.get("mode")
+        if mode != "explicit":
+            raise PrepareError(f"series.toml layers[{idx}].mode must be 'explicit', got {mode!r}")
+        if layer_id in seen_ids:
+            raise PrepareError(f"duplicate layer id in series.toml: {layer_id}")
+        if layer_rel in explicit_dirs:
+            raise PrepareError(f"duplicate layer path in series.toml: {layer_rel}")
+        layer_dir = patch_dir / layer_rel
+        if layer_dir.is_symlink() or not layer_dir.is_dir():
+            raise PrepareError(f"declared layer directory missing: {layer_dir}")
+        seen_ids.add(layer_id)
+        explicit_dirs.add(layer_rel)
+        discovered.append((layer_id, layer_dir, False))
+
+    models_cfg = cfg.get("models")
+    if not isinstance(models_cfg, dict):
+        raise PrepareError("series.toml must declare a [models] table")
+    models_root_name = _validate_v2_dir_name(models_cfg.get("root"), "models.root")
+    if models_root_name in explicit_dirs:
+        raise PrepareError(f"models.root '{models_root_name}' collides with explicit layer path")
+    if models_cfg.get("discovery") != "lexicographic_disjoint":
+        raise PrepareError(
+            f"series.toml models.discovery must be 'lexicographic_disjoint', got {models_cfg.get('discovery')!r}"
+        )
+
+    models_root = patch_dir / models_root_name
+    if models_root.is_symlink() or not models_root.is_dir():
+        raise PrepareError(f"models root directory missing: {models_root}")
+
+    # Full-tree audit of patch_dir root entries: reject any undeclared file or subdirectory.
+    allowed_root_files = {"source.lock", series_toml_name, *ALLOWED_ROOT_META_FILES}
+    allowed_root_dirs = explicit_dirs | {models_root_name}
+    with os.scandir(patch_dir) as it:
+        for entry in sorted(it, key=lambda e: e.name):
+            st = entry.stat(follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise PrepareError(f"symlink forbidden in {patch_dir}: {entry.name}")
+            if stat.S_ISDIR(st.st_mode):
+                if entry.name not in allowed_root_dirs:
+                    raise PrepareError(f"undeclared subdirectory in {patch_dir}: {entry.name}")
+            elif stat.S_ISREG(st.st_mode):
+                if entry.name not in allowed_root_files:
+                    raise PrepareError(f"undeclared file in {patch_dir}: {entry.name}")
+            else:
+                raise PrepareError(f"unsupported entry in {patch_dir}: {entry.name}")
+
+    # Auto-discover model directories strictly in lexicographic order.
+    with os.scandir(models_root) as it:
+        model_entries = sorted(it, key=lambda e: e.name)
+    for entry in model_entries:
+        st = entry.stat(follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            raise PrepareError(f"symlink forbidden in {models_root}: {entry.name}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise PrepareError(f"undeclared non-directory entry in {models_root}: {entry.name}")
+        model_name = _validate_v2_dir_name(entry.name, f"{models_root_name}/{entry.name}")
+        model_layer_id = f"{models_root_name}/{model_name}"
+        if model_layer_id in seen_ids:
+            raise PrepareError(f"duplicate model layer id: {model_layer_id}")
+        seen_ids.add(model_layer_id)
+        discovered.append((model_layer_id, Path(entry.path), True))
+
+    return series_toml_path, discovered
+
+
+def _parse_layer_inputs(
+    layer_id: str,
+    layer_dir: Path,
+    is_model: bool,
+) -> tuple[tuple[str, ...], str, list[str], str, list[tuple[str, str, Path]]]:
+    layer_toml_path = layer_dir / "layer.toml"
+    series_path = layer_dir / "series"
+    if layer_toml_path.is_symlink() or not layer_toml_path.is_file():
+        raise PrepareError(f"missing layer.toml in {layer_dir}")
+    if series_path.is_symlink() or not series_path.is_file():
+        raise PrepareError(f"missing series file in {layer_dir}")
+
+    cfg = parse_toml(layer_toml_path.read_text(encoding="utf-8"), str(layer_toml_path))
+    if cfg.get("layer_id") != layer_id:
+        raise PrepareError(
+            f"layer_id mismatch in {layer_toml_path}: actual={cfg.get('layer_id')!r} expected={layer_id!r}"
+        )
+    raw_prefixes = cfg.get("owned_prefixes")
+    if not isinstance(raw_prefixes, list) or not raw_prefixes:
+        raise PrepareError(f"layer.toml must declare a non-empty owned_prefixes list: {layer_toml_path}")
+    prefixes: list[str] = []
+    for idx, p in enumerate(raw_prefixes):
+        pref = _validate_owned_prefix(p, f"{layer_id}.owned_prefixes[{idx}]")
+        if is_model and MODEL_FORBIDDEN_TARGET_RE.match(pref):
+            raise PrepareError(
+                f"model layer '{layer_id}' declares forbidden owned_prefix '{pref}' in {layer_toml_path}"
+            )
+        prefixes.append(pref)
+    owned_prefixes = tuple(prefixes)
+
+    series_lines = [
+        line.strip()
+        for line in series_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    seen_patches: set[str] = set()
+    for name in series_lines:
+        _validate_v2_patch_name(name, f"{layer_id}/series")
+        if name in seen_patches:
+            raise PrepareError(f"duplicate patch '{name}' in {series_path}")
+        seen_patches.add(name)
+
+    # Full-tree audit of layer_dir: reject any undeclared files or subdirectories.
+    allowed_files = {"layer.toml", "series", "lock.json", *seen_patches}
+    with os.scandir(layer_dir) as it:
+        for entry in sorted(it, key=lambda e: e.name):
+            st = entry.stat(follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise PrepareError(f"symlink forbidden in {layer_dir}: {entry.name}")
+            if stat.S_ISDIR(st.st_mode):
+                if entry.name != "overlays":
+                    raise PrepareError(f"undeclared subdirectory in {layer_dir}: {entry.name}")
+            elif stat.S_ISREG(st.st_mode):
+                if entry.name not in allowed_files:
+                    raise PrepareError(f"undeclared file in {layer_dir}: {entry.name}")
+            else:
+                raise PrepareError(f"unsupported entry in {layer_dir}: {entry.name}")
+
+    for name in series_lines:
+        p = layer_dir / name
+        if p.is_symlink() or not p.is_file():
+            raise PrepareError(f"patch '{name}' declared in {series_path} is missing")
+
+    disk_overlays = _scan_overlays_on_disk(layer_dir / "overlays")
+    return owned_prefixes, sha256_file(layer_toml_path), series_lines, sha256_file(series_path), disk_overlays
+
+
+def _load_and_verify_lock_v1(lock_path: Path, lock: dict[str, Any]) -> tuple[dict[str, Any], list[Path]]:
     for field in ("sd_commit", "ggml_commit", "base_tree", "compat_tree", "source_tree"):
         validate_hex(lock.get(field), HEX40_RE, field)
 
@@ -147,7 +889,7 @@ def load_and_verify_lock(lock_path: Path) -> tuple[dict[str, Any], list[Path]]:
         if not isinstance(entry, dict):
             raise PrepareError(f"lock patches[{idx}] must be an object")
         name = entry.get("name")
-        if not isinstance(name, str) or not PATCH_NAME_RE.match(name):
+        if not isinstance(name, str) or not V1_PATCH_NAME_RE.match(name):
             raise PrepareError(f"invalid patch name in lock patches[{idx}]: {name!r}")
         if name in declared_map:
             raise PrepareError(f"duplicate patch entry in lock file: {name}")
@@ -155,24 +897,25 @@ def load_and_verify_lock(lock_path: Path) -> tuple[dict[str, Any], list[Path]]:
         declared_map[name] = digest
         declared_order.append(name)
 
-    series_lines = [line.strip() for line in series_path.read_text(encoding="utf-8").splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    series_lines = [
+        line.strip()
+        for line in series_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
     if not series_lines:
         raise PrepareError(f"series file is empty: {series_path}")
 
     seen_series: set[str] = set()
     for name in series_lines:
-        if not PATCH_NAME_RE.match(name):
+        if not V1_PATCH_NAME_RE.match(name):
             raise PrepareError(f"invalid patch name in {series_path}: {name!r}")
         if name in seen_series:
             raise PrepareError(f"duplicate patch in {series_path}: {name}")
         seen_series.add(name)
 
     if series_lines != declared_order:
-        raise PrepareError(
-            f"series order mismatch: series={series_lines} lock={declared_order}"
-        )
+        raise PrepareError(f"series order mismatch: series={series_lines} lock={declared_order}")
 
-    # Reject undeclared .patch files in the patch directory.
     on_disk_patches = sorted(p.name for p in patch_dir.glob("*.patch") if p.is_file())
     if on_disk_patches != sorted(declared_order):
         extra = sorted(set(on_disk_patches) - set(declared_order))
@@ -201,30 +944,252 @@ def load_and_verify_lock(lock_path: Path) -> tuple[dict[str, Any], list[Path]]:
     return lock, patch_paths
 
 
-def compute_source_key(lock: dict[str, Any]) -> str:
-    payload = {
-        "prepare_version": lock["prepare_version"],
-        "sd_commit": lock["sd_commit"],
-        "ggml_commit": lock["ggml_commit"],
-        "base_tree": lock["base_tree"],
-        "compat_patch_count": lock.get("compat_patch_count", len(lock["patches"])),
-        "compat_tree": lock["compat_tree"],
-        "source_tree": lock["source_tree"],
-        "series_sha256": lock["series_sha256"],
-        "patches": lock["patches"],
-        "features": lock.get("features", {}),
-    }
+def _load_and_verify_lock_v2(lock_path: Path, lock: dict[str, Any]) -> tuple[dict[str, Any], list[LayerSpec]]:
+    for field in ("sd_commit", "ggml_commit", "base_tree"):
+        validate_hex(lock.get(field), HEX40_RE, field)
+
+    source_tree_mode = lock.get("source_tree_mode")
+    if source_tree_mode not in ("derived", "pinned"):
+        raise PrepareError(f"invalid source_tree_mode in lock file: {source_tree_mode!r}")
+    if source_tree_mode == "pinned":
+        validate_hex(lock.get("source_tree"), HEX40_RE, "source_tree")
+    elif "source_tree" in lock:
+        raise PrepareError("source_tree must not be present when source_tree_mode is 'derived'")
+
+    patch_dir = lock_path.parent.resolve()
+    _assert_no_symlinks_under(patch_dir)
+
+    series_toml_name = lock.get("series_toml_file", "series.toml")
+    if not isinstance(series_toml_name, str):
+        raise PrepareError(f"invalid series_toml_file in lock file: {series_toml_name!r}")
+    series_toml_path, discovered = _parse_series_toml(patch_dir, series_toml_name)
+
+    expected_toml_sha = validate_hex(lock.get("series_toml_sha256"), HEX64_RE, "series_toml_sha256")
+    actual_toml_sha = sha256_file(series_toml_path)
+    if actual_toml_sha != expected_toml_sha:
+        raise PrepareError(
+            f"series.toml digest mismatch for {series_toml_path}: actual={actual_toml_sha} expected={expected_toml_sha}"
+        )
+
+    layers: list[LayerSpec] = []
+    model_targets: dict[str, str] = {}
+    seen_overlays: dict[str, tuple[str, bool]] = {}
+
+    for layer_id, layer_dir, is_model in discovered:
+        owned_prefixes, actual_layer_toml_sha, series_lines, actual_series_sha, disk_overlays = (
+            _parse_layer_inputs(layer_id, layer_dir, is_model)
+        )
+        layer_lock_path = layer_dir / "lock.json"
+        if layer_lock_path.is_symlink() or not layer_lock_path.is_file():
+            raise PrepareError(f"layer lock file not found: {layer_lock_path}")
+        try:
+            layer_lock = json.loads(layer_lock_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise PrepareError(f"invalid JSON in {layer_lock_path}: {exc}") from exc
+        if not isinstance(layer_lock, dict):
+            raise PrepareError(f"layer lock root must be an object: {layer_lock_path}")
+        if layer_lock.get("lock_version") != 2:
+            raise PrepareError(f"invalid lock_version in {layer_lock_path}: {layer_lock.get('lock_version')!r}")
+        if layer_lock.get("layer_id") != layer_id:
+            raise PrepareError(
+                f"layer_id mismatch in {layer_lock_path}: actual={layer_lock.get('layer_id')!r} expected={layer_id!r}"
+            )
+
+        expected_lt_sha = validate_hex(layer_lock.get("layer_toml_sha256"), HEX64_RE, f"{layer_id}.layer_toml_sha256")
+        if actual_layer_toml_sha != expected_lt_sha:
+            raise PrepareError(
+                f"layer.toml digest mismatch for {layer_id}: actual={actual_layer_toml_sha} expected={expected_lt_sha}"
+            )
+        expected_ser_sha = validate_hex(layer_lock.get("series_sha256"), HEX64_RE, f"{layer_id}.series_sha256")
+        if actual_series_sha != expected_ser_sha:
+            raise PrepareError(
+                f"series digest mismatch for {layer_id}: actual={actual_series_sha} expected={expected_ser_sha}"
+            )
+
+        raw_patches = layer_lock.get("patches")
+        if not isinstance(raw_patches, list):
+            raise PrepareError(f"patches must be a list in {layer_lock_path}")
+        declared_patch_order: list[str] = []
+        declared_patch_sha: dict[str, str] = {}
+        for idx, entry in enumerate(raw_patches):
+            if not isinstance(entry, dict):
+                raise PrepareError(f"patches[{idx}] must be an object in {layer_lock_path}")
+            name = _validate_v2_patch_name(entry.get("name"), f"{layer_id}.patches[{idx}].name")
+            if name in declared_patch_sha:
+                raise PrepareError(f"duplicate patch '{name}' in {layer_lock_path}")
+            digest = validate_hex(entry.get("sha256"), HEX64_RE, f"{layer_id}.patches[{name}].sha256")
+            declared_patch_order.append(name)
+            declared_patch_sha[name] = digest
+        if declared_patch_order != series_lines:
+            raise PrepareError(
+                f"series order mismatch for {layer_id}: series={series_lines} lock={declared_patch_order}"
+            )
+
+        patch_specs: list[PatchSpec] = []
+        layer_targets: set[str] = set()
+        for name in series_lines:
+            p_path = layer_dir / name
+            actual_sha = sha256_file(p_path)
+            if actual_sha != declared_patch_sha[name]:
+                raise PrepareError(
+                    f"patch digest mismatch for {layer_id}/{name}: actual={actual_sha} expected={declared_patch_sha[name]}"
+                )
+            static_targets = extract_patch_targets_static(p_path)
+            for tgt in sorted(static_targets):
+                _check_target_allowed_in_layer(
+                    tgt,
+                    layer_id=layer_id,
+                    is_model=is_model,
+                    owned_prefixes=owned_prefixes,
+                    source_label=name,
+                )
+                layer_targets.add(tgt)
+            patch_specs.append(
+                PatchSpec(name=name, sha256=actual_sha, disk_path=p_path, static_targets=static_targets)
+            )
+
+        raw_overlays = layer_lock.get("overlays")
+        if not isinstance(raw_overlays, list):
+            raise PrepareError(f"overlays must be a list in {layer_lock_path}")
+        declared_overlays: list[tuple[str, str, str]] = []
+        seen_ov_paths: set[str] = set()
+        for idx, entry in enumerate(raw_overlays):
+            if not isinstance(entry, dict):
+                raise PrepareError(f"overlays[{idx}] must be an object in {layer_lock_path}")
+            rel = _validate_rel_posix_path(entry.get("path"), f"{layer_id}.overlays[{idx}].path")
+            if rel in seen_ov_paths:
+                raise PrepareError(f"duplicate overlay '{rel}' in {layer_lock_path}")
+            mode = entry.get("mode")
+            if mode not in VALID_OVERLAY_MODES:
+                raise PrepareError(f"invalid overlay mode in {layer_lock_path} for '{rel}': {mode!r}")
+            digest = validate_hex(entry.get("sha256"), HEX64_RE, f"{layer_id}.overlays[{rel}].sha256")
+            seen_ov_paths.add(rel)
+            declared_overlays.append((rel, mode, digest))
+
+        if [o[0] for o in declared_overlays] != sorted(o[0] for o in declared_overlays):
+            raise PrepareError(f"overlays list must be sorted by ASCII path in {layer_lock_path}")
+
+        disk_ov_map = {rel: (mode, disk_path) for rel, mode, disk_path in disk_overlays}
+        if sorted(disk_ov_map.keys()) != [o[0] for o in declared_overlays]:
+            extra = sorted(set(disk_ov_map.keys()) - seen_ov_paths)
+            missing = sorted(seen_ov_paths - set(disk_ov_map.keys()))
+            raise PrepareError(
+                f"overlay directory mismatch in {layer_id}: undeclared={extra} missing={missing}"
+            )
+
+        overlay_specs: list[OverlaySpec] = []
+        for rel, mode, expected_sha in declared_overlays:
+            disk_mode, disk_path = disk_ov_map[rel]
+            if disk_mode != mode:
+                raise PrepareError(
+                    f"overlay mode mismatch for {layer_id}/overlays/{rel}: disk={disk_mode} lock={mode}"
+                )
+            actual_sha = sha256_file(disk_path)
+            if actual_sha != expected_sha:
+                raise PrepareError(
+                    f"overlay digest mismatch for {layer_id}/overlays/{rel}: actual={actual_sha} expected={expected_sha}"
+                )
+            _check_target_allowed_in_layer(
+                rel,
+                layer_id=layer_id,
+                is_model=is_model,
+                owned_prefixes=owned_prefixes,
+                source_label=f"overlays/{rel}",
+            )
+            _register_overlay_or_raise(seen_overlays, rel, layer_id, is_model)
+            layer_targets.add(rel)
+            overlay_specs.append(
+                OverlaySpec(rel_path=rel, mode=mode, sha256=actual_sha, disk_path=disk_path)
+            )
+
+        if is_model:
+            for tgt in sorted(layer_targets):
+                prev_model = model_targets.get(tgt)
+                if prev_model is not None and prev_model != layer_id:
+                    raise CrossModelOverlapError(
+                        f"model layers '{prev_model}' and '{layer_id}' both touch '{tgt}'"
+                    )
+                model_targets[tgt] = layer_id
+
+        layers.append(
+            LayerSpec(
+                layer_id=layer_id,
+                layer_dir=layer_dir,
+                is_model=is_model,
+                owned_prefixes=owned_prefixes,
+                layer_toml_sha256=actual_layer_toml_sha,
+                series_sha256=actual_series_sha,
+                lock_sha256=sha256_file(layer_lock_path),
+                patches=tuple(patch_specs),
+                overlays=tuple(overlay_specs),
+            )
+        )
+
+    return lock, layers
+
+
+def load_and_verify_lock(lock_path: Path) -> tuple[dict[str, Any], list[Any]]:
+    if lock_path.is_symlink() or not lock_path.is_file():
+        raise PrepareError(f"lock file not found: {lock_path}")
+    try:
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise PrepareError(f"invalid JSON in lock file {lock_path}: {exc}") from exc
+
+    if not isinstance(lock, dict):
+        raise PrepareError(f"lock file root must be a JSON object: {lock_path}")
+
+    prepare_version = lock.get("prepare_version")
+    if prepare_version == 1:
+        return _load_and_verify_lock_v1(lock_path, lock)
+    if prepare_version == 2:
+        return _load_and_verify_lock_v2(lock_path, lock)
+    raise PrepareError(f"invalid prepare_version: {prepare_version!r}")
+
+
+def compute_source_key(lock: dict[str, Any], layers: list[LayerSpec] | None = None) -> str:
+    if lock.get("prepare_version", 1) == 1:
+        payload: dict[str, Any] = {
+            "prepare_version": lock["prepare_version"],
+            "sd_commit": lock["sd_commit"],
+            "ggml_commit": lock["ggml_commit"],
+            "base_tree": lock["base_tree"],
+            "compat_patch_count": lock.get("compat_patch_count", len(lock["patches"])),
+            "compat_tree": lock["compat_tree"],
+            "source_tree": lock["source_tree"],
+            "series_sha256": lock["series_sha256"],
+            "patches": lock["patches"],
+            "features": lock.get("features", {}),
+        }
+    else:
+        if layers is None:
+            raise PrepareError("compute_source_key v2 requires verified layers")
+        payload = {
+            "prepare_version": 2,
+            "sd_commit": lock["sd_commit"],
+            "ggml_commit": lock["ggml_commit"],
+            "base_tree": lock["base_tree"],
+            "series_toml_sha256": lock["series_toml_sha256"],
+            "source_tree_mode": lock["source_tree_mode"],
+            "features": lock.get("features", {}),
+            "layer_locks": sorted(
+                (
+                    {"layer_id": layer.layer_id, "sha256": layer.lock_sha256}
+                    for layer in layers
+                ),
+                key=lambda item: item["layer_id"],
+            ),
+        }
+        if lock["source_tree_mode"] == "pinned":
+            payload["source_tree"] = lock["source_tree"]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 
 def parent_gitlink_commit(repo_root: Path, rel_path: str) -> str | None:
-    # Only check if repo_root is a git checkout.
     check = run_git(["-C", str(repo_root), "rev-parse", "--is-inside-work-tree"], check=False)
     if check.returncode != 0:
         return None
-    # Prefer staged index entry (covers initial submodule registration before commit),
-    # then HEAD.
     staged = run_git(["-C", str(repo_root), "ls-files", "--stage", "--", rel_path], check=False)
     if staged.returncode == 0 and staged.stdout.strip():
         parts = staged.stdout.strip().split()
@@ -322,7 +1287,6 @@ def compute_git_tree_id(src_dir: Path) -> str | None:
                     return None
                 if os.path.isabs(raw_target):
                     return None
-                # Ensure the symlink target stays strictly inside src_dir.
                 resolved_target = (cur / raw_target).resolve(strict=False)
                 if not _is_within_root(resolved_target, root):
                     return None
@@ -347,7 +1311,6 @@ def compute_git_tree_id(src_dir: Path) -> str | None:
             else:
                 return None
 
-        # Git trees do not store empty directories; ignore if a subdir is empty.
         if not entries and cur != root:
             return b""
 
@@ -369,28 +1332,39 @@ def compute_git_tree_id(src_dir: Path) -> str | None:
     return digest.hex()
 
 
-def ready_matches(ready_path: Path, expected: dict[str, Any], src_dir: Path) -> bool:
+def ready_matches(
+    ready_path: Path,
+    expected: dict[str, Any],
+    src_dir: Path,
+    *,
+    expect_tree: str | None = None,
+) -> dict[str, Any] | None:
     if ready_path.is_symlink() or not ready_path.is_file():
-        return False
+        return None
     if src_dir.is_symlink() or not src_dir.is_dir():
-        return False
+        return None
     if (src_dir / "CMakeLists.txt").is_symlink() or not (src_dir / "CMakeLists.txt").is_file():
-        return False
+        return None
     if ready_path.resolve().parent != src_dir.resolve().parent:
-        return False
+        return None
     try:
         actual = json.loads(ready_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return False
+        return None
     if not isinstance(actual, dict):
-        return False
+        return None
     for k, v in expected.items():
         if actual.get(k) != v:
-            return False
+            return None
+    recorded_tree = actual.get("source_tree")
+    if not isinstance(recorded_tree, str) or not HEX40_RE.match(recorded_tree):
+        return None
+    if expect_tree is not None and recorded_tree != expect_tree:
+        return None
     actual_tree = compute_git_tree_id(src_dir)
-    if actual_tree != expected["source_tree"]:
-        return False
-    return True
+    if actual_tree != recorded_tree:
+        return None
+    return actual
 
 
 def is_subpath(child: Path, parent: Path) -> bool:
@@ -401,32 +1375,491 @@ def is_subpath(child: Path, parent: Path) -> bool:
         return False
 
 
-def prepare(args: argparse.Namespace) -> dict[str, Any]:
+def _atomic_write_text(path: Path, content: str) -> bool:
+    data = content.encode("utf-8")
+    if path.is_file() and not path.is_symlink() and path.read_bytes() == data:
+        return False
+    tmp = path.parent / f".tmp.{path.name}.{os.getpid()}"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def _assemble_v2_layers(
+    assembly: Path,
+    idx_env: dict[str, str],
+    layers: list[LayerSpec],
+) -> str:
+    model_targets: dict[str, str] = {}
+
+    for layer in layers:
+        layer_runtime_targets: set[str] = set()
+
+        # 1. Pure-new overlays: strictly forbid shadowing any existing file or path collision.
+        for ov in layer.overlays:
+            _check_target_allowed_in_layer(
+                ov.rel_path,
+                layer_id=layer.layer_id,
+                is_model=layer.is_model,
+                owned_prefixes=layer.owned_prefixes,
+                source_label=f"overlays/{ov.rel_path}",
+            )
+            chk_exact = run_git(
+                ["ls-files", "--error-unmatch", "--", ov.rel_path],
+                cwd=assembly,
+                env=idx_env,
+                check=False,
+            )
+            if chk_exact.returncode == 0:
+                raise OverlayShadowError(
+                    f"overlay '{ov.rel_path}' in layer '{layer.layer_id}' shadows an existing file"
+                )
+            chk_sub = run_git(
+                ["ls-files", "--", f"{ov.rel_path}/"],
+                cwd=assembly,
+                env=idx_env,
+                check=False,
+            )
+            if chk_sub.returncode == 0 and chk_sub.stdout.strip():
+                raise OverlayShadowError(
+                    f"overlay '{ov.rel_path}' in layer '{layer.layer_id}' collides with an existing directory"
+                )
+            parent = PurePosixPath(ov.rel_path).parent
+            while str(parent) not in ("", "."):
+                parent_str = str(parent)
+                chk_parent = run_git(
+                    ["ls-files", "-z", "--", parent_str],
+                    cwd=assembly,
+                    env=idx_env,
+                    text=False,
+                    check=False,
+                )
+                if chk_parent.returncode == 0:
+                    matched_paths = [
+                        p.decode("utf-8", "surrogateescape")
+                        for p in chk_parent.stdout.split(b"\0")
+                        if p
+                    ]
+                    if parent_str in matched_paths:
+                        raise OverlayShadowError(
+                            f"overlay '{ov.rel_path}' in layer '{layer.layer_id}' collides with existing file '{parent_str}'"
+                        )
+                parent = parent.parent
+
+            blob_res = run_git(
+                ["hash-object", "-w", "--stdin"],
+                cwd=assembly,
+                env=idx_env,
+                input_bytes=ov.disk_path.read_bytes(),
+            )
+            blob_sha = blob_res.stdout.decode("ascii").strip()
+            run_git(
+                ["update-index", "--add", "--cacheinfo", f"{ov.mode},{blob_sha},{ov.rel_path}"],
+                cwd=assembly,
+                env=idx_env,
+            )
+            layer_runtime_targets.add(ov.rel_path)
+
+        # 2. Layer patches: verify pre-apply numstat and post-apply index diff-tree.
+        for patch in layer.patches:
+            numstat = run_git(
+                ["apply", "--numstat", "-z", str(patch.disk_path)],
+                cwd=assembly,
+                env=idx_env,
+                text=False,
+                check=False,
+            )
+            if numstat.returncode != 0:
+                err = numstat.stderr.decode("utf-8", "replace").strip()
+                raise PrepareError(f"patch inspection failed for {layer.layer_id}/{patch.name}: {err}")
+            numstat_targets = _parse_numstat_z(numstat.stdout, f"{layer.layer_id}/{patch.name}")
+            unexpected_numstat = sorted(numstat_targets - patch.static_targets)
+            if unexpected_numstat:
+                raise PrepareError(
+                    f"patch target mismatch between static parser and git apply --numstat for "
+                    f"{layer.layer_id}/{patch.name}: unexpected={unexpected_numstat}"
+                )
+            for tgt in sorted(numstat_targets):
+                _check_target_allowed_in_layer(
+                    tgt,
+                    layer_id=layer.layer_id,
+                    is_model=layer.is_model,
+                    owned_prefixes=layer.owned_prefixes,
+                    source_label=patch.name,
+                )
+
+            chk = run_git(
+                ["apply", "--cached", "--check", str(patch.disk_path)],
+                cwd=assembly,
+                env=idx_env,
+                check=False,
+            )
+            if chk.returncode != 0:
+                raise PrepareError(
+                    f"patch check failed for {layer.layer_id}/{patch.name}: {chk.stderr.strip()}"
+                )
+            prev_tree = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
+            run_git(["apply", "--cached", str(patch.disk_path)], cwd=assembly, env=idx_env)
+            post_tree = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
+            dt = run_git(
+                ["diff-tree", "-r", "-z", "--name-only", prev_tree, post_tree],
+                cwd=assembly,
+                env=idx_env,
+                text=False,
+            )
+            touched = [p.decode("utf-8", "surrogateescape") for p in dt.stdout.split(b"\0") if p]
+            for tgt in touched:
+                _check_target_allowed_in_layer(
+                    tgt,
+                    layer_id=layer.layer_id,
+                    is_model=layer.is_model,
+                    owned_prefixes=layer.owned_prefixes,
+                    source_label=patch.name,
+                )
+                layer_runtime_targets.add(tgt)
+
+        if layer.is_model:
+            for tgt in sorted(layer_runtime_targets):
+                prev_model = model_targets.get(tgt)
+                if prev_model is not None and prev_model != layer.layer_id:
+                    raise CrossModelOverlapError(
+                        f"model layers '{prev_model}' and '{layer.layer_id}' both touch '{tgt}'"
+                    )
+                model_targets[tgt] = layer.layer_id
+
+    return run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
+
+
+def _replay_v2_tree_in_temp(
+    args: argparse.Namespace,
+    repo_root: Path,
+    lock: dict[str, Any],
+    layers: list[LayerSpec],
+) -> str:
+    sd_ref = lock["sd_commit"]
+    gg_ref = lock["ggml_commit"]
+    base_tree = lock["base_tree"]
+    sd_path = Path(args.sd_dir) if args.sd_dir else (repo_root / SD_SUBMODULE_REL)
+    gg_path = Path(args.ggml_dir) if args.ggml_dir else (sd_path / "ggml")
+    if not args.sd_dir:
+        gitlink = parent_gitlink_commit(repo_root, SD_SUBMODULE_REL)
+        if gitlink is not None and gitlink != sd_ref:
+            raise PrepareError(
+                f"parent gitlink mismatch for {SD_SUBMODULE_REL}: actual={gitlink} expected={sd_ref}.\n{INIT_HELP}"
+            )
+    sd_resolved = validate_checkout(sd_path, sd_ref, SD_SUBMODULE_REL)
+    sd_gg_gitlink = run_git(["-C", str(sd_resolved), "rev-parse", "HEAD:ggml"]).stdout.strip()
+    if sd_gg_gitlink != gg_ref:
+        raise PrepareError(
+            f"ggml gitlink mismatch in {sd_resolved}: actual={sd_gg_gitlink} expected={gg_ref}.\n{INIT_HELP}"
+        )
+    gg_resolved = validate_checkout(gg_path, gg_ref, "ggml")
+    sd_objects = run_git(
+        ["-C", str(sd_resolved), "rev-parse", "--path-format=absolute", "--git-path", "objects"]
+    ).stdout.strip()
+    gg_objects = run_git(
+        ["-C", str(gg_resolved), "rev-parse", "--path-format=absolute", "--git-path", "objects"]
+    ).stdout.strip()
+    if ":" in sd_objects or ":" in gg_objects:
+        raise PrepareError(f"object paths containing ':' are unsupported: {sd_objects}, {gg_objects}")
+
+    import tempfile
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="sdcpp-update-lock-"))
+    try:
+        assembly = tmp_dir / "assembly"
+        run_git(["init", "-q", "--template=", "--object-format=sha1", str(assembly)])
+        idx_env = clean_git_env({"GIT_ALTERNATE_OBJECT_DIRECTORIES": f"{sd_objects}:{gg_objects}"})
+        run_git(["read-tree", f"{sd_ref}^{{tree}}"], cwd=assembly, env=idx_env)
+        run_git(["update-index", "--force-remove", "--", *DROPPED_GITLINKS], cwd=assembly, env=idx_env)
+        run_git(["read-tree", "--prefix=ggml/", f"{gg_ref}^{{tree}}"], cwd=assembly, env=idx_env)
+        actual_base = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
+        if actual_base != base_tree:
+            raise PrepareError(f"base tree mismatch: actual={actual_base} expected={base_tree}")
+        return _assemble_v2_layers(assembly, idx_env, layers)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def update_lock_v2(args: argparse.Namespace) -> dict[str, Any]:
+    repo_root = Path(args.repo_root).resolve()
+    lock_path = Path(args.lock).resolve() if args.lock else (repo_root / "patches/sdcpp/source.lock").resolve()
+    if lock_path.is_symlink() or not lock_path.is_file():
+        raise PrepareError(f"lock file not found: {lock_path}")
+    try:
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise PrepareError(f"invalid JSON in lock file {lock_path}: {exc}") from exc
+    if not isinstance(lock, dict) or lock.get("prepare_version") != 2:
+        raise PrepareError("--update-lock is supported only for prepare_version == 2 lock files")
+
+    for field in ("sd_commit", "ggml_commit", "base_tree"):
+        validate_hex(lock.get(field), HEX40_RE, field)
+    source_tree_mode = lock.get("source_tree_mode")
+    if source_tree_mode not in ("derived", "pinned"):
+        raise PrepareError(f"invalid source_tree_mode in lock file: {source_tree_mode!r}")
+
+    patch_dir = lock_path.parent.resolve()
+    _assert_no_symlinks_under(patch_dir)
+
+    series_toml_name = lock.get("series_toml_file", "series.toml")
+    if not isinstance(series_toml_name, str):
+        raise PrepareError(f"invalid series_toml_file in lock file: {series_toml_name!r}")
+    series_toml_path, discovered = _parse_series_toml(patch_dir, series_toml_name)
+
+    target_layer_filter: str | None = args.layer
+    discovered_ids = {lid for lid, _, _ in discovered}
+    if target_layer_filter is not None and target_layer_filter not in discovered_ids:
+        raise PrepareError(
+            f"unknown --layer {target_layer_filter!r}; available: {sorted(discovered_ids)}"
+        )
+
+    # Transactionally validate all layers and stage lock payloads in memory before writing.
+    pending_writes: list[tuple[Path, str]] = []
+    model_targets: dict[str, str] = {}
+    seen_overlays: dict[str, tuple[str, bool]] = {}
+    staged_layers: list[LayerSpec] = []
+
+    for layer_id, layer_dir, is_model in discovered:
+        owned_prefixes, layer_toml_sha, series_lines, series_sha, disk_overlays = (
+            _parse_layer_inputs(layer_id, layer_dir, is_model)
+        )
+        patch_entries: list[dict[str, str]] = []
+        patch_specs: list[PatchSpec] = []
+        layer_targets: set[str] = set()
+        for name in series_lines:
+            p_path = layer_dir / name
+            static_targets = extract_patch_targets_static(p_path)
+            for tgt in sorted(static_targets):
+                _check_target_allowed_in_layer(
+                    tgt,
+                    layer_id=layer_id,
+                    is_model=is_model,
+                    owned_prefixes=owned_prefixes,
+                    source_label=name,
+                )
+                layer_targets.add(tgt)
+            p_sha = sha256_file(p_path)
+            patch_entries.append({"name": name, "sha256": p_sha})
+            patch_specs.append(
+                PatchSpec(name=name, sha256=p_sha, disk_path=p_path, static_targets=static_targets)
+            )
+
+        overlay_entries: list[dict[str, str]] = []
+        overlay_specs: list[OverlaySpec] = []
+        for rel, mode, disk_path in disk_overlays:
+            _check_target_allowed_in_layer(
+                rel,
+                layer_id=layer_id,
+                is_model=is_model,
+                owned_prefixes=owned_prefixes,
+                source_label=f"overlays/{rel}",
+            )
+            _register_overlay_or_raise(seen_overlays, rel, layer_id, is_model)
+            layer_targets.add(rel)
+            o_sha = sha256_file(disk_path)
+            overlay_entries.append({"path": rel, "mode": mode, "sha256": o_sha})
+            overlay_specs.append(OverlaySpec(rel_path=rel, mode=mode, sha256=o_sha, disk_path=disk_path))
+
+        if is_model:
+            for tgt in sorted(layer_targets):
+                prev_model = model_targets.get(tgt)
+                if prev_model is not None and prev_model != layer_id:
+                    raise CrossModelOverlapError(
+                        f"model layers '{prev_model}' and '{layer_id}' both touch '{tgt}'"
+                    )
+                model_targets[tgt] = layer_id
+
+        layer_lock_path = layer_dir / "lock.json"
+        if target_layer_filter is None or target_layer_filter == layer_id:
+            payload = {
+                "lock_version": 2,
+                "layer_id": layer_id,
+                "layer_toml_sha256": layer_toml_sha,
+                "series_sha256": series_sha,
+                "patches": patch_entries,
+                "overlays": overlay_entries,
+            }
+            rendered = json.dumps(payload, indent=2) + "\n"
+            pending_writes.append((layer_lock_path, rendered))
+            staged_lock_sha = sha256_bytes(rendered.encode("utf-8"))
+        else:
+            if layer_lock_path.is_symlink() or not layer_lock_path.is_file():
+                raise PrepareError(f"missing lock.json for unmodified layer '{layer_id}': {layer_lock_path}")
+            staged_lock_sha = sha256_file(layer_lock_path)
+
+        staged_layers.append(
+            LayerSpec(
+                layer_id=layer_id,
+                layer_dir=layer_dir,
+                is_model=is_model,
+                owned_prefixes=owned_prefixes,
+                layer_toml_sha256=layer_toml_sha,
+                series_sha256=series_sha,
+                lock_sha256=staged_lock_sha,
+                patches=tuple(patch_specs),
+                overlays=tuple(overlay_specs),
+            )
+        )
+
+    new_root = dict(lock)
+    actual_toml_sha = sha256_file(series_toml_path)
+    root_dirty = False
+    if target_layer_filter is not None:
+        # When updating a single layer, verify root series.toml and all other layers BEFORE writing anything.
+        expected_toml_sha = validate_hex(lock.get("series_toml_sha256"), HEX64_RE, "series_toml_sha256")
+        if actual_toml_sha != expected_toml_sha:
+            raise PrepareError(
+                f"series.toml digest mismatch for {series_toml_path}: actual={actual_toml_sha} expected={expected_toml_sha}"
+            )
+        for layer_spec in staged_layers:
+            if layer_spec.layer_id == target_layer_filter:
+                continue
+            other_lock_path = layer_spec.layer_dir / "lock.json"
+            try:
+                other_lock = json.loads(other_lock_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise PrepareError(f"invalid JSON in {other_lock_path}: {exc}") from exc
+            if not isinstance(other_lock, dict) or other_lock.get("lock_version") != 2:
+                raise PrepareError(f"invalid lock file for unmodified layer '{layer_spec.layer_id}': {other_lock_path}")
+            if other_lock.get("layer_id") != layer_spec.layer_id:
+                raise PrepareError(f"layer_id mismatch in {other_lock_path}")
+            if other_lock.get("layer_toml_sha256") != layer_spec.layer_toml_sha256:
+                raise PrepareError(f"layer.toml digest mismatch for unmodified layer '{layer_spec.layer_id}'")
+            if other_lock.get("series_sha256") != layer_spec.series_sha256:
+                raise PrepareError(f"series digest mismatch for unmodified layer '{layer_spec.layer_id}'")
+            expected_patches = [{"name": p.name, "sha256": p.sha256} for p in layer_spec.patches]
+            if other_lock.get("patches") != expected_patches:
+                raise PrepareError(f"patches mismatch for unmodified layer '{layer_spec.layer_id}'")
+            expected_overlays = [
+                {"path": o.rel_path, "mode": o.mode, "sha256": o.sha256} for o in layer_spec.overlays
+            ]
+            if other_lock.get("overlays") != expected_overlays:
+                raise PrepareError(f"overlays mismatch for unmodified layer '{layer_spec.layer_id}'")
+    elif new_root.get("series_toml_sha256") != actual_toml_sha:
+        new_root["series_toml_sha256"] = actual_toml_sha
+        root_dirty = True
+    if source_tree_mode == "derived" and "source_tree" in new_root:
+        raise PrepareError("source_tree must not be present when source_tree_mode is 'derived'")
+
+    computed_tree: str | None = None
+    if source_tree_mode == "pinned" or args.expect_tree:
+        computed_tree = _replay_v2_tree_in_temp(args, repo_root, new_root, staged_layers)
+        if args.expect_tree and computed_tree != args.expect_tree:
+            raise PrepareError(
+                f"source tree mismatch during --update-lock: actual={computed_tree} expected={args.expect_tree}"
+            )
+        if source_tree_mode == "pinned" and new_root.get("source_tree") != computed_tree:
+            new_root["source_tree"] = computed_tree
+            root_dirty = True
+
+    # Only publish updated lock files once all static and (when required) replay checks pass.
+    updated_files: list[str] = []
+    for path, content in pending_writes:
+        if _atomic_write_text(path, content):
+            updated_files.append(str(path))
+    if root_dirty:
+        rendered_root = json.dumps(new_root, indent=2) + "\n"
+        if _atomic_write_text(lock_path, rendered_root):
+            updated_files.append(str(lock_path))
+
+    verified_lock, verified_layers = _load_and_verify_lock_v2(
+        lock_path, json.loads(lock_path.read_text(encoding="utf-8"))
+    )
+    source_key = compute_source_key(verified_lock, verified_layers)
+    res: dict[str, Any] = {
+        "prepare_version": 2,
+        "source_key": source_key,
+        "sd_commit": verified_lock["sd_commit"],
+        "ggml_commit": verified_lock["ggml_commit"],
+        "base_tree": verified_lock["base_tree"],
+        "series_toml_sha256": verified_lock["series_toml_sha256"],
+        "source_tree_mode": verified_lock["source_tree_mode"],
+        "layer_locks": {layer.layer_id: layer.lock_sha256 for layer in verified_layers},
+        "features": verified_lock.get("features", {}),
+        "updated_files": updated_files,
+    }
+    if computed_tree is not None:
+        res["source_tree"] = computed_tree
+    return res
+
+
+def prepare(args: argparse.Namespace, *, _skip_update_lock: bool = False) -> dict[str, Any]:
+    if getattr(args, "expect_tree", None) is not None:
+        validate_hex(args.expect_tree, HEX40_RE, "--expect-tree")
+
+    if getattr(args, "layer", None) is not None and not getattr(args, "update_lock", False):
+        raise PrepareError("--layer requires --update-lock")
+    if getattr(args, "update_lock", False) and getattr(args, "verify_export", None):
+        raise PrepareError("--update-lock cannot be combined with --verify-export")
+    if getattr(args, "update_lock", False) and not _skip_update_lock:
+        return update_lock_v2(args)
+
     repo_root = Path(args.repo_root).resolve()
     lock_path = Path(args.lock).resolve() if args.lock else (repo_root / "patches/sdcpp/source.lock").resolve()
     out_root = Path(args.out_dir).resolve()
 
-    lock, patch_paths = load_and_verify_lock(lock_path)
-    source_key = compute_source_key(lock)
+    lock, items = load_and_verify_lock(lock_path)
+    prepare_version = lock["prepare_version"]
     sd_ref = lock["sd_commit"]
     gg_ref = lock["ggml_commit"]
     base_tree = lock["base_tree"]
-    compat_tree = lock["compat_tree"]
-    source_tree = lock["source_tree"]
-    compat_count = lock.get("compat_patch_count", len(patch_paths))
+    expect_tree: str | None = getattr(args, "expect_tree", None)
 
-    expected_ready: dict[str, Any] = {
-        "prepare_version": lock["prepare_version"],
-        "source_key": source_key,
-        "sd_commit": sd_ref,
-        "ggml_commit": gg_ref,
-        "base_tree": base_tree,
-        "compat_tree": compat_tree,
-        "source_tree": source_tree,
-        "series_sha256": lock["series_sha256"],
-        "features": lock.get("features", {}),
-    }
+    if prepare_version == 1:
+        patch_paths: list[Path] = items
+        source_key = compute_source_key(lock)
+        compat_tree = lock["compat_tree"]
+        pinned_source_tree: str | None = lock["source_tree"]
+        compat_count = lock.get("compat_patch_count", len(patch_paths))
+        if expect_tree is not None and expect_tree != pinned_source_tree:
+            raise PrepareError(
+                f"--expect-tree mismatch: expect={expect_tree} lock={pinned_source_tree}"
+            )
+        expected_ready: dict[str, Any] = {
+            "prepare_version": 1,
+            "source_key": source_key,
+            "sd_commit": sd_ref,
+            "ggml_commit": gg_ref,
+            "base_tree": base_tree,
+            "compat_tree": compat_tree,
+            "source_tree": pinned_source_tree,
+            "series_sha256": lock["series_sha256"],
+            "features": lock.get("features", {}),
+        }
+        layers_v2: list[LayerSpec] = []
+    else:
+        layers_v2 = items
+        patch_paths = []
+        compat_tree = ""
+        compat_count = 0
+        source_key = compute_source_key(lock, layers_v2)
+        source_tree_mode = lock["source_tree_mode"]
+        pinned_source_tree = lock["source_tree"] if source_tree_mode == "pinned" else None
+        if expect_tree is not None and pinned_source_tree is not None and expect_tree != pinned_source_tree:
+            raise PrepareError(
+                f"--expect-tree mismatch: expect={expect_tree} lock={pinned_source_tree}"
+            )
+        expected_ready = {
+            "prepare_version": 2,
+            "source_key": source_key,
+            "sd_commit": sd_ref,
+            "ggml_commit": gg_ref,
+            "base_tree": base_tree,
+            "series_toml_sha256": lock["series_toml_sha256"],
+            "source_tree_mode": source_tree_mode,
+            "layer_locks": {layer.layer_id: layer.lock_sha256 for layer in layers_v2},
+            "features": lock.get("features", {}),
+        }
+        if pinned_source_tree is not None:
+            expected_ready["source_tree"] = pinned_source_tree
 
+    effective_expect_tree = expect_tree or pinned_source_tree
     target_dir = out_root / source_key
     target_src = target_dir / "src"
     target_ready = target_dir / "READY"
@@ -437,19 +1870,22 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
         if sibling_lock.is_file():
             with sibling_lock.open("r") as lf:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
-                ok = ready_matches(export_dir / "READY", expected_ready, export_dir / "src")
+                matched = ready_matches(
+                    export_dir / "READY", expected_ready, export_dir / "src", expect_tree=effective_expect_tree
+                )
         else:
-            ok = ready_matches(export_dir / "READY", expected_ready, export_dir / "src")
-        if not ok:
+            matched = ready_matches(
+                export_dir / "READY", expected_ready, export_dir / "src", expect_tree=effective_expect_tree
+            )
+        if matched is None:
             raise PrepareError(
                 f"exported source tree at {export_dir} failed integrity/tree verification against lock {lock_path}"
             )
-        return {**expected_ready, "source_dir": str(export_dir / "src"), "cached": True}
+        return {**matched, "source_dir": str(export_dir / "src"), "cached": True}
 
     sd_path = Path(args.sd_dir) if args.sd_dir else (repo_root / SD_SUBMODULE_REL)
     gg_path = Path(args.ggml_dir) if args.ggml_dir else (sd_path / "ggml")
 
-    # Verify parent gitlink when using the default submodule path.
     if not args.sd_dir:
         gitlink = parent_gitlink_commit(repo_root, SD_SUBMODULE_REL)
         if gitlink is not None and gitlink != sd_ref:
@@ -468,8 +1904,12 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
     if is_subpath(out_root, sd_resolved) or is_subpath(out_root, gg_resolved):
         raise PrepareError(f"output directory must be outside both submodule checkouts: {out_root}")
 
-    sd_objects = run_git(["-C", str(sd_resolved), "rev-parse", "--path-format=absolute", "--git-path", "objects"]).stdout.strip()
-    gg_objects = run_git(["-C", str(gg_resolved), "rev-parse", "--path-format=absolute", "--git-path", "objects"]).stdout.strip()
+    sd_objects = run_git(
+        ["-C", str(sd_resolved), "rev-parse", "--path-format=absolute", "--git-path", "objects"]
+    ).stdout.strip()
+    gg_objects = run_git(
+        ["-C", str(gg_resolved), "rev-parse", "--path-format=absolute", "--git-path", "objects"]
+    ).stdout.strip()
     if ":" in sd_objects or ":" in gg_objects:
         raise PrepareError(f"object paths containing ':' are unsupported: {sd_objects}, {gg_objects}")
 
@@ -477,11 +1917,13 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
     lock_file = out_root / f".{source_key}.lock"
     with lock_file.open("a+") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
-        if ready_matches(target_ready, expected_ready, target_src):
-            return {**expected_ready, "source_dir": str(target_src), "cached": True}
+        matched = ready_matches(target_ready, expected_ready, target_src, expect_tree=effective_expect_tree)
+        if matched is not None:
+            return {**matched, "source_dir": str(target_src), "cached": True}
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        if ready_matches(target_ready, expected_ready, target_src):
-            return {**expected_ready, "source_dir": str(target_src), "cached": True}
+        matched = ready_matches(target_ready, expected_ready, target_src, expect_tree=effective_expect_tree)
+        if matched is not None:
+            return {**matched, "source_dir": str(target_src), "cached": True}
 
         tmp_dir = out_root / f".tmp-{source_key}-{os.getpid()}"
         if tmp_dir.exists():
@@ -498,28 +1940,33 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
 
             actual_base = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
             if actual_base != base_tree:
-                raise PrepareError(
-                    f"base tree mismatch: actual={actual_base} expected={base_tree}"
-                )
+                raise PrepareError(f"base tree mismatch: actual={actual_base} expected={base_tree}")
 
-            for idx, patch_path in enumerate(patch_paths, start=1):
-                chk = run_git(["apply", "--cached", "--check", str(patch_path)], cwd=assembly, env=idx_env, check=False)
-                if chk.returncode != 0:
-                    raise PrepareError(
-                        f"patch check failed for {patch_path.name}: {chk.stderr.strip()}"
+            if prepare_version == 1:
+                for idx, patch_path in enumerate(patch_paths, start=1):
+                    chk = run_git(
+                        ["apply", "--cached", "--check", str(patch_path)],
+                        cwd=assembly,
+                        env=idx_env,
+                        check=False,
                     )
-                run_git(["apply", "--cached", str(patch_path)], cwd=assembly, env=idx_env)
-                if idx == compat_count:
-                    actual_compat = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
-                    if actual_compat != compat_tree:
-                        raise PrepareError(
-                            f"compat tree mismatch after {patch_path.name}: actual={actual_compat} expected={compat_tree}"
-                        )
+                    if chk.returncode != 0:
+                        raise PrepareError(f"patch check failed for {patch_path.name}: {chk.stderr.strip()}")
+                    run_git(["apply", "--cached", str(patch_path)], cwd=assembly, env=idx_env)
+                    if idx == compat_count:
+                        actual_compat = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
+                        if actual_compat != compat_tree:
+                            raise PrepareError(
+                                f"compat tree mismatch after {patch_path.name}: "
+                                f"actual={actual_compat} expected={compat_tree}"
+                            )
+                actual_tree = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
+            else:
+                actual_tree = _assemble_v2_layers(assembly, idx_env, layers_v2)
 
-            actual_tree = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
-            if actual_tree != source_tree:
+            if effective_expect_tree is not None and actual_tree != effective_expect_tree:
                 raise PrepareError(
-                    f"source tree mismatch: actual={actual_tree} expected={source_tree}"
+                    f"source tree mismatch: actual={actual_tree} expected={effective_expect_tree}"
                 )
 
             tmp_src = tmp_dir / "src"
@@ -546,12 +1993,12 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
             if not sentinel.is_file():
                 raise PrepareError(f"missing expected patched header after export: {sentinel}")
 
+            final_ready = {**expected_ready, "source_tree": actual_tree}
             (tmp_dir / "READY").write_text(
-                json.dumps(expected_ready, indent=2, sort_keys=True) + "\n",
+                json.dumps(final_ready, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
 
-            # Atomically publish: if target_dir exists (corrupt/incomplete), move it aside first.
             backup_dir: Path | None = None
             if target_dir.exists():
                 backup_dir = out_root / f".stale-{source_key}-{os.getpid()}"
@@ -571,7 +2018,7 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
                 shutil.rmtree(tmp_dir)
             raise
 
-    return {**expected_ready, "source_dir": str(target_src), "cached": False}
+    return {**final_ready, "source_dir": str(target_src), "cached": False}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -583,21 +2030,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sd-dir", default=None, help="Override stable-diffusion.cpp checkout path")
     parser.add_argument("--ggml-dir", default=None, help="Override image ggml checkout path")
     parser.add_argument("--verify-export", default=None, help="Verify an offline pre-exported <source-key> dir")
+    parser.add_argument("--expect-tree", default=None, help="Require assembled/cached source tree SHA-1 to match")
+    parser.add_argument("--update-lock", action="store_true", help="Refresh v2 per-layer lock.json files")
+    parser.add_argument("--layer", default=None, help="With --update-lock, refresh only the named layer_id")
     parser.add_argument("--format", choices=("path", "json", "env"), default="json", help="Output format")
     args = parser.parse_args(argv)
 
     try:
         result = prepare(args)
     except PrepareError as exc:
-        print(f"prepare-sdcpp: ERROR: {exc}", file=sys.stderr)
+        if type(exc) is not PrepareError:
+            print(f"prepare-sdcpp: ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        else:
+            print(f"prepare-sdcpp: ERROR: {exc}", file=sys.stderr)
         return 1
 
     if args.format == "path":
+        if "source_dir" not in result:
+            print("prepare-sdcpp: ERROR: --format path unavailable for lock-only update", file=sys.stderr)
+            return 1
         print(result["source_dir"])
     elif args.format == "env":
-        print(f"SDCPP_SOURCE_DIR={result['source_dir']}")
+        if "source_dir" in result:
+            print(f"SDCPP_SOURCE_DIR={result['source_dir']}")
         print(f"SDCPP_SOURCE_KEY={result['source_key']}")
-        print(f"SDCPP_SOURCE_TREE={result['source_tree']}")
+        if "source_tree" in result:
+            print(f"SDCPP_SOURCE_TREE={result['source_tree']}")
         print(f"SDCPP_COMMIT={result['sd_commit']}")
         print(f"SDCPP_GGML_COMMIT={result['ggml_commit']}")
     else:

@@ -19,6 +19,8 @@ elseif (NOT DEFINED CMAKE_C_COMPILER_LAUNCHER AND NOT DEFINED CMAKE_CXX_COMPILER
     endif()
 endif()
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../../../cmake/hexagon-reproducible.cmake")
+
 include(${HEXAGON_SDK_ROOT}/build/cmake/hexagon_fun.cmake)
 
 include_directories(
@@ -85,6 +87,9 @@ endif()
 
 build_idl(htp_iface.idl ${HTP_LIB})
 
+get_target_property(_htp_sources ${HTP_LIB} SOURCES)
+set_property(SOURCE ${_htp_sources} APPEND PROPERTY OBJECT_DEPENDS "${_hexagon_relative_source}")
+
 if (DEFINED ENV{GGML_HTP_MMAP_TRACE} AND NOT "$ENV{GGML_HTP_MMAP_TRACE}" STREQUAL "")
     target_compile_definitions(${HTP_LIB} PRIVATE HTP_MMAP_TRACE="$ENV{GGML_HTP_MMAP_TRACE}")
     message(STATUS "ggml-htp: HTP_MMAP_TRACE=$ENV{GGML_HTP_MMAP_TRACE} (DSP mmap telemetry -> runtime FARF file)")
@@ -100,10 +105,6 @@ if (DEFINED ENV{GGML_HTP_MMAP_MASK_WORDS} AND NOT "$ENV{GGML_HTP_MMAP_MASK_WORDS
 endif()
 
 set_target_properties(${HTP_LIB} PROPERTIES EXPORT_COMPILE_COMMANDS ON)
-
-if (NOT Python3_EXECUTABLE)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-endif()
 
 add_custom_command(TARGET ${HTP_LIB} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E echo "Adding SWIV section $<TARGET_FILE_NAME:${HTP_LIB}>"

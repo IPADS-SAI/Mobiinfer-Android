@@ -580,7 +580,10 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     for (int ib = 0; ib < nb; ++ib) {
         const float d0 = GGML_CPU_FP16_TO_FP32(x[ib].d);
-        const uint32_t * GGML_RESTRICT qs32 = (const uint32_t *) x[ib].qs;
+        // block_q1_0.qs follows the 2-byte ggml_half scale, so it is only 2-byte aligned.
+        // Copy into an aligned local array instead of dereferencing a misaligned uint32_t pointer.
+        uint32_t qs32[4];
+        memcpy(qs32, x[ib].qs, sizeof(qs32));
         const block_q8_0 * GGML_RESTRICT y_ptr = &y[ib * 4];
 
         __m256 acc_block;

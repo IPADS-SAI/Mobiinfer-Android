@@ -53,6 +53,7 @@ object HtpLifecycleDefenseManager {
             ImageApiForegroundService.isForegroundActive || ImageLocalApiController.isRunning
         },
         isImageGenerationActive = { DualStackArbitrator.isProcessImageBusy() },
+        isGenerationActive = GenerationForegroundService::isActive,
         isNonOmniEngineLoaded = { isNonOmniHtpEngineResident() },
         cancelActiveGeneration = {
             LlamaEngine.getInstanceOrNull()?.cancelGeneration()
@@ -84,6 +85,9 @@ object HtpLifecycleDefenseManager {
             } catch (_: RuntimeException) {
             }
         },
+        // RunAffinityLease stores monotonic-ns deadlines; this controller uses a
+        // monotonic-ms clock (System.nanoTime() / 1_000_000 in production).
+        keepWarmUntilMs = { RunAffinityLease.keepWarmUntilNs(RunStackKind.LLM) / 1_000_000L },
     )
 
     fun install(application: Application) {
@@ -120,6 +124,8 @@ object HtpLifecycleDefenseManager {
     fun onLocaleRestartInitiated() = controller.onLocaleRestartInitiated()
 
     fun onLocaleRestartFailed() = controller.onLocaleRestartFailed()
+
+    internal fun onGenerationStateChanged() = controller.onGenerationStateChanged()
 
     fun onEngineLoaded() = controller.onEngineLoaded()
 
@@ -165,6 +171,9 @@ object HtpLifecycleDefenseManager {
     }
 
     private fun dispatchAsyncUnload(reason: HtpLifecycleDefenseController.UnloadReason, token: Long) {
+        if (reason == HtpLifecycleDefenseController.UnloadReason.THERMAL_CRITICAL) {
+            GenerationForegroundService.cancelActiveWork()
+        }
         defenseScope.launch {
             var actuallyUnloaded = false
             try {

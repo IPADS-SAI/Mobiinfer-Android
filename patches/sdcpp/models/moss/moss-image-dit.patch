@@ -1,0 +1,676 @@
+diff --git a/src/model/diffusion/moss_image.hpp b/src/model/diffusion/moss_image.hpp
+index 188c741..dc6e2af 100644
+--- a/src/model/diffusion/moss_image.hpp
++++ b/src/model/diffusion/moss_image.hpp
+@@ -4,14 +4,25 @@
+ #include <algorithm>
+ #include <array>
+ #include <cinttypes>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++#include "core/ggml_extend_backend.h"
+ #include "core/pe_cache.h"
+ 
+ #include "model/common/ggml_block.hpp"
+ #include "model/common/rope.hpp"
+ #include "model/diffusion/dit.hpp"
+ #include "model/diffusion/model.hpp"
++#include "model/diffusion/moss_qkv_probe.hpp"
+ #include "model_loader.h"
+ 
++#ifdef GGML_USE_HEXAGON
++#include "ggml-hexagon.h"
++#endif
++
+ namespace MOSSImage {
+     struct MOSSImageConfig {
+         int64_t dim      = 3072;
+@@ -53,8 +64,78 @@ namespace MOSSImage {
+             }
+             return config;
+         }
++
++        // Community checkpoints repacked from a merged LoRA sometimes store
++        // proj.qkv.weight with head and dim axes swapped: output index
++        // h*head_dim + d*num_heads + q*dim instead of the official
++        // q*dim + h*head_dim + d. A permutation of the three q/k/v slices cannot
++        // reconcile the two, so the fused output has to be permuted instead.
++        // detect_qkv_interleaved_heads() decides per file; see the qkv layout note
++        // in devdocs/07-community-and-experiments.md.
++        int64_t qkv_interleaved_heads = 0;
+     };
+ 
++    // Pack the RoPE table into the vector order consumed by the fused QKV
++    // epilogue: for each token, the head_dim/32 cos vectors followed by the
++    // matching sin vectors, each 32 floats. Every value is copied verbatim from
++    // the raw table, so the epilogue does no re-conversion of the angles.
++    inline sd::Tensor<float> compact_rope_pe(const sd::Tensor<float>& pe) {
++        GGML_ASSERT(pe.dim() == 4 && pe.shape()[0] == 2 && pe.shape()[1] == 2);
++        const int64_t half_dim = pe.shape()[2];
++        const int64_t tokens   = pe.shape()[3];
++        const int64_t head_dim = half_dim * 2;
++        GGML_ASSERT(head_dim % 64 == 0 && head_dim / 32 == 4);
++        const int64_t half_vecs = head_dim / 64;
++        const auto&   raw       = pe.values();
++        std::vector<float> compact(static_cast<size_t>(head_dim * tokens));
++        for (int64_t t = 0; t < tokens; ++t) {
++            const float* src = raw.data() + static_cast<size_t>(t * 2 * head_dim);
++            float*       dst = compact.data() + static_cast<size_t>(t * head_dim);
++            for (int64_t p = 0; p < half_vecs; ++p) {
++                for (int64_t l = 0; l < 32; ++l) {
++                    const int64_t j            = p * 32 + l;
++                    dst[p * 32 + l]            = src[j * 4 + 0];
++                    dst[(half_vecs + p) * 32 + l] = src[j * 4 + 2];
++                }
++            }
++        }
++        return sd::Tensor<float>({32, head_dim / 32, tokens}, std::move(compact));
++    }
++
++    inline bool qkv_rope_epi_enabled() {
++        static const bool enabled = [] {
++            const char* env = getenv("SD_MOSS_QKV_ROPE_EPI_FUSED");
++            return env == nullptr || strcmp(env, "0") != 0;
++        }();
++        return enabled;
++    }
++
++    // Mixed segment cut rule: layers 0..15 stay in 4-layer segments and the
++    // remaining 26 layers use 2-layer segments. Keeping the 4-layer prefix
++    // bounds the cut count while the shorter tail raises the retained prefix
++    // within the same device weight budget.
++    inline bool mixed_segment_cut_after(int64_t layers_done) {
++        constexpr int64_t kPrefixLayers = 16;
++        constexpr int64_t kPrefixStride = 4;
++        constexpr int64_t kTailStride   = 2;
++        if (layers_done <= kPrefixLayers) {
++            return (layers_done % kPrefixStride) == 0;
++        }
++        return ((layers_done - kPrefixLayers) % kTailStride) == 0;
++    }
++
++    inline bool mixed_segment_cuts_enabled() {
++        static const bool enabled = [] {
++            const char* stride_env = getenv("SD_CUT_STRIDE");
++            if (stride_env != nullptr && atoi(stride_env) > 0) {
++                return false;
++            }
++            const char* env = getenv("MOSS_SEG_MIXED_B");
++            return env == nullptr || env[0] == '\0' || env[0] != '0';
++        }();
++        return enabled;
++    }
++
+     inline ggml_tensor* situ(ggml_context* c, ggml_tensor* hidden, ggml_tensor* gate) {
+         auto a = ggml_scale(c, ggml_tanh(c, ggml_scale(c, gate, 0.25f)), 4.f);
+         a      = ggml_mul(c, a, ggml_sigmoid(c, gate));
+@@ -62,6 +143,40 @@ namespace MOSSImage {
+         return ggml_mul(c, a, b);
+     }
+ 
++    inline ggml_tensor* situ_up_gate(GGMLRunnerContext* ctx, ggml_tensor* up_gate, int64_t ffn_dim) {
++        auto c = ctx->ggml_ctx;
++#ifdef GGML_USE_HEXAGON
++        const char* fused = std::getenv("SD_MOSS_SITU_FUSED");
++        if ((!fused || std::strcmp(fused, "0") != 0) && ggml_backend_is_hexagon(ctx->backend) &&
++            up_gate->type == GGML_TYPE_F32 && up_gate->ne[0] == 2 * ffn_dim && ggml_is_contiguous(up_gate)) {
++            auto op = ggml_glu(c, up_gate, GGML_GLU_OP_SITU, false);
++            if (ggml_backend_supports_op(ctx->backend, op)) {
++                return op;
++            }
++        }
++#endif
++        return situ(c, ggml_ext_slice(c, up_gate, 0, 0, ffn_dim), ggml_ext_slice(c, up_gate, 0, ffn_dim, 2 * ffn_dim));
++    }
++
++    inline ggml_tensor* modulate_block(ggml_context* c, ggml_tensor* y, ggml_tensor* scale, ggml_tensor* shift) {
++        auto out = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, scale)), shift);
++        ggml_set_name(out, "moss_image.modulate");
++        return out;
++    }
++
++    // The text branch (proj + two TextBlocks) consumes only the text features and
++    // text_pe, both fixed for a sampling run, and MOSS denoises a single positive
++    // prompt (CFG 1.0), so its output is bit-identical on every denoise step.
++    // Compute it once and reuse it: the runner's cache lives for exactly one
++    // sampling session (RunnerCache clears at runner_start/runner_end and on a
++    // parameter-context release), so a new run, a different prompt length or
++    // reloaded weights each force a fresh compute. The name encodes every shape
++    // that must match for the reuse to be valid.
++    struct TextCache {
++        bool        reuse = false;
++        std::string name;
++    };
++
+     struct TextBlock : public GGMLBlock {
+         MOSSImageConfig config;
+ 
+@@ -90,7 +205,7 @@ namespace MOSSImage {
+             auto q = norm("q_norm", split(0));
+             auto k = norm("k_norm", split(1));
+             auto v = split(2);
+-            y      = Rope::attention(ctx, q, k, v, pe, nullptr, 1.f, false);
++            y      = Rope::attention(ctx, q, k, v, pe, nullptr, 1.f, false, true);
+             y      = linear("proj", y);
+             x      = ggml_add(c, x, y);
+             y      = norm("norm2", x);
+@@ -115,29 +230,36 @@ namespace MOSSImage {
+             blocks["proj.ffn_down"]    = std::make_shared<Linear>(config.ffn_dim, config.dim, false);
+         }
+ 
+-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::array<ggml_tensor*, 6>& mod) {
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, ggml_tensor* pe_compact, const std::array<ggml_tensor*, 6>& mod) {
+             auto c      = ctx->ggml_ctx;
+             auto linear = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
+             auto norm   = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<RMSNorm>(blocks[name])->forward(ctx, h); };
+             auto part   = [&](int i) { return mod[i]; };
+             auto y      = norm("norm1", x);
+-            y           = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, part(1))), part(0));
++            y           = modulate_block(c, y, part(1), part(0));
+             auto qkv    = linear("proj.qkv", y);
++            if (config.qkv_interleaved_heads > 0) {
++                // [hd, nh, seq, batch] -> [seq, hd, nh, batch] -> [seq, dim, batch]
++                qkv = ggml_cont_4d(c, ggml_permute(c, qkv, 2, 0, 1, 3), config.dim, qkv->ne[1], qkv->ne[2], 1);
++            }
+             auto split  = [&](int i) {
+                 return ggml_view_4d(c, qkv, config.head_dim, config.dim / config.head_dim, x->ne[1], x->ne[2],
+                                     config.head_dim * qkv->nb[0], qkv->nb[1], qkv->nb[2], i * config.dim * qkv->nb[0]);
+             };
+             auto q       = norm("q_norm", split(0));
+             auto k       = norm("k_norm", split(1));
++            // Expand q/k before attention so their normalization stays adjacent to the qkv projection.
++            ctx->expand_graph(q);
++            ctx->expand_graph(k);
+             auto v       = split(2);
+-            y            = Rope::attention(ctx, q, k, v, pe, nullptr, 1.f, false);
++            y            = Rope::attention(ctx, q, k, v, pe, nullptr, 1.f, false, true, true, pe_compact);
+             y            = linear("proj.o", y);
+             y            = ggml_mul(c, y, part(2));
+             x            = ggml_add(c, x, y);
+             y            = norm("norm2", x);
+-            y            = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, part(4))), part(3));
++            y            = modulate_block(c, y, part(4), part(3));
+             auto up_gate = linear("proj.ffn_up_gate", y);
+-            y            = situ(c, ggml_ext_slice(c, up_gate, 0, 0, config.ffn_dim), ggml_ext_slice(c, up_gate, 0, config.ffn_dim, 2 * config.ffn_dim));
++            y            = situ_up_gate(ctx, up_gate, config.ffn_dim);
+             y            = linear("proj.ffn_down", y);
+             y            = ggml_mul(c, y, part(5));
+             return ggml_add(c, x, y);
+@@ -165,19 +287,80 @@ namespace MOSSImage {
+             blocks["final_linear_video"] = std::make_shared<Linear>(config.dim, config.channels, false);
+         }
+ 
+-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* time, ggml_tensor* text, ggml_tensor* pe, const std::vector<int>& skip) {
++        // Layer blocks keep their own copy of the config, so the layout chosen by
++        // the runner's weight probe has to be pushed down before the first graph
++        // is built. The official layout is the default, which makes this a no-op
++        // there.
++        void set_qkv_interleaved_heads(int64_t heads) {
++            config.qkv_interleaved_heads = heads;
++            for (int64_t i = 0; i < config.depth; ++i) {
++                auto block = std::dynamic_pointer_cast<Block>(blocks["layers." + std::to_string(i)]);
++                if (block) {
++                    block->config.qkv_interleaved_heads = heads;
++                }
++            }
++        }
++
++        void compute_modulation(GGMLRunnerContext* ctx, ggml_tensor* time, ggml_tensor*& mod, ggml_tensor*& head) {
++            auto c      = ctx->ggml_ctx;
++            auto linear = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
++            time = linear("time_embedding.2", ggml_silu(c, linear("time_embedding.0", time)));
++            mod  = linear("shared_block_modulation", time);
++            head = linear("video_head_modulation", time);
++        }
++
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* time, ggml_tensor* text, ggml_tensor* pe, ggml_tensor* pe_compact, const std::vector<int>& skip, const TextCache& text_cache) {
++            return forward_impl(ctx, image, time, nullptr, nullptr, text, pe, pe_compact, skip, text_cache);
++        }
++
++        ggml_tensor* forward_with_modulation(GGMLRunnerContext* ctx,
++                                             ggml_tensor* image,
++                                             ggml_tensor* mod,
++                                             ggml_tensor* head,
++                                             ggml_tensor* text,
++                                             ggml_tensor* pe,
++                                             ggml_tensor* pe_compact,
++                                             const std::vector<int>& skip,
++                                             const TextCache& text_cache) {
++            return forward_impl(ctx, image, nullptr, mod, head, text, pe, pe_compact, skip, text_cache);
++        }
++
++        ggml_tensor* forward_impl(GGMLRunnerContext* ctx,
++                                  ggml_tensor* image,
++                                  ggml_tensor* time,
++                                  ggml_tensor* mod,
++                                  ggml_tensor* head,
++                                  ggml_tensor* text,
++                                  ggml_tensor* pe,
++                                  ggml_tensor* pe_compact,
++                                  const std::vector<int>& skip,
++                                  const TextCache& text_cache) {
+             auto c            = ctx->ggml_ctx;
+             auto linear       = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
+             int64_t image_len = image->ne[0] * image->ne[1];
+             auto x            = linear("video_embedder", DiT::patchify(c, image, 1, 1));
+-            text              = linear("text_embedder.proj", text);
+-            auto text_pe      = ggml_ext_slice(c, pe, 3, image_len, image_len + text->ne[1]);
+-            for (int i = 0; i < 2; ++i) {
+-                text = std::dynamic_pointer_cast<TextBlock>(blocks["text_embedder.blocks." + std::to_string(i)])->forward(ctx, text, text_pe);
++            if (text_cache.reuse) {
++                // Later steps load the cached branch output instead of recomputing it.
++                text = ctx->load_cache_tensor(text_cache.name);
++                GGML_ASSERT(text != nullptr && text->ne[0] == config.dim && text->ne[1] > 0);
++            } else {
++                text         = linear("text_embedder.proj", text);
++                auto text_pe = ggml_ext_slice(c, pe, 3, image_len, image_len + text->ne[1]);
++                for (int i = 0; i < 2; ++i) {
++                    text = std::dynamic_pointer_cast<TextBlock>(blocks["text_embedder.blocks." + std::to_string(i)])->forward(ctx, text, text_pe);
++                }
++                if (!text_cache.name.empty()) {
++                    // Expose the branch output as a cache output: the runner performs a
++                    // device-to-device copy at segment end, not a host readback.
++                    sd::ggml_graph_cut::mark_graph_cut(text, "moss_image.text", "text");
++                    ctx->persist_cache_tensor(text_cache.name, text);
++                }
++            }
++            if (mod == nullptr || head == nullptr) {
++                compute_modulation(ctx, time, mod, head);
++                sd::ggml_graph_cut::mark_graph_cut(mod, "moss_image.modulation", "mod");
++                sd::ggml_graph_cut::mark_graph_cut(head, "moss_image.modulation", "head");
+             }
+-            time      = linear("time_embedding.2", ggml_silu(c, linear("time_embedding.0", time)));
+-            auto mod  = linear("shared_block_modulation", time);
+-            auto head = linear("video_head_modulation", time);
+             std::array<ggml_tensor*, 6> parts;
+             for (int i = 0; i < 6; ++i) {
+                 parts[i] = ggml_ext_slice(c, mod, 0, i * config.dim, (i + 1) * config.dim);
+@@ -188,15 +371,31 @@ namespace MOSSImage {
+             x = ggml_concat(c, x, text, 1);
+             for (int64_t i = 0; i < config.depth; ++i) {
+                 if (std::find(skip.begin(), skip.end(), i) == skip.end()) {
+-                    x = std::dynamic_pointer_cast<Block>(blocks["layers." + std::to_string(i)])->forward(ctx, x, pe, parts);
+-                    sd::ggml_graph_cut::mark_graph_cut(x, "moss_image.layers." + std::to_string(i), "x");
++                    x = std::dynamic_pointer_cast<Block>(blocks["layers." + std::to_string(i)])->forward(ctx, x, pe, pe_compact, parts);
++                    // Every segment boundary costs a full D2D copy of the residual stream
++                    // (~21 ms per boundary, 42 boundaries per DiT call), so cut only every
++                    // cut_stride layers. Too few segments and the working set no longer
++                    // fits the device budget, so this is a measured trade-off: 4 is best
++                    // on v79 (12 segments); stride 43 cannot fit at all. Mixed cuts keep
++                    // the 4-layer prefix and shorten the streaming tail (MOSS_SEG_MIXED_B).
++                    static const int cut_stride = [] {
++                        const char* env = getenv("SD_CUT_STRIDE");
++                        const int   v   = env != nullptr ? atoi(env) : 0;
++                        return v > 0 ? v : 4;
++                    }();
++                    const bool cut_here = mixed_segment_cuts_enabled()
++                                              ? mixed_segment_cut_after(i + 1)
++                                              : ((i + 1) % cut_stride) == 0;
++                    if (cut_here || i + 1 == config.depth) {
++                        sd::ggml_graph_cut::mark_graph_cut(x, "moss_image.layers." + std::to_string(i), "x");
++                    }
+                 }
+             }
+             x          = ggml_ext_slice(c, x, 1, 0, image_len);
+             x          = std::dynamic_pointer_cast<RMSNorm>(blocks["final_norm_video"])->forward(ctx, x);
+             auto shift = ggml_ext_slice(c, head, 0, 0, config.dim);
+             auto scale = ggml_ext_slice(c, head, 0, config.dim, 2 * config.dim);
+-            x          = ggml_add(c, ggml_add(c, x, ggml_mul(c, x, scale)), shift);
++            x          = modulate_block(c, x, scale, shift);
+             x          = linear("final_linear_video", x);
+             return DiT::unpatchify(c, x, image->ne[1], image->ne[0], 1, 1);
+         }
+@@ -207,37 +406,247 @@ namespace MOSSImage {
+         MOSSImageConfig config;
+         Model model;
+         std::vector<float> time_data;
++        // Step-independent conditioning can be computed four rows at a time: at
++        // m <= HTP_MM_HMX_MIN_NROWS the Hexagon matmul stays on HVX and matches
++        // the single-row vector dot bit for bit, while sharing one weight read.
++        static constexpr int64_t kModulationBatchSize = 4;
++        std::vector<float> active_timesteps_schedule;
++        uint64_t timesteps_generation = 0;
++        // -1 = not probed yet, 0 = official, n = interleaved heads. The answer is a
++        // property of the weight file, and the graph is rebuilt per denoise step
++        // solely as a side effect of that loop, so it is cached for as long as the
++        // weights stay loaded instead of re-reading qkv rows every step.
++        int qkv_layout_probe = -1;
++        // Parameter context the cached answer belongs to; a different or replaced
++        // context means new weights and forces a fresh probe.
++        ggml_context* qkv_probe_ctx = nullptr;
++        // Weights used only to build one-shot cached conditioning. The text
++        // branch is cached across steps of a sampling session; the modulation
++        // schedule is cached for every step on its first pass when a schedule
++        // is active. Both are dead after that pass and must not displace the
++        // steady layer segments in residency. Without a schedule the modulation
++        // weights are recomputed every step, so they stay out of this hint.
++        std::vector<ggml_tensor*> prefer_evict_text_params_;
++        std::vector<ggml_tensor*> prefer_evict_modulation_params_;
++        std::vector<ggml_tensor*> prefer_evict_all_params_;
++        ggml_context* prefer_evict_ctx_ = nullptr;
+ 
+         MOSSImageRunner(ggml_backend_t backend, const String2TensorStorage& weights, const std::string& prefix, std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
+             : DiffusionModelRunner(backend, prefix, weight_manager), config(MOSSImageConfig::detect_from_weights(weights, prefix)), model(config) {
+             model.init(params_ctx, weights, prefix);
+         }
+ 
++        // proj.qkv.weight has ne0 = dim (in) and ne1 = 3*dim (out), and closing the
++        // residual stream lets y = W_q @ x be compared against x directly. Under the
++        // official layout out index = q*dim + h*head_dim + d, so successive output
++        // rows of the q slice are successive feature dims of one head and their
++        // weights correlate with the same residual channels. Under the interleaved
++        // layout out index = h*head_dim + d*nh + q*dim successive rows are different
++        // heads of the same feature dim, which are unrelated (corr ~ 0). abs() is
++        // essential because some tensors are stored as -W.
++        int64_t detect_qkv_interleaved_heads(const std::string& prefix) {
++            std::map<std::string, ggml_tensor*> params;
++            model.get_param_tensors(params, prefix);
++            auto it = params.find(prefix + ".layers.0.proj.qkv.weight");
++            if (it == params.end()) {
++                return 0;
++            }
++            const ggml_tensor* w      = it->second;
++            const int64_t      in_dim = w->ne[0];
++            const int64_t      n_head = in_dim / config.head_dim;
++            if (n_head < 2 || w->ne[1] != 3 * in_dim) {
++                return 0;
++            }
++            auto traits = ggml_get_type_traits(w->type);
++            if (traits == nullptr || traits->to_float == nullptr) {
++                return 0;
++            }
++            const char* probe_rows = std::getenv("SD_MOSS_QKV_PROBE_ROWS");
++            const bool sample_only = (!probe_rows || std::strcmp(probe_rows, "0") != 0) && can_sample_qkv_probe_rows(w);
++            const bool profile = sd_runtime_profile_segments_enabled();
++            const int64_t start = profile ? ggml_time_us() : 0;
++            const auto rows = read_qkv_probe_rows(w, *traits, sample_only);
++            if (profile) {
++                LOG_DEBUG("moss_image: qkv readback mode=%s buffer=%s elapsed_ms=%.3f",
++                          sample_only ? "rows" : "full", ggml_backend_buffer_name(w->buffer),
++                          (ggml_time_us() - start) / 1000.0);
++            }
++            auto corr = [](const std::vector<float>& a, const std::vector<float>& b) {
++                double n = 0.0, da = 0.0, db = 0.0;
++                for (size_t i = 0; i < a.size(); ++i) {
++                    n += double(a[i]) * double(b[i]);
++                    da += double(a[i]) * double(a[i]);
++                    db += double(b[i]) * double(b[i]);
++                }
++                return (da > 0.0 && db > 0.0) ? std::abs(n) / std::sqrt(da * db) : 0.0;
++            };
++            const double c_adj   = corr(rows[0], rows[1]);
++            const double c_other = corr(rows[0], rows[2]);
++            LOG_DEBUG("moss_image: qkv layout probe corr(adj) = %.4f corr(other) = %.4f", c_adj, c_other);
++            if (c_adj < 0.5 * c_other) {
++                return n_head;
++            }
++            return 0;
++        }
++
++        // The cached answer is invalidated with the parameter context, which is
++        // what a weight reload replaces.
++        void on_params_ctx_released() override {
++            qkv_layout_probe    = -1;
++            qkv_probe_ctx       = nullptr;
++            prefer_evict_text_params_.clear();
++            prefer_evict_modulation_params_.clear();
++            prefer_evict_all_params_.clear();
++            prefer_evict_ctx_   = nullptr;
++        }
++
++        static bool prefer_evict_first_enabled() {
++            static const bool enabled = [] {
++                const char* env = getenv("SD_EVICT_PREFER_FIRST");
++                return env == nullptr || env[0] == '\0' || env[0] != '0';
++            }();
++            return enabled;
++        }
++
++        const std::vector<ggml_tensor*>& prefer_evict_params(bool include_modulation) {
++            if (prefer_evict_ctx_ != params_ctx) {
++                prefer_evict_text_params_.clear();
++                prefer_evict_modulation_params_.clear();
++                prefer_evict_all_params_.clear();
++                std::map<std::string, ggml_tensor*> params;
++                model.get_param_tensors(params, prefix);
++                const std::string p = prefix.empty() ? std::string() : prefix + ".";
++                auto starts_with = [](const std::string& value, const std::string& head) {
++                    return value.size() >= head.size() && value.compare(0, head.size(), head) == 0;
++                };
++                for (const auto& pair : params) {
++                    if (pair.second == nullptr) {
++                        continue;
++                    }
++                    const std::string& name = pair.first;
++                    if (starts_with(name, p + "text_embedder.")) {
++                        prefer_evict_text_params_.push_back(pair.second);
++                    } else if (starts_with(name, p + "time_embedding.") ||
++                               starts_with(name, p + "shared_block_modulation.") ||
++                               starts_with(name, p + "video_head_modulation.")) {
++                        prefer_evict_modulation_params_.push_back(pair.second);
++                    }
++                }
++                prefer_evict_all_params_ = prefer_evict_text_params_;
++                prefer_evict_all_params_.insert(prefer_evict_all_params_.end(),
++                                                prefer_evict_modulation_params_.begin(),
++                                                prefer_evict_modulation_params_.end());
++                prefer_evict_ctx_ = params_ctx;
++            }
++            return include_modulation ? prefer_evict_all_params_ : prefer_evict_text_params_;
++        }
++
++        bool on_params_ready(ggml_cgraph* /*graph*/) override {
++            if (qkv_layout_probe >= 0 && qkv_probe_ctx == params_ctx) {
++                return true;
++            }
++            std::map<std::string, ggml_tensor*> params;
++            model.get_param_tensors(params, prefix);
++            auto it = params.find(prefix + ".layers.0.proj.qkv.weight");
++            if (it == params.end() || it->second == nullptr ||
++                it->second->buffer == nullptr || it->second->data == nullptr) {
++                // Segmented execution can prepare this layer's parameters in a
++                // later segment; probe once that storage is resident.
++                return true;
++            }
++            qkv_layout_probe  = (int) detect_qkv_interleaved_heads(prefix);
++            qkv_probe_ctx     = params_ctx;
++            const int64_t heads = qkv_layout_probe > 0 ? qkv_layout_probe : 0;
++            config.qkv_interleaved_heads = heads;
++            model.set_qkv_interleaved_heads(heads);
++            if (qkv_layout_probe > 0) {
++                LOG_INFO("moss_image: proj.qkv stores head-major output (nh = %d), permuting qkv in graph", qkv_layout_probe);
++            }
++            return true;
++        }
++
+         std::string get_desc() override { return "MOSS-Image"; }
+         void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors, const std::string& prefix) override {
+             model.get_param_tensors(tensors, prefix);
+         }
+ 
++        // Key the cached branch output on every shape that affects it, so a change
++        // in prompt length or the circular flags simply misses the cache (and is
++        // recomputed) instead of reusing a wrong-sized tensor.
++        std::string text_cache_name(int64_t nt) const {
++            return "moss_image.text." + std::to_string(config.dim) + "." + std::to_string(config.head_dim) + "." +
++                   std::to_string(nt) + ".circular." + std::to_string(circular_x_enabled) + std::to_string(circular_y_enabled);
++        }
++
++        std::string modulation_cache_name(const char* kind, int64_t group, int64_t count) const {
++            char buf[96];
++            std::snprintf(buf, sizeof(buf), "moss_image.%s.%" PRIx64 ".%lld.%lld.%lld.%lld",
++                          kind, timesteps_generation, (long long) group, (long long) count,
++                          (long long) config.dim, (long long) config.freq_dim);
++            return buf;
++        }
++
++        static ggml_tensor* select_modulation_row(ggml_context* ctx, ggml_tensor* tensor, int64_t count, int64_t row) {
++            if (count == 1) {
++                GGML_ASSERT(row == 0);
++                return tensor;
++            }
++            GGML_ASSERT(row >= 0 && row < count);
++            GGML_ASSERT(tensor->ne[1] == 1 && tensor->ne[2] == count && tensor->ne[3] == 1);
++            return ggml_ext_slice(ctx, tensor, 2, row, row + 1, false);
++        }
++
+         sd::Tensor<float> compute(int n_threads, const DiffusionParams& inputs) override {
+             if (!inputs.x || !inputs.context || !inputs.timesteps || inputs.context->empty()) {
+                 LOG_ERROR("MOSS-Image requires latents, timesteps and text features");
+                 return {};
+             }
+             std::vector<int> skip;
++            const std::vector<float>* timesteps_schedule = nullptr;
+             if (auto extra = std::get_if<SkipLayerDiffusionExtra>(&inputs.extra)) {
+                 if (extra->skip_layers) {
+                     skip = *extra->skip_layers;
+                 }
++                timesteps_schedule = extra->timesteps_schedule;
++            }
++            const auto& step_timesteps = inputs.timesteps->values();
++            bool modulation_schedule   = false;
++            int64_t step_index         = 0;
++            if (timesteps_schedule != nullptr && timesteps_schedule->size() >= 2 && step_timesteps.size() == 1) {
++                const auto& schedule  = *timesteps_schedule;
++                const bool unchanged  = active_timesteps_schedule.size() == schedule.size() &&
++                                        std::memcmp(active_timesteps_schedule.data(), schedule.data(), schedule.size() * sizeof(float)) == 0;
++                if (!unchanged) {
++                    active_timesteps_schedule = schedule;
++                    ++timesteps_generation;
++                }
++                for (size_t i = 0; i < schedule.size(); ++i) {
++                    if (std::memcmp(&schedule[i], &step_timesteps[0], sizeof(float)) == 0) {
++                        modulation_schedule = true;
++                        step_index          = static_cast<int64_t>(i);
++                        break;
++                    }
++                }
++            }
++            const int64_t nt = inputs.context->dim() >= 2 ? inputs.context->shape()[1] : 1;
++            TextCache text_cache;
++            text_cache.name = text_cache_name(nt);
++            {
++                auto cached      = get_cache_tensor_by_name(text_cache.name);
++                text_cache.reuse = cached != nullptr && cached->ne[0] == config.dim && cached->ne[1] == nt;
+             }
+             auto graph = [&]() {
+                 auto gf   = new_graph_custom(65536);
+                 auto x    = make_input(*inputs.x);
+-                auto text = make_input(*inputs.context);
+-                GGML_ASSERT(x->ne[3] == 1 && x->ne[2] == config.channels && text->ne[0] == config.text_dim);
+-                int64_t h = x->ne[1], w = x->ne[0], nt = text->ne[1];
++                // The reused leaf stands in for the text input on steps 2..N, so the
++                // token input is not even uploaded there.
++                ggml_tensor* text = text_cache.reuse ? nullptr : make_input(*inputs.context);
++                GGML_ASSERT(x->ne[3] == 1 && x->ne[2] == config.channels && inputs.context->shape()[0] == config.text_dim);
++                GGML_ASSERT(nt > 0);
++                int64_t h = x->ne[1], w = x->ne[0];
+                 sd::PECacheKey pe_key("moss_image.pe");
+                 pe_key.add(h).add(w).add(nt).add(config.head_dim).add(circular_x_enabled).add(circular_y_enabled);
+-                auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
++                const auto& pe_tensor = pe_cache_.get_or_create(pe_key, [&]() {
+                     Rope::Embedding embedding;
+                     embedding.positions.append_image(static_cast<int>(h), static_cast<int>(w));
+                     embedding.positions.images.back().height_axis = 2;
+@@ -255,19 +664,89 @@ namespace MOSSImage {
+                     embedding.values = Rope::embed_nd(embedding.ids, 1, 10000.f, std::vector<int>(4, static_cast<int>(config.head_dim / 4)), embedding.layout, &embedding.frequencies);
+                     auto values      = finish_rope_pe(std::move(embedding));
+                     return sd::Tensor<float>({2, 2, config.head_dim / 2, h * w + nt}, std::move(values));
+-                }));
+-                time_data.resize(config.freq_dim);
+-                for (int64_t i = 0; i < config.freq_dim / 2; ++i) {
+-                    double angle                       = inputs.timesteps->values()[0] * std::pow(10000.0, -double(i) / double(config.freq_dim / 2));
+-                    time_data[i]                       = float(std::cos(angle));
+-                    time_data[i + config.freq_dim / 2] = float(std::sin(angle));
++                });
++                auto pe = make_input(pe_tensor);
++                // The fused epilogue maps a 128-wide head onto four 32-float
++                // vectors; other head sizes keep the raw RoPE table path.
++                ggml_tensor* pe_compact = nullptr;
++                if (qkv_rope_epi_enabled() && config.head_dim == 128) {
++                    sd::PECacheKey compact_key("moss_image.pe_compact");
++                    compact_key.add(h).add(w).add(nt).add(config.head_dim).add(circular_x_enabled).add(circular_y_enabled);
++                    pe_compact = make_input(pe_cache_.get_or_create(compact_key, [&]() { return compact_rope_pe(pe_tensor); }));
+                 }
+-                auto time = ggml_new_tensor_3d(compute_ctx, GGML_TYPE_F32, config.freq_dim, 1, 1);
+-                set_backend_tensor_data(time, time_data.data());
+                 auto ctx = get_context(gf);
+-                ggml_build_forward_expand(gf, model.forward(&ctx, x, time, text, pe, skip));
++                if (!modulation_schedule) {
++                    time_data.resize(config.freq_dim);
++                    for (int64_t i = 0; i < config.freq_dim / 2; ++i) {
++                        double angle                       = step_timesteps[0] * std::pow(10000.0, -double(i) / double(config.freq_dim / 2));
++                        time_data[i]                       = float(std::cos(angle));
++                        time_data[i + config.freq_dim / 2] = float(std::sin(angle));
++                    }
++                    auto time = ggml_new_tensor_3d(compute_ctx, GGML_TYPE_F32, config.freq_dim, 1, 1);
++                    set_backend_tensor_data(time, time_data.data());
++                    ggml_build_forward_expand(gf, model.forward(&ctx, x, time, text, pe, pe_compact, skip, text_cache));
++                    return gf;
++                }
++
++                const int64_t n_steps   = static_cast<int64_t>(active_timesteps_schedule.size());
++                const int64_t groups    = (n_steps + kModulationBatchSize - 1) / kModulationBatchSize;
++                const int64_t group     = step_index / kModulationBatchSize;
++                const int64_t row       = step_index % kModulationBatchSize;
++                const int64_t group_len = std::min<int64_t>(kModulationBatchSize, n_steps - group * kModulationBatchSize);
++
++                ggml_tensor* row_mod  = nullptr;
++                ggml_tensor* row_head = nullptr;
++                {
++                    auto mod_cached  = get_cache_tensor_by_name(modulation_cache_name("mod", group, group_len));
++                    auto head_cached = get_cache_tensor_by_name(modulation_cache_name("head", group, group_len));
++                    const bool valid = mod_cached != nullptr && head_cached != nullptr &&
++                                       mod_cached->type == GGML_TYPE_F32 && head_cached->type == GGML_TYPE_F32 &&
++                                       ggml_is_contiguous(mod_cached) && ggml_is_contiguous(head_cached) &&
++                                       mod_cached->ne[0] == 6 * config.dim && mod_cached->ne[1] == 1 &&
++                                       mod_cached->ne[2] == group_len && mod_cached->ne[3] == 1 &&
++                                       head_cached->ne[0] == 2 * config.dim && head_cached->ne[1] == 1 &&
++                                       head_cached->ne[2] == group_len && head_cached->ne[3] == 1 &&
++                                       mod_cached->data != nullptr && head_cached->data != nullptr;
++                    if (valid) {
++                        const int64_t local_row = group_len == 1 ? 0 : row;
++                        row_mod                 = select_modulation_row(compute_ctx, mod_cached, group_len, local_row);
++                        row_head                = select_modulation_row(compute_ctx, head_cached, group_len, local_row);
++                    }
++                }
++                if (row_mod == nullptr || row_head == nullptr) {
++                    time_data.resize(static_cast<size_t>(n_steps * config.freq_dim));
++                    for (int64_t step = 0; step < n_steps; ++step) {
++                        for (int64_t i = 0; i < config.freq_dim / 2; ++i) {
++                            double angle = active_timesteps_schedule[step] * std::pow(10000.0, -double(i) / double(config.freq_dim / 2));
++                            time_data[step * config.freq_dim + i] = float(std::cos(angle));
++                            time_data[step * config.freq_dim + i + config.freq_dim / 2] = float(std::sin(angle));
++                        }
++                    }
++                    for (int64_t g = 0; g < groups; ++g) {
++                        const int64_t count = std::min<int64_t>(kModulationBatchSize, n_steps - g * kModulationBatchSize);
++                        auto time           = ggml_new_tensor_3d(compute_ctx, GGML_TYPE_F32, config.freq_dim, 1, count);
++                        set_backend_tensor_data(time, time_data.data() + g * kModulationBatchSize * config.freq_dim);
++                        ggml_tensor* mod  = nullptr;
++                        ggml_tensor* head = nullptr;
++                        model.compute_modulation(&ctx, time, mod, head);
++                        const std::string group_tag = std::to_string(g) + "." + std::to_string(count);
++                        sd::ggml_graph_cut::mark_graph_cut(mod, "moss_image.modulation", "mod." + group_tag);
++                        sd::ggml_graph_cut::mark_graph_cut(head, "moss_image.modulation", "head." + group_tag);
++                        if (g == group) {
++                            const int64_t local_row = count == 1 ? 0 : row;
++                            row_mod                 = select_modulation_row(compute_ctx, mod, count, local_row);
++                            row_head                = select_modulation_row(compute_ctx, head, count, local_row);
++                        }
++                        ctx.persist_cache_tensor(modulation_cache_name("mod", g, count), mod);
++                        ctx.persist_cache_tensor(modulation_cache_name("head", g, count), head);
++                    }
++                }
++                ggml_build_forward_expand(gf, model.forward_with_modulation(&ctx, x, row_mod, row_head, text, pe, pe_compact, skip, text_cache));
+                 return gf;
+             };
++            if (prefer_evict_first_enabled()) {
++                set_prefer_evict_params(prefer_evict_params(modulation_schedule));
++            }
+             return restore_trailing_singleton_dims(GGMLRunner::compute(graph, n_threads, false), inputs.x->dim());
+         }
+     };

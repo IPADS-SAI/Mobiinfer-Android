@@ -155,6 +155,8 @@ object ImageIdleReleaseController {
         private val loadedModelId: () -> String? = { null },
         private val releaseIdleImage: suspend (reason: String) -> Boolean,
         private val log: (String) -> Unit = { msg -> CriticalLog.log("image-idle", msg) },
+        private val nowNs: () -> Long = { System.nanoTime() },
+        private val keepWarmUntilNs: () -> Long = { Long.MIN_VALUE },
     ) {
         private val lock = Any()
         private var inBackground = false
@@ -216,7 +218,7 @@ object ImageIdleReleaseController {
                     } else {
                         scheduleLocked(
                             ScheduleKind.IDLE_TTL,
-                            idleTtlMs,
+                            maxOf(idleTtlMs, leaseRemainingMs()),
                             "idle_ttl",
                             respectApiServer = true,
                         )
@@ -224,6 +226,23 @@ object ImageIdleReleaseController {
                 }
             }
             logMsg?.let(log)
+        }
+
+        /**
+         * Remaining keep-warm lease for the image stack, in ms. 0 when no lease is
+         * active (the default: RunAffinityLease is disabled and returns MIN_VALUE).
+         * Only time-based IDLE_TTL releases are extended; pressure/background/explicit
+         * releases are never gated by this lease.
+         */
+        private fun leaseRemainingMs(): Long {
+            val now = nowNs()
+            val until = keepWarmUntilNs()
+            if (until <= now) return 0L
+            val deltaNs = until - now
+            if (deltaNs <= 0L) return Long.MAX_VALUE / 1_000_000L
+            val wholeMs = deltaNs / 1_000_000L
+            val remNs = deltaNs % 1_000_000L
+            return (if (remNs > 0L) wholeMs + 1L else wholeMs).coerceAtLeast(1L)
         }
 
         fun onForeground() {
@@ -235,7 +254,7 @@ object ImageIdleReleaseController {
                     if (isImageLoaded() && !isImageBusy() && !isImageApiRunning()) {
                         logMsg = scheduleLocked(
                             ScheduleKind.IDLE_TTL,
-                            idleTtlMs,
+                            maxOf(idleTtlMs, leaseRemainingMs()),
                             "idle_ttl_after_foreground",
                             respectApiServer = true,
                         )
@@ -385,6 +404,28 @@ object ImageIdleReleaseController {
                         log("skipping $kind release ($reason): image stack became busy")
                         return@launch
                     }
+                    if (kind == ScheduleKind.IDLE_TTL) {
+                        // A producer queued another same-stack run after this timer was
+                        // armed: defer the time-based release to the bounded lease end.
+                        // Immediate/pressure/background releases never reach this branch.
+                        val remainingMs = leaseRemainingMs()
+                        if (remainingMs > 0L) {
+                            val leaseLog = synchronized(lock) {
+                                if (generation != expectedGen) null
+                                else scheduleLocked(
+                                    kind,
+                                    remainingMs,
+                                    reason,
+                                    respectApiServer,
+                                )
+                            }
+                            if (leaseLog != null) {
+                                log("deferring $kind release ($reason): keep-warm lease active")
+                                log(leaseLog)
+                            }
+                            return@launch
+                        }
+                    }
                     val released = try {
                         releaseIdleImage(reason)
                     } catch (e: CancellationException) {
@@ -472,6 +513,8 @@ object ImageIdleReleaseController {
                 released
             }
         },
+        keepWarmUntilNs = { RunAffinityLease.keepWarmUntilNs(RunStackKind.IMAGE) },
+        nowNs = { System.nanoTime() },
     )
 
     fun onDrawStarted() = controller.onDrawStarted()

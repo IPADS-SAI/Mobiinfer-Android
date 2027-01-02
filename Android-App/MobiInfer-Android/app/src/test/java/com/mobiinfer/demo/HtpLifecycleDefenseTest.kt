@@ -79,7 +79,9 @@ class HtpLifecycleDefenseTest {
         var localApiActive = false
         var imageApiActive = false
         var imageGenActive = false
+        var generationActive = false
         var engineLoaded = initialLoaded
+        var keepWarmUntilMs = Long.MIN_VALUE
         var guardServiceStartResult = true
         var onGuardStartSideEffect: (() -> Unit)? = null
 
@@ -104,6 +106,7 @@ class HtpLifecycleDefenseTest {
                 isLocalApiServiceActive = { localApiActive },
                 isImageApiServiceActive = { imageApiActive },
                 isImageGenerationActive = { imageGenActive },
+                isGenerationActive = { generationActive },
                 isNonOmniEngineLoaded = { engineLoaded },
                 thermalUnloadEnabled = thermalUnloadEnabled,
                 warnThermal = { warnings += it },
@@ -135,6 +138,7 @@ class HtpLifecycleDefenseTest {
                 onThermalNoticeTriggered = { reason ->
                     foregroundThermalNotices += reason
                 },
+                keepWarmUntilMs = { keepWarmUntilMs },
             )
         }
     }
@@ -300,6 +304,42 @@ class HtpLifecycleDefenseTest {
         assertEquals(HtpLifecycleDefenseController.UnloadReason.BACKGROUND_IDLE, returnState!!.reason)
         assertFalse(returnState.showThermalNotice)
         assertNull(h.controller.consumePendingReturnState())
+    }
+
+    @Test
+    fun runAffinityKeepWarmLeaseDefersBackgroundIdleUnloadUntilDeadline() {
+        val h = Harness()
+        h.controller.onActivityStarted()
+        h.keepWarmUntilMs = h.scheduler.nowMs + 75_000L
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+
+        h.scheduler.advanceBy(60_000L)
+        assertTrue("Lease must defer the 60 s background-idle unload", h.engineLoaded)
+        assertTrue(h.asyncUnloads.isEmpty())
+        assertEquals(1, h.scheduler.activeCount)
+
+        h.scheduler.advanceBy(14_999L)
+        assertTrue(h.engineLoaded)
+        assertTrue(h.asyncUnloads.isEmpty())
+
+        h.scheduler.advanceBy(1L)
+        assertFalse("Lease expiry must restore the normal idle unload", h.engineLoaded)
+        assertEquals(listOf(HtpLifecycleDefenseController.UnloadReason.BACKGROUND_IDLE), h.asyncUnloads)
+    }
+
+    @Test
+    fun runAffinityLeaseNeverBlocksBackgroundMemoryPressureUnload() {
+        val h = Harness()
+        h.controller.onActivityStarted()
+        h.keepWarmUntilMs = h.scheduler.nowMs + 75_000L
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+
+        h.controller.onLowMemory()
+        assertFalse("Memory pressure must still unload immediately", h.engineLoaded)
+        assertEquals(
+            listOf(HtpLifecycleDefenseController.UnloadReason.BACKGROUND_MEMORY_PRESSURE),
+            h.asyncUnloads,
+        )
     }
 
     @Test
@@ -557,6 +597,64 @@ class HtpLifecycleDefenseTest {
         assertNotNull("Thermal return state must not be wiped by overlapping onEngineLoaded()", returnState)
         assertEquals(HtpLifecycleDefenseController.UnloadReason.THERMAL_CRITICAL, returnState!!.reason)
         assertTrue(returnState.showThermalNotice)
+    }
+
+    @Test
+    fun backgroundGenerationDefersUnloadAndGetsFullIdleTimeoutOnCompletion() {
+        val h = Harness()
+        h.controller.onActivityStarted()
+        h.generationActive = true
+        h.controller.onGenerationStateChanged()
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+        h.scheduler.advanceBy(2 * h.idleTimeoutMs)
+        assertFalse(h.controller.hasPendingIdleTimer)
+        assertTrue(h.engineLoaded)
+        assertTrue(h.cancelCalls.isEmpty())
+
+        h.generationActive = false
+        h.controller.onGenerationStateChanged()
+        assertTrue(h.controller.hasPendingIdleTimer)
+        h.scheduler.advanceBy(h.idleTimeoutMs - 1)
+        assertTrue(h.engineLoaded)
+        h.scheduler.advanceBy(1)
+        h.scheduler.advanceBy(h.idleTimeoutMs)
+        assertFalse(h.engineLoaded)
+        assertEquals(listOf(HtpLifecycleDefenseController.UnloadReason.BACKGROUND_IDLE), h.asyncUnloads)
+    }
+
+    @Test
+    fun returningAfterBackgroundGenerationCancelsItsIdleUnload() {
+        val h = Harness()
+        h.controller.onActivityStarted()
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+        assertTrue(h.controller.hasPendingIdleTimer)
+
+        h.generationActive = true
+        h.controller.onGenerationStateChanged()
+        assertFalse(h.controller.hasPendingIdleTimer)
+        h.generationActive = false
+        h.controller.onGenerationStateChanged()
+        assertTrue(h.controller.hasPendingIdleTimer)
+
+        h.controller.onActivityStarted()
+        h.scheduler.advanceBy(h.idleTimeoutMs)
+        assertFalse(h.controller.hasPendingIdleTimer)
+        assertTrue(h.engineLoaded)
+    }
+
+    @Test
+    fun removingTaskStillTearsDownWithAnActiveGeneration() {
+        val h = Harness()
+        h.generationActive = true
+        h.controller.onActivityStarted()
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+
+        assertTrue(h.controller.onTaskRemoved())
+        h.generationActive = false
+        h.controller.onGenerationStateChanged()
+        assertFalse(h.controller.hasPendingIdleTimer)
+        assertEquals(listOf(HtpLifecycleDefenseController.UnloadReason.TASK_REMOVED), h.boundedTeardowns)
+        assertFalse(h.engineLoaded)
     }
 
     @Test

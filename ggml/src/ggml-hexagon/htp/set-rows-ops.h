@@ -1,6 +1,8 @@
 #ifndef HTP_SET_ROWS_OPS_H
 #define HTP_SET_ROWS_OPS_H
 
+#include <string.h>
+
 #include "hex-fastdiv.h"
 #include "htp-tensor.h"
 #include "htp-vtcm.h"
@@ -29,8 +31,13 @@ static inline void htp_set_rows_vtcm_layout_build(
     uint32_t ne00,
     uint32_t n_hvx) {
 
-    size_t src0_row_size = ne00 * sizeof(float);
+    memset(L, 0, sizeof(*L));
+
+    size_t src0_row_size = (size_t) ne00 * sizeof(float);
     size_t dst_row_size  = htp_tensor_get_row_size(dst_type, ne00);
+    if (dst_row_size == 0u || n_hvx == 0u) {
+        return;
+    }
 
     size_t src0_row_size_aligned = (src0_row_size + 255) & ~255;
     size_t dst_row_size_aligned  = (dst_row_size + 255) & ~255;

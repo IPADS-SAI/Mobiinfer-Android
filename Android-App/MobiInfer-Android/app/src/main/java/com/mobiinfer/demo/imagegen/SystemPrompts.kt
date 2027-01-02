@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import com.mobiinfer.demo.ImageApiMemoryGuard
 import com.mobiinfer.demo.LocaleManager
+import com.mobiinfer.demo.RuntimeBackend
 import java.io.File
 
 /**
@@ -243,11 +244,10 @@ object MemoryBudget {
      * Pure JVM-testable coexistence check between the text-to-image stack and a
      * resident language model.
      *
-     * Hexagon NPU MoE chat models (`isLoadedLanguageModelMoe == true`) expand
-     * their shared prefill delta pool dynamically by gigabytes on HTP0 and must
-     * NEVER stay resident alongside `libimagegen.so`. Similarly, an externally
-     * exposed LLM Local API (`:8080`) can accept asynchronous C++ HTTP turns
-     * mid-draw and must be unloaded first. Idle dense chat models may stay
+     * Hexagon chat models share DSP resources with ImageGen. Imported models
+     * can retain large model and expert buffers on any backend. An exposed
+     * LLM Local API can also accept asynchronous turns during a draw.
+     * These models must be unloaded first. Other idle chat models may stay
      * resident only when [availableBytes] covers weights (for cold loads),
      * dynamic DiT/VAE compute buffers, and the OS safety reserve.
      */
@@ -259,8 +259,13 @@ object MemoryBudget {
         isLoadedLanguageModelMoe: Boolean = false,
         isLlmExternalApiExposed: Boolean = false,
         imageAlreadyWarm: Boolean = false,
+        loadedBackend: RuntimeBackend? = null,
+        isLoadedLanguageModelImported: Boolean = false,
     ): Boolean {
-        if (isLoadedLanguageModelMoe || isLlmExternalApiExposed) return false
+        if (requiresLanguageModelUnload(
+                isLoadedLanguageModelMoe, loadedBackend, isLoadedLanguageModelImported, isLlmExternalApiExposed,
+            )
+        ) return false
         if (availableBytes <= 0L) return false
         val need = if (imageAlreadyWarm) {
             requiredBytesForWarmImageDraw(width, height)
@@ -281,6 +286,8 @@ object MemoryBudget {
         isLoadedLanguageModelMoe: Boolean = false,
         isLlmExternalApiExposed: Boolean = false,
         imageAlreadyWarm: Boolean = false,
+        loadedBackend: RuntimeBackend? = null,
+        isLoadedLanguageModelImported: Boolean = false,
     ): Boolean = fitsAlongsideLanguageModel(
         availableBytes = availableBytes(context),
         imageFootprintBytes = imageFootprintBytes,
@@ -289,5 +296,14 @@ object MemoryBudget {
         isLoadedLanguageModelMoe = isLoadedLanguageModelMoe,
         isLlmExternalApiExposed = isLlmExternalApiExposed,
         imageAlreadyWarm = imageAlreadyWarm,
+        loadedBackend = loadedBackend,
+        isLoadedLanguageModelImported = isLoadedLanguageModelImported,
     )
+
+    internal fun requiresLanguageModelUnload(
+        isMoe: Boolean,
+        loadedBackend: RuntimeBackend?,
+        isImported: Boolean,
+        isApiExposed: Boolean,
+    ): Boolean = isMoe || loadedBackend?.isHexagonNpu == true || isImported || isApiExposed
 }

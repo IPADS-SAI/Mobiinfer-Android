@@ -2105,8 +2105,36 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 }
 
+static std::atomic<int> g_test_fail_finish_skip{0};
+static std::atomic<int> g_test_fail_finish_count{0};
+
+void common_speculative_set_test_fail_finish_count(int count, int skip) {
+    g_test_fail_finish_skip.store(std::max(0, skip), std::memory_order_release);
+    g_test_fail_finish_count.store(std::max(0, count), std::memory_order_release);
+}
+
 bool common_speculative_finish(common_speculative * spec, llama_seq_id seq_id) {
     if (spec != nullptr) {
+        if (g_test_fail_finish_count.load(std::memory_order_acquire) > 0) {
+            int skip_rem = g_test_fail_finish_skip.load(std::memory_order_acquire);
+            bool skipped = false;
+            while (skip_rem > 0) {
+                if (g_test_fail_finish_skip.compare_exchange_weak(
+                        skip_rem, skip_rem - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    skipped = true;
+                    break;
+                }
+            }
+            if (!skipped) {
+                int rem = g_test_fail_finish_count.load(std::memory_order_acquire);
+                while (rem > 0) {
+                    if (g_test_fail_finish_count.compare_exchange_weak(
+                            rem, rem - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        return false;
+                    }
+                }
+            }
+        }
         for (auto & impl : spec->impls) {
             if (!impl->finish(seq_id)) {
                 return false;
@@ -2233,6 +2261,7 @@ void common_speculative_draft(common_speculative * spec) {
         int n_drafting = 0;
 
         for (auto & dp : dparams) {
+            dp.first_row_confidence_rejected = false;
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
             if (dp.drafting) {

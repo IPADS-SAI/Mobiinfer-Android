@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <cerrno>
 #include <cassert>
 #include <algorithm>
 #include <sys/stat.h>
@@ -28,6 +29,14 @@
     #include <unistd.h>
     #include <sys/wait.h>
     #include <fcntl.h>
+    #if !defined(__ANDROID__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 28)
+        #define GGML_VULKAN_USE_POSIX_SPAWN 1
+        #include <spawn.h>
+        extern char **environ;
+    #endif
+    #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+        #define GGML_VULKAN_HAVE_PIPE2 1
+    #endif
 #endif
 
 #define ASYNCIO_CONCURRENCY 64
@@ -130,53 +139,110 @@ void execute_command(std::vector<std::string>& command, std::string& stdout_str,
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
 #else
-    int stdout_pipe[2];
-    int stderr_pipe[2];
-
-    if (pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0) {
-        throw std::runtime_error("Failed to create pipes");
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        std::cerr << strerror(errno) << "\n";
-        throw std::runtime_error("Failed to fork process");
-    }
+    auto create_cloexec_pipe = [](int fds[2]) -> bool {
+#ifdef GGML_VULKAN_HAVE_PIPE2
+        return pipe2(fds, O_CLOEXEC) == 0;
+#else
+        if (pipe(fds) != 0) {
+            return false;
+        }
+        if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+            close(fds[0]);
+            close(fds[1]);
+            return false;
+        }
+        return true;
+#endif
+    };
 
     std::vector<char*> argv;
+    argv.reserve(command.size() + 1);
     for (std::string& part : command) {
         argv.push_back(part.data());
     }
     argv.push_back(nullptr);
 
-    if (pid == 0) {
-        close(stdout_pipe[0]);
-        close(stderr_pipe[0]);
-        dup2(stdout_pipe[1], STDOUT_FILENO);
-        dup2(stderr_pipe[1], STDERR_FILENO);
-        close(stdout_pipe[1]);
-        close(stderr_pipe[1]);
-        execvp(argv[0], argv.data());
-        _exit(EXIT_FAILURE);
-    } else {
-        close(stdout_pipe[1]);
-        close(stderr_pipe[1]);
+    int stdout_pipe[2];
+    int stderr_pipe[2];
+    pid_t pid = -1;
+    int spawn_err = 0;
 
-        std::array<char, 128> buffer;
-        ssize_t bytes_read;
-
-        while ((bytes_read = read(stdout_pipe[0], buffer.data(), buffer.size())) > 0) {
-            stdout_str.append(buffer.data(), bytes_read);
+    {
+        // Serialize pipe creation + spawn + closing write ends so sibling worker
+        // threads neither inherit write ends on platforms without atomic pipe2(O_CLOEXEC)
+        // nor race inside concurrent vfork/posix_spawnp implementations. Child execution
+        // and pipe reads remain parallel.
+        static std::mutex spawn_mtx;
+        std::lock_guard<std::mutex> spawn_guard(spawn_mtx);
+        if (!create_cloexec_pipe(stdout_pipe)) {
+            throw std::runtime_error("Failed to create stdout pipe");
+        }
+        if (!create_cloexec_pipe(stderr_pipe)) {
+            close(stdout_pipe[0]);
+            close(stdout_pipe[1]);
+            throw std::runtime_error("Failed to create stderr pipe");
         }
 
-        while ((bytes_read = read(stderr_pipe[0], buffer.data(), buffer.size())) > 0) {
-            stderr_str.append(buffer.data(), bytes_read);
+#ifdef GGML_VULKAN_USE_POSIX_SPAWN
+        posix_spawn_file_actions_t actions;
+        spawn_err = posix_spawn_file_actions_init(&actions);
+        if (spawn_err == 0) {
+            if (stdout_pipe[1] != STDOUT_FILENO) {
+                spawn_err = posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
+            }
+            if (spawn_err == 0 && stderr_pipe[1] != STDERR_FILENO) {
+                spawn_err = posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
+            }
+            if (spawn_err == 0) {
+                spawn_err = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+            }
+            posix_spawn_file_actions_destroy(&actions);
         }
-
-        close(stdout_pipe[0]);
-        close(stderr_pipe[0]);
-        waitpid(pid, nullptr, 0);
+#else
+        pid = fork();
+        if (pid < 0) {
+            spawn_err = errno;
+        } else if (pid == 0) {
+            // Only async-signal-safe calls after fork() in a multithreaded process.
+            close(stdout_pipe[0]);
+            close(stderr_pipe[0]);
+            if (stdout_pipe[1] != STDOUT_FILENO) {
+                dup2(stdout_pipe[1], STDOUT_FILENO);
+                close(stdout_pipe[1]);
+            }
+            if (stderr_pipe[1] != STDERR_FILENO) {
+                dup2(stderr_pipe[1], STDERR_FILENO);
+                close(stderr_pipe[1]);
+            }
+            execvp(argv[0], argv.data());
+            _exit(EXIT_FAILURE);
+        }
+#endif
+        close(stdout_pipe[1]);
+        close(stderr_pipe[1]);
     }
+
+    if (spawn_err != 0) {
+        close(stdout_pipe[0]);
+        close(stderr_pipe[0]);
+        std::cerr << strerror(spawn_err) << "\n";
+        throw std::runtime_error("Failed to spawn process");
+    }
+
+    std::array<char, 128> buffer;
+    ssize_t bytes_read;
+
+    while ((bytes_read = read(stdout_pipe[0], buffer.data(), buffer.size())) > 0) {
+        stdout_str.append(buffer.data(), bytes_read);
+    }
+
+    while ((bytes_read = read(stderr_pipe[0], buffer.data(), buffer.size())) > 0) {
+        stderr_str.append(buffer.data(), bytes_read);
+    }
+
+    close(stdout_pipe[0]);
+    close(stderr_pipe[0]);
+    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
 #endif
 }
 
@@ -751,6 +817,7 @@ void process_shaders() {
     string_to_spv("transpose_b_f16_f16", "transpose_b_f16.comp", {{"DATA_B_F16", "1"}});
     for (const std::string& t : {"f16", "q4_0", "q8_0", "q4_k", "q5_k", "q6_k"}) {
         string_to_spv("mul_mm_adreno_" + t, "mul_mm_adreno.comp", {{"DATA_A_" + to_uppercase(t), "1"}});
+        string_to_spv("mul_mm_adreno_" + t + "_f32acc", "mul_mm_adreno.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"ACCUM_F32", "1"}});
     }
 
     for (std::string t : {"q1_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl"}) {

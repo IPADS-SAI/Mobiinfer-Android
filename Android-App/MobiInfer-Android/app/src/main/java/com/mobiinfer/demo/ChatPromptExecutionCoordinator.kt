@@ -1,12 +1,18 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.ChatScrollUiPort
+
+import com.mobiinfer.demo.ui.home.ChatListUiPort
+
+import com.mobiinfer.demo.ui.home.ChatInputPort
+
 import android.content.Context.INPUT_METHOD_SERVICE
 import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
-import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.tools.AgentToolsCoordinator
@@ -18,6 +24,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -32,10 +39,10 @@ import java.util.concurrent.atomic.AtomicReference
  */
 internal class ChatPromptExecutionCoordinator(
     private val activity: AppCompatActivity,
-    private val etInput: TextInputEditText,
+    private val inputPort: ChatInputPort,
     private val messages: MutableList<ChatMessage>,
-    private val chatAdapter: ChatAdapter,
-    private val scrollAnchorController: ChatScrollAnchorController,
+    private val chatAdapter: ChatListUiPort,
+    private val chatScroll: ChatScrollUiPort,
     private val conversationDrawerController: ConversationDrawerAndPersistenceController,
     private val documentAttachmentCoordinator: DocumentAttachmentCoordinator,
     private val agentToolsCoordinator: AgentToolsCoordinator,
@@ -45,8 +52,9 @@ internal class ChatPromptExecutionCoordinator(
     private val engineProvider: () -> LlamaEngine,
     private val nextMessageId: () -> Long,
     private val contextRefreshJobProvider: () -> Job?,
-    private val isPendingRestore: () -> Boolean,
-    private val onClearPendingRestore: () -> Unit,
+    private val capturePendingRestore: () -> Pair<Boolean, Long>,
+    private val onClearPendingRestoreIfGenerationMatches: (Long) -> Boolean,
+    private val onMarkPendingRestore: () -> Unit,
     private val isImageMode: () -> Boolean,
     private val isH3VideoMode: () -> Boolean,
     private val isOmniDuplexMode: () -> Boolean = { false },
@@ -62,14 +70,33 @@ internal class ChatPromptExecutionCoordinator(
     private val expectedChatSystemPrompt: () -> String,
     private val chatSystemPrompt: () -> String,
     private val onFormatStreamError: (Throwable) -> String,
+    private val onOutgoingTurn: () -> Unit,
+    private val onReplyCompleted: (Long, String) -> Unit,
 ) {
     var generationJob: Job? = null
     var activeReplyMessageId: Long? = null
         private set
     private var activeReplyUserMessageId: Long? = null
 
+    private val isUiVisible: Boolean
+        get() = !activity.isDestroyed && !activity.isFinishing &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+
     val isGenerating: Boolean
-        get() = generationJob?.isActive == true
+        get() = generationJob?.isCompleted == false
+
+    internal enum class PreTurnContextSyncAction {
+        NONE,
+        RESTORE_HISTORY,
+        RESET_EMPTY_CONTEXT,
+        REFRESH_SYSTEM_PROMPT,
+    }
+
+    internal data class PreTurnContextSyncPlan(
+        val action: PreTurnContextSyncAction,
+        val turnsToRestore: List<ChatHistoryTurn> = emptyList(),
+        val failClosedOnError: Boolean = false,
+    )
 
     companion object {
         private const val TAG = "MainActivity"
@@ -82,6 +109,18 @@ internal class ChatPromptExecutionCoordinator(
 
         internal fun shouldExcludeUserOnError(responseEmpty: Boolean, error: Throwable): Boolean =
             responseEmpty || ServerFirstChatBridge.isContextOverflowError(error)
+
+        internal fun excludeReplyUserFromHistory(
+            messages: MutableList<ChatMessage>,
+            userMessageId: Long?,
+            needsDenseHistoryRestore: () -> Boolean,
+            onMarkPendingRestore: () -> Unit,
+        ) {
+            val index = messages.indexOfFirst { it.id == userMessageId }
+            val user = messages.getOrNull(index) as? ChatMessage.UserMessage ?: return
+            messages[index] = user.copy(excludeFromHistory = true)
+            if (needsDenseHistoryRestore()) onMarkPendingRestore()
+        }
 
         internal data class FollowUpFinalization(
             val status: String?,
@@ -119,6 +158,96 @@ internal class ChatPromptExecutionCoordinator(
         }
 
         /**
+         * Determines whether the engine must restore prior conversation history,
+         * reset an empty/fresh chat context, or refresh a stale system prompt
+         * before sending the current turn (text or media prefill).
+         *
+         * When [pendingRestore] is `true`, non-empty [priorTurns] ALWAYS trigger
+         * a fail-closed [PreTurnContextSyncAction.RESTORE_HISTORY] even when
+         * [isFirstUserTurn] is `false` (for example, switching from an Omni
+         * voice/duplex turn back to text chat while the LLM remains resident).
+         */
+        internal fun planPreTurnContextSync(
+            pendingRestore: Boolean,
+            priorTurns: List<ChatHistoryTurn>,
+            isFirstUserTurn: Boolean,
+            resetStatsForTextOnlyTurn: Boolean,
+            appliedSystemPrompt: String?,
+            expectedSystemPrompt: String,
+            hasCommittedTurns: Boolean,
+        ): PreTurnContextSyncPlan {
+            if (pendingRestore) {
+                return if (priorTurns.isNotEmpty()) {
+                    PreTurnContextSyncPlan(
+                        action = PreTurnContextSyncAction.RESTORE_HISTORY,
+                        turnsToRestore = priorTurns,
+                        failClosedOnError = true,
+                    )
+                } else {
+                    PreTurnContextSyncPlan(
+                        action = PreTurnContextSyncAction.RESET_EMPTY_CONTEXT,
+                        failClosedOnError = true,
+                    )
+                }
+            }
+            if (shouldResetContextBeforeFirstTurn(
+                    isFirstUserTurn = isFirstUserTurn,
+                    resetStatsForTextOnlyTurn = resetStatsForTextOnlyTurn,
+                    appliedSystemPrompt = appliedSystemPrompt,
+                    expectedSystemPrompt = expectedSystemPrompt,
+                    hasCommittedTurns = hasCommittedTurns,
+                    pendingRestore = false,
+                )
+            ) {
+                return PreTurnContextSyncPlan(
+                    action = if (hasCommittedTurns) {
+                        PreTurnContextSyncAction.RESET_EMPTY_CONTEXT
+                    } else {
+                        PreTurnContextSyncAction.REFRESH_SYSTEM_PROMPT
+                    },
+                    failClosedOnError = hasCommittedTurns,
+                )
+            }
+            return PreTurnContextSyncPlan(action = PreTurnContextSyncAction.NONE)
+        }
+
+        /**
+         * Executes a [PreTurnContextSyncPlan] with fail-closed semantics for
+         * history restores and isolation resets: [onSuccess] is invoked strictly
+         * after the native/bridge context sync succeeds, so any error preserves
+         * `pendingRestore` and prevents the caller from sending an amnesic turn.
+         */
+        internal suspend fun executePreTurnContextSync(
+            plan: PreTurnContextSyncPlan,
+            resetAndRestore: suspend (List<ChatHistoryTurn>) -> Unit,
+            resetEmptyContext: suspend () -> Unit,
+            onSuccess: suspend (List<ChatHistoryTurn>) -> Unit,
+            onSoftPromptRefreshFailure: (Exception) -> Unit = {},
+        ) {
+            when (plan.action) {
+                PreTurnContextSyncAction.NONE -> return
+                PreTurnContextSyncAction.RESTORE_HISTORY -> {
+                    resetAndRestore(plan.turnsToRestore)
+                    onSuccess(plan.turnsToRestore)
+                }
+                PreTurnContextSyncAction.RESET_EMPTY_CONTEXT,
+                PreTurnContextSyncAction.REFRESH_SYSTEM_PROMPT -> {
+                    try {
+                        resetEmptyContext()
+                        onSuccess(emptyList())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (plan.failClosedOnError) {
+                            throw e
+                        }
+                        onSoftPromptRefreshFailure(e)
+                    }
+                }
+            }
+        }
+
+        /**
          * Determines whether the engine must perform a full conversation reset before
          * sending the first turn of a new chat. Covers both stale system prompts and
          * any deferred/skipped previous-conversation reset (`hasCommittedTurns` or
@@ -140,7 +269,7 @@ internal class ChatPromptExecutionCoordinator(
 
     fun submitMessages(scrollToEnd: Boolean) {
         chatAdapter.submitList(messages.toList()) {
-            if (scrollToEnd) scrollAnchorController.followStreamingIfAtBottom()
+            if (scrollToEnd) chatScroll.followStreamingIfAtBottom()
         }
     }
 
@@ -150,10 +279,10 @@ internal class ChatPromptExecutionCoordinator(
         messages[index] = current.copy(text = text, isGenerating = isGenerating, replyComplete = replyComplete)
         chatAdapter.updateStreamingText(id, text)
         if (isGenerating) {
-            scrollAnchorController.followStreamingIfAtBottom()
+            chatScroll.followStreamingIfAtBottom()
         } else {
             chatAdapter.clearActiveAiMessage()
-            scrollAnchorController.submitCompletedStreamList(messages.toList())
+            chatScroll.submitCompletedStreamList(messages.toList())
         }
     }
 
@@ -169,9 +298,12 @@ internal class ChatPromptExecutionCoordinator(
     ) {
         if (activeReplyMessageId != id) return
         if (excludeUserFromHistory) {
-            val index = messages.indexOfFirst { it.id == activeReplyUserMessageId }
-            val user = messages.getOrNull(index) as? ChatMessage.UserMessage
-            if (user != null) messages[index] = user.copy(excludeFromHistory = true)
+            excludeReplyUserFromHistory(
+                messages = messages,
+                userMessageId = activeReplyUserMessageId,
+                needsDenseHistoryRestore = { isEngineInitialized() && engineProvider().needsDenseHistoryRestore },
+                onMarkPendingRestore = onMarkPendingRestore,
+            )
         }
         activeReplyMessageId = null
         activeReplyUserMessageId = null
@@ -187,7 +319,7 @@ internal class ChatPromptExecutionCoordinator(
             replyComplete = replyComplete,
         )
         if (submit && !activity.isDestroyed && !activity.isFinishing) {
-            scrollAnchorController.submitCompletedStreamList(messages.toList())
+            chatScroll.submitCompletedStreamList(messages.toList())
         }
     }
 
@@ -200,7 +332,7 @@ internal class ChatPromptExecutionCoordinator(
         chatAdapter.updateStreamingText(id, text)
         if (!isGenerating) {
             chatAdapter.clearActiveAiMessage()
-            scrollAnchorController.submitCompletedStreamList(messages.toList())
+            chatScroll.submitCompletedStreamList(messages.toList())
         }
     }
 
@@ -211,7 +343,7 @@ internal class ChatPromptExecutionCoordinator(
         if (current.status == status) return
         messages[index] = current.copy(status = status)
         chatAdapter.submitList(messages.toList()) {
-            if (status != null) scrollAnchorController.followStreamingIfAtBottom()
+            if (status != null) chatScroll.followStreamingIfAtBottom()
         }
     }
 
@@ -222,7 +354,7 @@ internal class ChatPromptExecutionCoordinator(
         if (current.toolSummary == summary && current.toolDetails == details) return
         messages[index] = current.copy(toolSummary = summary, toolDetails = details)
         chatAdapter.submitList(messages.toList()) {
-            if (summary != null) scrollAnchorController.followStreamingIfAtBottom()
+            if (summary != null) chatScroll.followStreamingIfAtBottom()
         }
     }
 
@@ -278,12 +410,12 @@ internal class ChatPromptExecutionCoordinator(
         attachedDoc: DocumentTextExtractor.ExtractedDocument? = null,
         promptOverride: String? = null,
     ) {
-        scrollAnchorController.resetForNewOutgoingTurn()
-        etInput.clearFocus()
-        (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        onOutgoingTurn()
+        chatScroll.resetForNewOutgoingTurn()
+        inputPort.clearFocus()
+        inputPort.hideKeyboard()
 
-        etInput.text = null
+        inputPort.clearText()
         onEnableInput(false)
         onCollapseAppBar()
 
@@ -297,10 +429,11 @@ internal class ChatPromptExecutionCoordinator(
                 documentName = attachedDoc?.fileName,
                 documentMeta = attachedDoc?.let { documentAttachmentCoordinator.formatDocumentMeta(it) },
                 promptText = promptOverride,
+                excludeFromHistory = true,
             )
             messages.add(userMessage)
             chatAdapter.submitList(messages.toList()) {
-                scrollAnchorController.scrollToBottom()
+                chatScroll.scrollToBottom()
             }
             msgId
         } else {
@@ -319,7 +452,7 @@ internal class ChatPromptExecutionCoordinator(
         activeReplyMessageId = aiMsgId
         activeReplyUserMessageId = userMsgId
         chatAdapter.setActiveAiMessage(aiMsgId)
-        chatAdapter.submitList(messages.toList()) { scrollAnchorController.scrollToBottom() }
+        chatAdapter.submitList(messages.toList()) { chatScroll.scrollToBottom() }
         conversationDrawerController.resetStreamingPersistThrottle()
 
         val pendingRefresh = contextRefreshJobProvider()
@@ -336,35 +469,70 @@ internal class ChatPromptExecutionCoordinator(
             var replyComplete = false
             try {
                 pendingRefresh?.join()
-                val pendingRestoreBeforeTurn = isPendingRestore()
-                val hasCommittedTurnsBeforeTurn = engine.hasCommittedConversationTurns
-                val mustResetForIsolation = hasCommittedTurnsBeforeTurn || pendingRestoreBeforeTurn
-                if (engine.isReady && shouldResetContextBeforeFirstTurn(
-                        isFirstUserTurn = conversationDrawerController.historyReplay.isFirstUserTurn(pendingRestoreBeforeTurn),
+                if (engine.isReady) {
+                    val replay = conversationDrawerController.historyReplay
+                    val (pendingRestoreBeforeTurn, capturedRestoreGen) = capturePendingRestore()
+                    check(!wasImagePrefilled || !pendingRestoreBeforeTurn) {
+                        "Conversation context changed after media prefill. Attach the media again."
+                    }
+                    val replayTarget = replay.capture()
+                    val excludeIds = buildSet {
+                        userMsgId?.let(::add)
+                        add(aiMsgId)
+                    }
+                    val priorTurns = if (pendingRestoreBeforeTurn) {
+                        replay.snapshotHistoryTurns(excludeIds)
+                    } else {
+                        emptyList()
+                    }
+                    val syncPlan = planPreTurnContextSync(
+                        pendingRestore = pendingRestoreBeforeTurn,
+                        priorTurns = priorTurns,
+                        isFirstUserTurn = replay.isFirstUserTurn(pendingRestoreBeforeTurn),
                         resetStatsForTextOnlyTurn = resetStatsForTextOnlyTurn,
                         appliedSystemPrompt = engine.appliedSystemPrompt,
                         expectedSystemPrompt = expectedChatSystemPrompt(),
-                        hasCommittedTurns = hasCommittedTurnsBeforeTurn,
-                        pendingRestore = pendingRestoreBeforeTurn,
+                        hasCommittedTurns = engine.hasCommittedConversationTurns,
                     )
-                ) {
-                    try {
-                        val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
-                        if (agentToolsCoordinator.isAnyToolEnabled()) {
-                            agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
-                        }
-                        val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
-                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
-                        withContext(Dispatchers.Main) { onClearPendingRestore() }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (mustResetForIsolation) {
-                            Log.e(TAG, "Aborting turn: required conversation isolation reset failed", e)
-                            throw e
-                        }
-                        Log.w(TAG, "Failed to refresh system prompt before first turn", e)
-                    }
+                    executePreTurnContextSync(
+                        plan = syncPlan,
+                        resetAndRestore = { turns ->
+                            val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
+                            if (agentToolsCoordinator.isAnyToolEnabled()) {
+                                agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                            }
+                            val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                            engine.resetAndRestoreConversation(
+                                turns = turns,
+                                systemPrompt = chatSystemPrompt(),
+                                toolEnabled = toolEnabled,
+                                toolSchemasOverride = toolSchemas,
+                            )
+                        },
+                        resetEmptyContext = {
+                            val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
+                            if (agentToolsCoordinator.isAnyToolEnabled()) {
+                                agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                            }
+                            val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                            engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                        },
+                        onSuccess = { restoredTurns ->
+                            withContext(Dispatchers.Main) {
+                                coroutineContext.ensureActive()
+                                if (replayTarget != null && !replay.isCurrent(replayTarget)) {
+                                    throw CancellationException("Conversation changed")
+                                }
+                                check(onClearPendingRestoreIfGenerationMatches(capturedRestoreGen)) {
+                                    "Conversation history changed during text context sync"
+                                }
+                                replay.markRestored(replayTarget, restoredTurns)
+                            }
+                        },
+                        onSoftPromptRefreshFailure = { e ->
+                            Log.w(TAG, "Failed to refresh system prompt before first turn", e)
+                        },
+                    )
                 }
                 if (!engine.isReady) {
                     Log.w(TAG, "Aborting sendPrompt: engine is no longer ready (${engine.state.value})")
@@ -374,6 +542,11 @@ internal class ChatPromptExecutionCoordinator(
                     return@launch
                 }
 
+                if (!userMessageAlreadyAdded) {
+                    val index = messages.indexOfFirst { it.id == userMsgId }
+                    val user = messages.getOrNull(index) as? ChatMessage.UserMessage
+                    if (user != null) messages[index] = user.copy(excludeFromHistory = false)
+                }
                 val inferenceStartNs = System.nanoTime()
                 if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
                 engine.clearContextFoldStats()
@@ -413,7 +586,9 @@ internal class ChatPromptExecutionCoordinator(
                 val (truncationStatus, truncationNotice) =
                     ChatStreamErrorFormatter.formatTruncationNotices(activity, truncation)
                 status = truncationStatus
-                truncationNotice?.let { Toast.makeText(activity, it, Toast.LENGTH_LONG).show() }
+                if (isUiVisible && truncationNotice != null) {
+                    Toast.makeText(activity, truncationNotice, Toast.LENGTH_LONG).show()
+                }
 
                 if (LlamaEngine.isImageToolEnabled(appCtx)) {
                     imageCall = ImageTool.parse(response.toString())
@@ -447,7 +622,7 @@ internal class ChatPromptExecutionCoordinator(
                     diagnostics = captureMessageDiagnostics(engine, metrics, finalTruncation)
                     val (finalTruncationStatus, finalTruncationNotice) =
                         ChatStreamErrorFormatter.formatTruncationNotices(activity, finalTruncation)
-                    if (followUpResult.error == null &&
+                    if (isUiVisible && followUpResult.error == null &&
                         finalTruncationNotice != null &&
                         finalTruncationNotice != truncationNotice
                     ) {
@@ -474,7 +649,7 @@ internal class ChatPromptExecutionCoordinator(
             } catch (e: Exception) {
                 status = onFormatStreamError(e)
                 excludeUserFromHistory = shouldExcludeUserOnError(response.isEmpty(), e)
-                if (generationJob === selfJob) {
+                if (generationJob === selfJob && isUiVisible) {
                     Toast.makeText(activity, status, Toast.LENGTH_LONG).show()
                 }
             } finally {
@@ -495,6 +670,7 @@ internal class ChatPromptExecutionCoordinator(
                     if (!activity.isDestroyed && !activity.isFinishing) {
                         onRefreshConversationList()
                         if (!isBusy()) onEnableInput(true) else onRefreshSendButtonState()
+                        if (replyComplete) onReplyCompleted(aiMsgId, visible)
                     }
                 }
             }
@@ -508,6 +684,9 @@ internal class ChatPromptExecutionCoordinator(
             }
         }
         generationJob = job
+        GenerationForegroundService.track(activity, GenerationForegroundServicePolicy.Task.CHAT, job) {
+            requestGenerationStop(job)
+        }
         job.start()
     }
 
@@ -656,7 +835,7 @@ internal class ChatPromptExecutionCoordinator(
                         text = lastRoundVisibleText,
                         isGenerating = true,
                     )
-                    chatAdapter.submitList(messages.toList()) { scrollAnchorController.followStreamingIfAtBottom() }
+                    chatAdapter.submitList(messages.toList()) { chatScroll.followStreamingIfAtBottom() }
                 }
             }
         }
@@ -713,11 +892,7 @@ internal class ChatPromptExecutionCoordinator(
                                     val formatted = onFormatStreamError(err)
                                     followUpErrorStatus = formatted
                                     withContext(Dispatchers.Main) {
-                                        Toast.makeText(
-                                            activity,
-                                            formatted,
-                                            Toast.LENGTH_LONG,
-                                        ).show()
+                                        if (isUiVisible) Toast.makeText(activity, formatted, Toast.LENGTH_LONG).show()
                                     }
                                 }
                                 .collect { token ->
@@ -726,17 +901,9 @@ internal class ChatPromptExecutionCoordinator(
                                     val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
                                     lastRoundVisibleText = visible
                                     withContext(Dispatchers.Main) {
-                                        val idx = messages.indexOfFirst { it.id == aiMsgId }
-                                        if (idx >= 0) {
-                                            val cur = messages[idx] as? ChatMessage.AiMessage
-                                            if (cur != null) {
-                                                messages[idx] = cur.copy(text = visible, isGenerating = true)
-                                            }
-                                        }
-                                        chatAdapter.updateStreamingText(aiMsgId, visible)
-                                        scrollAnchorController.followStreamingIfAtBottom()
+                                        setAiText(aiMsgId, visible)
+                                        onPersistDuringStreaming()
                                     }
-                                    onPersistDuringStreaming()
                                 }
                         } finally {
                             val roundFold = roundObserver.finishAndCaptureFoldStats()

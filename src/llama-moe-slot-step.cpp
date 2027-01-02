@@ -110,6 +110,11 @@ void llama_moe_slot_runtime::impl::log_merge_gate_step() {
 
 
 void llama_moe_slot_runtime::impl::flush_ubatch(const char * kind, uint64_t idx) {
+    // Periodic even when Stage-2 never engages (end_stage2_step never runs);
+    // throttled so it does not add a log line to every decode step.
+    if ((++stage2_attrib_flushes % 64) == 1) {
+        report_stage2_attribution();
+    }
     if (cur.n_layers <= 0) {
         return;
     }
@@ -523,6 +528,9 @@ void llama_moe_slot_runtime::impl::commit_step_transitions(const llama_moe::step
     if (adaptive_changed && !graph_gen_bumped) {
         dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     }
+    if (hot_cache_active) {
+        maybe_save_hot_cache(/*force=*/false);
+    }
 }
 
 void llama_moe_slot_runtime::impl::record_step_error(int layer, const std::string & msg) {
@@ -702,7 +710,11 @@ bool llama_moe_slot_runtime::begin_graph_step(uint64_t epoch, int n_rows) {
     }
     const bool phase_window = pimpl->decode_window > 0 && n_rows <= pimpl->window_max_rows;
     pimpl->prepare_pf_delta_for_graph(/*is_prefill=*/!phase_window, n_rows);
-    return begin_stage2_step(n_rows);
+    const bool s2_active = begin_stage2_step(n_rows);
+    if (!s2_active) {
+        pimpl->stage2_prev_step_active = false;
+    }
+    return s2_active;
 }
 
 bool llama_moe_slot_runtime::has_step_error() const {

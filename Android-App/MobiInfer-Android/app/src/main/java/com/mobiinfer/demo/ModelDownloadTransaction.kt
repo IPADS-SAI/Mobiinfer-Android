@@ -25,11 +25,20 @@ internal class ModelDownloadTransaction(
     val visibleInstall: File
         get() = if (installed.exists() || !backup.isDirectory) installed else backup
 
+    val stagingExists: Boolean get() = root.isDirectory
+
     val hasPendingFiles: Boolean
         get() = payload.isDirectory
 
     val hasSharedPublication: Boolean
         get() = sharedPublication.exists() || publishedShared.exists() || previousShared.exists()
+
+    /** Shared storage may contain externally created entries. Refuse aliased staging paths. */
+    fun checkStagingPaths() {
+        for (entry in root.walkTopDown()) {
+            if (entry.canonicalFile != entry.absoluteFile) throw IOException("Linked staging path: $entry")
+        }
+    }
 
     fun restoreMissingInstall() {
         if (!installed.exists() && backup.isDirectory) move(backup, installed)

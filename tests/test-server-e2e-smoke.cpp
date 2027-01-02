@@ -2850,11 +2850,12 @@ void test_case8_hybrid_coding_agent_tool_loop(const std::string & tmp_root) {
 
     // --- 8B: Qwen3.5-style template stripping <think>\n from history with --ctx-checkpoints 1 ---
     {
+        // Select the test template explicitly so the synthetic GGUF's saved metadata is irrelevant.
         EmbeddedHttpServer srv({
             "llama-server", "-m", qwen35_agent_gguf,
             "-c", "1024", "--parallel", "1",
             "-b", "256", "-ub", "256", "-fa", "on",
-            "--jinja", "--ctx-checkpoints", "1",
+            "--jinja", "--chat-template", kQwen35AgentTmpl, "--ctx-checkpoints", "1",
             "--no-warmup", "-ngl", "0", "-t", "2",
         });
         auto cli = srv.make_client();
@@ -2912,6 +2913,51 @@ void test_case8_hybrid_coding_agent_tool_loop(const std::string & tmp_root) {
                   std::to_string(t1_prompt - 2) + "), got cached_tokens=" + std::to_string(t2_cached));
         CHECK_MSG(r2.at("choices").at(0).at("message") == ref2.at("choices").at(0).at("message"),
                   "Case 8B Qwen3.5 cached Turn 2 diverged from uncached reference");
+        // Exercise worker-side prompt tokenization as used by the native chat session.
+        const auto meta = srv.ctx_server.get_meta();
+        auto post_cli = [&](const json & messages, bool cache_prompt) {
+            common_chat_templates_inputs inputs;
+            inputs.messages = common_chat_msgs_parse_oaicompat(messages);
+            inputs.tools = common_chat_tools_parse_oaicompat(agent_tools);
+            inputs.use_jinja = meta.chat_params.use_jinja;
+            inputs.enable_thinking = true;
+            inputs.reasoning_format = meta.chat_params.reasoning_format;
+            inputs.parallel_tool_calls = meta.chat_template_caps.at("supports_parallel_tool_calls");
+            inputs.chat_template_kwargs = meta.chat_params.chat_template_kwargs;
+            inputs.chat_template_kwargs["enable_thinking"] = "true";
+            auto formatted = common_chat_templates_apply(meta.chat_params.tmpls.get(), inputs);
+
+            auto rd = srv.ctx_server.get_response_reader();
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = rd.get_new_id();
+            task.id_slot = 0;
+            task.cli = true;
+            task.cli_thinking_gen_prefix_byte_pos = prompt_get_thinking_gen_prefix_byte_pos(formatted);
+            if (messages == t1_msgs) {
+                REQUIRE(task.cli_thinking_gen_prefix_byte_pos > 0,
+                        "Case 8B CLI missing pre-thinking byte offset for Turn 1 (tag: " +
+                        formatted.thinking_start_tag + ", generation suffix: " + formatted.generation_prompt + ")");
+            }
+            task.cli_prompt = std::move(formatted.prompt);
+            task.params.n_predict = 8;
+            task.params.cache_prompt = cache_prompt;
+            task.params.stream = false;
+            task.params.return_tokens = true;
+            task.params.sampling.temp = 0.0f;
+            task.params.sampling.seed = 42;
+            rd.post_task(std::move(task));
+
+            auto result = rd.next([] { return false; });
+            REQUIRE(result != nullptr && !result->is_error(), "Case 8B CLI completion failed");
+            auto * completion = dynamic_cast<server_task_result_cmpl_final *>(result.get());
+            REQUIRE(completion != nullptr, "Case 8B CLI expected final completion");
+            return std::make_pair(completion->n_prompt_tokens_cache, completion->tokens);
+        };
+        const auto cli_ref2 = post_cli(t2_msgs, false);
+        post_cli(t1_msgs, true);
+        const auto cli_r2 = post_cli(t2_msgs, true);
+        CHECK_MSG(cli_r2.first == t2_cached, "Case 8B CLI and HTTP pre-thinking cache hits differ");
+        CHECK_MSG(cli_r2.second == cli_ref2.second, "Case 8B cached CLI tokens diverged from uncached reference");
     }
 
     std::printf("  Case 8 PASS: 3-turn Hybrid GDN+FA coding-agent tool loop (100%% cache hit, tool_choice object, null fields, Qwen3.5 pre-<think>)\n");
@@ -3257,6 +3303,167 @@ void test_case10_speculative_process_failure_no_hang(
 
 } // namespace
 
+// Case 11: a streamed response must carry the same text as the non-streamed one
+// when generation ends on the token limit while the tail of the output is held
+// back as a possible prefix of a stop string (e.g. a trailing "<" with stop "<|im_end|>").
+static std::string sse_concat(const std::string & body, bool chat) {
+    std::string out;
+    size_t pos = 0;
+    while ((pos = body.find("data: ", pos)) != std::string::npos) {
+        pos += 6;
+        const size_t end = body.find('\n', pos);
+        const std::string line = body.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        pos = end == std::string::npos ? body.size() : end;
+        if (line.rfind("[DONE]", 0) == 0) {
+            continue;
+        }
+        const json j = json::parse(line, nullptr, false);
+        if (j.is_discarded()) {
+            continue;
+        }
+        if (!chat) {
+            out += j.value("content", std::string());
+        } else if (j.contains("choices")) {
+            for (const auto & c : j["choices"]) {
+                if (c.contains("delta") && c["delta"].contains("content") && c["delta"]["content"].is_string()) {
+                    out += c["delta"]["content"].get<std::string>();
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Responses API stream: concatenated output_text deltas, the output_text.done text, and
+// whether output_text/content_part/output_item done events were preceded by an item and a
+// content-part added event (one message item per response here; identities are not matched).
+struct responses_stream_view {
+    std::string deltas;
+    std::string done_text;
+    bool        lifecycle_ok = true;
+};
+
+static responses_stream_view responses_sse(const std::string & body) {
+    responses_stream_view v;
+    bool item_added = false, part_added = false;
+    size_t pos = 0;
+    while ((pos = body.find("data: ", pos)) != std::string::npos) {
+        pos += 6;
+        const size_t end = body.find('\n', pos);
+        const json j = json::parse(body.substr(pos, end == std::string::npos ? std::string::npos : end - pos), nullptr, false);
+        pos = end == std::string::npos ? body.size() : end;
+        if (j.is_discarded() || !j.is_object()) {
+            continue;
+        }
+        const std::string type = j.value("type", std::string());
+        if (type == "response.output_item.added") {
+            item_added = true;
+        } else if (type == "response.content_part.added") {
+            part_added = true;
+        } else if (type == "response.output_text.delta") {
+            v.deltas += j.value("delta", std::string());
+        } else if (type == "response.output_text.done") {
+            v.done_text = j.value("text", std::string());
+            v.lifecycle_ok = v.lifecycle_ok && item_added && part_added;
+        } else if (type == "response.content_part.done") {
+            v.lifecycle_ok = v.lifecycle_ok && part_added;
+        } else if (type == "response.output_item.done") {
+            v.lifecycle_ok = v.lifecycle_ok && item_added;
+        }
+    }
+    return v;
+}
+
+void test_case11_stream_keeps_text_held_for_partial_stop(const std::string & gguf_path) {
+    std::printf("\n[Case 11] Streaming flushes text held back for a partial stop-string match...\n");
+    EmbeddedHttpServer srv({
+        "llama-server", "-m", gguf_path,
+        "-c", "512", "--parallel", "1",
+        "--jinja", "--reasoning", "off",
+        "--no-warmup", "-ngl", "0", "-t", "2",
+    });
+    srv.add_post_route("/v1/responses", srv.routes->post_responses_oai);
+    auto cli = srv.make_client();
+
+    for (const bool chat : {false, true}) {
+        const char * label = chat ? "11B /v1/chat/completions" : "11A /completion";
+        const std::string path = chat ? "/v1/chat/completions" : "/completion";
+        for (const int n_predict : {1, 6, 11, 17}) {
+            json body = {
+                {"n_predict", n_predict}, {"max_tokens", n_predict},
+                {"temperature", 0.0}, {"seed", 42}, {"ignore_eos", true},
+            };
+            if (chat) {
+                body["messages"] = json::array({{{"role", "user"}, {"content", "alpha beta gamma delta"}}});
+            } else {
+                body["prompt"] = "alpha beta gamma delta";
+            }
+            auto content_of = [&](const json & r) {
+                return chat ? r["choices"][0]["message"].value("content", std::string()) : r.value("content", std::string());
+            };
+
+            int st = 0;
+            const json plain = http_post_json(cli, path, body, &st);
+            REQUIRE(st == 200, std::string(label) + " baseline status");
+            const std::string text = content_of(plain);
+            REQUIRE(!text.empty(), std::string(label) + " baseline produced no text");
+
+            // The last character opens a stop string that never completes.
+            const std::string stop = std::string(1, text.back()) + "\x01never";
+            REQUIRE(text.find(stop) == std::string::npos, std::string(label) + " stop string unexpectedly present");
+            body["stop"] = json::array({stop});
+
+            const json with_stop = http_post_json(cli, path, body, &st);
+            REQUIRE(st == 200, std::string(label) + " non-stream status");
+            CHECK_MSG(content_of(with_stop) == text, std::string(label) + " non-stream content changed by stop");
+
+            body["stream"] = true;
+            auto r = cli.Post(path, body.dump(), "application/json");
+            REQUIRE(r && r->status == 200, std::string(label) + " stream status");
+            const std::string streamed = sse_concat(r->body, chat);
+            CHECK_MSG(streamed == text, std::string(label) + " n_predict=" + std::to_string(n_predict) +
+                      ": stream='" + streamed + "' non-stream='" + text + "'");
+            if (chat) {
+                // exactly one stream-start chunk (role: assistant)
+                size_t n_role = 0;
+                for (size_t q = 0; (q = r->body.find("\"role\":\"assistant\"", q)) != std::string::npos; ++q) {
+                    ++n_role;
+                }
+                CHECK_MSG(n_role == 1, std::string(label) + " n_predict=" + std::to_string(n_predict) +
+                          ": role chunks=" + std::to_string(n_role));
+            }
+        }
+    }
+
+    // 11C: /v1/responses stream must deliver the held text as output_text deltas (the done
+    // event alone is not enough for delta consumers) with a well-formed event lifecycle.
+    for (const int n_predict : {1, 6, 11, 17}) {
+        json body = {
+            {"input", "alpha beta gamma delta"}, {"max_output_tokens", n_predict},
+            {"temperature", 0.0}, {"seed", 42}, {"ignore_eos", true}, {"stream", true},
+        };
+        auto r0 = cli.Post("/v1/responses", body.dump(), "application/json");
+        REQUIRE(r0 && r0->status == 200, "11C baseline status");
+        const auto base = responses_sse(r0->body);
+        REQUIRE(!base.done_text.empty(), "11C baseline produced no text");
+        CHECK_MSG(base.deltas == base.done_text, "11C baseline deltas differ from done text");
+
+        body["stop"] = json::array({std::string(1, base.done_text.back()) + "\x01never"});
+        auto r = cli.Post("/v1/responses", body.dump(), "application/json");
+        REQUIRE(r && r->status == 200, "11C stream status");
+        const auto v = responses_sse(r->body);
+        CHECK_MSG(v.done_text == base.done_text, "11C done text changed by stop: '" + v.done_text + "'");
+        CHECK_MSG(v.deltas == v.done_text, "11C n_predict=" + std::to_string(n_predict) +
+                  ": deltas='" + v.deltas + "' done='" + v.done_text + "'");
+        CHECK_MSG(v.lifecycle_ok, "11C done event without matching added event");
+        size_t n_created = 0;
+        for (size_t q = 0; (q = r->body.find("\"type\":\"response.created\"", q)) != std::string::npos; ++q) {
+            ++n_created;
+        }
+        CHECK_MSG(n_created == 1, "11C n_predict=" + std::to_string(n_predict) + ": response.created events=" + std::to_string(n_created));
+    }
+}
+
 int main() {
     ::signal(SIGPIPE, SIG_IGN);
 
@@ -3302,6 +3509,7 @@ int main() {
         test_case8_hybrid_coding_agent_tool_loop(tmp_root);
         test_case9_context_overflow_recovery_and_paged_kv(target_gguf);
         test_case10_speculative_process_failure_no_hang(target_gguf, draft_gguf, qwen4_gguf, dflash2_gguf);
+        test_case11_stream_keeps_text_held_for_partial_stop(target_gguf);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

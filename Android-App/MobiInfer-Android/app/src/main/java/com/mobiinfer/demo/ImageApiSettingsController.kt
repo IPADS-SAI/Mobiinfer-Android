@@ -121,7 +121,7 @@ internal class ImageApiSettingsController(
                             emptyList()
                         }
                         val installed = withContext(Dispatchers.IO) {
-                            ImageLocalApiController.installedImageModels(activity.applicationContext)
+                            ImageLocalApiController.installedMediaModels(activity.applicationContext)
                         }
                         if (!imageApiBusy && !activity.isDestroyed && !activity.isFinishing) {
                             renderImageApi(info, lanEndpoints = endpoints, installedModels = installed)
@@ -142,7 +142,7 @@ internal class ImageApiSettingsController(
                 } else {
                     emptyList()
                 }
-                lan to ImageLocalApiController.installedImageModels(activity.applicationContext)
+                lan to ImageLocalApiController.installedMediaModels(activity.applicationContext)
             }
             if (!imageApiBusy && !activity.isDestroyed && !activity.isFinishing) {
                 renderImageApi(info, lanEndpoints = endpoints, installedModels = installed)
@@ -194,9 +194,9 @@ internal class ImageApiSettingsController(
 
     private fun copyImageApiCurl(baseUrl: String, includeRealApiKey: Boolean) {
         if (activity.isDestroyed || activity.isFinishing) return
-        val modelId = imageApiInfo.loadedModelId
-            ?: ImageLocalApiController.resolveDefaultImageModelFrom(activity.applicationContext, imageApiInstalledModels)?.id
-            ?: ModelInfo.DEFAULT_IMAGE_MODEL_ID
+        val stills = imageApiInstalledModels.filterNot { it.isH3Video }
+        val modelId = stills.firstOrNull { it.id == imageApiInfo.loadedModelId }?.id
+            ?: ImageLocalApiController.resolveDefaultImageModelFrom(activity.applicationContext, stills)?.id
         val authEnabled = ImageLocalApiController.hasActiveApiKey()
         val apiKey = if (includeRealApiKey && authEnabled) ImageLocalApiController.activeApiKey() else null
         val snippet = ImageApiSnippetBuilder.buildCurlCommand(
@@ -206,6 +206,8 @@ internal class ImageApiSettingsController(
                 authEnabled = authEnabled,
                 apiKey = apiKey,
                 includeRealApiKey = includeRealApiKey,
+                videoModelId = imageApiInstalledModels.firstOrNull { it.isH3Video }?.id,
+                includeImage = stills.isNotEmpty(),
             )
         )
         val copied = copyLocalApiTextToClipboard(
@@ -360,7 +362,7 @@ internal class ImageApiSettingsController(
                 portField.setText(requestedPort.toString())
 
                 installed = withContext(Dispatchers.IO) {
-                    ImageLocalApiController.installedImageModels(activity.applicationContext)
+                    ImageLocalApiController.installedMediaModels(activity.applicationContext)
                 }
                 if (installed.isEmpty()) {
                     message = activity.getString(R.string.image_api_model_missing)

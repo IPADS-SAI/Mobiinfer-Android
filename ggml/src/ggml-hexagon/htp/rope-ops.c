@@ -122,6 +122,15 @@ struct htp_rope_context {
     size_t                    tb_dst_slot_bytes;
 };
 
+static const float __attribute__((aligned(128))) mrope_k_ramp[32] = {
+    0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+    16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+};
+
+static inline float rope_yarn_mscale(float freq_scale, float ext_factor, float mscale) {
+    return (ext_factor != 0.0f) ? (mscale * (1.0f + 0.1f * logf(1.0f / freq_scale))) : mscale;
+}
+
 static float rope_yarn_ramp(const float low, const float high, const int i0) {
     const float y = (i0 / 2 - low) / MAX(0.001f, high - low);
 
@@ -129,28 +138,52 @@ static float rope_yarn_ramp(const float low, const float high, const int i0) {
 }
 
 // Compute one (cos, sin) pair into cache[i0], cache[i0+1] applying YaRN scaling.
-static inline void rope_yarn_one(float theta, float freq_scale, float * corr_dims,
-                                 uint32_t i0, float ext_factor, float mscale,
-                                 float * cache) {
+// mscale_final must already include the YaRN magnitude factor when ext_factor != 0.
+static inline void rope_yarn_one_mscale(float theta, float freq_scale, float * corr_dims,
+                                        uint32_t i0, float ext_factor, float mscale_final,
+                                        float * cache) {
     float theta_extrap = theta;
 
     // Get n-d rotational scaling corrected for extrapolation
     float theta_interp = freq_scale * theta_extrap;
     float theta_final  = theta_interp;
-    float mscale_final = mscale;
 
     if (ext_factor != 0.0f) {
         float ramp_mix = rope_yarn_ramp(corr_dims[0], corr_dims[1], i0) * ext_factor;
         theta_final    = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
-
-        // Get n-d magnitude scaling corrected for interpolation
-        mscale_final  *= 1.0f + 0.1f * logf(1.0f / freq_scale);
     }
 
     const uint32_t b = i0 / 64;
     const uint32_t k = (i0 % 64) / 2;
     cache[b * 64 + k]      = cosf(theta_final) * mscale_final;
     cache[b * 64 + 32 + k] = sinf(theta_final) * mscale_final;
+}
+
+static inline void rope_yarn_one(float theta, float freq_scale, float * corr_dims,
+                                 uint32_t i0, float ext_factor, float mscale,
+                                 float * cache) {
+    const float mscale_final = rope_yarn_mscale(freq_scale, ext_factor, mscale);
+    rope_yarn_one_mscale(theta, freq_scale, corr_dims, i0, ext_factor, mscale_final, cache);
+}
+
+// Apply YaRN per-pair frequency interpolation/extrapolation ramp to 32 thetas.
+// Kept noinline so rope_cache_init and mrope_cache_init_ex stay within stack/spill budgets.
+static __attribute__((noinline)) HVX_Vector rope_yarn_scale_hvx_32(HVX_Vector v_theta,
+                                                                   float k0_minus_low,
+                                                                   float inv_span,
+                                                                   float freq_scale,
+                                                                   float scale_diff) {
+    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector v_one  = hvx_vec_splat_f32(1.0f);
+
+    HVX_Vector v_y = hvx_vec_add_f32_f32(hvx_vec_splat_f32(k0_minus_low), hvx_vmemu(mrope_k_ramp));
+    v_y            = hvx_vec_mul_f32_f32(v_y, hvx_vec_splat_f32(inv_span));
+    v_y            = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(v_y, v_zero), v_one);
+
+    HVX_Vector v_ramp      = hvx_vec_sub_f32_f32(v_one, v_y);
+    HVX_Vector v_eff_scale = hvx_vec_add_f32_f32(hvx_vec_splat_f32(freq_scale),
+                                                 hvx_vec_mul_f32_f32(v_ramp, hvx_vec_splat_f32(scale_diff)));
+    return hvx_vec_mul_f32_f32(v_theta, v_eff_scale);
 }
 
 // 32 thetas -> 32 deinterleaved pairs [cos[32] | sin[32]] at cache[i0].
@@ -196,41 +229,43 @@ static __attribute__((noinline)) void rope_cache_init(const float    theta_base,
                             const float *  theta_powers,
                             const float    theta_scale_32) {
     // ref: https://github.com/jquesnelle/yarn/blob/master/scaled_rope/LlamaYaRNScaledRotaryEmbedding.py
-    if (ext_factor == 0.0f) {
-        // Fast path: fully vectorized
-        // We process 32 pairs (64 elements) per iteration.
-        const uint32_t n_blocks = n_cache / 64;
+    // Process 32 pairs (64 elements) per iteration via HVX for both standard and YaRN scaling.
+    const bool  use_yarn   = (ext_factor != 0.0f);
+    const float mscale_eff = rope_yarn_mscale(freq_scale, ext_factor, mscale);
+    const float hvx_fscale = use_yarn ? 1.0f : freq_scale;
+    const float yarn_low   = use_yarn ? corr_dims[0] : 0.0f;
+    const float yarn_inv   = use_yarn ? (1.0f / MAX(0.001f, corr_dims[1] - yarn_low)) : 0.0f;
+    const float yarn_diff  = use_yarn ? ((1.0f - freq_scale) * ext_factor) : 0.0f;
 
-        float theta_block = theta_base;
+    const uint32_t n_blocks = n_cache / 64;
+    float theta_block = theta_base;
 
-        for (uint32_t b = 0; b < n_blocks; b++) {
-            uint32_t i0 = b * 64;
+    for (uint32_t b = 0; b < n_blocks; b++) {
+        uint32_t i0 = b * 64;
+        HVX_Vector v_theta = hvx_vec_mul_f32_f32(hvx_vec_splat_f32(theta_block), hvx_vmemu(theta_powers));
+        if (use_yarn) {
+            v_theta = rope_yarn_scale_hvx_32(v_theta, (float) (b * 32) - yarn_low, yarn_inv, freq_scale, yarn_diff);
+        }
+        rope_cache_hvx_32(cache, i0, v_theta, freq_factors, hvx_fscale, mscale_eff);
+        theta_block *= theta_scale_32;
+    }
+
+    // Leftovers: vectorize via HVX sincos when freq_factors is absent (theta_cache is 256B-aligned).
+    const uint32_t rem = n_cache - n_blocks * 64;
+    if (rem > 0) {
+        if (!freq_factors) {
             HVX_Vector v_theta = hvx_vec_mul_f32_f32(hvx_vec_splat_f32(theta_block), hvx_vmemu(theta_powers));
-            rope_cache_hvx_32(cache, i0, v_theta, freq_factors, freq_scale, mscale);
-            theta_block *= theta_scale_32;
-        }
-
-        // Leftovers: vectorize via HVX sincos when freq_factors is absent (theta_cache is 256B-aligned).
-        const uint32_t rem = n_cache - n_blocks * 64;
-        if (rem > 0) {
-            if (!freq_factors) {
-                HVX_Vector v_theta = hvx_vec_mul_f32_f32(hvx_vec_splat_f32(theta_block), hvx_vmemu(theta_powers));
-                rope_cache_hvx_32(cache, n_blocks * 64, v_theta, NULL, freq_scale, mscale);
-            } else {
-                float theta = theta_block;
-                for (uint32_t i0 = n_blocks * 64; i0 < n_cache; i0 += 2) {
-                    const float ff = freq_factors[i0 / 2];
-                    rope_yarn_one(theta / ff, freq_scale, corr_dims, i0, ext_factor, mscale, cache);
-                    theta *= theta_scale;
-                }
+            if (use_yarn) {
+                v_theta = rope_yarn_scale_hvx_32(v_theta, (float) (n_blocks * 32) - yarn_low, yarn_inv, freq_scale, yarn_diff);
             }
-        }
-    } else {
-        float theta = theta_base;
-        for (uint32_t i0 = 0; i0 < n_cache; i0 += 2) {
-            const float ff = freq_factors ? freq_factors[i0 / 2] : 1.0f;
-            rope_yarn_one(theta / ff, freq_scale, corr_dims, i0, ext_factor, mscale, cache);
-            theta *= theta_scale;
+            rope_cache_hvx_32(cache, n_blocks * 64, v_theta, NULL, hvx_fscale, mscale_eff);
+        } else {
+            float theta = theta_block;
+            for (uint32_t i0 = n_blocks * 64; i0 < n_cache; i0 += 2) {
+                const float ff = freq_factors[i0 / 2];
+                rope_yarn_one_mscale(theta / ff, freq_scale, corr_dims, i0, ext_factor, mscale_eff, cache);
+                theta *= theta_scale;
+            }
         }
     }
 }
@@ -259,11 +294,6 @@ static const float __attribute__((aligned(128))) mrope_mod3_eq1[32] = {
 };
 static const float __attribute__((aligned(128))) mrope_mod3_eq2[32] = {
     0,0,1,0,0,1,0,0,1,0,0,1,0,0,1,0,0,1,0,0,1,0,0,1,0,0,1,0,0,1,0,0
-};
-
-static const float __attribute__((aligned(128))) mrope_k_ramp[32] = {
-    0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
-    16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
 };
 
 static inline HVX_VectorPred mrope_mask_eq1(const float * m) {
@@ -336,7 +366,14 @@ static __attribute__((noinline)) void mrope_cache_init_ex(const float    pos_t,
     const bool contig = !is_imrope && !indep_sects && no_wrap;
     const bool vision_fast = !is_imrope && indep_sects && no_wrap && (vis_theta_powers != NULL);
 
-    if (ext_factor == 0.0f && (imrope_mod3 || contig || vision_fast)) {
+    const bool  use_yarn   = (ext_factor != 0.0f);
+    const float mscale_eff = rope_yarn_mscale(freq_scale, ext_factor, mscale);
+    const float hvx_fscale = use_yarn ? 1.0f : freq_scale;
+    const float yarn_low   = use_yarn ? corr_dims[0] : 0.0f;
+    const float yarn_inv   = use_yarn ? (1.0f / MAX(0.001f, corr_dims[1] - yarn_low)) : 0.0f;
+    const float yarn_diff  = use_yarn ? ((1.0f - freq_scale) * ext_factor) : 0.0f;
+
+    if (imrope_mod3 || contig || vision_fast) {
         float scale_block = 1.0f;
         const uint32_t n_blocks = n_cache / 64;
 
@@ -353,7 +390,10 @@ static __attribute__((noinline)) void mrope_cache_init_ex(const float    pos_t,
                 v_theta = mrope_thetas_contig(pos_t, pos_h, pos_w, pos_e, k0, sections[0], sec_w, sec_e,
                                               theta_powers, scale_block);
             }
-            rope_cache_hvx_32(cache, i0, v_theta, freq_factors, freq_scale, mscale);
+            if (use_yarn) {
+                v_theta = rope_yarn_scale_hvx_32(v_theta, (float) k0 - yarn_low, yarn_inv, freq_scale, yarn_diff);
+            }
+            rope_cache_hvx_32(cache, i0, v_theta, freq_factors, hvx_fscale, mscale_eff);
             scale_block *= theta_scale_32;
         }
 
@@ -370,7 +410,10 @@ static __attribute__((noinline)) void mrope_cache_init_ex(const float    pos_t,
                     v_theta = mrope_thetas_contig(pos_t, pos_h, pos_w, pos_e, k0, sections[0], sec_w, sec_e,
                                                   theta_powers, scale_block);
                 }
-                rope_cache_hvx_32(cache, n_blocks * 64, v_theta, NULL, freq_scale, mscale);
+                if (use_yarn) {
+                    v_theta = rope_yarn_scale_hvx_32(v_theta, (float) k0 - yarn_low, yarn_inv, freq_scale, yarn_diff);
+                }
+                rope_cache_hvx_32(cache, n_blocks * 64, v_theta, NULL, hvx_fscale, mscale_eff);
             } else {
                 float theta_k = scale_block;
                 for (uint32_t k = k0; k < n_pairs; k++) {
@@ -379,7 +422,7 @@ static __attribute__((noinline)) void mrope_cache_init_ex(const float    pos_t,
                                                        (int) k, sections, sec_w, sec_e, is_imrope);
                     const float ff = freq_factors[k];
                     const float sc = vision_fast ? vis_theta_powers[k] : theta_k;
-                    rope_yarn_one(pos * sc / ff, freq_scale, corr_dims, i0, ext_factor, mscale, cache);
+                    rope_yarn_one_mscale(pos * sc / ff, freq_scale, corr_dims, i0, ext_factor, mscale_eff, cache);
                     theta_k *= theta_scale;
                 }
             }
@@ -392,7 +435,6 @@ static __attribute__((noinline)) void mrope_cache_init_ex(const float    pos_t,
     float theta_w = pos_w;
     float theta_e = pos_e;
 
-    const bool use_hvx = (ext_factor == 0.0f);
     float __attribute__((aligned(128))) thetas[32];
     uint32_t n_thetas = 0;
     uint32_t block_i0 = 0;
@@ -411,18 +453,17 @@ static __attribute__((noinline)) void mrope_cache_init_ex(const float    pos_t,
         const float theta = mrope_pick_theta(theta_t, theta_h, theta_w, theta_e,
                                              sector, sections, sec_w, sec_e, is_imrope);
 
-        if (use_hvx) {
-            if (n_thetas == 0) {
-                block_i0 = i0;
+        if (n_thetas == 0) {
+            block_i0 = i0;
+        }
+        thetas[n_thetas++] = theta;
+        if (n_thetas == 32) {
+            HVX_Vector v_theta = hvx_vmemu(thetas);
+            if (use_yarn) {
+                v_theta = rope_yarn_scale_hvx_32(v_theta, (float) (block_i0 / 2) - yarn_low, yarn_inv, freq_scale, yarn_diff);
             }
-            thetas[n_thetas++] = theta;
-            if (n_thetas == 32) {
-                rope_cache_hvx_32(cache, block_i0, hvx_vmemu(thetas), freq_factors, freq_scale, mscale);
-                n_thetas = 0;
-            }
-        } else {
-            const float ff = freq_factors ? freq_factors[i0 / 2] : 1.0f;
-            rope_yarn_one(theta / ff, freq_scale, corr_dims, i0, ext_factor, mscale, cache);
+            rope_cache_hvx_32(cache, block_i0, v_theta, freq_factors, hvx_fscale, mscale_eff);
+            n_thetas = 0;
         }
 
         theta_t *= theta_scale;
@@ -434,7 +475,7 @@ static __attribute__((noinline)) void mrope_cache_init_ex(const float    pos_t,
     for (uint32_t k = 0; k < n_thetas; k++) {
         const uint32_t i0 = block_i0 + 2 * k;
         const float ff = freq_factors ? freq_factors[i0 / 2] : 1.0f;
-        rope_yarn_one(thetas[k] / ff, freq_scale, corr_dims, i0, ext_factor, mscale, cache);
+        rope_yarn_one_mscale(thetas[k] / ff, freq_scale, corr_dims, i0, ext_factor, mscale_eff, cache);
     }
 }
 
@@ -1508,7 +1549,7 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
     }
     rctx.theta_scale_32 = rctx.theta_powers[31] * rctx.theta_scale;
 
-    if (rctx.mode == HTP_ROPE_TYPE_VISION && rctx.ext_factor == 0.0f &&
+    if (rctx.mode == HTP_ROPE_TYPE_VISION &&
         rctx.sections[0] >= 0 && rctx.sections[1] >= 0 && rctx.sections[2] >= 0 && rctx.sections[3] >= 0) {
         const uint32_t n_pairs_op = src0->ne[0] / 2u;
         const int      sect_dims  = rctx.sections[0] + rctx.sections[1] + rctx.sections[2] + rctx.sections[3];
@@ -1538,6 +1579,9 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
         htp_rope_set_rows_vtcm_layout_build(
             &sr_layout, src0->ne[0], src0->ne[1], dst->type,
             n_hvx, src_ff ? src_ff->ne[0] : 0u, has_rms);
+        if (sr_layout.total_bytes == 0u) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
         if (octx->ctx->vtcm_size < sr_layout.total_bytes || octx->ctx->vtcm_size < kparams->vtcm_size) {
             return HTP_STATUS_VTCM_TOO_SMALL;
         }

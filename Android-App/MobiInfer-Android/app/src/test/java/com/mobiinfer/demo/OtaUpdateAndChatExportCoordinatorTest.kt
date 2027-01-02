@@ -15,9 +15,9 @@ class OtaUpdateAndChatExportCoordinatorTest {
 
     @Test
     fun otaCoordinatorEvaluatesCheckThrottleMandatoryFloorAndDialogMessage() {
-        assertTrue(OtaUpdateCoordinator.shouldRunCheck(manual = false, alreadyStarted = false))
-        assertFalse(OtaUpdateCoordinator.shouldRunCheck(manual = false, alreadyStarted = true))
-        assertTrue(OtaUpdateCoordinator.shouldRunCheck(manual = true, alreadyStarted = true))
+        assertTrue(OtaUpdateCoordinator.shouldRunCheck(false, false, checkInProgress = false, downloadInProgress = false))
+        assertFalse(OtaUpdateCoordinator.shouldRunCheck(false, true, checkInProgress = false, downloadInProgress = false))
+        assertTrue(OtaUpdateCoordinator.shouldRunCheck(true, true, checkInProgress = false, downloadInProgress = false))
 
         assertTrue(OtaUpdateCoordinator.isMandatoryUpdate(installedVersionCode = 20L, minSupportedVersionCode = 25L))
         assertFalse(OtaUpdateCoordinator.isMandatoryUpdate(installedVersionCode = 25L, minSupportedVersionCode = 25L))
@@ -43,6 +43,32 @@ class OtaUpdateAndChatExportCoordinatorTest {
             formatSizeMb = { "unused" },
         )
         assertEquals("Hotfix", notesOnly)
+    }
+
+    @Test
+    fun otaCoordinatorSuppressesAutomaticAndManualChecksWhileCheckingOrDownloading() {
+        for (manual in listOf(false, true)) {
+            assertFalse(OtaUpdateCoordinator.shouldRunCheck(
+                manual, alreadyStarted = false, checkInProgress = true, downloadInProgress = false,
+            ))
+            assertFalse(OtaUpdateCoordinator.shouldRunCheck(
+                manual, alreadyStarted = false, checkInProgress = false, downloadInProgress = true,
+            ))
+        }
+    }
+
+    @Test
+    fun otaCoordinatorBlocksDuplicatePromptsAndDownloads() {
+        val idle = OtaUpdateCoordinator.isDownloadInProgress(progressShowing = false, downloading = false)
+        assertFalse(idle)
+        assertTrue(OtaUpdateCoordinator.canShowUpdateDialog(promptShowing = false, downloadInProgress = idle))
+        assertFalse(OtaUpdateCoordinator.canShowUpdateDialog(promptShowing = true, downloadInProgress = idle))
+
+        for ((progressShowing, downloading) in listOf(true to false, false to true, true to true)) {
+            val busy = OtaUpdateCoordinator.isDownloadInProgress(progressShowing, downloading)
+            assertTrue(busy)
+            assertFalse(OtaUpdateCoordinator.canShowUpdateDialog(promptShowing = false, downloadInProgress = busy))
+        }
     }
 
     @Test

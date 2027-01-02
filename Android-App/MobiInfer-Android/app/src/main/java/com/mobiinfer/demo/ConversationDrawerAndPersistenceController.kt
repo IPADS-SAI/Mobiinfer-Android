@@ -2,14 +2,13 @@ package com.mobiinfer.demo
 
 import android.os.Looper
 import android.util.Log
-import android.view.View
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.lifecycleScope
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
-import com.google.android.material.button.MaterialButton
+import com.mobiinfer.demo.ui.home.ConversationDrawerContentState
+import com.mobiinfer.demo.ui.home.ConversationDrawerUiPort
+import com.mobiinfer.demo.ui.home.HomeDrawerConversationItem
+import com.mobiinfer.demo.ui.home.HomeDrawerSelectionState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -22,8 +21,6 @@ import kotlinx.coroutines.withContext
  */
 internal class ConversationDrawerAndPersistenceController(
     private val activity: AppCompatActivity,
-    private val drawerLayout: DrawerLayout,
-    private val recyclerConversations: RecyclerView,
     private val messages: MutableList<ChatMessage>,
     private val currentConversationId: () -> String?,
     currentConversationLoadToken: () -> Long,
@@ -32,78 +29,129 @@ internal class ConversationDrawerAndPersistenceController(
     private val onOpenConversation: (id: String) -> Unit,
     private val onConfirmDeleteConversations: (ids: Set<String>) -> Unit,
 ) {
-    private lateinit var conversationAdapter: ConversationAdapter
+    private var uiPort: ConversationDrawerUiPort? = null
+    private val items = mutableListOf<ConversationMeta>()
+    private var selectedId: String? = null
+    private val checkedIds = mutableSetOf<String>()
     private var conversationListJob: Job? = null
     private var lastStreamPersistAt: Long = 0L
 
     var isDeletingConversations: Boolean = false
+    var isSelecting: Boolean = false
+        private set
 
-    fun setup() {
-        conversationAdapter = ConversationAdapter(
-            onOpen = { meta ->
-                if (meta.id != currentConversationId()) {
-                    onOpenConversation(meta.id)
-                }
-                drawerLayout.closeDrawers()
-            },
-            onDelete = { meta -> onConfirmDeleteConversations(setOf(meta.id)) },
-            onRename = { meta -> showRenameDialog(meta) },
-            onSelectionChanged = ::updateSelectionControls,
-        )
-        recyclerConversations.layoutManager = LinearLayoutManager(activity)
-        recyclerConversations.adapter = conversationAdapter
-        activity.findViewById<View>(R.id.btn_conv_select_mode).setOnClickListener {
-            conversationAdapter.setSelecting(!conversationAdapter.isSelecting)
-        }
-        activity.findViewById<View>(R.id.btn_conv_select_all).setOnClickListener {
-            conversationAdapter.toggleAll()
-        }
-        activity.findViewById<View>(R.id.btn_conv_bulk_delete).setOnClickListener {
-            onConfirmDeleteConversations(conversationAdapter.checkedConversations())
-        }
-        drawerLayout.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
-            override fun onDrawerClosed(drawerView: View) = conversationAdapter.setSelecting(false)
-        })
-        updateSelectionControls()
+    val checkedCount: Int get() = checkedIds.size
+    val allChecked: Boolean get() = items.isNotEmpty() && checkedCount == items.size
+
+    fun setup(port: ConversationDrawerUiPort) {
+        uiPort = port
+        renderState()
     }
 
     fun setSelecting(selecting: Boolean) {
-        if (::conversationAdapter.isInitialized) {
-            conversationAdapter.setSelecting(selecting)
-        }
+        if (isSelecting == selecting || (selecting && items.isEmpty())) return
+        isSelecting = selecting
+        checkedIds.clear()
+        renderState()
     }
 
-    fun submitList(items: List<ConversationMeta>, activeId: String?) {
-        if (::conversationAdapter.isInitialized) {
-            conversationAdapter.submit(items, activeId)
+    fun submitList(list: List<ConversationMeta>, activeId: String?) {
+        items.clear()
+        items.addAll(list)
+        selectedId = activeId
+        checkedIds.retainAll(list.mapTo(HashSet()) { it.id })
+        if (items.isEmpty()) isSelecting = false
+        renderState()
+    }
+
+    fun toggleAll() {
+        if (!isSelecting) return
+        if (allChecked) checkedIds.clear() else items.mapTo(checkedIds) { it.id }
+        renderState()
+    }
+
+    fun checkedConversations(): Set<String> = checkedIds.toSet()
+
+    fun onSelectModeClick() {
+        setSelecting(!isSelecting)
+    }
+
+    fun onSelectAllClick() {
+        toggleAll()
+    }
+
+    fun onBulkDeleteClick() {
+        if (checkedIds.isEmpty() || isDeletingConversations) return
+        onConfirmDeleteConversations(checkedIds.toSet())
+    }
+
+    fun onConversationClicked(id: String) {
+        val meta = items.firstOrNull { it.id == id } ?: return
+        if (isSelecting) {
+            if (!checkedIds.add(id)) checkedIds.remove(id)
+            renderState()
+            return
         }
+        if (id != currentConversationId()) {
+            onOpenConversation(meta.id)
+        }
+        uiPort?.closeDrawer()
+    }
+
+    fun onConversationDeleteClicked(id: String) {
+        val meta = items.firstOrNull { it.id == id } ?: return
+        onConfirmDeleteConversations(setOf(meta.id))
+    }
+
+    fun onConversationRenameClicked(id: String) {
+        val meta = items.firstOrNull { it.id == id } ?: return
+        showRenameDialog(meta)
+    }
+
+    fun onConversationSelectionToggled(id: String) {
+        if (!isSelecting) return
+        if (!checkedIds.add(id)) checkedIds.remove(id)
+        renderState()
+    }
+
+    fun onConversationMultiSelectClicked(id: String) {
+        val meta = items.firstOrNull { it.id == id } ?: return
+        if (isDeletingConversations) return
+        if (!isSelecting) {
+            isSelecting = true
+            checkedIds.clear()
+        }
+        checkedIds.add(meta.id)
+        renderState()
+    }
+
+    fun onDrawerClosed() {
+        setSelecting(false)
     }
 
     fun updateSelectionControls() {
-        if (!::conversationAdapter.isInitialized) return
-        val selecting = conversationAdapter.isSelecting
-        activity.findViewById<View>(R.id.tv_recent_conversations).visibility =
-            if (selecting) View.GONE else View.VISIBLE
-        activity.findViewById<MaterialButton>(R.id.btn_conv_select_mode).apply {
-            setText(if (selecting) R.string.cancel else R.string.batch_delete_conversations)
-            isEnabled = conversationAdapter.itemCount > 0 && !isDeletingConversations
-        }
-        activity.findViewById<MaterialButton>(R.id.btn_conv_select_all).apply {
-            visibility = if (selecting) View.VISIBLE else View.GONE
-            setText(
-                if (conversationAdapter.allChecked) {
-                    R.string.deselect_all_conversations
-                } else {
-                    R.string.select_all_conversations
-                }
+        renderState()
+    }
+
+    private fun renderState() {
+        val port = uiPort ?: return
+        val defaultTitle = activity.getString(R.string.default_conversation_title)
+        val conversations = items.map { meta ->
+            HomeDrawerConversationItem(
+                id = meta.id,
+                title = ConversationStore.displayTitle(meta, defaultTitle),
+                isCurrent = meta.id == selectedId,
+                isChecked = meta.id in checkedIds,
             )
         }
-        activity.findViewById<MaterialButton>(R.id.btn_conv_bulk_delete).apply {
-            visibility = if (selecting) View.VISIBLE else View.GONE
-            val count = conversationAdapter.checkedCount
-            text = activity.getString(R.string.delete_conversations_count, count)
-            isEnabled = count > 0 && !isDeletingConversations
-        }
+        val selection = HomeDrawerSelectionState(
+            isSelecting = isSelecting,
+            checkedCount = checkedIds.size,
+            allChecked = allChecked,
+            selectModeEnabled = items.isNotEmpty() && !isDeletingConversations,
+            bulkDeleteEnabled = checkedIds.isNotEmpty() && !isDeletingConversations,
+        )
+        port.render(ConversationDrawerContentState(conversations, selection))
     }
 
     fun refreshList() {

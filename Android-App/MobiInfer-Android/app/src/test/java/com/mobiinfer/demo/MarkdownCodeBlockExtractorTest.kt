@@ -142,4 +142,40 @@ class MarkdownCodeBlockExtractorTest {
         assertEquals(10, truncated.length)
         assertTrue(truncated.endsWith("…"))
     }
+
+    @Test
+    fun extractsFencesNestedInListItemsThatMarkwonRendersAsCode() {
+        // Markwon renders both fences as code blocks; they sit past column 3
+        // only because they belong to (nested) list items.
+        val md = "1. Install the package:\n" +
+            "   - On Linux:\n" +
+            "     ```bash\n" +
+            "     pip install foo\n" +
+            "     ```\n" +
+            "2. Run it:\n" +
+            "    ```python\n" +
+            "    import foo\n" +
+            "    ```\n"
+
+        val blocks = MarkdownCodeBlockExtractor.extract(md)
+        assertEquals(listOf("bash", "python"), blocks.map { it.language })
+        assertEquals(listOf("pip install foo", "import foo"), blocks.map { it.code })
+        assertTrue(blocks.all { it.isClosed })
+    }
+
+    @Test
+    fun unclosedFenceInsideListItemOrQuoteIsReportedUnclosed() {
+        val inList = "1. step\n   ```py\n   print(1)"
+        assertEquals(listOf(false), MarkdownCodeBlockExtractor.extract(inList).map { it.isClosed })
+        assertTrue(MarkdownCodeBlockExtractor.extract(inList, includeUnclosed = false).isEmpty())
+
+        val inQuote = "> ```py\n> print(1)"
+        assertEquals(listOf(false), MarkdownCodeBlockExtractor.extract(inQuote).map { it.isClosed })
+        assertTrue(MarkdownCodeBlockExtractor.extract(inQuote, includeUnclosed = false).isEmpty())
+
+        val closedInQuote = "> ```py\n> print(1)\n> ```\n  \n"
+        assertEquals(listOf(true), MarkdownCodeBlockExtractor.extract(closedInQuote).map { it.isClosed })
+        val closedThenText = "```py\nx\n```\nafter"
+        assertEquals(listOf(true), MarkdownCodeBlockExtractor.extract(closedThenText).map { it.isClosed })
+    }
 }

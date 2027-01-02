@@ -24,7 +24,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -47,10 +47,10 @@ object ApkUpdater {
     private const val PROBE_CONNECT_TIMEOUT_MS = 3_000
     private const val PROBE_READ_TIMEOUT_MS = 3_000
     internal const val PROBE_BUDGET_MS = 3_500L
-    private val activeDownloads = AtomicInteger(0)
+    private val downloadInProgress = AtomicBoolean(false)
 
     val isDownloading: Boolean
-        get() = activeDownloads.get() > 0
+        get() = downloadInProgress.get()
 
     /** Same path as the cache-path declared in res/xml/file_paths.xml. */
     fun apkFile(context: Context): File = File(context.cacheDir, "updates/update.apk")
@@ -88,11 +88,11 @@ object ApkUpdater {
             return@withContext null
         }
 
-        val out = apkFile(context)
-        val updatesDir = out.parentFile
-        updatesDir?.mkdirs()
-        activeDownloads.incrementAndGet()
+        if (!downloadInProgress.compareAndSet(false, true)) return@withContext null
         try {
+            val out = apkFile(context)
+            val updatesDir = out.parentFile
+            updatesDir?.mkdirs()
             cleanStaleCache(context)
 
             if (info.sizeBytes > 0L && updatesDir != null) {
@@ -150,7 +150,7 @@ object ApkUpdater {
             out.delete()
             null
         } finally {
-            activeDownloads.decrementAndGet()
+            downloadInProgress.set(false)
         }
     }
 

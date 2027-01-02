@@ -1,11 +1,17 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.ChatListUiPort
+
 import android.os.SystemClock
 import android.util.Log
+import android.view.WindowManager
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.mobiinfer.demo.imagegen.ImageTool
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -15,14 +21,47 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+
+internal enum class ImageToolDownloadDecision(val allowDownload: Boolean = false) {
+    UseInstalled,
+    DownloadConfirmed(allowDownload = true),
+    DownloadRequired,
+    DownloadPaused,
+    DownloadRunning,
+    Cancelled,
+}
+
+internal suspend fun resolveImageToolDownload(
+    modelsExist: Boolean,
+    isInteractive: () -> Boolean,
+    downloadStatus: () -> ModelDownloadController.Status,
+    confirmDownload: suspend () -> Boolean,
+): ImageToolDownloadDecision {
+    if (modelsExist) return ImageToolDownloadDecision.UseInstalled
+    if (!isInteractive()) return ImageToolDownloadDecision.DownloadRequired
+    return when (downloadStatus()) {
+        is ModelDownloadController.Status.Paused -> ImageToolDownloadDecision.DownloadPaused
+        is ModelDownloadController.Status.Running -> ImageToolDownloadDecision.DownloadRunning
+        else -> if (confirmDownload() && isInteractive()) {
+            ImageToolDownloadDecision.DownloadConfirmed
+        } else {
+            ImageToolDownloadDecision.Cancelled
+        }
+    }
+}
 
 // sendUserPrompt returns a cold flow. Only intercept upstream failures, so
 // cancellation and errors from the UI collector still propagate.
@@ -102,7 +141,7 @@ internal class ImageToolCoordinator(
     private val activity: AppCompatActivity,
     private val imageStackCoordinator: ImageStackLifecycleCoordinator,
     private val messages: MutableList<ChatMessage>,
-    private val chatAdapter: ChatAdapter,
+    private val chatAdapter: ChatListUiPort,
     private val nextMessageId: () -> Long,
     private val currentConversationId: () -> String?,
     private val currentConversationLoadToken: () -> Long,
@@ -110,8 +149,7 @@ internal class ImageToolCoordinator(
     private val engineProvider: () -> LlamaEngine,
     private val isModelReady: () -> Boolean,
     private val setModelReady: (Boolean) -> Unit,
-    private val isPendingRestore: () -> Boolean,
-    private val setPendingRestore: (Boolean) -> Unit,
+    private val onMarkPendingRestore: () -> Unit,
     private val isInlineBusy: () -> Boolean,
     private val isReseedBusy: () -> Boolean,
     private val contextRefreshJobProvider: () -> Job?,
@@ -145,6 +183,7 @@ internal class ImageToolCoordinator(
     internal data class ImageWork(val conversationId: String, val loadToken: Long, val token: Long)
 
     private var activeWork: ImageWork? = null
+    private var pendingToolReply: Pair<ImageWork, Long>? = null
     private var hostDetached = false
 
     internal fun startImageWork(): ImageWork? {
@@ -164,6 +203,7 @@ internal class ImageToolCoordinator(
 
     fun detachHost() {
         hostDetached = true
+        cancelPendingToolReply()
     }
 
     // Assistant message whose status line describes the reload, if any.
@@ -177,7 +217,7 @@ internal class ImageToolCoordinator(
         private set
 
     val isActive: Boolean
-        get() = imageJob?.isActive == true
+        get() = imageJob?.isCompleted == false
 
     /**
      * Stops an in-flight draw. Never call this from inside the image job: the
@@ -188,13 +228,18 @@ internal class ImageToolCoordinator(
      */
     fun cancelImageJob() {
         val job = imageJob ?: return
+        cancelPendingToolReply()
         activeWork = null
         imageJob = null
         job.cancel()
     }
 
+    fun stopGeneration() {
+        imageJob?.cancel()
+    }
+
     fun destroyIfIdle() {
-        if (imageJob?.isActive != true) {
+        if (!isActive) {
             imageWorkScope.cancel()
         }
     }
@@ -214,6 +259,7 @@ internal class ImageToolCoordinator(
             }
         }
         imageJob = job
+        GenerationForegroundService.track(activity, GenerationForegroundServicePolicy.Task.IMAGE, job)
         job.start()
         return job
     }
@@ -262,7 +308,7 @@ internal class ImageToolCoordinator(
     }
 
     private fun isImageGenerationBusy(): Boolean =
-        imageJob?.isActive == true ||
+        isActive ||
             imageStackCoordinator.isGenerating ||
             ImageLocalApiController.isBusy ||
             ImageLocalApiController.isInteractiveEngineActive() ||
@@ -276,7 +322,11 @@ internal class ImageToolCoordinator(
             ImageActivation.CHECKING -> R.string.toast_please_wait_model
             ImageActivation.UNAVAILABLE -> R.string.imagegen_backend_unavailable
         }
-        Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+        if (!activity.isDestroyed && !activity.isFinishing &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) {
+            Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+        }
         return false
     }
 
@@ -337,51 +387,50 @@ internal class ImageToolCoordinator(
         val outFile = ImageOutput.newOutputFile(ctx)
         launchImageJob(isStandaloneDraw = true) draw@{
             val startNs = SystemClock.elapsedRealtime()
-            // Declared outside the try so the finally stops it on every exit
-            // path: generate() returning null (the ordinary native failure) and
-            // cancellation both used to skip the stop.
-            var drawUi: ImageProgressUi? = null
-            ImageLocalApiController.beginInteractiveEngineSession()
+            val drawUi = createImageProgressUi(resultId, request) { canUpdateUi(work) }.also { it.onStart() }
             try {
-                val outcome = imageStackCoordinator.withPreparedImageEngine(
-                    imageModel = model,
-                    width = request.width,
-                    height = request.height,
-                    statusMessageId = resultId,
-                    loadToken = work.token,
-                    isReseed = requestOverride != null,
-                    isCurrent = {
-                        canUpdateUi(work) && (requestOverride == null ||
-                            (model.id == LlamaEngine.getSelectedModel(ctx).id &&
-                                model.isSupportedOn(LlamaEngine.getActiveBackend())))
-                    },
-                ) { imageEngine ->
-                    if (!canUpdateUi(work)) return@withPreparedImageEngine null
+                val isCurrent = {
+                    canUpdateUi(work) && (requestOverride == null ||
+                        (model.id == LlamaEngine.getSelectedModel(ctx).id &&
+                            model.isSupportedOn(LlamaEngine.getActiveBackend())))
+                }
+                val serverResult = tryServerImageDraw(
+                    request, outFile, requestOverride != null, allowDownload = false,
+                    isCurrent = isCurrent,
+                    progressUi = { drawUi },
+                )
+                val outcome = serverResult ?: withInteractiveImageSession {
+                    imageStackCoordinator.withPreparedImageEngine(
+                        imageModel = model,
+                        width = request.width,
+                        height = request.height,
+                        statusMessageId = resultId,
+                        loadToken = work.token,
+                        progressListener = drawUi,
+                        isReseed = requestOverride != null,
+                        allowDownload = false, // Missing models go through the inline download prompt.
+                        isCurrent = isCurrent,
+                    ) { imageEngine ->
+                        if (!canUpdateUi(work)) return@withPreparedImageEngine null
 
-                    // Held so the finally can stop exactly this instance. Reading
-                    // engine.progressListener there instead would stop whatever
-                    // happens to be installed at that moment, which is only the same
-                    // object because imageJob keeps the two draw paths exclusive.
-                    drawUi = createImageProgressUi(resultId, request) { canUpdateUi(work) }.also {
-                        it.expectSteps(request.steps)
-                        it.onStart()
+                        imageEngine.setProgressListener(work.token, drawUi)
+                        CriticalLog.log("image", "generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
+                        val usedSeed = withContext(NonCancellable) {
+                            imageEngine.generate(
+                                prompt = request.prompt,
+                                negativePrompt = request.negativePrompt,
+                                width = request.width,
+                                height = request.height,
+                                steps = request.steps,
+                                cfg = request.cfg,
+                                seed = request.seed,
+                                outputPath = outFile.absolutePath
+                            )
+                        }
+                        CriticalLog.log("image", "generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
+                        if (usedSeed != null) drawUi.saveTiming(imageEngine)
+                        imageEngine to usedSeed
                     }
-                    imageEngine.setProgressListener(work.token, drawUi)
-                    CriticalLog.log("image", "generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
-                    val usedSeed = withContext(NonCancellable) {
-                        imageEngine.generate(
-                            prompt = request.prompt,
-                            negativePrompt = request.negativePrompt,
-                            width = request.width,
-                            height = request.height,
-                            steps = request.steps,
-                            cfg = request.cfg,
-                            seed = request.seed,
-                            outputPath = outFile.absolutePath
-                        )
-                    }
-                    CriticalLog.log("image", "generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
-                    imageEngine to usedSeed
                 }
                 val (imageEngine, usedSeed) = when (outcome) {
                     is ImageStackLifecycleCoordinator.PreparedExecutionResult.PreparationFailed -> {
@@ -396,31 +445,21 @@ internal class ImageToolCoordinator(
                         outcome.value ?: return@draw
                     }
                 }
+                coroutineContext.ensureActive()
                 if (!owns(work)) return@draw
                 if (usedSeed == null) {
-                    val appError = AppErrorFormatter.classifyImageGenError(imageEngine.lastError, isInit = false)
+                    val appError = AppErrorFormatter.classifyImageGenError(imageEngine?.lastError, isInit = false)
                     failImageResult(work, resultId, AppErrorFormatter.format(activity, appError, includeDetail = true))
                     return@draw
                 }
 
-                // Only the measurement is success-gated; stopping the ticker
-                // happens in the finally below, because generate() returning
-                // null is the ordinary native-failure path and it used to leave
-                // a ticker appending to the error card.
-                drawUi?.saveTiming(request.steps)
-                // Stopped before finishImageResult(): that shows the picture and
-                // saves the conversation, and none of that is drawing time.
                 val drawMs = SystemClock.elapsedRealtime() - startNs
                 finishImageResult(
                     work, resultId, outFile.absolutePath, request, usedSeed, drawMs,
                     requestedByModel = false, isReseed = requestOverride != null,
                 )
             } catch (e: CancellationException) {
-                // Selecting another model during preparation invalidates this
-                // redraw without necessarily leaving its conversation.
-                if (requestOverride != null && canUpdateUi(work)) {
-                    failImageResult(work, resultId, activity.getString(R.string.error_image_generation_cancelled))
-                }
+                failImageResult(work, resultId, activity.getString(R.string.error_image_generation_cancelled))
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Image generation failed", e)
@@ -428,21 +467,91 @@ internal class ImageToolCoordinator(
                     failImageResult(
                         work,
                         resultId,
-                        AppErrorFormatter.formatThrowable(
-                            context = activity,
-                            throwable = e,
-                            fallbackRes = R.string.image_generate_failed,
-                            includeDetail = true,
-                        ),
+                        (e as? LocalImageVideoServerClient.MediaException)?.let(::mediaErrorMessage)
+                            ?: AppErrorFormatter.formatThrowable(
+                                context = activity,
+                                throwable = e,
+                                fallbackRes = R.string.image_generate_failed,
+                                includeDetail = true,
+                            ),
                     )
                 }
             } finally {
-                ImageLocalApiController.endInteractiveEngineSession()
-                drawUi?.stop()
+                drawUi.stop()
                 imageStackCoordinator.imageEngine?.setProgressListener(work.token, null)
             }
         }
     }
+
+    private suspend fun <T> withInteractiveImageSession(block: suspend () -> T): T {
+        ImageLocalApiController.beginInteractiveEngineSession()
+        return try {
+            block()
+        } finally {
+            ImageLocalApiController.endInteractiveEngineSession()
+        }
+    }
+
+    private suspend fun tryServerImageDraw(
+        request: ImageRequest,
+        outFile: File,
+        isReseed: Boolean,
+        allowDownload: Boolean,
+        isCurrent: () -> Boolean,
+        progressUi: () -> ImageProgressUi,
+        onPreparationStatus: (String) -> Unit = {},
+    ): ImageStackLifecycleCoordinator.PreparedExecutionResult<Pair<ImageEngine?, Long?>>? {
+        val ctx = activity.applicationContext
+        val enabled = ImageEngine.serverFirstImageEnabled
+        val endpoint = if (enabled) ImageLocalApiController.ensureSilentLoopbackListener(ctx) else null
+        if (!ServerFirstMediaBridge.shouldUseServerFirst(enabled, endpoint)) return null
+        if (!imageStackCoordinator.prepareImageWeights(
+                request.model, isReseed, allowDownload, isCurrent, onPreparationStatus,
+            )
+        ) return ImageStackLifecycleCoordinator.PreparedExecutionResult.PreparationFailed
+        if (!isCurrent()) return ImageStackLifecycleCoordinator.PreparedExecutionResult.PreparationFailed
+
+        val ui = progressUi()
+        val completed = try {
+            LocalImageVideoServerClient.streamImageGeneration(
+                requireNotNull(endpoint),
+                ImageLocalApiServer.GenerationRequest(
+                    request.prompt, request.negativePrompt, request.model.id,
+                    request.width, request.height, request.steps, request.cfg, request.seed,
+                ),
+                outFile.absolutePath,
+            ) { event ->
+                when (event) {
+                    is LocalImageVideoServerClient.Event.Progress -> {
+                        if (event.stage == ImageEngine.STAGE_ENCODING) ui.setPreparationLabel(null)
+                        ui.onStep(event.samplePass, event.stage, event.step, event.steps, event.elapsedMs)
+                    }
+                    is LocalImageVideoServerClient.Event.Preview ->
+                        ui.onPreview(event.samplePass, event.step, event.width, event.height, event.rgb)
+                    else -> Unit
+                }
+            }
+        } catch (_: LocalImageVideoServerClient.ListenerUnavailable) {
+            return null
+        } finally {
+            imageStackCoordinator.onServerImageDrawReturned()
+        }
+        ui.saveTiming(completed.timings)
+        return ImageStackLifecycleCoordinator.PreparedExecutionResult.Executed(
+            ImageEngine.getInstanceOrNull() to completed.seed,
+        )
+    }
+
+    private fun mediaErrorMessage(e: LocalImageVideoServerClient.MediaException): String =
+        activity.getString(
+            when (e.error.code) {
+                "engine_busy" -> R.string.image_api_busy_interactive_conflict
+                "llm_busy" -> R.string.image_llm_busy_conflict
+                "tts_busy" -> R.string.tts_generating
+                "model_load_failed" -> R.string.image_load_failed
+                else -> R.string.image_generate_failed
+            },
+        )
 
     /**
      * Drives the image bubble's progress bar and replaces its picture with the
@@ -453,27 +562,24 @@ internal class ImageToolCoordinator(
      * and replaced in place through the adapter, because re-submitting the
      * whole list would restart the RecyclerView's animations every step.
      */
-    fun createImageProgressUi(
+    private fun createImageProgressUi(
         resultId: Long,
-        request: ImageRequest? = null,
+        request: ImageRequest,
         isCurrent: () -> Boolean,
     ): ImageProgressUi = ImageProgressUi(
         resultId = resultId,
-        spec = request?.let {
-            ImageDrawSpec(
-                modelId = it.model.id,
-                width = it.width,
-                height = it.height,
-                steps = it.steps,
-                cfg = it.cfg,
-                promptChars = it.prompt.length,
-            )
-        },
+        spec = ImageDrawSpec(
+            modelId = request.model.id,
+            width = request.width,
+            height = request.height,
+            steps = request.steps,
+            cfg = request.cfg,
+            promptChars = request.prompt.length,
+        ),
         context = activity.applicationContext,
         scope = activity.lifecycleScope,
         isHostActive = { isCurrent() && !activity.isChangingConfigurations },
         runOnUi = { block -> activity.runOnUiThread(block) },
-        imageEngineProvider = { imageStackCoordinator.imageEngine },
         isMessageGenerating = { id ->
             (messages.firstOrNull { it.id == id } as? ChatMessage.ImageResult)?.isGenerating == true
         },
@@ -493,7 +599,7 @@ internal class ImageToolCoordinator(
             val index = messages.indexOfFirst { it.id == id }
             if (index >= 0) {
                 val current = messages[index] as? ChatMessage.ImageResult
-                if (current != null && current.isGenerating && current.stage != label) {
+                if (current != null && current.isGenerating && (current.stage != label || current.progress != fraction)) {
                     val updated = current.copy(progress = fraction, stage = label)
                     messages[index] = updated
                     chatAdapter.updateImageItem(updated, messages.toList())
@@ -530,12 +636,18 @@ internal class ImageToolCoordinator(
         }
         ImageIdleReleaseController.onDrawStarted()
         launchImageJob(isStandaloneDraw = false) {
-            val ok = runImageGenerationForTool(work, aiMsgId, call)
-            if (!ok && LlamaEngine.imageActivation() != ImageActivation.READY) {
-                finishUnavailableImageReply(work, aiMsgId)
+            val pending = work to aiMsgId
+            pendingToolReply = pending
+            try {
+                val ok = runImageGenerationForTool(work, aiMsgId, call)
+                if (!ok && LlamaEngine.imageActivation() != ImageActivation.READY) {
+                    finishUnavailableImageReply(work, aiMsgId)
+                }
+                Log.i(TAG, "Image tool finished: served=$ok")
+                CriticalLog.log("image", "tool flow finished: served=$ok")
+            } finally {
+                if (pendingToolReply === pending) cancelPendingToolReply()
             }
-            Log.i(TAG, "Image tool finished: served=$ok")
-            CriticalLog.log("image", "tool flow finished: served=$ok")
         }.invokeOnCompletion { cause ->
             if (cause != null && cause !is CancellationException) {
                 CriticalLog.log("image", "tool flow failed: ${cause.javaClass.simpleName}: ${cause.message}")
@@ -545,13 +657,79 @@ internal class ImageToolCoordinator(
 
     // The chat stream already handed off its reply. A rejected tool must
     // finish a still-owned row even when no image placeholder was created.
-    private fun finishUnavailableImageReply(work: ImageWork, id: Long) {
-        if (!canUpdateUi(work)) return
-        val message = activity.getString(R.string.imagegen_backend_unavailable)
+    private fun finishUnavailableImageReply(
+        work: ImageWork,
+        id: Long,
+        message: String = activity.getString(R.string.imagegen_backend_unavailable),
+    ) {
+        if (!owns(work)) return
         val reply = closePendingImageReply(messages, id, message) ?: return
-        onSetAiText(id, reply.text, false, false)
+        if (canUpdateUi(work)) onSetAiText(id, reply.text, false, false)
         onPersistConversation()
-        onRefreshConversationList()
+        if (canUpdateUi(work)) onRefreshConversationList()
+    }
+
+    private fun cancelPendingToolReply() {
+        val (work, id) = pendingToolReply ?: return
+        pendingToolReply = null
+        finishUnavailableImageReply(work, id, activity.getString(R.string.error_image_generation_cancelled))
+    }
+
+    private fun canConfirmImageDownload(work: ImageWork): Boolean =
+        canUpdateUi(work) && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+
+    private suspend fun confirmImageDownload(work: ImageWork, model: ModelInfo): Boolean {
+        val bytes = withContext(Dispatchers.IO) {
+            StoragePreflight.checkModelDownloadSpace(activity.applicationContext, model).remainingDownloadBytes
+        }
+        return withContext(Dispatchers.Main) {
+            if (!canConfirmImageDownload(work)) return@withContext false
+
+            var dialog: AlertDialog? = null
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_DESTROY) dialog?.cancel()
+            }
+            try {
+                suspendCancellableCoroutine<Boolean> { cont ->
+                    var decided = false
+                    fun finish(confirmed: Boolean) {
+                        if (decided) return
+                        decided = true
+                        if (cont.isActive) cont.resume(confirmed && canConfirmImageDownload(work))
+                    }
+
+                    val alert = MaterialAlertDialogBuilder(activity)
+                        .setTitle(R.string.tool_image_download_title)
+                        .setMessage(
+                            activity.getString(
+                                R.string.tool_image_download_message,
+                                model.displayName,
+                                StoragePreflight.formatStorageSize(bytes),
+                                bytes,
+                            )
+                        )
+                        .setPositiveButton(R.string.tool_image_download_confirm) { _, _ -> finish(true) }
+                        .setNegativeButton(android.R.string.cancel) { _, _ -> finish(false) }
+                        .setOnCancelListener { finish(false) }
+                        .create()
+                    dialog = alert
+                    alert.setOnDismissListener { finish(false) }
+                    cont.invokeOnCancellation { activity.runOnUiThread { alert.dismiss() } }
+                    activity.lifecycle.addObserver(observer)
+                    if (cont.isActive) {
+                        try {
+                            alert.show()
+                        } catch (e: WindowManager.BadTokenException) {
+                            Log.w(TAG, "Could not show image download confirmation", e)
+                            finish(false)
+                        }
+                    }
+                }
+            } finally {
+                activity.lifecycle.removeObserver(observer)
+                dialog?.dismiss()
+            }
+        }
     }
 
     /**
@@ -661,8 +839,8 @@ internal class ImageToolCoordinator(
     /**
      * Runs the image engine for a tool call the model made inside [aiMsgId].
      *
-     * The turnaround is: download the checkpoint if needed (progress stays on
-     * the assistant bubble) -> free the chat model when it does not fit ->
+     * The turnaround is: confirm any missing checkpoint download ->
+     * free the chat model when it does not fit ->
      * draw the picture as a new ImageResult -> reload the chat model and feed
      * the result back so the model can close the answer.
      */
@@ -675,10 +853,32 @@ internal class ImageToolCoordinator(
         val ctx = activity.applicationContext
         if (!checkImageActivation()) return false
         val imageModel = imageStackCoordinator.imageModelForTool()
+        if (!canUpdateUi(work)) return false
         if (!imageModel.checkActivation(activity)) {
             finishUnavailableImageReply(work, aiMsgId)
             return false
         }
+        val modelsExist = withContext(Dispatchers.IO) { LlamaEngine.modelsExist(ctx, imageModel) }
+        if (!canUpdateUi(work)) return false
+        val downloadDecision = resolveImageToolDownload(
+            modelsExist = modelsExist,
+            isInteractive = { canConfirmImageDownload(work) },
+            downloadStatus = { ModelDownloadController.statusFor(imageModel.id) },
+            confirmDownload = { confirmImageDownload(work, imageModel) },
+        )
+        val rejection = when (downloadDecision) {
+            ImageToolDownloadDecision.UseInstalled, ImageToolDownloadDecision.DownloadConfirmed -> null
+            ImageToolDownloadDecision.DownloadRequired -> R.string.tool_image_download_required
+            ImageToolDownloadDecision.DownloadPaused -> R.string.image_model_paused_hint
+            ImageToolDownloadDecision.DownloadRunning -> R.string.tool_image_download_running
+            ImageToolDownloadDecision.Cancelled -> R.string.error_image_generation_cancelled
+        }
+        if (rejection != null) {
+            finishUnavailableImageReply(work, aiMsgId, activity.getString(rejection))
+            return false
+        }
+        if (!canUpdateUi(work)) return false
+        pendingToolReply = null
         val prompt = call.prompt
         markAssistantWaitingForImage(aiMsgId, true)
         // Picture first, the model's sentence under it: the bubble is inserted
@@ -690,14 +890,9 @@ internal class ImageToolCoordinator(
         val startNs = SystemClock.elapsedRealtime()
         imageStackCoordinator.markDrawStarted()
         val outFile = ImageOutput.newOutputFile(ctx)
-        // Started before prepareImageEngine(), like the image-mode path: preparing
-        // the engine unloads the chat model and loads the image stack, which takes
-        // tens of seconds. Building the UI afterwards left the bubble frozen on
-        // its placeholder for that whole wait, and then started the clock from
-        // zero anyway - so the bar shot up and sat at its cap until the picture
-        // arrived. Owning it here makes the wait part of the draw it belongs to.
+        // Use the same progress state through preparation and generation.
         val drawUi = createImageProgressUi(resultId, request) { canUpdateUi(work) }.also {
-            it.expectSteps(request.steps)
+            it.setPreparationLabel(activity.getString(R.string.image_stage_loading))
             it.onStart()
         }
         // The stream that produced this call still owns the llama context; it
@@ -706,54 +901,73 @@ internal class ImageToolCoordinator(
         // image job here would cancel this very coroutine, since the tool flow
         // runs inside it.
         onCancelActiveGeneration()
-        ImageLocalApiController.beginInteractiveEngineSession()
-        var cancelledInDraw = false
-        val drawResult: Pair<ImageEngine, Long?>? = try {
+        val job = currentCoroutineContext().job
+        var serverFailure: String? = null
+        val drawResult: Pair<ImageEngine?, Long?>? = try {
             val outcome = try {
                 // Preparation and generation run detached under one continuous
                 // DualStackArbitrator IMAGE lease so no LLM load/turn can race
                 // onto HTP0 between preparation and draw.
-                withContext(NonCancellable) {
-                    imageStackCoordinator.withPreparedImageEngine(
-                        imageModel = imageModel,
-                        width = request.width,
-                        height = request.height,
-                        statusMessageId = aiMsgId,
-                        loadToken = work.token,
-                        isCurrent = { canUpdateUi(work) },
-                    ) { preparedEngine ->
-                        if (!canUpdateUi(work)) {
-                            drawUi.stop()
-                            return@withPreparedImageEngine null
-                        }
-                        CriticalLog.log("image", "prepare returned a loaded engine (isLoaded=${preparedEngine.isLoaded})")
+                val serverResult = tryServerImageDraw(
+                    request, outFile, isReseed = false, allowDownload = downloadDecision.allowDownload,
+                    isCurrent = { job.isActive && canUpdateUi(work) },
+                    progressUi = { drawUi },
+                    onPreparationStatus = { status ->
+                        drawUi.setPreparationLabel(status)
+                        onUpdateAiStatus(aiMsgId, status)
+                    },
+                )
+                serverResult ?: withInteractiveImageSession {
+                    withContext(NonCancellable) {
+                        imageStackCoordinator.withPreparedImageEngine(
+                            imageModel = imageModel,
+                            width = request.width,
+                            height = request.height,
+                            statusMessageId = aiMsgId,
+                            loadToken = work.token,
+                            progressListener = drawUi,
+                            allowDownload = downloadDecision.allowDownload,
+                            isCurrent = { job.isActive && canUpdateUi(work) },
+                            onPreparationStatus = { status ->
+                                drawUi.setPreparationLabel(status)
+                                onUpdateAiStatus(aiMsgId, status)
+                            },
+                        ) { preparedEngine ->
+                            if (!job.isActive || !canUpdateUi(work)) {
+                                drawUi.stop()
+                                return@withPreparedImageEngine null
+                            }
+                            CriticalLog.log("image", "prepare returned a loaded engine (isLoaded=${preparedEngine.isLoaded})")
 
-                        onUpdateAiStatus(aiMsgId, activity.getString(R.string.tool_generating_image, prompt))
-                        // Registered inside the same try that detaches it below: if anything
-                        // between here and generate() threw, the engine would keep a listener
-                        // pointing at a stopped ticker.
-                        preparedEngine.setProgressListener(work.token, drawUi)
-                        Log.i(TAG, "Image tool: drawing ${request.width}x${request.height} steps=${request.steps} cfg=${request.cfg}")
-                        CriticalLog.log("image", "tool generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
-                        CriticalLog.log("image", "calling imageEngine.generate(...)")
-                        // Detach the listener and stop its tick in a finally: generate() can
-                        // throw, and a surviving ticker keeps repainting the bubble forever.
-                        val seed = try {
-                            preparedEngine.generate(
-                                prompt = request.prompt,
-                                negativePrompt = request.negativePrompt,
-                                width = request.width,
-                                height = request.height,
-                                steps = request.steps,
-                                cfg = request.cfg,
-                                seed = request.seed,
-                                outputPath = outFile.absolutePath
-                            )
-                        } finally {
-                            preparedEngine.setProgressListener(work.token, null)
-                            drawUi.stop()
+                            drawUi.setPreparationLabel(null)
+                            onUpdateAiStatus(aiMsgId, activity.getString(R.string.tool_generating_image, prompt))
+                            // Registered inside the same try that detaches it below: if anything
+                            // between here and generate() threw, the engine would keep a listener
+                            // pointing at a stopped ticker.
+                            preparedEngine.setProgressListener(work.token, drawUi)
+                            Log.i(TAG, "Image tool: drawing ${request.width}x${request.height} steps=${request.steps} cfg=${request.cfg}")
+                            CriticalLog.log("image", "tool generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
+                            CriticalLog.log("image", "calling imageEngine.generate(...)")
+                            // Detach the listener and stop its tick in a finally: generate() can
+                            // throw, and a surviving ticker keeps repainting the bubble forever.
+                            val seed = try {
+                                preparedEngine.generate(
+                                    prompt = request.prompt,
+                                    negativePrompt = request.negativePrompt,
+                                    width = request.width,
+                                    height = request.height,
+                                    steps = request.steps,
+                                    cfg = request.cfg,
+                                    seed = request.seed,
+                                    outputPath = outFile.absolutePath
+                                )
+                            } finally {
+                                preparedEngine.setProgressListener(work.token, null)
+                                drawUi.stop()
+                            }
+                            if (seed != null) drawUi.saveTiming(preparedEngine)
+                            preparedEngine to seed
                         }
-                        preparedEngine to seed
                     }
                 }
             } catch (e: CancellationException) {
@@ -762,10 +976,13 @@ internal class ImageToolCoordinator(
                 // failed", and only the log can tell them apart.
                 CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
                 drawUi.stop()
-                cancelledInDraw = true
+                val cancelled = activity.getString(R.string.error_image_generation_cancelled)
+                failImageResult(work, resultId, cancelled)
+                finishUnavailableImageReply(work, aiMsgId, cancelled)
                 null
             } catch (e: Exception) {
                 Log.e(TAG, "Image tool: preparation failed", e)
+                serverFailure = (e as? LocalImageVideoServerClient.MediaException)?.let(::mediaErrorMessage)
                 CriticalLog.log("image", "tool preparation failed: ${e.javaClass.simpleName}: ${e.message}")
                 ImageStackLifecycleCoordinator.PreparedExecutionResult.PreparationFailed
             }
@@ -776,28 +993,34 @@ internal class ImageToolCoordinator(
                     // so the wait was visible). Nothing else will stop it on this path.
                     drawUi.stop()
                     if (canUpdateUi(work)) {
-                        markAssistantWaitingForImage(aiMsgId, false)
-                        failImageResult(
-                            work,
-                            resultId,
-                            imageStackCoordinator.lastImagePreparationError ?: activity.getString(R.string.image_generate_failed),
+                        val reason = resolveToolPreparationFailureReason(
+                            jobActive = job.isActive,
+                            lastPreparationError = serverFailure ?: imageStackCoordinator.lastImagePreparationError,
+                            cancelledMessage = activity.getString(R.string.error_image_generation_cancelled),
+                            genericFailureMessage = activity.getString(R.string.image_generate_failed),
                         )
+                        failImageResult(work, resultId, reason)
+                        finishUnavailableImageReply(work, aiMsgId, reason)
                     }
                     null
                 }
                 is ImageStackLifecycleCoordinator.PreparedExecutionResult.Executed -> outcome.value
             }
         } finally {
-            ImageLocalApiController.endInteractiveEngineSession()
+            drawUi.stop()
         }
-        if (drawResult == null) {
+        if (!job.isActive) {
+            val cancelled = activity.getString(R.string.error_image_generation_cancelled)
+            failImageResult(work, resultId, cancelled)
+            finishUnavailableImageReply(work, aiMsgId, cancelled)
+        }
+        if (drawResult == null || !job.isActive) {
             withContext(NonCancellable) {
                 releaseToolImageContextIfAllowed(
-                    imageStackCoordinator.imageEngine ?: ImageEngine.getInstanceOrNull(),
+                    drawResult?.first ?: imageStackCoordinator.imageEngine ?: ImageEngine.getInstanceOrNull(),
                     forceEvenIfApiRunning = false,
                 )
             }
-            if (cancelledInDraw) return false
             return false
         }
         val (imageEngine, usedSeed) = drawResult
@@ -827,7 +1050,7 @@ internal class ImageToolCoordinator(
         chatAdapter.showPendingReply(aiMsgId, waiting = false)
         CriticalLog.log("image", "tool generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
         if (usedSeed == null) {
-            val appError = AppErrorFormatter.classifyImageGenError(imageEngine.lastError, isInit = false)
+            val appError = AppErrorFormatter.classifyImageGenError(imageEngine?.lastError, isInit = false)
             failImageResult(work, resultId, AppErrorFormatter.format(activity, appError, includeDetail = true))
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return false
@@ -857,6 +1080,9 @@ internal class ImageToolCoordinator(
                 // is the same cost the other direction already pays.
                 releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = true)
                 reloadChatModel(work)
+            } catch (e: CancellationException) {
+                finishUnavailableImageReply(work, aiMsgId, activity.getString(R.string.reply_stopped))
+                throw e
             } finally {
                 isQuietReload = false
                 reloadStatusMessageId = null
@@ -908,9 +1134,8 @@ internal class ImageToolCoordinator(
         val ctx = activity.applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
         if (!LlamaEngine.modelsExist(ctx, model)) return false
-        val hadPendingRestore = isPendingRestore()
         return try {
-            setPendingRestore(false)
+            onMarkPendingRestore()
             contextRefreshJobProvider()?.join()
             if (!canUpdateUi(work)) return false
             val mmproj = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
@@ -933,7 +1158,6 @@ internal class ImageToolCoordinator(
         } catch (e: Exception) {
             Log.e(TAG, "Failed to reload the chat model after image generation", e)
             if (canUpdateUi(work)) {
-                if (hadPendingRestore) setPendingRestore(true)
                 setModelReady(false)
             }
             false
@@ -942,46 +1166,52 @@ internal class ImageToolCoordinator(
 
     /** Streams the model's follow-up message into [aiMsgId]. */
     private fun streamChatContinuation(work: ImageWork, aiMsgId: Long, prompt: String) {
-        setGenerationJob(
-            activity.lifecycleScope.launch(Dispatchers.Default) {
-                val selfJob = coroutineContext[Job]
-                val text = StringBuilder()
-                val completion = ReplyCompletion()
-                var completed = false
-                try {
-                    val failure = engineProvider().streamChatPrompt(prompt, predictLength = 160, completion = completion)
-                        .collectImageContinuation { token ->
-                            text.append(token)
-                            withContext(Dispatchers.Main) {
-                                if (canUpdateUi(work)) onSetAiText(aiMsgId, ImageTool.strip(text.toString()), true, false)
-                            }
-                        }
-                    if (failure == null) {
-                        completed = completion.confirmed
-                    } else {
-                        Log.e(TAG, "Continuation failed", failure)
+        val job = activity.lifecycleScope.launch(Dispatchers.Default, start = CoroutineStart.LAZY) {
+            val selfJob = coroutineContext[Job]
+            val text = StringBuilder()
+            val completion = ReplyCompletion()
+            var completed = false
+            try {
+                val failure = engineProvider().streamChatPrompt(prompt, predictLength = 160, completion = completion)
+                    .collectImageContinuation { token ->
+                        text.append(token)
                         withContext(Dispatchers.Main) {
-                            if (generationJobProvider() === selfJob && canUpdateUi(work)) {
-                                Toast.makeText(activity, onFormatStreamError(failure), Toast.LENGTH_LONG).show()
-                            }
+                            if (canUpdateUi(work)) onSetAiText(aiMsgId, ImageTool.strip(text.toString()), true, false)
                         }
                     }
-                } finally {
-                    // Stop cancels the stream. A chat switch also replaces its owner.
-                    withContext(NonCancellable + Dispatchers.Main) {
-                        if (generationJobProvider() !== selfJob || !canUpdateUi(work)) return@withContext
-                        setGenerationJob(null)
-                        onUpdateAiStatus(aiMsgId, null)
-                        val answer = ImageTool.strip(text.toString())
-                        val reply = answer.ifBlank { activity.getString(R.string.tool_image_done_no_reply) }
-                        onSetAiText(aiMsgId, reply, false, completed && selfJob?.isActive == true && answer.isNotBlank())
-                        onEnableInput(true)
-                        onPersistConversation()
-                        onRefreshConversationList()
+                if (failure == null) {
+                    completed = completion.confirmed
+                } else {
+                    Log.e(TAG, "Continuation failed", failure)
+                    withContext(Dispatchers.Main) {
+                        if (generationJobProvider() === selfJob && canUpdateUi(work) &&
+                            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                        ) {
+                            Toast.makeText(activity, onFormatStreamError(failure), Toast.LENGTH_LONG).show()
+                        }
                     }
                 }
+            } finally {
+                // Stop cancels the stream. A chat switch also replaces its owner.
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (generationJobProvider() !== selfJob || !canUpdateUi(work)) return@withContext
+                    setGenerationJob(null)
+                    onUpdateAiStatus(aiMsgId, null)
+                    val answer = ImageTool.strip(text.toString())
+                    val reply = answer.ifBlank { activity.getString(R.string.tool_image_done_no_reply) }
+                    onSetAiText(aiMsgId, reply, false, completed && selfJob?.isActive == true && answer.isNotBlank())
+                    onEnableInput(true)
+                    onPersistConversation()
+                    onRefreshConversationList()
+                }
             }
-        )
+        }
+        setGenerationJob(job)
+        GenerationForegroundService.track(activity, GenerationForegroundServicePolicy.Task.CHAT, job) {
+            if (job.isActive) engineProvider().cancelGeneration()
+            job.cancel()
+        }
+        job.start()
     }
 
     internal data class CompletedDraw(
@@ -999,6 +1229,15 @@ internal class ImageToolCoordinator(
         private val lastImageGenerationToken = AtomicLong()
     }
 }
+
+internal fun resolveToolPreparationFailureReason(
+    jobActive: Boolean,
+    lastPreparationError: String?,
+    cancelledMessage: String,
+    genericFailureMessage: String,
+): String =
+    if (!jobActive) cancelledMessage
+    else lastPreparationError ?: genericFailureMessage
 
 internal fun closePendingImageReply(
     messages: MutableList<ChatMessage>,

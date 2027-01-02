@@ -28,8 +28,9 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
    - Workflow YAML integrity (G1): reject multi-line folded non-block `run:` scalars
      (missing `|` / `>`) and `|| true <cmd>` silent command swallowing in
      `.github/workflows/*.{yml,yaml}`
-   - sdcpp patch lock integrity (G2): keep `series`, `source.lock`, patch hashes,
-     and the mirrored MoE ABI header byte-for-byte synchronized
+   - sdcpp patch lock integrity (G2): keep `series.toml`, per-layer `layer.toml` /
+     `series` / `lock.json`, `source.lock`, patch & overlay hashes, and the mirrored
+     MoE ABI header byte-for-byte synchronized (with legacy v1 compatibility)
    - Kotlin/C++ JNI symbol parity (G4): keep app `external fun` declarations and
      `Java_com_mobiinfer_demo_*` exports one-to-one and reject hard-coded app data paths
    - Gradle `buildGgmlCpu_v86` hygiene (G10): verify `buildGgmlCpu_v86` stages output
@@ -55,12 +56,20 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
 2. Diff-ratchet checks (when --base <ref> or --diff-file <path> is provided; inspects
    ONLY newly added '+' lines so existing code stays green while regressions fail):
    - No new bare setenv()/unsetenv() in Android cpp, ggml-hexagon, ggml-vulkan,
-     tools/{imagegen,mtmd,server}, src/, common/speculative*, or patches/sdcpp/*.patch
+     tools/{imagegen,mtmd,server}, src/, common/speculative*, or
+     patches/sdcpp/**/*.{patch,overlays/**}
      (require ScopedEnvGuard or explicit `// ci-allow-env` justification)
    - No new raw getenv() across the 5 consolidated runtime trees outside the 8
-     authoritative config convergence modules (or explicit `// ci-allow-env`)
-   - No new atoi()/atol()/atoll() in non-test C/C++ runtime paths or patches/sdcpp/*.patch
-   - No new GGML_ABORT() or bare abort() in runtime paths or patches/sdcpp/*.patch
+     authoritative config convergence modules, or in
+     patches/sdcpp/**/*.{patch,overlays/**} outside ggml-hexagon-sd-config.h
+     (or explicit `// ci-allow-env`)
+   - sdcpp HTP wire-protocol ABI ratchet (`patches/sdcpp/**/*.{patch,overlays/**}`):
+     any modification to `htp-ops.h`, `htp/*-ops.h`, or `htp_iface.idl` must strictly
+     increment `HTP_IMG_IFACE_ABI_VERSION`
+   - No new atoi()/atol()/atoll() in non-test C/C++ runtime paths or
+     patches/sdcpp/**/*.{patch,overlays/**}
+   - No new GGML_ABORT() or bare abort() in runtime paths or
+     patches/sdcpp/**/*.{patch,overlays/**}
      (except inside tests/)
    - No new io_uring_setup / liburing in Android-reachable paths and no unguarded
      mallopt() without active enclosing `#if` (`__ANDROID_API__ >= 26` / non-Android)
@@ -94,11 +103,17 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
-from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+try:
+    import tomllib as _stdlib_tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+    _stdlib_tomllib = None
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
@@ -302,6 +317,20 @@ RAW_GETENV_RE = re.compile(
 ALLOW_ENV_COMMENT_RE = re.compile(r"//[^\n]*\bci-allow-env\b")
 ALLOW_ANDROID_DATA_PATH_COMMENT_RE = re.compile(r"//[^\n]*\bci-allow-android-data-path\b")
 
+HTP_IMG_ABI_DEFINE_RE = re.compile(
+    r"^\s*#\s*define\s+HTP_IMG_IFACE_ABI_VERSION\s+(\d+)[uU]?\b"
+)
+SDCPP_WIRE_PROTOCOL_EXACT = frozenset({
+    "ggml/src/ggml-hexagon/htp/gather-rows.h",
+    "ggml/src/ggml-hexagon/htp/htp-ops.h",
+    "ggml/src/ggml-hexagon/htp/htp-tensor.h",
+    "ggml/src/ggml-hexagon/htp/htp_iface.idl",
+    "ggml/src/ggml-hexagon/htp/ssm-conv.h",
+})
+SDCPP_GETENV_EXEMPT_FILES = frozenset({
+    "ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h",
+})
+
 # The 8 authoritative single-point config convergence modules across the 5 runtime trees
 # (see docs/runtime-env-reference.md).
 CONFIG_CONVERGENCE_GETENV_FILES = frozenset({
@@ -361,7 +390,6 @@ UPSTREAM_NON_L0_CTESTS = frozenset({
     "test-mtmd-c-api",
     "test-opt",
     "test-peg-parser",
-    "test-quantize-fns",
     "test-quantize-perf",
     "test-quantize-q1-0-weighted",
     "test-reasoning-budget",
@@ -698,6 +726,14 @@ class Violation:
 @dataclasses.dataclass(frozen=True)
 class DiffLine:
     path: str
+    line_no: int
+    text: str
+
+
+@dataclasses.dataclass(frozen=True)
+class OuterDiffEvent:
+    path: str
+    kind: str  # "+" or "-"
     line_no: int
     text: str
 
@@ -2356,27 +2392,752 @@ def _extract_patch_added_file(patch_path: Path, target: str) -> Optional[bytes]:
     return b"".join(content)
 
 
+SDCPP_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+SDCPP_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+SDCPP_V2_DIR_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+SDCPP_V2_PATCH_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\.patch$")
+SDCPP_NUMERIC_PREFIX_RE = re.compile(r"^[0-9]+-")
+SDCPP_VALID_OVERLAY_MODES = frozenset({"100644", "100755"})
+SDCPP_ALLOWED_ROOT_META = frozenset({".gitattributes"})
+SDCPP_MODEL_FORBIDDEN_TARGET_RE = re.compile(
+    r"^(?:ggml/|include/|examples/|src/core/|src/pipeline/|src/conditioning/|"
+    r"src/model_loader|src/model_manager|src/device_residency_manager|"
+    r"src/model_io/|src/runtime/|src/tokenizers/|src/stable-diffusion\.cpp$)"
+)
+
+
+def _sdcpp_strip_toml_comment(line: str) -> str:
+    in_str = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "#":
+                return line[:idx]
+    return line
+
+
+def _sdcpp_split_toml_array_items(inner: str) -> List[str]:
+    items: List[str] = []
+    cur: List[str] = []
+    in_str = False
+    escaped = False
+    for ch in inner:
+        if in_str:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+                cur.append(ch)
+            elif ch == ",":
+                tok = "".join(cur).strip()
+                if not tok:
+                    raise ValueError("empty element or leading comma in TOML array")
+                items.append(tok)
+                cur = []
+            elif ch in "[]":
+                raise ValueError("nested TOML arrays unsupported")
+            else:
+                cur.append(ch)
+    if in_str:
+        raise ValueError("unterminated string in TOML array")
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _sdcpp_parse_toml_minimal(text: str) -> Dict[str, Any]:
+    root: Dict[str, Any] = {}
+    current: Dict[str, Any] = root
+    lines = text.splitlines()
+    i = 0
+
+    def parse_scalar(raw: str) -> Any:
+        s = raw.strip()
+        if s == "true":
+            return True
+        if s == "false":
+            return False
+        if s.startswith('"'):
+            val = json.loads(s)
+            if not isinstance(val, str):
+                raise ValueError("expected string")
+            return val
+        if re.fullmatch(r"[+-]?[0-9]+", s):
+            return int(s)
+        raise ValueError(f"unsupported TOML value {s!r}")
+
+    while i < len(lines):
+        stripped = _sdcpp_strip_toml_comment(lines[i]).strip()
+        i += 1
+        if not stripped:
+            continue
+        if stripped.startswith("[[") and stripped.endswith("]]"):
+            name = stripped[2:-2].strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError(f"invalid table name {name!r}")
+            existing = root.get(name)
+            if existing is None:
+                arr: List[Dict[str, Any]] = []
+                root[name] = arr
+            elif isinstance(existing, list):
+                arr = existing
+            else:
+                raise ValueError(f"table {name!r} is not an array table")
+            entry: Dict[str, Any] = {}
+            arr.append(entry)
+            current = entry
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            name = stripped[1:-1].strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError(f"invalid table name {name!r}")
+            if name in root:
+                raise ValueError(f"duplicate table {name!r}")
+            tbl: Dict[str, Any] = {}
+            root[name] = tbl
+            current = tbl
+            continue
+        if "=" not in stripped:
+            raise ValueError(f"expected key = value: {stripped!r}")
+        k, v = [p.strip() for p in stripped.split("=", 1)]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", k):
+            raise ValueError(f"invalid key {k!r}")
+        if k in current:
+            raise ValueError(f"duplicate key {k!r}")
+        if v.startswith("["):
+            buf = v
+            while True:
+                in_str = False
+                escaped = False
+                close_idx = -1
+                for idx_c, ch in enumerate(buf):
+                    if in_str:
+                        if escaped:
+                            escaped = False
+                        elif ch == "\\":
+                            escaped = True
+                        elif ch == '"':
+                            in_str = False
+                    else:
+                        if ch == '"':
+                            in_str = True
+                        elif ch == "]":
+                            close_idx = idx_c
+                            break
+                if close_idx != -1:
+                    if buf[close_idx + 1 :].strip():
+                        raise ValueError(f"unexpected trailing text after TOML array: {buf[close_idx + 1 :]!r}")
+                    inner = buf[1:close_idx]
+                    tokens = _sdcpp_split_toml_array_items(inner)
+                    current[k] = [parse_scalar(tok) for tok in tokens]
+                    break
+                if i >= len(lines):
+                    raise ValueError("unterminated TOML array")
+                nxt = _sdcpp_strip_toml_comment(lines[i]).strip()
+                i += 1
+                if nxt:
+                    buf += " " + nxt
+        else:
+            current[k] = parse_scalar(v)
+    return root
+
+
+def _sdcpp_parse_toml(text: str) -> Dict[str, Any]:
+    if _stdlib_tomllib is not None:
+        return _stdlib_tomllib.loads(text)
+    return _sdcpp_parse_toml_minimal(text)
+
+
+def _sdcpp_validate_rel_posix_path(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value:
+        return "must be a non-empty string"
+    if "\\" in value or "\0" in value or value.startswith("/") or value.endswith("/"):
+        return f"must be a clean relative POSIX path: {value!r}"
+    for part in value.split("/"):
+        if part in ("", ".", ".."):
+            return f"path traversal or empty component in {value!r}"
+    return None
+
+
+def _sdcpp_validate_owned_prefix(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value:
+        return "must be a non-empty string"
+    if "\\" in value or "\0" in value or value.startswith("/"):
+        return f"must be a relative POSIX prefix: {value!r}"
+    trimmed = value[:-1] if value.endswith("/") else value
+    if not trimmed:
+        return "bare '/' prefix is forbidden"
+    for part in trimmed.split("/"):
+        if part in ("", ".", ".."):
+            return f"path traversal or empty component in {value!r}"
+    return None
+
+
+def _sdcpp_path_matches_prefix(target: str, prefix: str) -> bool:
+    if prefix.endswith("/") or prefix.endswith(("_", "-")):
+        return target.startswith(prefix)
+    if PurePosixPath(prefix).suffix:
+        return target == prefix
+    return target == prefix or target.startswith(
+        (prefix + ".", prefix + "_", prefix + "-", prefix + "/")
+    )
+
+
+def _sdcpp_unquote_path(raw: str) -> str:
+    p = raw.strip()
+    if p.startswith('"') and p.endswith('"'):
+        try:
+            decoded = json.loads(p)
+            if isinstance(decoded, str):
+                return decoded
+        except json.JSONDecodeError:
+            pass
+    return p
+
+
+def _sdcpp_strip_strict_ab_prefix(raw: str, expected_prefix: str) -> Tuple[str, Optional[str]]:
+    head = raw.strip()
+    if "\t" in head:
+        head = head.split("\t", 1)[0].strip()
+    p = _sdcpp_unquote_path(head)
+    if p == "/dev/null":
+        return "", None
+    if not p.startswith(expected_prefix):
+        return "", f"non-standard patch path prefix: expected {expected_prefix!r} or '/dev/null', got {p!r}"
+    rel = p[len(expected_prefix):]
+    err = _sdcpp_validate_rel_posix_path(rel)
+    if err:
+        return "", err
+    return rel, None
+
+
+def _sdcpp_parse_diff_git_header(rest: str) -> Tuple[str, str, Optional[str]]:
+    s = rest.strip()
+    if s.startswith('"'):
+        i = 1
+        escaped = False
+        while i < len(s):
+            ch = s[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                break
+            i += 1
+        if i >= len(s) or s[i] != '"':
+            return "", "", f"malformed quoted diff --git header: {rest!r}"
+        a_tok = s[: i + 1]
+        b_tok = s[i + 1 :].strip()
+        if not b_tok:
+            return "", "", f"malformed diff --git header: {rest!r}"
+        a_p, err_a = _sdcpp_strip_strict_ab_prefix(a_tok, "a/")
+        b_p, err_b = _sdcpp_strip_strict_ab_prefix(b_tok, "b/")
+        return a_p, b_p, err_a or err_b
+
+    if s.endswith('"'):
+        m = re.match(r'^(\S+)\s+(".*")$', s)
+        if not m:
+            return "", "", f"malformed diff --git header: {rest!r}"
+        a_p, err_a = _sdcpp_strip_strict_ab_prefix(m.group(1), "a/")
+        b_p, err_b = _sdcpp_strip_strict_ab_prefix(m.group(2), "b/")
+        return a_p, b_p, err_a or err_b
+
+    if not s.startswith("a/"):
+        return "", "", f"non-standard diff --git header: expected 'a/' prefix, got {rest!r}"
+    if (len(s) - 1) % 2 == 0:
+        half = (len(s) - 1) // 2
+        if s[half : half + 3] == " b/" and s[2:half] == s[half + 3 :]:
+            a_p = s[2:half]
+            err = _sdcpp_validate_rel_posix_path(a_p)
+            return ("" if err else a_p), ("" if err else a_p), err
+    seps: List[int] = []
+    start = 2
+    while True:
+        pos = s.find(" b/", start)
+        if pos == -1:
+            break
+        seps.append(pos)
+        start = pos + 1
+    if len(seps) != 1:
+        return "", "", f"ambiguous or non-standard diff --git header: {rest!r}"
+    a_p = s[2 : seps[0]]
+    b_p = s[seps[0] + 3 :]
+    err_a = _sdcpp_validate_rel_posix_path(a_p)
+    err_b = _sdcpp_validate_rel_posix_path(b_p)
+    return ("" if err_a else a_p), ("" if err_b else b_p), err_a or err_b
+
+
+def _sdcpp_extract_patch_targets(patch_path: Path) -> Tuple[List[str], List[str]]:
+    targets: set[str] = set()
+    errors: List[str] = []
+    in_hunk = False
+    in_binary = False
+    old_rem = 0
+    new_rem = 0
+
+    for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if in_hunk:
+            consumed = False
+            if line.startswith(" ") or (line == "" and old_rem > 0 and new_rem > 0):
+                old_rem -= 1
+                new_rem -= 1
+                consumed = True
+            elif line.startswith("-"):
+                old_rem -= 1
+                consumed = True
+            elif line.startswith("+"):
+                new_rem -= 1
+                consumed = True
+            elif line.startswith("\\"):
+                consumed = True
+            else:
+                in_hunk = False
+            if in_hunk and old_rem <= 0 and new_rem <= 0:
+                in_hunk = False
+            if consumed:
+                continue
+        if in_binary:
+            if line.startswith("diff --git "):
+                in_binary = False
+            else:
+                continue
+        if line.startswith("@@ "):
+            m = HUNK_HEADER_RE.match(line)
+            if m:
+                old_rem = int(m.group(2)) if m.group(2) is not None else 1
+                new_rem = int(m.group(4)) if m.group(4) is not None else 1
+                in_hunk = (old_rem > 0 or new_rem > 0)
+            continue
+        if line == "GIT binary patch":
+            in_binary = True
+            continue
+        if line.startswith("diff --git "):
+            a_p, b_p, err = _sdcpp_parse_diff_git_header(line[len("diff --git ") :])
+            if err:
+                errors.append(err)
+            if a_p:
+                targets.add(a_p)
+            if b_p:
+                targets.add(b_p)
+        elif line.startswith("--- "):
+            p, err = _sdcpp_strip_strict_ab_prefix(line[4:], "a/")
+            if err:
+                errors.append(err)
+            elif p:
+                targets.add(p)
+        elif line.startswith("+++ "):
+            p, err = _sdcpp_strip_strict_ab_prefix(line[4:], "b/")
+            if err:
+                errors.append(err)
+            elif p:
+                targets.add(p)
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            p = _sdcpp_unquote_path(line.split(" ", 2)[2])
+            err = _sdcpp_validate_rel_posix_path(p)
+            if err:
+                errors.append(err)
+            else:
+                targets.add(p)
+    return sorted(targets), errors
+
+
+def _check_sdcpp_patch_lock_integrity_v2(
+    repo_root: Path, patch_dir: Path, rel_lock: str, source_lock: Dict[str, Any]
+) -> List[Violation]:
+    violations: List[Violation] = []
+    rule = "sdcpp_patch_lock_integrity"
+
+    for field in ("sd_commit", "ggml_commit", "base_tree"):
+        val = source_lock.get(field)
+        if not isinstance(val, str) or not SDCPP_HEX40_RE.match(val):
+            violations.append(Violation(rule, rel_lock, f"invalid {field}: {val!r}"))
+
+    mode = source_lock.get("source_tree_mode")
+    if mode not in ("derived", "pinned"):
+        violations.append(Violation(rule, rel_lock, f"invalid source_tree_mode: {mode!r}"))
+    elif mode == "pinned":
+        st = source_lock.get("source_tree")
+        if not isinstance(st, str) or not SDCPP_HEX40_RE.match(st):
+            violations.append(Violation(rule, rel_lock, f"invalid pinned source_tree: {st!r}"))
+    elif "source_tree" in source_lock:
+        violations.append(Violation(rule, rel_lock, "source_tree must not be present in derived mode"))
+
+    # Reject any symlinks or non-regular filesystem entries under patches/sdcpp/.
+    for cur_root, subdirs, files in os.walk(patch_dir, followlinks=False):
+        cur_p = Path(cur_root)
+        for name in list(subdirs) + list(files):
+            entry = cur_p / name
+            try:
+                st_mode = entry.lstat().st_mode
+            except OSError as exc:
+                violations.append(Violation(rule, entry.relative_to(repo_root).as_posix(), f"stat failed: {exc}"))
+                continue
+            if stat.S_ISLNK(st_mode):
+                violations.append(Violation(rule, entry.relative_to(repo_root).as_posix(), "symlink forbidden in patches/sdcpp"))
+                if name in subdirs:
+                    subdirs.remove(name)
+            elif not (stat.S_ISDIR(st_mode) or stat.S_ISREG(st_mode)):
+                violations.append(Violation(rule, entry.relative_to(repo_root).as_posix(), "non-regular entry forbidden"))
+
+    series_toml_name = source_lock.get("series_toml_file", "series.toml")
+    if not isinstance(series_toml_name, str) or "/" in series_toml_name or "\\" in series_toml_name or series_toml_name in ("", ".", ".."):
+        violations.append(Violation(rule, rel_lock, f"invalid series_toml_file: {series_toml_name!r}"))
+        return violations
+
+    series_toml_path = patch_dir / series_toml_name
+    rel_series_toml = f"patches/sdcpp/{series_toml_name}"
+    if not series_toml_path.is_file() or series_toml_path.is_symlink():
+        violations.append(Violation(rule, rel_series_toml, "file not found"))
+        return violations
+
+    expected_toml_sha = source_lock.get("series_toml_sha256")
+    actual_toml_sha = _sha256_file(series_toml_path)
+    if expected_toml_sha != actual_toml_sha:
+        violations.append(
+            Violation(rule, rel_lock, f"series_toml_sha256 mismatch: lock={expected_toml_sha!r}, actual={actual_toml_sha}")
+        )
+
+    try:
+        series_cfg = _sdcpp_parse_toml(series_toml_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        violations.append(Violation(rule, rel_series_toml, f"invalid TOML: {exc}"))
+        return violations
+
+    if series_cfg.get("schema_version") != 2:
+        violations.append(Violation(rule, rel_series_toml, f"unsupported schema_version: {series_cfg.get('schema_version')!r}"))
+        return violations
+
+    raw_layers = series_cfg.get("layers")
+    models_cfg = series_cfg.get("models")
+    if not isinstance(raw_layers, list) or not raw_layers or not isinstance(models_cfg, dict):
+        violations.append(Violation(rule, rel_series_toml, "must declare non-empty [[layers]] and [models]"))
+        return violations
+
+    discovered: List[Tuple[str, Path, bool]] = []
+    explicit_dirs: set[str] = set()
+    seen_layer_ids: set[str] = set()
+    for idx, entry in enumerate(raw_layers):
+        if not isinstance(entry, dict):
+            violations.append(Violation(rule, rel_series_toml, f"layers[{idx}] must be a table"))
+            continue
+        lid = entry.get("id")
+        lpath = entry.get("path")
+        lmode = entry.get("mode")
+        if not isinstance(lid, str) or not SDCPP_V2_DIR_NAME_RE.match(lid) or SDCPP_NUMERIC_PREFIX_RE.match(lid):
+            violations.append(Violation(rule, rel_series_toml, f"invalid layer id (numeric prefixes forbidden): {lid!r}"))
+            continue
+        if not isinstance(lpath, str) or not SDCPP_V2_DIR_NAME_RE.match(lpath) or SDCPP_NUMERIC_PREFIX_RE.match(lpath):
+            violations.append(Violation(rule, rel_series_toml, f"invalid layer path (numeric prefixes forbidden): {lpath!r}"))
+            continue
+        if lmode != "explicit":
+            violations.append(Violation(rule, rel_series_toml, f"layers[{idx}].mode must be 'explicit'"))
+            continue
+        if lid in seen_layer_ids:
+            violations.append(Violation(rule, rel_series_toml, f"duplicate layer id {lid!r}"))
+            continue
+        if lpath in explicit_dirs:
+            violations.append(Violation(rule, rel_series_toml, f"duplicate layer path {lpath!r}"))
+            continue
+        ldir = patch_dir / lpath
+        if not ldir.is_dir() or ldir.is_symlink():
+            violations.append(Violation(rule, f"patches/sdcpp/{lpath}", "declared layer directory missing"))
+            continue
+        seen_layer_ids.add(lid)
+        explicit_dirs.add(lpath)
+        discovered.append((lid, ldir, False))
+
+    models_root_name = models_cfg.get("root")
+    if (
+        not isinstance(models_root_name, str)
+        or not SDCPP_V2_DIR_NAME_RE.match(models_root_name)
+        or SDCPP_NUMERIC_PREFIX_RE.match(models_root_name)
+    ):
+        violations.append(Violation(rule, rel_series_toml, f"invalid models.root: {models_root_name!r}"))
+        return violations
+    if models_root_name in explicit_dirs:
+        violations.append(Violation(rule, rel_series_toml, f"models.root {models_root_name!r} collides with explicit layer path"))
+        return violations
+    if models_cfg.get("discovery") != "lexicographic_disjoint":
+        violations.append(Violation(rule, rel_series_toml, "models.discovery must be 'lexicographic_disjoint'"))
+
+    models_root = patch_dir / models_root_name
+    if not models_root.is_dir() or models_root.is_symlink():
+        violations.append(Violation(rule, f"patches/sdcpp/{models_root_name}", "models root directory missing"))
+        return violations
+
+    allowed_root_files = {"source.lock", series_toml_name, *SDCPP_ALLOWED_ROOT_META}
+    allowed_root_dirs = explicit_dirs | {models_root_name}
+    for entry in sorted(patch_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_dir() and not entry.is_symlink():
+            if entry.name not in allowed_root_dirs:
+                violations.append(Violation(rule, entry.relative_to(repo_root).as_posix(), "undeclared subdirectory in patches/sdcpp"))
+        elif entry.is_file() and not entry.is_symlink():
+            if entry.name not in allowed_root_files:
+                violations.append(Violation(rule, entry.relative_to(repo_root).as_posix(), "undeclared file in patches/sdcpp"))
+
+    for entry in sorted(models_root.iterdir(), key=lambda p: p.name):
+        rel_m = entry.relative_to(repo_root).as_posix()
+        if not entry.is_dir() or entry.is_symlink():
+            violations.append(Violation(rule, rel_m, "undeclared non-directory entry under models/"))
+            continue
+        if not SDCPP_V2_DIR_NAME_RE.match(entry.name) or SDCPP_NUMERIC_PREFIX_RE.match(entry.name):
+            violations.append(Violation(rule, rel_m, f"invalid model directory name (numeric prefixes forbidden): {entry.name!r}"))
+            continue
+        mlid = f"{models_root_name}/{entry.name}"
+        if mlid in seen_layer_ids:
+            violations.append(Violation(rule, rel_m, f"duplicate model layer id {mlid!r}"))
+            continue
+        seen_layer_ids.add(mlid)
+        discovered.append((mlid, entry, True))
+
+    model_targets: Dict[str, str] = {}
+    seen_overlays: Dict[str, str] = {}
+    for layer_id, layer_dir, is_model in discovered:
+        rel_layer = layer_dir.relative_to(repo_root).as_posix()
+        lt_path = layer_dir / "layer.toml"
+        ser_path = layer_dir / "series"
+        lk_path = layer_dir / "lock.json"
+        missing_meta = False
+        for req_p in (lt_path, ser_path, lk_path):
+            if not req_p.is_file() or req_p.is_symlink():
+                violations.append(Violation(rule, req_p.relative_to(repo_root).as_posix(), "required layer file not found"))
+                missing_meta = True
+        if missing_meta:
+            continue
+
+        try:
+            lt_cfg = _sdcpp_parse_toml(lt_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            violations.append(Violation(rule, lt_path.relative_to(repo_root).as_posix(), f"invalid TOML: {exc}"))
+            continue
+
+        if lt_cfg.get("layer_id") != layer_id:
+            violations.append(Violation(rule, lt_path.relative_to(repo_root).as_posix(), f"layer_id mismatch: expected {layer_id!r}"))
+        raw_prefixes = lt_cfg.get("owned_prefixes")
+        if not isinstance(raw_prefixes, list) or not raw_prefixes:
+            violations.append(Violation(rule, lt_path.relative_to(repo_root).as_posix(), "owned_prefixes must be a non-empty string list"))
+            continue
+        valid_prefixes: List[str] = []
+        for pref in raw_prefixes:
+            perr = _sdcpp_validate_owned_prefix(pref)
+            if perr:
+                violations.append(
+                    Violation(rule, lt_path.relative_to(repo_root).as_posix(), f"invalid owned_prefix {pref!r}: {perr}")
+                )
+                continue
+            if is_model and SDCPP_MODEL_FORBIDDEN_TARGET_RE.match(pref):
+                violations.append(
+                    Violation(rule, lt_path.relative_to(repo_root).as_posix(), f"model layer declares forbidden owned_prefix {pref!r}")
+                )
+            valid_prefixes.append(pref)
+        owned_prefixes = tuple(valid_prefixes)
+
+        series_entries = [
+            ln.strip()
+            for ln in ser_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        seen_p: set[str] = set()
+        for pname in series_entries:
+            if not SDCPP_V2_PATCH_NAME_RE.match(pname) or SDCPP_NUMERIC_PREFIX_RE.match(pname):
+                violations.append(Violation(rule, ser_path.relative_to(repo_root).as_posix(), f"invalid v2 patch name {pname!r}"))
+            if pname in seen_p:
+                violations.append(Violation(rule, ser_path.relative_to(repo_root).as_posix(), f"duplicate patch {pname!r}"))
+            seen_p.add(pname)
+
+        allowed_layer_files = {"layer.toml", "series", "lock.json", *seen_p}
+        for entry in sorted(layer_dir.iterdir(), key=lambda p: p.name):
+            rel_e = entry.relative_to(repo_root).as_posix()
+            if entry.is_dir() and not entry.is_symlink():
+                if entry.name != "overlays":
+                    violations.append(Violation(rule, rel_e, "undeclared subdirectory in layer"))
+            elif entry.is_file() and not entry.is_symlink():
+                if entry.name not in allowed_layer_files:
+                    violations.append(Violation(rule, rel_e, "undeclared file in layer"))
+
+        try:
+            llock = json.loads(lk_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            violations.append(Violation(rule, lk_path.relative_to(repo_root).as_posix(), f"invalid JSON: {exc}"))
+            continue
+        rel_lk = lk_path.relative_to(repo_root).as_posix()
+        if not isinstance(llock, dict) or llock.get("lock_version") != 2 or llock.get("layer_id") != layer_id:
+            violations.append(Violation(rule, rel_lk, "invalid lock_version or layer_id"))
+            continue
+
+        if llock.get("layer_toml_sha256") != _sha256_file(lt_path):
+            violations.append(Violation(rule, rel_lk, "layer_toml_sha256 mismatch"))
+        if llock.get("series_sha256") != _sha256_file(ser_path):
+            violations.append(Violation(rule, rel_lk, "series_sha256 mismatch"))
+
+        locked_patches = llock.get("patches")
+        if not isinstance(locked_patches, list):
+            violations.append(Violation(rule, rel_lk, "`patches` must be an array"))
+            locked_patches = []
+        locked_pnames = [item.get("name") for item in locked_patches if isinstance(item, dict)]
+        if locked_pnames != series_entries:
+            violations.append(Violation(rule, rel_lk, "lock.json patches do not match layer series order and names"))
+
+        layer_targets: set[str] = set()
+        for idx, pname in enumerate(series_entries):
+            pp = layer_dir / pname
+            if not pp.is_file() or pp.is_symlink():
+                violations.append(Violation(rule, ser_path.relative_to(repo_root).as_posix(), f"missing patch {pname!r}"))
+                continue
+            if idx < len(locked_patches) and isinstance(locked_patches[idx], dict):
+                if locked_patches[idx].get("sha256") != _sha256_file(pp):
+                    violations.append(Violation(rule, f"{rel_lk}:{pname}", "patch sha256 mismatch"))
+            ptargets, perrors = _sdcpp_extract_patch_targets(pp)
+            for perr in perrors:
+                violations.append(Violation(rule, pp.relative_to(repo_root).as_posix(), perr))
+            if not ptargets and not perrors:
+                violations.append(Violation(rule, pp.relative_to(repo_root).as_posix(), "patch references no target files"))
+            for tgt in ptargets:
+                if is_model and SDCPP_MODEL_FORBIDDEN_TARGET_RE.match(tgt):
+                    violations.append(Violation(rule, pp.relative_to(repo_root).as_posix(), f"model patch touches forbidden target {tgt!r}"))
+                if not any(_sdcpp_path_matches_prefix(tgt, pref) for pref in owned_prefixes):
+                    violations.append(Violation(rule, pp.relative_to(repo_root).as_posix(), f"target {tgt!r} outside owned_prefixes"))
+                layer_targets.add(tgt)
+
+        locked_overlays = llock.get("overlays")
+        if not isinstance(locked_overlays, list):
+            violations.append(Violation(rule, rel_lk, "`overlays` must be an array"))
+            locked_overlays = []
+        overlays_dir = layer_dir / "overlays"
+        disk_overlays: Dict[str, Tuple[str, Path]] = {}
+        if overlays_dir.is_dir() and not overlays_dir.is_symlink():
+            for cur_root, subdirs, files in os.walk(overlays_dir, followlinks=False):
+                cur_p = Path(cur_root)
+                if not subdirs and not files:
+                    violations.append(Violation(rule, cur_p.relative_to(repo_root).as_posix(), "empty directory forbidden in overlays/"))
+                for fname in sorted(files):
+                    fp = cur_p / fname
+                    if fp.is_symlink():
+                        continue
+                    rel_ov = fp.relative_to(overlays_dir).as_posix()
+                    st_m = fp.lstat().st_mode
+                    fmode = "100755" if (st_m & stat.S_IXUSR) else "100644"
+                    disk_overlays[rel_ov] = (fmode, fp)
+
+        locked_ov_paths = [item.get("path") for item in locked_overlays if isinstance(item, dict)]
+        if locked_ov_paths != sorted(p for p in locked_ov_paths if isinstance(p, str)):
+            violations.append(Violation(rule, rel_lk, "overlays must be sorted in ASCII path order"))
+        if sorted(disk_overlays.keys()) != locked_ov_paths:
+            violations.append(Violation(rule, rel_lk, "lock.json overlays do not match files under overlays/"))
+
+        for item in locked_overlays:
+            if not isinstance(item, dict):
+                violations.append(Violation(rule, rel_lk, "overlay entry must be an object"))
+                continue
+            ov_rel = item.get("path")
+            ov_mode = item.get("mode")
+            ov_sha = item.get("sha256")
+            ov_err = _sdcpp_validate_rel_posix_path(ov_rel)
+            if ov_err or ov_mode not in SDCPP_VALID_OVERLAY_MODES:
+                violations.append(Violation(rule, rel_lk, f"invalid overlay entry {item!r}: {ov_err or 'bad mode'}"))
+                continue
+            assert isinstance(ov_rel, str)
+            if is_model and SDCPP_MODEL_FORBIDDEN_TARGET_RE.match(ov_rel):
+                violations.append(Violation(rule, f"{rel_layer}/overlays/{ov_rel}", f"model overlay touches forbidden target {ov_rel!r}"))
+            if not any(_sdcpp_path_matches_prefix(ov_rel, pref) for pref in owned_prefixes):
+                violations.append(Violation(rule, f"{rel_layer}/overlays/{ov_rel}", f"overlay {ov_rel!r} outside owned_prefixes"))
+            prev_ov_owner = seen_overlays.get(ov_rel)
+            if prev_ov_owner is not None:
+                violations.append(
+                    Violation(rule, f"{rel_layer}/overlays/{ov_rel}", f"duplicate overlay path also declared by {prev_ov_owner!r}")
+                )
+            else:
+                for existing_ov, existing_owner in seen_overlays.items():
+                    if existing_ov.startswith(ov_rel + "/") or ov_rel.startswith(existing_ov + "/"):
+                        violations.append(
+                            Violation(
+                                rule,
+                                f"{rel_layer}/overlays/{ov_rel}",
+                                f"overlay path collides with {existing_ov!r} declared by {existing_owner!r}",
+                            )
+                        )
+                seen_overlays[ov_rel] = layer_id
+            layer_targets.add(ov_rel)
+            if ov_rel in disk_overlays:
+                disk_mode, disk_fp = disk_overlays[ov_rel]
+                if disk_mode != ov_mode:
+                    violations.append(Violation(rule, f"{rel_lk}:{ov_rel}", f"overlay mode mismatch: disk={disk_mode} lock={ov_mode}"))
+                if _sha256_file(disk_fp) != ov_sha:
+                    violations.append(Violation(rule, f"{rel_lk}:{ov_rel}", "overlay sha256 mismatch"))
+
+        if is_model:
+            for tgt in sorted(layer_targets):
+                prev = model_targets.get(tgt)
+                if prev is not None and prev != layer_id:
+                    violations.append(
+                        Violation(rule, rel_layer, f"cross-model overlap on {tgt!r} with {prev!r}")
+                    )
+                model_targets[tgt] = layer_id
+
+    abi_rel = "src/moe/sd_moe_abi.h"
+    abi_path = repo_root / abi_rel
+    mirrored_overlay_rel = "patches/sdcpp/sdcpp-pipeline/overlays/include/sd_moe_provider.h"
+    mirrored_overlay = repo_root / mirrored_overlay_rel
+    if not abi_path.is_file():
+        violations.append(Violation(rule, abi_rel, "file not found"))
+    elif not mirrored_overlay.is_file():
+        violations.append(Violation(rule, mirrored_overlay_rel, "file not found"))
+    elif mirrored_overlay.read_bytes() != abi_path.read_bytes():
+        violations.append(
+            Violation(
+                rule,
+                abi_rel,
+                f"src/moe/sd_moe_abi.h differs byte-for-byte from {mirrored_overlay_rel}",
+            )
+        )
+
+    return violations
+
+
 def check_sdcpp_patch_lock_integrity(repo_root: Path) -> List[Violation]:
-    """G2: keep the sdcpp patch series, lock metadata, and mirrored ABI in sync."""
-    rel_series = "patches/sdcpp/series"
+    """G2: keep the sdcpp patch series/layers, lock metadata, and mirrored ABI in sync."""
     rel_lock = "patches/sdcpp/source.lock"
-    series_path = repo_root / rel_series
     lock_path = repo_root / rel_lock
+    if not lock_path.is_file():
+        return [Violation("sdcpp_patch_lock_integrity", rel_lock, "file not found")]
+    try:
+        source_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [Violation("sdcpp_patch_lock_integrity", rel_lock, f"invalid JSON: {exc}")]
+    if not isinstance(source_lock, dict):
+        return [Violation("sdcpp_patch_lock_integrity", rel_lock, "source.lock must be a JSON object")]
+
+    if source_lock.get("prepare_version", 1) == 2:
+        return _check_sdcpp_patch_lock_integrity_v2(repo_root, lock_path.parent, rel_lock, source_lock)
+
+    rel_series = "patches/sdcpp/series"
+    series_path = repo_root / rel_series
     violations: List[Violation] = []
     if not series_path.is_file():
         return [Violation("sdcpp_patch_lock_integrity", rel_series, "file not found")]
-    if not lock_path.is_file():
-        return [Violation("sdcpp_patch_lock_integrity", rel_lock, "file not found")]
 
     series_entries = [
         line.strip()
         for line in series_path.read_text(encoding="utf-8", errors="replace").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
-    try:
-        source_lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return [Violation("sdcpp_patch_lock_integrity", rel_lock, f"invalid JSON: {exc}")]
 
     locked_patches = source_lock.get("patches")
     if not isinstance(locked_patches, list):
@@ -2911,10 +3672,13 @@ def check_no_duplicate_ram_thresholds(repo_root: Path) -> List[Violation]:
 
     skip_dirs = {
         ".git", ".gradle", ".cxx", "build", "third_party", "vendor",
-        "test", "tests", "androidTest", "models", "docs", "scripts", "exps",
+        "test", "tests", "androidTest", "docs", "scripts", "exps",
     }
     for directory, subdirs, filenames in os.walk(repo_root):
-        subdirs[:] = sorted(d for d in subdirs if d not in skip_dirs)
+        at_root = Path(directory) == repo_root
+        subdirs[:] = sorted(
+            d for d in subdirs if d not in skip_dirs and not (at_root and d == "models")
+        )
         for name in sorted(filenames):
             path = Path(directory) / name
             rel = path.relative_to(repo_root).as_posix()
@@ -3192,9 +3956,11 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
 # Diff-ratchet checks (newly added '+' lines only)
 # ---------------------------------------------------------------------------
 
-def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
-    added: List[DiffLine] = []
-    cur_file = ""
+def parse_diff_events(diff_text: str) -> List[OuterDiffEvent]:
+    events: List[OuterDiffEvent] = []
+    old_file = ""
+    new_file = ""
+    old_line = 0
     new_line = 0
     in_hunk = False
     old_rem = 0
@@ -3203,18 +3969,25 @@ def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
     for raw in diff_text.splitlines():
         if not in_hunk:
             if raw.startswith("diff --git "):
-                cur_file = ""
+                old_file = ""
+                new_file = ""
+                continue
+            if raw.startswith("--- "):
+                path = raw[4:].strip().split("\t", 1)[0]
+                if path.startswith("a/"):
+                    path = path[2:]
+                old_file = "" if path == "/dev/null" else path
                 continue
             if raw.startswith("+++ "):
-                path = raw[4:].strip()
+                path = raw[4:].strip().split("\t", 1)[0]
                 if path.startswith("b/"):
                     path = path[2:]
-                if path != "/dev/null":
-                    cur_file = path
+                new_file = "" if path == "/dev/null" else path
                 continue
             if raw.startswith("@@ "):
                 m = HUNK_HEADER_RE.match(raw)
                 if m:
+                    old_line = int(m.group(1))
                     old_rem = int(m.group(2)) if m.group(2) is not None else 1
                     new_line = int(m.group(3))
                     new_rem = int(m.group(4)) if m.group(4) is not None else 1
@@ -3223,13 +3996,18 @@ def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
             continue
 
         if raw.startswith("+"):
-            if cur_file:
-                added.append(DiffLine(cur_file, new_line, raw[1:]))
+            if new_file:
+                events.append(OuterDiffEvent(new_file, "+", new_line, raw[1:]))
             new_line += 1
             new_rem -= 1
         elif raw.startswith("-"):
+            target_old = old_file or new_file
+            if target_old:
+                events.append(OuterDiffEvent(target_old, "-", old_line, raw[1:]))
+            old_line += 1
             old_rem -= 1
-        elif raw.startswith(" "):
+        elif raw.startswith(" ") or (raw == "" and old_rem > 0 and new_rem > 0):
+            old_line += 1
             new_line += 1
             old_rem -= 1
             new_rem -= 1
@@ -3240,13 +4018,22 @@ def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
             # Unexpected header line ends hunk gracefully.
             in_hunk = False
             if raw.startswith("diff --git "):
-                cur_file = ""
+                old_file = ""
+                new_file = ""
             continue
 
         if old_rem <= 0 and new_rem <= 0:
             in_hunk = False
 
-    return added
+    return events
+
+
+def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
+    return [
+        DiffLine(ev.path, ev.line_no, ev.text)
+        for ev in parse_diff_events(diff_text)
+        if ev.kind == "+"
+    ]
 
 
 def _load_file_lines(repo_root: Path, rel_path: str, cache: Dict[str, List[str]]) -> List[str]:
@@ -3530,6 +4317,92 @@ def _is_kotlin_activity_or_service(rel_path: str, cleaned_text: str) -> bool:
     return bool(KOTLIN_ACTIVITY_OR_SERVICE_CLASS_RE.search(cleaned_text))
 
 
+def _build_patch_file_index(
+    flines: Sequence[str],
+) -> Tuple[List[Tuple[str, List[str], List[str]]], Dict[int, Tuple[int, int]]]:
+    """Pre-index a `.patch` file in O(N) for fast per-line context lookup (hunk-aware)."""
+    sections: List[Tuple[str, List[str], List[str]]] = []
+    line_map: Dict[int, Tuple[int, int]] = {}
+    cur_target = ""
+    cur_raw: List[str] = []
+    cur_map_entries: List[Tuple[int, int]] = []
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+
+    def flush() -> None:
+        nonlocal cur_target, cur_raw, cur_map_entries, in_hunk, old_rem, new_rem
+        if cur_target and cur_raw:
+            sec_idx = len(sections)
+            stripped = strip_c_like_comments_full("\n".join(cur_raw)).split("\n")
+            sections.append((cur_target, cur_raw, stripped))
+            for patch_ln, recon_ln in cur_map_entries:
+                line_map[patch_ln] = (sec_idx, recon_ln)
+        cur_target = ""
+        cur_raw = []
+        cur_map_entries = []
+        in_hunk = False
+        old_rem = 0
+        new_rem = 0
+
+    for idx, ln in enumerate(flines):
+        patch_ln = idx + 1
+        if in_hunk:
+            consumed = False
+            if ln.startswith(" "):
+                if cur_target:
+                    cur_raw.append(ln[1:])
+                old_rem -= 1
+                new_rem -= 1
+                consumed = True
+            elif ln == "" and old_rem > 0 and new_rem > 0:
+                if cur_target:
+                    cur_raw.append("")
+                old_rem -= 1
+                new_rem -= 1
+                consumed = True
+            elif ln.startswith("+"):
+                if cur_target:
+                    cur_raw.append(ln[1:])
+                    cur_map_entries.append((patch_ln, len(cur_raw)))
+                new_rem -= 1
+                consumed = True
+            elif ln.startswith("-"):
+                old_rem -= 1
+                consumed = True
+            elif ln.startswith("\\"):
+                consumed = True
+            else:
+                in_hunk = False
+            if in_hunk and old_rem <= 0 and new_rem <= 0:
+                in_hunk = False
+            if consumed:
+                continue
+
+        if ln.startswith("diff --git "):
+            flush()
+            continue
+        if ln.startswith("+++ "):
+            flush()
+            p = ln[4:].strip().split("\t", 1)[0]
+            if p.startswith("b/"):
+                p = p[2:]
+            if p != "/dev/null":
+                cur_target = p
+            continue
+        if ln.startswith("@@ "):
+            if cur_target:
+                cur_raw.append("")
+            m = HUNK_HEADER_RE.match(ln)
+            if m:
+                old_rem = int(m.group(2)) if m.group(2) is not None else 1
+                new_rem = int(m.group(4)) if m.group(4) is not None else 1
+                in_hunk = (old_rem > 0 or new_rem > 0)
+            continue
+    flush()
+    return sections, line_map
+
+
 def _patch_section_context(flines: Sequence[str], line_no: int) -> Tuple[str, List[str], List[str]]:
     """For a 1-based line inside a unified `.patch` file, return (target_path, raw_lines, stripped_lines).
 
@@ -3567,6 +4440,8 @@ def _patch_section_context(flines: Sequence[str], line_no: int) -> Tuple[str, Li
             raw_recon.append(ln[1:])
         elif ln.startswith(" "):
             raw_recon.append(ln[1:])
+        elif ln == "":
+            raw_recon.append("")
         # Removed '-' lines and '\ No newline' do not belong to the patched file.
 
     stripped_recon = strip_c_like_comments_full("\n".join(raw_recon)).split("\n") if raw_recon else []
@@ -3883,15 +4758,742 @@ def _has_mutable_static_container(code: str) -> bool:
     return False
 
 
+def _build_patch_file_reloc_map(
+    flines: Sequence[str],
+) -> Dict[int, Tuple[str, str, str, str]]:
+    """Pre-index a `.patch` file in O(N) mapping 1-based line_no -> (kind, target, raw, stripped).
+
+    `kind` is '+' (post-image added line) or '-' (pre-image removed line).
+    Comment stripping runs over the full reconstructed post-image / pre-image
+    per section so block-comment lines resolve to empty stripped text and never
+    grant relocation credit to live code.
+    """
+    result: Dict[int, Tuple[str, str, str, str]] = {}
+    cur_target = ""
+    post_raw: List[str] = []
+    post_entries: List[Tuple[int, int]] = []
+    pre_raw: List[str] = []
+    pre_entries: List[Tuple[int, int]] = []
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+
+    def flush() -> None:
+        nonlocal cur_target, post_raw, post_entries, pre_raw, pre_entries, in_hunk, old_rem, new_rem
+        if cur_target:
+            if post_raw and post_entries:
+                post_stripped = strip_c_like_comments_full("\n".join(post_raw)).split("\n")
+                for patch_ln, r_ln in post_entries:
+                    result[patch_ln] = ("+", cur_target, post_raw[r_ln - 1], post_stripped[r_ln - 1])
+            if pre_raw and pre_entries:
+                pre_stripped = strip_c_like_comments_full("\n".join(pre_raw)).split("\n")
+                for patch_ln, r_ln in pre_entries:
+                    result[patch_ln] = ("-", cur_target, pre_raw[r_ln - 1], pre_stripped[r_ln - 1])
+        cur_target = ""
+        post_raw = []
+        post_entries = []
+        pre_raw = []
+        pre_entries = []
+        in_hunk = False
+        old_rem = 0
+        new_rem = 0
+
+    for idx, ln in enumerate(flines):
+        patch_ln = idx + 1
+        if in_hunk:
+            consumed = False
+            if ln.startswith(" "):
+                if cur_target:
+                    post_raw.append(ln[1:])
+                    pre_raw.append(ln[1:])
+                old_rem -= 1
+                new_rem -= 1
+                consumed = True
+            elif ln == "" and old_rem > 0 and new_rem > 0:
+                if cur_target:
+                    post_raw.append("")
+                    pre_raw.append("")
+                old_rem -= 1
+                new_rem -= 1
+                consumed = True
+            elif ln.startswith("+"):
+                if cur_target:
+                    post_raw.append(ln[1:])
+                    post_entries.append((patch_ln, len(post_raw)))
+                new_rem -= 1
+                consumed = True
+            elif ln.startswith("-"):
+                if cur_target:
+                    pre_raw.append(ln[1:])
+                    pre_entries.append((patch_ln, len(pre_raw)))
+                old_rem -= 1
+                consumed = True
+            elif ln.startswith("\\"):
+                consumed = True
+            else:
+                in_hunk = False
+            if in_hunk and old_rem <= 0 and new_rem <= 0:
+                in_hunk = False
+            if consumed:
+                continue
+
+        if ln.startswith("diff --git "):
+            flush()
+            continue
+        if ln.startswith("+++ "):
+            flush()
+            p = ln[4:].strip().split("\t", 1)[0]
+            if p.startswith("b/"):
+                p = p[2:]
+            if p != "/dev/null":
+                cur_target = p
+            continue
+        if ln.startswith("@@ "):
+            if cur_target:
+                post_raw.append("")
+                pre_raw.append("")
+            m = HUNK_HEADER_RE.match(ln)
+            if m:
+                old_rem = int(m.group(2)) if m.group(2) is not None else 1
+                new_rem = int(m.group(4)) if m.group(4) is not None else 1
+                in_hunk = (old_rem > 0 or new_rem > 0)
+            continue
+    flush()
+    return result
+
+
+def parse_removed_sdcpp_net_lines(
+    diff_text: str,
+    repo_root: Optional[Path] = None,
+    base_ref: Optional[str] = None,
+) -> Dict[Tuple[str, str, str], int]:
+    """Compute net removed (inner_target, raw_line, stripped_line) counts inside patches/sdcpp/.
+
+    Used strictly so lossless relocation/flattening of pre-existing non-comment
+    code lines across patches/sdcpp/**/*.patch and patches/sdcpp/**/overlays/**
+    does not produce false diff-ratchet hits while any newly added, modified,
+    uncommented, or duplicated line is still rejected.
+    """
+    counts: Dict[Tuple[str, str, str], int] = collections.defaultdict(int)
+    base_file_cache: Dict[str, List[str]] = {}
+    base_patch_map_cache: Dict[str, Dict[int, Tuple[str, str, str, str]]] = {}
+    base_overlay_stripped_cache: Dict[str, List[str]] = {}
+
+    def get_base_lines(rel_path: str) -> List[str]:
+        if rel_path not in base_file_cache:
+            if repo_root is not None and base_ref:
+                proc = subprocess.run(
+                    ["git", "-C", str(repo_root), "show", f"{base_ref}:{rel_path}"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    check=False,
+                )
+                base_file_cache[rel_path] = proc.stdout.splitlines() if proc.returncode == 0 else []
+            else:
+                base_file_cache[rel_path] = []
+        return base_file_cache[rel_path]
+
+    def get_base_patch_map(rel_path: str) -> Dict[int, Tuple[str, str, str, str]]:
+        if rel_path not in base_patch_map_cache:
+            bflines = get_base_lines(rel_path)
+            base_patch_map_cache[rel_path] = _build_patch_file_reloc_map(bflines) if bflines else {}
+        return base_patch_map_cache[rel_path]
+
+    def get_base_overlay_stripped(rel_path: str) -> List[str]:
+        if rel_path not in base_overlay_stripped_cache:
+            bflines = get_base_lines(rel_path)
+            base_overlay_stripped_cache[rel_path] = (
+                strip_c_like_comments_full("\n".join(bflines)).split("\n") if bflines else []
+            )
+        return base_overlay_stripped_cache[rel_path]
+
+    old_file = ""
+    old_line = 0
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+
+    # Synthetic fallback buffers (when base_ref is unavailable, e.g. --diff-file tests).
+    # Reset strictly on EVERY outer `@@ ` hunk so inner_target can never leak across -U0 hunks.
+    syn_patch_lines: List[str] = []
+    syn_overlay_target = ""
+    syn_overlay_lines: List[str] = []
+
+    def flush_synthetic_hunk() -> None:
+        nonlocal syn_patch_lines, syn_overlay_target, syn_overlay_lines
+        if syn_patch_lines:
+            reloc_map = _build_patch_file_reloc_map(syn_patch_lines)
+            for kind, tgt, raw_ln, stripped_ln in reloc_map.values():
+                if not stripped_ln.strip():
+                    continue
+                if kind == "+":
+                    counts[(tgt, raw_ln, stripped_ln)] += 1
+                else:
+                    counts[(tgt, raw_ln, stripped_ln)] -= 1
+            syn_patch_lines = []
+        if syn_overlay_target and syn_overlay_lines:
+            stripped_list = strip_c_like_comments_full("\n".join(syn_overlay_lines)).split("\n")
+            for raw_ln, stripped_ln in zip(syn_overlay_lines, stripped_list):
+                if stripped_ln.strip():
+                    counts[(syn_overlay_target, raw_ln, stripped_ln)] += 1
+            syn_overlay_target = ""
+            syn_overlay_lines = []
+
+    for raw in diff_text.splitlines():
+        if not in_hunk:
+            if raw.startswith("diff --git "):
+                flush_synthetic_hunk()
+                old_file = ""
+                continue
+            if raw.startswith("--- "):
+                p = raw[4:].strip().split("\t", 1)[0]
+                if p.startswith("a/"):
+                    p = p[2:]
+                old_file = "" if p == "/dev/null" else p.replace("\\", "/")
+                continue
+            if raw.startswith("@@ "):
+                flush_synthetic_hunk()
+                m = HUNK_HEADER_RE.match(raw)
+                if m:
+                    old_line = int(m.group(1))
+                    old_rem = int(m.group(2)) if m.group(2) is not None else 1
+                    new_rem = int(m.group(4)) if m.group(4) is not None else 1
+                    in_hunk = (old_rem > 0 or new_rem > 0)
+                continue
+            continue
+
+        if raw.startswith("-"):
+            text = raw[1:]
+            if old_file.startswith("patches/sdcpp/"):
+                if "/overlays/" in old_file and is_cpp_file(old_file):
+                    tgt = old_file.split("/overlays/", 1)[1]
+                    base_stripped = get_base_overlay_stripped(old_file)
+                    if 1 <= old_line <= len(base_stripped):
+                        s_ln = base_stripped[old_line - 1]
+                        if s_ln.strip():
+                            counts[(tgt, text, s_ln)] += 1
+                    else:
+                        syn_overlay_target = tgt
+                        syn_overlay_lines.append(text)
+                elif old_file.endswith(".patch"):
+                    pmap = get_base_patch_map(old_file)
+                    if pmap:
+                        entry = pmap.get(old_line)
+                        if entry is not None:
+                            kind, tgt, raw_ln, stripped_ln = entry
+                            if stripped_ln.strip():
+                                if kind == "+":
+                                    counts[(tgt, raw_ln, stripped_ln)] += 1
+                                else:
+                                    counts[(tgt, raw_ln, stripped_ln)] -= 1
+                    else:
+                        syn_patch_lines.append(text)
+            old_line += 1
+            old_rem -= 1
+        elif raw.startswith("+"):
+            new_rem -= 1
+        elif raw.startswith(" ") or (raw == "" and old_rem > 0 and new_rem > 0):
+            old_line += 1
+            old_rem -= 1
+            new_rem -= 1
+        elif raw.startswith("\\"):
+            continue
+        else:
+            flush_synthetic_hunk()
+            in_hunk = False
+            if raw.startswith("diff --git "):
+                old_file = ""
+            continue
+
+        if old_rem <= 0 and new_rem <= 0:
+            flush_synthetic_hunk()
+            in_hunk = False
+
+    flush_synthetic_hunk()
+    return {k: v for k, v in counts.items() if v > 0}
+
+
+def _is_sdcpp_patch_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    return norm.startswith("patches/sdcpp/") and norm.endswith(".patch")
+
+
+def _sdcpp_overlay_inner_path(rel_path: str) -> Optional[str]:
+    norm = rel_path.replace("\\", "/")
+    if norm.startswith("patches/sdcpp/") and "/overlays/" in norm:
+        return norm.split("/overlays/", 1)[1]
+    return None
+
+
+def _is_sdcpp_wire_protocol_file(inner_path: str) -> bool:
+    norm = inner_path.replace("\\", "/")
+    if norm in SDCPP_WIRE_PROTOCOL_EXACT:
+        return True
+    if norm.startswith("ggml/src/ggml-hexagon/htp/") and norm.endswith("-ops.h"):
+        return True
+    return False
+
+
+def _index_inner_patch_lines(
+    patch_lines: Sequence[str],
+) -> Dict[int, Tuple[str, str, str, bool]]:
+    """Map 1-based line numbers of a unified .patch file to inner diff metadata.
+
+    Returns {patch_lineno: (inner_path, inner_kind, inner_text, in_block_comment)}
+    for lines inside inner hunks, where inner_kind is '+', '-', or ' '.
+    """
+    info: Dict[int, Tuple[str, str, str, bool]] = {}
+    cur_inner_file = ""
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+    in_block_comment = False
+
+    for lineno, raw in enumerate(patch_lines, 1):
+        if not in_hunk:
+            if raw.startswith("diff --git "):
+                cur_inner_file = ""
+                in_block_comment = False
+                continue
+            if raw.startswith("+++ "):
+                p = raw[4:].strip().split("\t", 1)[0]
+                if p.startswith("b/"):
+                    p = p[2:]
+                if p != "/dev/null":
+                    cur_inner_file = p
+                continue
+            if raw.startswith("@@ "):
+                m = HUNK_HEADER_RE.match(raw)
+                if m:
+                    old_rem = int(m.group(2)) if m.group(2) is not None else 1
+                    new_rem = int(m.group(4)) if m.group(4) is not None else 1
+                    in_hunk = (old_rem > 0 or new_rem > 0)
+                    in_block_comment = False
+                continue
+            continue
+
+        if raw.startswith("+"):
+            body = raw[1:]
+            started_in_bc = in_block_comment
+            if not in_block_comment:
+                stripped_lc = strip_line_comments(body)
+                if "/*" in stripped_lc and "*/" not in stripped_lc[stripped_lc.find("/*") + 2 :]:
+                    in_block_comment = True
+            else:
+                if "*/" in body:
+                    in_block_comment = False
+            if cur_inner_file:
+                info[lineno] = (cur_inner_file, "+", body, started_in_bc)
+            new_rem -= 1
+        elif raw.startswith("-"):
+            body = raw[1:]
+            if cur_inner_file:
+                info[lineno] = (cur_inner_file, "-", body, False)
+            old_rem -= 1
+        elif raw.startswith(" ") or (raw == "" and old_rem > 0 and new_rem > 0):
+            body = raw[1:] if raw.startswith(" ") else ""
+            started_in_bc = in_block_comment
+            if not in_block_comment:
+                stripped_lc = strip_line_comments(body)
+                if "/*" in stripped_lc and "*/" not in stripped_lc[stripped_lc.find("/*") + 2 :]:
+                    in_block_comment = True
+            else:
+                if "*/" in body:
+                    in_block_comment = False
+            if cur_inner_file:
+                info[lineno] = (cur_inner_file, " ", body, started_in_bc)
+            old_rem -= 1
+            new_rem -= 1
+        elif raw.startswith("\\"):
+            continue
+        else:
+            in_hunk = False
+            in_block_comment = False
+            if raw.startswith("diff --git "):
+                cur_inner_file = ""
+            continue
+
+        if old_rem <= 0 and new_rem <= 0:
+            in_hunk = False
+            in_block_comment = False
+
+    return info
+
+
+def _strip_inner_patch_code_line(body: str, in_block_comment: bool) -> str:
+    if in_block_comment:
+        end_idx = body.find("*/")
+        if end_idx < 0:
+            return ""
+        body = body[end_idx + 2 :]
+    stripped = body.lstrip()
+    if stripped.startswith("*") and not stripped.startswith("*/") and not re.match(r"^\*\s*[A-Za-z_][A-Za-z0-9_]*\s*=", stripped):
+        return ""
+    return strip_string_literals(strip_line_comments(body))
+
+
+def _load_git_base_lines(
+    repo_root: Path,
+    rel_path: str,
+    base_ref: Optional[str],
+    base_cache: Dict[str, List[str]],
+) -> List[str]:
+    if rel_path in base_cache:
+        return base_cache[rel_path]
+    if not base_ref:
+        base_cache[rel_path] = []
+        return base_cache[rel_path]
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{base_ref}:{rel_path}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    base_cache[rel_path] = proc.stdout.splitlines() if proc.returncode == 0 else []
+    return base_cache[rel_path]
+
+
+def _resolve_base_sdcpp_abi_version(
+    repo_root: Path,
+    base_ref: Optional[str],
+) -> Optional[int]:
+    if not base_ref:
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-tree", "-r", "--name-only", base_ref, "--", "patches/sdcpp"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    versions: List[int] = []
+    base_cache: Dict[str, List[str]] = {}
+    for rel in proc.stdout.splitlines():
+        norm = rel.replace("\\", "/")
+        if _is_sdcpp_patch_path(norm):
+            blines = _load_git_base_lines(repo_root, norm, base_ref, base_cache)
+            if not blines:
+                continue
+            imap = _index_inner_patch_lines(blines)
+            for inner_path, inner_kind, inner_body, _ in imap.values():
+                if inner_kind == "+" and inner_path.replace("\\", "/") == "ggml/src/ggml-hexagon/htp/htp-ops.h":
+                    m_abi = HTP_IMG_ABI_DEFINE_RE.match(inner_body)
+                    if m_abi:
+                        versions.append(int(m_abi.group(1)))
+        elif _sdcpp_overlay_inner_path(norm) == "ggml/src/ggml-hexagon/htp/htp-ops.h":
+            blines = _load_git_base_lines(repo_root, norm, base_ref, base_cache)
+            for line in blines:
+                m_abi = HTP_IMG_ABI_DEFINE_RE.match(line)
+                if m_abi:
+                    versions.append(int(m_abi.group(1)))
+    return max(versions) if versions else None
+
+
+def _nearest_inner_patch_target(flines: Sequence[str], approx_lineno: int) -> str:
+    if not flines:
+        return ""
+    idx = min(max(approx_lineno, 1), len(flines)) - 1
+    while idx >= 0:
+        raw = flines[idx]
+        if raw.startswith("+++ "):
+            p = raw[4:].strip().split("\t", 1)[0]
+            if p.startswith("b/"):
+                p = p[2:]
+            return "" if p == "/dev/null" else p.replace("\\", "/")
+        if raw.startswith("diff --git "):
+            parts = raw.split()
+            if len(parts) >= 4 and parts[3].startswith("b/"):
+                return parts[3][2:].replace("\\", "/")
+            return ""
+        idx -= 1
+    return ""
+
+
+def run_sdcpp_wire_abi_ratchet(
+    repo_root: Path,
+    added_lines: Sequence[DiffLine],
+    file_cache: Optional[Dict[str, List[str]]] = None,
+    diff_events: Optional[Sequence[OuterDiffEvent]] = None,
+    removed_sdcpp_net: Optional[Dict[Tuple[str, str, str], int]] = None,
+    base_ref: Optional[str] = None,
+) -> List[Violation]:
+    """Enforce HTP_IMG_IFACE_ABI_VERSION bump when patches/sdcpp modifies HTP wire-protocol files."""
+    violations: List[Violation] = []
+    cache: Dict[str, List[str]] = file_cache if file_cache is not None else {}
+    base_cache: Dict[str, List[str]] = {}
+    stripped_cache: Dict[str, List[str]] = {}
+    remaining_removed: Dict[Tuple[str, str, str], int] = (
+        dict(removed_sdcpp_net) if removed_sdcpp_net else {}
+    )
+
+    patch_added_by_file: Dict[str, List[DiffLine]] = collections.defaultdict(list)
+    overlay_added_by_file: Dict[str, List[DiffLine]] = collections.defaultdict(list)
+    for dl in added_lines:
+        norm = dl.path.replace("\\", "/")
+        if _is_sdcpp_patch_path(norm):
+            patch_added_by_file[norm].append(dl)
+        else:
+            ov_inner = _sdcpp_overlay_inner_path(norm)
+            if ov_inner is not None and _is_sdcpp_wire_protocol_file(ov_inner):
+                overlay_added_by_file[norm].append(dl)
+
+    patch_removed_by_file: Dict[str, List[OuterDiffEvent]] = collections.defaultdict(list)
+    overlay_removed_by_file: Dict[str, List[OuterDiffEvent]] = collections.defaultdict(list)
+    if diff_events is not None:
+        for ev in diff_events:
+            norm = ev.path.replace("\\", "/")
+            if ev.kind != "-":
+                continue
+            if _is_sdcpp_patch_path(norm):
+                patch_removed_by_file[norm].append(ev)
+            else:
+                ov_inner = _sdcpp_overlay_inner_path(norm)
+                if ov_inner is not None and _is_sdcpp_wire_protocol_file(ov_inner):
+                    overlay_removed_by_file[norm].append(ev)
+
+    if (
+        not patch_added_by_file
+        and not patch_removed_by_file
+        and not overlay_added_by_file
+        and not overlay_removed_by_file
+    ):
+        return violations
+
+    added_wire_items: List[Tuple[str, str, Tuple[str, str, str]]] = []
+    removed_wire_items: List[Tuple[str, str, Tuple[str, str, str]]] = []
+    inner_abi_old_versions: List[int] = []
+    outer_abi_old_versions: List[int] = []
+    abi_new_versions: List[int] = []
+    abi_locations: List[str] = []
+
+    for patch_path, dls in patch_added_by_file.items():
+        flines = _load_file_lines(repo_root, patch_path, cache)
+        if flines:
+            inner_map = _index_inner_patch_lines(flines)
+        else:
+            synth_lines = [d.text for d in dls]
+            raw_map = _index_inner_patch_lines(synth_lines)
+            inner_map = {
+                dls[idx - 1].line_no: val
+                for idx, val in raw_map.items()
+                if 1 <= idx <= len(dls)
+            }
+
+        for dl in dls:
+            entry = inner_map.get(dl.line_no)
+            if entry is None:
+                continue
+            inner_path, inner_kind, inner_body, in_bc = entry
+            inner_norm = inner_path.replace("\\", "/")
+            loc = f"{patch_path}:{dl.line_no} ({inner_norm})"
+
+            if inner_norm == "ggml/src/ggml-hexagon/htp/htp-ops.h":
+                m_abi = HTP_IMG_ABI_DEFINE_RE.match(inner_body)
+                if m_abi:
+                    ver = int(m_abi.group(1))
+                    if inner_kind == "-":
+                        inner_abi_old_versions.append(ver)
+                        abi_locations.append(loc)
+                    elif inner_kind == "+":
+                        abi_new_versions.append(ver)
+                        abi_locations.append(loc)
+                    continue
+
+            code = _strip_inner_patch_code_line(inner_body, in_bc)
+            if not code.strip():
+                continue
+
+            if inner_kind in ("+", "-") and _is_sdcpp_wire_protocol_file(inner_norm):
+                added_wire_items.append((loc, inner_norm, (inner_norm, inner_kind, inner_body)))
+
+    for patch_path, evs in patch_removed_by_file.items():
+        blines = _load_git_base_lines(repo_root, patch_path, base_ref, base_cache)
+        if blines:
+            old_inner_map = _index_inner_patch_lines(blines)
+        else:
+            synth_lines = [e.text for e in evs]
+            raw_map = _index_inner_patch_lines(synth_lines)
+            old_inner_map = {
+                evs[idx - 1].line_no: val
+                for idx, val in raw_map.items()
+                if 1 <= idx <= len(evs)
+            }
+        cur_flines = _load_file_lines(repo_root, patch_path, cache) if not blines else []
+
+        for ev in evs:
+            entry = old_inner_map.get(ev.line_no)
+            if entry is None and cur_flines and ev.text[:1] in ("+", "-") and not ev.text.startswith(("+++", "---")):
+                inferred_target = _nearest_inner_patch_target(cur_flines, ev.line_no)
+                if inferred_target:
+                    entry = (inferred_target, ev.text[0], ev.text[1:], False)
+
+            if entry is None:
+                if ev.text.startswith("+"):
+                    m_abi = HTP_IMG_ABI_DEFINE_RE.match(ev.text[1:])
+                    if m_abi:
+                        outer_abi_old_versions.append(int(m_abi.group(1)))
+                        abi_locations.append(f"{patch_path}:{ev.line_no}")
+                continue
+
+            inner_path, inner_kind, inner_body, in_bc = entry
+            inner_norm = inner_path.replace("\\", "/")
+            loc = f"{patch_path}:{ev.line_no} ({inner_norm})"
+
+            if inner_norm == "ggml/src/ggml-hexagon/htp/htp-ops.h" and inner_kind == "+":
+                m_abi = HTP_IMG_ABI_DEFINE_RE.match(inner_body)
+                if m_abi:
+                    outer_abi_old_versions.append(int(m_abi.group(1)))
+                    abi_locations.append(loc)
+                    continue
+
+            code = _strip_inner_patch_code_line(inner_body, in_bc)
+            if not code.strip():
+                continue
+
+            if inner_kind in ("+", "-") and _is_sdcpp_wire_protocol_file(inner_norm):
+                removed_wire_items.append((loc, inner_norm, (inner_norm, inner_kind, inner_body)))
+
+    for ov_path, dls in overlay_added_by_file.items():
+        ov_inner = _sdcpp_overlay_inner_path(ov_path) or ""
+        flines = _load_file_lines(repo_root, ov_path, cache)
+        stripped_flines = _load_stripped_file_lines(flines, ov_path, stripped_cache)
+        for dl in dls:
+            loc = f"{ov_path}:{dl.line_no} ({ov_inner})"
+            if ov_inner == "ggml/src/ggml-hexagon/htp/htp-ops.h":
+                m_abi = HTP_IMG_ABI_DEFINE_RE.match(dl.text)
+                if m_abi:
+                    abi_new_versions.append(int(m_abi.group(1)))
+                    abi_locations.append(loc)
+                    continue
+            if 1 <= dl.line_no <= len(stripped_flines):
+                stripped_line = stripped_flines[dl.line_no - 1]
+            else:
+                stripped_line = strip_line_comments(dl.text)
+            code = strip_string_literals(stripped_line)
+            if not code.strip():
+                continue
+            added_wire_items.append((loc, ov_inner, (ov_inner, "+", dl.text)))
+
+    for ov_path, evs in overlay_removed_by_file.items():
+        ov_inner = _sdcpp_overlay_inner_path(ov_path) or ""
+        for ev in evs:
+            loc = f"{ov_path}:{ev.line_no} ({ov_inner})"
+            if ov_inner == "ggml/src/ggml-hexagon/htp/htp-ops.h":
+                m_abi = HTP_IMG_ABI_DEFINE_RE.match(ev.text)
+                if m_abi:
+                    inner_abi_old_versions.append(int(m_abi.group(1)))
+                    abi_locations.append(loc)
+                    continue
+            code = _strip_inner_patch_code_line(ev.text, False)
+            if not code.strip():
+                continue
+            removed_wire_items.append((loc, ov_inner, (ov_inner, "+", ev.text)))
+
+    # Net relocation cancellation: lossless moves of identical wire-protocol lines
+    # across patches/overlays cancel 1-to-1, while any net addition, deletion, or
+    # modification remains in wire_changes.
+    rem_key_counts = collections.Counter(key for _, _, key in removed_wire_items)
+    add_key_counts = collections.Counter(key for _, _, key in added_wire_items)
+    wire_changes: List[Tuple[str, str]] = []
+    for loc, inner_norm, key in added_wire_items:
+        if rem_key_counts[key] > 0:
+            rem_key_counts[key] -= 1
+            continue
+        if not removed_wire_items and remaining_removed and key[1] == "+":
+            reloc_key = (inner_norm, key[2], strip_line_comments(key[2]))
+            if remaining_removed.get(reloc_key, 0) > 0:
+                remaining_removed[reloc_key] -= 1
+                continue
+        wire_changes.append((loc, inner_norm))
+    for loc, inner_norm, key in removed_wire_items:
+        if add_key_counts[key] > 0:
+            add_key_counts[key] -= 1
+            continue
+        wire_changes.append((loc, inner_norm))
+
+    abi_old_versions = inner_abi_old_versions + outer_abi_old_versions
+    base_abi = _resolve_base_sdcpp_abi_version(repo_root, base_ref)
+
+    # Pure lossless relocation of an identical ABI define across files with zero
+    # net wire-protocol changes is not a downgrade.
+    pure_abi_relocation = (
+        not wire_changes
+        and not inner_abi_old_versions
+        and bool(outer_abi_old_versions)
+        and collections.Counter(outer_abi_old_versions) == collections.Counter(abi_new_versions)
+    )
+
+    reported_abi_violation = False
+    if abi_new_versions and not pure_abi_relocation:
+        if not abi_old_versions:
+            violations.append(
+                Violation(
+                    "diff_sdcpp_wire_abi_bump",
+                    abi_locations[0],
+                    "HTP_IMG_IFACE_ABI_VERSION must replace and strictly increment "
+                    "the previous definition (adding a #define without removing the "
+                    "prior version is rejected)",
+                )
+            )
+            reported_abi_violation = True
+        elif max(abi_new_versions) <= max(abi_old_versions) or (
+            base_abi is not None and max(abi_new_versions) <= base_abi
+        ):
+            eff_old = max(abi_old_versions + ([base_abi] if base_abi is not None else []))
+            violations.append(
+                Violation(
+                    "diff_sdcpp_wire_abi_bump",
+                    abi_locations[0],
+                    f"HTP_IMG_IFACE_ABI_VERSION must strictly increase "
+                    f"(old={eff_old}, new={max(abi_new_versions)})",
+                )
+            )
+            reported_abi_violation = True
+
+    if wire_changes and not reported_abi_violation:
+        bumped = bool(
+            abi_new_versions
+            and abi_old_versions
+            and max(abi_new_versions) > max(abi_old_versions)
+            and (base_abi is None or max(abi_new_versions) > base_abi)
+        )
+        if not bumped:
+            first_loc, first_inner = wire_changes[0]
+            violations.append(
+                Violation(
+                    "diff_sdcpp_wire_abi_bump",
+                    first_loc,
+                    f"wire-protocol file `{first_inner}` modified in patches/sdcpp without incrementing "
+                    "HTP_IMG_IFACE_ABI_VERSION in ggml/src/ggml-hexagon/htp/htp-ops.h",
+                )
+            )
+
+    return violations
+
+
 def run_diff_ratchet(
     repo_root: Path,
     added_lines: Sequence[DiffLine],
     file_cache: Optional[Dict[str, List[str]]] = None,
+    removed_sdcpp_net: Optional[Dict[Tuple[str, str, str], int]] = None,
+    diff_events: Optional[Sequence[OuterDiffEvent]] = None,
+    base_ref: Optional[str] = None,
 ) -> List[Violation]:
     violations: List[Violation] = []
     cache: Dict[str, List[str]] = file_cache if file_cache is not None else {}
     stripped_cache: Dict[str, List[str]] = {}
+    patch_index_cache: Dict[str, Tuple[List[Tuple[str, List[str], List[str]]], Dict[int, Tuple[int, int]]]] = {}
     kotlin_coro_cache: Dict[str, Tuple[List[str], set[int], str]] = {}
+    remaining_removed_sdcpp: Dict[Tuple[str, str, str], int] = (
+        dict(removed_sdcpp_net) if removed_sdcpp_net else {}
+    )
     android_jni_cpp_prefix = "Android-App/MobiInfer-Android/app/src/main/cpp/"
 
     setenv_prefixes = (
@@ -3900,6 +5502,7 @@ def run_diff_ratchet(
         "ggml/src/ggml-vulkan/",
         "tools/imagegen/",
         "tools/mtmd/",
+        "tools/omni/",
         "tools/server/",
         "src/",
         "common/speculative",
@@ -3910,6 +5513,7 @@ def run_diff_ratchet(
         "tools/server/",
         "tools/imagegen/",
         "tools/mtmd/",
+        "tools/omni/",
         "Android-App/MobiInfer-Android/app/src/main/cpp/",
         "src/",
         "common/speculative",
@@ -3922,11 +5526,13 @@ def run_diff_ratchet(
         "tools/server/",
         "tools/imagegen/",
         "tools/mtmd/",
+        "tools/omni/",
         "Android-App/MobiInfer-Android/app/src/main/cpp/",
     )
     getenv_prefixes = (
         "src/",
         "ggml/src/ggml-hexagon/",
+        "tools/omni/",
         "tools/server/",
         "common/",
         "Android-App/MobiInfer-Android/app/src/main/cpp/",
@@ -3944,37 +5550,76 @@ def run_diff_ratchet(
         path = dl.path.replace("\\", "/")
         loc = f"{path}:{dl.line_no}"
 
-        # A. Diff ratchet inside patches/sdcpp/*.patch (newly added '+' lines within C/C++ hunks)
-        if path.startswith("patches/sdcpp/") and path.endswith(".patch"):
-            if not dl.text.startswith("+") or dl.text.startswith("+++ "):
-                continue
-            flines = _load_file_lines(repo_root, path, cache)
-            inner_target, raw_recon, stripped_recon = _patch_section_context(flines, dl.line_no)
-            if inner_target:
-                if not is_cpp_file(inner_target) or is_test_path(inner_target):
+        # A. Diff ratchet inside patches/sdcpp/**/*.patch and patches/sdcpp/**/overlays/**/*.{c,cc,cpp,h,hpp}
+        is_sdcpp_patch = path.startswith("patches/sdcpp/") and path.endswith(".patch")
+        is_sdcpp_overlay = (
+            path.startswith("patches/sdcpp/")
+            and "/overlays/" in path
+            and is_cpp_file(path)
+        )
+        if is_sdcpp_patch or is_sdcpp_overlay:
+            if is_sdcpp_patch:
+                if not dl.text.startswith("+") or dl.text.startswith("+++ "):
                     continue
-                raw_inner = raw_recon[-1] if raw_recon else dl.text[1:]
-                code = strip_string_literals(stripped_recon[-1] if stripped_recon else strip_line_comments(raw_inner))
-                recon_lineno = len(stripped_recon)
-            elif flines:
-                # Patch file exists on disk, so this line is outside any non-/dev/null C++ hunk
-                # (e.g., git format-patch commit message prose before the first `diff --git`).
-                continue
+                flines = _load_file_lines(repo_root, path, cache)
+                if flines:
+                    if path not in patch_index_cache:
+                        patch_index_cache[path] = _build_patch_file_index(flines)
+                    sections, line_map = patch_index_cache[path]
+                    hit = line_map.get(dl.line_no)
+                    if hit is None:
+                        # Patch file exists on disk, so this line is outside any non-/dev/null C++ hunk
+                        # (e.g., git format-patch commit message prose before the first `diff --git`).
+                        continue
+                    sec_idx, recon_lineno = hit
+                    inner_target, raw_recon, stripped_recon = sections[sec_idx]
+                    if not is_cpp_file(inner_target) or is_test_path(inner_target):
+                        continue
+                    raw_inner = raw_recon[recon_lineno - 1]
+                    stripped_line = stripped_recon[recon_lineno - 1]
+                    code = strip_string_literals(stripped_line)
+                else:
+                    # Fallback only when full patch file is unavailable on disk (synthetic diff-only test).
+                    inner_target = ""
+                    raw_recon = []
+                    stripped_recon = []
+                    raw_inner = dl.text[1:]
+                    stripped_line = strip_line_comments(raw_inner)
+                    code = strip_string_literals(stripped_line)
+                    recon_lineno = 0
+                scope_label = "patches/sdcpp/**/*.patch"
             else:
-                # Fallback only when full patch file is unavailable on disk (synthetic diff-only test).
-                raw_inner = dl.text[1:]
-                code = strip_string_literals(strip_line_comments(raw_inner))
-                recon_lineno = 0
+                inner_target = path.split("/overlays/", 1)[1]
+                if is_test_path(inner_target):
+                    continue
+                flines = _load_file_lines(repo_root, path, cache)
+                stripped_flines = _load_stripped_file_lines(flines, path, stripped_cache)
+                raw_inner = dl.text
+                if 1 <= dl.line_no <= len(stripped_flines):
+                    stripped_line = stripped_flines[dl.line_no - 1]
+                else:
+                    stripped_line = strip_line_comments(raw_inner)
+                code = strip_string_literals(stripped_line)
+                raw_recon = flines
+                stripped_recon = stripped_flines
+                recon_lineno = dl.line_no
+                scope_label = "patches/sdcpp/**/overlays/**"
 
             if not code.strip():
                 continue
+
+            if inner_target and remaining_removed_sdcpp:
+                reloc_key = (inner_target, raw_inner, stripped_line)
+                if remaining_removed_sdcpp.get(reloc_key, 0) > 0:
+                    remaining_removed_sdcpp[reloc_key] -= 1
+                    continue
 
             if NEW_ABORT_RE.search(code):
                 violations.append(
                     Violation(
                         "diff_no_new_abort",
                         loc,
-                        "new GGML_ABORT()/abort() forbidden in patches/sdcpp/*.patch (propagate error status instead)",
+                        f"new GGML_ABORT()/abort() forbidden in {scope_label} (propagate error status instead)",
                     )
                 )
             if BARE_SETENV_RE.search(code) and not _has_line_or_prev_comment(
@@ -3984,7 +5629,7 @@ def run_diff_ratchet(
                     Violation(
                         "diff_no_bare_setenv",
                         loc,
-                        "new bare setenv()/unsetenv() forbidden in patches/sdcpp/*.patch "
+                        f"new bare setenv()/unsetenv() forbidden in {scope_label} "
                         "(use ScopedEnvGuard or add `// ci-allow-env` justification)",
                     )
                 )
@@ -3993,7 +5638,22 @@ def run_diff_ratchet(
                     Violation(
                         "diff_no_new_atoi",
                         loc,
-                        "new atoi/atol/atoll forbidden in patches/sdcpp/*.patch (use checked strtol/strtoll helper)",
+                        f"new atoi/atol/atoll forbidden in {scope_label} (use checked strtol/strtoll helper)",
+                    )
+                )
+            if (
+                inner_target.replace("\\", "/") not in SDCPP_GETENV_EXEMPT_FILES
+                and RAW_GETENV_RE.search(code)
+                and not _has_line_or_prev_comment(
+                    raw_inner, raw_recon, recon_lineno, ALLOW_ENV_COMMENT_RE
+                )
+            ):
+                violations.append(
+                    Violation(
+                        "diff_no_raw_getenv",
+                        loc,
+                        f"new raw getenv() forbidden in {scope_label} outside ggml-hexagon-sd-config.h "
+                        "(read via config struct or add `// ci-allow-env` justification)",
                     )
                 )
             if IO_URING_RE.search(code):
@@ -4003,7 +5663,7 @@ def run_diff_ratchet(
                         Violation(
                             "diff_no_android_io_uring",
                             loc,
-                            "io_uring is blocked by Android seccomp (EACCES); do not use in patches/sdcpp/*.patch",
+                            f"io_uring is blocked by Android seccomp (EACCES); do not use in {scope_label}",
                         )
                     )
             if MALLOPT_CALL_RE.search(code):
@@ -4014,7 +5674,7 @@ def run_diff_ratchet(
                         Violation(
                             "diff_no_unguarded_mallopt",
                             loc,
-                            "mallopt() in patches/sdcpp/*.patch requires active `__ANDROID_API__ >= 26` guard "
+                            f"mallopt() in {scope_label} requires active `__ANDROID_API__ >= 26` guard "
                             "or `dlsym(..., \"mallopt\")`",
                         )
                     )
@@ -4300,6 +5960,18 @@ def run_diff_ratchet(
     # 9. Model-ID prefix/substring branching ratchet (Android Java/Kotlin + C++)
     violations.extend(_check_diff_model_id_prefix_branching(repo_root, added_lines, cache, stripped_cache))
 
+    # 10. sdcpp HTP wire-protocol ABI bump ratchet (patches + overlays)
+    violations.extend(
+        run_sdcpp_wire_abi_ratchet(
+            repo_root,
+            added_lines,
+            file_cache=cache,
+            diff_events=diff_events,
+            removed_sdcpp_net=removed_sdcpp_net,
+            base_ref=base_ref,
+        )
+    )
+
     return violations
 
 
@@ -4376,9 +6048,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     added_count = 0
     if diff_text is not None:
-        added_lines = parse_added_diff_lines(diff_text)
+        diff_events = parse_diff_events(diff_text)
+        added_lines = [DiffLine(ev.path, ev.line_no, ev.text) for ev in diff_events if ev.kind == "+"]
         added_count = len(added_lines)
-        violations.extend(run_diff_ratchet(repo_root, added_lines))
+        removed_sdcpp_net = parse_removed_sdcpp_net_lines(
+            diff_text, repo_root=repo_root, base_ref=args.base
+        )
+        violations.extend(
+            run_diff_ratchet(
+                repo_root,
+                added_lines,
+                removed_sdcpp_net=removed_sdcpp_net,
+                diff_events=diff_events,
+                base_ref=args.base,
+            )
+        )
 
     if violations:
         print(f"STATIC GUARDS FAILED ({len(violations)} violation(s)):", file=sys.stderr)

@@ -1,0 +1,5 @@
+layer_id = "models/flux"
+owned_prefixes = [
+  "src/model/diffusion/flux",
+  "src/model/vae/flux",
+]

@@ -47,6 +47,11 @@ struct llama_kv_snapshot_context_spec {
     uint32_t    format_ver = 1;
 };
 
+// Host captures, including the state_seq_get_data memory magic and sequence ID.
+struct llama_kv_snapshot_capture {
+    std::vector<uint8_t> target, draft;
+};
+
 struct llama_kv_snapshot_entry_info {
     std::string key;
     std::string spec_hash;
@@ -104,6 +109,10 @@ public:
             ggml_type             type_k,
             ggml_type             type_v);
 
+    // Opt-in stricter spec: effective memory types, batching, SWA and recurrent execution config.
+    static llama_kv_snapshot_context_spec make_runtime_spec(
+            const llama_context * ctx, const std::string & model_id, ggml_type type_k, ggml_type type_v);
+
     // Compute a 64-hex-char SHA-256 digest of the context compatibility spec.
     static std::string compute_spec_hash(const llama_kv_snapshot_context_spec & spec);
 
@@ -139,6 +148,14 @@ public:
             const llama_kv_snapshot_context_spec * dft_spec      = nullptr,
             uint64_t                             * out_dft_bytes = nullptr);
 
+    // Persist immutable state_seq_get_data() captures without touching live contexts.
+    // Caller guarantees tokens/spec describe the captures (flags=0, sequence 0).
+    bool save_captured_snapshot(
+            const std::vector<uint8_t> & state, const std::vector<llama_token> & tokens,
+            const llama_kv_snapshot_context_spec & spec,
+            const std::vector<uint8_t> & draft = {},
+            const llama_kv_snapshot_context_spec * dft_spec = nullptr);
+
     // Validate compatibility spec, path containment, file integrity, and load sequence
     // `seq_id` into `ctx` (and optionally `ctx_dft` when a matching `.dft.bin` sidecar
     // exists). On success, updates LRU last_used timestamp, populates `out_tokens` (if
@@ -149,6 +166,8 @@ public:
     // snapshot header before succeeding.
     // Corrupt/truncated/mismatched files are rejected cleanly (and corrupt files removed
     // from disk/index) without leaving partial sequence state in `ctx` or `ctx_dft`.
+    // With out_capture, read each validated file once and restore from those bytes.
+    // Outputs are published only after successful restoration; empty on failure.
     bool load_session_snapshot(
             llama_context                        * ctx,
             llama_seq_id                           seq_id,
@@ -160,7 +179,8 @@ public:
             llama_context                        * ctx_dft           = nullptr,
             const llama_kv_snapshot_context_spec * dft_spec          = nullptr,
             bool                                   require_draft     = false,
-            bool                                 * out_dft_restored  = nullptr);
+            bool                                 * out_dft_restored  = nullptr,
+            llama_kv_snapshot_capture            * out_capture       = nullptr);
 
     // Remove a single snapshot by key. Returns true if an entry existed and was removed.
     bool remove_snapshot(const std::string & key);
@@ -182,6 +202,12 @@ public:
     std::vector<llama_kv_snapshot_entry_info> list_entries() const;
 
 private:
+    bool save_snapshot_impl(
+            llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens,
+            const llama_kv_snapshot_context_spec & spec, std::string * out_key, uint64_t * out_bytes,
+            llama_context * ctx_dft, const llama_kv_snapshot_context_spec * dft_spec, uint64_t * out_dft_bytes,
+            const std::vector<uint8_t> * state = nullptr, const std::vector<uint8_t> * draft = nullptr);
+
     struct entry_record {
         std::string key;
         std::string spec_hash;

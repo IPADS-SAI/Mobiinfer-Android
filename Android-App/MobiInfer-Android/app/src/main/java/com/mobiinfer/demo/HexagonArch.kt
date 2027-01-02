@@ -87,6 +87,15 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
             findSocMatch(soc)?.first?.arch
 
         /**
+         * True when [soc] matches a verified, adapted NPU SoC in [SOC_SPECS]
+         * (`arch != null`). Unlisted SoCs (such as `SM8735` / Snapdragon 8s Gen 4)
+         * return `false` even when hardware probing detects `HTP0 >= v73`, so
+         * `AUTO` mode defaults safely to Vulkan until explicitly verified.
+         */
+        fun isVerifiedNpuSoc(soc: String): Boolean =
+            fromSocModel(soc) != null
+
+        /**
          * Resolves the active Hexagon HTP arch, preferring the hardware-probed
          * [backendDescription] when present and falling back to [socModel].
          */

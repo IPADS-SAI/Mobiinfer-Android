@@ -39,6 +39,9 @@ data class ExtraFileSource(
     val remotePath: String,
 )
 
+internal fun shouldShowChatWebSearchToggle(model: ModelInfo?): Boolean =
+    model != null && !model.isImage && !model.isH3Video && !model.isTts
+
 /** One selected tier on one backend. No independent copies of the package metadata. */
 data class ModelInfo(
     val variant: ModelVariant,
@@ -115,6 +118,7 @@ data class ModelInfo(
     val hfRepo get() = weights.source.hfRepo
     val msBranch get() = weights.source.msBranch
     val hfBranch get() = weights.source.hfBranch
+    val hfSubdir get() = weights.source.hfSubdir
     val hasRemoteSources get() = !hfRepo.isNullOrBlank() || !msRepo.isNullOrBlank()
     val hasDirectUrls: Boolean
         get() = if (isTextOnly) !gguf.directUrl.isNullOrBlank()
@@ -138,6 +142,53 @@ data class ModelInfo(
     val draftSha256 get() = moe?.draft?.sha256
     val draftOptionalForInference get() = moe?.draft?.optional == true
     val supplementalDraftSha256 get() = moe?.supplementalDraftSha256
+    val bundleSidecars: List<PackageFile> get() = moe?.bundleSidecars.orEmpty()
+
+    private val normalizedHfSubdir: String? =
+        hfSubdir?.trim()?.trim('/')?.takeIf { it.isNotEmpty() }
+
+    private val hfPathOverrides: Map<String, String> = buildMap {
+        fun register(file: PackageFile?) {
+            val hf = file?.hfPath ?: return
+            put(file.path, hf)
+            if (file.remotePath != file.path) put(file.remotePath, hf)
+        }
+        register(gguf)
+        register(projector)
+        register(acoustic)
+        register(moe?.draft)
+        for (sidecar in bundleSidecars) {
+            register(sidecar)
+        }
+    }
+
+    private val hfManifestPathToLocal: Map<String, String> = buildMap {
+        fun register(file: PackageFile?) {
+            val hf = file?.hfPath ?: return
+            put(hf, file.path)
+            val subdir = normalizedHfSubdir
+            if (subdir != null && hf.startsWith("$subdir/")) {
+                put(hf.removePrefix("$subdir/"), file.path)
+            }
+        }
+        register(gguf)
+        register(projector)
+        register(acoustic)
+        register(moe?.draft)
+        for (sidecar in bundleSidecars) {
+            register(sidecar)
+        }
+    }
+
+    internal fun hfRemotePathFor(localPath: String): String {
+        hfPathOverrides[localPath]?.let { return it }
+        val subdir = normalizedHfSubdir ?: return localPath
+        val cleanLocal = localPath.trimStart('/')
+        return if (cleanLocal.isEmpty()) localPath else "$subdir/$cleanLocal"
+    }
+
+    internal fun localPathForHfManifestEntry(manifestPath: String): String =
+        hfManifestPathToLocal[manifestPath] ?: manifestPath
 
     internal fun missingRequiredDraftFile(bundle: File) = moe?.draft?.missingFrom(bundle)
     internal fun missingRequiredMmprojFile(bundle: File): File? {
@@ -165,7 +216,7 @@ data class ModelInfo(
     val supportsVideo get() = capabilities.video
     val isHybridGdn get() = capabilities.hybridGdn
     val supportsUltraLongContext get() = capabilities.ultraLongContext
-    val supportsThinking get() = capabilities.thinking
+    val supportsThinking get() = capabilities.thinking && !isImage && !isH3Video && !isTts
     val maxContextSize get() = capabilities.contextLimit ?: when {
         supportsUltraLongContext -> LlamaEngine.MAX_ULTRA_LONG_CONTEXT_SIZE
         isHybridGdn -> LlamaEngine.MAX_LONG_CONTEXT_SIZE

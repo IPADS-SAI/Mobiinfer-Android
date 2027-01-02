@@ -96,6 +96,10 @@ struct common_speculative_draft_params {
 
     // Enable the duplex DSpark confidence policy for this draft request.
     bool duplex_first_row_p_min_cal = false;
+
+    // Output: at least one DSpark attempt rejected its first confidence row.
+    // Reset by common_speculative_draft; meaningful to callers only for empty results.
+    bool first_row_confidence_rejected = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -120,6 +124,10 @@ bool common_speculative_process_rows(
 // Test-only hook: after skipping `skip` calls, force the next `count` calls to
 // common_speculative_process[_rows]() to fail immediately (0 disables injection).
 void common_speculative_set_test_fail_process_count(int count, int skip = 0);
+
+// Test-only hook: after skipping `skip` calls, force the next `count` calls to
+// common_speculative_finish() to fail immediately (0 disables injection).
+void common_speculative_set_test_fail_finish_count(int count, int skip = 0);
 
 // record a non-primary DDTree branch win for statistics reporting
 void common_speculative_ddtree_record_branch_win(common_speculative * spec);

@@ -783,6 +783,174 @@ static void multistripe_mask_retention(uint8_t * vtcm_base, size_t vtcm_budget, 
     free(mask);
 }
 
+static void multistripe_skip_empty_stripes(uint8_t * vtcm_base, uint32_t n_hvx) {
+    printf("\n--- [6] Multi-Stripe Pass 2 Empty-Stripe Skipping (32K..128K Sink+Local / Boundary) ---\n");
+    const uint32_t max_m    = 16u;
+    const uint32_t max_nek1 = 131072u;
+    const uint32_t Bc       = 1024u;
+    const size_t   mask_row_stride  = hex_align_up((size_t) Bc * sizeof(__fp16), 128u) / sizeof(__fp16);
+    const size_t   dst_bytes        = 1u << 20;
+    __fp16 * const dst              = (__fp16 *) (vtcm_base + (2u << 20));
+    __fp16 * const mask             = (__fp16 *) memalign(
+        128u, hex_round_up((size_t) max_m * max_nek1 * sizeof(__fp16), 128u));
+    CHECK(mask != NULL, "skip-empty-stripes mask alloc failed");
+    if (mask == NULL) return;
+
+    const struct {
+        const char * name;
+        uint32_t     nek1;
+        uint32_t     M;
+        size_t       scratch_bytes;
+        uint32_t     n_ranges;
+        uint32_t     ranges[3][2];
+        uint32_t     exp_p2_stripes;
+    } cases[] = {
+        { "32K-M8-sink+loc ",  32768u,  8u, 128u << 10, 2u, { { 0u,   64u }, {  32512u,  32768u }, { 0u, 0u } }, 2u },
+        { "64K-M8-sink+loc ",  65536u,  8u, 128u << 10, 2u, { { 0u,   64u }, {  65280u,  65536u }, { 0u, 0u } }, 2u },
+        { "128K-M8-sink+loc", 131072u,  8u, 128u << 10, 2u, { { 0u,   64u }, { 130816u, 131072u }, { 0u, 0u } }, 2u },
+        { "128K-M16-sink+lo", 131072u, 16u,   1u << 20, 2u, { { 0u,  128u }, { 130560u, 131072u }, { 0u, 0u } }, 2u },
+        { "64K-M8-head-only",  65536u,  8u, 128u << 10, 1u, { { 0u,  128u }, {      0u,      0u }, { 0u, 0u } }, 1u },
+        { "64K-M8-tail-only",  65536u,  8u, 128u << 10, 1u, { { 65408u, 65536u }, { 0u,      0u }, { 0u, 0u } }, 1u },
+        { "64K-M8-cross-bdy",  65536u,  8u, 128u << 10, 3u, { { 0u,   32u }, {  24560u,  24592u }, { 65504u, 65536u } }, 4u },
+    };
+
+    printf("  %-16s | %6s %2s | %7s | %8s | %8s | %9s | %9s | %4s\n",
+           "Case", "nek1", "M", "P2/Tot", "P2-KiB", "Tot-KiB", "ScanP2", "TotCyc", "mism");
+
+    struct hmx_fa_ddr_spad * const ddr = (struct hmx_fa_ddr_spad *) g_ddr_spad;
+    static uint8_t  covered[131072u];
+    static uint32_t cols[4096u];
+
+    for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const uint32_t nek1 = cases[ci].nek1;
+        const uint32_t M    = cases[ci].M;
+        const size_t   sc   = cases[ci].scratch_bytes;
+
+        // Fill -inf then paint active ranges with position-dependent finite fp16 bias.
+        uint16_t * const m_u16 = (uint16_t *) mask;
+        const size_t     n_el  = (size_t) M * nek1;
+        for (size_t k = 0u; k < n_el; ++k) {
+            m_u16[k] = 0xfc00u;
+        }
+        for (uint32_t ri = 0u; ri < cases[ci].n_ranges; ++ri) {
+            const uint32_t lo = cases[ci].ranges[ri][0];
+            const uint32_t hi = cases[ci].ranges[ri][1];
+            for (uint32_t r = 0u; r < M; ++r) {
+                for (uint32_t c = lo; c < hi; ++c) {
+                    m_u16[(size_t) r * nek1 + c] = ms_active_bias_bits(r, c);
+                }
+            }
+        }
+
+        const size_t row_cap_a = (sc / M) & ~(size_t) 127u;
+        const size_t row_cap_b = (size_t) DMA_MAX_2D_ROW_SIZE & ~(size_t) 127u;
+        const size_t max_row_stride_cap = (row_cap_a < row_cap_b) ? row_cap_a : row_cap_b;
+        uint32_t     max_stripe_cols    = (uint32_t) ((max_row_stride_cap / sizeof(__fp16)) & ~(size_t) 63u);
+        if (max_stripe_cols > FA_SPARSE_MAX_STRIPE_COLS) max_stripe_cols = FA_SPARSE_MAX_STRIPE_COLS;
+        const uint32_t n_stripes   = (nek1 + max_stripe_cols - 1u) / max_stripe_cols;
+        const uint64_t pass1_bytes = (uint64_t) M * (uint64_t) nek1 * sizeof(__fp16);
+        const uint64_t exp_p2_b    = (uint64_t) cases[ci].exp_p2_stripes * (uint64_t) M * (uint64_t) max_stripe_cols * sizeof(__fp16);
+
+        struct htp_tensor tm;
+        memset(&tm, 0, sizeof(tm));
+        tm.type  = HTP_TYPE_F16;
+        tm.ne[0] = nek1; tm.ne[1] = M; tm.ne[2] = 1u; tm.ne[3] = 1u;
+        tm.nb[0] = sizeof(__fp16);
+        tm.nb[1] = (size_t) nek1 * sizeof(__fp16);
+        tm.nb[2] = (size_t) M * tm.nb[1];
+        tm.nb[3] = tm.nb[2];
+        tm.data  = (dma_addr_t) (uintptr_t) mask;
+
+        static dma_queue dq;
+        memset(&dq, 0, sizeof(dq));
+        memset(&g_prof, 0, sizeof(g_prof));
+        g_sim_dma_cap = 256u;
+        g_sim_mask_lo = (uint64_t) (uintptr_t) mask;
+        g_sim_mask_hi = g_sim_mask_lo + (uint64_t) M * tm.nb[1];
+
+        size_t   chk_elems = 0u;
+        __fp16 * mask_base = NULL;
+        const uint32_t budget = (uint32_t) (((uint64_t) nek1 * 75u) / 100u);
+        const uint64_t t0 = hexagon_sim_read_pcycles();
+        const uint32_t n_chunks = fa_scan_compact_sparse_runs(
+            (work_queue_t) (uintptr_t) 1, n_hvx, &dq, &tm,
+            0u, M, 0u, nek1, Bc,
+            FA_SPARSE_MAX_RUNS_PER_CHK, budget, FA_SPARSE_GAP_BRIDGE_BLK4,
+            vtcm_base, sc,
+            dst, dst_bytes,
+            NULL, 0u,
+            mask_row_stride,
+            ddr->sparse_runs, ddr->sparse_chunk_run_begin, ddr->sparse_chunk_kv_rows,
+            &chk_elems, &mask_base,
+            0u, NULL, NULL, NULL, NULL);
+        const uint64_t dt = hexagon_sim_read_pcycles() - t0;
+
+        const uint32_t pass2_descs = (dq.mask_descs >= n_stripes) ? (dq.mask_descs - n_stripes) : 0u;
+        const uint64_t pass2_bytes = (dq.mask_bytes >= pass1_bytes) ? (dq.mask_bytes - pass1_bytes) : 0u;
+
+        uint32_t mism = 0u;
+        if (n_chunks > 0u && mask_base != NULL) {
+            memset(covered, 0, nek1);
+            for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                const uint32_t rb = ddr->sparse_chunk_run_begin[ch];
+                const uint32_t re = ddr->sparse_chunk_run_begin[ch + 1u];
+                uint32_t ncols = 0u;
+                for (uint32_t ri = rb; ri < re; ++ri) {
+                    const uint32_t rs = ddr->sparse_runs[ri].start;
+                    const uint32_t rl = ddr->sparse_runs[ri].len;
+                    if (rl == 0u || rs >= nek1 || rl > nek1 - rs) { mism++; continue; }
+                    for (uint32_t k = 0u; k < rl; ++k) {
+                        if (covered[rs + k]) mism++;
+                        covered[rs + k] = 1u;
+                        if (ncols < 4096u) cols[ncols] = rs + k;
+                        ncols++;
+                    }
+                }
+                if (ncols != ddr->sparse_chunk_kv_rows[ch]) mism++;
+                if (ncols > 4096u || ncols > Bc) { mism += ncols; continue; }
+                for (uint32_t r = 0u; r < M; ++r) {
+                    const uint16_t * const src_row = m_u16 + (size_t) r * nek1;
+                    const uint16_t * const dst_row = ((const uint16_t *) mask_base) +
+                                                     (size_t) ch * chk_elems + (size_t) r * mask_row_stride;
+                    for (uint32_t k = 0u; k < ncols; ++k) {
+                        if (src_row[cols[k]] != dst_row[k]) mism++;
+                    }
+                }
+            }
+            for (uint32_t c = 0u; c < nek1; ++c) {
+                if (covered[c]) continue;
+                for (uint32_t r = 0u; r < M; ++r) {
+                    if (m_u16[(size_t) r * nek1 + c] != 0xfc00u) { mism++; break; }
+                }
+            }
+        } else {
+            mism = 1u;
+        }
+
+        printf("  %-16s | %6u %2u | %3u/%-3u | %8llu | %8llu | %9llu | %9llu | %4u\n",
+               cases[ci].name, (unsigned) nek1, (unsigned) M,
+               (unsigned) pass2_descs, (unsigned) n_stripes,
+               (unsigned long long) (pass2_bytes >> 10),
+               (unsigned long long) (dq.mask_bytes >> 10),
+               (unsigned long long) g_prof.scan_p2_cyc,
+               (unsigned long long) dt,
+               (unsigned) mism);
+
+        CHECK(n_stripes > 1u, "%s: expected multi-stripe (got %u)", cases[ci].name, (unsigned) n_stripes);
+        CHECK(dma_queue_empty(&dq) && dq.overflows == 0u, "%s: DMA error pending=%u ovf=%u",
+              cases[ci].name, (unsigned) dma_queue_depth(&dq), (unsigned) dq.overflows);
+        CHECK(n_chunks > 0u, "%s: sparse scan unexpectedly bailed out", cases[ci].name);
+        CHECK(mism == 0u, "%s: %u compacted mask mismatches", cases[ci].name, (unsigned) mism);
+        CHECK(pass2_descs == cases[ci].exp_p2_stripes,
+              "%s: Pass 2 mask DMA descriptors %u != expected %u (empty middle stripes not skipped)",
+              cases[ci].name, (unsigned) pass2_descs, (unsigned) cases[ci].exp_p2_stripes);
+        CHECK(pass2_bytes == exp_p2_b,
+              "%s: Pass 2 mask DMA bytes %llu != expected %llu",
+              cases[ci].name, (unsigned long long) pass2_bytes, (unsigned long long) exp_p2_b);
+    }
+    free(mask);
+}
+
 typedef struct {
     uint64_t hvx_ctrl_pcycles;   // pure HVX + control (excludes sim_dma_copy & HMX emu)
     uint64_t hvx_dma_pcycles;    // HVX + sim_dma_copy (excludes HMX emu)
@@ -1531,6 +1699,8 @@ int main(int argc, char ** argv) {
             }
         }
     }
+
+    multistripe_skip_empty_stripes(vtcm_base, n_hvx);
 
     if (g_failures == 0) {
         printf("\ntest-fa-sparse-dma-sim (arch=v%d, %s): PASS\n",

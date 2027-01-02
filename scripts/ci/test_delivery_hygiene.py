@@ -103,6 +103,49 @@ class DeliveryHygieneTest(unittest.TestCase):
         violations = MODULE.check_delivery(self.repo, self.base, self.base)
         self.assertTrue(any("audit document" in item for item in violations))
 
+    def test_extended_baseline_subject_is_rejected(self):
+        head = self.commit(
+            "chore(agent): baseline — the task worktree started here",
+            "Signed-off-by: Test Contributor <test@example.com>",
+        )
+        violations = MODULE.check_delivery(self.repo, self.base, head)
+        self.assertTrue(any("baseline" in item for item in violations))
+
+    def test_skip_dco_allows_unsigned_squash_but_enforces_other_rules(self):
+        unsigned = self.commit("feat: automated squash merge (#999)")
+        self.assertEqual(MODULE.check_delivery(self.repo, self.base, unsigned, check_dco=False), [])
+        rc = MODULE.main(["--repo", str(self.repo), "--base", self.base, "--head", unsigned, "--skip-dco"])
+        self.assertEqual(rc, 0)
+
+        baseline = self.commit("chore(agent): baseline — local marker")
+        violations = MODULE.check_delivery(self.repo, unsigned, baseline, check_dco=False)
+        self.assertTrue(any("baseline" in item for item in violations))
+        rc_fail = MODULE.main(["--repo", str(self.repo), "--base", unsigned, "--head", baseline, "--skip-dco"])
+        self.assertEqual(rc_fail, 1)
+
+    def test_invalid_git_ref_returns_error_code(self):
+        rc = MODULE.main(["--repo", str(self.repo), "--base", "nonexistent-ref-xyz", "--head", "HEAD"])
+        self.assertEqual(rc, 2)
+
+    def test_signoff_matches_by_email_regardless_of_display_name(self):
+        head = self.commit(
+            "test: alias display name",
+            "Signed-off-by: Different Display Name <TEST@example.com>",
+        )
+        self.assertEqual(MODULE.check_delivery(self.repo, self.base, head), [])
+
+    def test_signoff_rejects_different_email_or_malformed_trailer(self):
+        for body in (
+            "Signed-off-by: Test Contributor <other@example.com>",
+            "Signed-off-by: <test@example.com>",
+            "Signed-off-by: Test Contributor",
+        ):
+            with self.subTest(body=body):
+                base = self.git("rev-parse", "HEAD")
+                head = self.commit(f"test: bad trailer {base[:7]}", body)
+                violations = MODULE.check_delivery(self.repo, base, head)
+                self.assertTrue(any("Signed-off-by" in item for item in violations), violations)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,17 @@
+layer_id = "upstream-fixes"
+owned_prefixes = [
+  "ggml/include/ggml.h",
+  "ggml/include/ggml-backend.h",
+  "ggml/include/ggml-rpc.h",
+  "ggml/src/ggml.c",
+  "ggml/src/ggml-quants.c",
+  "ggml/src/ggml-backend.cpp",
+  "ggml/src/ggml-backend-impl.h",
+  "ggml/src/ggml-cpu/",
+  "ggml/src/ggml-hexagon/CMakeLists.txt",
+  "ggml/tests/",
+  "src/core/physical_cores.h",
+  "src/core/util.cpp",
+  "src/model_io/",
+  "src/tokenizers/",
+]

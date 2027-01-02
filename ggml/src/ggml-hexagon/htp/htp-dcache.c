@@ -51,12 +51,10 @@ static void l2flush_multi_worker(const htp_thread_t * th, unsigned int n, unsign
             continue;
         }
 
-        const uint32_t s = rg->start + (lo - rb_first) * HTP_DCACHE_BLOCK_SIZE;
-        uint32_t       e = rg->start + (hi - rb_first) * HTP_DCACHE_BLOCK_SIZE;
-        if (e > rg->end) {
-            e = rg->end;
-        }
-        hex_l2flush((void *) (uintptr_t) s, e - s);
+        uint32_t s    = 0;
+        uint32_t size = 0;
+        htp_dcache_l2flush_chunk(rg, lo, hi, &s, &size);
+        hex_l2flush((void *) (uintptr_t) s, size);
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_L2FLUSH, gb_first);

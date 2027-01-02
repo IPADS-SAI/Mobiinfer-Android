@@ -35,20 +35,22 @@ object H3VideoMuxer {
         channels: Int,
         sampleCount: Long,
         outFile: File,
+        isCancelled: () -> Boolean = { false },
     ): Boolean {
         return try {
             outFile.parentFile?.mkdirs()
-            val video = encodeVideo(rgb, width, height, frames, fps) ?: return false
-            val audio = if (pcm.isNotEmpty() && sampleRate > 0 && channels > 0 && sampleCount > 0)
-                encodeAudio(pcm, sampleRate, channels, sampleCount) else null
-            writeMp4(outFile, video, audio)
+            val video = encodeVideo(rgb, width, height, frames, fps, isCancelled) ?: return false
+            val audio = if (isCancelled()) return false else encodeAudio(pcm, sampleRate, channels, sampleCount, isCancelled)
+            if (isCancelled()) false else writeMp4(outFile, video, audio, isCancelled)
         } catch (t: Throwable) {
             Log.e(TAG, "mux failed", t)
             false
         }
     }
 
-    private fun encodeVideo(rgb: ByteArray, width: Int, height: Int, frames: Int, fps: Int): EncodedTrack? {
+    private fun encodeVideo(
+        rgb: ByteArray, width: Int, height: Int, frames: Int, fps: Int, isCancelled: () -> Boolean,
+    ): EncodedTrack? {
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         val bitRate = (width * height * fps * 0.20).toInt().coerceIn(2_000_000, 14_000_000)
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -65,7 +67,8 @@ object H3VideoMuxer {
         val frameBytes = width * height * 3
         try {
             for (i in 0 until frames) {
-                val inIdx = dequeueInput(codec, 100_000)
+                if (isCancelled()) return null
+                val inIdx = dequeueInput(codec, 100_000, isCancelled) { drain(codec, info, samples) { outFormat = it } }
                 if (inIdx < 0) {
                     Log.e(TAG, "video encoder: no input buffer at frame $i")
                     return null
@@ -79,19 +82,20 @@ object H3VideoMuxer {
                 codec.queueInputBuffer(inIdx, 0, imageBufferSize(codec, inIdx, width, height), i * 1_000_000L / fps, 0)
                 drain(codec, info, samples, { outFormat = it })
             }
-            val eosIdx = dequeueInput(codec, 100_000)
+            val eosIdx = dequeueInput(codec, 100_000, isCancelled) { drain(codec, info, samples) { outFormat = it } }
             if (eosIdx >= 0) {
                 codec.queueInputBuffer(eosIdx, 0, 0, frames * 1_000_000L / fps, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
             var idle = 0
             while (idle < 400) {
+                if (isCancelled()) return null
                 val r = drain(codec, info, samples, { outFormat = it })
                 if (r) break
                 idle++
                 Thread.sleep(2)
             }
-            val fmt = outFormat ?: codec.outputFormat
-            if (fmt == null || fmt.getString(MediaFormat.KEY_MIME) == null) return null
+            val fmt = outFormat ?: runCatching { codec.outputFormat }.getOrNull() ?: return null
+            if (fmt.getString(MediaFormat.KEY_MIME) == null) return null
             return EncodedTrack(fmt, samples)
         } finally {
             runCatching { codec.stop() }
@@ -99,7 +103,19 @@ object H3VideoMuxer {
         }
     }
 
-    private fun encodeAudio(pcm: FloatArray, sampleRate: Int, channels: Int, sampleCount: Long): EncodedTrack? {
+    internal fun audioFrameCount(sampleValues: Int, channels: Int, sampleCount: Long): Int {
+        if (channels <= 0 || sampleCount <= 0) return 0
+        return minOf(sampleCount, (sampleValues / channels).toLong()).toInt()
+    }
+
+    internal fun aacInputFrameCount(chunkFrames: Int, remainingFrames: Int, remainingBytes: Int, channels: Int): Int =
+        minOf(chunkFrames, remainingFrames, remainingBytes / Short.SIZE_BYTES / channels)
+
+    private fun encodeAudio(
+        pcm: FloatArray, sampleRate: Int, channels: Int, sampleCount: Long, isCancelled: () -> Boolean,
+    ): EncodedTrack? {
+        val totalFrames = audioFrameCount(pcm.size, channels, sampleCount)
+        if (totalFrames == 0 || sampleRate <= 0) return null
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
         val chunkSamples = 1024
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
@@ -112,18 +128,19 @@ object H3VideoMuxer {
         val info = MediaCodec.BufferInfo()
         val samples = ArrayList<EncodedSample>()
         var outFormat: MediaFormat? = null
-        val totalFrames = sampleCount.toInt().coerceAtMost((pcm.size / channels).coerceAtLeast(0))
         try {
             var offset = 0
             while (offset < totalFrames) {
-                val inIdx = dequeueInput(codec, 100_000)
+                if (isCancelled()) return null
+                val inIdx = dequeueInput(codec, 100_000, isCancelled) { drain(codec, info, samples) { outFormat = it } }
                 if (inIdx < 0) {
                     Log.e(TAG, "audio encoder: no input buffer at $offset")
                     return null
                 }
                 val input = codec.getInputBuffer(inIdx) ?: return null
                 input.clear()
-                val count = minOf(chunkSamples, totalFrames - offset)
+                val count = aacInputFrameCount(chunkSamples, totalFrames - offset, input.remaining(), channels)
+                if (count <= 0) return null
                 input.order(ByteOrder.LITTLE_ENDIAN)
                 for (n in 0 until count) {
                     for (c in 0 until channels) {
@@ -137,17 +154,19 @@ object H3VideoMuxer {
                 drain(codec, info, samples, { outFormat = it })
                 offset += count
             }
-            val eosIdx = dequeueInput(codec, 100_000)
+            val eosIdx = dequeueInput(codec, 100_000, isCancelled) { drain(codec, info, samples) { outFormat = it } }
             if (eosIdx >= 0) {
                 codec.queueInputBuffer(eosIdx, 0, 0, totalFrames * 1_000_000L / sampleRate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
             var idle = 0
             while (idle < 400) {
+                if (isCancelled()) return null
                 if (drain(codec, info, samples, { outFormat = it })) break
                 idle++
                 Thread.sleep(2)
             }
-            val fmt = outFormat ?: codec.outputFormat ?: return null
+            if (samples.isEmpty()) return null
+            val fmt = outFormat ?: runCatching { codec.outputFormat }.getOrNull() ?: return null
             return EncodedTrack(fmt, samples)
         } finally {
             runCatching { codec.stop() }
@@ -155,45 +174,57 @@ object H3VideoMuxer {
         }
     }
 
-    private fun writeMp4(outFile: File, video: EncodedTrack, audio: EncodedTrack?): Boolean {
+    private fun writeMp4(
+        outFile: File, video: EncodedTrack, audio: EncodedTrack?, isCancelled: () -> Boolean,
+    ): Boolean {
         val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        val videoTrack = muxer.addTrack(video.format)
-        val audioTrack = if (audio != null) muxer.addTrack(audio.format) else -1
-        muxer.start()
+        var muxerStarted = false
+        var stopped = false
         try {
+            val videoTrack = muxer.addTrack(video.format)
+            val audioTrack = if (audio != null) muxer.addTrack(audio.format) else -1
+            muxer.start()
+            muxerStarted = true
             val merged = ArrayList<Pair<Int, EncodedSample>>(video.samples.size + (audio?.samples?.size ?: 0))
             video.samples.forEach { merged.add(videoTrack to it) }
             audio?.samples?.forEach { merged.add(audioTrack to it) }
             if (audio != null) merged.sortBy { it.second.ptsUs }
             for ((track, sample) in merged) {
+                if (isCancelled()) return false
                 val buffer = ByteBuffer.wrap(sample.data)
                 val bi = MediaCodec.BufferInfo()
                 bi.set(0, sample.data.size, sample.ptsUs, sample.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME)
                 muxer.writeSampleData(track, buffer, bi)
             }
+            muxer.stop()
+            stopped = true
             return true
         } finally {
-            runCatching { muxer.stop() }
+            if (muxerStarted && !stopped) runCatching { muxer.stop() }
             runCatching { muxer.release() }
         }
     }
 
-    private fun dequeueInput(codec: MediaCodec, timeoutUs: Long): Int {
+    private fun dequeueInput(
+        codec: MediaCodec,
+        timeoutUs: Long,
+        isCancelled: () -> Boolean,
+        onDrain: () -> Unit,
+    ): Int {
         var tries = 0
-        while (tries < 100) {
+        while (tries < 100 && !isCancelled()) {
             val idx = codec.dequeueInputBuffer(timeoutUs)
             if (idx >= 0) return idx
             if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                tries++
+                onDrain()
                 Thread.sleep(2)
-            } else {
-                tries++
             }
+            tries++
         }
         return -1
     }
 
-    /** Drains one output buffer; returns true when EOS was consumed. */
+    /** Drains available output buffers and returns true when EOS was consumed. */
     private fun drain(
         codec: MediaCodec,
         info: MediaCodec.BufferInfo,

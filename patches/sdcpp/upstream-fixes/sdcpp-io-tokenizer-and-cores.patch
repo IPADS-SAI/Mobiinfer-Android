@@ -1,0 +1,1032 @@
+diff --git a/src/core/util.cpp b/src/core/util.cpp
+index a691b42..06170ad 100644
+--- a/src/core/util.cpp
++++ b/src/core/util.cpp
+@@ -17,6 +17,7 @@
+ #include <unordered_set>
+ #include <vector>
+ #include "core/ggml_tensor_utils.h"
++#include "core/physical_cores.h"
+ #include "runtime/preprocessing.hpp"
+ 
+ #if defined(__APPLE__) && defined(__MACH__)
+@@ -340,21 +341,11 @@ bool MmapWrapper::copy_data(void* buf, size_t n, size_t offset) const {
+ // LICENSE: https://github.com/ggerganov/llama.cpp/blob/master/LICENSE
+ int32_t sd_get_num_physical_cores() {
+ #ifdef __linux__
+-    // enumerate the set of thread siblings, num entries is num cores
+-    std::unordered_set<std::string> siblings;
+-    for (uint32_t cpu = 0; cpu < UINT32_MAX; ++cpu) {
+-        std::ifstream thread_siblings("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings");
+-        if (!thread_siblings.is_open()) {
+-            break;  // no more cpus
+-        }
+-        std::string line;
+-        if (std::getline(thread_siblings, line)) {
+-            siblings.insert(line);
+-        }
+-    }
+-    if (siblings.size() > 0) {
+-        return static_cast<int32_t>(siblings.size());
+-    }
++    const unsigned int n_logical = std::thread::hardware_concurrency();
++    const long n_conf_raw        = sysconf(_SC_NPROCESSORS_CONF);
++    const unsigned int n_conf    = n_conf_raw > 0 ? static_cast<unsigned int>(n_conf_raw) : 0u;
++    return sd_detail::resolve_linux_physical_cores(
++        "/sys/devices/system/cpu", n_logical, n_conf, sd_detail::default_assume_no_smt());
+ #elif defined(__APPLE__) && defined(__MACH__)
+     int32_t num_physical_cores;
+     size_t len = sizeof(num_physical_cores);
+@@ -369,8 +360,8 @@ int32_t sd_get_num_physical_cores() {
+ #elif defined(_WIN32)
+     // TODO: Implement
+ #endif
+-    unsigned int n_threads = std::thread::hardware_concurrency();
+-    return n_threads > 0 ? (n_threads <= 4 ? n_threads : n_threads / 2) : 4;
++    return sd_detail::fallback_physical_cores(
++        std::thread::hardware_concurrency(), sd_detail::default_assume_no_smt());
+ }
+ 
+ static sd_progress_cb_t sd_progress_cb = nullptr;
+diff --git a/src/model_io/gguf_io.cpp b/src/model_io/gguf_io.cpp
+index 8120131..70a59c6 100644
+--- a/src/model_io/gguf_io.cpp
++++ b/src/model_io/gguf_io.cpp
+@@ -45,22 +45,10 @@ bool read_gguf_file(const std::string& file_path,
+                     std::string* error) {
+     tensor_storages.clear();
+ 
+-    gguf_context* ctx_gguf_ = nullptr;
+-    ggml_context* ctx_meta_ = nullptr;
+-
+     GGUFReader gguf_reader;
+-    bool probe_ok = gguf_reader.load(file_path);
+-
+-    if (!probe_ok || !gguf_reader.has_tensors_beyond_ggml_limits()) {
+-        ctx_gguf_ = gguf_init_from_file(file_path.c_str(), {true, &ctx_meta_});
+-    }
+-    if (!ctx_gguf_) {
+-        if (!probe_ok && !gguf_reader.load(file_path)) {
+-            set_error(error, "failed to open '" + file_path + "' with GGUFReader");
+-            return false;
+-        }
+-
+-        size_t data_offset = gguf_reader.data_offset();
++    if (gguf_reader.load(file_path)) {
++        const bool wide_tensors = gguf_reader.has_tensors_beyond_ggml_limits();
++        const size_t data_offset = gguf_reader.data_offset();
+         for (const auto& gguf_tensor_info : gguf_reader.tensors()) {
+ #ifdef SD_USE_UPSTREAM_GGML
+             if (static_cast<int>(gguf_tensor_info.type) == SD_TYPE_F8_E4M3 ||
+@@ -74,20 +62,39 @@ bool read_gguf_file(const std::string& file_path,
+                 set_error(error, "unsupported GGUF tensor type (tensor '" + gguf_tensor_info.name + "')");
+                 return false;
+             }
+-            TensorStorage tensor_storage(
+-                gguf_tensor_info.name,
+-                gguf_tensor_info.type,
+-                gguf_tensor_info.shape.data(),
+-                static_cast<int>(gguf_tensor_info.shape.size()),
+-                0,
+-                data_offset + gguf_tensor_info.offset);
+-
+-            tensor_storages.push_back(tensor_storage);
+-        }
++            if (gguf_tensor_info.name.size() >= GGML_MAX_NAME) {
++                set_error(error, "tensor name is too long (tensor '" + gguf_tensor_info.name + "')");
++                return false;
++            }
+ 
++            int64_t ne[SD_MAX_DIMS] = {1, 1, 1, 1, 1};
++            for (size_t i = 0; i < gguf_tensor_info.shape.size() && i < SD_MAX_DIMS; ++i) {
++                ne[i] = gguf_tensor_info.shape[i];
++            }
++            int n_dims = static_cast<int>(gguf_tensor_info.shape.size());
++            if (!wide_tensors) {
++                n_dims = 1;
++                for (int i = GGML_MAX_DIMS - 1; i >= 1; --i) {
++                    if (ne[i] > 1) {
++                        n_dims = i + 1;
++                        break;
++                    }
++                }
++            }
++
++            TensorStorage tensor_storage(gguf_tensor_info.name, gguf_tensor_info.type, ne, n_dims, 0, data_offset + gguf_tensor_info.offset);
++            tensor_storages.push_back(std::move(tensor_storage));
++        }
+         return true;
+     }
+ 
++    ggml_context* ctx_meta_ = nullptr;
++    gguf_context* ctx_gguf_ = gguf_init_from_file(file_path.c_str(), {true, &ctx_meta_});
++    if (!ctx_gguf_) {
++        set_error(error, "failed to open '" + file_path + "' with GGUFReader");
++        return false;
++    }
++
+     int n_tensors = static_cast<int>(gguf_get_n_tensors(ctx_gguf_));
+ 
+     size_t data_offset = gguf_get_data_offset(ctx_gguf_);
+diff --git a/src/model_io/gguf_reader_ext.h b/src/model_io/gguf_reader_ext.h
+index bf183f7..ab7235b 100644
+--- a/src/model_io/gguf_reader_ext.h
++++ b/src/model_io/gguf_reader_ext.h
+@@ -1,14 +1,19 @@
+ #ifndef __SD_MODEL_IO_GGUF_READER_EXT_H__
+ #define __SD_MODEL_IO_GGUF_READER_EXT_H__
+ 
++#include <algorithm>
+ #include <cstdint>
++#include <cstring>
+ #include <filesystem>
+ #include <fstream>
++#include <limits>
++#include <stdexcept>
+ #include <string>
+ #include <vector>
+ 
+ #include "core/util.h"
+ #include "ggml.h"
++#include "gguf.h"
+ 
+ struct GGUFTensorInfo {
+     std::string name;
+@@ -35,6 +40,54 @@ enum class GGUFMetadataType : uint32_t {
+ 
+ class GGUFReader {
+ private:
++    class BufferedInput {
++    public:
++        explicit BufferedInput(std::ifstream& fin) : fin_(fin), buffer_(256 * 1024) {}
++
++        bool read(char* out, uint64_t size) {
++            while (size > 0) {
++                if (pos_ == end_ && !refill()) {
++                    return false;
++                }
++                size_t chunk = static_cast<size_t>(std::min<uint64_t>(size, end_ - pos_));
++                std::memcpy(out, buffer_.data() + pos_, chunk);
++                out += chunk;
++                pos_ += chunk;
++                size -= chunk;
++            }
++            return true;
++        }
++
++        bool skip(uint64_t size) {
++            while (size > 0) {
++                if (pos_ == end_ && !refill()) {
++                    return false;
++                }
++                size_t chunk = static_cast<size_t>(std::min<uint64_t>(size, end_ - pos_));
++                pos_ += chunk;
++                size -= chunk;
++            }
++            return true;
++        }
++
++    private:
++        bool refill() {
++            fin_.read(buffer_.data(), static_cast<std::streamsize>(buffer_.size()));
++            std::streamsize got = fin_.gcount();
++            if (got <= 0) {
++                return false;
++            }
++            pos_ = 0;
++            end_ = static_cast<size_t>(got);
++            return true;
++        }
++
++        std::ifstream& fin_;
++        std::vector<char> buffer_;
++        size_t pos_ = 0;
++        size_t end_ = 0;
++    };
++
+     std::vector<GGUFTensorInfo> tensors_;
+     bool has_wide_tensors_    = false;
+     uint64_t remaining_bytes_ = 0;
+@@ -42,63 +95,56 @@ private:
+     size_t alignment_ = 32;  // default alignment is 32
+ 
+     template <typename T>
+-    bool safe_read(std::ifstream& fin, T& value) {
+-        return safe_read(fin, reinterpret_cast<char*>(&value), sizeof(T));
++    bool safe_read(BufferedInput& in, T& value) {
++        return safe_read(in, reinterpret_cast<char*>(&value), sizeof(T));
+     }
+ 
+-    bool safe_read(std::ifstream& fin, char* buffer, size_t size) {
++    bool safe_read(BufferedInput& in, char* buffer, size_t size) {
+         if (size > remaining_bytes_)
+             return false;
+-        fin.read(buffer, size);
+-        if (!fin.good())
++        if (!in.read(buffer, size))
+             return false;
+         remaining_bytes_ -= size;
+         return true;
+     }
+ 
+-    bool safe_skip(std::ifstream& fin, uint64_t count, uint64_t element_size = 1) {
++    bool safe_skip(BufferedInput& in, uint64_t count, uint64_t element_size = 1) {
+         if (count > remaining_bytes_ / element_size)
+             return false;
+         uint64_t size = count * element_size;
+-        // Seeking discards the read buffer, making arrays of short tokenizer strings expensive to skip.
+-        if (size <= 64 * 1024) {
+-            fin.ignore(static_cast<std::streamsize>(size));
+-        } else {
+-            fin.seekg(static_cast<std::streamoff>(size), std::ios::cur);
+-        }
+-        if (!fin.good())
++        if (!in.skip(size))
+             return false;
+         remaining_bytes_ -= size;
+         return true;
+     }
+ 
+-    bool skip_metadata_values(std::ifstream& fin, GGUFMetadataType type, uint64_t count) {
++    bool skip_metadata_values(BufferedInput& in, GGUFMetadataType type, uint64_t count) {
+         switch (type) {
+             case GGUFMetadataType::UINT8:
+             case GGUFMetadataType::INT8:
+             case GGUFMetadataType::BOOL:
+-                return safe_skip(fin, count);
++                return safe_skip(in, count);
+ 
+             case GGUFMetadataType::UINT16:
+             case GGUFMetadataType::INT16:
+-                return safe_skip(fin, count, 2);
++                return safe_skip(in, count, 2);
+ 
+             case GGUFMetadataType::UINT32:
+             case GGUFMetadataType::INT32:
+             case GGUFMetadataType::FLOAT32:
+-                return safe_skip(fin, count, 4);
++                return safe_skip(in, count, 4);
+ 
+             case GGUFMetadataType::UINT64:
+             case GGUFMetadataType::INT64:
+             case GGUFMetadataType::FLOAT64:
+-                return safe_skip(fin, count, 8);
++                return safe_skip(in, count, 8);
+ 
+             case GGUFMetadataType::STRING:
+                 if (count > remaining_bytes_ / sizeof(uint64_t))
+                     return false;
+                 for (uint64_t i = 0; i < count; i++) {
+                     uint64_t len = 0;
+-                    if (!safe_read(fin, len) || !safe_skip(fin, len))
++                    if (!safe_read(in, len) || !safe_skip(in, len))
+                         return false;
+                 }
+                 return true;
+@@ -109,25 +155,28 @@ private:
+         }
+     }
+ 
+-    bool read_metadata(std::ifstream& fin) {
++    bool read_metadata(BufferedInput& in) {
+         uint64_t key_len = 0;
+-        if (!safe_read(fin, key_len))
++        if (!safe_read(in, key_len))
+             return false;
+ 
+         if (key_len > 4096)
+             return false;
+ 
+         std::string key(key_len, '\0');
+-        if (!safe_read(fin, (char*)key.data(), key_len))
++        if (!safe_read(in, key.data(), key_len))
+             return false;
+ 
+         uint32_t type = 0;
+-        if (!safe_read(fin, type))
++        if (!safe_read(in, type))
+             return false;
+ 
+         if (key == "general.alignment") {
++            if (type != static_cast<uint32_t>(GGUFMetadataType::UINT32))
++                return false;
++
+             uint32_t align_val = 0;
+-            if (!safe_read(fin, align_val))
++            if (!safe_read(in, align_val))
+                 return false;
+ 
+             if (align_val != 0 && (align_val & (align_val - 1)) == 0) {
+@@ -141,36 +190,53 @@ private:
+ 
+         uint64_t count = 1;
+         if (type == static_cast<uint32_t>(GGUFMetadataType::ARRAY)) {
+-            if (!safe_read(fin, type) || !safe_read(fin, count))
++            if (!safe_read(in, type) || !safe_read(in, count))
+                 return false;
+         }
+-        return skip_metadata_values(fin, static_cast<GGUFMetadataType>(type), count);
++        return skip_metadata_values(in, static_cast<GGUFMetadataType>(type), count);
+     }
+ 
+-    GGUFTensorInfo read_tensor_info(std::ifstream& fin) {
++    GGUFTensorInfo read_tensor_info(BufferedInput& in) {
+         GGUFTensorInfo info;
+ 
+         uint64_t name_len;
+-        if (!safe_read(fin, name_len))
++        if (!safe_read(in, name_len))
+             throw std::runtime_error("read tensor name length failed");
++        if (name_len >= GGML_MAX_NAME)
++            throw std::runtime_error("tensor name is too long");
+ 
+         info.name.resize(name_len);
+-        if (!safe_read(fin, (char*)info.name.data(), name_len))
++        if (!safe_read(in, (char*)info.name.data(), name_len))
+             throw std::runtime_error("read tensor name failed");
+ 
+         uint32_t n_dims;
+-        if (!safe_read(fin, n_dims))
++        if (!safe_read(in, n_dims))
+             throw std::runtime_error("read tensor dims failed");
++        if (n_dims > 64)
++            throw std::runtime_error("invalid tensor dimension count");
+ 
+         info.shape.resize(n_dims);
++        int64_t nelements = 1;
+         for (uint32_t i = 0; i < n_dims; i++) {
+-            if (!safe_read(fin, info.shape[i]))
++            if (!safe_read(in, info.shape[i]))
+                 throw std::runtime_error("read tensor shape failed");
++            if (info.shape[i] < 0)
++                throw std::runtime_error("negative tensor dimension");
++            if (info.shape[i] == 0) {
++                nelements = 0;
++            } else if (info.shape[i] > 1) {
++                if (nelements > std::numeric_limits<int64_t>::max() / info.shape[i])
++                    throw std::runtime_error("tensor shape overflow");
++                nelements *= info.shape[i];
++            }
+         }
+ 
+         if (n_dims > GGML_MAX_DIMS) {
+             has_wide_tensors_ = true;
+             for (uint32_t i = GGML_MAX_DIMS; i < n_dims; i++) {
++                if (info.shape[i] > 1 &&
++                    info.shape[GGML_MAX_DIMS - 1] > std::numeric_limits<int64_t>::max() / info.shape[i])
++                    throw std::runtime_error("tensor shape overflow");
+                 info.shape[GGML_MAX_DIMS - 1] *= info.shape[i];  // stack to last dim;
+             }
+             info.shape.resize(GGML_MAX_DIMS);
+@@ -178,11 +244,24 @@ private:
+         }
+ 
+         uint32_t type;
+-        if (!safe_read(fin, type))
++        if (!safe_read(in, type))
+             throw std::runtime_error("read tensor type failed");
++        if (type >= GGML_TYPE_COUNT)
++            throw std::runtime_error("invalid tensor type");
+         info.type = static_cast<ggml_type>(type);
+ 
+-        if (!safe_read(fin, info.offset))
++        const struct ggml_type_traits* traits = ggml_get_type_traits(info.type);
++        if (traits == nullptr || traits->blck_size == 0)
++            throw std::runtime_error("invalid tensor type traits");
++        int64_t ne0 = n_dims > 0 ? info.shape[0] : 1;
++        if (ne0 % traits->blck_size != 0)
++            throw std::runtime_error("tensor row is not divisible by block size");
++        if (traits->type_size > 0 &&
++            static_cast<uint64_t>(nelements / traits->blck_size) >
++                std::numeric_limits<size_t>::max() / static_cast<size_t>(traits->type_size))
++            throw std::runtime_error("tensor size overflow");
++
++        if (!safe_read(in, info.offset))
+             throw std::runtime_error("read tensor offset failed");
+ 
+         return info;
+@@ -204,21 +283,27 @@ public:
+         if (!fin.good())
+             return false;
+ 
++        BufferedInput in(fin);
++
+         // --- Header ---
+         char magic[4];
+-        if (!safe_read(fin, magic, 4) || strncmp(magic, "GGUF", 4) != 0) {
++        if (!safe_read(in, magic, 4) || strncmp(magic, "GGUF", 4) != 0) {
+             LOG_ERROR("not a valid GGUF file");
+             return false;
+         }
+ 
+         uint32_t version;
+-        if (!safe_read(fin, version))
++        if (!safe_read(in, version))
++            return false;
++        if (version < 2 || version > GGUF_VERSION) {
++            LOG_ERROR("unsupported GGUF version %u", version);
+             return false;
++        }
+ 
+         uint64_t tensor_count, metadata_kv_count;
+-        if (!safe_read(fin, tensor_count))
++        if (!safe_read(in, tensor_count))
+             return false;
+-        if (!safe_read(fin, metadata_kv_count))
++        if (!safe_read(in, metadata_kv_count))
+             return false;
+ 
+         LOG_VERBOSE("GGUF v%u, tensor_count=%llu, metadata_kv_count=%llu",
+@@ -226,7 +311,7 @@ public:
+ 
+         // --- Read Metadata ---
+         for (uint64_t i = 0; i < metadata_kv_count; i++) {
+-            if (!read_metadata(fin)) {
++            if (!read_metadata(in)) {
+                 LOG_ERROR("read meta data failed");
+                 return false;
+             }
+@@ -234,18 +319,20 @@ public:
+ 
+         // --- Tensor Infos ---
+         tensors_.clear();
++        has_wide_tensors_ = false;
+         try {
+             for (uint64_t i = 0; i < tensor_count; i++) {
+-                tensors_.push_back(read_tensor_info(fin));
++                tensors_.push_back(read_tensor_info(in));
+             }
+         } catch (const std::runtime_error& e) {
+             LOG_ERROR("%s", e.what());
+             return false;
+         }
+ 
+-        data_offset_ = static_cast<size_t>(fin.tellg());
+-        if ((data_offset_ % alignment_) != 0) {
+-            data_offset_ = ((data_offset_ + alignment_ - 1) / alignment_) * alignment_;
++        data_offset_ = static_cast<size_t>(static_cast<uint64_t>(file_size) - remaining_bytes_);
++        size_t remainder = data_offset_ % alignment_;
++        if (remainder != 0) {
++            data_offset_ += alignment_ - remainder;
+         }
+         fin.close();
+         return true;
+diff --git a/src/tokenizers/hf_tokenizer.cpp b/src/tokenizers/hf_tokenizer.cpp
+index 6e64018..95f9f3e 100644
+--- a/src/tokenizers/hf_tokenizer.cpp
++++ b/src/tokenizers/hf_tokenizer.cpp
+@@ -3,22 +3,37 @@
+ #include <algorithm>
+ #include <array>
+ #include <climits>
++#include <cstdint>
+ #include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
++#include <iterator>
+ #include <queue>
+ #include <sstream>
+ #include <stdexcept>
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++#if defined(__unix__) || defined(__APPLE__)
++#include <cerrno>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
+ #include "core/regex.h"
+ #include "core/util.h"
+-#include "json.hpp"
++#include "fast_tokenizer_json.h"
+ #include "utf8proc.h"
+ 
+ using TokenizerJSON = nlohmann::json;
+ 
++static void tokenizer_require(bool condition, const char* message) {
++    if (!condition) {
++        throw std::runtime_error(std::string("tokenizer.json: ") + message);
++    }
++}
++
+ static void tokenizer_require(bool condition, const std::string& message) {
+     if (!condition) {
+         throw std::runtime_error("tokenizer.json: " + message);
+@@ -60,6 +75,68 @@ static uint64_t tokenizer_pair(int left, int right) {
+     return (static_cast<uint64_t>(left) << 32) | static_cast<uint32_t>(right);
+ }
+ 
++static void read_tokenizer_file(const std::string& path, std::string& raw) {
++    std::ifstream stream(std::filesystem::u8path(path), std::ios::binary);
++    tokenizer_require(stream.good(), "cannot open " + path);
++    stream.seekg(0, std::ios::end);
++    std::streamoff file_size = stream.tellg();
++    if (file_size > 0) {
++        raw.resize(static_cast<size_t>(file_size));
++        stream.seekg(0, std::ios::beg);
++        stream.read(raw.data(), static_cast<std::streamsize>(file_size));
++        if (stream.gcount() != file_size) {
++            raw.resize(static_cast<size_t>(stream.gcount()));
++        }
++    } else if (file_size < 0) {
++        stream.clear();
++        stream.seekg(0, std::ios::beg);
++        raw.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
++    }
++}
++
++#if defined(__unix__) || defined(__APPLE__)
++class FileBuffer {
++    std::unique_ptr<char[]> data_;
++    size_t size_ = 0;
++
++public:
++    bool open(const std::string& path) {
++        int fd = ::open(std::filesystem::u8path(path).c_str(), O_RDONLY);
++        if (fd < 0) {
++            return false;
++        }
++        struct stat info;
++        if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0) {
++            ::close(fd);
++            return false;
++        }
++        size_t length = static_cast<size_t>(info.st_size);
++        std::unique_ptr<char[]> data(new char[length]);
++        size_t offset = 0;
++        while (offset < length) {
++            ssize_t got = ::read(fd, data.get() + offset, length - offset);
++            if (got < 0 && errno == EINTR) {
++                continue;
++            }
++            if (got <= 0) {
++                break;
++            }
++            offset += static_cast<size_t>(got);
++        }
++        ::close(fd);
++        if (offset != length) {
++            return false;
++        }
++        data_ = std::move(data);
++        size_ = length;
++        return true;
++    }
++
++    const char* data() const { return data_.get(); }
++    size_t size() const { return size_; }
++};
++#endif
++
+ struct HFTokenizer::Impl {
+     struct Pattern {
+         std::string literal;
+@@ -226,7 +303,7 @@ struct HFTokenizer::Impl {
+     };
+     std::unordered_map<std::string, int> vocab;
+     std::unordered_map<std::string, int> added_vocab;
+-    std::unordered_map<int, std::string> tokens;
++    std::unordered_map<int, const std::string*> tokens;
+     std::unordered_map<uint64_t, Merge> merges;
+     std::unordered_set<int> special_ids;
+     std::vector<std::string> custom_tokens;
+@@ -476,9 +553,11 @@ struct HFTokenizer::Impl {
+     }
+ 
+     int lookup(const std::string& token) const {
+-        auto added = added_vocab.find(token);
+-        if (added != added_vocab.end()) {
+-            return added->second;
++        if (!added_vocab.empty()) {
++            auto added = added_vocab.find(token);
++            if (added != added_vocab.end()) {
++                return added->second;
++            }
+         }
+         auto found = vocab.find(token);
+         return found == vocab.end() ? -1 : found->second;
+@@ -486,73 +565,174 @@ struct HFTokenizer::Impl {
+ 
+     void add_token(const std::string& token, int id, bool added = false) {
+         auto old = tokens.find(id);
+-        tokenizer_require(old == tokens.end() || old->second == token, "conflicting token ID " + std::to_string(id));
++        if (old != tokens.end() && *old->second != token) {
++            tokenizer_require(false, "conflicting token ID " + std::to_string(id));
++        }
+         int old_id = lookup(token);
+-        tokenizer_require(old_id < 0 || old_id == id, "conflicting ID for token " + token);
+-        tokens[id]                           = token;
+-        (added ? added_vocab : vocab)[token] = id;
++        if (old_id >= 0 && old_id != id) {
++            tokenizer_require(false, "conflicting ID for token " + token);
++        }
++        auto& target = added ? added_vocab : vocab;
++        auto inserted = target.emplace(token, id);
++        if (!inserted.second) {
++            inserted.first->second = id;
++        }
++        tokens[id] = &inserted.first->first;
+     }
+ };
+ 
++
+ HFTokenizer::HFTokenizer(const std::string& path)
+     : impl_(new Impl) {
+-    std::ifstream stream(std::filesystem::u8path(path), std::ios::binary);
+-    tokenizer_require(stream.good(), "cannot open " + path);
+     TokenizerJSON config;
+-    stream >> config;
+-    tokenizer_require(config.value("version", std::string("1.0")) == "1.0", "unsupported version");
+-    tokenizer_require(config.value("padding", TokenizerJSON()).is_null(), "JSON padding is unsupported; padding is controlled by the text encoder");
+-    tokenizer_require(config.value("truncation", TokenizerJSON()).is_null(), "JSON truncation is unsupported; truncation is controlled by the text encoder");
+-    const auto& model = config.at("model");
+-    tokenizer_require(model.at("type") == "BPE", "only BPE models are supported");
+-    tokenizer_require(model.value("dropout", TokenizerJSON()).is_null() || model.at("dropout") == 0, "BPE dropout is unsupported");
+-    const auto& prefix = model.value("continuing_subword_prefix", TokenizerJSON());
+-    tokenizer_require(prefix.is_null() || prefix == "", "nonempty continuing_subword_prefix is unsupported");
+-    const auto& suffix   = model.value("end_of_word_suffix", TokenizerJSON());
+-    impl_->suffix        = suffix.is_null() ? "" : suffix.get<std::string>();
+-    impl_->fuse_unk      = model.value("fuse_unk", false);
+-    impl_->byte_fallback = model.value("byte_fallback", false);
+-    impl_->ignore_merges = model.value("ignore_merges", false);
+-    tokenizer_require(model.at("vocab").is_object(), "BPE vocab must be an object");
+-    impl_->vocab.reserve(model.at("vocab").size());
+-    impl_->tokens.reserve(model.at("vocab").size());
+-    for (const auto& entry : model.at("vocab").items()) {
+-        impl_->add_token(entry.key(), tokenizer_id(entry.value()));
+-    }
+-    if (!model.value("unk_token", TokenizerJSON()).is_null()) {
+-        UNK_TOKEN  = model.at("unk_token").get<std::string>();
+-        impl_->unk = impl_->lookup(UNK_TOKEN);
+-        tokenizer_require(impl_->unk >= 0, "unk_token is absent from vocab");
++    FastTokenizerJSON fast;
++    bool fast_ok     = false;
++    std::string raw;
++    bool raw_loaded = false;
++    {
++        const char* data = nullptr;
++        size_t size      = 0;
++#if defined(__unix__) || defined(__APPLE__)
++        FileBuffer buffer;
++        if (buffer.open(path)) {
++            data = buffer.data();
++            size = buffer.size();
++        } else
++#endif
++        {
++            read_tokenizer_file(path, raw);
++            raw_loaded = true;
++            data       = raw.data();
++            size       = raw.size();
++        }
++        FastTokenizerSAX sax(fast);
++        fast_ok = TokenizerJSON::sax_parse(data, data + size, &sax, TokenizerJSON::input_format_t::json, false) && sax.finished();
+     }
+-    UNK_TOKEN_ID = impl_->unk;
+-    tokenizer_require(model.at("merges").is_array(), "BPE merges must be an array");
+-    impl_->merges.reserve(model.at("merges").size());
+-    size_t rank = 0;
+-    for (const auto& merge : model.at("merges")) {
+-        std::string left, right;
+-        if (merge.is_string()) {
+-            auto value = merge.get<std::string>();
+-            auto space = value.find(' ');
+-            tokenizer_require(space != std::string::npos && value.find(' ', space + 1) == std::string::npos, "invalid legacy BPE merge");
+-            left  = value.substr(0, space);
+-            right = value.substr(space + 1);
++
++    auto configure_model = [&](const TokenizerJSON& config) -> const TokenizerJSON& {
++        tokenizer_require(config.value("version", std::string("1.0")) == "1.0", "unsupported version");
++        tokenizer_require(config.value("padding", TokenizerJSON()).is_null(), "JSON padding is unsupported; padding is controlled by the text encoder");
++        tokenizer_require(config.value("truncation", TokenizerJSON()).is_null(), "JSON truncation is unsupported; truncation is controlled by the text encoder");
++        const auto& model = config.at("model");
++        tokenizer_require(model.at("type") == "BPE", "only BPE models are supported");
++        tokenizer_require(model.value("dropout", TokenizerJSON()).is_null() || model.at("dropout") == 0, "BPE dropout is unsupported");
++        const auto& prefix = model.value("continuing_subword_prefix", TokenizerJSON());
++        tokenizer_require(prefix.is_null() || prefix == "", "nonempty continuing_subword_prefix is unsupported");
++        const auto& suffix   = model.value("end_of_word_suffix", TokenizerJSON());
++        impl_->suffix        = suffix.is_null() ? "" : suffix.get<std::string>();
++        impl_->fuse_unk      = model.value("fuse_unk", false);
++        impl_->byte_fallback = model.value("byte_fallback", false);
++        impl_->ignore_merges = model.value("ignore_merges", false);
++        return model;
++    };
++
++    auto init_unk = [&](const TokenizerJSON& model) {
++        if (!model.value("unk_token", TokenizerJSON()).is_null()) {
++            UNK_TOKEN  = model.at("unk_token").get<std::string>();
++            impl_->unk = impl_->lookup(UNK_TOKEN);
++            tokenizer_require(impl_->unk >= 0, "unk_token is absent from vocab");
++        }
++        UNK_TOKEN_ID = impl_->unk;
++    };
++
++    if (fast_ok) {
++        config = std::move(fast.config);
++        const TokenizerJSON& model = configure_model(config);
++        impl_->vocab.reserve(fast.vocab.size());
++        impl_->tokens.reserve(fast.vocab.size());
++        bool unique = true;
++        for (const auto& entry : fast.vocab) {
++            std::string token;
++            if (entry.length > 0) {
++                token.assign(fast.vocab_storage.data() + entry.offset, entry.length);
++            }
++            auto inserted = impl_->vocab.emplace(std::move(token), entry.id);
++            if (!inserted.second || !impl_->tokens.emplace(entry.id, &inserted.first->first).second) {
++                unique = false;
++                break;
++            }
++        }
++        if (unique) {
++            std::string().swap(raw);
++            init_unk(model);
++            impl_->merges.reserve(fast.merges.size());
++            size_t rank = 0;
++            std::string left, right, combined;
++            for (const auto& merge : fast.merges) {
++                left.clear();
++                right.clear();
++                if (merge.left_length > 0) {
++                    left.assign(fast.merge_storage.data() + merge.left_offset, merge.left_length);
++                }
++                if (merge.right_length > 0) {
++                    right.assign(fast.merge_storage.data() + merge.right_offset, merge.right_length);
++                }
++                combined.assign(left);
++                combined.append(right);
++                int a = impl_->lookup(left), b = impl_->lookup(right), id = impl_->lookup(combined);
++                tokenizer_require(a >= 0 && b >= 0 && id >= 0, "BPE merge references a missing vocab token");
++                impl_->merges[tokenizer_pair(a, b)] = {rank++, id};
++            }
++            fast = FastTokenizerJSON();
+         } else {
+-            tokenizer_require(merge.is_array() && merge.size() == 2, "BPE merge must contain two tokens");
+-            left  = merge.at(0).get<std::string>();
+-            right = merge.at(1).get<std::string>();
++            impl_.reset(new Impl);
++            fast_ok = false;
++            fast = FastTokenizerJSON();
++        }
++    }
++
++    if (!fast_ok) {
++        if (!raw_loaded) {
++            read_tokenizer_file(path, raw);
++        }
++        std::istringstream json_stream(raw);
++        json_stream >> config;
++        const TokenizerJSON& model = configure_model(config);
++        tokenizer_require(model.at("vocab").is_object(), "BPE vocab must be an object");
++        impl_->vocab.reserve(model.at("vocab").size());
++        impl_->tokens.reserve(model.at("vocab").size());
++        for (const auto& entry : model.at("vocab").items()) {
++            impl_->add_token(entry.key(), tokenizer_id(entry.value()));
++        }
++        init_unk(model);
++        tokenizer_require(model.at("merges").is_array(), "BPE merges must be an array");
++        impl_->merges.reserve(model.at("merges").size());
++        size_t rank = 0;
++        for (const auto& merge : model.at("merges")) {
++            std::string left, right;
++            if (merge.is_string()) {
++                auto value = merge.get<std::string>();
++                auto space = value.find(' ');
++                tokenizer_require(space != std::string::npos && value.find(' ', space + 1) == std::string::npos, "invalid legacy BPE merge");
++                left  = value.substr(0, space);
++                right = value.substr(space + 1);
++            } else {
++                tokenizer_require(merge.is_array() && merge.size() == 2, "BPE merge must contain two tokens");
++                left  = merge.at(0).get<std::string>();
++                right = merge.at(1).get<std::string>();
++            }
++            int a = impl_->lookup(left), b = impl_->lookup(right), id = impl_->lookup(left + right);
++            tokenizer_require(a >= 0 && b >= 0 && id >= 0, "BPE merge references a missing vocab token");
++            impl_->merges[tokenizer_pair(a, b)] = {rank++, id};
+         }
+-        int a = impl_->lookup(left), b = impl_->lookup(right), id = impl_->lookup(left + right);
+-        tokenizer_require(a >= 0 && b >= 0 && id >= 0, "BPE merge references a missing vocab token");
+-        impl_->merges[tokenizer_pair(a, b)] = {rank++, id};
+     }
+-    Impl::parse_steps(config.value("normalizer", TokenizerJSON()), "normalizer", impl_->normalizers);
+-    Impl::parse_steps(config.value("pre_tokenizer", TokenizerJSON()), "pre_tokenizer", impl_->pre_tokenizers);
+-    impl_->has_decoder = !config.value("decoder", TokenizerJSON()).is_null();
+-    Impl::parse_steps(config.value("decoder", TokenizerJSON()), "decoder", impl_->decoders);
++    static const TokenizerJSON null_json;
++    static const TokenizerJSON empty_array = TokenizerJSON::array();
++    auto config_field                      = [&](const char* key) -> const TokenizerJSON& {
++        auto found = config.find(key);
++        return found == config.end() ? null_json : *found;
++    };
++    Impl::parse_steps(config_field("normalizer"), "normalizer", impl_->normalizers);
++    Impl::parse_steps(config_field("pre_tokenizer"), "pre_tokenizer", impl_->pre_tokenizers);
++    impl_->has_decoder = !config_field("decoder").is_null();
++    Impl::parse_steps(config_field("decoder"), "decoder", impl_->decoders);
+     size_t next_added_id = impl_->vocab.size();
+-    for (const auto& token : config.value("added_tokens", TokenizerJSON::array())) {
++    const auto& added_tokens = config.contains("added_tokens") ? config.at("added_tokens") : empty_array;
++    for (const auto& token : added_tokens) {
+         for (const char* flag : {"single_word", "lstrip", "rstrip"}) {
+-            tokenizer_require(!token.value(flag, false), std::string("added_tokens.") + flag + "=true is unsupported");
++            if (token.value(flag, false)) {
++                tokenizer_require(false, std::string("added_tokens.") + flag + "=true is unsupported");
++            }
+         }
+         auto content = token.at("content").get<std::string>();
+         tokenizer_require(!content.empty(), "empty added token is unsupported");
+@@ -575,7 +755,7 @@ HFTokenizer::HFTokenizer(const std::string& path)
+         tokenizer_require(!pattern.empty(), "added token normalizes to an empty string");
+         (normalized ? impl_->normalized_added : impl_->raw_added).add(pattern, id);
+     }
+-    const auto& processor = config.value("post_processor", TokenizerJSON());
++    const auto& processor = config_field("post_processor");
+     BOS_TOKEN_ID = EOS_TOKEN_ID = -1;
+     if (!processor.is_null()) {
+         auto type    = processor.at("type").get<std::string>();
+@@ -627,7 +807,9 @@ void HFTokenizer::set_padding(int token_id, bool left) {
+ void HFTokenizer::validate_vocab_size(int64_t embedding_rows) const {
+     tokenizer_require(embedding_rows > 0, "text encoder has no token embedding rows");
+     for (const auto& token : impl_->tokens) {
+-        tokenizer_require(token.first < embedding_rows, "token ID " + std::to_string(token.first) + " exceeds text encoder vocabulary (" + std::to_string(embedding_rows) + ")");
++        if (token.first >= embedding_rows) {
++            tokenizer_require(false, "token ID " + std::to_string(token.first) + " exceeds text encoder vocabulary (" + std::to_string(embedding_rows) + ")");
++        }
+     }
+     tokenizer_require(PAD_TOKEN_ID >= 0 && PAD_TOKEN_ID < embedding_rows, "padding ID exceeds text encoder vocabulary");
+ }
+@@ -730,7 +912,7 @@ bool HFTokenizer::encode(const std::string& text, std::vector<int>& tokens, on_n
+     for (int id : result) {
+         auto token = impl_->tokens.find(id);
+         if (token != impl_->tokens.end()) {
+-            ss << "\"" << token->second << "\", ";
++            ss << "\"" << *token->second << "\", ";
+         } else {
+             ss << "\"<id:" << id << ">\", ";
+         }
+@@ -743,7 +925,7 @@ bool HFTokenizer::encode(const std::string& text, std::vector<int>& tokens, on_n
+ 
+ std::string HFTokenizer::decode_token(int id) const {
+     auto found = impl_->tokens.find(id);
+-    return found == impl_->tokens.end() ? "" : found->second;
++    return found == impl_->tokens.end() ? "" : *found->second;
+ }
+ 
+ static std::string tokenizer_lossy_utf8(const std::string& bytes, bool fallback) {
+diff --git a/src/tokenizers/tokenizer_config.cpp b/src/tokenizers/tokenizer_config.cpp
+index 98650de..0dfa93b 100644
+--- a/src/tokenizers/tokenizer_config.cpp
++++ b/src/tokenizers/tokenizer_config.cpp
+@@ -1,10 +1,82 @@
+ #include "tokenizer_config.h"
+ 
++#include <exception>
+ #include <stdexcept>
++#include <thread>
++#include <utility>
+ 
+ #include "core/util.h"
+ #include "hf_tokenizer.h"
+ 
++struct TokenizerPrefetch::Impl {
++    std::string slot_path;
++    std::shared_ptr<HFTokenizer> tokenizer;
++    std::exception_ptr error;
++    std::thread worker;
++};
++
++TokenizerPrefetch::TokenizerPrefetch() = default;
++
++TokenizerPrefetch::~TokenizerPrefetch() {
++    reset();
++}
++
++void TokenizerPrefetch::start(const char* config) {
++    reset();
++    if (!config || !*config) {
++        return;
++    }
++    try {
++        TokenizerConfig parsed(config);
++        if (!parsed.has(TokenizerConfig::MAIN)) {
++            return;
++        }
++        std::string path = parsed.path(TokenizerConfig::MAIN);
++        if (path.empty()) {
++            return;
++        }
++        auto impl      = std::make_unique<Impl>();
++        impl->slot_path = std::move(path);
++        Impl* state    = impl.get();
++        state->worker  = std::thread([state]() {
++            try {
++                state->tokenizer = std::make_shared<HFTokenizer>(state->slot_path);
++            } catch (...) {
++                state->error = std::current_exception();
++            }
++        });
++        impl_ = std::move(impl);
++    } catch (...) {
++        // Fall back to constructing the tokenizer synchronously.
++    }
++}
++
++std::shared_ptr<HFTokenizer> TokenizerPrefetch::take(const std::string& path) {
++    if (!impl_ || impl_->slot_path != path) {
++        return nullptr;
++    }
++    if (impl_->worker.joinable()) {
++        impl_->worker.join();
++    }
++    std::exception_ptr error       = impl_->error;
++    std::shared_ptr<HFTokenizer> t = std::move(impl_->tokenizer);
++    impl_.reset();
++    if (error) {
++        std::rethrow_exception(error);
++    }
++    return t;
++}
++
++void TokenizerPrefetch::reset() {
++    if (!impl_) {
++        return;
++    }
++    if (impl_->worker.joinable()) {
++        impl_->worker.join();
++    }
++    impl_.reset();
++}
++
+ TokenizerConfig::TokenizerConfig(const char* config) {
+     if (!config || !*config) {
+         return;
+@@ -52,7 +124,13 @@ std::shared_ptr<Tokenizer> TokenizerConfig::create(Slot slot, int64_t embedding_
+         return nullptr;
+     }
+     try {
+-        auto tokenizer = std::make_shared<HFTokenizer>(paths_[slot]);
++        std::shared_ptr<HFTokenizer> tokenizer;
++        if (prefetch_ != nullptr) {
++            tokenizer = prefetch_->take(paths_[slot]);
++        }
++        if (!tokenizer) {
++            tokenizer = std::make_shared<HFTokenizer>(paths_[slot]);
++        }
+         tokenizer->set_padding(padding_id, pad_left);
+         tokenizer->validate_vocab_size(embedding_rows);
+         if (clip && (tokenizer->BOS_TOKEN_ID < 0 || tokenizer->EOS_TOKEN_ID < 0)) {
+diff --git a/src/tokenizers/tokenizer_config.h b/src/tokenizers/tokenizer_config.h
+index 3edc4a9..1cdb3a3 100644
+--- a/src/tokenizers/tokenizer_config.h
++++ b/src/tokenizers/tokenizer_config.h
+@@ -7,6 +7,34 @@
+ 
+ #include "tokenizer.h"
+ 
++class HFTokenizer;
++
++// Builds the main-slot external tokenizer on a helper thread while the rest
++// of context initialization runs, so create() can adopt it when it is reached.
++class TokenizerPrefetch {
++public:
++    TokenizerPrefetch();
++    ~TokenizerPrefetch();
++    TokenizerPrefetch(const TokenizerPrefetch&) = delete;
++    TokenizerPrefetch& operator=(const TokenizerPrefetch&) = delete;
++
++    // Starts building the tokenizer for the main slot of `config`, if any.
++    // Invalid configurations and thread-creation failures are ignored so the
++    // synchronous path reports errors and constructs the tokenizer exactly as
++    // it would have without prefetching.
++    void start(const char* config);
++    // Returns the prefetched tokenizer when its slot path matches `path`,
++    // consuming it, and rethrows any exception thrown during construction.
++    // Returns nullptr otherwise.
++    std::shared_ptr<HFTokenizer> take(const std::string& path);
++    // Joins the helper thread (if any) and releases its result.
++    void reset();
++
++private:
++    struct Impl;
++    std::unique_ptr<Impl> impl_;
++};
++
+ class TokenizerConfig {
+ public:
+     enum Slot { MAIN,
+@@ -16,11 +44,14 @@ public:
+ private:
+     std::array<std::string, 3> paths_;
+     mutable std::array<bool, 3> used_{};
++    TokenizerPrefetch* prefetch_ = nullptr;
+ 
+ public:
+     TokenizerConfig() = default;
+     explicit TokenizerConfig(const char* config);
+     bool has(Slot slot) const;
++    const std::string& path(Slot slot) const { return paths_[slot]; }
++    void set_prefetch(TokenizerPrefetch* prefetch) { prefetch_ = prefetch; }
+     std::shared_ptr<Tokenizer> create(Slot slot, int64_t embedding_rows, int padding_id, bool pad_left = false, bool clip = false) const;
+     void validate_usage() const;
+ };

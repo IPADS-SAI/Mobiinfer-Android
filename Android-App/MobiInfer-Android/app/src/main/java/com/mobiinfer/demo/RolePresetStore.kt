@@ -216,7 +216,27 @@ object RolePresetStore {
         loadCustomRoles(prefs(context))
 
     fun loadCustomRoles(preferences: SharedPreferences): List<RolePreset> =
-        parseCustomRolesJson(preferences.getString(KEY_CUSTOM_ROLES_JSON, null))
+        cachedCustomRoles(preferences.getString(KEY_CUSTOM_ROLES_JSON, null)).toList()
+
+    // Parsing the persisted custom-role JSON dominates role lookups when the user
+    // has custom roles (a 32-role / 262 KB fixture measured ~2.6 ms on the desktop
+    // JVM). The parse is pure and deterministic, so cache it keyed by the raw
+    // persisted JSON: repeated getActiveRole()/loadAll() calls with unchanged data
+    // become a string comparison instead of a full parse. The cached list is never
+    // returned directly (callers get a copy), and a changed JSON misses the cache.
+    private var cachedRolesRawJson: String? = null
+    private var cachedRoles: List<RolePreset> = emptyList()
+    private var cachedRolesValid: Boolean = false
+
+    @Synchronized
+    private fun cachedCustomRoles(rawJson: String?): List<RolePreset> {
+        if (cachedRolesValid && rawJson == cachedRolesRawJson) return cachedRoles
+        val parsed = parseCustomRolesJson(rawJson)
+        cachedRolesRawJson = rawJson
+        cachedRoles = parsed
+        cachedRolesValid = true
+        return parsed
+    }
 
     fun getActiveRoleId(context: Context): String? = getActiveRoleId(prefs(context))
 

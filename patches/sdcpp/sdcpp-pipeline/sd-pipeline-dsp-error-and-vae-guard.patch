@@ -1,0 +1,339 @@
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index e19bdc6..6ec5a29 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -359,6 +359,23 @@ namespace sd {
+         }
+     }
+ 
++    bool ComputeWorkspace::synchronize_checked() const {
++        if (scheduler_ != nullptr) {
++            bool ok = true;
++            const int n = ggml_backend_sched_get_n_backends(scheduler_);
++            for (int i = 0; i < n; ++i) {
++                if (!sd_backend_synchronize_checked(ggml_backend_sched_get_backend(scheduler_, i))) {
++                    ok = false;
++                }
++            }
++            if (ok) {
++                ggml_backend_sched_synchronize(scheduler_);
++            }
++            return ok;
++        }
++        return sd_backend_synchronize_checked(backend_);
++    }
++
+     bool ComputeWorkspace::segment_end(bool do_sync) noexcept {
+         pending_reserve_graph_ = nullptr;
+         pending_reserve_bytes_ = 0;
+@@ -372,8 +389,7 @@ namespace sd {
+             return true;
+         }
+         try {
+-            synchronize();
+-            return true;
++            return synchronize_checked();
+         } catch (const std::exception& error) {
+             LOG_ERROR("%s workspace synchronization failed during segment cleanup: %s",
+                       ggml_backend_name(backend_), error.what());
+diff --git a/src/core/compute_workspace.h b/src/core/compute_workspace.h
+index fdf9988..7ef5bf9 100644
+--- a/src/core/compute_workspace.h
++++ b/src/core/compute_workspace.h
+@@ -58,6 +58,7 @@ namespace sd {
+             const std::function<ggml_backend_t(const ggml_tensor*)>& external_backend,
+             const AssignNodes& assign_nodes);
+         void synchronize() const;
++        bool synchronize_checked() const;
+         bool segment_end(bool do_sync = true) noexcept;
+         bool release();
+         bool active() const { return active_; }
+diff --git a/src/core/ggml_extend_backend.cpp b/src/core/ggml_extend_backend.cpp
+index caee5ea..73a0245 100644
+--- a/src/core/ggml_extend_backend.cpp
++++ b/src/core/ggml_extend_backend.cpp
+@@ -843,6 +843,23 @@ static ggml_cgraph sd_ggml_graph_view(ggml_cgraph* cgraph0, int i0, int i1) {
+     return cgraph;
+ }
+ 
++bool sd_backend_synchronize_checked(ggml_backend_t backend) {
++    if (backend == nullptr) {
++        return true;
++    }
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
++    if (reg != nullptr) {
++        auto checked = reinterpret_cast<ggml_backend_synchronize_checked_t>(
++            ggml_backend_reg_get_proc_address(reg, "ggml_backend_synchronize_checked"));
++        if (checked != nullptr) {
++            return checked(backend);
++        }
++    }
++    ggml_backend_synchronize(backend);
++    return true;
++}
++
+ ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
+                                                         ggml_cgraph* gf,
+                                                         sd_graph_eval_callback_t callback_eval,
+@@ -871,7 +888,10 @@ ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
+             break;
+         }
+ 
+-        ggml_backend_synchronize(backend);
++        if (!sd_backend_synchronize_checked(backend)) {
++            status = GGML_STATUS_FAILED;
++            break;
++        }
+ 
+         if (need && !callback_eval(t, false, callback_eval_user_data)) {
+             stopped = true;
+@@ -881,7 +901,9 @@ ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
+         j0 = j1;
+     }
+ 
+-    ggml_backend_synchronize(backend);
++    if (!sd_backend_synchronize_checked(backend) && status == GGML_STATUS_SUCCESS) {
++        status = GGML_STATUS_FAILED;
++    }
+     if (stopped && status == GGML_STATUS_SUCCESS) {
+         status = GGML_STATUS_ABORTED;
+     }
+diff --git a/src/core/ggml_extend_backend.h b/src/core/ggml_extend_backend.h
+index 0d39f2f..444c31c 100644
+--- a/src/core/ggml_extend_backend.h
++++ b/src/core/ggml_extend_backend.h
+@@ -96,6 +96,7 @@ ggml_backend_buffer_t sd_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t dev
+                                                           size_t max_tensor_size);
+ ggml_backend_t sd_backend_cpu_init();
+ bool sd_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads);
++bool sd_backend_synchronize_checked(ggml_backend_t backend);
+ ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
+                                                         ggml_cgraph* gf,
+                                                         sd_graph_eval_callback_t callback_eval,
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 1b274f8..41b8bc1 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -1149,9 +1149,14 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
+         g_sched_compute_us += t_sched_end - t_sched_start;
+     }
+     const int64_t t_sync_start = PROFILE_SEGMENTS_NOW();
+-    workspace_.synchronize();
+-    cut_cache_.note_synchronized();
++    const bool sync_ok = workspace_.synchronize_checked();
++    if (sync_ok) {
++        cut_cache_.note_synchronized();
++    }
+     g_ws_sync_us += PROFILE_SEGMENTS_NOW() - t_sync_start;
++    if (!sync_ok && status == GGML_STATUS_SUCCESS) {
++        status = GGML_STATUS_FAILED;
++    }
+     if (moe_bindings_ != nullptr && moe_bindings_->last_error() != SD_MOE_OK) {
+         last_compute_status_ = GGML_STATUS_FAILED;
+         LOG_ERROR("%s external MoE execution failed (status=%d)", get_desc().c_str(), moe_bindings_->last_error());
+diff --git a/src/core/probe/backend_probe.cpp b/src/core/probe/backend_probe.cpp
+index 57a90ad..f636c40 100644
+--- a/src/core/probe/backend_probe.cpp
++++ b/src/core/probe/backend_probe.cpp
+@@ -65,11 +65,13 @@ double BackendProbeGraph::run() {
+     if (graph_ == nullptr || buffer_ == nullptr) {
+         return -1.;
+     }
+-    ggml_backend_synchronize(backend_);
+-    const auto start  = std::chrono::steady_clock::now();
+-    const auto status = ggml_backend_graph_compute(backend_, graph_);
+-    ggml_backend_synchronize(backend_);
+-    if (status != GGML_STATUS_SUCCESS) {
++    if (!sd_backend_synchronize_checked(backend_)) {
++        return -1.;
++    }
++    const auto start   = std::chrono::steady_clock::now();
++    const auto status  = ggml_backend_graph_compute(backend_, graph_);
++    const bool sync_ok = sd_backend_synchronize_checked(backend_);
++    if (status != GGML_STATUS_SUCCESS || !sync_ok) {
+         return -1.;
+     }
+     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+diff --git a/src/core/runner_cache.cpp b/src/core/runner_cache.cpp
+index 9d7e2b3..95e39a8 100644
+--- a/src/core/runner_cache.cpp
++++ b/src/core/runner_cache.cpp
+@@ -183,7 +183,10 @@ namespace sd {
+         } else if (ggml_backend_buffer_is_host(source->buffer) ||
+                    ggml_backend_buft_get_device(ggml_backend_buffer_get_type(source->buffer)) !=
+                        ggml_backend_get_device(backend)) {
+-            ggml_backend_synchronize(backend);
++            if (!sd_backend_synchronize_checked(backend)) {
++                status = GGML_STATUS_FAILED;
++                return nullptr;
++            }
+             ggml_backend_tensor_copy(source, entry->tensor);
+         } else {
+             // Both tensors live in device buffers on this backend, so let the device
+@@ -272,9 +275,9 @@ namespace sd {
+         }
+         g_cache_timers.copy_us += cache_profile_now() - t_copy0;
+         const int64_t t_sync0 = cache_profile_now();
+-        ggml_backend_synchronize(backend_);
++        const bool sync_ok = sd_backend_synchronize_checked(backend_);
+         g_cache_timers.sync_us += cache_profile_now() - t_sync0;
+-        return GGML_STATUS_SUCCESS;
++        return sync_ok ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+     }
+ 
+     void RunnerCache::graph_end(bool success) {
+@@ -420,9 +423,15 @@ namespace sd {
+         if (result == GGML_STATUS_SUCCESS) {
+             if (!cut_sync_deferred()) {
+                 const int64_t t_sync0 = cache_profile_now();
+-                ggml_backend_synchronize(backend_);
+-                note_synchronized();
++                const bool sync_ok = sd_backend_synchronize_checked(backend_);
++                if (sync_ok) {
++                    note_synchronized();
++                }
+                 g_cache_timers.sync_us += cache_profile_now() - t_sync0;
++                if (!sync_ok) {
++                    LOG_ERROR("%s failed to synchronize graph cut tensor cache", log_desc);
++                    return GGML_STATUS_FAILED;
++                }
+             }
+             if (copied_count > 0) {
+                 LOG_DEBUG("%s graph cut cache added %6.2f MB (%zu tensors)",
+diff --git a/src/model/vae/vae.hpp b/src/model/vae/vae.hpp
+index 3439b02..c21eb74 100644
+--- a/src/model/vae/vae.hpp
++++ b/src/model/vae/vae.hpp
+@@ -104,6 +104,20 @@ protected:
+         return _compute_temporal_tiled(n_threads, input, direction, config);
+     }
+ 
++    static inline bool tensor_all_finite(const sd::Tensor<float>& tensor) {
++        const float* data = tensor.data();
++        const int64_t n   = tensor.numel();
++        if (data == nullptr || n <= 0) {
++            return false;
++        }
++        for (int64_t i = 0; i < n; ++i) {
++            if (!std::isfinite(data[i])) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     static inline void scale_tensor_to_minus1_1(sd::Tensor<float>* tensor) {
+         GGML_ASSERT(tensor != nullptr);
+         float* data    = tensor->data();
+@@ -173,6 +187,10 @@ protected:
+                 LOG_ERROR("%s", error_message);
+                 return sd::Tensor<float>();
+             }
++            if (decode_graph && !tensor_all_finite(output_tile)) {
++                LOG_ERROR("vae decode tile produced non-finite raw output (NaN/Inf) before scaling");
++                return sd::Tensor<float>();
++            }
+             return output_tile;
+         };
+         const bool original_circular_x = circular_x_enabled;
+@@ -411,6 +429,10 @@ public:
+             LOG_ERROR("vae decode compute failed");
+             return {};
+         }
++        if (!tensor_all_finite(output)) {
++            LOG_ERROR("vae decode produced non-finite raw output (NaN/Inf) before scaling");
++            return {};
++        }
+         if (scale_input) {
+             scale_tensor_to_0_1(&output);
+         }
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 13b66e9..59b92f1 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -3847,6 +3847,18 @@ sd::Tensor<float> StableDiffusionGGML::encode_first_stage(const sd::Tensor<float
+ 
+ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float>& x, bool decode_video) {
+     if (sd_version_is_pid(version) || sd_version_is_minit2i(version) || version == VERSION_IRIS) {
++        const float* data = x.data();
++        const int64_t n   = x.numel();
++        if (data == nullptr || n <= 0) {
++            LOG_ERROR("decode_first_stage received empty raw image tensor");
++            return {};
++        }
++        for (int64_t i = 0; i < n; ++i) {
++            if (!std::isfinite(data[i])) {
++                LOG_ERROR("decode_first_stage received non-finite raw image tensor (NaN/Inf) before clamp");
++                return {};
++            }
++        }
+         return sd::ops::clamp((x + 1.f) * 0.5f, 0.0f, 1.0f);
+     }
+     auto latents                      = first_stage_model->diffusion_to_vae_latents(x);
+diff --git a/src/pipeline/image.cpp b/src/pipeline/image.cpp
+index 62935b1..af240aa 100644
+--- a/src/pipeline/image.cpp
++++ b/src/pipeline/image.cpp
+@@ -658,6 +658,20 @@ namespace sd::pipeline {
+         return embeds;
+     }
+ 
++    static bool tensor_all_finite(const sd::Tensor<float>& tensor) {
++        const float* data = tensor.data();
++        const int64_t n   = tensor.numel();
++        if (data == nullptr || n <= 0) {
++            return false;
++        }
++        for (int64_t i = 0; i < n; ++i) {
++            if (!std::isfinite(data[i])) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     static sd_image_t* decode_image_outputs(StableDiffusionGGML* sd,
+                                             const GenerationRequest& request,
+                                             const std::vector<sd::Tensor<float>>& final_latents,
+@@ -749,6 +763,14 @@ namespace sd::pipeline {
+             return nullptr;
+         }
+ 
++        for (size_t i = 0; i < decoded_images.size(); i++) {
++            if (!tensor_all_finite(decoded_images[i])) {
++                LOG_ERROR("VAE decode produced non-finite values (NaN/Inf) for image %zu/%zu",
++                          i + 1, decoded_images.size());
++                return nullptr;
++            }
++        }
++
+         int image_count           = static_cast<int>(decoded_images.size());
+         sd_image_t* result_images = (sd_image_t*)calloc(image_count, sizeof(sd_image_t));
+         if (result_images == nullptr) {
+@@ -1062,6 +1084,12 @@ namespace sd::pipeline {
+                                                true);
+             int64_t sampling_end  = ggml_time_ms();
+             if (!x_0.empty()) {
++                if (!tensor_all_finite(x_0)) {
++                    LOG_ERROR("sampling for image %d/%d produced non-finite latent values (NaN/Inf)",
++                              b + 1,
++                              request.batch_count);
++                    return false;
++                }
+                 LOG_INFO("sampling completed, taking %.2fs", (sampling_end - sampling_start) * 1.0f / 1000);
+                 final_latents.push_back(std::move(x_0));
+                 continue;
+@@ -1208,6 +1236,12 @@ namespace sd::pipeline {
+                                                         false);
+                 int64_t hires_sample_end   = ggml_time_ms();
+                 if (!x_0.empty()) {
++                    if (!tensor_all_finite(x_0)) {
++                        LOG_ERROR("hires sampling for image %d/%d produced non-finite latent values (NaN/Inf)",
++                                  b + 1,
++                                  (int)final_latents.size());
++                        return false;
++                    }
+                     LOG_INFO("hires sampling %d/%d completed, taking %.2fs",
+                              b + 1,
+                              (int)final_latents.size(),

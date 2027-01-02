@@ -1,4 +1,9 @@
+// Keep the checks active in Release / RelWithDebInfo test builds.
+#undef NDEBUG
+
 #include "jni_utf8.h"
+
+#include <nlohmann/json.hpp>
 
 #include <cassert>
 #include <cstdint>
@@ -235,11 +240,61 @@ static void test_utf8_to_utf16_and_new_jstring() {
     assert(emitted == expected);
 }
 
+// MiniCPM-o duplex frames carry raw byte-level BPE pieces: a codepoint can be
+// split across two 1 Hz frames. The poll must carry the prefix forward and its
+// JSON dump must not throw on what remains malformed.
+static void test_stream_chunk_carry_and_poll_json() {
+    const std::string emoji = "\xF0\x9F\x98\x8A"; // U+1F60A
+    const std::string frame1 = "\xE4\xBD\xA0\xE5\xA5\xBD" + emoji.substr(0, 2);
+    const std::string frame2 = emoji.substr(2) + "!";
+    const auto poll_json = [](const std::string & text) {
+        // Same dump mode as nativeDuplexPollResult / nativeDecodeUnit.
+        return nlohmann::json({{"text", text}}).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    };
+
+    bool strict_threw = false;
+    try {
+        (void) nlohmann::json({{"text", frame1}}).dump();
+    } catch (const nlohmann::json::type_error &) {
+        strict_threw = true;
+    }
+    assert(strict_threw); // dev's strict dump dropped the whole frame
+
+    std::string carry;
+    const std::string out1 = jni_utf8::join_utf8_stream_chunk(carry, frame1, /*more_expected=*/true);
+    const std::string out2 = jni_utf8::join_utf8_stream_chunk(carry, frame2, /*more_expected=*/true);
+    assert(out1 == "\xE4\xBD\xA0\xE5\xA5\xBD");
+    assert(out2 == emoji + "!");
+    assert(carry.empty());
+    assert(nlohmann::json::parse(poll_json(out1))["text"] == out1);
+    assert(nlohmann::json::parse(poll_json(out2))["text"] == out2);
+
+    for (size_t cut = 1; cut < 4; ++cut) {
+        std::string s = "a" + emoji.substr(0, cut);
+        assert(jni_utf8::take_incomplete_utf8_tail(s) == emoji.substr(0, cut));
+        assert(s == "a");
+    }
+    std::string cjk = "\xE5\xA5";
+    assert(jni_utf8::take_incomplete_utf8_tail(cjk) == "\xE5\xA5" && cjk.empty());
+    std::string whole = "ok" + emoji;
+    assert(jni_utf8::take_incomplete_utf8_tail(whole).empty() && whole == "ok" + emoji);
+    std::string stray = "a\x80";
+    assert(jni_utf8::take_incomplete_utf8_tail(stray).empty() && stray == "a\x80");
+
+    // A final (listen / failed) frame flushes the carry; replace keeps the frame.
+    carry = emoji.substr(0, 2);
+    const std::string final_text = jni_utf8::join_utf8_stream_chunk(carry, "x", /*more_expected=*/false);
+    assert(carry.empty() && final_text == emoji.substr(0, 2) + "x");
+    const auto parsed = nlohmann::json::parse(poll_json(final_text))["text"].get<std::string>();
+    assert(parsed.size() >= 1 && parsed.back() == 'x');
+}
+
 int main() {
     test_ascii_and_short_strings();
     test_multibyte_boundaries_at_256();
     test_strict_utf8_validation_and_tail();
     test_utf8_to_utf16_and_new_jstring();
+    test_stream_chunk_carry_and_poll_json();
     std::printf("PASS: test-jni-utf8\n");
     return 0;
 }

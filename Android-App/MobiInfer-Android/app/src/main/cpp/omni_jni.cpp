@@ -8,6 +8,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,6 +25,9 @@
 #define LOG_E(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 namespace {
+
+// Cleared before Kotlin publishes Generating, so cancellation also covers request setup.
+static std::atomic<bool> tts_cancel_requested{false};
 
 struct OmniOpenmpSymbols {
     mobiinfer::ScopedOpenmpBlocktime::SetFn set_bt = nullptr;
@@ -87,8 +91,9 @@ static std::string jstringToStdString(JNIEnv * env, jstring jStr) {
 
 namespace mobiinfer {
 
-// Native cancellation hook exposed for C++ callers and follow-up Kotlin wiring.
+// Native cancellation hook exposed for C++ callers and the TTS activity.
 void omni_request_cancel() noexcept {
+    tts_cancel_requested.store(true, std::memory_order_release);
     omni_controller().request_cancel();
 }
 
@@ -135,7 +140,7 @@ Java_com_mobiinfer_demo_TtsEngine_nativeTtsGenerate(
             req.ref_wav_path        = jstringToStdString(env, refWavPath);
             req.output_path         = jstringToStdString(env, outputPath);
 
-            const auto outcome = omni_controller().generate(req);
+            const auto outcome = omni_controller().generate(req, &tts_cancel_requested);
             if (!outcome.ok) {
                 if (outcome.cancelled) {
                     LOG_I("nativeTtsGenerate: cancelled: %s", outcome.error.c_str());
@@ -151,6 +156,16 @@ Java_com_mobiinfer_demo_TtsEngine_nativeTtsGenerate(
         },
         JNI_FALSE,
         [](const char * msg) { LOG_E("nativeTtsGenerate threw: %s", msg); });
+}
+
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_TtsEngine_nativeTtsPrepareGeneration(JNIEnv *, jobject) {
+    tts_cancel_requested.store(false, std::memory_order_release);
+}
+
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_TtsEngine_nativeTtsCancel(JNIEnv *, jobject) {
+    mobiinfer::omni_request_cancel();
 }
 
 JNIEXPORT void JNICALL

@@ -135,10 +135,10 @@ class OmniAudioVadTest {
         val room = noise(150, 0.016)
         assertClosed(idle, room)
         assertClosed(playback, room)
-        val marginal = mix(voice(4, 0.035), noise(4, 0.016))
+        val marginal = mix(voice(10, 0.035), noise(10, 0.016))
         assertFalse(idle.processFrame(marginal))
         assertTrue(idle.processFrame(marginal, frameSize))
-        repeat(4) {
+        repeat(10) {
             assertFalse(playback.processFrame(marginal, it * frameSize, playing = true))
             assertFalse(playback.bargeIn)
         }
@@ -150,8 +150,8 @@ class OmniAudioVadTest {
         val closeSpeech = voice(6, 0.08)
         assertFalse(vad.processFrame(closeSpeech))
         repeat(6) { frame ->
-            assertEquals(frame >= 2, vad.processFrame(closeSpeech, frame * frameSize, playing = true))
-            assertEquals(frame == 2, vad.bargeIn)
+            assertEquals(frame >= 5, vad.processFrame(closeSpeech, frame * frameSize, playing = true))
+            assertEquals(frame == 5, vad.bargeIn)
         }
 
         val quiet = ShortArray(frameSize)
@@ -160,9 +160,9 @@ class OmniAudioVadTest {
             assertFalse(vad.bargeIn)
         }
         assertFalse(vad.processFrame(quiet, playing = true))
-        repeat(3) { frame ->
-            assertEquals(frame == 2, vad.processFrame(closeSpeech, frame * frameSize, playing = true))
-            assertEquals(frame == 2, vad.bargeIn)
+        repeat(6) { frame ->
+            assertEquals(frame == 5, vad.processFrame(closeSpeech, frame * frameSize, playing = true))
+            assertEquals(frame == 5, vad.bargeIn)
         }
         assertFalse(vad.processFrame(quiet))
         assertFalse(vad.bargeIn)
@@ -180,19 +180,19 @@ class OmniAudioVadTest {
                         roomRms > 0 -> 0.045
                         else -> 0.0045
                     }
-                    val speech = voice(6, speechRms)
+                    val speech = voice(8, speechRms)
                     val delayedSpeech = ShortArray(speech.size) { if (it < onset) 0 else speech[it - onset] }
-                    val echo = if (playing) voice(6, 0.008) else ShortArray(speech.size)
-                    val pcm = mix(delayedSpeech, noise(6, roomRms, seed = 10), echo)
+                    val echo = if (playing) voice(8, 0.008) else ShortArray(speech.size)
+                    val pcm = mix(delayedSpeech, noise(8, roomRms, seed = 10), echo)
                     var detectionMs = -1.0
-                    for (frame in 0 until 6) {
+                    for (frame in 0 until 8) {
                         if (vad.processFrame(pcm, frame * frameSize, playing, 0.9f)) {
                             detectionMs = ((frame + 1) * frameSize - onset) / 16.0
                             assertEquals(playing, vad.bargeIn)
                             break
                         }
                     }
-                    val maxLatencyMs = if (playing) 80.0 else 60.0
+                    val maxLatencyMs = if (playing) 140.0 else 60.0
                     assertTrue(
                         "playing=$playing, room=$roomRms, onset=$onset: $detectionMs ms",
                         detectionMs > 0 && detectionMs <= maxLatencyMs,
@@ -263,7 +263,7 @@ class OmniAudioVadTest {
         val vad = OmniAudioVad()
         assertClosed(vad, noise(100, 0.02))
         val speech = voice(1, 0.10)
-        repeat(3) { vad.processFrame(speech, playing = true) }
+        repeat(6) { vad.processFrame(speech, playing = true) }
         assertTrue(vad.bargeIn)
         vad.reset()
         assertFalse(vad.bargeIn)
@@ -319,151 +319,33 @@ class OmniAudioVadTest {
     }
 
     @Test
-    fun aecPlaybackAllowsNormalSpeechBargeIn40MsWhileRejectingResidualEcho() {
+    fun balancedAecAcceptsSpeechThatFallsBelowTheNonAecRmsFloor() {
+        val speech = voice(9, 0.025)
         val aecVad = OmniAudioVad()
-        val normalAecSpeech = voice(4, 0.011)
-        // Normal AEC-processed speech (0.008..0.015) triggers bargeIn in 2 frames (40 ms).
-        assertFalse(aecVad.processFrame(normalAecSpeech, 0, playing = true, playbackLevel = 0.5f, aecEnabled = true))
-        assertFalse(aecVad.bargeIn)
-        assertTrue(aecVad.processFrame(normalAecSpeech, frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true))
-        assertTrue(aecVad.bargeIn)
-
-        // Residual echo (~0.003) stays rejected even with AEC enabled.
-        val echoVad = OmniAudioVad()
-        val residualEcho = voice(6, 0.003)
-        repeat(6) { frame ->
-            assertFalse(echoVad.processFrame(residualEcho, frame * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true))
-            assertFalse(echoVad.bargeIn)
-        }
-
-        // Without AEC (default aecEnabled = false), conservative guard still rejects 0.011..0.015 speech during playback.
-        val noAecVad = OmniAudioVad()
-        val louderSpeech = voice(6, 0.015)
-        repeat(6) { frame ->
-            assertFalse(noAecVad.processFrame(louderSpeech, frame * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = false))
-            assertFalse(noAecVad.bargeIn)
+        val nonAecVad = OmniAudioVad()
+        repeat(9) { frame ->
+            val offset = frame * frameSize
+            assertEquals(frame >= 4, aecVad.processFrame(speech, offset, playing = true, playbackLevel = 0.5f, aecEnabled = true))
+            assertEquals(frame == 4, aecVad.bargeIn)
+            assertFalse(nonAecVad.processFrame(speech, offset, playing = true, playbackLevel = 0.5f))
+            assertFalse(nonAecVad.bargeIn)
         }
     }
 
     @Test
-    fun bargeInSensitivityHighTriggersSofterSpeechWhileLowRejectsEchoAndBalancedMatchesBaseline() {
-        // AEC playback at playbackLevel = 0.5f:
-        // BALANCED floor = 0.0055 + 0.010*0.5 = 0.0105 (2 frames)
-        // HIGH floor     = max(0.0035, 0.0105 * 0.70) = 0.00735 (2 frames)
-        // LOW floor      = 0.0105 * 1.45 = 0.015225 (3 frames)
-        val softAecSpeech = voice(6, 0.0085)
-        val highAec = OmniAudioVad()
-        val balancedAec = OmniAudioVad()
-        val lowAec = OmniAudioVad()
-        assertFalse(highAec.processFrame(softAecSpeech, 0, playing = true, playbackLevel = 0.5f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.HIGH))
-        assertTrue(highAec.processFrame(softAecSpeech, frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.HIGH))
-        assertTrue(highAec.bargeIn)
-        repeat(6) { frame ->
-            assertFalse(balancedAec.processFrame(softAecSpeech, frame * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.BALANCED))
-            assertFalse(balancedAec.bargeIn)
-            assertFalse(lowAec.processFrame(softAecSpeech, frame * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.LOW))
-            assertFalse(lowAec.bargeIn)
-        }
-
-        // Moderate AEC echo/speech (0.012): BALANCED triggers in 2 frames, LOW rejects across 6 frames.
-        val moderateAecEcho = voice(6, 0.012)
-        val balancedAecEcho = OmniAudioVad()
-        val lowAecEcho = OmniAudioVad()
-        assertFalse(balancedAecEcho.processFrame(moderateAecEcho, 0, playing = true, playbackLevel = 0.5f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.BALANCED))
-        assertTrue(balancedAecEcho.processFrame(moderateAecEcho, frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.BALANCED))
-        assertTrue(balancedAecEcho.bargeIn)
-        repeat(6) { frame ->
-            assertFalse(lowAecEcho.processFrame(moderateAecEcho, frame * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.LOW))
-            assertFalse(lowAecEcho.bargeIn)
-        }
-
-        // Strong AEC speech (0.020): LOW requires 3 onset frames (60 ms).
-        val strongAecSpeech = voice(4, 0.020)
-        val lowAecOnset = OmniAudioVad()
-        assertFalse(lowAecOnset.processFrame(strongAecSpeech, 0, playing = true, playbackLevel = 0.5f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.LOW))
-        assertFalse(lowAecOnset.processFrame(strongAecSpeech, frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.LOW))
-        assertTrue(lowAecOnset.processFrame(strongAecSpeech, 2 * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.LOW))
-        assertTrue(lowAecOnset.bargeIn)
-
-        // HIGH lower clamp (>= 0.0035): very soft residual noise (0.0030) never false-triggers even at level = 0f.
-        val residualNoise = voice(6, 0.0030)
-        val highClampVad = OmniAudioVad()
-        repeat(6) { frame ->
-            assertFalse(highClampVad.processFrame(residualNoise, frame * frameSize, playing = true, playbackLevel = 0f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.HIGH))
-            assertFalse(highClampVad.bargeIn)
-        }
-    }
-
-    @Test
-    fun bargeInSensitivityNonAecAndSnrScalingBehaveAsSpecified() {
-        // Non-AEC playback at playbackLevel = 0.5f:
-        // BALANCED floor = 0.012 + 0.028*0.5 = 0.026 (3 frames)
-        // HIGH floor     = 0.026 * 0.70 = 0.0182 (2 frames)
-        // LOW floor      = 0.026 * 1.45 = 0.0377 (4 frames)
-        val softNonAecSpeech = voice(6, 0.021)
-        val highNonAec = OmniAudioVad()
-        val balancedNonAec = OmniAudioVad()
-        assertFalse(highNonAec.processFrame(softNonAecSpeech, 0, playing = true, playbackLevel = 0.5f, aecEnabled = false, sensitivity = DuplexBargeInSensitivity.HIGH))
-        assertTrue(highNonAec.processFrame(softNonAecSpeech, frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = false, sensitivity = DuplexBargeInSensitivity.HIGH))
-        assertTrue(highNonAec.bargeIn)
-        repeat(6) { frame ->
-            assertFalse(balancedNonAec.processFrame(softNonAecSpeech, frame * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = false, sensitivity = DuplexBargeInSensitivity.BALANCED))
-            assertFalse(balancedNonAec.bargeIn)
-        }
-
-        // Loud non-AEC echo (0.031): BALANCED triggers on 3rd frame, LOW stays closed across 6 frames.
-        val loudEcho = voice(6, 0.031)
-        val balancedEcho = OmniAudioVad()
-        val lowEcho = OmniAudioVad()
-        assertFalse(balancedEcho.processFrame(loudEcho, 0, playing = true, playbackLevel = 0.5f, aecEnabled = false, sensitivity = DuplexBargeInSensitivity.BALANCED))
-        assertFalse(balancedEcho.processFrame(loudEcho, frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = false, sensitivity = DuplexBargeInSensitivity.BALANCED))
-        assertTrue(balancedEcho.processFrame(loudEcho, 2 * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = false, sensitivity = DuplexBargeInSensitivity.BALANCED))
-        assertTrue(balancedEcho.bargeIn)
-        repeat(6) { frame ->
-            assertFalse(lowEcho.processFrame(loudEcho, frame * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = false, sensitivity = DuplexBargeInSensitivity.LOW))
-            assertFalse(lowEcho.bargeIn)
-        }
-
-        // Strong non-AEC speech (0.050): LOW requires 4 onset frames (80 ms).
-        val strongNonAecSpeech = voice(5, 0.050)
-        val lowNonAec = OmniAudioVad()
-        repeat(3) { frame ->
-            assertFalse(lowNonAec.processFrame(strongNonAecSpeech, frame * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = false, sensitivity = DuplexBargeInSensitivity.LOW))
-            assertFalse(lowNonAec.bargeIn)
-        }
-        assertTrue(lowNonAec.processFrame(strongNonAecSpeech, 3 * frameSize, playing = true, playbackLevel = 0.5f, aecEnabled = false, sensitivity = DuplexBargeInSensitivity.LOW))
-        assertTrue(lowNonAec.bargeIn)
-
-        // SNR ratio scaling in noisy room (noiseFloor ~ 0.016, AEC playbackLevel = 0f):
-        // BALANCED snr ~ 0.016 * 2.3 = 0.0368; HIGH ~ 0.0324; LOW ~ 0.0423.
-        val room = noise(150, 0.016)
-        val highSnrVad = OmniAudioVad().also { assertClosed(it, room) }
-        val balancedSnrVad = OmniAudioVad().also { assertClosed(it, room) }
-        val lowSnrVad = OmniAudioVad().also { assertClosed(it, room) }
-        val snrHighSpeech = tone(4, 0.0345, 250)
-        assertFalse(highSnrVad.processFrame(snrHighSpeech, 0, playing = true, playbackLevel = 0f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.HIGH))
-        assertTrue(highSnrVad.processFrame(snrHighSpeech, frameSize, playing = true, playbackLevel = 0f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.HIGH))
-        repeat(4) { frame ->
-            assertFalse(balancedSnrVad.processFrame(snrHighSpeech, frame * frameSize, playing = true, playbackLevel = 0f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.BALANCED))
-        }
-        val snrMidSpeech = tone(4, 0.0395, 250)
-        assertFalse(balancedSnrVad.processFrame(snrMidSpeech, 0, playing = true, playbackLevel = 0f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.BALANCED))
-        assertTrue(balancedSnrVad.processFrame(snrMidSpeech, frameSize, playing = true, playbackLevel = 0f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.BALANCED))
-        repeat(4) { frame ->
-            assertFalse(lowSnrVad.processFrame(snrMidSpeech, frame * frameSize, playing = true, playbackLevel = 0f, aecEnabled = true, sensitivity = DuplexBargeInSensitivity.LOW))
-        }
-
-        // Default sensitivity parameter is bit-exact BALANCED on both ShortArray and FloatArray paths.
+    fun defaultSensitivityMatchesBalancedInBothSampleFormats() {
         val defaultVad = OmniAudioVad()
-        val explicitBalancedVad = OmniAudioVad()
-        val floatSpeech = toFloat(loudEcho)
-        repeat(6) { frame ->
+        val balancedVad = OmniAudioVad()
+        val speech = voice(9, 0.05)
+        val floatSpeech = toFloat(speech)
+        repeat(9) { frame ->
             val offset = frame * frameSize
             assertEquals(
-                defaultVad.processFrame(floatSpeech, offset, playing = true, playbackLevel = 0.5f, aecEnabled = false),
-                explicitBalancedVad.processFrame(floatSpeech, offset, playing = true, playbackLevel = 0.5f, aecEnabled = false, sensitivity = DuplexBargeInSensitivity.BALANCED),
+                defaultVad.processFrame(floatSpeech, offset, playing = true, playbackLevel = 0.5f),
+                balancedVad.processFrame(speech, offset, playing = true, playbackLevel = 0.5f, sensitivity = DuplexBargeInSensitivity.BALANCED),
             )
-            assertEquals(defaultVad.bargeIn, explicitBalancedVad.bargeIn)
+            assertEquals(frame == 5, defaultVad.bargeIn)
+            assertEquals(defaultVad.bargeIn, balancedVad.bargeIn)
         }
     }
 

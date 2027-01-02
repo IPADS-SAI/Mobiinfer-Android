@@ -249,6 +249,29 @@ inline bool should_release_pf_delta_on_layer(
     return true;
 }
 
+// Same decision as should_release_pf_delta_on_layer(), but reads MemAvailable
+// and the soft floor only when this layer can release the pool: only the first
+// MoE layer of a window phase can, so other layers must not pay for a
+// /proc/meminfo read.
+template <typename AvailFn, typename FloorFn>
+inline bool should_release_pf_delta_on_layer_lazy(
+        int32_t layer,
+        int32_t first_moe_layer,
+        bool phase_window,
+        bool pf_delta_in_use,
+        bool pf_delta_retain,
+        AvailFn && read_avail_kb,
+        FloorFn && soft_floor_kb) {
+    if (!(pf_delta_in_use && phase_window && first_moe_layer >= 0 && layer == first_moe_layer)) {
+        return false;
+    }
+    if (!pf_delta_retain) {
+        return true;
+    }
+    return should_release_pf_delta_on_layer(
+            layer, first_moe_layer, phase_window, true, true, read_avail_kb(), soft_floor_kb());
+}
+
 // Reclaimable delta-chunk pool ledger (backend-agnostic state machine).
 // Tracks chunks borrowed from Decode's free chunk_pool list vs chunks allocated
 // dynamically for Prefill, isolated per (bank_id, quant_group) and guaranteeing
@@ -725,6 +748,18 @@ inline bool pf_delta_sync_should_collapse(
     const int64_t clamped_chunk = std::max<int64_t>(0, chunk_kb);
     const int64_t guard_kb = std::max<int64_t>(0, hard_floor_kb) + 2 * clamped_chunk;
     return avail_kb < guard_kb;
+}
+
+// Borrow existing mappings only in the interval where extra allocations
+// would violate the soft floor but there is no need to release RAM yet.
+// An unknown system budget must not trigger speculative eviction.
+inline bool pf_delta_may_lend(int64_t available_kb, int64_t hard_kb, int64_t soft_kb,
+                              int64_t required_kb, int64_t resident_kb, bool must_drain = false) {
+    // A mandatory pager shrink drains even a completely preallocated
+    // pair of ledgers. Do not credit those buffers across the shrink.
+    return available_kb > 0 && available_kb >= hard_kb &&
+           (must_drain || (resident_kb < required_kb &&
+                          available_kb - (required_kb - resident_kb) < soft_kb));
 }
 
 // Merge a layer's layout into a per-buffer-type shared prefill delta group.

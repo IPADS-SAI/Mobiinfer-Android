@@ -40,6 +40,11 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!-- Native model engines need direct file access when the user chooses a shared directory. -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+
     <!-- Self-update: lets the app hand a downloaded APK to the system installer.
          Android 8+ additionally requires the user to allow "install unknown
          apps" for this package; ApkUpdater checks and sends them there. -->
@@ -47,6 +52,9 @@
 
     <!-- Check for an external Markdown receiver before opening the share sheet. -->
     <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="text/markdown" />
@@ -205,6 +213,15 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local OpenAI-compatible on-device image generation HTTP API server" />
+        </service>
+
+        <service
+            android:name=".GenerationForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keep active on-device AI inference running when app is minimized" />
         </service>
 
         <service
