@@ -2965,6 +2965,7 @@ static int test_tts_embedding_gguf() {
         ctx->use_tts = true;
         CHECK(load_tts_weights_from_gguf(ctx.get(), path.c_str()));
         CHECK(ctx->has_tts_emb_text() && ctx->emb_text_weight_f16 && !ctx->emb_text_weight);
+        CHECK(ctx->has_tts_head_code() && ctx->head_code_weight_f16 && !ctx->head_code_weight);
         float row[2] = {};
         CHECK(tts_text_embedding_lookup(ctx.get(), 2, row, 2));
         CHECK(row[0] == embeddings[4] && row[1] == embeddings[5]);
@@ -2980,7 +2981,8 @@ static int test_tts_embedding_gguf() {
     omni_context failed;
     CHECK(!load_tts_weights_from_gguf(&failed, path.c_str()));
     CHECK(!failed.has_tts_emb_text() && !failed.emb_text_mmap_addr && failed.emb_text_mmap_size == 0);
-    CHECK(!failed.emb_text_weight_f16_owned && !failed.emb_code_weight && !failed.head_code_weight);
+    CHECK(!failed.has_tts_head_code() && !failed.head_code_mmap_addr && failed.head_code_mmap_size == 0);
+    CHECK(!failed.emb_text_weight_f16_owned && !failed.head_code_weight_f16_owned && !failed.emb_code_weight && !failed.head_code_weight);
     CHECK(!failed.projector_semantic_linear1_weight && !failed.projector_semantic_linear1_bias);
     CHECK(!failed.projector_semantic_linear2_weight && !failed.projector_semantic_linear2_bias);
     return 0;
@@ -7062,6 +7064,95 @@ static int test_duplex_barge_in_cascade_three_points() {
     return 0;
 }
 
+static int test_tts_head_code_f16_neon_parity() {
+    // 1. Odd dimensions (exercises both 4-row tail and 8-column tail) + full production [6562 x 768] shape.
+    const std::pair<int, int> shapes[] = { {19, 23}, {6562, 768} };
+    std::mt19937 rng(20270102);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    for (const auto & shape : shapes) {
+        const int rows = shape.first;
+        const int cols = shape.second;
+        std::vector<float> hidden(cols);
+        std::vector<float> w_f32((size_t) rows * (size_t) cols);
+        std::vector<ggml_fp16_t> w_f16((size_t) rows * (size_t) cols);
+        for (float & v : hidden) { v = dist(rng); }
+        for (size_t i = 0; i < w_f32.size(); ++i) {
+            w_f16[i] = ggml_fp32_to_fp16(dist(rng));
+            // Compare against exact F16-dequantized F32 weights to isolate kernel accumulation parity.
+            w_f32[i] = ggml_fp16_to_fp32(w_f16[i]);
+        }
+
+        std::vector<float> logits_f32(rows, 0.0f);
+        std::vector<float> logits_f16(rows, 0.0f);
+        omni_tts_head_code_logits_f32(hidden.data(), w_f32.data(), rows, cols, logits_f32.data());
+        omni_tts_head_code_logits_f16(hidden.data(), w_f16.data(), rows, cols, logits_f16.data());
+
+        float max_abs_err = 0.0f;
+        int argmax_f32 = 0, argmax_f16 = 0;
+        for (int i = 0; i < rows; ++i) {
+            max_abs_err = std::max(max_abs_err, std::fabs(logits_f32[i] - logits_f16[i]));
+            if (logits_f32[i] > logits_f32[argmax_f32]) argmax_f32 = i;
+            if (logits_f16[i] > logits_f16[argmax_f16]) argmax_f16 = i;
+        }
+        CHECK(max_abs_err < 1e-5f);
+        CHECK(argmax_f32 == argmax_f16);
+    }
+
+    // 2. Legacy transposed F16 GGUF (no head_code_layout KV) loads directly into F16 without FP32 expansion.
+    {
+        const fs::path path = fs::temp_directory_path() / "test-omni-o55-head-code-legacy-f16.gguf";
+        struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove(p, ec); } } cleanup{path};
+
+        const int hidden_size = 4;
+        const int num_audio = 3;
+        const ggml_context_ptr tensors(ggml_init({1024 * 1024, nullptr, false}));
+        const gguf_context_ptr gguf(gguf_init_empty());
+        CHECK(tensors && gguf);
+        gguf_set_val_u32(gguf.get(), "minicpmtts.num_audio_tokens", (uint32_t) num_audio);
+
+        auto add_tensor = [&](const char * name, ggml_type type, int width, int rows) {
+            ggml_tensor * tensor = ggml_new_tensor_2d(tensors.get(), type, width, rows);
+            ggml_set_name(tensor, name);
+            memset(tensor->data, 0, ggml_nbytes(tensor));
+            gguf_add_tensor(gguf.get(), tensor);
+            return tensor;
+        };
+        add_tensor("emb_code.0.weight", GGML_TYPE_F16, hidden_size, num_audio);
+        add_tensor("tts.emb_text.weight", GGML_TYPE_F16, hidden_size, 4);
+        add_tensor("projector_semantic.linear1.weight", GGML_TYPE_F16, 4, hidden_size);
+        add_tensor("projector_semantic.linear1.bias", GGML_TYPE_F32, hidden_size, 1);
+        add_tensor("projector_semantic.linear2.weight", GGML_TYPE_F16, hidden_size, hidden_size);
+        add_tensor("projector_semantic.linear2.bias", GGML_TYPE_F32, hidden_size, 1);
+        // Stored transposed as [num_audio, hidden_size] in GGML (ne0=num_audio, ne1=hidden_size).
+        auto * hc = add_tensor("head_code.0.weight", GGML_TYPE_F16, num_audio, hidden_size);
+        const float legacy_vals[hidden_size * num_audio] = {
+            1.0f, 2.0f, 3.0f,
+            4.0f, 5.0f, 6.0f,
+            7.0f, 8.0f, 9.0f,
+            10.0f, 11.0f, 12.0f,
+        };
+        ggml_fp32_to_fp16_row(legacy_vals, (ggml_fp16_t *) hc->data, hidden_size * num_audio);
+        CHECK(gguf_write_to_file(gguf.get(), path.c_str(), false));
+
+        std::unique_ptr<omni_context, decltype(&omni_free)> ctx(new omni_context, omni_free);
+        ctx->use_tts = true;
+        CHECK(load_tts_weights_from_gguf(ctx.get(), path.c_str()));
+        CHECK(ctx->has_tts_head_code() && ctx->head_code_weight_f16 && ctx->head_code_weight_f16_owned && !ctx->head_code_weight);
+        const float x[4] = {1.0f, 0.5f, 0.25f, 0.125f};
+        float out[3] = {};
+        omni_tts_head_code_logits_f16(x, ctx->head_code_weight_f16, num_audio, hidden_size, out);
+        // Row c after transpose is [legacy[0*3+c], legacy[1*3+c], legacy[2*3+c], legacy[3*3+c]].
+        for (int c = 0; c < num_audio; ++c) {
+            const float expected = legacy_vals[0 * 3 + c] * x[0] + legacy_vals[1 * 3 + c] * x[1] +
+                                   legacy_vals[2 * 3 + c] * x[2] + legacy_vals[3 * 3 + c] * x[3];
+            CHECK(std::fabs(out[c] - expected) < 1e-4f);
+        }
+    }
+
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc == 4 && std::strcmp(argv[1], "--audition-stream") == 0) {
         ggml_backend_load_all();
@@ -7154,6 +7245,7 @@ int main(int argc, char ** argv) {
     if (test_tts_condition_graph_o55_dims() != 0) return 1;
     if (test_tts_embedding_gguf() != 0) return 1;
     if (test_duplex_event_text_and_logit_masks() != 0) return 1;
+    if (test_tts_head_code_f16_neon_parity() != 0) return 1;
     std::printf("test-omni-o55: ALL PASSED\n");
     return 0;
 }
