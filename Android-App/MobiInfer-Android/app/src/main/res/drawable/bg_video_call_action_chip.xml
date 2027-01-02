@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:drawable="@drawable/bg_video_call_hud_pill"
-    android:insetTop="6dp"
-    android:insetBottom="6dp" />
