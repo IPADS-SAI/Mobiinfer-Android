@@ -68,7 +68,7 @@
 | [模型加载](../src/llama-model.cpp) | `LLAMA_MOE_DECODE_WINDOW` 通常默认 80，0 使用共享池，`auto` 按槽位与层数折算。`LLAMA_MOE_DYNAMIC_WINDOW` 原生默认关，受模型架构、外置专家和上下文数量限制 |
 | 预取 | `LLAMA_MOE_LOOKAHEAD_PREFETCH` 原生默认关。开启时 `LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH` 默认 8，上限 16。共享池小于 `2 × 深度 + 8` 时有效深度可归零。`LLAMA_MOE_LOOKAHEAD_HORIZON` 另控提前距离 |
 | [读盘和缓存](../src/llama-moe-slot.cpp) | `LLAMA_MOE_IO_THREADS` 首次读取后缓存，默认 4，范围 1–64，非法值回 4。`LLAMA_MOE_O_DIRECT` 要检查直接读和缓冲回退。`LLAMA_MOE_EXPERT_READY`、`LLAMA_MOE_PREFETCH_REFRESH` 需验证实际命中及不兼容组合 |
-| 分块与弹性 | `LLAMA_MOE_CHUNK_PAGING` 未设时可能自动选择，显式 0 禁用自动选择，显式 1 可能因布局不兼容失败。检查实际映射量和恢复。`LLAMA_MOE_AUTO_WINDOW` 的[服务上下文策略](../tools/server/server-context.cpp)与 APK 压力回调独立验证 |
+| 分块与弹性 | `LLAMA_MOE_CHUNK_PAGING` 未设时可能自动选择，显式 0 禁用自动选择，显式 1 可能因布局不兼容失败。检查实际映射量和恢复。原生分块弹性策略与 APK 压力回调独立验证 |
 | Hexagon | `ADSP_LIBRARY_PATH`、`GGML_HEXAGON_ARCH`、`GGML_HEXAGON_DEVICES` 影响库和会话选择。确认主机库与 DSP 动态库配套。`GGML_HEXAGON_DMA_PACE_MODE` 的 0/1/2/3 对应关、主机、DSP 自动、混合。运行时 setter 作用于进程。`GGML_HEXAGON_DMA_PACE_FORCE` 大于 0 时，模式 0 仍可能[执行调速](../ggml/src/ggml-hexagon/htp-bw-controller.h) |
 | Android | `debug.mobiinfer.force_backend` 影响探测。tiled 专家包要求匹配的 HTP 后端，标准 GGUF 的 Vulkan/CPU 回退单测。`debug.mobiinfer.dma_pace_mode` 可固定模式。`runtime.json` 的 `ctx_size`、`io_threads`、`prefetch`、`ready`、`refresh` 等键要与应用默认和原生裁剪交叉验证 |
 

@@ -930,21 +930,6 @@ target_include_directories(test-moe-memory-plan PRIVATE
 target_compile_features(test-moe-memory-plan PRIVATE cxx_std_17)
 llama_test(test-moe-memory-plan)
 
-add_executable(test-moe-profile-plan test-moe-profile-plan.cpp)
-target_include_directories(test-moe-profile-plan PRIVATE
-    ${PROJECT_SOURCE_DIR}
-    ${PROJECT_SOURCE_DIR}/src
-    ${PROJECT_SOURCE_DIR}/ggml/include
-    ${PROJECT_SOURCE_DIR}/vendor
-    ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
-target_compile_features(test-moe-profile-plan PRIVATE cxx_std_17)
-llama_test(test-moe-profile-plan)
-set_tests_properties(test-moe-profile-plan PROPERTIES TIMEOUT 30)
-if (Python3_Interpreter_FOUND)
-    set_property(TEST test-moe-profile-generator APPEND PROPERTY
-        ENVIRONMENT "LLAMA_TEST_MOE_PROFILE_PLAN_BIN=$<TARGET_FILE:test-moe-profile-plan>")
-endif()
-
 # The Android memory planner is header-only and needs no JNI or platform SDK.
 add_executable(test-jni-moe-plan
     ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-moe-plan.cpp)
@@ -1519,7 +1504,6 @@ set(MOBI_L0_CTESTS
     test-moe-production-decode-manifest-mismatch
     test-moe-profile
     test-moe-profile-generator
-    test-moe-profile-plan
     test-moe-ready
     test-moe-reclaim-policy
     test-moe-resize-partial-failure
