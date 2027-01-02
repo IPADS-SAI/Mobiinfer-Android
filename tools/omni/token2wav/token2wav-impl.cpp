@@ -5666,6 +5666,11 @@ static void hg_free_backend_buffer(ggml_backend_buffer_t buf) {
 void hg2_gguf_model_loader::hg_gguf_model_loader_reset() {
     tensors.clear();
     inv_alpha_tensors.clear();
+    folded_up_tensors.clear();
+    hg_free_backend_buffer(buf_folded_ups);
+    buf_folded_ups = nullptr;
+    hg_free_ggml_context(ctx_folded_ups);
+    ctx_folded_ups = nullptr;
     hg_free_backend_buffer(buf_inv_alpha);
     buf_inv_alpha = nullptr;
     hg_free_ggml_context(ctx_inv_alpha);
@@ -5890,6 +5895,133 @@ bool hg2_gguf_model_loader::hg_gguf_model_loader_load_from_file(const std::strin
             }
         }
     }
+    // Pre-fold CausalHiFT nearest-neighbor upsample Conv1D weights into polyphase kernels.
+    // Default ON; set OMNI_T2W_FOLD_CAUSAL_UPSAMPLE=0 to disable for A/B validation.
+    const bool fold_ups_enabled = !omni_t2w_env_is_disabled(std::getenv("OMNI_T2W_FOLD_CAUSAL_UPSAMPLE")); // ci-allow-env: CausalHiFT upsample-fold A/B kill-switch (default ON, mirrors OMNI_T2W_* toggles in token2wav-impl.cpp)
+    ggml_tensor * conv_pre_w = hg_gguf_model_loader_get_tensor("conv_pre.weight");
+    ggml_tensor * up0_w      = hg_gguf_model_loader_get_tensor("ups.0.weight");
+    ggml_tensor * f0_conv0_w = hg_gguf_model_loader_get_tensor("f0_predictor.condnet.0.weight");
+    const bool shape_is_causal =
+        (conv_pre_w && conv_pre_w->ne[0] == 5) ||
+        (up0_w && up0_w->ne[1] == 512) ||
+        (f0_conv0_w && f0_conv0_w->ne[0] == 4);
+    const bool effective_causal = has_causal_kv ? (is_causal || shape_is_causal) : shape_is_causal;
+    if (fold_ups_enabled && effective_causal) {
+        struct up_fold_spec {
+            const char * name;
+            int          scale_factor;
+        };
+        static constexpr up_fold_spec k_specs[3] = {
+            { "ups.0.weight", hg2_hift_generator::HG2_UPSAMPLE_0 },
+            { "ups.1.weight", hg2_hift_generator::HG2_UPSAMPLE_1 },
+            { "ups.2.weight", hg2_hift_generator::HG2_UPSAMPLE_2 },
+        };
+        struct prepared_fold {
+            std::string              name;
+            ggml_type                type;
+            int64_t                  K_eff;
+            int64_t                  Cin;
+            int64_t                  s_Cout;
+            std::vector<float>       data_f32;
+            std::vector<ggml_fp16_t> data_f16;
+        };
+        std::vector<prepared_fold> prepared;
+        prepared.reserve(3);
+        std::vector<ggml_fp16_t> tmp_src_f16;
+        std::vector<float>       tmp_src_f32;
+        for (const auto & spec : k_specs) {
+            ggml_tensor * w = hg_gguf_model_loader_get_tensor(spec.name);
+            if (!w || !ggml_is_contiguous(w) || w->ne[3] != 1 ||
+                (w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16) ||
+                w->ne[0] < 1 || w->ne[1] < 1 || w->ne[2] < 1) {
+                continue;
+            }
+            const int64_t K    = w->ne[0];
+            const int64_t Cin  = w->ne[1];
+            const int64_t Cout = w->ne[2];
+            const int64_t ne   = ggml_nelements(w);
+            tmp_src_f32.resize((size_t) ne);
+            if (w->type == GGML_TYPE_F32) {
+                if (ggml_backend_buft_is_host(buft)) {
+                    std::memcpy(tmp_src_f32.data(), w->data, (size_t) ne * sizeof(float));
+                } else {
+                    ggml_backend_tensor_get(w, tmp_src_f32.data(), 0, (size_t) ne * sizeof(float));
+                }
+            } else {
+                tmp_src_f16.resize((size_t) ne);
+                if (ggml_backend_buft_is_host(buft)) {
+                    std::memcpy(tmp_src_f16.data(), w->data, (size_t) ne * sizeof(ggml_fp16_t));
+                } else {
+                    ggml_backend_tensor_get(w, tmp_src_f16.data(), 0, (size_t) ne * sizeof(ggml_fp16_t));
+                }
+                for (int64_t i = 0; i < ne; ++i) {
+                    tmp_src_f32[(size_t) i] = ggml_fp16_to_fp32(tmp_src_f16[(size_t) i]);
+                }
+            }
+            prepared_fold item{};
+            item.name   = spec.name;
+            item.type   = w->type;
+            item.Cin    = Cin;
+            item.s_Cout = (int64_t) spec.scale_factor * Cout;
+            item.K_eff  = hg2_hift_generator::fold_causal_upsample_weight_f32(
+                tmp_src_f32.data(), K, Cin, Cout, spec.scale_factor, item.data_f32);
+            if (item.K_eff <= 0 || item.K_eff > 255) {
+                continue;
+            }
+            if (w->type == GGML_TYPE_F16) {
+                item.data_f16.resize(item.data_f32.size());
+                for (size_t i = 0; i < item.data_f32.size(); ++i) {
+                    item.data_f16[i] = ggml_fp32_to_fp16(item.data_f32[i]);
+                }
+                item.data_f32.clear();
+                item.data_f32.shrink_to_fit();
+            }
+            prepared.push_back(std::move(item));
+        }
+        if (!prepared.empty()) {
+            ggml_init_params fold_params{};
+            fold_params.mem_size   = (prepared.size() + 1) * ggml_tensor_overhead();
+            fold_params.mem_buffer = nullptr;
+            fold_params.no_alloc   = true;
+            ggml_context * local_ctx = ggml_init(fold_params);
+            if (local_ctx) {
+                std::vector<std::pair<ggml_tensor *, const prepared_fold *>> uploads;
+                uploads.reserve(prepared.size());
+                bool ok = true;
+                for (const auto & item : prepared) {
+                    ggml_tensor * ft = ggml_new_tensor_3d(local_ctx, item.type, item.K_eff, item.Cin, item.s_Cout);
+                    if (!ft) {
+                        ok = false;
+                        break;
+                    }
+                    const std::string tag = item.name + ".folded";
+                    ggml_set_name(ft, tag.c_str());
+                    uploads.emplace_back(ft, &item);
+                }
+                ggml_backend_buffer_t local_buf = ok ? ggml_backend_alloc_ctx_tensors_from_buft(local_ctx, buft) : nullptr;
+                if (ok && local_buf) {
+                    ggml_backend_buffer_set_usage(local_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    for (const auto & up : uploads) {
+                        const void * src_ptr = (up.second->type == GGML_TYPE_F16)
+                                                   ? static_cast<const void *>(up.second->data_f16.data())
+                                                   : static_cast<const void *>(up.second->data_f32.data());
+                        const size_t nb = ggml_nbytes(up.first);
+                        if (ggml_backend_buft_is_host(buft)) {
+                            std::memcpy(up.first->data, src_ptr, nb);
+                        } else {
+                            ggml_backend_tensor_set(up.first, src_ptr, 0, nb);
+                        }
+                        folded_up_tensors.emplace(up.second->name, up.first);
+                    }
+                    ctx_folded_ups = local_ctx;
+                    buf_folded_ups = local_buf;
+                } else {
+                    hg_free_backend_buffer(local_buf);
+                    hg_free_ggml_context(local_ctx);
+                }
+            }
+        }
+    }
     if (!ggml_backend_synchronize_status(backend)) {
         LOG_ERROR("hg2_gguf_model_loader_load_from_file: backend sync failed after weight upload\n");
         hg_gguf_model_loader_reset();
@@ -5908,6 +6040,13 @@ ggml_tensor * hg2_gguf_model_loader::hg_gguf_model_loader_get_tensor(const std::
 ggml_tensor * hg2_gguf_model_loader::hg_gguf_model_loader_get_inv_alpha(const std::string & name) const {
     const auto it = inv_alpha_tensors.find(name);
     if (it == inv_alpha_tensors.end()) {
+        return nullptr;
+    }
+    return it->second;
+}
+ggml_tensor * hg2_gguf_model_loader::hg_gguf_model_loader_get_folded_up(const std::string & name) const {
+    const auto it = folded_up_tensors.find(name);
+    if (it == folded_up_tensors.end()) {
         return nullptr;
     }
     return it->second;
@@ -5946,22 +6085,96 @@ static ggml_tensor * hg_hift_conv1d_f32(ggml_context * ctx,
     return hg_hift_conv1d_pad_f32(ctx, x_tcb, w_kic_oc, b_oc, stride, padding, padding, dilation, use_cpu_custom_ops,
                                   promote_f32);
 }
+int64_t hg2_hift_generator::fold_causal_upsample_weight_f32(const float *        src_kic_oc,
+                                                            int64_t              K,
+                                                            int64_t              Cin,
+                                                            int64_t              Cout,
+                                                            int                  scale_factor,
+                                                            std::vector<float> & dst_keff_ic_soc) {
+    if (!src_kic_oc || K <= 0 || Cin <= 0 || Cout <= 0 || scale_factor <= 1) {
+        dst_keff_ic_soc.clear();
+        return 0;
+    }
+    const int64_t s     = static_cast<int64_t>(scale_factor);
+    const int64_t q_max = (K - 1 + s - 1) / s;
+    const int64_t K_eff = q_max + 1;
+    dst_keff_ic_soc.assign((size_t) (K_eff * Cin * s * Cout), 0.0f);
+    for (int64_t co = 0; co < Cout; ++co) {
+        for (int64_t c = 0; c < Cin; ++c) {
+            const size_t src_base = (size_t) K * ((size_t) c + (size_t) Cin * (size_t) co);
+            for (int64_t r = 0; r < s; ++r) {
+                const int64_t dst_co   = r + s * co;
+                const size_t  dst_base = (size_t) K_eff * ((size_t) c + (size_t) Cin * (size_t) dst_co);
+                for (int64_t k = 0; k < K; ++k) {
+                    const int64_t d = (K - 1) - k;
+                    // d >= 0 and 0 <= r < s => d - r + s - 1 >= 0, so C++ division equals floor.
+                    const int64_t q = (d - r + s - 1) / s;
+                    const int64_t j = q_max - q;
+                    dst_keff_ic_soc[dst_base + (size_t) j] += src_kic_oc[src_base + (size_t) k];
+                }
+            }
+        }
+    }
+    return K_eff;
+}
 // CausalConv1dUpsample: nearest-neighbor 1D upsample by scale_factor followed by causal left-padded Conv1d (stride=1).
-static ggml_tensor * hg_hift_causal_upsample1d_f32(ggml_context * ctx,
-                                                   ggml_tensor *  x_tcb,
-                                                   ggml_tensor *  w_kic_oc,
-                                                   ggml_tensor *  b_oc,
-                                                   int            scale_factor,
-                                                   bool           use_cpu_custom_ops = false,
-                                                   bool           promote_f32        = false) {
+// When w_folded_keff_ic_soc is provided, folds the repeat into a polyphase Conv1D on the un-repeated [T, Cin, B] input.
+ggml_tensor * hg2_hift_generator::build_causal_upsample1d_graph(ggml_context * ctx,
+                                                                ggml_tensor *  x_tcb,
+                                                                ggml_tensor *  w_kic_oc,
+                                                                ggml_tensor *  b_oc,
+                                                                int            scale_factor,
+                                                                bool           use_cpu_custom_ops,
+                                                                bool           promote_f32,
+                                                                ggml_tensor *  w_folded_keff_ic_soc) {
     if (!ctx || !x_tcb || !w_kic_oc || !b_oc || scale_factor <= 0) {
         return nullptr;
     }
-    const int64_t T   = x_tcb->ne[0];
-    const int64_t Cin = x_tcb->ne[1];
-    const int64_t B   = x_tcb->ne[2];
-    const int64_t K   = w_kic_oc->ne[0];
-    ggml_tensor * x_c = ggml_is_contiguous(x_tcb) ? x_tcb : ggml_cont(ctx, x_tcb);
+    if (x_tcb->type != GGML_TYPE_F32 || b_oc->type != GGML_TYPE_F32) {
+        LOG_ERROR("hg_hift_causal_upsample1d_f32: expected F32 input and bias\n");
+        return nullptr;
+    }
+    const int64_t T    = x_tcb->ne[0];
+    const int64_t Cin  = x_tcb->ne[1];
+    const int64_t B    = x_tcb->ne[2];
+    const int64_t Cout = b_oc->ne[0];
+    ggml_tensor * x_c  = ggml_is_contiguous(x_tcb) ? x_tcb : ggml_cont(ctx, x_tcb);
+    if (w_folded_keff_ic_soc != nullptr && scale_factor > 1 &&
+        (w_folded_keff_ic_soc->type == GGML_TYPE_F32 || w_folded_keff_ic_soc->type == GGML_TYPE_F16) &&
+        w_folded_keff_ic_soc->ne[0] >= 1 && w_folded_keff_ic_soc->ne[1] == Cin &&
+        w_folded_keff_ic_soc->ne[2] == (int64_t) scale_factor * Cout) {
+        const int64_t K_eff    = w_folded_keff_ic_soc->ne[0];
+        const int     pad_left = (int) (K_eff - 1);
+        const bool    cpu_im2col = use_cpu_custom_ops && K_eff <= 255 && pad_left <= 255;
+        ggml_tensor * im2col = nullptr;
+        if (cpu_im2col) {
+            ggml_tensor * x_src   = (x_c->type == w_folded_keff_ic_soc->type) ? x_c : ggml_cast(ctx, x_c, w_folded_keff_ic_soc->type);
+            ggml_tensor * args[1] = { x_src };
+            const uintptr_t packed = (uintptr_t) ((uint32_t) (K_eff & 0xFF) |
+                                                  (1u << 8) |
+                                                  ((uint32_t) (pad_left & 0xFF) << 16) |
+                                                  (1u << 24));
+            im2col = ggml_custom_4d(ctx, w_folded_keff_ic_soc->type, Cin * K_eff, T, B, 1, args, 1,
+                                    hg_im2col_1d_cpu_op, GGML_N_TASKS_MAX, reinterpret_cast<void *>(packed));
+        } else {
+            ggml_tensor * x_in = pad_left > 0 ? ggml_pad_ext(ctx, x_c, pad_left, 0, 0, 0, 0, 0, 0, 0) : x_c;
+            im2col = ggml_im2col(ctx, w_folded_keff_ic_soc, x_in, 1, 0, 0, 0, 1, 0, false, w_folded_keff_ic_soc->type);
+        }
+        ggml_tensor * im2col_2d = ggml_reshape_2d(ctx, im2col, Cin * K_eff, B * T);
+        ggml_tensor * w_src     = ggml_is_contiguous(w_folded_keff_ic_soc) ? w_folded_keff_ic_soc : ggml_cont(ctx, w_folded_keff_ic_soc);
+        ggml_tensor * w_2d      = ggml_reshape_2d(ctx, w_src, Cin * K_eff, (int64_t) scale_factor * Cout);
+        // Keep w_2d as src0 so ggml-cpu avoids repacking the folded weight matrix on every chunk.
+        ggml_tensor * mm        = ggml_mul_mat(ctx, w_2d, im2col_2d);
+        if (!use_cpu_custom_ops && promote_f32 && w_folded_keff_ic_soc->type == GGML_TYPE_F16) {
+            ggml_mul_mat_set_prec(mm, GGML_PREC_F32);
+        }
+        ggml_tensor * y_sctb    = ggml_reshape_4d(ctx, mm, scale_factor, Cout, T, B);
+        ggml_tensor * y_stcb    = ggml_cont(ctx, ggml_permute(ctx, y_sctb, 0, 2, 1, 3));
+        ggml_tensor * y_tcb     = ggml_reshape_3d(ctx, y_stcb, T * (int64_t) scale_factor, Cout, B);
+        ggml_tensor * b_1c1     = ggml_reshape_3d(ctx, b_oc, 1, Cout, 1);
+        return ggml_add(ctx, y_tcb, b_1c1);
+    }
+    const int64_t K    = w_kic_oc->ne[0];
     ggml_tensor * x_up = x_c;
     if (scale_factor > 1) {
         // [T, Cin, B] -> [1, T, Cin, B] -> repeat along dim 0 -> [scale_factor, T, Cin, B] -> [T*scale_factor, Cin, B]
@@ -5971,6 +6184,17 @@ static ggml_tensor * hg_hift_causal_upsample1d_f32(ggml_context * ctx,
         x_up                 = ggml_reshape_3d(ctx, x_rep, T * (int64_t) scale_factor, Cin, B);
     }
     return hg_hift_conv1d_pad_f32(ctx, x_up, w_kic_oc, b_oc, 1, (int) (K - 1), 0, 1, use_cpu_custom_ops, promote_f32);
+}
+static ggml_tensor * hg_hift_causal_upsample1d_f32(ggml_context * ctx,
+                                                   ggml_tensor *  x_tcb,
+                                                   ggml_tensor *  w_kic_oc,
+                                                   ggml_tensor *  b_oc,
+                                                   int            scale_factor,
+                                                   bool           use_cpu_custom_ops = false,
+                                                   bool           promote_f32        = false,
+                                                   ggml_tensor *  w_folded_keff_ic_soc = nullptr) {
+    return hg2_hift_generator::build_causal_upsample1d_graph(
+        ctx, x_tcb, w_kic_oc, b_oc, scale_factor, use_cpu_custom_ops, promote_f32, w_folded_keff_ic_soc);
 }
 static ggml_tensor * hg_hift_deconv1d_pad_f32_b1(ggml_context * ctx,
                                                             ggml_tensor *  x_tcb_b1,
@@ -6176,7 +6400,7 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
     if (is_causal) {
         x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up0_weight, up0_bias, HG2_UPSAMPLE_0, use_cpu_custom_ops,
-                                              promote_sensitive);
+                                              promote_sensitive, up0_folded_weight);
     } else {
         x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up0_weight, up0_bias, 8, 4);
     }
@@ -6205,7 +6429,7 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     x_tcb = ggml_scale(ctx, xs0, 1.0f / 3.0f);
     x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
     if (is_causal) {
-        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up1_weight, up1_bias, HG2_UPSAMPLE_1, use_cpu_custom_ops, promote_all);
+        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up1_weight, up1_bias, HG2_UPSAMPLE_1, use_cpu_custom_ops, promote_all, up1_folded_weight);
     } else {
         x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up1_weight, up1_bias, 5, 3);
     }
@@ -6234,7 +6458,7 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     x_tcb = ggml_scale(ctx, xs1, 1.0f / 3.0f);
     x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
     if (is_causal) {
-        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up2_weight, up2_bias, HG2_UPSAMPLE_2, use_cpu_custom_ops, promote_all);
+        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up2_weight, up2_bias, HG2_UPSAMPLE_2, use_cpu_custom_ops, promote_all, up2_folded_weight);
     } else {
         x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up2_weight, up2_bias, 3, 2);
     }
@@ -6579,6 +6803,9 @@ bool hg2_model::hg_model_bind_from_loader(const hg2_gguf_model_loader & loader) 
     gen.is_causal                     = is_causal;
     gen.f0_pred.is_causal             = is_causal;
     gen.source_nsf.sine_gen.is_causal = is_causal;
+    gen.up0_folded_weight             = is_causal ? loader.hg_gguf_model_loader_get_folded_up("ups.0.weight") : nullptr;
+    gen.up1_folded_weight             = is_causal ? loader.hg_gguf_model_loader_get_folded_up("ups.1.weight") : nullptr;
+    gen.up2_folded_weight             = is_causal ? loader.hg_gguf_model_loader_get_folded_up("ups.2.weight") : nullptr;
     if (is_causal && gen.conv_pre_weight && gen.conv_pre_weight->ne[0] >= 1) {
         const int64_t total_padding = gen.conv_pre_weight->ne[0] - 1;
         const int64_t look_right = loader.has_conv_pre_look_right ? loader.conv_pre_look_right : total_padding;
