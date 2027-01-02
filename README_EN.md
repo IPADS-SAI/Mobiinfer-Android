@@ -191,6 +191,7 @@ Open **Model Manager**, choose a model for your device and tap **Download**. Use
 
 - **Snapdragon Hexagon** users can select a Qwen4-35B-A3B NPU bundle. The app downloads the main model, draft and per-layer experts from ModelScope and checks them against `SHA256SUMS`. Available quantizations vary by release.
 - **Dimensity** users should try a short chat with the default **Qwen3-VL-4B (Q4_K_M)** first. Selecting Qwen4-35B-A3B downloads a [standard Q2_K GGUF](https://modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k/files) (about 23.8 GB, text only). On a 16 GB phone the file exceeds the Vulkan memory budget, so the app normally uses CPU with file mapping (`mmap`). Inference may be slow.
+- **Hugging Face mirror** If direct downloads from `huggingface.co` are slow or unreachable, open **Hugging Face Mirror** at the top of Model Manager to use `https://hf-mirror.com` or a custom HTTPS mirror endpoint (default: official `https://huggingface.co`). When enabled, all models with Hugging Face sources (weights, `mmproj`/drafts, bundle manifests and shards, `extraFiles`, HF direct URLs and residual adapters) download through that mirror first and only fall back to ModelScope or other sources when it fails. Models without Hugging Face download sources are unaffected.
 
 ### 3. Run
 
