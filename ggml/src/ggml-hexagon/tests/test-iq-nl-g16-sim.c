@@ -523,6 +523,257 @@ static int verify_hvx_and_get_rows(const char * name, int kind, uint32_t K) {
     return fails + gr_fails;
 }
 
+static __attribute__((noinline)) void ref_flat_iq2_nl_g16_scalar(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+    const uint32_t nb = n / QK2_NL_G16;
+    const block_iq2_nl_g16 * restrict src = (const block_iq2_nl_g16 *) src_ptr;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const float d = hvx_ue5m3_to_fp32(src[i].d);
+        float * restrict out = dst_ptr + i * QK2_NL_G16;
+        for (uint32_t g = 0; g < 4u; ++g) {
+            const uint8_t b = src[i].qs[g];
+            out[4u * g + 0u] = d * (float) hvx_iq2_nl_kvals[(b >> 0) & 3u];
+            out[4u * g + 1u] = d * (float) hvx_iq2_nl_kvals[(b >> 2) & 3u];
+            out[4u * g + 2u] = d * (float) hvx_iq2_nl_kvals[(b >> 4) & 3u];
+            out[4u * g + 3u] = d * (float) hvx_iq2_nl_kvals[(b >> 6) & 3u];
+        }
+    }
+}
+
+static __attribute__((noinline)) void ref_flat_iq3_nl_g16_scalar(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+    const uint32_t nb = n / QK3_NL_G16;
+    const block_iq3_nl_g16 * restrict src = (const block_iq3_nl_g16 *) src_ptr;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const float d = hvx_ue5m3_to_fp32(src[i].d);
+        float * restrict out = dst_ptr + i * QK3_NL_G16;
+        for (uint32_t j = 0; j < QK3_NL_G16; ++j) {
+            const uint8_t lo2 = (src[i].qs[j >> 2] >> (2 * (j & 3))) & 3u;
+            const uint8_t hi1 = (src[i].qs[4 + (j >> 3)] >> (j & 7)) & 1u;
+            out[j] = d * (float) hvx_iq3_nl_kvals[lo2 | (hi1 << 2)];
+        }
+    }
+}
+
+static __attribute__((noinline)) void ref_flat_iq5_nl_g16_scalar(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+    const uint32_t nb = n / QK5_NL_G16;
+    const block_iq5_nl_g16 * restrict src = (const block_iq5_nl_g16 *) src_ptr;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const float d = hvx_ue5m3_to_fp32(src[i].d);
+        float * restrict out = dst_ptr + i * QK5_NL_G16;
+        for (uint32_t j = 0; j < QK5_NL_G16; ++j) {
+            const uint8_t lo4 = (src[i].ql[j >> 1] >> (4 * (j & 1))) & 0x0Fu;
+            const uint8_t hi1 = (src[i].qh[j >> 3] >> (j & 7)) & 1u;
+            out[j] = d * (float) hvx_iq5_nl_kvals[lo4 | (hi1 << 4)];
+        }
+    }
+}
+
+#define GR_MAX_NB   256u
+#define GR_MAX_ELEM (GR_MAX_NB * 16u)
+#define GR_GUARD    64u
+
+static uint8_t g_gr_src_buf[GR_MAX_NB * 16u + 512u] __attribute__((aligned(128)));
+static float   g_gr_dst_buf[GR_MAX_ELEM + 2u * GR_GUARD + 64u] __attribute__((aligned(128)));
+static float   g_gr_ref_buf[GR_MAX_ELEM] __attribute__((aligned(128)));
+
+static int verify_get_rows_flat_boundaries(void) {
+    static const uint32_t test_nbs[] = {
+        0u, 1u, 2u, 3u, 7u, 8u, 9u, 11u, 12u, 13u, 15u, 16u, 17u,
+        18u, 19u, 20u, 24u, 25u, 26u, 27u, 31u, 32u, 33u, 63u, 64u, 65u, 128u, 248u
+    };
+    static const uint32_t src_offs[] = { 0u, 1u, 3u, 7u };
+    static const uint32_t dst_offs[] = { 0u, 1u, 3u, 17u };
+    static const uint32_t CANARY_U32 = 0xDEADBEEFu;
+    float canary_f;
+    memcpy(&canary_f, &CANARY_U32, sizeof(canary_f));
+
+    int fails = 0;
+    int bit_diffs = 0;
+
+    for (int kind_idx = 0; kind_idx < 3; ++kind_idx) {
+        const int      kind   = (kind_idx == 0) ? 2 : (kind_idx == 1 ? 3 : 5);
+        const uint32_t blk_sz = (kind == 2) ? (uint32_t) sizeof(block_iq2_nl_g16)
+                                            : (kind == 3 ? (uint32_t) sizeof(block_iq3_nl_g16)
+                                                         : (uint32_t) sizeof(block_iq5_nl_g16));
+        int kind_fails = 0;
+        int kind_bit_diffs = 0;
+
+        for (size_t ni = 0; ni < sizeof(test_nbs) / sizeof(test_nbs[0]); ++ni) {
+            const uint32_t nb = test_nbs[ni];
+            const uint32_t n  = nb * 16u;
+            const uint32_t s_off = src_offs[ni % (sizeof(src_offs) / sizeof(src_offs[0]))];
+            const uint32_t d_off = dst_offs[ni % (sizeof(dst_offs) / sizeof(dst_offs[0]))];
+
+            // Poison entire src buffer with 0xFF (FP16 NaN if accidentally read as UE5M3 scale!)
+            memset(g_gr_src_buf, 0xFF, sizeof(g_gr_src_buf));
+            uint8_t * src = g_gr_src_buf + 128u + s_off;
+
+            for (uint32_t b = 0; b < nb; ++b) {
+                // Sweep all 248 finite UE5M3 scales (0, subnormals 1..7, normals 8..247)
+                // and deterministic edge payloads (all-0, all-1, 0x55, 0xAA, PRNG).
+                const uint8_t d = (uint8_t) (b % 248u);
+                uint8_t * p = src + b * blk_sz;
+                p[0] = d;
+                for (uint32_t k = 1u; k < blk_sz; ++k) {
+                    if (b == 0u)      p[k] = 0x00u;
+                    else if (b == 1u) p[k] = 0xFFu;
+                    else if (b == 2u) p[k] = 0x55u;
+                    else if (b == 3u) p[k] = 0xAAu;
+                    else              p[k] = (uint8_t) (rng_u32() & 0xFFu);
+                }
+            }
+
+            // Fill dst guard region with canary pattern
+            for (size_t k = 0; k < sizeof(g_gr_dst_buf) / sizeof(g_gr_dst_buf[0]); ++k) {
+                g_gr_dst_buf[k] = canary_f;
+            }
+            float * dst = g_gr_dst_buf + GR_GUARD + d_off;
+
+            if (kind == 2) {
+                ref_flat_iq2_nl_g16_scalar(g_gr_ref_buf, src, n);
+                wrap_get_rows_flat_iq2_nl_g16(dst, src, n);
+            } else if (kind == 3) {
+                ref_flat_iq3_nl_g16_scalar(g_gr_ref_buf, src, n);
+                wrap_get_rows_flat_iq3_nl_g16(dst, src, n);
+            } else {
+                ref_flat_iq5_nl_g16_scalar(g_gr_ref_buf, src, n);
+                wrap_get_rows_flat_iq5_nl_g16(dst, src, n);
+            }
+
+            // Verify front and back canaries untouched (zero OOB writes)
+            for (uint32_t k = 0; k < GR_GUARD + d_off; ++k) {
+                uint32_t u;
+                memcpy(&u, &g_gr_dst_buf[k], sizeof(u));
+                if (u != CANARY_U32) { kind_fails++; break; }
+            }
+            for (uint32_t k = 0; k < GR_GUARD; ++k) {
+                uint32_t u;
+                memcpy(&u, &dst[n + k], sizeof(u));
+                if (u != CANARY_U32) { kind_fails++; break; }
+            }
+
+            // Verify every output element: finite + bit-exact vs scalar reference
+            for (uint32_t k = 0; k < n; ++k) {
+                uint32_t ug, ur;
+                memcpy(&ug, &dst[k], sizeof(ug));
+                memcpy(&ur, &g_gr_ref_buf[k], sizeof(ur));
+                if (!isfinite(dst[k]) || !isfinite(g_gr_ref_buf[k])) {
+                    kind_fails++;
+                    continue;
+                }
+                if (ug != ur) {
+                    kind_bit_diffs++;
+                    // Allow signed zero (-0.0f vs +0.0f) only as non-fatal note; any value diff fails!
+                    if (dst[k] != g_gr_ref_buf[k]) {
+                        kind_fails++;
+                    }
+                }
+            }
+        }
+        printf("[VERIFY FLAT] IQ%d_NL_G16 (28 nb shapes 0..248, unaligned src/dst, d=0..247, canaries): bit_diffs=%d fails=%d %s\n",
+               kind, kind_bit_diffs, kind_fails, kind_fails == 0 ? "OK" : "FAIL");
+        fails += kind_fails;
+        bit_diffs += kind_bit_diffs;
+    }
+    (void) bit_diffs;
+    return fails;
+}
+
+static int verify_iq2_g16_32x1_edges(void) {
+    static const uint32_t edge_ks[] = { 0u, 64u, 128u, 192u, 256u };
+    static const uint32_t edge_vrs[] = { 1u, 7u, 19u, 31u, 32u };
+    static const uint32_t CANARY_U32 = 0xCAFEBABEu;
+    float canary_f;
+    memcpy(&canary_f, &CANARY_U32, sizeof(canary_f));
+
+    int fails = 0;
+    double max_rel = 0.0;
+    for (size_t ki = 0; ki < sizeof(edge_ks) / sizeof(edge_ks[0]); ++ki) {
+        const uint32_t K = edge_ks[ki];
+        double ref_base[32];
+        if (K == 0u) {
+            for (int i = 0; i < 32; ++i) ref_base[i] = 0.0;
+        } else {
+            ref_dot_fp64(ref_base, 2, g_act_cmp[0], K);
+        }
+        for (size_t vi = 0; vi < sizeof(edge_vrs) / sizeof(edge_vrs[0]); ++vi) {
+            const uint32_t vr = edge_vrs[vi];
+            for (int with_sz = 0; with_sz <= 1; ++with_sz) {
+                float out_buf[40] __attribute__((aligned(128)));
+                for (int i = 0; i < 40; ++i) out_buf[i] = canary_f;
+                volatile uint32_t k_arg = K;
+                p_iq2g16_1(k_arg, out_buf, g_w_iq2g16, g_act_cmp[0], vr, with_sz ? g_sz[0] : NULL);
+                for (uint32_t i = 0; i < vr; ++i) {
+                    if (!isfinite(out_buf[i])) { fails++; continue; }
+                    const double ref = ref_base[i] + (with_sz ? (double) g_sz[0][i] : 0.0);
+                    const double rel = fabs((double) out_buf[i] - ref) / (fabs(ref) + 1.0);
+                    if (rel > max_rel) max_rel = rel;
+                    if (rel > 2e-4) fails++;
+                }
+                for (uint32_t i = vr; i < 40u; ++i) {
+                    uint32_t u;
+                    memcpy(&u, &out_buf[i], sizeof(u));
+                    if (u != CANARY_U32) fails++;
+                }
+            }
+        }
+    }
+    printf("[VERIFY 32x1] IQ2_NL_G16 edges (K=0/64/128/192/256, vr=1..32, sz/canary): max_rel=%.3e fails=%d %s\n",
+           max_rel, fails, fails == 0 ? "OK" : "FAIL");
+    return fails;
+}
+
+static void bench_get_rows_flat(void) {
+    const uint32_t K = BENCH_K; // 2048 elements = 128 blocks of g16
+    const int ITERS = 4;
+    static float dst_bench[BENCH_K] __attribute__((aligned(128)));
+
+    printf("\n--- GET_ROWS Flat Dequant Benchmark (K=%u, 1 thread x 1 row) ---\n", (unsigned)K);
+    for (int ki = 0; ki < 3; ++ki) {
+        const int kind = (ki == 0) ? 2 : (ki == 1 ? 3 : 5);
+        const uint32_t nb = K / 16u;
+        const uint32_t blk_sz = (kind == 2) ? 5u : (kind == 3 ? 7u : 11u);
+        for (uint32_t b = 0; b < nb; ++b) {
+            g_gr_src_buf[b * blk_sz] = rng_ue5m3();
+            for (uint32_t k = 1u; k < blk_sz; ++k) g_gr_src_buf[b * blk_sz + k] = (uint8_t) (rng_u32() & 0xFFu);
+        }
+
+        uint64_t t0, c_ref, c_hvx;
+        if (kind == 2) {
+            ref_flat_iq2_nl_g16_scalar(dst_bench, g_gr_src_buf, K);
+            t0 = hexagon_sim_read_pcycles();
+            for (int i = 0; i < ITERS; ++i) ref_flat_iq2_nl_g16_scalar(dst_bench, g_gr_src_buf, K);
+            c_ref = (hexagon_sim_read_pcycles() - t0) / ITERS;
+
+            wrap_get_rows_flat_iq2_nl_g16(dst_bench, g_gr_src_buf, K);
+            t0 = hexagon_sim_read_pcycles();
+            for (int i = 0; i < ITERS; ++i) wrap_get_rows_flat_iq2_nl_g16(dst_bench, g_gr_src_buf, K);
+            c_hvx = (hexagon_sim_read_pcycles() - t0) / ITERS;
+        } else if (kind == 3) {
+            ref_flat_iq3_nl_g16_scalar(dst_bench, g_gr_src_buf, K);
+            t0 = hexagon_sim_read_pcycles();
+            for (int i = 0; i < ITERS; ++i) ref_flat_iq3_nl_g16_scalar(dst_bench, g_gr_src_buf, K);
+            c_ref = (hexagon_sim_read_pcycles() - t0) / ITERS;
+
+            wrap_get_rows_flat_iq3_nl_g16(dst_bench, g_gr_src_buf, K);
+            t0 = hexagon_sim_read_pcycles();
+            for (int i = 0; i < ITERS; ++i) wrap_get_rows_flat_iq3_nl_g16(dst_bench, g_gr_src_buf, K);
+            c_hvx = (hexagon_sim_read_pcycles() - t0) / ITERS;
+        } else {
+            ref_flat_iq5_nl_g16_scalar(dst_bench, g_gr_src_buf, K);
+            t0 = hexagon_sim_read_pcycles();
+            for (int i = 0; i < ITERS; ++i) ref_flat_iq5_nl_g16_scalar(dst_bench, g_gr_src_buf, K);
+            c_ref = (hexagon_sim_read_pcycles() - t0) / ITERS;
+
+            wrap_get_rows_flat_iq5_nl_g16(dst_bench, g_gr_src_buf, K);
+            t0 = hexagon_sim_read_pcycles();
+            for (int i = 0; i < ITERS; ++i) wrap_get_rows_flat_iq5_nl_g16(dst_bench, g_gr_src_buf, K);
+            c_hvx = (hexagon_sim_read_pcycles() - t0) / ITERS;
+        }
+        printf("[BENCH GET_ROWS K=%4u] IQ%d_NL_G16 | scalar=%6llu cyc | hvx=%5llu cyc | speedup=%5.2fx\n",
+               (unsigned)K, kind, (unsigned long long)c_ref, (unsigned long long)c_hvx, (double)c_ref / (double)c_hvx);
+    }
+}
+
 static void bench_hvx_all(const char * name, double ddr_b_per_32x32,
                           volatile fn1_t f1, volatile fn2_t f2, volatile fn4_t f4,
                           const void * w, const void * a0, const void * a1, const void * a2, const void * a3,
@@ -586,6 +837,10 @@ int main(void) {
         fails += verify_hvx_and_get_rows("IQ4_NL",     4, K);
         fails += verify_hvx_and_get_rows("IQ5_NL_G16", 5, K);
     }
+    fails += verify_get_rows_flat_boundaries();
+    fails += verify_iq2_g16_32x1_edges();
+
+    bench_get_rows_flat();
 
     printf("\n--- HMX Dequant Benchmark (K=%u, 1 thread x 32 rows) ---\n", (unsigned)BENCH_K);
     bench_hmx("IQ2_NL_G16", 320.0, wrap_hmx_iq2_nl_g16, g_w_iq2g16, 640u,  BENCH_KT64);
