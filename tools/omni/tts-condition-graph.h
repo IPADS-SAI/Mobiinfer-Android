@@ -10,6 +10,8 @@
 struct omni_context;
 
 struct tts_condition_graph_cache {
+    // Destroy ctx before galloc so tensor metadata is released prior to the allocator.
+    ggml_gallocr_ptr galloc;
     ggml_context_ptr ctx;
     ggml_cgraph * graph = nullptr;
     ggml_tensor * embeds = nullptr;
@@ -31,6 +33,8 @@ struct tts_condition_threadpool_deleter {
 // Fused graph for building TTS text condition embeddings:
 // emb_text(token_ids) + normalize(projector_semantic(llm_hidden_states)).
 struct tts_condition_graph_model {
+    static constexpr size_t kMaxCacheSlots = 16;
+
     int32_t llm_hidden_dim = 0;
     int32_t tts_hidden_dim = 0;
     int32_t text_vocab_size = 0;
@@ -39,9 +43,12 @@ struct tts_condition_graph_model {
     ggml_backend_t backend = nullptr;
     ggml_backend_buffer_type_t buffer_type = nullptr;
 
-    // Reused across forward calls so we don't alloc/free a compute buffer per chunk.
+    // Active (MRU) slot + parked LRU slots so variable streaming chunk sizes
+    // reuse pre-allocated graphs and compute buffers without per-chunk rebuilds.
     ggml_gallocr_ptr galloc;
     tts_condition_graph_cache cache;
+    std::vector<tts_condition_graph_cache> cache_slots;
+    std::vector<float> host_embeds_scratch;
     std::unique_ptr<ggml_threadpool, tts_condition_threadpool_deleter> threadpool;
 
     bool initialized = false;

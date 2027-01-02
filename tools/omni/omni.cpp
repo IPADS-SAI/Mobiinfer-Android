@@ -5527,11 +5527,10 @@ static void omni_attach_context_threadpool(llama_context * lctx,
     llama_attach_threadpool(lctx, decode_raw, batch_raw);
 }
 
-static void omni_attach_tts_threadpool(const omni_context * owner, llama_context * tts,
+static void omni_attach_tts_threadpool(omni_context * owner, llama_context * tts,
                                       const common_cpu_params & cpuparams, const llama_context_params & params,
                                       const omni::duplex_cpu::stage & budget, bool apply_cpumask,
                                       bool duplex_mode) {
-    (void) owner;
     if (!tts) {
         return;
     }
@@ -5589,10 +5588,15 @@ static void omni_attach_tts_threadpool(const omni_context * owner, llama_context
     // The shared pool also bounds the workers available to OpenMP batch graphs.
     llama_set_n_threads(tts, params.n_threads, std::min(params.n_threads_batch, tpp.n_threads));
     llama_attach_threadpool(tts, pool_ptr, pool_ptr);
+    if (owner) {
+        owner->tts_threadpool = pool_ptr;
+    }
 }
 
-static void omni_free_tts_context(const omni_context * owner, llama_context * tts) {
-    (void) owner;
+static void omni_free_tts_context(omni_context * owner, llama_context * tts) {
+    if (owner) {
+        owner->tts_threadpool = nullptr;
+    }
     omni_free_context_threadpool(tts);
     llama_free(tts);
 }
@@ -9883,9 +9887,32 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             const int tts_n_embd = llama_n_embd(llama_get_model(ctx_omni->ctx_tts_llama));
             std::vector<float> merged_embeddings;
             bool merged_success = false;
-            
-            if (ctx_omni->has_tts_emb_text() && ctx_omni->projector_semantic_linear1_weight) {
-                // Step 1: emb_text
+
+            if (ctx_omni->has_tts_emb_text() && ctx_omni->projector.initialized) {
+                if (!ctx_omni->tts_condition_graph.initialized) {
+                    tts_condition_graph_init(ctx_omni);
+                }
+                int graph_tts_n_embd = 0;
+                if (ctx_omni->tts_condition_graph.initialized &&
+                    tts_condition_graph_forward(ctx_omni,
+                                                filtered_token_ids.data(),
+                                                filtered_hidden_states.data(),
+                                                n_tokens_filtered,
+                                                current_chunk_n_embd,
+                                                merged_embeddings,
+                                                graph_tts_n_embd)) {
+                    if (graph_tts_n_embd == tts_n_embd) {
+                        merged_success = true;
+                    } else {
+                        LOG_ERR("TTS Duplex: condition graph tts_n_embd mismatch: got %d, expected %d\n",
+                                graph_tts_n_embd, tts_n_embd);
+                        merged_embeddings.clear();
+                    }
+                }
+            }
+
+            if (!merged_success && ctx_omni->has_tts_emb_text() && ctx_omni->projector_semantic_linear1_weight) {
+                // Fallback path when ggml projector/condition graph is unavailable
                 std::vector<float> llm_embeds(n_tokens_filtered * tts_n_embd, 0.0f);
                 bool emb_text_success = true;
                 for (int i = 0; i < n_tokens_filtered; i++) {

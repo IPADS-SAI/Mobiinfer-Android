@@ -117,8 +117,9 @@ bool tts_condition_graph_init(struct omni_context * ctx_omni) {
         return false;
     }
 
-    if (ggml_backend_is_cpu(model.backend)) {
-        // The projector uses the CPU backend's default thread count.
+    if (ggml_backend_is_cpu(model.backend) && !ctx_omni->tts_threadpool) {
+        // Reuse ctx_omni->tts_threadpool when attached (inherits duplex_cpu
+        // affinity and OMNI_TTS_POLL). Otherwise create a dedicated low-poll pool.
         auto params = ggml_threadpool_params_default(GGML_DEFAULT_N_THREADS);
         params.poll = 0;
         model.threadpool.reset(ggml_threadpool_new(&params));
@@ -146,16 +147,53 @@ static bool tts_condition_graph_prepare(
     for (size_t i = 0; i < weights.size(); ++i) {
         std::copy_n(weights[i]->ne, GGML_MAX_DIMS, shapes[i].begin());
     }
-    if (cache.graph && cache.n_tokens == n_tokens && cache.weights_ctx == projector.ctx_w &&
-        cache.weights_buffer == projector.buf_w && cache.weights == weights && cache.weight_shapes == shapes) {
+    const auto matches_weights = [&](const tts_condition_graph_cache & slot) {
+        return slot.graph && slot.weights_ctx == projector.ctx_w &&
+               slot.weights_buffer == projector.buf_w && slot.weights == weights &&
+               slot.weight_shapes == shapes;
+    };
+
+    if (cache.graph && !matches_weights(cache)) {
+        // Weight pointers or shapes changed; invalidate both active and parked slots.
+        cache = {};
+        model.cache_slots.clear();
+    }
+
+    if (cache.graph && cache.n_tokens == n_tokens) {
         return true;
     }
 
-    cache = {};
+    for (auto it = model.cache_slots.begin(); it != model.cache_slots.end(); ++it) {
+        if (it->n_tokens == n_tokens && matches_weights(*it)) {
+            tts_condition_graph_cache hit = std::move(*it);
+            model.cache_slots.erase(it);
+            if (cache.graph) {
+                tts_condition_graph_cache parked = std::move(cache);
+                parked.galloc = std::move(model.galloc);
+                model.cache_slots.push_back(std::move(parked));
+            }
+            model.galloc = std::move(hit.galloc);
+            cache = std::move(hit);
+            return true;
+        }
+    }
+
+    const bool reuse_active_galloc = (!cache.graph && model.galloc != nullptr);
+    ggml_gallocr_ptr next_galloc = reuse_active_galloc
+        ? std::move(model.galloc)
+        : ggml_gallocr_ptr(ggml_gallocr_new(model.buffer_type));
+    if (!next_galloc) {
+        LOG_ERR("TTS condition graph: failed to create slot ggml_gallocr\n");
+        return false;
+    }
+
     tts_condition_graph_cache next;
     const size_t ctx_size = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
     next.ctx.reset(ggml_init({ctx_size, nullptr, true}));
     if (!next.ctx) {
+        if (reuse_active_galloc) {
+            model.galloc = std::move(next_galloc);
+        }
         LOG_ERR("TTS condition graph: failed to create compute context\n");
         return false;
     }
@@ -174,7 +212,10 @@ static bool tts_condition_graph_prepare(
     ggml_set_input(next.eps);
 
     next.graph = tts_condition_graph_build(projector, ctx, next.embeds, next.hidden, next.eps, next.output);
-    if (!ggml_gallocr_alloc_graph(model.galloc.get(), next.graph)) {
+    if (!ggml_gallocr_alloc_graph(next_galloc.get(), next.graph)) {
+        if (reuse_active_galloc) {
+            model.galloc = std::move(next_galloc);
+        }
         LOG_ERR("TTS condition graph: ggml_gallocr_alloc_graph failed\n");
         return false;
     }
@@ -184,6 +225,17 @@ static bool tts_condition_graph_prepare(
     next.weights_buffer = projector.buf_w;
     next.weights = weights;
     next.weight_shapes = shapes;
+
+    if (cache.graph) {
+        constexpr size_t max_parked = tts_condition_graph_model::kMaxCacheSlots - 1;
+        if (model.cache_slots.size() >= max_parked) {
+            model.cache_slots.erase(model.cache_slots.begin());
+        }
+        tts_condition_graph_cache parked = std::move(cache);
+        parked.galloc = std::move(model.galloc);
+        model.cache_slots.push_back(std::move(parked));
+    }
+    model.galloc = std::move(next_galloc);
     cache = std::move(next);
     return true;
 }
@@ -250,7 +302,8 @@ bool tts_condition_graph_forward(
         return false;
     }
 
-    std::vector<float> host_llm_embeds(output_size);
+    auto & host_llm_embeds = model.host_embeds_scratch;
+    host_llm_embeds.resize(output_size);
     for (int i = 0; i < n_tokens; ++i) {
         if (!tts_text_embedding_lookup(ctx_omni, token_ids[i], host_llm_embeds.data() + (size_t) i * out_dim, out_dim)) {
             return false;
@@ -269,11 +322,14 @@ bool tts_condition_graph_forward(
 
     // Borrow the backend only for this synchronous compute. It can be replaced
     // independently of the conditioning context between calls.
-    if (model.threadpool) {
-        ggml_backend_cpu_set_threadpool(model.backend, model.threadpool.get());
+    ggml_threadpool_t active_pool = ggml_backend_is_cpu(model.backend)
+        ? (ctx_omni->tts_threadpool ? ctx_omni->tts_threadpool : model.threadpool.get())
+        : nullptr;
+    if (active_pool) {
+        ggml_backend_cpu_set_threadpool(model.backend, active_pool);
     }
     const enum ggml_status status = ggml_backend_graph_compute(model.backend, cache.graph);
-    if (model.threadpool) {
+    if (active_pool) {
         ggml_backend_cpu_set_threadpool(model.backend, nullptr);
     }
     if (status != GGML_STATUS_SUCCESS) {
