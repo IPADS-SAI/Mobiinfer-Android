@@ -1,0 +1,3910 @@
+diff --git a/ggml/include/ggml-hexagon.h b/ggml/include/ggml-hexagon.h
+--- a/ggml/include/ggml-hexagon.h
++++ b/ggml/include/ggml-hexagon.h
+@@ -48,6 +48,17 @@ GGML_BACKEND_API void ggml_backend_hexagon_mmap_preload_tensor_loaded(const stru
+ GGML_BACKEND_API void ggml_backend_hexagon_mmap_preload_abort(void);
+ GGML_BACKEND_API void ggml_backend_hexagon_mmap_preload_shutdown(void);
+ 
++// Pre-load F16 weight tiling decision. Graphs whose parameters are streamed
++// on demand (e.g. the tiled Video VAE decoder) load weights after the graph
++// has been planned; this records the sticky F16 tiling decision for every
++// weight whose consumers are HMX matmuls with a valid pre-tiled chunk plan
++// before the parameter pipeline loads them, so the first load already stores
++// the weight in the HMX tiled layout. Purely an optimization: the tiled
++// layout is an exact permutation of the same bytes and is validated with the
++// same solver/budget guards as the support scan. SD_F16_PRETILE=0 disables.
++GGML_BACKEND_API void ggml_backend_hexagon_prescan_f16_tiling(
++    ggml_backend_t backend, const struct ggml_cgraph * graph);
++
+ // Transient rpcmem recycler for buffers released between pipeline stages.
+ // While armed, freed device buffers keep their rpcmem blocks (unmapped) so the
+ // next stage's compute workspace can claim them instead of paying a fresh
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -72,6 +72,7 @@
+ #endif
+ #include <time.h>
+ #include "ggml-impl.h"
++#include "ggml-hexagon-vae-act-norm.h"
+ #include "ggml-quants.h"
+ #include "htp-opnode.h"
+ #include "htp-ops.h"
+@@ -84,6 +85,7 @@
+ #include "htp/get-rows-ops.h"
+ #include "htp/set-rows-ops.h"
+ #include "htp/softmax-ops.h"
++#include "ggml-vae-gate-match.h"
+ #include "htp/pool-ops.h"
+ #include "htp/rope-ops.h"
+ #include "htp/conv2dhmx-ops.h"
+@@ -233,6 +235,12 @@ static bool opt_nx_swiglu_dead_alloc = true;
+ static bool opt_norm_mod_hoist_fuse = true;
+ static bool opt_fa_exp2_fast = true;
+ static bool opt_fa_post_scale_fused = true;
++static bool opt_f16_pretile = true;
++static bool opt_vae_gate_epi_fused = true;
++static bool opt_vae_ffn_swiglu_fused = true;
++static bool opt_vae_qkv_epi_fused = true;
++static bool opt_vae_act_norm_fold = true;
++static bool opt_vae_qkv_kv_f16 = true;
+ static int opt_opfusion = 1;    // enable/disable op fusion
+ 
+ static inline uint64_t ggml_hexagon_now_ms() {
+@@ -256,6 +264,7 @@ enum ggml_hexagon_fusion_flags {
+     GGML_HEXAGON_FUSE_BIAS_GROUP_NORM   = (1 << 12), // 4096
+     GGML_HEXAGON_FUSE_ABR_UPSCALE       = (1 << 14), // 16384 (bit13 reserved for C1 residual-bias fold)
+     GGML_HEXAGON_FUSE_NX_SWIGLU         = (1 << 15), // 32768
++    GGML_HEXAGON_FUSE_MUL_MAT_FFN_SWIGLU = (1 << 16), // 65536
+ };
+ 
+ static inline bool ggml_hexagon_is_fusion_enabled(int flag) {
+@@ -4278,6 +4287,13 @@ static void ggml_hexagon_f16_guard_raw_consumer(const struct ggml_hexagon_sessio
+     if (views_only && t->view_src == nullptr) {
+         return;
+     }
++    // Scheduler liveness dependency views (ggml_view_tensor in
++    // ggml-backend.cpp) have GGML_OP_NONE and are never executed; they only
++    // keep tensors alive for the allocator and must not pin a tiled weight
++    // base row-major. Real executable views have a view op.
++    if (t->view_src != nullptr && t->op == GGML_OP_NONE) {
++        return;
++    }
+     const struct ggml_tensor * root = t;
+     while (root->view_src != nullptr) {
+         root = root->view_src;
+@@ -8556,6 +8572,102 @@ static inline bool ggml_hexagon_f16_weight_tiled(const struct ggml_hexagon_sessi
+     return sess->needs_repack.count(t) != 0 || sess->f16_tile_keep.count(t) != 0;
+ }
+ 
++static bool ggml_hexagon_f16_pretile_enabled() {
++    return opt_f16_pretile;
++}
++
++// Record the sticky F16 tiling decision for an HMX-compatible weight. Does not
++// pin row-major and never overrides a row-major pin; when the weight is not
++// bound yet needs_repack makes the next buffer binding store the tiled layout
++// directly. When the weight is already bound row-major in a real device weight
++// allocation, convert its bytes to the HMX tiled layout in place with the
++// exact load-time permutation (the inverse of require_row_major's conversion)
++// so a planner pass that runs after the binding still selects the pre-tiled
++// plan, e.g. streamed graph-cut segments whose weights were bound before the
++// first fused-matmul plan. Fail closed for temporary/planning-only buffers.
++static void ggml_hexagon_f16_select_tiling(const struct ggml_hexagon_session * sess,
++                                           const struct ggml_tensor * weight) {
++    if (!sess || !weight || weight->type != GGML_TYPE_F16) return;
++    if (!ggml_hexagon_f16_tile_candidate(weight)) return;
++    ggml_hexagon_tensor_extra * extra = nullptr;
++    bool need_convert = false;
++    {
++        std::lock_guard<std::mutex> lock(sess->needs_repack_mutex);
++        if (sess->f16_no_tile.count(weight)) return;
++        if (weight->buffer != nullptr && !ggml_hexagon_f16_is_weights_buffer(weight)) return;
++        sess->f16_tile_keep.insert(weight);
++        if (weight->buffer == nullptr) {
++            if (!sess->needs_repack.count(weight)) {
++                sess->needs_repack.insert(weight);
++            }
++            return;
++        }
++        if (!ggml_hexagon_f16_is_device_weights_buffer(weight) || weight->extra == nullptr ||
++            weight->data == nullptr) {
++            return;
++        }
++        extra = (ggml_hexagon_tensor_extra *) weight->extra;
++        if ((extra->flags & GGML_HEXAGON_TENSOR_REPACK) != 0) {
++            sess->needs_repack.erase(weight);
++            return;
++        }
++        need_convert = true;
++    }
++    if (!need_convert) return;
++
++    const size_t bytes     = ggml_nbytes(weight);
++    const size_t buf_bytes = ggml_backend_buffer_get_size(weight->buffer);
++    const uintptr_t b0     = (uintptr_t) ggml_backend_buffer_get_base(weight->buffer);
++    const uintptr_t d0     = (uintptr_t) weight->data;
++    if (b0 == 0 || d0 == 0 || buf_bytes < bytes || d0 < b0 || d0 - b0 > buf_bytes - bytes ||
++        (d0 & 127u) != 0) {
++        // Not an in-place-convertible device allocation (for example a
++        // planning-time temporary copy). Keep the sticky keep flag only.
++        return;
++    }
++    const int64_t k      = weight->ne[0];
++    const int64_t nrows  = weight->ne[1];
++    const size_t  row_bytes = (size_t) k * sizeof(ggml_fp16_t);
++    const size_t  strip_rows = (size_t) HTP_MM_HMX_TILE_N_ROWS;
++    if (k <= 0 || (k % 32) != 0 || nrows <= 0 || (nrows % 32) != 0 || row_bytes == 0 ||
++        row_bytes > SIZE_MAX / strip_rows) {
++        return;
++    }
++
++    auto * msess = const_cast<ggml_hexagon_session *>(sess);
++    {
++        // Re-check under the lock: another planner thread may have converted
++        // or pinned the weight meanwhile.
++        std::lock_guard<std::mutex> lock(msess->needs_repack_mutex);
++        if (msess->f16_no_tile.count(weight)) return;
++        extra = (ggml_hexagon_tensor_extra *) weight->extra;
++        if (extra == nullptr) return;
++        if ((extra->flags & GGML_HEXAGON_TENSOR_REPACK) != 0) {
++            msess->needs_repack.erase(weight);
++            return;
++        }
++    }
++
++    // Finish any queued kernels that may still be reading the row-major bytes.
++    msess->flush_sync();
++    uint8_t * data = (uint8_t *) weight->data;
++    std::vector<uint8_t> strip(strip_rows * row_bytes);
++    for (int64_t r = 0; r < nrows; r += (int64_t) strip_rows) {
++        uint8_t * p = data + (size_t) r * row_bytes;
++        memcpy(strip.data(), p, strip.size());
++        ggml_hexagon_repack_f16_tiled_range(p, strip.data(), k, (int64_t) strip_rows);
++    }
++    __atomic_fetch_or(&extra->flags, GGML_HEXAGON_TENSOR_REPACK, __ATOMIC_RELAXED);
++    {
++        std::lock_guard<std::mutex> lock(msess->needs_repack_mutex);
++        if (!msess->f16_no_tile.count(weight)) {
++            msess->f16_tile_keep.insert(weight);
++        }
++        msess->needs_repack.erase(weight);
++    }
++    msess->graph_cache.clear();
++}
++
+ static bool ggml_hexagon_matmul_is_hmx_eligible(
+     const struct ggml_tensor * src0,
+     const struct ggml_tensor * src1,
+@@ -13594,6 +13706,13 @@ static int ggml_hexagon_au_find_producer(const ggml_cgraph * gf, const ggml_tens
+     return found;
+ }
+ 
++static bool ggml_hexagon_vae_act_norm_fold_enabled() {
++    return opt_vae_act_norm_fold && opt_opfusion &&
++           ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MUL_MAT_QK_NORM);
++}
++
++#include "ggml-hexagon-vae-qk-chain.h"
++
+ static int32_t ggml_hexagon_au_graph_use_count(const ggml_cgraph * gf, const ggml_tensor * t) {
+     if (!gf || !t || !gf->use_counts || !gf->visited_hash_set.keys || !gf->visited_hash_set.used ||
+         gf->visited_hash_set.size == 0) {
+@@ -15074,6 +15193,1305 @@ static bool ggml_hexagon_qk_norm_alloc_safe(const struct ggml_hexagon_session *
+ 
+ // The sd.cpp affine ops are in-place views, with optional empty view nodes
+ // between them. Match the complete chain before adding a single op to a batch.
++static bool ggml_hexagon_vae_gate_epi_enabled(const ggml_hexagon_session * sess) {
++    return opt_vae_gate_epi_fused && opt_opfusion && ggml_hexagon_sd_supports_moss_fusions(opt_arch) &&
++           sess != nullptr && sess->mdev.count <= 1 &&
++           ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MUL_MAT_QK_NORM);
++}
++
++static bool ggml_hexagon_precompute_vae_linear_gate_impl(
++        const struct ggml_hexagon_session * sess,
++        const htp_vae_linear_gate_chain & chain,
++        struct htp_mm_kernel_params * kparams,
++        bool act_compact_f16);
++
++static bool ggml_hexagon_precompute_vae_linear_gate_mm_params(
++        const struct ggml_hexagon_session * sess,
++        const htp_vae_linear_gate_chain & chain,
++        struct htp_mm_kernel_params * kparams);
++
++static bool ggml_hexagon_precompute_vae_linear_gate_impl(
++        const struct ggml_hexagon_session * sess,
++        const htp_vae_linear_gate_chain & chain,
++        struct htp_mm_kernel_params * kparams,
++        bool act_compact_f16) {
++    if (!kparams) return false;
++    memset(kparams, 0, sizeof(*kparams));
++    if (!sess || sess->n_hmx == 0 || opt_mm_select < 2 || sess->mdev.count > 1) return false;
++    const ggml_tensor * weight = chain.weight;
++    const ggml_tensor * act    = chain.act;
++    const ggml_tensor * out    = chain.out;
++    if (!weight || !act || !out) return false;
++    if ((int) weight->type != GGML_TYPE_F16) return false;
++    const int k = chain.k;
++    const int n = chain.n;
++    const int m = chain.m;
++    if (k <= 0 || (k % 32) != 0 || n <= 0 || (n % 32) != 0 || m <= 0) return false;
++    if (act_compact_f16 &&
++        (act->type != GGML_TYPE_F32 || (k % 64) != 0 || !ggml_is_contiguous(act) ||
++         act->ne[0] != (int64_t) k || act->ne[1] != (int64_t) m)) {
++        return false;
++    }
++    bool f16_tiled = ggml_hexagon_f16_weight_tiled(sess, weight);
++    if (!ggml_hexagon_matmul_is_hmx_eligible(weight, act, out, n, false, false)) return false;
++    if (!f16_tiled && ggml_hexagon_f16_pretile_enabled()) {
++        ggml_hexagon_f16_select_tiling(sess, weight);
++        f16_tiled = ggml_hexagon_f16_weight_tiled(sess, weight);
++    }
++    const bool pipeline = htp_mm_hmx_pipeline((uint32_t) m);
++    if (!pipeline) return false;
++    const int aligned_tile = htp_mm_get_weight_aligned_tile_size((int) weight->type);
++    const int n_threads    = (int) sess->n_threads;
++    const int m_padded     = hex_round_up(m, 32);
++    // bias, scale and residual are streamed from DDR by the epilogue, so no
++    // VTCM bias region is reserved and the chunk plan matches a plain matmul.
++    const size_t bias_bytes  = 0;
++    const size_t vtcm_budget = sess->vtcm_size;
++
++    size_t m_chunk = 0, n_chunk = 0, vtcm_size = 0;
++    int act_threads = 0;
++    if (!htp_mm_hmx_solve_2d_params_n((int) weight->type, (uint32_t) k, 0, (uint32_t) n,
++                                    (uint32_t) m_padded, (uint32_t) m,
++                                    n_threads, pipeline, false, (uint32_t) aligned_tile,
++                                    bias_bytes, f16_tiled, vtcm_budget, opt_mm_wrefill,
++                                    opt_mm_wrefill_ns, opt_mm_wrefill_maxn,
++                                    &m_chunk, &n_chunk, &act_threads, &vtcm_size, 0, 0, 2u)) {
++        return false;
++    }
++    if (m_chunk == 0 || n_chunk == 0 || m_chunk > (size_t) 2147483647 || n_chunk > (size_t) 2147483647) {
++        return false;
++    }
++    if ((n_chunk % 32u) != 0 || n_chunk > (size_t) n) return false;
++    if (act_threads <= 0 || act_threads > n_threads) return false;
++    const size_t exact_vtcm = htp_mm_hmx_get_2d_vtcm_size(
++        (int) weight->type, (uint32_t) k, m_chunk, n_chunk, pipeline, (uint32_t) act_threads,
++        (uint32_t) aligned_tile, bias_bytes, f16_tiled);
++    if (exact_vtcm == 0 || exact_vtcm > vtcm_budget || exact_vtcm != vtcm_size) return false;
++
++    kparams->n_hmx             = 1;
++    kparams->pipeline          = 1;
++    kparams->collapse          = 0;
++    kparams->m_chunk           = (int32_t) m_chunk;
++    kparams->n_chunk           = (int32_t) n_chunk;
++    kparams->n_threads         = (uint8_t) n_threads;
++    kparams->n_act_threads     = (uint8_t) act_threads;
++    kparams->tile_size         = htp_mm_get_weight_tile_size((int) weight->type);
++    kparams->aligned_tile_size = aligned_tile;
++    kparams->act_row_size      = htp_mm_weight_has_offset((int) weight->type)
++        ? htp_mm_q8_1_tiled_row_size(k) : htp_mm_q8_0_tiled_row_size(k);
++    kparams->vtcm_size         = (int32_t) exact_vtcm;
++    kparams->vtcm_src0_size    = 0;
++    kparams->vtcm_act_size     = 0;
++    kparams->vtcm_bias_size    = 0;
++    kparams->vtcm_dst_size     = 0;
++    kparams->div_n_act_threads = init_fastdiv_values(act_threads);
++    kparams->div_ne00_padded   = init_fastdiv_values(k);
++    kparams->kernel_type       = HTP_MM_KERNEL_HMX_2D;
++    kparams->div_ne12_ne1      = init_fastdiv_values(m);
++    kparams->div_ne1           = init_fastdiv_values(m);
++    kparams->div_r2            = init_fastdiv_values(1);
++    kparams->div_r3            = init_fastdiv_values(1);
++    kparams->div_ne12          = init_fastdiv_values(1);
++    kparams->epi_mode          = HTP_MM_EPI_LINEAR_GATE_RESIDUAL;
++    kparams->epi_dim           = 0;
++    kparams->epi_head_dim      = 0;
++    kparams->epi_eps_bits      = 0;
++    if (act_compact_f16) htp_mm_set_epi_compact_f16(kparams);
++    return true;
++}
++
++static bool ggml_hexagon_vae_linear_gate_alloc_safe(const struct ggml_hexagon_session * sess,
++                                                    const ggml_cgraph * graph,
++                                                    const htp_vae_linear_gate_chain & c) {
++    if (!sess || !c.mm || !c.add || !c.mul || !c.out || !c.weight || !c.act ||
++        !c.bias || !c.scale || !c.residual) {
++        return false;
++    }
++    for (const ggml_tensor * t : { c.weight, c.act, c.bias, c.scale, c.residual, c.out }) {
++        if (!t || !t->data) return false;
++    }
++    if (((uintptr_t) c.act->data & 127u) != 0 || ((uintptr_t) c.out->data & 127u) != 0 ||
++        ((uintptr_t) c.bias->data & 127u) != 0 || ((uintptr_t) c.scale->data & 127u) != 0 ||
++        ((uintptr_t) c.residual->data & 127u) != 0) {
++        return false;
++    }
++    if (opt_dma64) {
++        auto ext = [sess](const ggml_tensor * t) { return htp_session_tensor_is_extended(sess, t); };
++        if (ext(c.act) || ext(c.bias) || ext(c.scale) || ext(c.residual) || ext(c.out) ||
++            (opt_arch <= 79 && ext(c.weight))) {
++            return false;
++        }
++    }
++    // Residual may be a graph output (block cut tensor); exact dst/residual
++    // alias is additionally gated on single-consumer, non-output, non-leaf.
++    if (!ggml_hexagon_vae_gate_alias_ok(graph, c)) {
++        return false;
++    }
++    const ggml_tensor * ins[4] = { c.weight, c.act, c.bias, c.scale };
++    for (int i = 0; i < 4; ++i) {
++        if (ggml_hexagon_tensors_overlap(c.out, ins[i])) return false;
++    }
++    return true;
++}
++
++static bool ggml_hexagon_vae_ffn_swiglu_enabled(const ggml_hexagon_session * sess) {
++    return opt_vae_ffn_swiglu_fused && ggml_hexagon_sd_supports_moss_fusions(opt_arch) &&
++           sess != nullptr && sess->mdev.count <= 1 &&
++           ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MUL_MAT_FFN_SWIGLU);
++}
++
++// ---------------------------------------------------------------------------
++// MiniMax-H3 Video VAE decoder FFN SwiGLU projection fusion.
++//
++// The decoder's feed-forward linear w1 stores its F16 weight as two stacked
++// output halves [gate | up]. The unfused graph is either
++//   ADD(MUL_MAT(weight, act) [in-place view], bias)
++//   -> VIEW(gate 0..N/2) -> CONT -> UNARY_SILU -> MUL(CONT(VIEW(up N/2..N)))
++// or (with a ggml_swiglu builder)
++//   ADD(MUL_MAT(weight, act) [in-place view], bias) -> GLU_SWIGLU
++// It is replaced by one HMX matmul whose output epilogue folds the bias,
++// fast-sigmoid SwiGLU and the final multiply into the F32 [N/2, m] store,
++// using the exact same arithmetic helpers as the unfused HTP ops.
++// ---------------------------------------------------------------------------
++struct htp_vae_ffn_swiglu_chain {
++    ggml_tensor * mm       = nullptr;  // w1 MUL_MAT output (skipped, in-place root)
++    ggml_tensor * add      = nullptr;  // bias ADD view of mm
++    ggml_tensor * weight   = nullptr;
++    ggml_tensor * act      = nullptr;
++    ggml_tensor * bias     = nullptr;
++    ggml_tensor * gate_view = nullptr; // unfused path only
++    ggml_tensor * gate_cont = nullptr;
++    ggml_tensor * silu     = nullptr;
++    ggml_tensor * up_view  = nullptr;
++    ggml_tensor * up_cont  = nullptr;
++    ggml_tensor * glu      = nullptr;  // ggml_swiglu path only
++    ggml_tensor * out      = nullptr;  // fused dst
++    const ggml_cgraph * graph = nullptr;
++    int i_mm     = -1;
++    int j_add    = -1;
++    int j_last   = -1;
++    int m        = 0;
++    int half_n   = 0;
++    bool via_glu = false;
++    bool act_norm_fold = false;
++    ggml_tensor * norm_x     = nullptr;
++    ggml_tensor * norm_scale = nullptr;
++    uint32_t      norm_eps_bits = 0;
++    int i_norm_rms = -1;
++    int i_norm_mul = -1;
++};
++
++static bool ggml_hexagon_match_vae_ffn_swiglu_chain(const ggml_cgraph * graph, int i,
++                                                    htp_vae_ffn_swiglu_chain & out) {
++    out = {};
++    if (!graph || i < 0 || i >= graph->n_nodes) return false;
++    ggml_tensor * mm = graph->nodes[i];
++    if (!mm || mm->op != GGML_OP_MUL_MAT) return false;
++    if ((mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
++    if (mm->view_src != nullptr || mm->type != GGML_TYPE_F32) return false;
++    if (mm->ne[0] <= 0 || (mm->ne[0] % 64) != 0 || mm->ne[1] <= 0 || mm->ne[2] != 1 || mm->ne[3] != 1) return false;
++    if (mm->nb[0] != sizeof(float) || !ggml_is_contiguous(mm)) return false;
++    if (mm->ne[0] > 2147483647 || mm->ne[1] > 2147483647) return false;
++    const int n      = (int) mm->ne[0];
++    const int m      = (int) mm->ne[1];
++    const int half_n = n / 2;
++
++    const ggml_tensor * weight = mm->src[0];
++    const ggml_tensor * act    = mm->src[1];
++    if (!weight || !act) return false;
++    for (int s = 2; s < GGML_MAX_SRC; ++s) {
++        if (mm->src[s]) return false;
++    }
++    if (weight->type != GGML_TYPE_F16 || weight->view_src != nullptr) return false;
++    if (weight->ne[0] <= 0 || (weight->ne[0] % 32) != 0 || weight->ne[1] != mm->ne[0] ||
++        weight->ne[2] != 1 || weight->ne[3] != 1) {
++        return false;
++    }
++    if (weight->nb[0] != sizeof(ggml_fp16_t) ||
++        weight->nb[1] != (size_t) weight->ne[0] * sizeof(ggml_fp16_t)) {
++        return false;
++    }
++    if (act->type != GGML_TYPE_F32 || act->ne[0] != weight->ne[0] || act->ne[1] != mm->ne[1] ||
++        act->ne[2] != 1 || act->ne[3] != 1) {
++        return false;
++    }
++    if (act->nb[0] != sizeof(float) || (act->nb[1] % sizeof(float)) != 0) return false;
++    if (act->nb[1] / sizeof(float) < (size_t) act->ne[0] ||
++        act->nb[1] / sizeof(float) > (size_t) 2147483647) {
++        return false;
++    }
++
++    htp_vae_act_norm_plan norm_plan;
++    if (ggml_hexagon_vae_act_norm_fold_enabled() &&
++        ggml_hexagon_match_vae_act_norm_prologue(graph, i, act, (int) weight->ne[0], m, norm_plan)) {
++        // Fold RMS_NORM+MUL activation prologue; validated again in precompute.
++    }
++
++    // 1. Bias ADD (in-place view of the matmul output).
++    const int j_add = ggml_hexagon_next_compute_node(graph, i);
++    if (j_add < 0) return false;
++    const ggml_tensor * add = graph->nodes[j_add];
++    if (!add || add->op != GGML_OP_ADD) return false;
++    if ((add->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (add->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
++    if (add->type != GGML_TYPE_F32 || add->view_src != mm || add->view_offs != 0) return false;
++    if (!ggml_are_same_shape(add, mm)) return false;
++    if (add->src[0] != mm || !add->src[1]) return false;
++    for (int s = 2; s < GGML_MAX_SRC; ++s) {
++        if (add->src[s]) return false;
++    }
++    const ggml_tensor * bias = add->src[1];
++    if (!bias || bias->type != GGML_TYPE_F32 || bias->view_src != nullptr) return false;
++    if (bias->ne[0] != mm->ne[0] || bias->ne[1] != 1 || bias->ne[2] != 1 || bias->ne[3] != 1) return false;
++    if (bias->nb[0] != sizeof(float) || !ggml_is_contiguous(bias)) return false;
++    if ((bias->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) return false;
++
++    auto find_idx = [&](const ggml_tensor * t) { return ggml_hexagon_au_find_producer(graph, t); };
++    auto node_refs = [](const ggml_tensor * node, const ggml_tensor * t) {
++        if (!node || !t) return false;
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            if (node->src[s] == t) return true;
++        }
++        return node->view_src == t;
++    };
++
++    const ggml_tensor * gv = nullptr;
++    const ggml_tensor * gc = nullptr;
++    const ggml_tensor * silu = nullptr;
++    const ggml_tensor * uv = nullptr;
++    const ggml_tensor * uc = nullptr;
++    const ggml_tensor * mul = nullptr;
++    const ggml_tensor * glu = nullptr;
++    const ggml_tensor * out_tensor = nullptr;
++    int j_last = -1;
++    bool via_glu = false;
++
++    const int j_next = ggml_hexagon_next_compute_node(graph, j_add);
++    if (j_next < 0) return false;
++    const ggml_tensor * next_node = graph->nodes[j_next];
++    if (next_node && next_node->op == GGML_OP_GLU) {
++        // Variant B: ggml_swiglu greedy on the [gate|up] output.
++        if ((next_node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
++            (next_node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            return false;
++        }
++        if (next_node->type != GGML_TYPE_F32 || next_node->view_src != nullptr) return false;
++        if (ggml_get_glu_op(next_node) != GGML_GLU_OP_SWIGLU) return false;
++        if (ggml_get_op_params_i32(next_node, 1) != 0) return false;  // swapped = 0: gate first
++        if (next_node->src[0] != add || next_node->src[1] != nullptr) return false;
++        for (int s = 2; s < GGML_MAX_SRC; ++s) {
++            if (next_node->src[s]) return false;
++        }
++        if (next_node->ne[0] != half_n || next_node->ne[1] != m ||
++            next_node->ne[2] != 1 || next_node->ne[3] != 1) {
++            return false;
++        }
++        if (next_node->nb[0] != sizeof(float) || !ggml_is_contiguous(next_node)) return false;
++        glu        = next_node;
++        out_tensor = glu;
++        j_last     = j_next;
++        via_glu    = true;
++    } else {
++        // Variant A: chunk views -> CONT -> SILU -> CONT -> MUL.
++        const int j_gc = ggml_hexagon_next_compute_node(graph, j_add);
++        if (j_gc < 0) return false;
++        gc = graph->nodes[j_gc];
++        if (!gc || gc->op != GGML_OP_CONT) return false;
++        if ((gc->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (gc->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
++        if (gc->type != GGML_TYPE_F32 || gc->view_src != nullptr) return false;
++        if (gc->ne[0] != half_n || gc->ne[1] != m || gc->ne[2] != 1 || gc->ne[3] != 1) return false;
++        if (gc->nb[0] != sizeof(float) || !ggml_is_contiguous(gc)) return false;
++        if (gc->src[0] == nullptr) return false;
++        for (int s = 1; s < GGML_MAX_SRC; ++s) {
++            if (gc->src[s]) return false;
++        }
++        gv = gc->src[0];
++        if (!gv || gv->op != GGML_OP_VIEW || gv->view_src != add || gv->src[0] != add || gv->view_offs != 0) {
++            return false;
++        }
++        if (gv->type != GGML_TYPE_F32 || gv->ne[0] != half_n || gv->ne[1] != m ||
++            gv->ne[2] != 1 || gv->ne[3] != 1) {
++            return false;
++        }
++        if (gv->nb[0] != sizeof(float) || gv->nb[1] != (size_t) n * sizeof(float)) return false;
++
++        const int j_silu = ggml_hexagon_next_compute_node(graph, j_gc);
++        if (j_silu < 0) return false;
++        silu = graph->nodes[j_silu];
++        if (!silu || silu->op != GGML_OP_UNARY) return false;
++        if ((silu->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (silu->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
++        if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) return false;
++        if (silu->type != GGML_TYPE_F32 || silu->view_src != nullptr) return false;
++        if (silu->ne[0] != half_n || silu->ne[1] != m || silu->ne[2] != 1 || silu->ne[3] != 1) return false;
++        if (silu->nb[0] != sizeof(float) || !ggml_is_contiguous(silu)) return false;
++        if (silu->src[0] != gc) return false;
++        for (int s = 1; s < GGML_MAX_SRC; ++s) {
++            if (silu->src[s]) return false;
++        }
++
++        const int j_uc = ggml_hexagon_next_compute_node(graph, j_silu);
++        if (j_uc < 0) return false;
++        uc = graph->nodes[j_uc];
++        if (!uc || uc->op != GGML_OP_CONT) return false;
++        if ((uc->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (uc->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
++        if (uc->type != GGML_TYPE_F32 || uc->view_src != nullptr) return false;
++        if (uc->ne[0] != half_n || uc->ne[1] != m || uc->ne[2] != 1 || uc->ne[3] != 1) return false;
++        if (uc->nb[0] != sizeof(float) || !ggml_is_contiguous(uc)) return false;
++        if (uc->src[0] == nullptr) return false;
++        for (int s = 1; s < GGML_MAX_SRC; ++s) {
++            if (uc->src[s]) return false;
++        }
++        uv = uc->src[0];
++        if (!uv || uv->op != GGML_OP_VIEW || uv->view_src != add || uv->src[0] != add ||
++            uv->view_offs != (size_t) half_n * sizeof(float) || uv == gv) {
++            return false;
++        }
++        if (uv->type != GGML_TYPE_F32 || uv->ne[0] != half_n || uv->ne[1] != m ||
++            uv->ne[2] != 1 || uv->ne[3] != 1) {
++            return false;
++        }
++        if (uv->nb[0] != sizeof(float) || uv->nb[1] != (size_t) n * sizeof(float)) return false;
++
++        const int j_mul = ggml_hexagon_next_compute_node(graph, j_uc);
++        if (j_mul < 0) return false;
++        mul = graph->nodes[j_mul];
++        if (!mul || mul->op != GGML_OP_MUL) return false;
++        if ((mul->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (mul->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
++        if (mul->type != GGML_TYPE_F32 || mul->view_src != nullptr) return false;
++        if (mul->ne[0] != half_n || mul->ne[1] != m || mul->ne[2] != 1 || mul->ne[3] != 1) return false;
++        if (mul->nb[0] != sizeof(float) || !ggml_is_contiguous(mul)) return false;
++        if (mul->src[0] != silu || mul->src[1] != uc) return false;
++        for (int s = 2; s < GGML_MAX_SRC; ++s) {
++            if (mul->src[s]) return false;
++        }
++        out_tensor = mul;
++        j_last     = j_mul;
++    }
++
++    // Every graph node in [i, j_last] must be one of the chain tensors (views
++    // included), so skipping the chain cannot drop an unrelated node.
++    std::vector<const ggml_tensor *> chain_tensors;
++    std::vector<const ggml_tensor *> intermediates;
++    chain_tensors.push_back(mm);
++    chain_tensors.push_back(add);
++    intermediates.push_back(mm);
++    intermediates.push_back(add);
++    if (via_glu) {
++        chain_tensors.push_back(glu);
++    } else {
++        chain_tensors.push_back(gv);
++        chain_tensors.push_back(gc);
++        chain_tensors.push_back(silu);
++        chain_tensors.push_back(uv);
++        chain_tensors.push_back(uc);
++        chain_tensors.push_back(mul);
++        intermediates.push_back(gv);
++        intermediates.push_back(gc);
++        intermediates.push_back(silu);
++        intermediates.push_back(uv);
++        intermediates.push_back(uc);
++    }
++    std::vector<int> idxs;
++    for (const ggml_tensor * t : chain_tensors) {
++        int idx = find_idx(t);
++        if (idx < 0) return false;
++        idxs.push_back(idx);
++    }
++    std::sort(idxs.begin(), idxs.end());
++    idxs.erase(std::unique(idxs.begin(), idxs.end()), idxs.end());
++    if (idxs.size() != (size_t) (j_last - i + 1)) return false;
++    for (size_t k = 0; k < idxs.size(); ++k) {
++        if (idxs[k] != i + (int) k) return false;
++    }
++
++    for (const ggml_tensor * t : intermediates) {
++        if (!t) return false;
++        if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) return false;
++        for (int j = 0; j < graph->n_nodes; ++j) {
++            if (j >= i && j <= j_last) continue;
++            if (node_refs(graph->nodes[j], t)) return false;
++        }
++        for (int l = 0; l < graph->n_leafs; ++l) {
++            if (graph->leafs[l] == t) return false;
++        }
++    }
++    // The fused dst must not be a graph output and must be consumed after the
++    // chain (by the following w2 projection).
++    if ((out_tensor->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) return false;
++    bool used_after = false;
++    for (int j = j_last + 1; j < graph->n_nodes; ++j) {
++        if (node_refs(graph->nodes[j], out_tensor)) {
++            used_after = true;
++            break;
++        }
++    }
++    if (!used_after) return false;
++    for (int j = i; j <= j_last; ++j) {
++        if (graph->nodes[j] == out_tensor) continue;
++        if (node_refs(graph->nodes[j], out_tensor)) return false;
++    }
++
++    out.mm        = const_cast<ggml_tensor *>(mm);
++    out.add       = const_cast<ggml_tensor *>(add);
++    out.weight    = const_cast<ggml_tensor *>(weight);
++    out.act       = const_cast<ggml_tensor *>(act);
++    out.bias      = const_cast<ggml_tensor *>(bias);
++    out.gate_view = const_cast<ggml_tensor *>(gv);
++    out.gate_cont = const_cast<ggml_tensor *>(gc);
++    out.silu      = const_cast<ggml_tensor *>(silu);
++    out.up_view   = const_cast<ggml_tensor *>(uv);
++    out.up_cont   = const_cast<ggml_tensor *>(uc);
++    out.glu       = const_cast<ggml_tensor *>(glu);
++    out.out       = const_cast<ggml_tensor *>(out_tensor);
++    out.graph     = graph;
++    out.i_mm      = i;
++    out.j_add     = j_add;
++    out.j_last    = j_last;
++    out.m         = m;
++    out.half_n    = half_n;
++    out.via_glu   = via_glu;
++    if (norm_plan.present) {
++        out.act_norm_fold = true;
++        out.norm_x        = norm_plan.x;
++        out.norm_scale    = norm_plan.scale;
++        out.norm_eps_bits = norm_plan.eps_bits;
++        out.i_norm_rms    = norm_plan.i_rms;
++        out.i_norm_mul    = norm_plan.i_mul;
++    }
++    return true;
++}
++
++static bool ggml_hexagon_precompute_vae_ffn_swiglu_impl(
++        const struct ggml_hexagon_session * sess,
++        const htp_vae_ffn_swiglu_chain & chain,
++        struct htp_mm_kernel_params * kparams,
++        bool out_f16) {
++    if (!kparams) return false;
++    memset(kparams, 0, sizeof(*kparams));
++    if (!sess || sess->n_hmx == 0 || opt_mm_select < 2 || sess->mdev.count > 1) return false;
++    const ggml_tensor * weight = chain.weight;
++    const ggml_tensor * act    = chain.act;
++    const ggml_tensor * bias   = chain.bias;
++    const ggml_tensor * out    = chain.out;
++    if (!weight || !act || !bias || !out) return false;
++    if ((int) weight->type != GGML_TYPE_F16) return false;
++    const int k = (int) weight->ne[0];
++    const int n = (int) weight->ne[1];
++    const int m = (int) act->ne[1];
++    if (k <= 0 || (k % 32) != 0 || n <= 0 || (n % 64) != 0 || m <= 0) return false;
++    if (weight->ne[2] != 1 || weight->ne[3] != 1 || act->ne[2] != 1 || act->ne[3] != 1) return false;
++    if (chain.m != m || chain.half_n != n / 2) return false;
++    if (out_f16 && (chain.half_n % 64) != 0) return false;
++    if (out->ne[0] != chain.half_n || out->ne[1] != m || out->ne[2] != 1 || out->ne[3] != 1) return false;
++    if (out->type != GGML_TYPE_F32 || out->view_src != nullptr || !ggml_is_contiguous(out)) return false;
++    if (bias->type != GGML_TYPE_F32 || bias->ne[0] != n || bias->ne[1] != 1 ||
++        bias->ne[2] != 1 || bias->ne[3] != 1 || !ggml_is_contiguous(bias)) {
++        return false;
++    }
++    if (act->type != GGML_TYPE_F32) return false;
++
++    bool f16_tiled = ggml_hexagon_f16_weight_tiled(sess, weight);
++    if (!ggml_hexagon_matmul_is_hmx_eligible(weight, act, out, n, false, false)) return false;
++    if (!f16_tiled && ggml_hexagon_f16_pretile_enabled()) {
++        ggml_hexagon_f16_select_tiling(sess, weight);
++        f16_tiled = ggml_hexagon_f16_weight_tiled(sess, weight);
++    }
++
++    const bool pipeline = htp_mm_hmx_pipeline((uint32_t) m);
++    if (!pipeline) return false;
++    const int aligned_tile = htp_mm_get_weight_aligned_tile_size((int) weight->type);
++    const int n_threads    = (int) sess->n_threads;
++    const int m_padded     = hex_round_up(m, 32);
++    const size_t bias_size = hex_round_up((size_t) n * sizeof(float), 128);
++    const size_t vtcm_budget = sess->vtcm_size;
++
++    size_t m_chunk = 0, n_chunk = 0, vtcm_size = 0;
++    int act_threads = 0;
++    if (!htp_mm_hmx_solve_2d_params_n((int) weight->type, (uint32_t) k, 0, (uint32_t) n,
++                                    (uint32_t) m_padded, (uint32_t) m,
++                                    n_threads, pipeline, false, (uint32_t) aligned_tile, bias_size,
++                                    f16_tiled, vtcm_budget, opt_mm_wrefill, opt_mm_wrefill_ns,
++                                    opt_mm_wrefill_maxn, &m_chunk, &n_chunk, &act_threads,
++                                    &vtcm_size, 32u, (uint32_t) chain.half_n, 4u)) {
++        return false;
++    }
++    if (m_chunk == 0 || n_chunk == 0 || m_chunk > (size_t) 2147483647 || n_chunk > (size_t) 2147483647) {
++        return false;
++    }
++    if ((n_chunk % 32u) != 0 || n_chunk > (size_t) chain.half_n ||
++        ((size_t) chain.half_n % n_chunk) != 0) {
++        return false;
++    }
++    if (act_threads <= 0 || act_threads > n_threads) return false;
++    const size_t exact_vtcm = htp_mm_hmx_get_2d_vtcm_size_n(
++        (int) weight->type, (uint32_t) k, m_chunk, n_chunk, pipeline, (uint32_t) act_threads,
++        (uint32_t) aligned_tile, bias_size, f16_tiled, 4u);
++    if (exact_vtcm == 0 || exact_vtcm > vtcm_budget || exact_vtcm != vtcm_size) return false;
++
++    bool act_norm_fold = chain.act_norm_fold;
++    float act_norm_eps = 0.0f;
++    if (act_norm_fold) {
++        const ggml_tensor * nx = chain.norm_x;
++        const ggml_tensor * ns = chain.norm_scale;
++        if (!nx || !ns || nx->type != GGML_TYPE_F32 || ns->type != GGML_TYPE_F32) return false;
++        if (nx->ne[0] != (int64_t) k || nx->ne[1] != (int64_t) m || nx->ne[2] != 1 || nx->ne[3] != 1 ||
++            nx->nb[0] != sizeof(float) || nx->nb[1] != (size_t) k * sizeof(float)) {
++            return false;
++        }
++        if (ns->ne[0] != (int64_t) k || ns->ne[1] != 1 || ns->ne[2] != 1 || ns->ne[3] != 1 ||
++            ns->nb[0] != sizeof(float) || !ggml_is_contiguous(ns)) {
++            return false;
++        }
++        memcpy(&act_norm_eps, &chain.norm_eps_bits, sizeof(act_norm_eps));
++        if (!(act_norm_eps > 0.0f) || !(act_norm_eps < 1.0f)) return false;
++        struct htp_mm_hmx_vtcm_layout norm_L;
++        htp_mm_hmx_vtcm_layout_build_2d(&norm_L, (int) weight->type, (uint32_t) k, m_chunk, n_chunk,
++                                        pipeline, (uint32_t) act_threads, (uint32_t) aligned_tile,
++                                        bias_size, f16_tiled, 4u, false);
++        const size_t row_bytes = (size_t) k * sizeof(float);
++        const size_t per_thread = htp_mm_vae_act_norm_per_thread_bytes(
++            norm_L.act_f32_bytes, (uint32_t) k, (uint32_t) act_threads);
++        if ((row_bytes % 128u) != 0 || per_thread < 6u * row_bytes) return false;
++    }
++
++    kparams->n_hmx = 1;
++    kparams->pipeline = 1;
++    kparams->m_chunk = (int32_t) m_chunk;
++    kparams->n_chunk = (int32_t) n_chunk;
++    kparams->n_threads = (uint8_t) n_threads;
++    kparams->n_act_threads = (uint8_t) act_threads;
++    kparams->tile_size = htp_mm_get_weight_tile_size((int) weight->type);
++    kparams->aligned_tile_size = aligned_tile;
++    kparams->act_row_size = htp_mm_weight_has_offset((int) weight->type)
++        ? htp_mm_q8_1_tiled_row_size(k) : htp_mm_q8_0_tiled_row_size(k);
++    kparams->vtcm_size = (int32_t) exact_vtcm;
++    kparams->vtcm_src0_size = 0;
++    kparams->vtcm_act_size = 0;
++    kparams->vtcm_bias_size = (int32_t) bias_size;
++    kparams->vtcm_dst_size = 0;
++    kparams->div_n_act_threads = init_fastdiv_values(act_threads);
++    kparams->div_ne00_padded = init_fastdiv_values(k);
++    kparams->kernel_type = HTP_MM_KERNEL_HMX_2D;
++    kparams->collapse = 0;
++    kparams->div_ne12_ne1 = init_fastdiv_values(m);
++    kparams->div_ne1 = init_fastdiv_values(m);
++    kparams->div_r2 = init_fastdiv_values(1);
++    kparams->div_r3 = init_fastdiv_values(1);
++    kparams->div_ne12 = init_fastdiv_values(1);
++    kparams->epi_mode = HTP_MM_EPI_VAE_FFN_SWIGLU;
++    kparams->epi_dim = chain.half_n;
++    kparams->epi_head_dim = 0;
++    kparams->epi_eps_bits = 0;
++    if (out_f16) htp_mm_set_epi_compact_f16(kparams);
++    if (act_norm_fold) {
++        kparams->epi_reserved[2] |= HTP_MM_EPI_RESERVED_ACT_NORM_PRE;
++        kparams->out_scale0 = act_norm_eps;
++    }
++    return true;
++}
++
++static bool ggml_hexagon_vae_ffn_swiglu_alloc_safe(const struct ggml_hexagon_session * sess,
++                                                   const htp_vae_ffn_swiglu_chain & c) {
++    if (!sess || !c.mm || !c.add || !c.weight || !c.act || !c.bias || !c.out) return false;
++    for (const ggml_tensor * t : { c.weight, c.act, c.bias, c.out }) {
++        if (!t || !t->data) return false;
++    }
++    if (((uintptr_t) c.act->data & 127u) != 0 || ((uintptr_t) c.out->data & 127u) != 0) {
++        return false;
++    }
++    const bool fold = c.act_norm_fold;
++    if (fold) {
++        if (!c.norm_x || !c.norm_scale || !c.norm_x->data || !c.norm_scale->data) return false;
++        if (((uintptr_t) c.norm_x->data & 127u) != 0 ||
++            ((uintptr_t) c.norm_scale->data & 127u) != 0) {
++            return false;
++        }
++    }
++    if (opt_dma64) {
++        auto ext = [sess](const ggml_tensor * t) { return htp_session_tensor_is_extended(sess, t); };
++        if (ext(c.act) || ext(c.bias) || ext(c.out) ||
++            (fold && (ext(c.norm_x) || ext(c.norm_scale))) ||
++            (opt_arch <= 79 && ext(c.weight))) {
++            return false;
++        }
++    }
++    const ggml_tensor * ins[5] = { c.weight, c.act, c.bias, c.norm_x, c.norm_scale };
++    const int n_ins = fold ? 5 : 3;
++    for (int i = 0; i < n_ins; ++i) {
++        if (ggml_hexagon_tensors_overlap(c.out, ins[i])) return false;
++    }
++    return true;
++}
++
++// Jointly plan the VAE FFN SwiGLU epilogue (w1) and the following linear
++// gate-residual epilogue (w2) with a compact F16 activation handoff. Both ops
++// either agree to hand off compact F16 (the producer writes F16 rows into the
++// front half of its declared F32 output buffer; the consumer reads those bytes
++// with row stride K) or both keep the baseline F32 path. The decision is a
++// pure function of the graph and session state so the producer and consumer
++// planners always agree.
++static bool ggml_hexagon_vae_ffn_compact_pair(const struct ggml_hexagon_session * sess,
++                                              const ggml_cgraph * graph,
++                                              const htp_vae_ffn_swiglu_chain & fc,
++                                              htp_vae_linear_gate_chain * lc_out) {
++    if (lc_out) *lc_out = {};
++    if (!sess || !graph || !fc.via_glu || !fc.out || fc.j_last < 0 ||
++        fc.j_last + 1 >= graph->n_nodes) {
++        return false;
++    }
++    if (!ggml_hexagon_vae_ffn_swiglu_enabled(sess) ||
++        !ggml_hexagon_vae_gate_epi_enabled(sess)) {
++        return false;
++    }
++    if (fc.half_n <= 0 || (fc.half_n % 64) != 0) return false;
++    if (fc.half_n != fc.mm->ne[0] / 2) return false;
++    const ggml_tensor * act = fc.out;
++    if (act->type != GGML_TYPE_F32 || !ggml_is_contiguous(act) ||
++        act->ne[0] != fc.half_n || act->ne[1] != fc.m || act->ne[2] != 1 || act->ne[3] != 1) {
++        return false;
++    }
++    if (act->nb[0] != sizeof(float) || act->nb[1] != (size_t) fc.half_n * sizeof(float)) {
++        return false;
++    }
++    if ((act->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) return false;
++    // The SwiGLU output must have exactly one consumer: a later w2 MUL_MAT
++    // that consumes it as its activation operand.
++    int j_gate = -1;
++    const ggml_tensor * gate_mm = nullptr;
++    for (int j = 0; j < graph->n_nodes; ++j) {
++        const ggml_tensor * n = graph->nodes[j];
++        if (!n || j <= fc.j_last) continue;
++        bool is_src = false;
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            if (n->src[s] == act) is_src = true;
++        }
++        if (!is_src && n->view_src != act) continue;
++        if (j_gate >= 0 || n->view_src == act || n->op != GGML_OP_MUL_MAT || n->src[1] != act) {
++            return false;
++        }
++        j_gate = j;
++        gate_mm = n;
++    }
++    if (j_gate < 0 || !gate_mm) return false;
++    for (int j = 0; j <= fc.j_last; ++j) {
++        const ggml_tensor * n = graph->nodes[j];
++        if (!n) continue;
++        bool ref = n->view_src == act;
++        for (int s = 0; s < GGML_MAX_SRC && !ref; ++s) {
++            if (n->src[s] == act) ref = true;
++        }
++        if (ref) return false;
++    }
++    for (int l = 0; l < graph->n_leafs; ++l) {
++        const ggml_tensor * lf = graph->leafs[l];
++        if (lf && (lf == act || lf->view_src == act)) return false;
++    }
++    if (!ggml_hexagon_vae_ffn_swiglu_alloc_safe(sess, fc)) return false;
++    htp_vae_linear_gate_chain lc;
++    if (!ggml_hexagon_match_vae_linear_gate_chain(graph, j_gate, lc)) return false;
++    if (lc.mm != gate_mm || lc.act != act || lc.k != fc.half_n || lc.m != fc.m) return false;
++    struct htp_mm_kernel_params kp_sw;
++    struct htp_mm_kernel_params kp_gate;
++    if (!ggml_hexagon_precompute_vae_ffn_swiglu_impl(sess, fc, &kp_sw, true)) return false;
++    if (!ggml_hexagon_precompute_vae_linear_gate_impl(sess, lc, &kp_gate, true)) return false;
++    if (!ggml_hexagon_vae_linear_gate_alloc_safe(sess, graph, lc)) return false;
++    if (lc_out) *lc_out = lc;
++    return true;
++}
++
++static bool ggml_hexagon_precompute_vae_ffn_swiglu_mm_params(
++        const struct ggml_hexagon_session * sess,
++        const htp_vae_ffn_swiglu_chain & chain,
++        struct htp_mm_kernel_params * kparams) {
++    if (!kparams) return false;
++    struct htp_mm_kernel_params base;
++    if (!ggml_hexagon_precompute_vae_ffn_swiglu_impl(sess, chain, &base, false)) return false;
++    htp_vae_linear_gate_chain lc;
++    if (ggml_hexagon_vae_ffn_compact_pair(sess, chain.graph, chain, &lc)) {
++        struct htp_mm_kernel_params compact_kp;
++        if (ggml_hexagon_precompute_vae_ffn_swiglu_impl(sess, chain, &compact_kp, true)) {
++            *kparams = compact_kp;
++            return true;
++        }
++    }
++    *kparams = base;
++    return true;
++}
++
++// Plan the VAE FFN SwiGLU fusion at matmul node i, preferring the folded
++// activation prologue, then falling back to the unfused norm chain (the
++// standalone RMS_NORM+MUL nodes stay in the graph). The same decision is used
++// by the matmul planner, the RMS_NORM skip pass and the alloc-dep collector so
++// the skipped span and the op inputs always agree. `check_alloc` is false
++// during alloc-dep collection, where tensor data pointers are not yet bound.
++static bool ggml_hexagon_vae_ffn_swiglu_plan(
++        const struct ggml_hexagon_session * sess,
++        const ggml_cgraph * graph,
++        int i,
++        htp_vae_ffn_swiglu_chain & out_chain,
++        struct htp_mm_kernel_params * out_kp,
++        bool check_alloc) {
++    if (!ggml_hexagon_match_vae_ffn_swiglu_chain(graph, i, out_chain)) return false;
++    htp_vae_ffn_swiglu_chain matched = out_chain;
++    const bool fold = matched.act_norm_fold;
++    for (int pass = 0; pass < (fold ? 2 : 1); ++pass) {
++        htp_vae_ffn_swiglu_chain cand = matched;
++        if (pass == 1) {
++            cand.act_norm_fold = false;
++            cand.norm_x        = nullptr;
++            cand.norm_scale    = nullptr;
++            cand.norm_eps_bits = 0;
++            cand.i_norm_rms    = -1;
++            cand.i_norm_mul    = -1;
++        }
++        struct htp_mm_kernel_params kp;
++        if (!ggml_hexagon_precompute_vae_ffn_swiglu_mm_params(sess, cand, &kp)) continue;
++        if (check_alloc && !ggml_hexagon_vae_ffn_swiglu_alloc_safe(sess, cand)) continue;
++        out_chain = cand;
++        if (out_kp) *out_kp = kp;
++        return true;
++    }
++    return false;
++}
++
++static bool ggml_hexagon_precompute_vae_linear_gate_mm_params(
++        const struct ggml_hexagon_session * sess,
++        const htp_vae_linear_gate_chain & chain,
++        struct htp_mm_kernel_params * kparams) {
++    if (!kparams) return false;
++    struct htp_mm_kernel_params base;
++    if (!ggml_hexagon_precompute_vae_linear_gate_impl(sess, chain, &base, false)) return false;
++    const ggml_cgraph * graph = chain.graph;
++    if (graph && chain.i_mm > 0 && chain.act) {
++        const int j_glu = ggml_hexagon_au_find_producer(graph, chain.act);
++        if (j_glu >= 0 && j_glu < chain.i_mm) {
++            const ggml_tensor * glu = graph->nodes[j_glu];
++            const ggml_tensor * add_v = (glu && glu->op == GGML_OP_GLU) ? glu->src[0] : nullptr;
++            const ggml_tensor * mm = (add_v && add_v->view_src) ? add_v->view_src : nullptr;
++            const int i_mm = mm ? ggml_hexagon_au_find_producer(graph, mm) : -1;
++            if (i_mm >= 0 && i_mm < j_glu) {
++                htp_vae_ffn_swiglu_chain fc;
++                if (ggml_hexagon_match_vae_ffn_swiglu_chain(graph, i_mm, fc) &&
++                    fc.out == chain.act && fc.j_last == j_glu) {
++                    htp_vae_linear_gate_chain lc;
++                    if (ggml_hexagon_vae_ffn_compact_pair(sess, graph, fc, &lc) &&
++                        lc.mm == chain.mm && lc.act == chain.act &&
++                        lc.out == chain.out && lc.j_last == chain.j_last) {
++                        struct htp_mm_kernel_params compact_kp;
++                        if (ggml_hexagon_precompute_vae_linear_gate_impl(sess, chain, &compact_kp, true)) {
++                            *kparams = compact_kp;
++                            return true;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    *kparams = base;
++    return true;
++}
++
++// ---------------------------------------------------------------------------
++// Pre-load F16 weight tiling for streamed parameter graphs.
++//
++// The video VAE decoder runs a graph cut whose parameter segments are loaded
++// from disk/host while the graph executes, so a weight can be bound and copied
++// before the scheduler's support scan records its tiling decision. Without a
++// pre-load decision the first (and every still-resident-segment) load copies
++// the F16 weight row-major and HMX falls back to the dequantize-in-kernel path.
++// This pass applies the same solver/budget validation as the support scan to
++// unbound weights and records the sticky decision before any weight is loaded.
++// It only adds f16_tile_keep/needs_repack (never pins row-major); a later scan
++// can still pin a weight row-major if a consumer turns out incompatible.
++// ---------------------------------------------------------------------------
++static bool ggml_hexagon_f16_tiled_plan_valid(const struct ggml_hexagon_session * sess,
++                                              const ggml_cgraph * graph, int node_idx,
++                                              const ggml_tensor * weight) {
++    const ggml_tensor * node = graph->nodes[node_idx];
++    const ggml_tensor * act  = node->src[1];
++    if (!act || node->type != GGML_TYPE_F32) return false;
++    if (act->type != GGML_TYPE_F32 && act->type != GGML_TYPE_F16) return false;
++    if (weight->nb[1] < weight->nb[0]) return false;
++    if (act->ne[2] < weight->ne[2] || act->ne[3] < weight->ne[3]) return false;
++    if (act->ne[2] % weight->ne[2] != 0 || act->ne[3] % weight->ne[3] != 0) return false;
++    int m_eff = (int) act->ne[1];
++    if (ggml_hexagon_matmul_can_collapse(weight, act, node)) {
++        m_eff = (int) (act->ne[1] * act->ne[2] * act->ne[3]);
++    }
++    if (m_eff <= HTP_MM_HMX_MIN_NROWS) return false;
++    if (!ggml_hexagon_matmul_is_hmx_eligible(weight, act, node, (int) weight->ne[1], false, false)) {
++        return false;
++    }
++
++    ggml_tensor tmp = *weight;
++    tmp.buffer = nullptr;
++    tmp.extra  = nullptr;
++    tmp.data   = nullptr;
++    {
++        std::lock_guard<std::mutex> lock(sess->needs_repack_mutex);
++        sess->needs_repack.insert(&tmp);
++    }
++    struct htp_mm_kernel_params kp;
++    ggml_hexagon_precompute_matmul_params(sess, &tmp, act, node, &kp);
++    bool ok = kp.n_hmx && kp.kernel_type == HTP_MM_KERNEL_HMX_2D &&
++              (size_t) kp.vtcm_size <= sess->vtcm_size;
++    if (ok && ggml_hexagon_vae_ffn_swiglu_enabled(sess)) {
++        htp_vae_ffn_swiglu_chain fc;
++        if (ggml_hexagon_match_vae_ffn_swiglu_chain(graph, node_idx, fc)) {
++            if (fc.weight != weight) {
++                ok = false;
++            } else {
++                htp_vae_ffn_swiglu_chain fc_t = fc;
++                fc_t.weight = &tmp;
++                struct htp_mm_kernel_params skp;
++                ok = ggml_hexagon_precompute_vae_ffn_swiglu_mm_params(sess, fc_t, &skp);
++            }
++        }
++    }
++    if (ok && ggml_hexagon_vae_gate_epi_enabled(sess)) {
++        htp_vae_linear_gate_chain lc;
++        if (ggml_hexagon_match_vae_linear_gate_chain(graph, node_idx, lc)) {
++            if (lc.weight != weight) {
++                ok = false;
++            } else {
++                htp_vae_linear_gate_chain lc_t = lc;
++                lc_t.weight = &tmp;
++                struct htp_mm_kernel_params lkp;
++                ok = ggml_hexagon_precompute_vae_linear_gate_mm_params(sess, lc_t, &lkp);
++            }
++        }
++    }
++    if (ok && ggml_hexagon_qk_norm_fusion_enabled(sess)) {
++        htp_qk_norm_chain qc;
++        if (ggml_hexagon_match_qk_norm_chain(graph, node_idx, qc)) {
++            if (qc.weight != weight) {
++                ok = false;
++            } else {
++                htp_qk_norm_chain qc_t = qc;
++                qc_t.weight = &tmp;
++                struct htp_mm_kernel_params qkp;
++                ok = ggml_hexagon_precompute_qk_norm_mm_params(sess, qc_t, &qkp);
++            }
++        }
++    }
++    {
++        std::lock_guard<std::mutex> lock(sess->needs_repack_mutex);
++        sess->needs_repack.erase(&tmp);
++        sess->f16_tile_keep.erase(&tmp);
++    }
++    return ok;
++}
++
++extern "C" void ggml_backend_hexagon_prescan_f16_tiling(ggml_backend_t backend,
++                                                        const struct ggml_cgraph * graph) {
++    if (!ggml_hexagon_f16_pretile_enabled()) return;
++    if (!backend || !graph || !ggml_backend_is_hexagon(backend)) return;
++    auto * sess = static_cast<ggml_hexagon_session *>(backend->context);
++    if (sess == nullptr || sess->n_hmx == 0 || opt_mm_select < 2 || sess->mdev.count > 1) return;
++
++    const int n = graph->n_nodes;
++    for (int j = 0; j < n; ++j) {
++        const ggml_tensor * node = graph->nodes[j];
++        if (!node || node->op != GGML_OP_MUL_MAT) continue;
++        const ggml_tensor * weight = node->src[0];
++        if (!weight || weight->type != GGML_TYPE_F16) continue;
++        if (!ggml_hexagon_f16_tile_candidate(weight)) continue;
++        if (weight->buffer != nullptr && !ggml_hexagon_f16_is_weights_buffer(weight)) continue;
++        {
++            std::lock_guard<std::mutex> lock(sess->needs_repack_mutex);
++            if (sess->f16_no_tile.count(weight)) continue;
++            if (sess->f16_tile_keep.count(weight) || sess->needs_repack.count(weight)) continue;
++        }
++        if (ggml_hexagon_f16_weight_tiled(sess, weight)) continue;
++
++        bool ok   = true;
++        bool used = false;
++        for (int i = 0; i < n && ok; ++i) {
++            const ggml_tensor * consumer = graph->nodes[i];
++            if (!consumer) continue;
++            if (consumer->view_src == weight) {
++                ok = false;
++                break;
++            }
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                const ggml_tensor * src = consumer->src[s];
++                if (!src) continue;
++                const ggml_tensor * root = src;
++                while (root && root->view_src && root->view_src != weight) root = root->view_src;
++                if (root != weight && src->view_src != weight) continue;
++                if (src != weight || consumer->op != GGML_OP_MUL_MAT || s != 0) {
++                    ok = false;
++                    break;
++                }
++                used = true;
++                if (!ggml_hexagon_f16_tiled_plan_valid(sess, graph, i, weight)) {
++                    ok = false;
++                    break;
++                }
++            }
++        }
++        if (!used) ok = false;
++        for (int i = 0; i < graph->n_leafs && ok; ++i) {
++            const ggml_tensor * leaf = graph->leafs[i];
++            if (leaf && leaf != weight && leaf->view_src == weight) ok = false;
++        }
++        if (ok) ggml_hexagon_f16_select_tiling(sess, weight);
++    }
++}
++
++static void ggml_hexagon_graph_collect_vae_ffn_swiglu_alloc_deps(
++        const ggml_hexagon_session * sess,
++        ggml_cgraph * gf,
++        ggml_backend_graph_optimize_params * params,
++        std::vector<bool> * protected_gf) {
++    if (!opt_opfusion || !ggml_hexagon_vae_ffn_swiglu_enabled(sess)) {
++        return;
++    }
++    const int n = gf ? gf->n_nodes : 0;
++    const bool add_deps = params && params->add_alloc_dep;
++    for (int i = 0; i < n; ++i) {
++        if (gf->nodes[i]->op != GGML_OP_MUL_MAT) continue;
++        htp_vae_ffn_swiglu_chain c;
++        struct htp_mm_kernel_params kp;
++        if (!ggml_hexagon_vae_ffn_swiglu_plan(sess, gf, i, c, &kp, false)) continue;
++        const int i_span = (c.act_norm_fold && c.i_norm_rms >= 0) ? c.i_norm_rms : i;
++        if (protected_gf) {
++            for (int k = i_span; k <= c.j_last; ++k) {
++                (*protected_gf)[k] = true;
++            }
++        }
++        if (add_deps) {
++            ggml_tensor * until = gf->nodes[c.j_last];
++            params->add_alloc_dep(params->user_data, c.weight, until);
++            params->add_alloc_dep(params->user_data, c.act, until);
++            params->add_alloc_dep(params->user_data, c.bias, until);
++            if (c.act_norm_fold) {
++                params->add_alloc_dep(params->user_data, c.norm_x, until);
++                params->add_alloc_dep(params->user_data, c.norm_scale, until);
++            }
++        }
++        i = c.j_last;
++    }
++}
++
++
++
++static bool ggml_hexagon_vae_qk_epi_enabled(const struct ggml_hexagon_session * sess) {
++    return opt_vae_qkv_epi_fused && ggml_hexagon_sd_supports_moss_fusions(opt_arch) &&
++           sess != nullptr && sess->mdev.count <= 1 &&
++           ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MUL_MAT_QK_NORM);
++}
++
++static bool ggml_hexagon_precompute_vae_qk_epi_mm_params(
++        const struct ggml_hexagon_session * sess,
++        const htp_vae_qk_chain & chain,
++        struct htp_mm_kernel_params * kparams) {
++    if (!kparams) return false;
++    memset(kparams, 0, sizeof(*kparams));
++    if (!sess || sess->n_hmx == 0 || opt_mm_select < 2 || sess->mdev.count > 1) return false;
++    const ggml_tensor * weight = chain.weight;
++    const ggml_tensor * act    = chain.act;
++    const ggml_tensor * qkv    = chain.qkv;
++    if (!weight || !act || !qkv) return false;
++    const int wtype = (int) weight->type;
++    if (wtype != GGML_TYPE_F16) return false;
++    const int ne00 = (int) weight->ne[0];
++    const int ne01 = (int) weight->ne[1];
++    const int ne11 = (int) act->ne[1];
++    if (ne00 <= 0 || ne01 <= 0 || ne11 <= 0 || ne00 % 32 != 0) return false;
++    if (ne01 != 3 * chain.dim) return false;
++    if (chain.head_dim != 64 || chain.dim <= 0 || chain.dim % chain.head_dim != 0 ||
++        chain.dim < 2 * chain.head_dim) {
++        return false;
++    }
++    if (chain.half_dim <= 0 || chain.half_dim > 32 || 2 * chain.half_dim >= chain.head_dim ||
++        (chain.head_dim - 2 * chain.half_dim) > 32) return false;
++    if (chain.m != ne11) return false;
++    if (chain.qkv->ne[0] != (int64_t) ne01 || chain.qkv->ne[1] != (int64_t) ne11) return false;
++    if (chain.pe->ne[2] != (int64_t) chain.half_dim || chain.pe->ne[3] != (int64_t) ne11) return false;
++    if (chain.kv_f16) {
++        // Direct k/v F16 outputs: exact dense head-major [hd, m, n_heads] F16
++        // layout matching the standalone cast nodes they replace.
++        const ggml_tensor * kvs[2] = { chain.k_f16, chain.v_f16 };
++        const int n_heads = chain.dim / chain.head_dim;
++        for (int i = 0; i < 2; ++i) {
++            const ggml_tensor * t = kvs[i];
++            if (!t || (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
++                t->type != GGML_TYPE_F16 || t->view_src != nullptr || t->view_offs != 0) {
++                return false;
++            }
++            if (t->ne[0] != chain.head_dim || t->ne[1] != ne11 || t->ne[2] != n_heads || t->ne[3] != 1) {
++                return false;
++            }
++            if (t->nb[0] != sizeof(ggml_fp16_t) ||
++                t->nb[1] != (size_t) chain.head_dim * sizeof(ggml_fp16_t) ||
++                t->nb[2] != (size_t) chain.head_dim * (size_t) ne11 * sizeof(ggml_fp16_t) ||
++                t->nb[3] != (size_t) chain.head_dim * (size_t) ne11 * (size_t) n_heads * sizeof(ggml_fp16_t)) {
++                return false;
++            }
++        }
++    } else if (!chain.k_out || chain.k_out->type != GGML_TYPE_F32) {
++        return false;
++    }
++
++    ggml_hexagon_f16_guard_raw_consumer(sess, weight, true);
++    ggml_hexagon_f16_guard_raw_consumer(sess, act, true);
++    const int ne00_padded = ne00;
++    const int ne01_padded = ne01;
++    const int ne01_tiled  = hex_round_up(ne01_padded, 32);
++    const int ne11_padded = hex_round_up(ne11, 32);
++    bool f16_tiled        = ggml_hexagon_f16_weight_tiled(sess, weight);
++
++    if (!ggml_hexagon_matmul_is_hmx_eligible(weight, act, qkv, ne01_padded, false, false)) return false;
++    if (!f16_tiled && ggml_hexagon_f16_pretile_enabled()) {
++        ggml_hexagon_f16_select_tiling(sess, weight);
++        f16_tiled = ggml_hexagon_f16_weight_tiled(sess, weight);
++    }
++
++    const bool pipeline        = htp_mm_hmx_pipeline((uint32_t) ne11);
++    const int  aligned_tile    = htp_mm_get_weight_aligned_tile_size(wtype);
++    const int  n_threads       = (int) sess->n_threads;
++    const uint32_t cost_m      = (uint32_t) ne11;
++    const size_t bias_size     = (size_t) 3 * (size_t) chain.dim * sizeof(float);
++    const size_t vtcm_budget   = sess->vtcm_size;
++
++    size_t m_chunk = 0, n_chunk = 0, vtcm_size = 0;
++    int act_threads = 0;
++    if (!htp_mm_hmx_solve_2d_params_n(wtype, ne00_padded, 0, ne01_tiled, ne11_padded, cost_m,
++                                    n_threads, pipeline, false, aligned_tile, bias_size, f16_tiled,
++                                    vtcm_budget, opt_mm_wrefill, opt_mm_wrefill_ns, opt_mm_wrefill_maxn,
++                                    &m_chunk, &n_chunk, &act_threads, &vtcm_size,
++                                    (uint32_t) chain.head_dim, (uint32_t) (3 * chain.dim), 2u)) {
++        return false;
++    }
++    if (m_chunk == 0 || n_chunk == 0 || m_chunk > (size_t) 2147483647 || n_chunk > (size_t) 2147483647) {
++        return false;
++    }
++    if ((size_t) chain.dim % chain.head_dim != 0 || (size_t) n_chunk % (size_t) chain.head_dim != 0 ||
++        (size_t) n_chunk > (size_t) ne01 || (size_t) ne01 % n_chunk != 0) {
++        return false;
++    }
++    if (act_threads <= 0 || act_threads > n_threads) return false;
++    const size_t exact_vtcm = htp_mm_hmx_get_2d_vtcm_size(wtype, ne00_padded, m_chunk, n_chunk,
++                                                          pipeline, (uint32_t) act_threads, aligned_tile,
++                                                          bias_size, f16_tiled);
++    if (exact_vtcm == 0 || exact_vtcm > vtcm_budget || exact_vtcm != vtcm_size) return false;
++
++    bool act_norm_fold = chain.act_norm_fold;
++    float act_norm_eps = 0.0f;
++    if (act_norm_fold) {
++        const ggml_tensor * nx = chain.norm_x;
++        const ggml_tensor * ns = chain.norm_scale;
++        if (!nx || !ns || nx->type != GGML_TYPE_F32 || ns->type != GGML_TYPE_F32) return false;
++        if (nx->ne[0] != (int64_t) ne00 || nx->ne[1] != (int64_t) ne11 || nx->ne[2] != 1 || nx->ne[3] != 1 ||
++            nx->nb[0] != sizeof(float) || nx->nb[1] != (size_t) ne00 * sizeof(float)) {
++            return false;
++        }
++        if (ns->ne[0] != (int64_t) ne00 || ns->ne[1] != 1 || ns->ne[2] != 1 || ns->ne[3] != 1 ||
++            ns->nb[0] != sizeof(float) || !ggml_is_contiguous(ns)) {
++            return false;
++        }
++        memcpy(&act_norm_eps, &chain.norm_eps_bits, sizeof(act_norm_eps));
++        if (!(act_norm_eps > 0.0f) || !(act_norm_eps < 1.0f)) return false;
++        struct htp_mm_hmx_vtcm_layout norm_L;
++        htp_mm_hmx_vtcm_layout_build_2d(&norm_L, wtype, (uint32_t) ne00, m_chunk, n_chunk,
++                                        pipeline, (uint32_t) act_threads, (uint32_t) aligned_tile,
++                                        bias_size, f16_tiled, pipeline ? 2u : 1u, false);
++        const size_t row_bytes = (size_t) ne00 * sizeof(float);
++        const size_t per_thread = htp_mm_vae_act_norm_per_thread_bytes(
++            norm_L.act_f32_bytes, (uint32_t) ne00, (uint32_t) act_threads);
++        if ((row_bytes % 128u) != 0 || per_thread < 6u * row_bytes) return false;
++    }
++
++    kparams->n_hmx = 1;
++    kparams->pipeline = pipeline ? 1 : 0;
++    kparams->m_chunk = (int32_t) m_chunk;
++    kparams->n_chunk = (int32_t) n_chunk;
++    kparams->n_threads = (uint8_t) n_threads;
++    kparams->n_act_threads = (uint8_t) act_threads;
++    kparams->tile_size = htp_mm_get_weight_tile_size(wtype);
++    kparams->aligned_tile_size = aligned_tile;
++    kparams->act_row_size = htp_mm_weight_has_offset(wtype) ? htp_mm_q8_1_tiled_row_size(ne00)
++                                                            : htp_mm_q8_0_tiled_row_size(ne00);
++    kparams->vtcm_size = (int32_t) exact_vtcm;
++    kparams->vtcm_src0_size = 0;
++    kparams->vtcm_act_size = 0;
++    kparams->vtcm_bias_size = (int32_t) bias_size;
++    kparams->vtcm_dst_size = 0;
++    kparams->div_n_act_threads = init_fastdiv_values(act_threads);
++    kparams->div_ne00_padded   = init_fastdiv_values(ne00_padded);
++    kparams->kernel_type = HTP_MM_KERNEL_HMX_2D;
++    kparams->collapse = 0;
++    kparams->div_ne12_ne1 = init_fastdiv_values(ne11);
++    kparams->div_ne1 = init_fastdiv_values(ne11);
++    kparams->div_r2 = init_fastdiv_values(1);
++    kparams->div_r3 = init_fastdiv_values(1);
++    kparams->div_ne12 = init_fastdiv_values(1);
++    kparams->epi_mode = HTP_MM_EPI_QKV_INTERLEAVED_QK_ROPE_V_F16;
++    uint8_t epi_flags = (uint8_t) (HTP_MM_EPI_FLAG_INTERLEAVED_QKV | HTP_MM_EPI_FLAG_WEIGHTLESS_RMS |
++                                   HTP_MM_EPI_FLAG_BIAS | HTP_MM_EPI_FLAG_PARTIAL_ROPE);
++    if (chain.kv_f16) {
++        epi_flags |= (uint8_t) HTP_MM_EPI_FLAG_KV_F16;
++    }
++    kparams->epi_reserved[0] = epi_flags;
++    kparams->epi_reserved[1] = (uint8_t) chain.half_dim;
++    kparams->epi_dim = chain.dim;
++    kparams->epi_head_dim = chain.head_dim;
++    kparams->epi_eps_bits = chain.eps_bits;
++    if (act_norm_fold) {
++        kparams->epi_reserved[2] |= HTP_MM_EPI_RESERVED_ACT_NORM_PRE;
++        kparams->out_scale0 = act_norm_eps;
++    }
++    return true;
++}
++
++static bool ggml_hexagon_vae_qk_epi_alloc_safe(const struct ggml_hexagon_session * sess,
++                                               const ggml_cgraph * graph,
++                                               const htp_vae_qk_chain & c) {
++    (void) graph;
++    if (!sess || !c.qkv || !c.weight || !c.act || !c.bias || !c.pe || !c.q_out) {
++        return false;
++    }
++    const bool kv_f16 = c.kv_f16;
++    if (kv_f16 ? (!c.k_f16 || !c.v_f16) : !c.k_out) {
++        return false;
++    }
++    for (const ggml_tensor * t : { c.qkv, c.act, c.bias, c.pe, c.q_out }) {
++        if (!t->data) return false;
++    }
++    if (!c.weight->data) return false;
++    if (kv_f16) {
++        if (!c.k_f16->data || !c.v_f16->data) return false;
++    } else if (!c.k_out->data) {
++        return false;
++    }
++    if (((uintptr_t) c.qkv->data & 127u) != 0 || ((uintptr_t) c.act->data & 127u) != 0 ||
++        ((uintptr_t) c.bias->data & 127u) != 0 || ((uintptr_t) c.q_out->data & 127u) != 0 ||
++        ((uintptr_t) c.pe->data & (sizeof(float) - 1)) != 0) {
++        return false;
++    }
++    const bool fold = c.act_norm_fold;
++    if (fold) {
++        if (!c.norm_x || !c.norm_scale || !c.norm_x->data || !c.norm_scale->data) return false;
++        if (((uintptr_t) c.norm_x->data & 127u) != 0 ||
++            ((uintptr_t) c.norm_scale->data & 127u) != 0) {
++            return false;
++        }
++    }
++    if (kv_f16) {
++        if (((uintptr_t) c.k_f16->data & 127u) != 0 || ((uintptr_t) c.v_f16->data & 127u) != 0) {
++            return false;
++        }
++    } else if (((uintptr_t) c.k_out->data & 127u) != 0) {
++        return false;
++    }
++    if (opt_dma64) {
++        auto ext = [sess](const ggml_tensor * t) { return htp_session_tensor_is_extended(sess, t); };
++        if (ext(c.qkv) || ext(c.act) || ext(c.bias) || ext(c.pe) ||
++            ext(c.q_out) ||
++            (fold && (ext(c.norm_x) || ext(c.norm_scale))) ||
++            (kv_f16 ? (ext(c.k_f16) || ext(c.v_f16)) : ext(c.k_out)) ||
++            (opt_arch <= 79 && ext(c.weight))) {
++            return false;
++        }
++    }
++    const ggml_tensor * outs[4];
++    int n_outs = 0;
++    outs[n_outs++] = c.qkv;
++    outs[n_outs++] = c.q_out;
++    outs[n_outs++] = kv_f16 ? c.k_f16 : c.k_out;
++    if (kv_f16) {
++        outs[n_outs++] = c.v_f16;
++    }
++    const ggml_tensor * ins[6] = { c.weight, c.act, c.bias, c.pe, c.norm_x, c.norm_scale };
++    const int n_ins = fold ? 6 : 4;
++    for (int a = 0; a < n_outs; ++a) {
++        if (!outs[a]->data) return false;
++        for (int b = a + 1; b < n_outs; ++b) {
++            if (ggml_hexagon_tensors_overlap(outs[a], outs[b])) return false;
++        }
++        for (int b = 0; b < n_ins; ++b) {
++            if (ins[b]->data && ggml_hexagon_tensors_overlap(outs[a], ins[b])) return false;
++        }
++    }
++    if (c.qkv->ne[0] != (int64_t) (3 * c.dim) || c.qkv->ne[1] != (int64_t) c.m ||
++        ggml_nbytes(c.qkv) < (size_t) c.m * (size_t) (3 * c.dim) * sizeof(float)) {
++        return false;
++    }
++    if (kv_f16) {
++        const size_t out_elems = (size_t) c.head_dim * (size_t) c.m * (size_t) (c.dim / c.head_dim);
++        if (ggml_nbytes(c.q_out) < out_elems * sizeof(float) ||
++            ggml_nbytes(c.k_f16) < out_elems * sizeof(ggml_fp16_t) ||
++            ggml_nbytes(c.v_f16) < out_elems * sizeof(ggml_fp16_t)) {
++            return false;
++        }
++    } else if (ggml_nbytes(c.k_out) < (size_t) c.m * (size_t) c.dim * sizeof(float)) {
++        return false;
++    }
++    return true;
++}
++
++// Plan the VAE QKV epilogue fusion at matmul node i. Variants are tried in
++// order: the matched chain (direct kv_f16 x/key-value casts, activation
++// prologue fold), then dropping kv_f16 to the V2b F32 q/k + kept cast chain,
++// then dropping the activation prologue fold (standalone norm chain kept), and
++// finally both. The same decision is used by the matmul planner, the RMS_NORM
++// skip pass and the alloc-dep collector so the skipped span and the op inputs
++// always agree. `check_alloc` is false during alloc-dep collection, where
++// tensor data pointers are not yet bound.
++static bool ggml_hexagon_vae_qk_epi_plan(
++        const struct ggml_hexagon_session * sess,
++        const ggml_cgraph * graph,
++        int i,
++        htp_vae_qk_chain & out_chain,
++        struct htp_mm_kernel_params * out_kp,
++        bool check_alloc) {
++    if (!ggml_hexagon_match_vae_qk_epi_chain(graph, i, out_chain, opt_vae_act_norm_fold, opt_vae_qkv_kv_f16)) return false;
++    const htp_vae_qk_chain matched = out_chain;
++    const bool K = matched.kv_f16;
++    const bool F = matched.act_norm_fold;
++    for (int pass = 0; pass < 4; ++pass) {
++        bool kv = K;
++        bool fold = F;
++        if (pass == 1) {
++            if (!K) continue;
++            kv = false;
++        } else if (pass == 2) {
++            if (!F) continue;
++            fold = false;
++        } else if (pass == 3) {
++            if (!K || !F) continue;
++            kv = false;
++            fold = false;
++        }
++        htp_vae_qk_chain cand = matched;
++        if (!kv) {
++            // Fall back to the V2b F32 q/k + kept cast chain mode.
++            cand.kv_f16 = false;
++            cand.k_f16  = nullptr;
++            cand.v_f16  = nullptr;
++            cand.j_last = matched.j_qk_last;
++        }
++        if (!fold) {
++            cand.act_norm_fold = false;
++            cand.norm_x        = nullptr;
++            cand.norm_scale    = nullptr;
++            cand.norm_eps_bits = 0;
++            cand.i_norm_rms    = -1;
++            cand.i_norm_mul    = -1;
++        }
++        struct htp_mm_kernel_params kp;
++        if (!ggml_hexagon_precompute_vae_qk_epi_mm_params(sess, cand, &kp)) continue;
++        if (check_alloc && !ggml_hexagon_vae_qk_epi_alloc_safe(sess, graph, cand)) continue;
++        out_chain = cand;
++        if (out_kp) *out_kp = kp;
++        return true;
++    }
++    return false;
++}
++
++// The sd.cpp affine ops are in-place views, with optional empty view nodes
++// between them. Match the complete chain before adding a single op to a batch.
++
+ static int ggml_hexagon_fuse_group_norm_affine(const ggml_cgraph * cgraph, int i, htp_opnode & node) {
+     auto next_compute = [&](int idx) {
+         for (int j = idx + 1; j < cgraph->n_nodes; j++) {
+@@ -15547,6 +16965,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+         }();
+         const bool fuse_gate_rms_mod = gate_rms_mod_fused && fuse_gate_residual;
+         const bool fuse_qk_norm = opt_opfusion && ggml_hexagon_qk_norm_fusion_enabled(sess);
++        const bool fuse_vae_ffn_swiglu = opt_opfusion && ggml_hexagon_vae_ffn_swiglu_enabled(sess);
++        const bool fuse_vae_gate_epi   = opt_opfusion && ggml_hexagon_vae_gate_epi_enabled(sess);
++        const bool fuse_vae_qk         = opt_opfusion && ggml_hexagon_vae_qk_epi_enabled(sess);
+         const bool fuse_nx_swiglu = opt_opfusion && hcw_cfg.nx_swiglu_enabled && sess->n_hmx > 0 &&
+             opt_mm_select >= 2 && sess->mdev.count <= 1;
+         const bool fuse_hoisted_rms_norm_mul = opt_opfusion && hcw_cfg.norm_mod_hoist_enabled &&
+@@ -15644,6 +17065,52 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+                 continue;
+             }
+ 
++            if (fuse_vae_gate_epi && n->op == GGML_OP_MUL_MAT) {
++                htp_vae_linear_gate_chain lc;
++                struct htp_mm_kernel_params gate_kp;
++                if (ggml_hexagon_match_vae_linear_gate_chain(graph, i, lc) &&
++                    ggml_hexagon_precompute_vae_linear_gate_mm_params(sess, lc, &gate_kp) &&
++                    ggml_hexagon_vae_linear_gate_alloc_safe(sess, graph, lc)) {
++                    HEX_VERBOSE("ggml-hex: %s fuse MUL_MAT_VAE_LINEAR_GATE k %d n %d m %d mc %d nc %d\n",
++                                sess->c_name(), lc.k, lc.n, lc.m,
++                                (int) gate_kp.m_chunk, (int) gate_kp.n_chunk);
++                    htp_opnode gnode(HTP_OP_MUL_MAT_QK_NORM, lc.mm);
++                    gnode.name      = "MUL_MAT_VAE_LINEAR_GATE";
++                    gnode.inputs    = { lc.weight, lc.act, lc.bias, lc.scale, lc.residual };
++                    gnode.outputs   = { lc.out };
++                    gnode.pre_fused = true;
++                    memcpy(gnode.kernel_params, &gate_kp, sizeof(gate_kp));
++                    computed_nodes.push_back(std::move(gnode));
++                    i = lc.j_last;
++                    continue;
++                }
++            }
++
++            if (fuse_vae_ffn_swiglu && n->op == GGML_OP_MUL_MAT) {
++                htp_vae_ffn_swiglu_chain fc;
++                struct htp_mm_kernel_params ffn_kp;
++                if (ggml_hexagon_vae_ffn_swiglu_plan(sess, graph, i, fc, &ffn_kp, true)) {
++                    HEX_VERBOSE("ggml-hex: %s fuse MUL_MAT_VAE_FFN_SWIGLU k %d n %d m %d mc %d nc %d glu %d norm %d\n",
++                                sess->c_name(), (int) fc.weight->ne[0], (int) fc.weight->ne[1], fc.m,
++                                (int) ffn_kp.m_chunk, (int) ffn_kp.n_chunk, (int) fc.via_glu,
++                                (int) fc.act_norm_fold);
++                    htp_opnode fnode(HTP_OP_MUL_MAT_QK_NORM, fc.mm);
++                    fnode.name      = "MUL_MAT_VAE_FFN_SWIGLU";
++                    if (fc.act_norm_fold) {
++                        fnode.inputs = { fc.weight, fc.norm_x, fc.bias, fc.norm_scale };
++                    } else {
++                        fnode.inputs = { fc.weight, fc.act, fc.bias };
++                    }
++                    fnode.outputs   = { fc.out };
++                    fnode.pre_fused = true;
++                    memcpy(fnode.kernel_params, &ffn_kp, sizeof(ffn_kp));
++                    computed_nodes.push_back(std::move(fnode));
++                    i = fc.j_last;
++                    continue;
++                }
++            }
++
++
+             if (fuse_qk_norm && n->op == GGML_OP_MUL_MAT) {
+                 htp_qk_norm_chain chain;
+                 struct htp_mm_kernel_params qk_kparams;
+@@ -15714,6 +17181,71 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+                 }
+             }
+ 
++            if (fuse_vae_qk && n->op == GGML_OP_MUL_MAT) {
++                htp_vae_qk_chain fused;
++                struct htp_mm_kernel_params vae_kp;
++                if (ggml_hexagon_vae_qk_epi_plan(sess, graph, i, fused, &vae_kp, true)) {
++                    HEX_VERBOSE("ggml-hex: %s fuse MUL_MAT_VAE_QK_ROPE dim %d hd %d m %d half %d mc %d nc %d kv16 %d norm %d\n",
++                                sess->c_name(), fused.dim, fused.head_dim, fused.m, fused.half_dim,
++                                (int) vae_kp.m_chunk, (int) vae_kp.n_chunk, (int) fused.kv_f16,
++                                (int) fused.act_norm_fold);
++                    htp_opnode qnode(HTP_OP_MUL_MAT_QK_NORM, fused.qkv);
++                    qnode.name    = "MUL_MAT_VAE_QK_ROPE";
++                    if (fused.act_norm_fold) {
++                        qnode.inputs = { fused.weight, fused.norm_x, fused.bias, fused.pe, fused.norm_scale };
++                    } else {
++                        qnode.inputs = { fused.weight, fused.act, fused.bias, fused.pe };
++                    }
++                    if (fused.kv_f16) {
++                        qnode.outputs = { fused.qkv, fused.q_out, fused.k_f16, fused.v_f16 };
++                    } else {
++                        qnode.outputs = { fused.qkv, fused.q_out, fused.k_out };
++                    }
++                    qnode.pre_fused = true;
++                    memcpy(qnode.kernel_params, &vae_kp, sizeof(vae_kp));
++                    computed_nodes.push_back(std::move(qnode));
++                    i = fused.j_last;
++                    continue;
++                }
++            }
++
++            // Video VAE decoder norm1/norm2: when the standalone RMS_NORM ->
++            // in-place MUL -> MUL_MAT chain matches one of the fused VAE
++            // matmul fusions with the activation-prologue fold enabled, skip
++            // both norm ops; the matmul opnode below absorbs the prologue.
++            if (n->op == GGML_OP_RMS_NORM &&
++                (fuse_vae_qk || fuse_vae_ffn_swiglu) &&
++                ggml_hexagon_vae_act_norm_fold_enabled()) {
++                const int j_mul = ggml_hexagon_next_compute_node(graph, i);
++                if (j_mul > i && graph->nodes[j_mul] && graph->nodes[j_mul]->op == GGML_OP_MUL) {
++                    const int j_mm = ggml_hexagon_next_compute_node(graph, j_mul);
++                    if (j_mm > j_mul && graph->nodes[j_mm] && graph->nodes[j_mm]->op == GGML_OP_MUL_MAT) {
++                        bool fold = false;
++                        if (fuse_vae_qk) {
++                            htp_vae_qk_chain vc;
++                            struct htp_mm_kernel_params vk;
++                            if (ggml_hexagon_vae_qk_epi_plan(sess, graph, j_mm, vc, &vk, true)) {
++                                fold = vc.act_norm_fold;
++                            }
++                        }
++                        if (!fold && fuse_vae_ffn_swiglu) {
++                            htp_vae_ffn_swiglu_chain fc;
++                            struct htp_mm_kernel_params fk;
++                            if (ggml_hexagon_vae_ffn_swiglu_plan(sess, graph, j_mm, fc, &fk, true)) {
++                                fold = fc.act_norm_fold;
++                            }
++                        }
++                        if (fold) {
++                            skipped_nodes.push_back(n);
++                            skipped_nodes.push_back(graph->nodes[j_mul]);
++                            HEX_VERBOSE("ggml-hex: %s fold VAE RMS_NORM+MUL into matmul (#%d,#%d -> #%d)\n",
++                                        sess->c_name(), i, j_mul, j_mm);
++                            continue;
++                        }
++                    }
++                }
++            }
++
+             htp_opnode node(HTP_OP_INVALID, n);
+             // The norm->modulate fold must be tried before the standalone
+             // MUL->ADD->ADD matcher, which would otherwise consume this chain.
+@@ -16451,6 +17983,106 @@ static void ggml_hexagon_graph_collect_dit_fusion_alloc_deps(
+     }
+ }
+ 
++static void ggml_hexagon_graph_collect_vae_gate_alloc_deps(
++        const ggml_hexagon_session * sess,
++        ggml_cgraph * gf,
++        ggml_backend_graph_optimize_params * params,
++        std::vector<bool> * protected_gf) {
++    if (protected_gf) {
++        if (!gf || (int) protected_gf->size() != gf->n_nodes) {
++            protected_gf->assign(gf ? gf->n_nodes : 0, false);
++        }
++    }
++    if (!gf || !ggml_hexagon_vae_gate_epi_enabled(sess)) {
++        return;
++    }
++    const bool add_deps = params && params->add_alloc_dep;
++    const int n = gf->n_nodes;
++    for (int i = 0; i < n; i++) {
++        if (gf->nodes[i]->op != GGML_OP_MUL_MAT) continue;
++        htp_vae_linear_gate_chain c;
++        struct htp_mm_kernel_params kparams;
++        if (!ggml_hexagon_match_vae_linear_gate_chain(gf, i, c) ||
++            !ggml_hexagon_precompute_vae_linear_gate_mm_params(sess, c, &kparams)) {
++            continue;
++        }
++        if (protected_gf) {
++            for (int k = i; k <= c.j_last; ++k) {
++                (*protected_gf)[k] = true;
++            }
++        }
++        if (add_deps) {
++            ggml_tensor * until = gf->nodes[c.j_last];
++            params->add_alloc_dep(params->user_data, c.weight, until);
++            params->add_alloc_dep(params->user_data, c.act, until);
++            params->add_alloc_dep(params->user_data, c.bias, until);
++            params->add_alloc_dep(params->user_data, c.scale, until);
++            params->add_alloc_dep(params->user_data, c.residual, until);
++        }
++        i = c.j_last;
++    }
++}
++
++
++static void ggml_hexagon_graph_collect_vae_qk_alloc_deps(
++        const ggml_hexagon_session * sess,
++        ggml_cgraph * gf,
++        ggml_backend_graph_optimize_params * params,
++        std::vector<bool> * protected_gf) {
++    if (!opt_opfusion || !ggml_hexagon_vae_qk_epi_enabled(sess)) {
++        return;
++    }
++    const int n = gf ? gf->n_nodes : 0;
++    const bool add_deps = params && params->add_alloc_dep;
++    for (int i = 0; i < n; ++i) {
++        if (gf->nodes[i]->op != GGML_OP_MUL_MAT) continue;
++        htp_vae_qk_chain c;
++        struct htp_mm_kernel_params kp;
++        if (!ggml_hexagon_vae_qk_epi_plan(sess, gf, i, c, &kp, false)) continue;
++        const int i_span = (c.act_norm_fold && c.i_norm_rms >= 0) ? c.i_norm_rms : i;
++        if (protected_gf) {
++            for (int k = i_span; k <= c.j_last; ++k) {
++                (*protected_gf)[k] = true;
++            }
++        }
++        if (add_deps) {
++            ggml_tensor * until = gf->nodes[c.j_last];
++            params->add_alloc_dep(params->user_data, c.weight, until);
++            params->add_alloc_dep(params->user_data, c.act, until);
++            params->add_alloc_dep(params->user_data, c.bias, until);
++            params->add_alloc_dep(params->user_data, c.pe, until);
++            if (c.act_norm_fold) {
++                params->add_alloc_dep(params->user_data, c.norm_x, until);
++                params->add_alloc_dep(params->user_data, c.norm_scale, until);
++            }
++            if (c.kv_f16) {
++                // qkv is the RoPE table scratch; all inputs and outputs are
++                // written/read by the fused op emitted at i while the skipped
++                // span runs through the k/v cast nodes. Pin the inputs and
++                // scratch through the end of the span so no shorter-lived
++                // buffer can alias the direct k/v F16 outputs.
++                params->add_alloc_dep(params->user_data, c.qkv, until);
++            } else {
++                // The matmul dst buffer holds the packed RoPE table scratch and
++                // the raw+bias v section that the kept v CONT/permute/cast chain
++                // reads after the fused range; keep it live through v_cast.
++                params->add_alloc_dep(params->user_data, c.qkv, c.v_cast);
++            }
++        }
++        i = c.j_last;
++    }
++}
++
++// The DiT modality-span kernels read their operands at the position of the
++// first span node while the plan's destination tensor is allocated at the
++// position of the trailing CONCAT. The unfused graph releases the residual /
++// update / projection operands at or just before that CONCAT, so gallocr may
++// place the destination over a dead operand's buffer (partial overlap is
++// rejected by h3_span_check_io, and would clobber streamed rows if accepted).
++// Pin the streamed/table operands through the span's last node so the fused
++// kernel's destination is guaranteed disjoint; this mirrors the alloc_dep
++// pinning used by the other fused matmul chains.
++
+ static void ggml_backend_hexagon_graph_alloc_deps(ggml_backend_t backend, ggml_cgraph * gf, ggml_backend_graph_optimize_params * params) {
+     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
+     const bool preserve_intermediates = params != nullptr && params->preserve_intermediates;
+@@ -16467,6 +18099,9 @@ static void ggml_backend_hexagon_graph_alloc_deps(ggml_backend_t backend, ggml_c
+         return;
+     }
+     ggml_hexagon_graph_collect_qk_norm_alloc_deps(sess, gf, params, nullptr);
++    ggml_hexagon_graph_collect_vae_qk_alloc_deps(sess, gf, params, nullptr);
++    ggml_hexagon_graph_collect_vae_ffn_swiglu_alloc_deps(sess, gf, params, nullptr);
++    ggml_hexagon_graph_collect_vae_gate_alloc_deps(sess, gf, params, nullptr);
+     ggml_hexagon_graph_collect_abr_upscale_alloc_deps(gf, params, nullptr);
+     ggml_hexagon_graph_collect_dit_fusion_alloc_deps(sess, gf, params, nullptr);
+     ggml_hexagon_graph_collect_fa_post_scale_alloc_deps(sess, gf, params, nullptr);
+@@ -16492,6 +18127,9 @@ static void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgr
+ 
+     std::vector<bool> protected_gf;
+     ggml_hexagon_graph_collect_qk_norm_alloc_deps(sess, gf, params, &protected_gf);
++    ggml_hexagon_graph_collect_vae_qk_alloc_deps(sess, gf, params, &protected_gf);
++    ggml_hexagon_graph_collect_vae_ffn_swiglu_alloc_deps(sess, gf, params, &protected_gf);
++    ggml_hexagon_graph_collect_vae_gate_alloc_deps(sess, gf, params, &protected_gf);
+     ggml_hexagon_graph_collect_abr_upscale_alloc_deps(gf, params, &protected_gf);
+     ggml_hexagon_graph_collect_dit_fusion_alloc_deps(sess, gf, params, &protected_gf);
+     ggml_hexagon_graph_collect_fa_post_scale_alloc_deps(sess, gf, params, &protected_gf);
+@@ -18220,6 +19858,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_norm_mod_hoist_fuse  = sd_cfg.norm_mod_hoist_fuse;
+     opt_fa_exp2_fast         = sd_cfg.fa_exp2_fast;
+     opt_fa_post_scale_fused  = sd_cfg.fa_post_scale_fused;
++    opt_f16_pretile          = sd_cfg.f16_pretile;
++    opt_vae_gate_epi_fused   = sd_cfg.vae_gate_epi_fused;
++    opt_vae_ffn_swiglu_fused = sd_cfg.vae_ffn_swiglu_fused;
++    opt_vae_qkv_epi_fused    = sd_cfg.vae_qkv_epi_fused;
++    opt_vae_act_norm_fold    = sd_cfg.vae_act_norm_fold;
++    opt_vae_qkv_kv_f16       = sd_cfg.vae_qkv_kv_f16;
+     opt_opfusion             = sd_cfg.opfusion;
+     opt_etm               = sd_cfg.etm;
+     if (!sd_cfg.power_mode.empty()) {
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -13,6 +13,8 @@
+ 
+ #include "dma-queue.h"
+ #include "hvx-utils.h"
++#include "hvx-rope-exact.h"
++#include "unary-ops.h"
+ #include "hvx-dump.h"
+ #include "hvx-arith.h"
+ #include "hvx-reduce.h"
+@@ -2121,6 +2123,14 @@ static void transfer_output_chunk_worker_fn(unsigned int n, unsigned int i, void
+     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, start_chunk_idx);
+ }
+ 
++// Optional fused RMS_NORM+MUL activation prologue (Video VAE decoder-block
++// norm1/norm2): weight is the broadcast F32 [k] row, copied into VTCM before
++// the activation prep workers run.
++struct htp_act_norm_params {
++    const float * weight;
++    float         eps;
++};
++
+ typedef struct {
+     struct htp_context            * ctx;
+     struct htp_thread_trace       * traces;
+@@ -2137,6 +2147,7 @@ typedef struct {
+     uint32_t                        dma_step_rows;
+     uint32_t                        dma_step_rows_shift;
+     uint32_t                        act_elem_size;  // 4=F32 src1, 2=F16 src1
++    const struct htp_act_norm_params * act_norm;   // NULL unless norm prologue
+ } activation_transfer_task_state_t;
+ 
+ typedef struct {
+@@ -2267,7 +2278,8 @@ static void transfer_activation_chunk_to_fp16_dma_pipelined(
+         uint32_t act_elem_size,
+         struct htp_thread_trace *tr,
+         uint32_t dma_step_rows,
+-        uint32_t dma_step_rows_shift) {
++        uint32_t dma_step_rows_shift,
++        const struct htp_act_norm_params * act_norm) {
+ 
+     const uint32_t R = dma_step_rows;
+     const uint32_t n_rows_padded = hex_align_up(n_rows, HTP_MM_HMX_TILE_N_ROWS);
+@@ -2279,6 +2291,14 @@ static void transfer_activation_chunk_to_fp16_dma_pipelined(
+     const size_t src_row_bytes = (size_t) k_stride * act_elem_size;  // DDR row (DMA src stride)
+     const size_t width_bytes = (size_t) k_valid * act_elem_size;
+ 
++    const bool do_norm = (act_norm != NULL);
++    uint8_t norm_ctx_buf[HTP_RMS_NORM_ROW_CTX_BYTES] __attribute__((aligned(16)));
++    uint8_t *norm_buf = NULL;
++    if (do_norm) {
++        htp_export_rms_norm_mul_f32_row_init(norm_ctx_buf, (uint32_t) k_block, act_norm->eps);
++        norm_buf = thread_act + 2u * (size_t) R * row_bytes;
++    }
++
+     // Push step 0
+     if (n_steps > 0 && n_rows > 0) {
+         uint32_t nrows_to_fetch = hex_smin(n_rows, R);
+@@ -2304,12 +2324,20 @@ static void transfer_activation_chunk_to_fp16_dma_pipelined(
+         }
+ 
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, r);
++        const uint8_t *conv_buf = curr_buf;
++        if (do_norm && r < n_rows) {
++            uint32_t valid_rows = (uint32_t) hex_smin(n_rows - r, R);
++            htp_export_rms_norm_mul_f32_row_run(norm_ctx_buf, (const float *) curr_buf,
++                                                act_norm->weight, (float *) norm_buf,
++                                                valid_rows);
++            conv_buf = norm_buf;
++        }
+         // Two copies of the pair loop so the type is resolved once per step and the
+         // row-pair kernels stay direct (inlinable) calls.
+         if (act_is_f16) {
+             for (uint32_t p = 0; p < (R >> 1); ++p) {
+                 uint32_t row_idx = r + (p << 1);
+-                const __fp16 *pair_buf = (const __fp16 *) (curr_buf + (p << 1) * row_bytes);
++                const __fp16 *pair_buf = (const __fp16 *) (conv_buf + (p << 1) * row_bytes);
+                 bool r0_valid = ((row_idx + 0) < n_rows);
+                 bool r1_valid = ((row_idx + 1) < n_rows);
+ 
+@@ -2318,7 +2346,7 @@ static void transfer_activation_chunk_to_fp16_dma_pipelined(
+         } else {
+             for (uint32_t p = 0; p < (R >> 1); ++p) {
+                 uint32_t row_idx = r + (p << 1);
+-                const float *pair_buf = (const float *) (curr_buf + (p << 1) * row_bytes);
++                const float *pair_buf = (const float *) (conv_buf + (p << 1) * row_bytes);
+                 bool r0_valid = ((row_idx + 0) < n_rows);
+                 bool r1_valid = ((row_idx + 1) < n_rows);
+ 
+@@ -2364,7 +2392,7 @@ static void transfer_activation_chunk_worker_fn(unsigned int n, unsigned int i,
+     uint8_t *thread_act = (uint8_t *) st->vtcm_f32_act + i * st->vtcm_f32_act_bytes_per_thread;
+ 
+     transfer_activation_chunk_to_fp16_dma_pipelined(
+-        st->ctx->dma[i], dst, act_dma_addr, chunk_size, st->k_block, st->k_stride, st->k_valid, thread_act, st->act_elem_size, tr, st->dma_step_rows, st->dma_step_rows_shift
++        st->ctx->dma[i], dst, act_dma_addr, chunk_size, st->k_block, st->k_stride, st->k_valid, thread_act, st->act_elem_size, tr, st->dma_step_rows, st->dma_step_rows_shift, st->act_norm
+     );
+ }
+ 
+@@ -2613,6 +2641,7 @@ struct activation_transfer_params {
+     float *                       vtcm_f32_act;
+     size_t                        vtcm_f32_act_bytes;
+     uint32_t                      act_elem_size;  // 4=F32 src1, 2=F16 src1
++    const struct htp_act_norm_params * act_norm;   // NULL unless norm prologue
+ };
+ 
+ static void transfer_activation_chunk_threaded(const struct activation_transfer_params * params) {
+@@ -2635,8 +2664,33 @@ static void transfer_activation_chunk_threaded(const struct activation_transfer_
+         return;
+     }
+ 
++    // Optional fused RMS_NORM+MUL prologue: copy the broadcast F32 weight row
++    // into VTCM once and carve its bytes out of the activation-prep scratch.
++    struct htp_act_norm_params norm_params;
++    const struct htp_act_norm_params * act_norm = NULL;
++    if (params->act_norm != NULL) {
++        const size_t row_bytes = (size_t) k_block * sizeof(float);
++        const size_t wbytes = hex_align_up(row_bytes, 128);
++        if (act_elem_size != sizeof(float) || (int) k_valid != k_block ||
++            (row_bytes % 128) != 0 || vtcm_f32_act_bytes <= wbytes ||
++            !vtcm_f32_act || !params->act_norm->weight) {
++            FARF(ERROR, "act-norm: invalid layout k %d kv %d elem %u vtcm %zu\n",
++                 k_block, k_valid, (unsigned) act_elem_size, vtcm_f32_act_bytes);
++            return;
++        }
++        uint8_t *weight_vtcm = (uint8_t *) vtcm_f32_act + (vtcm_f32_act_bytes - wbytes);
++        dma_queue_push(ctx->dma[0],
++                       dma_make_data(weight_vtcm, (dma_addr_t) (uintptr_t) params->act_norm->weight),
++                       wbytes, 0, row_bytes, 1);
++        dma_queue_pop(ctx->dma[0]);
++        norm_params.weight = (const float *) weight_vtcm;
++        norm_params.eps    = params->act_norm->eps;
++        act_norm           = &norm_params;
++        vtcm_f32_act_bytes -= wbytes;
++    }
++
+     const size_t n_tasks = (n_rows + 31) >> 5;
+-    if (act_elem_size == sizeof(float) && n_threads > 1 && k_block > 32 && n_tasks < (size_t) n_threads) {
++    if (act_norm == NULL && act_elem_size == sizeof(float) && n_threads > 1 && k_block > 32 && n_tasks < (size_t) n_threads) {
+         // Calculate step rows parameters for column-chunked dma pipelining
+         uint32_t dma_step_rows = 2;
+         uint32_t dma_step_rows_shift = 1;
+@@ -2691,6 +2745,7 @@ static void transfer_activation_chunk_threaded(const struct activation_transfer_
+     state.act_elem_size = act_elem_size;
+ 
+     state.vtcm_f32_act_bytes_per_thread = hex_align_down(fastdiv(vtcm_f32_act_bytes, act_threads_div), 128);
++    state.act_norm = act_norm;
+ 
+     uint32_t dma_step_rows = 2;
+     uint32_t dma_step_rows_shift = 1;
+@@ -2700,7 +2755,13 @@ static void transfer_activation_chunk_threaded(const struct activation_transfer_
+         // scratch. Larger contiguous DMA requests reduce descriptor/poll
+         // overhead and keep more bytes in flight per queue.
+         size_t thread_scratch_elements = state.vtcm_f32_act_bytes_per_thread / sizeof(float);
+-        size_t dma_step_rows_max = fastdiv(thread_scratch_elements / 2, k_div);
++        size_t dma_step_rows_max;
++        if (act_norm != NULL) {
++            const size_t row_bytes = (size_t) k_block * sizeof(float);
++            dma_step_rows_max = (row_bytes > 0) ? (state.vtcm_f32_act_bytes_per_thread / (3u * row_bytes)) : 0;
++        } else {
++            dma_step_rows_max = fastdiv(thread_scratch_elements / 2, k_div);
++        }
+         while (dma_step_rows < 16 && (size_t) (dma_step_rows << 1) <= dma_step_rows_max) {
+             dma_step_rows <<= 1;
+             dma_step_rows_shift++;
+@@ -2768,6 +2829,20 @@ struct hmx_mm_2d_epi {
+     const float *pe_compact;
+     __fp16      *dst_k_f16;
+     int          rope;
++    int          half_dim; // partial-RoPE half dim (rot_dim / 2)
++    int          swiglu;   // VAE FFN gate|up SwiGLU output epilogue
++    int          half_n;   // output width N/2 for the swiglu epilogue
++    int          out_f16;  // swiglu epilogue writes compact F16 rows into dst
++    int          linear_gate;
++    const float *gate_bias;
++    const float *gate_scale;
++    const float *gate_residual;
++    uint32_t     gate_residual_stride;
++    int          vae_qkv;
++    int          vae_kv_f16;
++    int          act_norm;
++    const float *act_norm_weight;
++    float        act_norm_eps;
+ };
+ 
+ typedef struct {
+@@ -3148,6 +3223,554 @@ static void hmx_mm_2d_v_epi_threaded(struct htp_context * ctx, __fp16 * dst,
+     }
+ }
+ 
++// Fused VAE FFN SwiGLU output epilogue: combine the gate and up HMX F16
++// output tiles (plus linear bias) and write
++//   dst = (gate + b_gate) * sigmoid(gate + b_gate) * (up + b_up)
++// F32, bit-identical to the unfused MUL_MAT+ADD -> CONT -> SILU -> MUL chain
++// (same f16 widening, bias add, fast-sigmoid and separate multiply helpers).
++typedef struct {
++    struct htp_thread_trace * traces;
++    const __fp16            * vtcm_gate;
++    const __fp16            * vtcm_up;
++    const float             * vtcm_bias;
++    float                   * dst;
++    uint32_t                  n_rows;
++    uint32_t                  n_cols;
++    uint32_t                  col_off;
++    uint32_t                  half_n;
++    uint32_t                  dst_stride;
++    uint32_t                  n_tasks;
++    size_t                    tile_row_stride;
++    int                       out_f16;
++} hmx_mm_2d_swiglu_state_t;
++
++static void hmx_mm_2d_swiglu_worker_fn(unsigned int n, unsigned int i, void * data) {
++    hmx_mm_2d_swiglu_state_t * st = (hmx_mm_2d_swiglu_state_t *) data;
++    struct htp_thread_trace * tr = &st->traces[i];
++    const HVX_Vector one16   = hvx_vec_splat_f16(1.0f);
++    const HVX_Vector one32   = hvx_vec_splat_f32(1.0f);
++    const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
++    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
++    const bool     out_f16   = st->out_f16 != 0;
++    const size_t   out_elem  = out_f16 ? sizeof(__fp16) : sizeof(float);
++
++    for (uint32_t task = i; task < st->n_tasks; task += n) {
++        const uint32_t r       = task * 2;
++        const bool     has_row1 = (r + 1 < st->n_rows);
++        const size_t   r0      = r / HTP_MM_HMX_TILE_N_ROWS;
++        const size_t   r1      = (r % HTP_MM_HMX_TILE_N_ROWS) / 2;
++        const __fp16 * gate_base = st->vtcm_gate + r0 * st->tile_row_stride;
++        const __fp16 * up_base   = st->vtcm_up   + r0 * st->tile_row_stride;
++        const float  * b_gate    = st->vtcm_bias + st->col_off;
++        const float  * b_up      = st->vtcm_bias + st->half_n + st->col_off;
++        uint8_t * out0 = (uint8_t *) st->dst + ((size_t) r * st->dst_stride + st->col_off) * out_elem;
++        uint8_t * out1 = out0 + (size_t) st->dst_stride * out_elem;
++
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, (int) r);
++        for (uint32_t c = 0; c < st->n_cols; c += 32) {
++            const size_t c0 = c / HTP_MM_HMX_TILE_N_COLS;
++            HVX_Vector gv = ((const HVX_Vector *) (gate_base + c0 * HTP_MM_HMX_TILE_N_ELMS))[r1];
++            HVX_Vector uv = ((const HVX_Vector *) (up_base   + c0 * HTP_MM_HMX_TILE_N_ELMS))[r1];
++            HVX_VectorPair gp = Q6_Wqf32_vmpy_VhfVhf(gv, one16);
++            HVX_VectorPair up = Q6_Wqf32_vmpy_VhfVhf(uv, one16);
++            HVX_Vector g0 = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(gp)), hvx_vmemu(b_gate + c));
++            HVX_Vector u0 = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(up)), hvx_vmemu(b_up + c));
++            HVX_Vector s0 = hvx_vec_fast_sigmoid_f32_guard(g0, one32, max_exp, min_exp);
++            HVX_Vector o0 = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(g0, s0), u0);
++            if (!out_f16) {
++                hvx_vmemu((float *) out0 + c) = o0;
++            }
++            if (has_row1) {
++                HVX_Vector g1 = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(gp)), hvx_vmemu(b_gate + c));
++                HVX_Vector u1 = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(up)), hvx_vmemu(b_up + c));
++                HVX_Vector s1 = hvx_vec_fast_sigmoid_f32_guard(g1, one32, max_exp, min_exp);
++                HVX_Vector o1 = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(g1, s1), u1);
++                if (out_f16) {
++                    HVX_Vector cv = hvx_vec_f32_to_f16(o0, o1);
++                    hvx_vec_store_u((__fp16 *) out0 + c, 32u * sizeof(__fp16), cv);
++                    hvx_vec_store_u((__fp16 *) out1 + c, 32u * sizeof(__fp16),
++                                    Q6_V_vlalign_VVR(cv, cv, 64));
++                } else {
++                    hvx_vmemu((float *) out1 + c) = o1;
++                }
++            } else if (out_f16) {
++                HVX_Vector cv = hvx_vec_f32_to_f16(o0, Q6_V_vzero());
++                hvx_vec_store_u((__fp16 *) out0 + c, 32u * sizeof(__fp16), cv);
++            }
++        }
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (int) r);
++    }
++}
++
++static void hmx_mm_2d_swiglu_store(struct htp_context * ctx,
++                                   const struct hmx_mm_2d_epi * epi,
++                                   float * dst, const float * vtcm_bias,
++                                   const __fp16 * vtcm_gate, const __fp16 * vtcm_up,
++                                   size_t mr, size_t nc, size_t n_rows, size_t n_cols,
++                                   int dst_stride, int n_threads) {
++    if (n_rows == 0 || n_cols == 0) return;
++    const bool out_f16 = epi->out_f16 != 0;
++    hmx_mm_2d_swiglu_state_t st = {
++        .traces          = ctx->trace,
++        .vtcm_gate       = vtcm_gate,
++        .vtcm_up         = vtcm_up,
++        .vtcm_bias       = vtcm_bias,
++        .dst             = out_f16
++                               ? (float *) (void *) ((uint8_t *) dst + (size_t) mr * (size_t) dst_stride * sizeof(__fp16))
++                               : dst + (size_t) mr * (size_t) dst_stride,
++        .n_rows          = (uint32_t) n_rows,
++        .n_cols          = (uint32_t) n_cols,
++        .col_off         = (uint32_t) nc,
++        .half_n          = (uint32_t) epi->half_n,
++        .dst_stride      = (uint32_t) dst_stride,
++        .n_tasks         = (uint32_t) ((n_rows + 1) / 2),
++        .tile_row_stride = hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS) * HTP_MM_HMX_TILE_N_ELMS,
++        .out_f16         = out_f16 ? 1 : 0,
++    };
++    int active_threads = hex_smin(n_threads, (int) st.n_tasks);
++    if (active_threads <= 1) {
++        hmx_mm_2d_swiglu_worker_fn(1, 0, &st);
++    } else {
++        worker_pool_run_func(ctx->worker_pool, hmx_mm_2d_swiglu_worker_fn, &st, active_threads);
++    }
++}
++
++
++// Fused linear gate-residual output epilogue:
++//   dst = residual + (widen_f16(mm) + bias) * scale
++// Bit-identical to the unfused wide/bias helper (transfer_output_chunk_fp16_to_fp32)
++// followed by the production F32 row-broadcast MUL and same-shape ADD helpers
++// (same separate rounded steps, residual added as the first operand).
++typedef struct {
++    struct htp_thread_trace * traces;
++    const __fp16            * vtcm_src;
++    const float             * bias;
++    const float             * scale;
++    const float             * residual;
++    float                   * dst;
++    uint32_t                  n_rows;
++    uint32_t                  n_cols;
++    uint32_t                  col_off;
++    uint32_t                  row_off;
++    uint32_t                  dst_stride;
++    uint32_t                  res_stride;
++    uint32_t                  n_tasks;
++    size_t                    tile_row_stride;
++} hmx_mm_2d_linear_gate_state_t;
++
++static void hmx_mm_2d_linear_gate_worker_fn(unsigned int n, unsigned int i, void * data) {
++    hmx_mm_2d_linear_gate_state_t * st = (hmx_mm_2d_linear_gate_state_t *) data;
++    struct htp_thread_trace * tr = &st->traces[i];
++    const HVX_Vector one16 = hvx_vec_splat_f16(1.0f);
++
++    for (uint32_t task = i; task < st->n_tasks; task += n) {
++        const uint32_t r       = task * 2;
++        const bool     has_row1 = (r + 1 < st->n_rows);
++        const size_t   r0      = r / HTP_MM_HMX_TILE_N_ROWS;
++        const size_t   r1      = (r % HTP_MM_HMX_TILE_N_ROWS) / 2;
++        const __fp16 * row_base = st->vtcm_src + r0 * st->tile_row_stride;
++        float * out0 = st->dst + (size_t) (st->row_off + r) * st->dst_stride + st->col_off;
++        const float * res0 = st->residual + (size_t) (st->row_off + r) * st->res_stride + st->col_off;
++
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, (int) r);
++        for (uint32_t c = 0; c < st->n_cols; c += HTP_MM_HMX_TILE_N_COLS) {
++            const size_t c0 = c / HTP_MM_HMX_TILE_N_COLS;
++            HVX_Vector v  = ((const HVX_Vector *) (row_base + c0 * HTP_MM_HMX_TILE_N_ELMS))[r1];
++            HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one16);
++            HVX_Vector bl = hvx_vmemu(st->bias + st->col_off + c);
++            HVX_Vector sl = hvx_vmemu(st->scale + st->col_off + c);
++
++            HVX_Vector m0  = hvx_vec_mul_f32_f32(
++                hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp)), bl), sl);
++            HVX_Vector o0  = hvx_vec_add_f32_f32(hvx_vmemu(res0 + c), m0);
++            hvx_vmemu(out0 + c) = o0;
++
++            if (has_row1) {
++                HVX_Vector m1 = hvx_vec_mul_f32_f32(
++                    hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp)), bl), sl);
++                HVX_Vector o1 = hvx_vec_add_f32_f32(hvx_vmemu(res0 + st->res_stride + c), m1);
++                hvx_vmemu(out0 + st->dst_stride + c) = o1;
++            }
++        }
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (int) r);
++    }
++}
++
++static void hmx_mm_2d_linear_gate_store(struct htp_context * ctx,
++                                        const struct hmx_mm_2d_epi * epi,
++                                        float * dst,
++                                        const __fp16 * vtcm_src,
++                                        size_t mr, size_t nc, size_t n_rows, size_t n_cols,
++                                        int dst_stride, int n_threads) {
++    if (n_rows == 0 || n_cols == 0) return;
++    hmx_mm_2d_linear_gate_state_t st = {
++        .traces          = ctx->trace,
++        .vtcm_src        = vtcm_src,
++        .bias            = epi->gate_bias,
++        .scale           = epi->gate_scale,
++        .residual        = epi->gate_residual,
++        .dst             = dst,
++        .n_rows          = (uint32_t) n_rows,
++        .n_cols          = (uint32_t) n_cols,
++        .col_off         = (uint32_t) nc,
++        .row_off         = (uint32_t) mr,
++        .dst_stride      = (uint32_t) dst_stride,
++        .res_stride      = epi->gate_residual_stride,
++        .n_tasks         = (uint32_t) ((n_rows + 1) / 2),
++        .tile_row_stride = hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS) * HTP_MM_HMX_TILE_N_ELMS,
++    };
++    int active_threads = hex_smin(n_threads, (int) st.n_tasks);
++    if (active_threads <= 1) {
++        hmx_mm_2d_linear_gate_worker_fn(1, 0, &st);
++    } else {
++        worker_pool_run_func(ctx->worker_pool, hmx_mm_2d_linear_gate_worker_fn, &st, active_threads);
++    }
++}
++
++
++struct vae_pe_table_state_t {
++    const uint8_t * pe;
++    float         * table;
++    uint32_t        row_stride;
++    uint32_t        half_dim;
++    uint32_t        m_total;
++};
++
++// Pack the per-token (cos, sin) pair used by the exact-FMA partial-RoPE row
++// helper into columns [0,64) of the matmul dst row. The v sections start at
++// col 128 (head 0), so the scratch never overlaps the raw+bias v data the
++// kept v chain reads back.
++static void vae_pe_table_worker_fn(unsigned int n, unsigned int i, void * data) {
++    const struct vae_pe_table_state_t * st = (const struct vae_pe_table_state_t *) data;
++    const uint32_t half_dim = st->half_dim;
++    const size_t pe_row_stride = (size_t) 16u * half_dim;  // 2*2*half_dim floats
++    for (uint32_t t = i; t < st->m_total; t += n) {
++        const uint8_t * row = st->pe + (size_t) t * pe_row_stride;
++        float cbuf[32] __attribute__((aligned(128)));
++        float sbuf[32] __attribute__((aligned(128)));
++        for (uint32_t j = 0; j < 32u; ++j) {
++            if (j < half_dim) {
++                cbuf[j] = *(const float *) (row + (size_t) j * 16u);
++                sbuf[j] = *(const float *) (row + (size_t) j * 16u + 8u);
++            } else {
++                cbuf[j] = 0.0f;
++                sbuf[j] = 0.0f;
++            }
++        }
++        float * out = st->table + (size_t) t * st->row_stride;
++        hvx_vmem(out +  0) = hvx_vmem(cbuf);
++        hvx_vmem(out + 32) = hvx_vmem(sbuf);
++    }
++}
++
++static void vae_build_pe_table_threaded(struct htp_context * ctx, float * table,
++                                        uint32_t row_stride, const uint8_t * pe,
++                                        uint32_t half_dim, uint32_t m_total, int n_threads) {
++    struct vae_pe_table_state_t st = {
++        .pe         = pe,
++        .table      = table,
++        .row_stride = row_stride,
++        .half_dim   = half_dim,
++        .m_total    = m_total,
++    };
++    const int threads = hex_smin(n_threads, (int) m_total);
++    if (threads <= 1) {
++        vae_pe_table_worker_fn(1, 0, &st);
++    } else {
++        worker_pool_run_func(ctx->worker_pool, vae_pe_table_worker_fn, &st, threads);
++    }
++}
++
++#define VAE_EPI_BATCH_ROWS 4u
++
++typedef struct {
++    struct htp_thread_trace * traces;
++    const __fp16            * vtcm_src;
++    const float             * bias;      // VTCM-resident linear bias [3*dim]
++    float                   * dst_q;     // F32 concat [head_dim, m_total, n_heads]
++    float                   * dst_k;     // F32 concat [head_dim, m_total, n_heads] (non-f16)
++    __fp16                  * dst_k_f16; // F16 concat [head_dim, m_total, n_heads] (kv_f16)
++    __fp16                  * dst_v_f16; // F16 concat [head_dim, m_total, n_heads] (kv_f16)
++    float                   * dst;       // matmul dst (qkv F32 base)
++    const void              * norm_ctx;  // production rms_norm_f32 row context
++    uint32_t                  dst_stride;
++    uint32_t                  n_rows;
++    uint32_t                  n_cols;
++    uint32_t                  col_base;
++    uint32_t                  row_offset;
++    uint32_t                  m_total;
++    uint32_t                  head_dim;
++    uint32_t                  half_dim;
++    size_t                    tile_row_stride;
++    int                       kv_f16;
++} hmx_mm_2d_vae_epi_state_t;
++
++// Convert `n` consecutive F32 elements (a whole row batch) to F16 with the
++// production CPY cast helper (single runtime-length _au call, same conversion
++// instruction sequence per 64-element vector as the standalone cast kernels on
++// the same F32 bit patterns).
++static __attribute__((noinline)) void vae_cast_rows_f16(
++        __fp16 * restrict dst, const float * restrict src, uint32_t n) {
++    hvx_copy_f16_f32_au((uint8_t *) dst, (const uint8_t *) src, n);
++}
++
++// Exact-FMA partial-RoPE output vectors for one 64-dim head row: identical
++// arithmetic, helper calls and rounding order to the production ROPE_APPLY
++// vector path (same as the former per-row store helper).  For head_dim=64 and
++// 16 <= half_dim <= 31:
++//   off[j] = o1[(j + 32 - half_dim) mod 32]
++//   out0   = [o0[0..half_dim) | off[half_dim..32)]      (dims 0..31)
++//   out1   = [off[0..2*half_dim-32) | vn1[2*half_dim-32..32))
++// The tail [2*half_dim, 64) comes straight from the staged normalized row.
++static inline void vae_rope_row_calc(
++        const float * restrict src, const float * restrict pe_row,
++        uint32_t half_dim, HVX_Vector * out0, HVX_Vector * out1) {
++    const HVX_Vector va  = hvx_vmem(src);
++    const HVX_Vector vn1 = hvx_vmem(src + 32);
++    const HVX_Vector vb  = hvx_vmemu(src + half_dim);
++    const HVX_Vector split_mask = Q6_V_vsplat_R(ROPE_F32_SPLIT_MASK);
++    const HVX_Vector vc  = hvx_vmem(pe_row +  0);
++    const HVX_Vector vs  = hvx_vmem(pe_row + 32);
++    const HVX_Vector vch = Q6_V_vand_VV(vc, split_mask);
++    const HVX_Vector vcl = rope_vsub(vc, vch);
++    const HVX_Vector vsh = Q6_V_vand_VV(vs, split_mask);
++    const HVX_Vector vsl = rope_vsub(vs, vsh);
++    const HVX_Vector vns = hvx_vec_neg_f32(vs);
++    HVX_Vector o0, o1;
++    rope_fma_pair_vecs(va, vb, vc, vs, vns, vch, vcl, vsh, vsl, &o0, &o1);
++    const uint32_t rot_bytes = half_dim * sizeof(float);
++    const uint32_t tail_lanes = 2u * half_dim - 32u;
++    const HVX_Vector off = Q6_V_vlalign_VVR(o1, o1, rot_bytes);
++    const HVX_VectorPred q0 = Q6_Q_vsetq2_R(rot_bytes);
++    const HVX_VectorPred q1 = Q6_Q_vsetq2_R(tail_lanes * sizeof(float));
++    *out0 = Q6_V_vmux_QVV(q0, o0, off);
++    // vsetq2 treats a zero-length mask as a full vector. At half_dim=16
++    // none of the second vector is rotated.
++    *out1 = tail_lanes == 0 ? vn1 : Q6_V_vmux_QVV(q1, off, vn1);
++}
++
++// Batched F32 row writer for `nrows` consecutive tokens of one head (row
++// stride `hd`, validated to 64 by the caller): amortizes the call/frame and
++// loop-invariant constant setup across the 4-row batch.  dst may be the dense
++// head-major F32 concat row (q, or k in the F32 fallback mode) or the dead
++// raw staging buffer when the caller converts the batch to F16 afterwards.
++static __attribute__((noinline)) void vae_rope_rows_f32(
++        const float * restrict src, float * restrict dst,
++        const float * restrict pe, uint32_t half_dim, uint32_t hd,
++        uint32_t pe_stride, uint32_t nrows) {
++    for (uint32_t r = 0; r < nrows; ++r) {
++        HVX_Vector out0, out1;
++        vae_rope_row_calc(src + (size_t) r * hd, pe + (size_t) r * pe_stride,
++                          half_dim, &out0, &out1);
++        hvx_vmem(dst + (size_t) r * hd)      = out0;
++        hvx_vmem(dst + (size_t) r * hd + 32) = out1;
++    }
++}
++
++static void hmx_mm_2d_vae_epi_worker_fn(unsigned int n, unsigned int i, void * data) {
++    const hmx_mm_2d_vae_epi_state_t * st = (const hmx_mm_2d_vae_epi_state_t *) data;
++    struct htp_thread_trace * tr = &st->traces[i];
++    const HVX_Vector one_f16 = hvx_vec_splat_f16(1.0f);
++    const uint32_t half_dim = st->half_dim;
++    const uint32_t hd = st->head_dim;
++    const uint32_t batch_rows = VAE_EPI_BATCH_ROWS;
++    float rawbuf[VAE_EPI_BATCH_ROWS][64]   __attribute__((aligned(128)));
++    float normbuf[VAE_EPI_BATCH_ROWS][64]  __attribute__((aligned(128)));
++    float pebuf[VAE_EPI_BATCH_ROWS][64]    __attribute__((aligned(128)));
++
++    const uint32_t n_rows = st->n_rows;
++    uint32_t per = (n_rows + n - 1u) / n;
++    per = (per + 1u) & ~1u;
++    if (per == 0u) per = 2u;
++    const uint32_t r_begin = i * per;
++    if (r_begin >= n_rows) return;
++    uint32_t r_end = r_begin + per;
++    if (r_end > n_rows) r_end = n_rows;
++
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, (int) r_begin);
++
++    for (uint32_t c = 0; c < st->n_cols; c += hd) {
++        const uint32_t abs_col = st->col_base + c;
++        const uint32_t group   = abs_col / hd;
++        const uint32_t head    = group / 3u;
++        const uint32_t section = group % 3u;
++
++        // The 64 bias columns of this group are invariant over all rows.
++        const HVX_Vector bv0 = hvx_vmemu(st->bias + abs_col);
++        const HVX_Vector bv1 = hvx_vmemu(st->bias + abs_col + 32u);
++
++        if (section == 2u) {
++            // Without kv_f16, write raw+bias F32 back into the matmul dst
++            // buffer in the original interleaved q|k|v row layout; the unfused
++            // v chunk view / CONT / permute / F16 cast ops read it from there.
++            // With kv_f16, convert the same raw+bias F32 values directly into
++            // the dense head-major F16 v output (batched single-call cast) and
++            // skip those kept nodes.
++            for (uint32_t b = r_begin; b < r_end; b += batch_rows) {
++                uint32_t bcnt = r_end - b;
++                if (bcnt > batch_rows) bcnt = batch_rows;
++                for (uint32_t rr = 0; rr < bcnt; rr += 2u) {
++                    const uint32_t r = b + rr;
++                    const bool has_r1 = (rr + 1u < bcnt);
++                    const size_t r0 = r / HTP_MM_HMX_TILE_N_ROWS;
++                    const size_t r1 = (r % HTP_MM_HMX_TILE_N_ROWS) / 2;
++                    const __fp16 * row_base = st->vtcm_src + r0 * st->tile_row_stride;
++                    HVX_Vector v_src0[2];
++                    HVX_Vector v_src1[2];
++                    for (uint32_t v = 0; v < 2u; ++v) {
++                        const __fp16 * tile = row_base + ((size_t) c / HTP_MM_HMX_TILE_N_COLS + v) * HTP_MM_HMX_TILE_N_ELMS;
++                        const HVX_Vector fv = ((const HVX_Vector *) tile)[r1];
++                        const HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(fv, one_f16);
++                        const HVX_Vector bv = (v == 0u) ? bv0 : bv1;
++                        v_src0[v] = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp)), bv);
++                        v_src1[v] = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp)), bv);
++                    }
++                    if (st->kv_f16) {
++                        float * d0 = &rawbuf[0][0] + (size_t) rr * hd;
++                        hvx_vmem(d0)      = v_src0[0];
++                        hvx_vmem(d0 + 32) = v_src0[1];
++                        if (has_r1) {
++                            float * d1 = &rawbuf[0][0] + (size_t) (rr + 1u) * hd;
++                            hvx_vmem(d1)      = v_src1[0];
++                            hvx_vmem(d1 + 32) = v_src1[1];
++                        }
++                        continue;
++                    }
++                    const uint32_t token0 = st->row_offset + r;
++                    const uint32_t token1 = token0 + 1u;
++                    float * dv0 = st->dst + (size_t) token0 * st->dst_stride + abs_col;
++                    hvx_vmem(dv0)      = v_src0[0];
++                    hvx_vmem(dv0 + 32) = v_src0[1];
++                    if (has_r1) {
++                        float * dv1 = st->dst + (size_t) token1 * st->dst_stride + abs_col;
++                        hvx_vmem(dv1)      = v_src1[0];
++                        hvx_vmem(dv1 + 32) = v_src1[1];
++                    }
++                }
++                if (st->kv_f16) {
++                    const uint32_t token0 = st->row_offset + b;
++                    vae_cast_rows_f16(st->dst_v_f16 + ((size_t) head * st->m_total + token0) * hd,
++                                      &rawbuf[0][0], bcnt * hd);
++                }
++            }
++            continue;
++        }
++
++        for (uint32_t b = r_begin; b < r_end; b += batch_rows) {
++            uint32_t bcnt = r_end - b;
++            if (bcnt > batch_rows) bcnt = batch_rows;
++            // Issue the per-token (cos, sin) table loads for the whole batch
++            // up front so their latency overlaps the raw staging and RMS norm.
++            for (uint32_t rr = 0; rr < bcnt; ++rr) {
++                const uint32_t token = st->row_offset + b + rr;
++                const float * pe_row = st->dst + (size_t) token * st->dst_stride;
++                hvx_vmem(&pebuf[rr][0])  = hvx_vmem(pe_row + 0);
++                hvx_vmem(&pebuf[rr][32]) = hvx_vmem(pe_row + 32);
++            }
++            for (uint32_t rr = 0; rr < bcnt; rr += 2u) {
++                const uint32_t r = b + rr;
++                const bool has_r1 = (rr + 1u < bcnt);
++                const size_t r0 = r / HTP_MM_HMX_TILE_N_ROWS;
++                const size_t r1 = (r % HTP_MM_HMX_TILE_N_ROWS) / 2;
++                const __fp16 * row_base = st->vtcm_src + r0 * st->tile_row_stride;
++                HVX_Vector v_src0[2];
++                HVX_Vector v_src1[2];
++                for (uint32_t v = 0; v < 2u; ++v) {
++                    const __fp16 * tile = row_base + ((size_t) c / HTP_MM_HMX_TILE_N_COLS + v) * HTP_MM_HMX_TILE_N_ELMS;
++                    const HVX_Vector fv = ((const HVX_Vector *) tile)[r1];
++                    const HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(fv, one_f16);
++                    const HVX_Vector bv = (v == 0u) ? bv0 : bv1;
++                    v_src0[v] = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp)), bv);
++                    v_src1[v] = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp)), bv);
++                }
++                float * d0 = &rawbuf[0][0] + (size_t) rr * hd;
++                hvx_vmem(d0)      = v_src0[0];
++                hvx_vmem(d0 + 32) = v_src0[1];
++                if (has_r1) {
++                    float * d1 = &rawbuf[0][0] + (size_t) (rr + 1u) * hd;
++                    hvx_vmem(d1)      = v_src1[0];
++                    hvx_vmem(d1 + 32) = v_src1[1];
++                }
++            }
++            htp_export_rms_norm_f32_row_run((void *) st->norm_ctx, &rawbuf[0][0], &normbuf[0][0], bcnt);
++            const uint32_t token0 = st->row_offset + b;
++            const size_t row_off0 = ((size_t) head * st->m_total + token0) * hd;
++            if (section == 0u) {
++                vae_rope_rows_f32(&normbuf[0][0], st->dst_q + row_off0,
++                                  &pebuf[0][0], half_dim, hd, hd, bcnt);
++            } else if (st->kv_f16) {
++                // Stage the rotated F32 rows in the dead raw buffer and convert
++                // the whole batch with one production _au cast call.
++                vae_rope_rows_f32(&normbuf[0][0], &rawbuf[0][0],
++                                  &pebuf[0][0], half_dim, hd, hd, bcnt);
++                vae_cast_rows_f16(st->dst_k_f16 + row_off0, &rawbuf[0][0], bcnt * hd);
++            } else {
++                vae_rope_rows_f32(&normbuf[0][0], st->dst_k + row_off0,
++                                  &pebuf[0][0], half_dim, hd, hd, bcnt);
++            }
++        }
++    }
++
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (int) r_begin);
++}
++
++static void hmx_mm_2d_vae_epi_threaded(struct htp_context * ctx,
++                                       float * dst_q, float * dst_k,
++                                       __fp16 * dst_k_f16, __fp16 * dst_v_f16,
++                                       float * dst, uint32_t dst_stride,
++                                       const float * bias, const __fp16 * vtcm_src,
++                                       int col_base, int row_offset,
++                                       int n_rows, int n_cols, int m_total,
++                                       int head_dim, int half_dim, uint32_t eps_bits,
++                                       int kv_f16, int n_threads) {
++    if (n_rows <= 0 || n_cols <= 0 || head_dim != 64 || half_dim <= 0 || half_dim > 32 ||
++        2 * half_dim >= head_dim || (head_dim - 2 * half_dim) > 32 || m_total <= 0 ||
++        !dst_q || !dst || dst_stride < 192u || !bias) {
++        return;
++    }
++    if (kv_f16) {
++        if (!dst_k_f16 || !dst_v_f16 ||
++            ((uintptr_t) dst_k_f16 & 127u) != 0 || ((uintptr_t) dst_v_f16 & 127u) != 0) {
++            return;
++        }
++    } else if (!dst_k) {
++        return;
++    }
++    float eps;
++    memcpy(&eps, &eps_bits, sizeof(eps));
++    uint8_t norm_ctx[HTP_RMS_NORM_ROW_CTX_BYTES] __attribute__((aligned(16)));
++    htp_export_rms_norm_f32_row_init(norm_ctx, (uint32_t) head_dim, eps);
++    hmx_mm_2d_vae_epi_state_t state = {
++        .traces          = ctx->trace,
++        .vtcm_src        = vtcm_src,
++        .bias            = bias,
++        .dst_q           = dst_q,
++        .dst_k           = dst_k,
++        .dst_k_f16       = dst_k_f16,
++        .dst_v_f16       = dst_v_f16,
++        .dst             = dst,
++        .norm_ctx        = norm_ctx,
++        .dst_stride      = dst_stride,
++        .n_rows          = (uint32_t) n_rows,
++        .n_cols          = (uint32_t) n_cols,
++        .col_base        = (uint32_t) col_base,
++        .row_offset      = (uint32_t) row_offset,
++        .m_total         = (uint32_t) m_total,
++        .head_dim        = (uint32_t) head_dim,
++        .half_dim        = (uint32_t) half_dim,
++        .tile_row_stride = hmx_ceil_div((size_t) n_cols, HTP_MM_HMX_TILE_N_COLS) * HTP_MM_HMX_TILE_N_ELMS,
++        .kv_f16          = kv_f16 ? 1 : 0,
++    };
++    int active_threads = hex_smin(n_threads, (int) ((n_rows + 1) / 2));
++    if (active_threads <= 0) return;
++    if (active_threads == 1) {
++        hmx_mm_2d_vae_epi_worker_fn(1, 0, &state);
++    } else {
++        worker_pool_run_func(ctx->worker_pool, hmx_mm_2d_vae_epi_worker_fn, &state, active_threads);
++    }
++}
++
++
+ static void hmx_mm_2d_store_chunk(struct htp_context * ctx,
+                                   const struct hmx_mm_2d_epi * epi,
+                                   float * dst, const float * vtcm_bias, bool has_bias,
+@@ -3155,7 +3778,25 @@ static void hmx_mm_2d_store_chunk(struct htp_context * ctx,
+                                   size_t mr, size_t nc, size_t n_rows, size_t n_cols,
+                                   int dst_stride, uint32_t src2_stride, int dst_cols,
+                                   int n_threads) {
++    if (epi && epi->linear_gate) {
++        hmx_mm_2d_linear_gate_store(ctx, epi, dst, vtcm_src, mr, nc, n_rows, n_cols,
++                                    dst_stride, n_threads);
++        return;
++    }
+     if (epi) {
++        if (epi->vae_qkv) {
++            if (n_cols % (size_t) epi->head_dim != 0) {
++                return;
++            }
++            hmx_mm_2d_vae_epi_threaded(ctx, epi->dst_q, epi->dst_k,
++                                       epi->dst_k_f16, epi->dst_v, dst,
++                                       (uint32_t) dst_stride,
++                                       vtcm_bias, vtcm_src, (int) nc, (int) mr,
++                                       (int) n_rows, (int) n_cols, epi->m_total,
++                                       epi->head_dim, epi->half_dim,
++                                       epi->eps_bits, epi->vae_kv_f16, n_threads);
++            return;
++        }
+         const size_t dim     = (size_t) epi->dim;
+         const size_t section = nc / dim;
+         const size_t nc_local = nc - section * dim;
+@@ -3249,6 +3890,77 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+     if (!hex_is_aligned(dst, VLEN) || (act_dma_addr & (VLEN - 1)) != 0) { return -1; }
+     if (epi) {
+         const int hd = epi->head_dim;
++        if (epi->vae_qkv) {
++            const bool kv_f16 = epi->vae_kv_f16 != 0;
++            const bool kv_ok = kv_f16
++                ? (epi->dst_k == NULL && epi->dst_k_f16 != NULL && epi->dst_v != NULL &&
++                   ((uintptr_t) epi->dst_k_f16 & 127u) == 0 && ((uintptr_t) epi->dst_v & 127u) == 0)
++                : (epi->dst_k != NULL && epi->dst_k_f16 == NULL && epi->dst_v == NULL);
++            if (epi->dim <= 0 || hd != 64 || epi->dim % hd != 0 ||
++                n != 3 * epi->dim || n_chunk <= 0 || n_chunk % hd != 0 || dst_cols < n ||
++                dst_stride < n || dst_stride % (3 * hd) != 0 || dst_stride < 192 ||
++                epi->half_dim <= 0 || epi->half_dim > 32 || 2 * epi->half_dim >= hd ||
++                (hd - 2 * epi->half_dim) > 32 || epi->m_total <= 0 || m != epi->m_total ||
++                !epi->dst_q || !kv_ok ||
++                ((uintptr_t) epi->dst_q & 127u) != 0 ||
++                (!kv_f16 && ((uintptr_t) epi->dst_k & 127u) != 0) ||
++                src2_addr == 0 || src2_bytes == 0 ||
++                (size_t) src2_bytes != (size_t) 3 * epi->dim * sizeof(float) ||
++                ((uintptr_t) src2_addr & 127u) != 0 ||
++                ((uintptr_t) dst & 127u) != 0) {
++                return -1;
++            }
++            goto epi_ok;
++        }
++        if (epi->linear_gate) {
++            if ((n % HTP_MM_HMX_TILE_N_COLS) != 0 || n_chunk <= 0 ||
++                (n_chunk % HTP_MM_HMX_TILE_N_COLS) != 0 || !pipeline) {
++                return -1;
++            }
++            if (src2_addr != 0 || src2_bytes != 0 || dst_cols != n || m <= 0) {
++                return -1;
++            }
++            if (!epi->gate_bias || !epi->gate_scale || !epi->gate_residual) {
++                return -1;
++            }
++            const uint32_t dst_stride_u = (uint32_t) dst_stride;
++            if (dst_stride_u < (uint32_t) n || epi->gate_residual_stride < (uint32_t) n ||
++                (dst_stride_u % HTP_MM_HMX_TILE_N_COLS) != 0 ||
++                (epi->gate_residual_stride % HTP_MM_HMX_TILE_N_COLS) != 0 ||
++                epi->gate_residual_stride != dst_stride_u) {
++                return -1;
++            }
++            if (((uintptr_t) epi->gate_bias & (VLEN - 1)) != 0 ||
++                ((uintptr_t) epi->gate_scale & (VLEN - 1)) != 0 ||
++                ((uintptr_t) epi->gate_residual & (VLEN - 1)) != 0) {
++                return -1;
++            }
++            goto epi_ok;
++        }
++        if (epi->swiglu) {
++            const size_t half_n = (size_t) n / 2;
++            if (n % 64 != 0 || n_chunk <= 0 || (n_chunk % HTP_MM_HMX_TILE_N_COLS) != 0) {
++                return -1;
++            }
++            if (epi->half_n <= 0 || (size_t) epi->half_n != half_n) {
++                return -1;
++            }
++            if (!pipeline) {
++                return -1;
++            }
++            if ((size_t) n_chunk > half_n || (half_n % (size_t) n_chunk) != 0) {
++                return -1;
++            }
++            if (src2_addr == 0 || src2_bytes == 0 || (src2_bytes % 128) != 0) {
++                return -1;
++            }
++            if (epi->out_f16) {
++                if ((half_n % 64) != 0 || dst_stride != (int) half_n || dst_cols != (int) half_n) {
++                    return -1;
++                }
++            }
++            goto epi_ok;
++        }
+         const size_t w_bytes = hd > 0 ? (size_t) hd * sizeof(float) : 0;
+         if (epi->dim <= 0 || hd <= 0 || epi->dim % hd != 0 ||
+             hd % VLEN_FP32 != 0 || hd > HVX_RMS_NORM_MUL_NARROW_MAX_VECS * VLEN_FP32 ||
+@@ -3280,6 +3992,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+             return -1;
+         }
+     }
++epi_ok:;
+ 
+     size_t row_stride = htp_mm_get_tiled_row_stride(weight_type, k);
+     if (row_stride == 0) {
+@@ -3322,8 +4035,12 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+     const size_t qweight_row_stride = is_quant ? (size_t)(n_k_tiles * aligned_tile_size) / 32 : 0;
+ 
+     struct htp_mm_hmx_vtcm_layout L;
+-    const size_t vtcm_bias_bytes = epi ? (size_t) 2 * epi->head_dim * sizeof(float) : src2_bytes;
+-    htp_mm_hmx_vtcm_layout_build(&L, HTP_MM_KERNEL_HMX_2D, weight_type, k, m_chunk_n_rows, n_chunk_n_cols, 1, pipeline, act_threads, aligned_tile_size, vtcm_bias_bytes, weight_tiled);
++    const size_t vtcm_bias_bytes = (epi && epi->linear_gate) ? 0 :
++        (epi && epi->vae_qkv) ? src2_bytes :
++        (epi && !epi->swiglu) ? (size_t) 2 * epi->head_dim * sizeof(float) : src2_bytes;
++    htp_mm_hmx_vtcm_layout_build_2d(&L, weight_type, k, m_chunk_n_rows, n_chunk_n_cols, pipeline, act_threads, aligned_tile_size,
++                                    vtcm_bias_bytes, weight_tiled,
++                                    (epi && epi->swiglu) ? 4u : (pipeline ? 2u : 1u), false);
+ 
+     vtcm_used = L.total_bytes;
+     if (vtcm_used > vtcm_budget) {
+@@ -3332,6 +4049,28 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+         return -1;
+     }
+ 
++    struct htp_act_norm_params act_norm_params;
++    const struct htp_act_norm_params * act_norm_p = NULL;
++    if (epi && epi->act_norm) {
++        const size_t row_bytes = (size_t) k * sizeof(float);
++        if (act_elem_size != sizeof(float) || k_valid != k || act_stride != k ||
++            (k % 32) != 0 || (row_bytes % 128u) != 0 ||
++            !epi->act_norm_weight || ((uintptr_t) epi->act_norm_weight & 127u) != 0 ||
++            !(epi->act_norm_eps > 0.0f) || !(epi->act_norm_eps < 1.0f)) {
++            return -1;
++        }
++        const size_t per_thread = htp_mm_vae_act_norm_per_thread_bytes(
++            L.act_f32_bytes, (uint32_t) k, (uint32_t) act_threads);
++        if (per_thread < 6u * row_bytes) {
++            FARF(ERROR, "hmx-mm-2d: act-norm scratch too small: per-thread %zu need %zu (k %d)",
++                 per_thread, 6u * row_bytes, k);
++            return -1;
++        }
++        act_norm_params.weight = epi->act_norm_weight;
++        act_norm_params.eps    = epi->act_norm_eps;
++        act_norm_p             = &act_norm_params;
++    }
++
+     uint8_t * const base = (uint8_t *) ctx->vtcm_base;
+     __fp16  *vtcm_weight_raw[2] = {
+         VTCM_LAYOUT_PTR(__fp16, base, L.off_weight[0]),
+@@ -3344,16 +4083,25 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+     void    *vtcm_scratch0   = VTCM_LAYOUT_PTR(void, base, L.off_scratch[0]);
+     void    *vtcm_scratch1   = VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_scratch[1], pipeline);
+     void    *vtcm_scratch2   = VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_dst[1], pipeline);
++    __fp16  *vtcm_swiglu_bufs[4] = {
++        VTCM_LAYOUT_PTR(__fp16, base, L.off_dst[0]),
++        VTCM_LAYOUT_PTR_OPTIONAL(__fp16, base, L.off_dst[1], pipeline),
++        VTCM_LAYOUT_PTR_OPTIONAL(__fp16, base, L.off_dst[2], epi && epi->swiglu),
++        VTCM_LAYOUT_PTR_OPTIONAL(__fp16, base, L.off_dst[3], epi && epi->swiglu),
++    };
+     __fp16  *vtcm_scales     = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
+ 
+     hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));  // scale: 1.0, bias: 0.0 in FP16
+ 
+-    const bool has_bias      = (!epi && src2_bytes > 0 && src2_addr != 0);
++    const bool swiglu_bias   = (epi && epi->swiglu && src2_bytes > 0 && src2_addr != 0);
++    const bool vae_bias      = (epi && epi->vae_qkv && src2_bytes > 0 && src2_addr != 0);
++    const bool has_vtcm_bias = (!epi && src2_bytes > 0 && src2_addr != 0);
++    const bool has_bias      = has_vtcm_bias || swiglu_bias || vae_bias;
+     float   *vtcm_bias       = VTCM_LAYOUT_PTR(float, base, L.off_bias);
+     if (has_bias) {
+         dma_queue_push(weight_dma, dma_make_data(vtcm_bias, src2_addr), hex_align_up(src2_bytes, 128), 0, src2_bytes, 1);
+         dma_queue_pop(weight_dma);
+-    } else if (epi) {
++    } else if (epi && !epi->swiglu && !epi->linear_gate && !epi->vae_qkv) {
+         const size_t w_bytes = (size_t) epi->head_dim * sizeof(float);
+         dma_queue_push(weight_dma, dma_make_data(vtcm_bias, epi->w_q),
+                        hex_align_up(w_bytes, 128), 0, w_bytes, 1);
+@@ -3377,6 +4125,92 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+         if (weight_stride != (int) row_stride) {
+             return -1;
+         }
++        if (epi && epi->swiglu) {
++            // Paired gate|up chunking: sequence step j = 2p (gate of pair p)
++            // and 2p+1 (up of pair p). Pair p uses output buffers 2*(p%2)+0/1
++            // so the fused SwiGLU store of pair p overlaps HMX work on p+1.
++            if (!pipeline) {
++                return -1;
++            }
++            const size_t half_n        = (size_t) epi->half_n;
++            const size_t n_cols_chunk  = n_chunk_n_cols;
++            const size_t n_pairs       = half_n / n_cols_chunk;
++            const size_t total_chunks  = 2 * n_pairs;
++            const uint32_t tiles_chunk = (uint32_t) ((n_cols_chunk / HTP_MM_HMX_TILE_N_COLS) * n_k_tiles);
++            hmx_matmul_job_t job_slots[2];
++
++            for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
++                const size_t n_rows = hex_smin(m - mr, m_chunk_n_rows);
++                const size_t n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
++
++                struct activation_transfer_params act_params = {
++                    .ctx = ctx,
++                    .dst = vtcm_f16_act,
++                    .act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size,
++                    .n_rows = (int) n_rows,
++                    .k_block = k,
++                    .k_stride = act_stride,
++                    .n_threads = act_threads,
++                    .act_threads_div = act_threads_div,
++                    .k_div = k_div,
++                    .k_valid = k_valid,
++                    .vtcm_f32_act = vtcm_f32_act,
++                    .vtcm_f32_act_bytes = L.act_f32_bytes,
++                    .act_elem_size = act_elem_size,
++                    .act_norm = act_norm_p,
++                };
++                transfer_activation_chunk_threaded(&act_params);
++
++                // Prologue: DMA chunk 0 (gate of pair 0).
++                dma_queue_push(weight_dma, dma_make_data(vtcm_weight_raw[0], weight),
++                               tile_bytes, tile_bytes, tile_bytes, tiles_chunk);
++
++                for (size_t j = 0; j < total_chunks; ++j) {
++                    const size_t pair        = j >> 1;
++                    const size_t phase       = j & 1;
++                    const size_t n_col_tiles = n_cols_chunk / HTP_MM_HMX_TILE_N_COLS;
++
++                    void * curr_w = (void *) dma_queue_pop(weight_dma).dst;
++                    __fp16 * job_out = vtcm_swiglu_bufs[((pair & 1) * 2) + phase];
++                    hmx_matmul_job_init(&job_slots[j % 2], job_out,
++                                        (__fp16 *) vtcm_f16_act, (const __fp16 *) curr_w,
++                                        vtcm_scales, n_row_tiles, n_col_tiles, k / HTP_MM_HMX_TILE_N_ROWS);
++                    hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job_slots[j % 2]));
++
++                    if (j > 0) {
++                        hmx_queue_pop(ctx->hmx_queue);
++                    }
++
++                    if (j + 1 < total_chunks) {
++                        const size_t jn       = j + 1;
++                        const size_t col_next = (jn >> 1) * n_cols_chunk + ((jn & 1) ? half_n : 0);
++                        dma_queue_push(weight_dma, dma_make_data(vtcm_weight_raw[(j + 1) % 2],
++                                       weight + col_next * (size_t) weight_stride),
++                                       tile_bytes, tile_bytes, tile_bytes, tiles_chunk);
++                    }
++
++                    if (j > 0 && ((j - 1) & 1)) {
++                        const size_t done_pair = (j - 1) >> 1;
++                        const __fp16 * gate_buf = vtcm_swiglu_bufs[((done_pair & 1) * 2) + 0];
++                        const __fp16 * up_buf   = vtcm_swiglu_bufs[((done_pair & 1) * 2) + 1];
++                        hmx_mm_2d_swiglu_store(ctx, epi, dst, vtcm_bias, gate_buf, up_buf,
++                                               mr, done_pair * n_cols_chunk, n_rows, n_cols_chunk,
++                                               dst_stride, n_threads);
++                    }
++                }
++
++                hmx_queue_pop(ctx->hmx_queue);
++                if (((total_chunks - 1) & 1)) {
++                    const size_t last_pair = (total_chunks - 1) >> 1;
++                    hmx_mm_2d_swiglu_store(ctx, epi, dst, vtcm_bias,
++                                           vtcm_swiglu_bufs[((last_pair & 1) * 2) + 0],
++                                           vtcm_swiglu_bufs[((last_pair & 1) * 2) + 1],
++                                           mr, last_pair * n_cols_chunk, n_rows, n_cols_chunk,
++                                           dst_stride, n_threads);
++                }
++            }
++            return 0;
++        }
+         if (pipeline) {
+             hmx_matmul_job_t job_slots[2];
+             for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
+@@ -3400,6 +4234,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+                     .vtcm_f32_act = vtcm_f32_act,
+                     .vtcm_f32_act_bytes = L.act_f32_bytes,
+                     .act_elem_size = act_elem_size,
++                    .act_norm = act_norm_p,
+                 };
+                 transfer_activation_chunk_threaded(&act_params);
+ 
+@@ -3476,6 +4311,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+                 .vtcm_f32_act = vtcm_f32_act,
+                 .vtcm_f32_act_bytes = L.act_f32_bytes,
+                 .act_elem_size = act_elem_size,
++                .act_norm = act_norm_p,
+             };
+             transfer_activation_chunk_threaded(&act_params);
+ 
+@@ -3492,17 +4328,106 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job));
+                 hmx_queue_pop(ctx->hmx_queue);
+ 
+-                hmx_mm_2d_store_chunk(ctx, epi, dst, vtcm_bias, has_bias, vtcm_output,
+-                                      mr, nc, n_rows, n_cols,
+-                                      dst_stride, src2_stride, dst_cols, n_threads);
++                hmx_mm_2d_store_chunk(ctx, epi, dst, vtcm_bias, has_bias, vtcm_output,
++                                      mr, nc, n_rows, n_cols,
++                                      dst_stride, src2_stride, dst_cols, n_threads);
++            }
++        }
++        return 0;
++    }
++
++    if (pipeline) {
++        // --- Asynchronous Pipelined Loop ---
++        hmx_matmul_job_t job_slots[2];  // persistent double-buffered job descriptors
++
++        if (epi && epi->swiglu) {
++            // Non-tiled F16 weight path: raw row-major chunks are DMA'd into
++            // the weight staging buffers and converted to HMX tiles with the
++            // same dequantize worker as the unfused matmul, but in paired
++            // gate|up order with 4 output buffers.
++            const size_t half_n       = (size_t) epi->half_n;
++            const size_t n_cols_chunk = n_chunk_n_cols;
++            const size_t n_pairs      = half_n / n_cols_chunk;
++            const size_t total_chunks = 2 * n_pairs;
++            void * vtcm_weight_bufs[2] = { vtcm_scratch0, vtcm_scratch1 };
++
++            for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
++                const size_t n_rows = hex_smin(m - mr, m_chunk_n_rows);
++                const size_t n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
++                struct activation_transfer_params act_params = {
++                    .ctx = ctx,
++                    .dst = vtcm_f16_act,
++                    .act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size,
++                    .n_rows = (int) n_rows,
++                    .k_block = k,
++                    .k_stride = act_stride,
++                    .n_threads = act_threads,
++                    .act_threads_div = act_threads_div,
++                    .k_div = k_div,
++                    .k_valid = k_valid,
++                    .vtcm_f32_act = vtcm_f32_act,
++                    .vtcm_f32_act_bytes = L.act_f32_bytes,
++                    .act_elem_size = act_elem_size,
++                    .act_norm = act_norm_p,
++                };
++                transfer_activation_chunk_threaded(&act_params);
++
++                // Prologue: raw DMA chunk 0 (gate of pair 0) and chunk 1 (up).
++                dma_queue_push(weight_dma, dma_make_data(vtcm_weight_raw[0], weight),
++                               dma_dst_stride, dma_src_stride, dma_width_bytes, (uint32_t) n_cols_chunk);
++                if (total_chunks > 1) {
++                    dma_queue_push(weight_dma,
++                                   dma_make_data(vtcm_weight_raw[1], weight + half_n * (size_t) weight_stride),
++                                   dma_dst_stride, dma_src_stride, dma_width_bytes, (uint32_t) n_cols_chunk);
++                }
++
++                for (size_t j = 0; j < total_chunks; ++j) {
++                    const size_t pair  = j >> 1;
++                    const size_t phase = j & 1;
++                    void * curr_raw = (void *) dma_queue_pop(weight_dma).dst;
++                    dequantize_tiled_weight_chunk_to_fp16_tiles(
++                        ctx, vtcm_weight_bufs[j % 2], curr_raw,
++                        n_cols_chunk, k, row_stride, weight_type,
++                        n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_threads);
++                    if (j + 2 < total_chunks) {
++                        const size_t jp2 = j + 2;
++                        const size_t col_p2 = (jp2 >> 1) * n_cols_chunk + ((jp2 & 1) ? half_n : 0);
++                        dma_queue_push(weight_dma,
++                                       dma_make_data(curr_raw, weight + col_p2 * (size_t) weight_stride),
++                                       dma_dst_stride, dma_src_stride, dma_width_bytes, (uint32_t) n_cols_chunk);
++                    }
++                    hmx_matmul_job_init(&job_slots[j % 2],
++                                        vtcm_swiglu_bufs[((pair & 1) * 2) + phase],
++                                        vtcm_f16_act, (const __fp16 *) vtcm_weight_bufs[j % 2],
++                                        vtcm_scales, n_row_tiles,
++                                        n_cols_chunk / HTP_MM_HMX_TILE_N_COLS, k / HTP_MM_HMX_TILE_N_ROWS);
++                    hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job_slots[j % 2]));
++                    if (j > 0) {
++                        hmx_queue_pop(ctx->hmx_queue);
++                    }
++                    if (j > 0 && ((j - 1) & 1)) {
++                        const size_t done_pair = (j - 1) >> 1;
++                        hmx_mm_2d_swiglu_store(ctx, epi, dst, vtcm_bias,
++                                               vtcm_swiglu_bufs[((done_pair & 1) * 2) + 0],
++                                               vtcm_swiglu_bufs[((done_pair & 1) * 2) + 1],
++                                               mr, done_pair * n_cols_chunk, n_rows, n_cols_chunk,
++                                               dst_stride, n_threads);
++                    }
++                }
++
++                hmx_queue_pop(ctx->hmx_queue);
++                if (((total_chunks - 1) & 1)) {
++                    const size_t last_pair = (total_chunks - 1) >> 1;
++                    hmx_mm_2d_swiglu_store(ctx, epi, dst, vtcm_bias,
++                                           vtcm_swiglu_bufs[((last_pair & 1) * 2) + 0],
++                                           vtcm_swiglu_bufs[((last_pair & 1) * 2) + 1],
++                                           mr, last_pair * n_cols_chunk, n_rows, n_cols_chunk,
++                                           dst_stride, n_threads);
++                }
+             }
++            return 0;
+         }
+-        return 0;
+-    }
+ 
+-    if (pipeline) {
+-        // --- Asynchronous Pipelined Loop ---
+-        hmx_matmul_job_t job_slots[2];  // persistent double-buffered job descriptors
+ 
+         for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
+             const size_t n_rows = hex_smin(m - mr, m_chunk_n_rows);
+@@ -3524,6 +4449,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+                 .vtcm_f32_act = vtcm_f32_act,
+                 .vtcm_f32_act_bytes = L.act_f32_bytes,
+                 .act_elem_size = act_elem_size,
++                .act_norm = act_norm_p,
+             };
+             transfer_activation_chunk_threaded(&act_params);
+ 
+@@ -3610,6 +4536,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+                 .vtcm_f32_act = vtcm_f32_act,
+                 .vtcm_f32_act_bytes = L.act_f32_bytes,
+                 .act_elem_size = act_elem_size,
++                .act_norm = act_norm_p,
+             };
+             transfer_activation_chunk_threaded(&act_params);
+ 
+@@ -4985,7 +5912,472 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
+     return HTP_STATUS_OK;
+ }
+ 
++// Fused Video VAE decoder FFN SwiGLU linear: MUL_MAT+ADD(bias) over the
++// stacked [gate | up] F16 weight halves with the bias + SwiGLU folded into the
++// output epilogue, writing the F32 [N/2, m] product directly.
++static int hmx_mm_op_matmul_vae_ffn_swiglu(struct htp_ops_context * octx,
++                                           const struct htp_mm_kernel_params * kparams) {
++    const struct htp_tensor * restrict src0 = octx->src[0];
++    const struct htp_tensor * restrict act  = octx->src[1];
++    const struct htp_tensor * restrict bias = octx->src[2];
++    const struct htp_tensor * restrict dst  = octx->dsts[0];
++    const struct htp_tensor * restrict norm_scale = octx->src[3];
++    const bool act_norm = htp_mm_epi_vae_act_norm(kparams);
++    if (!src0 || !act || !bias || !dst) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (octx->ctx->mdev.count > 1) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (!kparams->n_hmx || kparams->kernel_type != HTP_MM_KERNEL_HMX_2D ||
++        kparams->collapse != 0 || !kparams->pipeline) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (kparams->epi_mode != HTP_MM_EPI_VAE_FFN_SWIGLU) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (src0->type != HTP_TYPE_F16) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    const int k       = (int) src0->ne[0];
++    const int n       = (int) src0->ne[1];
++    const int m_total = (int) act->ne[1];
++    if (k <= 0 || (k % 32) != 0 || n <= 0 || (n % 64) != 0 || m_total <= 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (src0->ne[2] != 1 || src0->ne[3] != 1 || act->ne[2] != 1 || act->ne[3] != 1 ||
++        dst->ne[2] != 1 || dst->ne[3] != 1 || bias->ne[1] != 1 || bias->ne[2] != 1 ||
++        bias->ne[3] != 1) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (act->type != HTP_TYPE_F32 && act->type != HTP_TYPE_F16) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    const uint32_t act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
++    if (act->ne[0] != (uint32_t) k || act->nb[0] != act_elem_size ||
++        (act->nb[1] % act_elem_size) != 0) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    const int act_stride = (int) (act->nb[1] / act_elem_size);
++    if (act_stride < k) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (act_norm) {
++        if (!norm_scale || act->type != HTP_TYPE_F32 || act_stride != (int) k ||
++            norm_scale->type != HTP_TYPE_F32 || norm_scale->ne[0] != (uint32_t) k ||
++            norm_scale->ne[1] != 1 || norm_scale->ne[2] != 1 || norm_scale->ne[3] != 1 ||
++            norm_scale->nb[0] != sizeof(float) || !norm_scale->data ||
++            ((uintptr_t) norm_scale->data & 127u) != 0) {
++            return HTP_STATUS_INVAL_PARAMS;
++        }
++        if (htp_tensor_is_extended(norm_scale)) {
++            return HTP_STATUS_NO_SUPPORT;
++        }
++    }
++    if (bias->type != HTP_TYPE_F32 || bias->ne[0] != (uint32_t) n ||
++        bias->nb[0] != sizeof(float)) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    const int half_n = n / 2;
++    if (dst->type != HTP_TYPE_F32 || dst->ne[0] != (uint32_t) half_n ||
++        dst->ne[1] != (uint32_t) m_total || dst->nb[0] != sizeof(float) ||
++        (dst->nb[1] % sizeof(float)) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    const int dst_stride = (int) (dst->nb[1] / sizeof(float));
++    if (dst_stride < half_n) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (!src0->data || !act->data || !bias->data || !dst->data) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (((uintptr_t) dst->data & (VLEN - 1)) != 0 ||
++        ((uint64_t) act->data & (VLEN - 1)) != 0) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    const size_t bias_bytes = (size_t) kparams->vtcm_bias_size;
++    if (bias_bytes < (size_t) n * sizeof(float) ||
++        bias_bytes > (size_t) n * sizeof(float) + 127u) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (htp_tensor_is_extended(act) || htp_tensor_is_extended(bias) ||
++        htp_tensor_is_extended(dst)
++#if __HVX_ARCH__ <= 79
++        || htp_tensor_is_extended(src0)
++#endif
++       ) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    const bool out_f16 = htp_mm_epi_compact_f16(kparams);
++    if (out_f16 && ((half_n % 64) != 0 || dst_stride != half_n ||
++                    dst->nb[1] != (uint64_t) half_n * sizeof(float))) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    struct hmx_mm_2d_epi epi = {0};
++    epi.swiglu  = 1;
++    epi.half_n  = half_n;
++    epi.out_f16 = out_f16 ? 1 : 0;
++    if (act_norm) {
++        epi.act_norm        = 1;
++        epi.act_norm_weight = (const float *) (uintptr_t) norm_scale->data;
++        epi.act_norm_eps    = htp_mm_epi_vae_act_norm_eps(kparams);
++    }
++
++    int ret = hmx_mm_2d_f32(
++        octx->ctx, octx->ctx->dma[0], (float *) (uintptr_t) dst->data,
++        (dma_addr_t) bias->data, bias_bytes,
++        act->data, src0->data,
++        m_total, k, n, act_stride, act_elem_size,
++        (int) src0->nb[1], (int) src0->type, (int) act->ne[0],
++        dst_stride, 0, (int) dst->ne[0],
++        kparams->m_chunk, kparams->n_chunk, kparams->pipeline,
++        kparams->n_threads, kparams->n_act_threads,
++        &kparams->div_n_act_threads, &kparams->div_ne00_padded,
++        kparams->tile_size, kparams->aligned_tile_size, kparams->vtcm_size,
++        &epi,
++        src0->type == HTP_TYPE_F16 && (src0->flags & HTP_TENSOR_REPACK) != 0);
++
++    if (ret != 0) {
++        FARF(ERROR, "HMX VAE FFN SwiGLU epilogue matmul failed (ret=%d)\n", ret);
++        return HTP_STATUS_INTERNAL_ERR;
++    }
++    return HTP_STATUS_OK;
++}
++
++// Fused linear bias + row-broadcast gate scale + residual add epilogue:
++//   dst = residual + (widen_f16(weight * act) + bias) * scale
++// Dispatched through HTP_OP_MUL_MAT_QK_NORM with octx->src[2..4] carrying the
++// F32 bias, scale and residual tensors and octx->dsts[0] the F32 output.
++static int hmx_mm_op_matmul_vae_linear_gate(struct htp_ops_context * octx,
++                                            const struct htp_mm_kernel_params * kparams) {
++    const struct htp_tensor * restrict src0  = octx->src[0];
++    const struct htp_tensor * restrict act   = octx->src[1];
++    const struct htp_tensor * restrict bias  = octx->src[2];
++    const struct htp_tensor * restrict scale = octx->src[3];
++    const struct htp_tensor * restrict resid = octx->src[4];
++    const struct htp_tensor * restrict dst   = octx->dsts[0];
++    if (!src0 || !act || !bias || !scale || !resid || !dst) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (octx->ctx->mdev.count > 1) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (!kparams->n_hmx || kparams->kernel_type != HTP_MM_KERNEL_HMX_2D ||
++        kparams->collapse != 0 || !kparams->pipeline ||
++        kparams->epi_mode != HTP_MM_EPI_LINEAR_GATE_RESIDUAL) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (src0->type != HTP_TYPE_F16) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    const int k       = (int) src0->ne[0];
++    const int n       = (int) src0->ne[1];
++    const int m_total = (int) act->ne[1];
++    if (k <= 0 || (k % HTP_MM_HMX_TILE_N_COLS) != 0 ||
++        n <= 0 || (n % HTP_MM_HMX_TILE_N_COLS) != 0 || m_total <= 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (src0->ne[2] != 1 || src0->ne[3] != 1 || act->ne[2] != 1 || act->ne[3] != 1 ||
++        bias->ne[1] != 1 || bias->ne[2] != 1 || bias->ne[3] != 1 ||
++        scale->ne[1] != 1 || scale->ne[2] != 1 || scale->ne[3] != 1 ||
++        resid->ne[2] != 1 || resid->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    const bool compact_f16 = htp_mm_epi_compact_f16(kparams);
++    uint32_t act_elem_size;
++    uint32_t act_stride;
++    if (compact_f16) {
++        // Activation is a compact F16 matrix written by the fused FFN SwiGLU
++        // producer into the front half of its declared F32 buffer.
++        act_elem_size = sizeof(__fp16);
++        if (act->type != HTP_TYPE_F32 || act->ne[0] != (uint32_t) k ||
++            act->nb[0] != sizeof(float) || act->nb[1] != (uint64_t) k * sizeof(float)) {
++            return HTP_STATUS_NO_SUPPORT;
++        }
++        act_stride = (uint32_t) k;
++    } else {
++        if (act->type != HTP_TYPE_F32 && act->type != HTP_TYPE_F16) {
++            return HTP_STATUS_NO_SUPPORT;
++        }
++        act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
++        if (act->ne[0] != (uint32_t) k || act->nb[0] != act_elem_size ||
++            (act->nb[1] % act_elem_size) != 0) {
++            return HTP_STATUS_NO_SUPPORT;
++        }
++        act_stride = act->nb[1] / act_elem_size;
++        if (act_stride < (uint32_t) k || act_stride > 0x7FFFFFFFu) {
++            return HTP_STATUS_INVAL_PARAMS;
++        }
++    }
++    if (bias->type != HTP_TYPE_F32 || bias->ne[0] != (uint32_t) n || bias->nb[0] != sizeof(float) ||
++        scale->type != HTP_TYPE_F32 || scale->ne[0] != (uint32_t) n || scale->nb[0] != sizeof(float)) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (resid->type != HTP_TYPE_F32 || resid->ne[0] != (uint32_t) n ||
++        resid->ne[1] != (uint32_t) m_total || resid->nb[0] != sizeof(float) ||
++        (resid->nb[1] % sizeof(float)) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (dst->type != HTP_TYPE_F32 || dst->ne[0] != (uint32_t) n ||
++        dst->ne[1] != (uint32_t) m_total || dst->nb[0] != sizeof(float) ||
++        (dst->nb[1] % sizeof(float)) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    const uint32_t dst_stride = dst->nb[1] / sizeof(float);
++    const uint32_t res_stride = resid->nb[1] / sizeof(float);
++    if (dst_stride < (uint32_t) n || res_stride < (uint32_t) n ||
++        (dst_stride % HTP_MM_HMX_TILE_N_COLS) != 0 ||
++        (res_stride % HTP_MM_HMX_TILE_N_COLS) != 0 ||
++        dst_stride > 0x7FFFFFFFu || res_stride > 0x7FFFFFFFu ||
++        dst_stride != res_stride) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (!src0->data || !act->data || !bias->data || !scale->data || !resid->data || !dst->data) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (((uintptr_t) bias->data & (VLEN - 1)) != 0 ||
++        ((uintptr_t) scale->data & (VLEN - 1)) != 0 ||
++        ((uintptr_t) resid->data & (VLEN - 1)) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (htp_tensor_is_extended(act) || htp_tensor_is_extended(bias) ||
++        htp_tensor_is_extended(scale) || htp_tensor_is_extended(resid) ||
++        htp_tensor_is_extended(dst)
++#if __HVX_ARCH__ <= 79
++        || htp_tensor_is_extended(src0)
++#endif
++       ) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    struct hmx_mm_2d_epi epi = {0};
++    epi.linear_gate           = 1;
++    epi.gate_bias             = (const float *) (uintptr_t) bias->data;
++    epi.gate_scale            = (const float *) (uintptr_t) scale->data;
++    epi.gate_residual         = (const float *) (uintptr_t) resid->data;
++    epi.gate_residual_stride  = res_stride;
++
++    int ret = hmx_mm_2d_f32(
++        octx->ctx, octx->ctx->dma[0], (float *) (uintptr_t) dst->data, 0, 0,
++        act->data, src0->data,
++        m_total, k, n, (int) act_stride, act_elem_size,
++        (int) src0->nb[1], (int) src0->type, (int) act->ne[0],
++        (int) dst_stride, 0, (int) dst->ne[0],
++        kparams->m_chunk, kparams->n_chunk, kparams->pipeline,
++        kparams->n_threads, kparams->n_act_threads,
++        &kparams->div_n_act_threads, &kparams->div_ne00_padded,
++        kparams->tile_size, kparams->aligned_tile_size, kparams->vtcm_size,
++        &epi,
++        src0->type == HTP_TYPE_F16 && (src0->flags & HTP_TENSOR_REPACK) != 0);
++
++    if (ret != 0) {
++        FARF(ERROR, "HMX VAE linear gate-residual epilogue matmul failed (ret=%d)\n", ret);
++        return HTP_STATUS_INTERNAL_ERR;
++    }
++    return HTP_STATUS_OK;
++}
++
++
++static int hmx_mm_op_matmul_vae_qk_rope(struct htp_ops_context * octx,
++                                        const struct htp_mm_kernel_params * kparams) {
++    const struct htp_tensor * restrict src0  = octx->src[0];
++    const struct htp_tensor * restrict act   = octx->src[1];
++    const struct htp_tensor * restrict bias  = octx->src[2];
++    const struct htp_tensor * restrict pe    = octx->src[3];
++    const struct htp_tensor * restrict dst   = octx->dsts[0];
++    const struct htp_tensor * restrict dst_q = octx->dsts[1];
++    const struct htp_tensor * restrict dst_k = octx->dsts[2];
++    const struct htp_tensor * restrict dst_kv = octx->dsts[3];
++    const struct htp_tensor * restrict norm_scale = octx->src[4];
++    const bool act_norm = htp_mm_epi_vae_act_norm(kparams);
++
++    const uint8_t expected_flags = HTP_MM_EPI_FLAG_INTERLEAVED_QKV | HTP_MM_EPI_FLAG_WEIGHTLESS_RMS |
++                                   HTP_MM_EPI_FLAG_BIAS | HTP_MM_EPI_FLAG_PARTIAL_ROPE;
++    const uint8_t flags = htp_mm_epi_vae_flags(kparams);
++    const bool kv_f16 = flags == (uint8_t) (expected_flags | HTP_MM_EPI_FLAG_KV_F16);
++    if (!src0 || !act || !bias || !pe || !dst || !dst_q || !dst_k) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (kv_f16 && !dst_kv) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (!kv_f16 && dst_kv != NULL) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (octx->ctx->mdev.count > 1) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (!kparams->n_hmx || kparams->kernel_type != HTP_MM_KERNEL_HMX_2D || kparams->collapse != 0) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (flags != expected_flags && !kv_f16) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    const int k        = (int) src0->ne[0];
++    const int n        = (int) src0->ne[1];
++    const int m_total  = (int) act->ne[1];
++    const int dim      = kparams->epi_dim;
++    const int head_dim = kparams->epi_head_dim;
++    const int half_dim = htp_mm_epi_vae_half_dim(kparams);
++    if (k <= 0 || n <= 0 || m_total <= 0 || dim <= 0 || head_dim != 64 || half_dim <= 0 ||
++        half_dim > 32 || 2 * half_dim > head_dim || (head_dim - 2 * half_dim) > 32 ||
++        dim % head_dim != 0 || n != 3 * dim || (n % head_dim) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    const uint32_t n_heads = (uint32_t) (dim / head_dim);
++    if (src0->ne[2] != 1 || src0->ne[3] != 1 || act->ne[2] != 1 || act->ne[3] != 1 ||
++        dst->ne[2] != 1 || dst->ne[3] != 1) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (act->type != HTP_TYPE_F32 && act->type != HTP_TYPE_F16) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    const uint32_t act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
++    if (act->ne[0] != (uint32_t) k || act->nb[0] != act_elem_size || act->nb[1] % act_elem_size != 0) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    const int act_stride = (int) (act->nb[1] / act_elem_size);
++    if (act_stride < k) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (act_norm) {
++        if (!norm_scale || act->type != HTP_TYPE_F32 || act_stride != k ||
++            norm_scale->type != HTP_TYPE_F32 || norm_scale->ne[0] != (uint32_t) k ||
++            norm_scale->ne[1] != 1 || norm_scale->ne[2] != 1 || norm_scale->ne[3] != 1 ||
++            norm_scale->nb[0] != sizeof(float) || !norm_scale->data ||
++            ((uintptr_t) norm_scale->data & 127u) != 0) {
++            return HTP_STATUS_INVAL_PARAMS;
++        }
++        if (htp_tensor_is_extended(norm_scale)) {
++            return HTP_STATUS_NO_SUPPORT;
++        }
++    }
++    if (!src0->data || !act->data || !dst->data || !dst_q->data || !dst_k->data ||
++        !bias->data || !pe->data) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (bias->type != HTP_TYPE_F32 || bias->ne[0] != (uint32_t) (3 * dim) ||
++        bias->ne[1] != 1 || bias->ne[2] != 1 || bias->ne[3] != 1 ||
++        bias->nb[0] != sizeof(float) || ((uintptr_t) bias->data & 127u) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (pe->type != HTP_TYPE_F32 || pe->ne[0] != 2 || pe->ne[1] != 2 ||
++        pe->ne[2] != (uint32_t) half_dim || pe->ne[3] != (uint32_t) m_total ||
++        pe->nb[0] != sizeof(float) || pe->nb[1] != 2 * sizeof(float) ||
++        pe->nb[2] != 4 * sizeof(float) ||
++        pe->nb[3] != (uint32_t) (4 * half_dim * sizeof(float)) ||
++        ((uintptr_t) pe->data & 3u) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (dst->type != HTP_TYPE_F32 || dst->ne[0] != (uint32_t) (3 * dim) ||
++        dst->ne[1] != (uint32_t) m_total || dst->nb[0] != sizeof(float) ||
++        dst->nb[1] != (uint32_t) (3 * dim) * sizeof(float) ||
++        ((uintptr_t) dst->data & 127u) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if ((size_t) dst->size < (size_t) m_total * (size_t) (3 * dim) * sizeof(float)) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (dst_q->type != HTP_TYPE_F32 || dst_q->ne[0] != (uint32_t) head_dim ||
++        dst_q->ne[1] != (uint32_t) m_total || dst_q->ne[2] != n_heads || dst_q->ne[3] != 1 ||
++        dst_q->nb[0] != sizeof(float) || dst_q->nb[1] != (uint32_t) head_dim * sizeof(float) ||
++        (size_t) dst_q->nb[2] != (size_t) head_dim * (size_t) m_total * sizeof(float) ||
++        ((uintptr_t) dst_q->data & 127u) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (kv_f16) {
++        const struct htp_tensor * kv_outs[2] = { dst_k, dst_kv };
++        for (int i = 0; i < 2; ++i) {
++            const struct htp_tensor * tk = kv_outs[i];
++            if (tk->type != HTP_TYPE_F16 || tk->ne[0] != (uint32_t) head_dim ||
++                tk->ne[1] != (uint32_t) m_total || tk->ne[2] != n_heads || tk->ne[3] != 1 ||
++                tk->nb[0] != sizeof(__fp16) ||
++                tk->nb[1] != (uint32_t) head_dim * sizeof(__fp16) ||
++                (size_t) tk->nb[2] != (size_t) head_dim * (size_t) m_total * sizeof(__fp16) ||
++                !tk->data || ((uintptr_t) tk->data & 127u) != 0) {
++                return HTP_STATUS_INVAL_PARAMS;
++            }
++        }
++    } else if (dst_k->type != HTP_TYPE_F32 || dst_k->ne[0] != (uint32_t) head_dim ||
++               dst_k->ne[1] != (uint32_t) m_total || dst_k->ne[2] != n_heads || dst_k->ne[3] != 1 ||
++               dst_k->nb[0] != sizeof(float) || dst_k->nb[1] != (uint32_t) head_dim * sizeof(float) ||
++               (size_t) dst_k->nb[2] != (size_t) head_dim * (size_t) m_total * sizeof(float) ||
++               ((uintptr_t) dst_k->data & 127u) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (htp_tensor_is_extended(act) || htp_tensor_is_extended(dst) ||
++        htp_tensor_is_extended(dst_q) || htp_tensor_is_extended(dst_k) ||
++        (kv_f16 && htp_tensor_is_extended(dst_kv)) ||
++        htp_tensor_is_extended(bias) || htp_tensor_is_extended(pe)
++#if __HVX_ARCH__ <= 79
++        || htp_tensor_is_extended(src0)
++#endif
++       ) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    const int dst_stride = (int) (dst->nb[1] / sizeof(float));
++    if (dst_stride != 3 * dim) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    vae_build_pe_table_threaded(octx->ctx, (float *) (uintptr_t) dst->data, (uint32_t) dst_stride,
++                                (const uint8_t *) (uintptr_t) pe->data,
++                                (uint32_t) half_dim, (uint32_t) m_total, kparams->n_threads);
++
++    struct hmx_mm_2d_epi epi = {
++        .dim         = dim,
++        .head_dim    = head_dim,
++        .eps_bits    = kparams->epi_eps_bits,
++        .dst_q       = (float *) (uintptr_t) dst_q->data,
++        .dst_k       = kv_f16 ? NULL : (float *) (uintptr_t) dst_k->data,
++        .dst_v       = kv_f16 ? (__fp16 *) (uintptr_t) dst_kv->data : NULL,
++        .m_total     = m_total,
++        .dst_k_f16   = kv_f16 ? (__fp16 *) (uintptr_t) dst_k->data : NULL,
++        .half_dim    = half_dim,
++        .vae_qkv     = 1,
++        .vae_kv_f16  = kv_f16 ? 1 : 0,
++    };
++    if (act_norm) {
++        epi.act_norm        = 1;
++        epi.act_norm_weight = (const float *) (uintptr_t) norm_scale->data;
++        epi.act_norm_eps    = htp_mm_epi_vae_act_norm_eps(kparams);
++    }
++    int ret = hmx_mm_2d_f32(
++        octx->ctx, octx->ctx->dma[0], (float *) (uintptr_t) dst->data,
++        (dma_addr_t) bias->data, (size_t) 3 * (size_t) dim * sizeof(float),
++        act->data, src0->data,
++        m_total, k, n, act_stride, act_elem_size,
++        (int) src0->nb[1], (int) src0->type, (int) act->ne[0],
++        dst_stride, 0, (int) dst->ne[0],
++        kparams->m_chunk, kparams->n_chunk, kparams->pipeline,
++        kparams->n_threads, kparams->n_act_threads,
++        &kparams->div_n_act_threads, &kparams->div_ne00_padded,
++        kparams->tile_size, kparams->aligned_tile_size, kparams->vtcm_size,
++        &epi,
++        src0->type == HTP_TYPE_F16 && (src0->flags & HTP_TENSOR_REPACK) != 0);
++
++    if (ret != 0) {
++        FARF(ERROR, "HMX VAE QKV epilogue matmul failed (ret=%d)\n", ret);
++        return HTP_STATUS_INTERNAL_ERR;
++    }
++    return HTP_STATUS_OK;
++}
++
++
++
+ static int hmx_mm_op_matmul_qk_norm(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
++    if (kparams->epi_mode == HTP_MM_EPI_QKV_INTERLEAVED_QK_ROPE_V_F16) {
++        return hmx_mm_op_matmul_vae_qk_rope(octx, kparams);
++    }
++    if (kparams->epi_mode == HTP_MM_EPI_LINEAR_GATE_RESIDUAL) {
++        return hmx_mm_op_matmul_vae_linear_gate(octx, kparams);
++    }
++    if (kparams->epi_mode == HTP_MM_EPI_VAE_FFN_SWIGLU) {
++        return hmx_mm_op_matmul_vae_ffn_swiglu(octx, kparams);
++    }
+     const struct htp_tensor * restrict src0  = octx->src[0];
+     const struct htp_tensor * restrict act   = octx->src[1];
+     const struct htp_tensor * restrict w_q   = octx->src[2];
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+@@ -180,8 +180,31 @@ enum htp_mm_epi_mode {
+     // Fused 2-way MUL_MAT_NX (src0=gate_w, src1=up_w, src2=act) with in-VTCM
+     // SwiGLU activation written directly to dst0 (F32).
+     HTP_MM_EPI_NX_SWIGLU = 5,
++    // Video VAE decoder QKV projection: feature columns are interleaved per
++    // head as q|k|v, the linear bias is folded in, q/k get a weightless
++    // per-head RMS norm (len epi_head_dim, eps from epi_eps_bits, flag bits in
++    // epi_reserved[0]) plus a partial non-interleaved RoPE on the first
++    // 2*half_dim dims (half_dim in epi_reserved[1], tail copied). q/k are
++    // written as dense head-major F32 [head_dim, m, n_heads] concat outputs;
++    // with HTP_MM_EPI_FLAG_KV_F16 k and v are written directly as dense
++    // head-major F16 [head_dim, m, n_heads].
++    HTP_MM_EPI_QKV_INTERLEAVED_QK_ROPE_V_F16 = 6,
++    // Video VAE decoder FFN fused linear: weight columns stacked [gate | up];
++    // linear bias folded in, gate/up chunks computed in pairs with 4 output
++    // buffers, writing gate*sigmoid(gate)*up to F32 (or compact F16) dst[N/2].
++    HTP_MM_EPI_VAE_FFN_SWIGLU = 7,
++    // Linear bias + row-broadcast gate scale + residual output epilogue:
++    //   dst[r,c] = residual[r,c] + (widen_f16(mm[r,c]) + bias[c]) * scale[c]
++    HTP_MM_EPI_LINEAR_GATE_RESIDUAL = 8,
+ };
+ 
++// htp_mm_kernel_params.epi_reserved[0] bits for the interleaved QKV epilogue.
++#define HTP_MM_EPI_FLAG_INTERLEAVED_QKV (1u << 0)
++#define HTP_MM_EPI_FLAG_WEIGHTLESS_RMS  (1u << 1)
++#define HTP_MM_EPI_FLAG_BIAS            (1u << 2)
++#define HTP_MM_EPI_FLAG_PARTIAL_ROPE    (1u << 3)
++#define HTP_MM_EPI_FLAG_KV_F16          (1u << 4)
++
+ // Op-specific struct for precomputed matmul params
+ struct htp_mm_kernel_params {
+     uint8_t  kernel_type;        // enum htp_mm_kernel_type
+@@ -220,8 +243,45 @@ struct htp_mm_kernel_params {
+     int32_t  epi_dim;            // q/k/v section width; matmul N = 3 * epi_dim
+     int32_t  epi_head_dim;       // per-head width (divides epi_dim, 32-aligned)
+     uint32_t epi_eps_bits;       // IEEE-754 bits of the RMS norm epsilon
++
++    // Epilogue auxiliary float slots (e.g. VAE activation-prologue RMS norm eps).
++    float    out_scale0;
++    float    out_scale1;
+ };
+ 
++// Fused VAE FFN activation handoff (VAE_FFN_SWIGLU producer / LINEAR_GATE_RESIDUAL
++// consumer): bit2 of epi_reserved[2] marks a pair of jointly-planned ops.
++#define HTP_MM_EPI_RESERVED_COMPACT_F16   0x04u
++
++static inline bool htp_mm_epi_compact_f16(const struct htp_mm_kernel_params * kp) {
++    return (kp->epi_reserved[2] & HTP_MM_EPI_RESERVED_COMPACT_F16) != 0;
++}
++
++static inline void htp_mm_set_epi_compact_f16(struct htp_mm_kernel_params * kp) {
++    kp->epi_reserved[2] |= HTP_MM_EPI_RESERVED_COMPACT_F16;
++}
++
++// Video VAE decoder-block norm prologue (QKV / FFN SwiGLU): activation prep
++// applies the production RMS_NORM+MUL row kernel to raw activation rows before
++// F32->F16 HMX conversion. Epsilon is carried in out_scale0.
++#define HTP_MM_EPI_RESERVED_ACT_NORM_PRE  0x08u
++
++static inline bool htp_mm_epi_vae_act_norm(const struct htp_mm_kernel_params * kp) {
++    return (kp->epi_reserved[2] & HTP_MM_EPI_RESERVED_ACT_NORM_PRE) != 0;
++}
++static inline float htp_mm_epi_vae_act_norm_eps(const struct htp_mm_kernel_params * kp) {
++    return kp->out_scale0;
++}
++
++// Interleaved-QKV epilogue descriptor: flags in epi_reserved[0], partial-RoPE
++// half dim in epi_reserved[1].
++static inline uint8_t htp_mm_epi_vae_flags(const struct htp_mm_kernel_params * kp) {
++    return kp->epi_reserved[0];
++}
++static inline uint8_t htp_mm_epi_vae_half_dim(const struct htp_mm_kernel_params * kp) {
++    return kp->epi_reserved[1];
++}
++
+ #if defined(__cplusplus)
+ static_assert(sizeof(struct htp_mm_kernel_params) <= 128, "htp_matmul_kernel_params is too large for kernel_params blob");
+ #else
+@@ -482,7 +542,7 @@ struct htp_mm_hmx_vtcm_layout {
+     size_t off_weight[2];     // [1] is only used when pipelined
+     size_t off_act;
+     size_t off_act_f32;       // fp32 activation conversion scratch
+-    size_t off_dst[2];        // [1] is only used when pipelined
++    size_t off_dst[4];        // [1..] are pipelined / paired outputs
+     size_t off_scratch[2];    // dequantization scratch pads
+     size_t off_scales;        // HMX scales (256 bytes)
+     size_t off_bias;          // bias in VTCM
+@@ -517,6 +577,97 @@ struct htp_mm_hvx_vtcm_layout {
+     size_t total_bytes;
+ };
+ 
++// Per-thread VTCM scratch available to the fused norm prologue inside the
++// existing activation-prep region: the broadcast RMS_NORM+MUL weight row is
++// copied once at the end of that region and the remainder is split across the
++// activation threads. Mirrors transfer_activation_chunk_threaded().
++static inline size_t htp_mm_vae_act_norm_per_thread_bytes(size_t act_f32_bytes, uint32_t k, uint32_t act_threads) {
++    const size_t wbytes = hex_align_up((size_t) k * sizeof(float), 128u);
++    if (act_f32_bytes <= wbytes || act_threads == 0) {
++        return 0;
++    }
++    return hex_align_down((act_f32_bytes - wbytes) / (size_t) act_threads, 128u);
++}
++
++static inline void htp_mm_hmx_vtcm_layout_build_2d(
++    struct htp_mm_hmx_vtcm_layout * L,
++    int wtype,
++    uint32_t k,
++    size_t mc,
++    size_t nc,
++    bool pipeline,
++    uint32_t act_threads,
++    uint32_t aligned_tile_size,
++    size_t bias_size,
++    bool weight_tiled,
++    uint32_t n_dst_bufs_total,
++    bool act_double
++) {
++    (void) act_double;
++    // HTP_MM_KERNEL_HMX_2D layout. n_dst_bufs_total is the number of output
++    // tile buffers to allocate (>= 1; existing callers pass pipeline?2:1, the
++    // paired SwiGLU epilogue passes 4 for pair-level double buffering).
++    if (n_dst_bufs_total < 1) {
++        n_dst_bufs_total = 1;
++    }
++    for (uint32_t d = 0; d < 4; ++d) {
++        L->off_dst[d] = 0;
++    }
++
++    const bool is_quant = (wtype != HTP_TYPE_F16 && wtype != HTP_TYPE_F32);
++    const size_t row_stride = htp_mm_get_tiled_row_stride(wtype, k);
++    const size_t vec_dot_size = k * sizeof(uint16_t);
++    const uint32_t n_k_tiles = k / HTP_MM_HMX_TILE_N_COLS;
++
++    const size_t min_f32_size = hex_align_up(act_threads * HTP_MM_DMA_ACT_MULTIPLIER * k * sizeof(float), 128);
++    const size_t weight_area_size = is_quant
++        ? hex_align_up((nc / 32) * n_k_tiles * aligned_tile_size, HTP_MM_HMX_TILE_SIZE)
++        : hex_align_up(nc * row_stride, HTP_MM_HMX_TILE_SIZE);
++    const size_t act_area_size    = hex_align_up(mc * vec_dot_size, HTP_MM_HMX_TILE_SIZE);
++    const size_t output_area_size = hex_align_up(mc * nc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
++
++    const size_t scratch0_size = weight_tiled ? 0 : hex_align_up(nc * vec_dot_size, HTP_MM_HMX_TILE_SIZE);
++    const size_t scratch1_size = (pipeline && !weight_tiled) ? scratch0_size : 0;
++
++    // Group A: Scales and activation tiles (must not overlap with Group B or C)
++    size_t off_group_a = 0;
++    VTCM_LAYOUT_ALLOC(off_group_a, off_scales, HTP_MM_HMX_TILE_SIZE);
++    VTCM_LAYOUT_ALLOC(off_group_a, off_act, act_area_size);
++    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_bias, hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE), bias_size > 0);
++
++    // Group B: Compute-only buffers (starts at off_group_a)
++    size_t off_group_b = off_group_a;
++    VTCM_LAYOUT_ALLOC(off_group_b, off_weight[0], weight_area_size);
++    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_weight[1], weight_area_size, pipeline);
++    VTCM_LAYOUT_ALLOC(off_group_b, off_dst[0], output_area_size);
++    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_scratch[0], scratch0_size, scratch0_size > 0);
++    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_scratch[1], scratch1_size, scratch1_size > 0);
++    for (uint32_t d = 1; d < n_dst_bufs_total && d < 4; ++d) {
++        VTCM_LAYOUT_ALLOC(off_group_b, off_dst[d], output_area_size);
++    }
++
++    const size_t group_b_size = off_group_b - off_group_a;
++
++    // Group C: Activation prep temporary buffer (overlaps Group B, starting at off_group_a)
++    const size_t max_f32_size = act_threads * 64 * k * sizeof(float);
++    const size_t act_f32_size = hex_align_up(hex_smin(max_f32_size, hex_smax(min_f32_size, group_b_size)), 128);
++    size_t off_group_c = off_group_a;
++    VTCM_LAYOUT_ALLOC(off_group_c, off_act_f32, act_f32_size);
++
++    const size_t group_c_size = off_group_c - off_group_a;
++
++    L->weight_area_bytes = weight_area_size;
++    L->act_area_bytes    = act_area_size;
++    L->act_f32_bytes     = act_f32_size;
++    L->output_area_bytes = output_area_size;
++    L->scratch_bytes[0]  = scratch0_size;
++    L->scratch_bytes[1]  = scratch1_size;
++    L->act_head_stride   = 0;
++    L->bias_bytes        = bias_size;
++
++    L->total_bytes = off_group_a + hex_smax(group_b_size, group_c_size);
++}
++
+ static inline void htp_mm_hmx_vtcm_layout_build(
+     struct htp_mm_hmx_vtcm_layout * L,
+     int kernel_type,
+@@ -579,57 +730,9 @@ static inline void htp_mm_hmx_vtcm_layout_build(
+ 
+         off = off_group_a + hex_smax(group_b_size, group_c_size);
+     } else {
+-        // HTP_MM_KERNEL_HMX_2D
+-        const bool is_quant = (wtype != HTP_TYPE_F16 && wtype != HTP_TYPE_F32);
+-        const size_t row_stride = htp_mm_get_tiled_row_stride(wtype, k);
+-        const size_t vec_dot_size = k * sizeof(uint16_t);
+-        const uint32_t n_k_tiles = k / HTP_MM_HMX_TILE_N_COLS;
+-
+-        const size_t min_f32_size = hex_align_up(act_threads * HTP_MM_DMA_ACT_MULTIPLIER * k * sizeof(float), 128);
+-        const size_t weight_area_size = is_quant
+-            ? hex_align_up((nc / 32) * n_k_tiles * aligned_tile_size, HTP_MM_HMX_TILE_SIZE)
+-            : hex_align_up(nc * row_stride, HTP_MM_HMX_TILE_SIZE);
+-        const size_t act_area_size    = hex_align_up(mc * vec_dot_size, HTP_MM_HMX_TILE_SIZE);
+-        const size_t output_area_size = hex_align_up(mc * nc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
+-
+-        const size_t scratch0_size = weight_tiled ? 0 : hex_align_up(nc * vec_dot_size, HTP_MM_HMX_TILE_SIZE);
+-        const size_t scratch1_size = (pipeline && !weight_tiled) ? scratch0_size : 0;
+-
+-        // Group A:  Scales and activation tiles (must not overlap with Group B or C)
+-        size_t off_group_a = 0;
+-        VTCM_LAYOUT_ALLOC(off_group_a, off_scales, HTP_MM_HMX_TILE_SIZE); // Padded to 2K for alignment and future persistent data
+-        VTCM_LAYOUT_ALLOC(off_group_a, off_act, act_area_size);
+-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_bias, hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE), bias_size > 0);
+-
+-        // Group B: Compute-only buffers (starts at off_group_a)
+-        size_t off_group_b = off_group_a;
+-        VTCM_LAYOUT_ALLOC(off_group_b, off_weight[0], weight_area_size);
+-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_weight[1], weight_area_size, pipeline);
+-        VTCM_LAYOUT_ALLOC(off_group_b, off_dst[0], output_area_size);
+-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_scratch[0], scratch0_size, scratch0_size > 0);
+-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_scratch[1], scratch1_size, scratch1_size > 0);
+-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_dst[1], output_area_size, pipeline);
+-
+-        const size_t group_b_size = off_group_b - off_group_a;
+-
+-        // Group C: Activation prep temporary buffer (overlaps Group B, starting at off_group_a)
+-        const size_t max_f32_size = act_threads * 64 * k * sizeof(float);
+-        const size_t act_f32_size = hex_align_up(hex_smin(max_f32_size, hex_smax(min_f32_size, group_b_size)), 128);
+-        size_t off_group_c = off_group_a;
+-        VTCM_LAYOUT_ALLOC(off_group_c, off_act_f32, act_f32_size);
+-
+-        const size_t group_c_size = off_group_c - off_group_a;
+-
+-        L->weight_area_bytes = weight_area_size;
+-        L->act_area_bytes    = act_area_size;
+-        L->act_f32_bytes     = act_f32_size;
+-        L->output_area_bytes = output_area_size;
+-        L->scratch_bytes[0]  = scratch0_size;
+-        L->scratch_bytes[1]  = scratch1_size;
+-        L->act_head_stride   = 0;
+-        L->bias_bytes        = bias_size;
+-
+-        off = off_group_a + hex_smax(group_b_size, group_c_size);
++        htp_mm_hmx_vtcm_layout_build_2d(L, wtype, k, mc, nc, pipeline, act_threads, aligned_tile_size, bias_size, weight_tiled,
++                                        pipeline ? 2u : 1u, false);
++        return;
+     }
+ 
+     L->total_bytes = off;
+@@ -910,15 +1013,24 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
+     return false;
+ }
+ 
+-static inline size_t htp_mm_hmx_get_2d_vtcm_size(
++static inline size_t htp_mm_hmx_get_2d_vtcm_size_n(
+     int wtype, uint32_t k, size_t mc, size_t nc, bool pipeline, uint32_t act_threads, uint32_t aligned_tile_size, size_t bias_size,
+-    bool weight_tiled
++    bool weight_tiled, uint32_t n_dst_bufs_total
+ ) {
+     struct htp_mm_hmx_vtcm_layout L;
+-    htp_mm_hmx_vtcm_layout_build(&L, HTP_MM_KERNEL_HMX_2D, wtype, k, mc, nc, 1, pipeline, act_threads, aligned_tile_size, bias_size, weight_tiled);
++    htp_mm_hmx_vtcm_layout_build_2d(&L, wtype, k, mc, nc, pipeline, act_threads, aligned_tile_size, bias_size, weight_tiled,
++                                    n_dst_bufs_total, false);
+     return L.total_bytes;
+ }
+ 
++static inline size_t htp_mm_hmx_get_2d_vtcm_size(
++    int wtype, uint32_t k, size_t mc, size_t nc, bool pipeline, uint32_t act_threads, uint32_t aligned_tile_size, size_t bias_size,
++    bool weight_tiled
++) {
++    return htp_mm_hmx_get_2d_vtcm_size_n(wtype, k, mc, nc, pipeline, act_threads, aligned_tile_size, bias_size, weight_tiled,
++                                         pipeline ? 2u : 1u);
++}
++
+ static inline size_t htp_mm_hmx_get_batched_vtcm_size(
+     int wtype, uint32_t k, size_t mc, size_t nc, uint32_t group_size, bool pipeline, uint32_t act_threads, size_t bias_size) {
+     (void)pipeline;
+@@ -990,7 +1102,7 @@ static inline bool htp_mm_hmx_solve_batched_params(
+     return false;
+ }
+ 
+-static inline bool htp_mm_hmx_solve_2d_params(
++static inline bool htp_mm_hmx_solve_2d_params_n(
+     int wtype,
+     uint32_t k,
+     uint32_t m_id_rows,
+@@ -1012,7 +1124,8 @@ static inline bool htp_mm_hmx_solve_2d_params(
+     int * act_threads_out,
+     size_t * vtcm_size_out,
+     uint32_t nc_multiple,
+-    uint32_t nc_divisor
++    uint32_t nc_divisor,
++    uint32_t n_dst_bufs
+ ) {
+     size_t best_mblocks = SIZE_MAX;
+     size_t best_cost    = SIZE_MAX;
+@@ -1028,6 +1141,8 @@ static inline bool htp_mm_hmx_solve_2d_params(
+         size_t simple_2d_overhead = htp_mm_hmx_get_2d_overhead(pipeline, is_matmul_id) + (bias_size > 0 ? hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE) : 0);
+         size_t simple_2d_size_per_n, simple_2d_size_per_m, simple_2d_size_per_mn;
+         htp_mm_hmx_get_2d_chunk_costs(wtype, k, pipeline, aligned_tile_size, weight_tiled, &simple_2d_size_per_n, &simple_2d_size_per_m, &simple_2d_size_per_mn);
++        const uint32_t eff_dst_bufs = n_dst_bufs > 0 ? n_dst_bufs : (pipeline ? 2u : 1u);
++        simple_2d_size_per_mn = (size_t) eff_dst_bufs * sizeof(__fp16);
+ 
+         size_t m_chunk_candidate = 0;
+         size_t n_chunk_candidate = 0;
+@@ -1074,7 +1189,7 @@ static inline bool htp_mm_hmx_solve_2d_params(
+                                m_block_cost, n_block_cost, chunk_cost,
+                                &m_chunk_candidate, &n_chunk_candidate, &vtcm_size_candidate, &cost_candidate,
+                                nc_multiple, nc_divisor) == 0) {
+-            size_t exact_size = htp_mm_hmx_get_2d_vtcm_size(wtype, k, m_chunk_candidate, n_chunk_candidate, pipeline, is_matmul_id ? 0 : act_threads, aligned_tile_size, bias_size, weight_tiled);
++            size_t exact_size = htp_mm_hmx_get_2d_vtcm_size_n(wtype, k, m_chunk_candidate, n_chunk_candidate, pipeline, is_matmul_id ? 0 : act_threads, aligned_tile_size, bias_size, weight_tiled, eff_dst_bufs);
+             if (exact_size <= vtcm_budget) {
+                 size_t mblocks = ((size_t) m_for_cost + m_chunk_candidate - 1) / m_chunk_candidate;
+                 bool better = weigh
+@@ -1108,6 +1223,37 @@ static inline bool htp_mm_hmx_solve_2d_params(
+     return false;
+ }
+ 
++static inline bool htp_mm_hmx_solve_2d_params(
++    int wtype,
++    uint32_t k,
++    uint32_t m_id_rows,
++    uint32_t ne01_padded,
++    uint32_t ne11_padded,
++    uint32_t m_for_cost,
++    int n_threads,
++    bool pipeline,
++    bool is_matmul_id,
++    uint32_t aligned_tile_size,
++    size_t bias_size,
++    bool weight_tiled,
++    size_t vtcm_budget,
++    int wrefill_model,
++    size_t wrefill_ns_per_byte,
++    uint32_t wrefill_max_n,
++    size_t * m_chunk_out,
++    size_t * n_chunk_out,
++    int * act_threads_out,
++    size_t * vtcm_size_out,
++    uint32_t nc_multiple,
++    uint32_t nc_divisor
++) {
++    return htp_mm_hmx_solve_2d_params_n(
++        wtype, k, m_id_rows, ne01_padded, ne11_padded, m_for_cost, n_threads, pipeline,
++        is_matmul_id, aligned_tile_size, bias_size, weight_tiled, vtcm_budget, wrefill_model,
++        wrefill_ns_per_byte, wrefill_max_n, m_chunk_out, n_chunk_out, act_threads_out,
++        vtcm_size_out, nc_multiple, nc_divisor, pipeline ? 2u : 1u);
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-hexagon/htp/unary-ops.c b/ggml/src/ggml-hexagon/htp/unary-ops.c
+--- a/ggml/src/ggml-hexagon/htp/unary-ops.c
++++ b/ggml/src/ggml-hexagon/htp/unary-ops.c
+@@ -2457,3 +2457,65 @@ int op_unary(struct htp_ops_context * octx) {
+             return HTP_STATUS_NO_SUPPORT;
+     }
+ }
++
++// ---------------------------------------------------------------------------
++// Fused VAE QKV epilogue helper: run the exact production weightless RMS norm
++// row kernel (rms_norm_f32) on contiguous 128B-aligned rows (row stride
++// hex_round_up(ne0*4, 128)). Keeping the call indirect via a
++// volatile function pointer prevents LTO from inlining or cloning the kernel,
++// so the fused path executes the very same machine code as the unfused op and
++// therefore reproduces its bits (including any v79+ XQF32 codegen effects).
++// ---------------------------------------------------------------------------
++struct htp_rms_norm_row_ctx {
++    struct htp_ops_context   octx;
++    struct htp_unary_context uctx;
++};
++_Static_assert(sizeof(struct htp_rms_norm_row_ctx) <= HTP_RMS_NORM_ROW_CTX_BYTES,
++               "htp_rms_norm_row_ctx too large for HTP_RMS_NORM_ROW_CTX_BYTES");
++
++void htp_export_rms_norm_f32_row_init(void * ctx_buf, uint32_t ne0, float epsilon) {
++    struct htp_rms_norm_row_ctx * ctx = (struct htp_rms_norm_row_ctx *) ctx_buf;
++    memset(ctx, 0, sizeof(*ctx));
++    memcpy(ctx->octx.op_params, &epsilon, sizeof(epsilon));
++    ctx->uctx.octx = &ctx->octx;
++    ctx->uctx.nc = ne0;
++    const size_t row_aligned = hex_round_up((size_t) ne0 * sizeof(float), 128u);
++    ctx->uctx.src0_row_size_aligned = row_aligned;
++    ctx->uctx.dst_row_size_aligned  = row_aligned;
++}
++
++void htp_export_rms_norm_f32_row_run(void * ctx_buf, const float * src,
++                                     float * dst, uint32_t num_rows) {
++    const struct htp_rms_norm_row_ctx * ctx = (const struct htp_rms_norm_row_ctx *) ctx_buf;
++    void (*volatile fn)(const void *, void *, uint32_t, const struct htp_unary_context *) = rms_norm_f32;
++    fn((const void *) src, (void *) dst, num_rows, &ctx->uctx);
++}
++
++// Fused Video VAE decoder-block norm prologue helper: run the exact production
++// fused RMS_NORM+MUL row kernel (rms_norm_mul_f32) on contiguous 128B-aligned
++// rows with a broadcast F32 weight row. Same volatile-pointer indirect call so
++// the fused path executes the identical machine code as the standalone
++// HTP_OP_RMS_NORM_MUL op (matching its reduction/multiply order and rounding,
++// including v79+ XQF32 codegen effects). The weight pointer must be 128B
++// aligned (the fused activation prep copies it into VTCM like the standalone
++// kernel's broadcast weight buffer).
++void htp_export_rms_norm_mul_f32_row_init(void * ctx_buf, uint32_t ne0, float epsilon) {
++    struct htp_rms_norm_row_ctx * ctx = (struct htp_rms_norm_row_ctx *) ctx_buf;
++    memset(ctx, 0, sizeof(*ctx));
++    memcpy(ctx->octx.op_params, &epsilon, sizeof(epsilon));
++    ctx->uctx.octx = &ctx->octx;
++    ctx->uctx.nc = ne0;
++    const size_t row_aligned = hex_round_up((size_t) ne0 * sizeof(float), 128u);
++    ctx->uctx.src0_row_size_aligned = row_aligned;
++    ctx->uctx.src1_row_size_aligned = row_aligned;
++    ctx->uctx.dst_row_size_aligned  = row_aligned;
++    ctx->uctx.broadcast_weight      = 1;
++}
++
++void htp_export_rms_norm_mul_f32_row_run(void * ctx_buf, const float * src,
++                                         const float * weight, float * dst,
++                                         uint32_t num_rows) {
++    const struct htp_rms_norm_row_ctx * ctx = (const struct htp_rms_norm_row_ctx *) ctx_buf;
++    void (*volatile fn)(const void *, const void *, void *, uint32_t, const struct htp_unary_context *) = rms_norm_mul_f32;
++    fn((const void *) src, (const void *) weight, (void *) dst, num_rows, &ctx->uctx);
++}
+diff --git a/ggml/src/ggml-hexagon/htp/unary-ops.h b/ggml/src/ggml-hexagon/htp/unary-ops.h
+--- a/ggml/src/ggml-hexagon/htp/unary-ops.h
++++ b/ggml/src/ggml-hexagon/htp/unary-ops.h
+@@ -328,4 +328,27 @@ static inline bool htp_unary_silu_hcw_layout_build(
+     return true;
+ }
+ 
++// Fused Video VAE QKV epilogue helper: executes the exact weightless RMS norm
++// row kernel (rms_norm_f32) used by the standalone HTP_OP_RMS_NORM op on
++// contiguous rows (stride hex_round_up(ne0*4, 128) bytes), so the fused path
++// reproduces the unfused op's compiled arithmetic bit-for-bit on every arch
++// (including XQF32 metadata-stripping behaviour). The caller owns an opaque
++// context buffer of at least HTP_RMS_NORM_ROW_CTX_BYTES bytes (16B aligned).
++#define HTP_RMS_NORM_ROW_CTX_BYTES 1024u
++void htp_export_rms_norm_f32_row_init(void * ctx_buf, uint32_t ne0, float epsilon);
++void htp_export_rms_norm_f32_row_run(void * ctx_buf, const float * src,
++                                     float * dst, uint32_t num_rows);
++
++// Fused Video VAE decoder-block norm prologue helper: executes the exact
++// production fused RMS_NORM+MUL row kernel (rms_norm_mul_f32) used by the
++// standalone HTP_OP_RMS_NORM_MUL op for a broadcast F32 weight row on
++// contiguous 128B-aligned rows (row stride hex_round_up(ne0*4, 128) bytes).
++// Same volatile-pointer indirect call discipline as the weightless helper
++// above so LTO cannot inline or clone the kernel; the caller provides an
++// opaque ctx buffer of at least HTP_RMS_NORM_ROW_CTX_BYTES bytes (16B aligned).
++void htp_export_rms_norm_mul_f32_row_init(void * ctx_buf, uint32_t ne0, float epsilon);
++void htp_export_rms_norm_mul_f32_row_run(void * ctx_buf, const float * src,
++                                         const float * weight, float * dst,
++                                         uint32_t num_rows);
++
+ #endif /* HTP_UNARY_OPS_H */
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
+--- a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
++++ b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
+@@ -72,6 +72,12 @@ struct ggml_hexagon_sd_resolved_config {
+     bool        norm_mod_hoist_fuse = true;
+     bool        fa_exp2_fast        = true;
+     bool        fa_post_scale_fused = true;
++    bool        f16_pretile         = true;
++    bool        vae_gate_epi_fused  = true;
++    bool        vae_ffn_swiglu_fused = true;
++    bool        vae_qkv_epi_fused   = true;
++    bool        vae_act_norm_fold   = true;
++    bool        vae_qkv_kv_f16      = true;
+     int         opfusion          = 1;
+     std::string opfilter;
+     bool        batch_stats       = false;
+@@ -415,6 +421,18 @@ inline ggml_hexagon_sd_resolved_config ggml_hexagon_sd_resolve_config(
+         cfg.fa_exp2_fast = resolve_tri_bool(-1, "SD_FA_EXP2_FAST", true);
+     }
+     cfg.fa_post_scale_fused = resolve_tri_bool(-1, "SD_HEXAGON_FA_POST_SCALE_FUSED", true);
++    auto resolve_pair = [&](const char * primary, const char * legacy, bool def_v) -> bool {
++        if (lookup_nonempty(lookup, primary) != nullptr) {
++            return resolve_tri_bool(-1, primary, def_v);
++        }
++        return resolve_tri_bool(-1, legacy, def_v);
++    };
++    cfg.f16_pretile          = resolve_pair("SD_HEXAGON_F16_PRETILE",          "SD_F16_PRETILE",          true);
++    cfg.vae_gate_epi_fused   = resolve_pair("SD_HEXAGON_VAE_GATE_EPI_FUSED",   "SD_VAE_GATE_EPI_FUSED",   true);
++    cfg.vae_ffn_swiglu_fused = resolve_pair("SD_HEXAGON_VAE_FFN_SWIGLU_FUSED", "SD_VAE_FFN_SWIGLU_FUSED", true);
++    cfg.vae_qkv_epi_fused    = resolve_pair("SD_HEXAGON_VAE_QKV_EPI_FUSED",    "SD_VAE_QKV_EPI_FUSED",    true);
++    cfg.vae_act_norm_fold    = resolve_pair("SD_HEXAGON_VAE_ACT_NORM_FOLD",    "SD_VAE_ACT_NORM_FOLD",    true);
++    cfg.vae_qkv_kv_f16       = resolve_pair("SD_HEXAGON_VAE_QKV_KV_F16",       "SD_VAE_QKV_KV_F16",       true);
+     read_int("SD_HEXAGON_OPFUSION", 0, 1, cfg.opfusion);
+     read_int("SD_HEXAGON_ETM",      0, 1, cfg.etm);
+     read_size("SD_HEXAGON_NHVX",    0, 32, cfg.nhvx);
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -297,6 +297,6 @@ struct htp_opbatch_rsp {
+ 
+ // Wire ABI version for host/skel pairing of the vendored imagegen HTP skeleton.
+ // Bump whenever IDL methods, custom opcodes, or descriptor layouts change.
+-#define HTP_IMG_IFACE_ABI_VERSION 5u
++#define HTP_IMG_IFACE_ABI_VERSION 7u
+ 
+ #endif /* HTP_OPS_H */

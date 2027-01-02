@@ -1,2 +1,3 @@
 minimax-h3-dit-vae-names.patch
 minimax-h3-htp-mlp-token-chunk.patch
+minimax-h3-video-vae-residency-and-swiglu.patch

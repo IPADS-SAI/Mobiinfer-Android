@@ -1,0 +1,675 @@
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -249,9 +249,10 @@ namespace sd {
+         ggml_cgraph* graph,
+         size_t direct_bytes,
+         const std::function<ggml_backend_t(const ggml_tensor*)>& external_backend,
+-        const AssignNodes& assign_nodes) {
++        const AssignNodes& assign_nodes,
++        bool capture_reserve_hint) {
+         if (!needs_scheduler(graph)) {
+-            if (allocator_ == nullptr && scheduler_ == nullptr &&
++            if (capture_reserve_hint && allocator_ == nullptr && scheduler_ == nullptr &&
+                 pending_reserve_graph_ == nullptr && direct_bytes > 0) {
+                 pending_reserve_graph_ = graph;
+                 pending_reserve_bytes_ = direct_bytes;
+diff --git a/src/core/compute_workspace.h b/src/core/compute_workspace.h
+--- a/src/core/compute_workspace.h
++++ b/src/core/compute_workspace.h
+@@ -52,11 +52,16 @@ namespace sd {
+         bool prepare(const Measurement& measurement);
+         bool release_excess(const Measurement& measurement);
+         bool allocate(ggml_cgraph* graph, const AssignNodes& assign_nodes);
++        // capture_reserve_hint records the graph as a candidate for
++        // reserve_high_water(); segmented callers pass false because the
++        // monolithic graph is never the allocation unit (the first segment's
++        // own reserve allocates the exact workspace it needs).
+         Measurement measure(
+             ggml_cgraph* graph,
+             size_t direct_bytes,
+             const std::function<ggml_backend_t(const ggml_tensor*)>& external_backend,
+-            const AssignNodes& assign_nodes);
++            const AssignNodes& assign_nodes,
++            bool capture_reserve_hint = true);
+         void synchronize() const;
+         bool synchronize_checked() const;
+         bool segment_end(bool do_sync = true) noexcept;
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -7,6 +7,9 @@
+ 
+ #include "core/ggml_extend.h"
+ #include "core/ggml_extend_backend.h"
++#ifdef GGML_USE_HEXAGON
++#include "ggml-hexagon.h"
++#endif
+ #include "ggml-impl.h"
+ #include "core/ggml_runner.h"
+ #include "core/ggml_tensor_utils.h"
+@@ -656,11 +659,7 @@ void GGMLRunner::clear_segment_overlap_hooks() {
+     segment_overlap_end_   = nullptr;
+ }
+ 
+-void GGMLRunner::runner_end() {
+-    GGML_ASSERT(!graph_active_);
+-    if (!runner_started_) {
+-        return;
+-    }
++void GGMLRunner::release_runtime_state(bool evict_params) {
+     workspace_.release();
+     cache_.clear();
+     cut_cache_.clear();
+@@ -672,22 +671,44 @@ void GGMLRunner::runner_end() {
+     logged_segment_count_ = 0;
+     if (auto manager = residency_manager.lock()) {
+         manager->clear_prefetched_params(reinterpret_cast<uintptr_t>(this));
+-        std::vector<ggml_tensor*> tensors;
+-        for (auto tensor : params_tensor_set_) {
+-            auto* parameter = manager->resolve_param_tensor(const_cast<ggml_tensor*>(tensor));
+-            if (parameter != nullptr)
+-                tensors.push_back(parameter);
++        if (evict_params) {
++            std::vector<ggml_tensor*> tensors;
++            for (auto tensor : params_tensor_set_) {
++                auto* parameter = manager->resolve_param_tensor(const_cast<ggml_tensor*>(tensor));
++                if (parameter != nullptr)
++                    tensors.push_back(parameter);
++            }
++            // Free the compute-backend copy of every parameter. Keeping them
++            // resident across runs saves a re-upload, but on a device whose memory is
++            // already pinned by the image stack the host pages behind them get
++            // swapped out and the next draw pays more in page faults than it saved.
++            manager->evict_compute_backend_params(tensors);
++            manager->remove_runtime_owner(reinterpret_cast<uintptr_t>(this));
++        } else {
++            // Drop the released workspace/input residency from the capacity
++            // accounting so the resident parameters stay protected.
++            sync_runtime_residency();
+         }
+-        // Free the compute-backend copy of every parameter. Keeping them
+-        // resident across runs saves a re-upload, but on a device whose memory is
+-        // already pinned by the image stack the host pages behind them get
+-        // swapped out and the next draw pays more in page faults than it saved.
+-        manager->evict_compute_backend_params(tensors);
+-        manager->remove_runtime_owner(reinterpret_cast<uintptr_t>(this));
+     }
++}
++
++void GGMLRunner::runner_end() {
++    GGML_ASSERT(!graph_active_);
++    if (!runner_started_) {
++        return;
++    }
++    release_runtime_state(true);
+     runner_started_ = false;
+ }
+ 
++void GGMLRunner::reset_runtime_state_keep_params() {
++    GGML_ASSERT(!graph_active_);
++    if (!runner_started_) {
++        return;
++    }
++    release_runtime_state(false);
++}
++
+ GGMLRunner::GGMLRunner(ggml_backend_t backend,
+                        std::shared_ptr<DeviceResidencyManager> manager)
+     : runtime_backend(backend),
+@@ -1053,7 +1074,9 @@ static size_t add_bytes(size_t a, size_t b) {
+     return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+ }
+ 
+-ComputeWorkspace::Measurement GGMLRunner::measure(ggml_cgraph* graph, size_t direct_bytes) {
++ComputeWorkspace::Measurement GGMLRunner::measure(ggml_cgraph* graph,
++                                                    size_t direct_bytes,
++                                                    bool capture_reserve_hint) {
+     auto external_backend = [&](const ggml_tensor* tensor) -> ggml_backend_t {
+         if (!params_tensor_set_.count(tensor)) {
+             return nullptr;
+@@ -1064,7 +1087,7 @@ ComputeWorkspace::Measurement GGMLRunner::measure(ggml_cgraph* graph, size_t dir
+     auto assign_nodes = [&](ggml_backend_sched_t scheduler, ggml_cgraph* copy) {
+         pin_multi_device_nodes(scheduler, copy, graph);
+     };
+-    return workspace_.measure(graph, direct_bytes, external_backend, assign_nodes);
++    return workspace_.measure(graph, direct_bytes, external_backend, assign_nodes, capture_reserve_hint);
+ }
+ 
+ std::vector<DeviceMemoryRequest> GGMLRunner::memory_requests(
+@@ -1230,8 +1253,16 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         }
+     }
+     const auto& cached_plan     = resolve_graph_cut_plan(graph);
++    // A cut plan executes as segment subgraphs, so reserving the monolithic
++    // graph as a high-water hint before the segment allocator runs only pays
++    // for a second full-graph dependency/layout pass (and can allocate a
++    // buffer several times the segment workspace on the first call). Let the
++    // segment allocator reserve the exact layout instead.
++    const bool plan_is_segmented = cached_plan.valid && cached_plan.has_cuts &&
++                                   cached_plan.segments.size() > 1;
+     const int64_t t_meas_start = PROFILE_SEGMENTS_NOW();
+-    const auto full_measurement = measure(graph, cached_plan.compute_buffer_size);
++    const auto full_measurement = measure(graph, cached_plan.compute_buffer_size,
++                                          !plan_is_segmented);
+     const int64_t t_meas_end = PROFILE_SEGMENTS_NOW();
+     if (getenv("SD_PROFILE_PHASES")) {
+         LOG_INFO("[phase] %s measure=%.1fms", get_desc().c_str(), (t_meas_end - t_meas_start) / 1000.0);
+@@ -1295,6 +1326,21 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+     if (segmented) {
+         prepare_persistent_graph_inputs(graph, plan);
+     }
++#ifdef GGML_USE_HEXAGON
++    {
++        // Record F16 weight tiling decisions before streamed parameter loads
++        // bind the weights for the first time.
++        auto prescan_f16 = [graph](ggml_backend_t backend) {
++            if (backend != nullptr && ggml_backend_is_hexagon(backend)) {
++                ggml_backend_hexagon_prescan_f16_tiling(backend, graph);
++            }
++        };
++        prescan_f16(runtime_backend);
++        for (ggml_backend_t backend : extra_runtime_backends) {
++            prescan_f16(backend);
++        }
++    }
++#endif
+     SegmentGraphBindings bindings(cut_cache_, plan, graph);
+     SegmentWeightPipeline weights(manager, runtime_backend, reinterpret_cast<uintptr_t>(this),
+                                   graph, plan, params_tensor_set_,
+@@ -1346,7 +1392,8 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         } segment_cleanup{*this, weights, bindings, segment_context};
+ 
+         const int64_t t_seg_measure_start = PROFILE_SEGMENTS_NOW();
+-        auto measurement = segmented ? measure(segment_graph, segment.compute_buffer_size) : full_measurement;
++        auto measurement = segmented ? measure(segment_graph, segment.compute_buffer_size, false)
++                                     : full_measurement;
+         const int64_t t_seg_measure_end = PROFILE_SEGMENTS_NOW();
+         const int64_t t_seg_prep_start = PROFILE_SEGMENTS_NOW();
+         if (!workspace_.prepare(measurement)) {
+@@ -1361,9 +1408,20 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             if (fits(requests, weights.params(index))) {
+                 return true;
+             }
++            // Evict stale segment weights while keeping a reusable workspace
++            // buffer first; releasing the compute buffer is only needed when
++            // weight eviction cannot make room. Releasing it on every size
++            // change made alternating segment layouts reallocate the whole
++            // buffer each segment.
++            if (weights.ensure_segment_capacity(index, requests)) {
++                return true;
++            }
+             if (workspace_.release_excess(measurement)) {
+                 sync_runtime_residency();
+                 requests = memory_requests(measurement.buffers, new_cache_bytes);
++                if (fits(requests, weights.params(index))) {
++                    return true;
++                }
+             }
+             const bool ready = weights.ensure_segment_capacity(index, requests);
+             if (!ready && manager != nullptr) {
+@@ -1387,7 +1445,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         }
+         // Preparing weights can execute LoRA graphs and reclaim an idle workspace.
+         if (!workspace_.measurement_matches(segment_graph, measurement)) {
+-            measurement = measure(segment_graph, segment.compute_buffer_size);
++            measurement = measure(segment_graph, segment.compute_buffer_size, false);
+         }
+         if (!workspace_.prepare(measurement)) {
+             last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+@@ -1499,6 +1557,8 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             g_seg_iter_us += PROFILE_SEGMENTS_NOW() - g_seg_iter_start;
+         }
+     }
++    // All segments succeeded: commit any queued next-call weight prefetch.
++    weights.commit_next_call_prefetch();
+     if (segments_changed || peak_compute_bytes != logged_compute_bytes_) {
+         for (const auto& entry : peak_compute_bytes) {
+             LOG_VERBOSE("%s compute buffer size: %.2f MB(%s) on %s (peak across %zu segment%s)",
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -146,7 +146,9 @@ private:
+     std::function<void(size_t, size_t)> segment_overlap_begin_;
+     std::function<void()> segment_overlap_end_;
+ 
+-    sd::ComputeWorkspace::Measurement measure(ggml_cgraph* graph, size_t direct_bytes);
++    sd::ComputeWorkspace::Measurement measure(ggml_cgraph* graph,
++                                             size_t direct_bytes,
++                                             bool capture_reserve_hint = true);
+     std::vector<DeviceMemoryRequest> memory_requests(const std::vector<sd::BackendBufferSize>& sizes,
+                                                      size_t pending_cache_bytes) const;
+     bool fits(const std::vector<DeviceMemoryRequest>& requests,
+@@ -290,6 +292,7 @@ protected:
+     size_t retained_runtime_buffer_bytes(ggml_backend_t backend = nullptr) const;
+ 
+     void sync_runtime_residency();
++    void release_runtime_state(bool evict_params);
+ 
+     std::optional<sd::Tensor<float>> read_graph_tensor(ggml_tensor* tensor, const char* label);
+ 
+@@ -315,6 +318,16 @@ public:
+ 
+     void runner_end();
+ 
++    // Release all ephemeral per-graph runtime state (compute workspace, output
++    // and cut caches, persistent graph inputs, reusable compute context) while
++    // keeping compute-backend parameters resident in the residency manager.
++    // The runner stays started so a later runner_end() still performs the full
++    // teardown, including parameter eviction and owner removal. Used between
++    // repeated decodes of the same runner (e.g. VAE temporal chunks) so the
++    // next decode does not re-upload the resident parameter subset, while
++    // every chunk still starts from a fresh graph/workspace state.
++    void reset_runtime_state_keep_params();
++
+     // Optional work overlapped with accelerator execution: begin(segment_index,
+     // segment_count) runs right before a segment's device compute and end()
+     // right after it, on every path, while this runner performs no residency
+diff --git a/src/core/segment_weight_pipeline.cpp b/src/core/segment_weight_pipeline.cpp
+--- a/src/core/segment_weight_pipeline.cpp
++++ b/src/core/segment_weight_pipeline.cpp
+@@ -17,6 +17,14 @@ namespace {
+     int64_t seg_enq_now_us() {
+         return ggml_time_us();
+     }
++
++    bool cross_call_prefetch_enabled() {
++        static const bool enabled = [] {
++            const char* env = std::getenv("SD_SEGMENT_CROSS_CALL_PREFETCH");  // ci-allow-env: bisect toggle for cross-call segment weight prefetch
++            return env == nullptr || env[0] == '\0' || env[0] != '0';
++        }();
++        return enabled;
++    }
+ }  // namespace
+ 
+ namespace sd {
+@@ -58,9 +66,24 @@ namespace sd {
+ 
+     SegmentWeightPipeline::~SegmentWeightPipeline() {
+         segment_end();
++        // Any uncommitted queued_next_call_ (e.g. error/cancellation unwind)
++        // is rolled back and cancelled by clear() rather than activated.
+         clear();
+     }
+ 
++    void SegmentWeightPipeline::commit_next_call_prefetch() {
++        segment_end();
++        if (queued_next_call_) {
++            if (auto manager = residency_manager_.lock()) {
++                manager->activate_background_prefetch(owner_id_);
++            }
++            queued_params_.clear();
++            queued_segment_    = SIZE_MAX;
++            queued_background_ = false;
++            queued_next_call_  = false;
++        }
++    }
++
+     size_t SegmentWeightPipeline::next_parameter_segment(size_t segment_index) const {
+         for (size_t next = segment_index + 1; next < segment_params_.size(); ++next) {
+             if (!segment_params_[next].empty()) {
+@@ -70,6 +93,15 @@ namespace sd {
+         return SIZE_MAX;
+     }
+ 
++    size_t SegmentWeightPipeline::first_parameter_segment() const {
++        for (size_t index = 0; index < segment_params_.size(); ++index) {
++            if (!segment_params_[index].empty()) {
++                return index;
++            }
++        }
++        return SIZE_MAX;
++    }
++
+     std::vector<std::vector<ggml_tensor*>> SegmentWeightPipeline::preferred_eviction_order() const {
+         return {segment_params_.rbegin(), segment_params_.rend()};
+     }
+@@ -93,6 +125,7 @@ namespace sd {
+             queued_params_.clear();
+             queued_segment_   = SIZE_MAX;
+             queued_background_ = false;
++            queued_next_call_  = false;
+             if (!ok) {
+                 disable();
+             }
+@@ -105,6 +138,7 @@ namespace sd {
+         }
+         queued_params_.clear();
+         queued_segment_ = SIZE_MAX;
++        queued_next_call_ = false;
+     }
+ 
+     bool SegmentWeightPipeline::ensure_segment_capacity(
+@@ -215,6 +249,18 @@ namespace sd {
+ 
+         const int64_t prep_start = diag ? seg_enq_now_us() : 0;
+         next_segment = next_parameter_segment(segment_index);
++        bool next_call = false;
++        if (next_segment == SIZE_MAX && cross_call_prefetch_enabled()) {
++            // After the last parameter segment, prefetch the first segment of
++            // the next graph call on this runner (for example the next VAE tile
++            // or diffusion step). Its weights stay resident across the call
++            // boundary instead of being reloaded synchronously.
++            const size_t first = first_parameter_segment();
++            if (first != SIZE_MAX && first != segment_index) {
++                next_segment = first;
++                next_call    = true;
++            }
++        }
+         if (next_segment == SIZE_MAX) {
+             prep_us = diag ? seg_enq_now_us() - prep_start : 0;
+             diag_log("no_next");
+@@ -253,6 +299,12 @@ namespace sd {
+             diag_log("resident");
+             return;
+         }
++        if (next_call && !residency.background_prefetch_supported) {
++            // Only the background worker keeps the next-call load off the
++            // critical path; the staging fallback is synchronous.
++            diag_log("next_call_unsupported");
++            return;
++        }
+         if (!residency.background_prefetch_supported &&
+             !residency.async_prefetch_supported) {
+             disable();
+@@ -304,8 +356,12 @@ namespace sd {
+                     queued_params_     = std::move(params);
+                     queued_segment_    = next_segment;
+                     queued_background_ = true;
++                    queued_next_call_  = next_call;
+                     finish_prefetch();
+-                    diag_log("scheduled_bg");
++                    if (next_call) {
++                        LOG_DEBUG("prefetching segment %zu weights for the next graph call", next_segment);
++                    }
++                    diag_log(next_call ? "scheduled_bg_next" : "scheduled_bg");
+                     return;
+                 case WeightPrefetchResult::AlreadyResident:
+                     finish_prefetch();
+@@ -317,6 +373,11 @@ namespace sd {
+                     diag_log("failed_bg");
+                     return;
+                 case WeightPrefetchResult::Unsupported:
++                    if (next_call) {
++                        finish_prefetch();
++                        diag_log("next_call_unsupported_bg");
++                        return;
++                    }
+                     if (!residency.async_prefetch_supported) {
+                         disable();
+                         finish_prefetch();
+@@ -361,5 +422,6 @@ namespace sd {
+         queued_params_.clear();
+         queued_segment_    = SIZE_MAX;
+         queued_background_ = false;
++        queued_next_call_  = false;
+     }
+ }
+diff --git a/src/core/segment_weight_pipeline.h b/src/core/segment_weight_pipeline.h
+--- a/src/core/segment_weight_pipeline.h
++++ b/src/core/segment_weight_pipeline.h
+@@ -30,9 +30,11 @@ namespace sd {
+         std::vector<ggml_tensor*> pinned_params_;
+         size_t queued_segment_ = SIZE_MAX;
+         bool queued_background_ = false;
++        bool queued_next_call_  = false;
+         bool enabled_          = true;
+ 
+         size_t next_parameter_segment(size_t segment_index) const;
++        size_t first_parameter_segment() const;
+         std::vector<std::vector<ggml_tensor*>> preferred_eviction_order() const;
+         void disable();
+         void activate(size_t segment_index);
+@@ -58,6 +60,10 @@ namespace sd {
+         void enqueue_next(size_t segment_index,
+                           const DeviceMemoryRequest& request);
+         void wait_prefetch();
++        // Commit any queued next-call background prefetch on clean graph completion.
++        // If not called before destruction (e.g. DSP error/OOM/cancellation), the
++        // destructor rolls back and clears the pending prefetch instead.
++        void commit_next_call_prefetch();
+     };
+ }
+ 
+diff --git a/src/model/vae/vae_tiling.hpp b/src/model/vae/vae_tiling.hpp
+--- a/src/model/vae/vae_tiling.hpp
++++ b/src/model/vae/vae_tiling.hpp
+@@ -103,15 +103,64 @@ template <typename Fn>
+ inline sd::Tensor<float> process_vae_temporal_tiles(const sd::Tensor<float>& input,
+                                                     const VAETemporalTilePlan& plan,
+                                                     Fn&& on_processing) {
+-    sd::Tensor<float> output;
++    // Collect tile outputs and assemble once (the repeated concat copied the
++    // whole accumulated tensor on every tile). Values/layout are unchanged.
++    std::vector<sd::Tensor<float>> parts;
++    parts.reserve(plan.tiles.size());
++    int64_t total_frames = 0;
+     for (const auto& tile : plan.tiles) {
+         auto input_tile  = sd::ops::slice(input, 2, tile.start, tile.end);
+         auto output_tile = on_processing(input_tile, tile);
+         if (output_tile.empty()) {
+             return {};
+         }
+-        output = output.empty() ? std::move(output_tile)
+-                                : sd::ops::concat(output, output_tile, 2);
++        if (output_tile.dim() <= 2) {
++            sd::tensor_throw_invalid_argument("Tensor concat dimension out of range: dim=2, rank=" +
++                                              std::to_string(output_tile.dim()));
++        }
++        if (!parts.empty()) {
++            const auto& first = parts.front();
++            if (output_tile.dim() != first.dim()) {
++                sd::tensor_throw_invalid_argument("Tensor concat requires same rank: lhs_dim=" +
++                                                  std::to_string(first.dim()) + ", rhs_dim=" +
++                                                  std::to_string(output_tile.dim()));
++            }
++            for (int64_t dim = 0; dim < output_tile.dim(); ++dim) {
++                if (dim != 2 && output_tile.shape()[dim] != first.shape()[dim]) {
++                    sd::tensor_throw_invalid_argument(
++                        "Tensor concat requires matching non-concat dimensions at dim=" + std::to_string(dim));
++                }
++            }
++        }
++        total_frames += output_tile.shape()[2];
++        parts.push_back(std::move(output_tile));
++    }
++    if (parts.empty()) {
++        return {};
++    }
++    if (parts.size() == 1) {
++        return std::move(parts.front());
++    }
++    const std::vector<int64_t>& first_shape = parts.front().shape();
++    const int64_t inner = first_shape[0] * first_shape[1];
++    int64_t outer       = 1;
++    for (size_t i = 3; i < first_shape.size(); ++i) {
++        outer *= first_shape[i];
++    }
++    std::vector<int64_t> output_shape = first_shape;
++    output_shape[2]                   = total_frames;
++    sd::Tensor<float> output(std::move(output_shape));
++    float* out_data          = output.data();
++    const int64_t out_chunk  = total_frames * inner;
++    int64_t dst_frame        = 0;
++    for (auto& part : parts) {
++        const int64_t part_frames = part.shape()[2];
++        const int64_t part_chunk  = part_frames * inner;
++        const float* src          = part.data();
++        for (int64_t o = 0; o < outer; ++o) {
++            std::copy_n(src + o * part_chunk, part_chunk, out_data + o * out_chunk + dst_frame * inner);
++        }
++        dst_frame += part_frames;
+     }
+     return output;
+ }
+diff --git a/src/runtime/tiling.cpp b/src/runtime/tiling.cpp
+--- a/src/runtime/tiling.cpp
++++ b/src/runtime/tiling.cpp
+@@ -1,10 +1,15 @@
+ #include "runtime/tiling.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdint>
+ #include <utility>
+ #include <vector>
+ 
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
+ #include "core/util.h"
+ #include "ggml.h"
+ 
+@@ -71,6 +76,28 @@ static sd::Tensor<float> sd_tensor_split_2d(const sd::Tensor<float>& input, int
+     int64_t input_plane  = sd_tensor_plane_size(input);
+     int64_t output_plane = sd_tensor_plane_size(output);
+     int64_t plane_count  = input.numel() / input_plane;
++    // Row-wise copy fast path (same wrap semantics as the per-element loop below).
++    if (width >= 0 && height >= 0 && width <= input_width && height <= input_height &&
++        x >= 0 && y >= 0 && x < input_width && y < input_height) {
++        const float* in_data      = input.data();
++        float* out_data           = output.data();
++        const int64_t first_run   = std::min<int64_t>(width, input_width - x);
++        const int64_t second_run  = width - first_run;
++        for (int64_t plane = 0; plane < plane_count; ++plane) {
++            const float* in_plane = in_data + plane * input_plane;
++            float* out_plane      = out_data + plane * output_plane;
++            for (int64_t iy = 0; iy < height; ++iy) {
++                const int64_t src_y  = (iy + y) % input_height;
++                const float* src_row = in_plane + src_y * input_width;
++                float* dst_row       = out_plane + iy * width;
++                std::copy_n(src_row + x, first_run, dst_row);
++                if (second_run > 0) {
++                    std::copy_n(src_row, second_run, dst_row + first_run);
++                }
++            }
++        }
++        return output;
++    }
+     for (int iy = 0; iy < height; iy++) {
+         for (int ix = 0; ix < width; ix++) {
+             int64_t src_xy = (ix + x) % input_width + input_width * ((iy + y) % input_height);
+@@ -97,22 +124,98 @@ static void sd_tensor_merge_2d(const sd::Tensor<float>& input,
+     int64_t in_height   = input.shape()[1];
+     int64_t out_width   = output->shape()[0];
+     int64_t out_height  = output->shape()[1];
++    if (in_width <= 0 || in_height <= 0 || out_width <= 0 || out_height <= 0) {
++        return;
++    }
+     int64_t in_size     = sd_tensor_plane_size(input);
+     int64_t out_size    = sd_tensor_plane_size(*output);
+     int64_t plane_count = input.numel() / in_size;
+ 
+     GGML_ASSERT(output->numel() == plane_count * out_size);
+-    GGML_ASSERT(x >= 0 && y >= 0);
+-    GGML_ASSERT(x < out_width && in_width <= out_width);
+-    GGML_ASSERT(y < out_height && in_height <= out_height);
+     GGML_ASSERT(overlap_left >= 0 && overlap_right >= 0);
+     GGML_ASSERT(overlap_top >= 0 && overlap_bottom >= 0);
+ 
+     auto smootherstep_f32 = [](const float x) -> float {
+         return x * x * x * (x * (6.0f * x - 15.0f) + 10.0f);
+     };
++    // Row-wise precomputed-ramp fast path (guarded symmetrically with
++    // sd_tensor_split_2d: in_width/in_height positive and within output dims,
++    // x/y in [0, out_width/out_height), so y + iy < 2 * out_height holds).
++    if (in_width <= out_width && in_height <= out_height &&
++        x >= 0 && y >= 0 && x < out_width && y < out_height) {
++        std::vector<float> x_weights(static_cast<size_t>(in_width));
++        for (int64_t ix = 0; ix < in_width; ++ix) {
++            float x_f = 1.0f;
++            if (ix < overlap_left) {
++                x_f = static_cast<float>(ix) / overlap_left;
++            }
++            if (ix >= in_width - overlap_right) {
++                x_f = static_cast<float>(in_width - ix) / overlap_right;
++            }
++            x_weights[static_cast<size_t>(ix)] = smootherstep_f32(std::clamp(x_f, 0.0f, 1.0f));
++        }
++        std::vector<float> tile_weights(static_cast<size_t>(in_width * in_height));
++        for (int64_t iy = 0; iy < in_height; ++iy) {
++            float y_f = 1.0f;
++            if (iy < overlap_top) {
++                y_f = static_cast<float>(iy) / overlap_top;
++            }
++            if (iy >= in_height - overlap_bottom) {
++                y_f = static_cast<float>(in_height - iy) / overlap_bottom;
++            }
++            const float y_weight  = smootherstep_f32(std::clamp(y_f, 0.0f, 1.0f));
++            const int64_t row_off = iy * in_width;
++            for (int64_t ix = 0; ix < in_width; ++ix) {
++                tile_weights[static_cast<size_t>(row_off + ix)] =
++                    x_weights[static_cast<size_t>(ix)] * y_weight;
++            }
++        }
++
++        auto accumulate_row = [](float* dst_row, const float* src_row, const float* weight_row, int64_t count) {
++            int64_t i = 0;
++#if defined(__ARM_NEON)
++            for (; i + 4 <= count; i += 4) {
++                float32x4_t out_v = vld1q_f32(dst_row + i);
++                float32x4_t in_v  = vld1q_f32(src_row + i);
++                float32x4_t w_v   = vld1q_f32(weight_row + i);
++                vst1q_f32(dst_row + i, vfmaq_f32(out_v, w_v, in_v));
++            }
++#endif
++            for (; i < count; ++i) {
++                dst_row[i] = std::fma(weight_row[i], src_row[i], dst_row[i]);
++            }
++        };
++
++        const float* in_data     = input.data();
++        float* out_data          = output->data();
++        const int64_t first_run  = std::min<int64_t>(in_width, out_width - x);
++        const int64_t second_run = in_width - first_run;
++        for (int64_t plane = 0; plane < plane_count; ++plane) {
++            const float* in_plane = in_data + plane * in_size;
++            float* out_plane      = out_data + plane * out_size;
++            for (int64_t iy = 0; iy < in_height; ++iy) {
++                int64_t out_y = y + iy;
++                if (out_y >= out_height) {
++                    out_y -= out_height;
++                }
++                const float* src_row = in_plane + iy * in_width;
++                const float* w_row   = tile_weights.data() + iy * in_width;
++                float* dst_row       = out_plane + out_y * out_width;
++                accumulate_row(dst_row + x, src_row, w_row, first_run);
++                if (second_run > 0) {
++                    accumulate_row(dst_row, src_row + first_run, w_row + first_run, second_run);
++                }
++            }
++        }
++        return;
++    }
++    const auto wrap = [](int64_t offset, int64_t size) {
++        const int64_t remainder = offset % size;
++        return remainder < 0 ? remainder + size : remainder;
++    };
+     for (int64_t plane = 0; plane < plane_count; ++plane) {
+-        for (int iy = 0; iy < in_height; ++iy) {
++        for (int64_t iy = 0; iy < in_height; ++iy) {
++            const int64_t out_row = plane * out_size + wrap(y + iy, out_height) * out_width;
+             float y_f = 1.0f;
+             if (iy < overlap_top) {
+                 y_f = static_cast<float>(iy) / overlap_top;
+@@ -121,7 +224,7 @@ static void sd_tensor_merge_2d(const sd::Tensor<float>& input,
+                 y_f = static_cast<float>(in_height - iy) / overlap_bottom;
+             }
+             const float y_weight = smootherstep_f32(std::clamp(y_f, 0.0f, 1.0f));
+-            for (int ix = 0; ix < in_width; ++ix) {
++            for (int64_t ix = 0; ix < in_width; ++ix) {
+                 float x_f = 1.0f;
+                 if (ix < overlap_left) {
+                     x_f = static_cast<float>(ix) / overlap_left;
+@@ -130,7 +233,9 @@ static void sd_tensor_merge_2d(const sd::Tensor<float>& input,
+                     x_f = static_cast<float>(in_width - ix) / overlap_right;
+                 }
+                 float x_weight = smootherstep_f32(std::clamp(x_f, 0.0f, 1.0f));
+-                (*output)[plane * out_size + out_width * ((y + iy) % out_height) + ((x + ix) % out_width)] += x_weight * y_weight * input[plane * in_size + in_width * iy + ix];
++                const int64_t out_index = out_row + wrap(x + ix, out_width);
++                const float sample = input[plane * in_size + in_width * iy + ix];
++                (*output)[out_index] = std::fma(x_weight * y_weight, sample, (*output)[out_index]);
+             }
+         }
+     }

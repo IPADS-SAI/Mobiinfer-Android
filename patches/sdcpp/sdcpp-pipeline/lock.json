@@ -1,8 +1,8 @@
 {
   "lock_version": 2,
   "layer_id": "sdcpp-pipeline",
-  "layer_toml_sha256": "96058ce6e177bdacff02a1c0a43a9ecd49b6ee557da5f620a6798004b0479054",
-  "series_sha256": "18d6f047c6de7f6089abb732a6374e0016562aa3d4616a60bbda96f86faeeb51",
+  "layer_toml_sha256": "4f36476a009c54e5fbea6629b6ebee4d5bf2dcac3fa79b6b352510a097a87888",
+  "series_sha256": "28a5d4a2e9b46c42a70acdc22c34ca71e255162f934b29c3d55836c27b9aecc4",
   "patches": [
     {
       "name": "sd-runtime-and-memory.patch",
@@ -35,6 +35,10 @@
     {
       "name": "sd-pipeline-video-progress-stages.patch",
       "sha256": "468d47a420e744a5dc6cc1c9502ef278ab5e45a8bc2d43bc94e0a49425a479e9"
+    },
+    {
+      "name": "sd-video-vae-residency-tiling-and-cross-call-prefetch.patch",
+      "sha256": "f0d5a83ab7de41f00cd4e5383473c8b5242afa737fc54d3e348a55b08deed7a3"
     }
   ],
   "overlays": [
