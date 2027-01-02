@@ -6,10 +6,12 @@
 #include "ggml.h"
 #include "gguf.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <vector>
@@ -107,6 +109,16 @@ static int test_upsample_case(ggml_backend_t backend,
 
         ggml_cgraph * gf = ggml_new_graph(gctx);
         ggml_build_forward_expand(gf, y);
+        bool has_repeat = false;
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node && node->op == GGML_OP_REPEAT) {
+                has_repeat = true;
+                break;
+            }
+        }
+        CHECK(has_repeat == (!use_folded && s > 1));
         ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
         CHECK(ga != nullptr);
         CHECK(ggml_gallocr_alloc_graph(ga, gf));
@@ -208,9 +220,24 @@ static bool write_synthetic_hift_gguf(const std::string & path, bool causal) {
     return ok;
 }
 
+struct TempFileGuard {
+    std::vector<std::filesystem::path> paths;
+    ~TempFileGuard() {
+        for (const auto & p : paths) {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    }
+};
+
 static int test_loader_integration(ggml_backend_t backend) {
-    const std::string causal_path = "/tmp/test_omni_hift_upsample_fold_causal.gguf";
-    const std::string legacy_path = "/tmp/test_omni_hift_upsample_fold_legacy.gguf";
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto causal_fs = tmp_dir / ("test_omni_hift_upsample_fold_causal_" + std::to_string(stamp) + ".gguf");
+    const auto legacy_fs = tmp_dir / ("test_omni_hift_upsample_fold_legacy_" + std::to_string(stamp) + ".gguf");
+    TempFileGuard cleanup{ { causal_fs, legacy_fs } };
+    const std::string causal_path = causal_fs.string();
+    const std::string legacy_path = legacy_fs.string();
     CHECK(write_synthetic_hift_gguf(causal_path, true));
     CHECK(write_synthetic_hift_gguf(legacy_path, false));
 
@@ -247,8 +274,6 @@ static int test_loader_integration(ggml_backend_t backend) {
         CHECK(loader.hg_gguf_model_loader_get_folded_up("ups.2.weight") == nullptr);
     }
 
-    std::remove(causal_path.c_str());
-    std::remove(legacy_path.c_str());
     return 0;
 }
 
@@ -271,22 +296,34 @@ int main() {
 
     // F32 exact parity across production & edge shapes, both custom CPU im2col and generic ggml_im2col.
     for (bool custom_ops : { true, false }) {
-        CHECK(test_upsample_case(backend, "up0_f32",      7,  32, 16, 1, 8, 16, GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
-        CHECK(test_upsample_case(backend, "up1_f32",      9,  24, 12, 1, 5, 10, GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
-        CHECK(test_upsample_case(backend, "up2_f32",      11, 16, 8,  1, 3, 6,  GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
-        CHECK(test_upsample_case(backend, "T1_f32",       1,  16, 8,  1, 8, 16, GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
-        CHECK(test_upsample_case(backend, "B2_f32",       5,  16, 8,  2, 5, 10, GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
-        CHECK(test_upsample_case(backend, "K1_f32",       6,  8,  4,  1, 4, 1,  GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
-        CHECK(test_upsample_case(backend, "KeqS_f32",     6,  8,  4,  1, 5, 5,  GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
-        CHECK(test_upsample_case(backend, "Knonmult_f32", 6,  8,  4,  1, 3, 7,  GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
+        CHECK(test_upsample_case(backend, "up0_f32", 7, 32, 16, 1, 8, 16,
+                                 GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
+        CHECK(test_upsample_case(backend, "up1_f32", 9, 24, 12, 1, 5, 10,
+                                 GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
+        CHECK(test_upsample_case(backend, "up2_f32", 11, 16, 8, 1, 3, 6,
+                                 GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
+        CHECK(test_upsample_case(backend, "T1_f32", 1, 16, 8, 1, 8, 16,
+                                 GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
+        CHECK(test_upsample_case(backend, "B2_f32", 5, 16, 8, 2, 5, 10,
+                                 GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
+        CHECK(test_upsample_case(backend, "K1_f32", 6, 8, 4, 1, 4, 1,
+                                 GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
+        CHECK(test_upsample_case(backend, "KeqS_f32", 6, 8, 4, 1, 5, 5,
+                                 GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
+        CHECK(test_upsample_case(backend, "Knonmult_f32", 6, 8, 4, 1, 3, 7,
+                                 GGML_TYPE_F32, custom_ops, false, 1e-4, 1e-5) == 0);
     }
 
     // F16 weight parity on both custom CPU im2col and generic path (with promote_f32).
     for (bool custom_ops : { true, false }) {
-        CHECK(test_upsample_case(backend, "up0_f16", 7,  32, 16, 1, 8, 16, GGML_TYPE_F16, custom_ops, !custom_ops, 5e-3, 2e-3) == 0);
-        CHECK(test_upsample_case(backend, "up1_f16", 9,  24, 12, 1, 5, 10, GGML_TYPE_F16, custom_ops, !custom_ops, 5e-3, 2e-3) == 0);
-        CHECK(test_upsample_case(backend, "up2_f16", 11, 16, 8,  1, 3, 6,  GGML_TYPE_F16, custom_ops, !custom_ops, 5e-3, 2e-3) == 0);
-        CHECK(test_upsample_case(backend, "B2_f16",  5,  16, 8,  2, 5, 10, GGML_TYPE_F16, custom_ops, !custom_ops, 5e-3, 2e-3) == 0);
+        CHECK(test_upsample_case(backend, "up0_f16", 7, 32, 16, 1, 8, 16,
+                                 GGML_TYPE_F16, custom_ops, !custom_ops, 5e-3, 2e-3) == 0);
+        CHECK(test_upsample_case(backend, "up1_f16", 9, 24, 12, 1, 5, 10,
+                                 GGML_TYPE_F16, custom_ops, !custom_ops, 5e-3, 2e-3) == 0);
+        CHECK(test_upsample_case(backend, "up2_f16", 11, 16, 8, 1, 3, 6,
+                                 GGML_TYPE_F16, custom_ops, !custom_ops, 5e-3, 2e-3) == 0);
+        CHECK(test_upsample_case(backend, "B2_f16", 5, 16, 8, 2, 5, 10,
+                                 GGML_TYPE_F16, custom_ops, !custom_ops, 5e-3, 2e-3) == 0);
     }
 
     // GGUF loader integration + env kill-switch + legacy non-causal guard.

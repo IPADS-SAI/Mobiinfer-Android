@@ -5896,7 +5896,7 @@ bool hg2_gguf_model_loader::hg_gguf_model_loader_load_from_file(const std::strin
         }
     }
     // Pre-fold CausalHiFT nearest-neighbor upsample Conv1D weights into polyphase kernels.
-    // Default ON; set OMNI_T2W_FOLD_CAUSAL_UPSAMPLE=0 to disable for A/B validation.
+    // ci-allow-env: A/B kill-switch (OMNI_T2W_FOLD_CAUSAL_UPSAMPLE=0) to disable upsample folding.
     const bool fold_ups_enabled = !omni_t2w_env_is_disabled(std::getenv("OMNI_T2W_FOLD_CAUSAL_UPSAMPLE"));
     ggml_tensor * conv_pre_w = hg_gguf_model_loader_get_tensor("conv_pre.weight");
     ggml_tensor * up0_w      = hg_gguf_model_loader_get_tensor("ups.0.weight");
@@ -5998,7 +5998,8 @@ bool hg2_gguf_model_loader::hg_gguf_model_loader_load_from_file(const std::strin
                     ggml_set_name(ft, tag.c_str());
                     uploads.emplace_back(ft, &item);
                 }
-                ggml_backend_buffer_t local_buf = ok ? ggml_backend_alloc_ctx_tensors_from_buft(local_ctx, buft) : nullptr;
+                ggml_backend_buffer_t local_buf =
+                    ok ? ggml_backend_alloc_ctx_tensors_from_buft(local_ctx, buft) : nullptr;
                 if (ok && local_buf) {
                     ggml_backend_buffer_set_usage(local_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                     for (const auto & up : uploads) {
@@ -6148,7 +6149,9 @@ ggml_tensor * hg2_hift_generator::build_causal_upsample1d_graph(ggml_context * c
         const bool    cpu_im2col = use_cpu_custom_ops && K_eff <= 255 && pad_left <= 255;
         ggml_tensor * im2col = nullptr;
         if (cpu_im2col) {
-            ggml_tensor * x_src   = (x_c->type == w_folded_keff_ic_soc->type) ? x_c : ggml_cast(ctx, x_c, w_folded_keff_ic_soc->type);
+            ggml_tensor * x_src = (x_c->type == w_folded_keff_ic_soc->type)
+                                      ? x_c
+                                      : ggml_cast(ctx, x_c, w_folded_keff_ic_soc->type);
             ggml_tensor * args[1] = { x_src };
             const uintptr_t packed = (uintptr_t) ((uint32_t) (K_eff & 0xFF) |
                                                   (1u << 8) |
@@ -6161,7 +6164,9 @@ ggml_tensor * hg2_hift_generator::build_causal_upsample1d_graph(ggml_context * c
             im2col = ggml_im2col(ctx, w_folded_keff_ic_soc, x_in, 1, 0, 0, 0, 1, 0, false, w_folded_keff_ic_soc->type);
         }
         ggml_tensor * im2col_2d = ggml_reshape_2d(ctx, im2col, Cin * K_eff, B * T);
-        ggml_tensor * w_src     = ggml_is_contiguous(w_folded_keff_ic_soc) ? w_folded_keff_ic_soc : ggml_cont(ctx, w_folded_keff_ic_soc);
+        ggml_tensor * w_src     = ggml_is_contiguous(w_folded_keff_ic_soc)
+                                      ? w_folded_keff_ic_soc
+                                      : ggml_cont(ctx, w_folded_keff_ic_soc);
         ggml_tensor * w_2d      = ggml_reshape_2d(ctx, w_src, Cin * K_eff, (int64_t) scale_factor * Cout);
         // Keep w_2d as src0 so ggml-cpu avoids repacking the folded weight matrix on every chunk.
         ggml_tensor * mm        = ggml_mul_mat(ctx, w_2d, im2col_2d);
@@ -6429,7 +6434,8 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     x_tcb = ggml_scale(ctx, xs0, 1.0f / 3.0f);
     x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
     if (is_causal) {
-        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up1_weight, up1_bias, HG2_UPSAMPLE_1, use_cpu_custom_ops, promote_all, up1_folded_weight);
+        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up1_weight, up1_bias, HG2_UPSAMPLE_1,
+                                              use_cpu_custom_ops, promote_all, up1_folded_weight);
     } else {
         x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up1_weight, up1_bias, 5, 3);
     }
@@ -6458,7 +6464,8 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     x_tcb = ggml_scale(ctx, xs1, 1.0f / 3.0f);
     x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
     if (is_causal) {
-        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up2_weight, up2_bias, HG2_UPSAMPLE_2, use_cpu_custom_ops, promote_all, up2_folded_weight);
+        x_tcb = hg_hift_causal_upsample1d_f32(ctx, x_tcb, up2_weight, up2_bias, HG2_UPSAMPLE_2,
+                                              use_cpu_custom_ops, promote_all, up2_folded_weight);
     } else {
         x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up2_weight, up2_bias, 3, 2);
     }
