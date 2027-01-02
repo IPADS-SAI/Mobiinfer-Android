@@ -5,3 +5,4 @@ sd-conditioner-vae-common.patch
 sd-pipeline-dsp-error-and-vae-guard.patch
 sd-runner-multi-graph-cache.patch
 sd-pipeline-preserve-intermediates-and-use-counts.patch
+sd-pipeline-video-progress-stages.patch

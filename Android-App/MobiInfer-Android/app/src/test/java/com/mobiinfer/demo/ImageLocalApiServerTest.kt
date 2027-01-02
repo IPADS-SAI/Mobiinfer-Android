@@ -12,6 +12,7 @@ import org.junit.Test
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketException
 import java.net.URL
@@ -37,12 +38,18 @@ class ImageLocalApiServerTest {
         @Volatile var loadedId: String? = null,
         @Volatile var externallyBusy: Boolean = false,
         var onGenerate: ((ImageLocalApiServer.GenerationRequest) -> ImageLocalApiServer.GenerationResult)? = null,
+        var onDraw: ((ImageLocalApiServer.GenerationCall) -> Unit)? = null,
+        var videoRequest: ImageLocalApiServer.VideoRequest? = null,
     ) : ImageLocalApiServer.Backend {
         override fun listInstalledModels(): List<ImageLocalApiServer.InstalledImageModel> = models
         override fun defaultModelId(): String? = defaultId
         override fun loadedModelId(): String? = loadedId
         override fun isExternallyBusy(): Boolean = externallyBusy
-        override fun generate(request: ImageLocalApiServer.GenerationRequest): ImageLocalApiServer.GenerationResult {
+        override fun generate(
+            request: ImageLocalApiServer.GenerationRequest,
+            call: ImageLocalApiServer.GenerationCall,
+        ): ImageLocalApiServer.GenerationResult {
+            onDraw?.invoke(call)
             onGenerate?.let { return it(request) }
             loadedId = request.modelId
             return ImageLocalApiServer.GenerationResult(
@@ -51,6 +58,7 @@ class ImageLocalApiServerTest {
                 modelId = request.modelId,
                 width = request.width,
                 height = request.height,
+                filePath = appPath(call),
                 timings = ImageLocalApiServer.GenerationTimings(
                     loadMs = 150L,
                     textEncodeMs = 420L,
@@ -63,6 +71,21 @@ class ImageLocalApiServerTest {
                 ),
             )
         }
+
+        override fun generateVideo(
+            request: ImageLocalApiServer.VideoRequest,
+            call: ImageLocalApiServer.GenerationCall,
+        ): ImageLocalApiServer.GenerationResult {
+            videoRequest = request
+            call.progress(1, 2, 1, request.steps, 100.0)
+            return ImageLocalApiServer.GenerationResult(
+                SAMPLE_PNG_BYTES, 78L, request.modelId, request.width, request.height,
+                filePath = appPath(call), frames = request.frames, fps = request.fps,
+            )
+        }
+
+        private fun appPath(call: ImageLocalApiServer.GenerationCall): String? =
+            if (call.options.filePath) call.options.outputPath ?: "generated-media" else null
     }
 
     private data class HttpReply(
@@ -96,6 +119,156 @@ class ImageLocalApiServerTest {
         val stream = if (code in 200..399) conn.inputStream else conn.errorStream
         val respText = stream?.use { it.readBytes().toString(StandardCharsets.UTF_8) }.orEmpty()
         return HttpReply(code, respText, conn.headerFields)
+    }
+
+    private fun mediaBackend(): FakeBackend = FakeBackend().apply {
+        models = models + ImageLocalApiServer.InstalledImageModel("h3", "MiniMax-H3", isVideo = true)
+    }
+
+    @Test
+    fun listsMediaTypesAndServesVideoDefaultsAndCustomParameters() {
+        val backend = mediaBackend()
+        ImageLocalApiServer("127.0.0.1", 0, backend = backend).use { server ->
+            val port = server.start()
+            val models = sendHttp(port, "GET", "/v1/models")
+            assertTrue(models.body.contains(""""type":"image""""))
+            assertTrue(models.body.contains(""""type":"video""""))
+            val reply = sendHttp(port, "POST", "/v1/videos/generations", """{"prompt":"A river"}""")
+            assertEquals(200, reply.status)
+            val result = LocalServerChatClient.MinimalJson.parse(reply.body) as Map<*, *>
+            assertEquals("h3", result["model"])
+            val item = (result["data"] as List<*>).single() as Map<*, *>
+            assertEquals(Base64.getEncoder().encodeToString(SAMPLE_PNG_BYTES), item["b64_json"])
+            assertEquals(78L, item["seed"])
+            assertEquals(512L, item["width"])
+            assertEquals(288L, item["height"])
+            assertEquals(56L, item["frames"])
+            assertEquals(24L, item["fps"])
+            assertNotNull(result["timings"])
+            val custom = sendHttp(
+                port, "POST", "/v1/videos/generations",
+                """{"model":"h3","prompt":"Night","width":320,"height":240,"frames":107,"fps":12,"steps":4,
+                    "cfg_scale":1.5,"seed":42,"vae_tile_size":256,"vae_tile_height":224,"temporal_tiling":false}""",
+            )
+            assertEquals(200, custom.status)
+            assertEquals(
+                ImageLocalApiServer.VideoRequest("h3", "Night", 320, 240, 107, 12, 4, 1.5f, 42, 256, 224, false),
+                backend.videoRequest,
+            )
+        }
+    }
+
+    @Test
+    fun videoValidationFailsBeforeGeneration() {
+        val backend = mediaBackend()
+        ImageLocalApiServer("127.0.0.1", 0, backend = backend).use { server ->
+            val port = server.start()
+            for ((key, value) in mapOf(
+                "width" to "513", "height" to "1024", "frames" to "162", "fps" to "0", "steps" to "2.5",
+                "cfg_scale" to "400", "seed" to "0.2", "vae_tile_size" to "95", "vae_tile_height" to "304",
+                "temporal_tiling" to "1", "stream" to "1", "response_format" to """"url"""",
+            )) {
+                val reply = sendHttp(port, "POST", "/v1/videos/generations", """{"prompt":"river","$key":$value}""")
+                assertEquals(key, 400, reply.status)
+                assertTrue(reply.body.contains(""""param":"$key""""))
+            }
+            assertEquals(400, sendHttp(port, "POST", "/v1/videos/generations", """{"prompt":" "}""").status)
+            assertEquals(404, sendHttp(port, "POST", "/v1/videos/generations", """{"prompt":"x","model":"sd-moss-image-q4"}""").status)
+            assertEquals(404, sendHttp(port, "POST", "/v1/images/generations", """{"prompt":"x","model":"h3"}""").status)
+            assertNull(backend.videoRequest)
+        }
+    }
+
+    @Test
+    fun appAuthChecksTheRealPeerAndBothHeaders() {
+        val headers = mapOf(
+            "authorization" to "Bearer fixture", "x-mobiinfer-client" to "app", "x-forwarded-for" to "127.0.0.1",
+        )
+        val token = "fixture".toByteArray()
+        for (host in listOf("127.0.0.1", "::1")) {
+            assertTrue(ImageLocalApiServer.isInternalApp(InetAddress.getByName(host), headers, token))
+        }
+        for (host in listOf("192.0.2.4", "127.0.0.2")) {
+            assertFalse(ImageLocalApiServer.isInternalApp(InetAddress.getByName(host), headers, token))
+        }
+        val loopback = InetAddress.getByName("127.0.0.1")
+        assertFalse(ImageLocalApiServer.isInternalApp(loopback, headers - "x-mobiinfer-client", token))
+        assertFalse(ImageLocalApiServer.isInternalApp(loopback, headers, byteArrayOf()))
+        assertFalse(ImageLocalApiServer.isInternalApp(loopback, headers, "wrong".toByteArray()))
+    }
+
+    @Test
+    fun eachEndpointRestrictsPathsToTheInternalAppAndStreamsCompletion() {
+        val backend = mediaBackend().apply {
+            onDraw = { call ->
+                call.progress(1, 2, 2, 8, 12.5)
+                call.preview(1, 2, 1, 1, byteArrayOf(1, 2, 3))
+            }
+        }
+        ImageLocalApiServer("127.0.0.1", 0, backend = backend).use { server ->
+            val port = server.start()
+            val reply = sendHttp(port, "POST", "/v1/images/generations", """{"prompt":"cat","stream":true}""")
+            assertEquals(200, reply.status)
+            assertTrue(reply.headers.values.flatten().any { it.startsWith("text/event-stream") })
+            assertTrue(reply.body.contains(""""type":"progress""""))
+            assertTrue(reply.body.contains(""""rgb_b64":"AQID""""))
+            assertTrue(reply.body.contains(""""type":"completed""""))
+            assertTrue(reply.body.contains(""""b64_json":"""))
+            assertFalse(reply.body.contains("file_path"))
+        }
+        val externalKey = ImageLocalApiServer.generateSecureApiKey()
+        ImageLocalApiServer(
+            "127.0.0.1", 0, apiKey = externalKey, backend = backend, internalToken = "internal",
+        ).use { server ->
+            val port = server.start()
+            for ((kind, output) in listOf("images" to "app.png", "videos" to "app.mp4")) {
+                val route = "/v1/$kind/generations"
+                val app = mapOf("Authorization" to "Bearer internal", "X-MobiInfer-Client" to "app")
+                val pathBody = """{"prompt":"a cat","response_format":"file_path","output_path":"$output"}"""
+                assertEquals(401, sendHttp(port, "POST", route, pathBody, app - "X-MobiInfer-Client").status)
+                val external = app + ("Authorization" to "Bearer $externalKey")
+                assertEquals(400, sendHttp(port, "POST", route, pathBody, external).status)
+                assertEquals(400, sendHttp(port, "POST", route, """{"prompt":"cat","output_path":"$output"}""", external).status)
+                val json = sendHttp(port, "POST", route, pathBody, app)
+                assertEquals(200, json.status)
+                assertTrue(json.body.contains(""""file_path":"$output""""))
+                assertFalse(json.body.contains("b64_json"))
+                val stream = sendHttp(port, "POST", route, pathBody.dropLast(1) + ""","mobi_progress":true}""", app)
+                assertEquals(200, stream.status)
+                assertTrue(stream.body.contains(""""type":"progress""""))
+                assertTrue(stream.body.contains(""""type":"completed""""))
+                assertTrue(stream.body.contains(""""file_path":"$output""""))
+                assertFalse(stream.body.contains("b64_json"))
+            }
+        }
+    }
+
+    @Test
+    fun videoModelAddsASeparateCurlExample() {
+        val spec = ImageApiSnippetBuilder.Spec(
+            baseUrl = "http://127.0.0.1:8081/v1", modelId = "still", videoModelId = "h3",
+            authEnabled = true,
+        )
+        val snippet = ImageApiSnippetBuilder.buildCurlCommand(spec)
+        assertTrue(snippet.contains("/v1/images/generations"))
+        assertTrue(snippet.contains("/v1/videos/generations"))
+        assertTrue(snippet.contains(""""model":"h3""""))
+        assertTrue(snippet.contains(""""frames":56"""))
+        assertFalse(ImageApiSnippetBuilder.buildCurlCommand(spec.copy(includeImage = false)).contains("/v1/images/"))
+    }
+
+    @Test
+    fun streamFailureSendsAnErrorEvent() {
+        val backend = mediaBackend().apply {
+            onDraw = { throw ImageLocalApiServer.HttpError(503, "server_error", "engine_busy", "Busy.") }
+        }
+        ImageLocalApiServer("127.0.0.1", 0, backend = backend).use { server ->
+            val reply = sendHttp(server.start(), "POST", "/v1/images/generations", """{"prompt":"cat","stream":true}""")
+            assertEquals(200, reply.status)
+            assertTrue(reply.body.contains(""""type":"error""""))
+            assertTrue(reply.body.contains(""""code":"engine_busy""""))
+            assertFalse(reply.body.contains("completed"))
+        }
     }
 
     @Test

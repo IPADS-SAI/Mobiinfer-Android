@@ -46,6 +46,8 @@ internal class ImageProgressUi(
     private var shownFraction = 0f
     private var tickJob: Job? = null
 
+    private var lastSamplingStepMs = 0L
+
     override fun onStep(
         samplePass: Int,
         stage: Int,
@@ -53,6 +55,9 @@ internal class ImageProgressUi(
         steps: Int,
         elapsedMs: Double,
     ): Boolean {
+        if (stage == ImageEngine.STAGE_SAMPLING && elapsedMs > 0.0) {
+            lastSamplingStepMs = elapsedMs.toLong()
+        }
         val current = progressState
         val next = reduceStep(current, samplePass, stage, step, steps, SystemClock.elapsedRealtime())
             ?: return true
@@ -80,10 +85,25 @@ internal class ImageProgressUi(
         }
     }
 
-    fun saveTiming(stats: ImageEngine) {
-        val perStep = stats.stepMs
-        val encode = stats.encodeMs
-        val decode = stats.decodeMs
+    fun saveTiming(stats: ImageEngine) = saveTimingValues(
+        encode = stats.encodeMs,
+        perStep = stats.stepMs,
+        decode = stats.decodeMs,
+    )
+
+    fun saveTiming(serverTimings: ImageLocalApiServer.GenerationTimings?) {
+        val timings = serverTimings ?: return
+        val perStep = timings.diffusionSteadyMsPerStep?.toLong()
+            ?: timings.diffusionMsPerStep?.toLong()
+            ?: lastSamplingStepMs
+        saveTimingValues(
+            encode = timings.textEncodeMs ?: 0L,
+            perStep = perStep,
+            decode = timings.vaeDecodeMs ?: 0L,
+        )
+    }
+
+    private fun saveTimingValues(encode: Long, perStep: Long, decode: Long) {
         if (!ImageTimingEstimator.isPlausibleTiming(spec.steps, encode, perStep, decode)) return
         LlamaEngine.setImageTiming(
             appContext,

@@ -6,6 +6,10 @@ import android.util.Log
 import com.mobiinfer.demo.imagegen.MemoryBudget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,19 +34,6 @@ internal fun MutableStateFlow<ImageLocalApiController.RunningInfo>.updateForImag
     transform: (ImageLocalApiController.RunningInfo) -> ImageLocalApiController.RunningInfo,
 ) {
     update { cur -> if (cur.running && cur.epoch == epoch) transform(cur) else cur }
-}
-
-// Closing workers may block. A replacement server can take ownership of the service meanwhile.
-internal fun finishImageApiStop(
-    lifecycleLock: Any,
-    closePrevious: () -> Unit,
-    hasServer: () -> Boolean,
-    stopForeground: () -> Unit,
-) {
-    runCatching { closePrevious() }
-    synchronized(lifecycleLock) {
-        if (!hasServer()) stopForeground()
-    }
 }
 
 /**
@@ -179,13 +170,50 @@ object ImageLocalApiController {
     private var server: ImageLocalApiServer? = null
 
     @Volatile
+    private var silentServer: ImageLocalApiServer? = null
+
+    private val internalToken by lazy { ImageLocalApiServer.generateSecureApiKey().removePrefix("sk-mobi-") }
+
+    suspend fun ensureSilentLoopbackListener(context: Context): ServerFirstMediaBridge.LoopbackEndpoint? =
+        withContext(Dispatchers.IO) {
+            synchronized(lifecycleLock) {
+                val active = server?.takeIf { it.isRunning } ?: silentServer?.takeIf { it.isRunning }
+                if (active != null) {
+                    return@withContext ServerFirstMediaBridge.LoopbackEndpoint(active.boundPort, internalToken)
+                }
+                val listener = ImageLocalApiServer(
+                    bindHost = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK,
+                    requestedPort = 0,
+                    backend = AndroidImageApiBackend(context.applicationContext),
+                    internalToken = internalToken,
+                    internalOnly = true,
+                )
+                try {
+                    val port = listener.start()
+                    silentServer = listener
+                    ServerFirstMediaBridge.LoopbackEndpoint(port, internalToken)
+                } catch (e: IOException) {
+                    Log.w(TAG, "Could not bind silent media listener", e)
+                    null
+                }
+            }
+        }
+
+    fun stopSilentLoopbackListener() {
+        synchronized(lifecycleLock) {
+            silentServer?.stopAccepting()
+            silentServer = null
+        }
+    }
+
+    @Volatile
     private var activeApiKey: String = ""
 
     val isRunning: Boolean
         get() = _runningInfo.value.running
 
     val isBusy: Boolean
-        get() = releaseGate.isApiActive || (server?.isApiGenerating == true)
+        get() = releaseGate.isApiActive || server?.isApiGenerating == true || silentServer?.isApiGenerating == true
 
     fun beginInteractiveEngineSession() {
         interactiveEngineDepth.incrementAndGet()
@@ -226,6 +254,11 @@ object ImageLocalApiController {
         return ModelInfo.AVAILABLE_MODELS.filter { model ->
             model.isImage && !model.isH3Video && ModelStorage.modelsExist(appCtx, model)
         }
+    }
+
+    fun installedMediaModels(context: Context): List<ModelInfo> {
+        val appCtx = context.applicationContext
+        return ModelInfo.AVAILABLE_MODELS.filter { it.isImage && ModelStorage.modelsExist(appCtx, it) }
     }
 
     /** Picks a default from installed still-image checkpoints for the Local API. */
@@ -287,7 +320,7 @@ object ImageLocalApiController {
         if (port == configuredLlmPort || (runningLlmPort > 0 && port == runningLlmPort)) {
             return@withContext StartResult.Failed(FailureReason.PORT_COLLISION)
         }
-        val installed = installedImageModels(appCtx)
+        val installed = installedMediaModels(appCtx)
         if (installed.isEmpty()) {
             return@withContext StartResult.Failed(FailureReason.NO_INSTALLED_MODEL)
         }
@@ -299,17 +332,15 @@ object ImageLocalApiController {
             val epoch = serverEpoch.incrementAndGet()
             // Cleanly stop any prior server socket before rebinding (e.g. LAN toggle).
             val hadPrevious = server != null || _runningInfo.value.running
-            try {
-                server?.close()
-            } catch (_: Exception) {
-            }
+            server?.stopAccepting()
             server = null
 
-            val backend = AndroidImageApiBackend(appCtx, epoch)
+            val backend = AndroidImageApiBackend(appCtx)
             val newServer = ImageLocalApiServer(
                 bindHost = bindHost,
                 requestedPort = port,
                 apiKey = cleanKey,
+                internalToken = internalToken,
                 backend = backend,
                 onStatsChanged = { stats ->
                     _runningInfo.updateForImageApiEpoch(epoch) { cur ->
@@ -336,16 +367,18 @@ object ImageLocalApiController {
                     _runningInfo.value = RunningInfo()
                     ImageApiForegroundService.stop(appCtx)
                     val failedEpoch = serverEpoch.incrementAndGet()
-                    releaseLoadedImageEngineAsync(appCtx, expectedEpoch = failedEpoch)
+                    releaseLoadedImageEngineAsync(expectedEpoch = failedEpoch)
                 }
                 return@withContext StartResult.Failed(FailureReason.BIND_FAILED, e.message)
             }
 
             server = newServer
+            stopSilentLoopbackListener()
             activeApiKey = cleanKey
             releaseGate.onServerStarted()
             val displayUrl = computeDisplayUrl(boundPort, bindHost)
-            val defaultModel = resolveDefaultImageModelFrom(appCtx, installed)
+            val defaultModel = resolveDefaultImageModelFrom(appCtx, installed.filterNot { it.isH3Video })
+                ?: installed.firstOrNull { it.isH3Video }
             val info = RunningInfo(
                 epoch = epoch,
                 running = true,
@@ -388,26 +421,20 @@ object ImageLocalApiController {
 
     fun stop(context: Context, releaseEngine: Boolean = true) {
         val appCtx = context.applicationContext
-        val oldServer: ImageLocalApiServer?
         val stopEpoch: Long
         synchronized(lifecycleLock) {
             stopEpoch = serverEpoch.incrementAndGet()
-            oldServer = server
+            server?.stopAccepting()
             server = null
             activeApiKey = ""
             _runningInfo.value = RunningInfo()
+            ImageApiForegroundService.stop(appCtx)
         }
-        finishImageApiStop(
-            lifecycleLock,
-            closePrevious = { oldServer?.close() },
-            hasServer = { server != null },
-            stopForeground = { ImageApiForegroundService.stop(appCtx) },
-        )
         RuntimeLogBuffer.log("image-api", "Stopped Image Local API")
         CriticalLog.log("image-api", "Stopped Image Local API (releaseEngine=$releaseEngine)")
 
         if (releaseEngine) {
-            releaseLoadedImageEngineAsync(appCtx, expectedEpoch = stopEpoch)
+            releaseLoadedImageEngineAsync(expectedEpoch = stopEpoch)
         }
     }
 
@@ -430,7 +457,9 @@ object ImageLocalApiController {
         val appCtx = context.applicationContext
         val modelName = info.loadedModelId?.let { id ->
             ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == id }?.displayName ?: id
-        } ?: resolveDefaultImageModel(appCtx)?.displayName ?: appCtx.getString(R.string.image_api_model_missing)
+        } ?: resolveDefaultImageModel(appCtx)?.displayName
+            ?: installedMediaModels(appCtx).firstOrNull { it.isH3Video }?.displayName
+            ?: appCtx.getString(R.string.image_api_model_missing)
         ImageApiForegroundService.start(
             context = appCtx,
             port = info.port,
@@ -506,17 +535,14 @@ object ImageLocalApiController {
                 }
             },
             isServerRunning = { _runningInfo.value.running },
-            hasInstalledModels = { installedImageModels(appCtx).isNotEmpty() },
+            hasInstalledModels = { installedMediaModels(appCtx).isNotEmpty() },
             stopServer = { stop(appCtx, releaseEngine = true) },
         )
     }
 
-    private fun releaseLoadedImageEngineAsync(context: Context, expectedEpoch: Long?) {
+    private fun releaseLoadedImageEngineAsync(expectedEpoch: Long?) {
         controllerScope.launch(NonCancellable) {
             releaseLoadedImageEngineNow(expectedEpoch = expectedEpoch)
-            if (!isRunning && (expectedEpoch == null || serverEpoch.get() == expectedEpoch)) {
-                cleanupTempDir(context)
-            }
         }
     }
 
@@ -559,13 +585,6 @@ object ImageLocalApiController {
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to release ImageEngine on stop: ${e.message}")
             }
-        }
-    }
-
-    private fun cleanupTempDir(context: Context) {
-        val dir = File(context.cacheDir, TMP_SUBDIR)
-        if (dir.isDirectory) {
-            dir.listFiles()?.forEach { runCatching { it.delete() } }
         }
     }
 
@@ -665,18 +684,33 @@ object ImageLocalApiController {
         return fromProc ?: MemoryBudget.availableBytes(context)
     }
 
+    internal suspend fun generateVideoDirect(
+        context: Context,
+        request: ImageLocalApiServer.VideoRequest,
+        outputPath: String,
+        onProgress: (Int, String?) -> Unit,
+    ): ImageLocalApiServer.GenerationResult = withContext(Dispatchers.IO) {
+        val owner = currentCoroutineContext()
+        val call = ImageLocalApiServer.GenerationCall(
+            ImageLocalApiServer.GenerationOptions(isInternalApp = true, filePath = true, outputPath = outputPath),
+            localProgress = onProgress,
+            isOwnerActive = { owner.isActive },
+        )
+        AndroidImageApiBackend(context.applicationContext).generateVideoOnDevice(request, call)
+    }
+
     private class AndroidImageApiBackend(
         private val appContext: Context,
-        private val epoch: Long,
     ) : ImageLocalApiServer.Backend {
 
         override fun listInstalledModels(): List<ImageLocalApiServer.InstalledImageModel> =
-            installedImageModels(appContext).map { model ->
+            installedMediaModels(appContext).map { model ->
                 ImageLocalApiServer.InstalledImageModel(
                     id = model.id,
                     displayName = model.displayName,
                     defaultSteps = model.defaultSteps ?: ModelPrefsStore.DEFAULT_IMAGE_GEN_STEPS,
                     defaultCfg = model.defaultCfg ?: ModelPrefsStore.DEFAULT_IMAGE_GEN_CFG,
+                    isVideo = model.isH3Video,
                 )
             }
 
@@ -684,56 +718,157 @@ object ImageLocalApiController {
 
         override fun loadedModelId(): String? = ImageLocalApiController.loadedModelId()
 
-        override fun isExternallyBusy(): Boolean {
+        override fun isExternallyBusy(): Boolean = engineBusy(waitForInitialization = false)
+
+        override fun isBusyForGeneration(options: ImageLocalApiServer.GenerationOptions): Boolean =
+            engineBusy(waitForInitialization = options.isInternalApp)
+
+        private fun engineBusy(waitForInitialization: Boolean): Boolean {
             if (isInteractiveEngineActive()) return true
             val engine = ImageEngine.getInstanceOrNull() ?: return false
-            val st = engine.state.value
-            return engine.isGenerating || st is ImageState.LoadingModel || st is ImageState.Initializing
+            val state = engine.state.value
+            return engine.isGenerating || state is ImageState.LoadingModel ||
+                (!waitForInitialization && state is ImageState.Initializing)
         }
 
-        override fun generate(request: ImageLocalApiServer.GenerationRequest): ImageLocalApiServer.GenerationResult {
-            val model = installedImageModels(appContext).firstOrNull { it.id == request.modelId }
-                ?: throw ImageLocalApiServer.HttpError(
-                    statusCode = 404,
-                    errorType = "invalid_request_error",
-                    errorCode = "model_not_found",
-                    message = "Requested image model is not installed.",
-                    param = "model",
-                )
+        override fun generate(
+            request: ImageLocalApiServer.GenerationRequest,
+            call: ImageLocalApiServer.GenerationCall,
+        ): ImageLocalApiServer.GenerationResult = runBlocking(Dispatchers.IO) {
+            generateImageOnDevice(request, call)
+        }
 
-            return runBlocking(Dispatchers.IO) {
-                if (!releaseGate.tryBeginApiGeneration()) {
-                    throw ImageLocalApiServer.HttpError(
-                        statusCode = 503,
-                        errorType = "server_error",
-                        errorCode = "engine_busy",
-                        message = "Image generation is already in progress. Please retry shortly.",
-                        retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
-                    )
-                }
-                try {
-                    executeGeneration(model, request)
-                } finally {
-                    val action = releaseGate.finishApiGeneration(
-                        serverRunning = isRunning,
-                        interactiveOwns = isInteractiveEngineActive(),
-                        currentEpoch = serverEpoch.get(),
-                    )
-                    if (action.shouldRelease) {
-                        releaseLoadedImageEngineAsync(appContext, expectedEpoch = action.expectedEpoch)
-                    } else {
-                        ImageIdleReleaseController.onNonStandaloneDrawFinished()
-                    }
+        private suspend fun generateImageOnDevice(
+            request: ImageLocalApiServer.GenerationRequest,
+            call: ImageLocalApiServer.GenerationCall,
+        ): ImageLocalApiServer.GenerationResult = runGeneration(request.modelId, call) { model ->
+            executeGeneration(model, request.width, request.height, request.steps, call) { engine, outFile ->
+                call.progress(0, ImageEngine.STAGE_ENCODING, 0, 0, 0.0)
+                val seed = engine.generate(
+                    prompt = request.prompt, negativePrompt = request.negativePrompt,
+                    width = request.width, height = request.height, steps = request.steps,
+                    cfg = request.cfgScale, seed = request.seed, outputPath = outFile.absolutePath,
+                ) ?: throw generationFailed()
+                ImageLocalApiServer.GenerationResult(ByteArray(0), seed, model.id, request.width, request.height)
+            }
+        }
+
+        override fun generateVideo(
+            request: ImageLocalApiServer.VideoRequest,
+            call: ImageLocalApiServer.GenerationCall,
+        ): ImageLocalApiServer.GenerationResult = runBlocking(Dispatchers.IO) {
+            generateVideoOnDevice(request, call)
+        }
+
+        suspend fun generateVideoOnDevice(
+            request: ImageLocalApiServer.VideoRequest,
+            call: ImageLocalApiServer.GenerationCall,
+        ): ImageLocalApiServer.GenerationResult = runGeneration(request.modelId, call) { model ->
+            executeGeneration(model, request.width, request.height, request.steps, call, request.frames) { engine, outFile ->
+                val video = engine.generateVideo(
+                    prompt = request.prompt, width = request.width, height = request.height,
+                    frames = request.frames, fps = request.fps, steps = request.steps,
+                    cfg = request.cfgScale, seed = request.seed,
+                    sigmas = if (request.steps == 2) floatArrayOf(1.0f, 0.8571429f, 0.0f) else floatArrayOf(),
+                    vaeTileSize = request.vaeTileSize ?: minOf(256, request.width),
+                    vaeTileHeight = request.vaeTileHeight ?: minOf(288, request.height),
+                    temporalTiling = request.temporalTiling,
+                ) ?: throw generationFailed()
+                call.ensureActive()
+                call.progress(0, ImageEngine.STAGE_DONE, 0, 0, 0.0, label = "muxing")
+                val muxed = H3VideoMuxer.mux(
+                    rgb = video.rgb, width = video.width, height = video.height, frames = video.frames,
+                    fps = video.fps, pcm = video.pcm, sampleRate = video.sampleRate,
+                    channels = video.channels, sampleCount = video.sampleCount, outFile = outFile,
+                    isCancelled = { call.isCancelled },
+                )
+                if (!muxed) throw generationFailed()
+                ImageLocalApiServer.GenerationResult(
+                    ByteArray(0), video.seed, model.id, video.width, video.height,
+                    frames = video.frames, fps = video.fps,
+                    sampleRate = video.sampleRate.takeIf { video.sampleCount > 0L },
+                    channels = video.channels.takeIf { video.sampleCount > 0L },
+                )
+            }
+        }
+
+        private suspend fun runGeneration(
+            modelId: String,
+            call: ImageLocalApiServer.GenerationCall,
+            generate: suspend (ModelInfo) -> ImageLocalApiServer.GenerationResult,
+        ): ImageLocalApiServer.GenerationResult {
+            val model = installedMediaModels(appContext).firstOrNull { it.id == modelId }
+                ?: throw ImageLocalApiServer.HttpError(
+                    404, "invalid_request_error", "model_not_found", "Requested media model is not installed.", "model",
+                )
+            if (!releaseGate.tryBeginApiGeneration()) {
+                throw ImageLocalApiServer.HttpError(
+                    503, "server_error", "engine_busy", "Media generation is already in progress.",
+                    retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
+                )
+            }
+            val job = requireNotNull(currentCoroutineContext()[Job])
+            call.onCancel { job.cancel() }
+            return try {
+                job.ensureActive()
+                generate(model)
+            } finally {
+                call.onCancel(null)
+                // H3 owns the large native stack only through the app request.
+                // The external API can retain it for subsequent clients.
+                val keepWarm = isRunning || (silentServer?.isRunning == true && !model.isH3Video)
+                val action = releaseGate.finishApiGeneration(
+                    serverRunning = keepWarm,
+                    interactiveOwns = isInteractiveEngineActive(),
+                    currentEpoch = serverEpoch.get(),
+                )
+                if (action.shouldRelease) {
+                    releaseLoadedImageEngineAsync(expectedEpoch = action.expectedEpoch)
+                } else if (!call.options.isInternalApp || model.isH3Video) {
+                    ImageIdleReleaseController.onNonStandaloneDrawFinished()
                 }
             }
         }
 
+        private fun generationFailed() =
+            ImageLocalApiServer.HttpError(500, "server_error", "generation_failed", "Media generation failed.")
+
+        private fun reserveOutput(model: ModelInfo, call: ImageLocalApiServer.GenerationCall): File {
+            val extension = if (model.isH3Video) "mp4" else "png"
+            if (!call.options.filePath) {
+                val tmpDir = File(appContext.cacheDir, TMP_SUBDIR).apply { mkdirs() }
+                return File.createTempFile("gen_", ".$extension", tmpDir)
+            }
+            val dir = if (model.isH3Video) File(appContext.filesDir, "h3_videos") else LlamaEngine.imageOutputDir(appContext)
+            dir.mkdirs()
+            val out = call.options.outputPath?.let(::File) ?: if (model.isH3Video) {
+                File(dir, "h3_${UUID.randomUUID()}.mp4")
+            } else {
+                ImageOutput.newOutputFile(appContext)
+            }
+            val canonical = out.canonicalFile
+            if (!out.isAbsolute || canonical != File(dir.canonicalFile, out.name) ||
+                out.extension != extension || !out.createNewFile()
+            ) {
+                throw ImageLocalApiServer.HttpError(
+                    400, "invalid_request_error", "invalid_output_path",
+                    "Output must be a new .$extension file in the app's media directory.", "output_path",
+                )
+            }
+            return out
+        }
+
         private suspend fun executeGeneration(
             model: ModelInfo,
-            request: ImageLocalApiServer.GenerationRequest,
+            width: Int,
+            height: Int,
+            steps: Int,
+            call: ImageLocalApiServer.GenerationCall,
+            videoFrames: Int = 0,
+            generate: suspend (ImageEngine, File) -> ImageLocalApiServer.GenerationResult,
         ): ImageLocalApiServer.GenerationResult {
             val totalStartMs = SystemClock.elapsedRealtime()
-            val session = ImageModelSession.forModel(appContext, model)
+            val session = ImageModelSession.forModel(appContext, model, maxVramOverride = "4".takeIf { videoFrames > 56 })
 
             // Wait for any in-flight stop()-triggered engine release to finish before acquiring ImageEngine.
             engineReleaseMutex.withLock { /* barrier */ }
@@ -748,6 +883,18 @@ object ImageLocalApiController {
                 )
             }
 
+            if (call.options.isInternalApp) {
+                // The chat tool cancels its own turn before it submits the draw;
+                // wait for both the coroutine lease and native server-android slot drain,
+                // while failing fast if an external :8080 client is actively serving.
+                val liveLlama = LlamaEngine.getInstanceOrNull()
+                if (liveLlama == null || !liveLlama.hasActiveExternalLocalApiRequests()) {
+                    DualStackArbitrator.awaitLlmIdle(
+                        timeoutMs = 5_000L,
+                        isExternalBusy = { liveLlama?.isActivelyBusyForImageArbitration() == true },
+                    )
+                }
+            }
             val (probed, runtime) = EngineCapabilityArbitrator.awaitRuntimeCapabilities(appContext)
             val initialMemSignal = EngineCapabilityArbitrator.LiveMemorySignal(
                 availableRamBytes = readMemAvailableBytes(appContext),
@@ -756,9 +903,9 @@ object ImageLocalApiController {
             val existingEngine = ImageEngine.getInstanceOrNull()
             val imageAlreadyWarm = existingEngine?.canReuse(session) == true
             val requiredBytes = if (imageAlreadyWarm) {
-                MemoryBudget.requiredBytesForWarmImageDraw(request.width, request.height)
+                MemoryBudget.requiredBytesForWarmImageDraw(width, height)
             } else {
-                MemoryBudget.requiredBytesForImage(imageStackBytes(model), request.width, request.height)
+                MemoryBudget.requiredBytesForImage(imageStackBytes(model), width, height)
             }
             val unavailableMessage = appContext.getString(R.string.imagegen_backend_unavailable)
             var arbDecision = EngineCapabilityArbitrator.evaluateImageGen(
@@ -835,8 +982,8 @@ object ImageLocalApiController {
                 evaluateAdmission = {
                     evaluateMemoryCoexistenceDecision(
                         model = model,
-                        width = request.width,
-                        height = request.height,
+                        width = width,
+                        height = height,
                         imageAlreadyWarm = engine.canReuse(session),
                     )
                 },
@@ -884,6 +1031,12 @@ object ImageLocalApiController {
                 },
             ) {
                 ImageIdleReleaseController.onDrawStarted()
+                if (model.isH3Video && !TtsEngine.releaseIdleIfUnowned()) {
+                    throw ImageLocalApiServer.HttpError(
+                        503, "server_error", "tts_busy", "TTS model is actively in use.",
+                        retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
+                    )
+                }
                 // Re-verify live memory & quarantine after any LLM unload inside the lease
                 // so a still-OOM or newly quarantined device fails cleanly before native load.
                 val postLeaseDecision = EngineCapabilityArbitrator.evaluateImageGen(
@@ -904,143 +1057,84 @@ object ImageLocalApiController {
                     RuntimeLogBuffer.log("image-api", "Post-lease gate rejected: ${postLeaseDecision.formatDiagnosticSummary()}")
                     throw err
                 }
-                var loadMs = 0L
-                if (!engine.canReuse(session)) {
-                    if (engine.isLoaded) {
-                        engine.destroyIfLoaded()
-                        _runningInfo.updateForImageApiEpoch(epoch) { it.copy(loadedModelId = null) }
-                    }
-
-                    val loadStartMs = SystemClock.elapsedRealtime()
-                    val ok = engine.loadModel(session)
-                    loadMs = SystemClock.elapsedRealtime() - loadStartMs
-                    if (!ok) {
-                        RuntimeLogBuffer.log("image-api", "Model load failed (${model.id})")
-                        throw ImageLocalApiServer.HttpError(
-                            statusCode = 500,
-                            errorType = "server_error",
-                            errorCode = "model_load_failed",
-                            message = "Failed to load the image model.",
-                        )
-                    }
-                    RuntimeLogBuffer.log("image-api", "Loaded ${model.id} in $loadMs ms")
-                }
-                _runningInfo.updateForImageApiEpoch(epoch) { it.copy(loadedModelId = model.id) }
-
-                val tmpDir = File(appContext.cacheDir, TMP_SUBDIR).apply { mkdirs() }
-                val outFile = File(tmpDir, "gen_${UUID.randomUUID()}.png")
+                val outFile = reserveOutput(model, call)
                 val listenerToken = nextListenerToken.decrementAndGet()
+                var keepOutput = false
                 var samplingStartMs = 0L
                 var decodeStartMs = 0L
-                val stepTimesMs = ArrayList<Double>(request.steps)
-
-                val timingListener = object : ImageEngine.ProgressListener {
-                    override fun onStep(
-                        samplePass: Int,
-                        stage: Int,
-                        step: Int,
-                        steps: Int,
-                        elapsedMs: Double,
-                    ): Boolean {
+                val stepTimesMs = ArrayList<Double>(steps)
+                val progressListener = object : ImageEngine.ProgressListener {
+                    override fun onStep(samplePass: Int, stage: Int, step: Int, steps: Int, elapsedMs: Double): Boolean {
                         val now = SystemClock.elapsedRealtime()
-                        when (stage) {
-                            ImageEngine.STAGE_SAMPLING -> {
-                                if (samplingStartMs == 0L) samplingStartMs = now
-                                if (step > 0 && elapsedMs > 0.0) {
-                                    synchronized(stepTimesMs) { stepTimesMs.add(elapsedMs) }
-                                }
-                            }
-                            ImageEngine.STAGE_DECODING -> {
-                                if (decodeStartMs == 0L) decodeStartMs = now
+                        if (stage == ImageEngine.STAGE_SAMPLING) {
+                            if (samplingStartMs == 0L) samplingStartMs = now
+                            if (samplePass <= 1 && step > 0 && elapsedMs.isFinite() && elapsedMs > 0.0) {
+                                stepTimesMs.add(elapsedMs)
                             }
                         }
-                        return true
+                        if (stage == ImageEngine.STAGE_DECODING && decodeStartMs == 0L) decodeStartMs = now
+                        return call.progress(samplePass, stage, step, steps, elapsedMs)
                     }
 
-                    override fun onPreview(
-                        samplePass: Int,
-                        step: Int,
-                        width: Int,
-                        height: Int,
-                        rgb: ByteArray,
-                    ) = Unit
+                    override fun onPreview(samplePass: Int, step: Int, width: Int, height: Int, rgb: ByteArray) {
+                        call.preview(samplePass, step, width, height, rgb)
+                    }
                 }
 
-                engine.setProgressListener(listenerToken, timingListener)
+                engine.setProgressListener(listenerToken, progressListener)
                 try {
-                    val usedSeed = try {
-                        engine.generate(
-                            prompt = request.prompt,
-                            negativePrompt = request.negativePrompt,
-                            width = request.width,
-                            height = request.height,
-                            steps = request.steps,
-                            cfg = request.cfgScale,
-                            seed = request.seed,
-                            outputPath = outFile.absolutePath,
-                        )
-                    } finally {
-                        engine.setProgressListener(listenerToken, null)
+                    var loadMs = 0L
+                    if (!engine.canReuse(session)) {
+                        if (engine.isLoaded) {
+                            engine.destroyIfLoaded()
+                            syncLoadedModelState()
+                        }
+                        call.ensureActive()
+                        call.progress(0, ImageEngine.STAGE_LOADING, 0, 0, 0.0)
+                        val loadStartMs = SystemClock.elapsedRealtime()
+                        val ok = engine.loadModel(session)
+                        loadMs = SystemClock.elapsedRealtime() - loadStartMs
+                        if (!ok) {
+                            throw ImageLocalApiServer.HttpError(
+                                500, "server_error", "model_load_failed", "Failed to load the media model.",
+                            )
+                        }
                     }
-
-                    if (usedSeed == null || !outFile.isFile || outFile.length() <= 0L) {
-                        RuntimeLogBuffer.log("image-api", "Generation failed (${model.id})")
-                        throw ImageLocalApiServer.HttpError(
-                            statusCode = 500,
-                            errorType = "server_error",
-                            errorCode = "generation_failed",
-                            message = "Image generation failed.",
-                        )
-                    }
-
-                    val pngBytes = outFile.readBytes()
+                    syncLoadedModelState()
+                    call.ensureActive()
+                    val result = generate(engine, outFile)
+                    call.ensureActive()
+                    if (!outFile.isFile || outFile.length() <= 0L) throw generationFailed()
                     val now = SystemClock.elapsedRealtime()
-                    val totalMs = now - totalStartMs
-                    val encodeMs = engine.encodeMs.takeIf { it > 0L }
-                    val decodeMs = engine.decodeMs.takeIf { it > 0L }
-                        ?: decodeStartMs.takeIf { it > 0L }?.let { (now - it).coerceAtLeast(1L) }
-                    val capturedSteps = synchronized(stepTimesMs) { stepTimesMs.toList() }
+                    val nativeEncode = engine.encodeMs.takeIf { !model.isH3Video && it > 0L }
+                    val nativeDecode = engine.decodeMs.takeIf { !model.isH3Video && it > 0L }
                     val diffusionTotalMs = when {
-                        samplingStartMs > 0L && decodeStartMs > samplingStartMs ->
-                            decodeStartMs - samplingStartMs
-                        capturedSteps.isNotEmpty() -> capturedSteps.sum().toLong()
+                        samplingStartMs > 0L && decodeStartMs > samplingStartMs -> decodeStartMs - samplingStartMs
+                        stepTimesMs.isNotEmpty() -> stepTimesMs.sum().toLong()
                         else -> null
                     }
-                    val msPerStep = if (diffusionTotalMs != null && request.steps > 0) {
-                        diffusionTotalMs.toDouble() / request.steps
-                    } else {
-                        null
-                    }
-                    val steadyMsPerStep = when {
-                        capturedSteps.size >= 2 -> capturedSteps.drop(1).average()
-                        capturedSteps.size == 1 -> capturedSteps[0]
-                        else -> null
-                    }
-
-                    RuntimeLogBuffer.log(
-                        "image-api",
-                        "Generated ${request.width}x${request.height} (${model.id}, steps=${request.steps}, seed=$usedSeed) in $totalMs ms (${pngBytes.size / 1024} KiB)",
-                    )
-
-                    ImageLocalApiServer.GenerationResult(
-                        pngBytes = pngBytes,
-                        seedUsed = usedSeed,
-                        modelId = model.id,
-                        width = request.width,
-                        height = request.height,
+                    val output = result.copy(
+                        pngBytes = if (call.options.filePath) ByteArray(0) else outFile.readBytes(),
+                        filePath = outFile.absolutePath.takeIf { call.options.filePath },
+                        discardOutput = if (call.options.filePath) ({ outFile.delete() }) else null,
                         timings = ImageLocalApiServer.GenerationTimings(
                             loadMs = loadMs,
-                            textEncodeMs = encodeMs,
+                            textEncodeMs = nativeEncode,
                             diffusionTotalMs = diffusionTotalMs,
-                            steps = request.steps,
-                            diffusionMsPerStep = msPerStep,
-                            diffusionSteadyMsPerStep = steadyMsPerStep,
-                            vaeDecodeMs = decodeMs,
-                            totalMs = totalMs,
+                            steps = steps,
+                            diffusionMsPerStep = diffusionTotalMs?.toDouble()?.div(steps),
+                            diffusionSteadyMsPerStep = stepTimesMs.takeIf { it.isNotEmpty() }?.let {
+                                if (it.size > 1) it.drop(1).average() else it.first()
+                            },
+                            vaeDecodeMs = nativeDecode ?: decodeStartMs.takeIf { it > 0L }?.let { now - it },
+                            totalMs = now - totalStartMs,
                         ),
                     )
+                    keepOutput = call.options.filePath
+                    output
                 } finally {
-                    runCatchingNonCancellation { outFile.delete() }
+                    engine.setProgressListener(listenerToken, null)
+                    if (!keepOutput || call.isCancelled) runCatchingNonCancellation { outFile.delete() }
                 }
             }
         }
@@ -1061,11 +1155,18 @@ object ImageLocalApiController {
             val llamaLoaded = llama.isLoadedForImageArbitration()
             val llamaBusy = llama.isActivelyBusyForImageArbitration()
             if (!llamaLoaded && !llamaBusy) return DualStackArbitrator.ImageAdmissionAction.PROCEED
+            val llmApiExposed = llama.isLocalApiUserExposed
+            if (model.isH3Video) {
+                return if (llamaBusy || llmApiExposed) {
+                    DualStackArbitrator.ImageAdmissionAction.REJECT_LLM_BUSY
+                } else {
+                    DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST
+                }
+            }
 
             val llamaIsMoe = llama.isLoadedModelHexagonMoe
             val loadedBackend = LlamaEngine.getLoadedBackend()
             val llamaIsImported = llama.isLoadedModelImported
-            val llmApiExposed = llama.isLocalApiUserExposed
             val memAvailBytes = readMemAvailableBytes(appContext)
             val lowMemory = RuntimeCapabilities.lowMemory(appContext)
             val runtime = LlamaEngine.runtimeCapabilities

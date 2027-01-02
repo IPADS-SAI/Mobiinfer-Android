@@ -318,30 +318,6 @@ class ImageStackLifecycleCoordinatorTest {
     }
 
     @Test
-    fun oldStopCannotTearDownForegroundServiceOfRestartedServer() {
-        val lock = Any()
-        var running = false
-        var stops = 0
-        fun finish(close: () -> Unit) = finishImageApiStop(
-            lock,
-            closePrevious = close,
-            hasServer = {
-                assertTrue(Thread.holdsLock(lock))
-                running
-            },
-            stopForeground = {
-                assertTrue(Thread.holdsLock(lock))
-                stops++
-            },
-        )
-        finish { synchronized(lock) { running = true } }
-        assertEquals(0, stops)
-        running = false
-        finish { error("worker close failed") }
-        assertEquals(1, stops)
-    }
-
-    @Test
     fun computeImageStackBytesPrefersMeasuredOnDiskSizeAndClampsFloor() {
         assertEquals(
             8_000_000_000L,
