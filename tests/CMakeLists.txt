@@ -1260,6 +1260,22 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-server-omni-safety)
     set_tests_properties(test-server-omni-safety PROPERTIES TIMEOUT 60)
 
+    add_executable(test-server-omni-ws-duplex
+        test-server-omni-ws-duplex.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/ws_handler.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/session.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/protocol.cpp)
+    target_compile_features(test-server-omni-ws-duplex PRIVATE cxx_std_17)
+    target_include_directories(test-server-omni-ws-duplex PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/cpp-httplib)
+    target_link_libraries(test-server-omni-ws-duplex PRIVATE omni llama-common cpp-httplib Threads::Threads)
+    llama_test(test-server-omni-ws-duplex)
+    set_tests_properties(test-server-omni-ws-duplex PROPERTIES TIMEOUT 120)
+
     add_executable(test-omni-jni-safety test-omni-jni-safety.cpp)
     target_compile_features(test-omni-jni-safety PRIVATE cxx_std_17)
     target_include_directories(test-omni-jni-safety PRIVATE
@@ -1640,6 +1656,7 @@ set(MOBI_L0_CTESTS
     test-server-moe-prefill-error
     test-server-mtmd-safety
     test-server-omni-safety
+    test-server-omni-ws-duplex
     test-omni-jni-safety
     test-server-paged-kv
     test-server-reader-deadline
