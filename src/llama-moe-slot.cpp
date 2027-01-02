@@ -1046,6 +1046,7 @@ llama_moe_slot_runtime::impl::~impl() {
                     pf_pub > 0 ? (100.0 * (double) std::min(pf_used_total, pf_pub) / (double) pf_pub) : 0.0);
         }
     }
+    report_stage2_attribution();
     if (env.dsp_slot_map_stage2 || stage2_dsp_hits.load(std::memory_order_relaxed) > 0 ||
         stage2_dsp_misses.load(std::memory_order_relaxed) > 0) {
         const uint64_t s2_hits   = stage2_dsp_hits.load(std::memory_order_relaxed);
