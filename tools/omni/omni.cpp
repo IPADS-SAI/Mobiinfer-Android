@@ -5341,6 +5341,21 @@ llama_context_params omni_tts_context_params(llama_context_params params) {
     return params;
 }
 
+uint32_t omni_tts_threadpool_poll(bool is_android, bool duplex_mode, const char * env_override) {
+    if (env_override && *env_override) {
+        char * end = nullptr;
+        errno = 0;
+        const long value = std::strtol(env_override, &end, 10);
+        if (errno == 0 && end != env_override && *end == '\0' && value >= 0 && value <= 100) {
+            return static_cast<uint32_t>(value);
+        }
+        LOG_WRN("TTS: ignoring invalid OMNI_TTS_POLL (expected 0 through 100)\n");
+    }
+    // Keep intra-graph CPU barriers warm with a minimal spin tail (poll=1)
+    // during active duplex TTS token bursts, while sleeping promptly between turns.
+    return (is_android && duplex_mode) ? 1u : 0u;
+}
+
 bool omni_apply_cpumask_to_current_thread(const bool * cpumask, bool mask_valid) {
 #if defined(__linux__)
     if (!mask_valid || cpumask == nullptr) {
@@ -5491,7 +5506,8 @@ static void omni_attach_context_threadpool(llama_context * lctx,
 
 static void omni_attach_tts_threadpool(const omni_context * owner, llama_context * tts,
                                       const common_cpu_params & cpuparams, const llama_context_params & params,
-                                      const omni::duplex_cpu::stage & budget, bool apply_cpumask) {
+                                      const omni::duplex_cpu::stage & budget, bool apply_cpumask,
+                                      bool duplex_mode) {
     (void) owner;
     if (!tts) {
         return;
@@ -5509,13 +5525,18 @@ static void omni_attach_tts_threadpool(const omni_context * owner, llama_context
         return;
     }
 
+#if defined(__ANDROID__)
+    constexpr bool is_android = true;
+#else
+    constexpr bool is_android = false;
+#endif
     auto tpp = ggml_threadpool_params_from_cpu_params(cpuparams);
     tpp.n_threads = params.n_threads;
-    tpp.poll = 0; // Keep idle TTS workers from competing with HTP FastRPC.
+    tpp.poll = omni_tts_threadpool_poll(is_android, duplex_mode, std::getenv("OMNI_TTS_POLL"));
     ggml_threadpool * raw_pool = nullptr;
     decltype(&ggml_threadpool_free) free_fn = pool_free;
     if (budget.threads > 0) {
-        raw_pool = omni::duplex_cpu::make_pool(budget);
+        raw_pool = omni::duplex_cpu::make_pool(budget, tpp.poll);
         free_fn = ggml_threadpool_free;
     } else if (apply_cpumask && cpuparams.mask_valid) {
         // ggml_threadpool_new_scoped applies sched_setaffinity on Android (__linux__).
@@ -6310,7 +6331,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
             if (tts_ctx_params.n_threads > 0 && cpu_tts) {
                 omni_attach_tts_threadpool(ctx_omni, ctx_omni->ctx_tts_llama, params->cpuparams, tts_ctx_params,
-                                           speech_cpu.tts, ctx_omni->apply_cpumask_to_speech);
+                                           speech_cpu.tts, ctx_omni->apply_cpumask_to_speech, duplex_mode);
             }
 
             // 创建 TTS 的采样器

@@ -4156,6 +4156,17 @@ static int test_tts_context_settings() {
     CHECK(omni_tts_context_params(target).n_threads == 4);
     set_test_env("OMNI_TTS_N_THREADS", nullptr);
     set_test_env("OMNI_TTS_N_GPU_LAYERS", nullptr);
+
+    // Duplex Android CPU TTS uses a minimal intra-graph barrier spin (poll=1) unless overridden.
+    CHECK(omni_tts_threadpool_poll(/*is_android=*/true, /*duplex_mode=*/true, nullptr) == 1u);
+    CHECK(omni_tts_threadpool_poll(/*is_android=*/true, /*duplex_mode=*/false, nullptr) == 0u);
+    CHECK(omni_tts_threadpool_poll(/*is_android=*/false, /*duplex_mode=*/true, nullptr) == 0u);
+    CHECK(omni_tts_threadpool_poll(/*is_android=*/true, /*duplex_mode=*/true, "0") == 0u);
+    CHECK(omni_tts_threadpool_poll(/*is_android=*/true, /*duplex_mode=*/true, "10") == 10u);
+    CHECK(omni_tts_threadpool_poll(/*is_android=*/true, /*duplex_mode=*/true, "100") == 100u);
+    CHECK(omni_tts_threadpool_poll(/*is_android=*/true, /*duplex_mode=*/true, "101") == 1u);
+    CHECK(omni_tts_threadpool_poll(/*is_android=*/true, /*duplex_mode=*/true, "-1") == 1u);
+    CHECK(omni_tts_threadpool_poll(/*is_android=*/true, /*duplex_mode=*/true, "abc") == 1u);
     return 0;
 }
 
