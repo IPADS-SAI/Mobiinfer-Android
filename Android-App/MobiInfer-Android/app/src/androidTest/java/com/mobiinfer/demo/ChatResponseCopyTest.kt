@@ -1,12 +1,34 @@
 package com.mobiinfer.demo
 
+import android.app.Activity
+import android.content.ClipboardManager
+import android.content.res.Configuration
 import android.text.Spanned
 import android.view.ContextThemeWrapper
 import android.widget.TextView
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.unit.Density
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.mobiinfer.demo.ui.home.HomeChatList
+import com.mobiinfer.demo.ui.home.HomeChatListCallbacks
 import com.mobiinfer.demo.ui.home.HomeChatListState
+import com.mobiinfer.demo.ui.home.HomeMarkdownRenderers
+import com.mobiinfer.demo.ui.home.HomeTheme
 import io.noties.markwon.ext.tables.TableRowSpan
+import java.util.Locale
+import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -16,6 +38,104 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ChatResponseCopyTest {
+    @Test
+    fun germanResponseActionsFitAndWorkAt320DpWithLargeText() {
+        val state = HomeChatListState()
+        val item = ChatMessage.AiMessage(
+            id = 1L,
+            text = "<think>private</think>\n```kt\n1\n```",
+            replyComplete = true,
+        )
+        val markdown = "```kt\n1\n```"
+        val copied = mutableListOf<String>()
+        val exported = mutableListOf<Pair<ChatMessage.AiMessage, String>>()
+        val ui = HomeAccessibility()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                state.submitList(listOf(item))
+                activity.renderGermanChat(
+                    state,
+                    HomeChatListCallbacks(
+                        onCopyResponse = { copied.add(it) },
+                        onReplyFile = { view, reply, text ->
+                            assertTrue(view.isAttachedToWindow)
+                            assertTrue(view.tag === reply)
+                            exported.add(reply to text)
+                        },
+                    ),
+                )
+            }
+            val copy = ui.node("btn_copy_response") { it.isClickable && it.text.toString().contains("kopieren") }
+            val code = ui.node("btn_copy_code") { it.isClickable && it.text.toString().contains("kopieren") }
+            val files = ui.node("btn_reply_file") { it.isClickable && it.isEnabled }
+            val list = ui.node("recycler_chat").screenBounds()
+            val minimum = (list.width() * 48f / 320f).roundToInt()
+            for (button in listOf(copy, code, files)) {
+                val bounds = button.screenBounds()
+                assertTrue(bounds.width() > 0 && list.contains(bounds))
+            }
+            assertTrue(files.screenBounds().width() >= minimum)
+            assertTrue(files.screenBounds().height() >= minimum)
+            assertTrue(!files.contentDescription.isNullOrEmpty())
+            ui.click("btn_copy_response")
+            ui.click("btn_copy_code")
+            ui.click("btn_reply_file")
+            scenario.onActivity { activity ->
+                assertEquals(listOf(markdown), copied)
+                assertTrue(exported.single().first === item)
+                assertEquals(markdown, exported.single().second)
+                val clipboard = activity.getSystemService(ClipboardManager::class.java)
+                assertEquals("1", clipboard.primaryClip?.getItemAt(0)?.coerceToText(activity).toString())
+            }
+
+            for (invalid in listOf(
+                item.copy(replyComplete = false), item.copy(status = "Stopped"),
+                item.copy(isGenerating = true), item.copy(isLoadingPlaceholder = true),
+                item.copy(waitingForImage = true), item.copy(text = ""),
+            )) {
+                scenario.onActivity { state.submitList(listOf(invalid)) }
+                ui.assertAbsent("btn_reply_file")
+            }
+            val fresh = item.copy()
+            scenario.onActivity { state.submitList(listOf(fresh)) }
+            ui.click("btn_reply_file")
+            scenario.onActivity {
+                assertTrue(exported.last().first === fresh)
+                state.submitList(emptyList())
+            }
+            ui.assertAbsent("btn_reply_file")
+        }
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    private fun Activity.renderGermanChat(state: HomeChatListState, callbacks: HomeChatListCallbacks) {
+        val config = Configuration().apply {
+            setLocale(Locale.GERMAN)
+            fontScale = 1.4f
+        }
+        val localized = ContextThemeWrapper(this, R.style.Theme_MiniCPMVdemo).apply {
+            applyOverrideConfiguration(config)
+        }
+        val renderers = HomeMarkdownRenderers(
+            MarkdownRenderer.create(localized), MarkdownRenderer.createStreaming(localized),
+        )
+        setContentView(ComposeView(localized).apply {
+            setContent {
+                BoxWithConstraints(Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }) {
+                    CompositionLocalProvider(
+                        LocalContext provides localized,
+                        LocalConfiguration provides localized.resources.configuration,
+                        LocalDensity provides Density(constraints.maxWidth / 320f, fontScale = 1.4f),
+                    ) {
+                        HomeTheme {
+                            HomeChatList(state, renderers, callbacks, Modifier.fillMaxSize())
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     @Test
     fun replyFileActionsRespectCompletionAndRebinding() {
         val item = ChatMessage.AiMessage(
@@ -112,19 +232,40 @@ class ChatResponseCopyTest {
         val completed = ChatMessage.AiMessage(1, "<think>hidden</think>\n$markdown", replyComplete = true)
         assertEquals(markdown, ReplyMarkdown.extract(completed))
 
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
         val state = HomeChatListState()
-        instrumentation.runOnMainSync {
-            state.submitList(listOf(completed))
-            assertTrue(state.isCurrentInstance(completed))
-            state.setActiveAiMessage(4L)
-            assertEquals(4L, state.activeAiId)
-            state.onListDetached()
-            assertEquals(-1L, state.activeAiId)
-            val replacement = completed.copy(text = "once")
-            state.submitList(listOf(replacement))
-            assertFalse(state.isCurrentInstance(completed))
-            assertTrue(state.isCurrentInstance(replacement))
+        val ui = HomeAccessibility()
+        val copied = mutableListOf<String>()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity {
+                state.submitList(listOf(completed))
+                it.renderGermanChat(state, HomeChatListCallbacks(onCopyResponse = { text -> copied.add(text) }))
+            }
+            ui.click("btn_copy_response")
+            ui.node("btn_copy_code")
+            scenario.onActivity {
+                assertEquals(listOf(markdown), copied)
+                state.submitList(listOf(ChatMessage.AiMessage(2L, "普通历史回答")))
+            }
+            ui.assertAbsent("btn_copy_code")
+            ui.node("tv_ai_text") { it.text?.toString() == "普通历史回答" }
+            ui.click("btn_copy_response")
+            scenario.onActivity {
+                assertTrue(it.findViewById<TextView>(R.id.tv_ai_text).isTextSelectable)
+                assertEquals(listOf(markdown, "普通历史回答"), copied)
+                state.submitList(listOf(ChatMessage.AiMessage(5L, "4\n</think>\n\n4")))
+            }
+            ui.node("tv_ai_text") { it.text?.toString()?.trim() == "4" }
+            ui.click("btn_copy_response")
+            scenario.onActivity {
+                assertEquals("4", copied.last())
+                state.submitList(listOf(streaming.copy(text = "in progress")))
+            }
+            ui.assertAbsent("btn_copy_response")
+            scenario.onActivity {
+                state.submitList(listOf(ChatMessage.AiMessage(3L, "<think>hidden</think>")))
+            }
+            ui.assertAbsent("tv_ai_text")
+            ui.assertAbsent("btn_copy_response")
         }
     }
 
@@ -150,20 +291,34 @@ class ChatResponseCopyTest {
         assertEquals(table, completedPlan.committedText)
         assertNull(completedPlan.pendingTailText)
 
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        instrumentation.runOnMainSync {
-            val context = ContextThemeWrapper(instrumentation.targetContext, R.style.Theme_MiniCPMVdemo)
-            val fullView = TextView(context)
-            MarkdownRenderer.create(context).setMarkdown(fullView, table)
-            val fullText = fullView.text as Spanned
-            assertTrue(fullText.getSpans(0, fullText.length, TableRowSpan::class.java).isNotEmpty())
-            val streamingView = TextView(context)
-            MarkdownRenderer.createStreaming(context).setMarkdown(streamingView, table)
-            val streamingText = streamingView.text as? Spanned
-            assertTrue(
-                streamingText == null ||
-                    streamingText.getSpans(0, streamingText.length, TableRowSpan::class.java).isEmpty()
-            )
+        val state = HomeChatListState()
+        val ui = HomeAccessibility()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val generating = ChatMessage.AiMessage(1L, "", isGenerating = true)
+            scenario.onActivity {
+                state.setActiveAiMessage(generating.id)
+                state.submitList(listOf(generating))
+                state.updateStreamingText(generating.id, "<think>First thought")
+                it.renderGermanChat(state, HomeChatListCallbacks())
+            }
+            ui.node("tv_thinking_text") { it.text?.toString() == "First thought" }
+            ui.assertAbsent("tv_ai_text")
+            scenario.onActivity {
+                state.clearActiveAiMessage()
+                state.submitList(listOf(generating.copy(text = "<think>First thought", isGenerating = false)))
+            }
+            ui.node("tv_thinking_text") { it.text?.toString() == "First thought" }
+            ui.assertAbsent("tv_ai_text")
+
+            val tableReply = ChatMessage.AiMessage(2L, table)
+            scenario.onActivity { state.submitList(listOf(tableReply)) }
+            ui.node("tv_ai_text")
+            scenario.onActivity {
+                val answer = it.findViewById<TextView>(R.id.tv_ai_text)
+                val text = answer.text as Spanned
+                assertTrue(text.getSpans(0, text.length, TableRowSpan::class.java).isNotEmpty())
+                assertTrue(answer.isTextSelectable)
+            }
         }
     }
 }

@@ -35,6 +35,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -77,6 +79,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,6 +89,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.colorResource
@@ -193,6 +197,7 @@ internal data class HomeChatListCallbacks(
 @Stable
 internal class HomeChatListState(
     val onStreamingRender: () -> Unit = {},
+    private val isMainThread: () -> Boolean = { Looper.myLooper() == Looper.getMainLooper() },
 ) : ChatListUiPort {
     private companion object {
         // Coalesce bursts of tokens into a single text update, matching
@@ -200,7 +205,7 @@ internal class HomeChatListState(
         const val STREAM_RENDER_INTERVAL_MS = 66L
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val diffCallback = ChatMessageDiffCallback()
 
     // Message order and per-id snapshots. Updating one id only invalidates that
@@ -280,7 +285,7 @@ internal class HomeChatListState(
      * pre-draw/frame hook.
      */
     override fun submitList(list: List<ChatMessage>, commit: (() -> Unit)?) {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
+        if (!isMainThread()) {
             mainHandler.post { submitList(list, commit) }
             return
         }
@@ -302,10 +307,10 @@ internal class HomeChatListState(
         // it in the legacy code. Use the exact ChatMessageDiffCallback rules so
         // a status/waiting/loading change clears it while in-place text updates
         // do not.
-        if (pendingWaitingState.value != null) {
-            if (newActive !is ChatMessage.AiMessage || activeRebound) {
-                pendingWaitingState.value = null
-            }
+        if (activeRebound || newActive !is ChatMessage.AiMessage) {
+            pendingWaitingState.value = null
+            livePrefillActiveState.value = false
+            livePrefillValueState.value = null
         }
 
         val oldIds = order.toList()
@@ -360,7 +365,6 @@ internal class HomeChatListState(
         }
         if (activeRebound &&
             activeAiBoundId == previousActiveId &&
-            newActive is ChatMessage.AiMessage &&
             newActive.isGenerating
         ) {
             // Legacy onBindViewHolder() for the active generating row feeds
@@ -387,7 +391,7 @@ internal class HomeChatListState(
     }
 
     override fun clearActiveAiMessage() {
-        mainHandler.removeCallbacks(flushStreamRunnable)
+        if (streamRenderScheduled) mainHandler.removeCallbacks(flushStreamRunnable)
         latestStreamText = null
         streamRenderScheduled = false
         lastStreamRenderAt = 0L
@@ -528,10 +532,14 @@ internal class HomeChatListState(
         // allMessages is retained for signature compatibility with the previous adapter;
         // live Compose state replaces the "plant into caller list + submitList"
         // fallback that throttled rebinds while a row was unbound.
-        val known = liveImageStates[item.id]
+        val known = liveImageStates[item.id] ?: itemsById[item.id] as? ChatMessage.ImageResult
         val merged = if (known != null && known.isGenerating && item.isGenerating) {
             item.copy(
-                progress = maxOf(item.progress, known.progress).coerceIn(0f, 1f),
+                progress = when {
+                    item.progress >= 0f -> maxOf(item.progress, known.progress).coerceIn(0f, 1f)
+                    known.progress >= 0f -> known.progress
+                    else -> item.progress
+                },
                 previewBitmap = item.previewBitmap ?: known.previewBitmap,
             )
         } else {
@@ -567,25 +575,32 @@ internal class HomeChatListState(
     }
 }
 
+@Immutable
+internal class HomeMarkdownRenderers(
+    val markwon: Markwon,
+    val streamingMarkwon: Markwon = markwon,
+) {
+    val tablePlugin: TablePlugin? = markwon.getPlugin(TablePlugin::class.java)
+}
+
 @Composable
 internal fun HomeChatList(
     state: HomeChatListState,
-    markwon: Markwon,
-    streamingMarkwon: Markwon = markwon,
+    markdownRenderers: HomeMarkdownRenderers,
     callbacks: HomeChatListCallbacks = HomeChatListCallbacks(),
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
     contentPadding: PaddingValues = PaddingValues(),
+    onContentLayoutChanged: () -> Unit = {},
 ) {
     val epoch = state.conversationEpoch
     val orderedIds = state.orderedIds
-    val tablePlugin = remember(markwon) { markwon.getPlugin(TablePlugin::class.java) }
     DisposableEffect(state) {
         onDispose { state.onListDetached() }
     }
     LazyColumn(
         state = listState,
-        modifier = modifier,
+        modifier = modifier.homeResourceId("recycler_chat"),
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.Top,
     ) {
@@ -604,9 +619,8 @@ internal fun HomeChatList(
                         revision = revision,
                         state = state,
                         callbacks = callbacks,
-                        markwon = markwon,
-                        streamingMarkwon = streamingMarkwon,
-                        tablePlugin = tablePlugin,
+                        markdownRenderers = markdownRenderers,
+                        onContentLayoutChanged = onContentLayoutChanged,
                     )
                     is ChatMessage.ModelDownloadPrompt -> DownloadPromptItem(item, state, callbacks)
                     is ChatMessage.ImageResult -> ImageResultItem(item, revision, state, callbacks)
@@ -847,14 +861,14 @@ private fun WelcomeCardItem(
                         text = stringResource(R.string.welcome_duplex_video_cta),
                         iconRes = R.drawable.ic_videocam,
                         colors = colors,
-                        modifier = Modifier.weight(1f).padding(end = 6.dp),
+                        modifier = Modifier.weight(1f).padding(end = 6.dp).homeResourceId("btn_welcome_video_call"),
                         onClick = { callbacks.onWelcomeVideoCallClick?.invoke() },
                     )
                     DuplexCtaButton(
                         text = stringResource(R.string.welcome_duplex_voice_cta),
                         iconRes = R.drawable.ic_mic,
                         colors = colors,
-                        modifier = Modifier.weight(1f).padding(start = 6.dp),
+                        modifier = Modifier.weight(1f).padding(start = 6.dp).homeResourceId("btn_welcome_voice_call"),
                         onClick = { callbacks.onWelcomeVoiceCallClick?.invoke() },
                     )
                 }
@@ -942,14 +956,14 @@ private fun WelcomeSuggestionRow(
             text = firstText,
             iconRes = firstIcon,
             colors = colors,
-            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            modifier = Modifier.weight(1f).padding(end = 8.dp).homeResourceId("btn_suggestion_1"),
             onClick = onFirst,
         )
         SuggestionButton(
             text = secondText,
             iconRes = secondIcon,
             colors = colors,
-            modifier = Modifier.weight(1f).padding(start = 8.dp),
+            modifier = Modifier.weight(1f).padding(start = 8.dp).homeResourceId("btn_suggestion_2"),
             onClick = onSecond,
         )
     }
@@ -1039,7 +1053,7 @@ private fun DuplexCtaButton(
 private fun UserMessageItem(item: ChatMessage.UserMessage) {
     val colors = chatColors()
     val imageDesc = stringResource(R.string.image_desc)
-    val imageBitmap = item.imageBitmap
+    val imageBitmap = item.imageBitmap?.takeIf { !it.isRecycled }
     val selectionColors = rememberChatSelectionColors(colors.primary)
 
     Box(
@@ -1227,7 +1241,8 @@ private fun DownloadPromptItem(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 10.dp)
-                    .height(4.dp),
+                    .height(4.dp)
+                    .homeResourceId("progress_download"),
                 color = colors.primary,
                 trackColor = colors.surfaceVariant,
             )
@@ -1242,6 +1257,7 @@ private fun DownloadPromptItem(
             if (item.downloading && !item.paused && item.canStop) {
                 DownloadTextButton(
                     text = stringResource(R.string.model_pause),
+                    modifier = Modifier.homeResourceId("btn_download_pause"),
                     colors = colors,
                     onClick = {
                         callbacks.onDownloadAction?.invoke(item, DownloadAction.PAUSE)
@@ -1258,11 +1274,13 @@ private fun DownloadPromptItem(
                     onClick = {
                         callbacks.onDownloadAction?.invoke(item, DownloadAction.CANCEL)
                     },
+                    modifier = Modifier.homeResourceId("btn_download_cancel"),
                 )
             }
             if (item.downloading && item.paused) {
                 DownloadTextButton(
                     text = stringResource(R.string.model_resume),
+                    modifier = Modifier.homeResourceId("btn_download_resume"),
                     colors = colors,
                     onClick = {
                         callbacks.onDownloadAction?.invoke(item, DownloadAction.START)
@@ -1274,7 +1292,7 @@ private fun DownloadPromptItem(
                     onClick = {
                         callbacks.onDownloadAction?.invoke(item, DownloadAction.START)
                     },
-                    modifier = Modifier.padding(start = 8.dp),
+                    modifier = Modifier.padding(start = 8.dp).homeResourceId("btn_download_confirm"),
                     shape = RoundedCornerShape(20.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.primary,
@@ -1293,9 +1311,11 @@ private fun DownloadTextButton(
     text: String,
     colors: ChatColors,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     TextButton(
         onClick = onClick,
+        modifier = modifier,
         shape = RoundedCornerShape(20.dp),
         colors = ButtonDefaults.textButtonColors(
             containerColor = Color.Transparent,
@@ -1308,15 +1328,15 @@ private fun DownloadTextButton(
 
 // ---------------------------------------------------------------- AI message
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AiMessageItem(
     item: ChatMessage.AiMessage,
     revision: Long,
     state: HomeChatListState,
     callbacks: HomeChatListCallbacks,
-    markwon: Markwon,
-    streamingMarkwon: Markwon,
-    tablePlugin: TablePlugin?,
+    markdownRenderers: HomeMarkdownRenderers,
+    onContentLayoutChanged: () -> Unit,
 ) {
     val context = LocalContext.current
     val colors = chatColors()
@@ -1454,9 +1474,12 @@ private fun AiMessageItem(
     val statusLineVisible = !item.status.isNullOrBlank() && !showStatusInPrefillSpinner
 
     val hasThinking = parsed.thinking != null
-    val normalizedThinking = parsed.thinking?.let(MarkdownEscape::normalizeResponseText)
-    val normalizedAnswer = parsed.answer.takeIf { it.isNotBlank() }
-        ?.let(MarkdownEscape::normalizeResponseText)
+    val normalizedThinking = remember(parsed.thinking) {
+        parsed.thinking?.let(MarkdownEscape::normalizeResponseText)
+    }
+    val normalizedAnswer = remember(parsed.answer) {
+        parsed.answer.takeIf { it.isNotBlank() }?.let(MarkdownEscape::normalizeResponseText)
+    }
     val answerPlan = remember(normalizedAnswer, item.isGenerating) {
         normalizedAnswer?.let { StreamingTableMarkdown.plan(it, item.isGenerating) }
     }
@@ -1495,32 +1518,32 @@ private fun AiMessageItem(
     }
 
     val thinkingWithTables = !item.isGenerating
-    val thinkingRenderer = if (thinkingWithTables) markwon else streamingMarkwon
+    val thinkingRenderer = if (thinkingWithTables) markdownRenderers.markwon
+        else markdownRenderers.streamingMarkwon
 
-    val metricsLabels = remember(context) { buildAiMetricsLabels(context) }
-    val renderedMetrics = formatAiMetricsLayout(
-        isGenerating = item.isGenerating,
-        metrics = item.metrics,
-        diagnostics = item.diagnostics,
-        labels = metricsLabels,
-    )
+    val metricsLabels = remember(context, LocalConfiguration.current) { buildAiMetricsLabels(context) }
+    val renderedMetrics = remember(item.isGenerating, item.metrics, item.diagnostics, metricsLabels) {
+        formatAiMetricsLayout(item.isGenerating, item.metrics, item.diagnostics, metricsLabels)
+    }
     val metricsText = renderedMetrics.metricsText
     val compactionBadgeText = renderedMetrics.compactionBadgeText
 
     val answerText = normalizedAnswer
-    val actionsVisible = !item.isGenerating && answerText != null && answerText.isNotBlank()
+    val actionsVisible = !item.isGenerating && !answerText.isNullOrBlank()
     val recap = item.callRecap?.takeUnless { item.isGenerating }
     val codeBlocks = remember(answerText, actionsVisible) {
-        if (answerText != null && actionsVisible) {
+        if (actionsVisible) {
             MarkdownCodeBlockExtractor.extract(answerText)
         } else {
             emptyList()
         }
     }
-    val exportMarkdown = if (actionsVisible && answerText != null && callbacks.onReplyFile != null) {
-        ReplyMarkdown.extract(item, answerText)
-    } else {
-        null
+    val canExport = actionsVisible && callbacks.onReplyFile != null
+    val exportMarkdown = remember(
+        canExport, answerText, item.text, item.replyComplete, item.isGenerating,
+        item.isLoadingPlaceholder, item.waitingForImage, item.status,
+    ) {
+        if (canExport) ReplyMarkdown.extract(item, answerText) else null
     }
 
     Column(
@@ -1585,9 +1608,11 @@ private fun AiMessageItem(
                     if (thinkingExpandedVisual) {
                         MarkdownTextView(
                             markdown = normalizedThinking,
+                            viewId = R.id.tv_thinking_text,
                             renderer = thinkingRenderer,
                             useTables = thinkingWithTables,
-                            tablePlugin = tablePlugin,
+                            tablePlugin = markdownRenderers.tablePlugin,
+                            onContentLayoutChanged = onContentLayoutChanged,
                             isGenerating = item.isGenerating,
                             color = colors.onSurfaceVariant,
                             fontSizeSp = 13f,
@@ -1685,16 +1710,15 @@ private fun AiMessageItem(
                     )
                 }
 
-                if (normalizedAnswer != null) {
-                    val plan = answerPlan ?: StreamingTableMarkdown.plan(
-                        normalizedAnswer,
-                        item.isGenerating,
-                    )
+                if (answerPlan != null) {
                     MarkdownTextView(
-                        markdown = plan.committedText,
-                        renderer = if (plan.useTablePlugin) markwon else streamingMarkwon,
-                        useTables = plan.useTablePlugin,
-                        tablePlugin = tablePlugin,
+                        markdown = answerPlan.committedText,
+                        viewId = R.id.tv_ai_text,
+                        renderer = if (answerPlan.useTablePlugin) markdownRenderers.markwon
+                            else markdownRenderers.streamingMarkwon,
+                        useTables = answerPlan.useTablePlugin,
+                        tablePlugin = markdownRenderers.tablePlugin,
+                        onContentLayoutChanged = onContentLayoutChanged,
                         isGenerating = item.isGenerating,
                         color = colors.onSurfaceVariant,
                         fontSizeSp = 15f,
@@ -1741,16 +1765,17 @@ private fun AiMessageItem(
             )
         }
 
-        if (actionsVisible && answerText != null) {
-            Row(
+        if (actionsVisible) {
+            FlowRow(
                 modifier = Modifier.padding(start = 4.dp, top = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 ChatTextAction(
                     text = stringResource(
                         if (recap != null) R.string.omni_meeting_minutes_copy_markdown
                         else R.string.copy_response,
                     ),
+                    modifier = Modifier.homeResourceId("btn_copy_response"),
                     iconRes = R.drawable.ic_copy,
                     iconSize = 15.dp,
                     iconSpacing = 4.dp,
@@ -1791,6 +1816,7 @@ private fun AiMessageItem(
                     }
                     ChatTextAction(
                         text = copyCodeText,
+                        modifier = Modifier.homeResourceId("btn_copy_code"),
                         iconRes = R.drawable.ic_copy,
                         iconSize = 15.dp,
                         iconSpacing = 4.dp,
@@ -1851,7 +1877,7 @@ private fun StopGeneratingAction(
         minHeight = 40.dp,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
         colors = colors,
-        modifier = modifier,
+        modifier = modifier.homeResourceId("btn_stop_generating"),
         onClick = { callbacks.onStopClick?.invoke() },
     )
 }
@@ -1988,22 +2014,20 @@ private fun ImageResultItem(
     } else {
         null
     }
-    var decodedBitmap by remember(displayed.id, decodePath, revision) {
+    var decodedBitmap by remember(displayed.id, decodePath) {
         mutableStateOf(decodePath?.let { ImageResultImageLoader.cached(it) })
     }
-    LaunchedEffect(displayed.id, decodePath, revision) {
+    LaunchedEffect(displayed.id, decodePath) {
         val path = decodePath ?: return@LaunchedEffect
         if (decodedBitmap != null) return@LaunchedEffect
         val decoded = withContext(Dispatchers.IO) { ImageResultImageLoader.load(path) }
         decodedBitmap = decoded
     }
 
-    val imageAvailable = !displayed.isGenerating &&
-        displayed.error == null &&
-        decodePath != null &&
-        decodedBitmap != null
-    val redrawAction = remember(displayed, revision, state.conversationEpoch, imageAvailable) {
-        if (imageAvailable) callbacks.imageReseedAction?.invoke(displayed) else null
+    val decodedImage = decodedBitmap?.takeIf { !it.isRecycled }
+    val availablePath = decodePath?.takeIf { decodedImage != null }
+    val redrawAction = remember(displayed, revision, state.conversationEpoch, availablePath) {
+        if (availablePath != null) callbacks.imageReseedAction?.invoke(displayed) else null
     }
 
     val params = buildList {
@@ -2084,9 +2108,9 @@ private fun ImageResultItem(
                 }
 
                 val shownBitmap = if (displayed.isGenerating) {
-                    displayed.previewBitmap
+                    displayed.previewBitmap?.takeIf { !it.isRecycled }
                 } else if (displayed.error == null) {
-                    decodedBitmap
+                    decodedImage
                 } else {
                     null
                 }
@@ -2102,16 +2126,15 @@ private fun ImageResultItem(
                             .coerceAtMost(420f)
                             .coerceAtLeast(1f)
                             .dp
-                        val imageModifier = if (imageAvailable && decodePath != null) {
-                            val path = decodePath
+                        val imageModifier = if (availablePath != null) {
                             Modifier
                                 .fillMaxWidth()
                                 .height(imageHeight)
                                 .combinedClickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
-                                    onClick = { callbacks.onImageClick?.invoke(path) },
-                                    onLongClick = { callbacks.onImageLongClick?.invoke(path) },
+                                    onClick = { callbacks.onImageClick?.invoke(availablePath) },
+                                    onLongClick = { callbacks.onImageLongClick?.invoke(availablePath) },
                                 )
                         } else {
                             Modifier
@@ -2127,8 +2150,7 @@ private fun ImageResultItem(
                     }
                 }
 
-                if (imageAvailable && decodePath != null) {
-                    val path = decodePath
+                if (availablePath != null) {
                     Text(
                         text = stringResource(R.string.image_result_hint),
                         modifier = Modifier
@@ -2137,7 +2159,7 @@ private fun ImageResultItem(
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
-                                onClick = { callbacks.onImageClick?.invoke(path) },
+                                onClick = { callbacks.onImageClick?.invoke(availablePath) },
                             )
                             .padding(horizontal = 6.dp, vertical = 4.dp),
                         color = colors.primary,
@@ -2282,6 +2304,7 @@ private fun syncTextSelectability(view: TextView, isGenerating: Boolean) {
 @Composable
 private fun MarkdownTextView(
     markdown: String,
+    viewId: Int,
     renderer: Markwon,
     useTables: Boolean,
     tablePlugin: TablePlugin?,
@@ -2291,7 +2314,10 @@ private fun MarkdownTextView(
     lineSpacingMultiplier: Float,
     viewAlpha: Float = 1f,
     modifier: Modifier = Modifier,
+    onContentLayoutChanged: () -> Unit,
 ) {
+    val notifyLayoutChanged = rememberUpdatedState(onContentLayoutChanged)
+    val tablesActive = rememberUpdatedState(useTables)
     val slot = remember(tablePlugin) { MarkdownSlot(tablePlugin) }
     DisposableEffect(slot) {
         onDispose { slot.release() }
@@ -2300,10 +2326,16 @@ private fun MarkdownTextView(
         modifier = modifier,
         factory = { context ->
             TextView(context).apply {
+                id = viewId
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 )
+                addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                    if (tablesActive.value && bottom - top != oldBottom - oldTop) {
+                        notifyLayoutChanged.value()
+                    }
+                }
                 breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
                 setLineSpacing(0f, lineSpacingMultiplier)
@@ -2356,6 +2388,7 @@ private fun ReplyFileButton(
         modifier = modifier.size(48.dp),
         factory = { context ->
             AppCompatImageButton(context).apply {
+                id = R.id.btn_reply_file
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2479,13 +2512,27 @@ private fun findActivity(context: Context): Activity? {
     return current as? Activity
 }
 
-private object ImageResultImageLoader {
+internal object ImageResultImageLoader {
     private val cache = LruCache<String, Bitmap>(6)
+    private var cacheGeneration = 0L
 
-    fun cached(path: String): Bitmap? = cache.get(path)
+    @Synchronized
+    fun clear() {
+        cacheGeneration++
+        cache.evictAll()
+    }
 
-    fun load(path: String): Bitmap? =
-        cache.get(path) ?: runCatching { ImageOutput.decodeForDisplay(path) }
-            .getOrNull()
-            ?.also { cache.put(path, it) }
+    fun cached(path: String): Bitmap? = cache.get(path)?.takeIf { !it.isRecycled }
+
+    fun load(path: String): Bitmap? {
+        val generationAtStart = synchronized(this) {
+            cached(path)?.let { return it }
+            cacheGeneration
+        }
+        val decoded = runCatching { ImageOutput.decodeForDisplay(path) }.getOrNull() ?: return null
+        synchronized(this) {
+            if (generationAtStart == cacheGeneration) cache.put(path, decoded)
+        }
+        return decoded
+    }
 }

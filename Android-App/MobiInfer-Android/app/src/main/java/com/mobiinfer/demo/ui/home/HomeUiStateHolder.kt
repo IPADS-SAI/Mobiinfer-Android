@@ -66,22 +66,18 @@ internal class HomeUiStateHolder(versionLabel: String) {
         inputBar = transform(inputBar)
     }
 
-    fun screenState(): HomeScreenState = HomeScreenState(
-        topChrome = HomeTopChromeState(
-            topBar = topBar,
-            localApiCapsule = localApiCapsule,
-            imageApiCapsule = imageApiCapsule,
-        ),
-        inputBar = inputBar,
-        drawer = HomeDrawerUiState(
-            conversations = drawerContent.conversations,
-            selection = drawerContent.selection,
-            roleBadge = drawerRoleBadge,
-            compactContext = drawerCompactContext,
-            versionLabel = drawerVersionLabel,
-        ),
-        loading = loading,
-        drawerVisible = drawerVisible,
+    fun topChromeState(): HomeTopChromeState = HomeTopChromeState(
+        topBar = topBar,
+        localApiCapsule = localApiCapsule,
+        imageApiCapsule = imageApiCapsule,
+    )
+
+    fun drawerState(): HomeDrawerUiState = HomeDrawerUiState(
+        conversations = drawerContent.conversations,
+        selection = drawerContent.selection,
+        roleBadge = drawerRoleBadge,
+        compactContext = drawerCompactContext,
+        versionLabel = drawerVersionLabel,
     )
 
     val documentUiPort: DocumentAttachmentUiPort = object : DocumentAttachmentUiPort {

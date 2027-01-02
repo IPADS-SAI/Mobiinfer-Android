@@ -1,6 +1,5 @@
 package com.mobiinfer.demo
 
-import android.content.Intent
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -33,8 +32,8 @@ class ChatDownloadScopeTest {
                         .get(activity) as Lazy<*>
                     val coordinator = delegate.value as ChatPromptExecutionCoordinator
                     coordinator.generationJob = generation
-                    activity.startActivity(Intent(activity, ModelManagerActivity::class.java))
                 }
+                HomeAccessibility().click("btn_model_manager")
                 manager = managerMonitor.waitForActivityWithTimeout(10_000) as ModelManagerActivity
                 await("chat to be covered by Model Manager") { scenario.state == Lifecycle.State.CREATED }
                 assertTrue(generation.isActive)
@@ -69,13 +68,9 @@ class ChatDownloadScopeTest {
                 }
                 scenario.awaitCard { !it.downloading }
 
-                scenario.onActivity {
-                    val coordinator = it.inlineDownloadCoordinator
-                    val prompt = downloadCard(it)
-                    assertFalse(coordinator.isDownloading)
-                    assertFalse(prompt.downloading)
-                    coordinator.onAction(prompt, DownloadAction.START)
-                }
+                scenario.onActivity { assertFalse(it.inlineDownloadCoordinator.isDownloading) }
+                val ui = HomeAccessibility()
+                ui.click("btn_download_confirm")
                 scenario.awaitCard { it.downloading }
 
                 scenario.onActivity {
@@ -88,32 +83,20 @@ class ChatDownloadScopeTest {
                     ModelDownloadController.publishProgress(model.id, "Matching model", 0.4f)
                     ModelDownloadController.publishProgress(otherModelId, "Other model", 0.8f)
                 }
-                await("matching transfer progress on the active card") {
-                    var matched = false
-                    scenario.onActivity { activity ->
-                        val state = activity.chatListState()
-                        val card = state.currentList
-                            .filterIsInstance<ChatMessage.ModelDownloadPrompt>()
-                            .single()
-                        val progress = state.latestDownloadProgress
-                        matched = state.activeDownloadId == card.id &&
-                            card.downloading && !card.paused &&
-                            progress != null &&
-                            progress.first == 0.4f &&
-                            progress.second == "Matching model"
-                    }
-                    matched
+                ui.node("progress_download") { it.rangeInfo?.current == 0.4f }
+                ui.node("btn_download_pause") {
+                    it.isEnabled && it.text?.toString() == app.getString(R.string.model_pause)
                 }
-
-                scenario.onActivity { activity ->
-                    val state = activity.chatListState()
-                    val prompt = downloadCard(activity)
-                    val fraction = state.latestDownloadProgress?.first ?: prompt.fraction
-                    assertEquals(40, (fraction * 100f).toInt().coerceIn(0, 100))
-                    assertTrue(prompt.canStop && !prompt.paused)
-                    activity.inlineDownloadCoordinator.onAction(prompt, DownloadAction.CANCEL)
-                    assertTrue(ModelDownloadController.isRunning(model.id))
+                ui.node("btn_download_cancel") {
+                    it.isEnabled && it.text?.toString() == app.getString(R.string.download_cancel_task)
                 }
+                ui.click("btn_download_cancel")
+                await("discard confirmation") {
+                    instrumentation.uiAutomation.rootInActiveWindow
+                        ?.findAccessibilityNodeInfosByViewId("android:id/button1")
+                        ?.any { it.isVisibleToUser } == true
+                }
+                assertTrue(ModelDownloadController.isRunning(model.id))
             }
         } finally {
             for (id in listOf(model.id, otherModelId)) {

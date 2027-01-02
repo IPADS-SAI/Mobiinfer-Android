@@ -21,7 +21,7 @@ class HomeUiStateHolderTest {
 
         holder.setInputText("hello")
         assertEquals("hello", holder.inputController.getText())
-        assertEquals("hello", holder.screenState().inputBar.input.value.text)
+        assertEquals("hello", holder.inputBar.input.value.text)
         assertEquals(1, notifications)
 
         holder.updateInputValue(TextFieldValue("hello world", TextRange(0, 5)))
@@ -95,19 +95,18 @@ class HomeUiStateHolderTest {
         holder.drawerCompactContext = com.mobiinfer.demo.ui.home.HomeDrawerCompactContextState(canCompactNow = true)
         holder.loading = com.mobiinfer.demo.ui.home.HomeScreenLoadingState(visible = true, message = "Loading")
 
-        val state = holder.screenState()
-        assertEquals(R.string.app_title, state.topChrome.topBar.titleRes)
-        assertEquals("v-1.2.3", state.drawer.versionLabel)
-        assertTrue(state.drawer.compactContext.canCompactNow)
-        assertTrue(state.loading.visible)
-        assertEquals("Loading", state.loading.message)
-        assertTrue(state.drawerVisible)
+        assertEquals(R.string.app_title, holder.topChromeState().topBar.titleRes)
+        assertEquals("v-1.2.3", holder.drawerState().versionLabel)
+        assertTrue(holder.drawerState().compactContext.canCompactNow)
+        assertTrue(holder.loading.visible)
+        assertEquals("Loading", holder.loading.message)
+        assertTrue(holder.drawerVisible)
     }
 
     @Test
     fun holdToTalkHudStateProjectsThroughInputBar() {
         val holder = HomeUiStateHolder(versionLabel = "v-test")
-        assertFalse(holder.screenState().inputBar.holdToTalkHud.visible)
+        assertFalse(holder.inputBar.holdToTalkHud.visible)
         holder.updateInput { st ->
             st.copy(
                 holdToTalkHud = HomeHoldToTalkHudUiState(
@@ -117,14 +116,14 @@ class HomeUiStateHolderTest {
                 )
             )
         }
-        val hud = holder.screenState().inputBar.holdToTalkHud
+        val hud = holder.inputBar.holdToTalkHud
         assertTrue(hud.visible)
         assertTrue(hud.cancelling)
         assertEquals(1234L, hud.startedAtElapsedRealtime)
         holder.holdToTalkLevel.floatValue = 0.5f
         assertEquals(0.5f, holder.holdToTalkLevel.floatValue, 0f)
-        assertTrue(holder.screenState().inputBar.holdToTalkHud.visible)
+        assertTrue(holder.inputBar.holdToTalkHud.visible)
         holder.updateInput { st -> st.copy(holdToTalkHud = HomeHoldToTalkHudUiState()) }
-        assertFalse(holder.screenState().inputBar.holdToTalkHud.visible)
+        assertFalse(holder.inputBar.holdToTalkHud.visible)
     }
 }

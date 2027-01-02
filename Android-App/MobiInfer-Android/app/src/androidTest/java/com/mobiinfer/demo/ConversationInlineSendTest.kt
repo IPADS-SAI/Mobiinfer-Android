@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inspector.WindowInspector
 import android.widget.Button
 import android.widget.ListPopupWindow
@@ -11,8 +12,6 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
-import com.mobiinfer.demo.ui.home.HomeChatListCallbacks
-import com.mobiinfer.demo.ui.home.HomeScreenCallbacks
 import com.mobiinfer.demo.ui.home.HomeUiStateHolder
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
@@ -67,7 +66,7 @@ class ConversationInlineSendTest {
         val popupField = ChatModelSessionCoordinator::class.java.getDeclaredField("activeModelSelectorPopup")
             .apply { isAccessible = true }
         fun popup(activity: MainActivity) = popupField.get(activity.modelSessionCoordinator) as? ListPopupWindow
-        onActivity { it.homeCallbacks().topChrome.onModelSelectClick() }
+        HomeAccessibility().click("btn_model_select")
         await("toolbar model selector") { popup(it)?.isShowing == true }
         onActivity {
             val menu = requireNotNull(popup(it))
@@ -317,10 +316,9 @@ class ConversationInlineSendTest {
             resume.complete(Unit)
             runBlocking { withTimeout(10_000) { requireNotNull(inline).join() } }
             assertEquals(listOf("A 1"), ConversationStore.toHistoryTurns(saved).map { it.text })
+            if (failLoad) HomeAccessibility().node("et_input") { it.text?.toString() == prompt }
             scenario.onActivity {
-                if (failLoad) {
-                    assertEquals(prompt, it.inputText())
-                } else {
+                if (!failLoad) {
                     val image = it.messages().filterIsInstance<ChatMessage.UserMessage>().last()
                     assertEquals(prompt, image.text)
                     assertFalse(image.isPrefilling)
@@ -366,9 +364,7 @@ class ConversationInlineSendTest {
             fail.complete(Unit)
         }
         runBlocking { withTimeout(10_000) { requireNotNull(first).join() } }
-        scenario.onActivity {
-            assertEquals(prompt, it.inputText())
-        }
+        HomeAccessibility().node("et_input") { it.text?.toString() == prompt }
         val replay = CompletableDeferred<List<ChatHistoryTurn>>()
         scenario.onActivity { activity ->
             activity.modelSessionCoordinator.pendingPrompt = prompt
@@ -411,8 +407,13 @@ class ConversationInlineSendTest {
                 WelcomeAction.KEEP -> Unit
                 // Exercise the UI step after a successful engine clear without loading weights.
                 WelcomeAction.CLEAR -> activity.call("clearChatUI", false)
-                WelcomeAction.NEW_DRAFT -> activity.call("startNewConversation")
+                WelcomeAction.NEW_DRAFT -> Unit
             }
+        }
+        if (action == WelcomeAction.NEW_DRAFT) {
+            val ui = HomeAccessibility()
+            ui.click("btn_menu")
+            ui.click("btn_drawer_new_chat")
         }
         scenario.recreate()
         scenario.await("conversation recreation") { !field("isLoadingConversation").getBoolean(it) }
@@ -464,20 +465,22 @@ class ConversationInlineSendTest {
 
     @Test
     fun switchingChatsDetachesTheDownloadCardAndItsPendingSend() = withChats { scenario ->
-        lateinit var cancel: () -> Unit
+        val ui = HomeAccessibility()
         scenario.onActivity {
             it.modelSessionCoordinator.pendingPrompt = "Pending download in A"
             it.inlineDownloadCoordinator.showDownloadPrompt(LlamaEngine.getSelectedModel(app))
-            cancel = it.bindCancelAction(expectedId = 2L)
-            it.call("openConversation", b, false, false)
+            it.assertDownloadCardId(2L)
         }
+        val cancel = ui.node("btn_download_cancel")
+        scenario.onActivity { it.call("openConversation", b, false, false) }
         scenario.awaitChat(b)
+        ui.assertAbsent("btn_download_cancel")
         scenario.onActivity {
             assertNull(it.modelSessionCoordinator.pendingPrompt)
-            // A stale cancel action must never use card 2 to remove B's message 2
-            // or disturb a subsequent send in B.
             it.modelSessionCoordinator.pendingPrompt = "Pending send from B"
-            cancel()
+        }
+        cancel.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        scenario.onActivity {
             assertEquals("Pending send from B", it.modelSessionCoordinator.pendingPrompt)
             it.modelSessionCoordinator.pendingPrompt = null
         }
@@ -486,34 +489,35 @@ class ConversationInlineSendTest {
     @Test
     fun staleCancelCannotDismissAnotherChatsIdenticalDownloadCard() = withChats(aSize = kept.size) { scenario ->
         val model = LlamaEngine.getSelectedModel(app)
-        lateinit var cancelA: () -> Unit
+        val ui = HomeAccessibility()
         scenario.onActivity {
             it.modelSessionCoordinator.pendingPrompt = "Pending download in A"
             it.inlineDownloadCoordinator.showDownloadPrompt(model)
-            cancelA = it.bindCancelAction(expectedId = 5L)
-            it.call("openConversation", b, false, false)
+            it.assertDownloadCardId(5L)
         }
+        val cancelA = ui.node("btn_download_cancel")
+        scenario.onActivity { it.call("openConversation", b, false, false) }
         scenario.awaitChat(b)
         scenario.onActivity {
             it.modelSessionCoordinator.pendingPrompt = "Draft in B"
             it.inlineDownloadCoordinator.showDownloadPrompt(model)
-            val cancelB = it.bindCancelAction(expectedId = 5L)
-            cancelA()
+            it.assertDownloadCardId(5L)
+        }
+        ui.node("btn_download_cancel")
+        cancelA.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        scenario.onActivity {
             assertTrue("B's card was removed by A", it.inlineDownloadCoordinator.hasActiveCard)
             assertEquals("Draft in B", it.modelSessionCoordinator.pendingPrompt)
-            cancelB()
-            assertFalse(it.inlineDownloadCoordinator.hasActiveCard)
-            assertEquals("Draft in B", it.inputText())
         }
+        ui.click("btn_download_cancel")
+        ui.assertAbsent("btn_download_cancel")
+        ui.node("et_input") { it.text?.toString() == "Draft in B" }
+        scenario.onActivity { assertFalse(it.inlineDownloadCoordinator.hasActiveCard) }
     }
 
-    // Keep the actual bound callback alive across list updates, independent of row recycling.
-    private fun MainActivity.bindCancelAction(expectedId: Long): () -> Unit {
+    private fun MainActivity.assertDownloadCardId(expectedId: Long) {
         val card = messages().filterIsInstance<ChatMessage.ModelDownloadPrompt>().single()
         assertEquals(expectedId, card.id)
-        val callbacks = field("homeChatListCallbacks").get(this) as HomeChatListCallbacks
-        val onDownloadAction = requireNotNull(callbacks.onDownloadAction)
-        return { onDownloadAction(card, DownloadAction.CANCEL) }
     }
 
     private fun withChats(aSize: Int = 1, exercise: (ActivityScenario<MainActivity>) -> Unit) {
@@ -558,11 +562,6 @@ class ConversationInlineSendTest {
 
     private fun MainActivity.homeUi(): HomeUiStateHolder =
         field("homeUi").get(this) as HomeUiStateHolder
-
-    private fun MainActivity.homeCallbacks(): HomeScreenCallbacks =
-        field("homeCallbacks").get(this) as HomeScreenCallbacks
-
-    private fun MainActivity.inputText(): String = homeUi().inputText()
 
     private fun MainActivity.inputEnabled(): Boolean = homeUi().inputBar.input.enabled
 

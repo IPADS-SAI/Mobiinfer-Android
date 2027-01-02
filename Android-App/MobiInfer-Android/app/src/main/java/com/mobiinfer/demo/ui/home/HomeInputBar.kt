@@ -397,12 +397,13 @@ fun rememberHomeInputBarController(): HomeInputBarController =
 
 @Composable
 fun HomeInputBar(
-    state: HomeInputBarUiState,
+    readState: () -> HomeInputBarUiState,
     callbacks: HomeInputBarCallbacks,
     modifier: Modifier = Modifier,
     controller: HomeInputBarController = rememberHomeInputBarController(),
     holdToTalkLevel: State<Float> = remember { mutableFloatStateOf(0f) },
 ) {
+    val state = readState()
     val background = colorResource(R.color.background)
     val primary = colorResource(R.color.primary)
     val onSurfaceVariant = colorResource(R.color.on_surface_variant)
@@ -458,14 +459,16 @@ fun HomeInputBar(
                         CapabilityToggleButton(
                             checked = state.think.checked,
                             labelRes = R.string.think_toggle,
+                            modifier = Modifier.homeResourceId("btn_think"),
                             onClick = callbacks.onThinkClick,
                         )
                     }
                     if (state.webSearch.visible) {
-                        Spacer(Modifier.width(6.dp))
+                        if (state.think.visible) Spacer(Modifier.width(6.dp))
                         CapabilityToggleButton(
                             checked = state.webSearch.checked,
                             labelRes = R.string.web_search_toggle,
+                            modifier = Modifier.homeResourceId("btn_web_search"),
                             onClick = callbacks.onWebSearchClick,
                         )
                     }
@@ -570,6 +573,7 @@ fun HomeInputBar(
                         enabled = state.voiceModeToggle.enabled,
                         alpha = 1f,
                         onClick = callbacks.onVoiceModeToggleClick,
+                        modifier = Modifier.homeResourceId("btn_voice_toggle"),
                     )
                 }
 
@@ -587,7 +591,7 @@ fun HomeInputBar(
                     HoldToTalkButton(
                         state = holdToTalk,
                         callbacks = callbacks,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).homeResourceId("btn_hold_to_talk"),
                     )
                 }
 
@@ -599,6 +603,9 @@ fun HomeInputBar(
                     width = 40.dp,
                     height = 40.dp,
                     onClick = callbacks.onDocumentClick,
+                    modifier = Modifier.homeResourceId(
+                        if (state.imageButton.visible) "btn_document" else "btn_attach",
+                    ),
                     endMargin = 2.dp,
                 )
                 ButtonStateIcon(
@@ -609,6 +616,7 @@ fun HomeInputBar(
                     width = 40.dp,
                     height = 40.dp,
                     onClick = callbacks.onImageClick,
+                    modifier = Modifier.homeResourceId("btn_attach"),
                     endMargin = 2.dp,
                 )
                 ButtonStateIcon(
@@ -657,6 +665,7 @@ fun HomeInputBar(
                         enabled = state.sendButton.enabled,
                         alpha = state.sendButton.alpha,
                         onClick = callbacks.onSendClick,
+                        modifier = Modifier.homeResourceId("btn_send"),
                     )
                 }
             }
@@ -669,6 +678,7 @@ private fun CapabilityToggleButton(
     checked: Boolean,
     @StringRes labelRes: Int,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val primary = colorResource(R.color.primary)
     val primaryContainer = colorResource(R.color.primary_container)
@@ -683,7 +693,7 @@ private fun CapabilityToggleButton(
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .toggleable(
                 value = checked,
@@ -807,8 +817,8 @@ private fun TonalChipButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val containerColor = colorResource(R.color.secondary_container)
-    val contentColor = colorResource(R.color.on_secondary_container)
+    val containerColor = colorResource(R.color.surface_container_highest)
+    val contentColor = colorResource(R.color.on_surface)
     val shape = RoundedCornerShape(15.dp)
     val interactionSource = remember { MutableInteractionSource() }
 
@@ -817,6 +827,7 @@ private fun TonalChipButton(
             .height(30.dp)
             .clip(shape)
             .background(containerColor, shape)
+            .border(1.dp, colorResource(R.color.outline_variant), shape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = ripple(
@@ -950,6 +961,7 @@ private fun InputTextField(
             onValueChange = callbacks.onInputValueChange,
             enabled = state.enabled,
             modifier = modifier
+                .homeResourceId("et_input")
                 .heightIn(min = 48.dp)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
                 .focusRequester(focusRequester)
@@ -1069,6 +1081,24 @@ private fun HoldToTalkHud(
     }
 }
 
+internal class HoldToTalkGesture {
+    private var submit = false
+    val cancelled: Boolean get() = !submit
+
+    /** Returns true when a pointer event ends the gesture. */
+    fun onPointer(
+        pressed: Boolean?,
+        consumed: Boolean,
+        secondaryPointerDown: Boolean,
+        pastThreshold: Boolean,
+    ): Boolean {
+        if (pressed == null || consumed || secondaryPointerDown) return true
+        if (pressed) return false
+        submit = !pastThreshold
+        return true
+    }
+}
+
 @Composable
 private fun HoldToTalkButton(
     state: HomeHoldToTalkUiState,
@@ -1102,7 +1132,7 @@ private fun HoldToTalkButton(
             .pointerInput(Unit) {
                 val cancelThresholdPx = 80.dp.toPx()
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown()
                     if (!currentEnabled) return@awaitEachGesture
                     down.consume()
                     val pointerId = down.id
@@ -1114,73 +1144,50 @@ private fun HoldToTalkButton(
                         interactionSource.tryEmit(press)
                         pressInteraction = press
                     }
-                    var cancelled = false
-                    var ended = false
+                    var slideCancelled = false
+                    val gesture = HoldToTalkGesture()
                     try {
                         while (true) {
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull { it.id == pointerId }
-                            if (change == null) {
-                                if (!ended) {
-                                    ended = true
-                                    currentCallbacks.onHoldToTalkEnd(true)
-                                }
-                                return@awaitEachGesture
-                            }
                             val secondaryPointerDown = event.changes.any {
                                 it.id != pointerId && it.pressed
                             }
-                            if (secondaryPointerDown) {
-                                change.consume()
-                                if (!ended) {
-                                    ended = true
-                                    currentCallbacks.onHoldToTalkEnd(true)
-                                }
-                                return@awaitEachGesture
-                            }
-                            if (!change.pressed) {
-                                val upCancelled = startY - change.position.y >= cancelThresholdPx
-                                change.consume()
-                                if (!ended) {
-                                    ended = true
-                                    currentCallbacks.onHoldToTalkEnd(upCancelled)
-                                }
-                                pressInteraction?.let { press ->
-                                    if (upCancelled) {
+                            val pastThreshold = change != null &&
+                                startY - change.position.y >= cancelThresholdPx
+                            val ended = gesture.onPointer(
+                                pressed = change?.pressed,
+                                consumed = change?.isConsumed == true,
+                                secondaryPointerDown = secondaryPointerDown,
+                                pastThreshold = pastThreshold,
+                            )
+                            if (change != null && !change.isConsumed) change.consume()
+                            if (ended) break
+                            if (started && pastThreshold != slideCancelled) {
+                                slideCancelled = pastThreshold
+                                currentCallbacks.onHoldToTalkCancelChanged(slideCancelled)
+                                if (slideCancelled) {
+                                    pressInteraction?.let { press ->
                                         interactionSource.tryEmit(PressInteraction.Cancel(press))
-                                    } else {
-                                        interactionSource.tryEmit(PressInteraction.Release(press))
                                     }
                                     pressInteraction = null
-                                }
-                                return@awaitEachGesture
-                            }
-                            if (started) {
-                                val nowCancelled = startY - change.position.y >= cancelThresholdPx
-                                if (nowCancelled != cancelled) {
-                                    cancelled = nowCancelled
-                                    currentCallbacks.onHoldToTalkCancelChanged(cancelled)
-                                    if (cancelled) {
-                                        pressInteraction?.let { press ->
-                                            interactionSource.tryEmit(PressInteraction.Cancel(press))
-                                            pressInteraction = null
-                                        }
-                                    } else if (pressInteraction == null) {
-                                        val press = PressInteraction.Press(change.position)
-                                        interactionSource.tryEmit(press)
-                                        pressInteraction = press
-                                    }
+                                } else {
+                                    val press = PressInteraction.Press(requireNotNull(change).position)
+                                    interactionSource.tryEmit(press)
+                                    pressInteraction = press
                                 }
                             }
-                            change.consume()
                         }
                     } finally {
                         pressInteraction?.let { press ->
-                            interactionSource.tryEmit(PressInteraction.Cancel(press))
+                            val interaction = if (gesture.cancelled) {
+                                PressInteraction.Cancel(press)
+                            } else {
+                                PressInteraction.Release(press)
+                            }
+                            interactionSource.tryEmit(interaction)
                         }
-                        if (!ended) {
-                            currentCallbacks.onHoldToTalkEnd(true)
-                        }
+                        currentCallbacks.onHoldToTalkEnd(gesture.cancelled)
                     }
                 }
             }

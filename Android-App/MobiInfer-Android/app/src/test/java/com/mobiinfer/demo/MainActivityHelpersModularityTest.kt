@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -97,6 +98,21 @@ class MainActivityHelpersModularityTest {
         assertEquals(
             R.string.download_prompt_incomplete,
             ChatStreamErrorFormatter.missingModelPromptMessageRes(ggufMissing = true, mmprojMissing = false),
+        )
+    }
+
+    @Test
+    fun composerFocusDoesNotForceChatToBottom() {
+        val pkg = "src/main/java/com/mobiinfer/demo"
+        val sourceDir = listOf(File(pkg), File("app/$pkg")).first { it.isDirectory }
+        val activity = File(sourceDir, "MainActivity.kt").readText()
+        val focusCallback = activity.substringAfter("onInputFocusChanged = {", "")
+            .substringBefore("\n                },", "")
+
+        assertTrue("Expected the composer focus callback", focusCallback.isNotBlank())
+        assertFalse(
+            "Focusing the composer must preserve the chat scroll position",
+            focusCallback.contains("scrollToBottom"),
         )
     }
 

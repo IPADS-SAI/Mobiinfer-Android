@@ -5,7 +5,6 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.mobiinfer.demo.ui.home.HomeScreenCallbacks
 import com.mobiinfer.demo.ui.home.HomeUiStateHolder
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
@@ -45,47 +44,20 @@ class BulkDeleteDuringModelLoadTest {
                         homeUi().drawerContent.conversations.size == ids.size &&
                         homeUi().drawerContent.selection.selectModeEnabled
                 }
-                scenario.onActivity { activity ->
-                    activity.homeCallbacks().topChrome.onMenuClick()
-                    assertTrue(activity.homeUi().drawerVisible)
-                    val drawer = activity.homeCallbacks().drawer
-                    val initial = activity.homeUi().drawerContent.selection
-                    assertTrue(initial.selectModeEnabled)
-                    assertFalse(initial.isSelecting)
-
-                    drawer.onToggleSelectMode()
-                    val selecting = activity.homeUi().drawerContent.selection
-                    assertTrue(selecting.isSelecting)
-                    assertTrue(selecting.selectModeEnabled)
-                    assertFalse(selecting.bulkDeleteEnabled)
-
-                    drawer.onToggleSelectAll()
-                    val allSelected = activity.homeUi().drawerContent.selection
-                    assertTrue(allSelected.allChecked)
-                    assertEquals(ids.size, allSelected.checkedCount)
-                    assertTrue(allSelected.bulkDeleteEnabled)
-
-                    drawer.onToggleSelectAll()
-                    val noneSelected = activity.homeUi().drawerContent.selection
-                    assertFalse(noneSelected.allChecked)
-                    assertEquals(0, noneSelected.checkedCount)
-                    assertFalse(noneSelected.bulkDeleteEnabled)
-
-                    drawer.onToggleSelectAll()
-                    val allAgain = activity.homeUi().drawerContent.selection
-                    assertTrue(allAgain.allChecked)
-                    assertTrue(allAgain.bulkDeleteEnabled)
-                    drawer.onBulkDelete()
-                }
+                val ui = HomeAccessibility()
+                ui.click("btn_menu")
+                ui.click("btn_drawer_select")
+                assertFalse(ui.node("btn_drawer_delete").isEnabled)
+                ui.click("btn_conv_select_all")
+                ui.node("btn_drawer_delete") { it.isEnabled }
+                ui.click("btn_conv_select_all")
+                ui.node("btn_drawer_delete") { !it.isEnabled }
+                ui.click("btn_conv_select_all")
+                ui.click("btn_drawer_delete")
                 pressDialogButton("button2")
                 await(scenario, "the cancelled dialog to close") { hasWindowFocus() }
                 assertEquals(ids, ConversationStore.list(app).map { it.id }.toSet())
-                scenario.onActivity { activity ->
-                    val selection = activity.homeUi().drawerContent.selection
-                    assertTrue(selection.bulkDeleteEnabled)
-                    assertEquals(ids.size, selection.checkedCount)
-                    activity.homeCallbacks().drawer.onBulkDelete()
-                }
+                ui.click("btn_drawer_delete")
                 pressDialogButton("button1")
                 await(scenario, "a new empty draft after confirmation") {
                     currentId() != null && currentId() !in ids &&
@@ -138,12 +110,11 @@ class BulkDeleteDuringModelLoadTest {
                     "Use a test app with no weights for the selected chat model",
                     model.isImage || LlamaEngine.modelsExist(app, model),
                 )
+                val ui = HomeAccessibility()
+                ui.setText("Pending text from A")
+                ui.click("btn_send")
+                ui.node("btn_download_cancel")
                 scenario.onActivity { activity ->
-                    activity.call(
-                        "beginModelFlow",
-                        arrayOf(String::class.java, ImageRequest::class.java, DocumentTextExtractor.ExtractedDocument::class.java),
-                        "Pending text from A", null, null,
-                    )
                     // Resume at the same entry point as a completed model download.
                     assertTrue(activity.inlineDownloadCoordinator.hasActiveCard)
                     activity.inlineDownloadCoordinator.removeDownloadPrompt()
@@ -172,16 +143,22 @@ class BulkDeleteDuringModelLoadTest {
                         "A's temporary message ID must collide with B's stored ID",
                         bMessages.any { it.id == placeholder.id },
                     )
-                    activity.call("confirmDeleteConversations", arrayOf(Set::class.java), setOf(a, c))
                 }
+                ui.click("btn_menu")
+                ui.click("btn_drawer_select")
+                for (title in listOf("A first message", "C first message")) {
+                    ui.click("cb_conv_select") { it.contentDescription?.toString() == title }
+                }
+                ui.click("btn_drawer_delete")
                 pressDialogButton("button1")
                 await(scenario, "the unselected chat B to open") {
                     currentId() == b && chatMessages() == bMessages
                 }
-                scenario.onActivity { it.homeUi().setInputText("Unsent text in B") }
+                ui.setText("Unsent text in B")
                 releaseLoad.complete(Unit)
                 runBlocking { withTimeout(10_000) { checkNotNull(loadJob).join() } }
                 assertTrue("The detached load must finish after the deletion", deliveredLoadResult)
+                ui.node("et_input") { it.text?.toString() == "Unsent text in B" }
 
                 scenario.onActivity { activity ->
                     assertFalse("The stale load must not prepare a system prompt", preparedPrompt)
@@ -250,9 +227,6 @@ class BulkDeleteDuringModelLoadTest {
         (field("messages") as List<*>).filterIsInstance<ChatMessage>()
 
     private fun MainActivity.homeUi(): HomeUiStateHolder = field("homeUi") as HomeUiStateHolder
-
-    private fun MainActivity.homeCallbacks(): HomeScreenCallbacks =
-        field("homeCallbacks") as HomeScreenCallbacks
 
     private fun MainActivity.field(name: String): Any? =
         javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)

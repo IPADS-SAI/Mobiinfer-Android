@@ -232,6 +232,7 @@ private fun DrawerNewConversationButton(onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
+            .homeResourceId("btn_drawer_new_chat")
             .fillMaxWidth()
             .padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
             .height(44.dp)
@@ -291,7 +292,7 @@ private fun DrawerSectionHeader(
                 ),
                 onClick = callbacks::onToggleSelectAll,
                 enabled = true,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).homeResourceId("btn_conv_select_all"),
                 horizontalPadding = 4.dp,
             )
             DrawerTextButton(
@@ -301,13 +302,14 @@ private fun DrawerSectionHeader(
                 ),
                 onClick = callbacks::onBulkDelete,
                 enabled = selection.bulkDeleteEnabled,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).homeResourceId("btn_drawer_delete"),
                 horizontalPadding = 4.dp,
             )
             DrawerTextButton(
                 text = stringResource(R.string.cancel),
                 onClick = callbacks::onToggleSelectMode,
                 enabled = selection.selectModeEnabled,
+                modifier = Modifier.homeResourceId("btn_drawer_select"),
                 horizontalPadding = 12.dp,
             )
         } else {
@@ -323,6 +325,7 @@ private fun DrawerSectionHeader(
                 text = stringResource(R.string.batch_delete_conversations),
                 onClick = callbacks::onToggleSelectMode,
                 enabled = selection.selectModeEnabled,
+                modifier = Modifier.homeResourceId("btn_drawer_select"),
                 horizontalPadding = 12.dp,
             )
         }
@@ -447,6 +450,7 @@ private fun DrawerConversationRow(
                     onCheckedChange = { callbacks.onToggleConversationSelection(item.id) },
                     modifier = Modifier
                         .size(48.dp)
+                        .homeResourceId("cb_conv_select")
                         .semantics { contentDescription = item.title },
                     colors = CheckboxDefaults.colors(
                         checkedColor = colorResource(R.color.primary),
@@ -467,6 +471,7 @@ private fun DrawerDeleteButton(onClick: () -> Unit) {
     val rippleColor = drawerRowRippleColor()
     Box(
         modifier = Modifier
+            .homeResourceId("btn_conv_delete")
             .size(32.dp)
             .alpha(0.50f)
             .clickable(

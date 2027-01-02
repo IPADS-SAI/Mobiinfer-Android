@@ -29,6 +29,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -45,7 +46,6 @@ import com.google.android.material.color.MaterialColors
 import com.mobiinfer.demo.tools.AgentToolsCoordinator
 import com.mobiinfer.demo.tools.AgentToolsPrefsStore
 import com.mobiinfer.demo.ui.home.*
-import io.noties.markwon.Markwon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -53,8 +53,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
@@ -92,15 +94,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var homeCallbacks: HomeScreenCallbacks
     private lateinit var homeChatListState: HomeChatListState
     private lateinit var homeChatListCallbacks: HomeChatListCallbacks
-    private lateinit var homeMarkwon: Markwon
-    private lateinit var homeStreamingMarkwon: Markwon
+    private lateinit var homeMarkdownRenderers: HomeMarkdownRenderers
     private lateinit var homeScrollController: HomeChatScrollController
     private lateinit var homeListState: LazyListState
+    private var restoreScrollJob: Job? = null
     private var pendingRestoredListIndex: Int? = null
     private var pendingRestoredListOffset: Int = 0
     private var pendingRestoredDrawerOpen: Boolean = false
     private lateinit var chatListPort: ChatListUiPort
-    private lateinit var chatScrollPort: ChatScrollUiPort
+    private var chatScrollPort: ChatScrollUiPort? = null
+    private val drawerBackCallback = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = closeDrawer()
+    }
     private lateinit var inputPort: ChatInputPort
     private lateinit var modelSelectorAnchor: View
     private var composerFocused = false
@@ -430,7 +435,7 @@ class MainActivity : AppCompatActivity() {
                 homeUi.inputController.clearFocus()
                 homeUi.inputController.hideKeyboard()
                 collapseAppBar()
-                chatScrollPort.resetForNewOutgoingTurn()
+                chatScrollPort?.resetForNewOutgoingTurn()
             },
             onBeginModelFlow = { prompt, requestOverride ->
                 beginModelFlow(prompt, requestOverride)
@@ -567,7 +572,7 @@ class MainActivity : AppCompatActivity() {
             inputPort = inputPort,
             messages = messages,
             chatAdapter = chatListPort,
-            chatScroll = chatScrollPort,
+            chatScroll = requireNotNull(chatScrollPort),
             conversationDrawerController = conversationDrawerController,
             documentAttachmentCoordinator = documentAttachmentCoordinator,
             agentToolsCoordinator = agentToolsCoordinator,
@@ -626,7 +631,7 @@ class MainActivity : AppCompatActivity() {
             inputPort = inputPort,
             messages = messages,
             chatAdapter = chatListPort,
-            chatScroll = chatScrollPort,
+            chatScroll = requireNotNull(chatScrollPort),
             documentAttachmentCoordinator = documentAttachmentCoordinator,
             agentToolsCoordinator = agentToolsCoordinator,
             inlineDownloadCoordinatorIfReady = {
@@ -757,6 +762,14 @@ class MainActivity : AppCompatActivity() {
         super.onConfigurationChanged(newConfig)
         if (localeSync.onConfigurationChanged(this)) return
         updateWindowOrientation(newConfig)
+        if (::modelSelectorAnchor.isInitialized) {
+            val params = modelSelectorAnchor.layoutParams
+            val height = modelSelectorAnchorHeight()
+            if (params.height != height) {
+                params.height = height
+                modelSelectorAnchor.layoutParams = params
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -936,22 +949,15 @@ class MainActivity : AppCompatActivity() {
             modelSelectorAnchor,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                (64f * resources.displayMetrics.density).roundToInt(),
+                modelSelectorAnchorHeight(),
                 Gravity.TOP,
             ),
         )
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (::homeUi.isInitialized && homeUi.drawerVisible) {
-                    closeDrawer()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
-                    isEnabled = true
-                }
-            }
-        })
+        onBackPressedDispatcher.addCallback(this, drawerBackCallback)
     }
+
+    private fun modelSelectorAnchorHeight(): Int =
+        (64f * resources.displayMetrics.density).roundToInt()
 
     private fun showLoading(show: Boolean, textRes: Int = R.string.status_loading) {
         homeUi.loading = if (show) {
@@ -962,8 +968,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupRecyclerView() {
-        homeMarkwon = MarkdownRenderer.create(this)
-        homeStreamingMarkwon = MarkdownRenderer.createStreaming(this)
+        homeMarkdownRenderers = HomeMarkdownRenderers(
+            MarkdownRenderer.create(this), MarkdownRenderer.createStreaming(this),
+        )
         homeListState = LazyListState()
         homeScrollController = HomeChatScrollController(
             isHostAlive = { isActivityStarted && !isDestroyed && !isFinishing },
@@ -1095,6 +1102,11 @@ class MainActivity : AppCompatActivity() {
         isFreshDraft: Boolean = false
     ) {
         readAloud.stop()
+        restoreScrollJob?.cancel()
+        val restoredIndex = pendingRestoredListIndex
+        val restoredOffset = pendingRestoredListOffset
+        pendingRestoredListIndex = null
+        pendingRestoredListOffset = 0
         // Switching conversations must abort the in-flight generation; otherwise
         // it keeps running against a cleared message list (wasted compute, and
         // the new chat's input stays disabled until it finishes). The draw goes
@@ -1211,7 +1223,7 @@ class MainActivity : AppCompatActivity() {
             imagesCompletedDuringLoad.forEach { addCompletedImage(it) }
             imagesCompletedDuringLoad.clear()
             chatListPort.submitList(messages.toList())
-            restorePendingListScrollIfNeeded()
+            restorePendingListScrollIfNeeded(restoredIndex, restoredOffset)
             conversationDrawerController.submitList(list, currentConversationId)
 
             pendingRestoreState.setPending(restoreContext)
@@ -1535,6 +1547,7 @@ class MainActivity : AppCompatActivity() {
         homeCallbacks = HomeScreenCallbacks(
             topChrome = HomeTopChromeCallbacks(
                 onMenuClick = { openDrawer() },
+                onNewChatClick = { startNewConversation() },
                 onModelSelectClick = { showModelSelector() },
                 onLanguageClick = {
                     val languages = LocaleManager.AppLanguage.entries
@@ -1566,7 +1579,6 @@ class MainActivity : AppCompatActivity() {
                     composerFocused = hasFocus
                     if (hasFocus) {
                         collapseAppBar()
-                        scrollToBottom()
                     }
                 },
                 onThinkClick = {
@@ -1722,17 +1734,14 @@ class MainActivity : AppCompatActivity() {
     private fun attachHomeComposeContent() {
         homeComposeView.setContent {
             HomeScreen(
-                state = homeUi.screenState(),
+                homeUi = homeUi,
                 callbacks = homeCallbacks,
                 chatListState = homeChatListState,
-                markwon = homeMarkwon,
-                streamingMarkwon = homeStreamingMarkwon,
+                markdownRenderers = homeMarkdownRenderers,
                 chatListCallbacks = homeChatListCallbacks,
                 listState = homeListState,
                 scrollController = homeScrollController,
                 isHostAlive = { isActivityStarted && !isDestroyed && !isFinishing },
-                inputBarController = homeUi.inputController,
-                holdToTalkLevel = homeUi.holdToTalkLevel,
             )
         }
     }
@@ -1743,12 +1752,14 @@ class MainActivity : AppCompatActivity() {
         homeUi.drawerCompactContext =
             HomeDrawerCompactContextState(contextCompactionCoordinator.canCompactNow())
         homeUi.drawerVisible = true
+        drawerBackCallback.isEnabled = homeUi.drawerVisible
     }
 
     private fun closeDrawer() {
         if (::homeUi.isInitialized) {
             homeUi.drawerVisible = false
         }
+        drawerBackCallback.isEnabled = false
         conversationDrawerController.onDrawerClosed()
     }
 
@@ -1814,14 +1825,21 @@ class MainActivity : AppCompatActivity() {
     private fun chatSystemPrompt(): String =
         modelSessionCoordinator.chatSystemPrompt()
 
-    private fun followStreamingIfAtBottom() = chatScrollPort.followStreamingIfAtBottom()
+    private fun followStreamingIfAtBottom() {
+        chatScrollPort?.followStreamingIfAtBottom()
+    }
 
-    private fun scrollToBottom() = chatScrollPort.scrollToBottom()
+    private fun scrollToBottom() {
+        chatScrollPort?.scrollToBottom()
+    }
 
-    private fun cancelBottomSettleAnchor() = chatScrollPort.cancel()
+    private fun cancelBottomSettleAnchor() {
+        chatScrollPort?.cancel()
+    }
 
-    private fun submitCompletedStreamList() =
-        chatScrollPort.submitCompletedStreamList(messages.toList())
+    private fun submitCompletedStreamList() {
+        chatScrollPort?.submitCompletedStreamList(messages.toList())
+    }
 
     private fun showClearChatDialog() {
         ChatDialogs.showClearChatDialog(this, onConfirmed = ::clearChat)
@@ -2998,7 +3016,7 @@ class MainActivity : AppCompatActivity() {
     ): CallTurnMessageIds {
         if (transcript.isBlank() && reply.isBlank()) return CallTurnMessageIds(null, null)
         ensureCurrentConversationId()
-        chatScrollPort.resetForNewOutgoingTurn()
+        chatScrollPort?.resetForNewOutgoingTurn()
         val ids = messages.appendCallTurnMessages(transcript, reply, callRecap) { messageIdCounter++ }
         invalidateConversationReplay()
         chatListPort.submitList(messages.toList()) { scrollToBottom() }
@@ -3717,34 +3735,24 @@ class MainActivity : AppCompatActivity() {
         pendingRestoredDrawerOpen = savedInstanceState.getBoolean(STATE_DRAWER_OPEN, false)
     }
 
-    private fun restorePendingListScrollIfNeeded() {
-        val index = pendingRestoredListIndex ?: return
-        val offset = pendingRestoredListOffset
-        pendingRestoredListIndex = null
-        pendingRestoredListOffset = 0
-        if (index <= 0 && offset <= 0) return
-        homeComposeView.post {
-            if (isDestroyed || isFinishing) return@post
-            lifecycleScope.launch {
-                while (!isDestroyed && !isFinishing &&
-                    homeListState.layoutInfo.totalItemsCount == 0
-                ) {
-                    delay(16)
-                }
-                if (isDestroyed || isFinishing) return@launch
-                val lastIndex = (homeListState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                val target = index.coerceIn(0, lastIndex)
+    private fun restorePendingListScrollIfNeeded(index: Int?, offset: Int) {
+        restoreScrollJob?.cancel()
+        if (messages.isEmpty() || index == null || (index <= 0 && offset <= 0)) return
+        val loadToken = conversationLoadToken
+        restoreScrollJob = lifecycleScope.launch {
+            val itemCount = withTimeoutOrNull(2_000L) {
+                snapshotFlow { homeListState.layoutInfo.totalItemsCount }.first { it > 0 }
+            } ?: return@launch
+            if (conversationLoadToken != loadToken || isDestroyed || isFinishing) return@launch
+            val target = index.coerceIn(0, itemCount - 1)
+            homeListState.scrollToItem(target, offset)
+            // Tables can grow after the first measurement and clamp the initial offset.
+            delay(200)
+            if (conversationLoadToken == loadToken && !isDestroyed && !isFinishing &&
+                !homeListState.isScrollInProgress && homeListState.firstVisibleItemIndex == target &&
+                homeListState.firstVisibleItemScrollOffset < offset
+            ) {
                 homeListState.scrollToItem(target, offset)
-                // Markdown/table views can grow after the first measurement and
-                // clamp the initial offset; re-apply once if the row is still at
-                // the same item and the user has not taken over scrolling.
-                delay(200)
-                if (!isDestroyed && !isFinishing && !homeListState.isScrollInProgress &&
-                    homeListState.firstVisibleItemIndex == target &&
-                    homeListState.firstVisibleItemScrollOffset < offset
-                ) {
-                    homeListState.scrollToItem(target, offset)
-                }
             }
         }
     }
@@ -3757,7 +3765,7 @@ class MainActivity : AppCompatActivity() {
             .coerceIn(0, text.length)
         val end = savedInstanceState
             .getInt(STATE_INPUT_SELECTION_END, start)
-            .coerceIn(start, text.length)
+            .coerceIn(0, text.length)
         homeUi.updateInputValue(TextFieldValue(text, TextRange(start, end)))
     }
 
@@ -3802,8 +3810,15 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        ImageResultImageLoader.clear()
+    }
+
     override fun onDestroy() {
         readAloud.release()
+        restoreScrollJob?.cancel()
+        ImageResultImageLoader.clear()
         omniCallSheet?.dismiss()
         cancelHeldVoiceSession()
         val destroyStopPlan = MainActivityLifecycleGuard.planDestroyStops(isFinishing = isFinishing)

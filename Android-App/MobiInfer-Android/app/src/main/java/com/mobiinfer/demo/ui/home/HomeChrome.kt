@@ -126,6 +126,7 @@ data class HomeTopChromeState(
  */
 data class HomeTopChromeCallbacks(
     val onMenuClick: () -> Unit,
+    val onNewChatClick: () -> Unit,
     val onModelSelectClick: () -> Unit,
     val onLanguageClick: () -> Unit,
     val onSettingsClick: () -> Unit,
@@ -155,11 +156,12 @@ data class HomeTopChromeCallbacks(
  * it from the host's scroll state as a deliberate visual change.
  */
 @Composable
-fun HomeTopChrome(
-    state: HomeTopChromeState,
+internal fun HomeTopChrome(
+    readState: () -> HomeTopChromeState,
     callbacks: HomeTopChromeCallbacks,
     modifier: Modifier = Modifier,
 ) {
+    val state = readState()
     val surface = colorResource(R.color.surface)
     Column(
         modifier = modifier
@@ -169,6 +171,7 @@ fun HomeTopChrome(
         HomeTopBar(
             state = state.topBar,
             onMenuClick = callbacks.onMenuClick,
+            onNewChatClick = callbacks.onNewChatClick,
             onModelSelectClick = callbacks.onModelSelectClick,
             onLanguageClick = callbacks.onLanguageClick,
             onSettingsClick = callbacks.onSettingsClick,
@@ -196,6 +199,7 @@ fun HomeTopChrome(
 fun HomeTopBar(
     state: HomeTopBarState,
     onMenuClick: () -> Unit,
+    onNewChatClick: () -> Unit,
     onModelSelectClick: () -> Unit,
     onLanguageClick: () -> Unit,
     onSettingsClick: () -> Unit,
@@ -229,6 +233,7 @@ fun HomeTopBar(
                 contentDescription = menuDescription,
                 tint = onSurfaceVariant,
                 onClick = onMenuClick,
+                modifier = Modifier.homeResourceId("btn_menu"),
             )
             Box(
                 modifier = Modifier
@@ -302,11 +307,19 @@ fun HomeTopBar(
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TopBarIconButton(
+                    iconRes = R.drawable.ic_add,
+                    contentDescription = stringResource(R.string.new_conversation),
+                    tint = onSurfaceVariant,
+                    onClick = onNewChatClick,
+                    modifier = Modifier.homeResourceId("btn_new_chat"),
+                )
+                TopBarIconButton(
                     iconRes = R.drawable.ic_expand_more,
                     contentDescription = modelDescription,
                     tint = onSurfaceVariant,
                     onClick = onModelSelectClick,
                     iconSize = 16.dp,
+                    modifier = Modifier.homeResourceId("btn_model_select"),
                 )
                 TopBarTextButton(
                     text = languageLabel,
@@ -319,6 +332,7 @@ fun HomeTopBar(
                     contentDescription = settingsDescription,
                     tint = onSurfaceVariant,
                     onClick = onSettingsClick,
+                    modifier = Modifier.homeResourceId("btn_model_manager"),
                 )
                 // Legacy btn_model_manager has layout_marginEnd="4dp".
                 Spacer(Modifier.width(4.dp))

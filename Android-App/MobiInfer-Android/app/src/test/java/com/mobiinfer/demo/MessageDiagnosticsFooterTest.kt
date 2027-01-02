@@ -195,7 +195,7 @@ class MessageDiagnosticsFooterTest {
         }
         val metricsIdx = homeChatList.indexOf("if (metricsText != null)")
         val badgeIdx = homeChatList.indexOf("if (compactionBadgeText != null)")
-        val actionsIdx = homeChatList.indexOf("if (actionsVisible && answerText != null)")
+        val actionsIdx = homeChatList.indexOf("if (actionsVisible)", startIndex = badgeIdx)
         assertTrue("metrics must precede compaction badge", metricsIdx in 0 until badgeIdx)
         assertTrue("compaction badge must precede action row", badgeIdx in 0 until actionsIdx)
     }

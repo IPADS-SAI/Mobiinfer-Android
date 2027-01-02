@@ -6,7 +6,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.mobiinfer.demo.ui.home.HomeScreenCallbacks
 import com.mobiinfer.demo.ui.home.HomeUiStateHolder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -157,7 +156,6 @@ class ChatBackgroundCancelTest {
             assertTrue("Empty draft must not enter history", ConversationStore.list(context).none { it.id == newId })
             val aiBaseCount = aiMessages(scenario!!).size
             sendUiPrompt(
-                scenario!!,
                 "Write the integers from 1 to 1000 separated by single spaces. Do not stop early."
             )
             waitFor(90_000L, "first UI token while Generating") {
@@ -170,10 +168,9 @@ class ChatBackgroundCancelTest {
 
             // Negative: a second tap while busy must not start a concurrent stream.
             val aiCountBeforeBusyTap = aiMessages(scenario!!).size
-            scenario!!.withActivity { activity ->
-                homeUi(activity).setInputText("second concurrent prompt must be rejected")
-                sendFromUi(activity)
-            }
+            // The disabled editor holds a draft while the send control remains available.
+            scenario!!.withActivity { homeUi(it).setInputText("second concurrent prompt must be rejected") }
+            HomeAccessibility().click("btn_send")
             assertEquals("busy send must not add a message", aiCountBeforeBusyTap, aiMessages(scenario!!).size)
 
             // Control: split-screen callback must not cancel the active chat stream.
@@ -218,7 +215,7 @@ class ChatBackgroundCancelTest {
             }
             val secondBaseCount = aiMessages(scenario!!).size
             val longPrompt = "Write a 1000-word story about a train journey. Do not stop early."
-            sendUiPrompt(scenario!!, longPrompt)
+            sendUiPrompt(longPrompt)
             waitFor(90_000L, "second stream actively producing output") {
                 val replies = aiMessages(scenario!!)
                 replies.size == secondBaseCount + 1 && replies.last().isGenerating &&
@@ -262,7 +259,7 @@ class ChatBackgroundCancelTest {
             assertFalse(restored.any { it.isGenerating })
             assertEquals("Restored history must keep the model usable", LlamaState.ModelReady, engine.state.value)
 
-            sendUiPrompt(scenario!!, longPrompt)
+            sendUiPrompt(longPrompt)
             waitFor(90_000L, "third stream active before finishing") {
                 engine.state.value is LlamaState.Generating && GenerationForegroundService.isActive()
             }
@@ -334,25 +331,14 @@ class ChatBackgroundCancelTest {
     private fun aiTextById(scenario: ActivityScenario<MainActivity>, id: Long): String =
         aiMessages(scenario).firstOrNull { it.id == id }?.text ?: error("AI message $id missing")
 
-    private fun sendUiPrompt(scenario: ActivityScenario<MainActivity>, prompt: String) {
-        scenario.withActivity { activity ->
-            val ui = homeUi(activity)
-            assertTrue("input must be enabled before sending", ui.inputBar.input.enabled)
-            assertTrue("send button must be enabled", ui.inputBar.sendButton.enabled)
-            ui.setInputText(prompt)
-            sendFromUi(activity)
-        }
-    }
-
-    private fun sendFromUi(activity: MainActivity) {
-        homeCallbacks(activity).input.onSendClick.invoke()
+    private fun sendUiPrompt(prompt: String) {
+        val ui = HomeAccessibility()
+        ui.setText(prompt)
+        ui.click("btn_send")
     }
 
     private fun homeUi(activity: MainActivity): HomeUiStateHolder =
         readField(activity, "homeUi") as HomeUiStateHolder
-
-    private fun homeCallbacks(activity: MainActivity): HomeScreenCallbacks =
-        readField(activity, "homeCallbacks") as HomeScreenCallbacks
 
     private fun waitFor(timeoutMs: Long, what: String, condition: () -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + timeoutMs
