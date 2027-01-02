@@ -458,6 +458,8 @@ run_tier_l0() {
             "python3 -B -m unittest -v tools/moe/ptq/test_nl_packers.py"
         run_check L0 "tools_residual_proj_unittest" \
             "python3 -B -m unittest -v tools/residual_proj/test_extract_residual_proj.py"
+        run_check L0 "tools_omni_moss_tts_unittest" \
+            "python3 -B -m unittest discover -s tools/omni/moss_tts -p 'test_*.py' -v"
     else
         record_result L0 "offline_python_and_shell" "skipped" "0" "" "--skip-python"
     fi
