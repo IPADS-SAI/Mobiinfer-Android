@@ -171,6 +171,9 @@ class ImageEngine private constructor(
     companion object {
         private val TAG = ImageEngine::class.java.simpleName
 
+        @Volatile var serverFirstImageEnabled: Boolean = true
+        @Volatile var serverFirstVideoEnabled: Boolean = true
+
         // Stages reported by the native step callback (see imagegen_stage_t).
         // The step/steps pair only makes sense inside one stage.
         const val STAGE_LOADING = 0
@@ -1045,6 +1048,7 @@ class ImageEngine private constructor(
                 instance = null
             }
         }
+        ImageLocalApiController.stopSilentLoopbackListener()
     }
 
     /** True once destroy() ran; such an engine can no longer be used. */

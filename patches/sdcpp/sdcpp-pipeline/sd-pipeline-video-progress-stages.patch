@@ -1,0 +1,27 @@
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -1622,6 +1622,7 @@
+         }
+
+         sd->reset_cancel_flag();
++        sd_progress_set_stage(SD_PROGRESS_STAGE_ENCODING);
+
+ #ifdef GGML_USE_HEXAGON
+         struct RpcmemPoolEndGuard {
+@@ -1696,6 +1697,7 @@
+                      request.frames);
+         }
+
++        sd_progress_set_stage(SD_PROGRESS_STAGE_SAMPLING);
+         int64_t latent_start = ggml_time_ms();
+         int W                = request.width / request.vae_scale_factor;
+         int H                = request.height / request.vae_scale_factor;
+@@ -1936,6 +1938,7 @@
+         int64_t latent_end = ggml_time_ms();
+         LOG_INFO("generating latent video completed, taking %.2fs", (latent_end - latent_start) * 1.0f / 1000);
+
++        sd_progress_set_stage(SD_PROGRESS_STAGE_DECODING);
+         sd_audio_t* generated_audio = nullptr;
+         if (sd->version == VERSION_WAN2_2_S2V && sd_vid_gen_params->ref_audios_count > 0) {
+             // Return the driving track for muxing with the generated video.

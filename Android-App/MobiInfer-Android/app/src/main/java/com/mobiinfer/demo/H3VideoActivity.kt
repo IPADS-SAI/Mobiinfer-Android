@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
@@ -63,7 +64,6 @@ class H3VideoActivity : AppCompatActivity() {
     }
 
     private var model: ModelInfo? = null
-    private var engine: ImageEngine? = null
     private var generationJob: Job? = null
     private var isGenerating = false
     private var lastOutput: File? = null
@@ -120,7 +120,6 @@ class H3VideoActivity : AppCompatActivity() {
             generateEnabled = true
             updateReadyStatus()
             val eng = ImageEngine.getInstance(applicationContext)
-            engine = eng
             sharedImageBusy = DualStackArbitrator.isImageActive || eng.isGenerating ||
                 eng.state.value is ImageState.LoadingModel
             lifecycleScope.launch {
@@ -217,12 +216,6 @@ class H3VideoActivity : AppCompatActivity() {
         if (DualStackArbitrator.isImageActive || ImageEngine.getInstanceOrNull()?.isGenerating == true) {
             return
         }
-        if (ImageLocalApiController.isRunning || ImageLocalApiController.isBusy ||
-            ImageLocalApiController.isInteractiveEngineActive()
-        ) {
-            fail(getString(R.string.image_api_busy_interactive_conflict))
-            return
-        }
         val promptText = prompt.trim()
         if (promptText.isEmpty()) {
             Toast.makeText(this, R.string.h3_video_prompt_empty, Toast.LENGTH_SHORT).show()
@@ -234,112 +227,46 @@ class H3VideoActivity : AppCompatActivity() {
         statusText = getString(R.string.h3_video_unloading_chat)
         val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val eng = ImageEngine.getInstance(applicationContext)
-                engine = eng
-                val session = ImageModelSession.forModel(
-                    applicationContext,
-                    m,
-                    // Both 4.5s and 6.6s exceed the 56-frame budget and need 4 GB.
-                    maxVramOverride = "4",
+                val started = System.currentTimeMillis()
+                val request = ImageLocalApiServer.VideoRequest(
+                    modelId = m.id, prompt = promptText, width = VIDEO_WIDTH, height = VIDEO_HEIGHT,
+                    frames = frames, fps = VIDEO_FPS, seed = LlamaEngine.getImageGenSeed(applicationContext),
+                    vaeTileSize = VAE_TILE_W, vaeTileHeight = VAE_TILE_H,
                 )
-                val generated = DualStackArbitrator.withImageLease(
-                    evaluateAdmission = {
-                        checkImageAvailable(eng)
-                        check(eng.awaitInitialized()) {
-                            getString(R.string.h3_video_load_failed, eng.lastError ?: "unknown")
+                val requestedPath = File(File(filesDir, "h3_videos"), "h3_${UUID.randomUUID()}.mp4").absolutePath
+                val enabled = ImageEngine.serverFirstVideoEnabled
+                val endpoint = if (enabled) ImageLocalApiController.ensureSilentLoopbackListener(applicationContext) else null
+                var lastProgressStage: Int? = null
+                var lastProgressLabel: String? = null
+                val progress: (Int, String?) -> Unit = { stage, label ->
+                    if (stage != lastProgressStage || label != lastProgressLabel) {
+                        lastProgressStage = stage
+                        lastProgressLabel = label
+                        runOnUiThread {
+                            if (isGenerating && !isDestroyed) updateGenerationStatus(stage, label, frames)
                         }
-                        val llama = LlamaEngine.getInstanceOrNull()
-                        when {
-                            llama == null -> DualStackArbitrator.ImageAdmissionAction.PROCEED
-                            llama.isLocalApiUserExposed || llama.isActivelyBusyForImageArbitration() ->
-                                DualStackArbitrator.ImageAdmissionAction.REJECT_LLM_BUSY
-                            llama.isLoadedForImageArbitration() ->
-                                DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST
-                            else -> DualStackArbitrator.ImageAdmissionAction.PROCEED
-                        }
-                    },
-                    unloadLlm = {
-                        LlamaEngine.getInstanceOrNull()?.let { llama ->
-                            ChatModelRelease.forImage(llama, cancelGenerationFirst = false)
-                        } ?: true
-                    },
-                    onLlmUnloaded = { System.gc() },
-                    onBusy = { reason ->
-                        val message = if (reason == DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE) {
-                            R.string.image_api_busy_interactive_conflict
-                        } else {
-                            R.string.image_llm_busy_conflict
-                        }
-                        throw IllegalStateException(getString(message))
-                    },
-                    onUnloadFailed = {
-                        throw IllegalStateException(getString(R.string.image_chat_release_failed))
-                    },
-                ) {
-                    checkImageAvailable(eng)
-                    ImageLocalApiController.beginInteractiveEngineSession()
-                    try {
-                        check(TtsEngine.releaseIdleIfUnowned()) { getString(R.string.tts_generating) }
-                        statusText = getString(R.string.h3_video_loading)
-                        if (eng.isLoaded) eng.destroyIfLoaded()
-                        if (!eng.loadModel(session)) {
-                            fail(getString(R.string.h3_video_load_failed, eng.lastError ?: "unknown"))
-                            return@withImageLease null
-                        }
-                        statusText = getString(
-                            R.string.h3_video_generating_for,
-                            frames / VIDEO_FPS.toFloat(),
-                            estimatedMinutes(frames),
-                        )
-                        val started = System.currentTimeMillis()
-                        val result = eng.generateVideo(
-                            prompt = promptText,
-                            width = VIDEO_WIDTH,
-                            height = VIDEO_HEIGHT,
-                            frames = frames,
-                            fps = VIDEO_FPS,
-                            steps = 2,
-                            cfg = 1.0f,
-                            seed = LlamaEngine.getImageGenSeed(applicationContext),
-                            vaeTileSize = VAE_TILE_W,
-                            vaeTileHeight = VAE_TILE_H,
-                            temporalTiling = true,
-                        )
-                        if (result == null) {
-                            fail(getString(R.string.h3_video_generate_failed, eng.lastError ?: "unknown"))
-                            return@withImageLease null
-                        }
-                        started to result
-                    } finally {
-                        ImageLocalApiController.endInteractiveEngineSession()
                     }
-                } ?: return@launch
-                val (started, result) = generated
-                statusText = getString(R.string.h3_video_muxing)
-                val outDir = File(filesDir, "h3_videos").apply { mkdirs() }
-                val outFile = File(outDir, "h3_${started}_seed${result.seed}.mp4")
-                val muxed = withContext(Dispatchers.IO) {
-                    H3VideoMuxer.mux(
-                        rgb = result.rgb,
-                        width = result.width,
-                        height = result.height,
-                        frames = result.frames,
-                        fps = result.fps,
-                        pcm = result.pcm,
-                        sampleRate = result.sampleRate,
-                        channels = result.channels,
-                        sampleCount = result.sampleCount,
-                        outFile = outFile,
-                    )
                 }
-                if (!muxed || !outFile.exists() || outFile.length() == 0L) {
-                    fail(getString(R.string.h3_video_mux_failed))
-                    return@launch
-                }
+                val completed = if (ServerFirstMediaBridge.shouldUseServerFirst(enabled, endpoint)) {
+                    try {
+                        LocalImageVideoServerClient.streamVideoGeneration(requireNotNull(endpoint), request, requestedPath) { event ->
+                            if (event is LocalImageVideoServerClient.Event.Progress) progress(event.stage, event.label)
+                        }
+                    } catch (_: LocalImageVideoServerClient.ListenerUnavailable) {
+                        null
+                    }
+                } else null
+                val result = if (completed == null) {
+                    ImageLocalApiController.generateVideoDirect(applicationContext, request, requestedPath, progress)
+                } else null
+                val outFile = File(completed?.filePath ?: requireNotNull(result?.filePath))
+                val seed = completed?.seed ?: requireNotNull(result).seedUsed
+                val sampleRate = completed?.sampleRate ?: result?.sampleRate
+                val channels = completed?.channels ?: result?.channels
                 lastOutput = outFile
                 val elapsedSec = TimeUnit.MILLISECONDS.toSeconds(System.currentTimeMillis() - started)
-                val audioNote = if (result.sampleCount > 0L) {
-                    getString(R.string.h3_video_audio_info, result.sampleRate, result.channels)
+                val audioNote = if (sampleRate != null && channels != null) {
+                    getString(R.string.h3_video_audio_info, sampleRate, channels)
                 } else {
                     ""
                 }
@@ -347,7 +274,7 @@ class H3VideoActivity : AppCompatActivity() {
                     R.string.h3_video_done,
                     elapsedSec,
                     outFile.length() / (1024f * 1024f),
-                    result.seed,
+                    seed,
                     audioNote,
                 )
                 outputPath = outFile.absolutePath
@@ -359,7 +286,20 @@ class H3VideoActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "H3 video generation failed", e)
-                fail(getString(R.string.h3_video_generate_failed, e.message ?: e.javaClass.simpleName))
+                val code = when (e) {
+                    is LocalImageVideoServerClient.MediaException -> e.error.code
+                    is ImageLocalApiServer.HttpError -> e.errorCode
+                    else -> null
+                }
+                val detail = when (code) {
+                    "llm_busy" -> getString(R.string.image_llm_busy_conflict)
+                    "engine_busy" -> getString(R.string.image_api_busy_interactive_conflict)
+                    "tts_busy" -> getString(R.string.tts_generating)
+                    else -> e.message ?: e.javaClass.simpleName
+                }
+                val message = if (code == "model_load_failed") getString(R.string.h3_video_load_failed, detail)
+                    else getString(R.string.h3_video_generate_failed, detail)
+                fail(message)
             } finally {
                 isGenerating = false
                 updateBusy(false)
@@ -371,11 +311,16 @@ class H3VideoActivity : AppCompatActivity() {
         job.start()
     }
 
-    private fun checkImageAvailable(eng: ImageEngine) {
-        check(!ImageLocalApiController.isRunning && !ImageLocalApiController.isBusy &&
-            !ImageLocalApiController.isInteractiveEngineActive() &&
-            !eng.isGenerating && eng.state.value !is ImageState.LoadingModel
-        ) { getString(R.string.image_api_busy_interactive_conflict) }
+    private fun updateGenerationStatus(stage: Int, label: String?, frames: Int) {
+        val next = when {
+            label == "muxing" -> getString(R.string.h3_video_muxing)
+            stage == ImageEngine.STAGE_LOADING -> getString(R.string.h3_video_loading)
+            stage in ImageEngine.STAGE_ENCODING..ImageEngine.STAGE_DECODING -> getString(
+                R.string.h3_video_generating_for, frames / VIDEO_FPS.toFloat(), estimatedMinutes(frames),
+            )
+            else -> return
+        }
+        if (statusText != next) statusText = next
     }
 
     private fun fail(message: String) {
@@ -457,7 +402,7 @@ class H3VideoActivity : AppCompatActivity() {
         if (isFinishing && !isChangingConfigurations && !ImageLocalApiController.isRunning &&
             !isGenerating && !DualStackArbitrator.isProcessImageBusy()
         ) {
-            val eng = engine ?: return
+            val eng = ImageEngine.getInstanceOrNull() ?: return
             val loadedModelId = eng.loadedSession?.modelId ?: return
             if (loadedModelId == model?.id) DualStackArbitrator.destroyImageEngineAsync(eng)
         }

@@ -214,32 +214,8 @@ internal class ImageStackLifecycleCoordinator(
         onPreparationStatus: (String) -> Unit = { updateAiStatus(statusMessageId, it) },
         block: suspend (ImageEngine) -> T,
     ): PreparedExecutionResult<T> {
-        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
-        lastImagePreparationError = null
         val ctx = activity.applicationContext
-        if (RuntimeCapabilities.awaitImagePolicy(ctx) == null) {
-            lastImagePreparationError = activity.getString(R.string.imagegen_backend_unavailable)
-            return PreparedExecutionResult.PreparationFailed
-        }
-        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
-
-        val modelsExist = withContext(Dispatchers.IO) {
-            LlamaEngine.modelsExist(ctx, imageModel) && (!isReseed || hasRedrawWeights(imageModel))
-        }
-        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
-        val weights = ensureImageWeights(modelsExist, allowDownload && !isReseed) {
-            onPreparationStatus(activity.getString(R.string.tool_download_image_model, imageModel.displayName))
-            downloadImageModelInline(imageModel, isCurrent, onPreparationStatus) && isCurrent() &&
-                withContext(Dispatchers.IO) { LlamaEngine.modelsExist(ctx, imageModel) }
-        }
-        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
-        val weightsError = when (weights) {
-            ImageWeightsPreparation.Ready -> null
-            ImageWeightsPreparation.Missing -> R.string.tool_image_download_required
-            ImageWeightsPreparation.DownloadFailed -> R.string.image_model_download_failed
-        }
-        if (weightsError != null) {
-            lastImagePreparationError = activity.getString(weightsError)
+        if (!prepareImageWeights(imageModel, isReseed, allowDownload, isCurrent, onPreparationStatus)) {
             return PreparedExecutionResult.PreparationFailed
         }
 
@@ -352,6 +328,51 @@ internal class ImageStackLifecycleCoordinator(
             lastImagePreparationError = e.userMessage
             PreparedExecutionResult.PreparationFailed
         }
+    }
+
+    internal fun onServerImageDrawReturned() {
+        if (isChatModelReady() && LlamaEngine.getInstanceOrNull()?.isLoadedForImageArbitration() != true) {
+            onChatModelUnloadedForImage()
+        }
+    }
+
+    internal suspend fun prepareImageWeights(
+        imageModel: ModelInfo,
+        isReseed: Boolean,
+        allowDownload: Boolean,
+        isCurrent: () -> Boolean,
+        onPreparationStatus: (String) -> Unit,
+    ): Boolean {
+        if (!isCurrent()) return false
+        lastImagePreparationError = null
+        val ctx = activity.applicationContext
+        if (RuntimeCapabilities.awaitImagePolicy(ctx) == null) {
+            lastImagePreparationError = activity.getString(R.string.imagegen_backend_unavailable)
+            return false
+        }
+        if (!isCurrent()) return false
+
+        val modelsExist = withContext(Dispatchers.IO) {
+            LlamaEngine.modelsExist(ctx, imageModel) && (!isReseed || hasRedrawWeights(imageModel))
+        }
+        if (!isCurrent()) return false
+        val weights = ensureImageWeights(modelsExist, allowDownload && !isReseed) {
+            onPreparationStatus(activity.getString(R.string.tool_download_image_model, imageModel.displayName))
+            downloadImageModelInline(imageModel, isCurrent, onPreparationStatus) && isCurrent() &&
+                withContext(Dispatchers.IO) { LlamaEngine.modelsExist(ctx, imageModel) }
+        }
+        if (!isCurrent()) return false
+        val weightsError = when (weights) {
+            ImageWeightsPreparation.Ready -> null
+            ImageWeightsPreparation.Missing -> R.string.tool_image_download_required
+            ImageWeightsPreparation.DownloadFailed -> R.string.image_model_download_failed
+        }
+        if (weightsError != null) {
+            lastImagePreparationError = activity.getString(weightsError)
+            return false
+        }
+
+        return true
     }
 
     private suspend fun loadImageModelUnderLease(

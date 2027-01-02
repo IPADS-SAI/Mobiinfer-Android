@@ -48,6 +48,7 @@ thread_local imagegen_ctx * g_active_ctx = nullptr;
 thread_local const imagegen_gen_params * tls_params = nullptr;
 // Last phase announced to the listener for the current draw.
 thread_local imagegen_stage_t tls_stage = IMAGEGEN_STAGE_LOADING;
+thread_local bool tls_video = false;
 // Set only while imagegen_init() builds the context; the step callback uses it
 // to forward weight-loading progress through imagegen_params::on_load_step.
 thread_local const imagegen_params * tls_load_params = nullptr;
@@ -90,6 +91,33 @@ int64_t now_us() {
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+
+struct GenTlsGuard {
+    const imagegen_gen_params * prev_params;
+    imagegen_ctx *              prev_ctx;
+    imagegen_stage_t            prev_stage;
+    int64_t                     prev_last_step_us;
+    bool                        prev_video;
+    GenTlsGuard(const imagegen_gen_params * p, imagegen_ctx * c, bool video = false)
+        : prev_params(tls_params),
+          prev_ctx(g_active_ctx),
+          prev_stage(tls_stage),
+          prev_last_step_us(tls_last_step_us),
+          prev_video(tls_video) {
+        tls_stage         = video ? IMAGEGEN_STAGE_ENCODING : IMAGEGEN_STAGE_LOADING;
+        tls_video         = video;
+        tls_params        = p;
+        tls_last_step_us  = now_us();
+        g_active_ctx      = c;
+    }
+    ~GenTlsGuard() {
+        tls_params        = prev_params;
+        g_active_ctx      = prev_ctx;
+        tls_last_step_us  = prev_last_step_us;
+        tls_video         = prev_video;
+        tls_stage         = prev_stage;
+    }
+};
 
 // Optional trace hook a host can install (the Android JNI layer appends to
 // pipeline.log through it). Snapshot under lock and invoke outside the lock.
@@ -251,7 +279,7 @@ void step_cb(int step, int steps, float /*secs*/, void * /*data*/) {
                 // Cleanup can report progress after sdcpp leaves the decode phase.
                 return;
             } else if (tls_stage == IMAGEGEN_STAGE_ENCODING && sd_stage == SD_PROGRESS_STAGE_SAMPLING &&
-                       !uploading && steps > 0) {
+                       ((!uploading && steps > 0) || tls_video)) {
                 // The sampler emits (0, steps) before its first denoise. A preview
                 // arrives after denoising and would omit the first step's duration.
                 announce_stage(IMAGEGEN_STAGE_SAMPLING);
@@ -990,9 +1018,18 @@ IMAGEGEN_API bool imagegen_generate_video(struct imagegen_ctx * ctx,
         gp.lora_count = static_cast<uint32_t>(loras.size());
     }
 
-    // Video callbacks are not wired into the image preview/step path in v1.
-    // Generate synchronously and report only failures.
+    // Share the per-request callback context without enabling image previews.
+    imagegen_gen_params callbacks{};
+    callbacks.on_step = params->on_step;
+    callbacks.on_step_user_data = params->on_step_user_data;
+    GenTlsGuard generation(&callbacks, ctx, true);
     sd_progress_mark_uploading(false);
+    sd_reset_preview_passes();
+    if (callbacks.on_step != nullptr &&
+        !callbacks.on_step(0, IMAGEGEN_STAGE_ENCODING, 0, 0, 0.0, callbacks.on_step_user_data)) {
+        if (err != nullptr) { *err = "cancelled"; }
+        return false;
+    }
     sd_video_generation_result_t * res = nullptr;
     const bool generated = generate_video(ctx->sd, &gp, &res);
     if (!generated || res == nullptr || res->frames == nullptr || res->frame_count <= 0) {
@@ -1165,28 +1202,7 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
             // A listener that threw on the previous run could leave the byte-progress
             // flag behind; it would relabel every later denoising step as loading.
             sd_progress_mark_uploading(false);
-            struct GenTlsGuard {
-                const imagegen_gen_params * prev_params;
-                imagegen_ctx *              prev_ctx;
-                imagegen_stage_t            prev_stage;
-                int64_t                     prev_last_step_us;
-                GenTlsGuard(const imagegen_gen_params * p, imagegen_ctx * c)
-                    : prev_params(tls_params),
-                      prev_ctx(g_active_ctx),
-                      prev_stage(tls_stage),
-                      prev_last_step_us(tls_last_step_us) {
-                    tls_stage         = IMAGEGEN_STAGE_LOADING;
-                    tls_params        = p;
-                    tls_last_step_us  = now_us();
-                    g_active_ctx      = c;
-                }
-                ~GenTlsGuard() {
-                    tls_params        = prev_params;
-                    g_active_ctx      = prev_ctx;
-                    tls_last_step_us  = prev_last_step_us;
-                    tls_stage         = prev_stage;
-                }
-            } gen_tls_guard(params, ctx);
+            GenTlsGuard gen_tls_guard(params, ctx);
 
             announce_stage(IMAGEGEN_STAGE_ENCODING);
             sd_image_generation_result_t * raw_result = nullptr;

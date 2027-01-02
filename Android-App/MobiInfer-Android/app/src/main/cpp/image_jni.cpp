@@ -1080,6 +1080,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerateVideo(
         vg.vae_tile_size = vaeTileSize;
         vg.vae_tile_width = vaeTileSize;
         vg.vae_tile_height = vaeTileHeight;
+        vg.on_step = step_trampoline;
         imagegen_lora lora{};
         lora.weight = 1.0f;
         if (!g_video_adapter_path.empty()) {

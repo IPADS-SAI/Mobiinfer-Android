@@ -102,7 +102,7 @@ object ImageApiMemoryGuard {
 
 /**
  * Pure-Kotlin lightweight HTTP/1.1 server exposing OpenAI-compatible on-device
- * text-to-image endpoints (`GET /health`, `GET /v1/models`, `POST /v1/images/generations`).
+ * image and video generation endpoints, along with model discovery and health.
  *
  * Designed to run independently of the LLM / `MoeRuntime` stack with zero
  * third-party networking dependencies so offline Gradle builds stay fast and
@@ -117,6 +117,8 @@ class ImageLocalApiServer(
     private val onStatsChanged: ((Stats) -> Unit)? = null,
     private val clockEpochSeconds: () -> Long = { System.currentTimeMillis() / 1000L },
     private val requestReadTimeoutMs: Long = HEADER_READ_TIMEOUT_MS.toLong(),
+    internalToken: String? = null,
+    private val internalOnly: Boolean = false,
 ) : Closeable {
 
     data class InstalledImageModel(
@@ -125,6 +127,7 @@ class ImageLocalApiServer(
         val defaultSteps: Int = ModelPrefsStore.DEFAULT_IMAGE_GEN_STEPS,
         val defaultCfg: Float = ModelPrefsStore.DEFAULT_IMAGE_GEN_CFG,
         val createdEpochSeconds: Long = DEFAULT_MODEL_CREATED_EPOCH,
+        val isVideo: Boolean = false,
     )
 
     data class GenerationTimings(
@@ -156,7 +159,102 @@ class ImageLocalApiServer(
         val width: Int,
         val height: Int,
         val timings: GenerationTimings? = null,
+        val filePath: String? = null,
+        val frames: Int? = null,
+        val fps: Int? = null,
+        val sampleRate: Int? = null,
+        val channels: Int? = null,
+        internal val discardOutput: (() -> Unit)? = null,
     )
+
+    data class VideoRequest(
+        val modelId: String,
+        val prompt: String,
+        val width: Int = 512,
+        val height: Int = 288,
+        val frames: Int = 56,
+        val fps: Int = 24,
+        val steps: Int = 2,
+        val cfgScale: Float = 1f,
+        val seed: Long = -1L,
+        val vaeTileSize: Int? = null,
+        val vaeTileHeight: Int? = null,
+        val temporalTiling: Boolean = true,
+    )
+
+    data class GenerationOptions(
+        val isInternalApp: Boolean = false,
+        val filePath: Boolean = false,
+        val outputPath: String? = null,
+        val stream: Boolean = false,
+    )
+
+    /** Disconnect and progress are scoped to one HTTP request. */
+    class GenerationCall internal constructor(
+        val options: GenerationOptions,
+        private val emit: ((String) -> Unit)? = null,
+        private val localProgress: ((Int, String?) -> Unit)? = null,
+        private val isOwnerActive: () -> Boolean = { true },
+    ) {
+        private var cancelHook: (() -> Unit)? = null
+        private var finished = false
+        @Volatile private var disconnected = false
+        val isCancelled: Boolean get() = disconnected || !isOwnerActive()
+
+        @Synchronized
+        fun onCancel(hook: (() -> Unit)?) {
+            if (finished) return
+            cancelHook = hook
+            if (isCancelled) hook?.invoke()
+        }
+
+        @Synchronized
+        internal fun cancel() {
+            if (finished || disconnected) return
+            disconnected = true
+            cancelHook?.invoke()
+        }
+
+        @Synchronized
+        internal fun finish() {
+            finished = true
+            cancelHook = null
+        }
+
+        fun ensureActive() {
+            if (isCancelled) throw CancellationException("Media client disconnected")
+        }
+
+        fun progress(samplePass: Int, stage: Int, step: Int, steps: Int, elapsedMs: Double, label: String? = null): Boolean {
+            if (isCancelled) return false
+            localProgress?.invoke(stage, label)
+            if (emit != null) {
+                val elapsed = if (elapsedMs.isFinite()) elapsedMs else 0.0
+                val labelField = label?.let { ",\"label\":" + LocalApiSnippetBuilder.jsonString(it) }.orEmpty()
+                send("""{"type":"progress","sample_pass":$samplePass,"stage":$stage,"step":$step,"steps":$steps,"elapsed_ms":$elapsed$labelField}""")
+            }
+            return !isCancelled
+        }
+
+        private var lastPreviewNanos: Long? = null
+
+        fun preview(samplePass: Int, step: Int, width: Int, height: Int, rgb: ByteArray) {
+            if (emit == null || isCancelled) return
+            // Internal clients already apply the native UI's preview throttle.
+            val now = System.nanoTime()
+            if (!options.isInternalApp && lastPreviewNanos?.let { now - it < 500_000_000L } == true) return
+            lastPreviewNanos = now
+            send("""{"type":"preview","sample_pass":$samplePass,"step":$step,"width":$width,"height":$height,"rgb_b64":"${encodeBase64(rgb)}"}""")
+        }
+
+        private fun send(event: String) {
+            try {
+                emit?.invoke(event)
+            } catch (_: IOException) {
+                cancel()
+            }
+        }
+    }
 
     data class Stats(
         val busy: Boolean,
@@ -181,10 +279,14 @@ class ImageLocalApiServer(
         fun defaultModelId(): String?
         fun loadedModelId(): String?
         fun isExternallyBusy(): Boolean = false
-        fun generate(request: GenerationRequest): GenerationResult
+        fun isBusyForGeneration(options: GenerationOptions): Boolean = isExternallyBusy()
+        fun generate(request: GenerationRequest, call: GenerationCall): GenerationResult
+        fun generateVideo(request: VideoRequest, call: GenerationCall): GenerationResult =
+            throw HttpError(501, "server_error", "video_unavailable", "Video backend is unavailable.")
     }
 
     private val expectedApiKeyBytes: ByteArray = apiKey.trim().toByteArray(StandardCharsets.UTF_8)
+    private val internalTokenBytes = internalToken.orEmpty().toByteArray(StandardCharsets.UTF_8)
     private val authEnabled: Boolean = expectedApiKeyBytes.isNotEmpty()
     private val running = AtomicBoolean(false)
     private val generationBusy = AtomicBoolean(false)
@@ -256,13 +358,18 @@ class ImageLocalApiServer(
         return socket.localPort
     }
 
+    /** Stop accepting connections while existing requests retain their sockets. */
     @Synchronized
-    override fun close() {
-        if (!running.compareAndSet(true, false)) {
-            return
-        }
+    fun stopAccepting() {
+        running.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
+        workerPool?.shutdown()
+    }
+
+    @Synchronized
+    override fun close() {
+        stopAccepting()
         // Interrupts alone cannot unblock a socket read or close queued clients.
         val pending = synchronized(clients) { clients.toList().also { clients.clear() } }
         pending.forEach { client -> runCatching { client.close() } }
@@ -339,12 +446,12 @@ class ImageLocalApiServer(
                     return
                 } ?: return
 
-                // Extend timeout for potentially long on-device image generation and base64 write.
-                client.soTimeout = GENERATION_IO_TIMEOUT_MS
-
-                if (client.isClosed || !running.get()) return
-                val response = dispatch(request)
-                writeJsonResponse(output, response.statusCode, response.body, response.extraHeaders)
+                val isInternalApp = isInternalApp(client.inetAddress, request.headers, internalTokenBytes)
+                val wire = GenerationWire(client, input, output)
+                val response = dispatch(request, isInternalApp, wire)
+                if (!wire.responded) {
+                    writeJsonResponse(output, response.statusCode, response.body, response.extraHeaders)
+                }
             } catch (_: IOException) {
                 // Client disconnected mid-request or mid-write.
             } catch (_: CancellationException) {
@@ -377,26 +484,102 @@ class ImageLocalApiServer(
         val extraHeaders: Map<String, String> = emptyMap(),
     )
 
-    internal fun dispatch(request: RawHttpRequest): HttpResponse {
+    private class GenerationWire(
+        private val socket: Socket,
+        private val input: BufferedInputStream,
+        private val output: OutputStream,
+    ) {
+        var responded = false
+            private set
+        @Volatile private var writeStartedAtNanos: Long? = null
+
+        fun startStream() {
+            responded = true
+            output.write(
+                ("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n" +
+                    "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+                    .toByteArray(StandardCharsets.UTF_8),
+            )
+            output.flush()
+        }
+
+        fun sendEvent(json: String) = withWriteDeadline {
+            output.write("data: $json\n\n".toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+        }
+
+        fun sendResult(json: String) = withWriteDeadline {
+            responded = true
+            writeJsonResponse(output, 200, json)
+        }
+
+        private inline fun withWriteDeadline(block: () -> Unit) {
+            writeStartedAtNanos = System.nanoTime()
+            try {
+                block()
+            } finally {
+                writeStartedAtNanos = null
+            }
+        }
+
+        fun watchDisconnect(call: GenerationCall) {
+            socket.soTimeout = 1_000
+            // A single request owns the connection. The reader detects disconnects
+            // during a quiet phase and bounds writes to clients that stop reading.
+            Thread({
+                try {
+                    while (!socket.isClosed) {
+                        try {
+                            input.read()
+                            break
+                        } catch (_: SocketTimeoutException) {
+                            val started = writeStartedAtNanos
+                            if (started != null && System.nanoTime() - started >= GENERATION_IO_TIMEOUT_MS * 1_000_000L) {
+                                break
+                            }
+                        }
+                    }
+                } catch (_: IOException) {
+                    // Closing the socket also wakes this reader.
+                } finally {
+                    runCatching { socket.close() }
+                    call.cancel()
+                }
+            }, "image-api-disconnect").apply { isDaemon = true }.start()
+        }
+    }
+
+    private fun dispatch(
+        request: RawHttpRequest,
+        isInternalApp: Boolean,
+        wire: GenerationWire,
+    ): HttpResponse {
         val method = request.method.uppercase(Locale.ROOT)
         if (method == "OPTIONS") {
             return HttpResponse(204, "")
         }
 
-        if (request.path == PATH_HEALTH) {
+        if (request.path == PATH_HEALTH && (!internalOnly || isInternalApp)) {
             if (method != "GET") {
                 return methodNotAllowed("GET, OPTIONS")
             }
             return handleHealth()
         }
 
-        val trackStats = request.path == PATH_MODELS || request.path == PATH_IMAGE_GENERATIONS
+        if (!running.get() && !isInternalApp) {
+            val error = HttpError(503, "server_error", "listener_stopped", "The media listener was stopped.")
+            return HttpResponse(503, formatErrorJson(error))
+        }
+        val trackStats = !isInternalApp && (request.path == PATH_MODELS ||
+            request.path == PATH_IMAGE_GENERATIONS || request.path == PATH_VIDEO_GENERATIONS)
         if (trackStats) {
             totalRequests.incrementAndGet()
         }
 
         val response = try {
-            if (authEnabled && !isAuthorized(request.headers["authorization"], expectedApiKeyBytes)) {
+            if (!isInternalApp && (internalOnly ||
+                    (authEnabled && !isAuthorized(request.headers["authorization"], expectedApiKeyBytes)))
+            ) {
                 HttpResponse(
                     statusCode = 401,
                     body = formatErrorJson(
@@ -414,8 +597,9 @@ class ImageLocalApiServer(
                     PATH_MODELS -> {
                         if (method != "GET") methodNotAllowed("GET, OPTIONS") else handleListModels()
                     }
-                    PATH_IMAGE_GENERATIONS -> {
-                        if (method != "POST") methodNotAllowed("POST, OPTIONS") else handleImageGeneration(request.body)
+                    PATH_IMAGE_GENERATIONS, PATH_VIDEO_GENERATIONS -> {
+                        if (method != "POST") methodNotAllowed("POST, OPTIONS") else
+                            handleGeneration(request, isInternalApp, wire)
                     }
                     else -> HttpResponse(
                         statusCode = 404,
@@ -433,6 +617,8 @@ class ImageLocalApiServer(
         } catch (e: HttpError) {
             HttpResponse(e.statusCode, formatErrorJson(e), extraHeadersFor(e))
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
             throw e
         } catch (_: Exception) {
             val err = HttpError(
@@ -473,51 +659,92 @@ class ImageLocalApiServer(
                 append(model.createdEpochSeconds)
                 append(",\"owned_by\":\"mobiinfer\",\"name\":")
                 append(LocalApiSnippetBuilder.jsonString(model.displayName))
-                append('}')
+                append(if (model.isVideo) ",\"type\":\"video\"}" else ",\"type\":\"image\"}")
             }
             append("]}")
         }
         return HttpResponse(200, body)
     }
 
-    private fun handleImageGeneration(bodyBytes: ByteArray): HttpResponse {
+    private fun handleGeneration(request: RawHttpRequest, isInternalApp: Boolean, wire: GenerationWire): HttpResponse {
+        val root = parseRequestBody(String(request.body, StandardCharsets.UTF_8))
+        val options = parseOptions(root, isInternalApp)
         val installed = backend.listInstalledModels()
-        val parsed = parseGenerationRequest(
-            rawBody = String(bodyBytes, StandardCharsets.UTF_8),
-            installedModels = installed,
-            defaultModelId = backend.defaultModelId(),
-        )
-
-        if (backend.isExternallyBusy() || !generationBusy.compareAndSet(false, true)) {
-            throw HttpError(
-                statusCode = 503,
-                errorType = "server_error",
-                errorCode = "engine_busy",
-                message = "Image generation is already in progress. Please retry shortly.",
-                retryAfterSeconds = RETRY_AFTER_SECONDS,
-            )
+        val generate: (GenerationCall) -> GenerationResult = if (request.path == PATH_VIDEO_GENERATIONS) {
+            val parsed = parseVideoRequest(root, installed.filter { it.isVideo })
+            val run = { call: GenerationCall -> backend.generateVideo(parsed, call) }
+            run
+        } else {
+            val parsed = parseImageRequest(root, installed.filterNot { it.isVideo }, backend.defaultModelId(), isInternalApp)
+            val run = { call: GenerationCall -> backend.generate(parsed, call) }
+            run
+        }
+        if (backend.isBusyForGeneration(options) || !generationBusy.compareAndSet(false, true)) {
+            throw HttpError(503, "server_error", "engine_busy", "Media generation is already in progress.",
+                retryAfterSeconds = RETRY_AFTER_SECONDS)
         }
         notifyStats()
-        val result = try {
-            backend.generate(parsed)
+        val call = GenerationCall(options, emit = if (options.stream) wire::sendEvent else null)
+        var outputCleanup: (() -> Unit)? = null
+        try {
+            if (options.stream) wire.startStream()
+            wire.watchDisconnect(call)
+            call.ensureActive()
+            val result = try {
+                generate(call)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                call.ensureActive()
+                val error = e as? HttpError
+                    ?: HttpError(500, "server_error", "internal_error", "Internal server error.")
+                if (!options.stream) throw error
+                wire.sendEvent("""{"type":"error",${formatErrorJson(error).substring(1)}""")
+                return HttpResponse(error.statusCode, "")
+            }
+            outputCleanup = result.discardOutput
+            call.ensureActive()
+            val json = formatResult(result, options)
+            if (options.stream) {
+                wire.sendEvent("""{"type":"completed",${json.substring(1)}""")
+            } else {
+                wire.sendResult(json)
+            }
+            outputCleanup = null
+            return HttpResponse(200, "")
         } finally {
+            call.finish()
             generationBusy.set(false)
+            runCatching { outputCleanup?.invoke() }
             notifyStats()
         }
+    }
 
-        val b64 = encodeBase64(result.pngBytes)
+    private fun formatResult(result: GenerationResult, options: GenerationOptions): String {
+        val media = if (options.filePath) requireNotNull(result.filePath) else encodeBase64(result.pngBytes)
         val created = clockEpochSeconds()
-        val responseJson = buildString(b64.length + 256) {
+        return buildString(media.length + 256) {
             append("{\"created\":")
             append(created)
-            append(",\"data\":[{\"b64_json\":")
-            append(LocalApiSnippetBuilder.jsonString(b64))
+            append(if (options.filePath) ",\"data\":[{\"file_path\":" else ",\"data\":[{\"b64_json\":")
+            append(LocalApiSnippetBuilder.jsonString(media))
             append(",\"seed\":")
             append(result.seedUsed)
+            if (result.frames != null || options.filePath || options.stream) {
+                append(",\"width\":${result.width},\"height\":${result.height}")
+                result.frames?.let { append(",\"frames\":$it") }
+                result.fps?.let { append(",\"fps\":$it") }
+                if (options.isInternalApp) {
+                    result.sampleRate?.let { append(",\"sample_rate\":$it") }
+                    result.channels?.let { append(",\"channels\":$it") }
+                }
+            }
             append("}],\"model\":")
             append(LocalApiSnippetBuilder.jsonString(result.modelId))
-            append(",\"size\":")
-            append(LocalApiSnippetBuilder.jsonString("${result.width}x${result.height}"))
+            if (result.frames == null) {
+                append(",\"size\":")
+                append(LocalApiSnippetBuilder.jsonString("${result.width}x${result.height}"))
+            }
             result.timings?.let { t ->
                 append(",\"timings\":{")
                 var first = true
@@ -537,9 +764,9 @@ class ImageLocalApiServer(
                 addNum("total_ms", t.totalMs)
                 append('}')
             }
+            if (result.timings == null && (options.stream || result.frames != null)) append(",\"timings\":{}")
             append('}')
         }
-        return HttpResponse(200, responseJson)
     }
 
     private fun methodNotAllowed(allow: String): HttpResponse =
@@ -575,6 +802,7 @@ class ImageLocalApiServer(
         const val PATH_HEALTH = "/health"
         const val PATH_MODELS = "/v1/models"
         const val PATH_IMAGE_GENERATIONS = "/v1/images/generations"
+        const val PATH_VIDEO_GENERATIONS = "/v1/videos/generations"
 
         const val MAX_REQUEST_BODY_BYTES = 256 * 1024 // 256 KiB
         const val MAX_REQUEST_LINE_BYTES = 8 * 1024
@@ -617,6 +845,12 @@ class ImageLocalApiServer(
             return sb.toString()
         }
 
+        private val appLoopbacks = setOf(InetAddress.getByName("127.0.0.1"), InetAddress.getByName("::1"))
+
+        internal fun isInternalApp(peer: InetAddress, headers: Map<String, String>, token: ByteArray): Boolean =
+            peer in appLoopbacks && token.isNotEmpty() && headers["x-mobiinfer-client"] == "app" &&
+                isAuthorized(headers["authorization"], token)
+
         /** Constant-time Bearer token check. */
         internal fun isAuthorized(authHeader: String?, expectedKeyBytes: ByteArray): Boolean {
             if (expectedKeyBytes.isEmpty()) return true
@@ -651,22 +885,92 @@ class ImageLocalApiServer(
             installedModels: List<InstalledImageModel>,
             defaultModelId: String?,
         ): GenerationRequest {
-            val root = try {
-                LocalServerChatClient.MinimalJson.parse(rawBody)
-            } catch (e: Exception) {
-                throw HttpError(
-                    statusCode = 400,
-                    errorType = "invalid_request_error",
-                    errorCode = "invalid_json",
-                    message = "Invalid JSON request body.",
-                )
-            } as? Map<*, *> ?: throw HttpError(
-                statusCode = 400,
-                errorType = "invalid_request_error",
-                errorCode = "invalid_json",
-                message = "Request body must be a JSON object.",
-            )
+            val root = parseRequestBody(rawBody)
+            parseOptions(root, isInternalApp = false)
+            return parseImageRequest(root, installedModels.filterNot { it.isVideo }, defaultModelId)
+        }
 
+        private fun parseRequestBody(rawBody: String): Map<*, *> =
+            try {
+                LocalServerChatClient.MinimalJson.parse(rawBody) as? Map<*, *>
+            } catch (_: Exception) {
+                null
+            } ?: throw HttpError(400, "invalid_request_error", "invalid_json", "Request body must be a JSON object.")
+
+        private fun invalid(param: String, message: String): Nothing =
+            throw HttpError(400, "invalid_request_error", "invalid_value", message, param)
+
+        private fun parseOptions(root: Map<*, *>, isInternalApp: Boolean): GenerationOptions {
+            val format = root["response_format"]
+            val filePath = (format as? String)?.trim() == "file_path"
+            if (format != null && (format as? String)?.trim() != "b64_json" && !(filePath && isInternalApp)) {
+                invalid("response_format", "Unsupported response_format.")
+            }
+            if (!isInternalApp && root.containsKey("output_path")) {
+                invalid("output_path", "output_path requires internal file_path mode.")
+            }
+            val outputPath = root["output_path"]?.let {
+                if (!isInternalApp || !filePath || it !is String || it.isBlank() || '\u0000' in it) {
+                    invalid("output_path", "output_path requires internal file_path mode.")
+                }
+                it
+            }
+            val stream = boolean(root, "stream", false)
+            val mobiProgress = boolean(root, "mobi_progress", false)
+            return GenerationOptions(isInternalApp, filePath, outputPath, stream || mobiProgress)
+        }
+
+        private fun boolean(root: Map<*, *>, key: String, default: Boolean): Boolean =
+            if (root[key] == null) default else root[key] as? Boolean ?: invalid(key, "'$key' must be a boolean.")
+
+        private fun parseVideoRequest(root: Map<*, *>, models: List<InstalledImageModel>): VideoRequest {
+            val prompt = (root["prompt"] as? String)?.trim()
+            if (prompt.isNullOrEmpty() || prompt.length > MAX_PROMPT_CHARS) {
+                invalid("prompt", "'prompt' must be a non-empty string of at most $MAX_PROMPT_CHARS characters.")
+            }
+            val modelValue = root["model"]
+            if (modelValue != null && modelValue !is String) invalid("model", "'model' must be a string.")
+            val id = (modelValue as? String)?.trim().orEmpty()
+            val model = (if (id.isEmpty()) models.firstOrNull() else models.firstOrNull { it.id == id })
+                ?: throw HttpError(404, "invalid_request_error", "model_not_found", "Video model is not installed.", "model")
+            fun integer(key: String, default: Int, range: IntRange, alignment: Int = 1): Int {
+                if (root[key] == null) return default
+                val value = parseExactLong(root[key])
+                if (value == null || value !in range.first.toLong()..range.last.toLong() || value % alignment != 0L) {
+                    invalid(key, "'$key' must be an integer in ${range.first}..${range.last} aligned to $alignment.")
+                }
+                return value.toInt()
+            }
+            val width = integer("width", 512, 128..768, 16)
+            val height = integer("height", 288, 128..768, 16)
+            val frames = integer("frames", 56, 17..161)
+            // Native and JNI both hold an RGB buffer. Bound each allocation to
+            // the same order of magnitude as the longest supported app clip.
+            if (width.toLong() * height * frames * 3 > 96L * 1024 * 1024) {
+                invalid("frames", "The combined video resolution and frame count exceed the safe buffer size.")
+            }
+            val cfg = root["cfg_scale"]?.let {
+                (it as? Number)?.toDouble()?.takeIf { value -> value in MIN_API_CFG..MAX_API_CFG }
+                    ?: invalid("cfg_scale", "'cfg_scale' is outside its supported range.")
+            } ?: 1.0
+            return VideoRequest(
+                model.id, prompt, width, height, frames,
+                fps = integer("fps", 24, 1..60),
+                steps = integer("steps", 2, MIN_API_STEPS..MAX_API_STEPS),
+                cfgScale = cfg.toFloat(),
+                seed = root["seed"]?.let { parseExactLong(it) ?: invalid("seed", "'seed' must be an integer.") } ?: -1L,
+                vaeTileSize = root["vae_tile_size"]?.let { integer("vae_tile_size", 0, 128..width, 16) },
+                vaeTileHeight = root["vae_tile_height"]?.let { integer("vae_tile_height", 0, 128..height, 16) },
+                temporalTiling = boolean(root, "temporal_tiling", true),
+            )
+        }
+
+        private fun parseImageRequest(
+            root: Map<*, *>,
+            installedModels: List<InstalledImageModel>,
+            defaultModelId: String?,
+            isInternalApp: Boolean = false,
+        ): GenerationRequest {
             // 1. prompt (required, non-blank string)
             val promptRaw = root["prompt"]
             if (promptRaw !is String || promptRaw.isBlank()) {
@@ -699,20 +1003,6 @@ class ImageLocalApiServer(
                         errorCode = "invalid_value",
                         message = "Only n=1 is supported on this device.",
                         param = "n",
-                    )
-                }
-            }
-
-            // 3. response_format (optional, default "b64_json", only "b64_json" supported)
-            if (root.containsKey("response_format") && root["response_format"] != null) {
-                val fmt = root["response_format"] as? String
-                if (fmt == null || fmt.trim() != "b64_json") {
-                    throw HttpError(
-                        statusCode = 400,
-                        errorType = "invalid_request_error",
-                        errorCode = "invalid_value",
-                        message = "Only response_format='b64_json' is supported.",
-                        param = "response_format",
                     )
                 }
             }
@@ -805,17 +1095,18 @@ class ImageLocalApiServer(
                 )
             }
 
-            // 7. steps (optional int in 1..32)
+            // The app also accepts the larger range from its existing draw settings.
+            val maxSteps = if (isInternalApp) ModelPrefsStore.MAX_IMAGE_GEN_STEPS else MAX_API_STEPS
             val steps = if (!root.containsKey("steps") || root["steps"] == null) {
-                resolvedModel.defaultSteps.coerceIn(MIN_API_STEPS, MAX_API_STEPS)
+                resolvedModel.defaultSteps.coerceIn(MIN_API_STEPS, maxSteps)
             } else {
                 val parsedSteps = parseExactLong(root["steps"])
-                if (parsedSteps == null || parsedSteps !in MIN_API_STEPS.toLong()..MAX_API_STEPS.toLong()) {
+                if (parsedSteps == null || parsedSteps !in MIN_API_STEPS.toLong()..maxSteps.toLong()) {
                     throw HttpError(
                         statusCode = 400,
                         errorType = "invalid_request_error",
                         errorCode = "invalid_value",
-                        message = "'steps' must be an integer between $MIN_API_STEPS and $MAX_API_STEPS.",
+                        message = "'steps' must be an integer between $MIN_API_STEPS and $maxSteps.",
                         param = "steps",
                     )
                 }

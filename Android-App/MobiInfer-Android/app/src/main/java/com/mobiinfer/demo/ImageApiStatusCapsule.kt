@@ -165,8 +165,20 @@ internal class ImageApiStatusCapsule(
     }
 
     private fun copyCurl(baseUrl: String, includeRealApiKey: Boolean) {
-        val modelId = currentInfo.loadedModelId
-            ?: ImageLocalApiController.resolveDefaultImageModel(activity.applicationContext)?.id
+        val epoch = currentInfo.epoch
+        activity.lifecycleScope.launch {
+            val context = activity.applicationContext
+            val installed = withContext(Dispatchers.IO) { ImageLocalApiController.installedMediaModels(context) }
+            if (currentInfo.running && currentInfo.epoch == epoch) {
+                copyCurl(baseUrl, includeRealApiKey, installed)
+            }
+        }
+    }
+
+    private fun copyCurl(baseUrl: String, includeRealApiKey: Boolean, installed: List<ModelInfo>) {
+        val stills = installed.filterNot { it.isH3Video }
+        val modelId = stills.firstOrNull { it.id == currentInfo.loadedModelId }?.id
+            ?: ImageLocalApiController.resolveDefaultImageModelFrom(activity.applicationContext, stills)?.id
         val authEnabled = ImageLocalApiController.hasActiveApiKey()
         val apiKey = if (includeRealApiKey && authEnabled) ImageLocalApiController.activeApiKey() else null
         val snippet = ImageApiSnippetBuilder.buildCurlCommand(
@@ -176,6 +188,8 @@ internal class ImageApiStatusCapsule(
                 authEnabled = authEnabled,
                 apiKey = apiKey,
                 includeRealApiKey = includeRealApiKey,
+                videoModelId = installed.firstOrNull { it.isH3Video }?.id,
+                includeImage = stills.isNotEmpty(),
             )
         )
         val clipboard = activity.getSystemService(ClipboardManager::class.java)
