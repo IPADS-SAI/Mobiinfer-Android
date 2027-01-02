@@ -168,15 +168,32 @@ int main() {
     CHECK(matches_uncached(max_tokens));
     CHECK(cache.n_tokens == max_tokens && cache.hidden->ne[1] == max_tokens);
     CHECK(std::strcmp(ggml_get_name(cache.hidden), "tts_condition_llm_hidden") == 0);
+    CHECK(model.cache_slots.size() == 1);
+    auto * max_tokens_graph = cache.graph;
+    auto * max_tokens_buffer = cache.hidden->buffer;
+
+    // Returning to a previously cached streaming chunk size must hit the parked slot.
     CHECK(matches_uncached(2));
     CHECK(cache.n_tokens == 2 && cache.hidden->ne[1] == 2);
+    CHECK(cache.graph == initial_graph && cache.hidden->buffer == initial_buffer);
+    CHECK(std::strcmp(ggml_get_name(cache.hidden), "cache hit marker") == 0);
+    CHECK(model.cache_slots.size() == 1);
     CHECK(model.threadpool.get() == pool);
 
+    // Switching back to max_tokens also hits its parked slot without reallocation.
+    CHECK(matches_uncached(max_tokens));
+    CHECK(cache.graph == max_tokens_graph && cache.hidden->buffer == max_tokens_buffer);
+    CHECK(model.cache_slots.size() == 1);
+
+    // Mutating any weight pointer must invalidate both active and parked slots.
     const auto before = uncached(reference_backend.get(), omni, tokens, hidden.data(), 2);
     omni.projector.layer.linear2_bias = first.alternate_bias;
     CHECK(matches_uncached(2));
     CHECK(cache.weights[3] == first.alternate_bias);
+    CHECK(model.cache_slots.empty());
     CHECK(uncached(reference_backend.get(), omni, tokens, hidden.data(), 2) != before);
+    CHECK(matches_uncached(max_tokens));
+    CHECK(cache.weights[3] == first.alternate_bias);
     CHECK(model.threadpool.get() == pool);
 
     omni.projector = second.model;
@@ -187,8 +204,38 @@ int main() {
     CHECK(model.backend == second.backend.get() && cache.weights_ctx == second.ctx.get());
 
     tts_condition_graph_free(&omni);
-    CHECK(!model.initialized && !model.threadpool && !model.galloc && !cache.graph);
+    CHECK(!model.initialized && !model.threadpool && !model.galloc && !cache.graph && model.cache_slots.empty());
+
+    // When a persistent TTS threadpool is attached on omni_context, condition graph
+    // borrows it instead of spawning a second owned pool, and aligns backend
+    // n_threads with the borrowed pool capacity (2 < GGML_DEFAULT_N_THREADS).
+    auto shared_params = ggml_threadpool_params_default(2);
+    shared_params.poll = 0;
+    std::unique_ptr<ggml_threadpool, tts_condition_threadpool_deleter> shared_pool(
+        ggml_threadpool_new(&shared_params));
+    CHECK(shared_pool);
+    omni.tts_threadpool = shared_pool.get();
+    omni.tts_threadpool_n_threads = 2;
     CHECK(tts_condition_graph_init(&omni));
+    CHECK(!model.threadpool);
+    CHECK(matches_uncached(2));
+    omni.tts_threadpool = nullptr;
+    omni.tts_threadpool_n_threads = 0;
+
+    // A non-null pool without a valid thread count must not be borrowed blindly.
+    tts_condition_graph_free(&omni);
+    omni.tts_threadpool = shared_pool.get();
+    omni.tts_threadpool_n_threads = 0;
+    CHECK(tts_condition_graph_init(&omni));
+    CHECK(model.threadpool);
+    CHECK(matches_uncached(2));
+    omni.tts_threadpool = nullptr;
+    omni.tts_threadpool_n_threads = 0;
+
+    tts_condition_graph_free(&omni);
+    CHECK(!model.initialized && !model.threadpool && !model.galloc && !cache.graph && model.cache_slots.empty());
+    CHECK(tts_condition_graph_init(&omni));
+    CHECK(model.threadpool);
     CHECK(matches_uncached(2));
     // The reinitialized graph and pool also exercise scope-exit cleanup.
     return 0;

@@ -484,6 +484,8 @@ struct omni_context {
     struct llama_context * ctx_tts_llama = NULL;
     struct llama_model * model_tts = NULL;
     struct common_sampler * ctx_tts_sampler = NULL;
+    ggml_threadpool_t tts_threadpool = nullptr; // Non-owning; managed by omni_attach/free_tts_context.
+    int tts_threadpool_n_threads = 0;           // Worker count of tts_threadpool (>0 when attached).
     std::vector<float> tts_logits;
     std::vector<float> tts_code_embedding;
     std::vector<std::pair<float, int>> tts_candidates;
