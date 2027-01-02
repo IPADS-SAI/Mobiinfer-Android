@@ -243,7 +243,10 @@ object ConversationMarkdownExporter {
                     return "## ${sanitizeHeaderLine(labels.assistantLabel)}\n\n${body}"
                 }
 
-                val (thinking, answer) = splitThinkingBlock(turn.text)
+                val (rawThinking, rawAnswer) = splitThinkingBlock(turn.text)
+                // Same display repair as the bubble and the reply file (literal `\n` breaks).
+                val thinking = rawThinking?.let(MarkdownEscape::normalizeResponseText)
+                val answer = MarkdownEscape.normalizeResponseText(rawAnswer)
                 if (!thinking.isNullOrBlank()) {
                     val safeThinking = escapeDetailsTag(thinking.trim())
                     body.append("<details>\n<summary>")
