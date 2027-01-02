@@ -1,5 +1,6 @@
 package com.mobiinfer.demo.imagegen
 
+import com.mobiinfer.demo.tools.AgentToolsProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -224,5 +225,22 @@ class ImageToolTest {
         assertTrue(zh != en)
         assertFalse("Chinese base prompt must not force Chinese on English inputs", zh.contains("请用中文回答"))
         assertTrue(en.contains("user's language"))
+    }
+
+    @Test
+    fun answerJsonWithANameKeyIsNotStripped() {
+        // Every streamed reply goes through stripToolCalls, tools on or off.
+        val answer = "Here is a JSON example:\n```json\n{\"name\":\"Alice\",\"age\":30}\n```\n" +
+            "Use `name` for the display label. In JS: `const p = {\"name\": \"Bob\"};` works too."
+        assertEquals(answer, ImageTool.strip(answer))
+        assertEquals(answer, AgentToolsProtocol.stripToolCalls(answer))
+    }
+
+    @Test
+    fun bareGenerateImageCallIsStillStripped() {
+        val raw = "Sure.\n{\"name\":\"generate_image\",\"arguments\":{\"prompt\":\"a red fox\"}}"
+        assertEquals("a red fox", ImageTool.parse(raw)?.prompt)
+        assertEquals("Sure.", ImageTool.strip(raw))
+        assertEquals("Sure.", AgentToolsProtocol.stripToolCalls(raw))
     }
 }

@@ -110,7 +110,10 @@ object ImageTool {
         val bare = out.indexOf("{\"name\"")
         if (bare >= 0) {
             val end = out.lastIndexOf('}')
-            if (end > bare) out = out.removeRange(bare, end + 1)
+            // Only a bare generate_image call is markup; other JSON is answer text.
+            if (end > bare && out.substring(bare, end + 1).toCall() != null) {
+                out = out.removeRange(bare, end + 1)
+            }
         }
         return out.trim()
     }
