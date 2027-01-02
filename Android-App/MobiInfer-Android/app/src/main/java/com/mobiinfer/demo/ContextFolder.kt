@@ -1382,12 +1382,13 @@ object ContextFolder {
         val markerTokens = DocumentTextExtractor.estimateTokens(CURRENT_TOOL_TRUNCATION_MARKER)
         val bodyBudget = (maxTokens - markerTokens).coerceAtLeast(12)
 
-        var cost = 0.0
+        // Use the estimator's exact weights (one token per ASCII digit) so the cut respects the budget.
+        val budgetHundredths = bodyBudget.toLong() * 100
+        var cost = 0L
         var hardCut = 0
         while (hardCut < inner.length) {
-            val ch = inner[hardCut]
-            val charCost = if (ch.code >= 0x2E80) 0.85 else 0.28
-            if (kotlin.math.ceil(cost + charCost) > bodyBudget) {
+            val charCost = DocumentTextExtractor.tokenWeightHundredths(inner[hardCut])
+            if (cost + charCost > budgetHundredths) {
                 break
             }
             cost += charCost

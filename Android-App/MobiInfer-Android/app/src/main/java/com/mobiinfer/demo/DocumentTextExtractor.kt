@@ -282,7 +282,7 @@ object DocumentTextExtractor {
     }
 
     // Share exact weights with prefix fitting so a fitted document respects its budget.
-    private fun tokenWeightHundredths(ch: Char): Int = when {
+    internal fun tokenWeightHundredths(ch: Char): Int = when {
         ch in '0'..'9' -> 100
         ch.code >= 0x2E80 -> 85
         else -> 28
