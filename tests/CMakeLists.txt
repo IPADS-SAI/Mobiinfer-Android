@@ -267,6 +267,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         llama_test(test-server-thermal-guard)
         set_tests_properties(test-server-thermal-guard PROPERTIES TIMEOUT 30)
 
+        add_executable(test-server-sampler-history test-server-sampler-history.cpp)
+        target_include_directories(test-server-sampler-history PRIVATE ${PROJECT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+        target_link_libraries(test-server-sampler-history PRIVATE server-context llama llama-common)
+        llama_test(test-server-sampler-history)
+        set_tests_properties(test-server-sampler-history PROPERTIES TIMEOUT 30)
+
         add_executable(test-server-kv-snapshot test-server-kv-snapshot.cpp)
         target_include_directories(test-server-kv-snapshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
         target_link_libraries(test-server-kv-snapshot PRIVATE server-context llama llama-common Threads::Threads)
@@ -1545,6 +1551,7 @@ set(MOBI_L0_CTESTS
     test-server-android-config
     test-server-anthropic
     test-server-deferred-mmproj
+    test-server-sampler-history
     test-server-e2e-smoke
     test-server-http-stop
     test-server-hybrid-multiturn-cache

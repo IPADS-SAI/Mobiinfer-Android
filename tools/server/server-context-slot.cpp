@@ -149,7 +149,22 @@ void server_slot::init_sampler() const {
 
     int n_text = 0;
 
-    for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+    // Only penalties and the recent-token buffer need prompt history after
+    // reset. Keep full replay for DRY or a context-sized (-1) penalty window;
+    // the server normally resolves -1 to n_ctx before this point.
+    const auto & sampling = task->params.sampling;
+    size_t first = 0;
+    if (sampling.dry_multiplier == 0.0f && sampling.penalty_last_n >= 0) {
+        int remaining = std::max({32, sampling.n_prev, sampling.penalty_last_n});
+        first = prompt.tokens.size();
+        while (first > 0 && remaining > 0) {
+            if (prompt.tokens[--first] != LLAMA_TOKEN_NULL) {
+                --remaining;
+            }
+        }
+    }
+
+    for (size_t i = first; i < prompt.tokens.size(); i++) {
         const llama_token id = prompt.tokens[i];
 
         if (id != LLAMA_TOKEN_NULL) {
