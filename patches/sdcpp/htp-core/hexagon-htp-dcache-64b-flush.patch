@@ -1,0 +1,575 @@
+diff --git a/ggml/src/ggml-hexagon/htp/get-rows-ops.c b/ggml/src/ggml-hexagon/htp/get-rows-ops.c
+index 90f38fa..f830f23 100644
+--- a/ggml/src/ggml-hexagon/htp/get-rows-ops.c
++++ b/ggml/src/ggml-hexagon/htp/get-rows-ops.c
+@@ -6,6 +6,7 @@
+ #include <HAP_perf.h>
+ 
+ #include <math.h>
++#include <stdatomic.h>
+ #include <string.h>
+ 
+ #define GGML_COMMON_DECL_C
+@@ -32,6 +33,7 @@ struct get_rows_context {
+     uint32_t tile_size;
+     uint32_t tile_stride;
+     bool index_i32;
++    atomic_uint oob_flag;
+ };
+ 
+ #define get_rows_preamble                      \
+@@ -84,7 +86,12 @@ static void get_rows_thread_st_##IDX_TYPE(unsigned int nth, unsigned int ith, vo
+         const uint32_t i11 = fastdiv(rem, &kparams->div_ne10);                                                          \
+         const uint32_t i10 = rem - i11 * ne10;                                                                          \
+         const IDX_TYPE * src1_ptr = (const IDX_TYPE *)(uintptr_t)(octx->src[1]->data + i10*nb10 + i11*nb11 + i12*nb12); \
+-        const uint32_t i01 = (uint32_t)*src1_ptr;                                                                       \
++        const uint64_t raw_i01 = (uint64_t)(int64_t)*src1_ptr;                                                          \
++        if (__builtin_expect(raw_i01 >= (uint64_t) ne01, 0)) {                                                          \
++            atomic_store_explicit(&grctx->oob_flag, 1u, memory_order_relaxed);                                          \
++            break;                                                                                                      \
++        }                                                                                                               \
++        const uint32_t i01 = (uint32_t)raw_i01;                                                                         \
+         assert(i01 < ne01);                                                                                             \
+         const uint32_t q02 = fastdiv(i11, &kparams->div_ne02);                                                          \
+         const uint32_t i02 = i11 - q02 * ne02;                                                                          \
+@@ -131,7 +138,12 @@ static void get_rows_thread_##TYPE_NAME##_##IDX_TYPE(unsigned int nth, unsigned
+         const uint32_t i11 = fastdiv(rem, &kparams->div_ne10);                                                                  \
+         const uint32_t i10 = rem - i11 * ne10;                                                                                  \
+         const IDX_TYPE * src1_ptr = (const IDX_TYPE *)(uintptr_t)(octx->src[1]->data + i10*nb10 + i11*nb11 + i12*nb12);         \
+-        const uint32_t i01 = (uint32_t)*src1_ptr;                                                                               \
++        const uint64_t raw_i01 = (uint64_t)(int64_t)*src1_ptr;                                                                  \
++        uint32_t i01 = (uint32_t)raw_i01;                                                                                       \
++        if (__builtin_expect(raw_i01 >= (uint64_t) ne01, 0)) {                                                                  \
++            atomic_store_explicit(&grctx->oob_flag, 1u, memory_order_relaxed);                                                  \
++            i01 = 0;                                                                                                            \
++        }                                                                                                                       \
+         assert(i01 < ne01);                                                                                                     \
+         const uint32_t q02 = fastdiv(i11, &kparams->div_ne02);                                                                  \
+         const uint32_t i02 = i11 - q02 * ne02;                                                                                  \
+@@ -180,7 +192,12 @@ static void get_rows_thread_##TYPE_NAME##_##IDX_TYPE(unsigned int nth, unsigned
+             const uint32_t pi11 = fastdiv(prem, &kparams->div_ne10);                                                            \
+             const uint32_t pi10 = prem - pi11 * ne10;                                                                           \
+             const IDX_TYPE * psrc1_ptr = (const IDX_TYPE *)(uintptr_t)(octx->src[1]->data + pi10*nb10 + pi11*nb11 + pi12*nb12); \
+-            const uint32_t pi01 = (uint32_t)*psrc1_ptr;                                                                         \
++            const uint64_t raw_pi01 = (uint64_t)(int64_t)*psrc1_ptr;                                                            \
++            uint32_t pi01 = (uint32_t)raw_pi01;                                                                                 \
++            if (__builtin_expect(raw_pi01 >= (uint64_t) ne01, 0)) {                                                             \
++                atomic_store_explicit(&grctx->oob_flag, 1u, memory_order_relaxed);                                              \
++                pi01 = 0;                                                                                                       \
++            }                                                                                                                   \
+             assert(pi01 < ne01);                                                                                                \
+             const uint32_t pq02 = fastdiv(pi11, &kparams->div_ne02);                                                            \
+             const uint32_t pi02 = pi11 - pq02 * ne02;                                                                           \
+@@ -295,7 +312,7 @@ struct get_rows_tiled_task {
+ 
+ static inline struct get_rows_tiled_task get_rows_tiled_calc_task(
+     const struct htp_ops_context * octx,
+-    const struct get_rows_context * grctx,
++    struct get_rows_context * grctx,
+     uint32_t i,
+     uint32_t n_k_tiles,
+     uint32_t tile_size
+@@ -308,7 +325,14 @@ static inline struct get_rows_tiled_task get_rows_tiled_calc_task(
+     const uint32_t i11 = fastdiv(rem, &kparams->div_ne10);
+     const uint32_t i10 = rem - i11 * ne10;
+     const dma_addr_t src1_data = octx->src[1]->data + i10*nb10 + i11*nb11 + i12*nb12;
+-    const uint32_t i01 = grctx->index_i32 ? *(const int32_t *)(uintptr_t) src1_data : (uint32_t) *(const int64_t *)(uintptr_t) src1_data;
++    const uint64_t raw_i01 = grctx->index_i32
++        ? (uint64_t)(int64_t)*(const int32_t *)(uintptr_t) src1_data
++        : (uint64_t)*(const int64_t *)(uintptr_t) src1_data;
++    uint32_t i01 = (uint32_t) raw_i01;
++    if (__builtin_expect(raw_i01 >= (uint64_t) ne01, 0)) {
++        atomic_store_explicit(&grctx->oob_flag, 1u, memory_order_relaxed);
++        i01 = 0;
++    }
+     assert(i01 < ne01);
+ 
+     const uint32_t q02 = fastdiv(i11, &kparams->div_ne02);
+@@ -436,6 +460,10 @@ int op_get_rows(struct htp_ops_context * octx) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
+ 
++    if (octx->src[0]->ne[1] == 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++
+     const struct htp_tensor * dst = octx->dst;
+     const uint32_t total_tasks    = kparams->total_tasks;
+     const size_t dst_row_size     = htp_tensor_get_row_size(dst->type, dst->ne[0]);
+@@ -471,6 +499,7 @@ int op_get_rows(struct htp_ops_context * octx) {
+     grctx.tile_size = htp_mm_get_weight_tile_size(octx->src[0]->type);
+     grctx.tile_stride = (grctx.tile_size + 127) & ~127;
+     grctx.index_i32 = octx->src[1]->type == HTP_TYPE_I32;
++    atomic_init(&grctx.oob_flag, 0u);
+ 
+     const uint32_t ne00 = octx->src[0]->ne[0];
+     htp_get_rows_vtcm_layout_build(&grctx.vtcm_layout, kparams->kernel_type, octx->src[0]->type, ne00, n_threads);
+@@ -511,5 +540,10 @@ int op_get_rows(struct htp_ops_context * octx) {
+          kparams->kernel_type, n_threads);
+ 
+     work_queue_run(octx->ctx->work_queue, q_func, &grctx, n_threads);
++    if (__builtin_expect(atomic_load_explicit(&grctx.oob_flag, memory_order_relaxed) != 0u, 0)) {
++        FARF(ERROR, "get-rows: out-of-bounds row index (ne01=%u, total_tasks=%u)\n",
++             octx->src[0]->ne[1], total_tasks);
++        return HTP_STATUS_INVAL_PARAMS;
++    }
+     return HTP_STATUS_OK;
+ }
+diff --git a/ggml/src/ggml-hexagon/htp/hex-common.h b/ggml/src/ggml-hexagon/htp/hex-common.h
+index e6a5254..0d3309f 100644
+--- a/ggml/src/ggml-hexagon/htp/hex-common.h
++++ b/ggml/src/ggml-hexagon/htp/hex-common.h
+@@ -17,6 +17,35 @@
+ #define MIN(a, b) ((a) < (b) ? (a) : (b))
+ #endif
+ 
++#ifndef HEX_L2_LINE_SIZE
++#define HEX_L2_LINE_SIZE 128
++#endif
++
++// Hardware L1D/L2 cache line size operated on by dccleaninva/dccleana/dcinva
++// across Hexagon compute architectures (v68-v85). HEX_L2_LINE_SIZE (128) is
++// retained for wider alignment and false-sharing avoidance, whereas cache
++// maintenance loops must step by HEX_DCACHE_LINE_SIZE (64) so odd 64-byte
++// cache lines are never skipped.
++#ifndef HEX_DCACHE_LINE_SIZE
++#define HEX_DCACHE_LINE_SIZE 64
++#endif
++
++// Compute the HEX_DCACHE_LINE_SIZE-aligned start address and line count
++// covering [addr, addr + size) in 32-bit DSP VA space without uint32 wraparound.
++static inline void hex_dcache_line_range(uint32_t addr, uint32_t size, uint32_t * start_out, uint32_t * n_lines_out) {
++    if (size == 0) {
++        *start_out   = 0;
++        *n_lines_out = 0;
++        return;
++    }
++    const uint32_t mask   = (uint32_t) (HEX_DCACHE_LINE_SIZE - 1u);
++    const uint32_t s      = addr & ~mask;
++    const uint32_t last   = addr + (size - 1u);
++    const uint32_t e_line = last & ~mask;
++    *start_out   = s;
++    *n_lines_out = ((e_line - s) / HEX_DCACHE_LINE_SIZE) + 1u;
++}
++
+ static inline uint32_t hex_ceil_pow2(uint32_t x) {
+     if (x <= 1) { return 1; }
+     int p = 2;
+diff --git a/ggml/src/ggml-hexagon/htp/hex-utils.h b/ggml/src/ggml-hexagon/htp/hex-utils.h
+index abb44da..9f710f0 100644
+--- a/ggml/src/ggml-hexagon/htp/hex-utils.h
++++ b/ggml/src/ggml-hexagon/htp/hex-utils.h
+@@ -37,18 +37,22 @@ static inline void hex_l2fetch_block(const void * addr, size_t size) {
+     hex_l2fetch(addr, width, width, height);
+ }
+ 
++#ifndef HEX_L2_LINE_SIZE
+ #define HEX_L2_LINE_SIZE           128
++#endif
+ #define HEX_L2_BLOCK_SIZE          (HEX_L2_LINE_SIZE * 4) // flush granularity (chunks per thread)
+ #define HEX_L2_FLUSH_WQ_THRESHOLD  (4 * 1024)
+ #define HEX_L2_FLUSH_ALL_THRESHOLD (4 * 1024 * 1024)
+ 
+ static inline void hex_l2flush(void * addr, size_t size) {
+     if (size == 0) return;
+-    const uint32_t s = ((uint32_t) addr) & ~(HEX_L2_LINE_SIZE - 1);
+-    const uint32_t e = (((uint32_t) addr) + size + HEX_L2_LINE_SIZE - 1) & ~(HEX_L2_LINE_SIZE - 1);
+-    for (uint32_t i = s; i < e; i += HEX_L2_LINE_SIZE) {
+-        Q6_dccleaninva_A((void *) i);
++    uint32_t s = 0;
++    uint32_t n_lines = 0;
++    hex_dcache_line_range((uint32_t) (uintptr_t) addr, (uint32_t) size, &s, &n_lines);
++    for (uint32_t k = 0; k < n_lines; ++k) {
++        Q6_dccleaninva_A((void *) (uintptr_t) (s + k * HEX_DCACHE_LINE_SIZE));
+     }
++    asm volatile("syncht" : : : "memory");
+ }
+ 
+ static inline void hex_pause() {
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+index 9a72fd0..2f07543 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+@@ -4,6 +4,7 @@
+ #include "dma-queue.h"
+ #include "hmx-queue.h"
+ #include "htp-ops.h"
++#include "htp-dcache.h"
+ #include "hex-profile.h"
+ #include "work-queue.h"
+ #include "hex-fastdiv.h"
+@@ -19,7 +20,6 @@
+ #endif
+ 
+ #define HTP_MAX_MMAPS        64
+-#define HTP_MAX_DIRTY_RANGES 64
+ 
+ // Memory mapping
+ struct htp_mmap {
+@@ -29,11 +29,6 @@ struct htp_mmap {
+     uint32_t flags;
+ };
+ 
+-struct htp_dirty_range {
+-    uint32_t start;
+-    uint32_t end;
+-};
+-
+ // Scratchpad state
+ struct htp_spad {
+     const struct htp_tensor * src;             // original src of the data (for reuse)
+diff --git a/ggml/src/ggml-hexagon/htp/htp-tensor.c b/ggml/src/ggml-hexagon/htp/htp-tensor.c
+index 9223b27..a6d9eca 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-tensor.c
++++ b/ggml/src/ggml-hexagon/htp/htp-tensor.c
+@@ -94,45 +94,78 @@ static void merge_dirty_ranges(struct htp_context * ctx) {
+     }
+ }
+ 
+-void htp_tensor_dirty_all(struct htp_context * ctx, const struct htp_tensor * const * tensors, uint32_t n) {
+-    const struct htp_tensor * pending[HTP_OP_MAX_OUTPUTS];
+-    uint32_t n_pending = 0;
++static void flush_dirty_ranges(struct htp_context * ctx, const struct htp_dirty_range * ranges, uint32_t n_ranges, uint64_t total_dirty) {
++    if (total_dirty >= HEX_L2_FLUSH_WQ_THRESHOLD && ctx->n_threads > 1) {
++        struct l2flush_multi_task task;
++        task.trace    = ctx->trace;
++        task.n_ranges = n_ranges;
+ 
+-    for (uint32_t i = 0; i < n; i++) {
+-        const struct htp_tensor * t = tensors[i];
+-        if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE)) || htp_tensor_is_extended(t)) {
+-            continue;
++        uint32_t block_acc = 0;
++        for (uint32_t i = 0; i < n_ranges; i++) {
++            const struct htp_dirty_range * r = &ranges[i];
++            struct l2flush_range * rg = &task.ranges[i];
++            rg->start = hex_align_down((size_t) r->start, HEX_DCACHE_LINE_SIZE);
++            rg->end   = hex_align_up((size_t) r->end, HEX_DCACHE_LINE_SIZE);
++            rg->block_first = block_acc;
++            rg->n_blocks = (rg->end - rg->start + HEX_L2_BLOCK_SIZE - 1) / HEX_L2_BLOCK_SIZE;
++            block_acc += rg->n_blocks;
+         }
+ 
+-        uint32_t t_start = t->data;
+-        uint32_t t_end   = t_start + t->size;
+-
+-        bool merged = false;
+-        for (uint32_t j = 0; j < HTP_MAX_DIRTY_RANGES; j++) {
+-            struct htp_dirty_range * r = &ctx->dirty_ranges[j];
+-            if (!r->start) continue;
++        task.total_blocks      = block_acc;
++        task.blocks_per_thread = fastdiv(block_acc + ctx->n_threads - 1, &ctx->n_threads_div);
+ 
+-            if (r->start <= t_end && t_start <= r->end) {
+-                uint32_t new_start = (t_start < r->start) ? t_start : r->start;
+-                uint32_t new_end   = (t_end > r->end)     ? t_end   : r->end;
+-                r->start = new_start;
+-                r->end   = new_end;
+-                merged   = true;
+-            }
++        work_queue_run(ctx->work_queue, l2flush_multi_worker, &task, ctx->n_threads);
++    } else {
++        struct htp_thread_trace * tr = &ctx->trace[0];
++        htp_trace_event_start(tr, HTP_TRACE_EVT_L2FLUSH, 0);
++        for (uint32_t i = 0; i < n_ranges; i++) {
++            const struct htp_dirty_range * r = &ranges[i];
++            hex_l2flush((void *) (uintptr_t) r->start, r->end - r->start);
+         }
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_L2FLUSH, 0);
++    }
++}
+ 
+-        if (!merged) {
+-            pending[n_pending++] = t;
+-        }
++void htp_tensor_dirty_all(struct htp_context * ctx, const struct htp_tensor * const * tensors, uint32_t n) {
++    struct htp_dirty_range incoming[HTP_DCACHE_MAX_BATCH_TENSORS];
++    uint32_t n_incoming = 0;
++
++    if (n > HTP_DCACHE_MAX_BATCH_TENSORS) {
++        n = HTP_DCACHE_MAX_BATCH_TENSORS;
+     }
+ 
+-    merge_dirty_ranges(ctx);
++    for (uint32_t i = 0; i < n; i++) {
++        uint32_t t_start = 0;
++        uint32_t t_end   = 0;
++        if (htp_dcache_tensor_range(tensors[i], &t_start, &t_end)) {
++            incoming[n_incoming].start = t_start;
++            incoming[n_incoming].end   = t_end;
++            n_incoming++;
++        }
++    }
+ 
+-    if (n_pending == 0) {
++    if (n_incoming == 0) {
+         return;
+     }
+ 
+-    uint32_t empty_indices[HTP_MAX_DIRTY_RANGES];
++    // Determine whether eviction is required BEFORE inserting any current outputs,
++    // so a multi-output op can never merge dsts[0] into slot 0 and then evict it
++    // before execute_op() runs.
++    uint32_t n_need_slot = 0;
++    for (uint32_t i = 0; i < n_incoming; i++) {
++        bool overlaps_existing = false;
++        for (uint32_t j = 0; j < HTP_MAX_DIRTY_RANGES; j++) {
++            const struct htp_dirty_range * r = &ctx->dirty_ranges[j];
++            if (r->start && r->start <= incoming[i].end && incoming[i].start <= r->end) {
++                overlaps_existing = true;
++                break;
++            }
++        }
++        if (!overlaps_existing) {
++            n_need_slot++;
++        }
++    }
++
+     uint32_t active_indices[HTP_MAX_DIRTY_RANGES];
+     uint32_t n_active = 0;
+     uint32_t n_empty  = 0;
+@@ -140,99 +173,60 @@ void htp_tensor_dirty_all(struct htp_context * ctx, const struct htp_tensor * co
+         if (ctx->dirty_ranges[j].start) {
+             active_indices[n_active++] = j;
+         } else {
+-            empty_indices[n_empty++]   = j;
++            n_empty++;
+         }
+     }
+ 
+-    if (n_pending <= n_empty) {
+-        for (uint32_t i = 0; i < n_pending; i++) {
+-            uint32_t idx = empty_indices[i];
+-            struct htp_dirty_range * r = &ctx->dirty_ranges[idx];
+-            r->start = pending[i]->data;
+-            r->end   = pending[i]->data + pending[i]->size;
++    if (n_need_slot > n_empty) {
++        // Free enough pre-existing slots to guarantee room for all incoming ranges
++        // even if an evicted slot was the only range an earlier output overlapped.
++        const uint32_t n_evict = MIN(n_incoming - n_empty, n_active);
++        struct htp_dirty_range evict_ranges[HTP_MAX_DIRTY_RANGES];
++        uint64_t total_evict_size = 0;
++        for (uint32_t i = 0; i < n_evict; i++) {
++            const struct htp_dirty_range r = ctx->dirty_ranges[active_indices[i]];
++            evict_ranges[i] = r;
++            total_evict_size += (uint64_t) (r.end - r.start);
+         }
+-        merge_dirty_ranges(ctx);
+-        return;
+-    }
+-
+-    uint32_t n_evict = n_pending - n_empty;
+-    uint32_t total_evict_size = 0;
+-    for (uint32_t i = 0; i < n_evict; i++) {
+-        uint32_t idx = active_indices[i];
+-        struct htp_dirty_range * r = &ctx->dirty_ranges[idx];
+-        total_evict_size += r->end - r->start;
+-    }
+ 
+-    if (total_evict_size > HEX_L2_FLUSH_ALL_THRESHOLD) {
+-        flush_all_dcache(ctx);
+-        for (uint32_t i = 0; i < n_pending; i++) {
+-            struct htp_dirty_range * r = &ctx->dirty_ranges[i];
+-            r->start = pending[i]->data;
+-            r->end   = pending[i]->data + pending[i]->size;
++        if (total_evict_size > HEX_L2_FLUSH_ALL_THRESHOLD) {
++            flush_all_dcache(ctx);
++        } else {
++            flush_dirty_ranges(ctx, evict_ranges, n_evict, total_evict_size);
++            for (uint32_t i = 0; i < n_evict; i++) {
++                ctx->dirty_ranges[active_indices[i]].start = 0;
++                ctx->dirty_ranges[active_indices[i]].end   = 0;
++            }
+         }
+-        merge_dirty_ranges(ctx);
+-        return;
+     }
+ 
+-    if (total_evict_size > HEX_L2_FLUSH_WQ_THRESHOLD && ctx->n_threads > 1 && n_evict <= HTP_MAX_DIRTY_RANGES) {
+-        struct l2flush_multi_task task;
+-        task.trace    = ctx->trace;
+-        task.n_ranges = n_evict;
+-
+-        uint32_t block_acc = 0;
+-        for (uint32_t i = 0; i < n_evict; i++) {
+-            uint32_t idx = active_indices[i];
+-            struct htp_dirty_range * r = &ctx->dirty_ranges[idx];
++    for (uint32_t i = 0; i < n_incoming; i++) {
++        bool merged = false;
++        for (uint32_t j = 0; j < HTP_MAX_DIRTY_RANGES; j++) {
++            struct htp_dirty_range * r = &ctx->dirty_ranges[j];
++            if (!r->start) continue;
+ 
+-            struct l2flush_range * rg = &task.ranges[i];
+-            rg->start = hex_align_down((size_t) r->start, HEX_L2_LINE_SIZE);
+-            rg->end   = hex_align_up((size_t) r->end, HEX_L2_LINE_SIZE);
+-            rg->block_first = block_acc;
+-            rg->n_blocks = (rg->end - rg->start + HEX_L2_BLOCK_SIZE - 1) / HEX_L2_BLOCK_SIZE;
+-            block_acc += rg->n_blocks;
++            if (r->start <= incoming[i].end && incoming[i].start <= r->end) {
++                if (incoming[i].start < r->start) r->start = incoming[i].start;
++                if (incoming[i].end   > r->end)   r->end   = incoming[i].end;
++                merged = true;
++                break;
++            }
+         }
+-
+-        task.total_blocks      = block_acc;
+-        task.blocks_per_thread = fastdiv(block_acc + ctx->n_threads - 1, &ctx->n_threads_div);
+-
+-        work_queue_run(ctx->work_queue, l2flush_multi_worker, &task, ctx->n_threads);
+-    } else {
+-        struct htp_thread_trace * tr = &ctx->trace[0];
+-        htp_trace_event_start(tr, HTP_TRACE_EVT_L2FLUSH, 0);
+-        for (uint32_t i = 0; i < n_evict; i++) {
+-            uint32_t idx = active_indices[i];
+-            struct htp_dirty_range * r = &ctx->dirty_ranges[idx];
+-            uint32_t size = r->end - r->start;
+-            hex_l2flush((void *) (uintptr_t) r->start, size);
++        if (!merged) {
++            for (uint32_t j = 0; j < HTP_MAX_DIRTY_RANGES; j++) {
++                if (!ctx->dirty_ranges[j].start) {
++                    ctx->dirty_ranges[j] = incoming[i];
++                    break;
++                }
++            }
+         }
+-        htp_trace_event_stop(tr, HTP_TRACE_EVT_L2FLUSH, 0);
+-    }
+-
+-    for (uint32_t i = 0; i < n_evict; i++) {
+-        uint32_t idx = active_indices[i];
+-        struct htp_dirty_range * r = &ctx->dirty_ranges[idx];
+-        r->start = pending[i]->data;
+-        r->end   = pending[i]->data + pending[i]->size;
+-    }
+-
+-    for (uint32_t i = 0; i < n_empty; i++) {
+-        uint32_t idx = empty_indices[i];
+-        struct htp_dirty_range * r = &ctx->dirty_ranges[idx];
+-        r->start = pending[n_evict + i]->data;
+-        r->end   = pending[n_evict + i]->data + pending[n_evict + i]->size;
+     }
+ 
+     merge_dirty_ranges(ctx);
+ }
+ 
+-static void make_tensor_clean(struct htp_context * ctx, const struct htp_tensor * t) {
+-    if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE)) || htp_tensor_is_extended(t)) {
+-        return;
+-    }
+-
+-    uint32_t t_start = t->data;
+-    uint32_t t_end   = t_start + t->size;
+-
++static void make_range_clean(struct htp_context * ctx, uint32_t t_start, uint32_t t_end) {
+     for (uint32_t i = 0; i < HTP_MAX_DIRTY_RANGES; i++) {
+         struct htp_dirty_range * r = &ctx->dirty_ranges[i];
+         if (!r->start) continue;
+@@ -250,57 +244,6 @@ static void make_tensor_clean(struct htp_context * ctx, const struct htp_tensor
+     }
+ }
+ 
+-static inline bool is_tensor_dirty(struct htp_context * ctx, const struct htp_tensor * t) {
+-    if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE)) || htp_tensor_is_extended(t)) {
+-        return false;
+-    }
+-
+-    uint32_t t_start = t->data;
+-    uint32_t t_end   = t_start + t->size;
+-
+-    for (uint32_t i = 0; i < HTP_MAX_DIRTY_RANGES; i++) {
+-        struct htp_dirty_range * r = &ctx->dirty_ranges[i];
+-        if (!r->start) continue;
+-
+-        if (r->start < t_end && t_start < r->end) {
+-            return true;
+-        }
+-    }
+-    return false;
+-}
+-
+-static void flush_dirty_ranges(struct htp_context * ctx, const struct htp_dirty_range * ranges, uint32_t n_ranges, uint64_t total_dirty) {
+-    if (total_dirty >= HEX_L2_FLUSH_WQ_THRESHOLD && ctx->n_threads > 1) {
+-        struct l2flush_multi_task task;
+-        task.trace    = ctx->trace;
+-        task.n_ranges = n_ranges;
+-
+-        uint32_t block_acc = 0;
+-        for (uint32_t i = 0; i < n_ranges; i++) {
+-            const struct htp_dirty_range * r = &ranges[i];
+-            struct l2flush_range * rg = &task.ranges[i];
+-            rg->start = hex_align_down((size_t) r->start, HEX_L2_LINE_SIZE);
+-            rg->end   = hex_align_up((size_t) r->end, HEX_L2_LINE_SIZE);
+-            rg->block_first = block_acc;
+-            rg->n_blocks = (rg->end - rg->start + HEX_L2_BLOCK_SIZE - 1) / HEX_L2_BLOCK_SIZE;
+-            block_acc += rg->n_blocks;
+-        }
+-
+-        task.total_blocks      = block_acc;
+-        task.blocks_per_thread = fastdiv(block_acc + ctx->n_threads - 1, &ctx->n_threads_div);
+-
+-        work_queue_run(ctx->work_queue, l2flush_multi_worker, &task, ctx->n_threads);
+-    } else {
+-        struct htp_thread_trace * tr = &ctx->trace[0];
+-        htp_trace_event_start(tr, HTP_TRACE_EVT_L2FLUSH, 0);
+-        for (uint32_t i = 0; i < n_ranges; i++) {
+-            const struct htp_dirty_range * r = &ranges[i];
+-            hex_l2flush((void *) (uintptr_t) r->start, r->end - r->start);
+-        }
+-        htp_trace_event_stop(tr, HTP_TRACE_EVT_L2FLUSH, 0);
+-    }
+-}
+-
+ void htp_flush_dirty_ranges(struct htp_context * ctx) {
+     struct htp_dirty_range ranges[HTP_MAX_DIRTY_RANGES];
+     uint32_t n_ranges = 0;
+@@ -329,22 +272,11 @@ void htp_flush_dirty_ranges(struct htp_context * ctx) {
+ }
+ 
+ void htp_tensor_flush_all(struct htp_context * ctx, const struct htp_tensor * const * tensors, uint32_t n) {
+-    const struct htp_tensor * dirty_tensors[HTP_OP_MAX_INPUTS];
+-    struct htp_dirty_range ranges[HTP_OP_MAX_INPUTS];
+-    uint32_t n_dirty = 0;
++    struct htp_dirty_range ranges[HTP_MAX_DIRTY_RANGES];
+     uint64_t total_dirty = 0;
++    const uint32_t n_dirty = htp_dcache_collect_overlaps(ctx->dirty_ranges, tensors, n, ranges, &total_dirty);
+ 
+-    for (uint32_t i = 0; i < n; i++) {
+-        const struct htp_tensor * t = tensors[i];
+-        if (is_tensor_dirty(ctx, t)) {
+-            dirty_tensors[n_dirty++] = t;
+-            ranges[n_dirty - 1].start = t->data;
+-            ranges[n_dirty - 1].end   = t->data + t->size;
+-            total_dirty += t->size;
+-        }
+-    }
+-
+-    if (total_dirty == 0) {
++    if (n_dirty == 0 || total_dirty == 0) {
+         return;
+     }
+ 
+@@ -355,6 +287,6 @@ void htp_tensor_flush_all(struct htp_context * ctx, const struct htp_tensor * co
+ 
+     flush_dirty_ranges(ctx, ranges, n_dirty, total_dirty);
+     for (uint32_t i = 0; i < n_dirty; i++) {
+-        make_tensor_clean(ctx, dirty_tensors[i]);
++        make_range_clean(ctx, ranges[i].start, ranges[i].end);
+     }
+ }
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index faf9b86..349bc1d 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -1277,6 +1277,10 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
+             dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3]);
+     }
+ 
++    // Clean/invalidate any stale dirty cache lines overlapping dsts before
++    // execute_op so a DMA-writing kernel cannot later be clobbered by a dirty
++    // cache-line writeback from an earlier cached-writing op.
++    htp_tensor_flush_all(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
+     htp_tensor_dirty_all(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
+ 
+     htp_mdev_group_barrier(octx);
