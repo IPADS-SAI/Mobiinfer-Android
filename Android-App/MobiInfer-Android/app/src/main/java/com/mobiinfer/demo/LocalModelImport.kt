@@ -11,7 +11,10 @@ internal object LocalModelImport {
     private const val OWNER = ".imported"
     private const val INCOMING = ".incoming-"
     private const val REMOVING = ".removing-"
+    private const val HOT_CACHE_SUFFIX = ".moe_hot_experts.v1.prewarm"
+    private const val HOT_CACHE_FALLBACK = "moe_hot_experts.v1.prewarm"
     private val generatedName = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+    private val hotCacheTempSuffix = Regex("\\.tmp\\.\\d+\\.\\d+")
 
     data class Entry(val path: String, val bytes: Long, val open: () -> InputStream)
 
@@ -125,12 +128,37 @@ internal object LocalModelImport {
         if (!marker.isFile) return false
         val members = marker.readLines().toSet()
         if (relative.substringAfter('/') !in members || members.any { !isSupportedPath(it) }) return false
+        // MoeRuntime writes logs and hot-expert prewarm cache files beside the main GGUF,
+        // including for copied bundles. The import directory is app-private, so these names
+        // are reserved app outputs inside runtimeDir (still subject to the symlink guard below).
+        val mainModel = File(directory, relative.substringAfter('/'))
+        val runtimeDir = mainModel.parentFile
+        val hotCacheNames = hotCacheFileNames(mainModel.nameWithoutExtension)
         for (file in directory.walkTopDown()) {
             if (file.canonicalFile != file.absoluteFile) return false
-            if (file.isFile && file != marker && file.relativeTo(directory).invariantSeparatorsPath !in members) return false
+            if (file.isFile && file != marker &&
+                !isRuntimeOutputFile(file, runtimeDir, hotCacheNames) &&
+                file.relativeTo(directory).invariantSeparatorsPath !in members
+            ) return false
         }
         val trash = File(root, REMOVING + id)
         return !trash.exists() && directory.renameTo(trash) && trash.deleteRecursively()
+    }
+
+    private fun hotCacheFileNames(mainStem: String): Set<String> = buildSet {
+        add(HOT_CACHE_FALLBACK)
+        if (mainStem.isNotEmpty() && mainStem != "." && mainStem != "..") {
+            add(mainStem + HOT_CACHE_SUFFIX)
+        }
+    }
+
+    private fun isRuntimeOutputFile(file: File, runtimeDir: File?, hotCacheNames: Set<String>): Boolean {
+        if (file.parentFile != runtimeDir) return false
+        val name = file.name
+        if (name == "runtime.log" || name == "benchmark.jsonl") return true
+        return hotCacheNames.any { base ->
+            name == base || (name.startsWith(base) && hotCacheTempSuffix.matches(name.removePrefix(base)))
+        }
     }
 
     /** Remove interrupted work only from our private root, serialized against live imports. */
