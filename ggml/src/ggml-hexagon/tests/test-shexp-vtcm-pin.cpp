@@ -763,6 +763,26 @@ static void test_vtcm_pin_planner_and_dcache_bypass() {
               "4 MiB VTCM declines pin when DFLASH2_CONV(_ADD) kp->vtcm_size + slack overflows");
     }
 
+    // 5e. RESIDUAL_PROJ must decline inter-op VTCM pinning on both input and output edges.
+    {
+        htp_op_desc rproj_chain[3] = {
+            make_desc(HTP_OP_MUL_MAT, {0}, {1}, 1 * 1024 * 1024),
+            make_desc(HTP_OP_ADD,     {1}, {2}, 512 * 1024),
+            make_desc(HTP_OP_MUL_MAT, {2}, {3}, 1 * 1024 * 1024),
+        };
+        rproj_chain[1].params[15] = HTP_BINARY_VARIANT_RESIDUAL_PROJ;
+        CHECK(htp_vtcm_pin_op_vtcm_need(&rproj_chain[1]) == SIZE_MAX,
+              "RESIDUAL_PROJ returns SIZE_MAX and declines VTCM pinning");
+        htp_vtcm_pin_plan_pair(rproj_chain, 3, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+        CHECK(out_b.count == 0, "RESIDUAL_PROJ receives no VTCM-pinned input (8 MiB)");
+        htp_vtcm_pin_plan_pair(rproj_chain, 3, 1, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+        CHECK(out_b.count == 0, "RESIDUAL_PROJ produces no VTCM-pinned output (8 MiB)");
+        htp_vtcm_pin_plan_pair(rproj_chain, 3, 0, tens, 8, vtcm_base, vtcm_4m, &empty_4m, &out_b);
+        CHECK(out_b.count == 0, "RESIDUAL_PROJ receives no VTCM-pinned input (4 MiB)");
+        htp_vtcm_pin_plan_pair(rproj_chain, 3, 1, tens, 8, vtcm_base, vtcm_4m, &empty_4m, &out_b);
+        CHECK(out_b.count == 0, "RESIDUAL_PROJ produces no VTCM-pinned output (4 MiB)");
+    }
+
     {
         htp_op_desc mma_zero[2] = {
             make_desc(HTP_OP_RMS_NORM,    {0}, {1}, 256 * 1024),

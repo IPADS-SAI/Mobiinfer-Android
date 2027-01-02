@@ -40,7 +40,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -1109,77 +1108,49 @@ class ModelManagerActivity : AppCompatActivity() {
         val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             val currentJob = coroutineContext[Job]
             try {
-                if (enable) {
+                val path = if (enable) {
                     if (!ModelPrefsStore.isModelStorageConfirmed(this@ModelManagerActivity)) {
                         val installed = withContext(Dispatchers.IO) {
                             ResidualAdapterManager.verifiedPathOrNull(applicationContext, spec) != null
                         }
                         if (!installed && !modelStoragePicker.ensureConfirmed()) return@launch
                     }
-                    val file = ResidualAdapterManager.ensureDownloaded(applicationContext, model.id)
-                    val applied = withContext(NonCancellable) {
-                        val ok = engine.applyResidualAdapterLive(
-                            targetModelId = model.id,
-                            enabled = true,
-                            verifiedPath = file.absolutePath,
-                        )
-                        if (ok) {
-                            LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, true)
-                        }
-                        ok
-                    }
-                    if (applied) {
-                        val onUi = ResidualAdapterFamilyUi(enabled = true, busy = false)
-                        residualAdapterStates[familyKey] = onUi
-                        if (!isDestroyed && !isFinishing) {
-                            modelAdapter.updateResidualAdapterFamilyState(familyKey, onUi)
-                            Toast.makeText(
-                                this@ModelManagerActivity,
-                                R.string.model_uncensored_enabled_toast,
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    } else {
-                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
-                        val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
-                        residualAdapterStates[familyKey] = offUi
-                        if (!isDestroyed && !isFinishing) {
-                            modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
-                            Toast.makeText(
-                                this@ModelManagerActivity,
-                                R.string.model_uncensored_failed_toast,
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
+                    ResidualAdapterManager.ensureDownloaded(applicationContext, model.id).absolutePath
+                } else {
+                    null
+                }
+                val toastRes = if (ModelPrefsStore.isXiaomiDevice()) {
+                    ModelPrefsStore.setResidualAdapterEnabled(applicationContext, model.id, enable)
+                    val deferred = engine.residualAdapterAction(model.id) ==
+                        ResidualAdapterManager.LoadedModelAction.DEFERRED_RELOAD
+                    when {
+                        deferred && enable -> R.string.model_uncensored_enabled_reload_toast
+                        deferred -> R.string.model_uncensored_disabled_reload_toast
+                        enable -> R.string.model_uncensored_enabled_toast
+                        else -> R.string.model_uncensored_disabled_toast
                     }
                 } else {
-                    withContext(NonCancellable) {
-                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
-                        engine.applyResidualAdapterLive(
-                            targetModelId = model.id,
-                            enabled = false,
-                            verifiedPath = null,
-                        )
+                    val applied = engine.applyResidualAdapterLive(model.id, enable, path)
+                    when {
+                        enable && applied -> R.string.model_uncensored_enabled_toast
+                        applied -> R.string.model_uncensored_disabled_toast
+                        else -> R.string.model_uncensored_failed_toast
                     }
-                    val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
-                    residualAdapterStates[familyKey] = offUi
-                    if (!isDestroyed && !isFinishing) {
-                        modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
-                        Toast.makeText(
-                            this@ModelManagerActivity,
-                            R.string.model_uncensored_disabled_toast,
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+                }
+                val enabled = ModelPrefsStore.isResidualAdapterEnabled(applicationContext, model.id)
+                val ui = ResidualAdapterFamilyUi(enabled = enabled, busy = false)
+                residualAdapterStates[familyKey] = ui
+                if (!isDestroyed && !isFinishing) {
+                    modelAdapter.updateResidualAdapterFamilyState(familyKey, ui)
+                    Toast.makeText(this@ModelManagerActivity, toastRes, Toast.LENGTH_SHORT).show()
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
-                val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
-                residualAdapterStates[familyKey] = offUi
+                val ui = ResidualAdapterFamilyUi(enabled = previousEnabled, busy = false)
+                residualAdapterStates[familyKey] = ui
                 if (!isDestroyed && !isFinishing) {
-                    modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
+                    modelAdapter.updateResidualAdapterFamilyState(familyKey, ui)
                     Toast.makeText(
                         this@ModelManagerActivity,
                         R.string.model_uncensored_failed_toast,

@@ -141,12 +141,12 @@ static inline size_t htp_vtcm_pin_op_vtcm_need(const struct htp_op_desc * op) {
         case HTP_OP_SUB: {
             // Allow plain binary ops plus fused ADD variants whose exact VTCM footprint is
             // exported in kp->vtcm_size and validated against octx->ctx->vtcm_size
-            // (WEIGHTED_SUM_SHEXP, RESIDUAL_PROJ, DFLASH2_CONV, DFLASH2_CONV_ADD).
-            // Other dynamic-layout fused binary variants conservatively decline pinning.
+            // (WEIGHTED_SUM_SHEXP, DFLASH2_CONV, DFLASH2_CONV_ADD).
+            // RESIDUAL_PROJ and other dynamic-layout fused binary variants conservatively
+            // decline pinning so residual projection always uses DDR-backed DMA transfers.
             const bool allow_variant = (op->params[15] == HTP_BINARY_VARIANT_NONE) ||
                                        (op->opcode == HTP_OP_ADD &&
                                         (op->params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP ||
-                                         op->params[15] == HTP_BINARY_VARIANT_RESIDUAL_PROJ ||
                                          op->params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV ||
                                          op->params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV_ADD));
             if (!allow_variant) {

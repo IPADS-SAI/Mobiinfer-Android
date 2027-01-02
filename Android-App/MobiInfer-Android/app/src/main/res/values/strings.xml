@@ -392,6 +392,8 @@
     <string name="model_uncensored_download_first_toast">Download the model first to enable</string>
     <string name="model_uncensored_enabled_toast">Uncensored mode enabled; takes effect on the next reply</string>
     <string name="model_uncensored_disabled_toast">Uncensored mode disabled; stock model restored</string>
+    <string name="model_uncensored_enabled_reload_toast">Uncensored mode enabled. The model will reload when you return to chat.</string>
+    <string name="model_uncensored_disabled_reload_toast">Uncensored mode disabled. The original model will reload when you return to chat.</string>
     <string name="model_uncensored_failed_toast">Adapter download or verification failed; check network and retry</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>

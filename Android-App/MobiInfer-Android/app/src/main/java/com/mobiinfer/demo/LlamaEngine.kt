@@ -1049,6 +1049,8 @@ class LlamaEngine private constructor(
     @Volatile
     private var loadedModelIsMoe: Boolean = false
     @Volatile
+    private var residualAdapterEnabledAtLoad = false
+    @Volatile
     private var loadedDenseUsingEmbeddedServer: Boolean = false
     @Volatile
     private var visionLoadedOnServer: Boolean = false
@@ -1562,7 +1564,8 @@ class LlamaEngine private constructor(
                 setElasticResizeEnabledNative(elasticEnabled)
                 setEnableThinkingNative(getEnableThinking(context))
                 setSamplingTemperatureNative(getSamplingTemperature(context))
-                syncResidualProjectionForModelLocked(modelInfo)
+                val residualEnabled = isResidualAdapterEnabled(context, modelInfo.id)
+                syncResidualProjectionForModelLocked(modelInfo, residualEnabled)
                 ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
                 lastPressureTier = 0
                 preLoadMemAvailableMb = MessageDiagnosticsSnapshot.readProcMemAvailableMb()
@@ -1668,6 +1671,7 @@ class LlamaEngine private constructor(
                     "backend",
                     "loaded: model=${modelInfo.id} probed=${getActiveBackend()} actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
                 )
+                residualAdapterEnabledAtLoad = residualEnabled
                 loadedBinding.publish(modelInfo)
                 loadedModelIsMoe = (modelInfo.expertsDirectory != null && actualBackend.isHexagonNpu)
                 val nativeHasEmbeddedServer = runCatchingNonCancellation {
@@ -1911,67 +1915,80 @@ class LlamaEngine private constructor(
         visionPrewarmCoordinator.cancel()
     }
 
-    /**
-     * Applies or disables the optional residual projection adapter for [targetModelId]
-     * live on [llamaDispatcher] with zero model reload when the currently loaded model
-     * belongs to the same adapter family. When no model is loaded or a different model
-     * family is loaded, leaves the loaded runtime untouched and returns `true` so the
-     * caller can persist [targetModelId]'s per-family preference for its next load.
-     */
+    internal fun residualAdapterAction(targetModelId: String): ResidualAdapterManager.LoadedModelAction =
+        ResidualAdapterManager.loadedModelAction(
+            targetModelId = targetModelId,
+            loadedModelId = loadedModelId,
+            loadedBackend = getLoadedBackend(),
+            loadedIsMoe = loadedModelIsMoe,
+            allowLiveApply = !ModelPrefsStore.isXiaomiDevice(),
+        )
+
+    internal fun needsResidualAdapterReload(): Boolean {
+        val modelId = loadedModelId ?: return false
+        return residualAdapterAction(modelId) == ResidualAdapterManager.LoadedModelAction.DEFERRED_RELOAD &&
+            residualAdapterEnabledAtLoad != isResidualAdapterEnabled(context, modelId)
+    }
+
+    private fun isGeneratingOrProcessingUserPrompt(state: LlamaState): Boolean =
+        state is LlamaState.Generating || state is LlamaState.ProcessingUserPrompt
+
+    /** Applies the adapter on supported resident sessions. Other families use their saved setting on load. */
     suspend fun applyResidualAdapterLive(
         targetModelId: String,
         enabled: Boolean,
         verifiedPath: String?,
-    ): Boolean =
-        withContext(llamaDispatcher) {
-            val targetSpec = ResidualAdapterManager.adapterForModelId(targetModelId)
-                ?: return@withContext !enabled
-            if (enabled && verifiedPath.isNullOrEmpty()) {
-                return@withContext false
-            }
-            if (!nativeLoaded || _nativeCallTimedOut) {
-                return@withContext true
-            }
-            val currentId = loadedModelId
-            if (ResidualAdapterManager.shouldApplyLiveToLoadedModel(
-                    targetModelId = targetModelId,
-                    loadedModelId = currentId,
-                    loadedBackend = getLoadedBackend(),
-                    loadedIsMoe = loadedModelIsMoe,
-                )
-            ) {
-                if (enabled) {
-                    val path = verifiedPath!!
-                    val rc = setResidualProjectionNative(path, targetSpec.defaultScale)
-                    Log.i(
-                        TAG,
-                        "residual_adapter live enable (target=$targetModelId, loaded=$currentId, family=${targetSpec.key}, scale=${targetSpec.defaultScale}, rc=$rc)"
-                    )
-                    return@withContext rc == 0
-                } else {
-                    val rc = setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
-                    Log.i(
-                        TAG,
-                        "residual_adapter live disable (target=$targetModelId, loaded=$currentId, family=${targetSpec.key}, rc=$rc)"
-                    )
-                    return@withContext rc == 0
-                }
-            }
-            if (currentId != null) {
-                Log.i(
-                    TAG,
-                    "residual_adapter deferred (target=$targetModelId, family=${targetSpec.key}, loaded=$currentId, enabled=$enabled)"
-                )
-            }
-            true
+    ): Boolean {
+        val targetSpec = ResidualAdapterManager.adapterForModelId(targetModelId) ?: return !enabled
+        if (enabled && verifiedPath.isNullOrEmpty()) return false
+        if (ModelPrefsStore.isXiaomiDevice()) return true
+
+        // Signal cancellation before queuing work on the same dispatcher that
+        // generation needs to release its native slot.
+        if (residualAdapterAction(targetModelId) == ResidualAdapterManager.LoadedModelAction.APPLY_LIVE &&
+            isGeneratingOrProcessingUserPrompt(state.value)
+        ) {
+            cancelGeneration()
+            state.first { !isGeneratingOrProcessingUserPrompt(it) }
         }
 
-    private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo) {
+        return withContext(llamaDispatcher) {
+            if (!nativeLoaded || _nativeCallTimedOut ||
+                residualAdapterAction(targetModelId) != ResidualAdapterManager.LoadedModelAction.APPLY_LIVE
+            ) {
+                ModelPrefsStore.setResidualAdapterEnabled(context, targetModelId, enabled)
+                return@withContext true
+            }
+
+            // A new turn may have started while the dispatcher was being acquired.
+            if (!isReady) return@withContext false
+
+            val path = if (enabled) checkNotNull(verifiedPath) else ""
+            val scale = if (enabled) targetSpec.defaultScale else ResidualAdapterManager.DISABLED_SCALE
+            try {
+                val rc = setResidualProjectionNative(path, scale)
+                // Keep the preference and native mutation together even if the UI
+                // is cancelled while the synchronous native update is in flight.
+                if (rc == 0 || !enabled) {
+                    ModelPrefsStore.setResidualAdapterEnabled(context, targetModelId, enabled)
+                }
+                Log.i(TAG, "residual_adapter live update (target=$targetModelId, enabled=$enabled, rc=$rc)")
+                rc == 0
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Residual adapter live update failed", e)
+                false
+            }
+        }
+    }
+
+    private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo, enabled: Boolean) {
         if (!nativeLoaded || _nativeCallTimedOut) return
         val spec = ResidualAdapterManager.adapterForModelId(modelInfo.id)
         val applicable = spec != null &&
             ResidualAdapterManager.isApplicableModel(modelInfo, getActiveBackend())
-        if (!applicable || !isResidualAdapterEnabled(context, modelInfo.id)) {
+        if (!applicable || !enabled) {
             setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
             return
         }

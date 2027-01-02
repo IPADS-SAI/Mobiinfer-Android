@@ -391,6 +391,8 @@
     <string name="model_uncensored_download_first_toast">下載模型後即可開啟</string>
     <string name="model_uncensored_enabled_toast">無限制模式已開啟，下一輪回覆立即生效</string>
     <string name="model_uncensored_disabled_toast">無限制模式已關閉，已恢復原版</string>
+    <string name="model_uncensored_enabled_reload_toast">無限制模式已開啟，返回對話後將自動重新載入並生效</string>
+    <string name="model_uncensored_disabled_reload_toast">無限制模式已關閉，返回對話後將自動恢復原版</string>
     <string name="model_uncensored_failed_toast">無限制適配下載或驗證失敗，請檢查網路後重試</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>

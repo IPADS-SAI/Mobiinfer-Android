@@ -421,7 +421,7 @@ internal class ChatModelSessionCoordinator(
         )
     }
 
-    fun loadDefaultModel() {
+    fun loadDefaultModel(reloadResident: Boolean = false) {
         val ctx = activity.applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
         if (!model.checkActivation(activity)) return
@@ -462,7 +462,17 @@ internal class ChatModelSessionCoordinator(
                 refresh?.join()
                 model.requireCurrentSelection(ctx)
                 checkHexagonQuarantine(true)
-                if (engine.state.value is LlamaState.Error) {
+                if (reloadResident && engine.needsResidualAdapterReload()) {
+                    engine.unloadModel()
+                    checkHexagonQuarantine(true)
+                } else if (reloadResident && engine.isReady) {
+                    withContext(Dispatchers.Main) {
+                        isDefaultModelLoad = false
+                        onShowLoading(false)
+                        onEnableInput(true)
+                    }
+                    return@launch
+                } else if (engine.state.value is LlamaState.Error) {
                     runCatchingNonCancellation { engine.unloadModel() }
                     checkHexagonQuarantine(true)
                 }
