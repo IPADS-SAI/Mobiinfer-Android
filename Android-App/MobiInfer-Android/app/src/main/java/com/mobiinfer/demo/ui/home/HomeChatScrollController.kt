@@ -215,11 +215,10 @@ class HomeChatScrollController(
         this.hostScope = scope
         this.preDrawHost = preDrawHost
         this.itemCountProvider = itemCountProvider
-        val parent = SupervisorJob(scope.coroutineContext[Job])
         val controllerScope = CoroutineScope(
-            scope.coroutineContext + parent + Dispatchers.Main.immediate,
+            scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.Main.immediate,
         )
-        this.attachJob = parent
+        this.attachJob = controllerScope.coroutineContext[Job]
         this.controllerScope = controllerScope
         followState.resetForNewOutgoingTurn()
         currentScrollState = RecyclerView.SCROLL_STATE_IDLE

@@ -746,7 +746,7 @@ class LlamaEngine private constructor(
             isVideoSupported = { isVideoUnderstandingSupported },
             minicpmvVersion = ::getMinicpmvVersionNative,
             currentState = { _state.value },
-            setState = { _state.value = it },
+            setState = ::updateLoadedCoordinatorState,
             isLoadedModelMoe = { loadedModelIsMoe },
             isLoadedDenseUsingEmbeddedServer = { loadedDenseUsingEmbeddedServer },
             isLoadedHexagonNpu = { getLoadedBackend()?.isHexagonNpu == true },
@@ -783,7 +783,7 @@ class LlamaEngine private constructor(
             isNativeLoaded = { nativeLoaded },
             isReady = { isReady },
             currentState = { _state.value },
-            setState = { _state.value = it },
+            setState = ::updateLoadedCoordinatorState,
             isReadyForSystemPrompt = { _readyForSystemPrompt },
             setReadyForSystemPrompt = { _readyForSystemPrompt = it },
             setAppliedSystemPrompt = { appliedSystemPrompt = it },
@@ -844,7 +844,7 @@ class LlamaEngine private constructor(
             isCancelRequested = { _cancelGeneration },
             clearCancelRequested = { _cancelGeneration = false },
             clearReadyForSystemPrompt = { _readyForSystemPrompt = false },
-            setState = { _state.value = it },
+            setState = ::updateLoadedCoordinatorState,
             setPrefillProgress = { _prefillProgress.value = it },
             hasPrefillProgress = { _prefillProgress.value != null },
             setContextFoldStats = { _contextFoldStats.value = it },
@@ -864,6 +864,17 @@ class LlamaEngine private constructor(
     }
     private val destroyed = AtomicBoolean(false)
     private val destroyCompleted = CountDownLatch(1)
+
+    private fun updateLoadedCoordinatorState(next: LlamaState) {
+        if (LlamaEngineRuntimeHelpers.shouldApplyLoadedCoordinatorState(
+                destroyed = destroyed.get(),
+                nativeLoaded = nativeLoaded,
+                currentState = _state.value,
+            )
+        ) {
+            _state.value = next
+        }
+    }
 
     @Volatile
     private var loadedElasticResize = false

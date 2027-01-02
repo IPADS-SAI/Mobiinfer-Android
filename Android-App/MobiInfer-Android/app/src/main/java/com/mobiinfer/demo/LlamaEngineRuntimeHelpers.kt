@@ -30,6 +30,29 @@ internal object LlamaEngineRuntimeHelpers {
     ) : RuntimeException(message, cause)
 
     /**
+     * Guards state transitions emitted by loaded-model coordinators
+     * ([LlamaGenerationCoordinator], [LlamaVisionPrefillCoordinator],
+     * [LlamaSessionCoordinator]) so a late cancellation/error unwind (such as a
+     * loopback SSE stream winding down milliseconds after [LlamaEngine.destroy]
+     * or [LlamaEngine.unloadModel]) never overwrites an unloaded or destroyed
+     * engine back to [LlamaState.ModelReady] or [LlamaState.Error].
+     */
+    fun shouldApplyLoadedCoordinatorState(
+        destroyed: Boolean,
+        nativeLoaded: Boolean,
+        currentState: LlamaState,
+    ): Boolean {
+        if (destroyed || !nativeLoaded) return false
+        return when (currentState) {
+            is LlamaState.Uninitialized,
+            is LlamaState.Initializing,
+            is LlamaState.Initialized,
+            is LlamaState.UnloadingModel -> false
+            else -> true
+        }
+    }
+
+    /**
      * Runs a blocking native call with a hard wall-clock deadline.
      *
      * A stuck FastRPC ioctl cannot be cancelled, so on timeout [onTimedOut]
