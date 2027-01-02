@@ -1995,6 +1995,53 @@ static void test_p2_headroom_respects_budget() {
     CHECK(p.counters().alloc_rejected_budget == 0);
 }
 
+static void test_p2_budget_full_free_gated_by_memory() {
+    SECTION("P2-10 满预算腾位 free 同样受内存门限约束（低内存时不白丢 chunk）");
+    chunk_pager::config c;
+    c.n_layers = 2; c.slots_per_layer = 30; c.slots_per_chunk = 10;
+    c.base_chunks = 1; c.max_resident_chunks = 3;
+    chunk_pager p(c);
+
+    // Layer 0 分配一个 growth chunk，使常驻数恰好达到 budget=3
+    p.apply_alloc(0, 1, /*age=*/1);
+    p.set_live_slots(0, 1, 5);
+    CHECK(p.resident_chunks() == 3);
+
+    // Layer 1 出现 shortage 且有 absent chunk，满足 has_alloc_target()
+    p.note_shortage(1);
+    CHECK(p.has_alloc_target());
+
+    // 1) 内存低于门限：满预算下不应 free 腾位（紧接着的 alloc 会被门限挡住）
+    p.set_grow_floor_kb(1ll * 1024 * 1024);   // 1 GiB
+    p.set_memavail_kb(512ll * 1024);          // 512 MiB
+    CHECK(!p.memavail_allows(0));
+    CHECK(p.next(/*age=*/2).none());
+    CHECK(p.resident_chunks() == 3);
+
+    // 2) 负值 memavail_kb（非 INT64_MIN）按 fail-safe 紧张处理：同样不腾位
+    p.set_memavail_kb(-1);
+    CHECK(!p.memavail_allows(0));
+    CHECK(p.next(/*age=*/2).none());
+
+    // 3) 超预算压力回收（step 1）不受 grow_floor_kb 阻塞：收紧预算后仍能正常 free
+    p.set_memavail_kb(512ll * 1024);
+    p.set_budget(2);
+    expect_action(p.next(/*age=*/2), chunk_pager::kind::free, 0, 1);
+    p.set_budget(3);
+
+    // 4) 内存恢复至门限以上后，满预算恢复“先 free 腾位 → 下次 alloc”行为
+    p.set_memavail_kb(2ll * 1024 * 1024);     // 2 GiB
+    CHECK(p.memavail_allows(0));
+    const auto a_free = p.next(/*age=*/2);
+    expect_action(a_free, chunk_pager::kind::free, 0, 1);
+    p.apply_free(a_free.layer, a_free.chunk, /*age=*/2);
+    const auto a_alloc = p.next(/*age=*/2);
+    expect_action(a_alloc, chunk_pager::kind::alloc, 1, 1);
+    CHECK(a_alloc.why == chunk_pager::reason::shortage);
+    p.apply_alloc(a_alloc.layer, a_alloc.chunk, /*age=*/2);
+    CHECK(p.resident_chunks() == 3);
+}
+
 static void test_evict_priority() {
     SECTION("Z: set_evict_priority sheds higher-priority layers first");
     chunk_pager::config c;
@@ -2522,6 +2569,7 @@ int main() {
     test_p2_headroom_not_blocked_by_shortage();
     test_p2_headroom_still_gated_by_memory();
     test_p2_headroom_respects_budget();
+    test_p2_budget_full_free_gated_by_memory();
     test_evict_priority();
     test_elastic_pressure_q2k_cal112_and_restore();
     test_elastic_pressure_smooth_120_threshold_16g_and_12g();

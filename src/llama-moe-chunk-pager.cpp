@@ -986,7 +986,8 @@ chunk_pager::action chunk_pager::next(int64_t age, const std::vector<int32_t> & 
     if (budget_full && evict_priority_.size() == (size_t) n_layers_) {
         return a;
     }
-    if (budget_full && pick_free(age, a.layer, a.chunk, skip_free_layers, /*pressure=*/false)) {
+    if (budget_full && memavail_allows(0) &&
+        pick_free(age, a.layer, a.chunk, skip_free_layers, /*pressure=*/false)) {
         a.k = kind::free;
         return a;
     }
