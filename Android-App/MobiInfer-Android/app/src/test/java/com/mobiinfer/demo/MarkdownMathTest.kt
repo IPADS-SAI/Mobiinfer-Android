@@ -366,4 +366,25 @@ class MarkdownMathTest {
         walk(root)
         return acc
     }
+
+    @Test
+    fun rendersCommonRelationsThatUsedToShowAsRawNames() {
+        // Step-by-step solutions use these often; unknown commands fall back to their bare name.
+        val cases = mapOf(
+            """\Longrightarrow""" to "⟹", """\Longleftarrow""" to "⟸", """\Longleftrightarrow""" to "⟺",
+            """\lt""" to "<", """\gt""" to ">", """\leqq""" to "≦", """\geqq""" to "≧",
+            """\nleq""" to "≰", """\ngeq""" to "≱", """\not\mid""" to "∤", """\not\parallel""" to "∦",
+        )
+        for ((latex, glyph) in cases) {
+            val ast = LatexMathParser.parse("a $latex b")
+            val symbols = mutableListOf<MathNode.Symbol>()
+            fun collect(n: MathNode) {
+                if (n is MathNode.Symbol) symbols += n
+                if (n is MathNode.Row) n.children.forEach(::collect)
+            }
+            collect(ast)
+            assertTrue("$latex -> ${symbols.map { it.text }}", symbols.any { it.text == glyph })
+            assertTrue("$latex shown as a raw name", symbols.none { it.text.length > 2 && it.text.all(Char::isLetter) })
+        }
+    }
 }

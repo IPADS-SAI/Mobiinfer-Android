@@ -901,6 +901,9 @@ internal object LatexMathParser {
         "Rightarrow" to "⇒", "Leftarrow" to "⇐", "Leftrightarrow" to "⇔",
         "implies" to "⟹", "impliedby" to "⟸", "iff" to "⟺",
         "longrightarrow" to "⟶", "longleftarrow" to "⟵", "longleftrightarrow" to "⟷",
+        "Longrightarrow" to "⟹", "Longleftarrow" to "⟸", "Longleftrightarrow" to "⟺",
+        "lt" to "<", "gt" to ">", "leqq" to "≦", "geqq" to "≧",
+        "nleq" to "≰", "ngeq" to "≱", "nless" to "≮", "ngtr" to "≯",
         "uparrow" to "↑", "downarrow" to "↓", "updownarrow" to "↕",
         "nearrow" to "↗", "searrow" to "↘", "swarrow" to "↙", "nwarrow" to "↖",
         "perp" to "⊥", "parallel" to "∥", "mid" to "∣", "nmid" to "∤",
@@ -930,6 +933,7 @@ internal object LatexMathParser {
         "supseteq" to "⊉",
         "le" to "≰", "leq" to "≰",
         "ge" to "≱", "geq" to "≱",
+        "mid" to "∤", "parallel" to "∦",
     )
 
     private val SYMBOLS = mapOf(
