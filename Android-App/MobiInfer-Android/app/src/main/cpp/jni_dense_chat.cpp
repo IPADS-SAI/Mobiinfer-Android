@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <string_view>
 
 namespace mobiinfer {
 
@@ -691,15 +692,7 @@ DenseTokenStep DenseSession::generate_next_token() {
             qwen_text_tail_ = QwenTextTail::eog;
             return { true, {} };
         }
-        std::string assistant_content = assistant_ss_.str();
-        const auto think_end = assistant_content.find("</think>");
-        if (think_end != std::string::npos) {
-            assistant_content = assistant_content.substr(think_end + 8);
-            while (!assistant_content.empty() && assistant_content[0] == '\n') {
-                assistant_content.erase(0, 1);
-            }
-        }
-        chat_add_and_format(kRoleAssistant, assistant_content);
+        chat_add_and_format(kRoleAssistant, strip_think_for_generic_history(assistant_ss_.str()));
         return { true, {} };
     }
 
@@ -824,11 +817,8 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
             if (turn.role == kRoleAssistant && turn.text.empty()) {
                 continue;
             }
-            common_chat_msg msg;
-            msg.role = turn.role;
-            msg.content = turn.text;
             has_user |= turn.role == kRoleUser;
-            messages.push_back(std::move(msg));
+            messages.push_back(make_qwen_replay_message(turn.role, turn.text));
         }
         llama_tokens tokens;
         llama_pos system = 0;
@@ -900,16 +890,18 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
             if (turn.text.empty()) {
                 continue;
             }
+            // Replay the assistant boundary even when the turn only had thinking.
+            const std::string content = strip_think_for_generic_history(turn.text);
             std::string formatted;
             if (ctx_vision_) {
-                formatted = turn.text + "<|im_end|>\n";
+                formatted = content + "<|im_end|>\n";
                 common_chat_msg msg;
                 msg.role = kRoleAssistant;
-                msg.content = turn.text;
+                msg.content = content;
                 chat_msgs_.push_back(msg);
             } else {
                 const bool has_tmpl = common_chat_templates_was_explicit(chat_templates_.get());
-                formatted = has_tmpl ? chat_add_and_format(kRoleAssistant, turn.text, true) : turn.text;
+                formatted = has_tmpl ? chat_add_and_format(kRoleAssistant, content, true) : content;
             }
             if (generic_restore_eval_text(formatted) != 0) {
                 return 2;

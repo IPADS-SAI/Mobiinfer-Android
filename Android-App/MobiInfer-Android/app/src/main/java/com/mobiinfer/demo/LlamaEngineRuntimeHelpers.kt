@@ -216,7 +216,13 @@ internal object LlamaEngineRuntimeHelpers {
                 texts.add(ServerFirstChatBridge.wrapToolContentForLegacyUserTurn(turn.toolName, turn.text))
             } else {
                 roles.add(turn.role)
-                texts.add(turn.text)
+                val reasoning = turn.reasoningContent?.trim()
+                if (turn.role == "assistant" && !reasoning.isNullOrEmpty()) {
+                    val clean = ServerFirstChatBridge.stripThinkBlock(turn.text)
+                    texts.add(ServerFirstChatBridge.formatAssistantTextForNativeRestore(clean, reasoning))
+                } else {
+                    texts.add(turn.text)
+                }
             }
             val turnImages = ArrayList<ByteArray>()
             var attached = 0

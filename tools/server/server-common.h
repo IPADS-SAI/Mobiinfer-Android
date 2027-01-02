@@ -287,6 +287,17 @@ std::vector<server_tokens> tokenize_input_prompts(
                                         bool add_special,
                                         bool parse_special);
 
+// If provided, verify that the prefix tokens exactly match the start of the full prompt.
+int32_t prompt_prefix_token_count(
+        int32_t byte_pos,
+        const std::string & prompt,
+        const std::vector<raw_buffer> & files,
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const server_tokens * verify_against = nullptr);
+
+int32_t prompt_get_thinking_gen_prefix_byte_pos(const common_chat_params & chat);
+
 //
 // OAI utils
 //

@@ -107,7 +107,8 @@ internal class ServerFirstChatBridge {
 
     /**
      * Restores a saved conversation into the bridge's deterministic message list.
-     * Assistant `<think>...</think>` blocks are stripped to match `MoeRuntime::restore()`.
+     * Assistant thinking is split into content and reasoning, as in `MoeRuntime::restore()`.
+     * The chat template decides how to render historical and interleaved tool-call thinking.
      */
     fun restoreTurns(turns: List<Pair<ChatHistoryTurn, List<ByteArray>>>) {
         history.clear()
@@ -219,7 +220,9 @@ internal class ServerFirstChatBridge {
                 is LocalServerChatClient.ChatMessage.User -> out.add("user" to msg.text)
                 is LocalServerChatClient.ChatMessage.Assistant -> {
                     val text = formatAssistantTurnText(msg)
-                    if (text.isNotEmpty()) out.add("assistant" to text)
+                    if (text.isNotEmpty() || !msg.reasoningContent.isNullOrEmpty()) {
+                        out.add("assistant" to formatAssistantTextForNativeRestore(text, msg.reasoningContent))
+                    }
                 }
                 is LocalServerChatClient.ChatMessage.Tool -> {
                     if (msg.content.isNotEmpty()) {
@@ -535,9 +538,8 @@ internal class ServerFirstChatBridge {
 
     /**
      * Commits a finished (or partially-streamed) turn into [history].
-     * If [assistantContent] is blank and [toolCalls] is empty (e.g. cancelled before
-     * any token arrived), neither the user nor assistant message is committed so
-     * message roles remain strictly alternating.
+     * A turn is committed once it has answer text, reasoning, or tool calls. A
+     * cancellation before any output leaves the history unchanged.
      */
     fun commitTurn(
         userMessage: LocalServerChatClient.ChatMessage.User,
@@ -545,8 +547,9 @@ internal class ServerFirstChatBridge {
         toolCalls: List<LocalServerChatClient.ToolCall> = emptyList(),
         reasoningContent: String? = null,
     ) {
-        val cleanContent = stripThinkBlock(assistantContent)
-        if (cleanContent.isEmpty() && toolCalls.isEmpty()) {
+        val (embeddedReasoning, cleanContent) = splitThinkBlock(assistantContent)
+        val reasoning = reasoningContent?.trim().takeUnless { it.isNullOrEmpty() } ?: embeddedReasoning
+        if (cleanContent.isEmpty() && toolCalls.isEmpty() && reasoning.isEmpty()) {
             pendingCheckpoint = null
             return
         }
@@ -555,18 +558,12 @@ internal class ServerFirstChatBridge {
             activeCheckpoint = candidateCheckpoint
         }
         pendingCheckpoint = null
-        val preservedReasoning = if (toolCalls.isNotEmpty()) {
-            reasoningContent?.trim()?.takeIf { it.isNotEmpty() }
-                ?: extractThinkBlock(assistantContent)
-        } else {
-            null
-        }
         history.add(userMessage)
         history.add(
             LocalServerChatClient.ChatMessage.Assistant(
                 content = cleanContent.ifEmpty { if (toolCalls.isEmpty()) "" else null },
                 toolCalls = toolCalls,
-                reasoningContent = preservedReasoning,
+                reasoningContent = reasoning.takeIf { it.isNotEmpty() },
             )
         )
         committedTurnsPresent = true
@@ -1106,6 +1103,12 @@ internal class ServerFirstChatBridge {
             return if (content.isNotBlank()) "$content\n$callTags" else callTags
         }
 
+        internal fun formatAssistantTextForNativeRestore(content: String, reasoning: String?): String {
+            if (reasoning.isNullOrEmpty()) return content
+            val thinkBlock = "<think>$reasoning</think>"
+            return if (content.isEmpty()) thinkBlock else "$thinkBlock\n$content"
+        }
+
         internal fun wrapToolContentForLegacyUserTurn(toolName: String?, content: String): String {
             val trimmed = content.trimStart()
             if (trimmed.startsWith(AgentToolsProtocol.TOOL_RESPONSE_OPEN, ignoreCase = true)) {
@@ -1130,7 +1133,7 @@ internal class ServerFirstChatBridge {
                     )
                     is LocalServerChatClient.ChatMessage.Assistant -> {
                         val formatted = formatAssistantTurnText(msg)
-                        if (formatted.isNotEmpty()) {
+                        if (formatted.isNotEmpty() || !msg.reasoningContent.isNullOrEmpty()) {
                             out.add(ChatHistoryTurn(
                                 role = "assistant",
                                 text = formatted,
@@ -1188,7 +1191,9 @@ internal class ServerFirstChatBridge {
                         out.add(LocalServerChatClient.ChatMessage.User(turn.text, uris))
                     }
                     "assistant" -> {
-                        val clean = stripThinkBlock(turn.text)
+                        val (embeddedReasoning, clean) = splitThinkBlock(turn.text)
+                        val reasoning = turn.reasoningContent?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: embeddedReasoning.takeIf { it.isNotEmpty() }
                         val followedByTool = (idx + 1 < turns.size) && turns[idx + 1].first.role == "tool"
                         val recoveredCalls = if (followedByTool) {
                             turn.structuredToolCalls ?: parseStructuredToolCallsForRestore(clean, nextFallbackCallId)
@@ -1203,13 +1208,13 @@ internal class ServerFirstChatBridge {
                                 LocalServerChatClient.ChatMessage.Assistant(
                                     content = strippedContent.ifEmpty { null },
                                     toolCalls = recoveredCalls,
-                                    reasoningContent = turn.reasoningContent,
+                                    reasoningContent = reasoning,
                                 )
                             )
                         } else {
                             pendingAssistantCalls = emptyList()
                             restoredCallIds.clear()
-                            out.add(LocalServerChatClient.ChatMessage.Assistant(content = clean))
+                            out.add(LocalServerChatClient.ChatMessage.Assistant(content = clean, reasoningContent = reasoning))
                         }
                     }
                     "tool" -> {
@@ -1321,7 +1326,12 @@ internal class ServerFirstChatBridge {
             )
         }
 
-        fun stripThinkBlock(raw: String): String = AssistantReply.parse(raw).answer
+        fun splitThinkBlock(raw: String): Pair<String, String> {
+            val reply = AssistantReply.parse(raw)
+            return reply.thinking.orEmpty() to reply.answer
+        }
+
+        fun stripThinkBlock(raw: String): String = splitThinkBlock(raw).second
 
         fun detectImageMimeType(bytes: ByteArray): String {
             if (bytes.size >= 8 &&
