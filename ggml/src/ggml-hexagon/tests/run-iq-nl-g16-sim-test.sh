@@ -58,21 +58,35 @@ for ARCH in $ARCHS; do
                wrap_hvx_iq3_nl_g16_32x1 wrap_hvx_iq3_nl_g16_32x2 wrap_hvx_iq3_nl_g16_32x4 \
                wrap_hvx_iq5_nl_g16_32x1 wrap_hvx_iq5_nl_g16_32x2 wrap_hvx_iq5_nl_g16_32x4 \
                wrap_hvx_iq4nl_32x1 wrap_hvx_iq4nl_32x2 wrap_hvx_iq4nl_32x4 \
-               wrap_get_rows_flat_iq2_nl_g16 wrap_get_rows_tiled_iq2_nl_g16 \
-               wrap_get_rows_flat_iq3_nl_g16 wrap_get_rows_tiled_iq3_nl_g16 \
-               wrap_get_rows_flat_iq5_nl_g16 wrap_get_rows_tiled_iq5_nl_g16 \
+               wrap_get_rows_flat_iq2_nl_g16 hvx_dequantize_iq2_nl_g16_8blk_f32_loop wrap_get_rows_tiled_iq2_nl_g16 \
+               wrap_get_rows_flat_iq3_nl_g16 hvx_dequantize_iq3_nl_g16_8blk_f32_loop wrap_get_rows_tiled_iq3_nl_g16 \
+               wrap_get_rows_flat_iq5_nl_g16 hvx_dequantize_iq5_nl_g16_8blk_f32_loop wrap_get_rows_tiled_iq5_nl_g16 \
                wrap_get_rows_flat_iq4_nl wrap_get_rows_tiled_iq4_nl; do
         d=$("$HBIN/hexagon-llvm-objdump" -d --disassemble-symbols="$sym" "$ELF")
         spills=$(echo "$d" | grep -c "vmem(r29" || true)
         qfmix=$(echo "$d" | grep -Ec 'vmpy\([^)]*\.qf16[^)]*\.hf' || true)
         pkts=$(echo "$d" | grep -c "}" || true)
+        hvx_insns=$(echo "$d" | grep -Ec '\bv[0-9]+' || true)
         alloc=$(echo "$d" | grep -m1 "allocframe" | sed 's/.*allocframe/allocframe/' || echo "none")
-        printf "AUDIT [%s] %-31s: spills=%3d | qf16mix=%2d | pkts=%3d | %s\n" "$ARCH" "$sym" "$spills" "$qfmix" "$pkts" "$alloc"
+        printf "AUDIT [%s] %-40s: spills=%3d | qf16mix=%2d | pkts=%3d | hvx=%3d | %s\n" "$ARCH" "$sym" "$spills" "$qfmix" "$pkts" "$hvx_insns" "$alloc"
         if [ "$pkts" -eq 0 ] || [ "$spills" -ne 0 ] || [ "$qfmix" -ne 0 ]; then
             echo "ERROR: missing symbol (pkts=$pkts), HVX spill ($spills), or Rule 6ae qf16-mix ($qfmix) in $sym ($ARCH)" >&2
             exit 1
         fi
+        case "$sym" in
+            hvx_dequantize_iq*_nl_g16_8blk_f32_loop)
+                if [ "$hvx_insns" -lt 32 ]; then
+                    echo "ERROR: expected HVX vectorization in $sym ($ARCH), got hvx_insns=$hvx_insns" >&2
+                    exit 1
+                fi
+                ;;
+        esac
     done
 
-    "$HBIN/hexagon-sim" -m"$ARCH" --timing "$ELF"
+    SIM_LOG="$TMP/sim-$ARCH.log"
+    "$HBIN/hexagon-sim" -m"$ARCH" --timing "$ELF" | tee "$SIM_LOG"
+    if ! grep -q "^PASS:" "$SIM_LOG" || grep -q "^FAIL:" "$SIM_LOG"; then
+        echo "ERROR: hexagon-sim verification failed on $ARCH (missing ^PASS: or found ^FAIL:)" >&2
+        exit 1
+    fi
 done
