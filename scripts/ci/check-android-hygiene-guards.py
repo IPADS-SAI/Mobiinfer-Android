@@ -99,7 +99,6 @@ SAFE_FILES_DIR_BACKUP_ALLOWLIST: Dict[str, str] = {}
 KOTLIN_OS_ENV_MUTATION_RATCHET: Dict[str, int] = {
     "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LlamaEngine.kt": 1,
     "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/MiniCPMApplication.kt": 2,
-    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/OmniEngine.kt": 3,
 }
 
 # Pre-existing production Kotlin call counts for hostless / fire-and-forget

@@ -1236,6 +1236,17 @@ if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
     target_compile_features(test-omni-audio-precision PRIVATE cxx_std_17)
     llama_test(test-omni-audio-precision)
     set_tests_properties(test-omni-audio-precision PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
+
+    add_executable(test-minicpmo-duplex-safety test-minicpmo-duplex-safety.cpp)
+    target_include_directories(test-minicpmo-duplex-safety PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni)
+    target_link_libraries(test-minicpmo-duplex-safety PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-minicpmo-duplex-safety PRIVATE cxx_std_17)
+    llama_test(test-minicpmo-duplex-safety)
+    set_tests_properties(test-minicpmo-duplex-safety PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
 endif()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS)
@@ -1675,6 +1686,7 @@ set(MOBI_L0_CTESTS
     test-kv-snapshot-store
     test-load-mode-params
     test-minicpm5-moe
+    test-minicpmo-duplex-safety
     test-minimax-h3-regression
     test-mlock-lifetime
     test-mobi-moe-bridge

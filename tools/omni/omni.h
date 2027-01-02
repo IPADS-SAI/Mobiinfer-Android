@@ -1021,7 +1021,8 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                                 bool duplex_mode = false,
                                 llama_model * existing_model = nullptr, llama_context * existing_ctx = nullptr,
                                 const std::string & base_output_dir = "./tools/omni/output",
-                                bool audio_use_gpu = true);
+                                bool audio_use_gpu = true,
+                                const std::string & prompt_cache_override = "");
 
 // Stage and publish an encoder without resetting the live session. Idempotent
 // once loaded. The caller must keep the context alive through the operation.
