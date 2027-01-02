@@ -69,7 +69,7 @@ internal class SystemTtsSpeaker(private val context: Context) : ChatReadAloudSpe
                 tts.setAudioAttributes(ChatSpeechAudioFocus.attributes)
                 tts.setSpeechRate(speechRate)
                 for ((index, sentence) in sentences.withIndex()) {
-                    val locale = speechLocale(sentence)
+                    val locale = readAloudSpeechLocale(sentence, context.resources.configuration.locales[0])
                     if (tts.setLanguage(locale) < TextToSpeech.LANG_AVAILABLE) {
                         tts.setLanguage(context.resources.configuration.locales[0])
                     }
@@ -124,17 +124,6 @@ internal class SystemTtsSpeaker(private val context: Context) : ChatReadAloudSpe
         }
     }
 
-    private fun speechLocale(sentence: String): Locale {
-        val preferred = context.resources.configuration.locales[0]
-        return when {
-            han.containsMatchIn(sentence) -> if (preferred.language == "zh") preferred else Locale.SIMPLIFIED_CHINESE
-            german.containsMatchIn(sentence) -> Locale.GERMAN
-            english.containsMatchIn(sentence) -> Locale.ENGLISH
-            preferred.language in setOf("en", "de") -> preferred
-            else -> Locale.ENGLISH
-        }
-    }
-
     override fun stop() {
         focus.stop()
         if (currentPlayback != null) {
@@ -152,10 +141,20 @@ internal class SystemTtsSpeaker(private val context: Context) : ChatReadAloudSpe
     }
 
     private enum class Event { START, DONE, ERROR }
-
-    private companion object {
-        val han = Regex("""\p{sc=Han}""")
-        val german = Regex("""(?i)[äöüß]|\b(der|die|das|und|nicht|ist|ein|eine|sind|ich|wir)\b""")
-        val english = Regex("""(?i)\b(the|and|this|that|with|are|you|they|we)\b""")
-    }
 }
+
+internal fun readAloudSpeechLocale(sentence: String, preferred: Locale): Locale = when {
+    kana.containsMatchIn(sentence) -> if (preferred.language == "ja") preferred else Locale.JAPANESE
+    hangul.containsMatchIn(sentence) -> if (preferred.language == "ko") preferred else Locale.KOREAN
+    han.containsMatchIn(sentence) -> if (preferred.language == "zh") preferred else Locale.SIMPLIFIED_CHINESE
+    german.containsMatchIn(sentence) -> Locale.GERMAN
+    english.containsMatchIn(sentence) -> Locale.ENGLISH
+    preferred.language in setOf("en", "de") -> preferred
+    else -> Locale.ENGLISH
+}
+
+private val han = Regex("""\p{sc=Han}""")
+private val kana = Regex("""[\p{sc=Hiragana}\p{sc=Katakana}]""")
+private val hangul = Regex("""\p{sc=Hangul}""")
+private val german = Regex("""(?i)[äöüß]|\b(der|die|das|und|nicht|ist|ein|eine|sind|ich|wir)\b""")
+private val english = Regex("""(?i)\b(the|and|this|that|with|are|you|they|we)\b""")
