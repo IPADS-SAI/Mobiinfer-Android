@@ -679,8 +679,11 @@ bool DenseSession::full_reset(std::string & out_error) {
 
 void DenseSession::cancel_generation() {
     common_sampler_reset(sampler_);
-    assistant_ss_.str("");
-    assistant_ss_.clear();
+    if (!vision_reply_open_) {
+        // An open vision reply keeps its text until the next turn records it.
+        assistant_ss_.str("");
+        assistant_ss_.clear();
+    }
     cached_token_chars_.clear();
     LOGi("nativeCancelGeneration: Generation cancelled, sampler reset, KV cache preserved at position %d",
          current_position_);

@@ -1041,6 +1041,34 @@ if (UNIX)
     set_tests_properties(test-jni-c-abi-guard PROPERTIES TIMEOUT 10)
 endif()
 
+# Compiles the Android dense session sources on the host. Unused lifecycle
+# code is dropped by section GC; decode and KV-removal calls into the shared
+# libraries are observed with --wrap, so the test needs GNU-style linking and
+# shared libs.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_SHARED_LIBS AND LLAMA_BUILD_TOOLS)
+    set(MOBI_ANDROID_CPP ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+    add_executable(test-jni-dense-turns
+        ${MOBI_ANDROID_CPP}/tests/test-jni-dense-turns.cpp
+        ${MOBI_ANDROID_CPP}/jni_dense_chat.cpp
+        ${MOBI_ANDROID_CPP}/jni_dense_helpers.cpp
+        ${MOBI_ANDROID_CPP}/jni_dense_lifecycle.cpp)
+    target_include_directories(test-jni-dense-turns PRIVATE
+        ${MOBI_ANDROID_CPP}/tests/host
+        ${MOBI_ANDROID_CPP}
+        ${PROJECT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/vendor
+        ${PROJECT_SOURCE_DIR}/tools/mtmd)
+    target_compile_features(test-jni-dense-turns PRIVATE cxx_std_17)
+    target_compile_options(test-jni-dense-turns PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(test-jni-dense-turns PRIVATE
+        -Wl,--gc-sections -Wl,--wrap=llama_decode -Wl,--wrap=mtmd_helper_eval_chunks
+        -Wl,--wrap=llama_memory_seq_rm -Wl,--wrap=llama_memory_seq_add -Wl,--wrap=llama_memory_clear)
+    target_link_libraries(test-jni-dense-turns PRIVATE mtmd llama-common llama ggml Threads::Threads)
+    llama_test(test-jni-dense-turns)
+    set_tests_properties(test-jni-dense-turns PROPERTIES TIMEOUT 60)
+endif()
+
 add_executable(test-sched-graph-cache test-sched-graph-cache.cpp)
 target_link_libraries(test-sched-graph-cache PRIVATE ggml)
 llama_test(test-sched-graph-cache)
@@ -1577,6 +1605,7 @@ set(MOBI_L0_CTESTS
     test-http-url
     test-image-policy
     test-jni-c-abi-guard
+    test-jni-dense-turns
     test-jni-moe-plan
     test-jni-qwen-text
     test-jni-dense-media-marker

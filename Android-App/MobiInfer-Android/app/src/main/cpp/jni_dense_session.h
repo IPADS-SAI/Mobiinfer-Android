@@ -170,6 +170,8 @@ private:
             const std::string & role,
             const std::string & content,
             bool exclude_from_template = false);
+    void         record_assistant_reply();
+    const std::string & close_vision_reply();
     int          decode_tokens_in_batches(
             const llama_tokens & tokens,
             llama_pos start_pos,
@@ -225,6 +227,10 @@ private:
     bool                       vision_mode_               = false;
     std::string                cached_token_chars_;
     std::ostringstream         assistant_ss_;
+    // Hand-built vision ChatML: a reply left open in KV (token limit or
+    // cancellation), and the text the next turn must decode first to end it.
+    bool                       vision_reply_open_         = false;
+    std::string                vision_turn_close_;
 
     DenseTurnDiagnostics       dense_diag_{};
 };
