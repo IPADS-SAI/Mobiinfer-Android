@@ -474,6 +474,7 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
             cfg.ownership_group         = (int32_t) v;
         }
     }
+    cfg.ownership_max_mib = get_int_clamped("LLAMA_MOE_OWNERSHIP_MAX_MIB", 0, 0, 16384);
     cfg.park_window  = get_flag("LLAMA_MOE_PARK_WINDOW", true);
     cfg.prewarm_path       = get_str("LLAMA_MOE_PREWARM");
     cfg.prewarm_pin        = get_flag("LLAMA_MOE_PREWARM_PIN", true);
@@ -822,6 +823,9 @@ std::string llama_moe_env_config::format_summary() const {
     }
     if (ownership_group != 0) {
         append("ownership_group=" + std::to_string(ownership_group));
+    }
+    if (ownership_max_mib > 0) {
+        append("ownership_max_mib=" + std::to_string(ownership_max_mib));
     }
     if (!park_window) {
         append("park_window=0");

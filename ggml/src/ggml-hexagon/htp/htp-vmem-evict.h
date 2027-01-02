@@ -24,34 +24,38 @@
 //   Tier 2: Cyclic non-hot large mappings (size >= 32 MiB, not hot-looping):
 //           * subtier 0: mature XL (128..384 MiB, age > HTP_VMEM_GRACE_AGE) -> MRU
 //           * subtier 1: mature large (32..128 MiB, age > HTP_VMEM_GRACE_AGE) -> MRU
-//           * subtier 2: recently-used large (age <= HTP_VMEM_GRACE_AGE) OR non-stale
-//             huge buffers (size >= HTP_VMEM_HUGE_BYTES, e.g. lm_head / large dense slabs)
-//             -> LRU (oldest first). Protects active intra-layer buffers (dense
-//             Attention->MoE->SharedExp and MoE Phase A->Phase B) from immediate
-//             self-eviction, and prevents evicting huge >= 384 MiB mappings whose VA
-//             holes are immediately fragmented by smaller cyclic MoE layers (causing
-//             repeated full-table defrag storms).
+//           * subtier 2: mature huge (>= 384 MiB, age > HTP_VMEM_GRACE_AGE) -> MRU
+//             (prevents Belady cyclic LRU thrash when grouped MoE arenas are >= 384 MiB).
+//           * subtier 3: recently-used large (age <= HTP_VMEM_GRACE_AGE) -> LRU
+//             (protects active intra-layer buffers from immediate self-eviction).
 //   Tier 3: Small non-stale mappings (< 32 MiB) -> probation first, then LRU.
 //           Protects tiny hot scratch / KV / GDN buffers from syscall storms.
-//   Tier 4: Hot-looping large mappings (size >= 32 MiB, hot_streak >= 2 and
-//           age <= 4) -> oldest first, smallest tie-break. Protects every-layer
-//           monolithic MoE / active draft / active dense chunks.
+//   Tier 4: Hot / persistent large mappings (size >= 32 MiB) -> oldest first,
+//           smallest tie-break:
+//           * subtier 0: active hot-looping (hot_streak >= 2, age <= 4)
+//           * subtier 1: persistent multi-layer huge slabs (size >= 384 MiB,
+//             peak_streak >= 10, age <= 128). Protects 1 GiB-class dense weight
+//             slabs across the other half of the forward pass so short 3..4 layer
+//             grouped MoE arenas (subtier 0) cannot evict them.
 
 #include <stdbool.h>
 #include <stdint.h>
 
-#define HTP_VMEM_STALE_AGE    256u
-#define HTP_VMEM_HOT_GAP      4u
-#define HTP_VMEM_GRACE_AGE    4u
-#define HTP_VMEM_HOT_STREAK   2u
-#define HTP_VMEM_LARGE_BYTES  (32ULL * 1024ULL * 1024ULL)
-#define HTP_VMEM_XL_BYTES     (128ULL * 1024ULL * 1024ULL)
-#define HTP_VMEM_HUGE_BYTES   (384ULL * 1024ULL * 1024ULL)
+#define HTP_VMEM_STALE_AGE      256u
+#define HTP_VMEM_PERSIST_AGE    128u
+#define HTP_VMEM_HOT_GAP        4u
+#define HTP_VMEM_GRACE_AGE      2u
+#define HTP_VMEM_HOT_STREAK     2u
+#define HTP_VMEM_PERSIST_STREAK 10u
+#define HTP_VMEM_LARGE_BYTES    (32ULL * 1024ULL * 1024ULL)
+#define HTP_VMEM_XL_BYTES       (128ULL * 1024ULL * 1024ULL)
+#define HTP_VMEM_HUGE_BYTES     (384ULL * 1024ULL * 1024ULL)
 
 struct htp_vmem_evict_meta {
     uint64_t last_used_seq; // batch sequence when last mapped or reused
     uint32_t reuse_hits;    // saturating reuse count since mapped (0 = probation)
     uint32_t hot_streak;    // consecutive short-gap reuses (gap <= HTP_VMEM_HOT_GAP)
+    uint32_t peak_streak;   // max consecutive short-gap streak observed since mapped
 };
 
 struct htp_vmem_evict_key {
@@ -65,12 +69,14 @@ static inline void htp_vmem_evict_meta_clear(struct htp_vmem_evict_meta * meta) 
     meta->last_used_seq = 0u;
     meta->reuse_hits    = 0u;
     meta->hot_streak    = 0u;
+    meta->peak_streak   = 0u;
 }
 
 static inline void htp_vmem_evict_meta_init(struct htp_vmem_evict_meta * meta, uint64_t cur_seq) {
     meta->last_used_seq = cur_seq;
     meta->reuse_hits    = 0u;
     meta->hot_streak    = 0u;
+    meta->peak_streak   = 0u;
 }
 
 static inline void htp_vmem_evict_note_reuse(struct htp_vmem_evict_meta * meta, uint64_t cur_seq) {
@@ -82,6 +88,9 @@ static inline void htp_vmem_evict_note_reuse(struct htp_vmem_evict_meta * meta, 
         if (gap <= (uint64_t) HTP_VMEM_HOT_GAP) {
             if (meta->hot_streak < UINT32_MAX) {
                 meta->hot_streak++;
+            }
+            if (meta->hot_streak > meta->peak_streak) {
+                meta->peak_streak = meta->hot_streak;
             }
         } else {
             meta->hot_streak = 0u;
@@ -106,25 +115,43 @@ static inline struct htp_vmem_evict_key htp_vmem_evict_make_key(
     }
 
     if (size >= HTP_VMEM_LARGE_BYTES) {
-        const bool is_hot = (meta->hot_streak >= HTP_VMEM_HOT_STREAK) && (age <= (uint64_t) HTP_VMEM_HOT_GAP);
-        if (is_hot) {
-            // Tier 4: hot-looping large -> oldest first, smallest tie-break
+        const bool is_persist_huge =
+            (size >= HTP_VMEM_HUGE_BYTES) &&
+            (meta->peak_streak >= HTP_VMEM_PERSIST_STREAK) &&
+            (age <= (uint64_t) HTP_VMEM_PERSIST_AGE);
+        const bool is_hot =
+            (meta->hot_streak >= HTP_VMEM_HOT_STREAK) && (age <= (uint64_t) HTP_VMEM_HOT_GAP);
+        if (is_persist_huge || is_hot) {
+            // Tier 4: hot-looping (subtier 0) and persistent multi-layer huge slabs
+            // (subtier 1: >= 384 MiB, peak_streak >= 10, age <= 128) -> oldest first,
+            // smallest tie-break. Subtier 1 prevents short 3..4 layer grouped MoE arenas
+            // (subtier 0) from evicting giant multi-layer dense weight slabs (e.g. 1 GiB
+            // dense buffer) while the other half of the model runs.
             k.tier      = 4u;
-            k.subtier   = 0u;
+            k.subtier   = is_persist_huge ? 1u : 0u;
             k.primary   = last;
             k.secondary = size;
             return k;
         }
-        if (age <= (uint64_t) HTP_VMEM_GRACE_AGE || size >= HTP_VMEM_HUGE_BYTES) {
-            // Tier 2.2: recently-used large buffer within the active intra-layer window
-            // (age <= 4) OR non-stale huge buffer (>= 384 MiB, e.g. lm_head / large dense).
-            // Protects active intra-layer buffers from self-eviction, and avoids punching
-            // >= 384 MiB VA holes that smaller cyclic MoE buffers immediately fragment
-            // (triggering full-table defrag storms). Stale huge buffers (age > 256) are
-            // still reclaimed first in Tier 0.
+        if (age <= (uint64_t) HTP_VMEM_GRACE_AGE) {
+            // Tier 2.3: recently-used large buffer within the active intra-layer window
+            // (age <= 2) -> LRU (oldest first). Protects active intra-layer buffers
+            // (dense Attention->MoE->SharedExp and MoE Phase A->Phase B) from self-eviction.
+            k.tier      = 2u;
+            k.subtier   = 3u;
+            k.primary   = last;
+            k.secondary = UINT64_MAX - size;
+            return k;
+        }
+        if (size >= HTP_VMEM_HUGE_BYTES) {
+            // Tier 2.2: mature non-hot huge buffer (>= 384 MiB, e.g. lm_head or
+            // grouped MoE arenas) -> MRU (most recently used first, largest tie-break).
+            // Keeps smaller cyclic MoE buffers (Tier 2.0/2.1) evicted before huge slabs
+            // when ownership_group=1, while preventing Belady 0% cyclic LRU thrash when
+            // grouped MoE arenas themselves are >= 384 MiB.
             k.tier      = 2u;
             k.subtier   = 2u;
-            k.primary   = last;
+            k.primary   = UINT64_MAX - last;
             k.secondary = UINT64_MAX - size;
             return k;
         }

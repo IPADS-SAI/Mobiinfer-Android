@@ -776,6 +776,49 @@ int main() {
     EXPECT_INT(config::resolve_default_ownership_group(true,  0, 40, true),  40);
     EXPECT_INT(config::resolve_default_ownership_group(true,  4, 40, true),  4);
 
+    // Greedy size-capped arena grouping (LLAMA_MOE_OWNERSHIP_MAX_MIB) + layer_to_arena_group.
+    {
+        const size_t MiB = 1024ULL * 1024ULL;
+        const std::vector<size_t> bytes = {
+            100 * MiB, 120 * MiB, 150 * MiB, // sum 370 <= 400 -> [0, 3)
+            260 * MiB, 200 * MiB,            // 260 alone [3, 4), 200 + 180 = 380 [4, 6)
+            180 * MiB,
+            500 * MiB,                       // single layer > max_bytes still advances -> [6, 7)
+            0, 100 * MiB, 100 * MiB          // 0 + 100 + 100 = 200 -> [7, 10)
+        };
+        const auto ranges = config::build_arena_group_ranges(bytes, 400 * MiB, bytes.size());
+        EXPECT_INT((int) ranges.size(), 5);
+        EXPECT_TRUE(ranges[0].first == 0 && ranges[0].second == 3);
+        EXPECT_TRUE(ranges[1].first == 3 && ranges[1].second == 4);
+        EXPECT_TRUE(ranges[2].first == 4 && ranges[2].second == 6);
+        EXPECT_TRUE(ranges[3].first == 6 && ranges[3].second == 7);
+        EXPECT_TRUE(ranges[4].first == 7 && ranges[4].second == 10);
+
+        // layer_to_arena_group with non-uniform ranges even when ownership_group == 1
+        EXPECT_INT(config::layer_to_arena_group(0, 10, 1, ranges), 0);
+        EXPECT_INT(config::layer_to_arena_group(2, 10, 1, ranges), 0);
+        EXPECT_INT(config::layer_to_arena_group(3, 10, 1, ranges), 1);
+        EXPECT_INT(config::layer_to_arena_group(4, 10, 1, ranges), 2);
+        EXPECT_INT(config::layer_to_arena_group(5, 10, 1, ranges), 2);
+        EXPECT_INT(config::layer_to_arena_group(6, 10, 1, ranges), 3);
+        EXPECT_INT(config::layer_to_arena_group(7, 10, 1, ranges), 4);
+        EXPECT_INT(config::layer_to_arena_group(9, 10, 1, ranges), 4);
+        EXPECT_INT(config::layer_to_arena_group(10, 10, 1, ranges), -1);
+
+        // max_layers cap respected alongside max_bytes
+        const auto capped = config::build_arena_group_ranges(bytes, 400 * MiB, 2);
+        EXPECT_TRUE(capped[0].first == 0 && capped[0].second == 2);
+        EXPECT_TRUE(capped[1].first == 2 && capped[1].second == 3);
+
+        // Fallback division when arena_group_ranges is empty
+        const std::vector<std::pair<size_t, size_t>> empty_ranges;
+        EXPECT_INT(config::layer_to_arena_group(0, 10, 4, empty_ranges), 0);
+        EXPECT_INT(config::layer_to_arena_group(3, 10, 4, empty_ranges), 0);
+        EXPECT_INT(config::layer_to_arena_group(4, 10, 4, empty_ranges), 1);
+        EXPECT_INT(config::layer_to_arena_group(9, 10, 4, empty_ranges), 2);
+        EXPECT_INT(config::layer_to_arena_group(10, 10, 4, empty_ranges), -1);
+    }
+
     if (failures) {
         std::printf("%d check(s) FAILED\n", failures);
         return 1;

@@ -938,8 +938,10 @@ struct llama_moe_slot_runtime::impl {
     void log_resize_profile(const char * ev, const char * tag, resize_phase_acc & p) const;
     bool has_k8_split() const;
     int32_t resolve_ownership_group() const;
+    int32_t layer_to_group(size_t il) const;
     size_t group_begin(int32_t g) const;
     size_t group_end(int32_t g) const;
+    void plan_arena_groups();
     bool group_has_width(int32_t g) const;
     bool fixedva_apply_group(moe_window_arena & arena, int32_t g, const char * phase);
     bool fixedva_unmap_group(int32_t g);
@@ -956,6 +958,8 @@ struct llama_moe_slot_runtime::impl {
     void drop_layer_state_locked(size_t il);
     void clear_layer_dec_pointers(size_t il);
     void drop_decode_window_locked(resize_phase_acc * prof = nullptr);
+    int32_t collect_resize_rebuild_groups(std::vector<char> & affected,
+                                          std::set<int32_t> & rebuild_groups) const;
     bool resize_decode_window_layers(const std::vector<int32_t> & widths);
     void recompute_window_bytes();
 
@@ -1690,6 +1694,7 @@ struct llama_moe_slot_runtime::impl {
     size_t window_bytes = 0;
     int32_t ownership_group = 1;
     int32_t n_arena_groups = 0;
+    std::vector<std::pair<size_t, size_t>> arena_group_ranges;
 
     // B fixed-VA（task-23，env-gated；默认空 = off）：
     //   fixedva_layers：启用的层（layer id）；group=layer 时 group 的 arena 固定 VA。

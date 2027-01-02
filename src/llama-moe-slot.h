@@ -300,6 +300,8 @@ private:
     bool arm_l0_lut(const int32_t * tokens, int32_t n_tokens, int32_t max_reads_cap);
     bool arm_l0_lookahead(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int32_t rows);
 
+    friend struct llama_moe_slot_test_access;
+
     struct impl;
     // Destroy pimpl (and its worker threads) before momentum_state.
     std::unique_ptr<llama_moe::lookahead_momentum_state> momentum_state;

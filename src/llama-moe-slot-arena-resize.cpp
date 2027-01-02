@@ -238,6 +238,44 @@ void llama_moe_slot_runtime::impl::drop_decode_window_locked(resize_phase_acc * 
 
 
 
+int32_t llama_moe_slot_runtime::impl::collect_resize_rebuild_groups(
+        std::vector<char> & affected, std::set<int32_t> & rebuild_groups) const {
+    rebuild_groups.clear();
+    for (size_t il = 0; il < layers.size(); ++il) {
+        if (!affected[il]) {
+            continue;
+        }
+        const int32_t g = (il < layer_arena.size() && layer_arena[il] >= 0 && layer_arena[il] < n_arena_groups)
+                              ? layer_arena[il]
+                              : layer_to_group(il);
+        if (g >= 0 && g < n_arena_groups) {
+            rebuild_groups.insert(g);
+        }
+    }
+    // arena 是组级替换：组内**所有** enabled 层都必须 drop/rebind，否则未改
+    // 宽度的层的 dec_bindings 会指向已释放的旧 arena（UAF）。
+    int32_t n_layers_rebuilt = 0;
+    for (size_t il = 0; il < layers.size(); ++il) {
+        if (!layers[il].enabled) {
+            continue;
+        }
+        if (!affected[il]) {
+            const int32_t g = (il < layer_arena.size() && layer_arena[il] >= 0 && layer_arena[il] < n_arena_groups)
+                                  ? layer_arena[il]
+                                  : layer_to_group(il);
+            if (g >= 0 && rebuild_groups.count(g)) {
+                affected[il] = 1;
+            }
+        }
+        if (affected[il]) {
+            ++n_layers_rebuilt;
+        }
+    }
+    return n_layers_rebuilt;
+}
+
+
+
 /// Per-layer runtime resize.  `widths` is indexed by model layer and must
 /// contain exactly model.layers.size() entries; disabled entries are
 /// ignored.  All enabled entries must be positive, or all zero (bank-only).
@@ -346,32 +384,7 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
         }
     }
     std::set<int32_t> rebuild_groups;
-    for (size_t il = 0; il < layers.size(); ++il) {
-        if (!affected[il]) {
-            continue;
-        }
-        int32_t g = (il < layer_arena.size() && layer_arena[il] >= 0)
-                    ? layer_arena[il]
-                    : (int32_t) (il / (size_t) std::max(1, (int) ownership_group));
-        rebuild_groups.insert(g);
-    }
-    // arena 是组级替换：组内**所有** enabled 层都必须 drop/rebind，否则未改
-    // 宽度的层的 dec_bindings 会指向已释放的旧 arena（UAF）。
-    n_layers_rebuilt = 0;
-    for (size_t il = 0; il < layers.size(); ++il) {
-        if (!layers[il].enabled) {
-            continue;
-        }
-        if (affected[il]) {
-            // already
-        } else if (il < layer_arena.size() && layer_arena[il] >= 0 &&
-                   rebuild_groups.count(layer_arena[il])) {
-            affected[il] = 1;
-        }
-        if (affected[il]) {
-            ++n_layers_rebuilt;
-        }
-    }
+    n_layers_rebuilt = collect_resize_rebuild_groups(affected, rebuild_groups);
     if (n_layers_rebuilt == 0 && (int32_t) decode_window == max_w && prefetch_slots == K) {
         return true;
     }
@@ -754,12 +767,16 @@ llama_moe_slot_runtime::impl::k8_sparse_bind_fn llama_moe_slot_runtime::impl::k8
 void llama_moe_slot_runtime::impl::init_k8_reclaim() {
     if (!env.k8_reclaim) return;
     if (!dynamic_window ||
-        decode_window <= 0 || ownership_group != 1 || !fixedva_layers.empty() ||
+        decode_window <= 0 || ownership_group != 1 || !arena_group_ranges.empty() || !fixedva_layers.empty() ||
         matmul_split > 0 || slot_manager_enabled() || !prefetch_unified) {
         throw std::runtime_error("K8 reclaim requires dynamic per-layer ownership and legacy unified slots");
     }
     for (size_t il = 0; il < layers.size(); ++il) {
         if (!k8_split_layers[il]) continue;
+        if (il >= window_arenas.size()) {
+            throw std::runtime_error(format("K8 reclaim layer %zu out of arena range (arenas=%zu)",
+                    il, window_arenas.size()));
+        }
         auto & arena = window_arenas[il];
         auto & st = layers[il];
         if (arena) {
