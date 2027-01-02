@@ -1109,6 +1109,31 @@ if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
     set_tests_properties(test-omni-audio-precision PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
 endif()
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS)
+    # Compile Android session glue (including 64-bit device-probe structs) on the host.
+    set(MOBI_ANDROID_CPP ${PROJECT_SOURCE_DIR}/Android-App/MobiInfer-Android/app/src/main/cpp)
+    add_executable(test-moe-runtime-media
+        test-moe-runtime-media.cpp
+        ${MOBI_ANDROID_CPP}/moe_runtime.cpp
+        ${MOBI_ANDROID_CPP}/moe_runtime_session.cpp
+        ${MOBI_ANDROID_CPP}/moe_local_api.cpp
+        ${MOBI_ANDROID_CPP}/moe_probe.cpp
+        ${MOBI_ANDROID_CPP}/moe_pressure_controller.cpp
+        ${MOBI_ANDROID_CPP}/moe_kvsnap.cpp
+        ${MOBI_ANDROID_CPP}/jni_device_probe.cpp
+        ${PROJECT_SOURCE_DIR}/tools/server/server-http.cpp)
+    target_compile_features(test-moe-runtime-media PRIVATE cxx_std_17)
+    target_compile_definitions(test-moe-runtime-media PRIVATE LLAMA_HTTP_NO_UI)
+    target_include_directories(test-moe-runtime-media PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/host-android ${MOBI_ANDROID_CPP}
+        ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/vendor)
+    target_link_libraries(test-moe-runtime-media PRIVATE
+        server-context llama llama-common cpp-httplib Threads::Threads)
+    llama_test(test-moe-runtime-media)
+    set_tests_properties(test-moe-runtime-media PROPERTIES TIMEOUT 60)
+endif()
+
 if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     add_executable(test-server-e2e-smoke
         test-server-e2e-smoke.cpp
@@ -1550,6 +1575,7 @@ set(MOBI_L0_CTESTS
     test-moe-resize-widths
     test-moe-route
     test-moe-runtime-config
+    test-moe-runtime-media
     test-moe-shared-pf-dec-pool
     test-moe-slot
     test-moe-slot-arena-group
