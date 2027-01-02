@@ -1094,46 +1094,71 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerateVideo(
             imagegen_free_video_result(&out);
             return nullptr;
         }
-        const size_t frame_bytes = static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 3u;
-        const size_t total_bytes = frame_bytes * static_cast<size_t>(out.frames);
-        jbyteArray framesArr = env->NewByteArray(static_cast<jsize>(total_bytes));
-        if (framesArr == nullptr) {
-            imagegen_free_video_result(&out);
-            set_last_error("out of memory creating frames array");
-            return nullptr;
-        }
-        env->SetByteArrayRegion(framesArr, 0, static_cast<jsize>(total_bytes),
-                                reinterpret_cast<const jbyte *>(out.rgb));
+        jbyteArray framesArr = nullptr;
         jfloatArray pcmArr = nullptr;
-        if (out.pcm != nullptr && out.sample_count > 0 && out.channels > 0) {
-            const size_t samples = static_cast<size_t>(out.sample_count) * static_cast<size_t>(out.channels);
-            pcmArr = env->NewFloatArray(static_cast<jsize>(samples));
-            if (pcmArr != nullptr) {
-                env->SetFloatArrayRegion(pcmArr, 0, static_cast<jsize>(samples), out.pcm);
-            }
-        }
-        jlongArray metaArr = env->NewLongArray(8);
-        if (metaArr != nullptr) {
-            jlong meta[8] = {out.width, out.height, out.frames, fps, out.sample_rate, out.channels,
-                             static_cast<jlong>(out.sample_count), static_cast<jlong>(out.seed)};
-            env->SetLongArrayRegion(metaArr, 0, 8, meta);
-        }
-        imagegen_free_video_result(&out);
-        jclass objCls = env->FindClass("java/lang/Object");
-        jobjectArray result = env->NewObjectArray(3, objCls, nullptr);
-        if (result == nullptr) {
-            env->DeleteLocalRef(framesArr);
+        jlongArray metaArr = nullptr;
+        jclass objCls = nullptr;
+        jobjectArray result = nullptr;
+        auto release_refs = [&]() {
+            if (framesArr != nullptr) env->DeleteLocalRef(framesArr);
             if (pcmArr != nullptr) env->DeleteLocalRef(pcmArr);
             if (metaArr != nullptr) env->DeleteLocalRef(metaArr);
-            set_last_error("out of memory creating result array");
+            if (objCls != nullptr) env->DeleteLocalRef(objCls);
+        };
+        auto fail = [&](const char * message) -> jobjectArray {
+            env->ExceptionClear();
+            release_refs();
+            if (result != nullptr) env->DeleteLocalRef(result);
+            imagegen_free_video_result(&out);
+            set_last_error(message);
             return nullptr;
+        };
+
+        constexpr auto max_array_size = static_cast<size_t>(std::numeric_limits<jsize>::max());
+        const size_t frame_bytes = static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 3u;
+        if (out.frames <= 0 || frame_bytes == 0 || frame_bytes > max_array_size / out.frames) {
+            return fail("video frames exceed JNI array size");
         }
+        const auto total_bytes = static_cast<jsize>(frame_bytes * static_cast<size_t>(out.frames));
+        framesArr = env->NewByteArray(total_bytes);
+        if (!framesArr || env->ExceptionCheck()) return fail("out of memory creating frames array");
+        env->SetByteArrayRegion(framesArr, 0, total_bytes, reinterpret_cast<const jbyte *>(out.rgb));
+        if (env->ExceptionCheck()) return fail("failed to copy video frames");
+
+        if (out.pcm != nullptr && out.sample_count > 0 && out.channels > 0) {
+            if (static_cast<uint64_t>(out.sample_count) > max_array_size / out.channels) {
+                return fail("video audio exceeds JNI array size");
+            }
+            const auto samples = static_cast<jsize>(out.sample_count * out.channels);
+            pcmArr = env->NewFloatArray(samples);
+            if (!pcmArr || env->ExceptionCheck()) return fail("out of memory creating audio array");
+            env->SetFloatArrayRegion(pcmArr, 0, samples, out.pcm);
+            if (env->ExceptionCheck()) return fail("failed to copy video audio");
+        }
+
+        metaArr = env->NewLongArray(8);
+        if (!metaArr || env->ExceptionCheck()) return fail("out of memory creating video metadata array");
+        const jlong meta[8] = {out.width, out.height, out.frames, fps, out.sample_rate, out.channels,
+                              static_cast<jlong>(out.sample_count), static_cast<jlong>(out.seed)};
+        env->SetLongArrayRegion(metaArr, 0, 8, meta);
+        if (env->ExceptionCheck()) return fail("failed to copy video metadata");
+
+        objCls = env->FindClass("java/lang/Object");
+        if (!objCls || env->ExceptionCheck()) return fail("out of memory resolving video result element class");
+        result = env->NewObjectArray(3, objCls, nullptr);
+        if (!result || env->ExceptionCheck()) return fail("out of memory creating video result array");
+
         env->SetObjectArrayElement(result, 0, framesArr);
-        if (pcmArr != nullptr) env->SetObjectArrayElement(result, 1, pcmArr);
-        if (metaArr != nullptr) env->SetObjectArrayElement(result, 2, metaArr);
-        env->DeleteLocalRef(framesArr);
-        if (pcmArr != nullptr) env->DeleteLocalRef(pcmArr);
-        if (metaArr != nullptr) env->DeleteLocalRef(metaArr);
+        if (env->ExceptionCheck()) return fail("failed to set video frames in result");
+        if (pcmArr != nullptr) {
+            env->SetObjectArrayElement(result, 1, pcmArr);
+            if (env->ExceptionCheck()) return fail("failed to set video audio in result");
+        }
+        env->SetObjectArrayElement(result, 2, metaArr);
+        if (env->ExceptionCheck()) return fail("failed to set video metadata in result");
+
+        release_refs();
+        imagegen_free_video_result(&out);
         return result;
     } catch (const std::exception & e) {
         set_last_error(e.what());

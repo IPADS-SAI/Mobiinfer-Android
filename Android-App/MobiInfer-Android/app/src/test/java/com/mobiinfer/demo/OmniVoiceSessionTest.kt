@@ -4,6 +4,7 @@ import android.media.AudioAttributes
 import android.os.Build
 import com.sun.management.ThreadMXBean
 import java.lang.management.ManagementFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -18,6 +19,26 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class OmniVoiceSessionTest {
+    @Test
+    fun voiceRunRegistersHtpLifecycleUntilEngineWorkReturnsOrCancels() = runBlocking {
+        val session = OmniVoiceSession()
+        assertFalse(HtpLifecycleDefenseManager.isOmniSessionActive())
+        session.withRegisteredOmniSession {
+            assertTrue(HtpLifecycleDefenseManager.isOmniSessionActive())
+        }
+        assertFalse(HtpLifecycleDefenseManager.isOmniSessionActive())
+
+        val cancellation = CancellationException("voice session stopped")
+        val failure = runCatching {
+            session.withRegisteredOmniSession {
+                assertTrue(HtpLifecycleDefenseManager.isOmniSessionActive())
+                throw cancellation
+            }
+        }.exceptionOrNull()
+        assertSame(cancellation, failure)
+        assertFalse(HtpLifecycleDefenseManager.isOmniSessionActive())
+    }
+
     @Test
     fun saturatedSpeechIsDeferredInsteadOfTreatedAsIdleOrAnImmediatePush() {
         for (camera in listOf(true, false)) for (inFlight in 0..3) {
