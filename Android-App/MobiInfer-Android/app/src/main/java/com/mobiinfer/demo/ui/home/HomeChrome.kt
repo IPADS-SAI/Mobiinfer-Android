@@ -61,8 +61,8 @@ import com.mobiinfer.demo.R
  * model selection, language switching, drawer opening and settings navigation
  * remain in the Activity/coordinators and are injected through callbacks.
  *
- * Insets stay owned by the host: the legacy activity pads android.R.id.content
- * for system bars/IME once, so nothing here adds or consumes window insets.
+ * Window insets are consumed by [HomeScreen]; nothing here adds or consumes
+ * window insets.
  */
 
 /**

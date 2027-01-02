@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -39,7 +40,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.updatePadding
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
@@ -762,6 +763,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun configureSystemBars() {
+        val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+        }
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         if (localeSync.onConfigurationChanged(this)) return
@@ -816,32 +838,13 @@ class MainActivity : AppCompatActivity() {
         }
         updateWindowOrientation(resources.configuration)
 
-        // Edge-to-edge: pad the root content for status/nav bars and the IME
-        // so the bottom input bar follows the soft keyboard up. Without this,
-        // targetSdk=35+ draws content behind the IME and the input bar gets
-        // covered.
+        // Edge-to-edge: keep the Compose root full-bleed and let HomeScreen own
+        // system-bar, cutout and IME insets so the drawer can extend behind the
+        // status bar while the chat column keeps its safe-area padding.
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val chatCanvas = ContextCompat.getColor(this, R.color.chat_canvas)
         window.decorView.setBackgroundColor(chatCanvas)
-        @Suppress("DEPRECATION")
-        run {
-            window.statusBarColor = chatCanvas
-            window.navigationBarColor = chatCanvas
-        }
-        val rootContent = findViewById<View>(android.R.id.content)
-        ViewCompat.setOnApplyWindowInsetsListener(rootContent) { v, insets ->
-            val sysBars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-            )
-            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            v.updatePadding(
-                left = sysBars.left,
-                top = sysBars.top,
-                right = sysBars.right,
-                bottom = maxOf(sysBars.bottom, ime.bottom)
-            )
-            insets
-        }
+        configureSystemBars()
 
         LlamaEngine.migrateLegacyLayoutIfNeeded(applicationContext)
 
@@ -964,6 +967,21 @@ class MainActivity : AppCompatActivity() {
                 Gravity.TOP,
             ),
         )
+        ViewCompat.setOnApplyWindowInsetsListener(modelSelectorAnchor) { v, insets ->
+            val safe = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val lp = v.layoutParams as? FrameLayout.LayoutParams
+            if (lp != null &&
+                (lp.topMargin != safe.top || lp.leftMargin != safe.left || lp.rightMargin != safe.right)
+            ) {
+                lp.topMargin = safe.top
+                lp.leftMargin = safe.left
+                lp.rightMargin = safe.right
+                v.layoutParams = lp
+            }
+            insets
+        }
         onBackPressedDispatcher.addCallback(this, drawerBackCallback)
     }
 

@@ -5,12 +5,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.DrawerValue
@@ -48,10 +54,12 @@ import kotlinx.coroutines.flow.first
 val HomeContentMaxWidth: Dp = 640.dp
 
 /**
- * Legacy DrawerLayout.DEFAULT_SCRIM_COLOR (60% black) used while the
- * conversation drawer is open.
+ * Translucent black scrim used while the conversation drawer is open. Slightly
+ * lighter than the legacy 60% scrim so the system status bar icons stay
+ * readable over the scrim while the dimmed surface remains continuous behind
+ * the status bar.
  */
-private val HomeDrawerScrimColor = Color(0x99000000)
+private val HomeDrawerScrimColor = Color(0x6B000000)
 
 /**
  * State of the legacy loading_overlay (tv_loading_text + visibility).
@@ -75,7 +83,13 @@ internal class HomeScreenCallbacks(
     val onDrawerDismissRequest: () -> Unit = {},
 )
 
-/** Centered homepage content, with drawer visibility owned by the host. */
+/**
+ * Centered homepage content, with drawer visibility owned by the host.
+ *
+ * The host keeps the Compose root full-bleed; this screen owns display-cutout,
+ * system-bar and IME insets for the chat column and loading overlay while the
+ * drawer sheet extends behind system bars with its content safe-padded.
+ */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun HomeScreen(
@@ -143,40 +157,58 @@ internal fun HomeScreen(
                     .fillMaxSize()
                     .background(colorResource(R.color.chat_canvas)),
             ) {
-                Column(
+                Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxHeight()
-                        .widthIn(max = HomeContentMaxWidth)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.displayCutout)
+                        .windowInsetsPadding(WindowInsets.systemBars)
+                        .windowInsetsPadding(WindowInsets.ime),
                 ) {
-                    HomeTopChrome(
-                        readState = homeUi::topChromeState,
-                        callbacks = callbacks.topChrome,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    HomeChatList(
-                        state = chatListState,
-                        markdownRenderers = markdownRenderers,
-                        onContentLayoutChanged = resolvedScrollController::onContentLayoutChanged,
-                        callbacks = chatListCallbacks,
+                    Column(
                         modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .homeChatScrollTouch(resolvedScrollController),
-                        listState = listState,
-                        contentPadding = chatListContentPadding,
-                    )
-                    HomeInputBar(
-                        readState = { homeUi.inputBar },
-                        callbacks = callbacks.input,
-                        modifier = Modifier.fillMaxWidth(),
-                        controller = homeUi.inputController,
-                        holdToTalkLevel = homeUi.holdToTalkLevel,
-                    )
+                            .align(Alignment.TopCenter)
+                            .fillMaxHeight()
+                            .widthIn(max = HomeContentMaxWidth)
+                            .fillMaxWidth(),
+                    ) {
+                        HomeTopChrome(
+                            readState = homeUi::topChromeState,
+                            callbacks = callbacks.topChrome,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        HomeChatList(
+                            state = chatListState,
+                            markdownRenderers = markdownRenderers,
+                            onContentLayoutChanged = resolvedScrollController::onContentLayoutChanged,
+                            callbacks = chatListCallbacks,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .homeChatScrollTouch(resolvedScrollController),
+                            listState = listState,
+                            contentPadding = chatListContentPadding,
+                        )
+                        HomeInputBar(
+                            readState = { homeUi.inputBar },
+                            callbacks = callbacks.input,
+                            modifier = Modifier.fillMaxWidth(),
+                            controller = homeUi.inputController,
+                            holdToTalkLevel = homeUi.holdToTalkLevel,
+                        )
+                    }
                 }
 
-                HomeScreenLoadingOverlay(homeUi)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.displayCutout)
+                        .windowInsetsPadding(WindowInsets.systemBars)
+                        .windowInsetsPadding(WindowInsets.ime),
+                ) {
+                    HomeScreenLoadingOverlay(homeUi)
+                }
             }
         }
 
@@ -199,7 +231,19 @@ internal fun HomeScreen(
                             HomeDrawer(
                                 state = homeUi.drawerState(),
                                 callbacks = callbacks.drawer,
-                                modifier = Modifier.fillMaxHeight(),
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .windowInsetsPadding(
+                                        WindowInsets.displayCutout.only(
+                                            WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start
+                                        )
+                                    )
+                                    .windowInsetsPadding(
+                                        WindowInsets.systemBars.only(
+                                            WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start
+                                        )
+                                    )
+                                    .windowInsetsPadding(WindowInsets.ime),
                                 contentPadding = drawerContentPadding,
                             )
                         }
