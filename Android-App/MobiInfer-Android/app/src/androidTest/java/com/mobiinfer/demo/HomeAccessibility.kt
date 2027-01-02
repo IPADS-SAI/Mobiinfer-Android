@@ -20,10 +20,47 @@ internal class HomeAccessibility {
         }
     }
 
-    fun find(id: String, matches: (AccessibilityNodeInfo) -> Boolean = { true }): AccessibilityNodeInfo? =
-        automation.rootInActiveWindow
-            ?.findAccessibilityNodeInfosByViewId("$packageName:id/$id")
+    fun find(id: String, matches: (AccessibilityNodeInfo) -> Boolean = { true }): AccessibilityNodeInfo? {
+        val root = automation.rootInActiveWindow ?: return null
+        val fullId = "$packageName:id/$id"
+        // Platform findAccessibilityNodeInfosByViewId resolves R.id via Resources.getIdentifier
+        // and only scans physical android.view.View instances, missing Compose virtual nodes
+        // exposed via semantics { testTagsAsResourceId = true }.
+        root.findAccessibilityNodeInfosByViewId(fullId)
             ?.firstOrNull { it.isVisibleToUser && matches(it) }
+            ?.let { return it }
+        return findInTree(root, fullId, requireVisible = true, matches = matches)
+    }
+
+    private fun findInTree(
+        root: AccessibilityNodeInfo?,
+        fullId: String,
+        requireVisible: Boolean,
+        matches: (AccessibilityNodeInfo) -> Boolean,
+    ): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        val visited = HashSet<AccessibilityNodeInfo>()
+        queue.add(root)
+        visited.add(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (current.viewIdResourceName == fullId &&
+                (!requireVisible || current.isVisibleToUser) &&
+                matches(current)
+            ) {
+                return current
+            }
+            val childCount = current.childCount
+            for (i in 0 until childCount) {
+                val child = current.getChild(i) ?: continue
+                if (visited.add(child)) {
+                    queue.add(child)
+                }
+            }
+        }
+        return null
+    }
 
     fun node(id: String, matches: (AccessibilityNodeInfo) -> Boolean = { true }): AccessibilityNodeInfo {
         val deadline = SystemClock.uptimeMillis() + 5_000L
@@ -31,7 +68,13 @@ internal class HomeAccessibility {
             find(id, matches)?.let { return it }
             SystemClock.sleep(50)
         } while (SystemClock.uptimeMillis() < deadline)
-        throw AssertionError("No visible $id matching the expected state")
+        val fullId = "$packageName:id/$id"
+        val anyMatch = findInTree(automation.rootInActiveWindow, fullId, requireVisible = false) { true }
+        val detail = anyMatch?.let {
+            " (found visible=${it.isVisibleToUser} clickable=${it.isClickable}" +
+                " enabled=${it.isEnabled} editable=${it.isEditable} text=${it.text})"
+        } ?: ""
+        throw AssertionError("No visible $id matching the expected state$detail")
     }
 
     fun click(id: String, matches: (AccessibilityNodeInfo) -> Boolean = { true }) {

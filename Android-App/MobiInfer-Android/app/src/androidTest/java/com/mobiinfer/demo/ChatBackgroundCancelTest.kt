@@ -284,7 +284,9 @@ class ChatBackgroundCancelTest {
                 // Finish pending writes before deletion so a late onStop save
                 // cannot recreate the test conversation after cleanup.
                 runBlocking(ConversationStore.ioDispatcher) {
-                    ConversationStore.delete(context, id)
+                    if (ConversationStore.list(context).any { it.id == id }) {
+                        ConversationStore.delete(context, id)
+                    }
                     originalId?.let { ConversationStore.setCurrentId(context, it) }
                 }
             }
