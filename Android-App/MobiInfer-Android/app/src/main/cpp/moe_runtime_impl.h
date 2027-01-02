@@ -115,7 +115,9 @@ struct MoeRuntime::Impl {
         if (out_state_changed) {
             *out_state_changed = false;
         }
-        if (!server || !worker.joinable() || llm_borrowed.load(std::memory_order_acquire) || is_cancelled_or_failed()) {
+        // The preceding generation may have been cancelled to free its slot.
+        // Its cancellation flag does not govern this separate control task.
+        if (!server || !worker.joinable() || llm_borrowed.load(std::memory_order_acquire) || failed()) {
             return false;
         }
         auto rd = server->get_response_reader();
@@ -124,7 +126,7 @@ struct MoeRuntime::Impl {
         task.residual_proj.path = path;
         task.residual_proj.scale = scale;
         rd.post_task(std::move(task));
-        auto res = rd.next([this] { return is_cancelled_or_failed(); });
+        auto res = rd.next([this] { return failed(); });
         if (!res || res->is_error()) {
             return false;
         }

@@ -154,6 +154,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var engine: LlamaEngine
     private var contextRefreshJob: Job? = null
+    private var isResidualAdapterReloading = false
     private var isToolPromptUnloading = false
 
     private var isModelReady = false
@@ -1929,7 +1930,7 @@ class MainActivity : AppCompatActivity() {
                             navigatingInternalActivity = navigatingInternalActivity,
                             settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
                         )
-                        if (!prepareChatAfterSettingsLoad() && canObserverSync) {
+                        if (!reloadResidualAdapterIfNeeded() && !prepareChatAfterSettingsLoad() && canObserverSync) {
                             if (pendingRestoreState.isPending) {
                                 restorePendingConversationIfReady()
                             } else {
@@ -2415,6 +2416,7 @@ class MainActivity : AppCompatActivity() {
             isImagePrefillingActive() ||
             contextRefreshJob?.isActive == true ||
             isToolPromptUnloading ||
+            isResidualAdapterReloading ||
             isLoadingConversation ||
             isInlineModelLoadActive() ||
             isQuietReloadActive() ||
@@ -3450,13 +3452,45 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        if (!defensiveUnloadInProgress) {
+        if (!defensiveUnloadInProgress && !reloadResidualAdapterIfNeeded()) {
             unloadForStaleToolPromptIfIdle()
             if (!isToolPromptUnloading && !prepareChatAfterSettingsLoad()) {
                 restorePendingConversationIfReady()
             }
         }
         scheduleVoiceTranscriptionDelivery()
+    }
+
+    private fun reloadResidualAdapterIfNeeded(): Boolean {
+        if (isResidualAdapterReloading) return true
+        if (!isActivityResumed || navigatingInternalActivity || !::engine.isInitialized ||
+            !engine.needsResidualAdapterReload()
+        ) return false
+
+        isResidualAdapterReloading = true
+        refreshSendButtonState()
+        val generation = promptExecutionCoordinatorIfReady()?.generationJob
+        requestGenerationStop(generation)
+        lifecycleScope.launch {
+            try {
+                generation?.join()
+                if (!isActivityResumed || !engine.needsResidualAdapterReload()) return@launch
+                val selected = LlamaEngine.getSelectedModel(applicationContext)
+                if (LlamaEngine.hasLoadedWeights(selected)) {
+                    modelSessionCoordinator.loadDefaultModel(reloadResident = true)
+                } else {
+                    engine.unloadModel()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ChatStreamErrorFormatter.showChatModelLoadError(this@MainActivity, e)
+            } finally {
+                isResidualAdapterReloading = false
+                refreshSendButtonState()
+            }
+        }
+        return true
     }
 
     private fun handleForegroundThermalUnload() {

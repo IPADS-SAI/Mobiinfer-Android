@@ -365,6 +365,8 @@
 <string name="model_uncensored_download_first_toast">Lade zuerst das Modell herunter, um es zu aktivieren</string>
 <string name="model_uncensored_enabled_toast">Zensurfreier Modus aktiviert; wirkt ab der nächsten Antwort</string>
 <string name="model_uncensored_disabled_toast">Zensurfreier Modus deaktiviert; Originalmodell wiederhergestellt</string>
+<string name="model_uncensored_enabled_reload_toast">Zensurfreier Modus aktiviert. Wenn du zum Chat zurückkehrst, wird das Modell neu geladen.</string>
+<string name="model_uncensored_disabled_reload_toast">Zensurfreier Modus deaktiviert. Wenn du zum Chat zurückkehrst, wird das Originalmodell neu geladen.</string>
 <string name="model_uncensored_failed_toast">Adapter-Download oder Überprüfung fehlgeschlagen; bitte Netzwerk prüfen und erneut versuchen</string>
 <string name="context_size_preset_4k">4K</string>
 <string name="context_size_preset_8k">8K</string>

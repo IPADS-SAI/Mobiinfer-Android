@@ -159,22 +159,32 @@ object ResidualAdapterManager {
         return isApplicableModelId(modelId)
     }
 
-    /**
-     * Returns `true` only when a live native residual-projection update for [targetModelId]
-     * should be pushed to the currently loaded model [loadedModelId]: both must resolve to
-     * the same adapter family and the loaded model must be an applicable Hexagon NPU MoE model.
-     */
+    internal enum class LoadedModelAction { SAVE_ONLY, APPLY_LIVE, DEFERRED_RELOAD }
+
+    internal fun loadedModelAction(
+        targetModelId: String?,
+        loadedModelId: String?,
+        loadedBackend: RuntimeBackend?,
+        loadedIsMoe: Boolean,
+        allowLiveApply: Boolean,
+    ): LoadedModelAction {
+        val targetSpec = adapterForModelId(targetModelId) ?: return LoadedModelAction.SAVE_ONLY
+        if (adapterForModelId(loadedModelId)?.key != targetSpec.key ||
+            !isApplicableLoadedModel(loadedModelId, loadedBackend, loadedIsMoe)
+        ) return LoadedModelAction.SAVE_ONLY
+
+        return if (allowLiveApply) LoadedModelAction.APPLY_LIVE else LoadedModelAction.DEFERRED_RELOAD
+    }
+
     fun shouldApplyLiveToLoadedModel(
         targetModelId: String?,
         loadedModelId: String?,
         loadedBackend: RuntimeBackend?,
         loadedIsMoe: Boolean,
-    ): Boolean {
-        val targetSpec = adapterForModelId(targetModelId) ?: return false
-        val loadedSpec = adapterForModelId(loadedModelId) ?: return false
-        if (loadedSpec.key != targetSpec.key) return false
-        return isApplicableLoadedModel(loadedModelId, loadedBackend, loadedIsMoe)
-    }
+        allowLiveApply: Boolean = true,
+    ): Boolean = loadedModelAction(
+        targetModelId, loadedModelId, loadedBackend, loadedIsMoe, allowLiveApply,
+    ) == LoadedModelAction.APPLY_LIVE
 
     /**
      * Returns `true` iff [modelId] belongs to a supported residual adapter family,
