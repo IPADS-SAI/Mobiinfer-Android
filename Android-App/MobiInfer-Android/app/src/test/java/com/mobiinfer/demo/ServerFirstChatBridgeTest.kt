@@ -454,9 +454,10 @@ class ServerFirstChatBridgeTest {
         val prefix2 = json2.substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
         assertTrue("Turn 2 must preserve byte-identical Turn 1 message prefix", prefix2.startsWith(prefix1))
 
-        // Assistant reasoning block was stripped before committing to multi-turn history.
         val committedAssistant = req2.messages[2] as LocalServerChatClient.ChatMessage.Assistant
         assertEquals("Hi there!", committedAssistant.content)
+        assertEquals("short thought", committedAssistant.reasoningContent)
+        assertTrue(prefix2.contains("""{"role":"assistant","content":"Hi there!","reasoning_content":"short thought"}"""))
 
         // Cancelled turn with zero tokens must NOT pollute alternating history.
         bridge.commitTurn(user2, "")
@@ -468,6 +469,83 @@ class ServerFirstChatBridgeTest {
             temperature = 0.6f,
         )
         assertEquals(4, req3.messages.size) // system, user1, assistant1, user3
+    }
+
+    @Test
+    fun thinkingOnlyStreamCommitsOnCancellationAndOutputLimit() {
+        for (completed in listOf(false, true)) {
+            val bridge = ServerFirstChatBridge()
+            val user = LocalServerChatClient.ChatMessage.User("Question")
+            val formatter = ServerFirstChatBridge.StreamChunkFormatter()
+            formatter.onReasoningDelta("  partial")
+            formatter.onReasoningDelta(" reasoning  ")
+            if (completed) assertEquals("\n</think>\n", formatter.onCompleted(emptyList()))
+            assertEquals("  partial reasoning  ", formatter.accumulatedReasoning())
+
+            bridge.commitTurn(user, formatter.accumulatedContent(), reasoningContent = formatter.accumulatedReasoning())
+            val assistant = LocalServerChatClient.ChatMessage.Assistant(content = "", reasoningContent = "partial reasoning")
+            val (next, _) = bridge.buildTurnRequest("test", "Follow-up", 64, true, 0.6f)
+            assertEquals(listOf(user, assistant, LocalServerChatClient.ChatMessage.User("Follow-up")), next.messages)
+            assertTrue(bridge.hasCommittedTurns())
+
+            val abandoned = LocalServerChatClient.ChatMessage.User("Cancelled before output")
+            bridge.commitTurn(abandoned, "", reasoningContent = "")
+            assertEquals(listOf(user, assistant), bridge.snapshotMessages())
+        }
+    }
+
+    @Test
+    fun restoreAndNativeSyncPreserveThinkingWithAndWithoutAnAnswer() {
+        val turns = listOf(
+            ChatHistoryTurn("user", "Question"),
+            ChatHistoryTurn("assistant", "<think>  plan  </think>\r\n\n  answer"),
+            ChatHistoryTurn("user", "Follow-up"),
+            ChatHistoryTurn("assistant", "<think>  partial reasoning  "),
+        )
+        val bridge = ServerFirstChatBridge()
+        bridge.restoreTurns(turns.map { it to emptyList() })
+
+        val messages = bridge.snapshotMessages()
+        assertEquals(
+            LocalServerChatClient.ChatMessage.Assistant(content = "  answer", reasoningContent = "plan"),
+            messages[1],
+        )
+        assertEquals(
+            LocalServerChatClient.ChatMessage.Assistant(content = "", reasoningContent = "partial reasoning"),
+            messages[3],
+        )
+        val synced = bridge.snapshotTextTurnsForNativeSync()
+        assertEquals(
+            listOf(
+                "user" to "Question",
+                "assistant" to "<think>plan</think>\n  answer",
+                "user" to "Follow-up",
+                "assistant" to "<think>partial reasoning</think>",
+            ),
+            synced,
+        )
+        val exported = bridge.exportHistoryTurns()
+        val payload = LlamaEngineRuntimeHelpers.prepareHistoryRestorePayload(exported, readUriBytes = { null })
+        assertEquals(synced, payload.roles.zip(payload.texts))
+        bridge.restoreTurns(payload.bridgeRestore)
+        assertEquals(messages, bridge.snapshotMessages())
+    }
+
+    @Test
+    fun commitTurnPrefersStreamReasoningAndFallsBackToEmbeddedThinking() {
+        val bridge = ServerFirstChatBridge()
+        val user = LocalServerChatClient.ChatMessage.User("Question")
+        val call = LocalServerChatClient.ToolCall(id = "call_1", name = "lookup", arguments = "{}")
+        bridge.commitTurn(user, "<think>embedded</think>", listOf(call), reasoningContent = "  streamed  ")
+        assertEquals(
+            LocalServerChatClient.ChatMessage.Assistant(toolCalls = listOf(call), reasoningContent = "streamed"),
+            bridge.snapshotMessages().last(),
+        )
+        bridge.commitTurn(user, "<think>  unfinished  ", reasoningContent = " ")
+        assertEquals(
+            LocalServerChatClient.ChatMessage.Assistant(content = "", reasoningContent = "unfinished"),
+            bridge.snapshotMessages().last(),
+        )
     }
 
     @Test
@@ -506,6 +584,7 @@ class ServerFirstChatBridgeTest {
         val formatter = ServerFirstChatBridge.StreamChunkFormatter()
         assertEquals("<think>\nstep 1", formatter.onReasoningDelta("step 1"))
         assertEquals(" step 2", formatter.onReasoningDelta(" step 2"))
+        assertEquals("step 1 step 2", formatter.accumulatedReasoning())
         assertEquals("\n</think>\nSure!", formatter.onContentDelta("Sure!"))
         assertEquals(" Drawing now.", formatter.onContentDelta(" Drawing now."))
 
@@ -605,7 +684,16 @@ class ServerFirstChatBridgeTest {
                         is LocalServerChatClient.StreamEvent.Completed -> emitted.append(formatter.onCompleted(ev.toolCalls))
                     }
                 }
-                bridge.commitTurn(userMsg, formatter.accumulatedContent(), completed.toolCalls)
+                bridge.commitTurn(
+                    userMsg,
+                    formatter.accumulatedContent(),
+                    completed.toolCalls,
+                    formatter.accumulatedReasoning(),
+                )
+                assertEquals(
+                    LocalServerChatClient.ChatMessage.Assistant(content = "Answer 42", reasoningContent = "plan"),
+                    bridge.snapshotMessages().last(),
+                )
                 assertEquals(100, progressTotal)
                 assertEquals("<think>\nplan\n</think>\nAnswer 42", emitted.toString())
                 val metrics = ServerFirstChatBridge.toPerformanceMetrics(completed)
@@ -1273,6 +1361,7 @@ class ServerFirstChatBridgeTest {
         // 2. snapshotTextTurnsForNativeSync merges consecutive Tool messages into one alternating "user" turn.
         val nativeSyncTurns = restoredBridge.snapshotTextTurnsForNativeSync()
         assertEquals(listOf("system", "user", "assistant", "user", "assistant"), nativeSyncTurns.map { it.first })
+        assertTrue(nativeSyncTurns[2].second.startsWith("<think>Search both topics</think>\n<tool_call>"))
         assertTrue(nativeSyncTurns[3].second.contains("Result A"))
         assertTrue(nativeSyncTurns[3].second.contains("Result B"))
     }

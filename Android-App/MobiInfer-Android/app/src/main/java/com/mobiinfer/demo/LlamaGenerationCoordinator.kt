@@ -594,6 +594,7 @@ internal class LlamaGenerationCoordinator(
                 serverFirstBridge.commitTurn(
                     userMessage = builtUserMessage,
                     assistantContent = formatter.accumulatedContent(),
+                    reasoningContent = formatter.accumulatedReasoning(),
                 )
             } else {
                 serverFirstBridge.clearPendingImages()

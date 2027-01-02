@@ -704,6 +704,9 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     task.cli = true;
     task.cli_prompt = formatted.prompt;
     task.cli_files = impl->files;
+    if (task.cli_files.empty()) {
+        task.cli_thinking_gen_prefix_byte_pos = prompt_get_thinking_gen_prefix_byte_pos(formatted);
+    }
     task.params.n_predict = impl->benchmark_max_tokens > 0 ? impl->benchmark_max_tokens : n_predict;
     task.params.stream = true;
     task.params.return_progress = true;

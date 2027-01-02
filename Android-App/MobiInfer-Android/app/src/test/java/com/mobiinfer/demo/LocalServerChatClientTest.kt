@@ -1048,6 +1048,36 @@ class LocalServerChatClientTest {
     }
 
     @Test
+    fun serializeAssistantReasoningKeepsExactFieldOrderEscapesAndPrefix() {
+        val request = LocalServerChatClient.ChatCompletionRequest(
+            model = "test",
+            messages = listOf(
+                LocalServerChatClient.ChatMessage.User("First"),
+                LocalServerChatClient.ChatMessage.Assistant(
+                    content = "",
+                    reasoningContent = "思考\n\"next\"",
+                ),
+            ),
+            maxTokens = 64,
+        )
+        val first = LocalServerChatClient.serializeChatRequest(request)
+        assertTrue(first.contains("""{"role":"assistant","content":"","reasoning_content":"思考\n\"next\""}"""))
+        assertEquals(first, LocalServerChatClient.serializeChatRequest(request))
+
+        val second = LocalServerChatClient.serializeChatRequest(
+            request.copy(
+                messages = request.messages + listOf(
+                    LocalServerChatClient.ChatMessage.User("Second"),
+                    LocalServerChatClient.ChatMessage.Assistant(content = "Done", reasoningContent = ""),
+                ),
+            ),
+        )
+        val prefix = first.substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        assertTrue(second.substringAfter("\"messages\":[").startsWith("$prefix,"))
+        assertTrue(second.contains("""{"role":"assistant","content":"Done"}"""))
+    }
+
+    @Test
     fun serializeChatRequestSupportsNativeToolRoleReasoningContentAndToolChoiceNoneWhileRetainingTools() {
         val toolsJson = """[{"type":"function","function":{"name":"web_search","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}]"""
         val nonce = "0123456789abcdef0123456789abcdef"
@@ -1083,6 +1113,9 @@ class LocalServerChatClientTest {
             toolChoice = null,
         )
         val normalJson = LocalServerChatClient.serializeChatRequest(normalFollowUpReq)
+        assertTrue(normalJson.contains(
+            """{"role":"assistant","content":null,"reasoning_content":"Let me query web_search first.","tool_calls":[""",
+        ))
         val normalParsed = LocalServerChatClient.MinimalJson.parse(normalJson) as Map<*, *>
         assertFalse("tool_choice must be omitted when null", normalParsed.containsKey("tool_choice"))
         assertNotNull("tools array must be present", normalParsed["tools"])

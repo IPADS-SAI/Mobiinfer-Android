@@ -1261,6 +1261,10 @@ bool server_context_impl::tokenize_cli_input(server_task & task) {
         } else {
             task.tokens = std::move(tokenize_input_prompts(vocab, mctx, prompt, true, true)[0]);
         }
+        if (task.cli_thinking_gen_prefix_byte_pos > 0 && task.cli_files.empty() && !task.tokens.has_media()) {
+            task.params.n_before_gen_think = prompt_prefix_token_count(
+                task.cli_thinking_gen_prefix_byte_pos, prompt, task.cli_files, vocab, mctx, &task.tokens);
+        }
         task.cli_prompt.clear();
         task.cli_files.clear();
     } catch (const std::exception & e) {

@@ -7,47 +7,6 @@
 #include <memory>
 #include <utility>
 
-// compute the token count of prompt[0..byte_pos)
-static int32_t prompt_prefix_token_count(
-        int32_t byte_pos,
-        const std::string & prompt,
-        const std::vector<raw_buffer> & files,
-        const llama_vocab * vocab,
-        mtmd_context * mctx,
-        const server_tokens * verify_against = nullptr) {
-    if (byte_pos < 0 || (size_t) byte_pos > prompt.size()) {
-        return -1;
-    }
-
-    const std::string prefix = prompt.substr(0, (size_t) byte_pos);
-
-    const std::string marker = get_media_marker();
-    size_t n_prefix_media = 0;
-    for (size_t pos = 0; (pos = prefix.find(marker, pos)) != std::string::npos; pos += marker.size()) {
-        n_prefix_media++;
-    }
-
-    if (n_prefix_media > files.size()) {
-        return -1;
-    }
-
-    if (mctx != nullptr && n_prefix_media > 0) {
-        std::vector<raw_buffer> prefix_files(files.begin(), files.begin() + n_prefix_media);
-
-        return (int32_t) process_mtmd_prompt(mctx, prefix, prefix_files).size();
-    }
-
-    auto prefix_list = tokenize_input_prompts(vocab, nullptr, prefix, true, true);
-    const auto & prefix_toks = prefix_list[0];
-    if (verify_against != nullptr) {
-        if (prefix_toks.empty() || prefix_toks.size() >= verify_against->size() ||
-            prefix_toks.get_common_prefix(*verify_against) != prefix_toks.size()) {
-            return -1;
-        }
-    }
-    return (int32_t) prefix_toks.size();
-}
-
 // compute the number of tokens before the last user message in the prompt
 static int32_t prompt_get_n_before_user(
         const json & message_spans,

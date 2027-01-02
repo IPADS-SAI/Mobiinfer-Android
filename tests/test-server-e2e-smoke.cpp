@@ -2850,11 +2850,12 @@ void test_case8_hybrid_coding_agent_tool_loop(const std::string & tmp_root) {
 
     // --- 8B: Qwen3.5-style template stripping <think>\n from history with --ctx-checkpoints 1 ---
     {
+        // Select the test template explicitly so the synthetic GGUF's saved metadata is irrelevant.
         EmbeddedHttpServer srv({
             "llama-server", "-m", qwen35_agent_gguf,
             "-c", "1024", "--parallel", "1",
             "-b", "256", "-ub", "256", "-fa", "on",
-            "--jinja", "--ctx-checkpoints", "1",
+            "--jinja", "--chat-template", kQwen35AgentTmpl, "--ctx-checkpoints", "1",
             "--no-warmup", "-ngl", "0", "-t", "2",
         });
         auto cli = srv.make_client();
@@ -2912,6 +2913,51 @@ void test_case8_hybrid_coding_agent_tool_loop(const std::string & tmp_root) {
                   std::to_string(t1_prompt - 2) + "), got cached_tokens=" + std::to_string(t2_cached));
         CHECK_MSG(r2.at("choices").at(0).at("message") == ref2.at("choices").at(0).at("message"),
                   "Case 8B Qwen3.5 cached Turn 2 diverged from uncached reference");
+        // Exercise worker-side prompt tokenization as used by the native chat session.
+        const auto meta = srv.ctx_server.get_meta();
+        auto post_cli = [&](const json & messages, bool cache_prompt) {
+            common_chat_templates_inputs inputs;
+            inputs.messages = common_chat_msgs_parse_oaicompat(messages);
+            inputs.tools = common_chat_tools_parse_oaicompat(agent_tools);
+            inputs.use_jinja = meta.chat_params.use_jinja;
+            inputs.enable_thinking = true;
+            inputs.reasoning_format = meta.chat_params.reasoning_format;
+            inputs.parallel_tool_calls = meta.chat_template_caps.at("supports_parallel_tool_calls");
+            inputs.chat_template_kwargs = meta.chat_params.chat_template_kwargs;
+            inputs.chat_template_kwargs["enable_thinking"] = "true";
+            auto formatted = common_chat_templates_apply(meta.chat_params.tmpls.get(), inputs);
+
+            auto rd = srv.ctx_server.get_response_reader();
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = rd.get_new_id();
+            task.id_slot = 0;
+            task.cli = true;
+            task.cli_thinking_gen_prefix_byte_pos = prompt_get_thinking_gen_prefix_byte_pos(formatted);
+            if (messages == t1_msgs) {
+                REQUIRE(task.cli_thinking_gen_prefix_byte_pos > 0,
+                        "Case 8B CLI missing pre-thinking byte offset for Turn 1 (tag: " +
+                        formatted.thinking_start_tag + ", generation suffix: " + formatted.generation_prompt + ")");
+            }
+            task.cli_prompt = std::move(formatted.prompt);
+            task.params.n_predict = 8;
+            task.params.cache_prompt = cache_prompt;
+            task.params.stream = false;
+            task.params.return_tokens = true;
+            task.params.sampling.temp = 0.0f;
+            task.params.sampling.seed = 42;
+            rd.post_task(std::move(task));
+
+            auto result = rd.next([] { return false; });
+            REQUIRE(result != nullptr && !result->is_error(), "Case 8B CLI completion failed");
+            auto * completion = dynamic_cast<server_task_result_cmpl_final *>(result.get());
+            REQUIRE(completion != nullptr, "Case 8B CLI expected final completion");
+            return std::make_pair(completion->n_prompt_tokens_cache, completion->tokens);
+        };
+        const auto cli_ref2 = post_cli(t2_msgs, false);
+        post_cli(t1_msgs, true);
+        const auto cli_r2 = post_cli(t2_msgs, true);
+        CHECK_MSG(cli_r2.first == t2_cached, "Case 8B CLI and HTTP pre-thinking cache hits differ");
+        CHECK_MSG(cli_r2.second == cli_ref2.second, "Case 8B cached CLI tokens diverged from uncached reference");
     }
 
     std::printf("  Case 8 PASS: 3-turn Hybrid GDN+FA coding-agent tool loop (100%% cache hit, tool_choice object, null fields, Qwen3.5 pre-<think>)\n");
