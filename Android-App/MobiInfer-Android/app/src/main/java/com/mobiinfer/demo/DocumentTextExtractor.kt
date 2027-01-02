@@ -281,8 +281,8 @@ object DocumentTextExtractor {
         return ((hundredths + 99) / 100).toInt().coerceAtLeast(1)
     }
 
-    // Share exact weights with prefix fitting so a fitted document respects its budget.
-    private fun tokenWeightHundredths(ch: Char): Int = when {
+    // Share exact weights with prefix fitting and tool-result trimming so both respect their budget.
+    internal fun tokenWeightHundredths(ch: Char): Int = when {
         ch in '0'..'9' -> 100
         ch.code >= 0x2E80 -> 85
         else -> 28
