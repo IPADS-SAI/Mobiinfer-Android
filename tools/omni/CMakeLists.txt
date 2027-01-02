@@ -209,6 +209,12 @@ if (LLAMA_BUILD_TESTS)
     add_test(NAME test-omni-fc-protocol COMMAND test-omni-fc-protocol)
     set_tests_properties(test-omni-fc-protocol PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
 
+    add_executable(test-omni-simplex-tts-condition test/test-omni-simplex-tts-condition.cpp)
+    target_link_libraries(test-omni-simplex-tts-condition PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-simplex-tts-condition PRIVATE cxx_std_17)
+    add_test(NAME test-omni-simplex-tts-condition COMMAND test-omni-simplex-tts-condition)
+    set_tests_properties(test-omni-simplex-tts-condition PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 120)
+
     add_executable(test-omni-htp-arbiter test/test-omni-htp-arbiter.cpp)
     target_link_libraries(test-omni-htp-arbiter PRIVATE omni llama llama-common ggml Threads::Threads)
     target_include_directories(test-omni-htp-arbiter PRIVATE ../../src)
