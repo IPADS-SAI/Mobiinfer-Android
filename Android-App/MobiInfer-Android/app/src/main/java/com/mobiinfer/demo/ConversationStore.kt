@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.system.Os
@@ -1033,7 +1034,7 @@ object ConversationStore {
         return turns
     }
 
-    private fun decodeBitmap(context: Context, uriString: String): Bitmap? = try {
+    internal fun decodeBitmap(context: Context, uriString: String): Bitmap? = try {
         val uri = Uri.parse(uriString)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -1043,8 +1044,18 @@ object ConversationStore {
         }
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            ?.let { MediaAttachmentHelper.applyExifOrientation(it, readExifOrientation(context, uri)) }
     } catch (e: Exception) {
         Log.w(TAG, "Failed to decode image URI: $uriString", e)
         null
+    }
+
+    // The sent bubble and the model input were upright; show the reopened photo the same way.
+    private fun readExifOrientation(context: Context, uri: Uri): Int = try {
+        context.contentResolver.openInputStream(uri)?.use {
+            ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    } catch (e: Exception) {
+        ExifInterface.ORIENTATION_NORMAL
     }
 }
