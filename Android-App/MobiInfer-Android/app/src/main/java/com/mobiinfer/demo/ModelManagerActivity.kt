@@ -1082,6 +1082,11 @@ class ModelManagerActivity : AppCompatActivity() {
                 renderBargeInSensitivity(level)
             }
         }
+        val debugHudSwitch = findViewById<MaterialSwitch>(R.id.switch_omni_duplex_debug_hud)
+        debugHudSwitch.isChecked = ModelPrefsStore.getDuplexDebugHudEnabled(this)
+        debugHudSwitch.setOnCheckedChangeListener { _, enabled ->
+            ModelPrefsStore.setDuplexDebugHudEnabled(this, enabled)
+        }
     }
 
     private fun setupAdvancedAccordion() {
